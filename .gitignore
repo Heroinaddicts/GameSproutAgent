@@ -1,0 +1,18 @@
+# 本机模型、专家 pack、对话缓存及指向模型的目录联接
+/Models/
+/packs/
+*.gguf
+*.safetensors
+*.bin
+*.pack
+*.vhd
+*.vhdx
+*.part
+
+# 可重新获取或生成的安装包、WSL 磁盘、机器配置和原始日志
+/runtime/
+
+# 客户端本机构建区含工具链、私有会话、测试配置和数据库
+/build-tools/
+/Qwen-Codex-*.exe
+__pycache__/

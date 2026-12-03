@@ -1,0 +1,27 @@
+{
+  "repository": "bartowski/Qwen3.8-Flash-Next-GGUF",
+  "revision": "db3a185731e162be9ffa4d52d20d7509939e60e8",
+  "directory": "Qwen3.8-Flash-Next-Q4_K_M",
+  "files": [
+    {
+      "name": "Qwen3.8-Flash-Next-Q4_K_M-00001-of-00004.gguf",
+      "bytes": 39956571840,
+      "sha256": "e79f9a424dbd07629f7d91bbeef14efe912d8be4bc36e13466ddac18b05c2c0f"
+    },
+    {
+      "name": "Qwen3.8-Flash-Next-Q4_K_M-00002-of-00004.gguf",
+      "bytes": 39505063904,
+      "sha256": "93b626330052cbfbdddc19b4e9d16da7c09eeef9974a7738bad644fb0dfb2177"
+    },
+    {
+      "name": "Qwen3.8-Flash-Next-Q4_K_M-00003-of-00004.gguf",
+      "bytes": 39652077728,
+      "sha256": "96e3ba02eca2c4a3fd529560103160021066181575ab411db63dcd8499f9e650"
+    },
+    {
+      "name": "Qwen3.8-Flash-Next-Q4_K_M-00004-of-00004.gguf",
+      "bytes": 485316608,
+      "sha256": "07f3a5593064a05ef6d03f88bce6ea4a52074124fa222a5b19a8807b52991119"
+    }
+  ]
+}

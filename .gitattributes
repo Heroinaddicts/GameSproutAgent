@@ -1,0 +1,2 @@
+/deps/*.sh text eol=lf
+/deps/*.cmd text eol=crlf
