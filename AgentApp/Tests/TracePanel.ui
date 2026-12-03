@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>TracePanel</class>
+ <widget class="QWidget" name="TracePanel">
+  <layout class="QVBoxLayout" name="panelLayout">
+   <item><widget class="QLabel" name="countLabel"/></item>
+   <item><widget class="QPushButton" name="incrementButton">
+    <property name="text"><string>Increment</string></property>
+   </widget></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

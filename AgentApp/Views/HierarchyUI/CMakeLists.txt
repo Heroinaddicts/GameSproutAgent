@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.21)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(HierarchyUI LANGUAGES CXX)
+    set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/../../Launcher/Launcher.cmake")
+agent_add_plugin(View HierarchyUI)
+set_property(TARGET HierarchyUI PROPERTY FOLDER View)

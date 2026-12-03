@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>HierarchyUIPanel</class>
+ <widget class="QWidget" name="HierarchyUIPanel">
+  <property name="windowTitle">
+   <string>HierarchyUI</string>
+  </property>
+ </widget>
+</ui>

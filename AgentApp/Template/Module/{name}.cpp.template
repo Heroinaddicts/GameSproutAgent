@@ -1,0 +1,12 @@
+#include "{name}.h"
+
+bool {name}::Initialize(AgentApp::AgentModuleApi*) {
+    return true;
+}
+
+bool {name}::Launch(AgentApp::AgentModuleApi*) {
+    return true;
+}
+
+void {name}::Release(AgentApp::AgentModuleApi*) noexcept {
+}

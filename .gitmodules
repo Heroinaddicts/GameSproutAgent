@@ -1,3 +1,6 @@
 [submodule "codex_source"]
 	path = codex_source
 	url = https://github.com/openai/codex.git
+[submodule "Foundation"]
+	path = Foundation
+	url = https://github.com/Heroinaddicts/Foundation.git

@@ -1,0 +1,165 @@
+我们来分几层开发，首先是AgentApp的开发
+一、Launcher
+1. Launcher提供一个AgentLauncherApi.h共Module和View使用，并且他们只需要引用Launcher.cmake就能用
+2. AgentLauncherApi会提供一个以下几个标准接口
+
+    #define UsingAgentApp using namespace AgentApp;
+
+    namespace AgentApp {
+        class AgentViewApi {
+        public:
+            virtual ~AgentViewApi() {}
+
+            virtual IAgentModule * FindAgentModule(const std::string & name) const = 0;
+            template<typename M>
+            M * GetAgentModule(const std::string & name) const {
+                return static_cast<M*>(FindAgentModule(name));
+            }
+
+            virtual IAgentView * FindAgentView(const QString &name) const = 0;
+            template<typename V>
+            V * GetAgentView(const std::string & name) const {
+                return static_cast<V*>(FindAgentView(name));
+            }
+        }；
+
+        class AgentModuleApi {
+        public:
+            virtual ~AgentModuleApi() {}
+
+            IFoundation * const _Foundation
+            AgentViewApi * const _AgentApp;
+        }；
+
+        template<typename T>
+        class IComponent {
+        public:
+            virtual ~IComponent() {}
+
+            using fOnInitializeCallback = std::function<bool(T * const t)>;
+            using fOnLaunchedCallback = std::function<bool(T * const t)>;
+
+    #define GSRegInitliazedCallback(v, callback) v->RegistInitializedCallback(callback, __FILE__, __LINE__);
+            void RegistInitializedCallback(fOnInitializeCallback callback, const char * file, const int line) {
+                _InitializeCallbacks.push_back(CallbackInfo(callback, nullptr, file, line));
+            }
+
+    #define GSRegLaunchedCallback(v, callback) v->RegistLaunchedCallback(callback, __FILE__, __LINE__);
+            void RegistLaunchedCallback(fOnLaunchedCallback callback, const char * file, const int line) {
+                _LaunchedCallbacks.push_back(CallbackInfo(nullptr, callback, file, line));
+            }
+
+        protected:
+            struct CallbackInfo {
+                const fOnInitializeCallback _Initialize;
+                const fOnLaunchedCallback _Launch;
+                const char * _FILE;
+                const int _LINE;
+                CallbackInfo(const fOnInitializeCallback init, const fOnLaunchedCallback launch, const char * file, const int line)
+                    : _Initialize(init), _Launch(launch), _FILE(file), _LINE(line) {}
+            };
+
+            friend class ::GameSproutEditor::GameSproutEditorFinal;
+            bool TriggerInitialized(T * const t) {
+                for(auto itor=_InitializeCallbacks.begin(); itor != _InitializeCallbacks.end(); itor++) {
+                    if (false == (*itor)._Initialize(t)) {
+                        const QString message = QStringLiteral("%1:%2 Initialize Faild").arg(
+                            QString::fromUtf8((*itor)._FILE), QString::number((*itor)._LINE));
+                        qCritical().noquote() << message;
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            bool TriggerLaunched(T * const t) {
+                for(auto itor=_LaunchedCallbacks.begin(); itor != _LaunchedCallbacks.end(); itor++) {
+                    if (false == (*itor)._Launch(t)) {
+                        const QString message = QStringLiteral("%1:%2 Launch Faild").arg(
+                            QString::fromUtf8((*itor)._FILE), QString::number((*itor)._LINE));
+                        qCritical().noquote() << message;
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+        private:
+            std::list<CallbackInfo> _LaunchedCallbacks;
+            std::list<CallbackInfo> _InitializeCallbacks;
+        };
+
+        class IAgentView : public IComponent<AgentViewApi> {
+        public:
+            virtual ~IAgentView() {}
+
+            virtual void Show() {}
+            virtual void Hide() {}
+
+        protected:
+            virtual void BeforeInitialize(AgentViewApi * const editor) {}
+            virtual bool Initialize(AgentViewApi * const editor) = 0;
+            virtual bool Launch(AgentViewApi * const editor) = 0;
+            virtual void LaunchFinished(AgentViewApi * const editor) {}
+
+            virtual void Update(AgentViewApi * const editor) {}
+
+            virtual void Release(AgentViewApi * const editor) = 0;
+        };
+
+        class IAgentModule : public IComponent<AgentModuleApi>  {
+        public:
+            virtual ~IGameSproutModule() {}
+
+        protected:
+            virtual void BeforeInitialize(AgentModuleApi * const api) {}
+            virtual bool Initialize(AgentModuleApi * const api) = 0;
+            virtual bool Launch(AgentModuleApi * const api) = 0;
+            virtual void LaunchFinished(AgentModuleApi * const api) {}
+
+            virtual void Update(AgentModuleApi * const api) {}
+
+            virtual void Release(AgentModuleApi * const api) = 0;
+        };
+    }
+
+    并且提供了两个方便使用的宏
+    #define AgentGetView(api, module, name) \
+        module = api->GetAgentView<I##name>(#name);
+
+    #define AgentGetModule(api, module, name) \
+        module = api->GetAgentModule<I##name>(#name);
+
+    #if defined(_WIN32)
+    #define AgentExport extern "C" __declspec(dllexport)
+    #else
+    #define AgentExport extern "C" __attribute__((visibility("default")))
+    #endif
+
+    #define AgentViewEntryName "GetAgentView"
+    #define AgentViewInstance(View) \
+        View s_##View; \
+        AgentExport AgentApp::IAgentView* (GetView)() noexcept { \
+            return &s_##View; \
+        }
+
+
+    #define AgentModuleEntryName "GetAgentModule"
+    #define AgentModuleInstance(Module) \
+        Module s_##Module; \
+        AgentExport AgentApp::IAgentModule* (GetModule)() noexcept { \
+            return &s_##Module; \
+        }
+
+
+3.具体的View和Module创建走CreateComponent.py
+
+但是他们的cmake我还没修改，整套方案其实就是参考的GameSproutEditor（D:\Github\GameSprout\GameSprout），你可以分析参考下，然后修改成我们自己的，
+
+第一步我们就做这件事，并且把开发规范留档
+
+1.所有的View只负责ui界面开发
+2.所有的Module负责数据和逻辑的开发
+3.所有的view和module，view和view，module和module之间合作只能通过接口/回调/下发和响应事件来交互
+4.每个view和module不要过大，整套系统按照职责拆分，不要出现一个module身兼数职的情况，另外单个文件的代码不要超过1000行，单个函数也不允许过大
+5.所有的view和module都编译到exe同目录下的Logic/View和Logic/Module目录下，exe启动的时候会先加载foundation，并且自身准备好了之后就去加载所有的Module和View，因为有了BeforeIntialize等机制，所以加载顺序可以不用强制要求

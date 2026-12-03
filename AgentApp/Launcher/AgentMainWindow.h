@@ -1,0 +1,29 @@
+#pragma once
+
+#include <QHash>
+#include <QMainWindow>
+
+class QDockWidget;
+class QMenu;
+
+namespace AgentApp {
+
+enum class AgentDockArea;
+
+class AgentMainWindow final : public QMainWindow {
+public:
+    explicit AgentMainWindow(QWidget* parent = nullptr);
+    ~AgentMainWindow() override;
+
+    QDockWidget* AddDock(const char* id, QWidget* content, AgentDockArea area);
+    void RemoveDock(QDockWidget* dock);
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
+private:
+    QMenu* viewMenu_;
+    QHash<QString, QDockWidget*> docks_;
+};
+
+} // namespace AgentApp

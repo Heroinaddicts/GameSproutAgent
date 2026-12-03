@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>{name}Panel</class>
+ <widget class="QWidget" name="{name}Panel">
+  <property name="windowTitle">
+   <string>{name}</string>
+  </property>
+ </widget>
+</ui>

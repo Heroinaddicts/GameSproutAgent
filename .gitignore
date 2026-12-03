@@ -14,5 +14,12 @@
 
 # 客户端本机构建区含工具链、私有会话、测试配置和数据库
 /build-tools/
+/GameSproutAgent/build/
 /Qwen-Codex-*.exe
 __pycache__/
+
+# AgentApp 主工程和独立插件的 CMake 构建树、Visual Studio 缓存及个人预设
+/AgentApp/**/build/
+/AgentApp/**/cmake-build-*/
+/AgentApp/**/.vs/
+/AgentApp/**/CMakeUserPresets.json

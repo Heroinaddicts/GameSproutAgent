@@ -1,0 +1,234 @@
+#include "PluginHost.h"
+#include "AgentMainWindow.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+namespace AgentApp {
+namespace {
+
+std::string Utf8(const std::filesystem::path& path) {
+    const auto bytes = path.u8string();
+    return {bytes.begin(), bytes.end()};
+}
+
+bool IsPluginFile(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return _wcsicmp(path.extension().c_str(), L".dll") == 0;
+#elif defined(__APPLE__)
+    return path.extension() == ".so" || path.extension() == ".dylib";
+#else
+    return path.extension() == ".so";
+#endif
+}
+
+} // namespace
+
+class PluginHost::NativeLibrary {
+public:
+    explicit NativeLibrary(const std::filesystem::path& path) {
+#ifdef _WIN32
+        auto nativePath = path;
+        handle_ = LoadLibraryExW(nativePath.make_preferred().c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!handle_) throw std::system_error(GetLastError(), std::system_category(), "LoadLibraryExW");
+#else
+        handle_ = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle_) throw std::runtime_error(dlerror());
+#endif
+    }
+
+    NativeLibrary(const NativeLibrary&) = delete;
+    NativeLibrary& operator=(const NativeLibrary&) = delete;
+    NativeLibrary(NativeLibrary&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+
+    ~NativeLibrary() {
+        if (!handle_) return;
+#ifdef _WIN32
+        FreeLibrary(handle_);
+#else
+        dlclose(handle_);
+#endif
+    }
+
+    template<class Function>
+    Function Resolve(const char* name) const {
+#ifdef _WIN32
+        const auto symbol = GetProcAddress(handle_, name);
+#else
+        const auto symbol = dlsym(handle_, name);
+#endif
+        if (!symbol) throw std::runtime_error(std::string("missing export ") + name);
+        return reinterpret_cast<Function>(symbol);
+    }
+
+private:
+#ifdef _WIN32
+    HMODULE handle_ = nullptr;
+#else
+    void* handle_ = nullptr;
+#endif
+};
+
+PluginHost::PluginHost(Foundation::FoundationApi& foundation) noexcept : moduleApi_(&foundation, this) {}
+PluginHost::~PluginHost() {
+    Stop();
+    // Foundation 的任务和网络回调也可持有插件代码。Launcher 在 Foundation 释放
+    // 完成后才销毁 PluginHost，此处再按装载的反序关闭库。
+    while (!libraries_.empty()) libraries_.pop_back();
+}
+
+IAgentModule* PluginHost::FindAgentModule(const std::string& name) const {
+    for (const auto& plugin : plugins_) {
+        if (plugin.module && plugin.name == name) return plugin.module;
+    }
+    return nullptr;
+}
+
+IAgentView* PluginHost::FindAgentView(const std::string& name) const {
+    for (const auto& plugin : plugins_) {
+        if (plugin.view && plugin.name == name) return plugin.view;
+    }
+    return nullptr;
+}
+
+QDockWidget* PluginHost::AddDock(const char* id, QWidget* content, AgentDockArea area) {
+    return window_ ? window_->AddDock(id, content, area) : nullptr;
+}
+
+void PluginHost::RemoveDock(QDockWidget* dock) {
+    if (window_) window_->RemoveDock(dock);
+}
+
+void PluginHost::Discover(const std::filesystem::path& directory, Kind kind) {
+    if (!std::filesystem::exists(directory)) return;
+    for (const auto& file : std::filesystem::directory_iterator(directory)) {
+        if (!file.is_regular_file() || !IsPluginFile(file.path())) continue;
+        std::string name = Utf8(file.path().stem());
+        if (name.empty()) throw std::runtime_error("empty plugin name: " + Utf8(file.path()));
+        plugins_.push_back({kind, std::move(name), file.path()});
+    }
+}
+
+void PluginHost::Load(Plugin& plugin) {
+    try {
+        auto& library = libraries_.emplace_back(plugin.file);
+        const auto version = library.Resolve<unsigned int(*)() noexcept>(AgentPluginVersionEntryName)();
+        if (version != PluginApiVersion) {
+            throw std::runtime_error("API version " + std::to_string(version) +
+                                     ", expected " + std::to_string(PluginApiVersion));
+        }
+        if (plugin.kind == Kind::Module) {
+            plugin.module = library.Resolve<IAgentModule*(*)() noexcept>(AgentModuleEntryName)();
+        } else {
+            plugin.view = library.Resolve<IAgentView*(*)() noexcept>(AgentViewEntryName)();
+        }
+        if (!plugin.module && !plugin.view) throw std::runtime_error("plugin entry returned nullptr");
+    } catch (const std::exception& error) {
+        throw std::runtime_error("Load " + Utf8(plugin.file) + ": " + error.what());
+    }
+}
+
+template<class Callback>
+void PluginHost::Dispatch(const Plugin& plugin, Callback&& callback) {
+    if (plugin.kind == Kind::Module) {
+        callback(*plugin.module, &moduleApi_);
+    } else {
+        callback(*plugin.view, static_cast<AgentViewApi*>(this));
+    }
+}
+template<class Callback>
+void PluginHost::RunPhase(const char* name, Callback callback) {
+    for (const auto& plugin : plugins_) {
+        try {
+            Dispatch(plugin, callback);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string(name) + " " + Utf8(plugin.file) + ": " + error.what());
+        } catch (...) {
+            throw std::runtime_error(std::string(name) + " " + Utf8(plugin.file) + ": unknown exception");
+        }
+    }
+}
+
+bool PluginHost::Start(const std::filesystem::path& pluginRoot, AgentMainWindow& window) {
+    if (started_) return false;
+    started_ = true;
+    window_ = &window;
+    try {
+        if (!pluginRoot.is_absolute()) throw std::runtime_error("plugin root must be an absolute path");
+        Discover(pluginRoot / "Logic" / "Module", Kind::Module);
+        Discover(pluginRoot / "Logic" / "View", Kind::View);
+        // 整张注册表的顺序也作为所有阶段的调用顺序，Release 按此顺序反向执行。
+        std::sort(plugins_.begin(), plugins_.end(), [](const Plugin& left, const Plugin& right) {
+            if (left.kind != right.kind) return left.kind < right.kind;
+            return left.name < right.name;
+        });
+        const auto duplicate = std::adjacent_find(plugins_.begin(), plugins_.end(),
+            [](const Plugin& left, const Plugin& right) {
+                return left.kind == right.kind && left.name == right.name;
+            });
+        if (duplicate != plugins_.end()) throw std::runtime_error("duplicate plugin name: " + Utf8(duplicate->file));
+        for (auto& plugin : plugins_) Load(plugin);
+
+        RunPhase("BeforeInitialize", [this](auto& plugin, auto* api) {
+            ++entered_;  // 即使钩子中途失败，也要让该插件清理已取得的资源。
+            plugin.BeforeInitialize(api);
+        });
+        RunPhase("Initialize", [](auto& plugin, auto* api) {
+            if (!plugin.Initialize(api)) throw std::runtime_error("Initialize returned false");
+            if (!plugin.TriggerInitialized(api)) throw std::runtime_error("initialized callback returned false");
+        });
+        RunPhase("Launch", [](auto& plugin, auto* api) {
+            if (!plugin.Launch(api)) throw std::runtime_error("Launch returned false");
+            if (!plugin.TriggerLaunched(api)) throw std::runtime_error("launched callback returned false");
+        });
+        RunPhase("LaunchFinished", [](auto& plugin, auto* api) { plugin.LaunchFinished(api); });
+        const auto modules = static_cast<std::size_t>(std::count_if(plugins_.begin(), plugins_.end(),
+            [](const Plugin& plugin) { return plugin.kind == Kind::Module; }));
+        std::printf("AgentApp: %zu module(s), %zu view(s) ready in %s\n",
+                    modules, plugins_.size() - modules, Utf8(pluginRoot).c_str());
+        running_ = true;
+        return true;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "AgentApp: %s\n", error.what());
+        Stop();
+        return false;
+    }
+}
+
+void PluginHost::Update() {
+    if (running_) RunPhase("Update", [](auto& plugin, auto* api) { plugin.Update(api); });
+}
+
+void PluginHost::Stop() noexcept {
+    running_ = false;
+    while (entered_ > 0) {
+        const auto& plugin = plugins_[--entered_];
+        try {
+            Dispatch(plugin, [](auto& component, auto* api) { component.Release(api); });
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "AgentApp: Release %s: %s\n", plugin.name.c_str(), error.what());
+        } catch (...) {
+            std::fprintf(stderr, "AgentApp: Release %s: unknown exception\n", plugin.name.c_str());
+        }
+    }
+    // 回调对象的析构代码可能在另一个插件内，先清理所有订阅，再关闭任何库。
+    for (const auto& plugin : plugins_) {
+        if (plugin.module || plugin.view) {
+            Dispatch(plugin, [](auto& component, auto*) { component.ClearPhaseCallbacks(); });
+        }
+    }
+    plugins_.clear();
+    window_ = nullptr;
+}
+
+} // namespace AgentApp
