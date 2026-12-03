@@ -1,0 +1,3 @@
+[submodule "codex_source"]
+	path = codex_source
+	url = https://github.com/openai/codex.git
