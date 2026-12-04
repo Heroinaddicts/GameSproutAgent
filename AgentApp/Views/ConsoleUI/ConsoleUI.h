@@ -1,0 +1,35 @@
+#pragma once
+
+#include "Header.h"
+#include "CommandPresentation.h"
+#include "ui_ConsoleUI.h"
+
+class QDockWidget;
+class QWidget;
+
+class ConsoleUI final : public IConsoleUI {
+public:
+    void Show() override;
+    void Hide() override;
+
+private:
+    bool Initialize(AgentApp::AgentViewApi* api) override;
+    bool Launch(AgentApp::AgentViewApi* api) override;
+    void Release(AgentApp::AgentViewApi* api) noexcept override;
+    void SelectSession();
+    void Refresh(bool revealRunning);
+    void ShowOutput();
+
+    QWidget* panel_ = nullptr;
+    QDockWidget* dock_ = nullptr;
+    Ui::ConsoleUIPanel ui_;
+    IApprovalModule* approvals_ = nullptr;
+    IProjectModule* projects_ = nullptr;
+    ISessionModule* sessions_ = nullptr;
+    QString sessionId_;
+    QString outputId_;
+    QList<ProjectCommandRecord> records_;
+    quint64 projectSubscription_ = 0;
+    quint64 sessionSubscription_ = 0;
+    quint64 approvalSubscription_ = 0;
+};

@@ -5,6 +5,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../../Launcher/Launcher.cmake")
 agent_add_plugin(Module CodexAdapterModule)
+target_compile_definitions(CodexAdapterModule PRIVATE
+    AGENT_BUILD_CMAKE="${CMAKE_COMMAND}" AGENT_BUILD_CTEST="${CMAKE_CTEST_COMMAND}")
 find_package(Qt6 REQUIRED COMPONENTS Core HttpServer)
 target_link_libraries(CodexAdapterModule PRIVATE Qt6::Core Qt6::HttpServer)
 if(WIN32)

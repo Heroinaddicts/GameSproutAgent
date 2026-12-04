@@ -1,4 +1,5 @@
 #include "CodexAdapterModule.h"
+#include "ProjectCommand.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -63,21 +64,74 @@ CodexChatMessage chatMessage(const QString& turn, const QJsonObject& item) {
 }
 
 bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi* api) {
-    return AgentGetModule(api, tools_, ToolRunModule);
+    if (!AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
+    return AgentGetModule(api, tools_, ToolRunModule) && AgentGetModule(api, approvals_, ApprovalModule);
 }
 
 bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi*) {
     toolServer_ = std::make_unique<ProjectToolServer>();
-    return toolServer_->Start(tools_->Definitions(), [this](ProjectToolCall call, IToolRunModule::Completion done) {
+    budgets_->SetDisconnectHandler([this](const QString& cause) {
+        ready_ = false;
+        if (process_ && process_->state() != QProcess::NotRunning) {
+            disconnectCause_ = cause;
+            process_->kill();
+        } else ProcessLost(cause);
+    });
+    auto definitions = tools_->Definitions();
+    definitions.append(ProjectCommand::Definition());
+    return toolServer_->Start(definitions, [this](ProjectToolCall call, IToolRunModule::Completion done) {
         const auto it = sessions_.constFind(call.sessionId);
-        if (it == sessions_.cend() || call.callId.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty()
+        if (!ready_ || it == sessions_.cend() || call.callId.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty()
             || it->threadId != call.threadId || it->turnId != call.turnId || it->interrupting) {
             done(false, QStringLiteral("这次调用所属的会话或回合已结束，未执行项目操作。"));
             return;
         }
         call.cwd = it->cwd;
+        if (call.name == "run_project_command") {
+            QStringList argv;
+            QString reason, error;
+            if (!ProjectCommand::Parse(call, argv, reason, error)) { done(false, error); return; }
+            approvals_->Submit(call, argv, reason, [this, call](const ProjectCommandRecord& r) {
+                RunApproved(r, call);
+            }, std::move(done));
+            return;
+        }
         tools_->Execute(call, std::move(done));
+    }, [this](const ProjectToolCall& call) {
+        CancelCommands(call.sessionId, call.turnId, false, call.callId);
     });
+}
+
+void CodexAdapterModule::RunApproved(const ProjectCommandRecord& r, const ProjectToolCall& call) {
+    const auto it = sessions_.constFind(r.sessionId);
+    QStringList confirmed;
+    QString reason, error;
+    if (!ready_ || it == sessions_.cend() || it->threadId != r.threadId || it->turnId != r.turnId ||
+        it->interrupting || !ProjectCommand::Parse(call, confirmed, reason, error) || confirmed != r.command) {
+        approvals_->Finish(r.requestId, {}, QStringLiteral("回合或命令目标已改变，此审批已失效。"));
+        return;
+    }
+    const auto id = r.requestId;
+    commands_.insert(id, {});
+    const QJsonObject policy{{"type", "workspaceWrite"}, {"writableRoots", QJsonArray{r.cwd}}, {"networkAccess", false},
+                             {"excludeTmpdirEnvVar", true}, {"excludeSlashTmp", true}};
+    Request("command/exec", {{"command", QJsonArray::fromStringList(r.command)}, {"cwd", r.cwd}, {"sandboxPolicy", policy},
+                             {"processId", id}, {"streamStdoutStderr", true}, {"outputBytesCap", 32768}, {"timeoutMs", 600000}},
+            [this, id](const QJsonObject& result, const QString& error) {
+        commands_.remove(id);
+        const auto code = result.value("exitCode");
+        approvals_->Finish(id, code.isDouble() ? std::optional<int>(code.toInt()) : std::nullopt, error);
+    });
+}
+
+void CodexAdapterModule::CancelCommands(const QString& session, const QString& turn, bool disconnected, const QString& call) {
+    const auto ids = approvals_->Cancel(session, turn, disconnected, call);
+    for (const auto& id : ids) {
+        Request("command/exec/terminate", {{"processId", id}}, [this, id](const QJsonObject&, const QString& error) {
+            if (!error.isEmpty() && commands_.contains(id)) approvals_->StopFailed(id, error);
+            // The final exec response reports actual process exit.
+        });
+    }
 }
 
 void CodexAdapterModule::SetListener(Listener listener) {
@@ -107,7 +161,9 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
     sessionByThread_.clear();
     toolServer_->InvalidateSessions();
     const auto oldSessions = std::exchange(sessions_, {});
+    commands_.clear();
     for (auto it = oldSessions.cbegin(); it != oldSessions.cend(); ++it) {
+        CancelCommands(it.key(), {}, true);
         tools_->Cancel(it.key(), {});
         CodexChatEvent event{CodexChatEvent::Failure, it.key(), it->threadId, it->turnId};
         event.text = cause;
@@ -116,7 +172,7 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
     }
 }
 
-void CodexAdapterModule::StartServer() {
+void CodexAdapterModule::StartServer(const QString& endpoint) {
     const QString exe = codexExecutable();
     if (exe.isEmpty()) {
         ProcessLost(QStringLiteral("找不到 Codex 可执行文件。请安装 Codex 或设置 AGENTAPP_CODEX_EXE。"));
@@ -133,7 +189,6 @@ void CodexAdapterModule::StartServer() {
     process_->setProcessEnvironment(environment);
     process_->setWorkingDirectory(home);
     model_ = qEnvironmentVariable("AGENTAPP_QWEN_MODEL", "qwen3.8-flash-next");
-    const QString endpoint = qEnvironmentVariable("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8081/v1");
     // 用 TOML 字符串传递 provider 的用户配置，QProcess 逐参数启动。
     const auto tomlString = [](const QString& value) {
         QByteArray array = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
@@ -187,10 +242,17 @@ void CodexAdapterModule::Open(const QString& sessionId, const QString& cwd, cons
             if (e == QProcess::FailedToStart) ProcessLost(QStringLiteral("无法启动 Codex：") + process_->errorString());
         });
         QObject::connect(process_.get(), &QProcess::finished, process_.get(), [this](int code, QProcess::ExitStatus) {
-            ProcessLost(QStringLiteral("Codex 已断开（退出码 %1）。重新打开会话可恢复已保存的消息。").arg(code));
+            auto cause = std::exchange(disconnectCause_, {});
+            if (cause.isEmpty()) cause = QStringLiteral("Codex 已断开（退出码 %1）。重新打开会话可恢复已保存的消息。").arg(code);
+            ProcessLost(cause);
         });
     }
-    if (process_->state() == QProcess::NotRunning) StartServer();
+    if (process_->state() == QProcess::NotRunning) {
+        budgets_->EnsureEndpoint([this](const QString& endpoint, const QString& error) {
+            if (!error.isEmpty()) { ProcessLost(error); return; }
+            if (process_ && process_->state() == QProcess::NotRunning) StartServer(endpoint);
+        });
+    }
 }
 
 void CodexAdapterModule::Write(const QJsonObject& object) {
@@ -221,6 +283,8 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                                             "For project questions, use list_directory, search_text and read_file to inspect "
                                             "the workspace before answering. Cite the files and line numbers actually read. "
                                             "For broad analysis inspect key manifests, docs and source, then report coverage. "
+                                            "When asked to run a project CMake/CTest command, call run_project_command and "
+                                            "wait for its result. Respect denial; never retry a denied command. "
                                             "If tools fail, report the reason. For ordinary chat answer directly."}};
     if (!session.threadId.isEmpty()) params.insert("threadId", session.threadId);
     Request(session.threadId.isEmpty() ? "thread/start" : "thread/resume", params,
@@ -236,6 +300,11 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                 return;
             }
             it->threadId = id;
+            QString budgetError;
+            if (!budgets_->Bind(sessionId, id, budgetError)) {
+                Failure(sessionId, budgetError, true);
+                return;
+            }
             sessionByThread_.insert(id, sessionId);
             CodexChatEvent snapshot{CodexChatEvent::Snapshot, sessionId, id};
             QString active;
@@ -293,6 +362,7 @@ void CodexAdapterModule::Interrupt(const QString& sessionId) {
             }
         });
     tools_->Cancel(sessionId, turn);
+    CancelCommands(sessionId, turn, false);
 }
 
 void CodexAdapterModule::ReadOutput() {
@@ -321,6 +391,21 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         return;
     }
     const auto params = message.value("params").toObject();
+    if (method == "command/exec/outputDelta") {
+        const auto id = params.value("processId").toString();
+        auto capture = commands_.find(id);
+        if (capture == commands_.end()) return;
+        auto& buffer = params.value("stream") == "stderr" ? capture->err : capture->out;
+        const auto bytes = QByteArray::fromBase64(params.value("deltaBase64").toString().toLatin1());
+        const auto remaining = 32768 - buffer.size();
+        buffer.append(bytes.left(remaining));
+        capture->truncated |= bytes.size() > remaining || params.value("capReached").toBool();
+        auto text = QString::fromUtf8(capture->out);
+        if (!capture->err.isEmpty()) text += QStringLiteral("\n[stderr]\n") + QString::fromUtf8(capture->err);
+        if (capture->truncated) text += QStringLiteral("\n[输出已截断]");
+        approvals_->Output(id, text);
+        return;
+    }
     const QString threadId = params.value("threadId").toString();
     const QString sessionId = sessionByThread_.value(threadId);
     auto it = sessions_.find(sessionId);
@@ -339,6 +424,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         it->turnId.clear();
         it->streaming.clear();
         tools_->Cancel(sessionId, turnId);
+        CancelCommands(sessionId, turnId, false);
         const QString error = turn.value("error").toObject().value("message").toString();
         if (!error.isEmpty() || turn.value("status") == "failed") {
             Notify({CodexChatEvent::Failure, sessionId, threadId, turnId, {}, error.isEmpty() ? QStringLiteral("Codex 回合失败。") : error});
@@ -362,6 +448,9 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
 }
 
 void CodexAdapterModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    if (budgets_) budgets_->SetDisconnectHandler({});
+    for (const auto& sessionId : sessions_.keys()) CancelCommands(sessionId, {}, true);
+    commands_.clear();
     listener_ = {};
     pending_.clear();
     if (process_) {

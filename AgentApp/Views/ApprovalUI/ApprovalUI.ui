@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ApprovalUIPanel</class>
+ <widget class="QWidget" name="ApprovalUIPanel">
+  <property name="windowTitle">
+   <string>命令审批</string>
+  </property>
+  <layout class="QVBoxLayout" name="approvalLayout">
+   <item><widget class="QLabel" name="approvalSession"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+   <item><widget class="QListWidget" name="approvalList"><property name="accessibleName"><string>当前会话待审批的命令</string></property><property name="maximumHeight"><number>90</number></property></widget></item>
+   <item><widget class="QPlainTextEdit" name="approvalDetails"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>当前会话没有待审批命令</string></property><property name="accessibleName"><string>工作目录、命令参数和申请原因</string></property></widget></item>
+   <item><widget class="QLabel" name="approvalError"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
+   <item><layout class="QHBoxLayout" name="decisions">
+    <item><widget class="QPushButton" name="denyCommandButton"><property name="text"><string>拒绝</string></property></widget></item>
+    <item><widget class="QPushButton" name="approveCommandButton"><property name="text"><string>允许这一次</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+   </layout></item>
+  </layout>
+ </widget>
+</ui>

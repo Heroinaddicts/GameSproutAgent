@@ -1,11 +1,13 @@
 #include "SessionUI.h"
 #include "IProjectModule.h"
 #include "ProjectToolPresentation.h"
+#include "CommandPresentation.h"
 
 #include <QAction>
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QTextCursor>
 
 namespace {
@@ -30,10 +32,23 @@ void AppendMessage(QTextCursor& cursor, const AgentChatMessage& message, bool fi
 }
 
 bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
+    if (!AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
+    if (!AgentGetModule(api, approvals_, ApprovalModule)) return false;
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
         || !AgentGetModule(api, tools_, ToolRunModule)) return false;
     panel_ = new QWidget;
     ui_.setupUi(panel_);
+    ui_.contextBudget->addItem(QStringLiteral("服务默认"), 0);
+    for (const int k : {8,16,32,64,128}) ui_.contextBudget->addItem(QStringLiteral("%1K").arg(k),k*1024);
+    ui_.contextBudget->setToolTip(QStringLiteral("档位从下一次模型请求生效，包括工具结果回传"));
+    QObject::connect(ui_.contextBudget, &QComboBox::currentIndexChanged, panel_, [this] {
+        QString error;
+        if (!displayedSession_.isEmpty() &&
+            !budgets_->SetTarget(displayedSession_, ui_.contextBudget->currentData().toInt(), error)) {
+            RefreshBudget();
+            ui_.contextUsage->setText(error);
+        }
+    });
     ui_.toolHistory->hide();
     mounted_ = api->SetCentralPage("SessionUI", panel_);
     if (!mounted_) return false;
@@ -54,6 +69,15 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
 }
 
 bool SessionUI::Launch(AgentApp::AgentViewApi*) {
+    budgetSubscription_ = budgets_->Subscribe([this](const QString& id) {
+        if (id == displayedSession_) RefreshBudget();
+    });
+    approvalSubscription_ = approvals_->Subscribe([this](const QString& id) {
+        if (id != displayedSession_) return;
+        RefreshCommandStatus();
+        RefreshConversation(sessions_->Conversation(id));
+    });
+    if (!approvalSubscription_) return false;
     toolSubscription_ = tools_->Subscribe([this](const QString& id) {
         if (displayedSession_ == id) {
             RefreshTools();
@@ -84,6 +108,7 @@ void SessionUI::RefreshSelection() {
             else drafts_.insert(displayedSession_, draft);
         }
         displayedSession_ = active;
+        RefreshCommandStatus();
         RefreshTools();
         rendered_.clear();
         ui_.messageHistory->clear();
@@ -99,9 +124,24 @@ void SessionUI::RefreshSelection() {
         }
     }
     ui_.sessionTitle->setText(title);
+    RefreshBudget();
     const auto state = active.isEmpty() ? AgentConversation{} : sessions_->Conversation(active);
     RememberUnsent(active, state);
     RefreshConversation(state);
+}
+
+void SessionUI::RefreshBudget() {
+    const bool selected = !displayedSession_.isEmpty();
+    ui_.contextBudget->setEnabled(selected);
+    ui_.contextUsage->setVisible(selected);
+    const auto s = budgets_->Snapshot(displayedSession_);
+    const QSignalBlocker blocker(ui_.contextBudget);
+    ui_.contextBudget->setCurrentIndex(ui_.contextBudget->findData(s.targetTokens));
+    QString text = s.targetTokens ? QStringLiteral("有效 %1 · 输出预留 %2").arg(s.effectiveTokens).arg(s.reserveTokens)
+                                  : QStringLiteral("使用模型服务窗口");
+    if (s.requests || s.lastOutputTokens)
+        text += QStringLiteral(" · 最近输入 %1 / 输出 %2").arg(s.lastInputTokens).arg(s.lastOutputTokens);
+    ui_.contextUsage->setText(text + (s.lastDecision.isEmpty() ? QString() : QStringLiteral(" · ") + s.lastDecision));
 }
 
 void SessionUI::RefreshConversation(const AgentConversation& state) {
@@ -117,8 +157,10 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
             status = state.canInterrupt ? QStringLiteral("正在等待 Qwen 回复…") : QStringLiteral("正在处理会话…");
             if (activity != turnTools_.cend() && !activity->activeAction.isEmpty())
                 status = QStringLiteral("正在%1").arg(activity->activeAction);
+            if (!commandActivity_.isEmpty()) status = commandActivity_;
         } else if (!state.lastTurnId.isEmpty()) {
             if (state.interrupted) status = QStringLiteral("本轮已停止");
+            else if (state.lastTurnId == lastCommandTurn_) status = lastCommandStatus_;
             else if (activity == turnTools_.cend()) status = QStringLiteral("本轮已结束 · 无项目文件读取记录");
             else if (!activity->read) {
                 if (activity->searched) status = QStringLiteral("本轮已搜索项目，未单独读取文件正文");
@@ -133,6 +175,18 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     ui_.interruptButton->setEnabled(selected && state.canInterrupt);
     canSend_ = selected && !state.busy;
     UpdateComposerActions();
+}
+
+void SessionUI::RefreshCommandStatus() {
+    const auto records = approvals_->Records(displayedSession_);
+    commandActivity_ = CommandPresentation::activity(records);
+    lastCommandTurn_.clear();
+    lastCommandStatus_.clear();
+    if (records.isEmpty()) return;
+    const auto& r = records.last();
+    lastCommandTurn_ = r.turnId;
+    lastCommandStatus_ = QStringLiteral("本轮命令%1").arg(CommandPresentation::status(r.status));
+    if (r.exitCode) lastCommandStatus_ += QStringLiteral(" · 退出码 %1").arg(*r.exitCode);
 }
 
 void SessionUI::RefreshTools() {
@@ -262,6 +316,8 @@ void SessionUI::Show() { if (panel_) panel_->show(); }
 void SessionUI::Hide() { if (panel_) panel_->hide(); }
 
 void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (budgetSubscription_) budgets_->Unsubscribe(budgetSubscription_);
+    if (approvalSubscription_) approvals_->Unsubscribe(approvalSubscription_);
     if (toolSubscription_) tools_->Unsubscribe(toolSubscription_);
     toolSubscription_ = 0;
     tools_ = nullptr;

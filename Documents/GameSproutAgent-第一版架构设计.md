@@ -2,7 +2,7 @@
 
 第一版的目标是 **Qt 个人开发客户端 + 共享 Qwen 推理服务**。同一位开发者可以在一个项目中建立多个会话，由各会话的主 Agent 调度自己的子 Agent。Editor 会话可以向 Runtime 会话提接口需求。不同开发者只共享模型服务器，各自在自己的电脑保存项目、执行工具和验收。跨人的派单、合并和 CI/CD 编排留给后续 AI 工作流分支。
 
-阶段 A 已接入 Qt 主窗体、左侧项目和会话树、中央对话页及本机 Codex app-server。阶段 B1 接入项目只读分析。生产目录有三个 View（`ProjectUI`、`HierarchyUI`、`SessionUI`）和四个 Module（`ProjectModule`、`SessionModule`、`CodexAdapterModule`、`ToolRunModule`）。第 7 至 9 节的 12 个 View 与 16 个 Module 是第一版完整规划。本文使用的子模块基线为 Codex `8b95df2a1e` 和 Foundation `47eeb13`。构建步骤和验证记录见[插件开发规范](AgentApp插件开发规范.md)和[AgentApp 开发日志](AgentApp开发日志.md)。
+阶段 A 已接入 Qt 主窗体、左侧项目和会话树、中央对话页及本机 Codex app-server。阶段 B1 接入项目只读分析。阶段 B2 加入单次命令审批、命令控制台和会话预算。生产目录有五个 View（`ProjectUI`、`HierarchyUI`、`SessionUI`、`ApprovalUI`、`ConsoleUI`）和六个 Module（`ProjectModule`、`SessionModule`、`CodexAdapterModule`、`ToolRunModule`、`ApprovalModule`、`ContextBudgetModule`）。第 7 至 9 节的 12 个 View 与 16 个 Module 是第一版完整规划。本文使用的子模块基线为 Codex `8b95df2a1e` 和 Foundation `47eeb13`。构建步骤和验证记录见[插件开发规范](AgentApp插件开发规范.md)和[AgentApp 开发日志](AgentApp开发日志.md)。
 
 ## 1. 第一版目标部署与调用关系
 
@@ -31,7 +31,7 @@ flowchart LR
 |---|---|---|
 | C++ 宿主与 Foundation | Launcher 创建 `QApplication` 和 `QMainWindow`，初始化 Foundation，装载插件，并在 Qt 主线程依次更新 Foundation、Module、View。Windows ARM64 的 Debug 和 Release 各自使用匹配的 Foundation SDK。 | 各业务组件通过 Launcher 的公开 API 接入宿主。见[工程入口](../AgentApp/CMakeLists.txt)、[启动顺序](../AgentApp/Launcher/main.cpp)和[插件 API](../AgentApp/Launcher/AgentLauncherApi.h)。 |
 | Qt 主窗体及停靠 | 主窗体管理原生 `QDockWidget` 和“视图”菜单。View 提供内容控件和稳定的面板 ID，关闭面板后可从菜单重新打开。`ProjectUI` 和 `HierarchyUI` 提供左侧停靠面板，`SessionUI` 挂载唯一的中央对话页。 | 项目、会话、审批和规格分别由业务 View 呈现。数据、命令和事件放入对应 Module。见[停靠管理](../AgentApp/Launcher/AgentMainWindow.cpp)和[HierarchyUI](../AgentApp/Views/HierarchyUI)。 |
-| Codex 执行层 | 上游 Rust 源码以子模块固定版本。Qt 工程当前链接 Qt Widgets 和 Foundation，由 C++ 宿主驱动本地插件。 | 阶段 A 的适配 Module 已用 `QProcess` 异步收发 stdio 消息，处理会话创建、恢复、流式回答和中断。B1 在本机通过 MCP 提供列目录、搜索文本、按行读取三个工具。Codex 将结果送入下一次模型推理，Qt 显示真实工具记录。命令审批安排在后续阶段 B 工作中。见[协议定义](../codex_source/codex-rs/app-server-protocol/src/protocol/common.rs)。 |
+| Codex 执行层 | 上游 Rust 源码以子模块固定版本。Qt 工程当前链接 Qt Widgets 和 Foundation，由 C++ 宿主驱动本地插件。 | 阶段 A 的适配 Module 已用 `QProcess` 异步收发 stdio 消息，处理会话创建、恢复、流式回答和中断。B1 在本机通过 MCP 提供列目录、搜索文本、按行读取三个工具。Codex 将结果送入下一次模型推理，Qt 显示真实工具记录。B2 在同一 MCP 上提供构建测试命令入口，每次都由用户在 Qt 审批，适配器将批准的参数交给本机 app-server 执行。见[协议定义](../codex_source/codex-rs/app-server-protocol/src/protocol/common.rs)。 |
 | 推理服务 | Strata 配置默认监听 `127.0.0.1:8081`，启动时加载模型，关闭空闲卸载。部署日志记录了回环地址上的 Chat Completions 和 Responses 验证。 | 计划在 Strata 前增加可鉴权、排队、取消和计量的网关，每台开发机通过自己的凭据连接。见[Strata 配置](../deps/strata-profile.json)和[部署记录](../deps/部署日志.md)。 |
 
 Windows ARM64 的 Debug 和 Release 均通过四项 CTest，覆盖宿主更新、按钮触发 Module 命令并更新 View、停靠面板的关闭与重开、插件启动回滚及 ABI 不匹配。生成器另经过独立与聚合构建验证，覆盖源码在 Visual Studio 工程中的实际分组以及从 `Logic/Module`、`Logic/View` 加载 DLL。[生命周期检查](../AgentApp/Tests/CheckPlugins.cmake)
@@ -107,7 +107,7 @@ Qt 分别显示模型排队、生成、工具执行、等待审批和等待验�
 | `AgentInspectorUI` | 右侧。点选任一主、子 Agent，查看目标、允许修改的范围、当前步骤、关联文件、阻塞原因和证据。 | 按任务及执行尝试关联 AgentTaskModule、AgentRunModule、ContextBudgetModule；从工具调用、差异和验收项跳转到对应 View。 | B，C/D 补交付与证据 |
 | `CollaborationUI` | 右侧看一张请求的双方、条件、版本和签收；底部按时间查看往来。在此接单、退回或签收。两个位置共享请求编号。 | CollaborationModule 提供请求详情和时间线，AgentTaskModule 提供双方关联任务。左树可以直接打开指定请求。 | C |
 | `ChangesUI` | 变更页。按任务或执行尝试查看文件和 diff，对比交付版本与当前工作区。 | ChangeSetModule 提供固定版本的差异，WorkspaceModule 提供当前基线。归属不明的手工变更单独标示。 | C |
-| `ConsoleUI` | 底部控制台。按 Agent 和调用筛选命令、工作目录、输出、退出码，定位失败步骤。 | ToolRunModule 发布工具记录；仅在执行端支持时提供中断该调用的操作。 | B |
+| `ConsoleUI` | 底部控制台。按 Agent 和调用筛选命令、工作目录、输出、退出码，定位失败步骤。 | B2 命令的审批、输出与退出状态共用 ApprovalModule 的一份记录，控制台按当前会话展示。ToolRunModule 保留只读文件工具记录。后续按 Agent 筛选。 | B |
 | `SpecUI` | 规格页。编辑或选择规格版本、验收条件，并将任务绑定到具体条件。 | SpecModule 保存版本与条件，AgentTaskModule 保存任务关联。 | D |
 | `VerificationUI` | 验收页。逐项显示缺失、通过、失败或需复验的证据。可发起指定测试、提交人工结论。 | VerificationModule 判定条件，ToolRunModule 提供执行记录，ChangeSetModule 提供被测版本。 | D |
 | `ApprovalUI` | 审批面板。列出哪个项目、会话、Agent 正在申请哪项权限，允许或拒绝指定请求。 | ApprovalModule 校验范围并提交决定，Codex 确认结果。关闭面板后请求继续待处理。 | B |

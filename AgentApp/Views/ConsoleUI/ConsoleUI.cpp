@@ -1,0 +1,97 @@
+#include "ConsoleUI.h"
+
+#include <QDockWidget>
+#include <QScrollBar>
+#include <QSignalBlocker>
+
+bool ConsoleUI::Initialize(AgentApp::AgentViewApi* api) {
+    if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
+        || !AgentGetModule(api, approvals_, ApprovalModule)) return false;
+    panel_ = new QWidget;
+    ui_.setupUi(panel_);
+    dock_ = api->AddDock("ConsoleUI", panel_, AgentApp::AgentDockArea::Bottom);
+    if (!dock_) return false;
+    Hide();
+    ui_.commandSplitter->setSizes({220, 520});
+    QObject::connect(ui_.commandList, &QListWidget::currentRowChanged, panel_, [this] { ShowOutput(); });
+    return true;
+}
+
+bool ConsoleUI::Launch(AgentApp::AgentViewApi*) {
+    projectSubscription_ = projects_->Subscribe([this] { SelectSession(); });
+    sessionSubscription_ = sessions_->Subscribe([this](const QString& id) { if (id.isEmpty()) SelectSession(); });
+    approvalSubscription_ = approvals_->Subscribe([this](const QString& id) { if (id == sessionId_) Refresh(true); });
+    SelectSession();
+    return projectSubscription_ && sessionSubscription_ && approvalSubscription_;
+}
+
+void ConsoleUI::SelectSession() {
+    const auto active = sessions_->ActiveSessionId(projects_->ActiveProjectId());
+    ui_.consoleSession->setText(CommandPresentation::sessionTitle(projects_, sessions_, active));
+    if (active != sessionId_) {
+        sessionId_ = active;
+        records_.clear();
+        outputId_.clear();
+    }
+    Refresh(false);
+}
+
+void ConsoleUI::Refresh(bool revealRunning) {
+    auto* list = ui_.commandList;
+    const int oldRow = list->currentRow();
+    const bool follow = oldRow < 0 || oldRow == records_.size() - 1;
+    const auto selected = list->currentItem() ? list->currentItem()->data(Qt::UserRole).toString() : QString();
+    const auto latest = approvals_->Records(sessionId_);
+    bool began = false;
+    int nextRow = latest.isEmpty() ? -1 : latest.size() - 1;
+    {
+        QSignalBlocker guard(list);
+        for (int i = 0; i < latest.size(); ++i) {
+            const auto& r = latest[i];
+            if (r.status == "running" && (i >= records_.size() || records_[i].requestId != r.requestId
+                    || records_[i].status != "running")) began = true;
+            auto* item = list->item(i);
+            if (!item) item = new QListWidgetItem(list);
+            item->setText(CommandPresentation::status(r.status) + QStringLiteral(" · ") + r.command.join(' '));
+            item->setData(Qt::UserRole, r.requestId);
+            if (!follow && r.requestId == selected) nextRow = i;
+        }
+        while (list->count() > latest.size()) delete list->takeItem(list->count()-1);
+        records_ = latest;
+        list->setCurrentRow(nextRow);
+    }
+    ShowOutput();
+    if (revealRunning && began) Show();
+}
+
+void ConsoleUI::ShowOutput() {
+    const int i = ui_.commandList->currentRow();
+    if (i < 0 || i >= records_.size()) { ui_.commandOutput->clear(); outputId_.clear(); return; }
+    const auto& r = records_[i];
+    QString text = QStringLiteral("%1\n工作目录  %2\n程序与参数  %3")
+        .arg(CommandPresentation::status(r.status), r.cwd, CommandPresentation::arguments(r.command));
+    if (r.exitCode.has_value()) text += QStringLiteral("\n退出码  %1").arg(*r.exitCode);
+    if (!r.output.isEmpty()) text += QStringLiteral("\n\n") + r.output;
+    auto* output = ui_.commandOutput;
+    if (output->toPlainText() == text) return;
+    auto* scroll = output->verticalScrollBar();
+    const int position = scroll->value();
+    const bool follow = outputId_ == r.requestId && position == scroll->maximum();
+    const bool changed = outputId_ != r.requestId;
+    outputId_ = r.requestId;
+    output->setPlainText(text);
+    scroll->setValue(follow ? scroll->maximum() : changed ? 0 : position);
+}
+
+void ConsoleUI::Show() { if (dock_) { dock_->show(); dock_->raise(); } }
+void ConsoleUI::Hide() { if (dock_) dock_->hide(); }
+
+void ConsoleUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (approvalSubscription_) approvals_->Unsubscribe(approvalSubscription_);
+    if (sessionSubscription_) sessions_->Unsubscribe(sessionSubscription_);
+    if (projectSubscription_) projects_->Unsubscribe(projectSubscription_);
+    if (dock_) api->RemoveDock(dock_);
+    else delete panel_;
+    dock_ = nullptr;
+    panel_ = nullptr;
+}

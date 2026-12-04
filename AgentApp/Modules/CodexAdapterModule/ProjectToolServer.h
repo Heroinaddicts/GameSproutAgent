@@ -5,13 +5,14 @@
 #include <QHash>
 #include <QHttpServer>
 
-// Codex 的新建和恢复协议都接受 MCP 配置。仅在这个客户端进程内提供只读项目工具。
+// Codex 的新建和恢复协议都接入同一本机 MCP，调用归属经会话凭据和回合标识核验。
 class ProjectToolServer {
 public:
     using Dispatch = std::function<void(ProjectToolCall, IToolRunModule::Completion)>;
-    bool Start(QJsonArray definitions, Dispatch dispatch);
+    using Cancel = std::function<void(const ProjectToolCall&)>;
+    bool Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel);
     QJsonObject ConfigFor(const QString& sessionId);
-    void InvalidateSessions() { tokens_.clear(); }
+    void InvalidateSessions() { tokens_.clear(); pendingCommands_.clear(); }
 
 private:
     void Handle(const QHttpServerRequest& request, QHttpServerResponder& responder);
@@ -20,5 +21,7 @@ private:
     quint16 port_ = 0;
     QJsonArray tools_;
     QHash<QString, QByteArray> tokens_;
+    QHash<QByteArray, ProjectToolCall> pendingCommands_;
     Dispatch dispatch_;
+    Cancel cancel_;
 };

@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "ISessionModule.h"
+#include "IContextBudgetModule.h"
 #include "IToolRunModule.h"
 #include "ui_SessionUI.h"
 
@@ -9,6 +10,7 @@
 #include <QStringList>
 
 class IProjectModule;
+class IApprovalModule;
 
 class SessionUI final : public ISessionUI {
 public:
@@ -20,8 +22,12 @@ private:
     bool Launch(AgentApp::AgentViewApi* api) override;
     void Release(AgentApp::AgentViewApi* api) noexcept override;
     void RefreshSelection();
+    void RefreshBudget();
+    IContextBudgetModule* budgets_ = nullptr;
+    quint64 budgetSubscription_ = 0;
     void RefreshConversation(const AgentConversation& state);
     void RefreshTools();
+    void RefreshCommandStatus();
     void RememberUnsent(const QString& sessionId, const AgentConversation& state);
     void RefreshUnsentList();
     void RecoverUnsent();
@@ -34,6 +40,9 @@ private:
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;
+    IApprovalModule* approvals_ = nullptr;
+    quint64 approvalSubscription_ = 0;
+    QString commandActivity_, lastCommandTurn_, lastCommandStatus_;
     QWidget* panel_ = nullptr;
     bool mounted_ = false;
     bool canSend_ = false;

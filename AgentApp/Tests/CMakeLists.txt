@@ -41,6 +41,37 @@ endif()
 set_target_properties(AgentProjectReadTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 add_test(NAME Agent.Tools.ProjectRead COMMAND AgentProjectReadTests)
 
+add_fixture(AgentApprovalStateView ApprovalStateView.cpp approval-state-driver ZApprovalStateView)
+target_sources(AgentApprovalStateView PRIVATE ../Modules/CodexAdapterModule/ProjectCommand.cpp)
+target_include_directories(AgentApprovalStateView PRIVATE ../Modules/CodexAdapterModule)
+target_compile_definitions(AgentApprovalStateView PRIVATE AGENT_BUILD_CMAKE="${CMAKE_COMMAND}" AGENT_BUILD_CTEST="${CMAKE_CTEST_COMMAND}")
+target_link_libraries(AgentApprovalStateView PRIVATE Qt6::Core Qt6::Widgets)
+set_property(TARGET AgentApprovalStateView PROPERTY FOLDER "View/Tests")
+if(MSVC)
+    target_compile_options(AgentApprovalStateView PRIVATE /utf-8)
+endif()
+add_test(NAME Agent.Commands.ApprovalState COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    "-Ddriver=$<TARGET_FILE:AgentApprovalStateView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/approval-state/$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApprovalState.cmake")
+set_tests_properties(Agent.Commands.ApprovalState PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+
+find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    set(relay_test_python "${Python3_EXECUTABLE}")
+elseif(WIN32)
+    # The ARM64 installation can be registered only with the Windows Python launcher.
+    find_program(agent_python_launcher NAMES py)
+    if(agent_python_launcher)
+        set(relay_test_python "${agent_python_launcher}" -3)
+    endif()
+endif()
+if(relay_test_python)
+    add_test(NAME Agent.Context.BudgetRelay COMMAND ${relay_test_python}
+        "${CMAKE_CURRENT_SOURCE_DIR}/BudgetRelayTests.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
+    set_tests_properties(Agent.Context.BudgetRelay PROPERTIES TIMEOUT 45)
+endif()
+
 # Opt in on a machine with a running local Qwen service and a Codex app-server executable.
 option(AGENTAPP_TEST_LIVE_QWEN "Enable the two-process live Qwen desktop acceptance test" OFF)
 if(AGENTAPP_TEST_LIVE_QWEN)
@@ -72,4 +103,16 @@ if(AGENTAPP_TEST_LIVE_QWEN)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveProjectRead.cmake")
     set_tests_properties(Agent.Desktop.LiveProjectRead PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
         LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 930)
+    add_fixture(AgentLiveCommandBudgetView LiveCommandBudgetView.cpp command-driver ZLiveCommandBudgetView)
+    target_link_libraries(AgentLiveCommandBudgetView PRIVATE Qt6::Widgets)
+    if(MSVC)
+        target_compile_options(AgentLiveCommandBudgetView PRIVATE /utf-8)
+    endif()
+    set_property(TARGET AgentLiveCommandBudgetView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Desktop.LiveCommandBudget
+        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveCommandBudgetView>"
+            "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-command-budget/$<CONFIG>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCommandBudget.cmake")
+    set_tests_properties(Agent.Desktop.LiveCommandBudget PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
+        LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 900)
 endif()

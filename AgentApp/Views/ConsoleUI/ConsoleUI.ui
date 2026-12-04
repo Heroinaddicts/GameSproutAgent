@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ConsoleUIPanel</class>
+ <widget class="QWidget" name="ConsoleUIPanel">
+  <property name="windowTitle">
+   <string>命令控制台</string>
+  </property>
+  <layout class="QVBoxLayout" name="consoleLayout">
+   <item><widget class="QLabel" name="consoleSession"><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
+   <item><widget class="QSplitter" name="commandSplitter"><property name="orientation"><enum>Qt::Horizontal</enum></property>
+    <widget class="QListWidget" name="commandList"><property name="accessibleName"><string>当前会话的命令记录</string></property></widget>
+    <widget class="QPlainTextEdit" name="commandOutput"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>当前会话没有命令记录</string></property><property name="accessibleName"><string>命令、工作目录、输出和退出码</string></property></widget>
+   </widget></item>
+  </layout>
+ </widget>
+</ui>

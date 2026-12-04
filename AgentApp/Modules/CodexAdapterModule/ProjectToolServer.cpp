@@ -15,14 +15,16 @@ void reply(QHttpServerResponder& responder, const QJsonValue& id, const QJsonObj
 }
 }
 
-bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch) {
+bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel) {
     for (const auto definition : definitions) {
         const auto spec = definition.toObject();
         tools_.append(QJsonObject{{"name", spec.value("name")}, {"description", spec.value("description")},
                                   {"inputSchema", spec.value("inputSchema")},
-                                  {"annotations", QJsonObject{{"readOnlyHint", true}, {"openWorldHint", false}}}});
+                                  {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "run_project_command"},
+                                                             {"openWorldHint", spec.value("name") == "run_project_command"}}}});
     }
     dispatch_ = std::move(dispatch);
+    cancel_ = std::move(cancel);
     auto config = http_.configuration();
     config.setMaximumBodySize(64 * 1024);
     http_.setConfiguration(config);
@@ -40,7 +42,7 @@ QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId) {
     tokens_.insert(sessionId, token);
     const QJsonObject headers{{"Authorization", QString::fromLatin1(token)}, {"X-GameSprout-Session", sessionId}};
     return {{"url", QStringLiteral("http://127.0.0.1:%1/mcp").arg(port_)}, {"http_headers", headers},
-            {"required", true}, {"default_tools_approval_mode", "auto"}};
+            {"required", true}, {"tool_timeout_sec", 86400}, {"default_tools_approval_mode", "approve"}};
 }
 
 void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerResponder& responder) {
@@ -61,11 +63,18 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
         return;
     }
     const auto id = message.value("id");
+    const auto params = message.value("params").toObject();
+    const auto pendingKey = [&session, &credential](const QJsonValue& requestId) {
+        return QJsonDocument(QJsonArray{session, QString::fromLatin1(*credential), requestId}).toJson(QJsonDocument::Compact);
+    };
     if (id.isUndefined()) {
+        if (method == "notifications/cancelled") {
+            const auto call = pendingCommands_.take(pendingKey(params.value("requestId")));
+            if (!call.callId.isEmpty()) cancel_(call);
+        }
         responder.write(Status::Accepted);
         return;
     }
-    const auto params = message.value("params").toObject();
     if (method == "initialize") {
         reply(responder, id, {{"protocolVersion", "2025-06-18"}, {"capabilities", QJsonObject{{"tools", QJsonObject{}}}},
                               {"serverInfo", QJsonObject{{"name", "gamesprout_project"}, {"version", "1"}}}});
@@ -86,8 +95,15 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
         const auto turn = meta.value("x-codex-turn-metadata").toObject();
         ProjectToolCall call{session, meta.value("threadId").toString(), turn.value("turn_id").toString(),
                              meta.value("callId").toString(), {}, name, arguments.toObject()};
+        QByteArray key;
+        if (name == "run_project_command") {
+            key = pendingKey(id);
+            if (pendingCommands_.contains(key)) { responder.write(Status::Conflict); return; }
+            pendingCommands_.insert(key, call);
+        }
         auto response = std::make_shared<QHttpServerResponder>(std::move(responder));
-        dispatch_(std::move(call), [response, id](bool ok, const QString& text) {
+        dispatch_(std::move(call), [this, response, id, key](bool ok, const QString& text) {
+            if (!key.isEmpty()) pendingCommands_.remove(key);
             const QJsonArray content{QJsonObject{{"type", "text"}, {"text", text}}};
             reply(*response, id, {{"content", content}, {"isError", !ok}});
         });
