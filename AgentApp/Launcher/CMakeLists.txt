@@ -55,5 +55,6 @@ add_custom_command(TARGET AgentApp POST_BUILD
 
 if(BUILD_TESTING)
     add_test(NAME Agent.FoundationLifecycle COMMAND AgentApp --smoke-test)
-    set_tests_properties(Agent.FoundationLifecycle PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    set_tests_properties(Agent.FoundationLifecycle PROPERTIES TIMEOUT 60 ENVIRONMENT
+        "QT_QPA_PLATFORM=offscreen;AGENTAPP_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/smoke-profile/$<CONFIG>")
 endif()

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Header.h"
+#include "ProjectToolServer.h"
 
 #include <QHash>
 #include <QJsonObject>
@@ -23,6 +24,7 @@ private:
         QHash<QString, QString> streaming;
         bool opening = true;
         bool startingTurn = false;
+        bool interrupting = false;
     };
     using Reply = std::function<void(const QJsonObject&, const QString&)>;
 
@@ -40,6 +42,8 @@ private:
     void Failure(const QString& sessionId, const QString& message, bool needsReopen = false);
 
     Listener listener_;
+    IToolRunModule* tools_ = nullptr;
+    std::unique_ptr<ProjectToolServer> toolServer_;
     std::unique_ptr<QProcess> process_;
     QHash<QString, Session> sessions_;
     QHash<QString, QString> sessionByThread_;

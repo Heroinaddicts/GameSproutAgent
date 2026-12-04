@@ -5,6 +5,7 @@
 
 class IProjectModule;
 class ISessionModule;
+class IToolRunModule;
 class QDockWidget;
 
 class HierarchyUI final : public IHierarchyUI {
@@ -18,15 +19,18 @@ private:
     void Release(AgentApp::AgentViewApi* api) noexcept override;
     void RefreshTree();
     void RefreshActivity(const QString& id);
+    void RefreshToolActivity(QTreeWidgetItem* item, const QString& id);
     void CreateSession();
     void SetError(const QString& error);
 
     Ui::HierarchyUIPanel ui_;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
+    IToolRunModule* tools_ = nullptr;
     QWidget* panel_ = nullptr;
     QDockWidget* dock_ = nullptr;
     quint64 projectSubscription_ = 0;
     quint64 sessionSubscription_ = 0;
+    quint64 toolSubscription_ = 0;
     QString displayedProject_;
 };

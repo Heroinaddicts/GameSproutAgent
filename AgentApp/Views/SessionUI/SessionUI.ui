@@ -12,6 +12,11 @@
     <property name="accessibleName"><string>会话消息</string></property>
     <property name="openLinks"><bool>false</bool></property>
    </widget></item>
+   <item><widget class="QListWidget" name="toolHistory">
+    <property name="accessibleName"><string>本会话的项目工具记录</string></property>
+    <property name="maximumHeight"><number>110</number></property>
+    <property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAsNeeded</enum></property>
+   </widget></item>
    <item><widget class="QLabel" name="sessionStatus">
     <property name="wordWrap"><bool>true</bool></property>
     <property name="textFormat"><enum>Qt::PlainText</enum></property>

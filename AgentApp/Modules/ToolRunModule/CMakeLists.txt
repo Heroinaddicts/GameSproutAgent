@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.21)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(ToolRunModule LANGUAGES CXX)
+    set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/../../Launcher/Launcher.cmake")
+agent_add_plugin(Module ToolRunModule)
+set_property(TARGET ToolRunModule PROPERTY FOLDER Module)
+find_package(Qt6 REQUIRED COMPONENTS Concurrent)
+target_link_libraries(ToolRunModule PRIVATE Qt6::Concurrent)
+if(WIN32)
+    add_custom_command(TARGET ToolRunModule POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:Qt6::Concurrent>" "${agent_bin}"
+        VERBATIM)
+endif()
+if(MSVC)
+    target_compile_options(ToolRunModule PRIVATE /utf-8)
+endif()

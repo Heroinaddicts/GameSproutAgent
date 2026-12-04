@@ -62,12 +62,22 @@ CodexChatMessage chatMessage(const QString& turn, const QJsonObject& item) {
 }
 }
 
-bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi*) {
-    return true;
+bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi* api) {
+    return AgentGetModule(api, tools_, ToolRunModule);
 }
 
 bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi*) {
-    return true;
+    toolServer_ = std::make_unique<ProjectToolServer>();
+    return toolServer_->Start(tools_->Definitions(), [this](ProjectToolCall call, IToolRunModule::Completion done) {
+        const auto it = sessions_.constFind(call.sessionId);
+        if (it == sessions_.cend() || call.callId.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty()
+            || it->threadId != call.threadId || it->turnId != call.turnId || it->interrupting) {
+            done(false, QStringLiteral("这次调用所属的会话或回合已结束，未执行项目操作。"));
+            return;
+        }
+        call.cwd = it->cwd;
+        tools_->Execute(call, std::move(done));
+    });
 }
 
 void CodexAdapterModule::SetListener(Listener listener) {
@@ -95,8 +105,10 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
     pending_.clear();
     output_.clear();
     sessionByThread_.clear();
+    toolServer_->InvalidateSessions();
     const auto oldSessions = std::exchange(sessions_, {});
     for (auto it = oldSessions.cbegin(); it != oldSessions.cend(); ++it) {
+        tools_->Cancel(it.key(), {});
         CodexChatEvent event{CodexChatEvent::Failure, it.key(), it->threadId, it->turnId};
         event.text = cause;
         event.needsReopen = true;
@@ -193,19 +205,23 @@ void CodexAdapterModule::Request(const QString& method, const QJsonObject& param
 
 void CodexAdapterModule::OpenThread(const QString& sessionId) {
     const Session session = sessions_.value(sessionId);
-    // 阶段 A 只开放文本对话。以下参数同时用于新建和恢复线程，工具权限由沙箱独立执行。
+    // MCP 目录由本次连接提供。恢复阶段 A 的既有 thread 也能取得同一组只读工具。
     const QJsonObject chatConfig{
         {"model_reasoning_effort", "none"},
         {"features.shell_tool", false}, {"features.view_image", false}, {"features.goals", false},
         {"agents.enabled", false}, {"web_search", "disabled"}, {"skills.bundled.enabled", false},
+        {"features.tool_search", false}, {"mcp_servers.gamesprout_project", toolServer_->ConfigFor(sessionId)},
         {"tools.experimental_request_user_input.enabled", false}, {"tools.update_plan.enabled", false},
         {"include_permissions_instructions", false}, {"include_apps_instructions", false},
         {"include_collaboration_mode_instructions", false}, {"include_environment_context", false}
     };
     QJsonObject params{{"model", model_}, {"modelProvider", "gamesprout"}, {"cwd", session.cwd},
                        {"sandbox", "read-only"}, {"approvalPolicy", "never"}, {"config", chatConfig},
-                       {"baseInstructions", "You are Qwen, the local text assistant in GameSprout. "
-                                            "Answer the user's question directly in their language."}};
+                       {"baseInstructions", "You are Qwen in GameSprout. Answer in the user's language. "
+                                            "For project questions, use list_directory, search_text and read_file to inspect "
+                                            "the workspace before answering. Cite the files and line numbers actually read. "
+                                            "For broad analysis inspect key manifests, docs and source, then report coverage. "
+                                            "If tools fail, report the reason. For ordinary chat answer directly."}};
     if (!session.threadId.isEmpty()) params.insert("threadId", session.threadId);
     Request(session.threadId.isEmpty() ? "thread/start" : "thread/resume", params,
         [this, sessionId](const QJsonObject& result, const QString& error) {
@@ -226,6 +242,8 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
             for (const auto turnValue : thread.value("turns").toArray()) {
                 const auto turn = turnValue.toObject();
                 const auto turnId = turn.value("id").toString();
+                snapshot.lastTurnId = turnId;
+                snapshot.lastTurnStatus = turn.value("status").toString();
                 if (turn.value("status") == "inProgress") active = turnId;
                 for (const auto itemValue : turn.value("items").toArray()) {
                     auto message = chatMessage(turnId, itemValue.toObject());
@@ -262,15 +280,19 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text) {
 }
 
 void CodexAdapterModule::Interrupt(const QString& sessionId) {
-    const auto it = sessions_.constFind(sessionId);
-    if (it == sessions_.cend() || it->turnId.isEmpty()) return;
+    auto it = sessions_.find(sessionId);
+    if (it == sessions_.end() || it->turnId.isEmpty()) return;
     const auto turn = it->turnId;
+    it->interrupting = true;
     Request("turn/interrupt", {{"threadId", it->threadId}, {"turnId", turn}},
         [this, sessionId, turn](const QJsonObject&, const QString& error) {
-            const auto session = sessions_.constFind(sessionId);
-            if (!error.isEmpty() && session != sessions_.cend() && session->turnId == turn)
+            auto session = sessions_.find(sessionId);
+            if (!error.isEmpty() && session != sessions_.end() && session->turnId == turn) {
+                session->interrupting = false;
                 Notify({CodexChatEvent::InterruptFailed, sessionId, session->threadId, turn, {}, error});
+            }
         });
+    tools_->Cancel(sessionId, turn);
 }
 
 void CodexAdapterModule::ReadOutput() {
@@ -290,7 +312,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
     const QString method = message.value("method").toString();
     if (message.contains("id")) {
         if (!method.isEmpty()) {
-            // Approval and client tools will be added in phase B. Always answer unsupported requests.
+            // Read-only project calls use MCP. Other client requests need an explicit handler.
             Write({{"id", message.value("id")}, {"error", QJsonObject{{"code", -32601}, {"message", "Unsupported client request"}}}});
             return;
         }
@@ -307,13 +329,16 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
     const QString turnId = params.value("turnId").toString(turn.value("id").toString());
     if (method == "turn/started") {
         it->startingTurn = false;
+        it->interrupting = false;
         it->turnId = turnId;
         Notify({CodexChatEvent::TurnStarted, sessionId, threadId, turnId});
     } else if (method == "turn/completed") {
         if (!it->turnId.isEmpty() && it->turnId != turnId) return;
         it->startingTurn = false;
+        it->interrupting = false;
         it->turnId.clear();
         it->streaming.clear();
+        tools_->Cancel(sessionId, turnId);
         const QString error = turn.value("error").toObject().value("message").toString();
         if (!error.isEmpty() || turn.value("status") == "failed") {
             Notify({CodexChatEvent::Failure, sessionId, threadId, turnId, {}, error.isEmpty() ? QStringLiteral("Codex 回合失败。") : error});
@@ -350,6 +375,8 @@ void CodexAdapterModule::Release(AgentApp::AgentModuleApi*) noexcept {
         }
         process_.reset();
     }
+    toolServer_.reset();
+    tools_ = nullptr;
     sessions_.clear();
     sessionByThread_.clear();
     ready_ = false;

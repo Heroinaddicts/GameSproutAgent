@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "ISessionModule.h"
+#include "IToolRunModule.h"
 #include "ui_SessionUI.h"
 
 #include <QHash>
@@ -20,6 +21,7 @@ private:
     void Release(AgentApp::AgentViewApi* api) noexcept override;
     void RefreshSelection();
     void RefreshConversation(const AgentConversation& state);
+    void RefreshTools();
     void RememberUnsent(const QString& sessionId, const AgentConversation& state);
     void RefreshUnsentList();
     void RecoverUnsent();
@@ -31,11 +33,20 @@ private:
     Ui::SessionUIPanel ui_;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
+    IToolRunModule* tools_ = nullptr;
     QWidget* panel_ = nullptr;
     bool mounted_ = false;
     bool canSend_ = false;
     quint64 projectSubscription_ = 0;
     quint64 sessionSubscription_ = 0;
+    quint64 toolSubscription_ = 0;
+    struct TurnTools {
+        QString activeAction;
+        bool listed = false;
+        bool searched = false;
+        bool read = false;
+    };
+    QHash<QString, TurnTools> turnTools_;
     QString displayedSession_;
     QHash<QString, QString> drafts_;
     QHash<QString, QStringList> unsent_;

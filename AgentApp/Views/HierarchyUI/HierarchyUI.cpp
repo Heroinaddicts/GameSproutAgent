@@ -1,6 +1,7 @@
 #include "HierarchyUI.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
+#include "ProjectToolPresentation.h"
 
 #include <QDockWidget>
 #include <QHeaderView>
@@ -10,19 +11,24 @@ namespace {
 void ShowActivity(QTreeWidgetItem* item, const AgentConversation& state) {
     QString status;
     if (!state.error.isEmpty()) status = QStringLiteral("有错误");
-    else if (state.busy) status = QStringLiteral("进行中");
+    else if (state.busy) {
+        status = item->data(1, Qt::UserRole).toString();
+        if (status.isEmpty()) status = QStringLiteral("进行中");
+    }
     item->setText(1, status);
-    item->setToolTip(1, state.error);
+    item->setToolTip(1, state.error.isEmpty() ? status.toHtmlEscaped() : state.error.toHtmlEscaped());
 }
 }
 
 bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
-    if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)) return false;
+    if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
+        || !AgentGetModule(api, tools_, ToolRunModule)) return false;
     panel_ = new QWidget;
     ui_.setupUi(panel_);
     ui_.sessionTree->header()->setStretchLastSection(false);
     ui_.sessionTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     ui_.sessionTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    ui_.sessionTree->header()->setMaximumSectionSize(210);
     ui_.hierarchyError->hide();
     dock_ = api->AddDock("HierarchyUI", panel_, AgentApp::AgentDockArea::Left);
     if (!dock_) return false;
@@ -39,13 +45,24 @@ bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
 }
 
 bool HierarchyUI::Launch(AgentApp::AgentViewApi*) {
+    toolSubscription_ = tools_->Subscribe([this](const QString& id) {
+        auto* root = ui_.sessionTree->topLevelItem(0);
+        if (!root) return;
+        for (int i = 0; i < root->childCount(); ++i) {
+            auto* item = root->child(i);
+            if (item->data(0, Qt::UserRole).toString() != id) continue;
+            RefreshToolActivity(item, id);
+            ShowActivity(item, sessions_->Conversation(id));
+            break;
+        }
+    });
     projectSubscription_ = projects_->Subscribe([this] { RefreshTree(); });
     sessionSubscription_ = sessions_->Subscribe([this](const QString& id) {
         if (id.isEmpty()) RefreshTree();
         else RefreshActivity(id);
     });
     RefreshTree();
-    return projectSubscription_ && sessionSubscription_;
+    return projectSubscription_ && sessionSubscription_ && toolSubscription_;
 }
 
 void HierarchyUI::RefreshTree() {
@@ -81,12 +98,27 @@ void HierarchyUI::RefreshTree() {
         if (!item) item = new QTreeWidgetItem(root);
         item->setText(0, session.name);
         item->setData(0, Qt::UserRole, session.id);
-        ShowActivity(item, sessions_->Conversation(session.id));
+        const auto conversation = sessions_->Conversation(session.id);
+        if (conversation.busy) RefreshToolActivity(item, session.id);
+        else item->setData(1, Qt::UserRole, QString());
+        ShowActivity(item, conversation);
         if (session.id == active && ui_.sessionTree->currentItem() != item)
             ui_.sessionTree->setCurrentItem(item);
     }
     while (root->childCount() > list.size()) delete root->takeChild(root->childCount() - 1);
     if (added) root->setExpanded(true);
+}
+
+void HierarchyUI::RefreshToolActivity(QTreeWidgetItem* item, const QString& id) {
+    QString action;
+    const auto records = tools_->Records(id);
+    for (auto it = records.crbegin(); it != records.crend(); ++it) {
+        if (it->status == "running") {
+            action = QStringLiteral("正在%1").arg(ProjectToolPresentation::action(it->call));
+            break;
+        }
+    }
+    item->setData(1, Qt::UserRole, action);
 }
 
 void HierarchyUI::RefreshActivity(const QString& id) {
@@ -124,6 +156,9 @@ void HierarchyUI::Hide() {
 }
 
 void HierarchyUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (toolSubscription_) tools_->Unsubscribe(toolSubscription_);
+    toolSubscription_ = 0;
+    tools_ = nullptr;
     if (projectSubscription_) projects_->Unsubscribe(projectSubscription_);
     if (sessionSubscription_) sessions_->Unsubscribe(sessionSubscription_);
     projectSubscription_ = sessionSubscription_ = 0;

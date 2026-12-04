@@ -5,6 +5,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../../Launcher/Launcher.cmake")
 agent_add_plugin(Module CodexAdapterModule)
-find_package(Qt6 REQUIRED COMPONENTS Core)
-target_link_libraries(CodexAdapterModule PRIVATE Qt6::Core)
+find_package(Qt6 REQUIRED COMPONENTS Core HttpServer)
+target_link_libraries(CodexAdapterModule PRIVATE Qt6::Core Qt6::HttpServer)
+if(WIN32)
+    # windeployqt follows the launcher imports; the MCP listener is loaded from a plugin.
+    add_custom_command(TARGET CodexAdapterModule POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:Qt6::Network>" "$<TARGET_FILE:Qt6::WebSockets>"
+            "$<TARGET_FILE:Qt6::HttpServer>" "${agent_bin}"
+        VERBATIM)
+endif()
 set_property(TARGET CodexAdapterModule PROPERTY FOLDER Module)

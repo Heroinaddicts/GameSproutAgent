@@ -23,6 +23,8 @@ struct AgentConversation {
     bool canInterrupt = false;
     QString unsentText;  // Send accepted locally, but Codex has not acknowledged its user item.
     quint64 unsentRevision = 0;
+    QString lastTurnId;
+    bool interrupted = false;
 };
 
 class ISessionModule : public AgentApp::IAgentModule {

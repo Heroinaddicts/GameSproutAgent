@@ -31,6 +31,16 @@ foreach(scenario IN ITEMS Lifecycle Rollback ApiMismatch)
         TIMEOUT 90)
 endforeach()
 
+add_executable(AgentProjectReadTests ProjectReadToolsTests.cpp ../Modules/ToolRunModule/ProjectReadTools.cpp)
+target_include_directories(AgentProjectReadTests PRIVATE ../Modules/ToolRunModule)
+target_compile_features(AgentProjectReadTests PRIVATE cxx_std_20)
+target_link_libraries(AgentProjectReadTests PRIVATE Qt6::Core)
+if(MSVC)
+    target_compile_options(AgentProjectReadTests PRIVATE /utf-8)
+endif()
+set_target_properties(AgentProjectReadTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+add_test(NAME Agent.Tools.ProjectRead COMMAND AgentProjectReadTests)
+
 # Opt in on a machine with a running local Qwen service and a Codex app-server executable.
 option(AGENTAPP_TEST_LIVE_QWEN "Enable the two-process live Qwen desktop acceptance test" OFF)
 if(AGENTAPP_TEST_LIVE_QWEN)
@@ -49,5 +59,17 @@ if(AGENTAPP_TEST_LIVE_QWEN)
         set(live_qpa offscreen)
     endif()
     set_tests_properties(Agent.Desktop.LiveQwen PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
-        LABELS "integration;local-qwen" TIMEOUT 930)
+        LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 930)
+    add_fixture(AgentLiveProjectReadView LiveProjectReadView.cpp read-driver ZLiveProjectReadView)
+    target_link_libraries(AgentLiveProjectReadView PRIVATE Qt6::Widgets)
+    if(MSVC)
+        target_compile_options(AgentLiveProjectReadView PRIVATE /utf-8)
+    endif()
+    set_property(TARGET AgentLiveProjectReadView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Desktop.LiveProjectRead
+        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveProjectReadView>"
+            "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-project-read/$<CONFIG>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveProjectRead.cmake")
+    set_tests_properties(Agent.Desktop.LiveProjectRead PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
+        LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 930)
 endif()

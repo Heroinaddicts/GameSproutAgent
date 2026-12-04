@@ -69,3 +69,31 @@ ctest --test-dir AgentApp/build/arm64 -C Release -R Agent.Desktop.LiveQwen --out
 - 验收使用独立的本地数据目录。可在 `AgentApp/build/arm64/Tests/live-qwen/Release/<运行编号>/` 查看两个进程的日志、thread 身份和对话截图，设置 `AGENTAPP_DATA_DIR` 指向其中的 `profile` 后，普通 AgentApp 可以继续这两段对话。
 
 Windows 原生 Qt 窗口复验使用独立样例 `GHBRMEYA`，两次进程启动和四次问答用时 56.94 秒。Editor 在重启后的追问中答回 `PINE-GHBRMEYA`，Runtime 答回 `TIDE-GHBRMEYA`。两边身份、已保存历史、实际控件中的可见文本都通过校验。测试目录保存 `Editor.png` 和 `Runtime.png`，原生渲染可显示中英文。复验后 8081 健康接口报告 `loaded=true`。
+
+## 2026-12-04 阶段 B1 · 在会话中分析本地项目
+
+阶段 A 的基线提交为 `4e864c0`。原 Test 会话发出“全量分析当前项目”后，模型生成了“让我开始扫描”，随即结束该轮，期间没有文件工具调用。B1 在开发者机器上增加三个只读项目工具，沿用已有项目、左侧会话树和中央对话页。
+
+| 组件 | 本次接入的行为 |
+| --- | --- |
+| `CodexAdapterModule` | 随客户端启动本机回环 MCP 服务，为每个会话分配临时凭据。在 Codex 新建和恢复 thread 时传入同一工具集，以会话绑定确定项目根目录。核对 thread、turn 和调用 ID 后接受请求。中断回合时停止后续调用并取消正在执行的读取。 |
+| `ToolRunModule` | 在线程池执行列目录、搜索文本、按行读取。在本地数据目录的 `project-tool-runs` 中按会话、thread、turn、调用 ID 保存参数、状态和有界输出。重复投递复用原调用，重启后将遗留的执行中记录标为已停止。Codex 接收工具结果并继续同一回合的推理。 |
+| `SessionUI` 与 `HierarchyUI` | 左树根据真实工具事件显示动作和目标。中央页显示当前会话的工具调用与状态，悬停显示结果摘要。无记录、仅列目录、仅搜索、执行失败和中断的回合分别显示对应状态。 |
+
+读取工具使用项目内相对路径。列目录支持分页，搜索按字面量匹配，文本读取返回实际路径和行号。每个文本文件最多 8 MiB，每次搜索最多检查 30,000 个条目或读取 64 MiB。单次输出约为 16,000 个 UTF-16 码元以内加截断提示。递归搜索跳过链接及 `.git`、`node_modules`、`__pycache__`。项目外路径、特殊设备、替代数据流、目录联接和被联接替换的项目根均有拒绝用例。
+
+### 构建与实测
+
+- ARM64 的 Debug 与 Release 各通过 5 项常规 CTest。其中 4 项覆盖宿主与插件，第 5 项验证文件内容、行号、分页、取消和路径边界。宿主冒烟测试使用独立数据目录，可以与个人桌面同时运行。对外的会话快照布局已更新，插件 ABI 升至 5。
+- 在隔离的原生 Qt 客户端中通过按钮发起分析。测试项目的 `package.json` 含本次随机生成的名字，提问不含答案。验证模型确实列目录、搜索字段、读取文件，回答的名字和行号与磁盘相符。Editor 执行时切换到 Runtime，核验中央页的消息及工具记录隔离。下一轮在第一次读取后点击停止，确认调用数不再增加。重启后核对原 thread、工具记录和回复，并继续读取另一文件。
+- 在 `D:\Github\codex` 的阶段 A 会话副本重复该测试。模型返回 `codex-monorepo` 和 `package.json:2`。第二次启动后保持同一 thread，成功读取 `SECURITY.md:1`。实联程序仅复制项目/会话索引和原始 rollout 到独立构建目录。
+- 对真实项目只发“全量分析当前项目”，没有指定工具或文件名。完成一轮用时 226.28 秒，共执行 40 次工具调用，其中列目录 15 次、搜索 5 次、按行读取 20 次。报告中的 `README.md:1`、`codex-rs/rust-toolchain.toml:2` 和 `codex-rs/Cargo.toml:188` 已与磁盘比对。报告是基于本轮取样的分析。调用明细、回答和界面截图位于本机 `AgentApp/build/arm64/Tests/live-project-read/Release/93U9HEX9/`。
+- 最终 Release 另外使用用户原 Test 会话的只读副本，核验原 thread `01a23e2a-760d-7791-9964-0fdb4fb10e89`、会话树实时读取提示、停止提示和重启后的续读。该轮 CTest 用时 37.25 秒。原 rollout 在验收前后均为 50,522 字节，SHA-256 一致。结果保存在同一测试根下的 `SDSNHKR8/`。阶段 A 的四次记忆问答另行复跑，用时 12.09 秒，两会话的口令仍独立，未使用工具的回合显示“无项目文件读取记录”。
+
+实联测试默认生成临时项目。选用已有项目时，设置 `AGENT_TEST_READ_WORKSPACE` 指向含 `package.json` 和 `SECURITY.md` 的项目根。设置 `AGENT_TEST_A_PROFILE` 可以测试与该项目匹配的阶段 A 会话副本，设置 `AGENT_TEST_READ_ANALYZE=1` 可额外发送“全量分析当前项目”。
+
+```powershell
+cmake -S AgentApp -B AgentApp/build/arm64 -DAGENTAPP_TEST_LIVE_QWEN=ON
+cmake --build AgentApp/build/arm64 --config Release
+ctest --test-dir AgentApp/build/arm64 -C Release -R Agent.Desktop.LiveProjectRead --output-on-failure
+```

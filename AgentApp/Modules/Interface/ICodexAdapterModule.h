@@ -22,6 +22,8 @@ struct CodexChatEvent {
     QString text;
     QVector<CodexChatMessage> history;
     bool needsReopen = false;
+    QString lastTurnId;     // Snapshot: recent historical turn, even if it has no text items.
+    QString lastTurnStatus;
 };
 
 class ICodexAdapterModule : public AgentApp::IAgentModule {

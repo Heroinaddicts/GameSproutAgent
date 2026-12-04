@@ -243,6 +243,8 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.turnId = event.turnId;
         state.chat.busy = !state.turnId.isEmpty();
         state.chat.canInterrupt = state.chat.busy;
+        state.chat.lastTurnId = state.turnId.isEmpty() ? event.lastTurnId : state.turnId;
+        state.chat.interrupted = event.lastTurnStatus == QStringLiteral("interrupted");
         for (const auto& msg : event.history) PutMessage(state, msg.id, msg.role, msg.text);
         QString pending;
         pending.swap(state.queuedText);
@@ -266,6 +268,8 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         break;
     case CodexChatEvent::TurnStarted:
         state.turnId = event.turnId;
+        state.chat.lastTurnId = event.turnId;
+        state.chat.interrupted = false;
         state.chat.busy = true;
         state.chat.canInterrupt = true;
         break;
@@ -273,6 +277,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
         state.chat.busy = false;
         state.chat.canInterrupt = false;
+        state.chat.interrupted = event.text == QStringLiteral("interrupted");
         state.turnId.clear();
         break;
     case CodexChatEvent::InterruptFailed:

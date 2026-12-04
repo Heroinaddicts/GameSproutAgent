@@ -73,6 +73,8 @@ class LiveQwenView final : public IAgentView {
         const auto visible = widget<QTextBrowser>("messageHistory")->toPlainText();
         require(visible.contains(codes_[index]) && !visible.contains(codes_[1-index]),
                 "Wrong visible transcript for " + names_[index]);
+        require(widget<QLabel>("sessionStatus")->text().contains(QStringLiteral("无项目文件读取记录")),
+                "Plain text reply did not show an explicit no-file-read status in " + names_[index]);
     }
     QJsonObject identity() const {
         QJsonObject result{{"project", projects_->ActiveProjectId()}};
