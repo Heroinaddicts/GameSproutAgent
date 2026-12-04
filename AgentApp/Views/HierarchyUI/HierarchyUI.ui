@@ -2,8 +2,25 @@
 <ui version="4.0">
  <class>HierarchyUIPanel</class>
  <widget class="QWidget" name="HierarchyUIPanel">
-  <property name="windowTitle">
-   <string>HierarchyUI</string>
-  </property>
+  <property name="windowTitle"><string>会话树</string></property>
+  <layout class="QVBoxLayout" name="hierarchyLayout">
+   <item><widget class="QTreeWidget" name="sessionTree">
+    <property name="accessibleName"><string>项目会话树</string></property>
+    <property name="headerHidden"><bool>true</bool></property>
+    <property name="selectionMode"><enum>QAbstractItemView::SingleSelection</enum></property>
+    <column><property name="text"><string>项目和会话</string></property></column>
+    <column><property name="text"><string>状态</string></property></column>
+   </widget></item>
+   <item><layout class="QHBoxLayout" name="createLayout">
+    <item><widget class="QLineEdit" name="sessionNameEdit">
+     <property name="placeholderText"><string>会话名称</string></property>
+     <property name="accessibleName"><string>新会话名称</string></property>
+    </widget></item>
+    <item><widget class="QPushButton" name="createSessionButton"><property name="text"><string>新建会话</string></property></widget></item>
+   </layout></item>
+   <item><widget class="QLabel" name="hierarchyError"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
+  </layout>
  </widget>
+ <resources/>
+ <connections/>
 </ui>

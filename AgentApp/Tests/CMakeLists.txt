@@ -30,3 +30,24 @@ foreach(scenario IN ITEMS Lifecycle Rollback ApiMismatch)
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         TIMEOUT 90)
 endforeach()
+
+# Opt in on a machine with a running local Qwen service and a Codex app-server executable.
+option(AGENTAPP_TEST_LIVE_QWEN "Enable the two-process live Qwen desktop acceptance test" OFF)
+if(AGENTAPP_TEST_LIVE_QWEN)
+    add_fixture(AgentLiveQwenView LiveQwenView.cpp live-driver ZLiveQwenView)
+    target_link_libraries(AgentLiveQwenView PRIVATE Qt6::Widgets)
+    set_property(TARGET AgentLiveQwenView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Desktop.LiveQwen
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveQwenView>"
+            "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-qwen/$<CONFIG>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveQwen.cmake")
+    # The Windows platform plugin provides the same system fonts as the desktop app.
+    if(WIN32)
+        set(live_qpa windows)
+    else()
+        set(live_qpa offscreen)
+    endif()
+    set_tests_properties(Agent.Desktop.LiveQwen PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
+        LABELS "integration;local-qwen" TIMEOUT 930)
+endif()

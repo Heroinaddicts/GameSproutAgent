@@ -40,7 +40,8 @@ QDockWidget* AgentMainWindow::AddDock(const char* id, QWidget* content, AgentDoc
     }
     const QString key = QString::fromUtf8(id);
     const Qt::DockWidgetArea destination = NativeArea(area);
-    if (key.toUtf8() != id || docks_.contains(key) || destination == Qt::NoDockWidgetArea) return nullptr;
+    if (key.toUtf8() != id || docks_.contains(key) || destination == Qt::NoDockWidgetArea ||
+        (centralWidget() && centralWidget()->objectName() == key)) return nullptr;
 
     const QString title = content->windowTitle().isEmpty() ? key : content->windowTitle();
     auto* dock = new QDockWidget(title, this);
@@ -55,6 +56,20 @@ QDockWidget* AgentMainWindow::AddDock(const char* id, QWidget* content, AgentDoc
     viewMenu_->addAction(dock->toggleViewAction());
     viewMenu_->setEnabled(true);
     return dock;
+}
+
+bool AgentMainWindow::SetCentralPage(const char* id, QWidget* content) {
+    if (centralWidget() || !id || !*id || !content || content == this ||
+        content->parent() || content->isAncestorOf(this)) return false;
+    const QString key = QString::fromUtf8(id);
+    if (key.toUtf8() != id || docks_.contains(key)) return false;
+    content->setObjectName(key);
+    setCentralWidget(content);
+    return true;
+}
+
+void AgentMainWindow::RemoveCentralPage(QWidget* content) {
+    if (content && content == centralWidget()) delete takeCentralWidget();
 }
 
 void AgentMainWindow::RemoveDock(QDockWidget* dock) {

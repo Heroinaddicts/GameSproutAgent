@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(ParameterSetName='Start')][switch]$PrepareOnly,
+    [Parameter(ParameterSetName='Start')][ValidateRange(1,24576)][int]$ExpertCacheSlots,
     [Parameter(Mandatory, ParameterSetName='Stop')][switch]$Stop,
     [Parameter(ParameterSetName='Stop')][switch]$CheckOnly
 )
@@ -35,6 +36,7 @@ if (-not $PrepareOnly) {
             throw "8081 上已有 Strata 实例，加载状态为 $($health.loaded)，上下文为 $($health.max_context)，请核对该实例。"
         }
         Write-Host "Strata 已就绪，健康接口 $healthUrl，上下文 $($health.max_context)。"
+        if ($PSBoundParameters.ContainsKey('ExpertCacheSlots')) { Write-Host '指定的专家缓存槽位仅在冷启动时应用。' }
         exit 0
     }
 }
@@ -59,6 +61,11 @@ foreach ($file in $required) {
 $template = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'strata-profile.json'))
 $jsonRoot = ConvertTo-Json -InputObject $linuxRoot -Compress
 $profile = $template.Replace('@PROJECT_ROOT@', $jsonRoot.Substring(1, $jsonRoot.Length - 2)) | ConvertFrom-Json
+if ($PSBoundParameters.ContainsKey('ExpertCacheSlots')) {
+    $slotOption = [Array]::IndexOf($profile.args, '--expert-cache')
+    if ($slotOption -lt 0 -or $slotOption + 1 -ge $profile.args.Count) { throw '部署模板缺少 --expert-cache 参数。' }
+    $profile.args[$slotOption + 1] = $ExpertCacheSlots.ToString([Globalization.CultureInfo]::InvariantCulture)
+}
 foreach ($key in 'args_written','args_derived') {
     $profile | Add-Member -NotePropertyName $key -NotePropertyValue $profile.args
 }

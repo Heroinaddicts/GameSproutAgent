@@ -1,9 +1,11 @@
 #pragma once
 
 #include "Header.h"
+#include "ui_HierarchyUI.h"
 
+class IProjectModule;
+class ISessionModule;
 class QDockWidget;
-class QWidget;
 
 class HierarchyUI final : public IHierarchyUI {
 public:
@@ -14,7 +16,17 @@ private:
     bool Initialize(AgentApp::AgentViewApi* api) override;
     bool Launch(AgentApp::AgentViewApi* api) override;
     void Release(AgentApp::AgentViewApi* api) noexcept override;
+    void RefreshTree();
+    void RefreshActivity(const QString& id);
+    void CreateSession();
+    void SetError(const QString& error);
 
+    Ui::HierarchyUIPanel ui_;
+    IProjectModule* projects_ = nullptr;
+    ISessionModule* sessions_ = nullptr;
     QWidget* panel_ = nullptr;
     QDockWidget* dock_ = nullptr;
+    quint64 projectSubscription_ = 0;
+    quint64 sessionSubscription_ = 0;
+    QString displayedProject_;
 };

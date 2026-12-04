@@ -15,7 +15,7 @@ class QDockWidget;
 
 namespace AgentApp {
 
-inline constexpr unsigned int PluginApiVersion = 3;
+inline constexpr unsigned int PluginApiVersion = 4;
 class IAgentModule;
 class IAgentView;
 class PluginHost;
@@ -41,6 +41,9 @@ public:
                                  AgentDockArea area = AgentDockArea::Left) = 0;
     // View 在 Release 中先解除业务订阅，再移除面板；面板和内容同步销毁。
     virtual void RemoveDock(QDockWidget* dock) = 0;
+    // 中央页面唯一，成功时宿主接管 content。移除匹配的页面时同步销毁。
+    virtual bool SetCentralPage(const char* id, QWidget* content) = 0;
+    virtual void RemoveCentralPage(QWidget* content) = 0;
 };
 
 class AgentModuleApi {

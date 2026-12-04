@@ -1,0 +1,34 @@
+#pragma once
+
+#include "AgentLauncherApi.h"
+
+#include <QString>
+#include <QVector>
+
+struct CodexChatMessage {
+    QString id;
+    QString role;  // user 或 assistant
+    QString text;
+};
+
+// 均在宿主线程回调。消息文本为该 item 的累计值，调用方按 itemId 更新。
+struct CodexChatEvent {
+    enum Kind { Snapshot, UserMessage, AssistantMessage, TurnStarted, TurnFinished, Failure, InterruptFailed };
+    Kind kind;
+    QString sessionId;
+    QString threadId;
+    QString turnId;
+    QString itemId;
+    QString text;
+    QVector<CodexChatMessage> history;
+    bool needsReopen = false;
+};
+
+class ICodexAdapterModule : public AgentApp::IAgentModule {
+public:
+    using Listener = std::function<void(const CodexChatEvent&)>;
+    virtual void SetListener(Listener listener) = 0;
+    virtual void Open(const QString& sessionId, const QString& cwd, const QString& threadId) = 0;
+    virtual void Send(const QString& sessionId, const QString& text) = 0;
+    virtual void Interrupt(const QString& sessionId) = 0;
+};

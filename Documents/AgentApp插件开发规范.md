@@ -59,7 +59,7 @@ ctest --test-dir AgentApp/build/arm64 -C Debug --output-on-failure
 
 ## 接口与组件职责
 
-- **Module 负责数据和逻辑。** 业务命令、状态、校验和事务在所属 Module 内实现，并公开必要的命令、只读快照和事件。例如由 Session 决定一项任务能否取消，View 控制取消按钮的可用状态。
+- **Module 负责数据和逻辑。** 业务命令、状态、校验和事务在所属 Module 内实现，并公开必要的命令、只读快照和事件。例如在业务规划中，由 AgentTaskModule 判断一项任务能否取消，View 根据其快照设置取消按钮的可用状态。
 - **View 负责子界面。** 在 `Initialize` 中创建 `QWidget`，用 Qt Designer 生成的 `setupUi` 建立子控件，再调用 `api->AddDock("SessionPanel", panel, AgentDockArea::Right)` 注册停靠面板。每个面板使用唯一、稳定的 ID。注册成功后宿主持有内容控件，View 保存借用的 `QDockWidget*`。若返回空指针，内容控件仍由 View 清理。View 将输入转换成 Module 的公开命令，通过事件和初始快照刷新控件。
 - **停靠面板的显隐和释放。** 主窗体接收无父对象的内容控件，按唯一 UTF-8 ID 注册。标题取控件的 `windowTitle()`，为空时使用 ID。`Show()` 对停靠窗口调用 `show()` 和 `raise()`，`Hide()` 调用 `hide()`。用户关闭面板后可从“视图”菜单重新打开。关闭主窗体会退出应用。View 在 `Release` 里先退订，再调用 `api->RemoveDock(dock)`，由宿主同步销毁停靠窗口及其内容。启动中途失败也遵循同样的释放顺序。
 - View 与 Module、View 与 View、Module 与 Module 均通过接口协作。调用方包含 `I<名称>.h`，通过 `AgentGetModule(api, session, Session)` 或 `AgentGetView(...)` 取得借用指针；必需依赖须检查查找结果。调用方不释放插件单例。按功能需要设计订阅和退订接口，明确谁持有状态、在哪个线程发事件、回调参数可保留多久。
@@ -67,7 +67,7 @@ ctest --test-dir AgentApp/build/arm64 -C Debug --output-on-failure
 
 ## 注册与生命周期
 
-每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主先检查 `GetAgentPluginApiVersion`，再查找 `GetAgentModule` 或 `GetAgentView`。当前插件 ABI 为 **3**。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
+每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主先检查 `GetAgentPluginApiVersion`，再查找 `GetAgentModule` 或 `GetAgentView`。当前插件 ABI 为 **4**。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
 
 | 时点 | 组件要做的事 |
 |---|---|

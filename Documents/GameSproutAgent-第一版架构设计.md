@@ -1,16 +1,16 @@
 # GameSproutAgent 第一版架构设计
 
-第一版的目标是 **Qt 个人开发客户端 + 共享 Qwen 推理服务**。每位开发者在自己的电脑创建项目、管理会话、编辑文件和执行测试，多个客户端共用模型服务器。一个人的会话可以由主 Agent 委派多个子 Agent。团队成员之间的自动派单、跨会话依赖、合并及 CI/CD 编排留给后续 AI 工作流分支。
+第一版的目标是 **Qt 个人开发客户端 + 共享 Qwen 推理服务**。同一位开发者可以在一个项目中建立多个会话，由各会话的主 Agent 调度自己的子 Agent。Editor 会话可以向 Runtime 会话提接口需求。不同开发者只共享模型服务器，各自在自己的电脑保存项目、执行工具和验收。跨人的派单、合并和 CI/CD 编排留给后续 AI 工作流分支。
 
-截至 2026-12-03，仓库已实现 Qt 主窗体、停靠面板、插件宿主和本机 Strata 部署。项目与会话、Codex 客户端适配、个人 SDD 和多客户端模型网关属于后续交付项。本文使用的子模块基线为 Codex `8b95df2a1e` 和 Foundation `47eeb13`。构建步骤和验证记录见[插件开发规范](AgentApp插件开发规范.md)和[AgentApp 开发日志](AgentApp开发日志.md)。
+阶段 A 首批已接入 Qt 主窗体、左侧项目和会话树、中央对话页及本机 Codex app-server。生产目录含 `ProjectUI`、`HierarchyUI`、`SessionUI` 三个 View，以及 `ProjectModule`、`SessionModule`、`CodexAdapterModule` 三个 Module。第 7 至 9 节的 12 个 View 与 16 个 Module 是第一版完整规划。本文使用的子模块基线为 Codex `8b95df2a1e` 和 Foundation `47eeb13`。构建步骤和验证记录见[插件开发规范](AgentApp插件开发规范.md)和[AgentApp 开发日志](AgentApp开发日志.md)。
 
 ## 1. 第一版目标部署与调用关系
 
 ```mermaid
 flowchart LR
     subgraph A["开发者 A 的电脑"]
-        HOST["AgentApp 主窗体<br/>Qt 停靠布局"] --- UI["业务 Views<br/>项目、会话、规格、审批"]
-        UI <--> M["业务 Modules<br/>项目绑定、Codex 适配、个人 SDD"]
+        HOST["AgentApp 主窗体<br/>Qt 停靠布局"] --- UI["业务 Views<br/>会话树、协作详情、规格、审批"]
+        UI <--> M["业务 Modules<br/>任务、跨会话请求、预算、个人 SDD"]
         M <--> CS["本地 Codex app-server<br/>会话、上下文、主 Agent 与子 Agent、工具调度"]
         CS <--> EX["本机工具<br/>文件、补丁、命令、可选 MCP 浏览器"]
         EX <--> W["个人工作区"]
@@ -30,8 +30,8 @@ flowchart LR
 | 部分 | 当前实现 | 后续工作与依据 |
 |---|---|---|
 | C++ 宿主与 Foundation | Launcher 创建 `QApplication` 和 `QMainWindow`，初始化 Foundation，装载插件，并在 Qt 主线程依次更新 Foundation、Module、View。Windows ARM64 的 Debug 和 Release 各自使用匹配的 Foundation SDK。 | 各业务组件通过 Launcher 的公开 API 接入宿主。见[工程入口](../AgentApp/CMakeLists.txt)、[启动顺序](../AgentApp/Launcher/main.cpp)和[插件 API](../AgentApp/Launcher/AgentLauncherApi.h)。 |
-| Qt 主窗体及停靠 | 主窗体管理原生 `QDockWidget` 和“视图”菜单。View 提供内容控件和稳定的面板 ID，关闭面板后可从菜单重新打开。`HierarchyUI` 是当前随宿主构建的空面板。 | 项目、会话、审批和规格分别由业务 View 呈现。数据、命令和事件放入对应 Module。见[停靠管理](../AgentApp/Launcher/AgentMainWindow.cpp)和[HierarchyUI](../AgentApp/Views/HierarchyUI)。 |
-| Codex 执行层 | 上游 Rust 源码以子模块固定版本。Qt 工程当前链接 Qt Widgets 和 Foundation，由 C++ 宿主驱动本地插件。 | 计划由每台开发机的适配 Module 管理本机 app-server 进程，用 `QProcess` 异步收发 stdio 消息。项目、会话、审批等协议集中适配。见[协议定义](../codex_source/codex-rs/app-server-protocol/src/protocol/common.rs)。 |
+| Qt 主窗体及停靠 | 主窗体管理原生 `QDockWidget` 和“视图”菜单。View 提供内容控件和稳定的面板 ID，关闭面板后可从菜单重新打开。`ProjectUI` 和 `HierarchyUI` 提供左侧停靠面板，`SessionUI` 挂载唯一的中央对话页。 | 项目、会话、审批和规格分别由业务 View 呈现。数据、命令和事件放入对应 Module。见[停靠管理](../AgentApp/Launcher/AgentMainWindow.cpp)和[HierarchyUI](../AgentApp/Views/HierarchyUI)。 |
+| Codex 执行层 | 上游 Rust 源码以子模块固定版本。Qt 工程当前链接 Qt Widgets 和 Foundation，由 C++ 宿主驱动本地插件。 | 阶段 A 的适配 Module 已用 `QProcess` 异步收发 stdio 消息，处理会话创建、恢复、流式回答和中断。审批协议在阶段 B 接入。见[协议定义](../codex_source/codex-rs/app-server-protocol/src/protocol/common.rs)。 |
 | 推理服务 | Strata 配置默认监听 `127.0.0.1:8081`，启动时加载模型，关闭空闲卸载。部署日志记录了回环地址上的 Chat Completions 和 Responses 验证。 | 计划在 Strata 前增加可鉴权、排队、取消和计量的网关，每台开发机通过自己的凭据连接。见[Strata 配置](../deps/strata-profile.json)和[部署记录](../deps/部署日志.md)。 |
 
 Windows ARM64 的 Debug 和 Release 均通过四项 CTest，覆盖宿主更新、按钮触发 Module 命令并更新 View、停靠面板的关闭与重开、插件启动回滚及 ABI 不匹配。生成器另经过独立与聚合构建验证，覆盖源码在 Visual Studio 工程中的实际分组以及从 `Logic/Module`、`Logic/View` 加载 DLL。[生命周期检查](../AgentApp/Tests/CheckPlugins.cmake)
@@ -47,7 +47,7 @@ Windows ARM64 的 Debug 和 Release 均通过四项 CTest，覆盖宿主更新�
 
 ### 插件调用规则
 
-Module 持有业务状态，公开命令、只读快照和事件。View 管理控件、交互和展示。规划中的会话页在释放时退订，用户通过独立的取消操作中断任务。当前宿主先检查插件 ABI 版本 `3`，加载并登记所有插件，再按阶段派发生命周期。启动和更新阶段均先 Module、后 View，同类按名称排序。
+Module 持有业务状态，公开命令、只读快照和事件。View 管理控件、交互和展示。规划中的会话页在释放时退订，用户通过独立的取消操作中断任务。当前宿主先检查插件 ABI 版本 `4`，加载并登记所有插件，再按阶段派发生命周期。启动和更新阶段均先 Module、后 View，同类按名称排序。
 
 | 阶段 | 调用规则 |
 |---|---|
@@ -60,13 +60,13 @@ Module 持有业务状态，公开命令、只读快照和事件。View 管理�
 | 对象 | 谁负责 | 持久身份与行为 |
 |---|---|---|
 | 个人项目 | 项目 Module | 维护本地工作区与 Codex 项目的绑定。已锁定版本支持多根目录的 Project，`project/create` 和 `thread/start.projectId` 属实验协议，集中在适配层处理。项目归属和文件写入权限分别校验。 |
-| 会话与回合 | Codex app-server | 一个用户会话关联一个可恢复的主 `threadId`。一次 `turn` 可以往返模型多次，也可包含本地工具操作。UI 关闭后重开，按 thread、turn、item 身份向 app-server 对账。 |
+| 会话与回合 | SessionModule 管产品会话，Codex app-server 管执行历史 | 一个产品会话关联一个可恢复的主 `threadId`。一次 `turn` 可以往返模型多次，也可包含本地工具操作。UI 关闭后重开，按 thread、turn、item 身份向 app-server 对账。 |
 | 主 Agent | Codex 执行循环 + Qwen | 对当前会话结果负责。按需拆任务、选择上下文、判断依赖、验收或返工。简单任务直接执行。 |
 | 子 Agent | Codex 的子 Agent 机制；任务 Module 保存业务关联 | 一次承接一个可独立验收的结果。每次委派关联任务 ID、父会话、子 Agent 标识和规格版本；确认所用 Codex 构建已启用所需能力。 |
 
 **派单至少包含**目标、允许修改的范围、必要输入和完成条件。子 Agent 返回产物或变更位置、实际验证、未确认项。主 Agent 决定是否接受，程序持久化任务状态。并行写入按文件范围或独立 worktree 隔离。多个子 Agent 可同时检索和测试，等待推理的任务让出本机执行线程。
 
-**上下文按次预算。** 首版提供子 Agent 的 8K、16K、32K、64K 档，主 Agent 按任务使用更大预算；当前服务配置的总窗口上限为 131072 token。每次请求都计算系统指令、工具描述、历史和输入，并预留输出空间。超预算时先裁剪无关工具输出或压缩历史，再提交请求；降档对下一次生成生效。主 Agent 保存决策、约束、证据索引，按需读取原文。256K 作为未来服务能力，启用前要验证整条链路的容量和长输入延迟。
+**上下文按次预算。** 首版提供子 Agent 的 8K、16K、32K、64K 档，主 Agent 按任务使用更大预算；当前服务配置的总窗口上限为 131072 token。每次请求都计算系统指令、工具描述、历史和输入，并预留输出空间。超预算时先裁剪无关工具输出或压缩历史，再提交请求。档位调整在后续请求生效，第 8 节列出了验证执行端硬限制的条件。主 Agent 保存决策、约束、证据索引，按需读取原文。256K 作为未来服务能力，启用前要验证整条链路的容量和长输入延迟。
 
 ## 4. 让个人 SDD 进入执行流程
 
@@ -74,10 +74,10 @@ Module 持有业务状态，公开命令、只读快照和事件。View 管理�
 
 1. 开发者在 Qt 中选择或创建一份规格，用可验证的行为描述验收条件。主 Agent 根据选中的规格拆分任务。
 2. 主 Agent 或子 Agent 通过项目工具领取任务、提交变更和证据。可以用本地 MCP 暴露这些操作；同一套业务校验也供 Qt 使用。
-3. SDD Module 核对规格版本和证据。自动测试记录命令、退出码、被测提交或工作区差异，以及日志位置；人工验收记录确认人和结论。缺少所需证据时，任务保持“待验收”。
+3. SpecModule 提供规格版本和验收条件，VerificationModule 核对证据。自动测试记录命令、退出码、被测提交或工作区差异，以及日志位置；人工验收记录确认人和结论。缺少所需证据时，任务保持“待验收”。
 4. 验收条件发生变更时，把依赖该条件的既有结果标成“需复验”。保留旧记录，便于说明哪次修改使先前结果失效。
 
-例如规格要求“取消 A 的排队请求后，B 仍能生成”。只有 A 的取消结果和 B 正常结束的记录齐全，才能通过这一条件。模型的文字总结可以作为说明，验收状态由 SDD Module 更新。
+例如规格要求“取消 A 的排队请求后，B 仍能生成”。只有 A 的取消结果和 B 正常结束的记录齐全，才能通过这一条件。模型的文字总结可以作为说明，条件的验收结论由 VerificationModule 更新。
 
 ## 5. 工具与浏览器边界
 
@@ -95,13 +95,103 @@ Codex 源码含[浏览器策略](../codex_source/codex-rs/app-server-protocol/sr
 
 Qt 分别显示模型排队、生成、工具执行、等待审批和等待验收。模型排队状态由网关提供请求 ID 和状态查询或事件通道；Codex 工具及回合状态由 app-server 提供。客户端不能只凭长时间没有 token 就判断请求正在排队。网关记录计量和时延，默认日志只保存请求元数据，项目、会话历史和源码的权威副本在开发者机器上。
 
-## 7. 实施顺序与可重复验收
+## 7. 桌面端的 12 个业务 View
 
-| 阶段 | 可交付结果 | 通过条件 |
+以下名称是建议的工程名。一个 View 可以贡献多个控件或面板，同一位置也可以切换多个 View。阶段 A 至 E 的验收见第 9 节。
+
+| View | 位置与用户操作 | 读取的数据、命令去向 | 首次交付 |
+|---|---|---|---|
+| `ProjectUI` | 启动页。新建或打开项目、选择工作区、进入已有项目。 | ProjectModule 管项目，WorkspaceModule 校验目录和绑定。打开项目后由会话树接手导航。 | A |
+| `HierarchyUI` | 左侧常驻。展示项目、会话、主 Agent、逐层子 Agent。会话折叠后仍显示当前工作及发出、收到的依赖编号。 | 读 SessionModule 的活动快照。选择会话定位中间对话，选择 Agent 定位检查器，选择请求编号打开协作详情。 | A 显示会话，B 加 Agent，C 加依赖 |
+| `SessionUI` | 中央会话页。输入、流式回答、恢复会话、中断当前回合，查看本轮上下文预算。 | SessionModule 路由对话操作，AgentRunModule 提供执行状态，ContextBudgetModule 提供预算；原始历史来自 Codex。 | A，B 补预算 |
+| `AgentInspectorUI` | 右侧。点选任一主、子 Agent，查看目标、允许修改的范围、当前步骤、关联文件、阻塞原因和证据。 | 按任务及执行尝试关联 AgentTaskModule、AgentRunModule、ContextBudgetModule；从工具调用、差异和验收项跳转到对应 View。 | B，C/D 补交付与证据 |
+| `CollaborationUI` | 右侧看一张请求的双方、条件、版本和签收；底部按时间查看往来。在此接单、退回或签收。两个位置共享请求编号。 | CollaborationModule 提供请求详情和时间线，AgentTaskModule 提供双方关联任务。左树可以直接打开指定请求。 | C |
+| `ChangesUI` | 变更页。按任务或执行尝试查看文件和 diff，对比交付版本与当前工作区。 | ChangeSetModule 提供固定版本的差异，WorkspaceModule 提供当前基线。归属不明的手工变更单独标示。 | C |
+| `ConsoleUI` | 底部控制台。按 Agent 和调用筛选命令、工作目录、输出、退出码，定位失败步骤。 | ToolRunModule 发布工具记录；仅在执行端支持时提供中断该调用的操作。 | B |
+| `SpecUI` | 规格页。编辑或选择规格版本、验收条件，并将任务绑定到具体条件。 | SpecModule 保存版本与条件，AgentTaskModule 保存任务关联。 | D |
+| `VerificationUI` | 验收页。逐项显示缺失、通过、失败或需复验的证据。可发起指定测试、提交人工结论。 | VerificationModule 判定条件，ToolRunModule 提供执行记录，ChangeSetModule 提供被测版本。 | D |
+| `ApprovalUI` | 审批面板。列出哪个项目、会话、Agent 正在申请哪项权限，允许或拒绝指定请求。 | ApprovalModule 校验范围并提交决定，Codex 确认结果。关闭面板后请求继续待处理。 | B |
+| `SettingsUI` | 设置页。配置模型服务、预算默认值、工具与审批策略，查看实际生效的设置和连接结果。 | SettingsModule 保存配置，ContextBudgetModule 计算有效预算，CodexAdapterModule 与 ModelServiceModule 报告各自连接状态。 | A，按阶段增加设置 |
+| `StatusBarUI` | 主窗体状态栏。显示当前工作区和分支、服务连接状态、关联请求的排队或生成状态。 | WorkspaceModule 与 ModelServiceModule 提供状态；无法关联请求时显示“等待模型，阶段未知”。 | E |
+
+### 左树怎样表达协作和当前工作
+
+以下是同一时刻的示例。每行活动取自最近可核实的事件。主 Agent 的计划摘要和实际运行的命令分别标明来源。
+
+~~~text
+GameSprout
+├─ Editor       等 Runtime 交付 #17 · 其他任务可继续
+│  └─ 主 Agent   已派发面板适配，等待接口签名
+│     ├─ 调用点检查   已完成 · 找到 3 处调用
+│     └─ 面板适配     等待依赖 #17
+├─ Runtime      处理来自 Editor 的 #17
+│  └─ 主 Agent   正在修改资源查询接口
+│     └─ 接口测试     正在运行 RuntimeTests
+├─ Foundation   空闲
+└─ GRHI         空闲
+~~~
+
+点击会话名，左侧展开该会话并在中央打开对话。只点展开箭头可对照多个会话，中央位置保持原状。点击 Agent，左树保留父子路径，右侧切换到该 Agent。点击任一端的 `#17` 都打开同一张请求，可跳到对方会话或具体任务。请求很多时行内显示数量和当前阻塞项，全部请求在协作详情查看。树的展开、筛选和当前选中项属于 UI 状态。
+
+## 8. 16 个业务 Module 与状态归属
+
+Module 通过公开接口接受命令、发布有版本的只读快照和事件。表中“维护”表示该 Module 有权改变这项产品记录。来自 Codex、Git 或网关的事实保留来源标识，应用可以重建本地索引。
+
+| Module | 维护的对象与规则 | 命令、事件或消费方 | 首次交付 |
+|---|---|---|---|
+| `ProjectModule` | 个人项目身份、项目名、工作区绑定关系。Editor、Runtime 是用户命名的会话。 | 创建、打开项目；把项目范围提供给会话、规格和协作查询。 | A |
+| `WorkspaceModule` | 工作目录、仓库、分支、worktree、任务可写范围和基线。并行写同一范围时排队或选择独立 worktree。 | 校验路径、分配写入范围、报告当前工作区版本。对未提交修改，基线需包含提交 ID 及工作树差异的内容标识。 | A 绑定，B/C 加写入隔离 |
+| `SessionModule` | 产品会话与项目、主 thread 的绑定，会话名称、归档、恢复。提供会话活动查询，供左树与详情共用。 | 新建、打开、恢复会话。将领域事件汇成可重建的只读快照，保留阻塞任务和请求编号；原始对话向 Codex 读取。 | A |
+| `AgentTaskModule` | 任务目标、父子任务、负责人、前置条件、派单、暂停和完成。维护每个会话的收件记录和可执行任务。 | 主 Agent 借助 Qwen 决定拆分和下一步；本模块校验、保存并调度。仅向可运行的目标 thread 送达工作；忙时入队，手动暂停时保留待办。 | B，C 加跨会话唤醒 |
+| `AgentRunModule` | 实际运行的主子 Agent 关系、每次执行尝试，以及关联的 thread、turn 和可观测活动。 | 从适配器对账开始、运行、中断、结束和失败。重试同一任务创建新尝试。给左树与检查器提供“谁在做什么”。 | A 主回合，B 子 Agent |
+| `ContextBudgetModule` | 项目默认值、会话和角色的覆盖值、单次任务预算、输入材料引用、输出预留与实际用量。 | 出具每次调用的有效预算和压缩原因，向执行端传递约束；按第 8.2 节核验实际请求。 | B |
+| `CollaborationModule` | 同一项目内的跨会话请求，含双方、关联任务、验收条件、交付版本、收件确认、签收或退回记录。 | 发起、接单、交付、签收、退回、撤回。保存需投递的事件，按编号和版本去重；将可解除的依赖通知 AgentTaskModule。 | C |
+| `ToolRunModule` | 一次工具调用的身份、所属 Agent 和执行尝试、输入摘要、工作目录、输出引用、退出状态。 | 按调用 ID 合并 Codex 的流式事件，记录已有执行，避免重复启动命令。控制台和验证模块复用同一记录。 | B |
+| `ChangeSetModule` | 某次任务交付的文件清单、基线和差异快照，以及可证实的任务归属。 | 从 WorkspaceModule 取基线，按版本保存并比较交付物，给协作和验收模块稳定引用。 | C |
+| `ApprovalModule` | 待批请求的会话、回合、工具项、权限范围和最终处置。 | 接收用户决定并经适配器回传，重连时核对请求是否有效，避免重复批准。实际沙箱由 Codex 执行。 | B |
+| `SpecModule` | 入 Git 的规格、规格版本、稳定的验收条件编号。 | 创建、修订和绑定条件，发布受影响的条件，供任务与验证模块使用。 | D |
+| `VerificationModule` | 每个条件对应的规格版本、代码快照、证据、人工结论和复验状态。 | 核对相应版本的证据。所需条件通过后通知 AgentTaskModule；缺少证据或版本变化时保留未通过原因。 | D |
+| `CodexAdapterModule` | 本机 app-server 进程、stdio 协议连接、能力协商、协议标识映射、断线恢复。 | 唯一封装启动或恢复 thread、开始或中断 turn、审批响应及协议事件的入口；向业务模块发布规范化事件。 | A |
+| `ProjectToolsModule` | 供模型调用的项目工具定义、调用身份和结果映射。 | 将领取任务、提需求、交付变更、提交证据等工具交给对应 Module；Qt 与模型走同一套权限和状态校验。 | B 任务，C/D 加协作与验收 |
+| `ModelServiceModule` | 桌面端所见的共享服务连接、可用窗口、按请求关联的队列和生成状态、取消结果与计量。 | 读取服务能力和网关事件，通知状态栏与预算模块。推理请求仍由 Codex 模型客户端发送，公平排队由服务端执行。 | A 连接，E 加请求状态 |
+| `SettingsModule` | 用户设置、项目级覆盖、默认预算及工具策略的配置来源。敏感凭据交给系统凭据库，配置中只保存引用。 | 发布配置变更，列出有效值及来源。由各领域模块执行新设置及其生效时机。 | A |
+
+### 8.1 谁负责每一类状态
+
+| 界面希望回答的问题 | 事实来源 | 更新规则 |
 |---|---|---|
-| 1. 个人桌面闭环 | Qt 项目页、会话页、本机 app-server、可配置 provider | 新建项目、创建两个会话、从其中一个执行真实工作区命令，完成审批与一次补丁操作；重开客户端按原 threadId 恢复，无重复消息。先用现有本机 Strata 验证 Responses 流和工具往返。 |
-| 2. 两台电脑共享推理 | 带鉴权和公平排队的网关 | A、B 在不同工作区同时提交；分别覆盖等待时取消和生成中取消，另一端继续；返回结果只进入发起会话，工具只修改本机文件。 |
-| 3. 单会话内委派 | 主 Agent、单目标子任务、上下文预算和恢复 | 一个子 Agent 只读定位调用方，另一个运行指定测试。结果带证据回到主会话；超预算请求在发送前得到处理；中途重启后，已交付任务不会重复派发。 |
-| 4. 个人规格验收 | 规格视图、任务工具、验收状态与证据 | 用两个明确的验收条件完成一次修改；缺一项证据不能整体通过。变更其中一项条件，仅关联结果进入复验。 |
+| 哪个会话属于哪个项目？Agent 是谁派生的？ | SessionModule 管会话绑定；AgentRunModule 按 Codex 的父 thread 标识建立 Agent 树。 | 每个产品会话绑定独立根 thread。分叉来源、临时附着与子 Agent 的父 thread 分开保存。 |
+| 这个任务在等谁？收到了什么？ | AgentTaskModule 管任务阻塞；CollaborationModule 管双方请求与交付版本。 | 一条依赖关联具体任务，可以阻塞 Editor 的面板适配，同时允许 Editor 的其他任务和 Runtime 的其他工作继续。 |
+| 正在推理、运行测试，还是等用户批准？ | 模型阶段来自 ModelServiceModule，命令来自 ToolRunModule，审批来自 ApprovalModule，实际回合来自 AgentRunModule。 | 多个子任务可以同时处于不同状态。会话行显示活跃任务和阻塞数；无来源时显示未知或最后确认时间。 |
+| 打开另一个面板或重启后，为什么两处状态一致？ | SessionModule 汇总只读活动快照，领域 Module 保有各自记录。 | UI 先订阅，后读带序号的快照，只应用更新的事件。重连先补快照，核对未完成执行、请求和审批，再恢复调度。 |
+| 谁决定任务完成？ | VerificationModule 给出条件结论，AgentTaskModule 校验所需结论和交付确认。 | 中断 turn 由 AgentRunModule 跟踪；取消任务由 AgentTaskModule 处理；关闭 View 只解除显示或订阅。一次运行成功不能代替整项验收。 |
 
-独立浏览器 MCP 可用一个本地测试页面单独验收：打开页面、点击按钮、读取结果并回传证据。它可随后接入上述流程。多个开发者之间的自动需求投递、团队共享项目状态、跨仓集成和 CI/CD 属后续分支。
+Codex 的本地消息板把访问者限定在同一棵 Agent 树。Editor 和 Runtime 各有独立根，应用层需要保存协作请求并向目标会话投递。执行历史可按 thread、turn、item 对账，完整对话继续使用 Codex 的存储。[线程关系字段](../codex_source/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs) · [消息板的访问校验](../codex_source/codex-rs/agent-message-board-host/src/lib.rs)
+
+### 8.2 上下文、调度和恢复
+
+- **每次请求有独立预算。** 先取任务、Agent 角色、会话、项目中最具体的设置，再受模型实际窗口和服务配置限制。总窗口包含指令、工具、输入、历史及预留输出。检查器分别显示目标档位、有效上限、最近一次实际用量及压缩记录。模型服务的并行槽另行统计。
+- **子 Agent 只拿完成任务所需的材料。** 小任务优先传目标、写入范围、验收条件、必要文件和证据引用。锁定版本的 Codex MultiAgentV2 默认继承完整历史，可用 `fork_turns=none` 新建执行上下文。8K/16K/32K/64K 是拟实施的预算，128K 是当前 Strata 配置上限。开发时须检查首轮及后续工具往返；只有实际发出的请求得到限制，界面才标为已强制执行。256K 待服务与执行端验证。[子 Agent 启动实现](../codex_source/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs) · [服务窗口配置](../deps/strata-profile.json)
+- **主 Agent 编排，调度器兑现决定。** 主 Agent 和 Qwen 选择单目标任务、输入材料、负责人和验收条件。AgentTaskModule 检查依赖、写入范围和会话状态，同一 thread 的后续自动工作在当前回合结束后启动。遇到循环阻塞要列出依赖链并交由主 Agent 或用户调整。取消一个任务时，按关联 ID 处理其执行与请求，其他任务继续。
+- **跨会话投递可恢复。** 请求状态变更与待投递事件在同一事务中持久化，收件方按事件 ID 和交付版本去重后确认。收件确认只代表已送达，业务签收由发起方对具体交付版本作出。客户端重启后先补投，再核对正在执行的回合。若无法确定上一次派发是否已启动，保留“待核对”并检查执行记录，避免重复执行有副作用的工作。保存、订阅和事件分发可以复用本机基础服务，无需另建业务 DLL。
+
+### 8.3 一次 Editor → Runtime 的完整交接
+
+1. Editor 主 Agent 为“面板适配”建立任务，向 Runtime 发出 `#17`，指定需要的接口和可验收条件。CollaborationModule 保存并投递。Editor 树行显示“等 Runtime 交付 #17”，只有依赖接口的任务进入等待。
+2. Runtime 接单，AgentTaskModule 为它关联本会话的任务。Runtime 主 Agent 派子 Agent 跑接口测试。左树显示子 Agent 的真实活动，右侧能定位到控制台的命令和结果。
+3. Runtime 交付接口签名、变更快照 R1 和测试记录。Editor 即使正在忙也能收到持久通知。Editor 签收 R1 后，仅依赖接口的任务变为可执行；Runtime 继续其他工作。若双方使用独立 worktree，Editor 在自己的工作区显式引入 R1，记录实际测试基线。
+4. 双方完成后，在包含两端变更的快照上运行联调。VerificationModule 将证据绑定到该快照与规格版本，AgentTaskModule 据此结项。若 Runtime 随后提交 R2，受影响条件标记为需复验，原 R1 的签收和测试记录仍可查阅。
+
+## 9. 开发顺序与验收
+
+| 阶段 | 工程交付顺序 | 完成时应能演示 |
+|---|---|---|
+| A · 打通个人桌面 | Launcher 为中央页面补挂载与卸载。实现项目、工作区、会话、配置、适配器、基础执行和服务连接，再接项目页、左树与中央对话。 | 使用现有 Strata，新建 GameSprout，分别创建 Editor、Runtime，发送消息。重开客户端后仍回到各自的 thread，消息无串线、无重复。 |
+| B · 会话内主子 Agent | 接入任务、项目工具、工具记录、审批和预算，完善运行状态，接左树、检查器与控制台。 | 一位主 Agent 委派一个只读子任务和一个测试子任务。可看到各自目标、当前操作和结果。对其中一次工具请求拒绝审批，另外任务继续。分别检查小预算和大预算请求，覆盖工具返回后的下一轮。 |
+| C · 同人跨会话协作 | 接入协作记录、可恢复投递、工作区写入隔离、变更快照，完善会话行及协作详情。 | 演示第 8.3 节的接单、分版本交付、退回与签收。收起会话仍看到双方的 #17。在投递或签收期间重启，恢复后需求只有一份，消费方只解除对应依赖。 |
+| D · 规格驱动验收 | 实现 SpecModule 与 VerificationModule，接入规格、验收页和项目工具，贯通任务与协作。 | 绑定两条验收条件，先只提交一条证据，任务保持待验收。补齐后通过，再更改接口版本，只有受影响条件需要复验。 |
+| E · 多客户端共享 Qwen | 服务端增加鉴权和公平排队。客户端关联请求、消费队列事件，Launcher 为状态栏补挂载接口，接入 StatusBarUI。 | 两台开发机同时请求，同一槽上可区分等待与生成。分别取消排队中和生成中的请求，另一端能继续。两台机器的会话和工具输出各自保存。 |
+
+阶段 A 的宿主公开 API 已支持停靠面板与唯一中央页。后续状态栏扩展沿用控件归属、注册失败与释放顺序的约定，修改虚接口时递增插件 ABI、重编插件并复测不匹配拒载。源码仍按 `AgentApp/Views/<名称>`、`AgentApp/Modules/<名称>` 组织，各自的公开接口放对应的 `Interface` 目录。同类插件按名称进入各生命周期阶段，跨模块协作经接口、快照与事件接线。Qt 主线程消费更新，协议 I/O 异步处理。[Launcher API](../AgentApp/Launcher/AgentLauncherApi.h) · [插件开发规范](AgentApp插件开发规范.md)
+
+浏览器工具可用本机 MCP 独立验证打开测试页、点击控件并取回证据。多人共享项目状态、跨人会话协作、团队合并及 CI/CD 属后续分支。

@@ -44,6 +44,12 @@ class TraceView final : public IAgentView, public ICountListener {
             return false;
         }
         delete duplicatePanel;
+        page_ = new QWidget;
+        if (!api->SetCentralPage("TracePage", page_)) return false;
+        auto* otherPage = new QWidget;
+        if (api->SetCentralPage("OtherPage", otherPage)) return false;
+        api->RemoveCentralPage(otherPage);
+        delete otherPage;
         QObject::connect(ui_.incrementButton, &QPushButton::clicked, panel_,
                          [this]() { module_->Increment(); });
         return true;
@@ -63,7 +69,7 @@ class TraceView final : public IAgentView, public ICountListener {
     }
     void Update(AgentViewApi* api) override {
         auto* host = qobject_cast<QMainWindow*>(dock_->parentWidget());
-        if (!host || host->dockWidgetArea(dock_) != Qt::RightDockWidgetArea ||
+        if (!host || host->centralWidget() != page_ || host->dockWidgetArea(dock_) != Qt::RightDockWidgetArea ||
             dock_->widget() != panel_ || !dock_->isAncestorOf(panel_)) {
             std::puts("probe.view.wrong-dock");
         }
@@ -109,6 +115,13 @@ class TraceView final : public IAgentView, public ICountListener {
         if (dock_) api->RemoveDock(dock_);
         else delete panel_;
         if (removedDock || removedPanel) std::puts("probe.view.dangling-dock");
+        if (page_) {
+            api->RemoveCentralPage(page_);
+            if (page_) {
+                std::puts("probe.view.dangling-page");
+                delete page_.data();
+            }
+        }
         dock_ = nullptr;
         panel_ = nullptr;
         module_ = nullptr;
@@ -116,6 +129,7 @@ class TraceView final : public IAgentView, public ICountListener {
     }
 
     QWidget* panel_ = nullptr;
+    QPointer<QWidget> page_;
     QDockWidget* dock_ = nullptr;
     Ui::TracePanel ui_;
     ITraceModule* module_ = nullptr;

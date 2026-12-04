@@ -17,6 +17,8 @@ public:
 
     QDockWidget* AddDock(const char* id, QWidget* content, AgentDockArea area);
     void RemoveDock(QDockWidget* dock);
+    bool SetCentralPage(const char* id, QWidget* content);
+    void RemoveCentralPage(QWidget* content);
 
 protected:
     void closeEvent(QCloseEvent* event) override;

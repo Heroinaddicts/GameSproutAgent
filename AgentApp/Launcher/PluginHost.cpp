@@ -105,6 +105,14 @@ QDockWidget* PluginHost::AddDock(const char* id, QWidget* content, AgentDockArea
     return window_ ? window_->AddDock(id, content, area) : nullptr;
 }
 
+bool PluginHost::SetCentralPage(const char* id, QWidget* content) {
+    return window_ && window_->SetCentralPage(id, content);
+}
+
+void PluginHost::RemoveCentralPage(QWidget* content) {
+    if (window_) window_->RemoveCentralPage(content);
+}
+
 void PluginHost::RemoveDock(QDockWidget* dock) {
     if (window_) window_->RemoveDock(dock);
 }

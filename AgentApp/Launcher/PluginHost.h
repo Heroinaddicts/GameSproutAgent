@@ -26,6 +26,8 @@ public:
     IAgentView* FindAgentView(const std::string& name) const override;
     QDockWidget* AddDock(const char* id, QWidget* content, AgentDockArea area) override;
     void RemoveDock(QDockWidget* dock) override;
+    bool SetCentralPage(const char* id, QWidget* content) override;
+    void RemoveCentralPage(QWidget* content) override;
 
 private:
     class NativeLibrary;

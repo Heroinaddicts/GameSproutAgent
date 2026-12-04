@@ -1,0 +1,44 @@
+#pragma once
+
+#include "Header.h"
+#include "ISessionModule.h"
+#include "ui_SessionUI.h"
+
+#include <QHash>
+#include <QStringList>
+
+class IProjectModule;
+
+class SessionUI final : public ISessionUI {
+public:
+    void Show() override;
+    void Hide() override;
+
+private:
+    bool Initialize(AgentApp::AgentViewApi* api) override;
+    bool Launch(AgentApp::AgentViewApi* api) override;
+    void Release(AgentApp::AgentViewApi* api) noexcept override;
+    void RefreshSelection();
+    void RefreshConversation(const AgentConversation& state);
+    void RememberUnsent(const QString& sessionId, const AgentConversation& state);
+    void RefreshUnsentList();
+    void RecoverUnsent();
+    void RenderMessages(const QList<AgentChatMessage>& messages);
+    void UpdateComposerActions();
+    void Send();
+    void Interrupt();
+
+    Ui::SessionUIPanel ui_;
+    IProjectModule* projects_ = nullptr;
+    ISessionModule* sessions_ = nullptr;
+    QWidget* panel_ = nullptr;
+    bool mounted_ = false;
+    bool canSend_ = false;
+    quint64 projectSubscription_ = 0;
+    quint64 sessionSubscription_ = 0;
+    QString displayedSession_;
+    QHash<QString, QString> drafts_;
+    QHash<QString, QStringList> unsent_;
+    QHash<QString, quint64> seenUnsentRevision_;
+    QList<AgentChatMessage> rendered_;
+};
