@@ -56,6 +56,7 @@ bool CodexAdapterModule::NativeRequest(const QString& method, const QJsonValue& 
                 !session->interrupting && (child == children_.cend() || (!child->stopping && child->task.spec.kind == "test")) &&
                 (offer.kind != "fileChange" || session->patchChanges.value(itemId) == changes);
             Write({{"id",id},{"result",offer.reply(decision == "accept" && !current ? QStringLiteral("cancel") : decision)}});
+            ResumeDelegation(sessionKey,turn);
         });
     const auto pending = nativePrompts_.find(key);
     if (pending != nativePrompts_.end()) pending->id = promptId;

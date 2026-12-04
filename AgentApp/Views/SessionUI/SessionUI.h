@@ -30,6 +30,7 @@ private:
     void ShowApprovalMode(AgentApprovalMode mode);
     void RefreshBudget();
     IContextBudgetModule* budgets_ = nullptr;
+    AgentContextRole displayedRole_ = AgentContextRole::ComponentLead;
     quint64 budgetSubscription_ = 0;
     void RefreshConversation(const AgentConversation& state);
     void RefreshTools();

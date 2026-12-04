@@ -13,6 +13,7 @@ public:
     bool Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel);
     QJsonObject ConfigFor(const QString& sessionId, const QString& role);
     void Forget(const QString& sessionId) { tokens_.remove(sessionId); }
+    void ForgetTurn(const QString& sessionId, const QString& turnId);
     void InvalidateSessions() { tokens_.clear(); pendingCommands_.clear(); }
 
 private:

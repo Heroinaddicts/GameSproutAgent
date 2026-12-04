@@ -2,6 +2,13 @@
 #include "AgentLauncherApi.h"
 #include <QString>
 
+enum class AgentContextRole { ProjectLead, ComponentLead, Reader, Tester, Guardian };
+
+inline AgentContextRole ChildContextRole(const QString& kind) {
+    return kind == "test" ? AgentContextRole::Tester : AgentContextRole::Reader;
+}
+inline QString GuardianContextId(const QString& agentId) { return "guardian/" + agentId; }
+
 struct ContextBudgetSnapshot {
     int targetTokens = 131072;
     int effectiveTokens = 131072;
@@ -18,10 +25,11 @@ public:
     using Ready = std::function<void(const QString& endpoint, const QString& error)>;
     virtual void EnsureEndpoint(Ready ready) = 0;
     virtual void SetDisconnectHandler(std::function<void(const QString&)> handler) = 0;
-    virtual bool Bind(const QString& sessionId, const QString& threadId, QString& error,
-                      const QString& reviewerModel = {}) = 0;
-    virtual ContextBudgetSnapshot Snapshot(const QString& sessionId) const = 0;
-    virtual bool SetTarget(const QString& sessionId, int tokens, QString& error) = 0;
+    // A primary agent keeps its session's stable ID. Each delegated agent uses its own task ID.
+    virtual bool Bind(const QString& agentId, AgentContextRole role, const QString& threadId,
+                      QString& error, const QString& reviewerModel = {}, const QString& projectId = {}) = 0;
+    virtual ContextBudgetSnapshot Snapshot(const QString& agentId, AgentContextRole role = AgentContextRole::ComponentLead) const = 0;
+    virtual bool SetTarget(const QString& agentId, int tokens, QString& error, AgentContextRole role = AgentContextRole::ComponentLead) = 0;
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
     virtual void Unsubscribe(quint64 token) = 0;
 };

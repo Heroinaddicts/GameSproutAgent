@@ -99,8 +99,9 @@ def check_stream_disconnect(endpoint, state, payload, reset):
 
 def exercise(endpoint, state, policy_path):
     def set_policy(small, **reviewer):
-        policy_path.write_bytes(encode({"sessions": {
-            "a": {"thread": "small", "target": small, **reviewer}, "b": {"thread": "large", "target": 131072}}}))
+        policy_path.write_bytes(encode({"version": 2, "agents": {
+            "a": {"thread": "small", "target": small, **reviewer}, "b": {"thread": "large", "target": 131072},
+            "guardian/a": {"target": 32768}}}))
 
     set_policy(8192)
     prompt = {"role": "user", "content": "Keep every word of this request."}
@@ -118,7 +119,10 @@ def exercise(endpoint, state, policy_path):
     assert request(endpoint, review, "review-thread", {**headers, "x-openai-subagent": "other"})[0] == 409
     assert request(endpoint, review, "review-thread", {})[0] == 409 and not state.forwarded
     assert request(endpoint, review, "review-thread", headers)[0] == 200
-    assert state.forwarded[-1]["model"] == "local" and count(review) + state.forwarded[-1]["max_output_tokens"] <= 8192
+    assert state.forwarded[-1]["model"] == "local" and state.forwarded[-1]["max_output_tokens"] == 4096
+    long_review = {**review, "input": [{"role": "user", "content": "approval evidence " * 800}]}
+    assert count(long_review) > 8192 and request(endpoint, long_review, "review-thread", headers)[0] == 200
+    assert request(endpoint, {**base, "input": long_review["input"]})[0] == 400
     set_policy(8192)
     assert request(endpoint, {**base, "max_output_tokens": 13})[0] == 200
     assert state.forwarded[-1]["max_output_tokens"] == 13 and state.counted[-1]["input"] == [prompt]
@@ -133,6 +137,13 @@ def exercise(endpoint, state, policy_path):
     assert len(text) < len(tool_output) and text.startswith("prefix ") and text.endswith(" suffix")
     assert count(shortened) + shortened["max_output_tokens"] + 8 <= 8192
     assert state.counted[-1]["input"] == shortened["input"]
+    recent = [{"type": "function_call_output", "call_id": "recent-" + str(i), "output": "exact result " * 150}
+              for i in range(2)]
+    history = [prompt, call, result]
+    for output in recent:
+        history.extend([{**call, "call_id": output["call_id"]}, output])
+    assert request(endpoint, {**base, "input": history})[0] == 200
+    assert state.forwarded[-1]["input"][-4:] == history[-4:]
     assert request(endpoint, followup, "large")[0] == 200
     assert state.forwarded[-1]["input"] == followup["input"] and count(followup) + state.forwarded[-1]["max_output_tokens"] <= 131072
 
@@ -154,12 +165,18 @@ def main():
         backend.counted, backend.forwarded, backend.upstream_cancelled = [], [], threading.Event()
         threading.Thread(target=backend.serve_forever, daemon=True).start()
         policy_path = Path(tmp) / "policy.json"
-        policy_path.write_text('{"sessions":{}}')
+        policy_path.write_text('{"version":2,"agents":{}}')
         proc = subprocess.Popen([sys.executable, "-u", str(relay), str(policy_path)], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, env={**os.environ, "AGENTAPP_QWEN_BASE_URL": f"http://127.0.0.1:{backend.server_port}/v1"})
         try:
             ready = json.loads(proc.stdout.readline())
             assert ready["kind"] == "ready"
+            receipts = []
+            def collect_receipts():
+                for line in proc.stdout:
+                    receipts.append(json.loads(line))
+            reader = threading.Thread(target=collect_receipts, daemon=True)
+            reader.start()
             exercise(urlsplit(ready["endpoint"]), backend, policy_path)
         finally:
             proc.stdin.close()
@@ -170,6 +187,14 @@ def main():
                     proc.kill()
                     proc.wait()
                 backend.shutdown()
+        reader.join(timeout=3)
+        assert not reader.is_alive()
+        guardian_checks = [r for r in receipts if r.get("agent") == "guardian/a" and r.get("kind") == "checked"]
+        guardian_usage = [r for r in receipts if r.get("agent") == "guardian/a" and r.get("kind") == "usage"]
+        assert len(guardian_checks) == len(guardian_usage) == 2
+        assert all(r["effective"] == 32768 for r in guardian_checks)
+        assert {r["requestId"] for r in guardian_checks} == {r["requestId"] for r in guardian_usage}
+        assert any(r.get("agent") == "a" and r.get("effective") == 8192 and r.get("rejected") for r in receipts)
 
 
 if __name__ == "__main__":

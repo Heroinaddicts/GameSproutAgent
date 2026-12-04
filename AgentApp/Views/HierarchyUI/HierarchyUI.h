@@ -1,12 +1,12 @@
 #pragma once
 
 #include "Header.h"
+#include "ISessionModule.h"
 #include "ui_HierarchyUI.h"
 #include "ui_SessionAssignment.h"
 #include <QHash>
 
 class IProjectModule;
-class ISessionModule;
 class IToolRunModule;
 class IApprovalModule;
 class IAgentTaskModule;
@@ -29,7 +29,7 @@ private:
     void RefreshActivity(const QString& id);
     void RefreshCollaborations();
     void RefreshAgents(QTreeWidgetItem* session, const QString& id);
-    void RefreshToolActivity(QTreeWidgetItem* item, const QString& id);
+    void RefreshToolActivity(QTreeWidgetItem* item, const QString& id, const AgentConversation& chat);
     void ActivityChanged(const QString& id);
     void EditAssignment(const QString& sessionId);
     QString BrowseDirectory(const QString& initial) const;
@@ -43,6 +43,7 @@ private:
     QDialog* assignmentDialog_ = nullptr;
     QString assignmentId_, projectPath_;
     QHash<QString, QTreeWidgetItem*> sessionRows_;
+    QHash<QString, QList<AgentCollaborationWork>> workBySession_;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;

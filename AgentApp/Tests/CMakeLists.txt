@@ -54,6 +54,14 @@ add_test(NAME Agent.Commands.ApprovalState COMMAND "${CMAKE_COMMAND}" "-Dagent=$
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApprovalState.cmake")
 set_tests_properties(Agent.Commands.ApprovalState PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
 
+add_fixture(AgentBudgetView AgentBudgetView.cpp agent-budget-driver ZAgentBudgetView)
+target_link_libraries(AgentBudgetView PRIVATE Qt6::Widgets)
+set_property(TARGET AgentBudgetView PROPERTY FOLDER "View/Tests")
+add_test(NAME Agent.Context.AgentBudgets COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    "-Ddriver=$<TARGET_FILE:AgentBudgetView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/agent-budgets/$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAgentBudgets.cmake")
+set_tests_properties(Agent.Context.AgentBudgets PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
+
 add_fixture(AgentApprovalModeView ApprovalModeView.cpp approval-mode-driver ZApprovalModeView)
 target_link_libraries(AgentApprovalModeView PRIVATE Qt6::Widgets)
 set_property(TARGET AgentApprovalModeView PROPERTY FOLDER "View/Tests")
@@ -108,9 +116,36 @@ function(add_collaboration_fixture target source test_name script)
 endfunction()
 
 add_collaboration_fixture(AgentChangeSetView ChangeSetView.cpp Agent.Changes.Snapshots CheckChangeSets.cmake)
+add_collaboration_fixture(AgentExecutionRecoveryView ExecutionRecoveryView.cpp Agent.Execution.ProjectRecovery CheckExecutionRecovery.cmake)
 add_collaboration_fixture(AgentCollaborationStateView CollaborationStateView.cpp Agent.Collaboration.State CheckCollaborationState.cmake)
 add_collaboration_fixture(AgentCollaborationViewTest CollaborationViewTest.cpp Agent.Desktop.Collaboration CheckCollaborationUI.cmake)
 set_tests_properties(Agent.Desktop.Collaboration PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}")
+add_fixture(AgentDispatchAdapter DispatchAdapter.cpp dispatch-adapter CodexAdapterModule)
+add_fixture(AgentAutomaticDispatchView AutomaticDispatchView.cpp dispatch-driver ZAutomaticDispatchView)
+target_link_libraries(AgentDispatchAdapter PRIVATE Qt6::Core)
+target_link_libraries(AgentAutomaticDispatchView PRIVATE Qt6::Widgets)
+set_property(TARGET AgentDispatchAdapter PROPERTY FOLDER "Module/Tests")
+set_property(TARGET AgentAutomaticDispatchView PROPERTY FOLDER "View/Tests")
+if(MSVC)
+    target_compile_options(AgentAutomaticDispatchView PRIVATE /utf-8)
+endif()
+add_test(NAME Agent.Collaboration.AutomaticDispatch COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:AgentAutomaticDispatchView>"
+    "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/dispatch/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
+set_tests_properties(Agent.Collaboration.AutomaticDispatch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
+foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode)
+    set(driver Agent${scenario}View)
+    add_fixture(${driver} ${scenario}View.cpp ${scenario}-driver Z${scenario}View)
+    target_link_libraries(${driver} PRIVATE Qt6::Widgets)
+    set_property(TARGET ${driver} PROPERTY FOLDER "View/Tests")
+    if(MSVC)
+        target_compile_options(${driver} PRIVATE /utf-8)
+    endif()
+    add_test(NAME Agent.Collaboration.${scenario} COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+        "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:${driver}>" "-Dscenario=${scenario}"
+        "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/${scenario}/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
+    set_tests_properties(Agent.Collaboration.${scenario} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
+endforeach()
 add_collaboration_fixture(AgentProjectSessionView ProjectSessionView.cpp Agent.Desktop.ProjectSessions CheckProjectSessions.cmake)
 set_tests_properties(Agent.Desktop.ProjectSessions PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa};AGENT_ASSIGN_LIVE=0")
 
@@ -123,6 +158,15 @@ endif()
 set_target_properties(AgentTaskReceiptTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 add_test(NAME Agent.Tasks.Receipt COMMAND AgentTaskReceiptTests)
 
+add_executable(AgentDispatchToolScopeTests DispatchToolScopeTests.cpp)
+target_include_directories(AgentDispatchToolScopeTests PRIVATE ../Modules/CodexAdapterModule)
+target_link_libraries(AgentDispatchToolScopeTests PRIVATE AgentApp::LauncherApi Qt6::Core)
+if(MSVC)
+    target_compile_options(AgentDispatchToolScopeTests PRIVATE /utf-8)
+endif()
+set_target_properties(AgentDispatchToolScopeTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+add_test(NAME Agent.Collaboration.DispatchToolScope COMMAND AgentDispatchToolScopeTests)
+
 find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     set(relay_test_python "${Python3_EXECUTABLE}")
@@ -134,15 +178,49 @@ elseif(WIN32)
     endif()
 endif()
 if(relay_test_python)
+    add_executable(AgentExecutionProtocolHost ExecutionProtocolHost.cpp)
+    set_target_properties(AgentExecutionProtocolHost PROPERTIES FOLDER "Module/Tests")
+    add_fixture(AgentProjectExecutionProtocolView ProjectExecutionProtocolView.cpp execution-protocol-driver ZProjectExecutionProtocolView)
+    target_link_libraries(AgentProjectExecutionProtocolView PRIVATE Qt6::Widgets)
+    set_property(TARGET AgentProjectExecutionProtocolView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectExecutionProtocol.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
+    set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Execution.NativeReview COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectExecutionProtocol.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/native-review/$<CONFIG>")
+    set_tests_properties(Agent.Execution.NativeReview PROPERTIES ENVIRONMENT "AGENT_PROTOCOL_CASE=native-review" TIMEOUT 120)
     add_test(NAME Agent.Context.BudgetRelay COMMAND ${relay_test_python}
         "${CMAKE_CURRENT_SOURCE_DIR}/BudgetRelayTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
     set_tests_properties(Agent.Context.BudgetRelay PROPERTIES TIMEOUT 45)
+    add_test(NAME Agent.Context.LocalAdmission COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/LocalAdmissionTests.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
+    set_tests_properties(Agent.Context.LocalAdmission PROPERTIES TIMEOUT 30)
 endif()
 
 # Opt in on a machine with a running local Qwen service and a Codex app-server executable.
 option(AGENTAPP_TEST_LIVE_QWEN "Enable the two-process live Qwen desktop acceptance test" OFF)
 if(AGENTAPP_TEST_LIVE_QWEN)
+    add_fixture(AgentLiveParcelLabView LiveParcelLabView.cpp parcel-lab-driver ZLiveParcelLabView)
+    target_link_libraries(AgentLiveParcelLabView PRIVATE Qt6::Widgets)
+    set_property(TARGET AgentLiveParcelLabView PROPERTY FOLDER "View/Tests")
+    if(MSVC)
+        target_compile_options(AgentLiveParcelLabView PRIVATE /utf-8)
+    endif()
+    if(relay_test_python)
+        foreach(mode IN ITEMS serial parallel)
+            add_test(NAME Agent.Desktop.LiveCollaboration.${mode} COMMAND ${relay_test_python}
+                "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCollaboration.py" "$<TARGET_FILE:AgentApp>"
+                "$<TARGET_FILE:AgentLiveParcelLabView>" "${CMAKE_CURRENT_BINARY_DIR}/collaboration-lab/$<CONFIG>" ${mode})
+            set_tests_properties(Agent.Desktop.LiveCollaboration.${mode} PROPERTIES
+                LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 1900)
+        endforeach()
+    endif()
     add_test(NAME Agent.Desktop.LiveProjectSessions COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
         "-Ddriver=$<TARGET_FILE:AgentProjectSessionView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/project-sessions-live/$<CONFIG>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectSessions.cmake")

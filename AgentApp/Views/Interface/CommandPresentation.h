@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QFileInfo>
+#include <QRegularExpression>
 
 namespace CommandPresentation {
 inline QString status(const QString& value) {
@@ -50,20 +51,46 @@ inline QString status(const ProjectCommandRecord& r) {
     return status(r.status);
 }
 
-inline QString activity(const QList<ProjectCommandRecord>& records) {
-    QString running;
+inline const ProjectCommandRecord* activeRecord(const QList<ProjectCommandRecord>& records) {
+    const ProjectCommandRecord* running = nullptr;
     for (auto it = records.crbegin(); it != records.crend(); ++it) {
-        const auto name = it->native ? it->command.join(' ').simplified().left(70) : QFileInfo(it->command.value(0)).fileName();
-        const auto label = status(*it) + QStringLiteral(" · ") + name;
-        if (it->status == "pending") return label;
+        if (it->status == "pending") return &*it;
         if (it->kind == "autoReview") {
-            if (running.isEmpty() && it->status == "inProgress") running = label;
+            if (!running && it->status == "inProgress") running = &*it;
             continue;
         }
-        if (running.isEmpty() && (it->status == "running" || it->status == "stopping" ||
-                                  it->status == "queued" || it->status == "approved")) running = label;
+        if (!running && (it->status == "running" || it->status == "stopping" ||
+                         it->status == "queued" || it->status == "approved")) running = &*it;
     }
     return running;
+}
+
+inline QString activity(const QList<ProjectCommandRecord>& records) {
+    const auto* record = activeRecord(records);
+    if (!record) return {};
+    const auto name = record->native ? record->command.join(' ').simplified().left(70)
+                                     : QFileInfo(record->command.value(0)).fileName();
+    return status(*record) + QStringLiteral(" · ") + name;
+}
+
+inline QString treeCommand(const ProjectCommandRecord& record) {
+    QString command = record.command.join(' ').trimmed();
+    // Only remove the launcher and recognized switches. Never tokenize the script or
+    // use this shortened text for approval, execution, or the command's stored record.
+    if (record.native && record.kind == "command" && record.command.size() == 1) {
+        static const QRegularExpression wrapper(QStringLiteral(
+            R"rx(\A(?:"([^"\r\n]+)"|([^\s"';&|<>`$()]+))[ \t]+)rx"
+            R"rx((?:(?:-NoLogo|-NoProfile|-NonInteractive)[ \t]+)*-(?:Command|c)[ \t]+)rx"),
+            QRegularExpression::CaseInsensitiveOption);
+        const auto match = wrapper.match(command);
+        if (match.hasMatch()) {
+            auto executable = match.captured(1).isEmpty() ? match.captured(2) : match.captured(1);
+            auto name = QFileInfo(executable.replace('\\', '/')).fileName().toLower();
+            if (name.endsWith(".exe")) name.chop(4);
+            if (name == "pwsh" || name == "powershell") command = command.mid(match.capturedEnd());
+        }
+    }
+    return command.simplified();
 }
 
 inline QString sessionTitle(IProjectModule* projects, ISessionModule* sessions, const QString& sessionId) {

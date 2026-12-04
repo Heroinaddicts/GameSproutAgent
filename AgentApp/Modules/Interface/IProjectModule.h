@@ -4,6 +4,8 @@
 #include <QList>
 #include <QString>
 
+enum class ProjectCollaborationMode { Serial, Parallel };
+
 struct AgentProject {
     QString id;
     QString name;
@@ -20,4 +22,6 @@ public:
     virtual bool SelectProject(const QString& projectId, QString& error) = 0;
     virtual quint64 Subscribe(std::function<void()> listener) = 0;
     virtual void Unsubscribe(quint64 subscription) = 0;
+    virtual ProjectCollaborationMode CollaborationMode(const QString& projectId) const = 0;
+    virtual bool SetCollaborationMode(const QString& projectId, ProjectCollaborationMode mode, QString& error) = 0;
 };

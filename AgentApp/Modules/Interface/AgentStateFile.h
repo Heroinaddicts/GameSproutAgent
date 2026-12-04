@@ -8,7 +8,7 @@
 
 // Atomic, versioned local metadata. Transcript contents are owned by Codex.
 namespace AgentApp::StateFile {
-inline bool Load(const QString& path, QJsonObject& data, QString& error) {
+inline bool Load(const QString& path, QJsonObject& data, QString& error, int maxVersion = 1) {
     QFile file(path);
     if (!QFileInfo::exists(path)) return true;
     if (!file.open(QIODevice::ReadOnly)) {
@@ -17,8 +17,9 @@ inline bool Load(const QString& path, QJsonObject& data, QString& error) {
     }
     QJsonParseError parseError;
     const auto document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    const int version = document.object().value("version").toInt();
     if (file.error() != QFileDevice::NoError || parseError.error != QJsonParseError::NoError ||
-        !document.isObject() || document.object().value("version").toInt() != 1) {
+        !document.isObject() || version < 1 || version > maxVersion) {
         error = QStringLiteral("无法读取本地项目数据或版本不兼容：%1").arg(path);
         return false;
     }
@@ -26,8 +27,8 @@ inline bool Load(const QString& path, QJsonObject& data, QString& error) {
     return true;
 }
 
-inline bool Save(const QString& path, QJsonObject data, QString& error) {
-    data.insert("version", 1);
+inline bool Save(const QString& path, QJsonObject data, QString& error, int version = 1) {
+    data.insert("version", version);
     QSaveFile file(path);
     if (file.open(QIODevice::WriteOnly)) {
         const auto bytes = QJsonDocument(data).toJson(QJsonDocument::Indented);

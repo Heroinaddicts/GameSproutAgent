@@ -6,11 +6,12 @@
 namespace AgentPresentation {
 
 inline bool active(const QString& status) {
-    return status == "starting" || status == "running" || status == "waiting_approval" || status == "stopping";
+    return status == "queued" || status == "starting" || status == "running" || status == "waiting_approval" || status == "stopping";
 }
 
 inline QString state(const QString& status) {
     if (status.isEmpty()) return QStringLiteral("待启动");
+    if (status == "queued") return QStringLiteral("排队");
     if (status == "starting") return QStringLiteral("正在启动");
     if (status == "running") return QStringLiteral("进行中");
     if (status == "waiting_approval") return QStringLiteral("等待审批");
@@ -29,8 +30,18 @@ inline QString currentGoal(const AgentConversation& conversation) {
     return {};
 }
 
+inline QString executionWait(const QString& phase) {
+    if (phase == "queued") return QStringLiteral("已排队，等待项目执行位置");
+    if (phase == "yielded") return QStringLiteral("等待子 Agent 返回");
+    if (phase == "reacquiring") return QStringLiteral("子任务已返回，排队继续");
+    if (phase == "recovering") return QStringLiteral("正在核对原回合状态");
+    return {};
+}
+
 inline QString mainState(const AgentConversation& chat, const QList<AgentTaskRecord>& tasks, const QList<AgentRunRecord>& runs) {
     if (!chat.error.isEmpty()) return QStringLiteral("有错误");
+    const auto waiting = executionWait(chat.executionPhase);
+    if (!waiting.isEmpty()) return waiting;
     if (chat.busy) {
         int count = 0;
         for (const auto& run : runs) if (active(run.status)) {
@@ -40,6 +51,7 @@ inline QString mainState(const AgentConversation& chat, const QList<AgentTaskRec
         if (count) return QStringLiteral("等待 %1 个子任务").arg(count);
         return chat.canInterrupt ? QStringLiteral("处理本轮请求") : QStringLiteral("正在连接");
     }
+    if (chat.queueCancelled) return QStringLiteral("已取消排队");
     if (chat.interrupted) return QStringLiteral("已停止");
     return chat.lastTurnId.isEmpty() ? QStringLiteral("待命") : QStringLiteral("本轮已结束");
 }

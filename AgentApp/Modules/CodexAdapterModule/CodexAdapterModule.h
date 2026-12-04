@@ -7,8 +7,10 @@
 #include "IAgentTaskModule.h"
 #include "IAgentRunModule.h"
 #include "ICollaborationModule.h"
+#include "DispatchToolScope.h"
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
+#include "IProjectExecutionModule.h"
 #include "ISessionModule.h"
 
 #include <QHash>
@@ -25,6 +27,7 @@ public:
     void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots) override;
     void Interrupt(const QString& sessionId) override;
     void InterruptTask(const QString& sessionId, const QString& taskId) override;
+    bool UsesProjectExecution() const override { return true; }
 
 private:
     struct Session {
@@ -35,9 +38,11 @@ private:
         QString turnId;
         QHash<QString, QString> streaming;
         QHash<QString, QJsonArray> patchChanges;
+        DispatchToolScope dispatch;
         bool opening = true;
         bool startingTurn = false;
         bool interrupting = false;
+        bool queued = false;
     };
     using Reply = std::function<void(const QJsonObject&, const QString&)>;
     struct Child {
@@ -49,12 +54,18 @@ private:
         bool stopping = false;
         QString turnId;
         int receiptLimit = 2048;
+        bool launched = false;
     };
     struct Batch {
         ProjectToolCall parent;
         QList<IToolRunModule::Completion> replies;
         QList<QJsonObject> results;
         qsizetype remaining;
+    };
+    struct DelegatingTurn {
+        QList<std::function<void()>> replies;
+        bool yielded = false;
+        bool resuming = false;
     };
 
     bool Initialize(AgentApp::AgentModuleApi*) override;
@@ -67,6 +78,9 @@ private:
     void Write(const QJsonObject& object);
     void Request(const QString& method, const QJsonObject& params, Reply callback);
     void OpenThread(const QString& sessionId);
+    QString ExecutionOwner(const QString& actor) const;
+    void RecoverExecution(const ProjectExecutionWork& work);
+    AgentContextRole ContextRole(const QString& agentId) const;
     void StartTurn(const QString& sessionId, const QString& text);
     void CloseReviewerRoute(const QString& sessionId, const Session& session);
     void ApplyTurnPolicy(const QString& sessionId, const QString& text, AgentApprovalMode mode);
@@ -74,9 +88,19 @@ private:
     void ContinuePolicyChange(const QString& sessionId);
     void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done);
     void Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done);
+    void BindDispatch(const QString& owner, const QString& turnId);
     AgentSession ProductSession(const QString& sessionId) const;
     QJsonObject SessionContext(const QString& ownerId, bool includeInbox) const;
     void Delegate(const ProjectToolCall& parent, IToolRunModule::Completion done);
+    void StartChild(const QString& taskId);
+    void ResumeDelegation(const QString& owner, const QString& turn);
+    void WithParentPermit(const QString& owner, const QString& turn, std::function<void()> ready);
+    bool HasChildBatch(const QString& owner, const QString& turn) const;
+    bool CanYieldParent(const QString& owner, const QString& turn) const;
+    bool HasNativeApproval(const QString& actor, const QString& thread, const QString& turn) const;
+    void DisconnectChildren(const QString& cause);
+    void CancelDetachedChild(const AgentRunRecord& run, const QString& cause);
+    void CancelDetachedChildren(const QString& owner, const QString& thread, const QSet<QString>& ended);
     void ChildEvent(const CodexChatEvent& event);
     void ChildActivity(const QString& taskId, const QString& status, const QString& activity);
     void EndChild(const QString& taskId, QString status, QString result);
@@ -106,8 +130,11 @@ private:
     ICollaborationModule* collaboration_ = nullptr;
     IChangeSetModule* changes_ = nullptr;
     IProjectModule* projects_ = nullptr;
+    IProjectExecutionModule* execution_ = nullptr;
+    QHash<QString,int> recoveringThreads_;
     ISessionModule* productSessions_ = nullptr;
     QHash<QString, Child> children_;
+    QHash<QPair<QString,QString>,DelegatingTurn> delegating_;
     QHash<QByteArray, Batch> batches_;
     struct NativeCapture { NativeCommandItem item; QString output; bool terminated = false; };
     struct NativePrompt { QString thread, turn, id; };

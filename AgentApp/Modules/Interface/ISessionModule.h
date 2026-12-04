@@ -23,6 +23,16 @@ struct AgentChatMessage {
     QString text;
 };
 
+struct AgentCollaborationWork {
+    qint64 number = 0;
+    int revision = 0;
+    QString kind, phase, turnId, detail; // execute/review; queued/starting/running/blocked
+    bool operator==(const AgentCollaborationWork& other) const {
+        return number == other.number && revision == other.revision && kind == other.kind &&
+               phase == other.phase && turnId == other.turnId && detail == other.detail;
+    }
+};
+
 struct AgentConversation {
     QList<AgentChatMessage> messages;
     bool busy = false;
@@ -32,6 +42,9 @@ struct AgentConversation {
     quint64 unsentRevision = 0;
     QString lastTurnId;
     bool interrupted = false;
+    QString executionPhase; // Project-wide scheduling phase for this session's primary agent.
+    QString waitingGoal;    // Locally submitted input while the turn is waiting for admission.
+    bool queueCancelled = false;
 };
 
 class ISessionModule : public AgentApp::IAgentModule {
@@ -50,9 +63,15 @@ public:
     virtual bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) = 0;
     virtual bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) = 0;
     virtual AgentConversation Conversation(const QString& sessionId) const = 0;
+    virtual QList<AgentCollaborationWork> CollaborationWork(const QString& sessionId) const = 0;
     virtual bool Send(const QString& sessionId, const QString& text, QString& error) = 0;
     virtual bool Interrupt(const QString& sessionId, QString& error) = 0;
     // Empty ID indicates a list/selection change. All callbacks run on the GUI thread.
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
     virtual void Unsubscribe(quint64 subscription) = 0;
+    // Authenticated dispatch identity, including the tail of a turn whose request
+    // already moved to the next participant. An unrelated/manual turn returns number 0.
+    virtual AgentCollaborationWork CollaborationTurn(const QString& sessionId, const QString& turnId) const = 0;
+    // Persist the exact automatic job's submission intent before the adapter sends turn/start.
+    virtual bool RecordProjectTurnSubmission(const QString& sessionId, const QString& text) = 0;
 };

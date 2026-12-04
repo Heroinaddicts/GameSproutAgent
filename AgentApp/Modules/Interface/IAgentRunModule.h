@@ -7,6 +7,9 @@ struct AgentRunRecord {
     QString status, activity, result;
     qint64 startedMs = 0, updatedMs = 0;
     QJsonObject receipt;
+    bool AwaitingLaunch() const {
+        return status == "queued" && threadId.isEmpty() && turnId.isEmpty() && receipt.isEmpty();
+    }
 };
 
 class IAgentRunModule : public AgentApp::IAgentModule {

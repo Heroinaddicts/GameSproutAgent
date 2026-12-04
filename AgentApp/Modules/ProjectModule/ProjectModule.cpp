@@ -39,6 +39,10 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
         AgentProject project{row.value("id").toString(), row.value("name").toString(), row.value("path").toString()};
         if (project.id.isEmpty() || project.name.isEmpty() || !QDir::isAbsolutePath(project.path) || ids.contains(project.id))
             return false;
+        const auto mode = row.value("collaborationMode");
+        if (mode == "parallel") parallelProjects_.insert(project.id);
+        else if (!mode.isUndefined() && mode != "serial")
+            qWarning().noquote() << "Unknown project collaboration mode; using serial for" << project.name;
         ids.insert(project.id);
         projects_.append(project);
     }
@@ -89,8 +93,37 @@ bool ProjectModule::SelectProject(const QString& id, QString& error) {
 bool ProjectModule::Save(QString& error) const {
     QJsonArray rows;
     for (const auto& project : projects_)
-        rows.append(QJsonObject{{"id", project.id}, {"name", project.name}, {"path", project.path}});
+        rows.append(QJsonObject{{"id", project.id}, {"name", project.name}, {"path", project.path},
+                                {"collaborationMode",parallelProjects_.contains(project.id) ? "parallel" : "serial"}});
     return AgentApp::StateFile::Save(statePath_, {{"activeProject", activeId_}, {"projects", rows}}, error);
+}
+
+ProjectCollaborationMode ProjectModule::CollaborationMode(const QString& id) const {
+    return parallelProjects_.contains(id) ? ProjectCollaborationMode::Parallel : ProjectCollaborationMode::Serial;
+}
+
+bool ProjectModule::SetCollaborationMode(const QString& id, ProjectCollaborationMode mode, QString& error) {
+    error.clear();
+    if (mode != ProjectCollaborationMode::Serial && mode != ProjectCollaborationMode::Parallel) {
+        error = QStringLiteral("无效的项目协作方式");
+        return false;
+    }
+    for (const auto& project : projects_) {
+        if (project.id != id) continue;
+        if (CollaborationMode(id) == mode) return true;
+        const bool parallel = mode == ProjectCollaborationMode::Parallel;
+        if (parallel) parallelProjects_.insert(id);
+        else parallelProjects_.remove(id);
+        if (!Save(error)) {
+            if (parallel) parallelProjects_.remove(id);
+            else parallelProjects_.insert(id);
+            return false;
+        }
+        Notify();
+        return true;
+    }
+    error = QStringLiteral("未找到指定项目");
+    return false;
 }
 
 quint64 ProjectModule::Subscribe(std::function<void()> listener) {
@@ -110,6 +143,7 @@ void ProjectModule::Notify() {
 void ProjectModule::Release(AgentApp::AgentModuleApi*) noexcept {
     listeners_.clear();
     projects_.clear();
+    parallelProjects_.clear();
     activeId_.clear();
     lock_.reset();
 }

@@ -9,7 +9,7 @@
 
 namespace {
 bool active(const QString& status) {
-    return status == "starting" || status == "running" || status == "waiting_approval" || status == "stopping";
+    return status == "queued" || status == "starting" || status == "running" || status == "waiting_approval" || status == "stopping";
 }
 
 bool terminal(const QString& status) {
@@ -22,8 +22,8 @@ AgentRunRecord newRun(const AgentTaskRecord& task) {
     r.taskId = task.id;
     r.sessionId = task.sessionId;
     r.parentThreadId = task.parentThreadId;
-    r.status = "starting";
-    r.activity = QStringLiteral("正在创建子 Agent");
+    r.status = "queued";
+    r.activity = QStringLiteral("等待项目调度");
     r.startedMs = QDateTime::currentMSecsSinceEpoch();
     return r;
 }
@@ -71,7 +71,8 @@ bool AgentRunModule::Load() {
                 }
                 if (!r.threadId.isEmpty()) threads.insert(r.threadId);
             }
-            if (terminal(r.status)) {
+            // A saved queue record predates the durable starting marker and thread/start.
+            if (terminal(r.status) || (!obj.isEmpty() && r.AwaitingLaunch())) {
                 records_.insert(r.id, r);
                 continue;
             }
@@ -119,7 +120,9 @@ bool AgentRunModule::Update(const QString& id, const QString& thread, const QStr
                             const QString& status, const QString& activity, QString& error) {
     auto it = records_.constFind(id);
     if (it == records_.cend() || !active(it->status) || !active(status) ||
-        (status == "starting" && it->status != "starting") || (it->status == "stopping" && status != "stopping")) {
+        (status == "queued" && (!it->AwaitingLaunch() || !thread.isEmpty() || !turn.isEmpty())) ||
+        (status == "starting" && it->status != "starting" && it->status != "queued") ||
+        (it->status == "stopping" && status != "stopping")) {
         error = QStringLiteral("子 Agent 执行已结束或状态过期。");
         return false;
     }

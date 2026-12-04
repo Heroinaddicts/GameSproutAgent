@@ -1,0 +1,124 @@
+#include "DispatchFixtureAdapter.h"
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QSet>
+#include <stdexcept>
+
+namespace {
+class DispatchAdapter final : public DispatchFixtureAdapter {
+    QJsonObject threads_;
+    QSet<QString> failResume_;
+    QHash<QString,int> resumes_;
+    Listener listener_;
+    const QString path_ = qEnvironmentVariable("AGENTAPP_DATA_DIR") + "/fixture-rollouts.json";
+
+    bool Initialize(AgentApp::AgentModuleApi*) override {
+        QFile file(path_);
+        if (!file.exists()) return true;
+        if (!file.open(QIODevice::ReadOnly)) return false;
+        const auto data = QJsonDocument::fromJson(file.readAll());
+        threads_ = data.object();
+        return data.isObject();
+    }
+    bool Launch(AgentApp::AgentModuleApi*) override { return true; }
+    void Release(AgentApp::AgentModuleApi*) override { listener_ = {}; }
+    void SetListener(Listener listener) override { listener_ = std::move(listener); }
+    QJsonArray Turns(const QString& session) const override { return threads_.value(session).toArray(); }
+    void FailNextResume(const QString& session) override { failResume_.insert(session); }
+    int ResumeCount(const QString& session) const override { return resumes_.value(session); }
+    void DisconnectActive(const QString& session) override {
+        const auto turns = Turns(session);
+        if (turns.isEmpty() || turns.last().toObject().contains("answer")) throw std::runtime_error("Expected active turn");
+        CodexChatEvent event{CodexChatEvent::Failure,session,"thread-" + session,turns.last().toObject()["id"].toString()};
+        event.needsReopen = true;
+        event.lastTurnStatus = "disconnected";
+        event.text = "Fixture lost app-server transport";
+        listener_(event);
+    }
+    void Save(const QString& session, const QJsonArray& turns) {
+        threads_[session] = turns;
+        QSaveFile file(path_);
+        const auto bytes = QJsonDocument(threads_).toJson();
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+            throw std::runtime_error("Cannot persist fixture rollout");
+    }
+    void Open(const QString& session, const QStringList&, const QString& savedThread, AgentApprovalMode) override {
+        if (!savedThread.isEmpty()) {
+            ++resumes_[session];
+            if (failResume_.remove(session)) {
+                CodexChatEvent failure{CodexChatEvent::Failure,session,savedThread};
+                failure.text = QStringLiteral("Fixture temporarily refused thread/resume");
+                failure.needsReopen = true;
+                listener_(failure);
+                return;
+            }
+        }
+        const auto pass = qEnvironmentVariable("AGENT_DISPATCH_PASS");
+        auto persisted = Turns(session);
+        if ((pass == "after-close" || pass == "after-review-close") && !persisted.isEmpty()) {
+            auto last = persisted.last().toObject();
+            if (!last.contains("answer") && last["prompt"].toString().startsWith(QStringLiteral("【项目协作 #4 ·"))) {
+                // Simulate the native server stopping this turn after the preceding desktop exited.
+                last["status"] = "interrupted";
+                last["answer"] = "Server closed with previous desktop";
+                persisted.replace(persisted.size() - 1, last);
+                Save(session, persisted);
+            }
+        }
+        CodexChatEvent event{CodexChatEvent::Snapshot, session, "thread-" + session};
+        if (!savedThread.isEmpty() && savedThread != event.threadId) throw std::runtime_error("Wrong thread on resume");
+        for (const auto value : Turns(session)) {
+            const auto turn = value.toObject();
+            const auto id = turn["id"].toString();
+            event.history.append({id + "-input", "user", turn["prompt"].toString()});
+            const auto answer = turn["answer"].toString();
+            if (!answer.isEmpty()) event.history.append({id + "-output", "assistant", answer});
+            event.lastTurnId = id;
+            event.lastTurnStatus = turn["status"].toString(answer.isEmpty() ? "inProgress" : "completed");
+            if (!answer.isEmpty()) {
+                CodexChatEvent terminal{CodexChatEvent::RestoredTurnResult, session, event.threadId, id};
+                terminal.lastTurnStatus = event.lastTurnStatus;
+                listener_(terminal);
+            }
+            event.turnId = answer.isEmpty() ? id : QString{};
+        }
+        listener_(event);
+    }
+    void Send(const QString& session, const QString& text, AgentApprovalMode mode, const QStringList& roots) override {
+        auto turns = Turns(session);
+        if (!turns.isEmpty() && !turns.last().toObject().contains("answer"))
+            throw std::runtime_error("Overlapping starts on the same session");
+        const auto id = session + "-" + QString::number(turns.size() + 1);
+        turns.append(QJsonObject{{"id", id}, {"prompt", text}, {"roots", QJsonArray::fromStringList(roots)},
+                                 {"approval", static_cast<int>(mode)}});
+        Save(session, turns);
+        const auto thread = "thread-" + session;
+        listener_({CodexChatEvent::TurnStarted, session, thread, id});
+        listener_({CodexChatEvent::UserMessage, session, thread, id, id + "-input", text});
+    }
+    void Complete(const QString& session, const QString& summary) override {
+        Finish(session, summary, "completed");
+    }
+    void ConfirmInterrupted(const QString& session) override {
+        Finish(session, "Fixture reported interruption", "interrupted");
+    }
+    void Finish(const QString& session, const QString& summary, const QString& status) {
+        auto turns = Turns(session);
+        if (turns.isEmpty() || turns.last().toObject().contains("answer") || summary.isEmpty())
+            throw std::runtime_error("Cannot complete inactive turn");
+        auto turn = turns.last().toObject();
+        turn["answer"] = summary;
+        turn["status"] = status;
+        turns.replace(turns.size() - 1, turn);
+        Save(session, turns);
+        const auto id = turn["id"].toString(), thread = "thread-" + session;
+        listener_({CodexChatEvent::AssistantMessage, session, thread, id, id + "-output", summary});
+        listener_({CodexChatEvent::TurnFinished, session, thread, id, {}, status});
+    }
+    void Interrupt(const QString&) override {}
+    void InterruptTask(const QString&, const QString&) override {}
+};
+}
+AgentModuleInstance(DispatchAdapter)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ICollaborationModule.h"
+#include "ISessionModule.h"
 
 namespace CollaborationPresentation {
 inline QString state(const QString& status) {
@@ -20,6 +21,7 @@ inline QString action(const QString& value) {
     if (value == "return") return QStringLiteral("退回");
     if (value == "sign") return QStringLiteral("签收");
     if (value == "withdraw") return QStringLiteral("撤回");
+    if (value == "ack") return QStringLiteral("确认收到");
     return value;
 }
 
@@ -31,5 +33,25 @@ inline bool unread(const CollaborationRequest& r, const QString& actor) {
     for (const auto& event : r.history)
         if (event.actorId != actor && !event.received) return true;
     return false;
+}
+
+inline QString workLabel(const AgentCollaborationWork& work) {
+    const bool review = work.kind == "review";
+    if (work.phase == "queued") return review ? QStringLiteral("排队验收") : QStringLiteral("排队执行");
+    if (work.phase == "starting") return review ? QStringLiteral("启动验收回合") : QStringLiteral("启动执行回合");
+    if (work.phase == "running") return review ? QStringLiteral("正在验收") : QStringLiteral("正在执行");
+    if (work.phase == "blocked") return review ? QStringLiteral("验收受阻") : QStringLiteral("执行受阻");
+    return work.phase;
+}
+
+inline QString requestState(const CollaborationRequest& r, const QList<AgentCollaborationWork>& work) {
+    auto label = state(r.status);
+    if (r.deliveryVersion) label = QStringLiteral("R%1 %2").arg(r.deliveryVersion).arg(label);
+    if (r.status == "signed" || r.status == "withdrawn") return label;
+    for (const auto& w : work) {
+        if (w.number == r.number && w.revision == r.revision)
+            return workLabel(w) + QStringLiteral(" · ") + label;
+    }
+    return label;
 }
 }

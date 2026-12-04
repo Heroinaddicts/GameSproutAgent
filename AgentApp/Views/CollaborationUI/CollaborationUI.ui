@@ -12,6 +12,7 @@
    <item><widget class="QStackedWidget" name="collaborationPages">
     <widget class="QWidget" name="requestPage">
      <layout class="QVBoxLayout" name="requestLayout">
+      <item><widget class="QLabel" name="collaborationProgress"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property><property name="accessibleName"><string>自动协作进度</string></property></widget></item>
       <item><widget class="QPlainTextEdit" name="collaborationDetails"><property name="readOnly"><bool>true</bool></property><property name="accessibleName"><string>请求双方、验收条件和状态</string></property><property name="placeholderText"><string>选择请求查看验收条件与交付</string></property></widget></item>
       <item><widget class="QComboBox" name="deliveryVersions"><property name="accessibleName"><string>历史交付版本</string></property><property name="placeholderText"><string>暂无交付版本</string></property></widget></item>
       <item><widget class="QPlainTextEdit" name="deliveryNote"><property name="accessibleName"><string>所选版本交付说明</string></property><property name="readOnly"><bool>true</bool></property><property name="maximumHeight"><number>65</number></property></widget></item>

@@ -22,6 +22,9 @@ constexpr int KindRole = Qt::UserRole + 1;
 constexpr int TaskRole = Qt::UserRole + 2;
 constexpr int RequestRole = Qt::UserRole + 3;
 constexpr int DirectoryRole = Qt::UserRole + 4;
+constexpr int ActiveTurnRole = Qt::UserRole + 5;
+constexpr int RecentActionRole = Qt::UserRole + 6;
+constexpr int CommandDetailRole = Qt::UserRole + 7;
 qint64 requestAt(const QTreeWidgetItem* row, int column) {
     const auto number = row->data(0, RequestRole).toLongLong();
     return number || column != 2 ? number : row->data(2, RequestRole).toLongLong();
@@ -160,6 +163,7 @@ void HierarchyUI::RefreshTree() {
     if (displayedProject_ != projectId) {
         assignmentDialog_->reject();
         sessionRows_.clear();
+        workBySession_.clear();
         ui_.sessionTree->clear();
         projectPath_.clear();
         SetError({});
@@ -206,8 +210,8 @@ void HierarchyUI::RefreshTree() {
             .arg(session.name, session.responsibility, SessionDirectoryPresentation::details(session, projectPath_));
         item->setToolTip(0, tooltip.toHtmlEscaped().replace('\n', QStringLiteral("<br>")));
         const auto conversation = sessions_->Conversation(session.id);
-        if (conversation.busy) RefreshToolActivity(item, session.id);
-        else item->setData(1, Qt::UserRole, QString());
+        workBySession_.insert(session.id, sessions_->CollaborationWork(session.id));
+        RefreshToolActivity(item, session.id, conversation);
         ShowActivity(item, conversation);
         RefreshAgents(item, session.id);
         if (session.id == active) {
@@ -244,7 +248,8 @@ void HierarchyUI::RefreshCollaborations() {
             const bool outgoing = r.requesterId == id;
             const auto label = QStringLiteral("%1 #%2 %3 %4").arg(CollaborationPresentation::direction(r,id)).arg(r.number)
                 .arg(outgoing ? QStringLiteral("→") : QStringLiteral("←"), names.value(outgoing ? r.responderId : r.requesterId));
-            const auto state = CollaborationPresentation::state(r.status);
+            const auto& owner = r.status == "delivered" ? r.requesterId : r.responderId;
+            const auto state = CollaborationPresentation::requestState(r, workBySession_.value(owner));
             // Keep the main Agent first, followed by requests and any subordinate sessions.
             auto* node = session->child(j + 1);
             if (!node || !node->data(0, RequestRole).isValid()) {
@@ -253,6 +258,8 @@ void HierarchyUI::RefreshCollaborations() {
             }
             node->setText(0, label + " · " + r.title);
             node->setText(1, state);
+            node->setToolTip(0, (label + " · " + r.title).toHtmlEscaped());
+            node->setToolTip(1, state.toHtmlEscaped());
             node->setData(0, KindRole, "collaboration");
             node->setData(0, Qt::UserRole, id);
             node->setData(0, RequestRole, r.number);
@@ -294,12 +301,28 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
     const auto runs = runs_->Records(id);
     const auto tasks = tasks_->Records(id);
     const auto mainState = AgentPresentation::mainState(chat, tasks, runs);
-    const auto goal = AgentPresentation::currentGoal(chat).left(200).simplified();
-    main->setText(0, chat.busy && !goal.isEmpty() ? QStringLiteral("主 Agent · ") + goal.left(50) : QStringLiteral("主 Agent"));
+    const auto work = workBySession_.value(id);
+    QString scheduled, detail, blocked;
+    int queued = 0;
+    for (const auto& w : work) {
+        if (w.phase == "queued") {
+            ++queued;
+        } else if (w.phase == "starting" || (w.phase == "running" && chat.busy && w.turnId == chat.lastTurnId)) {
+            scheduled = QStringLiteral("%1 #%2").arg(CollaborationPresentation::workLabel(w)).arg(w.number);
+            detail = w.detail;
+        } else if (w.phase == "blocked" && blocked.isEmpty()) {
+            blocked = QStringLiteral("%1 #%2").arg(CollaborationPresentation::workLabel(w)).arg(w.number);
+            if (scheduled.isEmpty()) detail = w.detail;
+        }
+    }
+    const auto goal = !chat.waitingGoal.isEmpty() ? chat.waitingGoal
+                    : scheduled.isEmpty() ? AgentPresentation::currentGoal(chat).left(200).simplified()
+                                          : (scheduled + " " + detail).trimmed();
+    main->setText(0, (chat.busy || !scheduled.isEmpty()) && !goal.isEmpty() ? QStringLiteral("主 Agent · ") + goal.left(50) : QStringLiteral("主 Agent"));
     main->setText(1, mainState);
     main->setToolTip(0, (goal.isEmpty() ? mainState : goal).toHtmlEscaped());
     main->setToolTip(1, main->toolTip(0));
-    int active = 0;
+    int active = 0, waitingChildren = 0;
     for (int i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
         const auto run = AgentPresentation::taskRun(runs, task.id);
@@ -315,36 +338,112 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
         child->setText(0, task.spec.title);
         const QString state = AgentPresentation::state(run.status);
         const bool working = AgentPresentation::active(run.status);
-        if (working) ++active;
+        if (run.status == "queued") ++waitingChildren;
+        else if (working) ++active;
         child->setText(1, working && !run.activity.isEmpty() ? run.activity : state);
         child->setToolTip(0, (task.spec.goal + "\n" + state).toHtmlEscaped());
         child->setToolTip(1, (state + "\n" + run.activity).toHtmlEscaped());
     }
     while (main->childCount() > tasks.size()) delete main->takeChild(main->childCount() - 1);
-    if (active && item->data(1, Qt::UserRole).toString().isEmpty())
-        item->setText(1, QStringLiteral("%1 个子任务执行中").arg(active));
+    if ((active || waitingChildren) && item->data(1, Qt::UserRole).toString().isEmpty()) {
+        QStringList counts;
+        if (active) counts << QStringLiteral("%1 个子任务已启动").arg(active);
+        if (waitingChildren) counts << QStringLiteral("%1 个子任务排队").arg(waitingChildren);
+        item->setText(1, counts.join(" · "));
+    }
     // For a main-only turn preserve the actual read / command operation from the session row.
     if (!active && mainState == QStringLiteral("处理本轮请求") && !item->data(1, Qt::UserRole).toString().isEmpty())
         main->setText(1, item->data(1, Qt::UserRole).toString());
+    const auto tool = item->data(1, Qt::UserRole).toString();
+    const auto recent = item->data(1, RecentActionRole).toString();
+    QString activity;
+    if (!scheduled.isEmpty()) {
+        activity = tool.isEmpty() ? scheduled : tool;
+        if (tool.isEmpty() && !active) main->setText(1, scheduled);
+    } else if (chat.busy) {
+        activity = tool.isEmpty() ? mainState : tool;
+    } else if (!blocked.isEmpty()) {
+        activity = blocked;
+        main->setText(1, blocked);
+    }
+    if (chat.busy && tool.isEmpty() && !recent.isEmpty()) {
+        activity += "\n" + recent;
+        main->setText(1, main->text(1) + "\n" + recent);
+    }
+    if (queued) {
+        if (!activity.isEmpty()) activity += "\n";
+        activity += QStringLiteral("%1 单排队").arg(queued);
+        if (!chat.busy && scheduled.isEmpty() && blocked.isEmpty()) main->setText(1, activity);
+    }
+    const auto fullCommand = item->data(1, CommandDetailRole).toString();
+    const auto wait = AgentPresentation::executionWait(chat.executionPhase);
+    if (!wait.isEmpty()) {
+        activity = wait;
+        main->setText(1, wait);
+    }
+    if ((!wait.isEmpty() || !work.isEmpty() || !recent.isEmpty() || !fullCommand.isEmpty()) && !activity.isEmpty()) {
+        item->setText(1, activity);
+        QStringList tooltip{activity, scheduled, detail, chat.error, fullCommand};
+        tooltip.removeAll(QString{});
+        tooltip.removeDuplicates();
+        item->setToolTip(1, "<qt>" + tooltip.join('\n').toHtmlEscaped().replace('\n', "<br>") + "</qt>");
+        main->setToolTip(1, item->toolTip(1));
+    }
 }
 
-void HierarchyUI::RefreshToolActivity(QTreeWidgetItem* item, const QString& id) {
-    QString action = CommandPresentation::activity(approvals_->Records(id));
-    if (!action.isEmpty()) { item->setData(1, Qt::UserRole, action); return; }
+void HierarchyUI::RefreshToolActivity(QTreeWidgetItem* item, const QString& id, const AgentConversation& chat) {
+    const auto turnId = chat.busy && chat.canInterrupt ? chat.lastTurnId : QString{};
+    item->setData(1, ActiveTurnRole, turnId);
+    item->setData(1, Qt::UserRole, QString{});
+    item->setData(1, RecentActionRole, QString{});
+    item->setData(1, CommandDetailRole, QString{});
+    if (turnId.isEmpty()) return;
+    QString threadId;
+    for (const auto& session : sessions_->Sessions(displayedProject_))
+        if (session.id == id) { threadId = session.threadId; break; }
+    if (threadId.isEmpty()) return;
+    auto commands = approvals_->Records(id);
+    commands.removeIf([&](const ProjectCommandRecord& r) { return r.turnId != turnId || r.threadId != threadId; });
+    if (const auto* active = CommandPresentation::activeRecord(commands)) {
+        const auto name = active->native ? CommandPresentation::treeCommand(*active).left(70)
+                                         : QFileInfo(active->command.value(0)).fileName();
+        item->setData(1, Qt::UserRole, CommandPresentation::status(*active) + " · " + name);
+        item->setData(1, CommandDetailRole, CommandPresentation::commandText(*active));
+        return;
+    }
     const auto records = tools_->Records(id);
+    QString action;
     for (auto it = records.crbegin(); it != records.crend(); ++it) {
-        if (it->status == "running") {
+        if (it->status == "running" && it->call.turnId == turnId && it->call.threadId == threadId) {
             action = QStringLiteral("正在%1").arg(ProjectToolPresentation::action(it->call));
             break;
         }
     }
     item->setData(1, Qt::UserRole, action);
+    if (!action.isEmpty()) return;
+    // An instantaneous file read remains visible while the model processes its result.
+    QString last, fullCommand;
+    qint64 latest = -1;
+    for (const auto& record : commands) {
+        if (record.startedMs < latest || record.command.isEmpty()) continue;
+        latest = record.startedMs;
+        last = CommandPresentation::status(record) + " · " + CommandPresentation::treeCommand(record).left(120);
+        fullCommand = CommandPresentation::commandText(record);
+    }
+    for (const auto& record : records) {
+        if (record.call.turnId != turnId || record.call.threadId != threadId || record.startedMs < latest) continue;
+        latest = record.startedMs;
+        last = ProjectToolPresentation::status(record.status) + " · " + ProjectToolPresentation::action(record.call);
+        fullCommand.clear();
+    }
+    item->setData(1, CommandDetailRole, fullCommand);
+    if (!last.isEmpty()) item->setData(1, RecentActionRole, QStringLiteral("上步：") + last);
 }
 
 void HierarchyUI::ActivityChanged(const QString& id) {
     auto* item = sessionRows_.value(id);
     if (!item) return;
-    RefreshToolActivity(item, id);
+    RefreshToolActivity(item, id, sessions_->Conversation(id));
     RefreshActivity(id);
 }
 
@@ -352,6 +451,13 @@ void HierarchyUI::RefreshActivity(const QString& id) {
     auto* item = sessionRows_.value(id);
     if (!item) return;
     const auto conversation = sessions_->Conversation(id);
+    const auto turnId = conversation.busy && conversation.canInterrupt ? conversation.lastTurnId : QString{};
+    if (item->data(1, ActiveTurnRole).toString() != turnId) RefreshToolActivity(item, id, conversation);
+    const auto work = sessions_->CollaborationWork(id);
+    if (workBySession_.value(id) != work) {
+        workBySession_.insert(id, work);
+        RefreshCollaborations();
+    }
     ShowActivity(item, conversation);
     RefreshAgents(item, id);
     if (sessions_->ActiveSessionId(displayedProject_) == id)

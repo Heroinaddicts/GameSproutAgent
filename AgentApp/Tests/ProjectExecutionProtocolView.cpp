@@ -1,0 +1,261 @@
+#include "IAgentRunModule.h"
+#include "IAgentTaskModule.h"
+#include "IApprovalModule.h"
+#include "ICodexAdapterModule.h"
+#include "ICollaborationModule.h"
+#include "IProjectExecutionModule.h"
+#include "IProjectModule.h"
+#include "ISessionModule.h"
+#include "IToolRunModule.h"
+#include <QApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QMainWindow>
+#include <algorithm>
+#include <cstdio>
+#include <stdexcept>
+
+namespace {
+void check(bool ok, const QString& why) { if (!ok) throw std::runtime_error(why.toStdString()); }
+
+class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
+    ISessionModule* sessions_ = nullptr;
+    IProjectModule* projects_ = nullptr;
+    IProjectExecutionModule* execution_ = nullptr;
+    ICollaborationModule* collaboration_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
+    ICodexAdapterModule* adapter_ = nullptr;
+    IToolRunModule* tools_ = nullptr;
+    IApprovalModule* approvals_ = nullptr;
+    QDir run_{qEnvironmentVariable("AGENT_PROTOCOL_DIR")};
+    QElapsedTimer clock_;
+    QString main_, firstChild_, secondChild_, phaseError_;
+    QSet<QString> observed_;
+    quint64 subscription_ = 0;
+    int step_ = 0;
+    bool Initialize(AgentApp::AgentViewApi* api) override {
+        return AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
+               AgentGetModule(api,execution_,ProjectExecutionModule) &&
+               AgentGetModule(api,collaboration_,CollaborationModule) && AgentGetModule(api,tasks_,AgentTaskModule) &&
+               AgentGetModule(api,runs_,AgentRunModule) && AgentGetModule(api,adapter_,CodexAdapterModule) &&
+               AgentGetModule(api,tools_,ToolRunModule) && AgentGetModule(api,approvals_,ApprovalModule);
+    }
+    bool Launch(AgentApp::AgentViewApi*) override { return true; }
+    void LaunchFinished(AgentApp::AgentViewApi*) override {
+        for (const auto& s : sessions_->Sessions("p")) if (s.parentSessionId.isEmpty()) main_ = s.id;
+        check(!main_.isEmpty(), "No project coordinator");
+        subscription_ = execution_->Subscribe([this](const QString& project) {
+            int holders = 0;
+            for (const auto& w : execution_->Work(project)) {
+                observed_.insert(w.actor + "/" + w.phase);
+                if (w.phase == "starting" || w.phase == "running" || w.phase == "recovering") ++holders;
+            }
+            if (holders > 1 && projects_->CollaborationMode(project) == ProjectCollaborationMode::Serial)
+                phaseError_ = "Multiple holders in serial project " + project;
+        });
+        clock_.start();
+    }
+    bool file(const QString& name) const { return run_.exists(name); }
+    void allow(const QString& name) {
+        QFile f(run_.filePath(name)); check(f.open(QIODevice::WriteOnly), "Cannot signal "+ name);
+    }
+    void send(const QString& agent, const QString& input) {
+        QString err;
+        check(sessions_->Send(agent,input,err),err);
+    }
+    QString phase(const QString& agent, const QString& project = "p") const {
+        for (const auto& w : execution_->Work(project)) if (w.actor == agent) return w.phase;
+        return {};
+    }
+    QString task(const QString& name) const {
+        for (const auto& t : tasks_->Records("a")) if (t.spec.title == name) return t.id;
+        return {};
+    }
+    QString status(const QString& id) const {
+        for (const auto& r : runs_->Records("a")) if (r.taskId == id) return r.status;
+        return {};
+    }
+    QString reviewStatus(const QString& thread, const QString& turn, const QString& id) const {
+        for (const auto& r : approvals_->Records("a"))
+            if (r.threadId == thread && r.turnId == turn && r.callId == id && r.kind == "autoReview") return r.status;
+        return {};
+    }
+    void nativeReview() {
+        const auto turn = sessions_->Conversation("a").lastTurnId;
+        const auto first = reviewStatus("thread-a",turn,"shared-review");
+        const auto second = reviewStatus("thread-a",turn,"second-review");
+        const auto human = approvals_->Pending("a");
+        const auto child = task("nativeChild");
+        QString error;
+        if (step_ == 0) {
+            send("a","nativeGate");
+        } else if (step_ == 1 && first == "inProgress" && second == "inProgress" && human.size() == 1) {
+            send("b","reviewHolder");
+            allow("dispatch-nativeGate");
+        } else if (step_ == 2 && !child.isEmpty() && phase("b") == "queued") {
+            check(phase("a") == "running" && phase(child) == "queued","Parent yielded during native review");
+            allow("deny-parent-review");
+        } else if (step_ == 3 && first == "denied") {
+            check(second == "inProgress" && human.size() == 1 && phase("a") == "running" && !file("started-reviewHolder"),
+                  "Finishing the first review woke another actor");
+            check(approvals_->Decide("a",human.first().requestId,false,error),error);
+        } else if (step_ == 4 && human.isEmpty() && file("human-declined")) {
+            check(phase("a") == "running" && second == "inProgress" && !file("started-reviewHolder"),
+                  "The parent yielded while an automatic review was still active");
+            allow("timeout-parent-review");
+        } else if (step_ == 5 && file("started-reviewHolder")) {
+            check(second == "timedOut" && phase("a") == "yielded" && phase(child) == "queued",
+                  "Last approval did not release the position");
+            allow("allow-reviewHolder");
+        } else if (step_ == 6 && status(child) == "waiting_approval") {
+            const auto rows = approvals_->Records("a");
+            const bool mapped = std::any_of(rows.cbegin(),rows.cend(),[&](const auto& r) {
+                return r.threadId == "thread-" + child && r.callId == "shared-review" && r.status == "inProgress";
+            });
+            check(mapped && approvals_->Records(child).isEmpty() && phase(child) == "running" && phase("a") == "yielded",
+                  "A child's reviewer was attributed to the wrong actor");
+            allow("abort-child-review");
+        } else if (step_ == 7 && status(child) == "running") {
+            check(!file("returned-nativeChild") && phase("a") == "yielded","A child's review resumed its parent");
+            allow("allow-nativeChild");
+        } else if (step_ == 8 && file("returned-nativeChild") && execution_->Work("p").isEmpty()) {
+            send("a","nativeCancel");
+        } else if (step_ == 9 && first == "inProgress") {
+            allow("dispatch-nativeCancel");
+        } else if (step_ == 10 && phase(task("discardedChild")) == "queued") {
+            check(phase("a") == "running","An interrupted reviewer had already yielded");
+            check(sessions_->Interrupt("a",error),error);
+        } else if (step_ == 11 && execution_->Work("p").isEmpty() && status(task("discardedChild")) == "cancelled") {
+            check(!file("started-discardedChild"),"An interrupted review started its pending delegate");
+            send("a","nativeDisconnect");
+        } else if (step_ == 12 && first == "inProgress") {
+            allow("dispatch-nativeDisconnect");
+        } else if (step_ == 13 && phase(task("detachedChild")) == "queued") {
+            check(phase("a") == "running","The reviewer yielded before transport loss");
+            allow("lose-fixture-transport");
+        } else if (step_ == 14 && phase("a") == "recovering" && !sessions_->Conversation("a").busy) {
+            check(first == "unknown" && status(task("detachedChild")) == "queued" &&
+                  !file("started-detachedChild") && !file("returned-detachedChild"),
+                  "Losing a review connection guessed a terminal result or executed its pending child");
+            std::puts("Verified project execution protocol");
+            step_ = -1;
+            QApplication::quit();
+            return;
+        } else return;
+        ++step_;
+    }
+    void Update(AgentApp::AgentViewApi*) override {
+        if (step_ < 0) return;
+        check(phaseError_.isEmpty(),phaseError_);
+        QFile failed(run_.filePath("protocol-failure"));
+        if (failed.open(QIODevice::ReadOnly)) check(false,QString::fromUtf8(failed.readAll()));
+        check(clock_.elapsed() < 65000,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
+        if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-review") { nativeReview(); return; }
+        QString error;
+        if (step_ == 0) {
+            send("a","holdA");
+            ++step_;
+        } else if (step_ == 1 && file("started-holdA")) {
+            send("b","holdB");
+            send("q-worker","otherProject");
+            ++step_;
+        } else if (step_ == 2 && file("started-otherProject") && phase("b") == "queued" &&
+                   phase("a") == "running" && phase("q-worker","q") == "running") {
+            check(!file("started-holdB"),"Queued foreground chat overlapped its project holder");
+            allow("allow-holdA");
+            ++step_;
+        } else if (step_ == 3 && file("started-holdB")) {
+            CollaborationRequest created;
+            check(collaboration_->Create("p",main_,"a","Inspect two fixtures","Read proof.txt",{},"protocol-order",created,error),error);
+            ++step_;
+        } else if (step_ == 4 && phase("a") == "queued" && phase("b") == "running") {
+            check(!file("started-order"),"Ticket preempted a foreground chat");
+            const auto pending = sessions_->CollaborationWork("a");
+            check(pending.size() == 1 && pending.first().number == 1 && pending.first().phase == "queued",
+                  "Tree and collaboration panel presented a waiting ticket as already starting");
+            allow("allow-holdB");
+            ++step_;
+        } else if (step_ == 5 && file("started-order")) {
+            send("b","during");
+            ++step_;
+        } else if (step_ == 6 && phase("b") == "queued") {
+            allow("delegate-order");
+            ++step_;
+        } else if (step_ == 7 && file("holder-read") && phase("b") == "running" &&
+                   !task("child1").isEmpty() && !task("child2").isEmpty()) {
+            check(phase("a") == "yielded","Waiting parent still held the project");
+            check(!file("returned-child1") && !file("returned-child2") && !file("started-child1") && !file("started-child2"),
+                  "A delegate escaped the foreground holder");
+            for (const auto& record : tools_->Records("a"))
+                check(record.call.callId != "parent-proof","The yielded parent executed an ordinary tool");
+            check(!file("returned-parent-proof"),"The yielded parent received an ordinary tool result");
+            allow("allow-during");
+            ++step_;
+        } else if (step_ == 8 && (file("started-child1") || file("started-child2"))) {
+            firstChild_ = file("started-child1") ? "child1" : "child2";
+            secondChild_ = firstChild_ == "child1" ? "child2" : "child1";
+            check(!file("started-"+secondChild_) && phase("a") == "yielded","Children overlapped");
+            send("b","tail");
+            ++step_;
+        } else if (step_ == 9 && phase("b") == "queued") {
+            allow("allow-"+firstChild_);
+            ++step_;
+        } else if (step_ == 10 && (file("started-"+secondChild_) || file("started-tail"))) {
+            // Whichever was already enqueued first may hold the lane here.
+            allow("allow-"+secondChild_);
+            ++step_;
+        } else if (step_ == 11 && file("started-tail")) {
+            check(!file("returned-child1") && !file("returned-child2") && !file("returned-parent-proof"),
+                  "Parent received a tool result while B had the project");
+            allow("allow-tail");
+            ++step_;
+        } else if (step_ == 12 && file("started-review")) {
+            check(file("returned-child1") && file("returned-child2") && observed_.contains("a/reacquiring"),
+                  "Parent did not reacquire the slot before delivery");
+            for (const auto& request : collaboration_->Requests("p",main_))
+                if (request.number == 1 && request.status == "signed") {
+                    send("a","cancelParent");
+                    ++step_;
+                    break;
+                }
+        } else if (step_ == 13 && file("started-cancelParent")) {
+            send("b","cancelHolder");
+            ++step_;
+        } else if (step_ == 14 && phase("b") == "queued") {
+            allow("delegate-cancelParent");
+            ++step_;
+        } else if (step_ == 15 && file("started-cancelHolder") && !task("stop1").isEmpty() && !task("stop2").isEmpty()) {
+            adapter_->InterruptTask("a",task("stop1"));
+            ++step_;
+        } else if (step_ == 16 && status(task("stop1")) == "cancelled") {
+            check(!file("returned-stop1"),"A cancelled batch returned to a yielded parent without acquiring a slot");
+            check(sessions_->Interrupt("a",error),error);
+            ++step_;
+        } else if (step_ == 17 && !sessions_->Conversation("a").busy && status(task("stop2")) == "cancelled") {
+            allow("allow-cancelHolder");
+            allow("allow-otherProject");
+            ++step_;
+        } else if (step_ == 18 && execution_->Work("p").isEmpty() && execution_->Work("q").isEmpty()) {
+            check(!file("started-stop1") && !file("started-stop2"),"Cancelled children reached the server");
+            check(observed_.contains("b/queued") && observed_.contains("a/yielded"),"Expected transfer was not observed");
+            check(projects_->SetCollaborationMode("p",ProjectCollaborationMode::Parallel,error),error);
+            send("a","parallelA");
+            send("b","parallelB");
+            ++step_;
+        } else if (step_ == 19 && file("started-parallelA") && file("started-parallelB") &&
+                   phase("a") == "running" && phase("b") == "running") {
+            allow("allow-parallelA");
+            allow("allow-parallelB");
+            ++step_;
+        } else if (step_ == 20 && execution_->Work("p").isEmpty()) {
+            std::puts("Verified project execution protocol");
+            step_ = -1;
+            QApplication::quit();
+        }
+    }
+    void Release(AgentApp::AgentViewApi*) override { if (subscription_) execution_->Unsubscribe(subscription_); }
+};
+}
+AgentViewInstance(ProjectExecutionProtocolView)

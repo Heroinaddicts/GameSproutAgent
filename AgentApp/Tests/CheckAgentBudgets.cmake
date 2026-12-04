@@ -1,0 +1,23 @@
+string(RANDOM LENGTH 12 run)
+set(root "${scratch}/${run}")
+file(MAKE_DIRECTORY "${root}/profile/budget" "${root}/plugins/Logic/View" "${root}/plugins/Logic/Module")
+get_filename_component(bin "${agent}" DIRECTORY)
+file(GLOB module_files "${bin}/Logic/Module/ProjectModule.*" "${bin}/Logic/Module/ContextBudgetModule.*")
+file(COPY ${module_files} DESTINATION "${root}/plugins/Logic/Module")
+file(COPY "${driver}" DESTINATION "${root}/plugins/Logic/View")
+file(WRITE "${root}/profile/budget/sessions.json" [=[
+{"version":1,"sessions":{"old-main":{"thread":"primary","target":131072,"reviewerModel":"obsolete","usage":{"requests":7,"input":532}},
+             "old-child":{"thread":"child","target":65536}}}
+]=])
+set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
+set(ENV{AGENTAPP_QWEN_BASE_URL} "http://127.0.0.1:8081/v1")
+unset(ENV{AGENT_BUDGET_RESTORE})
+foreach(pass IN ITEMS migrate restore)
+    if(pass STREQUAL "restore")
+        set(ENV{AGENT_BUDGET_RESTORE} "1")
+    endif()
+    execute_process(COMMAND "${agent}" "--plugin-dir=${root}/plugins" RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 30)
+    if(NOT "${rc}" STREQUAL "0" OR NOT out MATCHES "Verified agent budgets")
+        message(FATAL_ERROR "Agent budget ${pass} failed (${rc}): ${out}\n${err}")
+    endif()
+endforeach()

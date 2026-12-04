@@ -1,0 +1,246 @@
+#include "ProjectExecutionModule.h"
+#include "AgentStateFile.h"
+
+#include <QDebug>
+#include <QDir>
+#include <QJsonArray>
+#include <algorithm>
+
+bool ProjectExecutionModule::Initialize(AgentApp::AgentModuleApi* api) {
+    return AgentGetModule(api,projects_,ProjectModule);
+}
+
+bool ProjectExecutionModule::Launch(AgentApp::AgentModuleApi*) {
+    path_ = QDir(projects_->DataDirectory()).filePath("project-execution.json");
+    QJsonObject data;
+    QString error;
+    if (!AgentApp::StateFile::Load(path_,data,error)) { qCritical().noquote() << error; return false; }
+    if (!data.isEmpty() && !data["submitted"].isArray()) return false;
+    for (const auto value : data["submitted"].toArray()) {
+        const auto row = value.toObject();
+        ProjectExecutionWork work{row["project"].toString(),row["owner"].toString(),row["actor"].toString(),
+                                  row["thread"].toString(),row["turn"].toString(),"recovering"};
+        if (work.projectId.isEmpty() || work.owner.isEmpty() || work.actor.isEmpty() || work.threadId.isEmpty()
+            || entries_.contains(work.actor)) return false;
+        entries_.insert(work.actor,{work,{},{},++sequence_,true});
+    }
+    pump_.setSingleShot(true);
+    QObject::connect(&pump_,&QTimer::timeout,&pump_,[this]{ Pump(); });
+    recovery_.setInterval(3000);
+    QObject::connect(&recovery_,&QTimer::timeout,&recovery_,[this]{ Recheck(); });
+    subscription_ = projects_->Subscribe([this]{ for (const auto& entry : std::as_const(entries_)) Changed(entry.work.projectId); });
+    if (!entries_.isEmpty()) recovery_.start();
+    return true;
+}
+
+void ProjectExecutionModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    pump_.stop();
+    recovery_.stop();
+    if (projects_ && subscription_) projects_->Unsubscribe(subscription_);
+    listeners_.clear();
+    recover_ = {};
+    entries_.clear();
+}
+
+QList<ProjectExecutionWork> ProjectExecutionModule::Work(const QString& project) const {
+    QList<ProjectExecutionWork> result;
+    for (const auto& e : entries_) if (e.work.projectId == project) result.append(e.work);
+    std::sort(result.begin(),result.end(),[this](const auto& a,const auto& b){
+        return entries_.constFind(a.actor)->sequence < entries_.constFind(b.actor)->sequence;
+    });
+    return result;
+}
+
+bool ProjectExecutionModule::Acquire(const QString& project,const QString& owner,const QString& actor,const QString& thread,
+                                     Callback ready,Callback cancelled) {
+    if (project.isEmpty() || owner.isEmpty() || actor.isEmpty() || !ready) return false;
+    auto prepared = entries_.find(actor);
+    if (prepared != entries_.end()) {
+        if (prepared->work.phase != "queued" || prepared->ready || prepared->work.projectId != project ||
+            prepared->work.owner != owner || (!prepared->work.threadId.isEmpty() && prepared->work.threadId != thread)) return false;
+        prepared->work.threadId = thread;
+        prepared->ready = std::move(ready);
+        prepared->cancelled = std::move(cancelled);
+        Changed(project);
+        return true;
+    }
+    entries_.insert(actor,{{project,owner,actor,thread,{},"queued"},std::move(ready),std::move(cancelled),++sequence_});
+    Changed(project);
+    return true;
+}
+
+bool ProjectExecutionModule::Prepare(const QString& project,const QString& owner,const QString& actor,const QString& thread,
+                                     Callback cancelled) {
+    if (project.isEmpty() || owner.isEmpty() || actor.isEmpty() || entries_.contains(actor)) return false;
+    entries_.insert(actor,{{project,owner,actor,thread,{},"queued"},{},std::move(cancelled),++sequence_});
+    Changed(project);
+    return true;
+}
+
+bool ProjectExecutionModule::CancelQueued(const QString& actor) {
+    auto it = entries_.find(actor);
+    if (it == entries_.end() || it->work.phase != "queued") return false;
+    auto entry = entries_.take(actor);
+    Changed(entry.work.projectId);
+    if (entry.cancelled) entry.cancelled();
+    return true;
+}
+
+bool ProjectExecutionModule::Yield(const QString& actor,const QString& turn) {
+    auto it = entries_.find(actor);
+    if (turn.isEmpty() || it == entries_.end() || it->work.phase != "running" || it->work.turnId != turn) return false;
+    it->work.phase = "yielded";
+    Changed(it->work.projectId);
+    return true;
+}
+
+bool ProjectExecutionModule::Reacquire(const QString& actor,const QString& turn,Callback ready) {
+    auto it = entries_.find(actor);
+    if (!ready || turn.isEmpty() || it == entries_.end() || it->work.phase != "yielded" || it->work.turnId != turn) return false;
+    it->work.phase = "reacquiring";
+    it->ready = std::move(ready);
+    it->sequence = ++sequence_;
+    Changed(it->work.projectId);
+    return true;
+}
+
+void ProjectExecutionModule::Release(const QString& actor,const QString& turn) {
+    auto it = entries_.find(actor);
+    if (it == entries_.end() || it->work.turnId != turn || it->work.phase == "recovering") return;
+    const auto entry = entries_.take(actor);
+    if (entry.submitted) Save();
+    Changed(entry.work.projectId);
+}
+
+bool ProjectExecutionModule::Submitting(const QString& actor,const QString& thread) {
+    auto it = entries_.find(actor);
+    if (it == entries_.end() || it->work.phase != "starting" || thread.isEmpty()) return false;
+    it->work.threadId = thread;
+    it->submitted = true;
+    if (Save()) return true;
+    it->submitted = false;
+    return false;
+}
+
+void ProjectExecutionModule::Started(const QString& project,const QString& owner,const QString& actor,const QString& thread,const QString& turn) {
+    if (project.isEmpty() || actor.isEmpty() || owner.isEmpty() || thread.isEmpty() || turn.isEmpty()) return;
+    auto it = entries_.find(actor);
+    if (it != entries_.end() && it->work.turnId == turn && it->work.phase != "recovering") return;
+    entries_.insert(actor,{{project,owner,actor,thread,turn,"running"},{},{},++sequence_,true});
+    Save();
+    Changed(project);
+}
+
+void ProjectExecutionModule::Disconnected() {
+    const auto actors = entries_.keys();
+    for (const auto& actor : actors) {
+        auto it = entries_.find(actor);
+        if (it == entries_.end()) continue;
+        const auto project = it->work.projectId;
+        if (!it->submitted) {
+            entries_.erase(it);
+        } else {
+            it->work.phase = "recovering";
+            it->ready = {};
+            it->cancelled = {};
+        }
+        Changed(project);
+    }
+    Recheck();
+}
+
+void ProjectExecutionModule::Reconcile(const QString& project,const QString& owner,const QString& actor,const QString& thread,
+                                       const QString& active,const QSet<QString>& terminal) {
+    auto it = entries_.find(actor);
+    if (it != entries_.end() && (it->work.projectId != project || it->work.owner != owner ||
+        (!it->work.threadId.isEmpty() && it->work.threadId != thread))) return;
+    if (!active.isEmpty()) { Started(project,owner,actor,thread,active); return; }
+    if (it == entries_.end() || !it->submitted) return;
+    if (!it->work.turnId.isEmpty() && !terminal.contains(it->work.turnId)) return;
+    const bool unboundSnapshot = it->work.turnId.isEmpty() && it->work.phase == "recovering";
+    if (unboundSnapshot || terminal.contains(it->work.turnId)) {
+        entries_.erase(it);
+        Save();
+        Changed(project);
+    }
+}
+
+quint64 ProjectExecutionModule::Subscribe(std::function<void(const QString&)> listener) {
+    if (!listener) return 0;
+    listeners_.insert(++token_,std::move(listener));
+    return token_;
+}
+
+void ProjectExecutionModule::Changed(const QString& project) {
+    dirty_.insert(project);
+    if (!pump_.isActive()) pump_.start(0);
+}
+
+void ProjectExecutionModule::Pump() {
+    const auto projects = std::exchange(dirty_,{});
+    for (const auto& project : projects) {
+        const auto snapshot = Work(project);
+        for (const auto& candidate : snapshot) {
+            auto entry = entries_.find(candidate.actor);
+            if (entry == entries_.end() || (entry->work.phase != "queued" && entry->work.phase != "reacquiring")) continue;
+            if (!entry->ready) {
+                if (projects_->CollaborationMode(project) == ProjectCollaborationMode::Serial) break;
+                continue;
+            }
+            if (projects_->CollaborationMode(project) == ProjectCollaborationMode::Serial) {
+                const bool occupied = std::any_of(entries_.cbegin(),entries_.cend(),[&project](const Entry& e){
+                    return e.work.projectId == project &&
+                        (e.work.phase == "running" || e.work.phase == "starting" || e.work.phase == "recovering");
+                });
+                if (occupied) break;
+            }
+            entry->work.phase = entry->work.phase == "queued" ? "starting" : "running";
+            auto ready = std::move(entry->ready);
+            entry->cancelled = {};
+            if (ready) ready();
+        }
+        const auto tokens = listeners_.keys();
+        for (const auto token : tokens) {
+            const auto listener = listeners_.value(token);
+            if (listener) listener(project);
+        }
+    }
+}
+
+bool ProjectExecutionModule::Save() const {
+    QJsonArray rows;
+    for (const auto& e : entries_) if (e.submitted) {
+        const auto& w = e.work;
+        rows.append(QJsonObject{{"project",w.projectId},{"owner",w.owner},{"actor",w.actor},{"thread",w.threadId},{"turn",w.turnId}});
+    }
+    QString error;
+    if (AgentApp::StateFile::Save(path_,{{"submitted",rows}},error)) return true;
+    qCritical().noquote() << error;
+    return false;
+}
+
+void ProjectExecutionModule::SetRecoveryHandler(std::function<void(const ProjectExecutionWork&)> handler) {
+    recover_ = std::move(handler);
+}
+
+void ProjectExecutionModule::Remember(const QString& project,const QString& owner,const QString& actor,
+                                      const QString& thread,const QString& turn) {
+    if (project.isEmpty() || owner.isEmpty() || actor.isEmpty() || thread.isEmpty() || entries_.contains(actor)) return;
+    // Upgrade an older dispatch journal before any new user or automatic turn can enter.
+    entries_.insert(actor,{{project,owner,actor,thread,turn,"recovering"},{},{},++sequence_,true});
+    Save();
+    Changed(project);
+    if (!recovery_.isActive()) recovery_.start();
+}
+
+void ProjectExecutionModule::Recheck() {
+    bool outstanding = false;
+    for (const auto& actor : entries_.keys()) {
+        const auto work = entries_.value(actor).work;
+        if (work.phase != "recovering") continue;
+        outstanding = true;
+        if (recover_) recover_(work);
+    }
+    if (outstanding && !recovery_.isActive()) recovery_.start();
+    if (!outstanding) recovery_.stop();
+}

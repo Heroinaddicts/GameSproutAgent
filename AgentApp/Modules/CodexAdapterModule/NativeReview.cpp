@@ -20,6 +20,18 @@ QString actionSummary(const QJsonObject& action) {
 }
 }
 
+bool CodexAdapterModule::HasNativeApproval(const QString& actor, const QString& thread, const QString& turn) const {
+    for (const auto& prompt : nativePrompts_)
+        if (prompt.thread == thread && prompt.turn == turn) return true;
+    // The ledger groups a child's records under its product session. Its native thread
+    // and turn distinguish that reviewer from the parent and all sibling agents.
+    for (const auto& record : approvals_->Records(ExecutionOwner(actor))) {
+        if (record.threadId == thread && record.turnId == turn && record.native && record.kind == "autoReview" &&
+            !record.nativeFinal && record.status == "inProgress") return true;
+    }
+    return false;
+}
+
 void CodexAdapterModule::NativeReviewEvent(const QString& sessionId, const QJsonObject& params, bool completed) {
     const auto session = sessions_.constFind(sessionId);
     const auto thread = params["threadId"].toString();
@@ -37,4 +49,10 @@ void CodexAdapterModule::NativeReviewEvent(const QString& sessionId, const QJson
                                  action["cwd"].toString(),QStringLiteral("autoReview")};
     approvals_->ObserveAutoReview({item,params["targetItemId"].toString(),status,review["riskLevel"].toString(),
                                    review["rationale"].toString(),params["startedAtMs"].toInteger()});
+    if (children_.contains(sessionId)) {
+        const bool waiting = HasNativeApproval(sessionId,thread,turn);
+        ChildActivity(sessionId,waiting ? "waiting_approval" : "running",
+                      waiting ? QStringLiteral("等待原生审批") : QStringLiteral("正在处理任务"));
+    }
+    if (completed) ResumeDelegation(sessionId,turn);
 }

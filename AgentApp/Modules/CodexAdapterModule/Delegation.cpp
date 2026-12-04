@@ -9,12 +9,13 @@ QJsonObject Definition() {
         {"kind", QJsonObject{{"type", "string"}, {"enum", QJsonArray{"read", "test"}}}},
         {"budget", QJsonObject{{"type", "integer"}, {"enum", QJsonArray{8192,16384,32768,65536}}}}};
     const QJsonObject task{{"type","object"}, {"properties",fields}, {"additionalProperties",false},
-                           {"required",QJsonArray{"kind","goal","scope","input","acceptance","budget"}}};
+                           {"required",QJsonArray{"kind","goal","scope","input","acceptance"}}};
     const QJsonObject tasks{{"type","array"}, {"minItems",1}, {"maxItems",4}, {"items",task}};
     return {{"name","delegate_tasks"},
             {"description","Delegate one or more independent goals to real child agents in the current project. "
                            "Put independent tasks in one batch. Each child gets only the supplied input, scope and "
-                           "acceptance criteria, with its own token budget. A read child uses project read tools. "
+                           "acceptance criteria, with its own token budget. Omit budget to use 8192 for a focused read "
+                           "or 16384 for a test; select 32768/65536 only when a larger input warrants it. A read child uses project read tools. "
                            "A test child can also use the native project terminal and request command approval. "
                            "The returned evidence comes from the host's recorded tool calls. Cite the returned file "
                            "excerpts and command outcomes directly. A denied command is a final outcome."},
@@ -43,7 +44,7 @@ QList<AgentTaskSpec> Parse(const QJsonObject& args, QString& error) {
         s.kind = row["kind"].toString();
         s.title = row["title"].toString().trimmed();
         if (s.title.isEmpty()) s.title = s.goal.left(60);
-        s.budgetTokens = row["budget"].toInt();
+        s.budgetTokens = row.contains("budget") ? row["budget"].toInt() : (s.kind == "test" ? 16384 : 8192);
         if (s.goal.isEmpty() || s.scope.isEmpty() || !row["input"].isString() || s.acceptance.isEmpty() ||
             (s.kind != "read" && s.kind != "test") ||
             !QList<int>{8192,16384,32768,65536}.contains(s.budgetTokens)) {

@@ -52,7 +52,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     QObject::connect(ui_.contextBudget, &QComboBox::currentIndexChanged, panel_, [this] {
         QString error;
         if (!displayedSession_.isEmpty() &&
-            !budgets_->SetTarget(displayedSession_, ui_.contextBudget->currentData().toInt(), error)) {
+            !budgets_->SetTarget(displayedSession_, ui_.contextBudget->currentData().toInt(), error, displayedRole_)) {
             RefreshBudget();
             ui_.contextUsage->setText(error);
         }
@@ -143,6 +143,7 @@ void SessionUI::RefreshSelection() {
     for (const auto& session : sessions_->Sessions(projectId)) {
         if (session.id == active) {
             title = session.name;
+            displayedRole_ = session.parentSessionId.isEmpty() ? AgentContextRole::ProjectLead : AgentContextRole::ComponentLead;
             scope = QStringLiteral("职责：%1　%2").arg(session.responsibility, SessionDirectoryPresentation::details(session));
             mode = session.approvalMode;
             break;
@@ -162,7 +163,7 @@ void SessionUI::RefreshBudget() {
     const bool selected = !displayedSession_.isEmpty();
     ui_.contextBudget->setEnabled(selected);
     ui_.contextUsage->setVisible(selected);
-    const auto s = budgets_->Snapshot(displayedSession_);
+    const auto s = budgets_->Snapshot(displayedSession_, displayedRole_);
     const QSignalBlocker blocker(ui_.contextBudget);
     ui_.contextBudget->setCurrentIndex(ui_.contextBudget->findData(s.targetTokens));
     QString text = s.targetTokens ? QStringLiteral("有效 %1 · 输出预留 %2").arg(s.effectiveTokens).arg(s.reserveTokens)
@@ -192,6 +193,10 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
             if (activity != turnTools_.cend() && !activity->activeAction.isEmpty())
                 status = QStringLiteral("正在%1").arg(activity->activeAction);
             if (!commandActivity_.isEmpty()) status = commandActivity_;
+            const auto wait = AgentPresentation::executionWait(state.executionPhase);
+            if (!wait.isEmpty()) status = state.waitingGoal.isEmpty() ? wait : wait + " · " + state.waitingGoal;
+        } else if (state.queueCancelled) {
+            status = QStringLiteral("已取消排队，本次请求尚未送达模型");
         } else if (!state.lastTurnId.isEmpty()) {
             if (state.interrupted) status = QStringLiteral("本轮已停止");
             else if (delegated) status = QStringLiteral("本轮已结束 · %1 个子任务，详情见会话树").arg(delegated);
@@ -209,7 +214,9 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     ui_.sessionStatus->setVisible(!status.isEmpty());
     ui_.viewCommandButton->setVisible(selected && !state.busy && !commandRequestId_.isEmpty());
     ui_.messageInput->setEnabled(selected);
-    ui_.interruptButton->setEnabled(selected && state.canInterrupt);
+    const bool queued = state.executionPhase == "queued";
+    ui_.interruptButton->setText(queued ? QStringLiteral("取消排队") : QStringLiteral("停止"));
+    ui_.interruptButton->setEnabled(selected && (queued || state.canInterrupt));
     canSend_ = selected && !state.busy;
     if (!canSend_) ui_.approvalModeButton->menu()->hide();
     ui_.approvalModeButton->setEnabled(canSend_);

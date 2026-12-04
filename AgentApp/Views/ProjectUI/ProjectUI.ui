@@ -9,6 +9,16 @@
     <property name="placeholderText"><string>选择已打开的项目</string></property>
     <property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property>
    </widget></item>
+   <item><layout class="QHBoxLayout" name="collaborationModeLayout">
+    <item><widget class="QLabel" name="collaborationModeLabel"><property name="text"><string>协作方式</string></property><property name="buddy"><cstring>projectCollaborationMode</cstring></property></widget></item>
+    <item><widget class="QComboBox" name="projectCollaborationMode">
+     <property name="accessibleName"><string>项目协作方式</string></property>
+     <property name="toolTip"><string>串行时，全项目同时只有一个 Agent 工作，包括聊天、执行工单、验收和子任务。并行允许独立 Agent 同时工作。</string></property>
+     <item><property name="text"><string>串行</string></property></item>
+     <item><property name="text"><string>并行</string></property></item>
+    </widget></item>
+   </layout></item>
+   <item><widget class="QLabel" name="executionCount"><property name="wordWrap"><bool>true</bool></property></widget></item>
    <item><widget class="QLineEdit" name="projectPathEdit">
     <property name="placeholderText"><string>工作区目录</string></property>
     <property name="accessibleName"><string>工作区目录</string></property>

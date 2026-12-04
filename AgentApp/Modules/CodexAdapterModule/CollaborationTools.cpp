@@ -114,7 +114,8 @@ void readDelivery(IChangeSetModule* changes, const CollaborationRequest& request
     QList<ChangeSetFile> files;
     if (!event->snapshotId.isEmpty()) files = changes->Files(request.projectId,event->snapshotId,error);
     if (!error.isEmpty()) { done(false,error); return; }
-    QJsonObject result{{"number",request.number},{"delivery_version",version},{"snapshot",event->snapshotId}};
+    QJsonObject result{{"number",request.number},{"delivery_version",version},{"snapshot",event->snapshotId},
+                       {"note",event->note}};
     QJsonArray manifest;
     for (const auto& file : files) {
         QJsonObject entry{{"path",file.path},{"bytes",file.content.size()},{"sha256",file.sha256}};
@@ -169,13 +170,16 @@ QJsonArray CollaborationTools::Definitions() {
                {{"number",positive},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}},
                 {"delivery_version",positive},{"path",str}}),
         schema("collaboration_request",
-               "Coordinate with a different named project session. To create a request supply peer (exact session name or id), "
-               "title and acceptance. peer and task_id are create-only. For accept send action, number and current revision only. "
+               "Coordinate with a named project session. To create, send only action=create, peer (name or id), "
+               "title, acceptance, and optionally task_id. A project main dispatch to its own component runs automatically. "
+               "Check existing requests before creating another; after creating, leave accept and deliver to the recipient. "
+               "For manual accept send action, number and current revision only. "
                "For subsequent actions use the latest number and revision from the inbox or preceding response. "
                "Responder delivers with a note; paths default to the first session directory. For another assigned directory, "
                "supply its exact relative_directories label in root and paths relative to that directory. "
                "Set path_base=project only when providing paths from the project root, e.g. Runtime/api.h. "
-               "Requester can return for changes with a note, sign a delivery, or withdraw. ack confirms receipt only.",
+               "Requester verifies the exact delivered version, then signs or returns with a specific reason. "
+               "ack is for an incoming event only; do not ack your own operation.",
                {{"action",QJsonObject{{"type","string"},{"enum",QJsonArray{"create","accept","deliver","return","sign","withdraw","ack"}}}},
                 {"number",positive},{"revision",positive},{"peer",str},{"title",str},{"acceptance",str},{"task_id",str},
                 {"note",str},{"root",str},{"paths",QJsonObject{{"type","array"},{"items",str}}},
@@ -198,6 +202,16 @@ QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, bool incl
     auto assignment = sessionAssignment(owner);
     const auto active = sessions_.constFind(ownerId);
     if (active != sessions_.cend()) assignment["workspace_roots"] = QJsonArray::fromStringList(active->roots);
+    if (includeInbox && owner.parentSessionId.isEmpty()) {
+        QJsonArray components;
+        for (const auto& member : productSessions_->Sessions(owner.projectId)) {
+            if (member.parentSessionId != owner.id) continue;
+            if (components.size() == pageSize) break;
+            components.append(QJsonObject{{"name", member.name}, {"responsibility", member.responsibility},
+                                          {"directories", QJsonArray::fromStringList(member.relativeDirectories)}});
+        }
+        if (!components.isEmpty()) assignment["component_assignments"] = components;
+    }
     QJsonObject context{{"gamesprout_session", QJsonObject{{"kind", "application"}, {"value", json(assignment)}}}};
     if (!includeInbox) return context;
     QStringList refs;
@@ -217,6 +231,15 @@ QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, bool incl
     return context;
 }
 
+void CodexAdapterModule::BindDispatch(const QString& id, const QString& turnId) {
+    auto live = sessions_.find(id);
+    if (turnId.isEmpty() || live == sessions_.end() || children_.contains(id)) return;
+    if (live->dispatch.number && live->dispatch.turnId == turnId) return;
+    live->dispatch = {};
+    const auto work = productSessions_->CollaborationTurn(id, turnId);
+    if (work.number) live->dispatch.Bind(work, collaboration_->Requests(ProductSession(id).projectId, id));
+}
+
 void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done) {
     const auto owner = ProductSession(call.sessionId);
     if (owner.id.isEmpty() || owner.threadId != call.threadId) {
@@ -225,6 +248,9 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     }
     const auto& a = call.arguments;
     const auto number = a["number"].toInteger(-1);
+    auto live = sessions_.find(owner.id);
+    if (live == sessions_.end()) { done(false,QStringLiteral("执行会话已结束。")); return; }
+    BindDispatch(owner.id, call.turnId);
     if (call.name == "collaboration_inbox") {
         const int offset = a.contains("offset") ? a["offset"].toInt(-1) : 0;
         const bool delivery = a.contains("delivery_version");
@@ -236,8 +262,13 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         auto requests = collaboration_->Requests(owner.projectId,owner.id);
         if (number > 0) {
             for (const auto& r : requests) if (r.number == number) {
-                if (delivery) readDelivery(changes_,r,a["delivery_version"].toInt(),a["path"].toString(),offset,done);
-                else done(true,json(details(r,offset)));
+                if (delivery) {
+                    const int version = a["delivery_version"].toInt();
+                    readDelivery(changes_,r,version,a["path"].toString(),offset,[&](bool ok, const QString& output) {
+                        if (ok) live->dispatch.ObserveDelivery(number, version);
+                        done(ok, output);
+                    });
+                } else done(true,json(details(r,offset)));
                 return;
             }
             done(false,QStringLiteral("本会话没有该协作请求。")); return;
@@ -260,6 +291,8 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     const auto action = a["action"].toString();
     const auto fieldsError = requestFieldsError(a, action);
     if (!fieldsError.isEmpty()) { done(false,fieldsError); return; }
+    const auto scopeError = live->dispatch.Check(action, number, a["revision"].toInt(-1));
+    if (!scopeError.isEmpty()) { done(false, scopeError); return; }
     const auto op = QJsonDocument(QJsonArray{owner.id,call.threadId,call.turnId,call.callId}).toJson(QJsonDocument::Compact);
     const QString operation = "mcp:" + QString::fromLatin1(QCryptographicHash::hash(op,QCryptographicHash::Sha256).toHex());
     QString error;

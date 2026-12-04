@@ -134,6 +134,7 @@ class LiveDelegationView final : public IAgentView {
         check(!projectId_.isEmpty(), "No active project");
         if (!resume_ && !cancel_) {
             QString error;
+            check(projects_->SetCollaborationMode(projectId_, ProjectCollaborationMode::Parallel, error), error);
             check(sessions_->CreateChildSessionWithDirectories(projectId_, "Editor", QStringLiteral("维护编辑器和编辑器测试"),
                                                                {"Editor", "EditorTests"}, error), error);
             SessionTreeDriver::create(window_, "Runtime", QStringLiteral("维护运行时"), "Runtime");

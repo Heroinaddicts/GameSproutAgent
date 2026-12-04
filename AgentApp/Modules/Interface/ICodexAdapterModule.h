@@ -14,7 +14,9 @@ struct CodexChatMessage {
 
 // 均在宿主线程回调。消息文本为该 item 的累计值，调用方按 itemId 更新。
 struct CodexChatEvent {
-    enum Kind { Snapshot, UserMessage, AssistantMessage, TurnStarted, TurnFinished, Failure, InterruptFailed };
+    // RestoredTurnResult carries a terminal status/error for one historical turn
+    // immediately before the Snapshot for that same thread. It is not a live finish.
+    enum Kind { Snapshot, UserMessage, AssistantMessage, TurnStarted, TurnFinished, Failure, InterruptFailed, RestoredTurnResult, QueueCancelled };
     Kind kind;
     QString sessionId;
     QString threadId;
@@ -24,7 +26,7 @@ struct CodexChatEvent {
     QVector<CodexChatMessage> history;
     bool needsReopen = false;
     QString lastTurnId;     // Snapshot: recent historical turn, even if it has no text items.
-    QString lastTurnStatus;
+    QString lastTurnStatus; // Snapshot status, "failed" on a verified turn error, or "disconnected" on transport loss.
     QString lastTurnError;  // Snapshot: server error from the last turn.
 };
 
@@ -43,4 +45,5 @@ public:
     }
     virtual void Interrupt(const QString& sessionId) = 0;
     virtual void InterruptTask(const QString& sessionId, const QString& taskId) = 0;
+    virtual bool UsesProjectExecution() const { return false; }
 };

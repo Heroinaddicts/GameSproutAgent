@@ -13,8 +13,8 @@ public:
         if (isColumnHidden(2)) {
             setColumnWidth(1, qMin(width * 62 / 100, sizeHintForColumn(1) + 4));
         } else {
-            setColumnWidth(1, qMin(width / 6, 8 * em));
-            setColumnWidth(2, qMin(width * 45 / 100, 18 * em));
+            setColumnWidth(1, qMin(width * 32 / 100, 25 * em));
+            setColumnWidth(2, qMin(width * 31 / 100, 18 * em));
         }
     }
 

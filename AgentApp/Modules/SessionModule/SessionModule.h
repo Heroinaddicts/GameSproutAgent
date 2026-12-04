@@ -2,19 +2,26 @@
 
 #include "Header.h"
 #include "ICodexAdapterModule.h"
+#include "ICollaborationModule.h"
 #include "IProjectModule.h"
+#include "IProjectExecutionModule.h"
 
 #include <QHash>
+#include <QMap>
+#include <QObject>
 #include <QSet>
 
 class SessionModule final : public ISessionModule {
 private:
     struct State {
+        struct RestoredTurn { QString status, error; };
         AgentConversation chat;
         QHash<QString, qsizetype> messagePositions;
         QString queuedText;
+        qint64 queuedDispatchNumber = 0;
         QString unconfirmedText;
         QString turnId;
+        QHash<QString, RestoredTurn> restoredTurnResults;
         bool opened = false;
         bool opening = false;
     };
@@ -38,8 +45,12 @@ private:
     bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) override;
     bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) override;
     AgentConversation Conversation(const QString& sessionId) const override;
+    QList<AgentCollaborationWork> CollaborationWork(const QString& sessionId) const override;
+    AgentCollaborationWork CollaborationTurn(const QString& sessionId, const QString& turnId) const override;
     bool Send(const QString& sessionId, const QString& text, QString& error) override;
+    bool SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber);
     bool Interrupt(const QString& sessionId, QString& error) override;
+    bool InterruptTurn(const QString& sessionId, QString& error, bool userRequested);
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
 
@@ -52,15 +63,84 @@ private:
     bool SetAssignment(AgentSession& session, const QString& name, const QString& responsibility,
                        const QStringList& relativeDirectories, QString& error) const;
     QStringList WorkingDirectories(const QString& projectId, const QStringList& relativeDirectories, QString& error) const;
-    void Open(const AgentSession& session);
+    void Open(const AgentSession& session, qint64 dispatchNumber = 0);
     void RestoreSelection();
     void Handle(const CodexChatEvent& event);
     static void PreserveUnconfirmed(State& state);
     static void PutMessage(State& state, const QString& itemId, const QString& role, const QString& text);
     void Notify(const QString& id);
 
+    struct Dispatch {
+        AgentCollaborationWork work;
+        QString owner, title;
+        QString promptHash;
+        int deliveryVersion = 0;
+        qint64 readyMs = 0;
+        bool receiptOnly = false;
+        bool awaitingAdmission = false;
+        bool guardianApplied = false;
+        bool guardianRecoveryUsed = false;
+        QString resumedFrom;
+        QStringList continuedTurns;
+        QString userStoppedTurn;
+        QString closingTurn;
+    };
+    struct Continuation {
+        qint64 number = 0;
+        int revision = 0;
+        QString owner, thread, turn;
+    };
+    void ReadContinuation();
+    void ReadContinuation(qint64 number);
+    bool MatchesContinuation(const Dispatch& job) const;
+    struct GuardianGrant {
+        qint64 number = 0;
+        QString project, originalOwner;
+        bool operator==(const GuardianGrant&) const = default;
+    };
+    GuardianGrant EligibleGuardianGrant(qint64 number) const;
+    void ReadGuardianGrant();
+    bool IsGuardianDispatch(const Dispatch& job) const;
+    AgentApprovalMode DispatchMode(const AgentSession& session, qint64 number) const;
+    bool LoadDispatches(QString& error);
+    bool SaveDispatches();
+    void ScheduleDispatch();
+    void PumpDispatch();
+    bool AdvanceQueue(const QString& owner, qint64 number);
+    void RetryTailRestore(const QString& owner);
+    void RetryDispatchConnection(const QString& owner);
+    void DispatchEvent(const CodexChatEvent& event);
+    void PrepareExecution(const AgentSession& session, qint64 dispatchNumber);
+    bool RecordProjectTurnSubmission(const QString& owner,const QString& text) override;
+    void FinishDispatch(Dispatch& job, const QString& status, const QString& error);
+    static QString DispatchMarker(const Dispatch& job);
+    static QString DispatchPrompt(const Dispatch& job);
+    static QString ActiveDispatchDetail(const Dispatch& job);
+    static void Block(Dispatch& job, const QString& reason);
+
     IProjectModule* projects_ = nullptr;
+    IProjectExecutionModule* execution_ = nullptr;
+    quint64 executionSubscription_ = 0;
     ICodexAdapterModule* adapter_ = nullptr;
+    ICollaborationModule* collaboration_ = nullptr;
+    quint64 collaborationSubscription_ = 0;
+    QString dispatchPath_;
+    QMap<qint64, Dispatch> dispatches_;
+    QHash<QString, AgentCollaborationWork> lastDispatchTurn_;
+    QSet<QString> unfinishedOwners_, tailRestoreAttempted_;
+    QHash<QString, int> tailRetryDelayMs_;
+    QHash<QString, QString> tailRetryForTurn_;
+    QHash<QString, int> nextReconnectDelay_;
+    QSet<QString> reconnectPending_;
+    QHash<QString, qint64> submitting_, openingDispatch_;
+    QHash<QString, qint64> preparedDispatch_;
+    QSet<QString> stopPendingTurns_;
+    QObject* dispatchContext_ = nullptr;
+    bool dispatchScheduled_ = false;
+    QString dispatchStorageError_;
+    GuardianGrant guardianGrant_;
+    QString recoveringAskTurn_;
+    QMap<qint64, Continuation> continuations_;
     quint64 projectSubscription_ = 0;
     QString statePath_;
     QList<QString> order_;

@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -30,8 +31,106 @@ def connection(url, timeout=40):
     return cls(url.hostname, url.port, timeout=timeout)
 
 
-def shorten_tools(items, limit):
+class LocalAdmission:
+    """Share the single local model slot between ordinary agents and authenticated reviewers."""
+    def __init__(self, max_requests=8, max_seconds=12, tool_grace=1.5):
+        self.condition = threading.Condition()
+        self.waiters = []
+        self.active = None
+        self.last_reviewer = False
+        self.owner = None
+        self.completed = 0
+        self.deadline = self.hold_until = 0
+        self.max_requests, self.max_seconds, self.tool_grace = max_requests, max_seconds, tool_grace
+
+    def enter(self, thread, disconnected, reviewer=False, family=None, project=None, serial=False):
+        ticket = (thread, reviewer, object())
+        with self.condition:
+            self.waiters.append(ticket)
+            self.condition.notify_all()
+            try:
+                while not disconnected():
+                    now = time.monotonic()
+                    if self.active is None:
+                        warm = self.completed < self.max_requests and now < min(self.deadline, self.hold_until)
+                        pending_review = next((w for w in self.waiters if w[1]), None)
+                        ordinary = [w for w in self.waiters if not w[1]]
+                        if pending_review and (not self.last_reviewer or not ordinary):
+                            next_up = pending_review
+                            warm = False
+                        elif warm:
+                            next_up = next((w for w in self.waiters if w[0] == self.owner), None)
+                        else:
+                            next_up = next((w for w in ordinary if w[0] != self.owner), ordinary[0])
+                        if next_up is ticket:
+                            if not warm:
+                                self.owner, self.completed = thread, 0
+                            self.active = ticket
+                            self.last_reviewer = reviewer
+                            return ticket
+                    self.condition.wait(.1)
+            finally:
+                self.waiters.remove(ticket)
+                self.condition.notify_all()
+        return None
+
+    def leave(self, ticket, keep_warm):
+        with self.condition:
+            if self.active is not ticket:
+                raise RuntimeError("错误的模型请求占用记录")
+            self.active = None
+            if keep_warm and not self.last_reviewer:
+                now = time.monotonic()
+                if self.completed == 0:
+                    # Charge the time slice after the initial (possibly multi-minute) prefill.
+                    self.deadline = now + self.max_seconds
+                self.completed += 1
+                self.hold_until = now + self.tool_grace
+            else:
+                self.hold_until = 0
+            self.condition.notify_all()
+
+
+class RemoteAdmission:
+    """Keep a review family exclusive, and share one slot across a serial project."""
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.waiters = []
+        self.active = set()
+
+    def enter(self, thread, disconnected, reviewer=False, family=None, project=None, serial=False):
+        ticket = (thread, family, project, serial, object())
+        def conflicts(other):
+            return family == other[1] or (project and project == other[2] and (serial or other[3]))
+        with self.condition:
+            self.waiters.append(ticket)
+            self.condition.notify_all()
+            try:
+                while not disconnected():
+                    earlier = self.waiters[:self.waiters.index(ticket)]
+                    if not any(map(conflicts, self.active)) and not any(map(conflicts, earlier)):
+                        self.active.add(ticket)
+                        return ticket
+                    self.condition.wait(.1)
+            finally:
+                self.waiters.remove(ticket)
+                self.condition.notify_all()
+        return None
+
+    def leave(self, ticket, keep_warm):
+        with self.condition:
+            self.active.remove(ticket)
+            self.condition.notify_all()
+
+
+def client_tool(item):
+    return isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call", "local_shell_call")
+
+
+def shorten_tools(items, limit, keep_latest):
     """Preserve every user message and tool identity. Shorten only actual tool output text."""
+    if not isinstance(items, list):
+        return 0
     changes = 0
     marker = "\n[项目工具输出因上下文预算截断，可按文件和行号再次读取]\n"
     def shorten(text):
@@ -40,9 +139,11 @@ def shorten_tools(items, limit):
             return text
         changes += 1
         return text[:limit * 3 // 4] + marker + text[-limit // 4:]
-    for item in items if isinstance(items, list) else []:
-        if item.get("type") not in ("function_call_output", "custom_tool_call_output"):
-            continue
+    outputs = [item for item in items if isinstance(item, dict)
+               and item.get("type") in ("function_call_output", "custom_tool_call_output")]
+    if keep_latest:
+        outputs = outputs[:-keep_latest]
+    for item in outputs:
         out = item.get("output")
         if isinstance(out, str):
             item["output"] = shorten(out)
@@ -133,13 +234,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         s = self.server
+        ticket, keep_warm = None, False
         if self.path != s.route + "/responses":
             return self.fail(404, "未知请求路径")
         try:
             size = int(self.headers.get("Content-Length", "-1"))
             if not 0 < size <= 32 * 1024 * 1024 or self.headers.get("Content-Encoding", "identity") != "identity":
                 return self.fail(413, "模型请求超过传输上限，或使用了不支持的内容编码")
-            policy = json.loads(s.policy.read_text(encoding="utf-8-sig"))["sessions"]
+            policy = json.loads(s.policy.read_text(encoding="utf-8-sig"))["agents"]
             req = json.loads(self.rfile.read(size))
             if not isinstance(req, dict):
                 return self.fail(400, "请求格式无效")
@@ -154,22 +256,45 @@ class Handler(BaseHTTPRequestHandler):
                         or self.headers.get("x-openai-subagent") != "guardian"
                         or not isinstance(meta, dict) or meta.get("thread_id") != thread
                         or meta.get("x-openai-subagent") != "guardian" or meta.get("x-codex-parent-thread-id") != owner):
-                    return self.fail(409, "自动审批请求缺少一致的父会话标识")
-            binding = next(((sid, row) for sid, row in policy.items() if owner and row.get("thread") == owner), None)
-            if not binding:
-                return self.fail(409, "无法将推理请求绑定到已打开的会话")
-            sid, row = binding
-            if guardian and (not row.get("reviewerModel") or row["reviewerModel"] != req.get("model")):
-                return self.fail(409, "此回合未启用该模型的自动审批")
+                    return self.fail(409, "自动审批请求缺少一致的父 Agent 线程标识")
+            matches = [(agent, row) for agent, row in policy.items() if owner and row.get("thread") == owner]
+            if len(matches) != 1:
+                return self.fail(409, "推理线程没有唯一的 Agent 预算绑定")
+            agent_id, row = matches[0]
+            project = row.get("project")
+            parent_id = agent_id
+            review_binding = row.get("reviewBinding")
+            if guardian:
+                if not row.get("reviewerModel") or row["reviewerModel"] != req.get("model"):
+                    return self.fail(409, "此回合未启用该模型的自动审批")
+                agent_id = "guardian/" + agent_id
+                row = policy.get(agent_id)
+                if row is None:
+                    return self.fail(409, "审批 Agent 未绑定预算")
             self.receipt = secrets.token_hex(8)
             target = row["target"]
             if target not in (0,8192,16384,32768,65536,131072):
-                return self.fail(400, "会话目标档位无效")
+                return self.fail(400, "Agent 目标窗口无效")
+            serial = False
+            if project and isinstance(s.admission, RemoteAdmission):
+                # ProjectModule writes this file atomically, including mode changes between turns.
+                projects = json.loads(s.projects.read_text(encoding="utf-8-sig"))["projects"]
+                serial = not any(p["id"] == project and p.get("collaborationMode") == "parallel" for p in projects)
+            ticket = s.admission.enter(thread, self.disconnected, guardian, owner, project, serial)
+            if ticket is None:
+                return
+            if guardian:
+                # A turn may finish, or lose permission to auto-review, while the request was queued.
+                current = json.loads(s.policy.read_text(encoding="utf-8-sig"))["agents"].get(parent_id, {})
+                if (current.get("thread") != owner or current.get("reviewerModel") != req.get("model")
+                        or current.get("reviewBinding") != review_binding):
+                    return self.fail(409, "排队期间父 Agent 已结束自动审批")
             if target == 0:
                 report = {"kind":"checked"}
-                event(kind="checked", session=sid, requestId=self.receipt, input=0, reserve=0, effective=0,
+                event(kind="checked", agent=agent_id, requestId=self.receipt, input=0, reserve=0, effective=0,
                       rejected=False, decision="服务默认窗口")
-                return self.forward(sid, req)
+                keep_warm = self.forward(agent_id, req, 0)
+                return
             if req.get("previous_response_id") or req.get("conversation"):
                 raise ValueError("无法计量服务端外置历史，请使用完整的本地会话输入")
             capacity = 131072
@@ -188,14 +313,16 @@ class Handler(BaseHTTPRequestHandler):
                 req["reasoning"] = {**(req.get("reasoning") or {}), "effort":"none"}
             count = s.counter.count(req, self.headers.get("Authorization"))
             shortened = 0
-            for limit in (max(512, effective // 8), 160):
+            # Keep recent evidence intact when older tool output alone can make the request fit.
+            preview = max(512, effective // 8)
+            for limit, keep_latest in ((preview, 2), (160, 2), (preview, 0), (160, 0)):
                 if count + reserve + 8 <= effective:
                     break
-                n = shorten_tools(req.get("input"), limit)
+                n = shorten_tools(req.get("input"), limit, keep_latest)
                 if n:
                     shortened += n
                     count = s.counter.count(req, self.headers.get("Authorization"))
-            report = {"session":sid, "requestId":self.receipt, "input":count, "reserve":reserve, "effective":effective, "capacity":capacity,
+            report = {"agent":agent_id, "requestId":self.receipt, "input":count, "reserve":reserve, "effective":effective, "capacity":capacity,
                       "trimmed":shortened, "kind":"checked"}
             if count + reserve + 8 > effective:
                 reason = f"超出输入预算：输入 {count}，输出预留 {reserve}，窗口 {effective}"
@@ -205,33 +332,35 @@ class Handler(BaseHTTPRequestHandler):
             req["max_output_tokens"] = min(requested,reserve) if isinstance(requested,int) and requested>0 else reserve
             decision = f"已截断工具输出并重新计数（{shortened} 处）" if shortened else "已按完整请求计数"
             event(**report, rejected=False, decision=decision)
-            ready, _, _ = select.select([self.connection], [], [], 0)
-            if ready and not self.connection.recv(1, socket.MSG_PEEK):
+            if self.disconnected():
                 return
-            self.forward(sid, req)
+            keep_warm = self.forward(agent_id, req, count)
         except (BrokenPipeError, ConnectionResetError):
             return
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, http.client.HTTPException) as exc:
-            if "sid" in locals() and "report" not in locals():
-                event(kind="error", session=sid, requestId=self.receipt, decision=f"输入计数失败：{exc}")
+            if "agent_id" in locals() and "report" not in locals():
+                event(kind="error", agent=agent_id, requestId=self.receipt, decision=f"输入计数失败：{exc}")
             if not getattr(self, "upstream_started", False):
                 self.fail(400, str(exc))
+        finally:
+            if ticket is not None:
+                s.admission.leave(ticket, keep_warm)
 
-    def forward(self, sid, req):
+    def disconnected(self):
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+
+    def forward(self, agent_id, req, counted_input):
         s = self.server
         upstream = connection(s.upstream, timeout=600)
         done = threading.Event()
         def cancel_on_disconnect(upstream_socket):
             while not done.wait(.2):
-                try:
-                    readable, _, _ = select.select([self.connection], [], [], 0)
-                    if not readable or self.connection.recv(1, socket.MSG_PEEK):
-                        continue
-                except (ConnectionResetError, ConnectionAbortedError):
-                    # A client that closes with unread SSE data can send RST instead of FIN.
-                    pass
-                except OSError:
-                    return
+                if not self.disconnected():
+                    continue
                 try:
                     upstream_socket.shutdown(socket.SHUT_RDWR)
                 except OSError:
@@ -254,13 +383,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
             self.end_headers()
             self.upstream_started = True
+            finished, tool = {}, False
             if "text/event-stream" in content_type.lower():
                 while line := response.readline():
-                    if line.startswith(b"data:") and b'"usage"' in line:
+                    if line.startswith(b"data:") and (b"response.completed" in line or b"response.incomplete" in line
+                            or b"response.output_item." in line and b"_call" in line):
                         try:
                             record = json.loads(line[5:])
                             if record.get("type") in ("response.completed", "response.incomplete"):
-                                self.usage(sid, record.get("response", {}))
+                                self.usage(agent_id, record.get("response", {}))
+                                if record["type"] == "response.completed":
+                                    finished = record.get("response") or {}
+                            elif record.get("type") == "response.output_item.done":
+                                tool |= client_tool(record.get("item"))
                         except (ValueError, TypeError):
                             pass
                     self.wfile.write(line)
@@ -269,18 +404,26 @@ class Handler(BaseHTTPRequestHandler):
                 body = response.read()
                 self.wfile.write(body)
                 if response.status == 200:
-                    self.usage(sid, json.loads(body))
+                    result = json.loads(body)
+                    self.usage(agent_id, result)
+                    if result.get("status") == "completed":
+                        finished = result
+            if response.status != 200 or not finished:
+                return False
+            used = (finished.get("usage") or {}).get("input_tokens", counted_input)
+            return (isinstance(used, int) and used >= 16384
+                    and (tool or any(client_tool(item) for item in (finished.get("output") or []))))
         finally:
             done.set()
             if "cancel_socket" in locals():
                 cancel_socket.close()
             upstream.close()
 
-    def usage(self, sid, response):
+    def usage(self, agent_id, response):
         usage = response.get("usage") or {}
         if "input_tokens" in usage and "output_tokens" in usage:
             details = response.get("incomplete_details") or {}
-            event(kind="usage",session=sid,requestId=self.receipt,input=usage["input_tokens"],output=usage["output_tokens"],
+            event(kind="usage",agent=agent_id,requestId=self.receipt,input=usage["input_tokens"],output=usage["output_tokens"],
                   capped=details.get("reason") == "max_output_tokens")
 
 
@@ -297,7 +440,10 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.route = "/" + secrets.token_hex(24) + "/v1"
         server.policy, server.upstream = policy, url
+        server.projects = policy.parent.parent / "projects.json"
         server.counter = Counter(url, Path(profile) if profile else None)
+        server.admission = (LocalAdmission() if server.counter.local and url.scheme == "http"
+                            and url.path.rstrip("/") == "/v1" else RemoteAdmission())
         event(kind="ready",endpoint=f"http://127.0.0.1:{server.server_port}{server.route}")
         # Parent exits or its pipe closes (including crashes): stop this private relay.
         def lifetime():

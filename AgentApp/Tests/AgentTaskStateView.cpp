@@ -43,6 +43,37 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
         forged.sessionId = "runtime";
         check(!runs_->Begin(forged, run, error), "Task leaked across sessions");
 
+        // All three slots have no acknowledged thread ID. Only one was never submitted.
+        for (const auto& slot : {QStringLiteral("queued"), QStringLiteral("submitted"), QStringLiteral("cancelled")}) {
+            auto slotOwner = owner;
+            slotOwner.sessionId = "queue-owner";
+            slotOwner.callId = slot;
+            AgentTaskRecord slotTask;
+            AgentRunRecord slotRun;
+            check(tasks_->Create(slotOwner, spec, slotTask, created, error) && created == first &&
+                  runs_->Begin(slotTask, slotRun, error), "Lost original queue identity");
+            if (first) {
+                check(slotRun.AwaitingLaunch(), "New slot missing its durable queue record");
+                if (slot == "submitted") {
+                    check(runs_->Update(slotRun.id, {}, {}, "starting", "thread/start sent", error) &&
+                          !runs_->Update(slotRun.id, {}, {}, "queued", "unsafe replay", error),
+                          "A submitted slot can be queued again before thread/start replies");
+                } else if (slot == "cancelled") {
+                    check(runs_->Finish(slotRun.id, "cancelled", "Cancelled in queue", error),
+                          "Could not cancel before submission");
+                }
+            } else if (slot == "queued") {
+                check(slotRun.AwaitingLaunch() && runs_->Update(slotRun.id, {}, {}, "starting", "parent retry", error),
+                      "An original queued slot could not start after recovery");
+                check(runs_->Begin(slotTask, slotRun, error) && !slotRun.AwaitingLaunch(),
+                      "A repeated authenticated task lookup would launch a slot twice");
+            } else {
+                check(slotRun.status == (slot == "submitted" ? "interrupted" : "cancelled") && !slotRun.AwaitingLaunch() &&
+                      !runs_->Update(slotRun.id, {}, {}, "starting", "unsafe replay", error),
+                      "A cancelled or possibly submitted slot became runnable after restart");
+            }
+        }
+
         if (first) {
             check(runs_->Update(run.id, "child-thread", "child-turn", "running", "Reading src", error), "Cannot bind thread");
             check(!runs_->Update(run.id, "new-thread", "", "running", "X", error), "Wrong thread accepted");

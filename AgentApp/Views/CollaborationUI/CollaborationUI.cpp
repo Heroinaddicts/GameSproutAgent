@@ -66,7 +66,11 @@ bool CollaborationUI::Initialize(AgentApp::AgentViewApi* api) {
 
 bool CollaborationUI::Launch(AgentApp::AgentViewApi*) {
     projectSub_ = projects_->Subscribe([this] { Refresh(); });
-    sessionSub_ = sessions_->Subscribe([this](const QString& id) { if (id.isEmpty()) Refresh(); });
+    sessionSub_ = sessions_->Subscribe([this](const QString& id) {
+        if (id.isEmpty()) { Refresh(); return; }
+        const auto* r = Current();
+        if (automatic_ && r && (id == r->requesterId || id == r->responderId)) ShowProgress();
+    });
     collaborationSub_ = collaboration_->Subscribe([this](const QString& project, qint64) {
         if (project == projectId_) Refresh();
     });
@@ -119,10 +123,21 @@ void CollaborationUI::ShowDetails() {
     const auto* r = Current();
     const bool requester = r && r->requesterId == actorId_;
     const bool responder = r && r->responderId == actorId_;
-    ui_.acceptRequest->setVisible(responder && r->status == "open");
-    ui_.deliverRequest->setVisible(responder && (r->status == "accepted" || r->status == "returned"));
-    ui_.returnRequest->setVisible(requester && r->status == "delivered");
-    ui_.signRequest->setVisible(requester && r->status == "delivered");
+    automatic_ = false;
+    if (r) {
+        const auto sessions = sessions_->Sessions(projectId_);
+        bool fromMain = false, toChild = false;
+        for (const auto& s : sessions) {
+            if (s.id == r->requesterId) fromMain = s.parentSessionId.isEmpty();
+            if (s.id == r->responderId) toChild = s.parentSessionId == r->requesterId;
+        }
+        automatic_ = fromMain && toChild;
+    }
+    ShowProgress();
+    ui_.acceptRequest->setVisible(!automatic_ && responder && r->status == "open");
+    ui_.deliverRequest->setVisible(!automatic_ && responder && (r->status == "accepted" || r->status == "returned"));
+    ui_.returnRequest->setVisible(!automatic_ && requester && r->status == "delivered");
+    ui_.signRequest->setVisible(!automatic_ && requester && r->status == "delivered");
     ui_.withdrawRequest->setVisible(requester && r->status != "signed" && r->status != "withdrawn");
     ui_.collaborationDetails->clear();
     timeline_->clear();
@@ -157,6 +172,21 @@ void CollaborationUI::ShowDetails() {
         }
     }
     ShowDelivery();
+}
+
+void CollaborationUI::ShowProgress() {
+    const auto* r = Current();
+    ui_.collaborationProgress->setVisible(automatic_ && r);
+    if (!automatic_ || !r) return;
+    const bool atRequester = r->status == "delivered" || r->status == "signed" || r->status == "withdrawn";
+    const auto owner = atRequester ? r->requesterId : r->responderId;
+    const auto work = sessions_->CollaborationWork(owner);
+    QString status = r->status == "open" ? QStringLiteral("已派单") : P::requestState(*r, work);
+    for (const auto& w : work) {
+        if (w.number == r->number && w.revision == r->revision && w.phase == "blocked" && !w.detail.isEmpty())
+            status += "\n" + w.detail;
+    }
+    ui_.collaborationProgress->setText(QStringLiteral("自动协作 · %1 · %2").arg(SessionName(owner), status));
 }
 
 void CollaborationUI::ShowDelivery() {

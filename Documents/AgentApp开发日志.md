@@ -274,3 +274,74 @@ ctest --test-dir AgentApp/build/arm64 -C Release -R Agent.Desktop.LiveProjectRea
 1. 中央页在 `RefreshTools` 中按会话读取全部工具记录，列表跨回合显示；命令结果摘要则按最近主回合计算。两处时间范围不同，截图中看到的三条读取无法说明当前主 Agent 的活动。改进后的验收应覆盖连续两轮、切换会话与重启恢复，核对当轮列表和独立历史记录。[中央对话页](../AgentApp/Views/SessionUI/SessionUI.cpp)
 2. 左树的“处理本轮请求”和中央页的“正在等待 Qwen 回复”没有区分模型处理长输入、生成派单参数、等待对方开工。标题、表格和代码块也按纯文本插入，较长的上一轮答复占据视野。验收时分别检查时间来源、当轮动作与 Markdown 显示，不从耗时推断模型卡死。[中央对话页](../AgentApp/Views/SessionUI/SessionUI.cpp)
 3. C1 把收件编号与修订号注入目标会话的下一次主回合。要让此前没有线程的收件方实际开始工作，C2 还需启动目标回合、在繁忙时排队、重启后对账，并把启动和接单事件呈现在会话树上。实现与测试可以各自推进，联调需要绑定具体交付版本。本次把可复现的操作及通过条件写入架构文档。[收件上下文实现](../AgentApp/Modules/CodexAdapterModule/CollaborationTools.cpp) · [阶段 C2 验收设计](GameSproutAgent-第一版架构设计.md#c2-session-dispatch)
+
+## 2026-12-04 · 阶段 C2，自动接单、执行、交付与主会话验收
+
+1. 项目主会话派给直属职责会话的单据由 SessionModule 自动接单。按工单记录执行方、修订号、执行或验收阶段、运行回合和阻塞原因。空闲时打开收件会话并启动回合；同一会话繁忙时排队，用户选中的项目与会话保持原状。升级时也会接管已由用户手工接单的旧请求。[调度实现](../AgentApp/Modules/SessionModule/CollaborationDispatch.cpp)
+2. 收件方调用协作工具提交实际说明与文件，产生交付版本。调度器再将验收排入项目主会话。主会话查阅对应版本并核对结果后签收，有具体问题时退回原负责人。文字答复未产生业务回执时安排一次核对，仍缺回执则显示阻塞，队列中的其他单可继续。
+3. 左树的会话、主 Agent 和工单行共用调度事实。能定位本轮实际读取或运行的命令，已完成的动作标成“上步”。右侧协作面板显示自动进展，平级会话仍支持原有人工交接。宿主与插件 ABI 升至 12。[会话树](../AgentApp/Views/HierarchyUI/HierarchyUI.cpp) · [协作面板](../AgentApp/Views/CollaborationUI/CollaborationUI.cpp)
+4. 离线 Qt 回归使用真实协作与会话模块，模拟模型工具回执。覆盖执行方和主会话同时繁忙、两张单在同一收件方排队、三次启动恢复、每张单只有一个 R1，以及一次补核后仍无回执时标记阻塞。此项检验时序与持久化；下列真实工单单独核对模型行为。[回归入口](../AgentApp/Tests/AutomaticDispatchView.cpp)
+5. 真实项目采用 GoEngine-Services 原来的 #1 和 #2。切换客户端前保存了源码、现有未提交修改、Bin 和两张工单的运行前副本。#1 早在 13:10:00 已由用户接单，升级时仍无线程。新版在 13:18:31 自动接了 #2。13:18:32 两个职责会话各自启动主回合，GFoundation 读取 #1 的验收条件，测试会话读取 #2 并检查 Regression 入口。两者沿用各自既有的目录和审批设置。
+6. 测试会话原为“请求批准”，在 WSL 命令上等待授权。经用户明确授权，本次仅对 #2 执行方启用“帮我批准”。启动参数 `--review-with-guardian=2` 绑定工单、项目与原收件人，使用现有本地审查器逐条判断。会话保存的模式始终为“请求批准”。主会话验收、该测试会话的普通回合及其他工单继续采用各自原设置。签收或撤回后释放临时授权。
+7. 为加载新程序，先中断两条在途执行回合，再由客户端核对原线程终态和已有成果。13:42 两个子会话各启动了一次接续。#1 用 `--continue-collaboration=1` 绑定原工单和修订，#2 由针对本单的一次审批恢复接续。重启与接续没有写入交付或签收事件。
+8. 启动前在 WSL 复查旧工作区，API 的 `undefined: level` 和 Logger 的语法错误均可复现。13:48 后，#1 的真实工具记录和工作区比对先后确认 `Logger.go`、`GFoundationApi.go`、`GFoundation.go` 被修改。这个阶段只证明实现会话已经动手；交付以工单版本为据，测试以对应命令、退出码和覆盖内容为据。
+9. 现场有两个会话竞争同一个 Strata 推理槽。一条 GFoundation 请求包含 93,776 个输入 token，复用为 0，预填充耗时 124.558 秒，随后生成速度为 55.0 token/s。引擎记录其快照约 2,061 MiB，超过 1,280 MiB 的 RAM 会话缓存预算。相邻请求包含 31,152 个输入 token，复用 30,907 个，预填充耗时 1.147 秒。单次生成速度与用户等待工具往返的总时间分别记录。
+
+## 2026-12-04 · 在独立 ParcelLab 项目验证协作模式和 Agent 上下文
+
+1. GoEngine 实验于 14:03 随客户端退出中断。两张原工单均只有建单和接单记录。按用户变更后的要求，后续实验使用独立项目。临时调整的 GFoundation 上下文已恢复到 128K，测试会话原审批模式为“请求批准”，未签收的实现改动保留在原工作区。
+2. 在“项目”面板切换串行或并行，选择保存到该项目。新项目及没有此字段的旧项目默认串行。同一项目内，普通聊天、自动工单、验收、临时子 Agent 全部经过 ProjectExecutionModule 的同一条队列。串行时最多一个 Agent 取得执行位，其他项目保有自己的队列。并行切回串行时，界面列出已经启动的 Agent，等待它们收尾后执行新限制。切换过程中调度器停止放行新的 Agent。
+3. 串行中，父 Agent 等待委派回执时让出执行位。已启动的工具先收尾，排队的子 Agent 轮流取得执行位、创建线程并工作。待所有子任务结束，父 Agent 也要重新取得位置才能收到回执并继续。左树分别显示排队、工作和等待子 Agent。排队期间可以取消，已交给 Codex 的回合在断线后依据原线程和回合核对。尚未发出的普通消息中断后恢复为草稿。由此避免重启时把同一用户请求或工单执行两次。[项目调度](../AgentApp/Modules/ProjectExecutionModule/ProjectExecutionModule.cpp) · [委派与回执](../AgentApp/Modules/CodexAdapterModule/ChildAgents.cpp)
+4. ContextBudgetModule 按 Agent 身份保存预算、用量和最近一次决策。项目主 Agent 默认 64K，职责主 Agent 默认 32K，读取子 Agent 默认 8K，测试子 Agent 默认 16K，审批 Agent 默认 32K。旧预算迁入对应主 Agent；在下一次请求应用角色预算并核对服务端上限。预算截断优先处理较旧的工具输出。插件 ABI 已更新为 14。
+5. 自动审批模型也经过推理排队。本机父 Agent、审核者和普通请求共用单槽。远端中继按项目模式调度，属于同一父线程的审核请求互斥。队列轮到审批时重新核对该回合的授权。会话有正在进行的人工或自动审批时，调度器保留执行位。[预算中继](../AgentApp/Modules/ContextBudgetModule/budget_guard.py)
+
+### ParcelLab 实测步骤与判据
+
+每种模式单独创建一个 ParcelLab 项目和一份 AgentApp 配置。两个职责会话 Packing、Shipping 各绑定同名子目录，其中的 `specification.txt` 保存随机规则，`rule.py` 的初始实现统一返回 0。两次实验都使用本机 Strata 已加载的 Qwen。[工作区生成与验收脚本](../AgentApp/Tests/CheckLiveCollaboration.py)
+
+1. 测试驱动通过项目主会话的建单接口创建两张工单。两个职责会话自动接单，实际调用 Qwen 读取各自的规范、修改代码并通过 MCP 交付对应的 `rule.py` 快照。项目主 Agent 读取交付版本后签收。每张单都核对了建单、调度器接单、MCP 交付和 MCP 签收四个事件。
+2. 主 Agent 一次委派两个只读子 Agent，分别读取 Packing 和 Shipping 的规范。第一个子 Agent 开工时，测试驱动向 Packing 会话发送普通消息，要求回复 `PARCEL-CHECKED`。同时观测项目执行位、子 Agent 状态、父 Agent 让位和消息排队事件，最后从 Packing 自己的对话中核对回信。[Qt 实测驱动](../AgentApp/Tests/LiveParcelLabView.cpp)
+3. 桌面进程退出后，用独立的 Python 断言执行两份已交付代码，每份分别代入 0、7、19。提交前又在两个已保存的实验目录各运行一次 `py -3 -B verify.py`，总计 12 条断言全部通过。
+
+| 核验项 | 串行 | 并行 |
+|---|---:|---:|
+| 本次运行编号 | `serial-4108f7e1c4` | `parallel-9c0cdd6ffd` |
+| Packing / Shipping 交付的算式 | `n + 6` / `n * 8` | `n + 11` / `n * 5` |
+| 自动交付并由主会话签收 | 2/2 单 | 2/2 单 |
+| 实际代码断言 | 6/6 通过 | 6/6 通过 |
+| 全项目同时占用执行位的 Agent 峰值 | **1** | **3** |
+| 同时运行的只读子 Agent 峰值 | 1 | 2 |
+| 父 Agent 委派时让出执行位 | 是 | 是 |
+| 子 Agent 运行期间发给 Packing 的消息 | 排队后自动回复 | 直接开始并回复 |
+| 桌面开始打开项目至收齐回执与聊天回复 | 300.896 秒 | 341.657 秒 |
+
+并行运行期间，两个只读子 Agent 和另一个职责会话可以同时取得执行位。本机 Strata 的一个槽位轮流处理它们的模型请求。两组使用不同算式，模型生成的内容、工具往返次数和缓存命中情况也不同。这两次耗时适合记录端到端体验，无法据此推算并行加速比。
+
+### 五个实际运行 Agent 的上下文
+
+每个单元格依次列出末次请求的输入 token、输出 token，以及该 Agent 累计的请求次数。两个只读子 Agent 都由项目主 Agent 派出，下表按它们实际读取的目录命名。
+
+| Agent | 配置窗口（token） | 串行：输入 / 输出 / 请求数 | 并行：输入 / 输出 / 请求数 |
+|---|---:|---:|---:|
+| 项目主 Agent | 65,536 | 14,022 / 374 / 21 | 14,624 / 216 / 19 |
+| Packing 职责主 Agent | 32,768 | 7,250 / 6 / 11 | 9,309 / 6 / 15 |
+| Shipping 职责主 Agent | 32,768 | 7,366 / 373 / 10 | 7,847 / 614 / 13 |
+| 读取 Packing 的子 Agent | 8,192 | 1,749 / 115 / 3 | 1,624 / 72 / 2 |
+| 读取 Shipping 的子 Agent | 8,192 | 1,915 / 184 / 5 | 1,622 / 61 / 2 |
+
+以上数据来自各 Agent 独立的预算记录。测试子 Agent 的 16K 默认值由预算回归覆盖。审批 Agent 的 32K 默认值及身份绑定另有预算和审批测试覆盖。最终 Release 程序的本地 Qwen 审批试验耗时 31.76 秒，用固定命令触发三种审批模式，核对真实 Qwen 的审查结果、对应父线程、独立审核线程、文件结果和重启后保存的状态。[预算回归](../AgentApp/Tests/AgentBudgetView.cpp) · [审批实测](../AgentApp/Tests/CheckLiveApprovalModes.py)
+
+### 构建与复测
+
+Windows ARM64 的 Debug 和 Release 均已构建。提交前复跑 Release 的 25 项离线回归，全部通过，耗时 8.41 秒。覆盖跨会话排队、父子让位、取消、切换协作模式、原回合断线恢复、审批互斥及预算迁移。受控的 Qt/MCP 和 HTTP 测试负责复现执行时序，上述 ParcelLab 两组运行记录提供真实模型交付代码与签收的证据。
+
+在仓库根目录使用已配置 Qt 和 Foundation 的 ARM64 构建目录，先启用真实模型测试并编译。待本机 `127.0.0.1:8081/health` 返回 `loaded: true` 后运行最后一行。两组实验使用各自新建的工作区和 `AGENTAPP_DATA_DIR`，不会复用个人会话。[CTest 入口](../AgentApp/Tests/CMakeLists.txt)
+
+```powershell
+cmake -S AgentApp -B AgentApp/build/arm64 -DBUILD_TESTING=ON -DAGENTAPP_TEST_LIVE_QWEN=ON
+cmake --build AgentApp/build/arm64 --config Release
+ctest --test-dir AgentApp/build/arm64 -C Release -LE local-qwen --output-on-failure
+ctest --test-dir AgentApp/build/arm64 -C Release -R '^Agent\.Desktop\.LiveCollaboration\.(serial|parallel)$' --output-on-failure
+```
+
+仓库保留测试驱动、上表的汇总数值和复现命令。此次实测的生成项目、会话、工单快照和原始日志留在本机 `runtime/parcel-lab-checks/`。按上述 CTest 命令复测时，新的实验数据写入构建目录的 `Tests/collaboration-lab/Release/`。提交前核对了暂存文件及忽略规则，模型目录 `Models/`、`packs/` 和本机运行、编译目录均由 Git 忽略。[仓库忽略规则](../.gitignore)

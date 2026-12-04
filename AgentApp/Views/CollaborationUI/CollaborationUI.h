@@ -21,6 +21,7 @@ private:
     void Release(AgentApp::AgentViewApi* api) noexcept override;
     void Refresh();
     void ShowDetails();
+    void ShowProgress();
     void ShowDelivery();
     void ShowFile();
     void MarkRead();
@@ -42,6 +43,7 @@ private:
     QString projectId_, actorId_, editing_, operationId_, loadedSnapshot_, pressedActor_;
     qint64 editingNumber_ = 0, displayedNumber_ = 0, pressedNumber_ = 0;
     int editingRevision_ = 0, pressedRevision_ = 0;
+    bool automatic_ = false;
     QList<CollaborationRequest> records_;
     QList<ChangeSetFile> files_;
     quint64 projectSub_ = 0, sessionSub_ = 0, collaborationSub_ = 0;

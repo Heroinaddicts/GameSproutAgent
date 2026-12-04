@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QSet>
 #include <QUuid>
+#include <utility>
 
 namespace {
 QString storedMode(AgentApprovalMode mode) {
@@ -50,28 +51,57 @@ bool loadDirectories(const QJsonObject& row, AgentSession& session, bool& migrat
 }
 
 bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
-    return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, adapter_, CodexAdapterModule);
+    execution_ = api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
+    return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, adapter_, CodexAdapterModule) &&
+           AgentGetModule(api, collaboration_, CollaborationModule);
 }
 
 bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
     statePath_ = QDir(projects_->DataDirectory()).filePath("sessions.json");
+    dispatchPath_ = QDir(projects_->DataDirectory()).filePath("collaboration-dispatch.json");
     QString error;
     if (!Load(error)) {
         qCritical().noquote() << "Cannot load session index:" << statePath_ << error;
         return false;
     }
+    if (!LoadDispatches(error)) {
+        qCritical().noquote() << "Cannot load collaboration dispatch index:" << dispatchPath_ << error;
+        return false;
+    }
     adapter_->SetListener([this](const CodexChatEvent& event) { Handle(event); });
-    projectSubscription_ = projects_->Subscribe([this] { RestoreSelection(); });
+    projectSubscription_ = projects_->Subscribe([this] { RestoreSelection(); ScheduleDispatch(); });
     return projectSubscription_ != 0;
 }
 
 void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
+    dispatchContext_ = new QObject;
+    if (execution_ && adapter_->UsesProjectExecution()) {
+        for (const auto& owner : std::as_const(unfinishedOwners_)) {
+            const auto session = sessions_.value(owner);
+            execution_->Remember(session.projectId,owner,owner,session.threadId,lastDispatchTurn_.value(owner).turnId);
+        }
+        for (const auto& job : std::as_const(dispatches_)) {
+            if (job.work.phase != "starting" && job.work.phase != "running") continue;
+            const auto session = sessions_.value(job.owner);
+            execution_->Remember(session.projectId,session.id,session.id,session.threadId,job.work.turnId);
+        }
+    }
+    if (execution_) executionSubscription_ = execution_->Subscribe([this](const QString& project) {
+        for (const auto& session : Sessions(project)) Notify(session.id);
+    });
+    ReadGuardianGrant();
+    ReadContinuation();
+    collaborationSubscription_ = collaboration_->Subscribe([this](const QString&, qint64) { ScheduleDispatch(); });
+    ScheduleDispatch();
     RestoreSelection();
 }
 
 bool SessionModule::Load(QString& error) {
     QJsonObject state;
     if (!AgentApp::StateFile::Load(statePath_, state, error)) return false;
+    const auto grant = state.value("guardianGrant").toObject();
+    guardianGrant_ = {grant.value("number").toInteger(), grant.value("project").toString(),
+                      grant.value("originalOwner").toString()};
     if (!state.isEmpty() && (!state.value("sessions").isArray() || !state.value("selected").isObject())) return false;
     QSet<QString> threads;
     bool migrated = false;
@@ -106,6 +136,12 @@ bool SessionModule::Load(QString& error) {
             if (row.value("provisional").toBool()) provisionalThreads_.insert(session.id);
         }
         sessions_.insert(session.id, session);
+        const auto text = row.value("unconfirmedInput").toString();
+        if (!text.isEmpty()) {
+            auto& chat = states_[session.id].chat;
+            chat.unsentText = text;
+            chat.unsentRevision = 1;
+        }
         order_.append(session.id);
     }
     const auto selected = state.value("selected").toObject();
@@ -122,15 +158,25 @@ bool SessionModule::Save(QString& error) const {
     QJsonArray sessions;
     for (const auto& id : order_) {
         const auto s = sessions_.value(id);
-        sessions.append(QJsonObject{{"id", s.id}, {"projectId", s.projectId}, {"name", s.name},
+        QJsonObject row{{"id", s.id}, {"projectId", s.projectId}, {"name", s.name},
                                    {"threadId", s.threadId}, {"provisional", provisionalThreads_.contains(s.id)},
                                    {"approvalMode", storedMode(s.approvalMode)}, {"parentSessionId", s.parentSessionId},
                                    {"responsibility", s.responsibility}, {"relativeDirectory", s.relativeDirectory},
-                                   {"relativeDirectories", QJsonArray::fromStringList(s.relativeDirectories)}});
+                        {"relativeDirectories", QJsonArray::fromStringList(s.relativeDirectories)}};
+        const auto it = states_.constFind(id);
+        if (it != states_.cend()) {
+            const auto& input = it->unconfirmedText.isEmpty() ? it->chat.unsentText : it->unconfirmedText;
+            if (!input.isEmpty()) row["unconfirmedInput"] = input;
+        }
+        sessions.append(row);
     }
     QJsonObject selected;
     for (auto it = selected_.cbegin(); it != selected_.cend(); ++it) selected.insert(it.key(), it.value());
-    return AgentApp::StateFile::Save(statePath_, {{"sessions", sessions}, {"selected", selected}}, error);
+    QJsonObject state{{"sessions", sessions}, {"selected", selected}};
+    if (guardianGrant_.number > 0)
+        state["guardianGrant"] = QJsonObject{{"number", guardianGrant_.number}, {"project", guardianGrant_.project},
+                                             {"originalOwner", guardianGrant_.originalOwner}};
+    return AgentApp::StateFile::Save(statePath_, state, error);
 }
 
 QString SessionModule::ProjectPath(const QString& projectId) const {
@@ -222,39 +268,82 @@ bool SessionModule::SetApprovalMode(const QString& sessionId, AgentApprovalMode 
         return false;
     }
     const auto previous = session->approvalMode;
+    const auto previousGrant = guardianGrant_;
     session->approvalMode = mode;
+    const bool revokeGrant = session->id == guardianGrant_.originalOwner && mode != AgentApprovalMode::Ask;
+    if (revokeGrant) guardianGrant_ = {};
     if (!Save(error)) {
         session->approvalMode = previous;
+        guardianGrant_ = previousGrant;
         return false;
     }
+    if (revokeGrant) recoveringAskTurn_.clear();
     Notify(sessionId);
     return true;
 }
 
-void SessionModule::Open(const AgentSession& session) {
+void SessionModule::Open(const AgentSession& session, qint64 dispatchNumber) {
     auto& state = states_[session.id];
-    if (state.opened || state.opening || (session.threadId.isEmpty() && state.queuedText.isEmpty())) return;
+    if (state.opened || state.opening || (!dispatchNumber && session.threadId.isEmpty() && state.queuedText.isEmpty())) return;
     QString error;
     const auto directories = WorkingDirectories(session.projectId, session.relativeDirectories, error);
     if (directories.isEmpty()) {
         PreserveUnconfirmed(state);
         state.chat.error = error;
+        if (execution_) execution_->Release(session.id,{});
         Notify(session.id);
         return;
     }
     state.opening = true;
+    state.restoredTurnResults.clear();
     state.chat.busy = true;
     state.chat.error.clear();
     Notify(session.id);
-    adapter_->Open(session.id, directories, session.threadId, session.approvalMode);
+    // A resumed thread may still contain an unrelated manual turn. Read its snapshot
+    // under the session policy. Only a fresh, exclusively assigned thread can open
+    // directly with the ticket policy. Send selects it again after reconciliation.
+    const auto mode = session.threadId.isEmpty() ? DispatchMode(session, dispatchNumber) : session.approvalMode;
+    adapter_->Open(session.id, directories, session.threadId, mode);
 }
 
 AgentConversation SessionModule::Conversation(const QString& sessionId) const {
     const auto it = states_.constFind(sessionId);
-    return it == states_.cend() ? AgentConversation{} : it->chat;
+    if (it == states_.cend()) return {};
+    auto result = it->chat;
+    if (execution_) {
+        for (const auto& work : execution_->Work(sessions_.value(sessionId).projectId)) {
+            if (work.actor != sessionId) continue;
+            result.executionPhase = work.phase;
+            if (work.phase == "queued") result.waitingGoal = it->unconfirmedText.simplified().left(200);
+            break;
+        }
+    }
+    return result;
 }
 
 bool SessionModule::Send(const QString& sessionId, const QString& text, QString& error) {
+    return SendText(sessionId, text, error, 0);
+}
+
+void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) {
+    if (!execution_ || !adapter_->UsesProjectExecution()) return;
+    // An existing turn (including an unconfirmed recovery) retains its original priority.
+    const bool prepared = execution_->Prepare(session.projectId,session.id,session.id,session.threadId,[this,owner=session.id,number] {
+        preparedDispatch_.remove(owner);
+        auto& state = states_[owner];
+        state.queuedText.clear();
+        state.queuedDispatchNumber = 0;
+        const auto job = dispatches_.find(number);
+        if (job != dispatches_.end() && job->owner == owner && job->work.phase == "queued") {
+            Block(*job,QStringLiteral("工单排队已取消，未启动回合"));
+            SaveDispatches();
+        }
+        Handle({CodexChatEvent::QueueCancelled,owner});
+    });
+    if (prepared && number) preparedDispatch_[session.id] = number;
+}
+
+bool SessionModule::SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber) {
     const auto s = sessions_.value(sessionId);
     if (s.id.isEmpty() || text.trimmed().isEmpty()) {
         error = QStringLiteral("请选择会话并输入消息");
@@ -268,26 +357,55 @@ bool SessionModule::Send(const QString& sessionId, const QString& text, QString&
         return false;
     }
     state.chat.error.clear();
-    state.chat.unsentText.clear();
-    state.unconfirmedText = text;
+    state.chat.queueCancelled = false;
+    // A failed scheduler envelope belongs to the dispatch journal. Never put it
+    // into the user's composer or erase their own previously unsent message.
+    if (!dispatchNumber) {
+        const auto previous = state.chat.unsentText;
+        state.unconfirmedText = text;
+        state.chat.unsentText.clear();
+        if (!Save(error)) {
+            state.unconfirmedText.clear();
+            state.chat.unsentText = previous;
+            return false;
+        }
+    }
     if (!state.opened) {
+        PrepareExecution(s,dispatchNumber);
         state.queuedText = text;
-        Open(s);
+        state.queuedDispatchNumber = dispatchNumber;
+        Open(s, dispatchNumber);
     } else {
         state.chat.busy = true;
         Notify(sessionId);
-        adapter_->Send(sessionId, text, s.approvalMode, directories);
+        adapter_->Send(sessionId, text, DispatchMode(s, dispatchNumber), directories);
     }
     return true;
 }
 
 bool SessionModule::Interrupt(const QString& sessionId, QString& error) {
+    return InterruptTurn(sessionId, error, true);
+}
+
+bool SessionModule::InterruptTurn(const QString& sessionId, QString& error, bool userRequested) {
+    if (userRequested && execution_ && execution_->CancelQueued(sessionId)) return true;
     auto it = states_.find(sessionId);
     if (it == states_.end() || !it->chat.canInterrupt) {
         error = QStringLiteral("没有可中断的回合");
         return false;
     }
+    const auto turnId = it->turnId;
     it->chat.canInterrupt = false;
+    if (userRequested && !turnId.isEmpty()) {
+        for (auto& job : dispatches_) {
+            if (job.owner != sessionId || job.work.turnId != turnId || job.work.phase != "running") continue;
+            job.userStoppedTurn = turnId;
+            continuations_.remove(job.work.number);
+            if (recoveringAskTurn_ == turnId) recoveringAskTurn_.clear();
+            SaveDispatches();
+            break;
+        }
+    }
     Notify(sessionId);
     adapter_->Interrupt(sessionId);
     return true;
@@ -306,6 +424,7 @@ void SessionModule::PutMessage(State& state, const QString& itemId, const QStrin
 
 void SessionModule::PreserveUnconfirmed(State& state) {
     state.queuedText.clear();
+    state.queuedDispatchNumber = 0;
     if (state.unconfirmedText.isEmpty()) return;
     state.chat.unsentText = std::move(state.unconfirmedText);
     state.unconfirmedText.clear();
@@ -319,6 +438,10 @@ void SessionModule::Handle(const CodexChatEvent& event) {
     if (!event.threadId.isEmpty() && !sit->threadId.isEmpty() && event.threadId != sit->threadId) return;
 
     switch (event.kind) {
+    case CodexChatEvent::RestoredTurnResult:
+        if (state.opening && !event.turnId.isEmpty() && !sit->threadId.isEmpty() && event.threadId == sit->threadId)
+            state.restoredTurnResults.insert(event.turnId, {event.lastTurnStatus, event.lastTurnError});
+        return;
     case CodexChatEvent::Snapshot: {
         if (event.threadId.isEmpty()) return;
         state.opening = false;
@@ -330,6 +453,10 @@ void SessionModule::Handle(const CodexChatEvent& event) {
                 sit->threadId.clear();
                 PreserveUnconfirmed(state);
                 state.chat.busy = false;
+                if (execution_) execution_->Release(event.sessionId,{});
+                CodexChatEvent failure{CodexChatEvent::Failure, event.sessionId};
+                failure.text = state.chat.error;
+                DispatchEvent(failure);
                 Notify(event.sessionId);
                 return;
             }
@@ -348,30 +475,46 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         for (const auto& msg : event.history) PutMessage(state, msg.id, msg.role, msg.text);
         QString pending;
         pending.swap(state.queuedText);
+        const auto dispatchNumber = std::exchange(state.queuedDispatchNumber, qint64{0});
         if (!pending.isEmpty() && state.chat.busy) {
             PreserveUnconfirmed(state);
             state.chat.error = QStringLiteral("恢复的会话正在执行上一回合，请在结束后发送");
         } else if (!pending.isEmpty()) {
             const auto directories = WorkingDirectories(sit->projectId, sit->relativeDirectories, state.chat.error);
-            if (directories.isEmpty()) PreserveUnconfirmed(state);
+            if (directories.isEmpty()) {
+                PreserveUnconfirmed(state);
+                if (execution_) execution_->Release(event.sessionId,{});
+            }
             else {
                 state.chat.busy = true;
-                adapter_->Send(event.sessionId, pending, sit->approvalMode, directories);
+                adapter_->Send(event.sessionId, pending, DispatchMode(*sit, dispatchNumber), directories);
             }
         }
         break;
     }
-    case CodexChatEvent::UserMessage:
-        if (event.text == state.unconfirmedText && !state.messagePositions.contains(event.itemId))
+    case CodexChatEvent::QueueCancelled:
+        PreserveUnconfirmed(state);
+        state.chat.busy = false;
+        state.chat.canInterrupt = false;
+        state.chat.queueCancelled = true;
+        state.chat.error.clear();
+        Save(state.chat.error);
+        break;
+    case CodexChatEvent::UserMessage: {
+        const bool confirmed = !state.unconfirmedText.isEmpty() && event.text == state.unconfirmedText &&
+                               !state.messagePositions.contains(event.itemId);
+        if (confirmed)
             state.unconfirmedText.clear();
-        if (provisionalThreads_.remove(event.sessionId)) Save(state.chat.error);
+        if (provisionalThreads_.remove(event.sessionId) || confirmed) Save(state.chat.error);
         PutMessage(state, event.itemId, "user", event.text);
         break;
+    }
     case CodexChatEvent::AssistantMessage:
         PutMessage(state, event.itemId, "assistant", event.text);
         break;
     case CodexChatEvent::TurnStarted:
         state.turnId = event.turnId;
+        state.chat.queueCancelled = false;
         state.chat.lastTurnId = event.turnId;
         state.chat.interrupted = false;
         state.chat.busy = true;
@@ -417,6 +560,9 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         }
         break;
     }
+    DispatchEvent(event);
+    if (event.kind == CodexChatEvent::Snapshot || event.kind == CodexChatEvent::Failure)
+        states_[event.sessionId].restoredTurnResults.clear();
     Notify(event.sessionId);
 }
 
@@ -435,6 +581,41 @@ void SessionModule::Notify(const QString& id) {
 }
 
 void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    if (execution_ && executionSubscription_) execution_->Unsubscribe(executionSubscription_);
+    executionSubscription_ = 0;
+    execution_ = nullptr;
+    bool saveClosingTurns = false;
+    for (auto& job : dispatches_) {
+        const auto& turn = job.work.turnId;
+        if (job.work.phase == "running" && !turn.isEmpty() && job.userStoppedTurn != turn &&
+            states_.value(job.owner).turnId == turn) {
+            job.closingTurn = turn;
+            saveClosingTurns = true;
+        }
+    }
+    if (saveClosingTurns && dispatchStorageError_.isEmpty()) SaveDispatches();
+    delete dispatchContext_;
+    dispatchContext_ = nullptr;
+    if (collaborationSubscription_) collaboration_->Unsubscribe(collaborationSubscription_);
+    collaborationSubscription_ = 0;
+    collaboration_ = nullptr;
+    dispatchScheduled_ = false;
+    dispatches_.clear();
+    lastDispatchTurn_.clear();
+    unfinishedOwners_.clear();
+    tailRestoreAttempted_.clear();
+    tailRetryDelayMs_.clear();
+    tailRetryForTurn_.clear();
+    nextReconnectDelay_.clear();
+    reconnectPending_.clear();
+    submitting_.clear();
+    openingDispatch_.clear();
+    preparedDispatch_.clear();
+    stopPendingTurns_.clear();
+    dispatchStorageError_.clear();
+    guardianGrant_ = {};
+    recoveringAskTurn_.clear();
+    continuations_.clear();
     if (projectSubscription_ != 0) projects_->Unsubscribe(projectSubscription_);
     if (adapter_) adapter_->SetListener({});
     projectSubscription_ = 0;

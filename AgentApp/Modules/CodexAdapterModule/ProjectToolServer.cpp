@@ -40,6 +40,13 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
     return true;
 }
 
+void ProjectToolServer::ForgetTurn(const QString& sessionId, const QString& turnId) {
+    for (auto it = pendingCommands_.begin(); it != pendingCommands_.end();) {
+        if (it->sessionId == sessionId && it->turnId == turnId) it = pendingCommands_.erase(it);
+        else ++it;
+    }
+}
+
 QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString& role) {
     const auto token = "Bearer " + QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
     Access access{token};
@@ -51,7 +58,8 @@ QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString
     tokens_.insert(sessionId, access);
     const QJsonObject headers{{"Authorization", QString::fromLatin1(token)}, {"X-GameSprout-Session", sessionId}};
     return {{"url", QStringLiteral("http://127.0.0.1:%1/mcp").arg(port_)}, {"http_headers", headers},
-            {"required", true}, {"tool_timeout_sec", 86400}, {"default_tools_approval_mode", "approve"}};
+            {"required", true}, {"supports_parallel_tool_calls", false}, {"tool_timeout_sec", 86400},
+            {"default_tools_approval_mode", "approve"}};
 }
 
 void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerResponder& responder) {

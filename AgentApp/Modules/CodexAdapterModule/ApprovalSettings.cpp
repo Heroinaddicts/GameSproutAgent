@@ -16,6 +16,7 @@ void CodexAdapterModule::ApplyTurnPolicy(const QString& sessionId, const QString
             if (!error.isEmpty()) {
                 policyChanges_.erase(change);
                 sessions_[sessionId].startingTurn = false;
+                execution_->Release(sessionId,{});
                 Failure(sessionId, QStringLiteral("切换审批模式失败：") + error);
                 return;
             }
@@ -28,6 +29,7 @@ void CodexAdapterModule::ApplyTurnPolicy(const QString& sessionId, const QString
         if (change == policyChanges_.cend() || change->serial != serial) return;
         policyChanges_.remove(sessionId);
         sessions_[sessionId].startingTurn = false;
+        execution_->Release(sessionId,{});
         Failure(sessionId, QStringLiteral("Codex 未确认所选审批模式。请检查服务端权限策略，或选择其他模式后重试。"));
     });
 }
