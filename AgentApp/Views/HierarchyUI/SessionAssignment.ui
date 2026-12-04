@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>SessionAssignment</class>
+ <widget class="QDialog" name="SessionAssignment">
+  <property name="windowTitle"><string>添加子会话</string></property>
+  <property name="minimumWidth"><number>410</number></property>
+  <layout class="QVBoxLayout" name="assignmentLayout">
+   <item><layout class="QFormLayout" name="assignmentForm">
+    <item row="0" column="0"><widget class="QLabel" name="projectLabel"><property name="text"><string>所属项目</string></property></widget></item>
+    <item row="0" column="1"><widget class="QLabel" name="assignmentProject"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+    <item row="1" column="0"><widget class="QLabel" name="nameLabel"><property name="text"><string>会话名称</string></property><property name="buddy"><cstring>sessionNameEdit</cstring></property></widget></item>
+    <item row="1" column="1"><widget class="QLineEdit" name="sessionNameEdit"><property name="placeholderText"><string>例如 Runtime</string></property></widget></item>
+    <item row="2" column="0"><widget class="QLabel" name="responsibilityLabel"><property name="text"><string>负责的任务</string></property><property name="buddy"><cstring>sessionResponsibilityEdit</cstring></property></widget></item>
+    <item row="2" column="1"><widget class="QLineEdit" name="sessionResponsibilityEdit"><property name="placeholderText"><string>例如维护资源加载与运行时接口</string></property></widget></item>
+    <item row="3" column="0"><widget class="QLabel" name="directoryLabel"><property name="text"><string>工作目录</string></property><property name="buddy"><cstring>sessionDirectoryEdit</cstring></property></widget></item>
+    <item row="3" column="1"><layout class="QHBoxLayout" name="directoryLayout">
+     <item><widget class="QLineEdit" name="sessionDirectoryEdit"><property name="placeholderText"><string>项目内的相对目录，例如 Source/Runtime</string></property></widget></item>
+     <item><widget class="QPushButton" name="browseSessionDirectory"><property name="text"><string>选择…</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+    </layout></item>
+   </layout></item>
+   <item><widget class="QLabel" name="assignmentError"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
+   <item><layout class="QHBoxLayout" name="assignmentActions">
+    <item><widget class="QPushButton" name="addAnotherSessionButton"><property name="text"><string>保存并继续添加</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+    <item><spacer name="actionSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>1</width><height>1</height></size></property></spacer></item>
+    <item><widget class="QPushButton" name="cancelSessionButton"><property name="text"><string>取消</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+    <item><widget class="QPushButton" name="saveSessionButton"><property name="text"><string>保存</string></property><property name="default"><bool>true</bool></property></widget></item>
+   </layout></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

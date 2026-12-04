@@ -8,6 +8,12 @@
     <property name="font"><font><pointsize>14</pointsize><bold>true</bold></font></property>
     <property name="textFormat"><enum>Qt::PlainText</enum></property>
    </widget></item>
+   <item><widget class="QLabel" name="sessionScope">
+    <property name="accessibleName"><string>当前会话的职责和目录</string></property>
+    <property name="textFormat"><enum>Qt::PlainText</enum></property>
+    <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
+    <property name="wordWrap"><bool>true</bool></property>
+   </widget></item>
    <item><layout class="QHBoxLayout" name="budgetLayout">
     <item><widget class="QLabel" name="budgetLabel"><property name="text"><string>上下文</string></property></widget></item>
     <item><widget class="QComboBox" name="contextBudget"><property name="accessibleName"><string>会话上下文预算</string></property></widget></item>

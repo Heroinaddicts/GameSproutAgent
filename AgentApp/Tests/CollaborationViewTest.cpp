@@ -1,3 +1,4 @@
+#include "SessionTreeDriver.h"
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
@@ -42,10 +43,7 @@ class CollaborationViewTest final : public IAgentView {
         check(widget<QLabel>("collaborationError")->isHidden(), widget<QLabel>("collaborationError")->text());
     }
     QTreeWidgetItem* sessionRow(const QString& id) const {
-        auto* project = widget<QTreeWidget>("sessionTree")->topLevelItem(0);
-        for (int i = 0; project && i < project->childCount(); ++i)
-            if (project->child(i)->data(0, Qt::UserRole).toString() == id) return project->child(i);
-        throw std::runtime_error(("Missing session " + id).toStdString());
+        return SessionTreeDriver::row(widget<QTreeWidget>("sessionTree"), id);
     }
     void inspect(const QString& id) {
         auto* tree = widget<QTreeWidget>("sessionTree");
@@ -79,7 +77,8 @@ class CollaborationViewTest final : public IAgentView {
         click("openCollaboration");
         click("newCollaboration");
         auto* target = widget<QComboBox>("requestRecipient");
-        check(target->count() == 1 && target->currentData() == "rt", "Recipient list crossed sessions or projects");
+        check(target->count() == 2 && target->findData("rt") >= 0 && target->findData("other-ed") < 0, "Incorrect project peers");
+        target->setCurrentIndex(target->findData("rt"));
         widget<QLineEdit>("requestTitle")->setText(QStringLiteral("增加资源查询接口"));
         widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("Editor 能按资源名取得稳定的句柄。"));
         click("submitRequest");

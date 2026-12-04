@@ -1,5 +1,6 @@
 #include "CollaborationTools.h"
 #include "CodexAdapterModule.h"
+#include "../Shared/ProjectFileAccess.h"
 
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -20,6 +21,54 @@ QString json(const QJsonObject& object) {
 bool allowed(const QJsonObject& args, const QStringList& names) {
     for (auto it = args.cbegin(); it != args.cend(); ++it) if (!names.contains(it.key())) return false;
     return true;
+}
+
+QString requestFieldsError(const QJsonObject& args, const QString& action) {
+    QStringList names{"action","number","revision"};
+    if (action == "create") names = {"action","peer","title","acceptance","task_id"};
+    else if (action == "deliver") names.append({"note","paths","path_base"});
+    else if (action == "accept" || action == "return" || action == "sign" || action == "withdraw") names.append("note");
+    else if (action != "ack")
+        return QStringLiteral("未知 action。可用操作为 create、accept、deliver、return、sign、withdraw、ack。");
+    QStringList extra;
+    for (auto it = args.cbegin(); it != args.cend(); ++it)
+        if (!names.contains(it.key())) extra.append(it.key());
+    if (extra.isEmpty()) return {};
+    return QStringLiteral("%1 不接受字段 %2。请移除这些字段再重试。%1 可用字段为 %3。")
+        .arg(action, extra.join(", "), names.join(", "));
+}
+
+bool attachmentPaths(const QJsonObject& args, const QString& directory, QStringList& paths, QString& error) {
+    const auto base = args.value("path_base");
+    const bool useSession = base.isUndefined() || base == "session";
+    if (!useSession && base != "project") {
+        error = QStringLiteral("path_base 可选 session（默认，当前会话工作目录）或 project（项目根目录）。");
+        return false;
+    }
+    if (args.contains("paths") && !args["paths"].isArray()) {
+        error = QStringLiteral("paths 需要相对文件路径组成的数组。");
+        return false;
+    }
+    for (const auto& value : args["paths"].toArray()) {
+        QString path = value.toString();
+        if (!ProjectFileAccess::validRelative(path)) {
+            error = QStringLiteral("附件必须是有效的相对文件路径，不能含上级目录或绝对路径：%1").arg(path);
+            return false;
+        }
+        // Validate before normalizing. Do not collapse parent hops or choose a base by probing files.
+        path.replace('\\','/');
+        path = QDir::cleanPath(path);
+        if (useSession && directory != ".") path.prepend(directory + '/');
+        paths.append(path);
+    }
+    return true;
+}
+
+QJsonObject sessionAssignment(const AgentSession& session) {
+    return {{"id", session.id}, {"name", session.name},
+            {"role", session.parentSessionId.isEmpty() ? "project_main" : "component"},
+            {"parent_session_id", session.parentSessionId}, {"responsibility", session.responsibility},
+            {"relative_directory", session.relativeDirectory}};
 }
 
 QJsonObject summary(const CollaborationRequest& r) {
@@ -79,8 +128,19 @@ void readDelivery(IChangeSetModule* changes, const CollaborationRequest& request
         result["file"] = entry;
         done(true,json(result)); return;
     }
-    if (!path.isEmpty()) { done(false,QStringLiteral("该交付不含此文件，请先查询该版本的文件清单。")); return; }
+    if (!path.isEmpty()) {
+        QStringList available;
+        for (const auto& file : files) available.append(file.path);
+        done(false,QStringLiteral("交付 R%1 不含 %2。请使用该版本清单里的完整项目相对路径。可选文件：%3")
+            .arg(version).arg(path, available.join(", ")));
+        return;
+    }
     result["files"] = manifest;
+    if (!manifest.isEmpty()) {
+        const auto firstPath = manifest.first().toObject().value("path");
+        result["read_file_with"] = QJsonObject{{"tool","collaboration_inbox"},
+            {"arguments",QJsonObject{{"number",request.number},{"delivery_version",version},{"path",firstPath}}}};
+    }
     done(true,json(result));
 }
 }
@@ -89,21 +149,25 @@ QJsonArray CollaborationTools::Definitions() {
     const QJsonObject str{{"type","string"}}, positive{{"type","integer"},{"minimum",1}};
     return {
         schema("collaboration_inbox",
-               "List named sessions in the current project and incoming or outgoing requests belonging to you. "
+               "List project sessions with their session role, responsibility and project-relative working directory. "
+               "Use peers to find the owner of a component. Also lists your incoming and outgoing requests. "
                "Pass number to read acceptance criteria, delivery notes, snapshots and event revisions. "
                "offset paginates summaries or events in groups of 8. With number and delivery_version list the immutable "
-               "delivered files; add path to read archived UTF-8 text (next_offset in bytes) or binary metadata. "
+               "delivered files; copy its exact project-relative path to read archived UTF-8 text (next_offset in bytes) or binary metadata. "
                "Reading does not sign or accept work.",
                {{"number",positive},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}},
                 {"delivery_version",positive},{"path",str}}),
         schema("collaboration_request",
                "Coordinate with a different named project session. To create a request supply peer (exact session name or id), "
-               "title and acceptance. For other actions supply number and the current revision from the inbox. "
-               "Responder can accept and deliver; deliver needs a note and optional repository-relative file paths. "
+               "title and acceptance. peer and task_id are create-only. For accept send action, number and current revision only. "
+               "For subsequent actions use the latest number and revision from the inbox or preceding response. "
+               "Responder delivers with a note; paths default to the session directory (e.g. api.h inside Runtime). "
+               "Set path_base=project only when providing paths from the project root, e.g. Runtime/api.h. "
                "Requester can return for changes with a note, sign a delivery, or withdraw. ack confirms receipt only.",
                {{"action",QJsonObject{{"type","string"},{"enum",QJsonArray{"create","accept","deliver","return","sign","withdraw","ack"}}}},
                 {"number",positive},{"revision",positive},{"peer",str},{"title",str},{"acceptance",str},{"task_id",str},
-                {"note",str},{"paths",QJsonObject{{"type","array"},{"items",str}}}}, {"action"})
+                {"note",str},{"paths",QJsonObject{{"type","array"},{"items",str}}},
+                {"path_base",QJsonObject{{"type","string"},{"enum",QJsonArray{"session","project"}}}}}, {"action"})
     };
 }
 
@@ -116,9 +180,11 @@ AgentSession CodexAdapterModule::ProductSession(const QString& sessionId) const 
     return {};
 }
 
-void CodexAdapterModule::AddInboxNotice(const QString& sessionId, QJsonObject& turn) const {
-    const auto owner = ProductSession(sessionId);
-    if (owner.id.isEmpty()) return;
+QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, bool includeInbox) const {
+    const auto owner = ProductSession(ownerId);
+    if (owner.id.isEmpty()) return {};
+    QJsonObject context{{"gamesprout_session", QJsonObject{{"kind", "application"}, {"value", json(sessionAssignment(owner))}}}};
+    if (!includeInbox) return context;
     QStringList refs;
     for (const auto& r : collaboration_->Requests(owner.projectId, owner.id)) {
         if (std::any_of(r.history.cbegin(), r.history.cend(), [&](const CollaborationEvent& e) {
@@ -128,17 +194,18 @@ void CodexAdapterModule::AddInboxNotice(const QString& sessionId, QJsonObject& t
             if (refs.size() == pageSize) break;
         }
     }
-    if (refs.isEmpty()) return;
-    // Only host-issued numbers enter application context. Peer-authored text is returned as tool data.
+    if (refs.isEmpty()) return context;
+    // The assignment is user-configured. For peer-authored requests inject only host-issued numbers.
     const QString note = QStringLiteral("Pending cross-session events at the start of this turn: %1. "
         "Use collaboration_inbox for current details when relevant to the user's task.").arg(refs.join(", "));
-    turn["additionalContext"] = QJsonObject{{"gamesprout_inbox", QJsonObject{{"kind","application"},{"value",note}}}};
+    context["gamesprout_inbox"] = QJsonObject{{"kind","application"},{"value",note}};
+    return context;
 }
 
 void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done) {
     const auto owner = ProductSession(call.sessionId);
     if (owner.id.isEmpty() || owner.threadId != call.threadId) {
-        done(false, QStringLiteral("该工具只供已绑定的项目主会话调用。"));
+        done(false, QStringLiteral("该工具只供项目内各会话的主 Agent 调用。"));
         return;
     }
     const auto& a = call.arguments;
@@ -168,23 +235,22 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         int peerCount = 0;
         for (const auto& s : members) {
             if (s.id == owner.id) continue;
-            if (peerCount++ >= offset && peers.size() < pageSize) peers.append(QJsonObject{{"id",s.id},{"name",s.name}});
+            if (peerCount++ >= offset && peers.size() < pageSize) peers.append(sessionAssignment(s));
         }
-        done(true,json({{"self",owner.id},{"name",owner.name},{"peers",peers},{"requests",rows},
+        done(true,json({{"self",owner.id},{"name",owner.name},{"session",sessionAssignment(owner)},{"peers",peers},{"requests",rows},
                         {"more", offset + rows.size() < requests.size() || offset + peers.size() < peerCount}}));
         return;
     }
 
     const auto action = a["action"].toString();
+    const auto fieldsError = requestFieldsError(a, action);
+    if (!fieldsError.isEmpty()) { done(false,fieldsError); return; }
     const auto op = QJsonDocument(QJsonArray{owner.id,call.threadId,call.turnId,call.callId}).toJson(QJsonDocument::Compact);
     const QString operation = "mcp:" + QString::fromLatin1(QCryptographicHash::hash(op,QCryptographicHash::Sha256).toHex());
     QString error;
     CollaborationRequest result;
     bool ok = false;
     if (action == "create") {
-        if (!allowed(a,{"action","peer","title","acceptance","task_id"})) {
-            done(false,QStringLiteral("创建请求时包含不适用的参数。")); return;
-        }
         QString peerId;
         const auto peer = a["peer"].toString().trimmed();
         for (const auto& s : productSessions_->Sessions(owner.projectId)) {
@@ -196,23 +262,15 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
                                     a["task_id"].toString(),operation,result,error);
     } else {
         const int revision = a["revision"].toInt(-1);
-        QStringList fields{"action","number","revision"};
-        if (action != "ack") fields.append("note");
-        if (action == "deliver") fields.append("paths");
-        if (!allowed(a,fields) || number < 1 || revision < 1 || (a.contains("paths") && !a["paths"].isArray())) {
-            done(false,QStringLiteral("请按当前请求的编号与 revision 执行操作。")); return;
+        if (number < 1 || revision < 1) {
+            done(false,QStringLiteral("%1 需要正整数 number 和 revision。请从收件箱或上次操作的回执读取。").arg(action)); return;
         }
         if (action == "ack") {
             ok = collaboration_->Acknowledge(owner.projectId,owner.id,number,revision,error);
             done(ok,ok ? json({{"number",number},{"acknowledged_revision",revision}}) : error); return;
         }
         QStringList paths;
-        for (const auto& path : a["paths"].toArray()) {
-            if (!path.isString() || path.toString().trimmed().isEmpty()) {
-                done(false,QStringLiteral("文件路径必须是非空字符串。")); return;
-            }
-            paths.append(path.toString());
-        }
+        if (action == "deliver" && !attachmentPaths(a,owner.relativeDirectory,paths,error)) { done(false,error); return; }
         ok = collaboration_->Apply(owner.projectId,owner.id,number,revision,action,a["note"].toString(),
                                    paths,operation,result,error);
     }

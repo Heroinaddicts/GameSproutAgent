@@ -96,6 +96,8 @@ add_collaboration_fixture(AgentChangeSetView ChangeSetView.cpp Agent.Changes.Sna
 add_collaboration_fixture(AgentCollaborationStateView CollaborationStateView.cpp Agent.Collaboration.State CheckCollaborationState.cmake)
 add_collaboration_fixture(AgentCollaborationViewTest CollaborationViewTest.cpp Agent.Desktop.Collaboration CheckCollaborationUI.cmake)
 set_tests_properties(Agent.Desktop.Collaboration PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}")
+add_collaboration_fixture(AgentProjectSessionView ProjectSessionView.cpp Agent.Desktop.ProjectSessions CheckProjectSessions.cmake)
+set_tests_properties(Agent.Desktop.ProjectSessions PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa};AGENT_ASSIGN_LIVE=0")
 
 add_executable(AgentTaskReceiptTests TaskReceiptTests.cpp ../Modules/CodexAdapterModule/TaskReceipt.cpp)
 target_include_directories(AgentTaskReceiptTests PRIVATE ../Modules/CodexAdapterModule)
@@ -126,6 +128,11 @@ endif()
 # Opt in on a machine with a running local Qwen service and a Codex app-server executable.
 option(AGENTAPP_TEST_LIVE_QWEN "Enable the two-process live Qwen desktop acceptance test" OFF)
 if(AGENTAPP_TEST_LIVE_QWEN)
+    add_test(NAME Agent.Desktop.LiveProjectSessions COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+        "-Ddriver=$<TARGET_FILE:AgentProjectSessionView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/project-sessions-live/$<CONFIG>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectSessions.cmake")
+    set_tests_properties(Agent.Desktop.LiveProjectSessions PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa};AGENT_ASSIGN_LIVE=1"
+        LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 480)
     add_collaboration_fixture(AgentLiveCollaborationView LiveCollaborationView.cpp Agent.Desktop.LiveCollaboration CheckLiveCollaboration.cmake)
     set_tests_properties(Agent.Desktop.LiveCollaboration PROPERTIES LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 650)
     add_fixture(AgentLiveQwenView LiveQwenView.cpp live-driver ZLiveQwenView)

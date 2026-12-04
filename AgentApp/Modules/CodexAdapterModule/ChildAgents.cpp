@@ -94,7 +94,10 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
         const auto prompt = Delegation::Prompt(child->task.spec);
         ChildActivity(id,"starting",QStringLiteral("子线程已就绪"));
         child = children_.find(id);
-        if (child != children_.end() && !child->stopping) Send(id, prompt, sessions_.value(id).mode);
+        if (child != children_.end() && !child->stopping) {
+            const auto session = sessions_.value(id);
+            Send(id, prompt, session.mode, session.cwd);
+        }
         break;
     }
     case CodexChatEvent::TurnStarted:

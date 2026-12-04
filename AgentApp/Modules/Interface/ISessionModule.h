@@ -11,6 +11,9 @@ struct AgentSession {
     QString name;
     QString threadId;
     AgentApprovalMode approvalMode = AgentApprovalMode::Ask;
+    QString parentSessionId;  // Empty for the project's main session.
+    QString responsibility;
+    QString relativeDirectory = QStringLiteral(".");
 };
 
 struct AgentChatMessage {
@@ -34,6 +37,10 @@ public:
     virtual QList<AgentSession> Sessions(const QString& projectId) const = 0;
     virtual QString ActiveSessionId(const QString& projectId) const = 0;
     virtual bool CreateSession(const QString& projectId, const QString& name, QString& error) = 0;
+    virtual bool CreateChildSession(const QString& projectId, const QString& name, const QString& responsibility,
+                                    const QString& relativeDirectory, QString& error) = 0;
+    virtual bool ConfigureChildSession(const QString& sessionId, const QString& name, const QString& responsibility,
+                                       const QString& relativeDirectory, QString& error) = 0;
     virtual bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) = 0;
     virtual bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) = 0;
     virtual AgentConversation Conversation(const QString& sessionId) const = 0;

@@ -53,7 +53,9 @@ class ApprovalModeView final : public IAgentView {
         }
     }
     void firstPass() {
-        require(!button_->isEnabled(), "No session is selected but the approval selector is enabled");
+        const auto rows = sessions_->Sessions(projects_->ActiveProjectId());
+        require(!rows.isEmpty() && rows.first().parentSessionId.isEmpty(), "Missing project coordinator");
+        verify(rows.first().name, AgentApprovalMode::Ask, "approvalModeAsk");
         select("Legacy");
         verify("Legacy", AgentApprovalMode::Ask, "approvalModeAsk");
         select("Unknown");

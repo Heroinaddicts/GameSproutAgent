@@ -218,7 +218,7 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
 }
 
 QJsonArray Definitions() {
-    const auto path = text("Path relative to the selected project root. Use . for the root.");
+    const auto path = text("Path relative to this session's assigned working directory. Use . for that directory.");
     return {
         tool("list_directory", "List one directory of the current project. Use returned relative paths for further calls.",
              {{"path", path}, {"offset", integer(0, MaxOffset)}, {"limit", integer(1, 200)}}, {}),
@@ -230,7 +230,7 @@ QJsonArray Definitions() {
     };
 }
 
-Result Execute(const QString& projectRoot, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel) {
+Result Execute(const QString& workingDirectory, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel) {
     if (cancel.load()) return stopped();
     static const auto specs = Definitions();
     QJsonObject properties;
@@ -245,17 +245,16 @@ Result Execute(const QString& projectRoot, const QString& name, const QJsonObjec
     for (auto it = args.constBegin(); it != args.constEnd(); ++it) {
         if (!properties.contains(it.key())) return fail(QStringLiteral("包含未知的工具参数。"));
     }
-    if (projectRoot.isEmpty() || !QDir::isAbsolutePath(projectRoot) || !QFileInfo(projectRoot).isDir())
-        return fail(QStringLiteral("会话未绑定有效的项目目录。"));
-    // ProjectModule stores the canonical root when the user opens the project. If a
-    // link later replaces that directory, an existing session must not adopt its target.
-    const auto boundRoot = QDir::cleanPath(QDir::fromNativeSeparators(projectRoot));
+    if (workingDirectory.isEmpty() || !QDir::isAbsolutePath(workingDirectory) || !QFileInfo(workingDirectory).isDir())
+        return fail(QStringLiteral("会话未绑定有效的工作目录。"));
+    // The product validated this binding before starting the turn. Check again when opening the directory.
+    const auto boundRoot = QDir::cleanPath(QDir::fromNativeSeparators(workingDirectory));
     Directory root(boundRoot);
     if (root.resolved.isEmpty() || isLink(QFileInfo(boundRoot)) || root.resolved != boundRoot)
-        return fail(QStringLiteral("项目目录无法访问或已改为其他目标，请重新打开项目。"));
+        return fail(QStringLiteral("会话工作目录无法访问或已改为其他目标，请检查目录配置。"));
     const auto pathArg = args.value("path");
     if ((!pathArg.isUndefined() && !pathArg.isString()) || (name == "read_file" && pathArg.isUndefined()))
-        return fail(QStringLiteral("path 必须是项目相对路径。"));
+        return fail(QStringLiteral("path 必须是会话工作目录的相对路径。"));
     const auto path = resolve(root.resolved, pathArg.toString("."));
     if (path.isEmpty()) return fail(QStringLiteral("项目路径无效、不存在、越界或经过链接。"));
     if (name == "list_directory") return list(root.resolved, path, args, cancel);

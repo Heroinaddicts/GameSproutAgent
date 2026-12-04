@@ -2,6 +2,8 @@
 
 #include "Header.h"
 #include "ui_HierarchyUI.h"
+#include "ui_SessionAssignment.h"
+#include <QHash>
 
 class IProjectModule;
 class ISessionModule;
@@ -29,10 +31,15 @@ private:
     void RefreshAgents(QTreeWidgetItem* session, const QString& id);
     void RefreshToolActivity(QTreeWidgetItem* item, const QString& id);
     void ActivityChanged(const QString& id);
-    void CreateSession();
+    void EditAssignment(const QString& sessionId);
+    void SaveAssignment(bool addAnother);
     void SetError(const QString& error);
 
     Ui::HierarchyUIPanel ui_;
+    Ui::SessionAssignment assignment_;
+    QDialog* assignmentDialog_ = nullptr;
+    QString assignmentId_, projectPath_;
+    QHash<QString, QTreeWidgetItem*> sessionRows_;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;

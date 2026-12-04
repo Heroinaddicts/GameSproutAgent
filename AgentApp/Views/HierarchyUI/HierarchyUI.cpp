@@ -9,6 +9,8 @@
 #include "CollaborationPresentation.h"
 
 #include <QDockWidget>
+#include <QDir>
+#include <QFileDialog>
 #include <QHash>
 #include <QHeaderView>
 #include <QSignalBlocker>
@@ -17,6 +19,7 @@ namespace {
 constexpr int KindRole = Qt::UserRole + 1;
 constexpr int TaskRole = Qt::UserRole + 2;
 constexpr int RequestRole = Qt::UserRole + 3;
+constexpr int DirectoryRole = Qt::UserRole + 4;
 qint64 requestAt(const QTreeWidgetItem* row, int column) {
     const auto number = row->data(0, RequestRole).toLongLong();
     return number || column != 2 ? number : row->data(2, RequestRole).toLongLong();
@@ -28,6 +31,7 @@ void ShowActivity(QTreeWidgetItem* item, const AgentConversation& state) {
         status = item->data(1, Qt::UserRole).toString();
         if (status.isEmpty()) status = QStringLiteral("进行中");
     }
+    if (status.isEmpty()) status = item->data(1, DirectoryRole).toString();
     item->setText(1, status);
     item->setToolTip(1, state.error.isEmpty() ? status.toHtmlEscaped() : state.error.toHtmlEscaped());
 }
@@ -43,28 +47,42 @@ bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
     ui_.setupUi(panel_);
     ui_.sessionTree->header()->setStretchLastSection(false);
     ui_.sessionTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    ui_.sessionTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    ui_.sessionTree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    ui_.sessionTree->header()->setSectionResizeMode(1, QHeaderView::Fixed);
+    ui_.sessionTree->header()->setSectionResizeMode(2, QHeaderView::Fixed);
     ui_.sessionTree->setColumnHidden(2, true);
-    ui_.sessionTree->header()->setMaximumSectionSize(210);
     ui_.sessionTree->setIndentation(13);
     ui_.hierarchyError->hide();
     dock_ = api->AddDock("HierarchyUI", panel_, AgentApp::AgentDockArea::Left);
     if (!dock_) return false;
-    QObject::connect(ui_.createSessionButton, &QPushButton::clicked, panel_, [this] { CreateSession(); });
-    QObject::connect(ui_.sessionNameEdit, &QLineEdit::returnPressed, panel_, [this] { CreateSession(); });
+    assignmentDialog_ = new QDialog(panel_);
+    assignment_.setupUi(assignmentDialog_);
+    QObject::connect(ui_.createSessionButton, &QPushButton::clicked, panel_, [this] { EditAssignment({}); });
+    QObject::connect(ui_.editSessionButton, &QPushButton::clicked, panel_, [this] {
+        EditAssignment(sessions_->ActiveSessionId(displayedProject_));
+    });
+    QObject::connect(assignment_.cancelSessionButton, &QPushButton::clicked, assignmentDialog_, &QDialog::reject);
+    QObject::connect(assignment_.saveSessionButton, &QPushButton::clicked, panel_, [this] { SaveAssignment(false); });
+    QObject::connect(assignment_.addAnotherSessionButton, &QPushButton::clicked, panel_, [this] { SaveAssignment(true); });
+    QObject::connect(assignment_.browseSessionDirectory, &QPushButton::clicked, panel_, [this] {
+        const QDir root(projectPath_);
+        const auto candidate = root.filePath(assignment_.sessionDirectoryEdit->text());
+        const auto chosen = QFileDialog::getExistingDirectory(assignmentDialog_, QStringLiteral("选择负责的项目目录"),
+            QDir(candidate).exists() ? candidate : root.path());
+        if (!chosen.isEmpty()) assignment_.sessionDirectoryEdit->setText(root.relativeFilePath(chosen));
+    });
     QObject::connect(ui_.openCollaboration, &QPushButton::clicked, panel_, [this] { collaborationUI_->Show(); });
     QObject::connect(ui_.sessionTree, &QTreeWidget::currentItemChanged, panel_, [this](QTreeWidgetItem* item) {
         if (!item || !item->parent()) return;
         const QString sessionId = item->data(0, Qt::UserRole).toString();
         const auto request = requestAt(item, ui_.sessionTree->currentColumn());
+        const bool agent = item->data(0, KindRole).isValid();
+        const auto taskId = item->data(0, TaskRole).toString();
         QString error;
         if (!sessions_->SelectSession(displayedProject_, sessionId, error)) RefreshTree();
         else if (request) collaborationUI_->Inspect(sessionId, request);
-        else if (item->data(0, KindRole).isValid())
-            inspector_->Inspect(sessionId, item->data(0, TaskRole).toString());
+        else if (agent) inspector_->Inspect(sessionId, taskId);
         else {
-            item->setExpanded(true);
+            if (auto* session = sessionRows_.value(sessionId)) session->setExpanded(true);
             inspector_->Inspect(sessionId, {}, false);
         }
         SetError(error);
@@ -100,20 +118,25 @@ void HierarchyUI::RefreshTree() {
     QSignalBlocker guard(ui_.sessionTree);
     const auto projectId = projects_->ActiveProjectId();
     if (displayedProject_ != projectId) {
+        assignmentDialog_->reject();
+        sessionRows_.clear();
         ui_.sessionTree->clear();
-        ui_.sessionNameEdit->clear();
+        projectPath_.clear();
         SetError({});
         displayedProject_ = projectId;
     }
-    ui_.sessionNameEdit->setEnabled(!projectId.isEmpty());
-    ui_.createSessionButton->setEnabled(!projectId.isEmpty());
-    ui_.openCollaboration->setEnabled(!sessions_->ActiveSessionId(projectId).isEmpty());
+    const auto list = sessions_->Sessions(projectId);
+    const auto active = sessions_->ActiveSessionId(projectId);
+    ui_.createSessionButton->setEnabled(!list.isEmpty());
+    ui_.editSessionButton->setEnabled(false);
+    ui_.openCollaboration->setEnabled(!active.isEmpty());
     if (projectId.isEmpty()) ui_.sessionTree->setColumnHidden(2, true);
     if (projectId.isEmpty()) return;
     auto* root = ui_.sessionTree->topLevelItem(0);
     if (!root) {
         for (const auto& project : projects_->Projects()) {
             if (project.id != projectId) continue;
+            projectPath_ = project.path;
             root = new QTreeWidgetItem(ui_.sessionTree, {project.name});
             root->setToolTip(0, project.path);
             root->setFlags(root->flags() & ~Qt::ItemIsSelectable);
@@ -122,21 +145,33 @@ void HierarchyUI::RefreshTree() {
         }
     }
     if (!root) return;
-    const auto list = sessions_->Sessions(projectId);
-    const auto active = sessions_->ActiveSessionId(projectId);
-    const bool added = list.size() > root->childCount();
-    for (int index = 0; index < list.size(); ++index) {
-        const auto& session = list[index];
-        auto* item = root->child(index);
-        if (!item) item = new QTreeWidgetItem(root);
+    for (const auto& session : list) {
+        const bool projectMain = session.parentSessionId.isEmpty();
+        auto* parent = projectMain ? root : sessionRows_.value(session.parentSessionId);
+        if (!parent) continue;
+        auto* item = sessionRows_.value(session.id);
+        if (!item) {
+            item = new QTreeWidgetItem(parent);
+            sessionRows_.insert(session.id, item);
+            parent->setExpanded(true);
+            item->setExpanded(projectMain);
+            auto font = item->font(0);
+            font.setBold(projectMain);
+            item->setFont(0, font);
+        }
         item->setText(0, session.name);
         item->setData(0, Qt::UserRole, session.id);
+        item->setData(1, DirectoryRole, session.relativeDirectory == "." ? QStringLiteral("项目根目录") : session.relativeDirectory);
+        const auto tooltip = QStringLiteral("%1\n职责：%2\n目录：%3")
+            .arg(session.name, session.responsibility, QDir::toNativeSeparators(QDir(projectPath_).absoluteFilePath(session.relativeDirectory)));
+        item->setToolTip(0, tooltip.toHtmlEscaped().replace('\n', QStringLiteral("<br>")));
         const auto conversation = sessions_->Conversation(session.id);
         if (conversation.busy) RefreshToolActivity(item, session.id);
         else item->setData(1, Qt::UserRole, QString());
         ShowActivity(item, conversation);
         RefreshAgents(item, session.id);
         if (session.id == active) {
+            ui_.editSessionButton->setEnabled(!projectMain && !conversation.busy);
             const auto* selected = ui_.sessionTree->currentItem();
             if (!selected || selected->data(0, Qt::UserRole).toString() != active) {
                 ui_.sessionTree->setCurrentItem(item);
@@ -144,8 +179,6 @@ void HierarchyUI::RefreshTree() {
             }
         }
     }
-    while (root->childCount() > list.size()) delete root->takeChild(root->childCount() - 1);
-    if (added) root->setExpanded(true);
     RefreshCollaborations();
 }
 
@@ -156,9 +189,9 @@ void HierarchyUI::RefreshCollaborations() {
     QHash<QString,QString> names;
     for (const auto& session : sessions_->Sessions(displayedProject_)) names.insert(session.id, session.name);
     bool any = false;
-    for (int i = 0; i < root->childCount(); ++i) {
-        auto* session = root->child(i);
-        const auto id = session->data(0, Qt::UserRole).toString();
+    for (auto it = sessionRows_.cbegin(); it != sessionRows_.cend(); ++it) {
+        auto* session = it.value();
+        const auto& id = it.key();
         const auto records = collaboration_->Requests(displayedProject_, id);
         any |= !records.isEmpty();
         QStringList lines;
@@ -172,8 +205,12 @@ void HierarchyUI::RefreshCollaborations() {
             const auto label = QStringLiteral("%1 #%2 %3 %4").arg(CollaborationPresentation::direction(r,id)).arg(r.number)
                 .arg(outgoing ? QStringLiteral("→") : QStringLiteral("←"), names.value(outgoing ? r.responderId : r.requesterId));
             const auto state = CollaborationPresentation::state(r.status);
-            auto* node = session->child(j + 1); // The main Agent stays at row zero.
-            if (!node) node = new QTreeWidgetItem(session);
+            // Keep the main Agent first, followed by requests and any subordinate sessions.
+            auto* node = session->child(j + 1);
+            if (!node || !node->data(0, RequestRole).isValid()) {
+                node = new QTreeWidgetItem;
+                session->insertChild(j + 1, node);
+            }
             node->setText(0, label + " · " + r.title);
             node->setText(1, state);
             node->setData(0, KindRole, "collaboration");
@@ -185,16 +222,24 @@ void HierarchyUI::RefreshCollaborations() {
             lines << (label + " · " + state + " · " + r.title).toHtmlEscaped();
             const int priority = (r.status == "signed" || r.status == "withdrawn" ? 0 : 2) + (unread ? 1 : 0);
             if (priority > best || (priority == best && r.number > primary)) {
-                best = priority; primary = r.number; summary = label + " · " + state;
+                best = priority;
+                primary = r.number;
+                summary = QStringLiteral("#%1 %2 %3\n%4 · %5").arg(r.number)
+                    .arg(outgoing ? QStringLiteral("→") : QStringLiteral("←"), names.value(outgoing ? r.responderId : r.requesterId),
+                         CollaborationPresentation::direction(r,id), state);
             }
         }
-        while (session->childCount() > records.size() + 1) delete session->takeChild(session->childCount() - 1);
+        while (auto* obsolete = session->child(records.size() + 1)) {
+            if (!obsolete->data(0, RequestRole).isValid()) break;
+            delete obsolete;
+        }
         if (records.size() > 1) summary += QStringLiteral(" +%1").arg(records.size() - 1);
         session->setText(2, summary);
         session->setToolTip(2, lines.join("<br>"));
         session->setData(2, RequestRole, primary);
     }
     ui_.sessionTree->setColumnHidden(2, !any);
+    ui_.sessionTree->UpdateColumns();
 }
 
 void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
@@ -257,35 +302,59 @@ void HierarchyUI::RefreshToolActivity(QTreeWidgetItem* item, const QString& id) 
 }
 
 void HierarchyUI::ActivityChanged(const QString& id) {
-    auto* root = ui_.sessionTree->topLevelItem(0);
-    if (!root) return;
-    for (int i = 0; i < root->childCount(); ++i) {
-        auto* item = root->child(i);
-        if (item->data(0, Qt::UserRole).toString() != id) continue;
-        RefreshToolActivity(item, id);
-        ShowActivity(item, sessions_->Conversation(id));
-        RefreshAgents(item, id);
-        break;
-    }
+    auto* item = sessionRows_.value(id);
+    if (!item) return;
+    RefreshToolActivity(item, id);
+    RefreshActivity(id);
 }
 
 void HierarchyUI::RefreshActivity(const QString& id) {
-    auto* root = ui_.sessionTree->topLevelItem(0);
-    if (!root) return;
-    for (int index = 0; index < root->childCount(); ++index) {
-        auto* item = root->child(index);
-        if (id != item->data(0, Qt::UserRole).toString()) continue;
-        ShowActivity(item, sessions_->Conversation(id));
-        RefreshAgents(item, id);
-        return;
-    }
+    auto* item = sessionRows_.value(id);
+    if (!item) return;
+    const auto conversation = sessions_->Conversation(id);
+    ShowActivity(item, conversation);
+    RefreshAgents(item, id);
+    if (sessions_->ActiveSessionId(displayedProject_) == id)
+        ui_.editSessionButton->setEnabled(item->parent()->data(0, Qt::UserRole).isValid() && !conversation.busy);
 }
 
-void HierarchyUI::CreateSession() {
+void HierarchyUI::EditAssignment(const QString& sessionId) {
+    if (displayedProject_.isEmpty() || projectPath_.isEmpty()) return;
+    AgentSession selected;
+    if (!sessionId.isEmpty()) {
+        for (const auto& session : sessions_->Sessions(displayedProject_))
+            if (session.id == sessionId) { selected = session; break; }
+        if (selected.parentSessionId.isEmpty()) return;
+    }
+    assignmentId_ = sessionId;
+    assignment_.assignmentError->hide();
+    assignment_.assignmentProject->setText(QDir::toNativeSeparators(projectPath_));
+    assignment_.sessionNameEdit->setText(selected.name);
+    assignment_.sessionResponsibilityEdit->setText(selected.responsibility);
+    assignment_.sessionDirectoryEdit->setText(sessionId.isEmpty() ? QString{} : selected.relativeDirectory);
+    assignmentDialog_->setWindowTitle(sessionId.isEmpty() ? QStringLiteral("添加子会话") : QStringLiteral("编辑子会话分工"));
+    assignment_.addAnotherSessionButton->setVisible(sessionId.isEmpty());
+    if (!assignmentDialog_->isVisible()) assignmentDialog_->open();
+    assignment_.sessionNameEdit->setFocus();
+}
+
+void HierarchyUI::SaveAssignment(bool addAnother) {
+    if (displayedProject_ != projects_->ActiveProjectId() || !assignmentDialog_->isVisible()) return;
+    const auto name = assignment_.sessionNameEdit->text().trimmed();
+    const auto duty = assignment_.sessionResponsibilityEdit->text().trimmed();
+    auto directory = QDir::fromNativeSeparators(assignment_.sessionDirectoryEdit->text().trimmed());
+    if (QDir::isAbsolutePath(directory)) directory = QDir(projectPath_).relativeFilePath(directory);
     QString error;
-    if (sessions_->CreateSession(displayedProject_, ui_.sessionNameEdit->text().trimmed(), error))
-        ui_.sessionNameEdit->clear();
-    SetError(error);
+    const bool saved = assignmentId_.isEmpty()
+        ? sessions_->CreateChildSession(displayedProject_, name, duty, directory, error)
+        : sessions_->ConfigureChildSession(assignmentId_, name, duty, directory, error);
+    if (!saved) {
+        assignment_.assignmentError->setText(error);
+        assignment_.assignmentError->show();
+        return;
+    }
+    if (addAnother) EditAssignment({});
+    else assignmentDialog_->accept();
 }
 
 void HierarchyUI::SetError(const QString& error) {
@@ -322,4 +391,6 @@ void HierarchyUI::Release(AgentApp::AgentViewApi* api) noexcept {
     projects_ = nullptr;
     sessions_ = nullptr;
     displayedProject_.clear();
+    sessionRows_.clear();
+    assignmentDialog_ = nullptr;
 }

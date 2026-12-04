@@ -16,7 +16,7 @@
    </widget></item>
    <item><layout class="QHBoxLayout" name="actionsLayout">
     <item><widget class="QPushButton" name="browseProjectButton"><property name="text"><string>选择目录…</string></property></widget></item>
-    <item><widget class="QPushButton" name="openProjectButton"><property name="text"><string>打开项目</string></property></widget></item>
+    <item><widget class="QPushButton" name="openProjectButton"><property name="text"><string>打开或新建项目</string></property><property name="toolTip"><string>首次打开工作区将创建项目及主会话</string></property></widget></item>
    </layout></item>
    <item><widget class="QLabel" name="projectError"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
   </layout>

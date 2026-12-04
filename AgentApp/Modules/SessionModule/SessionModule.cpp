@@ -1,5 +1,6 @@
 #include "SessionModule.h"
 #include "AgentStateFile.h"
+#include "../Shared/ProjectFileAccess.h"
 
 #include <QDebug>
 #include <QDir>
@@ -52,15 +53,35 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
 bool SessionModule::Load(QString& error) {
     QJsonObject state;
     if (!AgentApp::StateFile::Load(statePath_, state, error)) return false;
-    if (state.isEmpty()) return true;
-    if (!state.value("sessions").isArray() || !state.value("selected").isObject()) return false;
+    if (!state.isEmpty() && (!state.value("sessions").isArray() || !state.value("selected").isObject())) return false;
     QSet<QString> threads;
+    bool migrated = false;
     for (const auto value : state.value("sessions").toArray()) {
         const auto row = value.toObject();
         AgentSession session{row.value("id").toString(), row.value("projectId").toString(),
                              row.value("name").toString(), row.value("threadId").toString(), loadMode(row)};
         if (session.id.isEmpty() || session.name.isEmpty() || sessions_.contains(session.id) ||
             ProjectPath(session.projectId).isEmpty()) return false;
+        const auto rootId = MainSessionId(session.projectId);
+        if (!row.contains("parentSessionId")) {
+            // Preserve every legacy conversation (including one named "项目主会话") as its own child.
+            if (session.id == rootId) return false;
+            session.parentSessionId = rootId;
+            session.responsibility = session.name;
+            migrated = true;
+        } else {
+            session.parentSessionId = row.value("parentSessionId").toString();
+            session.responsibility = row.value("responsibility").toString();
+            session.relativeDirectory = row.value("relativeDirectory").toString();
+            const bool main = session.id == rootId;
+            if (!row.value("parentSessionId").isString() || session.responsibility.trimmed().isEmpty() ||
+                !ProjectFileAccess::validRelative(session.relativeDirectory) ||
+                (main ? !session.parentSessionId.isEmpty() || session.relativeDirectory != "."
+                      : session.parentSessionId != rootId)) {
+                error = QStringLiteral("会话 %1 的归属或职责目录无效").arg(session.name);
+                return false;
+            }
+        }
         if (!session.threadId.isEmpty()) {
             if (threads.contains(session.threadId)) return false;
             threads.insert(session.threadId);
@@ -75,7 +96,8 @@ bool SessionModule::Load(QString& error) {
         if (!sessions_.contains(id) || sessions_.value(id).projectId != it.key()) return false;
         selected_.insert(it.key(), id);
     }
-    return true;
+    EnsureMainSessions();
+    return !migrated || Save(error);
 }
 
 bool SessionModule::Save(QString& error) const {
@@ -84,7 +106,8 @@ bool SessionModule::Save(QString& error) const {
         const auto s = sessions_.value(id);
         sessions.append(QJsonObject{{"id", s.id}, {"projectId", s.projectId}, {"name", s.name},
                                    {"threadId", s.threadId}, {"provisional", provisionalThreads_.contains(s.id)},
-                                   {"approvalMode", storedMode(s.approvalMode)}});
+                                   {"approvalMode", storedMode(s.approvalMode)}, {"parentSessionId", s.parentSessionId},
+                                   {"responsibility", s.responsibility}, {"relativeDirectory", s.relativeDirectory}});
     }
     QJsonObject selected;
     for (auto it = selected_.cbegin(); it != selected_.cend(); ++it) selected.insert(it.key(), it.value());
@@ -101,24 +124,24 @@ QList<AgentSession> SessionModule::Sessions(const QString& projectId) const {
     QList<AgentSession> result;
     for (const auto& id : order_) {
         const auto s = sessions_.value(id);
-        if (s.projectId == projectId) result.append(s);
+        if (s.projectId != projectId) continue;
+        if (s.parentSessionId.isEmpty()) result.prepend(s);
+        else result.append(s);
     }
     return result;
 }
 
 bool SessionModule::CreateSession(const QString& projectId, const QString& name, QString& error) {
-    const QString title = name.trimmed();
-    if (ProjectPath(projectId).isEmpty() || title.isEmpty()) {
-        error = QStringLiteral("请选择项目并输入会话名");
-        return false;
-    }
-    for (const auto& existing : Sessions(projectId)) {
-        if (existing.name.compare(title, Qt::CaseInsensitive) == 0) {
-            error = QStringLiteral("该项目已有同名会话");
-            return false;
-        }
-    }
-    const AgentSession s{QUuid::createUuid().toString(QUuid::WithoutBraces), projectId, title, {}};
+    return CreateChildSession(projectId, name, name, QStringLiteral("."), error);
+}
+
+bool SessionModule::CreateChildSession(const QString& projectId, const QString& name, const QString& responsibility,
+                                      const QString& relativeDirectory, QString& error) {
+    AgentSession s;
+    s.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    s.projectId = projectId;
+    s.parentSessionId = MainSessionId(projectId);
+    if (!SetAssignment(s, name, responsibility, relativeDirectory, error)) return false;
     const auto previous = selected_.value(projectId);
     sessions_.insert(s.id, s);
     order_.append(s.id);
@@ -156,6 +179,7 @@ bool SessionModule::SelectSession(const QString& projectId, const QString& sessi
 }
 
 void SessionModule::RestoreSelection() {
+    EnsureMainSessions();
     Notify({});
     const auto session = sessions_.value(selected_.value(projects_->ActiveProjectId()));
     if (!session.id.isEmpty()) Open(session);
@@ -186,11 +210,19 @@ bool SessionModule::SetApprovalMode(const QString& sessionId, AgentApprovalMode 
 void SessionModule::Open(const AgentSession& session) {
     auto& state = states_[session.id];
     if (state.opened || state.opening || (session.threadId.isEmpty() && state.queuedText.isEmpty())) return;
+    QString error;
+    const auto cwd = WorkingDirectory(session, error);
+    if (cwd.isEmpty()) {
+        PreserveUnconfirmed(state);
+        state.chat.error = error;
+        Notify(session.id);
+        return;
+    }
     state.opening = true;
     state.chat.busy = true;
     state.chat.error.clear();
     Notify(session.id);
-    adapter_->Open(session.id, ProjectPath(session.projectId), session.threadId, session.approvalMode);
+    adapter_->Open(session.id, cwd, session.threadId, session.approvalMode);
 }
 
 AgentConversation SessionModule::Conversation(const QString& sessionId) const {
@@ -204,10 +236,8 @@ bool SessionModule::Send(const QString& sessionId, const QString& text, QString&
         error = QStringLiteral("请选择会话并输入消息");
         return false;
     }
-    if (!QFileInfo(ProjectPath(s.projectId)).isDir()) {
-        error = QStringLiteral("工作区目录已不存在");
-        return false;
-    }
+    const auto cwd = WorkingDirectory(s, error);
+    if (cwd.isEmpty()) return false;
     auto& state = states_[sessionId];
     if (state.chat.busy) {
         error = QStringLiteral("该会话正在处理请求");
@@ -222,7 +252,7 @@ bool SessionModule::Send(const QString& sessionId, const QString& text, QString&
     } else {
         state.chat.busy = true;
         Notify(sessionId);
-        adapter_->Send(sessionId, text, s.approvalMode);
+        adapter_->Send(sessionId, text, s.approvalMode, cwd);
     }
     return true;
 }
@@ -296,8 +326,12 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             PreserveUnconfirmed(state);
             state.chat.error = QStringLiteral("恢复的会话正在执行上一回合，请在结束后发送");
         } else if (!pending.isEmpty()) {
-            state.chat.busy = true;
-            adapter_->Send(event.sessionId, pending, sit->approvalMode);
+            const auto cwd = WorkingDirectory(*sit, state.chat.error);
+            if (cwd.isEmpty()) PreserveUnconfirmed(state);
+            else {
+                state.chat.busy = true;
+                adapter_->Send(event.sessionId, pending, sit->approvalMode, cwd);
+            }
         }
         break;
     }

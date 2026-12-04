@@ -1,3 +1,4 @@
+#include "SessionTreeDriver.h"
 #include "IAgentRunModule.h"
 #include "IAgentTaskModule.h"
 #include "IApprovalModule.h"
@@ -74,11 +75,7 @@ class LiveDelegationView final : public IAgentView {
         return {};
     }
     QTreeWidgetItem* sessionNode(const QString& id) const {
-        auto* project = widget<QTreeWidget>("sessionTree")->topLevelItem(0);
-        for (int i = 0; project && i < project->childCount(); ++i) {
-            if (project->child(i)->data(0, Qt::UserRole).toString() == id) return project->child(i);
-        }
-        throw std::runtime_error("Session is missing from tree");
+        return SessionTreeDriver::row(widget<QTreeWidget>("sessionTree"), id);
     }
     void selectSession(const QString& id) {
         widget<QTreeWidget>("sessionTree")->setCurrentItem(sessionNode(id));
@@ -136,8 +133,7 @@ class LiveDelegationView final : public IAgentView {
         projectId_ = projects_->ActiveProjectId();
         check(!projectId_.isEmpty(), "No active project");
         if (!resume_ && !cancel_) for (const auto& name : {"Editor", "Runtime"}) {
-            widget<QLineEdit>("sessionNameEdit")->setText(name);
-            click("createSessionButton");
+            SessionTreeDriver::create(window_, name);
         }
         editor_ = session("Editor").id;
         runtime_ = session("Runtime").id;

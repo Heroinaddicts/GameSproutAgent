@@ -247,7 +247,12 @@ void CollaborationUI::StartAction(const QString& action) {
     ui_.requestFiles->setVisible(action == "deliver");
     if (create) {
         ui_.requestRecipient->clear();
-        for (const auto& s : sessions_->Sessions(projectId_)) if (s.id != actorId_) ui_.requestRecipient->addItem(s.name, s.id);
+        for (const auto& s : sessions_->Sessions(projectId_)) {
+            if (s.id == actorId_) continue;
+            ui_.requestRecipient->addItem(s.name, s.id);
+            ui_.requestRecipient->setItemData(ui_.requestRecipient->count() - 1,
+                QStringLiteral("%1 · %2").arg(s.relativeDirectory, s.responsibility).toHtmlEscaped(), Qt::ToolTipRole);
+        }
         ui_.dependentTask->clear();
         ui_.dependentTask->addItem(QStringLiteral("无关联任务"), QString());
         for (const auto& task : tasks_->Records(actorId_)) ui_.dependentTask->addItem(task.spec.title, task.id);

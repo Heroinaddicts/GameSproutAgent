@@ -13,8 +13,8 @@ struct Result {
 };
 
 QJsonArray Definitions();
-// Call on a worker. The project root is supplied by the session, never by the model.
-Result Execute(const QString& projectRoot, const QString& tool, const QJsonObject& arguments,
+// Call on a worker. The product supplies the validated working directory of the owning session.
+Result Execute(const QString& workingDirectory, const QString& tool, const QJsonObject& arguments,
                const std::atomic_bool& cancelled);
 
 }

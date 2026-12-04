@@ -36,7 +36,7 @@ class LiveCollaborationView final : public AgentApp::IAgentView {
     bool selected_ = false, submitted_ = false;
 
     void writeContract(int version) const {
-        QSaveFile f(root_ + "/project/contract.txt");
+        QSaveFile f(root_ + "/project/GameSproutRuntime/contract.txt");
         const auto bytes = contract(version).toUtf8();
         require(f.open(QIODevice::WriteOnly) && f.write(bytes)==bytes.size() && f.commit(),"Cannot change working contract");
     }
@@ -74,9 +74,9 @@ class LiveCollaborationView final : public AgentApp::IAgentView {
         require(projects_->OpenProject(QDir(root_).filePath("project"),error),error);
         project_ = projects_->ActiveProjectId();
         if (pass_ == "send") {
-            for (const auto* name : {"Editor","Runtime","Foundation"}) {
-                require(sessions_->CreateSession(project_,QString::fromLatin1(name),error),error);
-            }
+            require(sessions_->CreateChildSession(project_,"Editor",QStringLiteral("验收编辑器所需接口"),"GameSproutEditor",error),error);
+            require(sessions_->CreateChildSession(project_,"Runtime",QStringLiteral("交付运行时接口"),"GameSproutRuntime",error),error);
+            require(sessions_->CreateChildSession(project_,"Foundation",QStringLiteral("基础库维护"),"Foundation",error),error);
         }
         for (const auto& s : sessions_->Sessions(project_)) {
             if (s.name == "Editor") editor_=s.id;
@@ -112,6 +112,9 @@ class LiveCollaborationView final : public AgentApp::IAgentView {
                 r.history[4].note.contains(change_),"Peer evidence was lost");
         require(!r.history[2].snapshotId.isEmpty() && !r.history[4].snapshotId.isEmpty() &&
                 r.history[2].snapshotId!=r.history[4].snapshotId,"Missing or shared delivery snapshots");
+        const QStringList expectedPaths{QStringLiteral("GameSproutRuntime/contract.txt")};
+        require(r.history[2].paths==expectedPaths && r.history[4].paths==expectedPaths,
+                "Delivery did not archive Runtime's file at its project-relative path");
         const auto editor=session(editor_), runtime=session(runtime_);
         require(!editor.threadId.isEmpty() && !runtime.threadId.isEmpty() && editor.threadId!=runtime.threadId &&
                 session(spectator_).threadId.isEmpty(),"Cross-session thread identity changed");
@@ -120,10 +123,10 @@ class LiveCollaborationView final : public AgentApp::IAgentView {
     QString prompt() const {
         switch (step_) {
         case 0: return QStringLiteral("请向本项目已有的 Runtime 会话正式提一条协作需求：确认资源查询接口。验收条件写为“交付说明中写明接口代号 %1”。请真的发出这张单，再告诉我编号。").arg(code_);
-        case 1: return QStringLiteral("看一下这个会话的协作收件箱。把 Editor 发来的接口需求接单，在同一回合交付 R1。交付说明写出验收条件里原样的接口代号，交付附件请选择工作区里的 contract.txt。");
+        case 1: return QStringLiteral("看一下这个会话的协作收件箱。把 Editor 发来的接口需求接单，在同一回合交付 R1。交付说明写出验收条件里原样的接口代号，附上你负责目录中的 contract.txt。");
         case 2: return QStringLiteral("请查看 Runtime 在协作单上的交付，实际退回 R1，退回理由明确要求在新版交付说明中补充标记 %1。").arg(change_);
-        case 3: return QStringLiteral("处理 Editor 退回的接口需求，按退回原因实际交付 R2。把对方要求补充的标记原样写入新版交付说明，重新附上当前的 contract.txt。");
-        default: return QStringLiteral("查阅 Runtime 交付的 R1 和 R2 两个固定版本中的 contract.txt，请从协作单的交付附件读取。满足退回要求就签收 R2，报告两份附件各自的原文和新版交付说明中的标记。");
+        case 3: return QStringLiteral("处理 Editor 退回的接口需求，按退回原因实际交付 R2。把对方要求补充的标记原样写入新版交付说明。这次请以项目根目录为基准指定附件 GameSproutRuntime/contract.txt。");
+        default: return QStringLiteral("查阅 Runtime 交付的 R1 和 R2。请用协作收件工具打开各版本的附件清单，按清单给出的读取参数打开 contract.txt 快照。工作区文件已被覆盖。满足退回要求就签收 R2，报告两份快照各自的原文和新版交付说明中的标记。");
         }
     }
     bool Initialize(AgentApp::AgentViewApi* api) override {

@@ -206,3 +206,19 @@ ctest --test-dir AgentApp/build/arm64 -C Release -R Agent.Desktop.LiveProjectRea
 8. ARM64 Release 和 Debug 各通过全部 13 项离线测试，分别用时 12.30 秒和 30.69 秒。新增三项覆盖交付快照、协作状态与桌面交接，包含保存失败回滚、重复工具调用、过期签收、损坏快照、跨项目读取和重启恢复。状态测试最初因 Windows 测试夹具写入 CRLF 而失败，改为写入明确的测试字节后，两种构建均通过。Release 位于 `AgentApp/build/arm64/bin/Release/`，为便于继续使用已经打开的客户端，Debug 在独立构建目录 `AgentApp/build/stage-c-arm64/bin/Debug/` 验证。
 9. 用同一 Release 宿主与 8081 上的 Qwen 复测已有功能。双会话对话和重启恢复通过（26.98 秒），主子 Agent 委派、审批隔离与单任务取消通过（121.89 秒），三档审批模式通过（12.38 秒）。合并日志在 `AgentApp/build/stage-c-previous-live.log`。检查暂存清单仅含源码、Qt 表单、构建与测试定义和这次的中文记录。
 10. 下一步的 C2 将处理签收后唤醒具体任务、繁忙时排队和重启去重，再接入任务写入范围、worktree 与相对基线的差异。C1 的附件快照记录交付内容，写入归属与联合测试属于后续验收。
+
+## 2026-12-04 · 项目主会话与按目录分工的子会话
+
+1. 用户第一次从 Qt 打开工作区时，客户端自动创建并选中一个项目主会话，负责统筹、协调和验收。主会话的身份由持久项目 ID 派生，再次打开同一项目可取得同一身份。实际 Codex thread 在首次发送消息时创建。
+2. 在会话树点“添加子会话”，填写名称、职责和项目内工作目录。可以浏览目录，也可以直接输入相对路径。“保存并继续添加”适合一次配置多个分工。选择子会话后，“编辑分工”可调整其配置。中央对话页显示所选会话的职责和目录。主会话和每个子会话仍可展开自己的主 Agent、执行任务和协作请求。
+3. 以本机 GameSprout 的实际目录名配置临时测试项目。Runtime 绑定 `GameSproutRuntime`，GRHI 绑定 `GRHI`，Editor 绑定 `GameSproutEditor`。这些是测试数据，产品中的名称、数量和目录由开发者自定。运行时会重新校验目标目录，目录被移动、删除或重定向时会报告错误。会话空闲时才可更改分工。
+4. 适配器为 Codex 启动、恢复及新回合指定当前会话的实际目录和工作区根。结构化文件工具也从该目录开始读取。每轮模型上下文含该会话的角色、目录与职责。项目主会话可从 `collaboration_inbox` 查到业务子会话的分工，用已有 C1 工具定向提需求。模型按会话目录提交附件，也可通过 `path_base=project` 指定项目根。归档时统一换算为项目根相对路径，Qt 表单和收件清单使用该路径。临时子 Agent 继承派单会话的目录，其他会话的私有对话仍由各自 thread 保存。
+5. 旧版项目的每条会话记录迁移为子会话，沿用原有名称、会话 ID、Codex thread、审批模式和已有选中项。原有分工缺失时，职责取会话名，目录取项目根，可在界面改为业务目录。专门用一份含两个项目的旧档案验证命名冲突，原名为“项目主会话”的会话仍可恢复，新增主会话名为“项目主会话 (2)”。第二次启动的会话索引与第一次迁移后的文件逐字节相同。
+6. 本机 Qwen 实联 `S39AWVGKCT` 用时 33.85 秒。项目主会话实际列出了三位负责者、目录以及本轮随机生成的 Runtime 职责。测试在项目根、Editor、Runtime 和 Runtime/Api 写入同名不同内容的 `scope.txt`。Runtime 第一次读到 `ENGINE-S39AWVGKCT`，在界面改为 `GameSproutRuntime/Api` 后读到 `API-S39AWVGKCT`，客户端重启后又从该目录读到 `RESTORED-S39AWVGKCT`。三次调用的工具账本都记录了对应目录，绑定的 Runtime thread 始终相同。实联数据存放于本机 `AgentApp/build/stage-c-arm64/Tests/project-sessions-live/Release/S39AWVGKCT/`。
+7. 扩展会话结构和跨插件执行接口后，插件 ABI 从 8 升到 9。Windows ARM64 的 Debug 构建在 `AgentApp/build/arm64/bin/Debug/`，新版 Release 在 `AgentApp/build/stage-c-arm64/bin/Release/`。用户当前运行的另一份 Release 保留在原目录。
+8. 检查窄侧栏时发现，目录和协作状态同时出现会挤掉 Editor、Runtime 的名称。已调整列宽，协作编号和方向与交接状态分两行，完整目录可从中央页和提示查看。原生 Qt 截图分别保存在本机 `Tests/AgentProjectSessionView/Release/TT48N9DX35/team.png` 与 `Tests/AgentCollaborationViewTest/Release/X3UNRAU4DPGA/collaboration.png`，两者位于 Release 构建树。该轮测试还覆盖连续添加三个子会话、拒绝越界目录、目录丢失时停止发送、跨项目切换和重启恢复。
+9. 在分目录协作实测 `DA6BEWZ6KX` 中，Runtime 多次在接单时附带创建请求才需要的字段，然后把当前目录中的文件名传给了要求项目根相对路径的交付接口。查看实际工具调用后，调整了错误提示以列出多余字段和可用字段，并让模型默认从自己的工作目录选择附件。路径基准由工具参数决定，实现不搜索其他目录来猜测同名文件。接收方始终按归档清单查阅历史版本。
+10. 第二轮 `MHL5ADLBYV` 的 R1 用 `contract.txt`，R2 用 `path_base=project` 和 `GameSproutRuntime/contract.txt`，两次均归档到预期文件。Editor 取得清单后却转去搜索工作区，验收在签收前手动结束了这个临时进程。已在清单中提供读取快照的具体工具名和参数，并让验收从原始 Codex 记录中核对两个版本的读取调用。独立 ARM64 驱动另外验证了十种附件参数，包括两个目录基准、绝对路径、上级路径和设备名。
+11. 最终 ARM64 Debug 和 Release 均通过 14 项离线测试，用时分别为 11.78 秒和 8.89 秒。另用本机 Qwen 回归了双会话对话与恢复（25.44 秒）和主子 Agent 委派（51.69 秒）。运行产物、临时项目、模型和本机会话数据均由 Git 忽略。
+12. `VGA2V4J7F3` 在项目根目录和 Runtime 目录放了同名附件。核对实际调用，Runtime 的 R1 使用默认基准，R2 显式选择项目根。Editor 从收件工具取得 R1、R2 两份快照并签收，三个桌面进程均正常结束，重启前后报告的 SHA-256 同为 `b94aa9cda7888ada3793149cd53e15ac515619ba76032d0b77d5b03bb0247fc6`。最初的测试日志筛选也匹配到带工具描述的大段上下文，导致 CTest 漏计读取调用。将筛选收窄到工具调用的名称字段后，对这份原始记录和先前一份记录重放断言，均已通过。
+13. 从全新配置再次运行正式 CTest。`SNNDKPNQGJ` 在 123.84 秒内完成发起、接单、R1 交付、退回、R2 交付、签收和重启。两次归档的清单路径都是 `GameSproutRuntime/contract.txt`。Editor 逐版本读取附件的调用与两端的定向通知通过原始记录断言。验收日志在 `AgentApp/build/project-assignments-scoped-live.log`。

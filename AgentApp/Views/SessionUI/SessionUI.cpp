@@ -129,15 +129,20 @@ void SessionUI::RefreshSelection() {
         RefreshUnsentList();
     }
     QString title = QStringLiteral("对话");
+    QString scope;
     auto mode = AgentApprovalMode::Ask;
     for (const auto& session : sessions_->Sessions(projectId)) {
         if (session.id == active) {
             title = session.name;
+            const auto directory = session.relativeDirectory == "." ? QStringLiteral("项目根目录") : session.relativeDirectory;
+            scope = QStringLiteral("目录：%1　职责：%2").arg(directory, session.responsibility);
             mode = session.approvalMode;
             break;
         }
     }
     ui_.sessionTitle->setText(title);
+    ui_.sessionScope->setText(scope);
+    ui_.sessionScope->setVisible(!scope.isEmpty());
     ShowApprovalMode(mode);
     RefreshBudget();
     const auto state = active.isEmpty() ? AgentConversation{} : sessions_->Conversation(active);

@@ -1,3 +1,4 @@
+#include "SessionTreeDriver.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
@@ -68,20 +69,11 @@ class LiveProjectReadView final : public IAgentView {
     }
     void select(const QString& id) {
         auto* tree = widget<QTreeWidget>("sessionTree");
-        auto* root = tree->topLevelItem(0);
-        check(root, "Missing project in tree");
-        for (int i = 0; i < root->childCount(); ++i) {
-            if (root->child(i)->data(0, Qt::UserRole).toString() == id) {
-                tree->setCurrentItem(root->child(i));
-                check(sessions_->ActiveSessionId(project_) == id, "Wrong active session");
-                return;
-            }
-        }
-        check(false, "Missing session row " + id);
+        tree->setCurrentItem(SessionTreeDriver::row(tree, id));
+        check(sessions_->ActiveSessionId(project_) == id, "Wrong selected session");
     }
     QString create(const QString& name) {
-        widget<QLineEdit>("sessionNameEdit")->setText(name);
-        widget<QPushButton>("createSessionButton")->click();
+        SessionTreeDriver::create(window_, name);
         for (const auto& s : sessions_->Sessions(project_)) if (s.name == name) return s.id;
         throw std::runtime_error("Could not create session");
     }

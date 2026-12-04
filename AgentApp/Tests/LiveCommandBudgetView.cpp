@@ -1,3 +1,4 @@
+#include "SessionTreeDriver.h"
 #include "IApprovalModule.h"
 #include "IContextBudgetModule.h"
 #include "IProjectModule.h"
@@ -72,15 +73,8 @@ class LiveCommandBudgetView final : public IAgentView {
     }
     void selectSession(const QString& id) {
         auto* tree = widget<QTreeWidget>("sessionTree");
-        auto* root = tree->topLevelItem(0);
-        for (int i = 0; root && i < root->childCount(); ++i) {
-            if (root->child(i)->data(0, Qt::UserRole).toString() == id) {
-                tree->setCurrentItem(root->child(i));
-                check(sessions_->ActiveSessionId(project_) == id, "Wrong selected session");
-                return;
-            }
-        }
-        check(false, "Session missing from tree");
+        tree->setCurrentItem(SessionTreeDriver::row(tree, id));
+        check(sessions_->ActiveSessionId(project_) == id, "Wrong selected session");
     }
     QString getSession(const QString& name) const {
         for (const auto& row : sessions_->Sessions(project_)) if (row.name == name) return row.id;
@@ -91,8 +85,7 @@ class LiveCommandBudgetView final : public IAgentView {
         return {};
     }
     void createSession(const QString& name) {
-        widget<QLineEdit>("sessionNameEdit")->setText(name);
-        widget<QPushButton>("createSessionButton")->click();
+        SessionTreeDriver::create(window_, name);
         check(!getSession(name).isEmpty(), "Could not create " + name);
     }
     void send(const QString& text) {

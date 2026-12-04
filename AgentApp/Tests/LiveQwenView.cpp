@@ -1,3 +1,4 @@
+#include "SessionTreeDriver.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 #include <QAction>
@@ -50,15 +51,12 @@ class LiveQwenView final : public IAgentView {
     }
     void select(int index) {
         auto* tree = widget<QTreeWidget>("sessionTree");
-        const auto matches = tree->findItems(names_[index], Qt::MatchStartsWith | Qt::MatchRecursive);
-        require(matches.size() == 1, "Missing/duplicate tree row " + names_[index]);
-        tree->setCurrentItem(matches.first());
+        tree->setCurrentItem(SessionTreeDriver::row(tree, threads_[index].id));
         require(sessions_->ActiveSessionId(projects_->ActiveProjectId()) == threads_[index].id,
                 "Wrong selection after clicking " + names_[index]);
     }
     void create(const QString& name) {
-        widget<QLineEdit>("sessionNameEdit")->setText(name);
-        widget<QPushButton>("createSessionButton")->click();
+        SessionTreeDriver::create(window_, name);
     }
     void verifyMessages(int index, int count) {
         const auto conversation = sessions_->Conversation(threads_[index].id);
@@ -89,7 +87,7 @@ class LiveQwenView final : public IAgentView {
     }
     void checkBindings() {
         const auto rows = sessions_->Sessions(projects_->ActiveProjectId());
-        require(rows.size() == 2, "Expected two persistent sessions");
+        require(rows.size() == 3 && rows.first().parentSessionId.isEmpty(), "Expected a coordinator and two assigned sessions");
         for (const auto& row : rows) {
             if (row.name == names_[0]) threads_[0] = row;
             if (row.name == names_[1]) threads_[1] = row;

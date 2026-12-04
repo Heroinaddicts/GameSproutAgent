@@ -4,7 +4,7 @@
  <widget class="QWidget" name="HierarchyUIPanel">
   <property name="windowTitle"><string>会话树</string></property>
   <layout class="QVBoxLayout" name="hierarchyLayout">
-   <item><widget class="QTreeWidget" name="sessionTree">
+   <item><widget class="SessionTreeWidget" name="sessionTree">
     <property name="accessibleName"><string>项目会话树</string></property>
     <property name="headerHidden"><bool>true</bool></property>
     <property name="selectionMode"><enum>QAbstractItemView::SingleSelection</enum></property>
@@ -13,16 +13,16 @@
     <column><property name="text"><string>会话协作</string></property></column>
    </widget></item>
    <item><layout class="QHBoxLayout" name="createLayout">
-    <item><widget class="QLineEdit" name="sessionNameEdit">
-     <property name="placeholderText"><string>会话名称</string></property>
-     <property name="accessibleName"><string>新会话名称</string></property>
-    </widget></item>
-    <item><widget class="QPushButton" name="createSessionButton"><property name="text"><string>新建会话</string></property></widget></item>
+    <item><widget class="QPushButton" name="createSessionButton"><property name="text"><string>添加子会话</string></property></widget></item>
+    <item><widget class="QPushButton" name="editSessionButton"><property name="text"><string>编辑分工</string></property></widget></item>
     <item><widget class="QPushButton" name="openCollaboration"><property name="text"><string>协作</string></property><property name="toolTip"><string>查看或发起会话协作请求</string></property></widget></item>
    </layout></item>
    <item><widget class="QLabel" name="hierarchyError"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
   </layout>
  </widget>
+ <customwidgets>
+  <customwidget><class>SessionTreeWidget</class><extends>QTreeWidget</extends><header>SessionTreeWidget.h</header></customwidget>
+ </customwidgets>
  <resources/>
  <connections/>
 </ui>

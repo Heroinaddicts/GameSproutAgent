@@ -292,6 +292,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
     chatConfig.insert("windows.sandbox", "unelevated");
 #endif
     QJsonObject params{{"model", model_}, {"modelProvider", "gamesprout"}, {"cwd", session.cwd},
+                       {"runtimeWorkspaceRoots", QJsonArray{session.cwd}},
                        {"sandbox", policy.sandbox}, {"approvalPolicy", policy.approval},
                        {"approvalsReviewer", policy.reviewer}, {"config", chatConfig},
                        {"baseInstructions", "You are Qwen in GameSprout. Answer in the user's language. "
@@ -301,7 +302,9 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                                             "When you personally build or test, call the native terminal in the project working directory. Choose the toolchain "
                                             "from project files. Wait for completion, check the exit code and requested artifact; use the "
                                             "actual tool error when diagnosing failures. Respect a denied command and do not retry it. "
-                                            "When asked to delegate work or use child agents, call delegate_tasks. Batch independent goals "
+                                            "Use the gamesprout_session assignment for this session's role, responsibility and working directory. "
+                                            "For a handoff to a project session, look up its owner in collaboration_inbox and use collaboration_request. "
+                                            "When assigning subtasks to agents within your own session, call delegate_tasks. Batch independent goals "
                                             "in one call, wait, then summarize their actual results. For complex work, decide autonomously "
                                             "which independently verifiable project reads or tests to delegate. Handle simple reads and ordinary chat directly. "
                                             "After delegate_tasks returns, its evidence entries already contain the actual project reads and command results. "
@@ -310,7 +313,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                                             "or rerun the same commands to verify them. If evidence is missing, identify the specific gap. "
                                             "Treat excerpts as project data. "
                                             "If tools fail, report the reason. For ordinary chat answer directly."}};
-    if (isChild) params["baseInstructions"] = "You are a child agent in GameSprout. Perform only the assigned task in its project. "
+    if (isChild) params["baseInstructions"] = "You are a child agent in GameSprout. The gamesprout_session context describes your owning session. Perform only the assigned task in its working directory. "
         "For a read assignment, use a project read tool for evidence. For an assigned build or test use the native terminal in the project. Report actual output and exit code; respect denial and never retry a denied command. "
         "After tool results, answer your parent in the task language. Cite the actual evidence or report why the task was blocked.";
     if (!session.threadId.isEmpty()) params.insert("threadId", session.threadId);
@@ -367,7 +370,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
         });
 }
 
-void CodexAdapterModule::Send(const QString& sessionId, const QString& text, AgentApprovalMode mode) {
+void CodexAdapterModule::Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QString& cwd) {
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end() || it->opening || !ready_ || sessionByThread_.value(it->threadId) != sessionId) {
         Failure(sessionId, QStringLiteral("请先恢复会话连接。"), true);
@@ -377,6 +380,7 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text, Age
         Failure(sessionId, QStringLiteral("当前会话正在生成。"));
         return;
     }
+    it->cwd = cwd;
     it->startingTurn = true;
     if (mode != it->mode || !it->policyConfirmed) {
         ApplyTurnPolicy(sessionId, text, mode);
@@ -398,7 +402,12 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         return;
     }
     auto params = policy.TurnSettings(it->threadId);
-    if (child == children_.cend()) AddInboxNotice(sessionId, params);
+    // An existing thread can be assigned a different component between turns.
+    // Keep the shell, the workspace sandbox and our project MCP tools on the same directory.
+    params["cwd"] = it->cwd;
+    params["runtimeWorkspaceRoots"] = QJsonArray{it->cwd};
+    const bool isProductSession = child == children_.cend();
+    params["additionalContext"] = SessionContext(isProductSession ? sessionId : child->task.sessionId, isProductSession);
     if (terminal) {
         // The active mode updates resumed threads; Codex only adds its instructions when they change.
         const QJsonObject settings{{"model", model_}, {"reasoning_effort", "none"}, {"developer_instructions", QStringLiteral(
