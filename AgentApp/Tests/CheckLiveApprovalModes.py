@@ -46,6 +46,10 @@ class Actor(BaseHTTPRequestHandler):
         tag = self.server.root.name
         if stage and stage not in self.server.sent:
             self.server.sent.add(stage)
+            instructions = [json.dumps(message["content"]) for message in body["input"] if message.get("role") == "developer"]
+            permissions = [value for value in instructions if "<permissions instructions>" in value]
+            self.server.guidance[stage] = (permissions[-1] if permissions else "",
+                                           sum(value.count("SBX_NONET_ACTIVE") for value in instructions))
             args = {"cmd": "Write-Output MODE-OK-" + tag if stage == "AUTO" else "cmake -P " + stage.lower() + ".cmake",
                     "workdir": str(self.server.root / "project")}
             if stage != "FULL":
@@ -84,7 +88,7 @@ def main(agent, driver, scratch):
     shutil.copytree(agent.parent / "Logic", plugins / "Logic")
     shutil.copy2(driver, plugins / "Logic" / "View")
     with ThreadingHTTPServer(("127.0.0.1", 0), Actor) as server:
-        server.root, server.sent, server.reviews = root, set(), []
+        server.root, server.sent, server.reviews, server.guidance = root, set(), [], {}
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = {**os.environ, "AGENTAPP_QWEN_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
                "AGENT_TEST_LIVE_MODES": str(root), "AGENTAPP_DATA_DIR": str(root / "profile")}
@@ -104,6 +108,11 @@ def main(agent, driver, scratch):
         server.shutdown()
         result = json.loads((root / "results.json").read_bytes())
         assert server.sent == {"AUTO", "FULL", "ASK"} and server.reviews
+        for stage, (policy, build_contexts) in server.guidance.items():
+            assert build_contexts == 1, f"Missing or repeated build guidance in {stage} turn"
+            sandbox = "danger-full-access" if stage == "FULL" else "workspace-write"
+            assert sandbox in policy, f"Wrong effective permissions in {stage} model input"
+            assert ("require_escalated" in policy) == (stage != "FULL"), f"Wrong escalation guidance in {stage} turn"
         assert all(r["httpStatus"] == 200 and r["model"] == env.get("AGENTAPP_QWEN_MODEL", "qwen3.8-flash-next")
                    and r["parent"] == result["thread"] and r["reviewer"] != r["parent"] for r in server.reviews)
         print("Verified three modes on", result["thread"], "with", len(server.reviews), "local Guardian request(s)")

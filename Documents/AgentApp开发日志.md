@@ -183,3 +183,13 @@ ctest --test-dir AgentApp/build/arm64 -C Release -R Agent.Desktop.LiveProjectRea
 6. 在临时测试项目中通过 Qt 菜单依次选择“帮我批准”“完全访问权限”“请求批准”，三轮沿用同一个原生 Codex 线程。测试提供固定命令，由 8081 上的本地 Qwen 审核第一轮的 `Write-Output`，记录为 `low/approved` 并执行成功。第二轮在项目外的同级目录成功创建文件。第三轮对新请求点击拒绝，目标文件未生成。第二次启动桌面程序后仍能查到三轮记录，Runtime 会话始终保持独立。验收目录为 `Tests/live-approval-modes/Release/96a0b9df38/`，其中 `results.json` 和 `review-requests.json` 分别记录执行结果和实际模型请求。
 7. 自动审核、人工审批、工具执行分别记录；同一工具调用的权限申请不会覆盖命令的退出码或输出。子任务回执区分人工拒绝、自动审核拒绝及超时。回合结束、启动回合失败或 Codex 子进程断开时回收本轮的审核路由。
 8. ARM64 Debug、Release 各通过 10 项离线回归。Release 的 6 项本地 Qwen 集成测试覆盖双会话对话、项目读取、命令与预算、子任务委派、原生构建及三档审批。`HE395Y3E` 中，模型通过 Cargo 和 CMake 分别编译并运行临时 Rust、C++ 项目，同时通过故意编译失败和人工拒绝两个用例。模型权重、个人配置、测试数据和可执行文件均留在本机。
+
+## 2026-12-04 · Cargo 离线错误与依赖下载审批
+
+1. 核对 09:52 的原始本地会话。当时使用旧版 `untrusted` 工作区策略。Qwen 实际执行了 `cargo build -p codex-ansi-escape`，命令没有 `--offline`。Codex 的 Windows 禁网沙箱在 `windows-sandbox-rs/src/env.rs` 中为子进程设置 `CARGO_NET_OFFLINE=true`。该次构建在获取 `crossterm` 时失败，随后会话直接答复，工具历史中没有联网审批申请。
+2. 适配器现在启用 Codex 随当前沙箱和审批策略生成的权限说明。带终端的主 Agent 和测试子 Agent 同时获得简短的 Cargo 诊断说明，会区分命令参数、项目配置和沙箱注入的环境变量。用户明确要求离线或者拒绝申请时，继续遵守其决定。只读子 Agent 保持原角色。
+3. 核对实际发给模型的内容。分别以旧版和新版创建会话，再用新版恢复；在同一线程切换访问模式后，两种情况下都只有一份构建说明。最终措辞要求保留原命令的参数、环境和配置，通过本轮审批重试。对恢复请求使用本机 Qwen 的分词器实测，这段说明增加 80 token。
+4. 新增可选桌面回归 `Agent.Desktop.LiveDependencyBuild`。每次在本机创建独立的 Cargo 仓库和唯一依赖包，向 Qwen 发送普通编译请求。测试核对原始离线错误、Qt 审批时间、首次 HTTP 请求、下载内容以及程序运行时写出的标记。`48159b3f3276` 中该标记为 `RUST-NATIVE-1796350589364116600`，命令输出、文件内容和模型答复一致。
+5. 在独立 Qt 配置中打开真实的 `D:\Github\codex` 工作区，用“请求批准”模式告知 Qwen 本机已有的 Cargo 构建脚本和产物路径。当前检出为 `1df7f6d42b`，含用户已有的未提交修改，Cargo 使用 `--locked` 和 D 盘现有依赖缓存。原生 MSVC 的最终链接在本次对照中运行超过 8 分钟后被停止。实际完成的构建保留 ARM64 MSVC 目标、依赖和 `dev-small` 配置，为最终 `codex-cli` 二进制调用 Rust 自带的 LLVM LLD；本机构建包装器只过滤 LLD 不识别的 MSVC 参数 `/arm64hazardfree`。
+6. Qt 记录 `run-102315043` 显示，Qwen 调用终端申请执行本地构建脚本，获批后 Cargo 编译并以 0 退出，耗时 1 分 24 秒。生成 `build-tools/target/aarch64-pc-windows-msvc/dev-small/codex.exe`，大小 359174144 字节，PE 类型为 ARM64，SHA-256 为 `3051D3B1C1AA53CD3D06532A9E8997FE75EF328D4FA447CFADD6AE0FF4176DB1`。同一 Qt 会话接着执行该文件的 `--version`，得到 `codex-cli 0.0.0` 和退出码 0。另行检查 `app-server --help` 成功。本机脚本、缓存、原始会话和二进制均位于忽略目录。
+7. 最终 Release 的桌面回归 `3036cccb9a14` 耗时 75.02 秒。Qwen 首次运行原始构建命令后收到该测试独有包名的离线错误；Qt 审批通过后下载包、编译成功并运行，得到 `RUST-NATIVE-1796351533868058000`。测试分别核验 Cargo 的退出状态、下载时间和程序输出。另用实际构建的 `codex.exe app-server` 完成了 stdio `initialize` 握手。此次可直接使用 Release 宿主，正在使用的旧 Debug 宿主锁定了插件，最终 Debug 插件已单独链接到构建树的 `permission-guidance-debug` 目录。

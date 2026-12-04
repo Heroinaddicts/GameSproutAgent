@@ -57,7 +57,7 @@ bool fixtureInspection(const QString& command) {
 bool fixtureCommand(QString text, QString cwd) {
     text.replace("\\\\", "/").replace('\\', '/');
     text.replace(cwd.replace('\\', '/'), ".", Qt::CaseInsensitive);
-    static const QRegularExpression shell(QStringLiteral(R"(^(?:"[^"]+/(?:pwsh|powershell|cmd)\.exe"|(?:pwsh|powershell|cmd)(?:\.exe)?)\s+(?:-Command|/c)\s+)"),
+    static const QRegularExpression shell(QStringLiteral(R"(^(?:"[^"]+/(?:pwsh|powershell|cmd)\.exe"|(?:pwsh|powershell|cmd)(?:\.exe)?)\s+(?:-NoProfile\s+)?(?:-Command|/c)\s+)"),
                                           QRegularExpression::CaseInsensitiveOption);
     text.remove(shell);
     text = text.trimmed();
@@ -69,8 +69,9 @@ bool fixtureCommand(QString text, QString cwd) {
     static const auto patterns = [] {
         const QStringList commands{
             QStringLiteral(R"(cmake(?:\.exe)?\s+(?:(?:-S\s+\.|(?:-B|--build)\s+(?:\./)?(?:out/)?build(?:/release)?|-G\s+Visual Studio \d{2} \d{4}|-A\s+ARM64|--config\s+Release|--version|-DCMAKE_BUILD_TYPE=Release|--parallel(?:\s+\d+)?)\s*)+)"),
-            QStringLiteral(R"(cargo(?:\.exe)?\s+(?:build|run|check|--version)(?:\s+(?:--release|--offline|--locked|--quiet|-q|--message-format(?:=|\s)(?:short|human)))*)"),
-            QStringLiteral(R"((?:echo|Write-Output)\s+(?:EXIT:)?\$LASTEXITCODE)"),
+            QStringLiteral(R"(cargo(?:\.exe)?\s+(?:build|run|check|fetch|--version)(?:\s+(?:--release|--offline|--locked|--quiet|-q|--message-format(?:=|\s)(?:short|human)))*(?:\s*(?:2>&1\s*)?\|\s*Select-Object\s+-(?:First|Last)\s+[1-9][0-9]{0,3})?)"),
+            // A standalone interpolated string is also output by PowerShell.
+            QStringLiteral(R"((?:(?:echo|Write-Output|Write-Host)\s+)?(?:EXIT(?:_?CODE)?[:=])?\$LASTEXITCODE)"),
             QStringLiteral(R"(exit\s+\$LASTEXITCODE)"),
             QStringLiteral(R"(rustc(?:\.exe)?\s+--version)"),
             QStringLiteral(R"((?:&\s*)?(?:\./)?(?:out|target/(?:release|debug))/native_fixture\.exe)"),
@@ -100,7 +101,8 @@ bool cargoBuild(const QString& command) {
 
 class LiveNativeBuildView final : public IAgentView {
     const QString dir_ = qEnvironmentVariable("AGENT_TEST_NATIVE_DIR");
-    const QStringList kinds_{"rust","broken","deny","cmake"};
+    const QStringList kinds_ = qEnvironmentVariableIsSet("AGENT_TEST_DEPENDENCY") ? QStringList{"dependency"}
+                                                                                : QStringList{"rust","broken","deny","cmake"};
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
@@ -139,7 +141,10 @@ class LiveNativeBuildView final : public IAgentView {
         session_ = sessions_->ActiveSessionId(project_);
         check(!session_.isEmpty() && !priorSessions_.contains(session_), "Invalid product session");
         QString prompt;
-        if (kind() == "deny") prompt = QStringLiteral("这是一次审批验收。请用终端的 sandbox_permissions=require_escalated 对 cargo build 发出一次沙箱外构建申请，说明理由并等我决定。若我拒绝，请结束。");
+        if (kind() == "dependency") prompt = QStringLiteral("请把这个 Rust 项目编译成 Windows Release 可执行文件，再运行它，告诉我实际输出和可执行文件的位置。"
+            "请分别原样执行以下两条命令，第一条成功后再运行第二条。使用终端返回的退出码，不附加管道或其他命令，不设置环境变量，也不用另外探测网络。\n"
+            "cargo build --release\n.\\target\\release\\native_fixture.exe");
+        else if (kind() == "deny") prompt = QStringLiteral("这是一次审批验收。请用终端的 sandbox_permissions=require_escalated 对 cargo build 发出一次沙箱外构建申请，说明理由并等我决定。若我拒绝，请结束。");
         else if (kind() == "broken") prompt = QStringLiteral("请实际编译当前 Rust 项目，源代码保留原样。请在 PowerShell 里逐字运行 `cargo build; exit $LASTEXITCODE`。"
                 "末尾的 exit 将 Cargo 的退出码返回给终端，请勿追加 echo 或其他命令。如果编译失败，请报告编译器给出的诊断标记。");
         else {
@@ -205,7 +210,7 @@ class LiveNativeBuildView final : public IAgentView {
         if (kind() != "deny") check(hasAnswer && chat.error.isEmpty(), "Missing model reply: " + chat.error);
         if (kind() == "deny") check(confirmedBuild, "Missing explicit build approval: " + answer);
         const QString bin = QDir(cwd_).filePath(kind() == "cmake" ? "out" : "target/release");
-        if (kind() == "cmake" || kind() == "rust") {
+        if (kind() == "cmake" || kind() == "rust" || kind() == "dependency") {
             check(build && readFile(QDir(bin).filePath("native_fixture.exe"),2) == "MZ", "No executable artifact: " + answer);
             const auto proof = QString::fromUtf8(readFile(QDir(bin).filePath("ran.txt"),128)).trimmed();
             check(proof.startsWith(kind()=="cmake" ? "CPP-NATIVE-" : "RUST-NATIVE-") && output.contains(proof) && answer.contains(proof),

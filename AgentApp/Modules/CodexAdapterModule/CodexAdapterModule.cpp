@@ -279,8 +279,8 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
         {"agents.enabled", false}, {"web_search", "disabled"}, {"skills.bundled.enabled", false},
         {"features.tool_search", false}, {"mcp_servers.gamesprout_project", toolServer_->ConfigFor(sessionId, isChild ? child->task.spec.kind : "main")},
         {"tools.experimental_request_user_input.enabled", false}, {"tools.update_plan.enabled", false},
-        {"include_permissions_instructions", false}, {"include_apps_instructions", false},
-        {"include_collaboration_mode_instructions", false}, {"include_environment_context", false}
+        {"include_permissions_instructions", true}, {"include_apps_instructions", false},
+        {"include_collaboration_mode_instructions", terminal}, {"include_environment_context", false}
     };
 #ifdef Q_OS_WIN
     // Without a Windows sandbox backend Codex silently downgrades workspace-write to read-only.
@@ -384,7 +384,8 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
     const auto it = sessions_.constFind(sessionId);
     if (it == sessions_.cend()) return;
     const auto child = children_.constFind(sessionId);
-    const auto policy = CodexApprovalPolicy::For(it->mode, child == children_.cend() || child->task.spec.kind == "test");
+    const bool terminal = child == children_.cend() || child->task.spec.kind == "test";
+    const auto policy = CodexApprovalPolicy::For(it->mode, terminal);
     QString budgetError;
     if (!budgets_->Bind(sessionId, it->threadId, budgetError, policy.reviewer == "auto_review" ? model_ : QString{})) {
         sessions_[sessionId].startingTurn = false;
@@ -392,6 +393,15 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         return;
     }
     auto params = policy.TurnSettings(it->threadId);
+    if (terminal) {
+        // The active mode updates resumed threads; Codex only adds its instructions when they change.
+        const QJsonObject settings{{"model", model_}, {"reasoning_effort", "none"}, {"developer_instructions", QStringLiteral(
+            "Use the project's normal build command. For an offline dependency error, check explicit flags and config: "
+            "on Windows the sandbox can set SBX_NONET_ACTIVE and CARGO_NET_OFFLINE. If the sandbox blocked a download, "
+            "request approval to retry the original command with its flags, environment and configuration unchanged. "
+            "Respect explicit offline settings and any denial.")}};
+        params["collaborationMode"] = QJsonObject{{"mode", "default"}, {"settings", settings}};
+    }
     const QJsonObject input{{"type", "text"}, {"text", text}};
     params.insert("input", QJsonArray{input});
     Request("turn/start", params,

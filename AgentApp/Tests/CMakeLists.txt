@@ -174,6 +174,12 @@ if(AGENTAPP_TEST_LIVE_QWEN)
         set_tests_properties(Agent.Desktop.LiveNativeBuild PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
             LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 600)
         if(relay_test_python)
+            add_test(NAME Agent.Desktop.LiveDependencyBuild COMMAND ${relay_test_python}
+                "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveDependencyBuild.py"
+                "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentLiveNativeBuildView>"
+                "${CMAKE_CURRENT_BINARY_DIR}/live-dependency-build/$<CONFIG>")
+            set_tests_properties(Agent.Desktop.LiveDependencyBuild PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
+                LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 600)
             add_fixture(AgentLiveApprovalModeView LiveApprovalModeView.cpp live-mode-driver ZLiveApprovalModeView)
             target_link_libraries(AgentLiveApprovalModeView PRIVATE Qt6::Widgets)
             set_property(TARGET AgentLiveApprovalModeView PROPERTY FOLDER "View/Tests")
