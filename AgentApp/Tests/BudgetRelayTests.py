@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -62,20 +64,37 @@ class Backend(BaseHTTPRequestHandler):
                 state.upstream_cancelled.set()
 
 
-def request(endpoint, payload, thread="small", stream=False):
+def request(endpoint, payload, thread="small"):
     connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
     connection.request("POST", endpoint.path + "/responses", encode(payload),
                        {"Content-Type": "application/json", "thread-id": thread})
     response = connection.getresponse()
     try:
-        if stream:
-            assert response.status == 200
-            assert b'"delta":"first"' in response.readline()
-            return
         return response.status, json.loads(response.read())
     finally:
         response.close()
         connection.close()
+
+
+def check_stream_disconnect(endpoint, state, payload, reset):
+    state.upstream_cancelled.clear()
+    connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
+    try:
+        connection.request("POST", endpoint.path + "/responses", encode({**payload, "stream": True}),
+                           {"Content-Type": "application/json", "thread-id": "small"})
+        # HTTP/1.0 transfers the connection's socket to HTTPResponse when headers arrive.
+        with connection.sock.dup() as peer, connection.getresponse() as response:
+            assert response.status == 200 and b'"delta":"first"' in response.readline()
+            if reset:
+                layout = "HH" if os.name == "nt" else "ii"
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(layout, 1, 0))
+            else:
+                peer.shutdown(socket.SHUT_WR)
+                assert state.upstream_cancelled.wait(3), "Downstream FIN left the upstream stream open"
+    finally:
+        connection.close()
+    if reset:
+        assert state.upstream_cancelled.wait(3), "Downstream RST left the upstream stream open"
 
 
 def exercise(endpoint, state, policy_path):
@@ -113,8 +132,8 @@ def exercise(endpoint, state, policy_path):
     set_policy(131072)
     assert request(endpoint, huge)[0] == 200 and state.forwarded[-1]["input"] == huge["input"]
 
-    request(endpoint, {**base, "stream": True}, stream=True)
-    assert state.upstream_cancelled.wait(3), "Closing the downstream SSE stream did not cancel the upstream socket"
+    check_stream_disconnect(endpoint, state, base, reset=False)
+    check_stream_disconnect(endpoint, state, base, reset=True)
 
 
 def main():

@@ -38,19 +38,29 @@ void checkReceipts() {
     command.callId = "command-call";
     command.requestId = "approval";
     command.command = {"ctest", "-R", "proof"};
+    command.native = true;
     command.status = "failed";
     command.exitCode = 42;
     command.output = QStringLiteral("错误：目标缺失\n") + QStringLiteral("🪴\n\"出错\"").repeated(300);
     const auto failure = TaskReceipt::Build(task, "child", "turn", "completed", QStringLiteral("通过").repeated(1000), {},
                                             {}, {command}, 1024);
     const auto row = failure.json["evidence"].toArray().first().toObject();
-    check(failure.status == "failed" && row["status"] == "failed" && row["exit_code"].toInt() == 42
+    check(failure.status == "failed" && row["tool"] == "commandExecution" && row["status"] == "failed" && row["exit_code"].toInt() == 42
           && row["approval_id"] == "approval", "An assistant claim overrode the actual command failure");
     const auto excerpt = row["excerpt"].toString();
     check(excerpt.startsWith(QStringLiteral("错误：目标缺失")) && command.output.startsWith(excerpt)
           && !excerpt.back().isHighSurrogate() && row["truncated"].toBool() && failure.json["answer_truncated"].toBool(),
           "Missing command output or incorrect UTF-8 truncation");
     check(QJsonDocument(failure.json).toJson(QJsonDocument::Compact).size() <= 1024, "Receipt exceeds serialized byte limit");
+    const auto args = QStringLiteral("ctest --test-dir checks -R proof --output-on-failure");
+    const auto full = QStringLiteral("\"C:/Program Files/WindowsApps/") + QStringLiteral("runtime/").repeated(23)
+                    + QStringLiteral("pwsh.exe\" -Command ") + args;
+    command.command = {full};
+    const auto longCommand = TaskReceipt::Build(task,"child","turn","failed",{}, {}, {},{command},1024);
+    const auto commandRow = longCommand.json["evidence"].toArray().first().toObject();
+    const auto preview = commandRow["command"].toString();
+    check(commandRow["command_truncated"].toBool() && preview.startsWith(full.left(20)) && preview.endsWith(args)
+          && preview.size() <= 160 && longCommand.text.contains(args), "Long shell path hid the actual command or arguments");
 }
 }
 int main(int argc, char** argv) {

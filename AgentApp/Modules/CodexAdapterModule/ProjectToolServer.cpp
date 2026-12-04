@@ -6,6 +6,7 @@
 #include <QUuid>
 
 #include <memory>
+#include <algorithm>
 
 namespace {
 using Status = QHttpServerResponder::StatusCode;
@@ -20,8 +21,8 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
         const auto spec = definition.toObject();
         tools_.append(QJsonObject{{"name", spec.value("name")}, {"description", spec.value("description")},
                                   {"inputSchema", spec.value("inputSchema")},
-                                  {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "run_project_command" && spec.value("name") != "delegate_tasks"},
-                                                             {"openWorldHint", spec.value("name") == "run_project_command"}}}});
+                                  {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "delegate_tasks"},
+                                                             {"openWorldHint", false}}}});
     }
     dispatch_ = std::move(dispatch);
     cancel_ = std::move(cancel);
@@ -43,7 +44,6 @@ QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString
     for (const auto value : tools_) {
         const auto name = value.toObject().value("name").toString();
         if (name == "delegate_tasks" && role != "main") continue;
-        if (name == "run_project_command" && role == "read") continue;
         access.tools.append(value);
     }
     tokens_.insert(sessionId, access);
@@ -97,13 +97,20 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
             responder.write(QJsonDocument(QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"error", error}}));
             return;
         }
+        if (std::none_of(credential->tools.begin(), credential->tools.end(), [&name](const QJsonValue& tool) {
+                return tool.toObject()["name"] == name;
+            })) {
+            const QJsonObject error{{"code", -32602}, {"message", "Tool unavailable for this agent"}};
+            responder.write(QJsonDocument(QJsonObject{{"jsonrpc","2.0"},{"id",id},{"error",error}}));
+            return;
+        }
         // _meta 由本机 Codex 填充。项目根目录只从适配器绑定的会话取得。
         const auto meta = params.value("_meta").toObject();
         const auto turn = meta.value("x-codex-turn-metadata").toObject();
         ProjectToolCall call{session, meta.value("threadId").toString(), turn.value("turn_id").toString(),
                              meta.value("callId").toString(), {}, name, arguments.toObject()};
         QByteArray key;
-        if (name == "run_project_command" || name == "delegate_tasks") {
+        if (name == "delegate_tasks") {
             key = pendingKey(id);
             if (pendingCommands_.contains(key)) { responder.write(Status::Conflict); return; }
             pendingCommands_.insert(key, call);

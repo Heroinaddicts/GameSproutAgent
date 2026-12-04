@@ -53,8 +53,7 @@ void ApprovalUI::Refresh(bool reveal) {
     const auto request = previous ? previous->data(Qt::UserRole).toString() : QString();
     QList<ProjectCommandRecord> pending;
     bool added = false;
-    for (const auto& r : approvals_->Records(sessionId_)) {
-        if (r.status != "pending") continue;
+    for (const auto& r : approvals_->Pending(sessionId_)) {
         const bool known = std::any_of(pending_.cbegin(), pending_.cend(),
             [&](const auto& old) { return old.requestId == r.requestId; });
         added |= !known;
@@ -67,7 +66,7 @@ void ApprovalUI::Refresh(bool reveal) {
         int selected = 0;
         for (int i = 0; i < pending_.size(); ++i) {
             const auto& r = pending_[i];
-            auto* item = new QListWidgetItem(r.command.join(' '), ui_.approvalList);
+            auto* item = new QListWidgetItem(CommandPresentation::commandText(r), ui_.approvalList);
             item->setData(Qt::UserRole, r.requestId);
             if (request == r.requestId) selected = i;
         }
@@ -82,12 +81,17 @@ void ApprovalUI::ShowDetails() {
     const bool valid = i >= 0 && i < pending_.size();
     ui_.approveCommandButton->setEnabled(valid);
     ui_.denyCommandButton->setEnabled(valid);
+    ui_.approvalScope->setVisible(valid);
     if (!valid) { ui_.approvalDetails->clear(); return; }
     const auto& r = pending_[i];
-    ui_.approvalDetails->setPlainText(QStringLiteral("申请者  %1\n\n工作目录\n%2\n\n程序与参数（按顺序）\n%3\n\n申请原因\n%4\n\n"
-        "以本机当前用户身份运行。项目的构建和测试脚本可以写入文件。")
-        .arg(AgentPresentation::owner(r.threadId, runs_->Records(sessionId_), tasks_->Records(sessionId_)),
-             r.cwd, CommandPresentation::arguments(r.command), r.reason));
+    ui_.approvalScope->setText(r.native
+        ? QStringLiteral("本次批准允许 Codex 执行所示命令。沙箱拒绝后，Codex 可能按当前用户权限重试，影响项目外的文件。")
+        : QStringLiteral("本次批准允许构建或测试脚本按当前用户权限修改文件。"));
+    QString details = QStringLiteral("申请者  %1\n\n工作目录\n%2\n\n%3\n%4").arg(
+        AgentPresentation::owner(r.threadId, runs_->Records(sessionId_), tasks_->Records(sessionId_)), r.cwd,
+        r.native ? QStringLiteral("终端命令") : QStringLiteral("程序与参数（按顺序）"), CommandPresentation::commandText(r));
+    if (!r.reason.isEmpty()) details += QStringLiteral("\n\n申请说明\n") + r.reason;
+    ui_.approvalDetails->setPlainText(details);
 }
 
 void ApprovalUI::Decide(bool allow) {

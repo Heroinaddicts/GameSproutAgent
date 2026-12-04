@@ -13,6 +13,10 @@ private:
         QList<IToolRunModule::Completion> replies;
         QString stopError;
     };
+    struct NativePrompt {
+        QString recordId, approvalId, command, cwd, reason;
+        QList<NativeDecision> replies;
+    };
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
     void Release(AgentApp::AgentModuleApi*) override;
@@ -25,13 +29,26 @@ private:
     void Output(const QString& id, const QString& output) override;
     void Finish(const QString& id, std::optional<int> exitCode, const QString& error) override;
     void StopFailed(const QString& id, const QString& error) override;
-    QStringList Cancel(const QString& sessionId, const QString& turnId, bool disconnected, const QString& callId) override;
+    QStringList Cancel(const QString& sessionId, const QString& turnId, bool disconnected, const QString& callId,
+                       const QString& threadId) override;
+    QList<ProjectCommandRecord> Pending(const QString& sessionId) const override;
+    QString RequestNativeApproval(const NativeCommandItem&, const QString& approvalId, const QString& reason,
+                                  NativeDecision reply) override;
+    void ResolveNativeApproval(const QString& promptId) override;
+    void ObserveNative(const NativeCommandItem&, const QString& status, const QString& output,
+                       std::optional<int> exitCode) override;
+    void EndNativeTurn(const QString& sessionId, const QString& threadId, const QString& turnId) override;
+    QString EnsureNative(const NativeCommandItem&);
+    bool FinishPrompt(const QString& promptId, const QString& decision, bool answer, QString& error);
+    void CancelNative(const QString& recordId, bool disconnected);
+    void ClearNativePrompts(const QString& recordId, const QString& decision, bool reply);
     void Close(const QString& id, const QString& status, const QString& message = {});
     bool Save(const ProjectCommandRecord& record, QString& error) const;
-    void Notify(const QString& sessionId);
+    void Notify(QString sessionId);
     IProjectModule* projects_ = nullptr;
     QString directory_;
     QHash<QString, Entry> entries_;
+    QHash<QString, NativePrompt> nativePrompts_;
     QHash<quint64, std::function<void(const QString&)>> listeners_;
     quint64 nextId_ = 0;
 };

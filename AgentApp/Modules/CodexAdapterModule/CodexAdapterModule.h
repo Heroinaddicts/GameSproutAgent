@@ -10,6 +10,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QProcess>
+#include <QSet>
 
 #include <memory>
 
@@ -67,8 +68,14 @@ private:
     void ReturnChild(const QByteArray& batch, qsizetype index, const QJsonObject& result);
     void StopBatch(const ProjectToolCall& parent);
     void StopOwnedChildren(const QString& sessionId, const QString& parentTurnId);
-    void RunApproved(const ProjectCommandRecord& record, const ProjectToolCall& call);
-    void CancelCommands(const QString& sessionId, const QString& turnId, bool disconnected, const QString& callId = {});
+    static QByteArray NativeRpcKey(const QJsonValue& id);
+    bool NativeRequest(const QString& method, const QJsonValue& id, const QJsonObject& params);
+    void NativeCommandEvent(const QString& sessionKey, const QString& thread, const QString& turn,
+                            const QJsonObject& item, bool completed);
+    void NativeOutput(const QString& sessionKey, const QString& thread, const QString& turn, const QJsonObject& params);
+    void ForgetNativeTurn(const QString& thread, const QString& turn);
+    void StopNativeCommands(const QString& thread, const QString& turn, QSet<QString> items, const QString& cursor = {});
+    void FinishNativeStop(const QByteArray& key, bool terminated);
     void Notify(CodexChatEvent event);
     void Failure(const QString& sessionId, const QString& message, bool needsReopen = false);
 
@@ -80,8 +87,13 @@ private:
     IAgentRunModule* runs_ = nullptr;
     QHash<QString, Child> children_;
     QHash<QByteArray, Batch> batches_;
-    struct Capture { QByteArray out, err; bool truncated = false; };
-    QHash<QString, Capture> commands_;
+    struct NativeCapture { NativeCommandItem item; QString output; bool terminated = false; };
+    struct NativePrompt { QString thread, turn, id; };
+    struct NativeStop { NativeCommandItem failedItem; QString output; std::optional<int> code; };
+    QHash<QByteArray, NativeCapture> nativeItems_;
+    QHash<QByteArray, NativePrompt> nativePrompts_;
+    QHash<QByteArray, NativeStop> nativeStops_;
+    quint64 connectionGeneration_ = 0;
     std::unique_ptr<ProjectToolServer> toolServer_;
     std::unique_ptr<QProcess> process_;
     QHash<QString, Session> sessions_;

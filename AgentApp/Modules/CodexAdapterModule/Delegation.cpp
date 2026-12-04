@@ -14,8 +14,10 @@ QJsonObject Definition() {
     return {{"name","delegate_tasks"},
             {"description","Delegate one or more independent goals to real child agents in the current project. "
                            "Put independent tasks in one batch. Each child gets only the supplied input, scope and "
-                           "acceptance criteria, with its own token budget. read can inspect files; test can also "
-                           "request user approval for CMake/CTest. Wait for results; do not repeat the batch."},
+                           "acceptance criteria, with its own token budget. A read child uses project read tools. "
+                           "A test child can also use the native project terminal and request command approval. "
+                           "The returned evidence comes from the host's recorded tool calls. Cite the returned file "
+                           "excerpts and command outcomes directly. A denied command is a final outcome."},
             {"inputSchema",QJsonObject{{"type","object"}, {"properties",QJsonObject{{"tasks",tasks}}},
                 {"additionalProperties",false}, {"required",QJsonArray{"tasks"}}}}};
 }

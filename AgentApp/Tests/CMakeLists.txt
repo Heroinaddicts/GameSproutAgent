@@ -42,9 +42,6 @@ set_target_properties(AgentProjectReadTests PROPERTIES FOLDER "Module/Tests" RUN
 add_test(NAME Agent.Tools.ProjectRead COMMAND AgentProjectReadTests)
 
 add_fixture(AgentApprovalStateView ApprovalStateView.cpp approval-state-driver ZApprovalStateView)
-target_sources(AgentApprovalStateView PRIVATE ../Modules/CodexAdapterModule/ProjectCommand.cpp)
-target_include_directories(AgentApprovalStateView PRIVATE ../Modules/CodexAdapterModule)
-target_compile_definitions(AgentApprovalStateView PRIVATE AGENT_BUILD_CMAKE="${CMAKE_COMMAND}" AGENT_BUILD_CTEST="${CMAKE_CTEST_COMMAND}")
 target_link_libraries(AgentApprovalStateView PRIVATE Qt6::Core Qt6::Widgets)
 set_property(TARGET AgentApprovalStateView PROPERTY FOLDER "View/Tests")
 if(MSVC)
@@ -147,4 +144,18 @@ if(AGENTAPP_TEST_LIVE_QWEN)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveDelegation.cmake")
     set_tests_properties(Agent.Desktop.LiveDelegation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
         LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 700)
+    if(WIN32)
+        add_fixture(AgentLiveNativeBuildView LiveNativeBuildView.cpp native-build-driver ZLiveNativeBuildView)
+        target_link_libraries(AgentLiveNativeBuildView PRIVATE Qt6::Widgets)
+        if(MSVC)
+            target_compile_options(AgentLiveNativeBuildView PRIVATE /utf-8)
+        endif()
+        set_property(TARGET AgentLiveNativeBuildView PROPERTY FOLDER "View/Tests")
+        add_test(NAME Agent.Desktop.LiveNativeBuild
+            COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveNativeBuildView>"
+                "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-native-build/$<CONFIG>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveNativeBuild.cmake")
+        set_tests_properties(Agent.Desktop.LiveNativeBuild PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
+            LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 600)
+    endif()
 endif()

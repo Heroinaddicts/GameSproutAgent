@@ -14,6 +14,7 @@ file(WRITE "${work}/cancelled.cmake" "file(WRITE \"\${CMAKE_CURRENT_LIST_DIR}/ca
 file(WRITE "${work}/fails.cmake" "message(FATAL_ERROR \"B2_EXPECTED_NONZERO\")\n")
 file(WRITE "${work}/slow.cmake" [=[
 file(WRITE "${CMAKE_CURRENT_LIST_DIR}/slow.started" "started")
+message("SLOW_STARTED")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 5)
 file(WRITE "${CMAKE_CURRENT_LIST_DIR}/slow.finished" "finished")
 ]=])

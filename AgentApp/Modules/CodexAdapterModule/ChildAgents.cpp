@@ -106,7 +106,15 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
         break;
     case CodexChatEvent::TurnFinished: {
         if (event.text == "interrupted") {
-            EndChild(id,"cancelled",QStringLiteral("子任务已停止。"));
+            bool denied = false;
+            if (!child->stopping) {
+                const auto commands = approvals_->Records(child->task.sessionId);
+                denied = std::any_of(commands.cbegin(),commands.cend(),[&event](const ProjectCommandRecord& r) {
+                    return r.native && r.threadId == event.threadId && r.turnId == event.turnId && r.status == "denied";
+                });
+            }
+            if (denied) EndChild(id,"failed",QStringLiteral("用户拒绝执行命令。"));
+            else EndChild(id,"cancelled",QStringLiteral("子任务已停止。"));
             return;
         }
         EndChild(id,"completed",{});

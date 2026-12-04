@@ -212,12 +212,18 @@ class Handler(BaseHTTPRequestHandler):
             while not done.wait(.2):
                 try:
                     readable, _, _ = select.select([self.connection], [], [], 0)
-                    if readable and not self.connection.recv(1, socket.MSG_PEEK):
-                        if upstream_socket:
-                            upstream_socket.shutdown(socket.SHUT_RDWR)
-                        return
+                    if not readable or self.connection.recv(1, socket.MSG_PEEK):
+                        continue
+                except (ConnectionResetError, ConnectionAbortedError):
+                    # A client that closes with unread SSE data can send RST instead of FIN.
+                    pass
                 except OSError:
                     return
+                try:
+                    upstream_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # The request can finish while the watcher detects the disconnect.
+                return
         try:
             headers = {"Content-Type":"application/json", "Accept":self.headers.get("Accept","text/event-stream")}
             for name in ("thread-id", "session-id", "x-codex-turn-metadata", "authorization"):

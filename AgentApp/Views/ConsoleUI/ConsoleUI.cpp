@@ -70,9 +70,9 @@ void ConsoleUI::ShowOutput() {
     const int i = ui_.commandList->currentRow();
     if (i < 0 || i >= records_.size()) { ui_.commandOutput->clear(); outputId_.clear(); return; }
     const auto& r = records_[i];
-    QString text = QStringLiteral("%1 · %2\n工作目录  %3\n程序与参数  %4")
+    QString text = QStringLiteral("%1 · %2\n工作目录  %3\n命令  %4")
         .arg(AgentPresentation::owner(r.threadId, runs_->Records(sessionId_), tasks_->Records(sessionId_)),
-             CommandPresentation::status(r.status), r.cwd, CommandPresentation::arguments(r.command));
+             CommandPresentation::status(r.status), r.cwd, CommandPresentation::commandText(r));
     if (r.exitCode.has_value()) text += QStringLiteral("\n退出码  %1").arg(*r.exitCode);
     if (!r.output.isEmpty()) text += QStringLiteral("\n\n") + r.output;
     auto* output = ui_.commandOutput;

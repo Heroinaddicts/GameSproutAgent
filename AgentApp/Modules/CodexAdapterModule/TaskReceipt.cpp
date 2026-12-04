@@ -10,6 +10,14 @@ QString prefix(const QString& text, qsizetype length) {
     return text.left(length);
 }
 
+QString commandPreview(const QString& command) {
+    if (command.size() <= 160) return command;
+    // Preserve the invocation after a long absolute shell path.
+    qsizetype tail = command.size() - 117;
+    if (command.at(tail).isLowSurrogate()) ++tail;
+    return prefix(command,40) + QStringLiteral(" … ") + command.mid(tail);
+}
+
 // Fit one field by measuring the JSON bytes, including escaping and UTF-8. Keep Unicode characters intact.
 template <class Put>
 QString fittingPrefix(const QString& text, int limit, Put put) {
@@ -37,8 +45,8 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         observedCommand = true;
         unsuccessfulCommand |= it->status != "completed";
         const auto cmd = it->command.join(' ');
-        QJsonObject row{{"tool","run_project_command"}, {"call_id",it->callId.left(96)},
-                        {"approval_id",it->requestId.left(96)}, {"command",prefix(cmd,160)},
+        QJsonObject row{{"tool",it->native ? "commandExecution" : "run_project_command"}, {"call_id",it->callId.left(96)},
+                        {"approval_id",it->requestId.left(96)}, {"command",commandPreview(cmd)},
                         {"status",it->status}, {"excerpt",it->output}};
         if (it->exitCode) row["exit_code"] = *it->exitCode;
         if (cmd.size() > 160) row["command_truncated"] = true;
@@ -64,7 +72,10 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         }
         if (answer.trimmed().isEmpty()) { status = "failed"; note(QStringLiteral("子回合缺少模型答复。")); }
     }
-    QJsonObject obj{{"task_id",task.id}, {"title",prefix(task.spec.title,40)}, {"status",status},
+    const auto source = task.spec.kind == "read"
+        ? QStringLiteral("GameSprout host tool records. Cite these file excerpts directly.")
+        : QStringLiteral("GameSprout host tool and terminal records. A denied command is a final outcome.");
+    QJsonObject obj{{"task_id",task.id}, {"title",prefix(task.spec.title,40)}, {"status",status}, {"evidence_source",source},
                     {"message",prefix(message,96)}, {"agent_answer",""}, {"evidence",QJsonArray{}},
                     {"omitted_records",entries.size()}, {"answer_truncated",true}};
     // Limit generated prose first so that it cannot crowd the independent executor evidence out of a receipt.

@@ -16,8 +16,10 @@
 #include <QMainWindow>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QTreeWidget>
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
@@ -46,7 +48,7 @@ class LiveCommandBudgetView final : public IAgentView {
     ISessionModule* sessions_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
     IContextBudgetModule* budgets_ = nullptr;
-    QString project_, editor_, runtime_;
+    QString project_, editor_, runtime_, promptId_;
     QStringList requestIds_;
     int requestsBefore_ = 0;
     QJsonArray measurements_;
@@ -121,8 +123,7 @@ class LiveCommandBudgetView final : public IAgentView {
     void requestCommand() {
         selectSession(session());
         requestsBefore_ = budgets_->Snapshot(session()).requests;
-        const QString instruction = QStringLiteral("请只调用一次 run_project_command 运行命令，"
-            "工作目录为当前项目根，参数数组严格是 [\"cmake\",\"-P\",\"%1\"]。"
+        const QString instruction = QStringLiteral("请在当前项目根目录用终端仅运行一次 cmake -P %1。"
             "不要先读取文件。等工具的执行结果后再用一行回复，复述真实输出；如果拒绝或取消请直接结束，不要重试。");
         send(instruction.arg(scripts_[attempt_]));
         phase_ = Phase::Pending;
@@ -130,25 +131,42 @@ class LiveCommandBudgetView final : public IAgentView {
     void pending() {
         const auto state = sessions_->Conversation(session());
         const auto records = approvals_->Records(session());
-        for (const auto& r : records) {
-            if (requestIds_.contains(r.requestId) || r.status != "pending") continue;
-            check(r.command.size() == 3 && QFileInfo(r.command[0]).completeBaseName().compare("cmake", Qt::CaseInsensitive) == 0
-                  && r.command[1] == "-P" && QDir::cleanPath(r.command[2]) == scripts_[attempt_],
+        for (const auto& p : approvals_->Pending(session())) {
+            const auto match = std::find_if(records.cbegin(), records.cend(), [&](const auto& command) {
+                return command.threadId == p.threadId && command.turnId == p.turnId && command.callId == p.callId;
+            });
+            check(match != records.cend(), "Pending terminal request has no command item");
+            const auto& r = *match;
+            if (requestIds_.contains(r.requestId)) continue;
+            // Only click "allow" for the generated fixture script, including a native shell's command wrapper.
+            auto line = QDir::fromNativeSeparators(p.command.join(' ')).trimmed();
+            static const QRegularExpression shell(QStringLiteral(R"rx(^(?:"[^"]*/(?:pwsh|powershell|cmd)\.exe"|(?:pwsh|powershell|cmd)(?:\.exe)?)\s+(?:-Command|/c)\s+)rx"),
+                                                  QRegularExpression::CaseInsensitiveOption);
+            line.remove(shell);
+            if (line.size() > 1 && (line.front() == '\'' || line.front() == '"') && line.front() == line.back())
+                line = line.sliced(1, line.size() - 2);
+            const QRegularExpression expected(QStringLiteral(R"rx(^cmake(?:\.exe)?\s+-P\s+(['"]?)(?:\./)?%1\1$)rx")
+                                              .arg(QRegularExpression::escape(scripts_[attempt_])), QRegularExpression::CaseInsensitiveOption);
+            check(r.native && expected.match(line).hasMatch(),
                   "Unexpected command: " + r.command.join(' '));
             check(r.sessionId == session() && QFileInfo(r.cwd) == QFileInfo(root_) && !r.threadId.isEmpty()
                   && !r.turnId.isEmpty() && !r.callId.isEmpty(), "Missing command identity or incorrect cwd");
             requestIds_.append(r.requestId);
-            selectRecord("approvalList", r.requestId);
+            promptId_ = p.requestId;
+            selectRecord("approvalList", promptId_);
             const auto details = widget<QPlainTextEdit>("approvalDetails")->toPlainText();
             check(details.contains(scripts_[attempt_]) && QDir::fromNativeSeparators(details).contains(root_),
                   "Approval did not show command and working directory: " + details);
+            check(widget<QLabel>("approvalScope")->isVisibleTo(window_) &&
+                  widget<QLabel>("approvalScope")->text().contains(QStringLiteral("项目外")),
+                  "Native approval scope was hidden");
             const auto* row = widget<QTreeWidget>("sessionTree")->currentItem();
             check(row && row->text(1).contains(QStringLiteral("审批")), "Session tree did not show pending approval");
             const auto other = session() == editor_ ? runtime_ : editor_;
             for (const auto& foreign : approvals_->Records(other))
                 check(foreign.requestId != r.requestId, "Approval was assigned to another session");
             QString error;
-            check(!approvals_->Decide(other, r.requestId, true, error) && !error.isEmpty(),
+            check(!approvals_->Decide(other, promptId_, true, error) && !error.isEmpty(),
                   "A different session could approve a pending request");
             selectSession(other);
             check(widget<QListWidget>("approvalList")->count() == 0 && !widget<QPushButton>("approveCommandButton")->isEnabled(),
@@ -157,7 +175,7 @@ class LiveCommandBudgetView final : public IAgentView {
             for (int i = 0; i < console->count(); ++i)
                 check(console->item(i)->data(Qt::UserRole).toString() != r.requestId, "Command console mixed two sessions");
             selectSession(session());
-            selectRecord("approvalList", r.requestId);
+            selectRecord("approvalList", promptId_);
             delay_.restart();
             phase_ = Phase::Decision;
             return;
@@ -174,7 +192,7 @@ class LiveCommandBudgetView final : public IAgentView {
         else click("approveCommandButton");
         if (attempt_ != 2) {
             QString error;
-            check(!approvals_->Decide(session(), requestIds_.last(), true, error),
+            check(!approvals_->Decide(session(), promptId_, true, error),
                   "The same decision could execute a second time");
         }
         phase_ = attempt_ == 3 ? Phase::AwaitStart : Phase::WaitForTurn;
@@ -208,8 +226,10 @@ class LiveCommandBudgetView final : public IAgentView {
     }
     void measureBudget(int target) {
         const auto b = budgets_->Snapshot(session());
-        check(b.targetTokens == target && b.requests >= requestsBefore_ + 2 && !b.lastRejected,
-              "Missing budget enforcement on initial request or tool follow-up");
+        // Codex can end the turn immediately when the user declines the terminal command.
+        const int minimum = sessions_->Conversation(session()).interrupted && attempt_ == 1 ? 1 : 2;
+        check(b.targetTokens == target && b.requests >= requestsBefore_ + minimum && !b.lastRejected,
+              "Missing budget enforcement on the model requests made by this turn");
         check(b.lastInputTokens > 0 && b.reserveTokens > 0 && b.lastInputTokens + b.reserveTokens <= target,
               "Input exceeds the selected budget with the output reserve");
         check(b.lastOutputTokens > 0 && !widget<QLabel>("contextUsage")->text().isEmpty(),
@@ -301,8 +321,8 @@ class LiveCommandBudgetView final : public IAgentView {
         } else if (phase_ == Phase::Send) requestCommand();
         else if (phase_ == Phase::Pending) pending();
         else if (phase_ == Phase::Decision) decide();
-        else if (phase_ == Phase::AwaitStart && exists("slow.started")) {
-            check(recordFor(editor_, requestIds_.last()).status == "running", "Slow command has no active record");
+        else if (phase_ == Phase::AwaitStart && exists("slow.started") &&
+                 recordFor(editor_, requestIds_.last()).status == "running") {
             click("interruptButton");
             delay_.restart();
             phase_ = Phase::WaitForTurn;

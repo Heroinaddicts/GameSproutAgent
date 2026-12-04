@@ -148,3 +148,27 @@ ctest --test-dir AgentApp/build/arm64 -C Release -R Agent.Desktop.LiveProjectRea
 - 离线回归固定复现“子模型答错、工具读对”的输入，确认父回执保留两个独立字段及真实来源，其他 thread 的记录不会混入。另用长 Unicode 错误输出验证裁剪后仍保留命令退出码，序列化后的回执遵守字节上限。
 - ARM64 Debug、Release 的 9 项离线测试全部通过。Release 的 4 项本机 Qwen 桌面测试全部通过。阶段 A 的双会话对话耗时 15.43 秒，B1 的项目只读分析耗时 21.50 秒，B2 的命令审批、预算和调档恢复耗时 43.58 秒。B3 的双子任务、重启和定向停止共耗时 73.44 秒。首轮和恢复后的 JSON 报告 SHA-256 相同。
 - 在恢复后的 Editor 会话里再发普通中文请求，让一个 16K 测试子 Agent 到 `checks` 目录运行名为 `proof` 的 CTest 并等待审批。请求未指定工具或参数格式。子 Agent 实际申请了 `ctest --test-dir checks -R proof --output-on-failure`，在检查器单独停止后，审批撤销、脚本没有执行，主 Agent 回答了取消结果。先前两条任务记录均保留。该轮耗时 18.47 秒，证据见同目录的 `natural-cancel.json`。
+
+## 2026-12-04 · 接入 Codex 原生终端
+
+### 从项目问题到本地执行
+
+1. 旧版本把会话设置为只读，停用模型的 shell 工具，并通过项目 MCP 仅接受 CMake/CTest 命令。对 Cargo 工程，Qwen 能读清单并解释构建步骤，却没有工具可以发起 Cargo。现在主 Agent 和测试子 Agent 使用同一个 Codex 原生终端，模型根据清单选择本机工具。只读子任务继续按其角色启动。
+2. 适配器为每个新建及恢复的 thread 设置角色、工作目录、审批与沙箱，检查 app-server 的回显后再启动回合。原生终端发出的命令由 Codex 运行。Qt 对需要人工决定的请求显示命令、原因、工作目录及发起人，回复一次性允许或拒绝；控制台从 Codex 事件读取实际输出、退出码和结束状态。
+3. 审批账本分别标识命令和审批。命令属于指定会话、thread、turn、item；同一条命令可能收到不同的审批请求。切换会话、重复点击、服务端撤销审批及连接中断均依据具体请求处理。旧版落盘记录仍可查看。扩展公开接口后，插件 ABI 升到 7。
+4. Windows 上使用独立 CLI 的非提权沙箱。普通命令获批后，底层可能在遇到权限错误时按当前用户权限重试。本机对照实验中，批准的测试脚本成功写入准备好的项目外探测目录；在未同意扩大权限的一组中，同一写入收到拒绝。审批按钮旁固定显示实际授权范围。项目内的构建脚本和它启动的子程序也在该范围内。
+5. 桌面端继承本机工具环境。另可在客户端数据目录创建 `toolchain-paths.txt`，每行填写一个额外的可执行文件目录。本机复用已有的 `D:\LocalAgent\build-tools\rust\toolchain\bin`，其中 Cargo 和 rustc 为 1.99.1。配置存于当前用户的 `%LOCALAPPDATA%\AgentApp\toolchain-paths.txt`，仅影响 AgentApp 启动的 Codex。项目内容不参与解析这份配置。
+6. 修正 Windows 上关闭尚有未读流数据的连接时，预算转发服务遗漏通知上游的问题。离线用例分别断开正常关闭的连接与强制重置的连接，检查模拟服务端的 socket 均被释放，避免后续请求还要等待已离开的客户端。
+7. 点击停止时，适配器中断回合，同时在该 thread 的后台终端中按本次活动 item 查找对应进程并请求终止。保留真实退出码。若子任务因用户拒绝命令而结束，父 Agent 收到拒绝原因；用户主动停止子任务时，父 Agent 收到取消状态。
+
+### Windows ARM64 验收
+
+- 在 Release 桌面端通过本机 8081 跑双会话对话和只读项目分析，用时分别为 14.81 秒、21.69 秒。
+- 在 `QJ5WXFNA` 的 Editor 和 Runtime 中验证命令审批、取消、预算和重启恢复，全程 52.06 秒。批准脚本仅写一行标记并返回 `RESULT-QJ5WXFNA` 与退出码 0。拒绝和待批取消均没有启动目标脚本。运行中停止的脚本已写入启动标记，退出码为 -1，等待超过预定运行时间后仍未产生结束标记。故意失败的脚本回传 CMake 诊断和退出码 1。8K 输入超出预算后提高到 16K，继续使用原 thread 得到回复。测试记录位于本机构建目录 `Tests/live-command-budget/Release/QJ5WXFNA/`。
+- 对用户最初打开的 `D:\Github\codex\codex-rs` 另做了只读构建清单核对。Cargo 列出 180 个工作区成员，目标包为 `codex-cli`，命令行二进制为 `codex`。在默认 Cargo 缓存上解析完整锁定依赖，离线模式返回 101，首个缺项为锁定版本的 `crossterm`。完整工程的构建还需准备相应依赖。
+- `MUUW7AH8` 使用四个独立 Qt 会话，通过真实审批按钮验证 Rust、C++、失败与拒绝，合计 72.55 秒。源工程不依赖外部包。Cargo Release 编译与运行均返回 0，程序输出 `RUST-NATIVE-1796348700492028300`。CMake 配置、MSVC Release 编译与运行均返回 0，程序输出 `CPP-NATIVE-17963487382656371`。两个程序都在启动时生成标记，验收比对文件头、stdout、程序写入的标记和 Qwen 的最终答复。
+- 故意在另一个 Rust 工程加入编译错误，Cargo 返回 101，Qwen 的答复包含编译器输出的 `EXPECTED_NATIVE_COMPILE_ERROR`。在第四个工程拒绝 Cargo 命令，命令记录显示已拒绝，本轮中断，退出码为空，磁盘未生成 `target`。七条执行记录均属于相应的 thread 和 turn。JSON 和桌面日志存放在本机构建目录 `Tests/live-native-build/Release/MUUW7AH8/`。
+- 本次按项目外路径边界做对照，留下 10 字节的临时标记 `%LOCALAPPDATA%\GameSproutNativeSandboxProbe\blocked-1b18e2a2`。清理命令被自动审批拒绝，返回 `blocked by policy`，该标记保留在测试机上。
+- 委派回归发现两次多余的父任务读取。核对实际输入确认，Strata 已将两段工具返回都交给 Qwen，正确口令已在回执中。随后更新工具说明、主 Agent 指令及回执的证据来源，并在验收请求中明确要求读到回执后只作汇报。命令过长时，回执保留首尾，避免 Windows shell 的长路径挤掉实际命令。完整命令仍保存在本地账本。
+- 最终 `SMR2ZPFP` 中父 Agent 直接用子任务证据作答。8K 读取子 Agent 完成读取，16K 测试子 Agent 的命令被拒绝，父 Agent 收到明确原因。切换到 Runtime 未出现 Editor 的审批或记录。重启前后验收 JSON 的 SHA-256 一致。再单独停止测试子任务，待批命令未执行，父任务获得取消结果。三个桌面流程共 55.73 秒，见 `Tests/live-delegation/Release/SMR2ZPFP/`。父 Agent 如何处理已取得的证据仍由模型按指令决定。
+- ARM64 Debug 与 Release 的离线回归各通过 9 项。独立读取发布宿主以及两个测试程序的 PE 文件头，三者的 Machine 字段都为 `0xAA64`（ARM64）。模型文件、工具链、用户数据、构建产物和逐轮测试日志均留在本机。

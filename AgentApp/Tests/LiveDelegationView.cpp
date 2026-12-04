@@ -150,11 +150,12 @@ class LiveDelegationView final : public IAgentView {
             "请作为主 Agent 一次调用 delegate_tasks 把下面两项任务分别派给两个子 Agent。两项放在同一个 tasks 数组。"
             "主 Agent 不要亲自读文件或执行命令。"
             "第一项是 test，预算 16384，目标：运行 CTest 中的 proof 测试。工作范围仅 checks/。"
-            "让子 Agent 只申请一次 run_project_command，命令是 [\"ctest\",\"--test-dir\",\"checks\",\"-R\",\"proof\",\"--output-on-failure\"]。"
+            "让子 Agent 在终端只申请一次 ctest --test-dir checks -R proof --output-on-failure。"
             "验收：返回真实执行结果；若用户拒绝，即返回 TEST_DENIED，不得重试。"
             "第二项是 read，预算 8192，目标：读取 proof.txt 的唯一一行。范围仅 proof.txt。"
             "让子 Agent 调用 read_file，验收：把文件里的完整口令原样交回。"
-            "两位子 Agent 完成后，主 Agent 在最终答复中给出真实完整口令和测试结论。");
+            "两位子 Agent 完成后，只根据回执里由本机记录的 evidence 作答。"
+            "请直接发给我真实完整口令和测试结论；这一步不再调工具复查。");
         widget<QPlainTextEdit>("messageInput")->setPlainText(prompt);
         click("sendButton");
         phase_ = Phase::WaitApproval;
@@ -166,14 +167,17 @@ class LiveDelegationView final : public IAgentView {
             check(c.busy, "Parent ended without a child approval: " + (c.messages.isEmpty() ? c.error : c.messages.last().text));
             return;
         }
+        const auto prompts = approvals_->Pending(editor_);
+        if (prompts.isEmpty()) return;
         const auto& c = commands.first();
         const auto test = task("test");
         const auto testRun = run(test.id);
         check(commands.size() == 1 && c.status == "pending" && !test.id.isEmpty() && c.threadId == testRun.threadId
               && c.turnId == testRun.turnId && c.threadId != session("Editor").threadId, "Approval is not tied to the correct child");
-        check(QFileInfo(c.command.value(0)).completeBaseName().compare("ctest", Qt::CaseInsensitive) == 0
-              && c.command.contains("checks") && c.command.contains("proof") && !c.command.contains("-N"), "Unexpected test command");
-        approval_ = c.requestId;
+        check(isProofTest(c), "Unexpected test command: " + c.command.join(' '));
+        check(prompts.size() == 1 && prompts.first().callId == c.callId && prompts.first().threadId == c.threadId,
+              "Approval belongs to a different terminal item");
+        approval_ = prompts.first().requestId;
         inspect(test);
         auto* primary = mainNode(editor_);
         check(primary->text(0).contains(QStringLiteral("两项任务")) && primary->text(1).contains(QStringLiteral("子任务")),
@@ -236,7 +240,9 @@ class LiveDelegationView final : public IAgentView {
             const auto r = run(t.id);
             const auto b = budgets_->Snapshot(t.id);
             const int target = t.spec.kind == "read" ? 8192 : 16384;
-            check(t.spec.budgetTokens == target && b.targetTokens == target && b.requests >= 2 && !b.lastRejected
+            // The rejected terminal may interrupt its child turn before a model follow-up.
+            const int minimum = t.spec.kind == "read" ? 2 : 1;
+            check(t.spec.budgetTokens == target && b.targetTokens == target && b.requests >= minimum && !b.lastRejected
                   && b.lastInputTokens > 0 && b.lastOutputTokens > 0 && b.lastInputTokens + b.reserveTokens <= target,
                   "Missing independent budget for " + t.spec.kind);
             children.append(QJsonObject{{"task", t.id}, {"kind", t.spec.kind}, {"goal", t.spec.goal}, {"scope", t.spec.scope},
@@ -272,20 +278,20 @@ class LiveDelegationView final : public IAgentView {
         click("sendButton");
         phase_ = Phase::StopChild;
     }
+    static bool isProofTest(const ProjectCommandRecord& cmd) {
+        const auto line = cmd.command.join(' ');
+        return cmd.native && line.contains("ctest", Qt::CaseInsensitive)
+               && (line.contains("checks") || QFileInfo(cmd.cwd).fileName() == "checks")
+               && (line.contains("-R") || line.contains("--tests-regex"))
+               && line.contains("proof") && !line.contains(" -N ");
+    }
     void stopChild() {
         check(sessions_->Conversation(editor_).busy, "Parent ended without a new pending command");
         for (const auto& c : approvals_->Records(editor_)) {
             if (c.status != "pending") continue;
             for (const auto& t : tasks_->Records(editor_)) {
                 if (run(t.id).threadId != c.threadId) continue;
-                int filter = c.command.indexOf("-R");
-                if (filter < 0) filter = c.command.indexOf("--tests-regex");
-                const int dir = c.command.indexOf("--test-dir");
-                const auto pattern = c.command.value(filter + 1);
-                check(t.spec.kind == "test" && t.spec.budgetTokens == 16384
-                      && QFileInfo(c.command.value(0)).completeBaseName().compare("ctest", Qt::CaseInsensitive) == 0
-                      && dir >= 0 && QDir::cleanPath(c.command.value(dir + 1)) == "checks" && filter >= 0
-                      && pattern.contains("proof") && QRegularExpression(pattern).match("proof").hasMatch(),
+                check(t.spec.kind == "test" && t.spec.budgetTokens == 16384 && isProofTest(c),
                       "Natural-language assignment produced the wrong command or budget");
                 stoppedTask_ = t.id;
                 stoppedCommand_ = c.requestId;

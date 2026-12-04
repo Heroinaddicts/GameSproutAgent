@@ -10,6 +10,13 @@ struct ProjectCommandRecord {
     QStringList command;
     qint64 startedMs = 0;
     std::optional<int> exitCode;
+    bool native = false;
+    bool nativeFinal = false;
+    QJsonObject approvalHistory;
+};
+
+struct NativeCommandItem {
+    QString sessionId, threadId, turnId, itemId, command, cwd;
 };
 
 class IApprovalModule : public AgentApp::IAgentModule {
@@ -28,5 +35,16 @@ public:
     virtual void StopFailed(const QString& requestId, const QString& error) = 0;
     // 返回需要发送 command/exec/terminate 的运行 ID。断线时撤销待批请求并标记状态未知的执行。
     virtual QStringList Cancel(const QString& sessionId, const QString& turnId, bool disconnected,
-                               const QString& callId = {}) = 0;
+                               const QString& callId = {}, const QString& threadId = {}) = 0;
+
+    // A Codex item can have several independent approval requests. Pending() exposes one
+    // UI identity per request; Records() keeps exactly one command per thread/turn/item.
+    virtual QList<ProjectCommandRecord> Pending(const QString& sessionId) const = 0;
+    using NativeDecision = std::function<void(const QString& decision)>;
+    virtual QString RequestNativeApproval(const NativeCommandItem& item, const QString& approvalId,
+                                          const QString& reason, NativeDecision reply) = 0;
+    virtual void ResolveNativeApproval(const QString& promptId) = 0;
+    virtual void ObserveNative(const NativeCommandItem& item, const QString& status, const QString& output = {},
+                               std::optional<int> exitCode = {}) = 0;
+    virtual void EndNativeTurn(const QString& sessionId, const QString& threadId, const QString& turnId) = 0;
 };

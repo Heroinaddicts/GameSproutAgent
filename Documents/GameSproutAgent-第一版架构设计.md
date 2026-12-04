@@ -31,7 +31,7 @@ flowchart LR
 |---|---|---|
 | C++ 宿主与 Foundation | Launcher 创建 `QApplication` 和 `QMainWindow`，初始化 Foundation，装载插件，并在 Qt 主线程依次更新 Foundation、Module、View。Windows ARM64 的 Debug 和 Release 各自使用匹配的 Foundation SDK。 | 各业务组件通过 Launcher 的公开 API 接入宿主。见[工程入口](../AgentApp/CMakeLists.txt)、[启动顺序](../AgentApp/Launcher/main.cpp)和[插件 API](../AgentApp/Launcher/AgentLauncherApi.h)。 |
 | Qt 主窗体及停靠 | 主窗体管理原生 `QDockWidget` 和“视图”菜单。View 提供内容控件和稳定的面板 ID，关闭面板后可从菜单重新打开。`ProjectUI` 和 `HierarchyUI` 提供左侧停靠面板，`SessionUI` 挂载唯一的中央对话页。 | 项目、会话、审批和规格分别由业务 View 呈现。数据、命令和事件放入对应 Module。见[停靠管理](../AgentApp/Launcher/AgentMainWindow.cpp)和[HierarchyUI](../AgentApp/Views/HierarchyUI)。 |
-| Codex 执行层 | 上游 Rust 源码以子模块固定版本。Qt 工程当前链接 Qt Widgets 和 Foundation，由 C++ 宿主驱动本地插件。 | 阶段 A 的适配 Module 已用 `QProcess` 异步收发 stdio 消息，处理会话创建、恢复、流式回答和中断。B1 在本机通过 MCP 提供列目录、搜索文本、按行读取三个工具。Codex 将结果送入下一次模型推理，Qt 显示真实工具记录。B2 在同一 MCP 上提供构建测试命令入口，每次都由用户在 Qt 审批，适配器将批准的参数交给本机 app-server 执行。见[协议定义](../codex_source/codex-rs/app-server-protocol/src/protocol/common.rs)。 |
+| Codex 执行层 | Qt 通过 stdio 连接本机 Codex app-server。上游 Rust 源码以子模块固定版本，运行时使用已安装的 Codex 可执行文件。 | 项目 MCP 提供结构化文件读取和子任务委派。主 Agent 和测试子 Agent 可调用 Codex 原生终端。Qwen 根据项目文件选择工具链，Codex 处理命令执行和审批，Qt 展示原始命令、实际输出和退出码。见[适配器](../AgentApp/Modules/CodexAdapterModule)和[协议定义](../codex_source/codex-rs/app-server-protocol/src/protocol/common.rs)。 |
 | 推理服务 | Strata 配置默认监听 `127.0.0.1:8081`，启动时加载模型，关闭空闲卸载。部署日志记录了回环地址上的 Chat Completions 和 Responses 验证。 | 计划在 Strata 前增加可鉴权、排队、取消和计量的网关，每台开发机通过自己的凭据连接。见[Strata 配置](../deps/strata-profile.json)和[部署记录](../deps/部署日志.md)。 |
 
 Windows ARM64 的 Debug 和 Release 均通过四项 CTest，覆盖宿主更新、按钮触发 Module 命令并更新 View、停靠面板的关闭与重开、插件启动回滚及 ABI 不匹配。生成器另经过独立与聚合构建验证，覆盖源码在 Visual Studio 工程中的实际分组以及从 `Logic/Module`、`Logic/View` 加载 DLL。[生命周期检查](../AgentApp/Tests/CheckPlugins.cmake)
@@ -47,7 +47,7 @@ Windows ARM64 的 Debug 和 Release 均通过四项 CTest，覆盖宿主更新�
 
 ### 插件调用规则
 
-Module 持有业务状态，公开命令、只读快照和事件。View 管理控件、交互和展示。规划中的会话页在释放时退订，用户通过独立的取消操作中断任务。当前宿主先检查插件 ABI 版本 `4`，加载并登记所有插件，再按阶段派发生命周期。启动和更新阶段均先 Module、后 View，同类按名称排序。
+Module 持有业务状态，公开命令、只读快照和事件。View 管理控件、交互和展示。会话页在释放时退订，用户通过独立的取消操作中断任务。当前宿主先检查插件 ABI 版本 `7`，加载并登记所有插件，再按阶段派发生命周期。启动和更新阶段均先 Module、后 View，同类按名称排序。
 
 | 阶段 | 调用规则 |
 |---|---|
@@ -88,6 +88,13 @@ Module 持有业务状态，公开命令、只读快照和事件。View 管理�
 | 操作 Qt 当前页面 | Qt 客户端 | 只有应用专属动作才注册为客户端工具。需让用户和 Agent 共享同一个内嵌页面时，再配置 Qt WebEngine 和标签页桥接。 |
 
 Codex 源码含[浏览器策略](../codex_source/codex-rs/app-server-protocol/src/protocol/v2/browser_use_config.rs)和[工具回调协议](../codex_source/codex-rs/app-server-protocol/src/protocol/common.rs)。编译 app-server 后仍须为浏览器操作配置实际执行端。
+
+### 本机终端与工具链
+
+1. Qwen 根据当前项目的清单、用户目标及工具返回选择下一步。构建 Rust 使用本机 Cargo，构建 CMake 项目使用本机 CMake 和编译器。各语言共用一个终端入口。项目读取类子 Agent 只取得项目读取工具，测试类子 Agent 的终端命令归到其父会话。
+2. Codex 发起命令审批时，适配器核对连接、thread、turn 和 item。ApprovalUI 显示申请者、实际命令和工作目录，用户的决定送回原请求。ConsoleUI 从同一份执行记录显示输出及退出码。一次命令的多次审批可以区分，客户端重启后历史决定可以查阅。
+3. 默认申请工作区写入和关闭网络，并校验启动或恢复时返回的有效策略。Windows 当前后端允许已获批准的命令在沙箱拒绝后按当前用户权限重试，可能影响项目外文件。面板会在批准前说明这一范围。对必须严格隔离的项目，需要单独的操作系统隔离环境。
+4. 使用额外工具链时，可在客户端数据目录的 `toolchain-paths.txt` 逐行填写现有工具的绝对目录，下次启动客户端后生效。这些目录追加到 Codex 子进程的 PATH。能够运行具体工程还取决于编译器、SDK、依赖和该工程的构建说明。
 
 ## 6. 共享 Qwen 与可观察状态
 
