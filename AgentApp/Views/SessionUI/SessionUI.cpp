@@ -2,6 +2,7 @@
 #include "IProjectModule.h"
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
+#include "AgentPresentation.h"
 
 #include <QAction>
 #include <QClipboard>
@@ -33,7 +34,8 @@ void AppendMessage(QTextCursor& cursor, const AgentChatMessage& message, bool fi
 
 bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
-    if (!AgentGetModule(api, approvals_, ApprovalModule)) return false;
+    if (!AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, runs_, AgentRunModule)
+        || !AgentGetModule(api, tasks_, AgentTaskModule)) return false;
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
         || !AgentGetModule(api, tools_, ToolRunModule)) return false;
     panel_ = new QWidget;
@@ -69,6 +71,9 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
 }
 
 bool SessionUI::Launch(AgentApp::AgentViewApi*) {
+    runSubscription_ = runs_->Subscribe([this](const QString& id) {
+        if (id == displayedSession_) RefreshConversation(sessions_->Conversation(id));
+    });
     budgetSubscription_ = budgets_->Subscribe([this](const QString& id) {
         if (id == displayedSession_) RefreshBudget();
     });
@@ -95,7 +100,7 @@ bool SessionUI::Launch(AgentApp::AgentViewApi*) {
         if (id == displayedSession_) RefreshConversation(state);
     });
     RefreshSelection();
-    return projectSubscription_ && sessionSubscription_ && toolSubscription_;
+    return projectSubscription_ && sessionSubscription_ && toolSubscription_ && runSubscription_;
 }
 
 void SessionUI::RefreshSelection() {
@@ -153,13 +158,19 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
                                                         : QStringLiteral("请在左侧新建或选择会话。");
     } else if (status.isEmpty()) {
         const auto activity = turnTools_.constFind(state.lastTurnId);
+        int delegated = 0;
+        const auto tasks = tasks_->Records(displayedSession_);
+        for (const auto& task : tasks)
+            if (task.parentTurnId == state.lastTurnId) ++delegated;
         if (state.busy) {
             status = state.canInterrupt ? QStringLiteral("正在等待 Qwen 回复…") : QStringLiteral("正在处理会话…");
+            if (delegated) status = AgentPresentation::mainState(state, tasks, runs_->Records(displayedSession_));
             if (activity != turnTools_.cend() && !activity->activeAction.isEmpty())
                 status = QStringLiteral("正在%1").arg(activity->activeAction);
             if (!commandActivity_.isEmpty()) status = commandActivity_;
         } else if (!state.lastTurnId.isEmpty()) {
             if (state.interrupted) status = QStringLiteral("本轮已停止");
+            else if (delegated) status = QStringLiteral("本轮已结束 · %1 个子任务，详情见会话树").arg(delegated);
             else if (state.lastTurnId == lastCommandTurn_) status = lastCommandStatus_;
             else if (activity == turnTools_.cend()) status = QStringLiteral("本轮已结束 · 无项目文件读取记录");
             else if (!activity->read) {
@@ -194,6 +205,8 @@ void SessionUI::RefreshTools() {
     turnTools_.clear();
     auto* list = ui_.toolHistory;
     const bool follow = list->verticalScrollBar()->value() >= list->verticalScrollBar()->maximum() - 1;
+    const auto runs = runs_->Records(displayedSession_);
+    const auto tasks = tasks_->Records(displayedSession_);
     for (qsizetype i = 0; i < records.size(); ++i) {
         const auto& r = records[i];
         auto& activity = turnTools_[r.call.turnId];
@@ -205,8 +218,8 @@ void SessionUI::RefreshTools() {
         }
         auto* item = list->item(i);
         if (!item) item = new QListWidgetItem(list);
-        item->setText(QStringLiteral("%1 · %2").arg(ProjectToolPresentation::status(r.status),
-                                                    ProjectToolPresentation::action(r.call)));
+        item->setText(QStringLiteral("%1 · %2 · %3").arg(AgentPresentation::owner(r.call.threadId, runs, tasks),
+                      ProjectToolPresentation::status(r.status), ProjectToolPresentation::action(r.call)));
         item->setData(Qt::UserRole, r.call.callId);
         item->setToolTip(r.summary.toHtmlEscaped().replace('\n', QStringLiteral("<br>")));
     }
@@ -316,6 +329,7 @@ void SessionUI::Show() { if (panel_) panel_->show(); }
 void SessionUI::Hide() { if (panel_) panel_->hide(); }
 
 void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (runSubscription_) runs_->Unsubscribe(runSubscription_);
     if (budgetSubscription_) budgets_->Unsubscribe(budgetSubscription_);
     if (approvalSubscription_) approvals_->Unsubscribe(approvalSubscription_);
     if (toolSubscription_) tools_->Unsubscribe(toolSubscription_);

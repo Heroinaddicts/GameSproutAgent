@@ -11,7 +11,8 @@ public:
     using Dispatch = std::function<void(ProjectToolCall, IToolRunModule::Completion)>;
     using Cancel = std::function<void(const ProjectToolCall&)>;
     bool Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel);
-    QJsonObject ConfigFor(const QString& sessionId);
+    QJsonObject ConfigFor(const QString& sessionId, const QString& role);
+    void Forget(const QString& sessionId) { tokens_.remove(sessionId); }
     void InvalidateSessions() { tokens_.clear(); pendingCommands_.clear(); }
 
 private:
@@ -20,7 +21,8 @@ private:
     QHttpServer http_;
     quint16 port_ = 0;
     QJsonArray tools_;
-    QHash<QString, QByteArray> tokens_;
+    struct Access { QByteArray token; QJsonArray tools; };
+    QHash<QString, Access> tokens_;
     QHash<QByteArray, ProjectToolCall> pendingCommands_;
     Dispatch dispatch_;
     Cancel cancel_;

@@ -1,0 +1,107 @@
+#include "TaskReceipt.h"
+#include <QJsonDocument>
+#include <algorithm>
+
+namespace {
+int bytes(const QJsonObject& obj) { return int(QJsonDocument(obj).toJson(QJsonDocument::Compact).size()); }
+
+QString prefix(const QString& text, qsizetype length) {
+    if (length > 0 && length < text.size() && text.at(length - 1).isHighSurrogate()) --length;
+    return text.left(length);
+}
+
+// Fit one field by measuring the JSON bytes, including escaping and UTF-8. Keep Unicode characters intact.
+template <class Put>
+QString fittingPrefix(const QString& text, int limit, Put put) {
+    qsizetype low = 0, high = std::min<qsizetype>(text.size(),limit);
+    while (low < high) {
+        const auto mid = (low + high + 1) / 2;
+        if (put(prefix(text,mid)) <= limit) low = mid;
+        else high = mid - 1;
+    }
+    return prefix(text,low);
+}
+}
+
+TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QString& thread, const QString& turn,
+        QString status, const QString& answer, QString message, const QList<ProjectToolRecord>& tools,
+        const QList<ProjectCommandRecord>& commands, int limit) {
+    bool observedCommand = false, unsuccessfulCommand = false, observedRead = false;
+    QList<QJsonObject> entries;
+    const auto note = [&message](const QString& detail) {
+        if (!message.isEmpty()) message += '\n';
+        message += detail;
+    };
+    for (auto it = commands.crbegin(); it != commands.crend(); ++it) {
+        if (thread.isEmpty() || turn.isEmpty() || it->threadId != thread || it->turnId != turn) continue;
+        observedCommand = true;
+        unsuccessfulCommand |= it->status != "completed";
+        const auto cmd = it->command.join(' ');
+        QJsonObject row{{"tool","run_project_command"}, {"call_id",it->callId.left(96)},
+                        {"approval_id",it->requestId.left(96)}, {"command",prefix(cmd,160)},
+                        {"status",it->status}, {"excerpt",it->output}};
+        if (it->exitCode) row["exit_code"] = *it->exitCode;
+        if (cmd.size() > 160) row["command_truncated"] = true;
+        entries << row;
+    }
+    // Recent reads precede directory/search context. read_file output includes the relative path and line numbers.
+    for (const bool preferRead : {true,false}) {
+        for (auto it = tools.crbegin(); it != tools.crend(); ++it) {
+            if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
+                (it->call.name == "read_file") != preferRead) continue;
+            observedRead |= it->status == "completed";
+            const auto path = it->call.arguments["path"].toString(".");
+            entries << QJsonObject{{"tool",it->call.name}, {"call_id",it->call.callId.left(96)},
+                {"status",it->status}, {"path",prefix(path,120)}, {"excerpt",it->summary},
+                {"truncated",it->summary.size() >= 1000 || path.size() > 120}};
+        }
+    }
+    if (status == "completed") {
+        if ((task.spec.kind == "test" && (!observedCommand || unsuccessfulCommand)) ||
+            (task.spec.kind == "read" && !observedRead)) {
+            status = "failed";
+            note(QStringLiteral("本次任务缺少成功的项目读取或命令执行证据。"));
+        }
+        if (answer.trimmed().isEmpty()) { status = "failed"; note(QStringLiteral("子回合缺少模型答复。")); }
+    }
+    QJsonObject obj{{"task_id",task.id}, {"title",prefix(task.spec.title,40)}, {"status",status},
+                    {"message",prefix(message,96)}, {"agent_answer",""}, {"evidence",QJsonArray{}},
+                    {"omitted_records",entries.size()}, {"answer_truncated",true}};
+    // Limit generated prose first so that it cannot crowd the independent executor evidence out of a receipt.
+    obj["agent_answer"] = fittingPrefix(answer,std::min(limit/3 + bytes(obj), limit - 320),
+        [&](const QString& piece) { obj["agent_answer"] = piece; return bytes(obj); });
+    obj["answer_truncated"] = obj["agent_answer"].toString().size() != answer.size();
+    QJsonArray evidence;
+    QStringList display;
+    for (auto row : entries) {
+        const auto source = row.take("excerpt").toString();
+        const bool alreadyCut = row["truncated"].toBool();
+        row["truncated"] = false;
+        row["excerpt"] = "";
+        auto next = evidence;
+        next.append(row);
+        obj["evidence"] = next;
+        if (bytes(obj) > limit) { obj["evidence"] = evidence; continue; }
+        // Share the space between records; a single line remains usable even when the model's answer was wrong.
+        const auto excerpt = fittingPrefix(source,std::min(limit-1,bytes(obj)+1600),[&](const QString& piece) {
+            row["excerpt"] = piece; next.replace(next.size()-1,row); obj["evidence"] = next; return bytes(obj);
+        });
+        row["excerpt"] = excerpt;
+        row["truncated"] = alreadyCut || excerpt.size() != source.size();
+        next.replace(next.size()-1,row);
+        evidence = next;
+        auto line = QStringLiteral("%1 · %2 · %3").arg(row["tool"].toString(),row["status"].toString(),
+                row.contains("command") ? row["command"].toString() : row["path"].toString());
+        if (row.contains("exit_code")) line += QStringLiteral(" · 退出码 %1").arg(row["exit_code"].toInt());
+        if (!excerpt.isEmpty()) line += '\n' + excerpt;
+        if (row["truncated"].toBool()) line += QStringLiteral("\n（摘录已截断）");
+        display << line;
+    }
+    obj["evidence"] = evidence;
+    obj["omitted_records"] = entries.size() - evidence.size();
+    QString text = QStringLiteral("子 Agent 回复\n") + answer;
+    if (!message.isEmpty()) text += QStringLiteral("\n\n执行说明\n") + message;
+    if (!display.isEmpty()) text += QStringLiteral("\n\n本机执行证据\n") + display.join("\n\n");
+    if (entries.size() > evidence.size()) text += QStringLiteral("\n另有 %1 条记录，见工具历史或控制台。").arg(entries.size()-evidence.size());
+    return {status,text,obj};
+}

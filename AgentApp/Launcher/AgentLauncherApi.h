@@ -15,7 +15,7 @@ class QDockWidget;
 
 namespace AgentApp {
 
-inline constexpr unsigned int PluginApiVersion = 5;
+inline constexpr unsigned int PluginApiVersion = 6;
 class IAgentModule;
 class IAgentView;
 class PluginHost;

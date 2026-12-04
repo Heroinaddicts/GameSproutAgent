@@ -33,4 +33,5 @@ public:
     virtual void Open(const QString& sessionId, const QString& cwd, const QString& threadId) = 0;
     virtual void Send(const QString& sessionId, const QString& text) = 0;
     virtual void Interrupt(const QString& sessionId) = 0;
+    virtual void InterruptTask(const QString& sessionId, const QString& taskId) = 0;
 };

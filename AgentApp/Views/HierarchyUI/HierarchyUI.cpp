@@ -3,12 +3,16 @@
 #include "ISessionModule.h"
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
+#include "AgentPresentation.h"
+#include "IAgentInspectorUI.h"
 
 #include <QDockWidget>
 #include <QHeaderView>
 #include <QSignalBlocker>
 
 namespace {
+constexpr int KindRole = Qt::UserRole + 1;
+constexpr int TaskRole = Qt::UserRole + 2;
 void ShowActivity(QTreeWidgetItem* item, const AgentConversation& state) {
     QString status;
     if (!state.error.isEmpty()) status = QStringLiteral("有错误");
@@ -23,13 +27,16 @@ void ShowActivity(QTreeWidgetItem* item, const AgentConversation& state) {
 
 bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
-        || !AgentGetModule(api, tools_, ToolRunModule) || !AgentGetModule(api, approvals_, ApprovalModule)) return false;
+        || !AgentGetModule(api, tools_, ToolRunModule) || !AgentGetModule(api, approvals_, ApprovalModule)
+        || !AgentGetModule(api, runs_, AgentRunModule) || !AgentGetModule(api, tasks_, AgentTaskModule)
+        || !AgentGetView(api, inspector_, AgentInspectorUI)) return false;
     panel_ = new QWidget;
     ui_.setupUi(panel_);
     ui_.sessionTree->header()->setStretchLastSection(false);
     ui_.sessionTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     ui_.sessionTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     ui_.sessionTree->header()->setMaximumSectionSize(210);
+    ui_.sessionTree->setIndentation(13);
     ui_.hierarchyError->hide();
     dock_ = api->AddDock("HierarchyUI", panel_, AgentApp::AgentDockArea::Left);
     if (!dock_) return false;
@@ -40,7 +47,17 @@ bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
         const QString sessionId = item->data(0, Qt::UserRole).toString();
         QString error;
         if (!sessions_->SelectSession(displayedProject_, sessionId, error)) RefreshTree();
+        else if (item->data(0, KindRole).isValid())
+            inspector_->Inspect(sessionId, item->data(0, TaskRole).toString());
+        else {
+            item->setExpanded(true);
+            inspector_->Inspect(sessionId, {}, false);
+        }
         SetError(error);
+    });
+    QObject::connect(ui_.sessionTree, &QTreeWidget::itemClicked, panel_, [this](QTreeWidgetItem* item, int) {
+        if (item && item->data(0, KindRole).isValid())
+            inspector_->Inspect(item->data(0, Qt::UserRole).toString(), item->data(0, TaskRole).toString());
     });
     return true;
 }
@@ -48,13 +65,15 @@ bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
 bool HierarchyUI::Launch(AgentApp::AgentViewApi*) {
     toolSubscription_ = tools_->Subscribe([this](const QString& id) { ActivityChanged(id); });
     approvalSubscription_ = approvals_->Subscribe([this](const QString& id) { ActivityChanged(id); });
+    taskSubscription_ = tasks_->Subscribe([this](const QString& id) { ActivityChanged(id); });
+    runSubscription_ = runs_->Subscribe([this](const QString& id) { ActivityChanged(id); });
     projectSubscription_ = projects_->Subscribe([this] { RefreshTree(); });
     sessionSubscription_ = sessions_->Subscribe([this](const QString& id) {
         if (id.isEmpty()) RefreshTree();
         else RefreshActivity(id);
     });
     RefreshTree();
-    return projectSubscription_ && sessionSubscription_ && toolSubscription_ && approvalSubscription_;
+    return projectSubscription_ && sessionSubscription_ && toolSubscription_ && approvalSubscription_ && runSubscription_ && taskSubscription_;
 }
 
 void HierarchyUI::RefreshTree() {
@@ -94,11 +113,63 @@ void HierarchyUI::RefreshTree() {
         if (conversation.busy) RefreshToolActivity(item, session.id);
         else item->setData(1, Qt::UserRole, QString());
         ShowActivity(item, conversation);
-        if (session.id == active && ui_.sessionTree->currentItem() != item)
-            ui_.sessionTree->setCurrentItem(item);
+        RefreshAgents(item, session.id);
+        if (session.id == active) {
+            const auto* selected = ui_.sessionTree->currentItem();
+            if (!selected || selected->data(0, Qt::UserRole).toString() != active) {
+                ui_.sessionTree->setCurrentItem(item);
+                item->setExpanded(true);
+            }
+        }
     }
     while (root->childCount() > list.size()) delete root->takeChild(root->childCount() - 1);
     if (added) root->setExpanded(true);
+}
+
+void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
+    auto* main = item->child(0);
+    if (!main) {
+        main = new QTreeWidgetItem(item, {QStringLiteral("主 Agent")});
+        main->setData(0, Qt::UserRole, id);
+        main->setData(0, KindRole, "main");
+        main->setExpanded(true);
+    }
+    const auto chat = sessions_->Conversation(id);
+    const auto runs = runs_->Records(id);
+    const auto tasks = tasks_->Records(id);
+    const auto mainState = AgentPresentation::mainState(chat, tasks, runs);
+    const auto goal = AgentPresentation::currentGoal(chat).left(200).simplified();
+    main->setText(0, chat.busy && !goal.isEmpty() ? QStringLiteral("主 Agent · ") + goal.left(50) : QStringLiteral("主 Agent"));
+    main->setText(1, mainState);
+    main->setToolTip(0, (goal.isEmpty() ? mainState : goal).toHtmlEscaped());
+    main->setToolTip(1, main->toolTip(0));
+    int active = 0;
+    for (int i = 0; i < tasks.size(); ++i) {
+        const auto& task = tasks[i];
+        const auto run = AgentPresentation::taskRun(runs, task.id);
+        // Preserve the selected task if two ledger records share a creation timestamp.
+        auto* child = main->child(i);
+        if (!child || child->data(0, TaskRole).toString() != task.id) {
+            child = new QTreeWidgetItem;
+            main->insertChild(i, child);
+        }
+        child->setData(0, Qt::UserRole, id);
+        child->setData(0, KindRole, "child");
+        child->setData(0, TaskRole, task.id);
+        child->setText(0, task.spec.title);
+        const QString state = AgentPresentation::state(run.status);
+        const bool working = AgentPresentation::active(run.status);
+        if (working) ++active;
+        child->setText(1, working && !run.activity.isEmpty() ? run.activity : state);
+        child->setToolTip(0, (task.spec.goal + "\n" + state).toHtmlEscaped());
+        child->setToolTip(1, (state + "\n" + run.activity).toHtmlEscaped());
+    }
+    while (main->childCount() > tasks.size()) delete main->takeChild(main->childCount() - 1);
+    if (active && item->data(1, Qt::UserRole).toString().isEmpty())
+        item->setText(1, QStringLiteral("%1 个子任务执行中").arg(active));
+    // For a main-only turn preserve the actual read / command operation from the session row.
+    if (!active && mainState == QStringLiteral("处理本轮请求") && !item->data(1, Qt::UserRole).toString().isEmpty())
+        main->setText(1, item->data(1, Qt::UserRole).toString());
 }
 
 void HierarchyUI::RefreshToolActivity(QTreeWidgetItem* item, const QString& id) {
@@ -122,6 +193,7 @@ void HierarchyUI::ActivityChanged(const QString& id) {
         if (item->data(0, Qt::UserRole).toString() != id) continue;
         RefreshToolActivity(item, id);
         ShowActivity(item, sessions_->Conversation(id));
+        RefreshAgents(item, id);
         break;
     }
 }
@@ -133,6 +205,7 @@ void HierarchyUI::RefreshActivity(const QString& id) {
         auto* item = root->child(index);
         if (id != item->data(0, Qt::UserRole).toString()) continue;
         ShowActivity(item, sessions_->Conversation(id));
+        RefreshAgents(item, id);
         return;
     }
 }
@@ -161,6 +234,8 @@ void HierarchyUI::Hide() {
 }
 
 void HierarchyUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (runSubscription_) runs_->Unsubscribe(runSubscription_);
+    if (taskSubscription_) tasks_->Unsubscribe(taskSubscription_);
     if (approvalSubscription_) approvals_->Unsubscribe(approvalSubscription_);
     if (toolSubscription_) tools_->Unsubscribe(toolSubscription_);
     toolSubscription_ = 0;

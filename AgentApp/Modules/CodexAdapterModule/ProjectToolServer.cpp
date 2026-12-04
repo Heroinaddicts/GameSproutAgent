@@ -20,7 +20,7 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
         const auto spec = definition.toObject();
         tools_.append(QJsonObject{{"name", spec.value("name")}, {"description", spec.value("description")},
                                   {"inputSchema", spec.value("inputSchema")},
-                                  {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "run_project_command"},
+                                  {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "run_project_command" && spec.value("name") != "delegate_tasks"},
                                                              {"openWorldHint", spec.value("name") == "run_project_command"}}}});
     }
     dispatch_ = std::move(dispatch);
@@ -37,9 +37,16 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
     return true;
 }
 
-QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId) {
+QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString& role) {
     const auto token = "Bearer " + QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
-    tokens_.insert(sessionId, token);
+    Access access{token};
+    for (const auto value : tools_) {
+        const auto name = value.toObject().value("name").toString();
+        if (name == "delegate_tasks" && role != "main") continue;
+        if (name == "run_project_command" && role == "read") continue;
+        access.tools.append(value);
+    }
+    tokens_.insert(sessionId, access);
     const QJsonObject headers{{"Authorization", QString::fromLatin1(token)}, {"X-GameSprout-Session", sessionId}};
     return {{"url", QStringLiteral("http://127.0.0.1:%1/mcp").arg(port_)}, {"http_headers", headers},
             {"required", true}, {"tool_timeout_sec", 86400}, {"default_tools_approval_mode", "approve"}};
@@ -48,7 +55,7 @@ QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId) {
 void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerResponder& responder) {
     const auto session = QString::fromLatin1(request.value("x-gamesprout-session"));
     const auto credential = tokens_.constFind(session);
-    if (credential == tokens_.cend() || *credential != request.value("authorization")) {
+    if (credential == tokens_.cend() || credential->token != request.value("authorization")) {
         responder.write(Status::Forbidden);
         return;
     }
@@ -65,7 +72,7 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
     const auto id = message.value("id");
     const auto params = message.value("params").toObject();
     const auto pendingKey = [&session, &credential](const QJsonValue& requestId) {
-        return QJsonDocument(QJsonArray{session, QString::fromLatin1(*credential), requestId}).toJson(QJsonDocument::Compact);
+        return QJsonDocument(QJsonArray{session, QString::fromLatin1(credential->token), requestId}).toJson(QJsonDocument::Compact);
     };
     if (id.isUndefined()) {
         if (method == "notifications/cancelled") {
@@ -79,7 +86,7 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
         reply(responder, id, {{"protocolVersion", "2025-06-18"}, {"capabilities", QJsonObject{{"tools", QJsonObject{}}}},
                               {"serverInfo", QJsonObject{{"name", "gamesprout_project"}, {"version", "1"}}}});
     } else if (method == "tools/list") {
-        reply(responder, id, {{"tools", tools_}});
+        reply(responder, id, {{"tools", credential->tools}});
     } else if (method == "ping") {
         reply(responder, id, {});
     } else if (method == "tools/call") {
@@ -96,7 +103,7 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
         ProjectToolCall call{session, meta.value("threadId").toString(), turn.value("turn_id").toString(),
                              meta.value("callId").toString(), {}, name, arguments.toObject()};
         QByteArray key;
-        if (name == "run_project_command") {
+        if (name == "run_project_command" || name == "delegate_tasks") {
             key = pendingKey(id);
             if (pendingCommands_.contains(key)) { responder.write(Status::Conflict); return; }
             pendingCommands_.insert(key, call);

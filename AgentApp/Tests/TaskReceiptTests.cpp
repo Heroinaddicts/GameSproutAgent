@@ -1,0 +1,61 @@
+#include "TaskReceipt.h"
+#include <QCoreApplication>
+#include <QJsonDocument>
+#include <cstdio>
+#include <stdexcept>
+
+namespace {
+void check(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+void checkReceipts() {
+    AgentTaskRecord task;
+    task.id = "read-task";
+    task.spec.kind = "read";
+    task.spec.title = "Read the proof";
+    ProjectToolRecord read;
+    read.call = {"session", "child", "turn", "read-call", "root", "read_file", {{"path", "proof.txt"}}};
+    read.status = "completed";
+    read.summary = "proof.txt:1: B3-SXHDDW3JLLNX\n";
+    auto foreign = read;
+    foreign.call.threadId = "other-child";
+    foreign.summary = "UNRELATED";
+    const auto r = TaskReceipt::Build(task, "child", "turn", "completed", "proof.", {}, {read, foreign}, {}, 2048);
+    const auto evidence = r.json["evidence"].toArray();
+    check(r.status == "completed" && r.json["agent_answer"].toString() == "proof.", "Lost actual child answer");
+    check(evidence.size() == 1 && evidence.first().toObject()["excerpt"].toString() == read.summary
+          && evidence.first().toObject()["call_id"].toString() == "read-call" && r.text.contains(read.summary),
+          "The child's incorrect summary hid the real file evidence");
+    check(!QJsonDocument(r.json).toJson().contains("UNRELATED"), "Evidence from a sibling entered this receipt");
+    const auto missing = TaskReceipt::Build(task, "child", "turn", "completed", "I checked it.", {}, {foreign}, {}, 1024);
+    check(missing.status == "failed", "A read with no child evidence was accepted");
+
+    task.spec.kind = "test";
+    ProjectCommandRecord command;
+    command.sessionId = "session";
+    command.threadId = "child";
+    command.turnId = "turn";
+    command.callId = "command-call";
+    command.requestId = "approval";
+    command.command = {"ctest", "-R", "proof"};
+    command.status = "failed";
+    command.exitCode = 42;
+    command.output = QStringLiteral("错误：目标缺失\n") + QStringLiteral("🪴\n\"出错\"").repeated(300);
+    const auto failure = TaskReceipt::Build(task, "child", "turn", "completed", QStringLiteral("通过").repeated(1000), {},
+                                            {}, {command}, 1024);
+    const auto row = failure.json["evidence"].toArray().first().toObject();
+    check(failure.status == "failed" && row["status"] == "failed" && row["exit_code"].toInt() == 42
+          && row["approval_id"] == "approval", "An assistant claim overrode the actual command failure");
+    const auto excerpt = row["excerpt"].toString();
+    check(excerpt.startsWith(QStringLiteral("错误：目标缺失")) && command.output.startsWith(excerpt)
+          && !excerpt.back().isHighSurrogate() && row["truncated"].toBool() && failure.json["answer_truncated"].toBool(),
+          "Missing command output or incorrect UTF-8 truncation");
+    check(QJsonDocument(failure.json).toJson(QJsonDocument::Compact).size() <= 1024, "Receipt exceeds serialized byte limit");
+}
+}
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    try { checkReceipts(); }
+    catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+    return 0;
+}

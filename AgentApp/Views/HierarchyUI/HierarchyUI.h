@@ -7,6 +7,9 @@ class IProjectModule;
 class ISessionModule;
 class IToolRunModule;
 class IApprovalModule;
+class IAgentTaskModule;
+class IAgentRunModule;
+class IAgentInspectorUI;
 class QDockWidget;
 
 class HierarchyUI final : public IHierarchyUI {
@@ -20,6 +23,7 @@ private:
     void Release(AgentApp::AgentViewApi* api) noexcept override;
     void RefreshTree();
     void RefreshActivity(const QString& id);
+    void RefreshAgents(QTreeWidgetItem* session, const QString& id);
     void RefreshToolActivity(QTreeWidgetItem* item, const QString& id);
     void ActivityChanged(const QString& id);
     void CreateSession();
@@ -30,11 +34,15 @@ private:
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
+    IAgentInspectorUI* inspector_ = nullptr;
     QWidget* panel_ = nullptr;
     QDockWidget* dock_ = nullptr;
     quint64 projectSubscription_ = 0;
     quint64 sessionSubscription_ = 0;
     quint64 toolSubscription_ = 0;
     quint64 approvalSubscription_ = 0;
+    quint64 runSubscription_ = 0, taskSubscription_ = 0;
     QString displayedProject_;
 };

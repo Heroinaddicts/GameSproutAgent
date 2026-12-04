@@ -1,0 +1,44 @@
+#pragma once
+
+#include "Header.h"
+#include "ui_AgentInspectorUI.h"
+
+class QDockWidget;
+class QWidget;
+class IProjectModule;
+class ISessionModule;
+class IAgentRunModule;
+class IAgentTaskModule;
+class IContextBudgetModule;
+class IToolRunModule;
+class IApprovalModule;
+class ICodexAdapterModule;
+
+class AgentInspectorUI final : public IAgentInspectorUI {
+public:
+    void Inspect(const QString& sessionId, const QString& taskId, bool reveal) override;
+    void Show() override;
+    void Hide() override;
+
+private:
+    bool Initialize(AgentApp::AgentViewApi* api) override;
+    bool Launch(AgentApp::AgentViewApi* api) override;
+    void Release(AgentApp::AgentViewApi* api) noexcept override;
+    void FollowSession();
+    void Refresh();
+
+    Ui::AgentInspectorUIPanel ui_;
+    IProjectModule* projects_ = nullptr;
+    ISessionModule* sessions_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
+    IContextBudgetModule* budgets_ = nullptr;
+    IApprovalModule* approvals_ = nullptr;
+    IToolRunModule* tools_ = nullptr;
+    ICodexAdapterModule* adapter_ = nullptr;
+    QString sessionId_, taskId_;
+    quint64 projectSub_ = 0, sessionSub_ = 0, taskSub_ = 0, runSub_ = 0;
+    quint64 toolSub_ = 0, approvalSub_ = 0, budgetSub_ = 0;
+    QWidget* panel_ = nullptr;
+    QDockWidget* dock_ = nullptr;
+};

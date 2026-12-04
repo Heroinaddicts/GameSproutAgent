@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>AgentInspectorUIPanel</class>
+ <widget class="QWidget" name="AgentInspectorUIPanel">
+  <property name="windowTitle">
+   <string>Agent 详情</string>
+  </property>
+  <layout class="QVBoxLayout" name="inspectorLayout">
+   <item><widget class="QLabel" name="agentTitle"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+   <item><widget class="QPlainTextEdit" name="agentDetails"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>选择会话中的 Agent 查看任务和执行记录</string></property><property name="accessibleName"><string>任务、执行状态、证据和结果</string></property></widget></item>
+   <item><widget class="QPushButton" name="stopAgentTask"><property name="text"><string>停止这个子任务</string></property></widget></item>
+  </layout>
+ </widget>
+</ui>

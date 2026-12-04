@@ -1,0 +1,31 @@
+#pragma once
+
+#include "Header.h"
+#include <QHash>
+
+class IProjectModule;
+
+class AgentRunModule final : public IAgentRunModule {
+private:
+    bool Initialize(AgentApp::AgentModuleApi* api) override;
+    bool Launch(AgentApp::AgentModuleApi* api) override;
+    void Release(AgentApp::AgentModuleApi* api) noexcept override;
+    bool Begin(const AgentTaskRecord& task, AgentRunRecord& run, QString& error) override;
+    bool Update(const QString& id, const QString& thread, const QString& turn,
+                const QString& status, const QString& activity, QString& error) override;
+    bool StopFailed(const QString& id, const QString& activity, QString& error) override;
+    bool Finish(const QString& id, const QString& status, const QString& result, QString& error,
+                const QJsonObject& receipt) override;
+    QList<AgentRunRecord> Records(const QString& sessionId) const override;
+    quint64 Subscribe(std::function<void(const QString&)> listener) override;
+    void Unsubscribe(quint64 token) override { listeners_.remove(token); }
+
+    bool Load();
+    bool Store(AgentRunRecord record, QString& error);
+    IProjectModule* projects_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
+    QString directory_;
+    QHash<QString, AgentRunRecord> records_;
+    QHash<quint64, std::function<void(const QString&)>> listeners_;
+    quint64 nextToken_ = 0;
+};

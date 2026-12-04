@@ -55,6 +55,26 @@ add_test(NAME Agent.Commands.ApprovalState COMMAND "${CMAKE_COMMAND}" "-Dagent=$
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApprovalState.cmake")
 set_tests_properties(Agent.Commands.ApprovalState PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
 
+add_fixture(AgentTaskStateView AgentTaskStateView.cpp task-state-driver ZAgentTaskStateView)
+target_link_libraries(AgentTaskStateView PRIVATE Qt6::Core)
+set_property(TARGET AgentTaskStateView PROPERTY FOLDER "View/Tests")
+if(MSVC)
+    target_compile_options(AgentTaskStateView PRIVATE /utf-8)
+endif()
+add_test(NAME Agent.Tasks.Lifecycle COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    "-Ddriver=$<TARGET_FILE:AgentTaskStateView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/task-state/$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAgentTaskState.cmake")
+set_tests_properties(Agent.Tasks.Lifecycle PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
+
+add_executable(AgentTaskReceiptTests TaskReceiptTests.cpp ../Modules/CodexAdapterModule/TaskReceipt.cpp)
+target_include_directories(AgentTaskReceiptTests PRIVATE ../Modules/CodexAdapterModule)
+target_link_libraries(AgentTaskReceiptTests PRIVATE AgentApp::LauncherApi Qt6::Core)
+if(MSVC)
+    target_compile_options(AgentTaskReceiptTests PRIVATE /utf-8)
+endif()
+set_target_properties(AgentTaskReceiptTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+add_test(NAME Agent.Tasks.Receipt COMMAND AgentTaskReceiptTests)
+
 find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     set(relay_test_python "${Python3_EXECUTABLE}")
@@ -115,4 +135,16 @@ if(AGENTAPP_TEST_LIVE_QWEN)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCommandBudget.cmake")
     set_tests_properties(Agent.Desktop.LiveCommandBudget PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
         LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 900)
+    add_fixture(AgentLiveDelegationView LiveDelegationView.cpp delegation-driver ZLiveDelegationView)
+    target_link_libraries(AgentLiveDelegationView PRIVATE Qt6::Widgets)
+    if(MSVC)
+        target_compile_options(AgentLiveDelegationView PRIVATE /utf-8)
+    endif()
+    set_property(TARGET AgentLiveDelegationView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Desktop.LiveDelegation
+        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveDelegationView>"
+            "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-delegation/$<CONFIG>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveDelegation.cmake")
+    set_tests_properties(Agent.Desktop.LiveDelegation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
+        LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 700)
 endif()

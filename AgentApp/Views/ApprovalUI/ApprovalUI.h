@@ -6,6 +6,8 @@
 
 class QDockWidget;
 class QWidget;
+class IAgentRunModule;
+class IAgentTaskModule;
 
 class ApprovalUI final : public IApprovalUI {
 public:
@@ -27,6 +29,8 @@ private:
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
     QString sessionId_;
     QString pressedSession_;
     QString pressedRequest_;

@@ -1,4 +1,5 @@
 #include "ApprovalUI.h"
+#include "AgentPresentation.h"
 
 #include <QDockWidget>
 #include <QSignalBlocker>
@@ -6,7 +7,8 @@
 
 bool ApprovalUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
-        || !AgentGetModule(api, approvals_, ApprovalModule)) return false;
+        || !AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, tasks_, AgentTaskModule)
+        || !AgentGetModule(api, runs_, AgentRunModule)) return false;
     panel_ = new QWidget;
     ui_.setupUi(panel_);
     dock_ = api->AddDock("ApprovalUI", panel_, AgentApp::AgentDockArea::Right);
@@ -82,9 +84,10 @@ void ApprovalUI::ShowDetails() {
     ui_.denyCommandButton->setEnabled(valid);
     if (!valid) { ui_.approvalDetails->clear(); return; }
     const auto& r = pending_[i];
-    ui_.approvalDetails->setPlainText(QStringLiteral("工作目录\n%1\n\n程序与参数（按顺序）\n%2\n\n申请原因\n%3\n\n"
+    ui_.approvalDetails->setPlainText(QStringLiteral("申请者  %1\n\n工作目录\n%2\n\n程序与参数（按顺序）\n%3\n\n申请原因\n%4\n\n"
         "以本机当前用户身份运行。项目的构建和测试脚本可以写入文件。")
-        .arg(r.cwd, CommandPresentation::arguments(r.command), r.reason));
+        .arg(AgentPresentation::owner(r.threadId, runs_->Records(sessionId_), tasks_->Records(sessionId_)),
+             r.cwd, CommandPresentation::arguments(r.command), r.reason));
 }
 
 void ApprovalUI::Decide(bool allow) {

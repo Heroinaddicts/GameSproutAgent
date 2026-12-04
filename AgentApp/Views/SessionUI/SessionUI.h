@@ -11,6 +11,8 @@
 
 class IProjectModule;
 class IApprovalModule;
+class IAgentRunModule;
+class IAgentTaskModule;
 
 class SessionUI final : public ISessionUI {
 public:
@@ -41,6 +43,9 @@ private:
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
+    quint64 runSubscription_ = 0;
     quint64 approvalSubscription_ = 0;
     QString commandActivity_, lastCommandTurn_, lastCommandStatus_;
     QWidget* panel_ = nullptr;

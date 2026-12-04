@@ -4,6 +4,8 @@
 #include "ProjectToolServer.h"
 #include "IContextBudgetModule.h"
 #include "IApprovalModule.h"
+#include "IAgentTaskModule.h"
+#include "IAgentRunModule.h"
 
 #include <QHash>
 #include <QJsonObject>
@@ -17,6 +19,7 @@ public:
     void Open(const QString& sessionId, const QString& cwd, const QString& threadId) override;
     void Send(const QString& sessionId, const QString& text) override;
     void Interrupt(const QString& sessionId) override;
+    void InterruptTask(const QString& sessionId, const QString& taskId) override;
 
 private:
     struct Session {
@@ -29,6 +32,22 @@ private:
         bool interrupting = false;
     };
     using Reply = std::function<void(const QJsonObject&, const QString&)>;
+    struct Child {
+        AgentTaskRecord task;
+        QString runId;
+        QByteArray batch;
+        qsizetype index;
+        QString answer;
+        bool stopping = false;
+        QString turnId;
+        int receiptLimit = 2048;
+    };
+    struct Batch {
+        ProjectToolCall parent;
+        QList<IToolRunModule::Completion> replies;
+        QList<QJsonObject> results;
+        qsizetype remaining;
+    };
 
     bool Initialize(AgentApp::AgentModuleApi*) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
@@ -40,6 +59,14 @@ private:
     void Write(const QJsonObject& object);
     void Request(const QString& method, const QJsonObject& params, Reply callback);
     void OpenThread(const QString& sessionId);
+    void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done);
+    void Delegate(const ProjectToolCall& parent, IToolRunModule::Completion done);
+    void ChildEvent(const CodexChatEvent& event);
+    void ChildActivity(const QString& taskId, const QString& status, const QString& activity);
+    void EndChild(const QString& taskId, QString status, QString result);
+    void ReturnChild(const QByteArray& batch, qsizetype index, const QJsonObject& result);
+    void StopBatch(const ProjectToolCall& parent);
+    void StopOwnedChildren(const QString& sessionId, const QString& parentTurnId);
     void RunApproved(const ProjectCommandRecord& record, const ProjectToolCall& call);
     void CancelCommands(const QString& sessionId, const QString& turnId, bool disconnected, const QString& callId = {});
     void Notify(CodexChatEvent event);
@@ -49,6 +76,10 @@ private:
     IContextBudgetModule* budgets_ = nullptr;
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
+    QHash<QString, Child> children_;
+    QHash<QByteArray, Batch> batches_;
     struct Capture { QByteArray out, err; bool truncated = false; };
     QHash<QString, Capture> commands_;
     std::unique_ptr<ProjectToolServer> toolServer_;

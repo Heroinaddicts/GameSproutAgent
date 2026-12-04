@@ -6,6 +6,8 @@
 
 class QDockWidget;
 class QWidget;
+class IAgentRunModule;
+class IAgentTaskModule;
 
 class ConsoleUI final : public IConsoleUI {
 public:
@@ -26,6 +28,8 @@ private:
     IApprovalModule* approvals_ = nullptr;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
     QString sessionId_;
     QString outputId_;
     QList<ProjectCommandRecord> records_;

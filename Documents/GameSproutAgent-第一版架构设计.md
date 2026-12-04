@@ -2,7 +2,7 @@
 
 第一版的目标是 **Qt 个人开发客户端 + 共享 Qwen 推理服务**。同一位开发者可以在一个项目中建立多个会话，由各会话的主 Agent 调度自己的子 Agent。Editor 会话可以向 Runtime 会话提接口需求。不同开发者只共享模型服务器，各自在自己的电脑保存项目、执行工具和验收。跨人的派单、合并和 CI/CD 编排留给后续 AI 工作流分支。
 
-阶段 A 已接入 Qt 主窗体、左侧项目和会话树、中央对话页及本机 Codex app-server。阶段 B1 接入项目只读分析。阶段 B2 加入单次命令审批、命令控制台和会话预算。生产目录有五个 View（`ProjectUI`、`HierarchyUI`、`SessionUI`、`ApprovalUI`、`ConsoleUI`）和六个 Module（`ProjectModule`、`SessionModule`、`CodexAdapterModule`、`ToolRunModule`、`ApprovalModule`、`ContextBudgetModule`）。第 7 至 9 节的 12 个 View 与 16 个 Module 是第一版完整规划。本文使用的子模块基线为 Codex `8b95df2a1e` 和 Foundation `47eeb13`。构建步骤和验证记录见[插件开发规范](AgentApp插件开发规范.md)和[AgentApp 开发日志](AgentApp开发日志.md)。
+阶段 A 实现 Qt 主窗体、项目和多会话对话。阶段 B 依次接入项目只读分析、命令审批、会话预算和会话内的主子 Agent 委派。当前生产目录有六个 View（`ProjectUI`、`HierarchyUI`、`SessionUI`、`ApprovalUI`、`ConsoleUI`、`AgentInspectorUI`），八个 Module（`ProjectModule`、`SessionModule`、`CodexAdapterModule`、`ToolRunModule`、`ApprovalModule`、`ContextBudgetModule`、`AgentTaskModule`、`AgentRunModule`）。第 7 至 9 节的 12 个 View 与 16 个 Module 是第一版完整规划。本文使用的子模块基线为 Codex `8b95df2a1e` 和 Foundation `47eeb13`。[插件开发规范](AgentApp插件开发规范.md) · [AgentApp 开发日志](AgentApp开发日志.md)
 
 ## 1. 第一版目标部署与调用关系
 
@@ -62,7 +62,7 @@ Module 持有业务状态，公开命令、只读快照和事件。View 管理�
 | 个人项目 | 项目 Module | 维护本地工作区与 Codex 项目的绑定。已锁定版本支持多根目录的 Project，`project/create` 和 `thread/start.projectId` 属实验协议，集中在适配层处理。项目归属和文件写入权限分别校验。 |
 | 会话与回合 | SessionModule 管产品会话，Codex app-server 管执行历史 | 一个产品会话关联一个可恢复的主 `threadId`。一次 `turn` 可以往返模型多次，也可包含本地工具操作。UI 关闭后重开，按 thread、turn、item 身份向 app-server 对账。 |
 | 主 Agent | Codex 执行循环 + Qwen | 对当前会话结果负责。按需拆任务、选择上下文、判断依赖、验收或返工。简单任务直接执行。 |
-| 子 Agent | Codex 的子 Agent 机制；任务 Module 保存业务关联 | 一次承接一个可独立验收的结果。每次委派关联任务 ID、父会话、子 Agent 标识和规格版本；确认所用 Codex 构建已启用所需能力。 |
+| 子 Agent | 主 Agent 调用项目 MCP 的 `delegate_tasks`。适配器为每项任务启动独立 Codex thread 和 turn | B3 每批 1 至 4 项，分别携带目标、范围、输入、完成条件、类型及预算。任务 Module 保存父会话、父 thread、父 turn 和工具调用，运行 Module 保存子 thread、子 turn、执行状态和结果。规格版本关联在阶段 D 接入。 |
 
 **派单至少包含**目标、允许修改的范围、必要输入和完成条件。子 Agent 返回产物或变更位置、实际验证、未确认项。主 Agent 决定是否接受，程序持久化任务状态。并行写入按文件范围或独立 worktree 隔离。多个子 Agent 可同时检索和测试，等待推理的任务让出本机执行线程。
 
@@ -160,7 +160,7 @@ Module 通过公开接口接受命令、发布有版本的只读快照和事件�
 
 | 界面希望回答的问题 | 事实来源 | 更新规则 |
 |---|---|---|
-| 哪个会话属于哪个项目？Agent 是谁派生的？ | SessionModule 管会话绑定；AgentRunModule 按 Codex 的父 thread 标识建立 Agent 树。 | 每个产品会话绑定独立根 thread。分叉来源、临时附着与子 Agent 的父 thread 分开保存。 |
+| 哪个会话属于哪个项目？Agent 是谁派生的？ | SessionModule 管会话绑定。AgentTaskModule 从已认证的派单调用取父 thread。AgentRunModule 将它和 app-server 新建的子 thread 绑定。 | 一个项目会话有独立的根 thread。B3 的父子关系由本机派单记录确认，子任务名称相同也能区分。 |
 | 这个任务在等谁？收到了什么？ | AgentTaskModule 管任务阻塞；CollaborationModule 管双方请求与交付版本。 | 一条依赖关联具体任务，可以阻塞 Editor 的面板适配，同时允许 Editor 的其他任务和 Runtime 的其他工作继续。 |
 | 正在推理、运行测试，还是等用户批准？ | 模型阶段来自 ModelServiceModule，命令来自 ToolRunModule，审批来自 ApprovalModule，实际回合来自 AgentRunModule。 | 多个子任务可以同时处于不同状态。会话行显示活跃任务和阻塞数；无来源时显示未知或最后确认时间。 |
 | 打开另一个面板或重启后，为什么两处状态一致？ | SessionModule 汇总只读活动快照，领域 Module 保有各自记录。 | UI 先订阅，后读带序号的快照，只应用更新的事件。重连先补快照，核对未完成执行、请求和审批，再恢复调度。 |
@@ -171,7 +171,7 @@ Codex 的本地消息板把访问者限定在同一棵 Agent 树。Editor 和 Ru
 ### 8.2 上下文、调度和恢复
 
 - **每次请求有独立预算。** 先取任务、Agent 角色、会话、项目中最具体的设置，再受模型实际窗口和服务配置限制。总窗口包含指令、工具、输入、历史及预留输出。检查器分别显示目标档位、有效上限、最近一次实际用量及压缩记录。模型服务的并行槽另行统计。
-- **子 Agent 只拿完成任务所需的材料。** 小任务优先传目标、写入范围、验收条件、必要文件和证据引用。锁定版本的 Codex MultiAgentV2 默认继承完整历史，可用 `fork_turns=none` 新建执行上下文。8K/16K/32K/64K 是拟实施的预算，128K 是当前 Strata 配置上限。开发时须检查首轮及后续工具往返；只有实际发出的请求得到限制，界面才标为已强制执行。256K 待服务与执行端验证。[子 Agent 启动实现](../codex_source/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs) · [服务窗口配置](../deps/strata-profile.json)
+- **子 Agent 上下文。** 适配器调用 Codex app-server 的 `thread/start` 和 `turn/start`，用任务书启动新的上下文。主会话历史保留在根 thread。每个子任务可选 8K、16K、32K、64K，预算服务按子 thread 逐次计量首轮和工具回传。当前 Strata 配置上限为 128K。256K 待服务与执行端验证。[子任务执行实现](../AgentApp/Modules/CodexAdapterModule/ChildAgents.cpp) · [服务窗口配置](../deps/strata-profile.json)
 - **主 Agent 编排，调度器兑现决定。** 主 Agent 和 Qwen 选择单目标任务、输入材料、负责人和验收条件。AgentTaskModule 检查依赖、写入范围和会话状态，同一 thread 的后续自动工作在当前回合结束后启动。遇到循环阻塞要列出依赖链并交由主 Agent 或用户调整。取消一个任务时，按关联 ID 处理其执行与请求，其他任务继续。
 - **跨会话投递可恢复。** 请求状态变更与待投递事件在同一事务中持久化，收件方按事件 ID 和交付版本去重后确认。收件确认只代表已送达，业务签收由发起方对具体交付版本作出。客户端重启后先补投，再核对正在执行的回合。若无法确定上一次派发是否已启动，保留“待核对”并检查执行记录，避免重复执行有副作用的工作。保存、订阅和事件分发可以复用本机基础服务，无需另建业务 DLL。
 

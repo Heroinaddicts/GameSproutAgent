@@ -1,4 +1,5 @@
 #include "ConsoleUI.h"
+#include "AgentPresentation.h"
 
 #include <QDockWidget>
 #include <QScrollBar>
@@ -6,7 +7,8 @@
 
 bool ConsoleUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
-        || !AgentGetModule(api, approvals_, ApprovalModule)) return false;
+        || !AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, runs_, AgentRunModule)
+        || !AgentGetModule(api, tasks_, AgentTaskModule)) return false;
     panel_ = new QWidget;
     ui_.setupUi(panel_);
     dock_ = api->AddDock("ConsoleUI", panel_, AgentApp::AgentDockArea::Bottom);
@@ -68,8 +70,9 @@ void ConsoleUI::ShowOutput() {
     const int i = ui_.commandList->currentRow();
     if (i < 0 || i >= records_.size()) { ui_.commandOutput->clear(); outputId_.clear(); return; }
     const auto& r = records_[i];
-    QString text = QStringLiteral("%1\n工作目录  %2\n程序与参数  %3")
-        .arg(CommandPresentation::status(r.status), r.cwd, CommandPresentation::arguments(r.command));
+    QString text = QStringLiteral("%1 · %2\n工作目录  %3\n程序与参数  %4")
+        .arg(AgentPresentation::owner(r.threadId, runs_->Records(sessionId_), tasks_->Records(sessionId_)),
+             CommandPresentation::status(r.status), r.cwd, CommandPresentation::arguments(r.command));
     if (r.exitCode.has_value()) text += QStringLiteral("\n退出码  %1").arg(*r.exitCode);
     if (!r.output.isEmpty()) text += QStringLiteral("\n\n") + r.output;
     auto* output = ui_.commandOutput;
