@@ -13,6 +13,7 @@ class IProjectModule;
 class IApprovalModule;
 class IAgentRunModule;
 class IAgentTaskModule;
+class IConsoleUI;
 class QActionGroup;
 
 class SessionUI final : public ISessionUI {
@@ -32,7 +33,7 @@ private:
     quint64 budgetSubscription_ = 0;
     void RefreshConversation(const AgentConversation& state);
     void RefreshTools();
-    void RefreshCommandStatus();
+    void RefreshCommandStatus(const QString& turnId);
     void RememberUnsent(const QString& sessionId, const AgentConversation& state);
     void RefreshUnsentList();
     void RecoverUnsent();
@@ -47,11 +48,12 @@ private:
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
+    IConsoleUI* console_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
     IAgentRunModule* runs_ = nullptr;
     quint64 runSubscription_ = 0;
     quint64 approvalSubscription_ = 0;
-    QString commandActivity_, lastCommandTurn_, lastCommandStatus_;
+    QString commandActivity_, commandTurn_, commandSummary_, commandRequestId_;
     QWidget* panel_ = nullptr;
     bool mounted_ = false;
     bool canSend_ = false;

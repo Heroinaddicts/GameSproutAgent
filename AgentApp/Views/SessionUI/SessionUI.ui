@@ -28,11 +28,16 @@
     <property name="maximumHeight"><number>110</number></property>
     <property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAsNeeded</enum></property>
    </widget></item>
-   <item><widget class="QLabel" name="sessionStatus">
-    <property name="wordWrap"><bool>true</bool></property>
-    <property name="textFormat"><enum>Qt::PlainText</enum></property>
-    <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
-   </widget></item>
+   <item><layout class="QHBoxLayout" name="sessionStatusLayout" stretch="1,0">
+    <item><widget class="QLabel" name="sessionStatus">
+     <property name="wordWrap"><bool>true</bool></property>
+     <property name="textFormat"><enum>Qt::PlainText</enum></property>
+     <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
+    </widget></item>
+    <item><widget class="QPushButton" name="viewCommandButton">
+     <property name="text"><string>查看命令</string></property>
+    </widget></item>
+   </layout></item>
    <item><layout class="QHBoxLayout" name="unsentLayout">
     <item><widget class="QComboBox" name="unsentSelector">
      <property name="accessibleName"><string>本会话未确认送达的消息</string></property>

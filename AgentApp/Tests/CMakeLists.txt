@@ -68,6 +68,21 @@ else()
 endif()
 set_tests_properties(Agent.Desktop.ApprovalModes PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}" TIMEOUT 120)
 
+add_fixture(AgentCommandOutcomeAdapter CommandOutcomeAdapter.cpp outcome-adapter CodexAdapterModule)
+add_fixture(AgentCommandOutcomeView CommandOutcomeView.cpp outcome-view ZCommandOutcomeView)
+target_link_libraries(AgentCommandOutcomeAdapter PRIVATE Qt6::Core)
+target_link_libraries(AgentCommandOutcomeView PRIVATE Qt6::Widgets)
+set_property(TARGET AgentCommandOutcomeAdapter PROPERTY FOLDER "Module/Tests")
+set_property(TARGET AgentCommandOutcomeView PROPERTY FOLDER "View/Tests")
+if(MSVC)
+    target_compile_options(AgentCommandOutcomeView PRIVATE /utf-8)
+endif()
+add_test(NAME Agent.Desktop.CommandOutcomes COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    "-Dadapter=$<TARGET_FILE:AgentCommandOutcomeAdapter>" "-Ddriver=$<TARGET_FILE:AgentCommandOutcomeView>"
+    "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/command-outcomes/$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckCommandOutcomes.cmake")
+set_tests_properties(Agent.Desktop.CommandOutcomes PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
+
 add_fixture(AgentTaskStateView AgentTaskStateView.cpp task-state-driver ZAgentTaskStateView)
 target_link_libraries(AgentTaskStateView PRIVATE Qt6::Core)
 set_property(TARGET AgentTaskStateView PROPERTY FOLDER "View/Tests")

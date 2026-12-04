@@ -13,6 +13,7 @@ class ConsoleUI final : public IConsoleUI {
 public:
     void Show() override;
     void Hide() override;
+    void ShowCommand(const QString& sessionId, const QString& requestId) override;
 
 private:
     bool Initialize(AgentApp::AgentViewApi* api) override;

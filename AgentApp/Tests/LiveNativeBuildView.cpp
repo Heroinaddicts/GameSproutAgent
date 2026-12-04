@@ -55,8 +55,13 @@ bool fixtureInspection(const QString& command) {
 // Only approve local toolchain operations on these generated projects. Check
 // the displayed shell payload before using the real human-approval buttons.
 bool fixtureCommand(QString text, QString cwd) {
-    text.replace("\\\\", "/").replace('\\', '/');
-    text.replace(cwd.replace('\\', '/'), ".", Qt::CaseInsensitive);
+    cwd.replace('\\', '/');
+    text.replace("\\\\", "/");
+    // Codex escapes the quotes around this absolute path when rendering the PowerShell invocation.
+    const auto quotedArtifact = QStringLiteral(R"(& \"%1/out/native_fixture.exe\")").arg(cwd);
+    text.replace(quotedArtifact, QStringLiteral("& ./out/native_fixture.exe"), Qt::CaseInsensitive);
+    text.replace('\\', '/');
+    text.replace(cwd, ".", Qt::CaseInsensitive);
     static const QRegularExpression shell(QStringLiteral(R"(^(?:"[^"]+/(?:pwsh|powershell|cmd)\.exe"|(?:pwsh|powershell|cmd)(?:\.exe)?)\s+(?:-NoProfile\s+)?(?:-Command|/c)\s+)"),
                                           QRegularExpression::CaseInsensitiveOption);
     text.remove(shell);

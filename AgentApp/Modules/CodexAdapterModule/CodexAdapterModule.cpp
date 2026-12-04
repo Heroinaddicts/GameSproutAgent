@@ -373,6 +373,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                 const auto turnId = turn.value("id").toString();
                 snapshot.lastTurnId = turnId;
                 snapshot.lastTurnStatus = turn.value("status").toString();
+                snapshot.lastTurnError = turn.value("error").toObject().value("message").toString();
                 if (turn.value("status") == "inProgress") active = turnId;
                 for (const auto itemValue : turn.value("items").toArray()) {
                     const auto item = itemValue.toObject();
@@ -437,7 +438,9 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
             "Use the project's normal build command. For an offline dependency error, check explicit flags and config: "
             "on Windows the sandbox can set SBX_NONET_ACTIVE and CARGO_NET_OFFLINE. If the sandbox blocked a download, "
             "request approval to retry the original command with its flags, environment and configuration unchanged. "
-            "Respect explicit offline settings and any denial.")}};
+            "Respect explicit offline settings and any denial. "
+            "For a check run with wsl.exe under Windows PowerShell, keep stderr visible and return the Linux exit code "
+            "with exit $LASTEXITCODE immediately after wsl.exe returns.")}};
         params["collaborationMode"] = QJsonObject{{"mode", "default"}, {"settings", settings}};
     }
     const QJsonObject input{{"type", "text"}, {"text", text}};

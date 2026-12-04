@@ -103,6 +103,18 @@ void ConsoleUI::ShowOutput() {
 }
 
 void ConsoleUI::Show() { if (dock_) { dock_->show(); dock_->raise(); } }
+void ConsoleUI::ShowCommand(const QString& sessionId, const QString& requestId) {
+    if (sessionId.isEmpty() || requestId.isEmpty() ||
+        sessions_->ActiveSessionId(projects_->ActiveProjectId()) != sessionId) return;
+    SelectSession();
+    for (int row = 0; row < records_.size(); ++row) {
+        if (records_[row].requestId != requestId) continue;
+        ui_.commandList->setCurrentRow(row);
+        Show();
+        ui_.commandList->scrollToItem(ui_.commandList->item(row));
+        return;
+    }
+}
 void ConsoleUI::Hide() { if (dock_) dock_->hide(); }
 
 void ConsoleUI::Release(AgentApp::AgentViewApi* api) noexcept {

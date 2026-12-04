@@ -1,4 +1,5 @@
 #include "SessionUI.h"
+#include "IConsoleUI.h"
 #include "IProjectModule.h"
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
@@ -13,6 +14,7 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QTextCursor>
+#include <utility>
 
 namespace {
 QString Speaker(const QString& role) {
@@ -56,6 +58,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         }
     });
     ui_.toolHistory->hide();
+    ui_.viewCommandButton->hide();
     mounted_ = api->SetCentralPage("SessionUI", panel_);
     if (!mounted_) return false;
     ui_.unsentSelector->hide();
@@ -74,7 +77,11 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     return true;
 }
 
-bool SessionUI::Launch(AgentApp::AgentViewApi*) {
+bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
+    if (!AgentGetView(api, console_, ConsoleUI)) return false;
+    QObject::connect(ui_.viewCommandButton, &QPushButton::clicked, panel_, [this] {
+        if (!commandRequestId_.isEmpty()) console_->ShowCommand(displayedSession_, commandRequestId_);
+    });
     runSubscription_ = runs_->Subscribe([this](const QString& id) {
         if (id == displayedSession_) RefreshConversation(sessions_->Conversation(id));
     });
@@ -83,8 +90,9 @@ bool SessionUI::Launch(AgentApp::AgentViewApi*) {
     });
     approvalSubscription_ = approvals_->Subscribe([this](const QString& id) {
         if (id != displayedSession_) return;
-        RefreshCommandStatus();
-        RefreshConversation(sessions_->Conversation(id));
+        const auto state = sessions_->Conversation(id);
+        RefreshCommandStatus(state.lastTurnId);
+        RefreshConversation(state);
     });
     if (!approvalSubscription_) return false;
     toolSubscription_ = tools_->Subscribe([this](const QString& id) {
@@ -121,7 +129,7 @@ void SessionUI::RefreshSelection() {
             else drafts_.insert(displayedSession_, draft);
         }
         displayedSession_ = active;
-        RefreshCommandStatus();
+        RefreshCommandStatus(sessions_->Conversation(active).lastTurnId);
         RefreshTools();
         rendered_.clear();
         ui_.messageHistory->clear();
@@ -166,6 +174,7 @@ void SessionUI::RefreshBudget() {
 
 void SessionUI::RefreshConversation(const AgentConversation& state) {
     const bool selected = !displayedSession_.isEmpty();
+    if (commandTurn_ != state.lastTurnId) RefreshCommandStatus(state.lastTurnId);
     RenderMessages(state.messages);
     QString status = state.error;
     if (!selected) {
@@ -186,17 +195,19 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
         } else if (!state.lastTurnId.isEmpty()) {
             if (state.interrupted) status = QStringLiteral("本轮已停止");
             else if (delegated) status = QStringLiteral("本轮已结束 · %1 个子任务，详情见会话树").arg(delegated);
-            else if (state.lastTurnId == lastCommandTurn_) status = lastCommandStatus_;
+            else if (!commandSummary_.isEmpty()) status = QStringLiteral("本轮已结束");
             else if (activity == turnTools_.cend()) status = QStringLiteral("本轮已结束 · 无项目文件读取记录");
             else if (!activity->read) {
                 if (activity->searched) status = QStringLiteral("本轮已搜索项目，未单独读取文件正文");
                 else if (activity->listed) status = QStringLiteral("本轮已列出目录，未读取文件正文");
                 else status = QStringLiteral("本轮已结束 · 项目工具未成功执行");
-            }
+            } else status = QStringLiteral("本轮已结束 · 已读取项目文件");
+            if (!commandSummary_.isEmpty()) status += QStringLiteral(" · ") + commandSummary_;
         }
     }
     ui_.sessionStatus->setText(status);
     ui_.sessionStatus->setVisible(!status.isEmpty());
+    ui_.viewCommandButton->setVisible(selected && !state.busy && !commandRequestId_.isEmpty());
     ui_.messageInput->setEnabled(selected);
     ui_.interruptButton->setEnabled(selected && state.canInterrupt);
     canSend_ = selected && !state.busy;
@@ -206,18 +217,47 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     UpdateComposerActions();
 }
 
-void SessionUI::RefreshCommandStatus() {
-    const auto records = approvals_->Records(displayedSession_);
-    commandActivity_ = CommandPresentation::activity(records);
-    lastCommandTurn_.clear();
-    lastCommandStatus_.clear();
+void SessionUI::RefreshCommandStatus(const QString& turnId) {
+    commandTurn_ = turnId;
+    commandActivity_.clear();
+    commandSummary_.clear();
+    commandRequestId_.clear();
+    if (turnId.isEmpty() || displayedSession_.isEmpty()) return;
+
+    QString thread;
+    for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId())) {
+        if (session.id == displayedSession_) { thread = session.threadId; break; }
+    }
+    if (thread.isEmpty()) return;
+    QList<ProjectCommandRecord> records;
+    for (const auto& r : approvals_->Records(displayedSession_))
+        if (r.threadId == thread && r.turnId == turnId) records.append(r);
     if (records.isEmpty()) return;
-    const auto& r = records.last();
-    lastCommandTurn_ = r.turnId;
-    lastCommandStatus_ = r.kind == "autoReview"
-        ? QStringLiteral("本轮") + CommandPresentation::status(r)
-        : QStringLiteral("本轮%1%2").arg(CommandPresentation::operation(r), CommandPresentation::status(r));
-    if (r.exitCode) lastCommandStatus_ += QStringLiteral(" · 退出码 %1").arg(*r.exitCode);
+    commandActivity_ = CommandPresentation::activity(records);
+
+    int executed = 0, nonzero = 0;
+    const ProjectCommandRecord* latestCommand = nullptr;
+    const ProjectCommandRecord* latestNonzero = nullptr;
+    for (const auto& r : std::as_const(records)) {
+        // A network checkpoint can share a terminal item. Its exit code confirms execution.
+        if (r.kind != "command" && !(r.kind == "network" && r.exitCode)) continue;
+        latestCommand = &r;
+        if (!r.exitCode) continue;
+        ++executed;
+        if (*r.exitCode != 0) { ++nonzero; latestNonzero = &r; }
+    }
+    const auto* detail = latestNonzero ? latestNonzero : latestCommand;
+    if (detail) commandRequestId_ = detail->requestId;
+    if (executed) {
+        commandSummary_ = QStringLiteral("执行 %1 条命令").arg(executed);
+        if (nonzero)
+            commandSummary_ += QStringLiteral("，%1 条非零退出（最近非零退出码 %2）").arg(nonzero).arg(*latestNonzero->exitCode);
+        if (!latestCommand->exitCode)
+            commandSummary_ += QStringLiteral(" · 最近命令%1").arg(CommandPresentation::status(*latestCommand));
+    } else {
+        const auto& r = latestCommand ? *latestCommand : records.last();
+        commandSummary_ = (r.kind == "autoReview" ? QString{} : CommandPresentation::operation(r)) + CommandPresentation::status(r);
+    }
 }
 
 void SessionUI::RefreshTools() {
@@ -361,6 +401,7 @@ void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
     if (mounted_) api->RemoveCentralPage(panel_);
     else delete panel_;
     mounted_ = false;
+    console_ = nullptr;
     canSend_ = false;
     panel_ = nullptr;
     projects_ = nullptr;

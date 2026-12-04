@@ -343,6 +343,8 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.chat.canInterrupt = state.chat.busy;
         state.chat.lastTurnId = state.turnId.isEmpty() ? event.lastTurnId : state.turnId;
         state.chat.interrupted = event.lastTurnStatus == QStringLiteral("interrupted");
+        if (!state.chat.busy && (event.lastTurnStatus == QStringLiteral("failed") || !event.lastTurnError.isEmpty()))
+            state.chat.error = event.lastTurnError.isEmpty() ? QStringLiteral("Codex 回合失败。") : event.lastTurnError;
         for (const auto& msg : event.history) PutMessage(state, msg.id, msg.role, msg.text);
         QString pending;
         pending.swap(state.queuedText);
