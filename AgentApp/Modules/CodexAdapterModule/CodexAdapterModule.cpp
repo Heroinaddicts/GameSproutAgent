@@ -1,5 +1,6 @@
 #include "CodexAdapterModule.h"
 #include "AgentToolchainPath.h"
+#include "CodexApprovalPolicy.h"
 #include "Delegation.h"
 
 #include <QCoreApplication>
@@ -145,6 +146,7 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
     ready_ = false;
     for (const auto& key : nativeStops_.keys()) FinishNativeStop(key,false);
     pending_.clear();
+    policyChanges_.clear();
     output_.clear();
     sessionByThread_.clear();
     toolServer_->InvalidateSessions();
@@ -153,6 +155,7 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
     nativeItems_.clear();
     nativePrompts_.clear();
     for (auto it = oldSessions.cbegin(); it != oldSessions.cend(); ++it) {
+        CloseReviewerRoute(it.key(), it.value());
         approvals_->Cancel(it.key(), {}, true);
         tools_->Cancel(it.key(), {});
         CodexChatEvent event{CodexChatEvent::Failure, it.key(), it->threadId, it->turnId};
@@ -199,9 +202,9 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
     });
 }
 
-void CodexAdapterModule::Open(const QString& sessionId, const QString& cwd, const QString& threadId) {
+void CodexAdapterModule::Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) {
     if (sessions_.contains(sessionId) && sessions_[sessionId].opening) return;
-    sessions_.insert(sessionId, Session{cwd, threadId});
+    sessions_.insert(sessionId, Session{cwd, threadId, mode});
     if (ready_) {
         OpenThread(sessionId);
         return;
@@ -269,6 +272,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
     const auto child = children_.constFind(sessionId);
     const bool isChild = child != children_.cend();
     const bool terminal = !isChild || child->task.spec.kind == "test";
+    const auto policy = CodexApprovalPolicy::For(session.mode, terminal);
     QJsonObject chatConfig{
         {"model_reasoning_effort", "none"},
         {"features.shell_tool", terminal}, {"features.unified_exec_tty", false}, {"features.view_image", false}, {"features.goals", false},
@@ -283,8 +287,8 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
     chatConfig.insert("windows.sandbox", "unelevated");
 #endif
     QJsonObject params{{"model", model_}, {"modelProvider", "gamesprout"}, {"cwd", session.cwd},
-                       {"sandbox", terminal ? "workspace-write" : "read-only"}, {"approvalPolicy", terminal ? "untrusted" : "never"},
-                       {"approvalsReviewer", "user"}, {"config", chatConfig},
+                       {"sandbox", policy.sandbox}, {"approvalPolicy", policy.approval},
+                       {"approvalsReviewer", policy.reviewer}, {"config", chatConfig},
                        {"baseInstructions", "You are Qwen in GameSprout. Answer in the user's language. "
                                             "When you personally handle a project question, inspect the workspace with list_directory, "
                                             "search_text and read_file. Cite the files and line numbers actually read. For broad analysis "
@@ -306,7 +310,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
         "After tool results, answer your parent in the task language. Cite the actual evidence or report why the task was blocked.";
     if (!session.threadId.isEmpty()) params.insert("threadId", session.threadId);
     Request(session.threadId.isEmpty() ? "thread/start" : "thread/resume", params,
-        [this, sessionId, terminal](const QJsonObject& result, const QString& error) {
+        [this, sessionId, policy](const QJsonObject& result, const QString& error) {
             auto it = sessions_.find(sessionId);
             const QJsonObject thread = result.value("thread").toObject();
             const QString id = thread.value("id").toString();
@@ -320,14 +324,12 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                 Failure(sessionId, error.isEmpty() ? QStringLiteral("Codex 返回的线程标识无效或重复。") : error, true);
                 return;
             }
-            const auto sandbox = result.value("sandbox").toObject();
-            if (result.value("approvalPolicy") != (terminal ? "untrusted" : "never") ||
-                sandbox.value("type") != (terminal ? "workspaceWrite" : "readOnly") ||
-                sandbox.value("networkAccess").toBool() || result.value("approvalsReviewer") != "user") {
+            if (!policy.Matches(result, "sandbox")) {
                 Request("thread/unsubscribe", {{"threadId",id}}, {});
                 Failure(sessionId, QStringLiteral("Codex 返回的审批或沙箱策略与此 Agent 的角色不匹配，已停止启动回合。"), true);
                 return;
             }
+            it->policyConfirmed = true;
             it->threadId = id;
             QString budgetError;
             if (!budgets_->Bind(sessionId, id, budgetError)) {
@@ -347,6 +349,8 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                     const auto item = itemValue.toObject();
                     if (item["type"] == "commandExecution" && item["status"] != "inProgress")
                         NativeCommandEvent(sessionId, id, turnId, item, true);
+                    if (item["type"] == "fileChange" && item["status"] != "inProgress")
+                        NativeFileEvent(sessionId, id, turnId, item, true);
                     auto message = chatMessage(turnId, item);
                     if (!message.role.isEmpty()) snapshot.history.append(message);
                 }
@@ -358,7 +362,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
         });
 }
 
-void CodexAdapterModule::Send(const QString& sessionId, const QString& text) {
+void CodexAdapterModule::Send(const QString& sessionId, const QString& text, AgentApprovalMode mode) {
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end() || it->opening || !ready_ || sessionByThread_.value(it->threadId) != sessionId) {
         Failure(sessionId, QStringLiteral("请先恢复会话连接。"), true);
@@ -369,17 +373,44 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text) {
         return;
     }
     it->startingTurn = true;
+    if (mode != it->mode || !it->policyConfirmed) {
+        ApplyTurnPolicy(sessionId, text, mode);
+        return;
+    }
+    StartTurn(sessionId, text);
+}
+
+void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text) {
+    const auto it = sessions_.constFind(sessionId);
+    if (it == sessions_.cend()) return;
+    const auto child = children_.constFind(sessionId);
+    const auto policy = CodexApprovalPolicy::For(it->mode, child == children_.cend() || child->task.spec.kind == "test");
+    QString budgetError;
+    if (!budgets_->Bind(sessionId, it->threadId, budgetError, policy.reviewer == "auto_review" ? model_ : QString{})) {
+        sessions_[sessionId].startingTurn = false;
+        Failure(sessionId, QStringLiteral("无法为本轮设置模型路由：") + budgetError);
+        return;
+    }
+    auto params = policy.TurnSettings(it->threadId);
     const QJsonObject input{{"type", "text"}, {"text", text}};
-    Request("turn/start", {{"threadId", it->threadId}, {"input", QJsonArray{input}}},
+    params.insert("input", QJsonArray{input});
+    Request("turn/start", params,
         [this, sessionId](const QJsonObject&, const QString& error) {
             if (!error.isEmpty()) {
                 auto current = sessions_.find(sessionId);
                 if (current == sessions_.end()) return;
+                CloseReviewerRoute(sessionId, current.value());
                 current->startingTurn = false;
                 Failure(sessionId, error);
             }
             // turn/started carries the authoritative turn id and is delivered for every accepted turn.
         });
+}
+
+void CodexAdapterModule::CloseReviewerRoute(const QString& sessionId, const Session& session) {
+    if (session.mode != AgentApprovalMode::AutoReview || session.threadId.isEmpty()) return;
+    QString error;
+    if (!budgets_->Bind(sessionId, session.threadId, error)) qWarning().noquote() << error;
 }
 
 void CodexAdapterModule::Interrupt(const QString& sessionId) {
@@ -447,19 +478,28 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
     const QString sessionId = sessionByThread_.value(threadId);
     auto it = sessions_.find(sessionId);
     if (sessionId.isEmpty() || it == sessions_.end()) return;
+    if (method == "thread/settings/updated") {
+        SettingsUpdated(sessionId, params.value("threadSettings").toObject());
+        return;
+    }
     const auto turn = params.value("turn").toObject();
     const QString turnId = params.value("turnId").toString(turn.value("id").toString());
-    if (method == "turn/started") {
+    if (method == "item/autoApprovalReview/started" || method == "item/autoApprovalReview/completed") {
+        NativeReviewEvent(sessionId, params, method == "item/autoApprovalReview/completed");
+    } else if (method == "turn/started") {
+        it->patchChanges.clear();
         it->startingTurn = false;
         it->interrupting = false;
         it->turnId = turnId;
         Notify({CodexChatEvent::TurnStarted, sessionId, threadId, turnId});
     } else if (method == "turn/completed") {
         if (!it->turnId.isEmpty() && it->turnId != turnId) return;
+        CloseReviewerRoute(sessionId, it.value());
         it->startingTurn = false;
         it->interrupting = false;
         it->turnId.clear();
         it->streaming.clear();
+        it->patchChanges.clear();
         const auto child = children_.constFind(sessionId);
         const auto owner = child == children_.cend() ? sessionId : child->task.sessionId;
         if (child == children_.cend()) StopOwnedChildren(sessionId, turnId);
@@ -472,6 +512,9 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         } else {
             Notify({CodexChatEvent::TurnFinished, sessionId, threadId, turnId, {}, turn.value("status").toString()});
         }
+    } else if (method == "item/fileChange/patchUpdated") {
+        if (turnId == it->turnId && !turnId.isEmpty())
+            it->patchChanges.insert(params["itemId"].toString(), params["changes"].toArray());
     } else if (method == "item/commandExecution/outputDelta") {
         NativeOutput(sessionId,threadId,turnId,params);
     } else if (method == "item/agentMessage/delta") {
@@ -481,6 +524,10 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         Notify({CodexChatEvent::AssistantMessage, sessionId, threadId, turnId, id, text});
     } else if (method == "item/started" || method == "item/completed") {
         const auto raw = params.value("item").toObject();
+        if (raw["type"] == "fileChange") {
+            NativeFileEvent(sessionId,threadId,turnId,raw,method == "item/completed");
+            return;
+        }
         if (raw["type"] == "commandExecution") {
             NativeCommandEvent(sessionId, threadId, turnId, raw, method == "item/completed");
             return;
@@ -504,6 +551,7 @@ void CodexAdapterModule::Release(AgentApp::AgentModuleApi*) noexcept {
     nativeItems_.clear();
     nativePrompts_.clear();
     listener_ = {};
+    policyChanges_.clear();
     pending_.clear();
     if (process_) {
         QObject::disconnect(process_.get(), nullptr, nullptr, nullptr);

@@ -8,6 +8,27 @@
 #include <QSet>
 #include <QUuid>
 
+namespace {
+QString storedMode(AgentApprovalMode mode) {
+    switch (mode) {
+    case AgentApprovalMode::Ask: return QStringLiteral("ask");
+    case AgentApprovalMode::AutoReview: return QStringLiteral("auto-review");
+    case AgentApprovalMode::FullAccess: return QStringLiteral("full-access");
+    }
+    return {};
+}
+
+AgentApprovalMode loadMode(const QJsonObject& row) {
+    const auto value = row.value("approvalMode");
+    for (const auto mode : {AgentApprovalMode::Ask, AgentApprovalMode::AutoReview, AgentApprovalMode::FullAccess}) {
+        if (value.toString() == storedMode(mode)) return mode;
+    }
+    if (!value.isUndefined())
+        qWarning().noquote() << "Unknown approval mode; using Ask for session" << row.value("id").toString();
+    return AgentApprovalMode::Ask;
+}
+}
+
 bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
     return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, adapter_, CodexAdapterModule);
 }
@@ -37,7 +58,7 @@ bool SessionModule::Load(QString& error) {
     for (const auto value : state.value("sessions").toArray()) {
         const auto row = value.toObject();
         AgentSession session{row.value("id").toString(), row.value("projectId").toString(),
-                             row.value("name").toString(), row.value("threadId").toString()};
+                             row.value("name").toString(), row.value("threadId").toString(), loadMode(row)};
         if (session.id.isEmpty() || session.name.isEmpty() || sessions_.contains(session.id) ||
             ProjectPath(session.projectId).isEmpty()) return false;
         if (!session.threadId.isEmpty()) {
@@ -62,7 +83,8 @@ bool SessionModule::Save(QString& error) const {
     for (const auto& id : order_) {
         const auto s = sessions_.value(id);
         sessions.append(QJsonObject{{"id", s.id}, {"projectId", s.projectId}, {"name", s.name},
-                                   {"threadId", s.threadId}, {"provisional", provisionalThreads_.contains(s.id)}});
+                                   {"threadId", s.threadId}, {"provisional", provisionalThreads_.contains(s.id)},
+                                   {"approvalMode", storedMode(s.approvalMode)}});
     }
     QJsonObject selected;
     for (auto it = selected_.cbegin(); it != selected_.cend(); ++it) selected.insert(it.key(), it.value());
@@ -139,6 +161,28 @@ void SessionModule::RestoreSelection() {
     if (!session.id.isEmpty()) Open(session);
 }
 
+bool SessionModule::SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) {
+    auto session = sessions_.find(sessionId);
+    if (session == sessions_.end() || storedMode(mode).isEmpty()) {
+        error = QStringLiteral("会话不存在或审批模式无效");
+        return false;
+    }
+    if (session->approvalMode == mode) return true;
+    const auto state = states_.constFind(sessionId);
+    if (state != states_.cend() && (state->opening || state->chat.busy || !state->turnId.isEmpty())) {
+        error = QStringLiteral("会话正在处理请求，请等本轮结束后再更改审批模式");
+        return false;
+    }
+    const auto previous = session->approvalMode;
+    session->approvalMode = mode;
+    if (!Save(error)) {
+        session->approvalMode = previous;
+        return false;
+    }
+    Notify(sessionId);
+    return true;
+}
+
 void SessionModule::Open(const AgentSession& session) {
     auto& state = states_[session.id];
     if (state.opened || state.opening || (session.threadId.isEmpty() && state.queuedText.isEmpty())) return;
@@ -146,7 +190,7 @@ void SessionModule::Open(const AgentSession& session) {
     state.chat.busy = true;
     state.chat.error.clear();
     Notify(session.id);
-    adapter_->Open(session.id, ProjectPath(session.projectId), session.threadId);
+    adapter_->Open(session.id, ProjectPath(session.projectId), session.threadId, session.approvalMode);
 }
 
 AgentConversation SessionModule::Conversation(const QString& sessionId) const {
@@ -178,7 +222,7 @@ bool SessionModule::Send(const QString& sessionId, const QString& text, QString&
     } else {
         state.chat.busy = true;
         Notify(sessionId);
-        adapter_->Send(sessionId, text);
+        adapter_->Send(sessionId, text, s.approvalMode);
     }
     return true;
 }
@@ -253,7 +297,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             state.chat.error = QStringLiteral("恢复的会话正在执行上一回合，请在结束后发送");
         } else if (!pending.isEmpty()) {
             state.chat.busy = true;
-            adapter_->Send(event.sessionId, pending);
+            adapter_->Send(event.sessionId, pending, sit->approvalMode);
         }
         break;
     }

@@ -42,6 +42,7 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
     };
     for (auto it = commands.crbegin(); it != commands.crend(); ++it) {
         if (thread.isEmpty() || turn.isEmpty() || it->threadId != thread || it->turnId != turn) continue;
+        if (it->kind == "autoReview" || it->kind == "permission" || it->kind == "fileChange") continue;
         observedCommand = true;
         unsuccessfulCommand |= it->status != "completed";
         const auto cmd = it->command.join(' ');

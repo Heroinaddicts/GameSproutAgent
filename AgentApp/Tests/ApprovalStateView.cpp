@@ -1,5 +1,7 @@
 #include "IApprovalModule.h"
+#include "NativeApproval.h"
 #include <QCoreApplication>
+#include <algorithm>
 #include <stdexcept>
 
 using namespace AgentApp;
@@ -30,10 +32,86 @@ class ApprovalStateView final : public IAgentView {
     }
     ProjectCommandRecord nativeRecord(const NativeCommandItem& item) const {
         for (const auto& record : approvals_->Records(item.sessionId)) {
-            if (record.native && record.threadId == item.threadId && record.turnId == item.turnId &&
+            if (record.native && record.kind == item.kind && record.threadId == item.threadId && record.turnId == item.turnId &&
                 record.callId == item.itemId) return record;
         }
         throw std::runtime_error("Missing native item");
+    }
+    void permissionDecisions(bool restore) {
+        const QJsonObject profile{{"fileSystem",QJsonObject{{"write",QJsonArray{"C:/export"}}}},{"network",QJsonValue::Null}};
+        const auto offer = NativeApproval::describe("item/permissions/requestApproval", {{"permissions",profile}}, {});
+        const auto allowed = offer.reply("accept");
+        verify(offer.kind == "permission" && offer.reason.contains("C:/export") && allowed["scope"] == "turn" &&
+               allowed["permissions"].toObject().size() == 1 && allowed["permissions"].toObject()["fileSystem"] == profile["fileSystem"] &&
+               offer.reply("decline")["permissions"].toObject().isEmpty(), "Permission response widened its scope");
+        const QJsonArray changes{QJsonObject{{"path","example.txt"},{"kind",QJsonObject{{"type","update"},{"move_path","new.txt"}}},
+                                            {"diff","-before\n+after"}}};
+        const auto patch = NativeApproval::describe("item/fileChange/requestApproval",{},changes);
+        verify(patch.action.contains("example.txt") && patch.action.contains("new.txt") && patch.reason.contains("+after") &&
+               patch.reply("accept")["decision"] == "accept" &&
+               NativeApproval::describe("item/fileChange/requestApproval",{},{}).action.isEmpty(), "Incorrect patch approval");
+        const auto net = NativeApproval::describe("item/commandExecution/requestApproval",
+                {{"networkApprovalContext",QJsonObject{{"host","example.test"},{"protocol","https"}}}}, {});
+        verify(net.kind == "network" && net.reason.contains("https") && net.action.contains("example.test") &&
+               net.reply("decline")["decision"] == "decline", "Network host or decision lost");
+        const NativeCommandItem grant{"grant-owner","thread","turn","grant",offer.action,"C:/work",offer.kind};
+        if (!restore) {
+            QString decision, error;
+            auto id = approvals_->RequestNativeApproval(grant,"grant-1",offer.reason,[&](const QString& d){decision=d;});
+            verify(approvals_->Pending(grant.sessionId).first().kind == "permission" &&
+                   approvals_->Decide(grant.sessionId,id,true,error) && decision == "accept", "Scoped grant failed");
+            approvals_->EndNativeTurn(grant.sessionId,grant.threadId,grant.turnId);
+        }
+        const auto row = nativeRecord(grant);
+        verify(row.kind == "permission" && row.status == "granted" && row.nativeFinal && !row.exitCode,
+               "A grant was mistaken for an executed command");
+        auto command = grant;
+        command.kind = "command";
+        command.command = "cmake --version";
+        approvals_->ObserveNative(command,"completed","version",0);
+        const auto related = approvals_->Records(grant.sessionId);
+        verify(related.size() == 2 && std::any_of(related.cbegin(),related.cend(),[](const auto& r) {
+            return r.kind == "command" && r.exitCode == 0;
+        }), "A scoped grant consumed its triggering command");
+    }
+    void automaticReviews(bool restore) {
+        const NativeCommandItem command{"review-owner","thread","turn","approved","cmake --version","C:/work"};
+        if (!restore) approvals_->ObserveNative(command,"completed","executed",0);
+        const QStringList outcomes{"approved","denied","timedOut","aborted"};
+        for (const auto& outcome : outcomes) {
+            auto item = command;
+            item.kind = "autoReview";
+            item.itemId = outcome;
+            // Network reviews have no target. Other independent reviews can share the same command.
+            const QString target = outcome == "timedOut" ? QString() : command.itemId;
+            if (!restore) {
+                approvals_->ObserveAutoReview({item,target,"inProgress",{}, {},1234});
+                QString decision;
+                verify(approvals_->RequestNativeApproval(item,"manual","", [&](const QString& d) { decision = d; }).isEmpty()
+                       && decision == "cancel", "An automatic review became a manual approval request");
+                approvals_->ObserveNative(item,"completed","",0);
+                verify(approvals_->Pending(command.sessionId).isEmpty(), "Auto review opened human approval controls");
+                approvals_->ObserveAutoReview({item,target,outcome,"high","expected rationale",1234});
+                approvals_->ObserveAutoReview({item,target,"inProgress",{}, {},1234});
+            }
+            bool found = false;
+            for (const auto& row : approvals_->Records(command.sessionId)) {
+                if (row.kind != "autoReview" || row.callId != item.itemId) continue;
+                verify(row.nativeFinal && row.status == outcome && row.riskLevel == "high" &&
+                       row.reason == "expected rationale" && row.targetItemId == target &&
+                       row.startedMs == 1234 && !row.exitCode && row.approvalHistory.isEmpty(),
+                       "Automatic decision lost metadata or was treated as an execution");
+                QString error;
+                verify(!approvals_->Decide(command.sessionId,row.requestId,true,error), "Human approval reused a review");
+                found = true;
+            }
+            verify(found, "Missing automatic review");
+        }
+        const auto records = approvals_->Records(command.sessionId);
+        verify(records.size() == outcomes.size() + 1, "Review duplicated or merged with its target command");
+        verify(std::any_of(records.cbegin(),records.cend(),[](const auto& r) {
+            return r.kind == "command" && r.status == "completed" && r.exitCode == 0 && r.output == "executed";
+        }), "Automatic decision overwrote its target's actual outcome");
     }
     void nativeCommands(bool restore) {
         NativeCommandItem build{"native-owner", "main-thread", "turn-1", "item", "cargo build", "C:/work"};
@@ -131,7 +209,10 @@ class ApprovalStateView final : public IAgentView {
             verify(starts_ == 0 && replies_ == 4, "Replayed a recovered command");
             verify(!approvals_->Decide("s", find("waiting").requestId, true, error), "Approved stale request");
         }
-        nativeCommands(qEnvironmentVariable("AGENT_TEST_APPROVAL_PASS") != "first");
+        const bool restore = qEnvironmentVariable("AGENT_TEST_APPROVAL_PASS") != "first";
+        nativeCommands(restore);
+        permissionDecisions(restore);
+        automaticReviews(restore);
         std::puts("Verified approval lifecycle");
         QCoreApplication::quit();
     }

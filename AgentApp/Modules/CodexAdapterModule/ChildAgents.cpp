@@ -65,12 +65,13 @@ void CodexAdapterModule::Delegate(const ProjectToolCall& parent, IToolRunModule:
             EndChild(task.id,"cancelled",QStringLiteral("主回合在派单期间已结束。"));
             continue;
         }
+        const auto parentMode = ownerSession->mode;
         if (!budgets_->SetTarget(task.id, task.spec.budgetTokens, error)) {
             EndChild(task.id,"failed",error);
             continue;
         }
         // A fresh Codex thread receives only this assignment. No parent transcript is forked.
-        if (children_.contains(task.id)) Open(task.id, parent.cwd, {});
+        if (children_.contains(task.id)) Open(task.id, parent.cwd, {}, parentMode);
     }
 }
 
@@ -93,7 +94,7 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
         const auto prompt = Delegation::Prompt(child->task.spec);
         ChildActivity(id,"starting",QStringLiteral("子线程已就绪"));
         child = children_.find(id);
-        if (child != children_.end() && !child->stopping) Send(id,prompt);
+        if (child != children_.end() && !child->stopping) Send(id, prompt, sessions_.value(id).mode);
         break;
     }
     case CodexChatEvent::TurnStarted:
@@ -106,14 +107,28 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
         break;
     case CodexChatEvent::TurnFinished: {
         if (event.text == "interrupted") {
-            bool denied = false;
+            QString rejection;
             if (!child->stopping) {
                 const auto commands = approvals_->Records(child->task.sessionId);
-                denied = std::any_of(commands.cbegin(),commands.cend(),[&event](const ProjectCommandRecord& r) {
-                    return r.native && r.threadId == event.threadId && r.turnId == event.turnId && r.status == "denied";
-                });
+                for (auto it = commands.crbegin(); it != commands.crend(); ++it) {
+                    if (!it->native || it->threadId != event.threadId || it->turnId != event.turnId) continue;
+                    if (it->kind == "autoReview" && (it->status == "denied" || it->status == "timedOut")) {
+                        rejection = it->status == "denied" ? QStringLiteral("自动审核拒绝了此次操作。")
+                                                           : QStringLiteral("自动审核超时。");
+                        break;
+                    }
+                    if (it->status != "denied") continue;
+                    const auto& decisions = it->approvalHistory;
+                    if (std::any_of(decisions.cbegin(), decisions.cend(), [](const QJsonValue& prompt) {
+                        return prompt.toObject()["decision"] == "decline";
+                    })) {
+                        rejection = QStringLiteral("用户拒绝执行命令。");
+                        break;
+                    }
+                    rejection = QStringLiteral("此次操作未获准。");
+                }
             }
-            if (denied) EndChild(id,"failed",QStringLiteral("用户拒绝执行命令。"));
+            if (!rejection.isEmpty()) EndChild(id,"failed",rejection);
             else EndChild(id,"cancelled",QStringLiteral("子任务已停止。"));
             return;
         }
@@ -141,6 +156,7 @@ void CodexAdapterModule::EndChild(const QString& id, QString status, QString res
     children_.erase(it);
     const auto session = sessions_.take(id);
     if (!session.threadId.isEmpty()) {
+        CloseReviewerRoute(id, session);
         sessionByThread_.remove(session.threadId);
         if (ready_) Request("thread/unsubscribe", {{"threadId",session.threadId}}, {});
     }

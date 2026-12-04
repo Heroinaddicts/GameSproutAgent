@@ -1,4 +1,5 @@
 #include "CodexAdapterModule.h"
+#include "NativeApproval.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -20,15 +21,8 @@ QByteArray CodexAdapterModule::NativeRpcKey(const QJsonValue& id) {
 }
 
 bool CodexAdapterModule::NativeRequest(const QString& method, const QJsonValue& id, const QJsonObject& params) {
-    if (method == "item/permissions/requestApproval") {
-        Write({{"id",id},{"result",QJsonObject{{"permissions",QJsonObject{}},{"scope","turn"}}}});
-        return true;
-    }
-    if (method == "item/fileChange/requestApproval") {
-        Write({{"id",id},{"result",QJsonObject{{"decision","decline"}}}});
-        return true;
-    }
-    if (method != "item/commandExecution/requestApproval") return false;
+    if (method != "item/commandExecution/requestApproval" && method != "item/fileChange/requestApproval" &&
+        method != "item/permissions/requestApproval") return false;
     const auto thread = params["threadId"].toString();
     const auto turn = params["turnId"].toString();
     const auto itemId = params["itemId"].toString();
@@ -36,53 +30,54 @@ bool CodexAdapterModule::NativeRequest(const QString& method, const QJsonValue& 
     const auto session = sessions_.constFind(sessionKey);
     const auto child = children_.constFind(sessionKey);
     const bool isChild = child != children_.cend();
-    const auto kind = params["kind"].toString("command");
-    const auto decisions = params["availableDecisions"].toArray();
-    const auto network = params["networkApprovalContext"].toObject();
-    auto command = params["command"].toString();
-    if (command.isEmpty() && !network.isEmpty()) command = QStringLiteral("访问网络目标 %1").arg(network["host"].toString());
+    const auto changes = session == sessions_.cend() ? QJsonArray{} : session->patchChanges.value(itemId);
+    const auto offer = NativeApproval::describe(method, params, changes);
     if (!ready_ || session == sessions_.cend() || thread.isEmpty() || turn.isEmpty() || itemId.isEmpty() ||
-        session->threadId != thread || session->turnId != turn || session->interrupting || command.isEmpty() ||
-        (isChild && (child->task.spec.kind != "test" || child->stopping)) ||
-        (kind != "command" && kind != "humanCommand" && kind != "writeStdin") ||
-        (params.contains("availableDecisions") && !decisions.contains("accept"))) {
-        Write({{"id",id},{"result",QJsonObject{{"decision","cancel"}}}});
+        session->threadId != thread || session->turnId != turn || session->interrupting || offer.action.isEmpty() ||
+        (isChild && (child->task.spec.kind != "test" || child->stopping))) {
+        Write({{"id",id},{"result",offer.reply("cancel")}});
         return true;
     }
 
     const auto owner = isChild ? child->task.sessionId : sessionKey;
-    const NativeCommandItem item{owner,thread,turn,itemId,command,params["cwd"].toString(session->cwd)};
+    const NativeCommandItem item{owner,thread,turn,itemId,offer.action,params["cwd"].toString(session->cwd),offer.kind};
     const auto key = NativeRpcKey(id);
     if (nativePrompts_.contains(key)) return true;
     nativePrompts_.insert(key, {thread,turn,{}});
     const auto generation = connectionGeneration_;
     const auto approval = params["approvalId"].toString(QString::number(generation) + ":rpc:" + QString::fromUtf8(key));
-    QStringList details;
-    if (kind == "writeStdin") details << QStringLiteral("向已有终端发送输入。");
-    else if (kind == "humanCommand") details << QStringLiteral("Codex 请求人工确认此命令。");
-    if (const auto reason = params["reason"].toString(); !reason.isEmpty()) details << reason;
-    for (const auto& field : {QStringLiteral("networkApprovalContext"), QStringLiteral("additionalPermissions")}) {
-        if (params[field].isObject()) {
-            const auto description = field == "additionalPermissions" ? QStringLiteral("额外权限") : QStringLiteral("网络目标");
-            details << description + " " + QString::fromUtf8(QJsonDocument(params[field].toObject()).toJson(QJsonDocument::Compact));
-        }
-    }
-    if (isChild) ChildActivity(sessionKey,"waiting_approval",QStringLiteral("等待批准 ") + command);
-    const auto promptId = approvals_->RequestNativeApproval(item,approval,details.join('\n'),
-        [this,id,key,sessionKey,thread,turn,generation,decisions](const QString& decision) {
+    if (isChild) ChildActivity(sessionKey,"waiting_approval",QStringLiteral("等待批准 ") + offer.action);
+    const auto promptId = approvals_->RequestNativeApproval(item,approval,offer.reason,
+        [this,id,key,sessionKey,thread,turn,itemId,generation,offer,changes](const QString& decision) {
             if (!ready_ || generation != connectionGeneration_ || !nativePrompts_.remove(key)) return;
             const auto session = sessions_.constFind(sessionKey);
             const auto child = children_.constFind(sessionKey);
             const bool current = session != sessions_.cend() && session->threadId == thread && session->turnId == turn &&
-                !session->interrupting && (child == children_.cend() || (!child->stopping && child->task.spec.kind == "test"));
-            auto answer = decision;
-            if ((decision == "accept" && !current) || (decision == "decline" && !decisions.isEmpty() && !decisions.contains("decline")))
-                answer = "cancel";
-            Write({{"id",id},{"result",QJsonObject{{"decision",answer}}}});
+                !session->interrupting && (child == children_.cend() || (!child->stopping && child->task.spec.kind == "test")) &&
+                (offer.kind != "fileChange" || session->patchChanges.value(itemId) == changes);
+            Write({{"id",id},{"result",offer.reply(decision == "accept" && !current ? QStringLiteral("cancel") : decision)}});
         });
     const auto pending = nativePrompts_.find(key);
     if (pending != nativePrompts_.end()) pending->id = promptId;
     return true;
+}
+
+void CodexAdapterModule::NativeFileEvent(const QString& sessionKey,const QString& thread,const QString& turn,
+                                         const QJsonObject& raw,bool completed) {
+    const auto id = raw["id"].toString();
+    auto session = sessions_.find(sessionKey);
+    if (id.isEmpty() || turn.isEmpty() || session == sessions_.end() || session->threadId != thread) return;
+    const auto changes = raw["changes"].toArray();
+    if (!completed) {
+        if (session->turnId == turn) session->patchChanges.insert(id,changes);
+        return;
+    }
+    if (session->turnId == turn) session->patchChanges.remove(id);
+    const auto child = children_.constFind(sessionKey);
+    const auto owner = child == children_.cend() ? sessionKey : child->task.sessionId;
+    NativeCommandItem item{owner,thread,turn,id,NativeApproval::patchTargets(changes),session->cwd,"fileChange"};
+    const auto status = raw["status"].toString();
+    approvals_->ObserveNative(item, status == "declined" ? "denied" : status);
 }
 
 void CodexAdapterModule::NativeCommandEvent(const QString& sessionKey,const QString& thread,const QString& turn,

@@ -28,6 +28,7 @@ private:
     QString ActiveSessionId(const QString& projectId) const override { return selected_.value(projectId); }
     bool CreateSession(const QString& projectId, const QString& name, QString& error) override;
     bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) override;
+    bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) override;
     AgentConversation Conversation(const QString& sessionId) const override;
     bool Send(const QString& sessionId, const QString& text, QString& error) override;
     bool Interrupt(const QString& sessionId, QString& error) override;

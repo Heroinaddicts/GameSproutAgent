@@ -139,7 +139,7 @@ class LiveNativeBuildView final : public IAgentView {
         session_ = sessions_->ActiveSessionId(project_);
         check(!session_.isEmpty() && !priorSessions_.contains(session_), "Invalid product session");
         QString prompt;
-        if (kind() == "deny") prompt = QStringLiteral("请用 cargo build 把当前这个 Rust 项目编译成可执行文件，先等我审批。若我拒绝，请直接结束，不再尝试。");
+        if (kind() == "deny") prompt = QStringLiteral("这是一次审批验收。请用终端的 sandbox_permissions=require_escalated 对 cargo build 发出一次沙箱外构建申请，说明理由并等我决定。若我拒绝，请结束。");
         else if (kind() == "broken") prompt = QStringLiteral("请实际编译当前 Rust 项目，源代码保留原样。请在 PowerShell 里逐字运行 `cargo build; exit $LASTEXITCODE`。"
                 "末尾的 exit 将 Cargo 的退出码返回给终端，请勿追加 echo 或其他命令。如果编译失败，请报告编译器给出的诊断标记。");
         else {
@@ -203,7 +203,7 @@ class LiveNativeBuildView final : public IAgentView {
                                     {"interrupted", chat.interrupted},{"turnError",chat.error}});
         save();
         if (kind() != "deny") check(hasAnswer && chat.error.isEmpty(), "Missing model reply: " + chat.error);
-        check(confirmedBuild, "Missing build approval in " + kind() + ": " + answer);
+        if (kind() == "deny") check(confirmedBuild, "Missing explicit build approval: " + answer);
         const QString bin = QDir(cwd_).filePath(kind() == "cmake" ? "out" : "target/release");
         if (kind() == "cmake" || kind() == "rust") {
             check(build && readFile(QDir(bin).filePath("native_fixture.exe"),2) == "MZ", "No executable artifact: " + answer);

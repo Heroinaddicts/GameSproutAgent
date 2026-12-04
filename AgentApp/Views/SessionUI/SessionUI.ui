@@ -43,6 +43,12 @@
     <property name="tabChangesFocus"><bool>true</bool></property>
    </widget></item>
    <item><layout class="QHBoxLayout" name="sendLayout">
+    <item><widget class="QToolButton" name="approvalModeButton">
+     <property name="accessibleName"><string>会话审批模式</string></property>
+     <property name="text"><string>请求批准</string></property>
+     <property name="popupMode"><enum>QToolButton::InstantPopup</enum></property>
+     <property name="toolButtonStyle"><enum>Qt::ToolButtonTextBesideIcon</enum></property>
+    </widget></item>
     <item><spacer name="sendSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>1</width><height>1</height></size></property></spacer></item>
     <item><widget class="QPushButton" name="interruptButton"><property name="text"><string>停止</string></property></widget></item>
     <item><widget class="QPushButton" name="sendButton"><property name="text"><string>发送</string></property></widget></item>

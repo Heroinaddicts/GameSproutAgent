@@ -14,7 +14,7 @@ private:
         QString stopError;
     };
     struct NativePrompt {
-        QString recordId, approvalId, command, cwd, reason;
+        QString recordId, approvalId, command, cwd, reason, kind;
         QList<NativeDecision> replies;
     };
     bool Initialize(AgentApp::AgentModuleApi* api) override;
@@ -38,6 +38,7 @@ private:
     void ObserveNative(const NativeCommandItem&, const QString& status, const QString& output,
                        std::optional<int> exitCode) override;
     void EndNativeTurn(const QString& sessionId, const QString& threadId, const QString& turnId) override;
+    void ObserveAutoReview(const NativeApprovalReview& review) override;
     QString EnsureNative(const NativeCommandItem&);
     bool FinishPrompt(const QString& promptId, const QString& decision, bool answer, QString& error);
     void CancelNative(const QString& recordId, bool disconnected);

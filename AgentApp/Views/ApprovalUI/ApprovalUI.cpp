@@ -84,12 +84,26 @@ void ApprovalUI::ShowDetails() {
     ui_.approvalScope->setVisible(valid);
     if (!valid) { ui_.approvalDetails->clear(); return; }
     const auto& r = pending_[i];
-    ui_.approvalScope->setText(r.native
-        ? QStringLiteral("本次批准允许 Codex 执行所示命令。沙箱拒绝后，Codex 可能按当前用户权限重试，影响项目外的文件。")
-        : QStringLiteral("本次批准允许构建或测试脚本按当前用户权限修改文件。"));
+    QString scope, label;
+    if (r.kind == "permission") {
+        label = QStringLiteral("请求的权限范围");
+        scope = QStringLiteral("批准后，Codex 可在本回合内使用清单中列出的权限。");
+    } else if (r.kind == "fileChange") {
+        label = QStringLiteral("申请的文件修改");
+        scope = QStringLiteral("此次批准仅允许 Codex 应用所示文件修改。");
+    } else if (r.kind == "network") {
+        label = QStringLiteral("申请的网络访问");
+        scope = QStringLiteral("此次批准仅适用于当前请求中的网络访问。");
+    } else {
+        label = r.native ? QStringLiteral("终端命令") : QStringLiteral("程序与参数（按顺序）");
+        scope = r.native
+            ? QStringLiteral("本次批准允许 Codex 执行所示命令。沙箱拒绝后，Codex 可能按当前用户权限重试，影响项目外的文件。")
+            : QStringLiteral("本次批准允许构建或测试脚本按当前用户权限修改文件。");
+    }
+    ui_.approvalScope->setText(scope);
     QString details = QStringLiteral("申请者  %1\n\n工作目录\n%2\n\n%3\n%4").arg(
         AgentPresentation::owner(r.threadId, runs_->Records(sessionId_), tasks_->Records(sessionId_)), r.cwd,
-        r.native ? QStringLiteral("终端命令") : QStringLiteral("程序与参数（按顺序）"), CommandPresentation::commandText(r));
+        label, CommandPresentation::commandText(r));
     if (!r.reason.isEmpty()) details += QStringLiteral("\n\n申请说明\n") + r.reason;
     ui_.approvalDetails->setPlainText(details);
 }

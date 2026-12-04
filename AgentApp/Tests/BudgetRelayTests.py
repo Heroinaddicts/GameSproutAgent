@@ -64,10 +64,10 @@ class Backend(BaseHTTPRequestHandler):
                 state.upstream_cancelled.set()
 
 
-def request(endpoint, payload, thread="small"):
+def request(endpoint, payload, thread="small", extra_headers=None):
     connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
     connection.request("POST", endpoint.path + "/responses", encode(payload),
-                       {"Content-Type": "application/json", "thread-id": thread})
+                       {"Content-Type": "application/json", "thread-id": thread, **(extra_headers or {})})
     response = connection.getresponse()
     try:
         return response.status, json.loads(response.read())
@@ -98,9 +98,9 @@ def check_stream_disconnect(endpoint, state, payload, reset):
 
 
 def exercise(endpoint, state, policy_path):
-    def set_policy(small):
+    def set_policy(small, **reviewer):
         policy_path.write_bytes(encode({"sessions": {
-            "a": {"thread": "small", "target": small}, "b": {"thread": "large", "target": 131072}}}))
+            "a": {"thread": "small", "target": small, **reviewer}, "b": {"thread": "large", "target": 131072}}}))
 
     set_policy(8192)
     prompt = {"role": "user", "content": "Keep every word of this request."}
@@ -108,6 +108,18 @@ def exercise(endpoint, state, policy_path):
     base = {"model": "local", "instructions": "Be concise.", "input": [prompt],
             "reasoning": {"effort": "none"}, "tools": [{"type": "function", "name": "read_file"}]}
     assert request(endpoint, base, "unknown")[0] != 200 and not state.forwarded
+    parent = {"x-codex-parent-thread-id": "small", "x-openai-subagent": "guardian"}
+    headers = {**parent, "session-id": "small"}
+    review = {**base, "client_metadata": {**parent, "thread_id": "review-thread"}}
+    assert request(endpoint, review, "review-thread", headers)[0] == 409  # Manual approval mode.
+    set_policy(8192, reviewerModel="local")
+    assert request(endpoint, {**review, "model": "other"}, "review-thread", headers)[0] == 409
+    assert request(endpoint, review, "review-thread", {**headers, "session-id": "large"})[0] == 409
+    assert request(endpoint, review, "review-thread", {**headers, "x-openai-subagent": "other"})[0] == 409
+    assert request(endpoint, review, "review-thread", {})[0] == 409 and not state.forwarded
+    assert request(endpoint, review, "review-thread", headers)[0] == 200
+    assert state.forwarded[-1]["model"] == "local" and count(review) + state.forwarded[-1]["max_output_tokens"] <= 8192
+    set_policy(8192)
     assert request(endpoint, {**base, "max_output_tokens": 13})[0] == 200
     assert state.forwarded[-1]["max_output_tokens"] == 13 and state.counted[-1]["input"] == [prompt]
 

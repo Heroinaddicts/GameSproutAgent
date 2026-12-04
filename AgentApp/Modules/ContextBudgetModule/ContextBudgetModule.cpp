@@ -20,8 +20,15 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
     QString error;
     if (!AgentApp::StateFile::Load(policy_, state, error)) return false;
     sessions_ = state.value("sessions").toObject();
-    for (auto it = sessions_.constBegin(); it != sessions_.constEnd(); ++it) {
-        const auto usage = it.value().toObject().value("usage").toObject();
+    bool hadReviewer = false;
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+        auto row = it.value().toObject();
+        if (row.contains("reviewerModel")) {
+            row.remove("reviewerModel");
+            it.value() = row;
+            hadReviewer = true;
+        }
+        const auto usage = row.value("usage").toObject();
         auto& snapshot = measurements_[it.key()];
         snapshot.requests = usage.value("requests").toInt();
         snapshot.lastInputTokens = usage.value("input").toInt();
@@ -29,6 +36,7 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
         snapshot.lastRejected = usage.value("rejected").toBool();
         snapshot.lastDecision = usage.value("decision").toString();
     }
+    if (hadReviewer && !Save(error)) return false;
     const auto upstream = qEnvironmentVariable("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8081/v1");
     if (upstream != "http://127.0.0.1:8081/v1" && upstream != "http://localhost:8081/v1") defaultTarget_ = 0;
     for (const QString& name : {QStringLiteral("budget_guard.py"),QStringLiteral("strata_count.py")}) {
@@ -103,13 +111,15 @@ bool ContextBudgetModule::Save(QString& error) const {
     return AgentApp::StateFile::Save(policy_, {{"sessions",sessions_}}, error);
 }
 
-bool ContextBudgetModule::Bind(const QString& id, const QString& thread, QString& error) {
+bool ContextBudgetModule::Bind(const QString& id, const QString& thread, QString& error, const QString& reviewerModel) {
     if (id.isEmpty() || thread.isEmpty()) return false;
     const auto prior = sessions_;
     auto row = sessions_.value(id).toObject();
-    if (row.value("thread") == thread) return true;
+    if (row.value("thread") == thread && row.value("reviewerModel").toString() == reviewerModel) return true;
     if (!row.contains("target")) row.insert("target", defaultTarget_);
     row.insert("thread", thread);
+    if (reviewerModel.isEmpty()) row.remove("reviewerModel");
+    else row.insert("reviewerModel", reviewerModel);
     sessions_.insert(id, row);
     if (Save(error)) return true;
     sessions_ = prior;

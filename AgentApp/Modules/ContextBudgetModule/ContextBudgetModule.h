@@ -11,7 +11,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void Release(AgentApp::AgentModuleApi*) override;
     void EnsureEndpoint(Ready ready) override;
     void SetDisconnectHandler(std::function<void(const QString&)> fn) override { disconnected_ = std::move(fn); }
-    bool Bind(const QString&, const QString&, QString&) override;
+    bool Bind(const QString&, const QString&, QString&, const QString& reviewerModel) override;
     ContextBudgetSnapshot Snapshot(const QString&) const override;
     bool SetTarget(const QString&, int, QString&) override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;

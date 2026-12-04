@@ -42,6 +42,8 @@ set_target_properties(AgentProjectReadTests PROPERTIES FOLDER "Module/Tests" RUN
 add_test(NAME Agent.Tools.ProjectRead COMMAND AgentProjectReadTests)
 
 add_fixture(AgentApprovalStateView ApprovalStateView.cpp approval-state-driver ZApprovalStateView)
+target_sources(AgentApprovalStateView PRIVATE ../Modules/CodexAdapterModule/NativeApproval.cpp)
+target_include_directories(AgentApprovalStateView PRIVATE ../Modules/CodexAdapterModule)
 target_link_libraries(AgentApprovalStateView PRIVATE Qt6::Core Qt6::Widgets)
 set_property(TARGET AgentApprovalStateView PROPERTY FOLDER "View/Tests")
 if(MSVC)
@@ -51,6 +53,20 @@ add_test(NAME Agent.Commands.ApprovalState COMMAND "${CMAKE_COMMAND}" "-Dagent=$
     "-Ddriver=$<TARGET_FILE:AgentApprovalStateView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/approval-state/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApprovalState.cmake")
 set_tests_properties(Agent.Commands.ApprovalState PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+
+add_fixture(AgentApprovalModeView ApprovalModeView.cpp approval-mode-driver ZApprovalModeView)
+target_link_libraries(AgentApprovalModeView PRIVATE Qt6::Widgets)
+set_property(TARGET AgentApprovalModeView PROPERTY FOLDER "View/Tests")
+add_test(NAME Agent.Desktop.ApprovalModes COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    "-Ddriver=$<TARGET_FILE:AgentApprovalModeView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/approval-modes/$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApprovalModes.cmake")
+if(WIN32)
+    # The Windows platform plugin also renders the menu's real system fonts for the screenshot.
+    set(approval_qpa windows)
+else()
+    set(approval_qpa offscreen)
+endif()
+set_tests_properties(Agent.Desktop.ApprovalModes PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}" TIMEOUT 120)
 
 add_fixture(AgentTaskStateView AgentTaskStateView.cpp task-state-driver ZAgentTaskStateView)
 target_link_libraries(AgentTaskStateView PRIVATE Qt6::Core)
@@ -157,5 +173,16 @@ if(AGENTAPP_TEST_LIVE_QWEN)
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveNativeBuild.cmake")
         set_tests_properties(Agent.Desktop.LiveNativeBuild PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
             LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 600)
+        if(relay_test_python)
+            add_fixture(AgentLiveApprovalModeView LiveApprovalModeView.cpp live-mode-driver ZLiveApprovalModeView)
+            target_link_libraries(AgentLiveApprovalModeView PRIVATE Qt6::Widgets)
+            set_property(TARGET AgentLiveApprovalModeView PROPERTY FOLDER "View/Tests")
+            add_test(NAME Agent.Desktop.LiveApprovalModes COMMAND ${relay_test_python}
+                "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveApprovalModes.py"
+                "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentLiveApprovalModeView>"
+                "${CMAKE_CURRENT_BINARY_DIR}/live-approval-modes/$<CONFIG>")
+            set_tests_properties(Agent.Desktop.LiveApprovalModes PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
+                LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 240)
+        endif()
     endif()
 endif()

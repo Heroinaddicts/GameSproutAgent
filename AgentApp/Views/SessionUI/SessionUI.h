@@ -13,6 +13,7 @@ class IProjectModule;
 class IApprovalModule;
 class IAgentRunModule;
 class IAgentTaskModule;
+class QActionGroup;
 
 class SessionUI final : public ISessionUI {
 public:
@@ -24,6 +25,8 @@ private:
     bool Launch(AgentApp::AgentViewApi* api) override;
     void Release(AgentApp::AgentViewApi* api) noexcept override;
     void RefreshSelection();
+    void CreateApprovalMenu();
+    void ShowApprovalMode(AgentApprovalMode mode);
     void RefreshBudget();
     IContextBudgetModule* budgets_ = nullptr;
     quint64 budgetSubscription_ = 0;
@@ -39,6 +42,7 @@ private:
     void Interrupt();
 
     Ui::SessionUIPanel ui_;
+    QActionGroup* approvalModes_ = nullptr;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;

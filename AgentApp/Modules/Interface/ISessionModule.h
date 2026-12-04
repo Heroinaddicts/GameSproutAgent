@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AgentApprovalMode.h"
 #include "AgentLauncherApi.h"
 #include <QList>
 #include <QString>
@@ -9,6 +10,7 @@ struct AgentSession {
     QString projectId;
     QString name;
     QString threadId;
+    AgentApprovalMode approvalMode = AgentApprovalMode::Ask;
 };
 
 struct AgentChatMessage {
@@ -33,6 +35,7 @@ public:
     virtual QString ActiveSessionId(const QString& projectId) const = 0;
     virtual bool CreateSession(const QString& projectId, const QString& name, QString& error) = 0;
     virtual bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) = 0;
+    virtual bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) = 0;
     virtual AgentConversation Conversation(const QString& sessionId) const = 0;
     virtual bool Send(const QString& sessionId, const QString& text, QString& error) = 0;
     virtual bool Interrupt(const QString& sessionId, QString& error) = 0;

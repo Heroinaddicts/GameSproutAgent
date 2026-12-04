@@ -48,6 +48,9 @@ bool ApprovalModule::Launch(AgentApp::AgentModuleApi*) {
         r.output = obj["output"].toString();
         if (obj["exitCode"].isDouble()) r.exitCode = obj["exitCode"].toInt();
         r.native = obj["native"].toBool();
+        r.kind = obj["kind"].toString("command");
+        r.targetItemId = obj["targetItemId"].toString();
+        r.riskLevel = obj["riskLevel"].toString();
         r.nativeFinal = obj["nativeFinal"].toBool();
         r.approvalHistory = obj["approvals"].toObject();
         if (r.native && !r.nativeFinal) {
@@ -77,7 +80,12 @@ bool ApprovalModule::Save(const ProjectCommandRecord& r, QString& error) const {
                     {"call", r.callId}, {"cwd", r.cwd}, {"reason", r.reason}, {"status", r.status},
                     {"argv", QJsonArray::fromStringList(r.command)}, {"startedMs", r.startedMs}, {"output", r.output}};
     if (r.exitCode) obj.insert("exitCode", *r.exitCode);
+    if (r.kind == "autoReview") {
+        obj.insert("targetItemId", r.targetItemId);
+        obj.insert("riskLevel", r.riskLevel);
+    }
     if (r.native) {
+        obj.insert("kind", r.kind);
         obj.insert("native", true);
         obj.insert("nativeFinal", r.nativeFinal);
         obj.insert("approvals", r.approvalHistory);

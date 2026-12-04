@@ -17,8 +17,8 @@
 class CodexAdapterModule final : public ICodexAdapterModule {
 public:
     void SetListener(Listener listener) override;
-    void Open(const QString& sessionId, const QString& cwd, const QString& threadId) override;
-    void Send(const QString& sessionId, const QString& text) override;
+    void Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) override;
+    void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode) override;
     void Interrupt(const QString& sessionId) override;
     void InterruptTask(const QString& sessionId, const QString& taskId) override;
 
@@ -26,8 +26,11 @@ private:
     struct Session {
         QString cwd;
         QString threadId;
+        AgentApprovalMode mode = AgentApprovalMode::Ask;
+        bool policyConfirmed = false;
         QString turnId;
         QHash<QString, QString> streaming;
+        QHash<QString, QJsonArray> patchChanges;
         bool opening = true;
         bool startingTurn = false;
         bool interrupting = false;
@@ -60,6 +63,11 @@ private:
     void Write(const QJsonObject& object);
     void Request(const QString& method, const QJsonObject& params, Reply callback);
     void OpenThread(const QString& sessionId);
+    void StartTurn(const QString& sessionId, const QString& text);
+    void CloseReviewerRoute(const QString& sessionId, const Session& session);
+    void ApplyTurnPolicy(const QString& sessionId, const QString& text, AgentApprovalMode mode);
+    void SettingsUpdated(const QString& sessionId, const QJsonObject& settings);
+    void ContinuePolicyChange(const QString& sessionId);
     void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done);
     void Delegate(const ProjectToolCall& parent, IToolRunModule::Completion done);
     void ChildEvent(const CodexChatEvent& event);
@@ -70,6 +78,9 @@ private:
     void StopOwnedChildren(const QString& sessionId, const QString& parentTurnId);
     static QByteArray NativeRpcKey(const QJsonValue& id);
     bool NativeRequest(const QString& method, const QJsonValue& id, const QJsonObject& params);
+    void NativeFileEvent(const QString& sessionKey, const QString& thread, const QString& turn,
+                         const QJsonObject& item, bool completed);
+    void NativeReviewEvent(const QString& sessionId, const QJsonObject& params, bool completed);
     void NativeCommandEvent(const QString& sessionKey, const QString& thread, const QString& turn,
                             const QJsonObject& item, bool completed);
     void NativeOutput(const QString& sessionKey, const QString& thread, const QString& turn, const QJsonObject& params);
@@ -97,6 +108,15 @@ private:
     std::unique_ptr<ProjectToolServer> toolServer_;
     std::unique_ptr<QProcess> process_;
     QHash<QString, Session> sessions_;
+    struct PolicyChange {
+        quint64 serial;
+        AgentApprovalMode mode;
+        QString text;
+        bool acknowledged = false;
+        bool confirmed = false;
+    };
+    QHash<QString, PolicyChange> policyChanges_;
+    quint64 policySerial_ = 0;
     QHash<QString, QString> sessionByThread_;
     QHash<int, Reply> pending_;
     QByteArray output_;

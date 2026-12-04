@@ -13,10 +13,19 @@ struct ProjectCommandRecord {
     bool native = false;
     bool nativeFinal = false;
     QJsonObject approvalHistory;
+    QString kind = QStringLiteral("command");
+    QString targetItemId, riskLevel; // For an automatic review, callId identifies the review itself.
 };
 
 struct NativeCommandItem {
     QString sessionId, threadId, turnId, itemId, command, cwd;
+    QString kind = QStringLiteral("command");
+};
+
+struct NativeApprovalReview {
+    NativeCommandItem item;
+    QString targetItemId, status, riskLevel, rationale;
+    qint64 startedMs = 0;
 };
 
 class IApprovalModule : public AgentApp::IAgentModule {
@@ -37,8 +46,8 @@ public:
     virtual QStringList Cancel(const QString& sessionId, const QString& turnId, bool disconnected,
                                const QString& callId = {}, const QString& threadId = {}) = 0;
 
-    // A Codex item can have several independent approval requests. Pending() exposes one
-    // UI identity per request; Records() keeps exactly one command per thread/turn/item.
+    // A Codex item can have several human approval requests. Pending() identifies these
+    // requests individually. Records() also retains each automated review by its own ID.
     virtual QList<ProjectCommandRecord> Pending(const QString& sessionId) const = 0;
     using NativeDecision = std::function<void(const QString& decision)>;
     virtual QString RequestNativeApproval(const NativeCommandItem& item, const QString& approvalId,
@@ -47,4 +56,5 @@ public:
     virtual void ObserveNative(const NativeCommandItem& item, const QString& status, const QString& output = {},
                                std::optional<int> exitCode = {}) = 0;
     virtual void EndNativeTurn(const QString& sessionId, const QString& threadId, const QString& turnId) = 0;
+    virtual void ObserveAutoReview(const NativeApprovalReview& review) = 0;
 };

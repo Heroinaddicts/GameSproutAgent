@@ -1,5 +1,7 @@
 #include "IProjectModule.h"
 #include "ISessionModule.h"
+#include <QAction>
+#include <QToolButton>
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -157,7 +159,16 @@ class LiveQwenView final : public IAgentView {
             const auto state = sessions_->Conversation(threads_[sender_].id);
             require(state.error.isEmpty(), state.error);
             if (state.busy) return;
-            if (resumed_) verifyMessages(sender_, 1);
+            const auto id = threads_[sender_].id;
+            const auto first = sender_ == 0 ? AgentApprovalMode::FullAccess : AgentApprovalMode::AutoReview;
+            if (resumed_) {
+                verifyMessages(sender_, 1);
+                require(threads_[sender_].approvalMode == first, "Wrong approval setting after restart");
+                widget<QAction>("approvalModeAsk")->trigger();
+            } else {
+                require(threads_[sender_].approvalMode == AgentApprovalMode::Ask, "New session opted into expanded access");
+                widget<QAction>(sender_ == 0 ? "approvalModeFullAccess" : "approvalModeAutoReview")->trigger();
+            }
             const QString prompt = resumed_
                 ? QStringLiteral("What was the code word in my previous message in this conversation? Reply with only that code.")
                 : QStringLiteral("Remember this code word for this conversation: %1. Reply with only the code word.").arg(codes_[sender_]);
@@ -166,6 +177,10 @@ class LiveQwenView final : public IAgentView {
             if (!send->isEnabled()) return;
             send->click();
             require(sessions_->Conversation(threads_[sender_].id).busy, "Send did not start a turn");
+            QString modeError;
+            const auto other = resumed_ ? first : AgentApprovalMode::Ask;
+            require(!widget<QToolButton>("approvalModeButton")->isEnabled() &&
+                    !sessions_->SetApprovalMode(id,other,modeError) && !modeError.isEmpty(), "Mode changed during an active turn");
             std::printf("live: sent %s, switching while in flight\n", qPrintable(names_[sender_]));
             select(1-sender_);
             if (sender_ == 0) ++sender_;

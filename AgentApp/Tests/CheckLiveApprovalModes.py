@@ -1,0 +1,113 @@
+"""Drive fixed actor tool calls through the desktop; send Guardian reviews to real local Qwen."""
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False).encode()
+
+
+class Actor(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/responses":
+            self.send_error(404)
+            return
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw)
+        meta = body.get("client_metadata", {})
+        if meta.get("x-openai-subagent") == "guardian":
+            # The fixture supplies no review verdict. Only the original local model
+            # endpoint can produce this response, which Codex must then interpret.
+            upstream = http.client.HTTPConnection("127.0.0.1", 8081, timeout=100)
+            try:
+                upstream.request("POST", "/v1/responses", raw, {"Content-Type": "application/json"})
+                response = upstream.getresponse()
+                self.reply(response.status, response.getheader("Content-Type"), response.read())
+                self.server.reviews.append({"reviewer": meta["thread_id"], "parent": meta["x-codex-parent-thread-id"],
+                                            "model": body["model"], "httpStatus": response.status})
+            finally:
+                upstream.close()
+            return
+        # Respond with one command per explicit fixture prompt, then a normal final message.
+        users = [v for v in body["input"] if v.get("role") == "user"]
+        prompt = json.dumps(users[-1]["content"]) if users else ""
+        stage = next((name for name in ("AUTO", "FULL", "ASK") if name + ":" in prompt), None)
+        tag = self.server.root.name
+        if stage and stage not in self.server.sent:
+            self.server.sent.add(stage)
+            args = {"cmd": "Write-Output MODE-OK-" + tag if stage == "AUTO" else "cmake -P " + stage.lower() + ".cmake",
+                    "workdir": str(self.server.root / "project")}
+            if stage != "FULL":
+                args.update(sandbox_permissions="require_escalated", justification="Test this explicitly selected approval mode.")
+            item = {"type": "function_call", "name": "exec_command", "id": "fc_" + stage,
+                    "call_id": "call_" + stage, "arguments": json.dumps(args)}
+        else:
+            item = {"type": "message", "role": "assistant", "id": "msg_" + uuid.uuid4().hex,
+                    "content": [{"type": "output_text", "text": "Done.", "annotations": []}], "status": "completed"}
+        response = {"id": "resp_" + uuid.uuid4().hex, "object": "response", "model": body["model"], "status": "completed",
+                    "output": [], "usage": {"input_tokens": 20, "output_tokens": 20, "total_tokens": 40}}
+        events = [("response.created", {"response": response}), ("response.output_item.done", {"output_index": 0, "item": item}),
+                  ("response.completed", {"response": {**response, "output": [item]}})]
+        data = b"".join(b"event: " + name.encode() + b"\ndata: " + encode({"type": name, **payload}) + b"\n\n"
+                        for name, payload in events)
+        self.reply(200, "text/event-stream", data)
+
+    def reply(self, status, content_type, data):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def main(agent, driver, scratch):
+    root = scratch.resolve() / uuid.uuid4().hex[:10]
+    project, output = root / "project", root / "output"
+    project.mkdir(parents=True)
+    output.mkdir()
+    print("Approval mode fixture:", root, flush=True)
+    for name in ("full", "ask"):
+        (project / (name + ".cmake")).write_text(
+            f'file(WRITE "${{CMAKE_CURRENT_LIST_DIR}}/../output/{name}.txt" "{root.name}")\n', encoding="utf-8")
+    plugins = root / "plugins"
+    shutil.copytree(agent.parent / "Logic", plugins / "Logic")
+    shutil.copy2(driver, plugins / "Logic" / "View")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Actor) as server:
+        server.root, server.sent, server.reviews = root, set(), []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = {**os.environ, "AGENTAPP_QWEN_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+               "AGENT_TEST_LIVE_MODES": str(root), "AGENTAPP_DATA_DIR": str(root / "profile")}
+        proc = subprocess.run([str(agent), "--plugin-dir=" + str(plugins)], env=env,
+                              capture_output=True, timeout=220)
+        logs = proc.stdout + b"\n" + proc.stderr
+        (root / "desktop.log").write_bytes(logs)
+        if proc.returncode or b"Verified live approval modes" not in logs:
+            raise RuntimeError(logs.decode(errors="replace"))
+        restored = subprocess.run([str(agent), "--plugin-dir=" + str(plugins)],
+                                  env={**env, "AGENT_TEST_LIVE_MODES_RESTORE": "1"}, capture_output=True, timeout=30)
+        restore_log = restored.stdout + b"\n" + restored.stderr
+        (root / "restore.log").write_bytes(restore_log)
+        if restored.returncode or b"Verified restored approval modes" not in restore_log:
+            raise RuntimeError(restore_log.decode(errors="replace"))
+        (root / "review-requests.json").write_bytes(encode(server.reviews))
+        server.shutdown()
+        result = json.loads((root / "results.json").read_bytes())
+        assert server.sent == {"AUTO", "FULL", "ASK"} and server.reviews
+        assert all(r["httpStatus"] == 200 and r["model"] == env.get("AGENTAPP_QWEN_MODEL", "qwen3.8-flash-next")
+                   and r["parent"] == result["thread"] and r["reviewer"] != r["parent"] for r in server.reviews)
+        print("Verified three modes on", result["thread"], "with", len(server.reviews), "local Guardian request(s)")
+
+
+if __name__ == "__main__":
+    main(*(Path(path) for path in sys.argv[1:]))

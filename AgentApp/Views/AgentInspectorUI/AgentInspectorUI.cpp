@@ -116,7 +116,7 @@ void AgentInspectorUI::Refresh() {
             }
             for (const auto& command : approvals_->Records(sessionId_)) {
                 if (command.threadId != threadId || command.turnId != turnId) continue;
-                QString item = CommandPresentation::commandText(command) + QStringLiteral(" · ") + CommandPresentation::status(command.status);
+                QString item = CommandPresentation::commandText(command) + QStringLiteral(" · ") + CommandPresentation::status(command);
                 if (command.exitCode) item += QStringLiteral(" · 退出码 %1").arg(*command.exitCode);
                 evidence << item;
             }

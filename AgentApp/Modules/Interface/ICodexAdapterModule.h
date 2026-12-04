@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AgentLauncherApi.h"
+#include "AgentApprovalMode.h"
 
 #include <QString>
 #include <QVector>
@@ -30,8 +31,8 @@ class ICodexAdapterModule : public AgentApp::IAgentModule {
 public:
     using Listener = std::function<void(const CodexChatEvent&)>;
     virtual void SetListener(Listener listener) = 0;
-    virtual void Open(const QString& sessionId, const QString& cwd, const QString& threadId) = 0;
-    virtual void Send(const QString& sessionId, const QString& text) = 0;
+    virtual void Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) = 0;
+    virtual void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode) = 0;
     virtual void Interrupt(const QString& sessionId) = 0;
     virtual void InterruptTask(const QString& sessionId, const QString& taskId) = 0;
 };

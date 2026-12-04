@@ -39,6 +39,12 @@ void checkReceipts() {
     command.requestId = "approval";
     command.command = {"ctest", "-R", "proof"};
     command.native = true;
+    auto review = command;
+    review.kind = "autoReview";
+    review.status = "approved";
+    const auto onlyReview = TaskReceipt::Build(task,"child","turn","completed","it ran",{}, {},{review},1024);
+    check(onlyReview.status == "failed" && onlyReview.json["evidence"].toArray().isEmpty(),
+          "An automatic approval was counted as command execution");
     command.status = "failed";
     command.exitCode = 42;
     command.output = QStringLiteral("错误：目标缺失\n") + QStringLiteral("🪴\n\"出错\"").repeated(300);

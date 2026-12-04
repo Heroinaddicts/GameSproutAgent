@@ -5,8 +5,10 @@
 #include "AgentPresentation.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QClipboard>
 #include <QGuiApplication>
+#include <QMenu>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QTextCursor>
@@ -40,6 +42,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         || !AgentGetModule(api, tools_, ToolRunModule)) return false;
     panel_ = new QWidget;
     ui_.setupUi(panel_);
+    CreateApprovalMenu();
     ui_.contextBudget->addItem(QStringLiteral("服务默认"), 0);
     for (const int k : {8,16,32,64,128}) ui_.contextBudget->addItem(QStringLiteral("%1K").arg(k),k*1024);
     ui_.contextBudget->setToolTip(QStringLiteral("档位从下一次模型请求生效，包括工具结果回传"));
@@ -97,7 +100,10 @@ bool SessionUI::Launch(AgentApp::AgentViewApi*) {
         }
         const auto state = sessions_->Conversation(id);
         RememberUnsent(id, state);
-        if (id == displayedSession_) RefreshConversation(state);
+        if (id == displayedSession_) {
+            if (state.busy) RefreshConversation(state);
+            else RefreshSelection();
+        }
     });
     RefreshSelection();
     return projectSubscription_ && sessionSubscription_ && toolSubscription_ && runSubscription_;
@@ -107,6 +113,7 @@ void SessionUI::RefreshSelection() {
     const auto projectId = projects_->ActiveProjectId();
     const auto active = sessions_->ActiveSessionId(projectId);
     if (displayedSession_ != active) {
+        ui_.approvalModeButton->menu()->hide();
         if (!displayedSession_.isEmpty()) {
             const auto draft = ui_.messageInput->toPlainText();
             if (draft.isEmpty()) drafts_.remove(displayedSession_);
@@ -122,13 +129,16 @@ void SessionUI::RefreshSelection() {
         RefreshUnsentList();
     }
     QString title = QStringLiteral("对话");
+    auto mode = AgentApprovalMode::Ask;
     for (const auto& session : sessions_->Sessions(projectId)) {
         if (session.id == active) {
             title = session.name;
+            mode = session.approvalMode;
             break;
         }
     }
     ui_.sessionTitle->setText(title);
+    ShowApprovalMode(mode);
     RefreshBudget();
     const auto state = active.isEmpty() ? AgentConversation{} : sessions_->Conversation(active);
     RememberUnsent(active, state);
@@ -185,6 +195,9 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     ui_.messageInput->setEnabled(selected);
     ui_.interruptButton->setEnabled(selected && state.canInterrupt);
     canSend_ = selected && !state.busy;
+    if (!canSend_) ui_.approvalModeButton->menu()->hide();
+    ui_.approvalModeButton->setEnabled(canSend_);
+    approvalModes_->setEnabled(canSend_);
     UpdateComposerActions();
 }
 
@@ -196,7 +209,9 @@ void SessionUI::RefreshCommandStatus() {
     if (records.isEmpty()) return;
     const auto& r = records.last();
     lastCommandTurn_ = r.turnId;
-    lastCommandStatus_ = QStringLiteral("本轮命令%1").arg(CommandPresentation::status(r.status));
+    lastCommandStatus_ = r.kind == "autoReview"
+        ? QStringLiteral("本轮") + CommandPresentation::status(r)
+        : QStringLiteral("本轮%1%2").arg(CommandPresentation::operation(r), CommandPresentation::status(r));
     if (r.exitCode) lastCommandStatus_ += QStringLiteral(" · 退出码 %1").arg(*r.exitCode);
 }
 

@@ -5,6 +5,16 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 
+namespace {
+QString RiskLabel(const QString& level) {
+    if (level == "low") return QStringLiteral("低");
+    if (level == "medium") return QStringLiteral("中");
+    if (level == "high") return QStringLiteral("高");
+    if (level == "critical") return QStringLiteral("严重");
+    return level;
+}
+}
+
 bool ConsoleUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
         || !AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, runs_, AgentRunModule)
@@ -50,11 +60,11 @@ void ConsoleUI::Refresh(bool revealRunning) {
         QSignalBlocker guard(list);
         for (int i = 0; i < latest.size(); ++i) {
             const auto& r = latest[i];
-            if (r.status == "running" && (i >= records_.size() || records_[i].requestId != r.requestId
-                    || records_[i].status != "running")) began = true;
+            if ((r.status == "running" || (r.kind == "autoReview" && r.status == "inProgress")) &&
+                (i >= records_.size() || records_[i].requestId != r.requestId || records_[i].status != r.status)) began = true;
             auto* item = list->item(i);
             if (!item) item = new QListWidgetItem(list);
-            item->setText(CommandPresentation::status(r.status) + QStringLiteral(" · ") + r.command.join(' '));
+            item->setText(CommandPresentation::status(r) + QStringLiteral(" · ") + r.command.join(' '));
             item->setData(Qt::UserRole, r.requestId);
             if (!follow && r.requestId == selected) nextRow = i;
         }
@@ -70,9 +80,15 @@ void ConsoleUI::ShowOutput() {
     const int i = ui_.commandList->currentRow();
     if (i < 0 || i >= records_.size()) { ui_.commandOutput->clear(); outputId_.clear(); return; }
     const auto& r = records_[i];
-    QString text = QStringLiteral("%1 · %2\n工作目录  %3\n命令  %4")
+    QString text = QStringLiteral("%1 · %2\n工作目录  %3\n%4  %5")
         .arg(AgentPresentation::owner(r.threadId, runs_->Records(sessionId_), tasks_->Records(sessionId_)),
-             CommandPresentation::status(r.status), r.cwd, CommandPresentation::commandText(r));
+             CommandPresentation::status(r), r.cwd, CommandPresentation::operation(r), CommandPresentation::commandText(r));
+    if (r.kind == "autoReview") {
+        if (!r.riskLevel.isEmpty()) text += QStringLiteral("\n风险等级  ") + RiskLabel(r.riskLevel);
+        if (!r.reason.isEmpty()) text += QStringLiteral("\n审查理由  ") + r.reason;
+        text += QStringLiteral("\n审查编号  ") + r.callId;
+        if (!r.targetItemId.isEmpty()) text += QStringLiteral("\n关联操作  ") + r.targetItemId;
+    }
     if (r.exitCode.has_value()) text += QStringLiteral("\n退出码  %1").arg(*r.exitCode);
     if (!r.output.isEmpty()) text += QStringLiteral("\n\n") + r.output;
     auto* output = ui_.commandOutput;

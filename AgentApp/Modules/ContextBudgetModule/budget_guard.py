@@ -140,18 +140,31 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 32 * 1024 * 1024 or self.headers.get("Content-Encoding", "identity") != "identity":
                 return self.fail(413, "模型请求超过传输上限，或使用了不支持的内容编码")
             policy = json.loads(s.policy.read_text(encoding="utf-8-sig"))["sessions"]
+            req = json.loads(self.rfile.read(size))
+            if not isinstance(req, dict):
+                return self.fail(400, "请求格式无效")
             thread = self.headers.get("thread-id") or self.headers.get("session-id")
-            binding = next(((sid, row) for sid, row in policy.items() if thread and row.get("thread") == thread), None)
+            owner = thread
+            meta = req.get("client_metadata")
+            guardian = (self.headers.get("x-openai-subagent") == "guardian"
+                        or isinstance(meta, dict) and meta.get("x-openai-subagent") == "guardian")
+            if guardian:
+                owner = self.headers.get("x-codex-parent-thread-id")
+                if (not thread or not owner or thread == owner or self.headers.get("session-id") != owner
+                        or self.headers.get("x-openai-subagent") != "guardian"
+                        or not isinstance(meta, dict) or meta.get("thread_id") != thread
+                        or meta.get("x-openai-subagent") != "guardian" or meta.get("x-codex-parent-thread-id") != owner):
+                    return self.fail(409, "自动审批请求缺少一致的父会话标识")
+            binding = next(((sid, row) for sid, row in policy.items() if owner and row.get("thread") == owner), None)
             if not binding:
                 return self.fail(409, "无法将推理请求绑定到已打开的会话")
             sid, row = binding
+            if guardian and (not row.get("reviewerModel") or row["reviewerModel"] != req.get("model")):
+                return self.fail(409, "此回合未启用该模型的自动审批")
             self.receipt = secrets.token_hex(8)
             target = row["target"]
             if target not in (0,8192,16384,32768,65536,131072):
                 return self.fail(400, "会话目标档位无效")
-            req = json.loads(self.rfile.read(size))
-            if not isinstance(req, dict):
-                return self.fail(400, "请求格式无效")
             if target == 0:
                 report = {"kind":"checked"}
                 event(kind="checked", session=sid, requestId=self.receipt, input=0, reserve=0, effective=0,

@@ -3,12 +3,12 @@
  <class>ApprovalUIPanel</class>
  <widget class="QWidget" name="ApprovalUIPanel">
   <property name="windowTitle">
-   <string>命令审批</string>
+   <string>操作审批</string>
   </property>
   <layout class="QVBoxLayout" name="approvalLayout">
    <item><widget class="QLabel" name="approvalSession"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property></widget></item>
-   <item><widget class="QListWidget" name="approvalList"><property name="accessibleName"><string>当前会话待审批的命令</string></property><property name="maximumHeight"><number>90</number></property></widget></item>
-   <item><widget class="QPlainTextEdit" name="approvalDetails"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>当前会话没有待审批命令</string></property><property name="accessibleName"><string>工作目录、命令参数和申请原因</string></property></widget></item>
+   <item><widget class="QListWidget" name="approvalList"><property name="accessibleName"><string>当前会话待审批的操作</string></property><property name="maximumHeight"><number>90</number></property></widget></item>
+   <item><widget class="QPlainTextEdit" name="approvalDetails"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>当前会话没有待审批的操作</string></property><property name="accessibleName"><string>申请者、工作目录、操作范围和申请原因</string></property></widget></item>
    <item><widget class="QLabel" name="approvalScope"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
    <item><widget class="QLabel" name="approvalError"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
    <item><layout class="QHBoxLayout" name="decisions">

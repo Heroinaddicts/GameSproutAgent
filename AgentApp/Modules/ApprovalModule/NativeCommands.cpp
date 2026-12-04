@@ -7,7 +7,12 @@
 
 namespace {
 QString itemKey(const NativeCommandItem& item) {
-    const QJsonArray fields{"codex-command", item.sessionId, item.threadId, item.turnId, item.itemId};
+    // Network checkpoints belong to their command. Scoped grants and patches have
+    // their own lifecycles even when the backend reuses the triggering call ID.
+    QString category = "codex-command";
+    if (item.kind == "autoReview") category = "codex-auto-review";
+    else if (item.kind == "permission" || item.kind == "fileChange") category = "codex-" + item.kind;
+    const QJsonArray fields{category,item.sessionId,item.threadId,item.turnId,item.itemId};
     return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(fields).toJson(QJsonDocument::Compact),
                                                        QCryptographicHash::Sha256).toHex());
 }
@@ -27,6 +32,7 @@ QString ApprovalModule::EnsureNative(const NativeCommandItem& item) {
     if (!entries_.contains(key)) {
         ProjectCommandRecord record;
         record.native = true;
+        record.kind = item.kind;
         record.sessionId = item.sessionId;
         record.threadId = item.threadId;
         record.turnId = item.turnId;
@@ -54,6 +60,7 @@ QList<ProjectCommandRecord> ApprovalModule::Pending(const QString& sessionId) co
         row.command = {it->command};
         row.cwd = it->cwd;
         row.reason = it->reason;
+        row.kind = it->kind;
         row.status = "pending";
         rows << row;
     }
@@ -66,7 +73,7 @@ QList<ProjectCommandRecord> ApprovalModule::Pending(const QString& sessionId) co
 QString ApprovalModule::RequestNativeApproval(const NativeCommandItem& item, const QString& approvalId,
                                               const QString& reason, NativeDecision reply) {
     if (!reply) return {};
-    if (approvalId.isEmpty() || (item.command.isEmpty() && reason.isEmpty())) {
+    if (item.kind == "autoReview" || approvalId.isEmpty() || (item.command.isEmpty() && reason.isEmpty())) {
         reply("cancel");
         return {};
     }
@@ -76,7 +83,7 @@ QString ApprovalModule::RequestNativeApproval(const NativeCommandItem& item, con
     if (record.nativeFinal || record.status == "stopping") { reply("cancel"); return {}; }
     for (auto it = nativePrompts_.begin(); it != nativePrompts_.end(); ++it) {
         if (it->recordId != id || it->approvalId != approvalId) continue;
-        if (it->command != item.command || it->reason != reason || it->cwd != item.cwd) { reply("cancel"); return {}; }
+        if (it->command != item.command || it->reason != reason || it->cwd != item.cwd || it->kind != item.kind) { reply("cancel"); return {}; }
         it->replies.append(std::move(reply));
         return it.key();
     }
@@ -92,9 +99,9 @@ QString ApprovalModule::RequestNativeApproval(const NativeCommandItem& item, con
     }
     // Only a live checkpoint can be decided. An old button press must never approve a reissued request.
     const auto promptId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    NativePrompt prompt{id, approvalId, item.command, item.cwd, reason, {std::move(reply)}};
+    NativePrompt prompt{id, approvalId, item.command, item.cwd, reason, item.kind, {std::move(reply)}};
     record.approvalHistory.insert(promptId, QJsonObject{{"approvalId", approvalId}, {"command", item.command},
-        {"cwd", item.cwd}, {"reason", reason}, {"decision","pending"}, {"requestedMs", QDateTime::currentMSecsSinceEpoch()}});
+        {"cwd", item.cwd}, {"kind",item.kind}, {"reason", reason}, {"decision","pending"}, {"requestedMs", QDateTime::currentMSecsSinceEpoch()}});
     record.reason = reason;
     QString error;
     if (!Save(record, error)) {
@@ -124,12 +131,19 @@ bool ApprovalModule::FinishPrompt(const QString& promptId, const QString& decisi
         else if (onlyRefused(record, "decline")) record.status = "denied";
         else if (onlyRefused(record, "cancel")) record.status = "cancelled";
     }
+    if (prompt.kind == "permission" && answer) {
+        if (decision == "accept") record.status = "granted";
+        record.nativeFinal = true;
+    }
     const bool saved = Save(record, error);
     if (!saved) {
         qWarning().noquote() << error;
         history["decision"] = "cancel";
         record.approvalHistory[promptId] = history;
-        if (record.status == "approved") record.status = "unknown";
+        if (record.status == "approved" || record.status == "granted") {
+            record.status = "unknown";
+            record.nativeFinal = false;
+        }
     }
     const auto owner = record.sessionId;
     if (answer) for (const auto& reply : prompt.replies) reply(saved ? decision : QStringLiteral("cancel"));
@@ -153,6 +167,7 @@ void ApprovalModule::ClearNativePrompts(const QString& recordId, const QString& 
 
 void ApprovalModule::ObserveNative(const NativeCommandItem& item, const QString& status, const QString& output,
                                    std::optional<int> code) {
+    if (item.kind == "autoReview") return;
     if (status != "running" && status != "completed" && status != "failed" &&
         status != "denied" && status != "cancelled" && status != "unknown") return;
     const auto id = EnsureNative(item);
@@ -187,11 +202,33 @@ void ApprovalModule::CancelNative(const QString& id, bool disconnected) {
     ClearNativePrompts(id, disconnected ? QStringLiteral("disconnected") : QStringLiteral("cancel"), !disconnected);
     auto& r = entries_[id].record;
     if (r.nativeFinal || r.status == "denied" || r.status == "cancelled") return;
+    if (r.kind == "autoReview" && !disconnected) return; // Wait for the reviewer's actual decision.
     if (onlyRefused(r, "cancel") && r.output.isEmpty()) r.status = "cancelled";
     else r.status = disconnected ? "unknown" : "stopping";
     QString error;
     if (!Save(r, error)) qWarning().noquote() << error;
     Notify(r.sessionId);
+}
+
+void ApprovalModule::ObserveAutoReview(const NativeApprovalReview& review) {
+    const auto& s = review.status;
+    if (s != "inProgress" && s != "approved" && s != "denied" && s != "timedOut" && s != "aborted") return;
+    if (review.item.kind != "autoReview") return;
+    const auto id = EnsureNative(review.item);
+    if (id.isEmpty()) return;
+    auto& row = entries_[id].record;
+    if (row.nativeFinal || (!row.targetItemId.isEmpty() && row.targetItemId != review.targetItemId)) return;
+    row.status = s;
+    row.nativeFinal = s != "inProgress";
+    row.targetItemId = review.targetItemId;
+    row.riskLevel = review.riskLevel;
+    row.reason = review.rationale;
+    row.command = {review.item.command};
+    row.cwd = review.item.cwd;
+    if (review.startedMs > 0) row.startedMs = review.startedMs;
+    QString error;
+    if (!Save(row, error)) qWarning().noquote() << error;
+    Notify(row.sessionId);
 }
 
 void ApprovalModule::EndNativeTurn(const QString& sessionId, const QString& threadId, const QString& turnId) {

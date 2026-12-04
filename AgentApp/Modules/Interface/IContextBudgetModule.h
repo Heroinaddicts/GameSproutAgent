@@ -18,7 +18,8 @@ public:
     using Ready = std::function<void(const QString& endpoint, const QString& error)>;
     virtual void EnsureEndpoint(Ready ready) = 0;
     virtual void SetDisconnectHandler(std::function<void(const QString&)> handler) = 0;
-    virtual bool Bind(const QString& sessionId, const QString& threadId, QString& error) = 0;
+    virtual bool Bind(const QString& sessionId, const QString& threadId, QString& error,
+                      const QString& reviewerModel = {}) = 0;
     virtual ContextBudgetSnapshot Snapshot(const QString& sessionId) const = 0;
     virtual bool SetTarget(const QString& sessionId, int tokens, QString& error) = 0;
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
