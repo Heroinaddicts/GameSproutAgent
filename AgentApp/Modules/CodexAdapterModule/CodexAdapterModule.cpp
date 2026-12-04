@@ -1,6 +1,7 @@
 #include "CodexAdapterModule.h"
 #include "AgentToolchainPath.h"
 #include "CodexApprovalPolicy.h"
+#include "CollaborationTools.h"
 #include "Delegation.h"
 
 #include <QCoreApplication>
@@ -68,7 +69,9 @@ CodexChatMessage chatMessage(const QString& turn, const QJsonObject& item) {
 bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi* api) {
     if (!AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
     return AgentGetModule(api, tools_, ToolRunModule) && AgentGetModule(api, approvals_, ApprovalModule)
-        && AgentGetModule(api, tasks_, AgentTaskModule) && AgentGetModule(api, runs_, AgentRunModule);
+        && AgentGetModule(api, tasks_, AgentTaskModule) && AgentGetModule(api, runs_, AgentRunModule)
+        && AgentGetModule(api, collaboration_, CollaborationModule) && AgentGetModule(api, projects_, ProjectModule)
+        && AgentGetModule(api, productSessions_, SessionModule) && AgentGetModule(api, changes_, ChangeSetModule);
 }
 
 bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi*) {
@@ -82,6 +85,7 @@ bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi*) {
     });
     auto definitions = tools_->Definitions();
     definitions.append(Delegation::Definition());
+    for (const auto& tool : CollaborationTools::Definitions()) definitions.append(tool);
     return toolServer_->Start(definitions, [this](ProjectToolCall call, IToolRunModule::Completion done) {
         DispatchTool(std::move(call), std::move(done));
     }, [this](const ProjectToolCall& call) {
@@ -100,7 +104,7 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
     call.cwd = it->cwd;
     const auto child = children_.constFind(key);
     if (child != children_.cend()) {
-        if (child->stopping || call.name == "delegate_tasks") {
+        if (child->stopping || call.name == "delegate_tasks" || CollaborationTools::IsTool(call.name)) {
             done(false, QStringLiteral("此操作超出当前子任务的工具权限。"));
             return;
         }
@@ -118,6 +122,7 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         };
     }
     if (call.name == "delegate_tasks") { Delegate(call, std::move(done)); return; }
+    if (CollaborationTools::IsTool(call.name)) { Collaborate(call, std::move(done)); return; }
     tools_->Execute(call, std::move(done));
 }
 
@@ -393,6 +398,7 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         return;
     }
     auto params = policy.TurnSettings(it->threadId);
+    if (child == children_.cend()) AddInboxNotice(sessionId, params);
     if (terminal) {
         // The active mode updates resumed threads; Codex only adds its instructions when they change.
         const QJsonObject settings{{"model", model_}, {"reasoning_effort", "none"}, {"developer_instructions", QStringLiteral(

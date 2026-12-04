@@ -193,3 +193,16 @@ ctest --test-dir AgentApp/build/arm64 -C Release -R Agent.Desktop.LiveProjectRea
 5. 在独立 Qt 配置中打开真实的 `D:\Github\codex` 工作区，用“请求批准”模式告知 Qwen 本机已有的 Cargo 构建脚本和产物路径。当前检出为 `1df7f6d42b`，含用户已有的未提交修改，Cargo 使用 `--locked` 和 D 盘现有依赖缓存。原生 MSVC 的最终链接在本次对照中运行超过 8 分钟后被停止。实际完成的构建保留 ARM64 MSVC 目标、依赖和 `dev-small` 配置，为最终 `codex-cli` 二进制调用 Rust 自带的 LLVM LLD；本机构建包装器只过滤 LLD 不识别的 MSVC 参数 `/arm64hazardfree`。
 6. Qt 记录 `run-102315043` 显示，Qwen 调用终端申请执行本地构建脚本，获批后 Cargo 编译并以 0 退出，耗时 1 分 24 秒。生成 `build-tools/target/aarch64-pc-windows-msvc/dev-small/codex.exe`，大小 359174144 字节，PE 类型为 ARM64，SHA-256 为 `3051D3B1C1AA53CD3D06532A9E8997FE75EF328D4FA447CFADD6AE0FF4176DB1`。同一 Qt 会话接着执行该文件的 `--version`，得到 `codex-cli 0.0.0` 和退出码 0。另行检查 `app-server --help` 成功。本机脚本、缓存、原始会话和二进制均位于忽略目录。
 7. 最终 Release 的桌面回归 `3036cccb9a14` 耗时 75.02 秒。Qwen 首次运行原始构建命令后收到该测试独有包名的离线错误；Qt 审批通过后下载包、编译成功并运行，得到 `RUST-NATIVE-1796351533868058000`。测试分别核验 Cargo 的退出状态、下载时间和程序输出。另用实际构建的 `codex.exe app-server` 完成了 stdio `initialize` 握手。此次可直接使用 Release 宿主，正在使用的旧 Debug 宿主锁定了插件，最终 Debug 插件已单独链接到构建树的 `permission-guidance-debug` 目录。
+
+## 2026-12-04 · 阶段 C1，同一项目里的 Editor 与 Runtime 交接需求
+
+1. 左侧会话树新增协作入口。打开同一项目的两个会话，在 Editor 点“协作 → 发起请求”，选择 Runtime 并写明目标、验收条件。两边显示同一个编号，折叠会话也能看到发出或收到、对方名称和进度。右侧可处理请求、切换交付版本，底部时间线列出每次操作的会话、时间、说明和对方收件状态。
+2. 新增 `CollaborationModule`。发起方可以退回、签收或撤回，接收方可以接单和交付。读取通知与签收交付分别记录。每次修改核对双方身份与请求修订号；退回时须说明原因，签收针对最新交付。Qt 表单保存打开时的修订，按钮核对按下和松开时显示的版本，避免在看到 R1 时误签随后到达的 R2。
+3. 每个请求用一个文件保存双方共用的事件历史。写入成功后才更新内存并通知界面。重启时重建请求编号、收件状态和操作索引；按同一工具调用重试会复用已有结果。请求可关联发起会话已有的子任务，项目和会话归属由模块检查。
+4. 新增 `ChangeSetModule` 保存每次交付选择的附件。使用项目相对路径，检查路径及实际打开的文件，在客户端私有数据目录按项目保存内容快照。每次最多 32 个文件、合计 8 MiB。文本、二进制均保留原始字节。打开历史版本时校验快照 SHA-256，工作区文件改名、删除或改写后仍能查看已交付的内容。
+5. Codex 适配器为主会话提供 `collaboration_inbox` 和 `collaboration_request`。新主回合看到尚未收件的请求编号及修订号，再按需读取要求或附件。对方填写的文字通过工具结果返回。当前会话由宿主绑定；读取和测试子 Agent 继续使用原角色的工具。收件可以发生在另一会话运行期间，下一主回合由用户发起。
+6. 真实 Qwen 验收使用独立测试项目，依次启动三个 Qt 进程。第一次由 Editor 发出 #1。第二次由 Runtime 接单并交付 R1，Editor 退回，Runtime 交付 R2，最后由 Editor 签收。测试程序准备两份不同的 `contract.txt`，交付后将工作区改写成第三份内容。Editor 使用交付快照工具准确报告了 R1 和 R2 的原文。第三次启动后核对两个会话的 thread 和六条事件；无关的 Foundation 会话没有收到该请求。
+7. 整个实联用时 166.48 秒。按 thread 检查原始回合，Runtime 收到 #1 的修订 1、4，Editor 收到修订 3、5。签收与重启后两份报告的 SHA-256 同为 `65e0bf2c110cc08d628a2c8ec7cd2eaf5abd642c5029ae2e9d4f6b5b84c64e08`。工件在本机 `AgentApp/build/arm64/Tests/AgentLiveCollaborationView/Release/JCH4GLJ696/`。另用 Windows 原生 Qt 控件完成两次启动的点击验收，截图为 `AgentApp/build/arm64/Tests/AgentCollaborationViewTest/Release/T2DU73ARN5HG/collaboration.png`。
+8. ARM64 Release 和 Debug 各通过全部 13 项离线测试，分别用时 12.30 秒和 30.69 秒。新增三项覆盖交付快照、协作状态与桌面交接，包含保存失败回滚、重复工具调用、过期签收、损坏快照、跨项目读取和重启恢复。状态测试最初因 Windows 测试夹具写入 CRLF 而失败，改为写入明确的测试字节后，两种构建均通过。Release 位于 `AgentApp/build/arm64/bin/Release/`，为便于继续使用已经打开的客户端，Debug 在独立构建目录 `AgentApp/build/stage-c-arm64/bin/Debug/` 验证。
+9. 用同一 Release 宿主与 8081 上的 Qwen 复测已有功能。双会话对话和重启恢复通过（26.98 秒），主子 Agent 委派、审批隔离与单任务取消通过（121.89 秒），三档审批模式通过（12.38 秒）。合并日志在 `AgentApp/build/stage-c-previous-live.log`。检查暂存清单仅含源码、Qt 表单、构建与测试定义和这次的中文记录。
+10. 下一步的 C2 将处理签收后唤醒具体任务、繁忙时排队和重启去重，再接入任务写入范围、worktree 与相对基线的差异。C1 的附件快照记录交付内容，写入归属与联合测试属于后续验收。

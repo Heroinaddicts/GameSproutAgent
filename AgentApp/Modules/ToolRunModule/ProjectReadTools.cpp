@@ -1,4 +1,5 @@
 #include "ProjectReadTools.h"
+#include "../Shared/ProjectFileAccess.h"
 
 #include <QDirIterator>
 #include <QFile>
@@ -10,13 +11,9 @@
 #include <cmath>
 #include <limits>
 
-#ifdef Q_OS_WIN
-#include <qt_windows.h>
-#include <io.h>
-#endif
-
 namespace ProjectReadTools {
 namespace {
+using namespace ProjectFileAccess;
 constexpr int MaxFileBytes = 8 * 1024 * 1024;
 constexpr int MaxSearchBytes = 64 * 1024 * 1024;
 constexpr int MaxEntries = 30000;
@@ -39,92 +36,6 @@ QJsonObject tool(const QString& name, const QString& description, const QJsonObj
                                         {"additionalProperties", false}}}};
 }
 
-bool within(const QString& root, const QString& path) {
-    const auto prefix = root.endsWith('/') ? root : root + '/';
-    return path == root || path.startsWith(prefix);
-}
-
-bool isLink(const QFileInfo& info) {
-#ifdef Q_OS_WIN
-    const auto name = QDir::toNativeSeparators(info.absoluteFilePath());
-    const DWORD attrs = GetFileAttributesW(reinterpret_cast<LPCWSTR>(name.utf16()));
-    return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) || info.isSymLink();
-#else
-    return info.isSymLink();
-#endif
-}
-
-#ifdef Q_OS_WIN
-QString handlePath(HANDLE handle) {
-    if (!handle || handle == INVALID_HANDLE_VALUE) return {};
-    const DWORD size = GetFinalPathNameByHandleW(handle, nullptr, 0, FILE_NAME_NORMALIZED);
-    if (!size) return {};
-    std::wstring buffer(size, L'\0');
-    const DWORD written = GetFinalPathNameByHandleW(handle, buffer.data(), size, FILE_NAME_NORMALIZED);
-    if (!written || written >= size) return {};
-    auto path = QDir::fromNativeSeparators(QString::fromWCharArray(buffer.data(), written));
-    if (path.startsWith("//?/UNC/")) return "//" + path.mid(8);
-    if (path.startsWith("//?/")) path.remove(0, 4);
-    return path;
-}
-#endif
-
-// Keep the enumerated directory in place on Windows and verify the opened target.
-class Directory {
-public:
-    explicit Directory(const QString& path) {
-#ifdef Q_OS_WIN
-        const auto name = QDir::toNativeSeparators(path);
-        handle_ = CreateFileW(reinterpret_cast<LPCWSTR>(name.utf16()), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                              FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        resolved = handlePath(handle_);
-#else
-        resolved = QFileInfo(path).canonicalFilePath();
-#endif
-    }
-    ~Directory() {
-#ifdef Q_OS_WIN
-        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-#endif
-    }
-    Directory(const Directory&) = delete;
-    Directory& operator=(const Directory&) = delete;
-    QString resolved;
-private:
-#ifdef Q_OS_WIN
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
-#endif
-};
-
-bool validRelative(QString path) {
-    if (path.isEmpty() || path.size() > 4096) return false;
-    path.replace('\\', '/');
-    if (path.startsWith('/') || path.contains(QChar::Null)) return false;
-    static const QRegularExpression invalid(QStringLiteral(R"([<>:"|?*\x00-\x1f])"));
-    static const QRegularExpression device(
-        QStringLiteral(R"(^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(COM|LPT)[0-9¹²³])\s*(\.|$))"),
-        QRegularExpression::CaseInsensitiveOption);
-    for (const auto& part : path.split('/')) {
-        if (part.isEmpty() || part == ".") continue;
-        if (part.endsWith('.') || part.endsWith(' ') || part.contains(invalid) || part.contains(device)) return false;
-    }
-    return true;
-}
-
-QString resolve(const QString& root, QString path) {
-    if (!validRelative(path)) return {};
-    path.replace('\\', '/');
-    auto current = root;
-    for (const auto& part : path.split('/', Qt::SkipEmptyParts)) {
-        if (part == ".") continue;
-        QFileInfo next(QDir(current).filePath(part));
-        if (isLink(next) || !next.exists()) return {};
-        current = next.absoluteFilePath();
-    }
-    return current;
-}
-
 int number(const QJsonObject& args, const QString& key, int fallback, int minimum, int maximum) {
     if (!args.contains(key)) return fallback;
     const auto raw = args.value(key);
@@ -139,14 +50,7 @@ Result loadText(const QString& root, const QString& path, const std::atomic_bool
     if (!QFileInfo(path).isFile()) return fail(QStringLiteral("路径不是普通文件。"));
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return fail(QStringLiteral("无法打开文件：") + file.errorString());
-#ifdef Q_OS_WIN
-    const auto resolved = handlePath(reinterpret_cast<HANDLE>(_get_osfhandle(file.handle())));
-#elif defined(Q_OS_LINUX)
-    const auto resolved = QFileInfo(QStringLiteral("/proc/self/fd/%1").arg(file.handle())).canonicalFilePath();
-#else
-    const auto resolved = QFileInfo(path).canonicalFilePath();
-#endif
-    if (!within(root, resolved)) return fail(QStringLiteral("打开的文件不在当前项目内。"));
+    if (!openedWithin(root, file)) return fail(QStringLiteral("打开的文件不在当前项目内。"));
     const int cap = std::min(MaxFileBytes, budget);
     if (file.size() > cap) return fail(QStringLiteral("超过本次文本读取的大小上限。"));
     QByteArray buffer;

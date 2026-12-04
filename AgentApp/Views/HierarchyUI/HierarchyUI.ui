@@ -10,6 +10,7 @@
     <property name="selectionMode"><enum>QAbstractItemView::SingleSelection</enum></property>
     <column><property name="text"><string>项目和会话</string></property></column>
     <column><property name="text"><string>状态</string></property></column>
+    <column><property name="text"><string>会话协作</string></property></column>
    </widget></item>
    <item><layout class="QHBoxLayout" name="createLayout">
     <item><widget class="QLineEdit" name="sessionNameEdit">
@@ -17,6 +18,7 @@
      <property name="accessibleName"><string>新会话名称</string></property>
     </widget></item>
     <item><widget class="QPushButton" name="createSessionButton"><property name="text"><string>新建会话</string></property></widget></item>
+    <item><widget class="QPushButton" name="openCollaboration"><property name="text"><string>协作</string></property><property name="toolTip"><string>查看或发起会话协作请求</string></property></widget></item>
    </layout></item>
    <item><widget class="QLabel" name="hierarchyError"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
   </layout>

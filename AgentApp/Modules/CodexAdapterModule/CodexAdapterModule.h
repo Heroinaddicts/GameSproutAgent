@@ -6,6 +6,10 @@
 #include "IApprovalModule.h"
 #include "IAgentTaskModule.h"
 #include "IAgentRunModule.h"
+#include "ICollaborationModule.h"
+#include "IChangeSetModule.h"
+#include "IProjectModule.h"
+#include "ISessionModule.h"
 
 #include <QHash>
 #include <QJsonObject>
@@ -69,6 +73,9 @@ private:
     void SettingsUpdated(const QString& sessionId, const QJsonObject& settings);
     void ContinuePolicyChange(const QString& sessionId);
     void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done);
+    void Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done);
+    AgentSession ProductSession(const QString& sessionId) const;
+    void AddInboxNotice(const QString& sessionId, QJsonObject& turn) const;
     void Delegate(const ProjectToolCall& parent, IToolRunModule::Completion done);
     void ChildEvent(const CodexChatEvent& event);
     void ChildActivity(const QString& taskId, const QString& status, const QString& activity);
@@ -96,6 +103,10 @@ private:
     IApprovalModule* approvals_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
     IAgentRunModule* runs_ = nullptr;
+    ICollaborationModule* collaboration_ = nullptr;
+    IChangeSetModule* changes_ = nullptr;
+    IProjectModule* projects_ = nullptr;
+    ISessionModule* productSessions_ = nullptr;
     QHash<QString, Child> children_;
     QHash<QByteArray, Batch> batches_;
     struct NativeCapture { NativeCommandItem item; QString output; bool terminated = false; };

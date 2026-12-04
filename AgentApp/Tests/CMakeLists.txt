@@ -79,6 +79,24 @@ add_test(NAME Agent.Tasks.Lifecycle COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAgentTaskState.cmake")
 set_tests_properties(Agent.Tasks.Lifecycle PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
 
+function(add_collaboration_fixture target source test_name script)
+    add_fixture(${target} ${source} ${target} Z${target})
+    target_link_libraries(${target} PRIVATE Qt6::Widgets)
+    set_property(TARGET ${target} PROPERTY FOLDER "View/Tests")
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /utf-8)
+    endif()
+    add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+        "-Ddriver=$<TARGET_FILE:${target}>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/${target}/$<CONFIG>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/${script}")
+    set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
+endfunction()
+
+add_collaboration_fixture(AgentChangeSetView ChangeSetView.cpp Agent.Changes.Snapshots CheckChangeSets.cmake)
+add_collaboration_fixture(AgentCollaborationStateView CollaborationStateView.cpp Agent.Collaboration.State CheckCollaborationState.cmake)
+add_collaboration_fixture(AgentCollaborationViewTest CollaborationViewTest.cpp Agent.Desktop.Collaboration CheckCollaborationUI.cmake)
+set_tests_properties(Agent.Desktop.Collaboration PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}")
+
 add_executable(AgentTaskReceiptTests TaskReceiptTests.cpp ../Modules/CodexAdapterModule/TaskReceipt.cpp)
 target_include_directories(AgentTaskReceiptTests PRIVATE ../Modules/CodexAdapterModule)
 target_link_libraries(AgentTaskReceiptTests PRIVATE AgentApp::LauncherApi Qt6::Core)
@@ -108,6 +126,8 @@ endif()
 # Opt in on a machine with a running local Qwen service and a Codex app-server executable.
 option(AGENTAPP_TEST_LIVE_QWEN "Enable the two-process live Qwen desktop acceptance test" OFF)
 if(AGENTAPP_TEST_LIVE_QWEN)
+    add_collaboration_fixture(AgentLiveCollaborationView LiveCollaborationView.cpp Agent.Desktop.LiveCollaboration CheckLiveCollaboration.cmake)
+    set_tests_properties(Agent.Desktop.LiveCollaboration PROPERTIES LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 650)
     add_fixture(AgentLiveQwenView LiveQwenView.cpp live-driver ZLiveQwenView)
     target_link_libraries(AgentLiveQwenView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentLiveQwenView PROPERTY FOLDER "View/Tests")

@@ -1,0 +1,151 @@
+#include "ICollaborationModule.h"
+#include "IProjectModule.h"
+#include "ISessionModule.h"
+
+#include <QApplication>
+#include <QComboBox>
+#include <QDir>
+#include <QDockWidget>
+#include <QFile>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMainWindow>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QTreeWidget>
+#include <cstdio>
+#include <stdexcept>
+
+namespace {
+using namespace AgentApp;
+void check(bool ok, const QString& message) {
+    if (!ok) throw std::runtime_error(message.toUtf8().constData());
+}
+
+class CollaborationViewTest final : public IAgentView {
+    IProjectModule* projects_ = nullptr;
+    ISessionModule* sessions_ = nullptr;
+    ICollaborationModule* collaboration_ = nullptr;
+    QMainWindow* window_ = nullptr;
+    const QString root_ = qEnvironmentVariable("AGENT_TEST_COLLABORATION_DIR");
+    bool done_ = false;
+
+    template<typename W> W* widget(const char* name) const {
+        auto* w = window_->findChild<W*>(QString::fromLatin1(name));
+        check(w, QStringLiteral("Missing widget ") + name);
+        return w;
+    }
+    void click(const char* name) {
+        auto* button = widget<QPushButton>(name);
+        check(button->isVisibleTo(window_) && button->isEnabled(), QStringLiteral("Inactive button ") + name);
+        button->click();
+        check(widget<QLabel>("collaborationError")->isHidden(), widget<QLabel>("collaborationError")->text());
+    }
+    QTreeWidgetItem* sessionRow(const QString& id) const {
+        auto* project = widget<QTreeWidget>("sessionTree")->topLevelItem(0);
+        for (int i = 0; project && i < project->childCount(); ++i)
+            if (project->child(i)->data(0, Qt::UserRole).toString() == id) return project->child(i);
+        throw std::runtime_error(("Missing session " + id).toStdString());
+    }
+    void inspect(const QString& id) {
+        auto* tree = widget<QTreeWidget>("sessionTree");
+        auto* row = sessionRow(id);
+        row->setExpanded(false);
+        check(row->text(2).contains("#1") && !tree->isColumnHidden(2), "Collapsed session hides the request number");
+        check(row->text(2).contains(id == "ed" ? QStringLiteral("发出") : QStringLiteral("收到")), "Missing direction");
+        tree->setCurrentItem(row, 2);
+        tree->itemClicked(row, 2);
+        check(sessions_->ActiveSessionId("game") == id, "Opened wrong actor");
+        check(widget<QComboBox>("collaborationRequests")->currentData().toLongLong() == 1, "Wrong request in dock");
+    }
+    CollaborationRequest request() const {
+        const auto rows = collaboration_->Requests("game", "ed");
+        check(rows.size() == 1 && rows.first().number == 1, "Lost or duplicated request #1");
+        return rows.first();
+    }
+    void file(const QByteArray& bytes) {
+        QFile f(QDir(root_).filePath("game/interface.h"));
+        check(f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(bytes) == bytes.size(), "Cannot write fixture");
+    }
+    void deliver(const QByteArray& code) {
+        file(code);
+        click("deliverRequest");
+        widget<QPlainTextEdit>("requestNote")->setPlainText(code.startsWith("int")
+            ? QStringLiteral("提供资源查询的初版签名。") : QStringLiteral("查询接口返回稳定的资源句柄。"));
+        widget<QPlainTextEdit>("requestFiles")->setPlainText("interface.h");
+        click("submitRequest");
+    }
+    void first() {
+        click("openCollaboration");
+        click("newCollaboration");
+        auto* target = widget<QComboBox>("requestRecipient");
+        check(target->count() == 1 && target->currentData() == "rt", "Recipient list crossed sessions or projects");
+        widget<QLineEdit>("requestTitle")->setText(QStringLiteral("增加资源查询接口"));
+        widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("Editor 能按资源名取得稳定的句柄。"));
+        click("submitRequest");
+        check(request().status == "open" && !request().history.front().received, "Creating request silently acknowledged target");
+        inspect("rt");
+        check(request().history.front().received, "Viewing request did not acknowledge receipt");
+        click("acceptRequest");
+        deliver("int resource_v1();");
+        inspect("ed");
+        check(widget<QPlainTextEdit>("deliveryPreview")->toPlainText() == "int resource_v1();", "R1 snapshot missing");
+        click("returnRequest");
+        widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("请返回稳定句柄，避免暴露内部资源索引。"));
+        click("submitRequest");
+        inspect("rt");
+        deliver("Handle resource_v2();");
+        check(request().status == "delivered" && request().deliveryVersion == 2, "R2 not delivered");
+        file("working tree changed after R2");
+        // Exit while the delivery is still unread, before the requester signs it.
+        check(!request().history.last().received, "Unopened R2 marked received");
+    }
+    void restore() {
+        check(request().status == "delivered" && request().deliveryVersion == 2 && request().revision == 5,
+              "Restart did not restore one request and five distinct revisions");
+        check(!request().history.last().received, "Startup consumed an unread delivery");
+        inspect("ed");
+        auto* versions = widget<QComboBox>("deliveryVersions");
+        auto* preview = widget<QPlainTextEdit>("deliveryPreview");
+        check(versions->count() == 2 && preview->toPlainText() == "Handle resource_v2();", "R2 changed after restart");
+        versions->setCurrentIndex(versions->findData(1));
+        check(preview->toPlainText() == "int resource_v1();" && !widget<QPushButton>("signRequest")->isEnabled(),
+              "An old revision was altered or can sign off on a newer revision");
+        versions->setCurrentIndex(versions->findData(2));
+        click("signRequest");
+        check(request().status == "signed" && request().revision == 6, "Signing did not finish R2");
+        auto* history = widget<QPlainTextEdit>("collaborationTimeline");
+        check(history->toPlainText().contains(QStringLiteral("签收 R2")) && history->toPlainText().contains(QStringLiteral("请返回稳定句柄")), "Timeline incomplete");
+        for (const auto& id : {QString("ed"),QString("rt")}) sessionRow(id)->setExpanded(false);
+        window_->resize(1300,820);
+        window_->resizeDocks({widget<QDockWidget>("HierarchyUI"),widget<QDockWidget>("CollaborationUI")}, {365,365}, Qt::Horizontal);
+        window_->resizeDocks({widget<QDockWidget>("CollaborationTimeline")}, {170}, Qt::Vertical);
+        check(window_->grab().save(QDir(root_).filePath("collaboration.png")), "Could not save desktop screenshot");
+        QString error;
+        check(projects_->SelectProject("other", error), error);
+        check(widget<QComboBox>("collaborationRequests")->count() == 0 && preview->toPlainText().isEmpty()
+              && history->toPlainText().isEmpty() && widget<QTreeWidget>("sessionTree")->isColumnHidden(2),
+              "Another project can see old request or snapshot");
+    }
+    bool Initialize(AgentViewApi* api) override {
+        return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, sessions_, SessionModule)
+            && AgentGetModule(api, collaboration_, CollaborationModule);
+    }
+    bool Launch(AgentViewApi*) override { return true; }
+    void LaunchFinished(AgentViewApi*) override {
+        for (auto* w : QApplication::topLevelWidgets()) if ((window_ = qobject_cast<QMainWindow*>(w))) {
+            window_->setAttribute(Qt::WA_DontShowOnScreen); break;
+        }
+    }
+    void Update(AgentViewApi*) override {
+        if (done_) return;
+        done_ = true;
+        check(window_, "Missing desktop");
+        if (qEnvironmentVariable("AGENT_TEST_COLLABORATION_PASS") == "first") first(); else restore();
+        std::puts("Verified collaboration desktop");
+        window_->close();
+    }
+    void Release(AgentViewApi*) override {}
+};
+}
+AgentViewInstance(CollaborationViewTest)

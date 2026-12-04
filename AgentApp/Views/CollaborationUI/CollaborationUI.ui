@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>CollaborationUIPanel</class>
+ <widget class="QWidget" name="CollaborationUIPanel">
+  <property name="windowTitle"><string>会话协作</string></property>
+  <layout class="QVBoxLayout" name="layout">
+   <item><layout class="QHBoxLayout" name="toolbar">
+    <item><widget class="QLabel" name="collaborationSession"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="sizePolicy"><sizepolicy hsizetype="Ignored" vsizetype="Preferred"/></property></widget></item>
+    <item><widget class="QPushButton" name="newCollaboration"><property name="text"><string>发起请求</string></property></widget></item>
+   </layout></item>
+   <item><widget class="QComboBox" name="collaborationRequests"><property name="accessibleName"><string>当前会话的协作请求</string></property><property name="placeholderText"><string>暂无协作请求</string></property><property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property></widget></item>
+   <item><widget class="QStackedWidget" name="collaborationPages">
+    <widget class="QWidget" name="requestPage">
+     <layout class="QVBoxLayout" name="requestLayout">
+      <item><widget class="QPlainTextEdit" name="collaborationDetails"><property name="readOnly"><bool>true</bool></property><property name="accessibleName"><string>请求双方、验收条件和状态</string></property><property name="placeholderText"><string>选择请求查看验收条件与交付</string></property></widget></item>
+      <item><widget class="QComboBox" name="deliveryVersions"><property name="accessibleName"><string>历史交付版本</string></property><property name="placeholderText"><string>暂无交付版本</string></property></widget></item>
+      <item><widget class="QPlainTextEdit" name="deliveryNote"><property name="accessibleName"><string>所选版本交付说明</string></property><property name="readOnly"><bool>true</bool></property><property name="maximumHeight"><number>65</number></property></widget></item>
+      <item><widget class="QComboBox" name="deliveryFiles"><property name="accessibleName"><string>版本内的快照文件</string></property><property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property></widget></item>
+      <item><widget class="QPlainTextEdit" name="deliveryPreview"><property name="readOnly"><bool>true</bool></property><property name="accessibleName"><string>快照文件预览</string></property></widget></item>
+      <item><layout class="QHBoxLayout" name="requestActions">
+       <item><widget class="QPushButton" name="acceptRequest"><property name="text"><string>接单</string></property></widget></item>
+       <item><widget class="QPushButton" name="deliverRequest"><property name="text"><string>交付</string></property></widget></item>
+       <item><widget class="QPushButton" name="returnRequest"><property name="text"><string>退回</string></property></widget></item>
+       <item><widget class="QPushButton" name="signRequest"><property name="text"><string>签收</string></property></widget></item>
+       <item><widget class="QPushButton" name="withdrawRequest"><property name="text"><string>撤回</string></property></widget></item>
+      </layout></item>
+     </layout>
+    </widget>
+    <widget class="QWidget" name="composePage">
+     <layout class="QVBoxLayout" name="composeLayout">
+      <item><widget class="QLabel" name="composeTitle"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+      <item><widget class="QComboBox" name="requestRecipient"><property name="accessibleName"><string>接收会话</string></property></widget></item>
+      <item><widget class="QLineEdit" name="requestTitle"><property name="accessibleName"><string>请求标题</string></property><property name="placeholderText"><string>请求标题</string></property></widget></item>
+      <item><widget class="QComboBox" name="dependentTask"><property name="accessibleName"><string>关联的发起方任务</string></property></widget></item>
+      <item><widget class="QPlainTextEdit" name="requestNote"><property name="accessibleName"><string>验收条件、交付说明或退回原因</string></property></widget></item>
+      <item><widget class="QPlainTextEdit" name="requestFiles"><property name="accessibleName"><string>交付文件</string></property><property name="placeholderText"><string>交付文件的项目相对路径，每行一个（可选）</string></property></widget></item>
+      <item><layout class="QHBoxLayout" name="editActions">
+       <item><widget class="QPushButton" name="cancelRequestEdit"><property name="text"><string>取消</string></property></widget></item>
+       <item><widget class="QPushButton" name="submitRequest"><property name="text"><string>提交</string></property></widget></item>
+      </layout></item>
+     </layout>
+    </widget>
+   </widget></item>
+   <item><widget class="QLabel" name="collaborationError"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

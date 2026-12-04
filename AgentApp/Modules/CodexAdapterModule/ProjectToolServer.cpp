@@ -1,4 +1,5 @@
 #include "ProjectToolServer.h"
+#include "CollaborationTools.h"
 
 #include <QHostAddress>
 #include <QJsonDocument>
@@ -21,7 +22,8 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
         const auto spec = definition.toObject();
         tools_.append(QJsonObject{{"name", spec.value("name")}, {"description", spec.value("description")},
                                   {"inputSchema", spec.value("inputSchema")},
-                                  {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "delegate_tasks"},
+                                  {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "delegate_tasks" &&
+                                                                             spec.value("name") != "collaboration_request"},
                                                              {"openWorldHint", false}}}});
     }
     dispatch_ = std::move(dispatch);
@@ -43,7 +45,7 @@ QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString
     Access access{token};
     for (const auto value : tools_) {
         const auto name = value.toObject().value("name").toString();
-        if (name == "delegate_tasks" && role != "main") continue;
+        if (role != "main" && (name == "delegate_tasks" || CollaborationTools::IsTool(name))) continue;
         access.tools.append(value);
     }
     tokens_.insert(sessionId, access);
