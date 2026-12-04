@@ -31,6 +31,10 @@ private:
                             const QString& relativeDirectory, QString& error) override;
     bool ConfigureChildSession(const QString& sessionId, const QString& name, const QString& responsibility,
                                const QString& relativeDirectory, QString& error) override;
+    bool CreateChildSessionWithDirectories(const QString& projectId, const QString& name, const QString& responsibility,
+                                           const QStringList& relativeDirectories, QString& error) override;
+    bool ConfigureChildSessionWithDirectories(const QString& sessionId, const QString& name, const QString& responsibility,
+                                              const QStringList& relativeDirectories, QString& error) override;
     bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) override;
     bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) override;
     AgentConversation Conversation(const QString& sessionId) const override;
@@ -46,8 +50,8 @@ private:
     void EnsureMainSessions();
     bool NameInUse(const QString& projectId, const QString& name, const QString& exceptId = {}) const;
     bool SetAssignment(AgentSession& session, const QString& name, const QString& responsibility,
-                       const QString& relativeDirectory, QString& error) const;
-    QString WorkingDirectory(const AgentSession& session, QString& error) const;
+                       const QStringList& relativeDirectories, QString& error) const;
+    QStringList WorkingDirectories(const QString& projectId, const QStringList& relativeDirectories, QString& error) const;
     void Open(const AgentSession& session);
     void RestoreSelection();
     void Handle(const CodexChatEvent& event);

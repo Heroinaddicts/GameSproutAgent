@@ -3,14 +3,15 @@ string(RANDOM LENGTH 12 ALPHABET ABCDEFGHJKLMNPQRSTUVWXYZ23456789 secret)
 set(root "${scratch}/${run}")
 set(work "${root}/project")
 set(plugins "${root}/plugins")
-file(MAKE_DIRECTORY "${work}/checks" "${plugins}/Logic/View")
+file(MAKE_DIRECTORY "${work}/Editor/checks" "${work}/EditorTests" "${work}/Runtime" "${plugins}/Logic/View")
 get_filename_component(bin "${agent}" DIRECTORY)
 file(COPY "${bin}/Logic/" DESTINATION "${plugins}/Logic")
 file(COPY "${driver}" DESTINATION "${plugins}/Logic/View")
-file(WRITE "${work}/proof.txt" "B3-${secret}\n")
-file(WRITE "${work}/checks/CTestTestfile.cmake"
-    "add_test(proof \"${CMAKE_COMMAND}\" \"-P\" \"${work}/checks/proof.cmake\")\n")
-file(WRITE "${work}/checks/proof.cmake" [=[
+file(WRITE "${work}/Editor/proof.txt" "DECOY-${run}\n")
+file(WRITE "${work}/EditorTests/proof.txt" "B3-${secret}\n")
+file(WRITE "${work}/Editor/checks/CTestTestfile.cmake"
+    "add_test(proof \"${CMAKE_COMMAND}\" \"-P\" \"${work}/Editor/checks/proof.cmake\")\n")
+file(WRITE "${work}/Editor/checks/proof.cmake" [=[
 file(WRITE "${CMAKE_CURRENT_LIST_DIR}/proof.ran" "executed")
 ]=])
 set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")

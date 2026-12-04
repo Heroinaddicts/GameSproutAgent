@@ -3,7 +3,7 @@
  <class>SessionAssignment</class>
  <widget class="QDialog" name="SessionAssignment">
   <property name="windowTitle"><string>添加子会话</string></property>
-  <property name="minimumWidth"><number>410</number></property>
+  <property name="minimumWidth"><number>510</number></property>
   <layout class="QVBoxLayout" name="assignmentLayout">
    <item><layout class="QFormLayout" name="assignmentForm">
     <item row="0" column="0"><widget class="QLabel" name="projectLabel"><property name="text"><string>所属项目</string></property></widget></item>
@@ -12,15 +12,33 @@
     <item row="1" column="1"><widget class="QLineEdit" name="sessionNameEdit"><property name="placeholderText"><string>例如 Runtime</string></property></widget></item>
     <item row="2" column="0"><widget class="QLabel" name="responsibilityLabel"><property name="text"><string>负责的任务</string></property><property name="buddy"><cstring>sessionResponsibilityEdit</cstring></property></widget></item>
     <item row="2" column="1"><widget class="QLineEdit" name="sessionResponsibilityEdit"><property name="placeholderText"><string>例如维护资源加载与运行时接口</string></property></widget></item>
-    <item row="3" column="0"><widget class="QLabel" name="directoryLabel"><property name="text"><string>工作目录</string></property><property name="buddy"><cstring>sessionDirectoryEdit</cstring></property></widget></item>
+    <item row="3" column="0"><widget class="QLabel" name="directoryLabel"><property name="text"><string>默认工作目录</string></property><property name="buddy"><cstring>sessionDirectoryEdit</cstring></property></widget></item>
     <item row="3" column="1"><layout class="QHBoxLayout" name="directoryLayout">
      <item><widget class="QLineEdit" name="sessionDirectoryEdit"><property name="placeholderText"><string>项目内的相对目录，例如 Source/Runtime</string></property></widget></item>
      <item><widget class="QPushButton" name="browseSessionDirectory"><property name="text"><string>选择…</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
     </layout></item>
+    <item row="4" column="0"><widget class="QLabel" name="additionalDirectoriesLabel"><property name="text"><string>其他负责目录</string></property><property name="buddy"><cstring>additionalDirectoryEdit</cstring></property></widget></item>
+    <item row="4" column="1"><layout class="QHBoxLayout" name="additionalDirectoryEntryLayout">
+     <item><widget class="QLineEdit" name="additionalDirectoryEdit"><property name="placeholderText"><string>输入项目内目录，按回车添加</string></property></widget></item>
+     <item><widget class="QPushButton" name="addSessionDirectoryButton"><property name="text"><string>添加</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+     <item><widget class="QPushButton" name="browseAdditionalDirectory"><property name="text"><string>浏览添加…</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+    </layout></item>
+    <item row="5" column="1"><layout class="QHBoxLayout" name="additionalDirectoryListLayout">
+     <item><widget class="QListWidget" name="sessionDirectoryList">
+      <property name="accessibleName"><string>已添加的其他负责目录</string></property>
+      <property name="minimumHeight"><number>76</number></property>
+      <property name="sizeAdjustPolicy"><enum>QAbstractScrollArea::AdjustToContentsOnFirstShow</enum></property>
+     </widget></item>
+     <item><layout class="QVBoxLayout" name="directoryListActions">
+      <item><widget class="QPushButton" name="makeDefaultDirectoryButton"><property name="text"><string>设为默认</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+      <item><widget class="QPushButton" name="removeSessionDirectoryButton"><property name="text"><string>移除</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+      <item><spacer name="directoryListSpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>1</width><height>1</height></size></property></spacer></item>
+     </layout></item>
+    </layout></item>
    </layout></item>
    <item><widget class="QLabel" name="assignmentError"><property name="wordWrap"><bool>true</bool></property><property name="textFormat"><enum>Qt::PlainText</enum></property></widget></item>
    <item><layout class="QHBoxLayout" name="assignmentActions">
-    <item><widget class="QPushButton" name="addAnotherSessionButton"><property name="text"><string>保存并继续添加</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
+    <item><widget class="QPushButton" name="addAnotherSessionButton"><property name="text"><string>保存并添加下一个会话</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
     <item><spacer name="actionSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>1</width><height>1</height></size></property></spacer></item>
     <item><widget class="QPushButton" name="cancelSessionButton"><property name="text"><string>取消</string></property><property name="autoDefault"><bool>false</bool></property></widget></item>
     <item><widget class="QPushButton" name="saveSessionButton"><property name="text"><string>保存</string></property><property name="default"><bool>true</bool></property></widget></item>

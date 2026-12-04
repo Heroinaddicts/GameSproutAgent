@@ -3,7 +3,7 @@
 #include "AgentLauncherApi.h"
 #include "AgentApprovalMode.h"
 
-#include <QString>
+#include <QStringList>
 #include <QVector>
 
 struct CodexChatMessage {
@@ -31,9 +31,15 @@ class ICodexAdapterModule : public AgentApp::IAgentModule {
 public:
     using Listener = std::function<void(const CodexChatEvent&)>;
     virtual void SetListener(Listener listener) = 0;
-    virtual void Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) = 0;
-    // The product validates the configured working directory again before each new turn.
-    virtual void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QString& cwd) = 0;
+    // The product validates all configured roots before opening and before each turn. The first is the shell cwd.
+    virtual void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) = 0;
+    virtual void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots) = 0;
+    void Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) {
+        Open(sessionId, QStringList{cwd}, threadId, mode);
+    }
+    void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QString& cwd) {
+        Send(sessionId, text, mode, QStringList{cwd});
+    }
     virtual void Interrupt(const QString& sessionId) = 0;
     virtual void InterruptTask(const QString& sessionId, const QString& taskId) = 0;
 };

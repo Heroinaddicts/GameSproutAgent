@@ -1,4 +1,5 @@
 #include "IApprovalModule.h"
+#include "CodexApprovalPolicy.h"
 #include "NativeApproval.h"
 #include <QCoreApplication>
 #include <algorithm>
@@ -38,6 +39,15 @@ class ApprovalStateView final : public IAgentView {
         throw std::runtime_error("Missing native item");
     }
     void permissionDecisions(bool restore) {
+        const QStringList roots{"C:/work/Impl","C:/work/Api","C:/work/Tests"};
+        const auto policy = CodexApprovalPolicy::For(AgentApprovalMode::Ask, true);
+        const auto settings = policy.TurnSettings("thread", roots);
+        verify(settings["cwd"] == roots.first() &&
+               settings["sandboxPolicy"].toObject()["writableRoots"].toArray() == QJsonArray::fromStringList(roots.mid(1)) &&
+               policy.Matches(settings, "sandboxPolicy", roots), "Incorrect default cwd or writable roots");
+        verify(!policy.Matches(settings, "sandboxPolicy", roots.mid(0,2)) &&
+               !policy.Matches(settings, "sandboxPolicy", roots + QStringList{"C:/work/Tools"}),
+               "Accepted a different workspace scope from Codex");
         const QJsonObject profile{{"fileSystem",QJsonObject{{"write",QJsonArray{"C:/export"}}}},{"network",QJsonValue::Null}};
         const auto offer = NativeApproval::describe("item/permissions/requestApproval", {{"permissions",profile}}, {});
         const auto allowed = offer.reply("accept");

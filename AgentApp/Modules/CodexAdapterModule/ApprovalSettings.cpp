@@ -8,7 +8,8 @@ void CodexAdapterModule::ApplyTurnPolicy(const QString& sessionId, const QString
     policyChanges_.insert(sessionId, {serial, mode, text});
     const auto child = children_.constFind(sessionId);
     const auto policy = CodexApprovalPolicy::For(mode, child == children_.cend() || child->task.spec.kind == "test");
-    Request("thread/settings/update", policy.TurnSettings(sessions_.value(sessionId).threadId),
+    const auto session = sessions_.value(sessionId);
+    Request("thread/settings/update", policy.TurnSettings(session.threadId, session.roots),
         [this, sessionId, serial](const QJsonObject&, const QString& error) {
             auto change = policyChanges_.find(sessionId);
             if (change == policyChanges_.end() || change->serial != serial) return;
@@ -35,10 +36,10 @@ void CodexAdapterModule::SettingsUpdated(const QString& sessionId, const QJsonOb
     auto& session = sessions_[sessionId];
     const auto child = children_.constFind(sessionId);
     const bool terminal = child == children_.cend() || child->task.spec.kind == "test";
-    session.policyConfirmed = CodexApprovalPolicy::For(session.mode, terminal).Matches(settings, "sandboxPolicy");
+    session.policyConfirmed = CodexApprovalPolicy::For(session.mode, terminal).Matches(settings, "sandboxPolicy", session.roots);
     auto change = policyChanges_.find(sessionId);
     if (change == policyChanges_.end()) return;
-    change->confirmed = CodexApprovalPolicy::For(change->mode, terminal).Matches(settings, "sandboxPolicy");
+    change->confirmed = CodexApprovalPolicy::For(change->mode, terminal).Matches(settings, "sandboxPolicy", session.roots);
     ContinuePolicyChange(sessionId);
 }
 

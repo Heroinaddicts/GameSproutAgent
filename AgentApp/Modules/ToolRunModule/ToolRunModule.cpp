@@ -137,7 +137,10 @@ void ToolRunModule::Execute(const ProjectToolCall& call, Completion completion) 
     records.append(job->record);
     jobs_.append(job);
     job->result = QtConcurrent::run(&pool_, [call, flag = job->cancelled] {
-        return ProjectReadTools::Execute(call.cwd, call.name, call.arguments, *flag);
+        // The adapter resolved the requested label to call.cwd. Keep the original arguments in the audit record.
+        auto args = call.arguments;
+        args.remove("root");
+        return ProjectReadTools::Execute(call.cwd, call.name, args, *flag);
     });
     Notify(call.sessionId);
 }

@@ -4,6 +4,7 @@
 #include "AgentLauncherApi.h"
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 struct AgentSession {
     QString id;
@@ -14,6 +15,7 @@ struct AgentSession {
     QString parentSessionId;  // Empty for the project's main session.
     QString responsibility;
     QString relativeDirectory = QStringLiteral(".");
+    QStringList relativeDirectories{relativeDirectory};  // Ordered. The first entry is the default working directory.
 };
 
 struct AgentChatMessage {
@@ -41,6 +43,10 @@ public:
                                     const QString& relativeDirectory, QString& error) = 0;
     virtual bool ConfigureChildSession(const QString& sessionId, const QString& name, const QString& responsibility,
                                        const QString& relativeDirectory, QString& error) = 0;
+    virtual bool CreateChildSessionWithDirectories(const QString& projectId, const QString& name, const QString& responsibility,
+                                                   const QStringList& relativeDirectories, QString& error) = 0;
+    virtual bool ConfigureChildSessionWithDirectories(const QString& sessionId, const QString& name, const QString& responsibility,
+                                                      const QStringList& relativeDirectories, QString& error) = 0;
     virtual bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) = 0;
     virtual bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) = 0;
     virtual AgentConversation Conversation(const QString& sessionId) const = 0;

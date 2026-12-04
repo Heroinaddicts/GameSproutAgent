@@ -3,6 +3,7 @@
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
 #include "AgentPresentation.h"
+#include "SessionDirectoryPresentation.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -134,8 +135,7 @@ void SessionUI::RefreshSelection() {
     for (const auto& session : sessions_->Sessions(projectId)) {
         if (session.id == active) {
             title = session.name;
-            const auto directory = session.relativeDirectory == "." ? QStringLiteral("项目根目录") : session.relativeDirectory;
-            scope = QStringLiteral("目录：%1　职责：%2").arg(directory, session.responsibility);
+            scope = QStringLiteral("职责：%1　%2").arg(session.responsibility, SessionDirectoryPresentation::details(session));
             mode = session.approvalMode;
             break;
         }

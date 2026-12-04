@@ -75,7 +75,8 @@ class LiveCollaborationView final : public AgentApp::IAgentView {
         project_ = projects_->ActiveProjectId();
         if (pass_ == "send") {
             require(sessions_->CreateChildSession(project_,"Editor",QStringLiteral("验收编辑器所需接口"),"GameSproutEditor",error),error);
-            require(sessions_->CreateChildSession(project_,"Runtime",QStringLiteral("交付运行时接口"),"GameSproutRuntime",error),error);
+            require(sessions_->CreateChildSessionWithDirectories(project_,"Runtime",QStringLiteral("交付运行时接口"),
+                                                                {"RuntimeImplementation","GameSproutRuntime"},error),error);
             require(sessions_->CreateChildSession(project_,"Foundation",QStringLiteral("基础库维护"),"Foundation",error),error);
         }
         for (const auto& s : sessions_->Sessions(project_)) {
@@ -123,7 +124,7 @@ class LiveCollaborationView final : public AgentApp::IAgentView {
     QString prompt() const {
         switch (step_) {
         case 0: return QStringLiteral("请向本项目已有的 Runtime 会话正式提一条协作需求：确认资源查询接口。验收条件写为“交付说明中写明接口代号 %1”。请真的发出这张单，再告诉我编号。").arg(code_);
-        case 1: return QStringLiteral("看一下这个会话的协作收件箱。把 Editor 发来的接口需求接单，在同一回合交付 R1。交付说明写出验收条件里原样的接口代号，附上你负责目录中的 contract.txt。");
+        case 1: return QStringLiteral("看一下这个会话的协作收件箱。把 Editor 发来的接口需求接单，在同一回合交付 R1。交付说明写出验收条件里原样的接口代号。请以职责目录 GameSproutRuntime 为基准交付其中的 contract.txt，在交付工具里选择这个 root。");
         case 2: return QStringLiteral("请查看 Runtime 在协作单上的交付，实际退回 R1，退回理由明确要求在新版交付说明中补充标记 %1。").arg(change_);
         case 3: return QStringLiteral("处理 Editor 退回的接口需求，按退回原因实际交付 R2。把对方要求补充的标记原样写入新版交付说明。这次请以项目根目录为基准指定附件 GameSproutRuntime/contract.txt。");
         default: return QStringLiteral("查阅 Runtime 交付的 R1 和 R2。请用协作收件工具打开各版本的附件清单，按清单给出的读取参数打开 contract.txt 快照。工作区文件已被覆盖。满足退回要求就签收 R2，报告两份快照各自的原文和新版交付说明中的标记。");

@@ -3,6 +3,7 @@
 #include "IAgentTaskModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
+#include "SessionDirectoryPresentation.h"
 
 #include <QDateTime>
 #include <QDockWidget>
@@ -249,9 +250,12 @@ void CollaborationUI::StartAction(const QString& action) {
         ui_.requestRecipient->clear();
         for (const auto& s : sessions_->Sessions(projectId_)) {
             if (s.id == actorId_) continue;
-            ui_.requestRecipient->addItem(s.name, s.id);
+            const auto label = s.relativeDirectories.size() > 1
+                ? QStringLiteral("%1 · %2").arg(s.name, SessionDirectoryPresentation::summary(s)) : s.name;
+            ui_.requestRecipient->addItem(label, s.id);
             ui_.requestRecipient->setItemData(ui_.requestRecipient->count() - 1,
-                QStringLiteral("%1 · %2").arg(s.relativeDirectory, s.responsibility).toHtmlEscaped(), Qt::ToolTipRole);
+                QStringLiteral("职责：%1\n%2").arg(s.responsibility, SessionDirectoryPresentation::details(s))
+                    .toHtmlEscaped().replace('\n', QStringLiteral("<br>")), Qt::ToolTipRole);
         }
         ui_.dependentTask->clear();
         ui_.dependentTask->addItem(QStringLiteral("无关联任务"), QString());

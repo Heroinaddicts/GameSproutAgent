@@ -21,14 +21,14 @@
 class CodexAdapterModule final : public ICodexAdapterModule {
 public:
     void SetListener(Listener listener) override;
-    void Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) override;
-    void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QString& cwd) override;
+    void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) override;
+    void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots) override;
     void Interrupt(const QString& sessionId) override;
     void InterruptTask(const QString& sessionId, const QString& taskId) override;
 
 private:
     struct Session {
-        QString cwd;
+        QStringList roots;
         QString threadId;
         AgentApprovalMode mode = AgentApprovalMode::Ask;
         bool policyConfirmed = false;

@@ -66,12 +66,13 @@ void CodexAdapterModule::Delegate(const ProjectToolCall& parent, IToolRunModule:
             continue;
         }
         const auto parentMode = ownerSession->mode;
+        const auto roots = ownerSession->roots;
         if (!budgets_->SetTarget(task.id, task.spec.budgetTokens, error)) {
             EndChild(task.id,"failed",error);
             continue;
         }
         // A fresh Codex thread receives only this assignment. No parent transcript is forked.
-        if (children_.contains(task.id)) Open(task.id, parent.cwd, {}, parentMode);
+        if (children_.contains(task.id)) Open(task.id, roots, {}, parentMode);
     }
 }
 
@@ -96,7 +97,7 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
         child = children_.find(id);
         if (child != children_.end() && !child->stopping) {
             const auto session = sessions_.value(id);
-            Send(id, prompt, session.mode, session.cwd);
+            Send(id, prompt, session.mode, session.roots);
         }
         break;
     }

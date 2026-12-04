@@ -7,6 +7,7 @@
 #include "IAgentInspectorUI.h"
 #include "ICollaborationUI.h"
 #include "CollaborationPresentation.h"
+#include "SessionDirectoryPresentation.h"
 
 #include <QDockWidget>
 #include <QDir>
@@ -14,6 +15,7 @@
 #include <QHash>
 #include <QHeaderView>
 #include <QSignalBlocker>
+#include <QShortcut>
 
 namespace {
 constexpr int KindRole = Qt::UserRole + 1;
@@ -31,9 +33,9 @@ void ShowActivity(QTreeWidgetItem* item, const AgentConversation& state) {
         status = item->data(1, Qt::UserRole).toString();
         if (status.isEmpty()) status = QStringLiteral("进行中");
     }
-    if (status.isEmpty()) status = item->data(1, DirectoryRole).toString();
-    item->setText(1, status);
-    item->setToolTip(1, state.error.isEmpty() ? status.toHtmlEscaped() : state.error.toHtmlEscaped());
+    item->setText(1, status.isEmpty() ? item->data(1, DirectoryRole).toString() : status);
+    item->setToolTip(1, status.isEmpty() ? item->toolTip(0)
+        : (state.error.isEmpty() ? status.toHtmlEscaped() : state.error.toHtmlEscaped()));
 }
 }
 
@@ -64,11 +66,49 @@ bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
     QObject::connect(assignment_.saveSessionButton, &QPushButton::clicked, panel_, [this] { SaveAssignment(false); });
     QObject::connect(assignment_.addAnotherSessionButton, &QPushButton::clicked, panel_, [this] { SaveAssignment(true); });
     QObject::connect(assignment_.browseSessionDirectory, &QPushButton::clicked, panel_, [this] {
-        const QDir root(projectPath_);
-        const auto candidate = root.filePath(assignment_.sessionDirectoryEdit->text());
-        const auto chosen = QFileDialog::getExistingDirectory(assignmentDialog_, QStringLiteral("选择负责的项目目录"),
-            QDir(candidate).exists() ? candidate : root.path());
-        if (!chosen.isEmpty()) assignment_.sessionDirectoryEdit->setText(root.relativeFilePath(chosen));
+        const auto chosen = BrowseDirectory(assignment_.sessionDirectoryEdit->text());
+        if (!chosen.isEmpty()) assignment_.sessionDirectoryEdit->setText(chosen);
+    });
+    QObject::connect(assignment_.browseAdditionalDirectory, &QPushButton::clicked, panel_, [this] {
+        const auto chosen = BrowseDirectory(assignment_.additionalDirectoryEdit->text());
+        if (!chosen.isEmpty()) AddDirectory(chosen);
+    });
+    const auto addTypedDirectory = [this] {
+        AddDirectory(assignment_.additionalDirectoryEdit->text());
+        assignment_.additionalDirectoryEdit->clear();
+        assignment_.additionalDirectoryEdit->setFocus();
+    };
+    QObject::connect(assignment_.addSessionDirectoryButton, &QPushButton::clicked, panel_, addTypedDirectory);
+    for (const auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+        auto* shortcut = new QShortcut(QKeySequence(key), assignment_.additionalDirectoryEdit);
+        shortcut->setContext(Qt::WidgetShortcut);
+        QObject::connect(shortcut, &QShortcut::activated, panel_, addTypedDirectory);
+    }
+    assignment_.addSessionDirectoryButton->setEnabled(false);
+    QObject::connect(assignment_.additionalDirectoryEdit, &QLineEdit::textChanged, panel_, [this](const QString& text) {
+        assignment_.addSessionDirectoryButton->setEnabled(!text.trimmed().isEmpty());
+    });
+    assignment_.removeSessionDirectoryButton->setEnabled(false);
+    assignment_.makeDefaultDirectoryButton->setEnabled(false);
+    QObject::connect(assignment_.sessionDirectoryList, &QListWidget::currentRowChanged, panel_, [this](int row) {
+        assignment_.removeSessionDirectoryButton->setEnabled(row >= 0);
+        assignment_.makeDefaultDirectoryButton->setEnabled(row >= 0);
+    });
+    QObject::connect(assignment_.removeSessionDirectoryButton, &QPushButton::clicked, panel_, [this] {
+        auto* list = assignment_.sessionDirectoryList;
+        delete list->takeItem(list->currentRow());
+    });
+    QObject::connect(assignment_.makeDefaultDirectoryButton, &QPushButton::clicked, panel_, [this] {
+        auto* list = assignment_.sessionDirectoryList;
+        const auto previous = RelativeDirectory(assignment_.sessionDirectoryEdit->text());
+        auto* promoted = list->takeItem(list->currentRow());
+        if (!promoted) return;
+        assignment_.sessionDirectoryEdit->setText(promoted->text());
+        delete promoted;
+        if (!previous.isEmpty()) {
+            list->insertItem(0, previous);
+            list->setCurrentRow(0);
+        }
     });
     QObject::connect(ui_.openCollaboration, &QPushButton::clicked, panel_, [this] { collaborationUI_->Show(); });
     QObject::connect(ui_.sessionTree, &QTreeWidget::currentItemChanged, panel_, [this](QTreeWidgetItem* item) {
@@ -161,9 +201,9 @@ void HierarchyUI::RefreshTree() {
         }
         item->setText(0, session.name);
         item->setData(0, Qt::UserRole, session.id);
-        item->setData(1, DirectoryRole, session.relativeDirectory == "." ? QStringLiteral("项目根目录") : session.relativeDirectory);
-        const auto tooltip = QStringLiteral("%1\n职责：%2\n目录：%3")
-            .arg(session.name, session.responsibility, QDir::toNativeSeparators(QDir(projectPath_).absoluteFilePath(session.relativeDirectory)));
+        item->setData(1, DirectoryRole, SessionDirectoryPresentation::summary(session));
+        const auto tooltip = QStringLiteral("%1\n职责：%2\n%3")
+            .arg(session.name, session.responsibility, SessionDirectoryPresentation::details(session, projectPath_));
         item->setToolTip(0, tooltip.toHtmlEscaped().replace('\n', QStringLiteral("<br>")));
         const auto conversation = sessions_->Conversation(session.id);
         if (conversation.busy) RefreshToolActivity(item, session.id);
@@ -332,22 +372,63 @@ void HierarchyUI::EditAssignment(const QString& sessionId) {
     assignment_.sessionNameEdit->setText(selected.name);
     assignment_.sessionResponsibilityEdit->setText(selected.responsibility);
     assignment_.sessionDirectoryEdit->setText(sessionId.isEmpty() ? QString{} : selected.relativeDirectory);
+    assignment_.additionalDirectoryEdit->clear();
+    assignment_.sessionDirectoryList->clear();
+    assignment_.sessionDirectoryList->addItems(selected.relativeDirectories.mid(1));
     assignmentDialog_->setWindowTitle(sessionId.isEmpty() ? QStringLiteral("添加子会话") : QStringLiteral("编辑子会话分工"));
     assignment_.addAnotherSessionButton->setVisible(sessionId.isEmpty());
     if (!assignmentDialog_->isVisible()) assignmentDialog_->open();
     assignment_.sessionNameEdit->setFocus();
 }
 
+QString HierarchyUI::RelativeDirectory(const QString& directory) const {
+    const auto path = QDir::fromNativeSeparators(directory.trimmed());
+    return QDir::isAbsolutePath(path) ? QDir(projectPath_).relativeFilePath(path) : path;
+}
+
+QString HierarchyUI::BrowseDirectory(const QString& initial) const {
+    const QDir root(projectPath_);
+    const auto candidate = root.filePath(initial.trimmed());
+    const auto chosen = QFileDialog::getExistingDirectory(assignmentDialog_, QStringLiteral("选择负责的项目目录"),
+        QDir(candidate).exists() ? candidate : root.path());
+    return RelativeDirectory(chosen);
+}
+
+void HierarchyUI::AddDirectory(const QString& directory) {
+    const auto path = RelativeDirectory(directory);
+    if (path.isEmpty()) return;
+    auto* list = assignment_.sessionDirectoryList;
+    const auto primary = RelativeDirectory(assignment_.sessionDirectoryEdit->text());
+    if (primary.isEmpty()) {
+        assignment_.sessionDirectoryEdit->setText(path);
+        return;
+    }
+    const QDir root(projectPath_);
+    const QDir added(root.filePath(path));
+    if (QDir(root.filePath(primary)) == added) return;
+    for (int row = 0; row < list->count(); ++row) {
+        if (QDir(root.filePath(list->item(row)->text())) == added) {
+            list->setCurrentRow(row);
+            return;
+        }
+    }
+    list->addItem(path);
+    list->setCurrentRow(list->count() - 1);
+}
+
 void HierarchyUI::SaveAssignment(bool addAnother) {
     if (displayedProject_ != projects_->ActiveProjectId() || !assignmentDialog_->isVisible()) return;
     const auto name = assignment_.sessionNameEdit->text().trimmed();
     const auto duty = assignment_.sessionResponsibilityEdit->text().trimmed();
-    auto directory = QDir::fromNativeSeparators(assignment_.sessionDirectoryEdit->text().trimmed());
-    if (QDir::isAbsolutePath(directory)) directory = QDir(projectPath_).relativeFilePath(directory);
+    AddDirectory(assignment_.additionalDirectoryEdit->text());
+    assignment_.additionalDirectoryEdit->clear();
+    QStringList directories{RelativeDirectory(assignment_.sessionDirectoryEdit->text())};
+    for (int row = 0; row < assignment_.sessionDirectoryList->count(); ++row)
+        directories.append(assignment_.sessionDirectoryList->item(row)->text());
     QString error;
     const bool saved = assignmentId_.isEmpty()
-        ? sessions_->CreateChildSession(displayedProject_, name, duty, directory, error)
-        : sessions_->ConfigureChildSession(assignmentId_, name, duty, directory, error);
+        ? sessions_->CreateChildSessionWithDirectories(displayedProject_, name, duty, directories, error)
+        : sessions_->ConfigureChildSessionWithDirectories(assignmentId_, name, duty, directories, error);
     if (!saved) {
         assignment_.assignmentError->setText(error);
         assignment_.assignmentError->show();

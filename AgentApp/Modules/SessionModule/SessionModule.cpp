@@ -28,6 +28,25 @@ AgentApprovalMode loadMode(const QJsonObject& row) {
         qWarning().noquote() << "Unknown approval mode; using Ask for session" << row.value("id").toString();
     return AgentApprovalMode::Ask;
 }
+
+bool loadDirectories(const QJsonObject& row, AgentSession& session, bool& migrated) {
+    const auto stored = row.value("relativeDirectories");
+    if (!stored.isUndefined() && !stored.isArray()) return false;
+    const auto entries = stored.isUndefined() ? QJsonArray{row.value("relativeDirectory")} : stored.toArray();
+    QStringList directories;
+    for (const auto& entry : entries) {
+        auto path = entry.toString();
+        if (!ProjectFileAccess::validRelative(path)) return false;
+        path = QDir::cleanPath(path.replace('\\', '/'));
+        if (!directories.contains(path)) directories.append(path);
+    }
+    if (directories.isEmpty()) return false;
+    session.relativeDirectories = directories;
+    session.relativeDirectory = directories.first();
+    if (stored != QJsonArray::fromStringList(directories) || row.value("relativeDirectory") != session.relativeDirectory)
+        migrated = true;
+    return true;
+}
 }
 
 bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
@@ -72,11 +91,10 @@ bool SessionModule::Load(QString& error) {
         } else {
             session.parentSessionId = row.value("parentSessionId").toString();
             session.responsibility = row.value("responsibility").toString();
-            session.relativeDirectory = row.value("relativeDirectory").toString();
             const bool main = session.id == rootId;
             if (!row.value("parentSessionId").isString() || session.responsibility.trimmed().isEmpty() ||
-                !ProjectFileAccess::validRelative(session.relativeDirectory) ||
-                (main ? !session.parentSessionId.isEmpty() || session.relativeDirectory != "."
+                !loadDirectories(row, session, migrated) ||
+                (main ? !session.parentSessionId.isEmpty() || session.relativeDirectories != QStringList{"."}
                       : session.parentSessionId != rootId)) {
                 error = QStringLiteral("会话 %1 的归属或职责目录无效").arg(session.name);
                 return false;
@@ -107,7 +125,8 @@ bool SessionModule::Save(QString& error) const {
         sessions.append(QJsonObject{{"id", s.id}, {"projectId", s.projectId}, {"name", s.name},
                                    {"threadId", s.threadId}, {"provisional", provisionalThreads_.contains(s.id)},
                                    {"approvalMode", storedMode(s.approvalMode)}, {"parentSessionId", s.parentSessionId},
-                                   {"responsibility", s.responsibility}, {"relativeDirectory", s.relativeDirectory}});
+                                   {"responsibility", s.responsibility}, {"relativeDirectory", s.relativeDirectory},
+                                   {"relativeDirectories", QJsonArray::fromStringList(s.relativeDirectories)}});
     }
     QJsonObject selected;
     for (auto it = selected_.cbegin(); it != selected_.cend(); ++it) selected.insert(it.key(), it.value());
@@ -137,11 +156,16 @@ bool SessionModule::CreateSession(const QString& projectId, const QString& name,
 
 bool SessionModule::CreateChildSession(const QString& projectId, const QString& name, const QString& responsibility,
                                       const QString& relativeDirectory, QString& error) {
+    return CreateChildSessionWithDirectories(projectId, name, responsibility, {relativeDirectory}, error);
+}
+
+bool SessionModule::CreateChildSessionWithDirectories(const QString& projectId, const QString& name, const QString& responsibility,
+                                                      const QStringList& relativeDirectories, QString& error) {
     AgentSession s;
     s.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     s.projectId = projectId;
     s.parentSessionId = MainSessionId(projectId);
-    if (!SetAssignment(s, name, responsibility, relativeDirectory, error)) return false;
+    if (!SetAssignment(s, name, responsibility, relativeDirectories, error)) return false;
     const auto previous = selected_.value(projectId);
     sessions_.insert(s.id, s);
     order_.append(s.id);
@@ -211,8 +235,8 @@ void SessionModule::Open(const AgentSession& session) {
     auto& state = states_[session.id];
     if (state.opened || state.opening || (session.threadId.isEmpty() && state.queuedText.isEmpty())) return;
     QString error;
-    const auto cwd = WorkingDirectory(session, error);
-    if (cwd.isEmpty()) {
+    const auto directories = WorkingDirectories(session.projectId, session.relativeDirectories, error);
+    if (directories.isEmpty()) {
         PreserveUnconfirmed(state);
         state.chat.error = error;
         Notify(session.id);
@@ -222,7 +246,7 @@ void SessionModule::Open(const AgentSession& session) {
     state.chat.busy = true;
     state.chat.error.clear();
     Notify(session.id);
-    adapter_->Open(session.id, cwd, session.threadId, session.approvalMode);
+    adapter_->Open(session.id, directories, session.threadId, session.approvalMode);
 }
 
 AgentConversation SessionModule::Conversation(const QString& sessionId) const {
@@ -236,8 +260,8 @@ bool SessionModule::Send(const QString& sessionId, const QString& text, QString&
         error = QStringLiteral("请选择会话并输入消息");
         return false;
     }
-    const auto cwd = WorkingDirectory(s, error);
-    if (cwd.isEmpty()) return false;
+    const auto directories = WorkingDirectories(s.projectId, s.relativeDirectories, error);
+    if (directories.isEmpty()) return false;
     auto& state = states_[sessionId];
     if (state.chat.busy) {
         error = QStringLiteral("该会话正在处理请求");
@@ -252,7 +276,7 @@ bool SessionModule::Send(const QString& sessionId, const QString& text, QString&
     } else {
         state.chat.busy = true;
         Notify(sessionId);
-        adapter_->Send(sessionId, text, s.approvalMode, cwd);
+        adapter_->Send(sessionId, text, s.approvalMode, directories);
     }
     return true;
 }
@@ -326,11 +350,11 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             PreserveUnconfirmed(state);
             state.chat.error = QStringLiteral("恢复的会话正在执行上一回合，请在结束后发送");
         } else if (!pending.isEmpty()) {
-            const auto cwd = WorkingDirectory(*sit, state.chat.error);
-            if (cwd.isEmpty()) PreserveUnconfirmed(state);
+            const auto directories = WorkingDirectories(sit->projectId, sit->relativeDirectories, state.chat.error);
+            if (directories.isEmpty()) PreserveUnconfirmed(state);
             else {
                 state.chat.busy = true;
-                adapter_->Send(event.sessionId, pending, sit->approvalMode, cwd);
+                adapter_->Send(event.sessionId, pending, sit->approvalMode, directories);
             }
         }
         break;

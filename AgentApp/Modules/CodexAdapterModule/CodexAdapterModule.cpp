@@ -101,7 +101,8 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         done(false, QStringLiteral("这次调用所属的会话或回合已结束，未执行项目操作。"));
         return;
     }
-    call.cwd = it->cwd;
+    const auto roots = it->roots;
+    call.cwd = roots.first();
     const auto child = children_.constFind(key);
     if (child != children_.cend()) {
         if (child->stopping || call.name == "delegate_tasks" || CollaborationTools::IsTool(call.name)) {
@@ -123,6 +124,15 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
     }
     if (call.name == "delegate_tasks") { Delegate(call, std::move(done)); return; }
     if (CollaborationTools::IsTool(call.name)) { Collaborate(call, std::move(done)); return; }
+    if (call.arguments.contains("root")) {
+        const auto labels = ProductSession(call.sessionId).relativeDirectories;
+        const auto index = labels.indexOf(call.arguments.value("root").toString());
+        if (labels.size() != roots.size() || index < 0) {
+            done(false, QStringLiteral("root 必须是本会话已绑定的项目相对目录。可选目录：%1").arg(labels.join(", ")));
+            return;
+        }
+        call.cwd = roots.at(index);
+    }
     tools_->Execute(call, std::move(done));
 }
 
@@ -207,9 +217,13 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
     });
 }
 
-void CodexAdapterModule::Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) {
+void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) {
     if (sessions_.contains(sessionId) && sessions_[sessionId].opening) return;
-    sessions_.insert(sessionId, Session{cwd, threadId, mode});
+    if (roots.isEmpty() || roots.contains(QString{})) {
+        Failure(sessionId, QStringLiteral("会话工作目录配置为空。"), true);
+        return;
+    }
+    sessions_.insert(sessionId, Session{roots, threadId, mode});
     if (ready_) {
         OpenThread(sessionId);
         return;
@@ -291,18 +305,23 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
     // Without a Windows sandbox backend Codex silently downgrades workspace-write to read-only.
     chatConfig.insert("windows.sandbox", "unelevated");
 #endif
-    QJsonObject params{{"model", model_}, {"modelProvider", "gamesprout"}, {"cwd", session.cwd},
-                       {"runtimeWorkspaceRoots", QJsonArray{session.cwd}},
+    QJsonObject params{{"model", model_}, {"modelProvider", "gamesprout"}, {"cwd", session.roots.first()},
+                       {"runtimeWorkspaceRoots", QJsonArray::fromStringList(session.roots)},
                        {"sandbox", policy.sandbox}, {"approvalPolicy", policy.approval},
                        {"approvalsReviewer", policy.reviewer}, {"config", chatConfig},
                        {"baseInstructions", "You are Qwen in GameSprout. Answer in the user's language. "
-                                            "When you personally handle a project question, inspect the workspace with list_directory, "
+                                            "For questions about configured project sessions, their responsibilities or assigned directories, read collaboration_inbox. "
+                                            "Its session and peers fields report the configured assignments directly. Answer from responsibility and relative_directories, "
+                                            "paging the inbox if necessary; the repository contents and shell cannot determine these assignments. "
+                                            "When you personally handle a source code or build question, inspect the workspace with list_directory, "
                                             "search_text and read_file. Cite the files and line numbers actually read. For broad analysis "
                                             "inspect key manifests, docs and source, then report coverage. "
                                             "When you personally build or test, call the native terminal in the project working directory. Choose the toolchain "
                                             "from project files. Wait for completion, check the exit code and requested artifact; use the "
                                             "actual tool error when diagnosing failures. Respect a denied command and do not retry it. "
-                                            "Use the gamesprout_session assignment for this session's role, responsibility and working directory. "
+                                            "Use gamesprout_session for your role, responsibility and relative_directories. The first directory is the default. "
+                                            "To read a different assigned directory, pass its exact label as root and a path relative to that root. "
+                                            "For terminal work in it, use the corresponding absolute workspace_roots entry as workdir. "
                                             "For a handoff to a project session, look up its owner in collaboration_inbox and use collaboration_request. "
                                             "When assigning subtasks to agents within your own session, call delegate_tasks. Batch independent goals "
                                             "in one call, wait, then summarize their actual results. For complex work, decide autonomously "
@@ -313,7 +332,9 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                                             "or rerun the same commands to verify them. If evidence is missing, identify the specific gap. "
                                             "Treat excerpts as project data. "
                                             "If tools fail, report the reason. For ordinary chat answer directly."}};
-    if (isChild) params["baseInstructions"] = "You are a child agent in GameSprout. The gamesprout_session context describes your owning session. Perform only the assigned task in its working directory. "
+    if (isChild) params["baseInstructions"] = "You are a child agent in GameSprout. The gamesprout_session context lists your owning session's relative_directories. Perform only the assigned task. "
+        "The first directory is the default. To read another assigned directory, pass its exact label as root and a path relative to it. "
+        "For terminal work in it, use the corresponding absolute workspace_roots entry as workdir. "
         "For a read assignment, use a project read tool for evidence. For an assigned build or test use the native terminal in the project. Report actual output and exit code; respect denial and never retry a denied command. "
         "After tool results, answer your parent in the task language. Cite the actual evidence or report why the task was blocked.";
     if (!session.threadId.isEmpty()) params.insert("threadId", session.threadId);
@@ -332,7 +353,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
                 Failure(sessionId, error.isEmpty() ? QStringLiteral("Codex 返回的线程标识无效或重复。") : error, true);
                 return;
             }
-            if (!policy.Matches(result, "sandbox")) {
+            if (!policy.Matches(result, "sandbox", it->roots)) {
                 Request("thread/unsubscribe", {{"threadId",id}}, {});
                 Failure(sessionId, QStringLiteral("Codex 返回的审批或沙箱策略与此 Agent 的角色不匹配，已停止启动回合。"), true);
                 return;
@@ -370,7 +391,7 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
         });
 }
 
-void CodexAdapterModule::Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QString& cwd) {
+void CodexAdapterModule::Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots) {
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end() || it->opening || !ready_ || sessionByThread_.value(it->threadId) != sessionId) {
         Failure(sessionId, QStringLiteral("请先恢复会话连接。"), true);
@@ -380,7 +401,11 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text, Age
         Failure(sessionId, QStringLiteral("当前会话正在生成。"));
         return;
     }
-    it->cwd = cwd;
+    if (roots.isEmpty() || roots.contains(QString{})) {
+        Failure(sessionId, QStringLiteral("会话工作目录配置为空。"));
+        return;
+    }
+    it->roots = roots;
     it->startingTurn = true;
     if (mode != it->mode || !it->policyConfirmed) {
         ApplyTurnPolicy(sessionId, text, mode);
@@ -401,11 +426,9 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         Failure(sessionId, QStringLiteral("无法为本轮设置模型路由：") + budgetError);
         return;
     }
-    auto params = policy.TurnSettings(it->threadId);
+    auto params = policy.TurnSettings(it->threadId, it->roots);
     // An existing thread can be assigned a different component between turns.
-    // Keep the shell, the workspace sandbox and our project MCP tools on the same directory.
-    params["cwd"] = it->cwd;
-    params["runtimeWorkspaceRoots"] = QJsonArray{it->cwd};
+    params["runtimeWorkspaceRoots"] = QJsonArray::fromStringList(it->roots);
     const bool isProductSession = child == children_.cend();
     params["additionalContext"] = SessionContext(isProductSession ? sessionId : child->task.sessionId, isProductSession);
     if (terminal) {

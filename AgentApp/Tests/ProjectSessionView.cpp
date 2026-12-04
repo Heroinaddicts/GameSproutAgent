@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QLabel>
+#include <QListWidget>
 #include <QMainWindow>
 #include <QPlainTextEdit>
 #include <QSaveFile>
@@ -31,8 +32,9 @@ class ProjectSessionView final : public AgentApp::IAgentView {
     const bool restore_ = qEnvironmentVariable("AGENT_ASSIGN_PASS") == "restore";
     const bool live_ = qEnvironmentVariableIntValue("AGENT_ASSIGN_LIVE") == 1;
     const QString runtimeDuty_ = live_ ? "ENGINE-DUTY-" + run_.dirName() : QStringLiteral("维护运行时资源接口与生命周期");
-    QString project_, main_, runtime_, initialThread_;
-    enum class Step { Setup, Roster, Runtime, Rebound, Finish, Done } step_ = Step::Setup;
+    const QStringList foundationRoots_{"GFoundation","GFoundationApi","GFoundationTests"};
+    QString project_, main_, runtime_, foundation_, initialThread_;
+    enum class Step { Setup, Roster, Foundation, Runtime, Rebound, Finish, Done } step_ = Step::Setup;
     bool sent_ = false;
 
     AgentSession find(const QString& id) const {
@@ -53,6 +55,7 @@ class ProjectSessionView final : public AgentApp::IAgentView {
         QJsonObject rows;
         for (const auto& s : sessions_->Sessions(project_)) {
             rows[s.name] = QJsonObject{{"id",s.id},{"parent",s.parentSessionId},{"directory",s.relativeDirectory},
+                                       {"directories",QJsonArray::fromStringList(s.relativeDirectories)},
                                        {"duty",s.responsibility},{"thread",s.threadId}};
         }
         return rows;
@@ -70,6 +73,32 @@ class ProjectSessionView final : public AgentApp::IAgentView {
         window_->resizeDocks({widget<QDockWidget>("HierarchyUI")},{400},Qt::Horizontal);
         check(window_->grab().save(run_.filePath(filename)),"Cannot save screenshot");
     }
+    void createFoundation(QDialog* form) {
+        auto* extra=form->findChild<QLineEdit*>("additionalDirectoryEdit");
+        auto* add=form->findChild<QPushButton*>("addSessionDirectoryButton");
+        auto* list=form->findChild<QListWidget*>("sessionDirectoryList");
+        auto* promote=form->findChild<QPushButton*>("makeDefaultDirectoryButton");
+        auto* remove=form->findChild<QPushButton*>("removeSessionDirectoryButton");
+        auto* primary=form->findChild<QLineEdit*>("sessionDirectoryEdit");
+        check(extra && add && list && promote && remove && primary,"Missing directory controls");
+        primary->setText("GFoundationApi");
+        for (const auto& name : QStringList{"GFoundation","GRHI","GFoundationTests"}) {
+            extra->setText(name);
+            add->click();
+        }
+        extra->setText("./GFoundation");
+        add->click();
+        check(list->count()==3,"Directory list did not accept additions");
+        list->setCurrentRow(1);
+        remove->click();
+        list->setCurrentRow(0);
+        promote->click();
+        check(primary->text()==foundationRoots_.first() && list->count()==2,"Cannot choose the primary or remove a directory");
+        form->findChild<QLineEdit*>("sessionNameEdit")->setText("Foundation");
+        form->findChild<QLineEdit*>("sessionResponsibilityEdit")->setText(QStringLiteral("负责 GFoundation 实现、接口和测试"));
+        check(form->grab().save(run_.filePath("multiple-directories.png")), "Cannot capture configured form");
+        form->findChild<QPushButton*>("saveSessionButton")->click();
+    }
     void setup() {
         widget<QLineEdit>("projectPathEdit")->setText(workspace_);
         widget<QPushButton>("openProjectButton")->click();
@@ -84,30 +113,52 @@ class ProjectSessionView final : public AgentApp::IAgentView {
             SessionTreeDriver::fill(form,"Runtime",runtimeDuty_,"GameSproutRuntime","addAnotherSessionButton");
             check(form->isVisible() && form->findChild<QLineEdit*>("sessionNameEdit")->text().isEmpty(),"Cannot add the next assignment");
             SessionTreeDriver::fill(form,"GRHI",QStringLiteral("图形硬件抽象"),"GRHI","addAnotherSessionButton");
-            SessionTreeDriver::fill(form,"Editor",QStringLiteral("编辑器窗口和工具"),"GameSproutEditor");
+            SessionTreeDriver::fill(form,"Editor",QStringLiteral("编辑器窗口和工具"),"GameSproutEditor","addAnotherSessionButton");
+            createFoundation(form);
             check(!form->isVisible(), "Assignment form did not save");
         }
         rows = sessions_->Sessions(project_);
         auto* tree = widget<QTreeWidget>("sessionTree");
         auto* mainRow = SessionTreeDriver::row(tree,main_);
-        check(rows.size()==4 && mainRow->parent()==tree->topLevelItem(0), "Invalid project hierarchy");
+        check(rows.size()==5 && mainRow->parent()==tree->topLevelItem(0), "Invalid project hierarchy");
         for (const auto& s : rows) {
             if (s.id==main_) continue;
             auto* child = SessionTreeDriver::row(tree,s.id);
             check(s.parentSessionId==main_ && child->parent()==mainRow && child->childCount()>0, "Component lost its coordinator or agent subtree");
             if (s.name=="Runtime") runtime_ = s.id;
+            if (s.name=="Foundation") foundation_ = s.id;
+            if (s.name=="GRHI") check(s.relativeDirectories==QStringList{"GRHI"}, "Legacy single-directory assignment is invalid");
         }
         check(!runtime_.isEmpty(), "Missing Runtime");
+        const auto foundation=find(foundation_);
+        check(foundation.relativeDirectories==foundationRoots_ && foundation.relativeDirectory==foundationRoots_.first(),
+              "Multiple directories were lost or reordered");
         if (restore_) {
             QFile f(run_.filePath("identities.json"));
             check(f.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(f.readAll()).object()==graph(),
                   "A restart changed project topology, assignments or threads");
             check(sessions_->ActiveSessionId(project_)==runtime_, "Restart lost the current session");
             initialThread_=find(runtime_).threadId;
-            step_=live_ ? Step::Rebound : Step::Finish;
+            if (live_) select(foundation_);
+            step_=live_ ? Step::Foundation : Step::Finish;
             return;
         }
         QString error;
+        check(sessions_->ConfigureChildSessionWithDirectories(foundation_,foundation.name,foundation.responsibility,
+                                                              foundationRoots_+QStringList{"./GFoundation"},error)
+              && find(foundation_).relativeDirectories==foundationRoots_,"Alias duplicated an existing directory");
+        check(!sessions_->ConfigureChildSessionWithDirectories(foundation_,"Changed","Changed",{"GFoundation","../other"},error)
+              && !sessions_->ConfigureChildSessionWithDirectories(foundation_,"Changed","Changed",{},error)
+              && find(foundation_).relativeDirectories==foundationRoots_ && find(foundation_).name==foundation.name,
+              "An invalid edit replaced a valid multi-directory assignment");
+        select(foundation_);
+        auto* edit=SessionTreeDriver::openForm(window_,"editSessionButton");
+        check(edit->findChild<QListWidget*>("sessionDirectoryList")->count()==2,"Editing lost additional directories");
+        edit->reject();
+        check(widget<QLabel>("sessionScope")->text().contains("GFoundationTests"),"Missing additional directory on central page");
+        check(QDir(workspace_).rename("GFoundationTests","MovedTests"),"Cannot move additional directory");
+        check(!sessions_->Send(foundation_,"scope probe",error) && !error.isEmpty(),"Missing additional directory was silently dropped");
+        check(QDir(workspace_).rename("MovedTests","GFoundationTests"),"Cannot restore additional directory");
         check(!sessions_->ConfigureChildSession(main_,"X","Y","GRHI",error), "Coordinator was reassigned");
         check(!sessions_->ConfigureChildSession(runtime_,"Editor","bad","GRHI",error), "Duplicate name accepted");
         check(!sessions_->ConfigureChildSession(runtime_,"Runtime","bad","../other",error), "External assignment accepted");
@@ -145,13 +196,15 @@ class ProjectSessionView final : public AgentApp::IAgentView {
     }
     void runTurn() {
         const bool roster=step_==Step::Roster;
-        const QString id=roster ? main_ : runtime_;
+        const bool foundation=step_==Step::Foundation;
+        const QString id=roster ? main_ : foundation ? foundation_ : runtime_;
         auto chat=sessions_->Conversation(id);
         check(chat.error.isEmpty(),chat.error);
         if (chat.busy) return;
         if (!sent_) {
             widget<QPlainTextEdit>("messageInput")->setPlainText(roster
-                ? QStringLiteral("请查项目的协作收件工具，把 Runtime、GRHI、Editor 三个子会话的名称及其相对目录原样列出，并抄录 Runtime 的完整职责编号。")
+                ? QStringLiteral("请用 collaboration_inbox 查当前项目的会话分工表。根据返回的 peers，列出每个会话的 name 和 relative_directories，再抄录 Runtime 的 responsibility 原文。收到分工表就直接作答。")
+                : foundation ? QStringLiteral("请实际调用三次 read_file，读取 GFoundation、GFoundationApi、GFoundationTests 各自的 scope.txt。每次使用相对路径 scope.txt 和对应的 root，默认目录可不传 root。逐行报告三个文件当前的完整原文。")
                 : QStringLiteral("请在自己当前绑定的工作目录通过 read_file 实际重新读取相对路径 scope.txt，原样回答文件的这一行。"));
             auto* send=widget<QPushButton>("sendButton");
             check(send->isEnabled(),"Send disabled");
@@ -164,8 +217,24 @@ class ProjectSessionView final : public AgentApp::IAgentView {
         sent_=false;
         if (roster) {
             check(answer.contains(runtimeDuty_) && answer.contains("GameSproutRuntime") && answer.contains("GameSproutEditor") &&
-                  answer.contains("GRHI"),"Coordinator did not obtain configured team: "+answer);
-            select(runtime_); step_=Step::Runtime;
+                  answer.contains("GRHI") && answer.contains("GFoundationApi") && answer.contains("GFoundationTests"),
+                  "Coordinator did not obtain configured team: "+answer);
+            select(foundation_); step_=Step::Foundation;
+            return;
+        }
+        if (foundation) {
+            QStringList seen;
+            for (const auto& record : tools_->Records(id)) {
+                if (record.status!="completed" || record.call.name!="read_file" || record.call.turnId!=chat.lastTurnId) continue;
+                const auto label=record.call.arguments.value("root").toString(foundationRoots_.first());
+                if (QDir(record.call.cwd)==QDir(QDir(workspace_).filePath(label))) seen.append(label);
+            }
+            for (const auto& directory : foundationRoots_) {
+                QFile file(QDir(workspace_).filePath(directory+"/scope.txt"));
+                check(file.open(QIODevice::ReadOnly) && answer.contains(QString::fromUtf8(file.readAll())) && seen.contains(directory),
+                      "No independent read from "+directory+": "+answer);
+            }
+            select(runtime_); step_=restore_ ? Step::Rebound : Step::Runtime;
             return;
         }
         const QString directory=find(runtime_).relativeDirectory;

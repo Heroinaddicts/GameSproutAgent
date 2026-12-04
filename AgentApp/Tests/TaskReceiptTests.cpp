@@ -1,4 +1,5 @@
 #include "TaskReceipt.h"
+#include "ProjectToolPresentation.h"
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <cstdio>
@@ -27,6 +28,13 @@ void checkReceipts() {
           && evidence.first().toObject()["call_id"].toString() == "read-call" && r.text.contains(read.summary),
           "The child's incorrect summary hid the real file evidence");
     check(!QJsonDocument(r.json).toJson().contains("UNRELATED"), "Evidence from a sibling entered this receipt");
+    auto secondary = read;
+    secondary.call.arguments["root"] = "EditorTests";
+    const auto secondaryResult = TaskReceipt::Build(task, "child", "turn", "completed", "proof.", {}, {secondary}, {}, 2048);
+    const auto evidencePath = secondaryResult.json["evidence"].toArray().first().toObject()["path"].toString();
+    check(evidencePath == "EditorTests/proof.txt" && ProjectToolPresentation::action(secondary.call).contains(evidencePath)
+          && !ProjectToolPresentation::action(read.call).contains("EditorTests"),
+          "The child receipt and desktop activity must identify the selected directory");
     const auto missing = TaskReceipt::Build(task, "child", "turn", "completed", "I checked it.", {}, {foreign}, {}, 1024);
     check(missing.status == "failed", "A read with no child evidence was accepted");
 

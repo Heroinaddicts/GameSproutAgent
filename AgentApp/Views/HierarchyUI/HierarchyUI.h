@@ -32,6 +32,9 @@ private:
     void RefreshToolActivity(QTreeWidgetItem* item, const QString& id);
     void ActivityChanged(const QString& id);
     void EditAssignment(const QString& sessionId);
+    QString BrowseDirectory(const QString& initial) const;
+    QString RelativeDirectory(const QString& directory) const;
+    void AddDirectory(const QString& directory);
     void SaveAssignment(bool addAnother);
     void SetError(const QString& error);
 

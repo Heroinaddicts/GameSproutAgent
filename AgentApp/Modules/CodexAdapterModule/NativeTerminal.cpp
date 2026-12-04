@@ -40,7 +40,7 @@ bool CodexAdapterModule::NativeRequest(const QString& method, const QJsonValue& 
     }
 
     const auto owner = isChild ? child->task.sessionId : sessionKey;
-    const NativeCommandItem item{owner,thread,turn,itemId,offer.action,params["cwd"].toString(session->cwd),offer.kind};
+    const NativeCommandItem item{owner,thread,turn,itemId,offer.action,params["cwd"].toString(session->roots.first()),offer.kind};
     const auto key = NativeRpcKey(id);
     if (nativePrompts_.contains(key)) return true;
     nativePrompts_.insert(key, {thread,turn,{}});
@@ -75,7 +75,7 @@ void CodexAdapterModule::NativeFileEvent(const QString& sessionKey,const QString
     if (session->turnId == turn) session->patchChanges.remove(id);
     const auto child = children_.constFind(sessionKey);
     const auto owner = child == children_.cend() ? sessionKey : child->task.sessionId;
-    NativeCommandItem item{owner,thread,turn,id,NativeApproval::patchTargets(changes),session->cwd,"fileChange"};
+    NativeCommandItem item{owner,thread,turn,id,NativeApproval::patchTargets(changes),session->roots.first(),"fileChange"};
     const auto status = raw["status"].toString();
     approvals_->ObserveNative(item, status == "declined" ? "denied" : status);
 }

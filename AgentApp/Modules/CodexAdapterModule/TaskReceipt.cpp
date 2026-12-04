@@ -59,7 +59,9 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
             if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
                 (it->call.name == "read_file") != preferRead) continue;
             observedRead |= it->status == "completed";
-            const auto path = it->call.arguments["path"].toString(".");
+            QString path = it->call.arguments["path"].toString(".");
+            const auto root = it->call.arguments["root"].toString();
+            if (!root.isEmpty() && root != ".") path = path == "." ? root : root + '/' + path;
             entries << QJsonObject{{"tool",it->call.name}, {"call_id",it->call.callId.left(96)},
                 {"status",it->status}, {"path",prefix(path,120)}, {"excerpt",it->summary},
                 {"truncated",it->summary.size() >= 1000 || path.size() > 120}};

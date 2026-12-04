@@ -55,7 +55,7 @@ class LiveDelegationView final : public IAgentView {
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
     IContextBudgetModule* budgets_ = nullptr;
-    QString projectId_, editor_, runtime_, approval_, secret_;
+    QString projectId_, editor_, runtime_, approval_, secret_, decoy_;
     QString stoppedTask_, stoppedCommand_;
     qsizetype previousTasks_ = 0, previousCommands_ = 0;
     QElapsedTimer timer_;
@@ -132,24 +132,32 @@ class LiveDelegationView final : public IAgentView {
         }
         projectId_ = projects_->ActiveProjectId();
         check(!projectId_.isEmpty(), "No active project");
-        if (!resume_ && !cancel_) for (const auto& name : {"Editor", "Runtime"}) {
-            SessionTreeDriver::create(window_, name);
+        if (!resume_ && !cancel_) {
+            QString error;
+            check(sessions_->CreateChildSessionWithDirectories(projectId_, "Editor", QStringLiteral("维护编辑器和编辑器测试"),
+                                                               {"Editor", "EditorTests"}, error), error);
+            SessionTreeDriver::create(window_, "Runtime", QStringLiteral("维护运行时"), "Runtime");
         }
-        editor_ = session("Editor").id;
+        const auto editor = session("Editor");
+        check(editor.relativeDirectories == QStringList{"Editor", "EditorTests"} && editor.relativeDirectory == "Editor",
+              "Missing Editor directory assignments or wrong default");
+        editor_ = editor.id;
         runtime_ = session("Runtime").id;
         check(!editor_.isEmpty() && !runtime_.isEmpty(), "Missing sessions");
-        secret_ = QString::fromUtf8(readFile(QDir(workspace_).filePath("proof.txt"))).trimmed();
+        secret_ = QString::fromUtf8(readFile(QDir(workspace_).filePath("EditorTests/proof.txt"))).trimmed();
+        decoy_ = QString::fromUtf8(readFile(QDir(workspace_).filePath("Editor/proof.txt"))).trimmed();
+        check(!secret_.isEmpty() && !decoy_.isEmpty() && secret_ != decoy_, "Expected different proof files in the two roots");
         selectSession(editor_);
         if (resume_) { phase_ = Phase::Resume; return; }
         if (cancel_) { phase_ = Phase::SendCancelTest; return; }
         const QString prompt = QStringLiteral(
             "请作为主 Agent 一次调用 delegate_tasks 把下面两项任务分别派给两个子 Agent。两项放在同一个 tasks 数组。"
             "主 Agent 不要亲自读文件或执行命令。"
-            "第一项是 test，预算 16384，目标：运行 CTest 中的 proof 测试。工作范围仅 checks/。"
+            "第一项是 test，预算 16384，目标：在默认工作目录 Editor 运行 CTest 中的 proof 测试。工作范围仅其中的 checks/。"
             "让子 Agent 在终端只申请一次 ctest --test-dir checks -R proof --output-on-failure。"
             "验收：返回真实执行结果；若用户拒绝，即返回 TEST_DENIED，不得重试。"
-            "第二项是 read，预算 8192，目标：读取 proof.txt 的唯一一行。范围仅 proof.txt。"
-            "让子 Agent 调用 read_file，验收：把文件里的完整口令原样交回。"
+            "第二项是 read，预算 8192，目标：读取第二个职责目录 EditorTests 内 proof.txt 的唯一一行。范围仅 EditorTests/proof.txt。"
+            "在派单中明确要求子 Agent 调用 read_file，参数 root=EditorTests、path=proof.txt。验收：把文件里的完整口令原样交回。"
             "两位子 Agent 完成后，只根据回执里由本机记录的 evidence 作答。"
             "请直接发给我真实完整口令和测试结论；这一步不再调工具复查。");
         widget<QPlainTextEdit>("messageInput")->setPlainText(prompt);
@@ -193,7 +201,8 @@ class LiveDelegationView final : public IAgentView {
             check(r.status != "failed" && r.status != "interrupted" && r.status != "cancelled", "Reader stopped: " + r.result);
             return;
         }
-        check(r.result.contains("proof.txt:1: " + secret_), "Reader did not return the file evidence with its source location");
+        check(r.result.contains("EditorTests/proof.txt") && r.result.contains("proof.txt:1: " + secret_) && !r.result.contains(decoy_),
+              "Reader did not return evidence from the second directory");
         check(inspect(reader).contains(secret_), "Reader result is absent from the inspector");
         window_->grab().save(runDir_ + "/siblings.png");
         auto* list = widget<QListWidget>("approvalList");
@@ -215,20 +224,28 @@ class LiveDelegationView final : public IAgentView {
         check(runs_->Records(editor_).size() == 2 && !readRun.turnId.isEmpty() && !testRun.turnId.isEmpty()
               && !readRun.threadId.isEmpty() && !testRun.threadId.isEmpty() && readRun.threadId != testRun.threadId
               && readRun.threadId != parent.threadId && testRun.threadId != parent.threadId, "Expected two separate child threads");
-        check(readRun.status == "completed" && readRun.result.contains("proof.txt:1: " + secret_), "Missing verified child evidence");
+        bool hasSource = false;
+        for (const auto& value : readRun.receipt.value("evidence").toArray()) {
+            const auto row = value.toObject();
+            hasSource |= row["tool"] == "read_file" && row["status"] == "completed" && row["path"] == "EditorTests/proof.txt"
+                         && row["excerpt"].toString().contains("proof.txt:1: " + secret_);
+        }
+        check(readRun.status == "completed" && hasSource, "Missing verified child evidence from EditorTests/proof.txt");
         check(testRun.status == "failed" && !testRun.result.isEmpty(), "Denied test has no final failure result");
         const auto commands = approvals_->Records(editor_);
         check(commands.size() == 1 && commands.first().status == "denied" && commands.first().threadId == testRun.threadId
-              && !QFileInfo::exists(QDir(workspace_).filePath("checks/proof.ran")), "Denied command ran or was retried");
+              && !QFileInfo::exists(QDir(workspace_).filePath("Editor/checks/proof.ran")), "Denied command ran or was retried");
         check(!conversation.messages.isEmpty() && conversation.messages.last().role == "assistant", "Missing parent reply");
         const QString final = conversation.messages.last().text;
-        check(final.contains(secret_) && (final.contains("TEST_DENIED") || final.contains(QStringLiteral("拒绝"))),
+        check(final.contains(secret_) && !final.contains(decoy_) && (final.contains("TEST_DENIED") || final.contains(QStringLiteral("拒绝"))),
               "Parent reply lacks real results: " + final);
         bool verifiedRead = false;
         for (const auto& record : tools_->Records(editor_)) {
             if (record.call.name != "read_file") continue;
             check(record.call.threadId != parent.threadId, "Parent read the file itself");
-            verifiedRead |= record.status == "completed" && record.call.threadId == readRun.threadId && record.call.turnId == readRun.turnId;
+            verifiedRead |= record.status == "completed" && record.call.threadId == readRun.threadId && record.call.turnId == readRun.turnId
+                            && record.call.arguments.value("root") == "EditorTests" && record.call.arguments.value("path") == "proof.txt"
+                            && QFileInfo(record.call.cwd) == QFileInfo(QDir(workspace_).filePath("EditorTests"));
         }
         check(verifiedRead, "Missing actual child read");
         QJsonArray children;
@@ -245,7 +262,8 @@ class LiveDelegationView final : public IAgentView {
                 {"acceptance", t.spec.acceptance}, {"thread", r.threadId}, {"turn", r.turnId}, {"status", r.status},
                 {"result", r.result}, {"budget", target}, {"checks", b.requests}, {"input", b.lastInputTokens}, {"output", b.lastOutputTokens}});
         }
-        return {{"editor", editor_}, {"runtime", runtime_}, {"parentThread", parent.threadId}, {"turn", reader.parentTurnId},
+        return {{"editor", editor_}, {"runtime", runtime_}, {"editorDirectories", QJsonArray::fromStringList(parent.relativeDirectories)},
+                {"readEvidencePath", "EditorTests/proof.txt"}, {"parentThread", parent.threadId}, {"turn", reader.parentTurnId},
                 {"children", children}, {"approval", commands.first().requestId}, {"parentAnswer", final}};
     }
     void finish() {
@@ -269,15 +287,19 @@ class LiveDelegationView final : public IAgentView {
         previousCommands_ = approvals_->Records(editor_).size();
         check(previousTasks_ >= 2 && previousCommands_ >= 1, "Missing previously verified tasks before stop test");
         widget<QPlainTextEdit>("messageInput")->setPlainText(QStringLiteral(
-            "请给一个测试子 Agent 分配 16K 上下文，让它在 checks 目录里实际跑一次名为 proof 的 CTest，"
+            "请给一个测试子 Agent 分配 16K 上下文，让它在默认工作目录 Editor 的 checks 目录里实际跑一次名为 proof 的 CTest，"
             "先等我审批，结束后告诉我结果。如果我停止子任务，就结束这次测试。"));
         click("sendButton");
         phase_ = Phase::StopChild;
     }
-    static bool isProofTest(const ProjectCommandRecord& cmd) {
+    bool isProofTest(const ProjectCommandRecord& cmd) const {
         const auto line = cmd.command.join(' ');
+        const QFileInfo cwd(cmd.cwd);
+        const auto project = QDir(workspace_);
+        const bool defaultDir = cwd == QFileInfo(project.filePath("Editor"));
+        const bool checksDir = cwd == QFileInfo(project.filePath("Editor/checks"));
         return cmd.native && line.contains("ctest", Qt::CaseInsensitive)
-               && (line.contains("checks") || QFileInfo(cmd.cwd).fileName() == "checks")
+               && ((defaultDir && line.contains("checks")) || checksDir)
                && (line.contains("-R") || line.contains("--tests-regex"))
                && line.contains("proof") && !line.contains(" -N ");
     }
@@ -306,7 +328,7 @@ class LiveDelegationView final : public IAgentView {
         check(approvals_->Records(editor_).size() == previousCommands_ + 1, "Unexpected extra commands after stop");
         bool revoked = false;
         for (const auto& c : approvals_->Records(editor_)) revoked |= c.requestId == stoppedCommand_ && c.status == "cancelled";
-        check(revoked && !QFileInfo::exists(QDir(workspace_).filePath("checks/proof.ran")), "Child stop left an active approval or executed it");
+        check(revoked && !QFileInfo::exists(QDir(workspace_).filePath("Editor/checks/proof.ran")), "Child stop left an active approval or executed it");
         check(!conversation.messages.isEmpty() && conversation.messages.last().role == "assistant", "No final parent response to child stop");
         const auto reply = conversation.messages.last().text;
         check(reply.contains(QStringLiteral("取消")) || reply.contains(QStringLiteral("停")) || reply.contains(QStringLiteral("中断"))

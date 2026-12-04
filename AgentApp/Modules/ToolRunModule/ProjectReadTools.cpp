@@ -218,15 +218,16 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
 }
 
 QJsonArray Definitions() {
-    const auto path = text("Path relative to this session's assigned working directory. Use . for that directory.");
+    const auto root = text("Exact project-relative label from gamesprout_session.relative_directories. Defaults to its first entry.");
+    const auto path = text("Path relative to the selected root. Use . for that directory.");
     return {
         tool("list_directory", "List one directory of the current project. Use returned relative paths for further calls.",
-             {{"path", path}, {"offset", integer(0, MaxOffset)}, {"limit", integer(1, 200)}}, {}),
+             {{"root", root}, {"path", path}, {"offset", integer(0, MaxOffset)}, {"limit", integer(1, 200)}}, {}),
         tool("search_text", "Find a literal, case-insensitive string in project text files. Returns path:line matches. "
              "Recursive search skips .git, node_modules, __pycache__, links and files over 8 MiB; narrow path to search more.",
-             {{"query", text("Literal single-line search text.")}, {"path", path}, {"limit", integer(1, 100)}}, {"query"}),
+             {{"root", root}, {"query", text("Literal single-line search text.")}, {"path", path}, {"limit", integer(1, 100)}}, {"query"}),
         tool("read_file", "Read numbered lines from a UTF text file in this project (up to 8 MiB). Line numbers start at 1.",
-             {{"path", path}, {"start_line", integer(1, MaxFileBytes)}, {"line_count", integer(1, 200)}}, {"path"})
+             {{"root", root}, {"path", path}, {"start_line", integer(1, MaxFileBytes)}, {"line_count", integer(1, 200)}}, {"path"})
     };
 }
 
@@ -245,6 +246,8 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
     for (auto it = args.constBegin(); it != args.constEnd(); ++it) {
         if (!properties.contains(it.key())) return fail(QStringLiteral("包含未知的工具参数。"));
     }
+    // The worker receives one trusted physical root. A textual selector must already have been resolved by the host.
+    if (args.contains("root")) return fail(QStringLiteral("工作目录选择尚未解析。"));
     if (workingDirectory.isEmpty() || !QDir::isAbsolutePath(workingDirectory) || !QFileInfo(workingDirectory).isDir())
         return fail(QStringLiteral("会话未绑定有效的工作目录。"));
     // The product validated this binding before starting the turn. Check again when opening the directory.

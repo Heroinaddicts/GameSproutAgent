@@ -37,9 +37,13 @@ void SessionModule::EnsureMainSessions() {
     }
 }
 
-QString SessionModule::WorkingDirectory(const AgentSession& session, QString& error) const {
+QStringList SessionModule::WorkingDirectories(const QString& projectId, const QStringList& relativeDirectories, QString& error) const {
     error.clear();
-    const QString projectPath = ProjectPath(session.projectId);
+    if (relativeDirectories.isEmpty()) {
+        error = QStringLiteral("请至少指定一个职责目录");
+        return {};
+    }
+    const QString projectPath = ProjectPath(projectId);
     if (projectPath.isEmpty()) {
         error = QStringLiteral("未找到该会话的项目");
         return {};
@@ -49,36 +53,58 @@ QString SessionModule::WorkingDirectory(const AgentSession& session, QString& er
         error = QStringLiteral("项目工作区不存在或路径已变化：%1").arg(projectPath);
         return {};
     }
-    const auto path = ProjectFileAccess::resolve(root.resolved, session.relativeDirectory);
-    if (!path.isEmpty() && QFileInfo(path).isDir()) {
-        ProjectFileAccess::Directory bound(path);
-        if (ProjectFileAccess::within(root.resolved, bound.resolved)) return bound.resolved;
+    QStringList directories;
+    for (const auto& relative : relativeDirectories) {
+        const auto path = ProjectFileAccess::resolve(root.resolved, relative);
+        if (!path.isEmpty() && QFileInfo(path).isDir()) {
+            ProjectFileAccess::Directory bound(path);
+            if (ProjectFileAccess::within(root.resolved, bound.resolved)) {
+                directories.append(bound.resolved);
+                continue;
+            }
+        }
+        error = QStringLiteral("职责目录必须是项目内已存在的目录：%1").arg(relative);
+        return {};
     }
-    error = QStringLiteral("职责目录必须是项目内已存在的目录：%1").arg(session.relativeDirectory);
-    return {};
+    return directories;
 }
 
 bool SessionModule::SetAssignment(AgentSession& session, const QString& name, const QString& responsibility,
-                                  const QString& relativeDirectory, QString& error) const {
-    session.name = name.trimmed();
-    session.responsibility = responsibility.trimmed();
-    session.relativeDirectory = relativeDirectory.trimmed();
-    if (session.name.isEmpty() || session.responsibility.isEmpty()) {
+                                  const QStringList& relativeDirectories, QString& error) const {
+    const auto newName = name.trimmed();
+    const auto task = responsibility.trimmed();
+    if (newName.isEmpty() || task.isEmpty()) {
         error = QStringLiteral("请填写子会话名称与负责的任务");
         return false;
     }
-    if (NameInUse(session.projectId, session.name, session.id)) {
+    if (NameInUse(session.projectId, newName, session.id)) {
         error = QStringLiteral("该项目已有同名会话");
         return false;
     }
-    const auto cwd = WorkingDirectory(session, error);
-    if (cwd.isEmpty()) return false;
-    session.relativeDirectory = QDir(ProjectPath(session.projectId)).relativeFilePath(cwd);
+    QStringList input;
+    for (const auto& relative : relativeDirectories) input.append(relative.trimmed());
+    const auto directories = WorkingDirectories(session.projectId, input, error);
+    if (directories.isEmpty()) return false;
+    const QDir root(ProjectPath(session.projectId));
+    QStringList normalized;
+    for (const auto& directory : directories) {
+        const auto relative = root.relativeFilePath(directory);
+        if (!normalized.contains(relative)) normalized.append(relative);
+    }
+    session.name = newName;
+    session.responsibility = task;
+    session.relativeDirectories = normalized;
+    session.relativeDirectory = normalized.first();
     return true;
 }
 
 bool SessionModule::ConfigureChildSession(const QString& sessionId, const QString& name, const QString& responsibility,
                                          const QString& relativeDirectory, QString& error) {
+    return ConfigureChildSessionWithDirectories(sessionId, name, responsibility, {relativeDirectory}, error);
+}
+
+bool SessionModule::ConfigureChildSessionWithDirectories(const QString& sessionId, const QString& name, const QString& responsibility,
+                                                        const QStringList& relativeDirectories, QString& error) {
     auto session = sessions_.find(sessionId);
     if (session == sessions_.end() || session->parentSessionId.isEmpty()) {
         error = QStringLiteral("请选择一个项目子会话");
@@ -91,7 +117,7 @@ bool SessionModule::ConfigureChildSession(const QString& sessionId, const QStrin
     }
     const AgentSession previous = *session;
     AgentSession updated = previous;
-    if (!SetAssignment(updated, name, responsibility, relativeDirectory, error)) return false;
+    if (!SetAssignment(updated, name, responsibility, relativeDirectories, error)) return false;
     *session = updated;
     if (!Save(error)) {
         *session = previous;

@@ -26,7 +26,7 @@ bool allowed(const QJsonObject& args, const QStringList& names) {
 QString requestFieldsError(const QJsonObject& args, const QString& action) {
     QStringList names{"action","number","revision"};
     if (action == "create") names = {"action","peer","title","acceptance","task_id"};
-    else if (action == "deliver") names.append({"note","paths","path_base"});
+    else if (action == "deliver") names.append({"note","paths","path_base","root"});
     else if (action == "accept" || action == "return" || action == "sign" || action == "withdraw") names.append("note");
     else if (action != "ack")
         return QStringLiteral("未知 action。可用操作为 create、accept、deliver、return、sign、withdraw、ack。");
@@ -38,12 +38,21 @@ QString requestFieldsError(const QJsonObject& args, const QString& action) {
         .arg(action, extra.join(", "), names.join(", "));
 }
 
-bool attachmentPaths(const QJsonObject& args, const QString& directory, QStringList& paths, QString& error) {
+bool attachmentPaths(const QJsonObject& args, const QStringList& directories, QStringList& paths, QString& error) {
     const auto base = args.value("path_base");
     const bool useSession = base.isUndefined() || base == "session";
     if (!useSession && base != "project") {
         error = QStringLiteral("path_base 可选 session（默认，当前会话工作目录）或 project（项目根目录）。");
         return false;
+    }
+    QString directory = directories.value(0);
+    if (args.contains("root")) {
+        directory = args.value("root").toString();
+        if (!useSession || !directories.contains(directory)) {
+            error = QStringLiteral("root 仅用于 path_base=session，且必须是本会话已绑定的完整目录名。可选目录：%1")
+                .arg(directories.join(", "));
+            return false;
+        }
     }
     if (args.contains("paths") && !args["paths"].isArray()) {
         error = QStringLiteral("paths 需要相对文件路径组成的数组。");
@@ -68,7 +77,8 @@ QJsonObject sessionAssignment(const AgentSession& session) {
     return {{"id", session.id}, {"name", session.name},
             {"role", session.parentSessionId.isEmpty() ? "project_main" : "component"},
             {"parent_session_id", session.parentSessionId}, {"responsibility", session.responsibility},
-            {"relative_directory", session.relativeDirectory}};
+            {"relative_directory", session.relativeDirectory},
+            {"relative_directories", QJsonArray::fromStringList(session.relativeDirectories)}};
 }
 
 QJsonObject summary(const CollaborationRequest& r) {
@@ -149,8 +159,9 @@ QJsonArray CollaborationTools::Definitions() {
     const QJsonObject str{{"type","string"}}, positive{{"type","integer"},{"minimum",1}};
     return {
         schema("collaboration_inbox",
-               "List project sessions with their session role, responsibility and project-relative working directory. "
-               "Use peers to find the owner of a component. Also lists your incoming and outgoing requests. "
+               "List project sessions with their role, responsibility and ordered project-relative working directories. "
+               "The session and peers entries are the source of truth for configured responsibility and relative_directories. "
+               "Use them to answer questions about project assignments. Also lists your incoming and outgoing requests. "
                "Pass number to read acceptance criteria, delivery notes, snapshots and event revisions. "
                "offset paginates summaries or events in groups of 8. With number and delivery_version list the immutable "
                "delivered files; copy its exact project-relative path to read archived UTF-8 text (next_offset in bytes) or binary metadata. "
@@ -161,12 +172,13 @@ QJsonArray CollaborationTools::Definitions() {
                "Coordinate with a different named project session. To create a request supply peer (exact session name or id), "
                "title and acceptance. peer and task_id are create-only. For accept send action, number and current revision only. "
                "For subsequent actions use the latest number and revision from the inbox or preceding response. "
-               "Responder delivers with a note; paths default to the session directory (e.g. api.h inside Runtime). "
+               "Responder delivers with a note; paths default to the first session directory. For another assigned directory, "
+               "supply its exact relative_directories label in root and paths relative to that directory. "
                "Set path_base=project only when providing paths from the project root, e.g. Runtime/api.h. "
                "Requester can return for changes with a note, sign a delivery, or withdraw. ack confirms receipt only.",
                {{"action",QJsonObject{{"type","string"},{"enum",QJsonArray{"create","accept","deliver","return","sign","withdraw","ack"}}}},
                 {"number",positive},{"revision",positive},{"peer",str},{"title",str},{"acceptance",str},{"task_id",str},
-                {"note",str},{"paths",QJsonObject{{"type","array"},{"items",str}}},
+                {"note",str},{"root",str},{"paths",QJsonObject{{"type","array"},{"items",str}}},
                 {"path_base",QJsonObject{{"type","string"},{"enum",QJsonArray{"session","project"}}}}}, {"action"})
     };
 }
@@ -183,7 +195,10 @@ AgentSession CodexAdapterModule::ProductSession(const QString& sessionId) const 
 QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, bool includeInbox) const {
     const auto owner = ProductSession(ownerId);
     if (owner.id.isEmpty()) return {};
-    QJsonObject context{{"gamesprout_session", QJsonObject{{"kind", "application"}, {"value", json(sessionAssignment(owner))}}}};
+    auto assignment = sessionAssignment(owner);
+    const auto active = sessions_.constFind(ownerId);
+    if (active != sessions_.cend()) assignment["workspace_roots"] = QJsonArray::fromStringList(active->roots);
+    QJsonObject context{{"gamesprout_session", QJsonObject{{"kind", "application"}, {"value", json(assignment)}}}};
     if (!includeInbox) return context;
     QStringList refs;
     for (const auto& r : collaboration_->Requests(owner.projectId, owner.id)) {
@@ -270,7 +285,7 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
             done(ok,ok ? json({{"number",number},{"acknowledged_revision",revision}}) : error); return;
         }
         QStringList paths;
-        if (action == "deliver" && !attachmentPaths(a,owner.relativeDirectory,paths,error)) { done(false,error); return; }
+        if (action == "deliver" && !attachmentPaths(a,owner.relativeDirectories,paths,error)) { done(false,error); return; }
         ok = collaboration_->Apply(owner.projectId,owner.id,number,revision,action,a["note"].toString(),
                                    paths,operation,result,error);
     }
