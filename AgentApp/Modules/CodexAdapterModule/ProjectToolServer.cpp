@@ -1,5 +1,6 @@
 #include "ProjectToolServer.h"
 #include "CollaborationTools.h"
+#include "IIsolatedCommand.h"
 
 #include <QHostAddress>
 #include <QJsonDocument>
@@ -17,17 +18,23 @@ void reply(QHttpServerResponder& responder, const QJsonValue& id, const QJsonObj
 }
 }
 
-bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel) {
+bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel,
+                              std::function<bool(const QString&, const QString&)> toolAvailable) {
     for (const auto definition : definitions) {
         const auto spec = definition.toObject();
         tools_.append(QJsonObject{{"name", spec.value("name")}, {"description", spec.value("description")},
                                   {"inputSchema", spec.value("inputSchema")},
                                   {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "delegate_tasks" &&
-                                                                             spec.value("name") != "collaboration_request"},
+                                                                             spec.value("name") != "collaboration_request" &&
+                                                                             spec.value("name") != "run_isolated_command" &&
+                                                                             spec.value("name") != "ticket_create_file" &&
+                                                                             spec.value("name") != "ticket_apply_patch" &&
+                                                                             spec.value("name") != "ticket_build"},
                                                              {"openWorldHint", false}}}});
     }
     dispatch_ = std::move(dispatch);
     cancel_ = std::move(cancel);
+    toolAvailable_ = std::move(toolAvailable);
     auto config = http_.configuration();
     config.setMaximumBodySize(64 * 1024);
     http_.setConfiguration(config);
@@ -52,7 +59,7 @@ QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString
     Access access{token};
     for (const auto value : tools_) {
         const auto name = value.toObject().value("name").toString();
-        if (role != "main" && (name == "delegate_tasks" || CollaborationTools::IsTool(name))) continue;
+        if (role != "main" && (name == "delegate_tasks" || IIsolatedCommand::IsTool(name) || CollaborationTools::IsTool(name))) continue;
         access.tools.append(value);
     }
     tokens_.insert(sessionId, access);
@@ -96,7 +103,12 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
         reply(responder, id, {{"protocolVersion", "2025-06-18"}, {"capabilities", QJsonObject{{"tools", QJsonObject{}}}},
                               {"serverInfo", QJsonObject{{"name", "gamesprout_project"}, {"version", "1"}}}});
     } else if (method == "tools/list") {
-        reply(responder, id, {{"tools", credential->tools}});
+        QJsonArray available;
+        for (const auto value : credential->tools) {
+            if (toolAvailable_(session, value.toObject()["name"].toString()))
+                available.append(value);
+        }
+        reply(responder, id, {{"tools", available}});
     } else if (method == "ping") {
         reply(responder, id, {});
     } else if (method == "tools/call") {
@@ -107,7 +119,8 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
             responder.write(QJsonDocument(QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"error", error}}));
             return;
         }
-        if (std::none_of(credential->tools.begin(), credential->tools.end(), [&name](const QJsonValue& tool) {
+        if (!toolAvailable_(session,name) ||
+            std::none_of(credential->tools.begin(), credential->tools.end(), [&name](const QJsonValue& tool) {
                 return tool.toObject()["name"] == name;
             })) {
             const QJsonObject error{{"code", -32602}, {"message", "Tool unavailable for this agent"}};

@@ -3,8 +3,11 @@
 #include "AgentLauncherApi.h"
 #include "AgentApprovalMode.h"
 
+#include <QHash>
 #include <QStringList>
 #include <QVector>
+
+enum class CodexInputKind { User, Collaboration };
 
 struct CodexChatMessage {
     QString id;
@@ -16,7 +19,7 @@ struct CodexChatMessage {
 struct CodexChatEvent {
     // RestoredTurnResult carries a terminal status/error for one historical turn
     // immediately before the Snapshot for that same thread. It is not a live finish.
-    enum Kind { Snapshot, UserMessage, AssistantMessage, TurnStarted, TurnFinished, Failure, InterruptFailed, RestoredTurnResult, QueueCancelled };
+    enum Kind { Snapshot, UserMessage, AssistantMessage, TurnStarted, TurnFinished, Failure, InterruptFailed, RestoredTurnResult, QueueCancelled, DispatchAttempt };
     Kind kind;
     QString sessionId;
     QString threadId;
@@ -28,6 +31,7 @@ struct CodexChatEvent {
     QString lastTurnId;     // Snapshot: recent historical turn, even if it has no text items.
     QString lastTurnStatus; // Snapshot status, "failed" on a verified turn error, or "disconnected" on transport loss.
     QString lastTurnError;  // Snapshot: server error from the last turn.
+    QHash<QString, QString> collaborationReceipts; // Snapshot: exact host payload SHA-256 to native turn ID.
 };
 
 class ICodexAdapterModule : public AgentApp::IAgentModule {
@@ -36,7 +40,8 @@ public:
     virtual void SetListener(Listener listener) = 0;
     // The product validates all configured roots before opening and before each turn. The first is the shell cwd.
     virtual void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) = 0;
-    virtual void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots) = 0;
+    virtual void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
+                      CodexInputKind kind = CodexInputKind::User) = 0;
     void Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) {
         Open(sessionId, QStringList{cwd}, threadId, mode);
     }

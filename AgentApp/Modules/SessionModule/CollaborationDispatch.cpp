@@ -5,7 +5,9 @@
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QTimer>
+#include <QUuid>
 #include <algorithm>
 
 namespace {
@@ -41,18 +43,38 @@ QList<qint64> ticketNumbers(const QString& name, bool multiple) {
 qint64 ticketArgument(const QString& name) {
     return ticketNumbers(name, false).value(0);
 }
+
+struct Dependencies {
+    qint64 latest = 0;
+    qint64 readyMs = 0;
+    QStringList pending;
+};
+
+// A returned parent has a new execution revision; earlier signed dependencies
+// must not wake that revision or cause another turn after restart.
+Dependencies dependenciesSince(const QList<CollaborationRequest>& inbox, qint64 parent, int revision, qint64 cursor) {
+    Dependencies result;
+    for (const auto& dependency : inbox) {
+        if (dependency.parentNumber != parent || dependency.parentRevision != revision || dependency.number <= cursor) continue;
+        result.latest = std::max(result.latest, dependency.number);
+        if (dependency.status != "signed" && dependency.status != "withdrawn") {
+            result.pending << QStringLiteral("#%1").arg(dependency.number);
+        } else {
+            result.readyMs = std::max(result.readyMs, dependency.history.last().createdMs);
+        }
+    }
+    return result;
+}
 }
 
 SessionModule::GuardianGrant SessionModule::EligibleGuardianGrant(qint64 number) const {
     if (number <= 0) return {};
-    for (const auto& project : projects_->Projects()) {
-        const auto main = MainSessionId(project.id);
-        for (const auto& r : collaboration_->Requests(project.id, main)) {
-            if (r.number != number || r.requesterId != main) continue;
-            const auto owner = sessions_.value(r.responderId);
-            if (owner.projectId == project.id && owner.parentSessionId == main && owner.approvalMode == AgentApprovalMode::Ask &&
+    for (const auto& owner : sessions_) {
+        if (owner.approvalMode != AgentApprovalMode::Ask) continue;
+        for (const auto& r : collaboration_->Requests(owner.projectId, owner.id)) {
+            if (r.number == number && r.responderId == owner.id && sessions_.value(r.requesterId).projectId == owner.projectId &&
                 (r.status == "open" || r.status == "accepted" || r.status == "returned" || r.status == "delivered"))
-                return {number, project.id, owner.id};
+                return {number, owner.projectId, owner.id};
         }
     }
     return {};
@@ -101,9 +123,22 @@ void SessionModule::ReadContinuation(qint64 number) {
         const auto session = sessions_.value(job->owner);
         for (const auto& r : collaboration_->Requests(session.projectId, session.id)) {
             if (r.number != number || r.revision != job->work.revision || r.responderId != session.id ||
-                session.parentSessionId != MainSessionId(session.projectId) || r.requesterId != session.parentSessionId ||
+                sessions_.value(r.requesterId).projectId != session.projectId ||
                 (r.status != "accepted" && r.status != "returned")) continue;
-            if (job->work.phase == "queued" && job->work.turnId.isEmpty()) {
+            const auto missing = QStringLiteral("no rollout found for thread id ");
+            if (job->work.phase == "blocked" && job->work.turnId.isEmpty() && job->resumedFrom.isEmpty() &&
+                provisionalThreads_.contains(session.id) && !lastDispatchTurn_.contains(session.id) &&
+                !unfinishedOwners_.contains(session.id) && job->work.detail.startsWith(missing)) {
+                const auto previous = job->work.detail.mid(missing.size());
+                if (QUuid(previous).isNull() || QUuid(session.threadId).isNull() ||
+                    QUuid(previous) == QUuid(session.threadId)) break;
+                // An old journal records a missing thread A, but the unconfirmed composer
+                // belongs to a newer thread B. Verify B itself before considering a retry.
+                const auto positions = execution_ ? execution_->Work(session.projectId) : QList<ProjectExecutionWork>{};
+                if (std::any_of(positions.cbegin(),positions.cend(),[&](const auto& slot){ return slot.actor == session.id; })) break;
+                replacementChecks_.insert(number,session.threadId);
+                job->work.phase = "starting";
+            } else if (job->work.phase == "queued" && job->work.turnId.isEmpty()) {
                 // The durable intent changes to starting *before* submitting a turn.
                 if (!job->resumedFrom.isEmpty()) return; // The preceding resume is already queued.
                 job->resumedFrom = QStringLiteral("queued");
@@ -138,7 +173,7 @@ bool SessionModule::IsGuardianDispatch(const Dispatch& job) const {
         job.work.kind != "execute" || sessions_.value(job.owner).approvalMode != AgentApprovalMode::Ask) return false;
     for (const auto& r : collaboration_->Requests(guardianGrant_.project, guardianGrant_.originalOwner)) {
         if (r.number == guardianGrant_.number)
-            return r.responderId == guardianGrant_.originalOwner && r.requesterId == MainSessionId(guardianGrant_.project) &&
+            return r.responderId == guardianGrant_.originalOwner && sessions_.value(r.requesterId).projectId == guardianGrant_.project &&
                    r.revision == job.work.revision && (r.status == "accepted" || r.status == "returned");
     }
     return false;
@@ -205,6 +240,7 @@ bool SessionModule::LoadDispatches(QString& error) {
             return false;
         }
         lastDispatchTurn_.insert(owner, identity);
+        lastDispatchEventId_.insert(owner, row["eventId"].toString());
         // Earlier clients saved the turn identity without its terminal flag.
         // A serial project checks that turn's actual snapshot before starting new work.
         if (row["unfinished"].toBool(true)) unfinishedOwners_.insert(owner);
@@ -217,8 +253,11 @@ bool SessionModule::LoadDispatches(QString& error) {
         job.owner = row["owner"].toString();
         job.title = row["title"].toString();
         job.promptHash = row["promptHash"].toString();
+        job.hostEvent = row["hostEvent"].toBool();
+        job.eventId = row["eventId"].toString();
         job.deliveryVersion = row["deliveryVersion"].toInt();
         job.readyMs = row["readyMs"].toInteger();
+        job.resumedThroughDependency = row["resumedThroughDependency"].toInteger();
         job.receiptOnly = row["receiptOnly"].toBool();
         if (row["awaitingAdmission"].toBool() && job.work.phase == "starting" && job.work.turnId.isEmpty()) {
             job.work.phase = "queued";
@@ -232,16 +271,20 @@ bool SessionModule::LoadDispatches(QString& error) {
             job.continuedTurns.append(job.resumedFrom); // Previous journals stored only the latest source.
         job.userStoppedTurn = row["userStoppedTurn"].toString();
         job.closingTurn = row["closingTurn"].toString();
-        if (job.work.number <= 0 || job.work.revision < 1 || !sessions_.contains(job.owner) ||
+        if (job.work.number <= 0 || job.work.revision < 1 || !sessions_.contains(job.owner) || job.resumedThroughDependency < 0 ||
+            (job.work.phase == "waiting" && (job.work.kind != "execute" || !job.work.turnId.isEmpty())) ||
             dispatches_.contains(job.work.number) || (job.work.kind != "execute" && job.work.kind != "review") ||
-            !QStringList{"starting","running","blocked","queued"}.contains(job.work.phase)) {
+            !QStringList{"starting","running","blocked","queued","waiting"}.contains(job.work.phase)) {
             error = QStringLiteral("协作派发索引含无效记录");
             return false;
         }
         dispatches_.insert(job.work.number, job);
+        if (!job.work.turnId.isEmpty() && lastDispatchTurn_.value(job.owner).turnId == job.work.turnId)
+            lastDispatchEventId_.insert(job.owner, job.eventId);
         // Older journals already persisted running turn IDs on the active job.
         if (!index.contains("turns") && job.work.phase == "running" && !job.work.turnId.isEmpty()) {
             lastDispatchTurn_.insert(job.owner, job.work);
+            lastDispatchEventId_.insert(job.owner, job.eventId);
             unfinishedOwners_.insert(job.owner);
         }
     }
@@ -253,8 +296,9 @@ bool SessionModule::SaveDispatches() {
     for (const auto& job : dispatches_) {
         const auto& w = job.work;
         jobs.append(QJsonObject{{"number",w.number},{"revision",w.revision},{"kind",w.kind},{"phase",w.phase},
-            {"turn",w.turnId},{"detail",w.detail},{"owner",job.owner},{"title",job.title},{"promptHash",job.promptHash},
+            {"turn",w.turnId},{"detail",w.detail},{"owner",job.owner},{"title",job.title},{"promptHash",job.promptHash},{"hostEvent",job.hostEvent},{"eventId",job.eventId},
             {"deliveryVersion",job.deliveryVersion},{"readyMs",job.readyMs},{"receiptOnly",job.receiptOnly},
+            {"resumedThroughDependency",job.resumedThroughDependency},
             {"guardianApplied",job.guardianApplied},{"guardianRecoveryUsed",job.guardianRecoveryUsed},{"resumedFrom",job.resumedFrom},
             {"continuedTurns",QJsonArray::fromStringList(job.continuedTurns)},{"userStoppedTurn",job.userStoppedTurn},
             {"closingTurn", job.closingTurn},{"awaitingAdmission",job.awaitingAdmission}});
@@ -263,7 +307,7 @@ bool SessionModule::SaveDispatches() {
     QJsonArray turns;
     for (auto it = lastDispatchTurn_.cbegin(); it != lastDispatchTurn_.cend(); ++it) {
         const auto& w = it.value();
-        turns.append(QJsonObject{{"owner",it.key()},{"turn",w.turnId},{"kind",w.kind},{"unfinished",unfinishedOwners_.contains(it.key())},
+        turns.append(QJsonObject{{"owner",it.key()},{"turn",w.turnId},{"kind",w.kind},{"eventId",lastDispatchEventId_.value(it.key())},{"unfinished",unfinishedOwners_.contains(it.key())},
                                  {"number",w.number},{"revision",w.revision}});
     }
     if (AgentApp::StateFile::Save(dispatchPath_, {{"version",1},{"jobs",jobs},{"turns",turns}}, error)) return true;
@@ -273,43 +317,32 @@ bool SessionModule::SaveDispatches() {
     return false;
 }
 
-QString SessionModule::DispatchMarker(const Dispatch& job) {
-    const QString operation = job.work.kind == "review" ? QStringLiteral("验收 R%1").arg(job.deliveryVersion)
-                                                        : QStringLiteral("执行");
-    return QStringLiteral("【项目协作 #%1 · %2 · 修订 %3】%4")
-        .arg(job.work.number).arg(operation).arg(job.work.revision)
-        .arg(!job.resumedFrom.isEmpty() ? QStringLiteral("（接续）") :
-             job.receiptOnly ? QStringLiteral("（核对回执）") : QString{});
+QString SessionModule::DispatchEnvelope(const Dispatch& job) const {
+    const auto& w = job.work;
+    const auto requests = collaboration_->Requests(sessions_.value(job.owner).projectId, job.owner);
+    QJsonArray dependencies;
+    QJsonObject event;
+    for (const auto& request : requests) {
+        if (job.resumedThroughDependency && request.parentNumber == w.number &&
+            request.parentRevision == w.revision && request.requesterId == job.owner)
+            dependencies.append(QJsonObject{{"number",request.number},{"status",request.status},{"delivery_version",request.deliveryVersion}});
+        if (request.number == w.number && request.revision == w.revision)
+            event = {{"version",1},{"event_id",job.eventId},{"number",w.number},{"revision",w.revision},{"kind",w.kind},
+                     {"project",request.projectId},{"requester",request.requesterId},{"responder",request.responderId},
+                     {"delivery_version",job.deliveryVersion}};
+    }
+    if (event.isEmpty()) return {};
+    if (!dependencies.isEmpty()) event.insert("dependencies",dependencies);
+    if (!job.resumedFrom.isEmpty()) event.insert("resumed_from",job.resumedFrom);
+    if (job.receiptOnly) event.insert("reconcile",true);
+    return QString::fromUtf8(QJsonDocument(event).toJson(QJsonDocument::Compact));
 }
 
-QString SessionModule::DispatchPrompt(const Dispatch& job) {
-    const bool review = job.work.kind == "review";
-    QString prompt = DispatchMarker(job) + QStringLiteral("\n这是桌面端从本项目主会话派发的协作回合。请先用 collaboration_inbox(number=%1) "
-        "核对身份、最新状态、验收条件和历史。只处理本单，在配置的职责目录和审批权限内操作，保留已有未提交修改。\n")
-        .arg(job.work.number);
-    if (!job.resumedFrom.isEmpty())
-        prompt += QStringLiteral("正在接续上一轮工作，原调度位置为 %1。先核对上一轮的命令、已有文件差异和验证记录，"
-            "在已有成果上直接完成仍缺少的实现、测试与交付。保留已有修改；运行过的有副作用操作不得盲目重做。\n").arg(job.resumedFrom);
-    else if (job.guardianRecoveryUsed)
-        prompt += QStringLiteral("原回合已停止。本次是该工单的一次接续。先检查原回合的命令、实际输出、现有文件差异及未结束进程；"
-            "复用已有结果，只完成仍缺少的测试和交付。若原命令明确被拒绝，请报告阻塞，不要重复该命令。\n");
-    else if (job.receiptOnly)
-        prompt += QStringLiteral("上轮已结束但工单尚无回执。先检查上轮实际成果与验证记录，避免重复修改；若确有阻塞，说明原因。\n");
-    if (review)
-        prompt += QStringLiteral("你是项目主会话，负责验收对方交付的 R%1。用 collaboration_inbox 的 delivery_version "
-            "读取版本清单和快照，核查实际修改、构建或测试证据；有必要时自行运行验证。结合已有相关工单协调联调，避免重复建单。"
-            "符合本单验收条件时调用 collaboration_request(action=sign, number=%2, revision=最新修订号)；"
-            "存在已确认的具体缺陷时用 return 和可操作的 note 退回。不要以文字代替验收回执，不要在没有证据时签收。")
-            .arg(job.deliveryVersion).arg(job.work.number);
-    else
-        prompt += QStringLiteral("本单已由宿主接单。请立即在本会话执行属于本职责的具体工作并验证结果；修改前检查现有改动。"
-            "有明确实现目标时，定位直接相关文件、接口契约和验证入口后即做第一处最小改动并验证。后续每次读取都应解决一个会影响实现或验证的具体问题。"
-            "已指派给其他会话的部分使用现有工单对接，避免重复全仓扫描。"
-            "其他职责会话负责的部分请引用已有工单及其状态，由项目主会话联调，不得替其他会话写入或编造验证。"
-            "实际完成后调用 collaboration_request(action=deliver, number=%1, revision=最新修订号, note=实际改动/证据/遗留项)。"
-            "有文件改动时给出 paths 并用 path_base=project 提交准确的项目相对路径。收到工具成功回执后再结束。"
-            "若无法取得权限或执行失败，留下实际错误，不要把未完成工作标作交付。").arg(job.work.number);
-    return prompt;
+QString SessionModule::PendingCollaborationReceipt(const QString& owner) const {
+    for (const auto& job : dispatches_)
+        if (job.owner == owner && job.hostEvent && job.work.phase == "starting" &&
+            job.work.turnId.isEmpty() && !job.awaitingAdmission) return job.promptHash;
+    return {};
 }
 
 void SessionModule::ScheduleDispatch() {
@@ -336,51 +369,80 @@ void SessionModule::PumpDispatch() {
     QSet<qint64> live;
     QSet<QString> changed;
     QHash<QString, QString> withdrawnTurns;
-    for (const auto& project : projects_->Projects()) {
-        const auto main = MainSessionId(project.id);
-        for (auto request : collaboration_->Requests(project.id, main)) {
-            if (request.requesterId != main || sessions_.value(request.responderId).parentSessionId != main) continue;
-            if (request.number == guardianGrant_.number && project.id == guardianGrant_.project && request.responderId == guardianGrant_.originalOwner &&
-                (request.status == "signed" || request.status == "withdrawn")) {
-                guardianGrant_ = {};
-                recoveringAskTurn_.clear();
-                QString error;
-                if (!Save(error)) qWarning().noquote() << "Cannot clear finished review grant:" << error;
-            }
-            if (request.status == "withdrawn") {
-                const auto prior = dispatches_.constFind(request.number);
-                if (prior != dispatches_.cend() && prior->work.phase == "running")
-                    withdrawnTurns.insert(prior->owner, prior->work.turnId);
-                if (prior != dispatches_.cend() && prior->work.phase == "starting" && submitting_.value(prior->owner) == request.number) {
-                    const auto owner = prior->owner;
-                    if (!execution_ || !execution_->CancelQueued(owner)) stopPendingTurns_.insert(owner);
-                }
-                continue;
-            }
-            if (request.status == "signed") continue;
-            live.insert(request.number);
-            auto existing = dispatches_.find(request.number);
-            if (existing != dispatches_.end() && existing->work.revision == request.revision) continue;
-
-            QString error;
-            if (request.status == "open") {
-                CollaborationRequest accepted;
-                const auto operation = QStringLiteral("scheduler:accept:%1:%2").arg(request.number).arg(request.revision);
-                if (collaboration_->Apply(project.id, request.responderId, request.number, request.revision, "accept",
-                                          {}, {}, operation, accepted, error)) request = accepted;
-            }
-            const bool review = request.status == "delivered";
-            Dispatch job;
-            job.owner = review ? main : request.responderId;
-            job.title = request.title;
-            job.work = {request.number, request.revision, review ? "review" : "execute", "queued", {}, request.title};
-            job.readyMs = request.history.last().createdMs;
-            job.deliveryVersion = request.deliveryVersion;
-            if (!error.isEmpty()) Block(job, error);
-            if (existing != dispatches_.end()) changed.insert(existing->owner);
-            dispatches_.insert(request.number, job);
-            changed.insert(job.owner);
+    // Participant-scoped queries keep peer tickets private. The scheduler reads
+    // each ticket once on the sender's side, in creation order (parent first).
+    QMap<qint64, CollaborationRequest> requests;
+    for (const auto& requester : sessions_) {
+        for (const auto& request : collaboration_->Requests(requester.projectId, requester.id)) {
+            if (request.requesterId == requester.id && sessions_.value(request.responderId).projectId == requester.projectId)
+                requests.insert(request.number, request);
         }
+    }
+    QSet<qint64> withdrawn;
+    for (auto request : std::as_const(requests)) {
+        if (request.status != "signed" && request.status != "withdrawn" && withdrawn.contains(request.parentNumber)) {
+            CollaborationRequest cancelled;
+            QString error;
+            const auto operation = QStringLiteral("scheduler:withdraw:%1:%2:%3")
+                                       .arg(request.parentNumber).arg(request.number).arg(request.revision);
+            const auto note = QStringLiteral("上游工单 #%1 已撤回").arg(request.parentNumber);
+            if (collaboration_->Apply(request.projectId, request.requesterId, request.number, request.revision,
+                                      "withdraw", note, {}, operation, cancelled, error)) {
+                request = cancelled;
+            } else {
+                // The durable parent's withdrawal wins even if recording the child's
+                // event failed. Stop work and retry persistence on the next scan.
+                request.status = "withdrawn";
+                qWarning().noquote() << "Cannot record dependent ticket withdrawal:" << request.number << error;
+            }
+        }
+        if (request.number == guardianGrant_.number && request.projectId == guardianGrant_.project && request.responderId == guardianGrant_.originalOwner &&
+            (request.status == "signed" || request.status == "withdrawn")) {
+            guardianGrant_ = {};
+            recoveringAskTurn_.clear();
+            QString error;
+            if (!Save(error)) qWarning().noquote() << "Cannot clear finished review grant:" << error;
+        }
+        if (request.status == "withdrawn") {
+            withdrawn.insert(request.number);
+            const auto prior = dispatches_.constFind(request.number);
+            if (prior != dispatches_.cend()) {
+                // Retain submitted turns until their terminal receipt. On restart the
+                // original thread is resumed and interrupted before it can do more work.
+                if (prior->work.phase == "running") {
+                    live.insert(request.number);
+                    withdrawnTurns.insert(prior->owner, prior->work.turnId);
+                } else if (prior->work.phase == "starting") {
+                    if (!prior->awaitingAdmission) live.insert(request.number);
+                    if (submitting_.value(prior->owner) == request.number &&
+                        (!execution_ || !execution_->CancelQueued(prior->owner))) stopPendingTurns_.insert(prior->owner);
+                }
+            }
+            continue;
+        }
+        if (request.status == "signed") continue;
+        live.insert(request.number);
+        auto existing = dispatches_.find(request.number);
+        if (existing != dispatches_.end() && existing->work.revision == request.revision) continue;
+
+        QString error;
+        if (request.status == "open") {
+            CollaborationRequest accepted;
+            const auto operation = QStringLiteral("scheduler:accept:%1:%2").arg(request.number).arg(request.revision);
+            if (collaboration_->Apply(request.projectId, request.responderId, request.number, request.revision, "accept",
+                                      {}, {}, operation, accepted, error)) request = accepted;
+        }
+        const bool review = request.status == "delivered";
+        Dispatch job;
+        job.owner = review ? request.requesterId : request.responderId;
+        job.title = request.title;
+        job.work = {request.number, request.revision, review ? "review" : "execute", "queued", {}, request.title};
+        job.readyMs = request.history.last().createdMs;
+        job.deliveryVersion = request.deliveryVersion;
+        if (!error.isEmpty()) Block(job, error);
+        if (existing != dispatches_.end()) changed.insert(existing->owner);
+        dispatches_.insert(request.number, job);
+        changed.insert(job.owner);
     }
     for (auto it = dispatches_.begin(); it != dispatches_.end();) {
         if (live.contains(it.key())) { ++it; continue; }
@@ -393,9 +455,33 @@ void SessionModule::PumpDispatch() {
     }
     for (auto it = withdrawnTurns.cbegin(); it != withdrawnTurns.cend(); ++it) {
         const auto state = states_.constFind(it.key());
-        if (state == states_.cend() || state->turnId != it.value() || !state->chat.canInterrupt) continue;
+        if (state == states_.cend() || state->turnId != it.value() || !state->chat.canInterrupt || reconnectPending_.contains(it.key())) continue;
         QString error;
         if (!InterruptTurn(it.key(), error, false)) qWarning().noquote() << error;
+    }
+    for (auto& job : dispatches_) {
+        if (job.work.phase != "waiting") continue;
+        const auto& owner = sessions_.value(job.owner);
+        const auto dependencies = dependenciesSince(collaboration_->Requests(owner.projectId, owner.id),
+            job.work.number, job.work.revision, job.resumedThroughDependency);
+        if (!dependencies.pending.isEmpty()) {
+            const auto detail = QStringLiteral("等待依赖工单 %1").arg(dependencies.pending.join(", "));
+            if (detail != job.work.detail) {
+                job.work.detail = detail;
+                changed.insert(job.owner);
+            }
+            continue;
+        }
+        if (!dependencies.latest) {
+            Block(job, QStringLiteral("无法核对依赖工单记录"));
+        } else {
+            job.resumedThroughDependency = dependencies.latest;
+            job.readyMs = dependencies.readyMs;
+            job.work.phase = "queued";
+            job.work.detail = QStringLiteral("依赖工单已结束，继续原单");
+            job.receiptOnly = false;
+        }
+        changed.insert(job.owner);
     }
     if (!changed.isEmpty()) {
         const bool saved = SaveDispatches();
@@ -407,7 +493,7 @@ void SessionModule::PumpDispatch() {
     // the time its current revision became eligible, including a returned delivery.
     QMap<QString, qint64> heads;
     for (const auto& job : dispatches_) {
-        if (job.work.phase == "blocked") continue;
+        if (job.work.phase == "blocked" || job.work.phase == "waiting") continue;
         const auto prior = dispatches_.constFind(heads.value(job.owner));
         const bool active = job.work.phase != "queued";
         if (prior == dispatches_.cend() || (active && prior->work.phase == "queued") ||
@@ -415,7 +501,7 @@ void SessionModule::PumpDispatch() {
             heads.insert(job.owner, job.work.number);
     }
     QList<qint64> ready;
-    QSet<QString> occupied, serialProjects, readyProjects;
+    QSet<QString> occupied, serialProjects, readyProjects, restoringProjects;
     for (const auto& project : projects_->Projects())
         if (projects_->CollaborationMode(project.id) == ProjectCollaborationMode::Serial) serialProjects.insert(project.id);
     for (auto it = heads.cbegin(); it != heads.cend() && dispatchStorageError_.isEmpty(); ++it) {
@@ -425,7 +511,12 @@ void SessionModule::PumpDispatch() {
             readyProjects.insert(sessions_.value(it.key()).projectId);
         }
         else {
-            occupied.insert(sessions_.value(it.key()).projectId);
+            const auto project = sessions_.value(it.key()).projectId;
+            const auto& job = dispatches_[number];
+            if (!states_[it.key()].opened && ((!job.closingTurn.isEmpty() && job.closingTurn == job.work.turnId) ||
+                                            MatchesContinuation(job)))
+                restoringProjects.insert(project);
+            occupied.insert(project);
             AdvanceQueue(it.key(), number); // Reconcile all outstanding turns, even after switching to serial.
         }
     }
@@ -457,7 +548,10 @@ void SessionModule::PumpDispatch() {
         const auto owner = dispatches_[number].owner;
         const auto project = sessions_.value(owner).projectId;
         // The native transport admits manual, automatic and child turns through the same project FIFO.
-        if (!adapter_->UsesProjectExecution() && serialProjects.contains(project) && occupied.contains(project)) continue;
+        // A terminal snapshot can requeue the previously admitted order. Give it a
+        // chance to reclaim its position before staging a newer order in the native FIFO.
+        if (serialProjects.contains(project) && (restoringProjects.contains(project) ||
+            (!adapter_->UsesProjectExecution() && occupied.contains(project)))) continue;
         if (AdvanceQueue(owner, number)) occupied.insert(project);
     }
 }
@@ -488,7 +582,11 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
     job.work.turnId.clear();
     job.guardianApplied = IsGuardianDispatch(job);
     job.work.detail = ActiveDispatchDetail(job);
-    const auto prompt = DispatchPrompt(job);
+    // A receipt follow-up can have the same ticket, revision, and semantics as a prior
+    // turn. Bind this specific send to its native rollout before crossing the RPC boundary.
+    job.eventId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto prompt = DispatchEnvelope(job);
+    job.hostEvent = true;
     job.promptHash = hashPrompt(prompt);
     if (!SaveDispatches()) { Notify(owner); return false; }
     submitting_[owner] = number;
@@ -548,6 +646,18 @@ void SessionModule::FinishDispatch(Dispatch& job, const QString& status, const Q
     job.closingTurn.clear();
     const bool requested = (status == "completed" || status == "interrupted" || status == "failed") &&
                            MatchesContinuation(job) && !turn.isEmpty() && turn == continuations_.value(job.work.number).turn;
+    if (job.work.kind == "execute" && (closedWithApp || requested || (status == "completed" && turn != job.userStoppedTurn))) {
+        const auto owner = sessions_.value(job.owner);
+        const auto dependencies = dependenciesSince(collaboration_->Requests(owner.projectId, owner.id),
+                                                   job.work.number, job.work.revision, job.resumedThroughDependency);
+        if (dependencies.latest) {
+            if (requested) continuations_.remove(job.work.number);
+            job.work.turnId.clear();
+            job.work.phase = "waiting";
+            job.work.detail = QStringLiteral("等待依赖工单");
+            return;
+        }
+    }
     if (closedWithApp || requested) {
         job.resumedFrom = job.work.turnId;
         job.continuedTurns.append(job.work.turnId);
@@ -581,7 +691,7 @@ void SessionModule::FinishDispatch(Dispatch& job, const QString& status, const Q
     }
 }
 
-void SessionModule::DispatchEvent(const CodexChatEvent& event) {
+void SessionModule::DispatchEvent(const CodexChatEvent& event, bool clearedProvisionalThread) {
     if (!dispatchContext_ || !dispatchStorageError_.isEmpty()) return;
     if (event.kind == CodexChatEvent::AssistantMessage || event.kind == CodexChatEvent::UserMessage) return;
     const auto& owner = event.sessionId;
@@ -590,6 +700,12 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event) {
     if (event.kind == CodexChatEvent::Snapshot) {
         reconnectPending_.remove(owner);
         nextReconnectDelay_.remove(owner);
+    }
+    if (event.kind == CodexChatEvent::InterruptFailed && event.turnId == lastDispatchTurn_.value(owner).turnId) {
+        const auto number = lastDispatchTurn_.value(owner).number;
+        for (const auto& r : collaboration_->Requests(sessions_.value(owner).projectId, owner)) {
+            if (r.number == number && r.status == "withdrawn") RetryDispatchConnection(owner);
+        }
     }
     if (event.kind == CodexChatEvent::TurnStarted && stopPendingTurns_.remove(owner)) {
         QString error;
@@ -622,13 +738,26 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event) {
         auto& w = job.work;
         if (job.owner != owner || w.phase == "blocked") continue;
         if (event.kind == CodexChatEvent::Snapshot && (w.phase == "starting" || w.phase == "running")) {
-            // thread/resume gives the authoritative user items. In the short interval
-            // before turn/started was journaled, recover the turn from our own envelope.
+            // If turn/started was lost, reconcile the exact submitted input with native history.
+            if (replacementChecks_.remove(w.number)) {
+                Block(job, QStringLiteral("替代线程已有原生历史，保留原单等待核对"));
+                changed = true;
+                continue;
+            }
             if (w.turnId.isEmpty()) {
-                const auto expected = job.promptHash.isEmpty() ? hashPrompt(DispatchPrompt(job)) : job.promptHash;
-                for (const auto& item : event.history) {
-                    if (item.role == "user" && item.id.contains('/') && hashPrompt(item.text) == expected)
-                        w.turnId = item.id.section('/', 0, 0);
+                if (job.hostEvent) {
+                    w.turnId = event.collaborationReceipts.value(job.promptHash);
+                } else if (!job.promptHash.isEmpty()) {
+                    // A pre-event journal records the hash of its original user-message envelope.
+                    for (const auto& item : event.history) {
+                        if (item.role != "user" || !item.id.contains('/') || hashPrompt(item.text) != job.promptHash) continue;
+                        const auto candidate = item.id.section('/', 0, 0);
+                        if (!w.turnId.isEmpty() && w.turnId != candidate) {
+                            w.turnId.clear(); // Old text-only envelopes cannot identify one of two distinct turns.
+                            break;
+                        }
+                        w.turnId = candidate;
+                    }
                 }
                 if (IsGuardianDispatch(job) && !job.guardianApplied && !job.guardianRecoveryUsed)
                     recoveringAskTurn_ = w.turnId;
@@ -642,6 +771,7 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event) {
                 w.phase = "running";
                 w.detail = ActiveDispatchDetail(job);
                 lastDispatchTurn_.insert(owner, w);
+                lastDispatchEventId_.insert(owner, job.eventId);
                 unfinishedOwners_.insert(owner);
             } else if (w.turnId == event.lastTurnId) {
                 FinishDispatch(job, event.lastTurnStatus, event.lastTurnError);
@@ -660,6 +790,7 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event) {
             w.phase = "running";
             if (!w.turnId.isEmpty()) {
                 lastDispatchTurn_.insert(owner, w);
+                lastDispatchEventId_.insert(owner, job.eventId);
                 unfinishedOwners_.insert(owner);
             }
             changed = true;
@@ -670,8 +801,19 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event) {
             FinishDispatch(job, event.text, {});
             changed = true;
         } else if (event.kind == CodexChatEvent::Failure &&
-                   (opening == w.number || pending == w.number || (!w.turnId.isEmpty() && w.turnId == event.turnId))) {
-            if (event.needsReopen && (event.lastTurnStatus == "disconnected" || nextReconnectDelay_.contains(owner))) {
+                   (opening == w.number || pending == w.number || replacementChecks_.contains(w.number) ||
+                    (!w.turnId.isEmpty() && w.turnId == event.turnId))) {
+            if (replacementChecks_.remove(w.number) && clearedProvisionalThread) {
+                w.phase = "queued";
+                w.detail = job.title;
+                job.receiptOnly = true;
+                job.resumedFrom = "queued";
+                states_[owner].chat.error.clear();
+            } else if (clearedProvisionalThread && opening == w.number && w.phase == "queued" && w.turnId.isEmpty()) {
+                // Only a never-submitted dispatch may open a fresh thread for the same ticket.
+                // LoadDispatches already reconciled the durable pre-admission marker on restart.
+                states_[owner].chat.error.clear();
+            } else if (event.needsReopen && (event.lastTurnStatus == "disconnected" || nextReconnectDelay_.contains(owner))) {
                 // Only unsubmitted work may return to the queue. Otherwise resume the same thread
                 // and match the original turn or input, including the interval before turn/started.
                 if (job.awaitingAdmission) {

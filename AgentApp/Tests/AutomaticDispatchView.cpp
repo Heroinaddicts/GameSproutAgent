@@ -70,9 +70,11 @@ class AutomaticDispatchView final : public AgentApp::IAgentView {
         const auto turns = transport_->Turns(actor);
         require(turns.size() == expectedCount, "Unexpected turn/start count for " + actor);
         const auto turn = turns.last().toObject();
-        const auto marker = QStringLiteral("【项目协作 #%1 · %2 · 修订 ").arg(number).arg(phase);
-        require(turn["prompt"].toString().startsWith(marker) && !turn.contains("answer"),
-                "Wrong dispatch identity: " + turn["prompt"].toString().section('\n', 0, 0));
+        const auto event = turn["event"].toObject();
+        const bool review = phase.startsWith(QStringLiteral("验收 R"));
+        require(event["number"].toInt() == number && event["kind"] == (review ? "review" : "execute") &&
+                (!review || event["delivery_version"].toInt() == phase.section('R',1).toInt()) &&
+                !turn.contains("prompt") && !turn.contains("answer"), "Wrong host collaboration event");
         const auto roots = turn["roots"].toArray();
         const auto directory = actor == owner_ ? "GFoundation" : "project";
         require(!roots.isEmpty() && QDir(roots.first().toString()).dirName() == directory,
@@ -163,7 +165,7 @@ class AutomaticDispatchView final : public AgentApp::IAgentView {
             require(progress && progress->text().contains(QStringLiteral("自动协作")), "Missing automatic collaboration label");
             for (const auto* name : {"acceptRequest", "deliverRequest", "signRequest"}) {
                 const auto* button = window_->findChild<QPushButton*>(name);
-                require(button && button->isHidden(), "Manual action appeared in automatic collaboration");
+                require(!button || button->isHidden(), "Manual action appeared in automatic collaboration");
             }
             require(sessions_->SelectSession("p", main_, error), error);
             require(transport_->Turns(main_).size() == 1, "Coordinator was started twice");
@@ -235,7 +237,7 @@ class AutomaticDispatchView final : public AgentApp::IAgentView {
             ++step_;
         } else if (step_ == 2 && starts.size() >= 4) {
             checkTurn(owner_, 4, 3, QStringLiteral("执行"));
-            require(starts.last().toObject()["prompt"].toString().section('\n',0,0).contains(QStringLiteral("核对回执")),
+            require(starts.last().toObject()["event"].toObject()["reconcile"].toBool(),
                     "Repeated implementation instead of checking for a missing receipt");
             transport_->Complete(owner_, "No evidence to deliver");
             ++step_;

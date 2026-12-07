@@ -1,9 +1,12 @@
 #include "CollaborationTools.h"
+#include "IDispatchWorkspace.h"
 #include "CodexAdapterModule.h"
+#include "CodexApprovalPolicy.h"
 #include "../Shared/ProjectFileAccess.h"
 
 #include <QCryptographicHash>
 #include <QJsonDocument>
+#include <QSysInfo>
 #include <algorithm>
 
 namespace {
@@ -27,9 +30,10 @@ QString requestFieldsError(const QJsonObject& args, const QString& action) {
     QStringList names{"action","number","revision"};
     if (action == "create") names = {"action","peer","title","acceptance","task_id"};
     else if (action == "deliver") names.append({"note","paths","path_base","root"});
-    else if (action == "accept" || action == "return" || action == "sign" || action == "withdraw") names.append("note");
+    else if (action == "reopen") names.append({"delivery_version","note"});
+    else if (action == "return" || action == "sign" || action == "withdraw") names.append("note");
     else if (action != "ack")
-        return QStringLiteral("未知 action。可用操作为 create、accept、deliver、return、sign、withdraw、ack。");
+        return QStringLiteral("可调用的操作为 create、deliver、return、sign、reopen、withdraw、ack。接单由项目调度器自动完成。");
     QStringList extra;
     for (auto it = args.cbegin(); it != args.cend(); ++it)
         if (!names.contains(it.key())) extra.append(it.key());
@@ -89,6 +93,11 @@ QJsonObject summary(const CollaborationRequest& r) {
 QJsonObject details(const CollaborationRequest& r, int offset) {
     auto row = summary(r);
     row["acceptance"] = r.acceptance;
+    if (!r.origin.userRequest.isEmpty()) row["original_user_request"] = r.origin.userRequest;
+    if (r.parentNumber) {
+        row["parent_number"] = r.parentNumber;
+        row["parent_revision"] = r.parentRevision;
+    }
     if (!r.taskId.isEmpty()) row["task_id"] = r.taskId;
     QJsonArray history;
     for (qsizetype i=r.history.size()-1-offset; i>=0 && history.size()<pageSize; --i) {
@@ -163,25 +172,41 @@ QJsonArray CollaborationTools::Definitions() {
                "List project sessions with their role, responsibility and ordered project-relative working directories. "
                "The session and peers entries are the source of truth for configured responsibility and relative_directories. "
                "Use them to answer questions about project assignments. Also lists your incoming and outgoing requests. "
-               "Pass number to read acceptance criteria, delivery notes, snapshots and event revisions. "
+               "A host gamesprout_collaboration_event arrives as tool output JSON with kind, number, revision, requester, "
+               "responder and delivery_version. On kind=execute read inbox(number) for your assignment and acceptance criteria. "
+               "original_user_request is the user's original goal for context; implement your assigned part. "
+               "On kind=review read inbox(number, delivery_version) to inspect the exact delivery. If reconcile or dependencies "
+               "is present, check the recorded deliveries and prior work before continuing. "
                "offset paginates summaries or events in groups of 8. With number and delivery_version list the immutable "
                "delivered files; copy its exact project-relative path to read archived UTF-8 text (next_offset in bytes) or binary metadata. "
                "Reading does not sign or accept work.",
                {{"number",positive},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}},
                 {"delivery_version",positive},{"path",str}}),
         schema("collaboration_request",
-               "Coordinate with a named project session. To create, send only action=create, peer (name or id), "
-               "title, acceptance, and optionally task_id. A project main dispatch to its own component runs automatically. "
-               "Check existing requests before creating another; after creating, leave accept and deliver to the recipient. "
-               "For manual accept send action, number and current revision only. "
-               "For subsequent actions use the latest number and revision from the inbox or preceding response. "
+               "Dispatch work to a configured peer whose responsibility covers the goal. Select peer from "
+               "agent_runtime_context.callable_sessions. Route the peer-owned part before inspecting implementation details: "
+               "that peer's team uses its own project tools. Check the inbox for an existing request for this goal. "
+               "To create, send action=create, peer, title and verifiable acceptance criteria. The host determines the caller "
+               "and return address, returns the ticket number, and queues the recipient. When the remaining work depends "
+               "on a delivery, finish the current turn so the recipient can run. The host schedules review in the requesting session. "
+               "On a gamesprout_collaboration_event the host has accepted the work. For kind=execute, implement and verify "
+               "the ticket read from collaboration_inbox, then call action=deliver with evidence. For kind=review inspect the "
+               "delivered version with collaboration_inbox and call action=sign or action=return. "
+               "For deliver, sign or return in the assigned event, omitted number and revision come from the host. "
+               "Explicit values must match that event. Outside an assigned event use the latest number and revision from the inbox. "
                "Responder delivers with a note; paths default to the first session directory. For another assigned directory, "
                "supply its exact relative_directories label in root and paths relative to that directory. "
                "Set path_base=project only when providing paths from the project root, e.g. Runtime/api.h. "
                "Requester verifies the exact delivered version, then signs or returns with a specific reason. "
+               "In an ordinary requester turn, if evidence identifies a defect in a signed delivery, call reopen "
+               "on the original ticket with number, latest signed revision, delivery_version and note describing "
+               "the observed failure. This schedules the original responder for repair. "
                "ack is for an incoming event only; do not ack your own operation.",
-               {{"action",QJsonObject{{"type","string"},{"enum",QJsonArray{"create","accept","deliver","return","sign","withdraw","ack"}}}},
-                {"number",positive},{"revision",positive},{"peer",str},{"title",str},{"acceptance",str},{"task_id",str},
+               {{"action",QJsonObject{{"type","string"},{"enum",QJsonArray{"create","deliver","return","sign","reopen","withdraw","ack"}}}},
+                {"number",positive},{"revision",positive},{"delivery_version",positive},
+                {"peer",QJsonObject{{"type","string"},{"description","Use the ID of the selected entry in agent_runtime_context.callable_sessions."}}},
+                {"title",str},{"acceptance",str},
+                {"task_id",QJsonObject{{"type","string"},{"description","Optional existing local task ID owned by the caller. Omit for ordinary session dispatch."}}},
                 {"note",str},{"root",str},{"paths",QJsonObject{{"type","array"},{"items",str}}},
                 {"path_base",QJsonObject{{"type","string"},{"enum",QJsonArray{"session","project"}}}}}, {"action"})
     };
@@ -196,21 +221,97 @@ AgentSession CodexAdapterModule::ProductSession(const QString& sessionId) const 
     return {};
 }
 
-QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, bool includeInbox) const {
+bool CodexAdapterModule::CoordinatesProject(const QString& actor) const {
+    const auto owner = ProductSession(ExecutionOwner(actor));
+    if (owner.id.isEmpty() || !owner.parentSessionId.isEmpty()) return false;
+    const auto members = productSessions_->Sessions(owner.projectId);
+    return std::any_of(members.cbegin(), members.cend(), [&](const AgentSession& s) {
+        return s.parentSessionId == owner.id;
+    });
+}
+
+bool CodexAdapterModule::RefreshSessionDirectory(QString& error) {
+    QJsonObject registry;
+    for (const auto& project : projects_->Projects()) {
+        QJsonArray members;
+        for (const auto& session : productSessions_->Sessions(project.id))
+            members.append(sessionAssignment(session));
+        registry.insert(project.id, members);
+    }
+    return budgets_->SetProjectSessions(registry, error);
+}
+
+bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread, const QStringList& roots,
+                                    const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error) {
+    if (!RefreshSessionDirectory(error)) return false;
+    const auto owner = ProductSession(ExecutionOwner(actor));
+    for (const auto& project : projects_->Projects()) {
+        if (project.id != owner.projectId) continue;
+        const auto child = children_.constFind(actor);
+        const auto responsibility = child == children_.cend() ? owner.responsibility : child->task.spec.goal;
+        QJsonObject facts{{"project_id",project.id},{"project_name",project.name},{"session_id",owner.id},
+            {"session_name",owner.name},{"relative_directories",QJsonArray::fromStringList(owner.relativeDirectories)},
+            {"host_os",QSysInfo::prettyProductName()},{"host_kernel",QSysInfo::kernelType()},
+            {"shell",localShell_},{"cwd",roots.first()},
+            {"workspace_roots",QJsonArray::fromStringList(roots)},{"responsibility",responsibility},
+            {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
+        if (child != children_.cend()) facts["session_responsibility"] = owner.responsibility;
+        const auto live = sessions_.constFind(actor);
+        if (live != sessions_.cend() && live->isolatedWorkOrder) {
+            facts["isolated_work_order"] = true;
+            facts["isolated_executor"] = live->isolatedExecutor && !owner.parentSessionId.isEmpty();
+            facts["desktop_shell"] = localShell_;
+            const auto* workspaces=dynamic_cast<const IDispatchWorkspace*>(collaboration_);
+            if (live->isolatedExecutor && workspaces && workspaces->UsesProjectDirectory(project.id,live->activeTicket)) {
+                facts["execution_environment"] = "Structured file tools read and write the real project, using paths relative to project_root. "
+                    "Command tools use /bin/sh in isolated Linux with read-only project source and writable /tmp.";
+                facts["project_root"] = project.path;
+                facts["workspace_mode"] = "project";
+                return budgets_->Bind(actor,ContextRole(actor),thread,error,reviewerModel,project.id,facts);
+            }
+            facts["execution_os"] = "Linux";
+            facts["execution_environment"] = live->isolatedExecutor
+                ? "Private ticket snapshot. File tools use paths relative to /workspace. Commands run in isolated Linux."
+                : "Review the exact immutable delivery with collaboration_inbox.";
+            facts["cwd"] = QStringLiteral("/workspace/") + owner.relativeDirectories.value(0);
+            QStringList guestRoots;
+            for (const auto& path : owner.relativeDirectories) guestRoots.append(QDir::cleanPath("/workspace/" + path));
+            facts["workspace_roots"] = QJsonArray::fromStringList(guestRoots);
+            facts["shell"] = "/bin/sh";
+        }
+        return budgets_->Bind(actor, ContextRole(actor), thread, error, reviewerModel, project.id, facts);
+    }
+    error = QStringLiteral("无法确认该 Agent 的所属项目和会话。");
+    return false;
+}
+
+QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, const QStringList& roots, bool includeInbox) const {
     const auto owner = ProductSession(ownerId);
     if (owner.id.isEmpty()) return {};
     auto assignment = sessionAssignment(owner);
-    const auto active = sessions_.constFind(ownerId);
-    if (active != sessions_.cend()) assignment["workspace_roots"] = QJsonArray::fromStringList(active->roots);
-    if (includeInbox && owner.parentSessionId.isEmpty()) {
-        QJsonArray components;
-        for (const auto& member : productSessions_->Sessions(owner.projectId)) {
-            if (member.parentSessionId != owner.id) continue;
-            if (components.size() == pageSize) break;
-            components.append(QJsonObject{{"name", member.name}, {"responsibility", member.responsibility},
-                                          {"directories", QJsonArray::fromStringList(member.relativeDirectories)}});
+    assignment["project_id"] = owner.projectId;
+    // AgentApp launches the local Codex tool process on this host. The inference server may run elsewhere.
+    assignment["host_os"] = QSysInfo::prettyProductName();
+    assignment["host_kernel"] = QSysInfo::kernelType();
+    for (const auto& project : projects_->Projects()) {
+        if (project.id == owner.projectId) {
+            assignment["project_name"] = project.name;
+            break;
         }
-        if (!components.isEmpty()) assignment["component_assignments"] = components;
+    }
+    assignment["workspace_roots"] = QJsonArray::fromStringList(roots);
+    const auto live = sessions_.constFind(ownerId);
+    const auto* workspaces=dynamic_cast<const IDispatchWorkspace*>(collaboration_);
+    if (live != sessions_.cend() && live->isolatedExecutor && workspaces
+        && workspaces->UsesProjectDirectory(owner.projectId,live->activeTicket)) {
+        assignment["workspace_mode"]="project";
+        assignment["shell"]=localShell_;
+    } else if (live != sessions_.cend() && live->isolatedWorkOrder) {
+        QJsonArray guest;
+        for (const auto& directory : owner.relativeDirectories) guest.append(QDir::cleanPath("/workspace/" + directory));
+        assignment["workspace_roots"] = guest;
+        assignment["execution_os"] = "Linux";
+        assignment["shell"] = "/bin/sh";
     }
     QJsonObject context{{"gamesprout_session", QJsonObject{{"kind", "application"}, {"value", json(assignment)}}}};
     if (!includeInbox) return context;
@@ -247,11 +348,11 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         return;
     }
     const auto& a = call.arguments;
-    const auto number = a["number"].toInteger(-1);
     auto live = sessions_.find(owner.id);
     if (live == sessions_.end()) { done(false,QStringLiteral("执行会话已结束。")); return; }
     BindDispatch(owner.id, call.turnId);
     if (call.name == "collaboration_inbox") {
+        const auto number = a["number"].toInteger(-1);
         const int offset = a.contains("offset") ? a["offset"].toInt(-1) : 0;
         const bool delivery = a.contains("delivery_version");
         if (!allowed(a, {"number","offset","delivery_version","path"}) || offset < 0 || (a.contains("number") && number <= 0)
@@ -263,6 +364,12 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         if (number > 0) {
             for (const auto& r : requests) if (r.number == number) {
                 if (delivery) {
+                    if (a.contains("path") && live->isolatedExecutor && live->activeTicket==number && r.responderId==owner.id) {
+                        done(false,json({{"code","HISTORICAL_ATTACHMENT"},{"path",a["path"]},
+                            {"message","This is your earlier delivery, not your working file. Use ticket_read_file on this path; "
+                                       "recover unpublished work from work_state.saved_drafts."}}));
+                        return;
+                    }
                     const int version = a["delivery_version"].toInt();
                     readDelivery(changes_,r,version,a["path"].toString(),offset,[&](bool ok, const QString& output) {
                         if (ok) live->dispatch.ObserveDelivery(number, version);
@@ -289,9 +396,13 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     }
 
     const auto action = a["action"].toString();
+    if (live->isolatedWorkOrder && (!live->dispatch.number || live->dispatch.turnId != call.turnId)) {
+        done(false,QStringLiteral("自动工单未绑定到当前回合，无法变更工单。")); return;
+    }
     const auto fieldsError = requestFieldsError(a, action);
     if (!fieldsError.isEmpty()) { done(false,fieldsError); return; }
-    const auto scopeError = live->dispatch.Check(action, number, a["revision"].toInt(-1));
+    const auto [number, revision] = live->dispatch.ResolveTarget(action, a);
+    const auto scopeError = live->dispatch.Check(action, number, revision);
     if (!scopeError.isEmpty()) { done(false, scopeError); return; }
     const auto op = QJsonDocument(QJsonArray{owner.id,call.threadId,call.turnId,call.callId}).toJson(QJsonDocument::Compact);
     const QString operation = "mcp:" + QString::fromLatin1(QCryptographicHash::hash(op,QCryptographicHash::Sha256).toHex());
@@ -306,10 +417,28 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
             if (s.name.compare(peer,Qt::CaseInsensitive) == 0) peerId = s.id;
         }
         if (peerId.isEmpty()) { done(false,QStringLiteral("本项目找不到目标会话，请查询 collaboration_inbox。")); return; }
+        CollaborationOrigin origin;
+        if (!live->dispatch.number && CoordinatesProject(owner.id)) {
+            origin = live->origin;
+            if (origin.threadId != call.threadId || origin.turnId != call.turnId || origin.userRequest.isEmpty()) {
+                done(false,QStringLiteral("当前协调回合缺少可核对的原始用户需求，未建立工单。")); return;
+            }
+        }
+        const auto before = collaboration_->Requests(owner.projectId,owner.id);
         ok = collaboration_->Create(owner.projectId,owner.id,peerId,a["title"].toString(),a["acceptance"].toString(),
-                                    a["task_id"].toString(),operation,result,error);
+                                    a["task_id"].toString(),operation,result,error,
+                                    live->dispatch.number,live->dispatch.revision,origin);
+        if (ok) {
+            auto receipt = summary(result);
+            receipt["acceptance"] = result.acceptance;
+            receipt["existing_ticket"] = std::any_of(before.cbegin(),before.cend(),[&](const CollaborationRequest& request) {
+                return request.number == result.number;
+            });
+            if (!origin.turnId.isEmpty() && result.origin != origin) receipt["reuse_reason"] = "original_assignment_for_repair";
+            done(true,json(receipt));
+            return;
+        }
     } else {
-        const int revision = a["revision"].toInt(-1);
         if (number < 1 || revision < 1) {
             done(false,QStringLiteral("%1 需要正整数 number 和 revision。请从收件箱或上次操作的回执读取。").arg(action)); return;
         }
@@ -319,8 +448,33 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         }
         QStringList paths;
         if (action == "deliver" && !attachmentPaths(a,owner.relativeDirectories,paths,error)) { done(false,error); return; }
-        ok = collaboration_->Apply(owner.projectId,owner.id,number,revision,action,a["note"].toString(),
-                                   paths,operation,result,error);
+        if (action == "deliver") {
+            auto* workspace = dynamic_cast<IDispatchWorkspace*>(collaboration_);
+            if (ActiveWorkspaceOperation(owner.id)) {
+                done(false,QStringLiteral("工单工作区操作尚未结束，请在结果回执到达后交付。")); return;
+            }
+            if (!workspace || (live->isolatedWorkOrder && !live->isolatedExecutor)) {
+                done(false,QStringLiteral("当前会话无法归档本工单的交付文件。")); return;
+            }
+            ok = workspace->DeliverWorkspace(owner.projectId,owner.id,number,revision,a["note"].toString(),paths,operation,result,error);
+        } else if (action == "reopen") {
+            auto* repair = dynamic_cast<ISignedDeliveryRepair*>(collaboration_);
+            if (!repair) { done(false,QStringLiteral("当前协作模块不支持已签收工单返修。")); return; }
+            if (CoordinatesProject(owner.id)) {
+                auto* coordinated = dynamic_cast<ICoordinatorDeliveryRepair*>(repair);
+                if (!coordinated || live->origin.threadId != call.threadId || live->origin.turnId != call.turnId) {
+                    done(false,QStringLiteral("无法绑定本次项目返修反馈，请刷新主会话及协作模块。")); return;
+                }
+                ok = coordinated->ReopenFromTurn(owner.projectId,owner.id,number,revision,a["delivery_version"].toInt(),
+                                                a["note"].toString(),operation,live->origin,result,error);
+            } else {
+                ok = repair->Reopen(owner.projectId,owner.id,number,revision,a["delivery_version"].toInt(),
+                                    a["note"].toString(),operation,result,error);
+            }
+        } else {
+            ok = collaboration_->Apply(owner.projectId,owner.id,number,revision,action,a["note"].toString(),
+                                       paths,operation,result,error);
+        }
     }
     done(ok,ok ? json(summary(result)) : error);
 }

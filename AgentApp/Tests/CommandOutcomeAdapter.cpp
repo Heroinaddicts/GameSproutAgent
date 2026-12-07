@@ -22,7 +22,7 @@ class CommandOutcomeAdapter final : public ICodexAdapterModule {
         }
         listener_(snapshot);
     }
-    void Send(const QString& session, const QString& text, AgentApprovalMode, const QStringList&) override {
+    void Send(const QString& session, const QString& text, AgentApprovalMode, const QStringList&, CodexInputKind) override {
         const QString thread = "thread-" + session, turn = "checked-turn";
         listener_({CodexChatEvent::TurnStarted, session, thread, turn});
         listener_({CodexChatEvent::UserMessage, session, thread, turn, "user-id", text});

@@ -64,9 +64,10 @@ class UpgradeDispatchView final : public AgentApp::IAgentView {
     }
     void checkContinuation(const QJsonArray& turns, int index, int source, int number, AgentApprovalMode policy) const {
         const auto turn = turns.at(index).toObject();
-        const auto text = turn["prompt"].toString();
-        check(text.section('\n',0,0) == QStringLiteral("【项目协作 #%1 · 执行 · 修订 2】（接续）").arg(number)
-              && text.section('\n',1).contains(turns.at(source).toObject()["id"].toString())
+        const auto event = turn["event"].toObject();
+        check(!event["event_id"].toString().isEmpty() && event["event_id"] != turns.at(source).toObject()["event"].toObject()["event_id"]
+              && event["number"].toInt() == number && event["revision"].toInt() == 2 && event["kind"] == "execute"
+              && event["resumed_from"] == turns.at(source).toObject()["id"] && !turn.contains("prompt")
               && turn["approval"].toInt(-1) == int(policy),
               QStringLiteral("Wrong source turn or approval policy for #%1 continuation %2").arg(number).arg(index));
     }

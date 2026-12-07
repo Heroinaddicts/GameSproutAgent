@@ -11,7 +11,9 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QJsonDocument>
 #include <QMainWindow>
+#include <QSaveFile>
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
@@ -21,6 +23,7 @@ void check(bool ok, const QString& why) { if (!ok) throw std::runtime_error(why.
 
 class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     ISessionModule* sessions_ = nullptr;
+    ISessionDispatchReceipts* receipts_ = nullptr;
     IProjectModule* projects_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;
     ICollaborationModule* collaboration_ = nullptr;
@@ -36,7 +39,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     quint64 subscription_ = 0;
     int step_ = 0;
     bool Initialize(AgentApp::AgentViewApi* api) override {
-        return AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
+        receipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
+        return receipts_ && AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
                AgentGetModule(api,execution_,ProjectExecutionModule) &&
                AgentGetModule(api,collaboration_,CollaborationModule) && AgentGetModule(api,tasks_,AgentTaskModule) &&
                AgentGetModule(api,runs_,AgentRunModule) && AgentGetModule(api,adapter_,CodexAdapterModule) &&
@@ -46,6 +50,9 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     void LaunchFinished(AgentApp::AgentViewApi*) override {
         for (const auto& s : sessions_->Sessions("p")) if (s.parentSessionId.isEmpty()) main_ = s.id;
         check(!main_.isEmpty(), "No project coordinator");
+        QString error;
+        check(sessions_->ConfigureChildSessionWithDirectories("a", "Session a", "Maintain parcel rules",
+                                                              {"Service","Common"}, error), error);
         subscription_ = execution_->Subscribe([this](const QString& project) {
             int holders = 0;
             for (const auto& w : execution_->Work(project)) {
@@ -158,6 +165,14 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             send("a","holdA");
             ++step_;
         } else if (step_ == 1 && file("started-holdA")) {
+            check(sessions_->ConfigureChildSession("b","Session b","Verify component deliveries",".",error),error);
+            QFile budget(QDir(projects_->DataDirectory()).filePath("budget/sessions.json"));
+            check(budget.open(QIODevice::ReadOnly),"Could not read the project session directory");
+            const auto directory = QJsonDocument::fromJson(budget.readAll()).object()["projectSessions"].toObject()["p"].toArray();
+            check(std::any_of(directory.cbegin(), directory.cend(), [](const QJsonValue& v) {
+                const auto member = v.toObject();
+                return member["id"] == "b" && member["responsibility"] == "Verify component deliveries";
+            }),"Active project agent cannot see a peer assignment change until another turn");
             send("b","holdB");
             send("q-worker","otherProject");
             ++step_;
@@ -177,11 +192,14 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                   "Tree and collaboration panel presented a waiting ticket as already starting");
             allow("allow-holdB");
             ++step_;
-        } else if (step_ == 5 && file("started-order")) {
-            send("b","during");
+        } else if (step_ == 5 && file("started-review") && execution_->Work("p").isEmpty()) {
+            const auto orders = collaboration_->Requests("p",main_);
+            check(orders.size() == 1 && orders.first().status == "signed","Isolated order was not signed");
+            send("a","ordinaryDelegation");
             ++step_;
-        } else if (step_ == 6 && phase("b") == "queued") {
-            allow("delegate-order");
+        } else if (step_ == 6 && file("started-ordinaryDelegation")) {
+            send("b","during");
+            allow("delegate-ordinaryDelegation");
             ++step_;
         } else if (step_ == 7 && file("holder-read") && phase("b") == "running" &&
                    !task("child1").isEmpty() && !task("child2").isEmpty()) {
@@ -211,15 +229,11 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                   "Parent received a tool result while B had the project");
             allow("allow-tail");
             ++step_;
-        } else if (step_ == 12 && file("started-review")) {
+        } else if (step_ == 12 && !sessions_->Conversation("a").busy && execution_->Work("p").isEmpty()) {
             check(file("returned-child1") && file("returned-child2") && observed_.contains("a/reacquiring"),
-                  "Parent did not reacquire the slot before delivery");
-            for (const auto& request : collaboration_->Requests("p",main_))
-                if (request.number == 1 && request.status == "signed") {
-                    send("a","cancelParent");
-                    ++step_;
-                    break;
-                }
+                  "Parent did not reacquire the slot after delegation");
+            send("a","cancelParent");
+            ++step_;
         } else if (step_ == 13 && file("started-cancelParent")) {
             send("b","cancelHolder");
             ++step_;
@@ -250,6 +264,34 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             allow("allow-parallelB");
             ++step_;
         } else if (step_ == 20 && execution_->Work("p").isEmpty()) {
+            send(main_,"receiptProbe");
+            ++step_;
+        } else if (step_ == 21 && file("started-receiptProbe") && !sessions_->Conversation(main_).busy) {
+            const auto receipts = receipts_->DispatchReceipts(main_);
+            check(receipts.size() == 1 && receipts.first().tickets.isEmpty() &&
+                  receipts.first().unconfirmedRecipients == QStringList{"Session b"},
+                  "Native MCP rejection, unrelated tools or an earlier review counted as a dispatch");
+            check(projects_->SetCollaborationMode("p",ProjectCollaborationMode::Serial,error),error);
+            send(main_,"repairProbe");
+            ++step_;
+        } else if (step_ == 22 && file("started-repairProbe")) {
+            QString thread;
+            for (const auto& session : sessions_->Sessions("p")) if (session.id == main_) thread = session.threadId;
+            const CollaborationOrigin original{thread,"prior-human-turn","Implement an interface and test it independently."};
+            CollaborationRequest row;
+            check(collaboration_->Create("p",main_,"a","Implement","Verify the contract",{},"seed-impl",row,error,0,0,original),error);
+            const auto impl = row.number;
+            check(collaboration_->Apply("p","a",impl,1,"accept",{},{},"seed-accept",row,error),error);
+            check(collaboration_->Apply("p","a",impl,2,"deliver","R1",{},"seed-deliver",row,error),error);
+            check(collaboration_->Apply("p",main_,impl,3,"sign","Reviewed R1",{},"seed-sign",row,error),error);
+            check(collaboration_->Create("p",main_,"b","Verify","Run the independent suite",{},"seed-tests",row,error,0,0,original),error);
+            QSaveFile ids(run_.filePath("seeded-repair-ids"));
+            check(ids.open(QIODevice::WriteOnly),ids.errorString());
+            ids.write(QJsonDocument(QJsonArray{impl,row.number}).toJson());
+            check(ids.commit(),ids.errorString());
+            ++step_;
+        } else if (step_ == 23 && file("verified-native-repair-reuse")) {
+            check(collaboration_->Requests("p",main_).size() == 3,"MCP repair follow-up created a duplicate ticket");
             std::puts("Verified project execution protocol");
             step_ = -1;
             QApplication::quit();

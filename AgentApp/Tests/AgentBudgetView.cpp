@@ -46,11 +46,18 @@ class AgentBudgetView final : public AgentApp::IAgentView {
                     "Cannot bind reviewer");
             require(budgets_->Snapshot(reviewer, AgentContextRole::Guardian).targetTokens == 32768, "Incorrect reviewer default");
             require(budgets_->SetTarget(reviewer, 16384, error, AgentContextRole::Guardian), "Cannot set reviewer budget");
+            require(budgets_->Bind("rebound", AgentContextRole::Tester, "original-thread", error, "local", "fixture-project",
+                                   {{"responsibility", "previous task"}}), "Cannot create a bound fixture");
+            require(budgets_->Bind("rebound", AgentContextRole::Tester, "replacement-thread", error, "local"),
+                    "Cannot change the fixture thread");
         }
         QFile registry(projects_->DataDirectory() + "/budget/sessions.json");
         require(registry.open(QIODevice::ReadOnly), "Missing persisted agent registry");
         const auto root = QJsonDocument::fromJson(registry.readAll()).object();
         const auto agents = root["agents"].toObject();
+        require(!agents["rebound"].toObject().contains("pinnedContext") &&
+                !agents["guardian/rebound"].toObject().contains("pinnedContext"),
+                "A replacement thread or its guardian retained another thread's facts");
         require(agents["component"].toObject()["project"] == "fixture-project",
                 "Updating or restoring the reviewer lost its parent's project");
         require(root["version"].toInt() == 2 && !root.contains("sessions") && agents.contains("old-child"), "Migration missing");

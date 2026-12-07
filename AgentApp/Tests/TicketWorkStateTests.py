@@ -1,0 +1,599 @@
+"""Send restored native work orders through the real relay with durable tool receipts."""
+from contextlib import contextmanager
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from BudgetRelayTests import Backend, agent_facts, count, encode, read_facts, request
+
+
+def fixture_path(path):
+    # Seed long files the same way Qt can, independently of the relay under test.
+    if os.name == "nt":
+        value = str(path)
+        return Path("\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value)
+    return path
+
+
+def save(path, value):
+    path = fixture_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(encode(value))
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+@contextmanager
+def relay_process(script, root, backend):
+    url = f"http://127.0.0.1:{backend.server_port}/v1"
+    with subprocess.Popen([sys.executable,"-B",str(script),str(root/"budget/policy.json")], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, env={**os.environ,"AGENTAPP_QWEN_BASE_URL":url}) as proc:
+        endpoint = urlsplit(json.loads(proc.stdout.readline())["endpoint"])
+        # AgentApp normally consumes the relay's request telemetry throughout the turn.
+        output = threading.Thread(target=proc.stdout.read, daemon=True)
+        output.start()
+        try:
+            yield endpoint
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=8)
+            output.join(timeout=2)
+
+
+def host_lookup(endpoint, payload, thread, stream, terminal=False):
+    connection = http.client.HTTPConnection(endpoint.hostname,endpoint.port,timeout=5)
+    try:
+        connection.request("POST",endpoint.path+"/responses",encode({**payload,"stream":stream}),
+                           {"Content-Type":"application/json","thread-id":thread})
+        response = connection.getresponse()
+        data = response.read()
+        assert response.status == 200, data
+        if stream:
+            events = [json.loads(line[6:]) for line in data.splitlines() if line.startswith(b"data: {")]
+            types = ["response.created","response.completed"] if terminal else ["response.created","response.output_item.added",
+                "response.function_call_arguments.delta","response.function_call_arguments.done","response.output_item.done","response.completed"]
+            assert [r["sequence_number"] for r in events] == list(range(len(types)))
+            assert [r["type"] for r in events] == types and data.endswith(b"data: [DONE]\n\n")
+            result = events[-1]["response"]
+            if not terminal:
+                assert events[-2]["item"] == result["output"][0]
+                assert events[2]["delta"] == result["output"][0]["arguments"]
+        else:
+            result = json.loads(data)
+        if terminal:
+            assert result["output"]==[] and result["status"]=="completed" and result["end_turn"] is True
+            assert result["usage"]==dict(input_tokens=0,output_tokens=0,total_tokens=0)
+            return result["id"]
+        item, = result["output"]
+        assert item["type"]=="function_call" and item["status"]=="completed"
+        assert result["usage"]["total_tokens"] == 0 and result["status"]=="completed"
+        return item
+    finally:
+        connection.close()
+
+
+def exercise(script, root, backend):
+    private = root/"workspaces"/digest(b"demo")/"tickets/1"
+    actor, thread = "implementation", "component-thread"
+    facts = dict(agent_facts(actor,"demo"), agent_role="component_lead", session_id=actor, relative_directories=["src"],
+                 isolated_work_order=True, isolated_executor=True)
+    members = [{"id":actor,"name":"core","relative_directories":["src"]},
+               {"id":"tests","name":"Quality","relative_directories":["spec","fixtures"]}]
+    save(root/"budget/policy.json",{"agents":{actor:{"project":"demo","target":0,"thread":thread,"pinnedContext":facts}},
+                                    "projectSessions":{"demo":members}})
+    save(root/"projects.json",{"projects":[{"id":"demo"}]})
+    boundary = {"kind":"execute","event_id":"evt","project":"demo","number":1,"revision":2,"requester":"lead","responder":actor}
+    job = {"kind":"execute","hostEvent":True,"eventId":"evt","owner":actor,"turn":"resume","number":1,
+           "revision":2,"phase":"running","resumedFrom":"old"}
+    origin = {"userRequest":"Fix the score and test it", "turn":"human-turn", "thread":"lead-thread"}
+    sibling = dict(number=2,project="demo",requester="lead",responder="tests",title="Independent score tests",origin=origin,
+                   acceptance="PRIVATE-SIBLING-CRITERIA",events=[{"action":"create"},{"action":"accept","note":"PRIVATE-SIBLING-NOTE"}])
+    save(root/"collaborations/2.json", sibling)
+    save(root/"collaborations/3.json",dict(sibling,number=3,title="UNRELATED",origin=dict(origin,turn="another-turn")))
+    save(root/"collaborations/4.json",dict(sibling,number=4,title="OTHER-PROJECT",project="unrelated"))
+    save(root/"collaboration-dispatch.json",{"jobs":[job,dict(job,owner="tests",number=2,phase="queued")]})
+    save(root/"collaborations/1.json",dict(boundary,title="Fix score",acceptance="expect 9",
+         events=[{"action":"create"},{"action":"accept"}],origin=origin))
+    save(private/"identity.json",{"projectId":"demo","number":1,"actorId":actor,"workspaceId":"snapshot"})
+
+    def receipt(key, name, tm, output, status="completed", legacy=False, **overrides):
+        call = {"session":actor,"thread":thread,"turn":"old","ticketNumber":1,"ticketRevision":2,
+                "id":key,"name":name,"args":{"path":"src/score.cpp"},"status":status,
+                "startedMs":tm,"cwd":str(private/"workspace"),"workspaceId":"snapshot","importsVersion":digest(b""),
+                "output":json.dumps(output),**overrides}
+        if legacy:
+            call.pop("importsVersion")
+        filename = digest("\0".join(call[k] for k in ("thread","turn","id")).encode()) + ".json"
+        save(root/"project-tool-runs"/digest(actor.encode())/filename,call)
+    receipt("r","ticket_read_file",1,{"ok":True,"version":"A","lines":["old"]})
+    receipt("x","ticket_apply_patch",2,{"ok":True,"status":"modified","version":"B"})
+    receipt("b","ticket_build",3,{"ok":True,"kind":"build","system":"go","cwd":"src","exit_code":0,"candidate_version":"shaB"})
+    receipt("pending","ticket_build",4,{},status="running")
+    for key in ("lookup1","lookup2"):
+        receipt(key,"ticket_search_text",5,{"ok":True,"matches":[]},args={"path":"spec","query":"score"})
+    receipt("new-result","ticket_search_text",5,{"ok":True,"matches":["changed"]},args={"path":"spec","query":"score"})
+    receipt("near","ticket_list_directory",5,{"ok":True,"entries":[]},args={"path":"spec-tools"})
+    for i, bad in enumerate(({"session":"other"},{"ticketNumber":2},{"ticketRevision":1},
+                             {"thread":"other-thread"},{"workspaceId":"replaced"},{"cwd":str(root/"real-project")})):
+        receipt(f"foreign-{i}","ticket_apply_patch",5,{"ok":True,"version":"LEAK","status":"modified"},**bad)
+    hist = [{"type":"function_call_output","name":"gamesprout_collaboration_event","output":json.dumps(boundary)}]
+    for key, name in (("in","collaboration_inbox"),("r","ticket_read_file"),("x","ticket_apply_patch"),("b","ticket_build")):
+        hist += [{"type":"function_call","name":name,"call_id":key,"arguments":'{"number":1}' if key=="in" else "{}"},
+                 {"type":"function_call_output","call_id":key,"output":"obsolete source" if key=="r" else "ok"}]
+    rule = {"role":"developer","content":"Keep the original developer rule"}
+    old = [{"role":"user","content":"OLD-ORDER-SENTINEL"},rule,
+           {"type":"function_call","call_id":"old-tool","name":"ticket_read_file","arguments":"{}"},
+           {"type":"function_call_output","call_id":"old-tool","output":"OLD-ORDER-SENTINEL"}]
+    req = {"input":[*old,*hist],"tools":[{"type":"function","name":"collaboration_inbox"}],
+           "client_metadata":{"x-codex-turn-metadata":json.dumps({"turn_id":"resume"})}}
+    def sent(ep):
+        code, response = request(ep,req,thread)
+        assert code == 200, response
+        inputs = backend.forwarded[-1]["input"]
+        frame = next((item for item in inputs if item.get("role") == "user"
+                      and isinstance(item.get("content"),list)
+                      and item["content"][0].get("text","").startswith("<agent_runtime_context>")), None)
+        return (read_facts(frame).get("work_state") if frame else None), inputs
+    with relay_process(script,root,backend) as ep:
+        opening = {**req,"input":[hist[0]],"tools":[{"type":"namespace","name":"mcp__gamesprout_project",
+                                "tools":[{"type":"function","name":"collaboration_inbox"}]}]}
+        before = len(backend.forwarded)
+        initial = host_lookup(ep,opening,thread,False)
+        assert host_lookup(ep,opening,thread,True) == initial
+        assert initial["namespace"] == "mcp__gamesprout_project" and initial["name"] == "collaboration_inbox"
+        assert json.loads(initial["arguments"]) == {"number":1} and len(backend.forwarded)==before
+        prior_boundary = {**boundary,"event_id":"prior-native-event"}
+        resumed_boundary = {**boundary,"reconcile":True,"resumed_from":"old"}
+        replay = {**opening,"input":[{**hist[0],"output":json.dumps(prior_boundary)},
+            {**initial,"call_id":"old-inbox"},{"type":"function_call_output","call_id":"old-inbox","output":"earlier receipt"},
+            {**hist[0],"output":json.dumps(resumed_boundary)}]}
+        assert host_lookup(ep,replay,thread,True) == initial and len(backend.forwarded)==before
+        continuation = {**opening,"input":[hist[0],initial,{"type":"function_call_output","call_id":initial["call_id"],
+                                                            "output":"reply from the registered MCP tool"}]}
+        assert request(ep,continuation,thread)[0]==200 and len(backend.forwarded)==before+1
+        assert "reply from the registered MCP tool" in str(backend.forwarded[-1]["input"])
+        state, inputs = sent(ep)
+        assert state["ticket"]["acceptance"]=="expect 9" and state["resumed_from"]=="old"
+        assert state["background"]=={"original_user_request":origin["userRequest"]}
+        assert "original_request" not in state["ticket"]
+        assert state["sibling_assignments"]==[{"number":2,"title":"Independent score tests","owner":"tests",
+            "owner_name":"Quality","directories":["spec","fixtures"],"status":"accepted","phase":"queued"}]
+        assert all(marker not in str(inputs) for marker in ("PRIVATE-SIBLING","UNRELATED","OTHER-PROJECT"))
+        observed = state["activity"]
+        assert observed["scope_counts"]=={"assigned":1,"sibling":3,"other":1}
+        assert observed["same_query_and_result_repeats"]==1 and observed["completed_edits"]==1
+        assert state["edits"]==[{"call_id":"x","tool":"ticket_apply_patch","path":"src/score.cpp","status":"completed",
+                                 "version":"B","change":"modified","current":True}], state
+        assert state["last_build"]["exit_code"]==0 and state["last_build"]["current"] and state["last_build"]["mode"]=="default"
+        assert state["pending"][0]["call_id"]=="pending"
+        assert "obsolete source" not in str(inputs) and "LEAK" not in str(inputs)
+        assert inputs[0] == rule and "OLD-ORDER-SENTINEL" not in str(inputs)
+        assert inputs[-4:] == hist[-4:]
+        original = req["input"]
+        req["input"]=[{**hist[0],"output":json.dumps({**boundary,"event_id":"from-another-work-order"})},*hist[1:]]
+        forwarded = len(backend.forwarded)
+        assert request(ep,req,thread)[0] == 400 and len(backend.forwarded) == forwarded
+        req["input"]=original
+        receipt("pending","ticket_build",4,{},status="cancelled")
+    # A fresh relay must reconstruct the known outcome and preserve the interrupted call.
+    with relay_process(script,root,backend) as ep:
+        state, _ = sent(ep)
+        assert state["last_build"]["current"] and state["pending"][0]["status"]=="cancelled"
+        save(private/"imports.json",{"files":{"api.hpp":"new"}})
+        assert not sent(ep)[0]["last_build"]["current"]
+        receipt("y","ticket_apply_patch",6,{"ok":True,"status":"modified","version":"C"})
+        assert sent(ep)[0]["edits"][0]["version"]=="C"
+        receipt("b2","ticket_build",7,{"ok":True,"kind":"build","system":"go","cwd":"src","exit_code":0,"candidate_version":"shaC",
+                                       "mode":"plugin","artifact_path":"/tmp/b/plugin.so"},
+                importsVersion=digest(fixture_path(private/"imports.json").read_bytes()))
+        rebuilt = sent(ep)[0]
+        assert not rebuilt["pending"] and rebuilt["last_build"]["current"]
+        assert (rebuilt["last_build"]["cwd"], rebuilt["last_build"]["mode"], rebuilt["last_build"]["artifact_path"]) == (
+            "src", "plugin", "/tmp/b/plugin.so")
+        receipt("duplicate","ticket_create_file",8,{"ok":False,"code":"ALREADY_EXISTS"},
+                status="failed",args={"path":"src/score.cpp","content":"wrong"})
+        assert sent(ep)[0]["last_build"]["current"]
+        receipt("created","ticket_create_file",9,{"ok":True,"status":"added","version":"new"},
+                args={"path":"src/new.cpp","content":"hello"})
+        created_state = sent(ep)[0]
+        assert not created_state["last_build"]["current"]
+        assert created_state["edits"][-1]["path"]=="src/new.cpp" and created_state["edits"][-1]["change"]=="added"
+        assert created_state["activity"]["completed_edits"]==3
+        receipt("shell","run_isolated_command",10,{"stdout":"it passed"})
+        state = sent(ep)[0]
+        assert not state["last_build"]["current"] and not state["edits"][0]["current"]
+        # Different page sizes over identical versioned text must cause a real change to the outgoing tool list.
+        previous_tools = req["tools"]
+        specs = [{"type":"function","name":name} for name in ("ticket_read_file","ticket_read_draft","ticket_apply_patch","collaboration_request")]
+        specs.append({"type":"function","name":"ticket_checkpoint","parameters":{"type":"object","properties":{
+            "next":{"type":"string","enum":["inspect","change","verify","report"]}, "reason":{"type":"string"}}}})
+        req["tools"] = [{"type":"namespace","name":"mcp__gamesprout_project","tools":specs}]
+        def page(i, lo, hi, version="version1"):
+            receipt(str(i), "ticket_read_file", i, {"ok":True,"version":version,
+                "lines":[{"number":n, "text":f"row {n}"} for n in range(lo,hi+1)]},
+                args={"path":"src/ledger","start_line":lo,"line_count":hi-lo+1})
+        def respond(name=None, args=None):
+            backend.output = [{"type":"function_call","namespace":"mcp__gamesprout_project","name":name,
+                               "call_id":"reply","arguments":json.dumps(args or {})}] if name else []
+        for i in range(11,23):
+            page(i, i*10, i*10+9)
+        state,_ = sent(ep)
+        assert "lookup_control" not in state["activity"]
+        assert "ticket_checkpoint" not in str(backend.forwarded[-1]["tools"])
+        for i,lo,hi in [(23,112,121),(24,118,135),(25,205,216)]:
+            page(i,lo,hi)
+        def checkpoint(i, action):
+            args = {"next":action,"reason":"Inspect a dependency boundary"}
+            respond("ticket_checkpoint",args)
+            state,_ = sent(ep)
+            forwarded = backend.forwarded[-1]
+            assert [f["name"] for f in forwarded["tools"][0]["tools"]] == ["ticket_checkpoint"]
+            assert forwarded["tool_choice"] == "required"
+            receipt(str(i),"ticket_checkpoint",i,{"ok":True,**args},args=args)
+            respond()
+            return state["activity"]["lookup_control"]
+        for i in (26,28):
+            assert checkpoint(i,"inspect")["allow_inspection"]
+            assert sent(ep)[0]["activity"]["lookup_control"]["decision"]["next"] == "inspect"
+            assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"ticket_read_file","ticket_read_draft","ticket_checkpoint"}
+            page(i+1,120,130)
+        respond("ticket_checkpoint", {"next":"inspect","reason":"Same already observed page"})
+        assert request(ep,req,thread)[0] == 422
+        assert not checkpoint(30,"report")["allow_inspection"]
+        assert sent(ep)[0]["activity"]["lookup_control"]["decision"]["next"] == "report"
+        assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"collaboration_request","ticket_checkpoint"}
+        page(31,120,130,"version2")
+        assert "lookup_control" not in sent(ep)[0]["activity"]
+        # Repeating a shell request with identical output and a trusted unchanged checkout is observable too.
+        shell_args = {"command":"read the selected record"}
+        for i in range(32,38):
+            receipt(str(i),"run_isolated_command",i,"an unchanged observation",workspaceChanged=False,args=shell_args)
+        assert checkpoint(38,"verify")["covered"] >= 3
+        receipt("unknown-shell","run_isolated_command",39,"workspaceChanged=false",args=shell_args)
+        assert "lookup_control" not in sent(ep)[0]["activity"]
+        def green(i, candidate, reused=False):
+            receipt(str(i),"ticket_build",i,{"ok":True,"kind":"build","system":"cmake","cwd":"library",
+                "exit_code":0,"candidate_version":candidate,"reused":reused},
+                importsVersion=digest(fixture_path(private/"imports.json").read_bytes()))
+        green(40,"candidate-A")
+        green(41,"candidate-A",reused=True)
+        assert "lookup_control" not in sent(ep)[0]["activity"]
+        green(42,"candidate-B")
+        respond("ticket_checkpoint",{"next":"report","reason":"Candidate built"})
+        backend.output += [{**backend.output[0],"call_id":"conflicting-choice"}]
+        assert request(ep,req,thread)[0] == 422
+        handoff = checkpoint(43,"report")
+        assert handoff["trigger"] == "handoff" and handoff["waiting_for_slot"] == [2] and handoff["build_call_id"] == "42"
+        assert sent(ep)[0]["activity"]["lookup_control"]["decision"]["next"] == "report"
+        receipt("shell-after-report","run_isolated_command",44,"ordinary receipt",args=shell_args)
+        for i in range(45,61):
+            receipt(str(i),"run_isolated_command",i,"distinct observed result "+str(i),workspaceChanged=False,
+                    args={"command":"inspect table "+str(i)})
+        review = checkpoint(61,"change")
+        assert review["trigger"] == "evidence_review" and review["observations"] == 16
+        assert review["covered"] == 0 and review["allow_inspection"]
+        state,_ = sent(ep)
+        assert state["activity"]["lookup_control"]["preparatory_read"]
+        assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {
+            "ticket_read_file","ticket_read_draft","ticket_apply_patch","ticket_checkpoint"}
+        page(62,400,405,"version2")
+        state,_ = sent(ep)
+        assert state["activity"]["lookup_control"]["decision"]["next"] == "change"
+        assert not state["activity"]["lookup_control"]["preparatory_read"]
+        draft, = state["saved_drafts"]
+        assert draft["path"] == "src/score.cpp" and draft["kind"] == "file"
+        assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {
+            "ticket_read_file","ticket_read_draft","ticket_apply_patch","ticket_checkpoint"}
+        receipt("change-done","ticket_apply_patch",63,{"ok":True,"status":"modified","version":"written"},
+                args={"path":draft["path"],"draft_id":draft["draft_id"]})
+        recovered, _ = sent(ep)
+        assert not recovered["saved_drafts"] and "lookup_control" not in recovered["activity"]
+        req["tools"] = previous_tools
+        req["input"]=[*old, {"type":"compaction","encrypted_content":"opaque"}]
+        state, forwarded = sent(ep)
+        assert state["ticket"]["number"]==1 and all(x.get("type")!="compaction" for x in forwarded)
+        req["client_metadata"]["x-codex-turn-metadata"]=json.dumps({"turn_id":"other-turn"})
+        assert sent(ep)[0] is None
+
+    # A synthetic pricing component supplies two disjoint source pages and a much
+    # larger discovery result. Inspect the actual outgoing Responses payload at the peer.
+    original_thread, thread = thread, "pricing-thread"
+    req["tools"] = [{"type":"function","name":"collaboration_inbox"}]
+    source = fixture_path(private/"workspace/src/pricing.cpp")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["constexpr int tax = 4;", "int price(int n) {", "    return n * tax;", "}",
+             "// deliberately unobserved", "int round_up = 0;"]
+    source.write_bytes(("\n".join(lines)+"\n").encode())
+    sha = digest(source.read_bytes())
+    fixture_path(private/"imports.json").unlink()
+    generation = digest(b"")
+    history = hist[:3]
+    req["input"] = history
+    req["client_metadata"]["x-codex-turn-metadata"] = json.dumps({"turn_id":"resume"})
+    policy_path = root/"budget/policy.json"
+    policy = json.loads(fixture_path(policy_path).read_bytes())
+    policy["agents"][actor]["target"] = 16384
+    policy["agents"][actor]["thread"] = thread
+    save(policy_path,policy)
+    backend.counted = []
+
+    def record(key, name, tm, args, body, legacy=True):
+        receipt(key,name,tm,body,args=args,importsVersion=generation,legacy=legacy,
+                status="failed" if body.get("ok") is False else "completed")
+        history.extend([{"type":"function_call","name":name,"call_id":key,"arguments":json.dumps(args)},
+                        {"type":"function_call_output","call_id":key,"output":[
+                            {"type":"input_text","text":"Wall time: 0.01 seconds\nOutput:"},
+                            {"type":"input_text","text":json.dumps(body)}]}])
+    def page(key, tm, start, end):
+        path = "src/pricing.cpp"
+        record(key,"ticket_read_file",tm,{"path":path,"start_line":start,"line_count":end-start+1},
+               {"ok":True,"path":path,"version":sha,"next_line":end+1 if end<len(lines) else 0,
+                "lines":[{"number":i,"text":lines[i-1],"truncated":False} for i in range(start,end+1)]})
+    page("price-a",20,1,4)
+    page("price-a2",21,1,4)
+    page("price-b",22,6,6)
+    paths = ["fixtures/" + str(i) + "/" + "long-name-" * 13 + ".txt" for i in range(100)]
+    record("find","ticket_find_files",23,{"path":"fixtures","pattern":"*.txt"},
+           {"ok":True,"path":"fixtures","matches":paths,"truncated":False})
+    for i in range(4):
+        record(f"list-{i}","ticket_list_directory",24+i,{"path":f"fixtures/{i}"},{"ok":True,"entries":[]})
+    with relay_process(script,root,backend) as ep:
+        state, inputs = sent(ep)
+        assert count(backend.forwarded[-1]) + 4096 + 8 <= 16384
+        assert backend.counted[-1]["input"] == inputs
+        match = next(x for x in state["reads"] if x["path"] == "src/pricing.cpp")
+        assert match["version"] == sha and match["observed_ranges"] == [[1,4],[6,6]]
+        assert match["exact_excerpts"] == [
+            {"start_line":1,"end_line":4,"text":"\n".join(lines[:4])},
+            {"start_line":6,"end_line":6,"text":lines[5]}]
+        results = {i["call_id"]:i["output"] for i in inputs if i.get("call_id") and i.get("type")=="function_call_output"}
+        assert json.loads(results["price-a"]) == {"same_result_as":"price-a2"}
+        brief = json.loads(results["find"][-1]["text"])
+        assert brief["record_count"] == len(paths) and brief["matches"] == paths[:len(brief["matches"])]
+        assert 0 < len(brief["matches"]) < len(paths)
+        assert "deliberately unobserved" not in str(inputs)
+        req["input"] = [{"type":"compaction","encrypted_content":"opaque"}]
+        restored, _ = sent(ep)
+        assert match in restored["reads"]
+        # A file changed outside the previous receipt cannot provide exact text for an edit.
+        source.write_bytes(b"constexpr int tax = 9;\n")
+        stale, inputs = sent(ep)
+        assert not stale["reads"] and "constexpr int tax = 4;" not in str(inputs)
+        new_sha = digest(source.read_bytes())
+        record("edit-price","ticket_apply_patch",28,{"path":"src/pricing.cpp","expected_version":sha,
+               "old_text":lines[0],"new_text":"constexpr int tax = 9;"},
+               {"ok":True,"status":"modified","version":new_sha})
+        req["input"] = history
+        edited, inputs = sent(ep)
+        assert edited["edits"][-1]["version"] == new_sha and not edited["reads"]
+        assert all("superseded" in i["output"] for i in inputs if i.get("call_id","").startswith("price-")
+                   and i.get("type")=="function_call_output")
+        # A build preserves source, and an unrelated import need not invalidate an
+        # unstamped source read whose exact bytes can still be authenticated.
+        sha, lines = new_sha, ["constexpr int tax = 9;"]
+        page("new-price",29,1,1)
+        receipt("build-price","ticket_build",30,{"kind":"build","exit_code":0,"candidate_version":"pricing-v2"},
+                importsVersion=generation)
+        req["input"] = [{"type":"compaction","encrypted_content":"opaque"}]
+        rebuilt, _ = sent(ep)
+        assert rebuilt["last_build"]["current"] and rebuilt["reads"][0]["exact_excerpts"][0]["text"] == lines[0]
+        def lookups(tm):
+            for i, (name, args, key) in enumerate((
+                    ("ticket_list_directory", {}, "entries"), ("ticket_search_text", {"query":"price"}, "matches"),
+                    ("ticket_find_files", {"pattern":"*.cpp"}, "matches"))):
+                record(f"lookup-{tm+i}",name,tm+i,{"path":f"fixtures/{tm}", **args},{"ok":True,key:[]})
+        lookups(31)
+        assert len(sent(ep)[0]["recent_discovery_pages"]) == 3
+        save(private/"imports.json", {"files":{"api.hpp":"next"}})
+        clean, _ = sent(ep)
+        assert clean["reads"] == rebuilt["reads"] and "recent_discovery_pages" not in clean
+        clock_ms = fixture_path(private/"imports.json").stat().st_mtime_ns//1_000_000 + 1
+        lookups(clock_ms)
+        assert len(sent(ep)[0]["recent_discovery_pages"]) == 3
+        save(private/"imports.json", {"files":{"api.hpp":"next"},"pending":{"path":"src/pricing.cpp"}})
+        pending, _ = sent(ep)
+        assert not pending["reads"] and "recent_discovery_pages" not in pending
+        save(private/"imports.json", {"files":{"src/pricing.cpp":"different"}})
+        source.write_bytes(b"constexpr int tax = 12;\n")
+        assert not sent(ep)[0]["reads"]
+
+        # Actual Qt receipt shapes, a failed compile buried in verbose build output,
+        # then the next turn and an opaque history restoration.
+        generation = digest(fixture_path(private/"imports.json").read_bytes())
+        history = hist[:3]
+        req["input"] = history
+        report_lines = ["compiling fixture target " + str(i) + "."*130 for i in range(180)]
+        report_lines[80:82] = ["src/pricing.cpp(12,7): error: missing rate", "src/tax.cpp:6:3: undefined symbol"]
+        failure = {"ok":False,"kind":"build","system":"cmake","cwd":"src","exit_code":1,
+                   "candidate_version":"broken-candidate","output":"\n".join(report_lines),"truncated":True}
+        tm = clock_ms + 100
+        record("pricing-red","ticket_build",tm,{"cwd":"src","system":"cmake"},failure,legacy=False)
+        for i in range(2):
+            record("changes-"+str(i),"ticket_get_changes",tm+1+i,{},{"ok":True,"changes":[]})
+        failed, inputs = sent(ep)
+        build = failed["last_build"]
+        assert build["call_id"] == "pricing-red" and build["current"] and build["exit_code"] == 1
+        assert failed["last_failure"]["exit_code"] == 1 and "tool_failed" not in str(failed["last_failure"])
+        assert build["candidate_version"] == "broken-candidate"
+        notes = build["diagnostics"]
+        assert notes["source_truncated"] and len(notes["lines"]) + notes["omitted_lines"] == 180
+        assert {"line":81,"text":report_lines[80]} in notes["lines"] and {"line":82,"text":report_lines[81]} in notes["lines"]
+        trimmed = next(i["output"] for i in inputs if i.get("call_id")=="pricing-red" and i["type"]=="function_call_output")
+        assert json.loads(trimmed[-1]["text"])["diagnostics"] == notes and backend.counted[-1]["input"] == inputs
+        req["input"] = [{"type":"compaction","encrypted_content":"opaque"}]
+        assert sent(ep)[0]["last_build"] == build
+        args = {"path":"src/pricing.cpp"}
+        record("failed-write","ticket_apply_patch",tm+3,args,{"ok":False,"code":"CONTEXT_MISMATCH",
+               "message":"old_text must identify exactly one range.","path":args["path"]})
+        write = sent(ep)[0]["last_failure"]
+        assert write["call_id"]=="failed-write" and write["code"]=="CONTEXT_MISMATCH" and "exactly one" in write["message"]
+        record("fixed-write","ticket_apply_patch",tm+4,args,{"ok":True,"status":"modified","version":"fixed"})
+        assert not sent(ep)[0]["last_build"]["current"] and sent(ep)[0]["last_failure"] is None
+        record("pricing-green","ticket_build",tm+5,{"cwd":"src","system":"cmake"},
+               {**failure,"ok":True,"exit_code":0,"candidate_version":"fixed","output":"success"},legacy=False)
+        passed = sent(ep)[0]["last_build"]
+        assert passed["call_id"]=="pricing-green" and passed["current"] and "diagnostics" not in passed
+
+    # Two large pages compete for the same file's pinned-source allowance. The
+    # earlier page holds a searched patch site. Opaque compaction removes both
+    # raw outputs, so the actual request must still contain the site's exact text.
+    thread = "paged-repair-thread"
+    policy["agents"][actor].update(thread=thread, target=16384)
+    save(policy_path,policy)
+    lines = [f"    int field_{n} = read_value({n});" for n in range(1,282)]
+    source.write_bytes(("\n".join(lines)+"\n").encode())
+    sha = digest(source.read_bytes())
+    history = hist[:3]
+    record("patch-site","ticket_search_text",1,{"path":"src/pricing.cpp","query":"field_53"},
+           {"ok":True,"matches":[{"path":"src/pricing.cpp","line":53}]},legacy=False)
+    page("early-page",2,40,159)
+    page("later-page",3,159,281)
+    record("change-here","ticket_checkpoint",4,{"next":"change","reason":"Correct the public value."},
+           {"ok":True,"next":"change","reason":"Correct the public value."},legacy=False)
+    original_tools = req["tools"]
+    req["tools"] = [*original_tools, {"type":"function","name":"ticket_apply_patch"},
+                    {"type":"function","name":"ticket_read_file"}]
+    req["input"]=[{"type":"compaction","encrypted_content":"wide pages"}]
+    req["client_metadata"]["x-codex-turn-metadata"]=json.dumps({"turn_id":"resume"})
+    with relay_process(script,root,backend) as ep:
+        pinned, inputs = sent(ep)
+        assert pinned["activity"]["lookup_control"]["decision"]["next"]=="change"
+        match, = pinned["reads"]
+        assert match["version"]==sha and match["observed_ranges"]==[[40,281]]
+        excerpts = match["exact_excerpts"]
+        assert any(e["start_line"]<=52 and e["end_line"]>=60 for e in excerpts)
+        assert any(e["start_line"]<=159<=e["end_line"] for e in excerpts)
+        assert all(e["text"]=="\n".join(lines[e["start_line"]-1:e["end_line"]]) for e in excerpts)
+        assert sum(len(e["text"])+1 for e in excerpts)<=960
+        assert sum(e["end_line"]-e["start_line"]+1 for e in excerpts)<=48
+        assert backend.counted[-1]["input"]==inputs and "wide pages" not in str(inputs)
+
+    req["tools"] = original_tools
+    thread = original_thread
+    policy["agents"][actor].update(thread=thread, target=0)
+    save(policy_path,policy)
+    # The same actor can own a sub-ticket as requester while serving its own.
+    # A review must see the immutable delivery at its nominated revision only.
+    other = {**boundary, "kind":"review", "number":2, "revision":3, "event_id":"review-2",
+             "responder":"tests", "requester":actor}
+    old = {"action":"deliver","actor":"tests","snapshot":"immutable-v1","paths":["tests/test.cpp"],"note":"Test score"}
+    newer = {**old, "snapshot":"unreviewed-v2", "note":"later delivery"}
+    save(root/"collaboration-dispatch.json", {"jobs":[job, {**job,"eventId":"review-2","kind":"review",
+         "number":2,"revision":3,"turn":"review-turn"}]})
+    save(root/"collaborations/2.json", {**other, "title":"Verify score", "acceptance":"expect 9",
+         "parentNumber":1,"parentRevision":2,"events":[{"action":"create"},{"action":"accept"},old,{"action":"return"},newer]})
+    req["input"]=[{"type":"compaction","encrypted_content":"review"}]
+    req["client_metadata"]["x-codex-turn-metadata"]=json.dumps({"turn_id":"review-turn"})
+    with relay_process(script,root,backend) as ep:
+        state, inputs = sent(ep)
+        assert state["ticket"]["kind"]=="review" and state["ticket"]["parent"]=={"number":1,"revision":2}
+        assert state["delivery"]=={"version":1,"snapshot":"immutable-v1","files":["tests/test.cpp"],
+                                    "submitted_by":"tests","note":"Test score"}
+        assert not {"edits", "last_build", "last_failure", "pending"}.intersection(state)
+        assert "unreviewed-v2" not in str(inputs) and "src/score.cpp" not in str(inputs)
+        # Verify an active review. Its immutable delivery version comes from the host journal.
+        save(root/"collaborations/2.json", {**other,"title":"Verify score","acceptance":"expect 9",
+             "events":[{"action":"create"},{"action":"accept"},old]})
+        receipt_item = {"type":"function_call_output","name":"gamesprout_collaboration_event",
+                        "output":json.dumps({**other,"delivery_version":1})}
+        lookup = {**req,"input":[receipt_item]}
+        review_call = host_lookup(ep,lookup,thread,True)
+        assert json.loads(review_call["arguments"])=={"number":2,"delivery_version":1}
+        assert review_call["call_id"] != initial["call_id"]
+        receipt_item["output"] = json.dumps({**other,"delivery_version":2})
+        assert request(ep,lookup,thread)[0]==400
+
+    # Return evidence reaches the original executor even after cold context compaction.
+    # A sibling's independent defect report must never be copied with its status.
+    repair = {**job,"eventId":"repair-1","revision":5,"turn":"repair-turn","resumedFrom":""}
+    note = "R1 returned no score on the public path."
+    events = [{"action":"create"},{"action":"accept"},{"action":"deliver","actor":actor,"note":"sent v1"},
+              {"action":"sign"},{"action":"reopen","note":note,"signedDeliveryVersion":1}]
+    save(root/"collaboration-dispatch.json",{"jobs":[repair]})
+    save(root/"collaborations/1.json",dict(boundary,title="Fix score",acceptance="expect 9",origin=origin,events=events))
+    save(root/"collaborations/2.json",{**sibling,"events":[*events[:-1],{**events[-1],"note":"PRIVATE-SIBLING-DEFECT"}]})
+    req["input"]=[{"type":"compaction","encrypted_content":"reopened"}]
+    req["client_metadata"]["x-codex-turn-metadata"]=json.dumps({"turn_id":"repair-turn"})
+    with relay_process(script,root,backend) as ep:
+        state, inputs = sent(ep)
+        assert state["ticket"]["responder"]==actor and state["ticket"]["revision"]==5
+        assert state["return_reason"]==note and state["delivery"]["version"]==1
+        assert state["sibling_assignments"][0]["status"]=="returned" and "PRIVATE-SIBLING" not in str(inputs)
+
+    # The ledger advances before the model finishes its original tool-calling turn.
+    # A matching terminal receipt can finish that turn, but it cannot reopen its tool catalog.
+    with relay_process(script,root,backend) as ep:
+        for action in ("deliver","sign","return"):
+            review = action != "deliver"
+            number, rev = (2,3) if review else (1,2)
+            env = {**(other if review else boundary),"delivery_version":int(review)}
+            key, turn = "final-"+action, "closing-"+action
+            op = "mcp:" + digest(json.dumps([actor,thread,turn,key],separators=(",",":")).encode())
+            events = [{"action":"create"},{"action":"accept"}] + ([old] if review else [])
+            events.append({"action":action,"actor":actor,"operation":op})
+            save(root/f"collaborations/{number}.json", {**env,"events":events})
+            save(root/"collaboration-dispatch.json", {"jobs":[], "turns":[{"owner":actor,"turn":turn,
+                 "number":number,"revision":rev,"kind":env["kind"],"eventId":env["event_id"]}]})
+            req["client_metadata"]["x-codex-turn-metadata"] = json.dumps({"turn_id":turn})
+            receipt = {"number":number,"revision":rev+1,"delivery_version":1,"requester":env["requester"],
+                       "responder":env["responder"],"status":{"deliver":"delivered","sign":"signed","return":"returned"}[action]}
+            req["input"] = [{"type":"function_call_output","name":"gamesprout_collaboration_event","output":json.dumps(env)},
+                {"type":"function_call","name":"collaboration_inbox","arguments":json.dumps({"number":number}),"call_id":"in"},
+                {"type":"function_call_output","output":"inbox","call_id":"in"},
+                {"type":"function_call","name":"collaboration_request","arguments":json.dumps({"action":action}),"call_id":key},
+                {"type":"function_call_output","output":[{"type":"input_text","text":"Wall time: 0.2 seconds\nOutput:"},
+                                                         {"type":"input_text","text":json.dumps(receipt)}],"call_id":key}]
+            req["tools"] = [{"type":"function","name":n} for n in ("collaboration_inbox","collaboration_request","ticket_build")]
+            before = len(backend.forwarded)
+            backend.output = [{"type":"function_call","name":"ticket_build","call_id":"forbidden","arguments":"{}"}]
+            response_id = host_lookup(ep,req,thread,False,terminal=True)
+            assert host_lookup(ep,req,thread,True,terminal=True)==response_id and len(backend.forwarded)==before
+            backend.output = []
+            current_output = req["input"][-1]["output"]
+            for invalid in ("tool failed",json.dumps({**receipt,"revision":rev}),json.dumps({**receipt,"status":"error"})):
+                req["input"][-1]["output"]=invalid
+                assert request(ep,req,thread)[0] == 400
+            req["input"][-1]["output"]=current_output
+            req["input"][-2]["namespace"]="different_project"
+            assert request(ep,req,thread)[0] == 400
+            req["input"][-2]["namespace"]="mcp__gamesprout_project"
+            req["input"][-2]["call_id"] = req["input"][-1]["call_id"] = "forged-call"
+            assert request(ep,req,thread)[0] == 400
+            assert len(backend.forwarded)==before
+            if action=="deliver":
+                # An active assignment with no durable delivery still reaches inference.
+                save(root/"collaborations/1.json",{**env,"title":"Active work","acceptance":"Confirm",
+                                                   "events":events[:-1]})
+                save(root/"collaboration-dispatch.json",{"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
+                req["input"][-2]["call_id"]=req["input"][-1]["call_id"]=key
+                assert request(ep,req,thread)[0]==200 and len(backend.forwarded)==before+1
+
+
+if __name__ == "__main__":
+    # Keep the cleanup root extended too, so shutil can walk the same test files on Windows.
+    with tempfile.TemporaryDirectory(dir=fixture_path(Path(tempfile.gettempdir()))) as directory, ThreadingHTTPServer(("127.0.0.1",0),Backend) as backend:
+        root = Path(directory)
+        if os.name == "nt":
+            name = str(root)
+            root = Path("\\\\" + name[8:] if name.startswith("\\\\?\\UNC\\") else name.removeprefix("\\\\?\\"))
+            while len(str(root / "budget/policy.json")) <= 270:
+                root /= "model-runtime-with-long-work-order-identifiers"
+            # The Qt JSON and its policy argument both use normal absolute spelling.
+            assert not str(root).startswith("\\\\?\\")
+        backend.forwarded=[]
+        threading.Thread(target=backend.serve_forever,daemon=True).start()
+        try:
+            exercise(Path(sys.argv[1]).resolve(),root,backend)
+        finally:
+            backend.shutdown()
+    print("PASS: native work context, stage compaction, stale build, exact scope and process restart")

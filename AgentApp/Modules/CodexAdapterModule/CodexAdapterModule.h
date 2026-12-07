@@ -19,12 +19,15 @@
 #include <QSet>
 
 #include <memory>
+#include <optional>
 
+struct CodexApprovalPolicy;
 class CodexAdapterModule final : public ICodexAdapterModule {
 public:
     void SetListener(Listener listener) override;
     void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) override;
-    void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots) override;
+    void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
+              CodexInputKind kind = CodexInputKind::User) override;
     void Interrupt(const QString& sessionId) override;
     void InterruptTask(const QString& sessionId, const QString& taskId) override;
     bool UsesProjectExecution() const override { return true; }
@@ -35,10 +38,14 @@ private:
         QString threadId;
         AgentApprovalMode mode = AgentApprovalMode::Ask;
         bool policyConfirmed = false;
+        bool isolatedWorkOrder = false;
+        bool isolatedExecutor = false;
+        qint64 activeTicket = 0;
         QString turnId;
         QHash<QString, QString> streaming;
         QHash<QString, QJsonArray> patchChanges;
         DispatchToolScope dispatch;
+        CollaborationOrigin origin;
         bool opening = true;
         bool startingTurn = false;
         bool interrupting = false;
@@ -76,21 +83,27 @@ private:
     void ReadOutput();
     void Receive(const QJsonObject& message);
     void Write(const QJsonObject& object);
-    void Request(const QString& method, const QJsonObject& params, Reply callback);
+    void Request(const QString& method, const QJsonObject& params, Reply callback, int timeoutMs = 0);
     void OpenThread(const QString& sessionId);
+    void OpenConfiguredThread(const QString& sessionId, const QJsonObject& config);
     QString ExecutionOwner(const QString& actor) const;
     void RecoverExecution(const ProjectExecutionWork& work);
     AgentContextRole ContextRole(const QString& agentId) const;
-    void StartTurn(const QString& sessionId, const QString& text);
+    void StartTurn(const QString& sessionId, const QString& text, CodexInputKind kind);
     void CloseReviewerRoute(const QString& sessionId, const Session& session);
-    void ApplyTurnPolicy(const QString& sessionId, const QString& text, AgentApprovalMode mode);
+    void ApplyTurnPolicy(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind);
     void SettingsUpdated(const QString& sessionId, const QJsonObject& settings);
     void ContinuePolicyChange(const QString& sessionId);
     void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done);
+    std::optional<ProjectToolCall> ActiveWorkspaceOperation(const QString& owner) const;
     void Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done);
     void BindDispatch(const QString& owner, const QString& turnId);
     AgentSession ProductSession(const QString& sessionId) const;
-    QJsonObject SessionContext(const QString& ownerId, bool includeInbox) const;
+    bool CoordinatesProject(const QString& actor) const;
+    bool BindContext(const QString& actor, const QString& thread, const QStringList& roots,
+                     const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error);
+    QJsonObject SessionContext(const QString& ownerId, const QStringList& roots, bool includeInbox) const;
+    bool RefreshSessionDirectory(QString& error);
     void Delegate(const ProjectToolCall& parent, IToolRunModule::Completion done);
     void StartChild(const QString& taskId);
     void ResumeDelegation(const QString& owner, const QString& turn);
@@ -133,6 +146,7 @@ private:
     IProjectExecutionModule* execution_ = nullptr;
     QHash<QString,int> recoveringThreads_;
     ISessionModule* productSessions_ = nullptr;
+    quint64 sessionDirectorySubscription_ = 0;
     QHash<QString, Child> children_;
     QHash<QPair<QString,QString>,DelegatingTurn> delegating_;
     QHash<QByteArray, Batch> batches_;
@@ -150,6 +164,7 @@ private:
         quint64 serial;
         AgentApprovalMode mode;
         QString text;
+        CodexInputKind kind;
         bool acknowledged = false;
         bool confirmed = false;
     };
@@ -159,6 +174,7 @@ private:
     QHash<int, Reply> pending_;
     QByteArray output_;
     QString model_;
+    QString localShell_;
     QString disconnectCause_;
     int nextRequest_ = 0;
     bool ready_ = false;

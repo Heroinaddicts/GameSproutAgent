@@ -47,6 +47,7 @@ private:
     QActionGroup* approvalModes_ = nullptr;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
+    ISessionDispatchReceipts* dispatchReceipts_ = nullptr;
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
     IConsoleUI* console_ = nullptr;

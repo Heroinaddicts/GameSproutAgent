@@ -1,4 +1,5 @@
 #include "ProjectReadTools.h"
+#include "WslDiagnostics.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -8,6 +9,8 @@
 #endif
 #include <cstdio>
 #include <stdexcept>
+
+void exerciseTicketFiles();
 
 namespace {
 void expect(bool condition, const char* check) {
@@ -90,7 +93,18 @@ void exercise() {
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     try {
+        const auto diagnostic = QStringLiteral("wsl: 检测到代理配置。\r\n");
+        QByteArray native;
+        for (QChar c : diagnostic) {
+            native.append(static_cast<char>(c.unicode() & 0xff));
+            native.append(static_cast<char>(c.unicode() >> 8));
+        }
+        const auto guest = QStringLiteral("go: 构建失败\n");
+        expect(WslDiagnostics(native+native+guest.toUtf8()) == diagnostic+diagnostic+guest,
+               "Mixed WSL UTF-16LE lines and Linux UTF-8 stderr were not preserved");
+        expect(WslDiagnostics((diagnostic+guest).toUtf8()) == diagnostic+guest, "WSL UTF-8 stderr was changed");
         exercise();
+        exerciseTicketFiles();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

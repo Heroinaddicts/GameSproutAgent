@@ -12,17 +12,19 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void EnsureEndpoint(Ready ready) override;
     void SetDisconnectHandler(std::function<void(const QString&)> fn) override { disconnected_ = std::move(fn); }
     bool Bind(const QString&, AgentContextRole, const QString&, QString&, const QString& reviewerModel,
-              const QString& projectId) override;
+              const QString& projectId, const QJsonObject& pinnedContext) override;
     ContextBudgetSnapshot Snapshot(const QString&, AgentContextRole) const override;
     bool SetTarget(const QString&, int, QString&, AgentContextRole) override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
+    bool SetProjectSessions(const QJsonObject& projects, QString& error) override;
     void Receive(const QJsonObject&);
     bool Save(QString& error) const;
     void Notify(const QString&);
     void CompleteStartup(const QString& error);
     IProjectModule* projects_ = nullptr;
     QJsonObject agents_;
+    QJsonObject projectSessions_;
     QHash<QString,ContextBudgetSnapshot> measurements_;
     QHash<quint64,std::function<void(const QString&)>> listeners_;
     QList<Ready> waiting_;

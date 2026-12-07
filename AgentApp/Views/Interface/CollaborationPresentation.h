@@ -19,6 +19,7 @@ inline QString action(const QString& value) {
     if (value == "accept") return QStringLiteral("接单");
     if (value == "deliver") return QStringLiteral("交付");
     if (value == "return") return QStringLiteral("退回");
+    if (value == "reopen") return QStringLiteral("签收后返修");
     if (value == "sign") return QStringLiteral("签收");
     if (value == "withdraw") return QStringLiteral("撤回");
     if (value == "ack") return QStringLiteral("确认收到");
@@ -40,6 +41,7 @@ inline QString workLabel(const AgentCollaborationWork& work) {
     if (work.phase == "queued") return review ? QStringLiteral("排队验收") : QStringLiteral("排队执行");
     if (work.phase == "starting") return review ? QStringLiteral("启动验收回合") : QStringLiteral("启动执行回合");
     if (work.phase == "running") return review ? QStringLiteral("正在验收") : QStringLiteral("正在执行");
+    if (work.phase == "waiting") return QStringLiteral("等待依赖工单");
     if (work.phase == "blocked") return review ? QStringLiteral("验收受阻") : QStringLiteral("执行受阻");
     return work.phase;
 }

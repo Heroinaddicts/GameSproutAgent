@@ -1,5 +1,6 @@
 #include "HierarchyUI.h"
 #include "IProjectModule.h"
+#include "IDispatchWorkspace.h"
 #include "ISessionModule.h"
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
@@ -24,6 +25,7 @@ constexpr int RequestRole = Qt::UserRole + 3;
 constexpr int DirectoryRole = Qt::UserRole + 4;
 constexpr int ActiveTurnRole = Qt::UserRole + 5;
 constexpr int RecentActionRole = Qt::UserRole + 6;
+constexpr int ShownRevisionRole = Qt::UserRole + 8;
 constexpr int CommandDetailRole = Qt::UserRole + 7;
 qint64 requestAt(const QTreeWidgetItem* row, int column) {
     const auto number = row->data(0, RequestRole).toLongLong();
@@ -258,6 +260,17 @@ void HierarchyUI::RefreshCollaborations() {
             }
             node->setText(0, label + " · " + r.title);
             node->setText(1, state);
+            const auto* workspaces = dynamic_cast<const IDispatchWorkspace*>(collaboration_);
+            if (workspaces) {
+                const bool direct = workspaces->UsesProjectDirectory(displayedProject_,r.number);
+                node->setText(2,direct ? QStringLiteral("真实项目") : QStringLiteral("隔离副本"));
+                node->setToolTip(2,direct ? QDir::toNativeSeparators(projectPath_) : QStringLiteral("此工单使用独立工作区"));
+            }
+            if (!outgoing && (r.status=="accepted" || r.status=="returned")
+                && node->data(0,ShownRevisionRole).toInt()!=r.revision) {
+                session->setExpanded(true);
+                node->setData(0,ShownRevisionRole,r.revision);
+            }
             node->setToolTip(0, (label + " · " + r.title).toHtmlEscaped());
             node->setToolTip(1, state.toHtmlEscaped());
             node->setData(0, KindRole, "collaboration");
@@ -302,7 +315,7 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
     const auto tasks = tasks_->Records(id);
     const auto mainState = AgentPresentation::mainState(chat, tasks, runs);
     const auto work = workBySession_.value(id);
-    QString scheduled, detail, blocked;
+    QString scheduled, detail, blocked, dependency;
     int queued = 0;
     for (const auto& w : work) {
         if (w.phase == "queued") {
@@ -313,6 +326,8 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
         } else if (w.phase == "blocked" && blocked.isEmpty()) {
             blocked = QStringLiteral("%1 #%2").arg(CollaborationPresentation::workLabel(w)).arg(w.number);
             if (scheduled.isEmpty()) detail = w.detail;
+        } else if (w.phase == "waiting" && dependency.isEmpty()) {
+            dependency = QStringLiteral("#%1 · %2").arg(w.number).arg(w.detail);
         }
     }
     const auto goal = !chat.waitingGoal.isEmpty() ? chat.waitingGoal
@@ -365,6 +380,9 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
     } else if (!blocked.isEmpty()) {
         activity = blocked;
         main->setText(1, blocked);
+    } else if (!dependency.isEmpty()) {
+        activity = dependency;
+        main->setText(1, activity);
     }
     if (chat.busy && tool.isEmpty() && !recent.isEmpty()) {
         activity += "\n" + recent;

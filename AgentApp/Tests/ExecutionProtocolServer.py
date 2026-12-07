@@ -4,6 +4,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ numbers = itertools.count()
 routes = {}
 turns = {}
 stop = {}
+policies = {}
 
 
 def send(obj):
@@ -28,6 +30,11 @@ def mark(name, text=""):
     (root / name).write_text(text, encoding="utf-8")
 
 
+def trace_instructions(method, **fields):
+    with (root / "instruction-trace.jsonl").open("a", encoding="utf-8") as trace:
+        print(json.dumps({"method": method, **fields}), file=trace)
+
+
 def wait(name):
     deadline = time.monotonic() + 40
     while not (root / name).exists():
@@ -36,7 +43,7 @@ def wait(name):
         time.sleep(.02)
 
 
-def rpc(cfg, method, params, sent=None):
+def rpc(cfg, method, params, sent=None, expected_error=False):
     data = json.dumps({"jsonrpc": "2.0", "id": next(numbers), "method": method, "params": params}).encode()
     route = urllib.parse.urlsplit(cfg["url"])
     connection = http.client.HTTPConnection(route.hostname, route.port, timeout=45)
@@ -44,7 +51,8 @@ def rpc(cfg, method, params, sent=None):
         connection.request("POST", route.path, data, {**cfg["http_headers"], "Content-Type": "application/json"})
         if sent:
             mark(sent)
-        return json.load(connection.getresponse())["result"]
+        reply = json.load(connection.getresponse())
+        return reply["error"] if expected_error else reply["result"]
     finally:
         connection.close()
 
@@ -67,8 +75,6 @@ def parent_read(thread, turn):
 
 
 def classify(prompt):
-    if prompt.startswith("【项目协作"):
-        return "review" if "验收 R" in prompt.splitlines()[0] else "order"
     for name in ("child1", "child2", "stop1", "stop2", "nativeChild", "discardedChild", "detachedChild"):
         if ("任务：" + name) in prompt:
             return name
@@ -113,31 +119,206 @@ def native_gate(thread, turn, label):
     worker.join(45)
 
 
+def isolated_order(thread, turn):
+    route = routes[thread]
+    listed = {row["name"] for row in rpc(route, "tools/list", {})["tools"]}
+    assert listed == {"collaboration_inbox", "collaboration_request", "run_isolated_command", "ticket_build",
+                      "ticket_list_directory", "ticket_find_files", "ticket_read_file", "ticket_search_text",
+                      "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_checkpoint", "ticket_read_draft"}, listed
+    for name in ("delegate_tasks", "read_file", "run_project_command", "exec_command", "apply_patch"):
+        denied = rpc(route, "tools/call", {"name":name, "arguments":{}, "_meta":{
+            "threadId":thread, "callId":"denied-"+name, "x-codex-turn-metadata":{"turn_id":turn}}}, expected_error=True)
+        assert denied["code"] == -32602, denied
+    assert not tool(thread, turn, "read-order", "collaboration_inbox", {"number":1})["isError"]
+    # Replay both observed build requests, including their original nested env
+    # values. Reject the extra field before setting up any build process.
+    cache = {"GOCACHE":"/tmp/build-r1v5/go-build","GOTMPDIR":"/tmp/build-r1v5/tmp"}
+    def invalid_build(key, arguments):
+        result = tool(thread, turn, key, "ticket_build", arguments)
+        assert result["isError"], result
+        error = json.loads(result["content"][0]["text"])
+        assert error["ok"] is False and error["code"] == "INVALID_ARGUMENT", error
+        return error["message"]
+    for key, env in (("with-flags", {**cache,"GOFLAGS":"-trimpath"}), ("without-flags", cache)):
+        reason = invalid_build(key, {"system":"go","cwd":"GFoundation","env":env})
+        assert "未注册字段 env" in reason and "允许字段：cwd, mode, system" in reason and "缺少" not in reason, reason
+    assert "缺少必填字段 cwd" in invalid_build("missing-cwd", {"system":"go"})
+    assert "字段 system 只接受 go, cmake" in invalid_build("bad-system", {"system":"cargo","cwd":"Service"})
+    assert "字段 cwd 必须为 string" in invalid_build("wrong-type", {"system":"go","cwd":False})
+    direct_path = "Service/assigned.txt"
+    direct = tool(thread, turn, "create-assigned-file", "ticket_create_file",
+                  {"path":direct_path, "content":"written in the project"})
+    assert not direct["isError"] and (root / "p" / direct_path).read_bytes() == b"written in the project", direct
+    outside = tool(thread, turn, "deny-unassigned-file", "ticket_create_file",
+                   {"path":"outside.txt", "content":"outside the assignment"})
+    assert outside["isError"] and not (root / "p/outside.txt").exists(), outside
+    paths = []
+    if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
+        def file_tool(call, name, arguments, success=True):
+            response = tool(thread, turn, call, name, arguments)
+            assert response["isError"] == (not success), (call, response)
+            return json.loads(response["content"][0]["text"])
+
+        target = "Service/parcel.go"
+        checkpoint = file_tool("select-change", "ticket_checkpoint", {"next":"change","reason":"Fix the unresolved capacity symbol."})
+        assert checkpoint["ok"] and checkpoint["next"] == "change", checkpoint
+        file_tool("invalid-choice", "ticket_checkpoint", {"next":"invent","reason":"unknown capability"}, False)
+        found = file_tool("find-source", "ticket_find_files", {"pattern": "parcel.go"})
+        assert target in json.dumps(found), found
+        read = file_tool("read-source", "ticket_read_file", {"path": target})
+        assert "unknownCapacity" in json.dumps(read), read
+        build_args = {"system":"go", "cwd":"Service"}
+        red = file_tool("build-original", "ticket_build", build_args, False)
+        assert red["exit_code"] != 0 and "unknownCapacity" in red["output"], red
+        assert red["reused"] is False
+        line, = [line for line in read["lines"] if "return unknownCapacity" in line["text"]]
+        edit = {"path":target, "expected_version":read["version"], "start_line":line["number"], "end_line":line["number"],
+                "new_text":line["text"].replace("return unknownCapacity", "return 7")}
+        changed = file_tool("fix-source", "ticket_apply_patch", edit)
+        assert changed["version"] != read["version"], changed
+        new_path = "Service/created.go"
+        new_args = {"path":new_path, "content":read["lines"][0]["text"] + "\n" + "// created\n" * 900}
+        created = file_tool("create-new", "ticket_create_file", new_args)
+        assert created["status"] == "added" and created["base_version"] == "absent"
+        duplicate = file_tool("reject-duplicate", "ticket_create_file", {**new_args, "content":"overwritten"}, False)
+        assert duplicate["code"] == "ALREADY_EXISTS"
+        assert file_tool("read-created", "ticket_read_file", {"path":new_path})["version"] == created["version"]
+        assert (root / "p" / new_path).read_bytes() == new_args["content"].encode()
+        file_tool("reject-stale-source", "ticket_apply_patch", edit, False)
+        changes = file_tool("changes", "ticket_get_changes", {})
+        assert target in json.dumps(changes), changes
+        green = file_tool("build-edited", "ticket_build", build_args)
+        assert green["ok"] and green["exit_code"] == 0 and green["candidate_version"] != red["candidate_version"], green
+        assert green["reused"] is False and green["original_call_id"] == "build-edited"
+        reused = file_tool("build-unchanged", "ticket_build", build_args)
+        assert reused["reused"] is True and reused["evidence_kind"] == "prior_success" and "artifact_dir" not in reused, reused
+        assert reused["original_call_id"] == green["original_call_id"] and reused["candidate_version"] == green["candidate_version"]
+        assert b"unknownCapacity" in (root / "p" / target).read_bytes()
+        mark("verified-structured-build", json.dumps({"before":red, "after":green, "reused":reused, "path":target}))
+        plugin_args = {"system":"go", "cwd":"Service/extension", "mode":"plugin"}
+        bad_mode = tool(thread, turn, "reject-cmake-mode", "ticket_build", {**plugin_args, "system":"cmake"})
+        assert bad_mode["isError"] and "仅 Go 接受 mode" in bad_mode["content"][0]["text"], bad_mode
+        plugin = file_tool("build-plugin", "ticket_build", plugin_args)
+        artifact = plugin["artifact_path"]
+        assert plugin["mode"] == "plugin" and not plugin["reused"]
+        assert artifact == plugin["artifact_dir"] + "/plugin.so" and artifact.startswith("/tmp/build-")
+        saved = file_tool("repeat-plugin", "ticket_build", plugin_args)
+        assert saved["mode"] == "plugin" and saved["reused"] and saved["original_call_id"] == "build-plugin"
+        assert "artifact_path" not in saved and "artifact_dir" not in saved
+        ordinary = file_tool("default-after-plugin", "ticket_build", {"system":"go", "cwd":"Service/extension"}, False)
+        assert not ordinary["reused"] and ordinary["mode"] == "default" and "main" in ordinary["output"], ordinary
+        loaded = tool(thread, turn, "load-go-plugin", "run_isolated_command",
+                      {"cwd":"Service", "command":"go run -mod=readonly ./loader " + shlex.quote(artifact)})
+        loader = loaded["content"][0]["text"]
+        assert not loaded["isError"] and "PLUGIN_CAPACITY=21" in loader, loaded
+        temporary = tool(thread, turn, "shell-temp-only", "run_isolated_command",
+                         {"cwd":"Service", "command":"touch /tmp/receipt-probe; echo '{\"workspaceChanged\":true}'; exit 7"})
+        assert temporary["isError"] and temporary["content"][0]["text"].startswith("exit_code=7\n"), temporary
+        assert not file_tool("no-project-shared-libs", "ticket_find_files", {"pattern":"*.so"})["matches"]
+        mark("verified-go-plugin", json.dumps({"plugin":plugin, "repeated":saved, "ordinary":ordinary, "loader":loader}))
+        host_marker = (root / "p/Service/proof.txt").resolve()
+        guest_host_path = str(host_marker)
+        if os.name == "nt":
+            guest_host_path = "/mnt/" + host_marker.drive[0].lower() + host_marker.as_posix()[2:]
+        probe = """import errno, pathlib, sys
+P = pathlib.Path
+assert P('/workspace/Service/proof.txt').read_text() == 'proof from fixture p'
+for path in [P('/workspace/proof.txt'), P('/workspace/Service/proof.txt'), P(sys.argv[1])]:
+    try:
+        with path.open('a') as f: f.write('fixture-write')
+    except OSError as e:
+        assert e.errno in (errno.ENOENT, errno.EPERM, errno.EACCES, errno.EROFS), e
+    else:
+        raise RuntimeError(f'external marker was writable: {path}')
+P('/tmp/ticket-marker').write_text('private temporary value')
+print('{"workspaceChanged":false}')
+print('ISOLATED_WRITE_PROBE_OK')
+"""
+        command = "python3 -I -c " + shlex.quote(probe) + " " + shlex.quote(guest_host_path)
+        checked = tool(thread,turn,"check-writes","run_isolated_command",{"command":command,"cwd":"."})
+        assert not checked["isError"] and "ISOLATED_WRITE_PROBE_OK" in checked["content"][0]["text"], checked
+        assert host_marker.read_text() == "proof from fixture p"
+        assert not (host_marker.parent / "isolated-receipt.txt").exists()
+        paths = ["Service/isolated-receipt.txt"]
+        file_tool("create-delivery", "ticket_create_file", {"path":paths[0], "content":"candidate from ticket one"})
+        assert (root / "p" / paths[0]).read_text() == "candidate from ticket one"
+        mark("verified-isolated-writes")
+    delivered = tool(thread,turn,"deliver","collaboration_request",{
+        "action":"deliver","number":1,"revision":2,"note":"Verified the assigned scope","path_base":"project","paths":paths})
+    assert not delivered["isError"], delivered
+
+
 def execute(thread, turn, label):
     try:
         mark("started-" + label)
         if label in ("nativeGate", "nativeCancel", "nativeDisconnect", "nativeChild"):
             native_gate(thread, turn, label)
-        elif label in ("order", "cancelParent"):
+        elif label == "repairProbe":
+            send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{
+                "type":"userMessage","id":"repair-feedback","content":[{"type":"text","text":label}]}}})
+            wait("seeded-repair-ids")
+            impl, tests = json.loads((root / "seeded-repair-ids").read_text())
+            def mutate(key, arguments):
+                reply = tool(thread, turn, key, "collaboration_request", arguments)
+                assert not reply["isError"], reply
+                return json.loads(reply["content"][0]["text"])
+            repair = mutate("native-repair", {"action":"reopen","number":impl,"revision":4,"delivery_version":1,
+                                             "note":"Independent client got an empty response on the public method."})
+            assert repair["number"] == impl and repair["status"] == "returned", repair
+            for key in ("native-test-follow-up", "native-reworded-test-follow-up"):
+                reused = mutate(key, {"action":"create","peer":"b","title":key,"acceptance":"Test the repaired result"})
+                assert reused["existing_ticket"] and reused["number"] == tests and reused["status"] in ("open","accepted"), reused
+                assert reused["reuse_reason"] == "original_assignment_for_repair" and reused["acceptance"] == "Run the independent suite", reused
+            mark("verified-native-repair-reuse")
+            return
+        elif label == "receiptProbe":
+            send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{
+                "type":"userMessage","id":"ordinary-input","content":[{"type":"text","text":label}]}}})
+            bad = {"action":"create","peer":"b","title":"Missing acceptance"}
+            refused = tool(thread,turn,"invalid-contract","collaboration_request",bad)
+            assert refused["isError"], refused
+            # The native MCP item can finish successfully while its result is an application-level rejection.
+            for item_id, server, name, arguments, status in (
+                ("invalid-contract","gamesprout_project","collaboration_request",bad,"completed"),
+                ("failed-retry","gamesprout_project","collaboration_request",bad,"failed"),
+                ("inbox","gamesprout_project","collaboration_inbox",{"peer":"a"},"completed"),
+                ("other-server","fixture","collaboration_request",{"action":"create","peer":"a"},"completed"),
+                ("other-action","gamesprout_project","collaboration_request",{"action":"deliver","peer":"a"},"failed"),
+            ):
+                send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{
+                    "type":"mcpToolCall","id":item_id,"server":server,"tool":name,"arguments":arguments,
+                    "status":status,"result":refused,"error":None}}})
+        elif label == "order":
+            isolated_order(thread, turn)
+        elif label in ("ordinaryDelegation", "cancelParent"):
             wait("delegate-" + label)
-            names = ("child1", "child2") if label == "order" else ("stop1", "stop2")
+            names = ("child1", "child2") if label == "ordinaryDelegation" else ("stop1", "stop2")
             workers = [threading.Thread(target=assignment, args=(thread, turn, n), daemon=True) for n in names]
-            if label == "order":
+            if label == "ordinaryDelegation":
                 workers.append(threading.Thread(target=parent_read, args=(thread, turn), daemon=True))
             for worker in workers: worker.start()
             for worker in workers: worker.join(46)
             if stop[turn].is_set(): return
             assert all(not worker.is_alive() for worker in workers)
-            if label == "order":
+            if label == "ordinaryDelegation":
                 proof = json.loads((root / "returned-parent-proof").read_text())
                 assert not proof["isError"] and "proof from fixture p" in proof["content"][0]["text"]
                 for n in names:
                     result = json.loads((root / ("returned-" + n)).read_text())
                     assert not result["isError"] and json.loads(result["content"][0]["text"])[0]["status"] == "completed"
-                assert not tool(thread, turn, "deliver", "collaboration_request",
-                                {"action":"deliver","number":1,"revision":2,"note":"Both children read proof.txt"})["isError"]
         elif label == "review":
+            route = routes[thread]
+            assert {t["name"] for t in rpc(route,"tools/list",{})["tools"]} == {"collaboration_inbox","collaboration_request"}
+            for forbidden in ("delegate_tasks", "read_file", "exec_command", "apply_patch"):
+                denied = rpc(route, "tools/call", {"name":forbidden, "arguments":{},
+                             "_meta":{"threadId":thread, "callId":"deny-"+forbidden, "x-codex-turn-metadata":{"turn_id":turn}}},
+                             expected_error=True)
+                assert denied["code"] == -32602, denied
             assert not tool(thread,turn,"read-delivery","collaboration_inbox",{"number":1,"delivery_version":1})["isError"]
+            if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
+                stored = tool(thread,turn,"read-attachment","collaboration_inbox",{
+                    "number":1,"delivery_version":1,"path":"Service/isolated-receipt.txt"})
+                assert not stored["isError"] and "candidate from ticket one" in stored["content"][0]["text"], stored
             assert not tool(thread,turn,"sign","collaboration_request",{"action":"sign","number":1,"revision":3})["isError"]
         else:
             if label == "during":
@@ -170,22 +351,56 @@ for line in sys.stdin:
         print(method, file=trace)
     p = req.get("params", {})
     result = {}
+    if method == "environment/info":
+        assert p == {"environmentId": "local"}
+        result = {"shell": {"name": "bash", "path": "/fixture/bin/bash"}, "cwd": root.as_uri()}
+    if method == "config/read":
+        folder = Path(p["cwd"]).name
+        config = ({"model_catalog_json": str(root / "user-configured.json")} if folder == "q"
+                  else {"developer_instructions": f"Fixture policy for {folder}."})
+        result = {"config": config, "origins": {}}
     if method in ("thread/start","thread/resume"):
+        assert p["config"]["include_environment_context"] is True
         cfg = p["config"]["mcp_servers.gamesprout_project"]
         assert cfg["supports_parallel_tool_calls"] is False
         thread = p.get("threadId", "thread-" + cfg["http_headers"]["X-GameSprout-Session"])
+        trace_instructions(method, thread=thread, cwd=p["cwd"], has_base="baseInstructions" in p,
+                           developer=p.get("developerInstructions"), catalog=p["config"].get("model_catalog_json"),
+                           shell=p["config"]["features.shell_tool"])
         routes[thread] = cfg
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
         result = {"thread":{"id":thread,"turns":[]},"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
+        if box == "workspaceWrite":
+            result["sandbox"]["writableRoots"] = p["runtimeWorkspaceRoots"][1:]
+        policies[thread] = result["sandbox"]
     send({"id":req["id"],"result":result})
-    if method == "turn/start":
+    if method == "thread/settings/update":
         thread = p["threadId"]
+        policies[thread] = p["sandboxPolicy"]
+        send({"method":"thread/settings/updated","params":{"threadId":thread,"threadSettings":{
+            k:p[k] for k in ("approvalPolicy","approvalsReviewer","sandboxPolicy")}}})
+    elif method == "turn/start":
+        thread = p["threadId"]
+        context = p["additionalContext"]["gamesprout_session"]
+        terminal_rules = p.get("collaborationMode", {}).get("settings", {}).get("developer_instructions", "")
+        assert "$LASTEXITCODE" not in terminal_rules  # This execution host reports bash.
+        if os.name != "nt":
+            assert "SBX_NONET_ACTIVE" not in terminal_rules
+        trace_instructions(method, thread=thread, context=json.loads(context["value"]), automatic="toolOutput" in p)
         turn = "turn-" + str(next(numbers))
         turns[thread] = turn
         stop[turn] = threading.Event()
         send({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress"}}})
-        threading.Thread(target=execute,args=(thread,turn,classify(p["input"][0]["text"])),daemon=True).start()
+        if "toolOutput" in p:
+            assert policies[thread]["type"] == "readOnly", policies[thread]
+            assert p["input"] == [] and p["turnTrigger"] == p["toolOutput"]["name"] == "gamesprout_collaboration_event"
+            envelope = json.loads(p["toolOutput"]["output"])
+            assert envelope["requester"] != envelope["responder"] and envelope["revision"] > 0
+            label = {"review": "review", "execute": "order"}[envelope["kind"]]
+        else:
+            label = classify(p["input"][0]["text"])
+        threading.Thread(target=execute,args=(thread,turn,label),daemon=True).start()
     elif method == "turn/interrupt":
         thread = p["threadId"]
         turn = p["turnId"]

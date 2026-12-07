@@ -47,7 +47,7 @@ Windows ARM64 的 Debug 和 Release 均通过四项 CTest，覆盖宿主更新�
 
 ### 插件调用规则
 
-Module 持有业务状态，公开命令、只读快照和事件。View 管理控件、交互和展示。会话页在释放时退订，用户通过独立的取消操作中断任务。当前宿主先检查插件 ABI 版本 `14`，加载并登记所有插件，再按阶段派发生命周期。启动和更新阶段均先 Module、后 View，同类按名称排序。
+Module 持有业务状态，公开命令、只读快照和事件。View 管理控件、交互和展示。会话页在释放时退订，用户通过独立的取消操作中断任务。当前宿主先检查插件 ABI 版本 `15`，加载并登记所有插件，再按阶段派发生命周期。启动和更新阶段均先 Module、后 View，同类按名称排序。
 
 | 阶段 | 调用规则 |
 |---|---|
@@ -60,7 +60,7 @@ Module 持有业务状态，公开命令、只读快照和事件。View 管理�
 | 对象 | 谁负责 | 持久身份与行为 |
 |---|---|---|
 | 个人项目 | 项目 Module | 维护本地工作区与 Codex 项目的绑定。已锁定版本支持多根目录的 Project，`project/create` 和 `thread/start.projectId` 属实验协议，集中在适配层处理。项目归属和文件写入权限分别校验。 |
-| 项目主会话与职责子会话 | SessionModule 保存父会话、职责和目录 | 新建项目自动选中唯一的项目主会话，工作目录为项目根。子会话由用户命名并绑定一个或多个项目内目录，空闲时可编辑。项目主会话通过协作收件工具查询各子会话分工并向对应会话提需求。 |
+| 项目主会话与职责子会话 | SessionModule 保存父会话、职责和目录 | 新建项目自动选中唯一的项目主会话，工作目录为项目根。子会话由用户命名并绑定一个或多个项目内目录，空闲时可编辑。宿主把本项目可调用的会话、职责和目录随每次模型请求提供给会话主 Agent，并将对端 ID 填入派单函数的参数定义。 |
 | 会话与回合 | SessionModule 管产品会话，Codex app-server 管执行历史 | 一个产品会话关联一个可恢复的主 `threadId`。一次 `turn` 可以往返模型多次，也可包含本地工具操作。UI 关闭后重开，按 thread、turn、item 身份向 app-server 对账。 |
 | 主 Agent | Codex 执行循环 + Qwen | 对当前会话结果负责。按需拆任务、选择上下文、判断依赖、验收或返工。简单任务直接执行。 |
 | 子 Agent | 主 Agent 调用项目 MCP 的 `delegate_tasks`。适配器为每项任务启动独立 Codex thread 和 turn | B3 每批 1 至 4 项，分别携带目标、范围、输入、完成条件、类型及预算。任务 Module 保存父会话、父 thread、父 turn 和工具调用，运行 Module 保存子 thread、子 turn、执行状态和结果。规格版本关联在阶段 D 接入。 |
@@ -194,6 +194,19 @@ Codex 的本地消息板把访问者限定在同一棵 Agent 树。Editor 和 Ru
 
 ### 8.2 Agent 上下文配置与恢复
 
+**线程指令与项目身份**
+
+| 信息 | 由谁提供、何时生效 |
+|---|---|
+| 基础指令 `baseInstructions` | 新建主 Agent 和子 Agent 时，Qt 省略这个字段。Codex 根据有效配置和模型选择基础指令。恢复旧线程时，Codex 也会考虑历史中保存的基础指令，升级前创建的线程可能继续沿用旧文本。 |
+| 开发者指令 `developerInstructions` | Qt 按线程工作目录调用 `config/read`，保留有效配置中的 `developer_instructions`，再追加当前角色的工作规则。新线程使用合并后的规则。实测关闭并重启 app-server 后，恢复已有回合的旧线程仍可能复用历史中的开发者指令。 |
+| 本轮项目资料 `additionalContext.gamesprout_session` | 每次开始回合时，Qt 从所属项目和会话读取项目 ID、项目名、职责、目录标签及实际工作根目录。项目主会话也可看到本项目的职责会话。子 Agent 使用所属会话的项目身份和本次绑定的工作目录。 |
+| 命令执行环境 | Codex 提供实际工作目录和所选 Shell。Qt 从本地工具宿主取得系统显示名 `host_os` 和内核类型 `host_kernel`，在 Windows、macOS、Linux 都使用相同的绑定和转发流程。模型服务可以部署在另一台机器上。 |
+| 每次推理请求的固定资料 | 打开、恢复线程及提交回合时，适配器向 ContextBudgetModule 绑定宿主系统、Codex 报告的 Shell、当前目录、授权工作根、项目及会话身份、Agent 身份和职责、沙箱和审批策略。职责会话采用配置的分工，委派子 Agent 采用本次任务的目标。自动审批 Agent 使用独立身份。预算中继按实际请求的线程重新取对应资料，在分词前附加到本次输入。工具续问和本地文本摘要后的请求使用同一入口。 |
+| 本地模型的编辑能力 | 默认本机 Strata 上的 `qwen3.8-flash-next` 通过模型目录向会话主 Agent 声明原生 `apply_patch`。Codex 执行补丁并处理沙箱与审批。显式配置的模型目录优先。 |
+
+例如，在 AgentApp 中打开 `GoEngine-Services`，给 `GFoundation` 会话分配两个目录，该会话及其子 Agent 的本轮资料就会带上 `GoEngine-Services` 和对应目录。字段名中的 `gamesprout` 是客户端的协议命名。核实某个源文件是否存在，仍要以该工作目录中的工具结果为依据。[线程启动与恢复](../AgentApp/Modules/CodexAdapterModule/CodexAdapterModule.cpp) · [项目资料组装](../AgentApp/Modules/CodexAdapterModule/CollaborationTools.cpp) · [Codex 的基础指令选择](../codex_source/codex-rs/core/src/session/mod.rs)
+
 | Agent | 本机默认窗口 | 允许选择 | 身份和输入来源 |
 |---|---:|---|---|
 | 项目主会话的主 Agent | 64K | 服务默认、8K、16K、32K、64K、128K | 以项目主会话 ID 标识主 Agent，在自己的 Codex 线程内持续编排和验收 |
@@ -205,6 +218,16 @@ Codex 的本地消息板把访问者限定在同一棵 Agent 树。Editor 和 Ru
 在中央对话页的“主 Agent 窗口”调整该会话的主 Agent。点选左树中的主 Agent 或子 Agent 后，右侧检查器的“Agent 窗口”作用于当前选中的 Agent。启用自动审批或已有审批用量时，可在检查器单独查看“审批 Agent 窗口”。主 Agent 也可以在 `delegate_tasks` 的每个子任务中给出 `budget`，省略时按读或测试职责取值。设置变更从下一次模型请求生效，旧版按会话保存的窗口和已记录的用量会迁入对应主 Agent。[中央对话页](../AgentApp/Views/SessionUI/SessionUI.cpp) · [Agent 检查器](../AgentApp/Views/AgentInspectorUI/AgentInspectorUI.cpp) · [委派参数](../AgentApp/Modules/CodexAdapterModule/Delegation.cpp)
 
 1K 为 1,024 token。选择固定档位时，本机中继读取 Strata 当前上限，与目标档位取较小值作为有效窗口。输出预留为有效窗口的四分之一，最多 4,096 token。输入包括指令、工具定义、历史和本轮材料。接近上限时先缩短较旧的工具输出并重新计数，连同输出预留和 8 token 余量仍超出窗口时，向该 Agent 返回明确错误。选择“服务默认”时由服务端决定窗口与输出限额。配置其他模型服务地址时，主 Agent 和审批 Agent 初始采用“服务默认”，临时子 Agent 仍使用委派任务的明确档位。[角色默认值与数据迁移](../AgentApp/Modules/ContextBudgetModule/ContextBudgetModule.cpp) · [逐次计量](../AgentApp/Modules/ContextBudgetModule/budget_guard.py) · [本地服务配置](../deps/strata-profile.json)
+
+自动工单的每次推理分三部分组织输入。
+
+| 区域 | 内容与更新时机 |
+|---|---|
+| 执行环境和职责 | 宿主每次提供 Agent 身份、平台、执行环境、职责目录、当前角色可用的工具。工作区路径由宿主绑定。 |
+| 工单与进度 | 按项目、Agent、线程、工单号和修订核对宿主事件。当前工单提供标题和验收条件，原始需求作为背景。同一派工回合的兄弟工单提供负责人、职责目录和状态。执行者另收到私有工作区标识、读写版本、近期查阅涉及的职责范围、构建模式和退出码、未决调用及最近错误。验收者收到指定版本的交付快照。恢复时从落盘记录重建。 |
+| 对话、工具调用和证据 | 保留角色与调用顺序。一次编辑成功后，较早的同文件读取可折叠为该次编辑的引用。一次结构化构建成功后，可折叠先前的读取并引用构建回执。Agent 仍可按路径重读、获取当前版本。原始工具记录保留在本机。 |
+
+这些折叠在相应工具事件后即可用于下一次请求。接近窗口上限时再执行预算裁剪。后续编辑、导入候选或运行可能写源文件的隔离命令，都会影响先前构建结果的有效性。[工单上下文](../AgentApp/Modules/ContextBudgetModule/ticket_context.py) · [中继注入与折叠](../AgentApp/Modules/ContextBudgetModule/budget_guard.py)
 
 **任务调度与恢复**
 
@@ -228,9 +251,48 @@ Codex 的本地消息板把访问者限定在同一棵 Agent 树。Editor 和 Ru
 
 <a id="c2-session-dispatch"></a>
 
-### 8.4 阶段 C2 首项：从项目主会话派单到职责会话执行、交付和验收
+### 8.4 会话派单、交付与原发单方验收
 
-2026-12-04 的 GFoundation Log 任务在 C1 中产生两张请求单，收件方需要自行开启下一轮。C2 为项目主会话发往直属职责会话的请求接入自动调度，也接管升级前尚未完成的同类请求。平级会话沿用 C1 的交接方式。工单的实际修订和交付版本由 CollaborationModule 保存；SessionModule 单独记录谁正在执行哪一轮。[自动调度实现](../AgentApp/Modules/SessionModule/CollaborationDispatch.cpp) · [C1 实测时间线](AgentApp开发日志.md#log-dispatch-20261204)
+同一项目内的两个已配置会话可以互相派单。用户只需提出业务目标。会话主 Agent 根据当前项目的职责表选择对端，通过 `collaboration_request(action=create)` 提交目标和验收条件。宿主从正在调用的会话确定发单方、分配工单号并保存请求。临时子 Agent 只执行本会话交给它的任务。
+
+项目一旦配置职责子会话，项目主 Agent 就通过派单和收件两个函数协调工作。新用户回合的首次推理需要调用协作工具，普通咨询可以先读取收件箱。开发需求按职责建单，独立测试需求交给测试职责会话。建单成功时，宿主先持久化工单，再把编号和修订返回给主会话。主会话可继续派发其他部分；执行工作交给各收单会话。验收方能读取指定版本的交付说明和存档文件。没有职责子会话的项目仍可由主 Agent 直接执行。
+
+工具权限在 Qt 接受调用时按当前会话配置核对。预算中继对每次协调推理过滤可用工具；模型即便从旧历史输出终端或补丁调用，也会在响应交给本地执行器前被拦截。这些限制独立于用户选择的审批模式。
+
+一个用户回合向同一职责会话派发的工作归入一张工单。宿主保存来源线程、来源回合和该次用户需求的原文，接单方查阅工单详情时可同时核对整项目标与自己的验收条件。模型换措辞或换工具调用编号重试时，程序返回已保存的工单号、状态、修订和验收条件。不同接单方和不同用户回合独立计单。撤回、交付和签收均以持久化事件为准。
+
+宿主用 Codex 的 `turn/start.toolOutput` 投递 `gamesprout_collaboration_event`。执行事件携带工单号、修订、双方 ID 和执行类型。接单方通过 `collaboration_inbox` 取得验收条件，完成工作后调用 `deliver`。交付事件唤醒原发单会话，该会话读取对应版本的交付证据，通过 `sign` 签收或用 `return` 退回。聊天历史中的用户身份保留给普通用户输入。
+
+在本机 Strata 上处理原生工单事件时，接单方第一项工具操作读取自己的工单；验收方第一项操作读取待验收的交付版本。中继核对所返回的函数名及目标。收到模型调用对应的工具回执后，该 Agent 继续使用其职责允许的工具。项目主会话的对话页另行显示宿主保存的实际派单数量、单号和接收会话。数据按发单人、线程和回合绑定；聊天文字不能新增工单或推进状态。
+
+每次投递有独立的 `event_id`。在已绑定的执行或验收回合中，宿主可为交付、签收和退回补全省略的工单号与修订。显式传入其他编号、过期修订或无效值时，操作会失败。验收方必须先读取对应版本的交付记录才能签收。窗口关闭后，恢复逻辑根据持久化记录与原线程中的宿主事件核对投递状态。
+
+执行工单期间再向其他会话提需求时，宿主会将新单关联到当前工单及其修订。依赖尚在处理时，已结束模型回合的会话释放执行位置。依赖签收或撤回后，宿主带着各依赖的实际状态接续原单。项目串行模式在整个过程中共用一个执行位置。[会话调度](../AgentApp/Modules/SessionModule/CollaborationDispatch.cpp) · [协作函数](../AgentApp/Modules/CodexAdapterModule/CollaborationTools.cpp)
+
+#### 自动工单的执行环境
+
+工单按项目、接单人、单号和修订绑定。新单使用项目面板打开的真实目录。接单会话通过结构化文件工具修改自己负责的目录，修改立即出现在项目工作树中。AgentApp 数据目录保存工单身份、首次编辑的原文、失败的写入草稿和交付记录。交付时按指定路径归档当时的文件内容，主会话按交付版本验收。旧版本已经建立私有副本的工单继续从原位置恢复。[工单工作区](../AgentApp/Modules/CollaborationModule/DispatchWorkspace.cpp)
+
+下表列出自动执行回合的结构化工单工具。新工单的文件路径相对于真实项目根目录，Qt 根据实际发起调用的身份选择工作区并校验职责目录。上下文治理会按当前动作筛选可调用的工具。[文件工具](../AgentApp/Modules/ToolRunModule/TicketFileTools.cpp) · [构建工具](../AgentApp/Modules/ToolRunModule/TicketBuildTool.h)
+
+| 工具 | 操作与结果 |
+|---|---|
+| `ticket_list_directory` | 分页列出目录条目。 |
+| `ticket_find_files` | 按文件名或通配符查找，返回实际存在的项目相对路径。 |
+| `ticket_search_text` | 按文字搜索文件内容，返回匹配位置。 |
+| `ticket_read_file` | 按行读取文本，同时返回整份文件原始字节的 SHA-256。 |
+| `ticket_create_file` | 传入 `path` 和全文 `content`，在职责目录内原子创建 UTF-8 文件。已有路径或并发创建失败会返回错误，保留先创建者的数据。成功回执记录新增路径及内容 SHA-256。 |
+| `ticket_read_draft` | 按路径和 `draft_id` 分页读取本工单当前修订中写入失败的原文。创建文件时可用完整文件草稿代替 `content`。 |
+| `ticket_apply_patch` | 校验当前文件 SHA-256，再按已经读过的起止行或唯一匹配的原文执行原子修改。可用 `draft_id` 复用失败的写入内容。完整草稿覆盖已有文件时，宿主仍校验已读范围及版本。 |
+| `ticket_get_changes` | 相对本单基线和已导入版本列举自己的改动及前后版本。可按文件请求有长度限制的文本差异。 |
+| `ticket_checkpoint` | 记录下一步要查阅、修改、验证或汇报的具体原因。宿主将下一次推理绑定到所选动作及其工具范围。 |
+| `ticket_build` | 指定构建系统 `go` 或 `cmake` 以及构建目录 `cwd`。Go 默认普通构建，`mode=plugin` 执行 Go 插件构建，成功时 `artifact_path` 给出本单 `/tmp` 中可供 Go 宿主加载的 `.so` 路径。CMake 调用省略 `mode`。回执包含构建模式、退出码和候选 SHA-256。监护进程按候选、工具环境、工单修订和模式复用成功证据，命中时返回 `reused=true` 及原调用号；产物路径只随实际编译成功的插件返回。 |
+
+执行方还可调用协作收件、派单及交付函数，通过 `run_isolated_command` 运行项目自定义验证。新工单的命令从 `/workspace` 读取当前工作树的只读视图，在本单专属的 `/tmp` 写入并保留编译产物。命令以非特权用户运行，网络和进程空间独立，Windows 磁盘及 WSL 互操作接口在执行环境内不可见。工具目录、系统和操作系统调用还受挂载权限及 seccomp 约束。原生宿主终端、原生补丁和能启动宿主工具的临时代理在自动工单内关闭。协调方和验收方通过协作函数派单、读取交付或退回。普通交互回合仍按该会话权限运行。[Qt 执行入口](../AgentApp/Modules/ToolRunModule/IsolatedCommand.cpp) · [Linux 隔离后端](../AgentApp/Modules/ToolRunModule/isolated_exec.py)
+
+Windows 通过已安装的 WSL2 调用受信任启动器；Linux 后端需要具备创建命名空间和挂载的权限以及 libseccomp。无法建立隔离时工具返回错误。需要离线 Go 依赖的项目，可以将可信的公开模块归档按 GOPROXY 文件布局放入 AgentApp 数据目录的 `public-go-proxy`。本单只读取与工作区 `go.sum` 匹配的归档。编译缓存位于工单临时目录。取消会终止命令进程树，已成功的文件修改保存在项目目录，未成功的写入草稿随工单记录恢复。[隔离验证](../AgentApp/Tests/CheckTicketNamespace.py)
+
+下表记录 ParcelLab 对执行、快照和验收的验证方式。
 
 | 环节 | 谁负责 | 独立项目 ParcelLab 的验收方式 |
 |---|---|---|

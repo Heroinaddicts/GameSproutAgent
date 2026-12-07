@@ -3,12 +3,12 @@
 
 #include <QTimer>
 
-void CodexAdapterModule::ApplyTurnPolicy(const QString& sessionId, const QString& text, AgentApprovalMode mode) {
+void CodexAdapterModule::ApplyTurnPolicy(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind) {
     const auto serial = ++policySerial_;
-    policyChanges_.insert(sessionId, {serial, mode, text});
+    policyChanges_.insert(sessionId, {serial, mode, text, kind});
     const auto child = children_.constFind(sessionId);
-    const auto policy = CodexApprovalPolicy::For(mode, child == children_.cend() || child->task.spec.kind == "test");
     const auto session = sessions_.value(sessionId);
+    const auto policy = CodexApprovalPolicy::For(mode, !session.isolatedWorkOrder && (child == children_.cend() || child->task.spec.kind == "test"));
     Request("thread/settings/update", policy.TurnSettings(session.threadId, session.roots),
         [this, sessionId, serial](const QJsonObject&, const QString& error) {
             auto change = policyChanges_.find(sessionId);
@@ -37,7 +37,7 @@ void CodexAdapterModule::ApplyTurnPolicy(const QString& sessionId, const QString
 void CodexAdapterModule::SettingsUpdated(const QString& sessionId, const QJsonObject& settings) {
     auto& session = sessions_[sessionId];
     const auto child = children_.constFind(sessionId);
-    const bool terminal = child == children_.cend() || child->task.spec.kind == "test";
+    const bool terminal = !session.isolatedWorkOrder && (child == children_.cend() || child->task.spec.kind == "test");
     session.policyConfirmed = CodexApprovalPolicy::For(session.mode, terminal).Matches(settings, "sandboxPolicy", session.roots);
     auto change = policyChanges_.find(sessionId);
     if (change == policyChanges_.end()) return;
@@ -53,5 +53,5 @@ void CodexAdapterModule::ContinuePolicyChange(const QString& sessionId) {
     auto& session = sessions_[sessionId];
     session.mode = confirmed.mode;
     session.policyConfirmed = true;
-    StartTurn(sessionId, confirmed.text);
+    StartTurn(sessionId, confirmed.text, confirmed.kind);
 }

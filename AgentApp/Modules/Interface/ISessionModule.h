@@ -23,10 +23,24 @@ struct AgentChatMessage {
     QString text;
 };
 
+struct SessionDispatchReceipt {
+    struct Ticket { qint64 number; QString recipient, status; };
+    qsizetype afterMessage;
+    QList<Ticket> tickets;
+    QStringList unconfirmedRecipients;
+};
+
+// A read-only projection of the transcript. Its rows are never sent to the model.
+class ISessionDispatchReceipts {
+public:
+    virtual ~ISessionDispatchReceipts() = default;
+    virtual QList<SessionDispatchReceipt> DispatchReceipts(const QString& sessionId) const = 0;
+};
+
 struct AgentCollaborationWork {
     qint64 number = 0;
     int revision = 0;
-    QString kind, phase, turnId, detail; // execute/review; queued/starting/running/blocked
+    QString kind, phase, turnId, detail; // execute/review; queued/starting/running/waiting/blocked
     bool operator==(const AgentCollaborationWork& other) const {
         return number == other.number && revision == other.revision && kind == other.kind &&
                phase == other.phase && turnId == other.turnId && detail == other.detail;
@@ -72,6 +86,8 @@ public:
     // Authenticated dispatch identity, including the tail of a turn whose request
     // already moved to the next participant. An unrelated/manual turn returns number 0.
     virtual AgentCollaborationWork CollaborationTurn(const QString& sessionId, const QString& turnId) const = 0;
+    // Only a submitted host event without a native turn ID requires reading its rollout receipt.
+    virtual QString PendingCollaborationReceipt(const QString& sessionId) const = 0;
     // Persist the exact automatic job's submission intent before the adapter sends turn/start.
     virtual bool RecordProjectTurnSubmission(const QString& sessionId, const QString& text) = 0;
 };

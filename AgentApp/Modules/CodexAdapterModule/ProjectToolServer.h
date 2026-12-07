@@ -10,7 +10,8 @@ class ProjectToolServer {
 public:
     using Dispatch = std::function<void(ProjectToolCall, IToolRunModule::Completion)>;
     using Cancel = std::function<void(const ProjectToolCall&)>;
-    bool Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel);
+    bool Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel,
+               std::function<bool(const QString&, const QString&)> toolAvailable);
     QJsonObject ConfigFor(const QString& sessionId, const QString& role);
     void Forget(const QString& sessionId) { tokens_.remove(sessionId); }
     void ForgetTurn(const QString& sessionId, const QString& turnId);
@@ -27,4 +28,5 @@ private:
     QHash<QByteArray, ProjectToolCall> pendingCommands_;
     Dispatch dispatch_;
     Cancel cancel_;
+    std::function<bool(const QString&, const QString&)> toolAvailable_;
 };

@@ -31,10 +31,11 @@ foreach(scenario IN ITEMS Lifecycle Rollback ApiMismatch)
         TIMEOUT 90)
 endforeach()
 
-add_executable(AgentProjectReadTests ProjectReadToolsTests.cpp ../Modules/ToolRunModule/ProjectReadTools.cpp)
+add_executable(AgentProjectReadTests ProjectReadToolsTests.cpp ../Modules/ToolRunModule/ProjectReadTools.cpp
+    TicketFileToolsTests.cpp ../Modules/ToolRunModule/TicketFileTools.cpp)
 target_include_directories(AgentProjectReadTests PRIVATE ../Modules/ToolRunModule)
 target_compile_features(AgentProjectReadTests PRIVATE cxx_std_20)
-target_link_libraries(AgentProjectReadTests PRIVATE Qt6::Core)
+target_link_libraries(AgentProjectReadTests PRIVATE Qt6::Core AgentApp::LauncherApi)
 if(MSVC)
     target_compile_options(AgentProjectReadTests PRIVATE /utf-8)
 endif()
@@ -133,7 +134,7 @@ add_test(NAME Agent.Collaboration.AutomaticDispatch COMMAND "${CMAKE_COMMAND}" "
     "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:AgentAutomaticDispatchView>"
     "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/dispatch/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
 set_tests_properties(Agent.Collaboration.AutomaticDispatch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
-foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode)
+foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode PeerDispatch DispatchTranscript)
     set(driver Agent${scenario}View)
     add_fixture(${driver} ${scenario}View.cpp ${scenario}-driver Z${scenario}View)
     target_link_libraries(${driver} PRIVATE Qt6::Widgets)
@@ -193,19 +194,48 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/native-review/$<CONFIG>")
     set_tests_properties(Agent.Execution.NativeReview PROPERTIES ENVIRONMENT "AGENT_PROTOCOL_CASE=native-review" TIMEOUT 120)
+    add_test(NAME Agent.Collaboration.QueuedDispatchRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/queued-dispatch/$<CONFIG>")
+    set_tests_properties(Agent.Collaboration.QueuedDispatchRecovery PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Context.BudgetRelay COMMAND ${relay_test_python}
         "${CMAKE_CURRENT_SOURCE_DIR}/BudgetRelayTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
     set_tests_properties(Agent.Context.BudgetRelay PROPERTIES TIMEOUT 45)
+    add_test(NAME Agent.Context.TicketWorkState COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/TicketWorkStateTests.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
+    set_tests_properties(Agent.Context.TicketWorkState PROPERTIES TIMEOUT 45)
+    add_test(NAME Agent.Collaboration.CoordinatorOutput COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CoordinatorOutputTests.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
+    set_tests_properties(Agent.Collaboration.CoordinatorOutput PROPERTIES TIMEOUT 30)
     add_test(NAME Agent.Context.LocalAdmission COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/LocalAdmissionTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
     set_tests_properties(Agent.Context.LocalAdmission PROPERTIES TIMEOUT 30)
+    option(AGENTAPP_TEST_LINUX_ISOLATION "Exercise the installed Linux or WSL work-order isolation backend" OFF)
+    if(AGENTAPP_TEST_LINUX_ISOLATION)
+        add_test(NAME Agent.Execution.TicketNamespace COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckTicketNamespace.py" --scratch "${CMAKE_CURRENT_BINARY_DIR}")
+        set_tests_properties(Agent.Execution.TicketNamespace PROPERTIES TIMEOUT 90)
+        set_property(TEST Agent.Execution.ProjectProtocol APPEND PROPERTY ENVIRONMENT "AGENT_VERIFY_ISOLATED_EXEC=1")
+    endif()
 endif()
 
 # Opt in on a machine with a running local Qwen service and a Codex app-server executable.
 option(AGENTAPP_TEST_LIVE_QWEN "Enable the two-process live Qwen desktop acceptance test" OFF)
 if(AGENTAPP_TEST_LIVE_QWEN)
+    add_fixture(AgentLiveTicketRestartView LiveTicketRestartView.cpp ticket-restart-driver ZLiveTicketRestartView)
+    target_link_libraries(AgentLiveTicketRestartView PRIVATE Qt6::Widgets)
+    set_property(TARGET AgentLiveTicketRestartView PROPERTY FOLDER "View/Tests")
+    add_fixture(AgentLiveGoEditorView LiveGoEditorView.cpp go-editor-driver ZLiveGoEditorView)
+    target_link_libraries(AgentLiveGoEditorView PRIVATE Qt6::Widgets)
+    set_property(TARGET AgentLiveGoEditorView PROPERTY FOLDER "View/Tests")
+    if(MSVC)
+        target_compile_options(AgentLiveGoEditorView PRIVATE /utf-8)
+    endif()
     add_fixture(AgentLiveParcelLabView LiveParcelLabView.cpp parcel-lab-driver ZLiveParcelLabView)
     target_link_libraries(AgentLiveParcelLabView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentLiveParcelLabView PROPERTY FOLDER "View/Tests")
@@ -213,6 +243,18 @@ if(AGENTAPP_TEST_LIVE_QWEN)
         target_compile_options(AgentLiveParcelLabView PRIVATE /utf-8)
     endif()
     if(relay_test_python)
+        if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_test(NAME Agent.Desktop.LiveTicketRestart COMMAND ${relay_test_python} -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveTicketRestart.py" "$<TARGET_FILE:AgentApp>"
+                "$<TARGET_FILE:AgentLiveTicketRestartView>" "${CMAKE_CURRENT_BINARY_DIR}/ticket-restart/$<CONFIG>")
+            set_tests_properties(Agent.Desktop.LiveTicketRestart PROPERTIES
+                LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 2200)
+        endif()
+        add_test(NAME Agent.Desktop.LiveGoEditor COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveGoEditor.py" "$<TARGET_FILE:AgentApp>"
+            "$<TARGET_FILE:AgentLiveGoEditorView>" "${CMAKE_CURRENT_BINARY_DIR}/go-editor/$<CONFIG>")
+        set_tests_properties(Agent.Desktop.LiveGoEditor PROPERTIES
+            LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 1900)
         foreach(mode IN ITEMS serial parallel)
             add_test(NAME Agent.Desktop.LiveCollaboration.${mode} COMMAND ${relay_test_python}
                 "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCollaboration.py" "$<TARGET_FILE:AgentApp>"
@@ -227,7 +269,11 @@ if(AGENTAPP_TEST_LIVE_QWEN)
     set_tests_properties(Agent.Desktop.LiveProjectSessions PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa};AGENT_ASSIGN_LIVE=1"
         LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 480)
     add_collaboration_fixture(AgentLiveCollaborationView LiveCollaborationView.cpp Agent.Desktop.LiveCollaboration CheckLiveCollaboration.cmake)
-    set_tests_properties(Agent.Desktop.LiveCollaboration PROPERTIES LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 650)
+    add_test(NAME Agent.Desktop.LiveProjectDispatch COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+        "-Ddriver=$<TARGET_FILE:AgentLiveCollaborationView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-project-dispatch/$<CONFIG>"
+        "-DprojectLead=ON" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCollaboration.cmake")
+    set_tests_properties(Agent.Desktop.LiveCollaboration Agent.Desktop.LiveProjectDispatch PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 650)
     add_fixture(AgentLiveQwenView LiveQwenView.cpp live-driver ZLiveQwenView)
     target_link_libraries(AgentLiveQwenView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentLiveQwenView PROPERTY FOLDER "View/Tests")

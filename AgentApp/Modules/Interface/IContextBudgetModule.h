@@ -1,5 +1,6 @@
 #pragma once
 #include "AgentLauncherApi.h"
+#include <QJsonObject>
 #include <QString>
 
 enum class AgentContextRole { ProjectLead, ComponentLead, Reader, Tester, Guardian };
@@ -27,9 +28,12 @@ public:
     virtual void SetDisconnectHandler(std::function<void(const QString&)> handler) = 0;
     // A primary agent keeps its session's stable ID. Each delegated agent uses its own task ID.
     virtual bool Bind(const QString& agentId, AgentContextRole role, const QString& threadId,
-                      QString& error, const QString& reviewerModel = {}, const QString& projectId = {}) = 0;
+                      QString& error, const QString& reviewerModel = {}, const QString& projectId = {},
+                      const QJsonObject& pinnedContext = {}) = 0;
     virtual ContextBudgetSnapshot Snapshot(const QString& agentId, AgentContextRole role = AgentContextRole::ComponentLead) const = 0;
     virtual bool SetTarget(const QString& agentId, int tokens, QString& error, AgentContextRole role = AgentContextRole::ComponentLead) = 0;
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
     virtual void Unsubscribe(quint64 token) = 0;
+    // Host-owned project assignments used by the relay for each inference, including tool continuations.
+    virtual bool SetProjectSessions(const QJsonObject& projects, QString& error) = 0;
 };

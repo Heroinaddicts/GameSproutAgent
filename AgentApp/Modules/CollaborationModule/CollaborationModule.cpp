@@ -10,6 +10,7 @@
 #include <QJsonArray>
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace {
 QString nextStatus(const CollaborationRequest& request, const QString& action, const QString& actor) {
@@ -18,6 +19,7 @@ QString nextStatus(const CollaborationRequest& request, const QString& action, c
         if (action == "withdraw" && request.revision > 0 && request.status != "withdrawn" && request.status != "signed")
             return "withdrawn";
         if (request.status == "delivered" && action == "return") return "returned";
+        if (request.status == "signed" && action == "reopen") return "returned";
         if (request.status == "delivered" && action == "sign") return "signed";
     } else if (actor == request.responderId) {
         if (request.status == "open" && action == "accept") return "accepted";
@@ -28,7 +30,7 @@ QString nextStatus(const CollaborationRequest& request, const QString& action, c
 
 bool validDetail(const QString& action, const QString& note, const QStringList& paths) {
     if (action != "deliver" && !paths.isEmpty()) return false;
-    return (action != "deliver" && action != "return") || !note.trimmed().isEmpty();
+    return (action != "deliver" && action != "return" && action != "reopen") || !note.trimmed().isEmpty();
 }
 
 void appendEvent(CollaborationRequest& request, CollaborationEvent event, const QString& status) {
@@ -40,13 +42,20 @@ void appendEvent(CollaborationRequest& request, CollaborationEvent event, const 
 
 QJsonObject encode(const CollaborationRequest& request) {
     QJsonArray events;
-    for (const auto& event : request.history)
-        events.append(QJsonObject{{"action",event.action},{"actor",event.actorId},{"note",event.note},
+    for (const auto& event : request.history) {
+        QJsonObject row{{"action",event.action},{"actor",event.actorId},{"note",event.note},
             {"paths",QJsonArray::fromStringList(event.paths)},{"snapshot",event.snapshotId},
-            {"operation",event.operationId},{"createdMs",event.createdMs},{"received",event.received}});
-    return {{"number",request.number},{"project",request.projectId},{"requester",request.requesterId},
+            {"operation",event.operationId},{"createdMs",event.createdMs},{"received",event.received}};
+        if (event.action == "reopen") row["signedDeliveryVersion"] = event.deliveryVersion;
+        events.append(row);
+    }
+    QJsonObject data{{"number",request.number},{"project",request.projectId},{"requester",request.requesterId},
             {"responder",request.responderId},{"title",request.title},{"acceptance",request.acceptance},
-            {"task",request.taskId},{"events",events}};
+            {"task",request.taskId},{"parentNumber",request.parentNumber},{"parentRevision",request.parentRevision},{"events",events}};
+    if (!request.origin.turnId.isEmpty())
+        data["origin"] = QJsonObject{{"thread",request.origin.threadId},{"turn",request.origin.turnId},
+                                     {"userRequest",request.origin.userRequest}};
+    return data;
 }
 
 bool decode(const QJsonObject& object, CollaborationRequest& request) {
@@ -57,6 +66,16 @@ bool decode(const QJsonObject& object, CollaborationRequest& request) {
     request.title = object["title"].toString();
     request.acceptance = object["acceptance"].toString();
     request.taskId = object["task"].toString();
+    request.parentNumber = object.value("parentNumber").toInteger(object.contains("parentNumber") ? -1 : 0);
+    request.parentRevision = object.value("parentRevision").toInt(object.contains("parentRevision") ? -1 : 0);
+    if (object.contains("origin")) {
+        const auto origin = object.value("origin").toObject();
+        request.origin = {origin["thread"].toString(),origin["turn"].toString(),origin["userRequest"].toString()};
+        if (request.origin.threadId.isEmpty() || request.origin.turnId.isEmpty() ||
+            request.origin.userRequest.trimmed().isEmpty() || request.parentNumber) return false;
+    }
+    if (request.parentNumber < 0 || request.parentRevision < 0 || request.parentNumber >= request.number
+        || (request.parentNumber == 0) != (request.parentRevision == 0)) return false;
     if (request.number < 1 || request.projectId.isEmpty() || request.requesterId.isEmpty() ||
         request.responderId.isEmpty() || request.requesterId == request.responderId ||
         request.title.trimmed().isEmpty() || request.acceptance.trimmed().isEmpty()) return false;
@@ -76,6 +95,8 @@ bool decode(const QJsonObject& object, CollaborationRequest& request) {
         e.received = row["received"].toBool();
         e.createdMs = row["createdMs"].toInteger();
         const auto status = nextStatus(request,e.action,e.actorId);
+        if (e.action == "reopen" && row["signedDeliveryVersion"].toInt(-1) != request.deliveryVersion)
+            return false;
         if (status.isEmpty() || e.operationId.isEmpty() || e.createdMs <= 0 ||
             !validDetail(e.action,e.note,e.paths) || e.snapshotId.isEmpty() != e.paths.isEmpty()) return false;
         e.revision = request.revision + 1;
@@ -117,7 +138,37 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
             }
             actor.insert(event.operationId,request.number);
         }
+        if (object.contains("repairTurns")) {
+            if (!object["repairTurns"].isArray()) return false;
+            repairTurns_.insert(request.number,object["repairTurns"].toArray());
+        }
         records_.insert(request.number,std::move(request));
+    }
+    for (auto it = repairTurns_.cbegin(); it != repairTurns_.cend(); ++it) {
+        const auto& source = records_.constFind(it.key()).value();
+        for (const auto& entry : it.value()) {
+            const auto row = entry.toObject();
+            const int revision = row["revision"].toInt();
+            if (source.origin.turnId.isEmpty() || row["thread"].toString().isEmpty() || row["turn"].toString().isEmpty() ||
+                row["userRequest"].toString().trimmed().isEmpty() || !row["owners"].isObject() ||
+                revision < 1 || revision > source.revision || source.history.at(revision-1).action != "reopen") return false;
+            const auto owners = row["owners"].toObject();
+            for (auto peer = owners.begin(); peer != owners.end(); ++peer) {
+                const auto ticket = records_.constFind(peer.value().toInteger());
+                if (ticket == records_.cend() || ticket->origin != source.origin || ticket->parentNumber ||
+                    ticket->requesterId != source.requesterId || ticket->projectId != source.projectId ||
+                    ticket->responderId != peer.key()) return false;
+            }
+        }
+    }
+    for (const auto& request : std::as_const(records_)) {
+        if (!request.parentNumber) continue;
+        const auto parent = records_.constFind(request.parentNumber);
+        if (parent == records_.cend() || parent->projectId != request.projectId || parent->responderId != request.requesterId
+            || parent->revision < request.parentRevision) {
+            qCritical() << "Invalid parent for collaboration" << request.number;
+            return false;
+        }
     }
     return true;
 }
@@ -137,9 +188,23 @@ QList<CollaborationRequest> CollaborationModule::Requests(const QString& project
     return rows;
 }
 
-bool CollaborationModule::Save(const CollaborationRequest& request, QString& error) {
+bool CollaborationModule::CoordinatorOwnsTurn(const QString& projectId, const QString& requesterId,
+                                             const CollaborationOrigin& origin) const {
+    if (origin.threadId.isEmpty() || origin.turnId.isEmpty() || origin.userRequest.trimmed().isEmpty()) return false;
+    const auto members = sessions_->Sessions(projectId);
+    return std::any_of(members.cbegin(), members.cend(), [&](const AgentSession& session) {
+        return session.id == requesterId && session.parentSessionId.isEmpty() && session.threadId == origin.threadId;
+    });
+}
+
+bool CollaborationModule::Save(const CollaborationRequest& request, QString& error, const QJsonObject& repairTurn) {
     const auto path = QDir(directory_).filePath(QString::number(request.number) + ".json");
-    if (!AgentApp::StateFile::Save(path,encode(request),error)) return false;
+    auto data = encode(request);
+    auto turns = repairTurns_.value(request.number);
+    if (!repairTurn.isEmpty()) turns.append(repairTurn);
+    if (!turns.isEmpty()) data["repairTurns"] = turns;
+    if (!AgentApp::StateFile::Save(path,data,error)) return false;
+    if (!repairTurn.isEmpty()) repairTurns_.insert(request.number,turns);
     records_.insert(request.number,request);
     const auto& event = request.history.last();
     operations_[event.actorId].insert(event.operationId,request.number);
@@ -148,21 +213,76 @@ bool CollaborationModule::Save(const CollaborationRequest& request, QString& err
 
 bool CollaborationModule::Create(const QString& projectId, const QString& requesterId, const QString& responderId,
                                 const QString& title, const QString& acceptance, const QString& taskId,
-                                const QString& operationId, CollaborationRequest& result, QString& error) {
+                                const QString& operationId, CollaborationRequest& result, QString& error,
+                                qint64 parentNumber, int parentRevision, const CollaborationOrigin& origin) {
     error.clear();
     if (requesterId == responderId || !InProject(projectId,requesterId) || !InProject(projectId,responderId))
         return reject(error,QStringLiteral("请在同一项目中选择两个不同的会话。"));
     if (operationId.trimmed().isEmpty() || title.trimmed().isEmpty() || acceptance.trimmed().isEmpty())
         return reject(error,QStringLiteral("请求需要目标、验收条件和操作标识。"));
+    const bool fromCoordinator = origin != CollaborationOrigin{};
+    if (fromCoordinator && (origin.threadId.isEmpty() || origin.turnId.isEmpty() ||
+                            origin.userRequest.trimmed().isEmpty() || parentNumber || parentRevision))
+        return reject(error,QStringLiteral("派单缺少此次用户回合的确切来源。"));
+    if (fromCoordinator && !CoordinatorOwnsTurn(projectId,requesterId,origin))
+        return reject(error,QStringLiteral("用户需求来源不属于当前项目主会话的线程。"));
     const qint64 prior = operations_.value(requesterId).value(operationId);
     if (prior) {
         const auto& request = records_.constFind(prior).value();
         if (request.history.first().operationId != operationId || request.requesterId != requesterId ||
             request.projectId != projectId || request.responderId != responderId || request.title != title.trimmed() ||
-            request.acceptance != acceptance.trimmed() || request.taskId != taskId)
+            request.acceptance != acceptance.trimmed() || request.taskId != taskId ||
+            request.parentNumber != parentNumber || request.parentRevision != parentRevision || request.origin != origin)
             return reject(error,QStringLiteral("此操作标识已用于不同的协作操作。"));
         result = request;
         return true;
+    }
+    if (fromCoordinator) {
+        qint64 original = 0;
+        for (auto it = repairTurns_.cbegin(); it != repairTurns_.cend(); ++it) {
+            const auto& source = records_.constFind(it.key()).value();
+            if (source.projectId != projectId || source.requesterId != requesterId) continue;
+            for (const auto& entry : it.value()) {
+                const auto repair = entry.toObject();
+                if (repair["thread"] != origin.threadId || repair["turn"] != origin.turnId) continue;
+                if (repair["userRequest"] != origin.userRequest)
+                    return reject(error,QStringLiteral("当前回合与返修时登记的用户反馈不符。"));
+                const auto candidate = repair["owners"].toObject().value(responderId).toInteger();
+                if (!candidate) continue;
+                if (original && original != candidate)
+                    return reject(error,QStringLiteral("本回合返修了多个目标，该会话有多张相关原单。请按工单编号查阅。"));
+                original = candidate;
+            }
+        }
+        if (original) {
+            result = records_.constFind(original).value();
+            return true;
+        }
+        // A provider can retry the same assignment with a new call ID and different wording.
+        // Keep the one durable receipt per owner for this human request, including terminal receipts.
+        for (const auto& priorRequest : std::as_const(records_)) {
+            if (priorRequest.projectId != projectId || priorRequest.requesterId != requesterId ||
+                priorRequest.origin.threadId != origin.threadId || priorRequest.origin.turnId != origin.turnId) continue;
+            if (priorRequest.origin.userRequest != origin.userRequest)
+                return reject(error,QStringLiteral("当前回合与已登记的用户需求原文不符。"));
+            if (priorRequest.responderId == responderId) {
+                result = priorRequest;
+                return true;
+            }
+        }
+    }
+    if (parentNumber || parentRevision) {
+        auto parent = records_.constFind(parentNumber);
+        if (parent == records_.cend() || parent->projectId != projectId || parent->responderId != requesterId
+            || parent->revision != parentRevision || (parent->status != "accepted" && parent->status != "returned"))
+            return reject(error,QStringLiteral("只能从当前由本会话执行的工单修订派生协作请求。"));
+        // A caller can serve a separate task while waiting. Only reject recursion
+        // into the same assignment, not a distinct request to an earlier participant.
+        while (parent != records_.cend()) {
+            if (parent->responderId == responderId && parent->title == title.trimmed() && parent->acceptance == acceptance.trimmed())
+                return reject(error,QStringLiteral("同一任务已在本工单的依赖链中。"));
+            parent = records_.constFind(parent->parentNumber);
+        }
     }
     if (!taskId.isEmpty()) {
         const auto tasks = tasks_->Records(requesterId);
@@ -179,6 +299,9 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     request.title = title.trimmed();
     request.acceptance = acceptance.trimmed();
     request.taskId = taskId;
+    request.parentNumber = parentNumber;
+    request.parentRevision = parentRevision;
+    request.origin = origin;
     CollaborationEvent event;
     event.revision = 1;
     event.action = "create";
@@ -195,6 +318,33 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
 bool CollaborationModule::Apply(const QString& projectId, const QString& actorId, qint64 number, int expectedRevision,
                                 const QString& action, const QString& note, const QStringList& paths,
                                 const QString& operationId, CollaborationRequest& result, QString& error) {
+    return ApplyAction(projectId,actorId,number,expectedRevision,action,note,paths,operationId,result,error,false);
+}
+
+bool CollaborationModule::DeliverWorkspace(const QString& projectId, const QString& actorId, qint64 number, int revision,
+                                            const QString& note, const QStringList& paths, const QString& operationId,
+                                            CollaborationRequest& result, QString& error) {
+    return ApplyAction(projectId,actorId,number,revision,"deliver",note,paths,operationId,result,error,true);
+}
+
+bool CollaborationModule::Reopen(const QString& projectId, const QString& requesterId, qint64 number, int signedRevision,
+                                 int deliveryVersion, const QString& evidence, const QString& operationId,
+                                 CollaborationRequest& result, QString& error) {
+    return ApplyAction(projectId,requesterId,number,signedRevision,"reopen",evidence,{},operationId,result,error,false,deliveryVersion);
+}
+
+bool CollaborationModule::ReopenFromTurn(const QString& projectId, const QString& requesterId, qint64 number, int signedRevision,
+                                         int deliveryVersion, const QString& evidence, const QString& operationId,
+                                         const CollaborationOrigin& feedback, CollaborationRequest& result, QString& error) {
+    if (!CoordinatorOwnsTurn(projectId,requesterId,feedback))
+        return reject(error,QStringLiteral("签收返修的反馈来源不属于当前项目协调回合。"));
+    return ApplyAction(projectId,requesterId,number,signedRevision,"reopen",evidence,{},operationId,result,error,false,deliveryVersion,feedback);
+}
+
+bool CollaborationModule::ApplyAction(const QString& projectId, const QString& actorId, qint64 number, int expectedRevision,
+                                      const QString& action, const QString& note, const QStringList& paths,
+                                      const QString& operationId, CollaborationRequest& result, QString& error,
+                                      bool fromWorkOrder, int signedVersion, const CollaborationOrigin& feedback) {
     error.clear();
     auto found = records_.constFind(number);
     if (found == records_.cend() || found->projectId != projectId || !InProject(projectId,actorId) ||
@@ -202,12 +352,14 @@ bool CollaborationModule::Apply(const QString& projectId, const QString& actorId
         return reject(error,QStringLiteral("当前会话无权操作此协作请求。"));
     if (operationId.trimmed().isEmpty() || action == "create")
         return reject(error,QStringLiteral("协作操作或标识无效。"));
+    if (action == "reopen" && (signedVersion < 1 || found->requesterId != actorId || note.trimmed().isEmpty()))
+        return reject(error,QStringLiteral("签收后返修需要原发单会话指定已签收的交付版本，并说明观察到的缺陷。"));
     const auto prior = operations_.value(actorId).value(operationId);
     if (prior) {
         if (prior == number && expectedRevision >= 1 && expectedRevision < found->revision) {
             const auto& old = found->history.at(expectedRevision);
             if (old.actorId == actorId && old.operationId == operationId && old.action == action &&
-                old.note == note.trimmed() && old.paths == paths) {
+                old.note == note.trimmed() && old.paths == paths && (action != "reopen" || signedVersion == old.deliveryVersion)) {
                 result = *found;
                 return true;
             }
@@ -216,13 +368,24 @@ bool CollaborationModule::Apply(const QString& projectId, const QString& actorId
     }
     if (expectedRevision != found->revision)
         return reject(error,QStringLiteral("请求 #%1 已更新至修订 %2，请刷新后重试。").arg(number).arg(found->revision));
+    if (action == "reopen" && signedVersion != found->deliveryVersion)
+        return reject(error,QStringLiteral("返修所指的版本与工单 #%1 当前的交付 R%2 不一致。").arg(number).arg(found->deliveryVersion));
     const auto status = nextStatus(*found,action,actorId);
     if (status.isEmpty()) return reject(error,QStringLiteral("当前会话或请求状态不允许这项操作。"));
+    if (action == "deliver") {
+        for (const auto& child : std::as_const(records_)) {
+            if (child.parentNumber == number && child.parentRevision == expectedRevision &&
+                child.status != "signed" && child.status != "withdrawn")
+                return reject(error,QStringLiteral("请等待依赖工单 #%1 完成验收，再交付本单。").arg(child.number));
+        }
+    }
     if (!validDetail(action,note,paths))
         return reject(error,QStringLiteral("交付时请填写交付说明，退回时请填写理由。仅交付可附带文件。"));
     auto request = *found;
     CollaborationEvent event;
-    if (!paths.isEmpty() && !changes_->Capture(projectId,paths,event.snapshotId,error)) return false;
+    if (fromWorkOrder) {
+        if (!CaptureDelivery(request,paths,event.snapshotId,error)) return false;
+    } else if (!paths.isEmpty() && !changes_->Capture(projectId,paths,event.snapshotId,error)) return false;
     event.revision = request.revision + 1;
     event.deliveryVersion = request.deliveryVersion + (action == "deliver");
     event.action = action;
@@ -231,11 +394,24 @@ bool CollaborationModule::Apply(const QString& projectId, const QString& actorId
     event.paths = paths;
     event.operationId = operationId;
     event.createdMs = QDateTime::currentMSecsSinceEpoch();
+    QJsonObject repairTurn;
+    if (!feedback.turnId.isEmpty() && !request.origin.turnId.isEmpty()) {
+        // Freeze the owner bindings at the successful reopen. A peer may finish
+        // while the model is emitting its next call or while the app is restarting.
+        QJsonObject owners{{request.responderId,request.number}};
+        for (const auto& peer : std::as_const(records_)) {
+            if (peer.projectId == projectId && peer.requesterId == actorId && !peer.parentNumber &&
+                peer.origin == request.origin && peer.status != "signed" && peer.status != "withdrawn")
+                owners[peer.responderId] = peer.number;
+        }
+        repairTurn = {{"revision",event.revision},{"thread",feedback.threadId},{"turn",feedback.turnId},
+                      {"userRequest",feedback.userRequest},{"owners",owners}};
+    }
     // Acting on a specific revision proves receipt of the other party's earlier events.
     for (auto& earlier : request.history)
         if (earlier.actorId != actorId) earlier.received = true;
     appendEvent(request,std::move(event),status);
-    if (!Save(request,error)) return false;
+    if (!Save(request,error,repairTurn)) return false;
     result = request;
     Notify(projectId,number);
     return true;
@@ -271,6 +447,7 @@ void CollaborationModule::Notify(const QString& projectId, qint64 number) {
 }
 
 void CollaborationModule::Release(AgentApp::AgentModuleApi*) {
+    repairTurns_.clear();
     listeners_.clear();
     records_.clear();
     operations_.clear();

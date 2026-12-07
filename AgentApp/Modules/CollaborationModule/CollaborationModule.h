@@ -1,6 +1,9 @@
 #pragma once
 
 #include "Header.h"
+#include "IDispatchWorkspace.h"
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QHash>
 #include <QMap>
 
@@ -9,24 +12,44 @@ class IProjectModule;
 class IAgentTaskModule;
 class IChangeSetModule;
 
-class CollaborationModule final : public ICollaborationModule {
+class CollaborationModule final : public ICollaborationModule, public IDispatchWorkspace, public ICoordinatorDeliveryRepair {
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
     void Release(AgentApp::AgentModuleApi*) override;
     QList<CollaborationRequest> Requests(const QString& projectId, const QString& sessionId) const override;
     bool Create(const QString& projectId, const QString& requesterId, const QString& responderId, const QString& title,
                 const QString& acceptance, const QString& taskId, const QString& operationId,
-                CollaborationRequest& result, QString& error) override;
+                CollaborationRequest& result, QString& error, qint64 parentNumber, int parentRevision,
+                const CollaborationOrigin& origin) override;
     bool Apply(const QString& projectId, const QString& actorId, qint64 number, int expectedRevision,
                const QString& action, const QString& note, const QStringList& paths, const QString& operationId,
                CollaborationRequest& result, QString& error) override;
     bool Acknowledge(const QString& projectId, const QString& recipientId, qint64 number, int revision,
                      QString& error) override;
+    bool Reopen(const QString& projectId, const QString& requesterId, qint64 number, int signedRevision,
+                int deliveryVersion, const QString& evidence, const QString& operationId,
+                CollaborationRequest& result, QString& error) override;
+    bool ReopenFromTurn(const QString& projectId, const QString& requesterId, qint64 number, int signedRevision,
+                        int deliveryVersion, const QString& evidence, const QString& operationId,
+                        const CollaborationOrigin& feedback, CollaborationRequest& result, QString& error) override;
     quint64 Subscribe(std::function<void(const QString&, qint64)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
 
     bool InProject(const QString& projectId, const QString& sessionId) const;
-    bool Save(const CollaborationRequest& request, QString& error);
+    bool CoordinatorOwnsTurn(const QString& projectId, const QString& requesterId, const CollaborationOrigin& origin) const;
+    QString TicketDirectory(const QString& project, qint64 number) const override;
+    bool UsesProjectDirectory(const QString& project, qint64 number) const override;
+    bool PrepareWorkspace(const QString& projectId, const QString& sessionId, qint64 number,
+                          QString& root, QStringList& writableDirectories, QString& error) override;
+    bool DeliverWorkspace(const QString& projectId, const QString& actorId, qint64 number, int revision,
+                          const QString& note, const QStringList& paths, const QString& operationId,
+                          CollaborationRequest& result, QString& error) override;
+    bool ApplyAction(const QString& projectId, const QString& actorId, qint64 number, int revision, const QString& action,
+                     const QString& note, const QStringList& paths, const QString& operationId, CollaborationRequest& result,
+                     QString& error, bool fromWorkOrder, int signedVersion = 0, const CollaborationOrigin& feedback = {});
+    QString WorkspaceStore(const QString& projectId) const;
+    bool CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, QString& snapshot, QString& error);
+    bool Save(const CollaborationRequest& request, QString& error, const QJsonObject& repairTurn = {});
     void Notify(const QString& projectId, qint64 number);
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
@@ -34,6 +57,7 @@ class CollaborationModule final : public ICollaborationModule {
     IChangeSetModule* changes_ = nullptr;
     QString directory_;
     QMap<qint64, CollaborationRequest> records_;
+    QHash<qint64,QJsonArray> repairTurns_; // Persisted with the reopened ticket, indexed by its number.
     QHash<QString, QHash<QString, qint64>> operations_; // actor -> operation -> request
     QHash<quint64, std::function<void(const QString&, qint64)>> listeners_;
     quint64 nextToken_ = 0;

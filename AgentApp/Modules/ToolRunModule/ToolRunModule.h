@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "ProjectReadTools.h"
+#include "IIsolatedCommand.h"
 #include <QFuture>
 #include <QHash>
 #include <QThreadPool>
@@ -10,7 +11,7 @@
 
 class IProjectModule;
 
-class ToolRunModule final : public IToolRunModule {
+class ToolRunModule final : public IToolRunModule, public IIsolatedCommand {
 private:
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
@@ -18,6 +19,9 @@ private:
     void Release(AgentApp::AgentModuleApi*) override;
     QJsonArray Definitions() const override;
     void Execute(const ProjectToolCall& call, Completion completion) override;
+    void ExecuteIsolated(const ProjectToolCall& call, const QStringList& writable, const QString& ticket, Completion completion) override;
+    void Schedule(const ProjectToolCall& call, Completion completion,
+                  std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation);
     void Cancel(const QString& sessionId, const QString& turnId) override;
     QList<ProjectToolRecord> Records(const QString& sessionId) const override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
@@ -30,7 +34,7 @@ private:
         QList<Completion> callbacks;
     };
     QString Directory(const QString& sessionId) const;
-    bool Save(const ProjectToolRecord& record, const QString& output, QString& error) const;
+    bool Save(const ProjectToolRecord& record, const QString& output, QString& error, const QJsonObject& details = {}) const;
     QList<ProjectToolRecord>& History(const QString& sessionId) const;
     void Notify(const QString& sessionId);
     void Finish(const std::shared_ptr<Job>& job, bool shuttingDown);

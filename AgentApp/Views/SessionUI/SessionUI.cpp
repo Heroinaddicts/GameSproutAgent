@@ -5,6 +5,7 @@
 #include "CommandPresentation.h"
 #include "AgentPresentation.h"
 #include "SessionDirectoryPresentation.h"
+#include "CollaborationPresentation.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -21,6 +22,7 @@ QString Speaker(const QString& role) {
     if (role == QStringLiteral("user")) return QStringLiteral("你");
     if (role == QStringLiteral("assistant")) return QStringLiteral("Qwen");
     if (role == QStringLiteral("system")) return QStringLiteral("系统");
+    if (role == QStringLiteral("dispatch_receipt")) return QStringLiteral("宿主派单回执");
     return role;
 }
 
@@ -38,6 +40,7 @@ void AppendMessage(QTextCursor& cursor, const AgentChatMessage& message, bool fi
 }
 
 bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
+    dispatchReceipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
     if (!AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
     if (!AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, runs_, AgentRunModule)
         || !AgentGetModule(api, tasks_, AgentTaskModule)) return false;
@@ -176,7 +179,21 @@ void SessionUI::RefreshBudget() {
 void SessionUI::RefreshConversation(const AgentConversation& state) {
     const bool selected = !displayedSession_.isEmpty();
     if (commandTurn_ != state.lastTurnId) RefreshCommandStatus(state.lastTurnId);
-    RenderMessages(state.messages);
+    const auto receipts = dispatchReceipts_ ? dispatchReceipts_->DispatchReceipts(displayedSession_) : QList<SessionDispatchReceipt>{};
+    if (receipts.isEmpty()) {
+        RenderMessages(state.messages);
+    } else {
+        auto transcript = state.messages;
+        for (auto it=receipts.crbegin(); it!=receipts.crend(); ++it) {
+            QStringList lines{QStringLiteral("本回合实际派出 %1 单").arg(it->tickets.size())};
+            for (const auto& ticket : it->tickets)
+                lines << QStringLiteral("#%1 → %2 · %3").arg(ticket.number).arg(ticket.recipient,CollaborationPresentation::state(ticket.status));
+            if (!it->unconfirmedRecipients.isEmpty())
+                lines << QStringLiteral("未取得工单回执：%1").arg(it->unconfirmedRecipients.join(QStringLiteral("、")));
+            transcript.insert(it->afterMessage + 1, AgentChatMessage{"dispatch_receipt",lines.join('\n')});
+        }
+        RenderMessages(transcript);
+    }
     QString status = state.error;
     if (!selected) {
         status = projects_->ActiveProjectId().isEmpty() ? QStringLiteral("请先打开项目工作区。")

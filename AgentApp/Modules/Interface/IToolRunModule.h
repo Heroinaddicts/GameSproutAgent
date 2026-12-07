@@ -14,6 +14,9 @@ struct ProjectToolCall {
     QString cwd;
     QString name;
     QJsonObject arguments;
+    qint64 ticketNumber = 0; // Bound by the host after validating the native turn.
+    int ticketRevision = 0;
+    QString ticketDirectory; // Trusted metadata outside the project, never supplied by the model.
 };
 
 struct ProjectToolRecord {
@@ -21,6 +24,7 @@ struct ProjectToolRecord {
     QString status; // running, completed, failed, cancelled
     QString summary;
     qint64 startedMs = 0;
+    QString workspaceId, importsVersion; // Host evidence captured before starting a ticket operation.
 };
 
 class IToolRunModule : public AgentApp::IAgentModule {

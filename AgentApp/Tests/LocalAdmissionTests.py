@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from BudgetRelayTests import Backend, encode, request
+from BudgetRelayTests import Backend, agent_facts, encode, request
 
 
 def background(operation, *args):
@@ -81,7 +81,7 @@ def grace_and_disconnect(relay):
 class HoldingBackend(Backend):
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        label = payload["input"]
+        label = payload["input"][-1]["content"]
         self.server.started[label].set()
         assert self.server.finish[label].wait(timeout=6)
         output = [{"type":"function_call", "name":"example"}] if label == "parent" else []
@@ -101,6 +101,8 @@ def guardian_and_waiter(relay, local, parallel):
         agents = {"a":{"thread":"parent", "project":"p", "target":0, "reviewerModel":"local", "reviewBinding":"first-turn"},
                   "guardian/a":{"target":0}, "b":{"thread":"sibling", "project":"p", "target":0},
                   "isolated":{"thread":"cross", "project":"q", "target":0}}
+        for identity, row in agents.items():
+            row["pinnedContext"] = agent_facts(identity, row.get("project", "p"))
         server.policy.write_bytes(encode({"agents":agents}))
         server.projects = Path(folder) / "projects.json"
         server.projects.write_bytes(encode({"projects":[{"id":"p","collaborationMode":"parallel" if parallel else "serial"}]}))
@@ -176,6 +178,13 @@ if __name__ == "__main__":
     spec = importlib.util.spec_from_file_location("budget_guard", sys.argv[1])
     relay = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(relay)
+    for inputs in ([], [{"type": "function_call_output", "call_id": "unbound", "output": "result"}]):
+        try:
+            relay.pin_agent_context({"input": inputs}, agent_facts("a", "p"), local=True)
+        except ValueError as exc:
+            assert "用户任务历史" in str(exc)
+        else:
+            raise AssertionError("Runtime facts became a new user task")
     bounded_batches(relay, limited_by_time=False)
     bounded_batches(relay, limited_by_time=True)
     grace_and_disconnect(relay)

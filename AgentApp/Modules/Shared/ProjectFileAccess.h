@@ -10,6 +10,15 @@
 #endif
 
 namespace ProjectFileAccess {
+#ifdef Q_OS_WIN
+inline QString nativeFileName(const QString& path) {
+    auto absolute = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    if (absolute.startsWith("//") && !absolute.startsWith("//?/")) absolute = "//?/UNC/" + absolute.mid(2);
+    else if (!absolute.startsWith("//?/")) absolute.prepend("//?/");
+    return QDir::toNativeSeparators(absolute);
+}
+#endif
+
 inline bool within(const QString& root, const QString& path) {
     const auto prefix = root.endsWith('/') ? root : root + '/';
     return path == root || path.startsWith(prefix);
@@ -17,7 +26,7 @@ inline bool within(const QString& root, const QString& path) {
 
 inline bool isLink(const QFileInfo& info) {
 #ifdef Q_OS_WIN
-    const auto name = QDir::toNativeSeparators(info.absoluteFilePath());
+    const auto name = nativeFileName(info.absoluteFilePath());
     const DWORD attrs = GetFileAttributesW(reinterpret_cast<LPCWSTR>(name.utf16()));
     return (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) || info.isSymLink();
 #else
@@ -45,7 +54,7 @@ class Directory {
 public:
     explicit Directory(const QString& path) {
 #ifdef Q_OS_WIN
-        const auto name = QDir::toNativeSeparators(path);
+        const auto name = nativeFileName(path);
         handle_ = CreateFileW(reinterpret_cast<LPCWSTR>(name.utf16()), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                               FILE_FLAG_BACKUP_SEMANTICS, nullptr);

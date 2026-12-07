@@ -11,12 +11,14 @@
 #include <QObject>
 #include <QSet>
 
-class SessionModule final : public ISessionModule {
+class SessionModule final : public ISessionModule, public ISessionDispatchReceipts {
 private:
     struct State {
         struct RestoredTurn { QString status, error; };
         AgentConversation chat;
         QHash<QString, qsizetype> messagePositions;
+        QHash<QString, qsizetype> humanTurnEnds;
+        QHash<QString, QStringList> attemptedRecipients;
         QString queuedText;
         qint64 queuedDispatchNumber = 0;
         QString unconfirmedText;
@@ -67,15 +69,18 @@ private:
     void RestoreSelection();
     void Handle(const CodexChatEvent& event);
     static void PreserveUnconfirmed(State& state);
-    static void PutMessage(State& state, const QString& itemId, const QString& role, const QString& text);
+    static void PutMessage(State& state, const QString& itemId, const QString& turn, const QString& role, const QString& text);
+    QList<SessionDispatchReceipt> DispatchReceipts(const QString& sessionId) const override;
     void Notify(const QString& id);
 
     struct Dispatch {
         AgentCollaborationWork work;
         QString owner, title;
-        QString promptHash;
+        QString promptHash, eventId;
+        bool hostEvent = false;
         int deliveryVersion = 0;
         qint64 readyMs = 0;
+        qint64 resumedThroughDependency = 0;
         bool receiptOnly = false;
         bool awaitingAdmission = false;
         bool guardianApplied = false;
@@ -109,12 +114,12 @@ private:
     bool AdvanceQueue(const QString& owner, qint64 number);
     void RetryTailRestore(const QString& owner);
     void RetryDispatchConnection(const QString& owner);
-    void DispatchEvent(const CodexChatEvent& event);
+    void DispatchEvent(const CodexChatEvent& event, bool clearedProvisionalThread = false);
     void PrepareExecution(const AgentSession& session, qint64 dispatchNumber);
     bool RecordProjectTurnSubmission(const QString& owner,const QString& text) override;
     void FinishDispatch(Dispatch& job, const QString& status, const QString& error);
-    static QString DispatchMarker(const Dispatch& job);
-    static QString DispatchPrompt(const Dispatch& job);
+    QString DispatchEnvelope(const Dispatch& job) const;
+    QString PendingCollaborationReceipt(const QString& sessionId) const override;
     static QString ActiveDispatchDetail(const Dispatch& job);
     static void Block(Dispatch& job, const QString& reason);
 
@@ -127,12 +132,14 @@ private:
     QString dispatchPath_;
     QMap<qint64, Dispatch> dispatches_;
     QHash<QString, AgentCollaborationWork> lastDispatchTurn_;
+    QHash<QString, QString> lastDispatchEventId_;
     QSet<QString> unfinishedOwners_, tailRestoreAttempted_;
     QHash<QString, int> tailRetryDelayMs_;
     QHash<QString, QString> tailRetryForTurn_;
     QHash<QString, int> nextReconnectDelay_;
     QSet<QString> reconnectPending_;
     QHash<QString, qint64> submitting_, openingDispatch_;
+    QHash<qint64,QString> replacementChecks_; // Explicit legacy retry awaiting verification of the replacement thread.
     QHash<QString, qint64> preparedDispatch_;
     QSet<QString> stopPendingTurns_;
     QObject* dispatchContext_ = nullptr;

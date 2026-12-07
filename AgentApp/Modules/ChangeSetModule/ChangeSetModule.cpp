@@ -39,11 +39,15 @@ QString ChangeSetModule::Directory(const QString& id) const {
 }
 
 bool ChangeSetModule::Capture(const QString& projectId, const QStringList& paths, QString& snapshotId, QString& error) {
+    return CaptureWorkspace(projectId, Root(projectId), paths, snapshotId, error);
+}
+
+bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& rootPath, const QStringList& paths,
+                                       QString& snapshotId, QString& error) {
     error.clear();
     snapshotId.clear();
     if (paths.isEmpty() || paths.size() > MaxFiles)
         return fail(error, QStringLiteral("一次交付可附加 1 至 32 个项目文件。"));
-    const auto rootPath = Root(projectId);
     if (rootPath.isEmpty()) return fail(error, QStringLiteral("项目不存在。"));
     ProjectFileAccess::Directory root(rootPath);
     if (root.resolved != rootPath || ProjectFileAccess::isLink(QFileInfo(rootPath)))

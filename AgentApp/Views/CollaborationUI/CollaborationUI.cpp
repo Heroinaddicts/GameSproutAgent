@@ -54,10 +54,6 @@ bool CollaborationUI::Initialize(AgentApp::AgentViewApi* api) {
         });
     };
     bind(ui_.newCollaboration, "create");
-    bind(ui_.acceptRequest, "accept");
-    bind(ui_.deliverRequest, "deliver");
-    bind(ui_.returnRequest, "return");
-    bind(ui_.signRequest, "sign");
     bind(ui_.withdrawRequest, "withdraw");
     QObject::connect(ui_.cancelRequestEdit, &QPushButton::clicked, panel_, [this] { CancelEdit(); });
     QObject::connect(ui_.submitRequest, &QPushButton::clicked, panel_, [this] { Submit(); });
@@ -69,7 +65,7 @@ bool CollaborationUI::Launch(AgentApp::AgentViewApi*) {
     sessionSub_ = sessions_->Subscribe([this](const QString& id) {
         if (id.isEmpty()) { Refresh(); return; }
         const auto* r = Current();
-        if (automatic_ && r && (id == r->requesterId || id == r->responderId)) ShowProgress();
+        if (r && (id == r->requesterId || id == r->responderId)) ShowProgress();
     });
     collaborationSub_ = collaboration_->Subscribe([this](const QString& project, qint64) {
         if (project == projectId_) Refresh();
@@ -122,22 +118,7 @@ void CollaborationUI::Refresh() {
 void CollaborationUI::ShowDetails() {
     const auto* r = Current();
     const bool requester = r && r->requesterId == actorId_;
-    const bool responder = r && r->responderId == actorId_;
-    automatic_ = false;
-    if (r) {
-        const auto sessions = sessions_->Sessions(projectId_);
-        bool fromMain = false, toChild = false;
-        for (const auto& s : sessions) {
-            if (s.id == r->requesterId) fromMain = s.parentSessionId.isEmpty();
-            if (s.id == r->responderId) toChild = s.parentSessionId == r->requesterId;
-        }
-        automatic_ = fromMain && toChild;
-    }
     ShowProgress();
-    ui_.acceptRequest->setVisible(!automatic_ && responder && r->status == "open");
-    ui_.deliverRequest->setVisible(!automatic_ && responder && (r->status == "accepted" || r->status == "returned"));
-    ui_.returnRequest->setVisible(!automatic_ && requester && r->status == "delivered");
-    ui_.signRequest->setVisible(!automatic_ && requester && r->status == "delivered");
     ui_.withdrawRequest->setVisible(requester && r->status != "signed" && r->status != "withdrawn");
     ui_.collaborationDetails->clear();
     timeline_->clear();
@@ -151,6 +132,7 @@ void CollaborationUI::ShowDetails() {
         if (r) {
             QString details = QStringLiteral("#%1  %2\n%3 → %4  ·  %5\n\n验收条件\n%6")
                 .arg(r->number).arg(r->title, SessionName(r->requesterId), SessionName(r->responderId), P::state(r->status), r->acceptance);
+            if (r->parentNumber) details += QStringLiteral("\n\n上游工单 #%1").arg(r->parentNumber);
             if (!r->taskId.isEmpty())
                 for (const auto& task : tasks_->Records(r->requesterId))
                     if (task.id == r->taskId) { details += QStringLiteral("\n\n关联任务\n") + task.spec.title; break; }
@@ -176,14 +158,14 @@ void CollaborationUI::ShowDetails() {
 
 void CollaborationUI::ShowProgress() {
     const auto* r = Current();
-    ui_.collaborationProgress->setVisible(automatic_ && r);
-    if (!automatic_ || !r) return;
+    ui_.collaborationProgress->setVisible(r != nullptr);
+    if (!r) return;
     const bool atRequester = r->status == "delivered" || r->status == "signed" || r->status == "withdrawn";
     const auto owner = atRequester ? r->requesterId : r->responderId;
     const auto work = sessions_->CollaborationWork(owner);
     QString status = r->status == "open" ? QStringLiteral("已派单") : P::requestState(*r, work);
     for (const auto& w : work) {
-        if (w.number == r->number && w.revision == r->revision && w.phase == "blocked" && !w.detail.isEmpty())
+        if (w.number == r->number && w.revision == r->revision && (w.phase == "blocked" || w.phase == "waiting") && !w.detail.isEmpty())
             status += "\n" + w.detail;
     }
     ui_.collaborationProgress->setText(QStringLiteral("自动协作 · %1 · %2").arg(SessionName(owner), status));
@@ -194,11 +176,6 @@ void CollaborationUI::ShowDelivery() {
     const int version = ui_.deliveryVersions->currentData().toInt();
     ui_.deliveryVersions->setVisible(version > 0);
     ui_.deliveryNote->setVisible(version > 0);
-    const bool latest = r && version == r->deliveryVersion;
-    for (auto* button : {ui_.signRequest,ui_.returnRequest}) {
-        button->setEnabled(latest);
-        button->setToolTip(latest ? QString() : QStringLiteral("选择最新交付版本后处理"));
-    }
     QString snapshot, note;
     if (r && version)
         for (const auto& e : r->history) if (e.action == "deliver" && e.deliveryVersion == version) {
@@ -261,44 +238,33 @@ void CollaborationUI::MarkRead() {
 void CollaborationUI::StartAction(const QString& action) {
     const auto* r = Current();
     if (actorId_.isEmpty() || (action != "create" && !r)) return;
-    if (action == "sign" || action == "return") {
-        if (ui_.deliveryVersions->currentData().toInt() != r->deliveryVersion) return;
-    }
     editing_ = action;
     editingNumber_ = action == "create" ? 0 : r->number;
     editingRevision_ = action == "create" ? 0 : r->revision;
     operationId_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
     SetError({});
-    ui_.requestTitle->clear(); ui_.requestNote->clear(); ui_.requestFiles->clear();
-    if (action != "create" && action != "deliver" && action != "return") { Submit(); return; }
-    const bool create = action == "create";
-    ui_.requestRecipient->setVisible(create);
-    ui_.requestTitle->setVisible(create);
-    ui_.dependentTask->setVisible(create);
-    ui_.requestFiles->setVisible(action == "deliver");
-    if (create) {
-        ui_.requestRecipient->clear();
-        for (const auto& s : sessions_->Sessions(projectId_)) {
-            if (s.id == actorId_) continue;
-            const auto label = s.relativeDirectories.size() > 1
-                ? QStringLiteral("%1 · %2").arg(s.name, SessionDirectoryPresentation::summary(s)) : s.name;
-            ui_.requestRecipient->addItem(label, s.id);
-            ui_.requestRecipient->setItemData(ui_.requestRecipient->count() - 1,
-                QStringLiteral("职责：%1\n%2").arg(s.responsibility, SessionDirectoryPresentation::details(s))
-                    .toHtmlEscaped().replace('\n', QStringLiteral("<br>")), Qt::ToolTipRole);
-        }
-        ui_.dependentTask->clear();
-        ui_.dependentTask->addItem(QStringLiteral("无关联任务"), QString());
-        for (const auto& task : tasks_->Records(actorId_)) ui_.dependentTask->addItem(task.spec.title, task.id);
+    if (action == "withdraw") { Submit(); return; }
+    ui_.requestTitle->clear();
+    ui_.requestNote->clear();
+    ui_.requestRecipient->clear();
+    for (const auto& s : sessions_->Sessions(projectId_)) {
+        if (s.id == actorId_) continue;
+        const auto label = s.relativeDirectories.size() > 1
+            ? QStringLiteral("%1 · %2").arg(s.name, SessionDirectoryPresentation::summary(s)) : s.name;
+        ui_.requestRecipient->addItem(label, s.id);
+        ui_.requestRecipient->setItemData(ui_.requestRecipient->count() - 1,
+            QStringLiteral("职责：%1\n%2").arg(s.responsibility, SessionDirectoryPresentation::details(s))
+                .toHtmlEscaped().replace('\n', QStringLiteral("<br>")), Qt::ToolTipRole);
     }
-    const auto label = P::action(action);
-    ui_.requestNote->setPlaceholderText(create ? QStringLiteral("验收条件") : action == "deliver" ? QStringLiteral("本次交付说明") : QStringLiteral("退回原因"));
-    ui_.composeTitle->setText(create ? QStringLiteral("从 %1 发起请求").arg(SessionName(actorId_))
-        : QStringLiteral("%1 #%2 · %3").arg(label).arg(r->number).arg(r->title));
-    ui_.submitRequest->setText(label);
+    ui_.dependentTask->clear();
+    ui_.dependentTask->addItem(QStringLiteral("无关联任务"), QString());
+    for (const auto& task : tasks_->Records(actorId_)) ui_.dependentTask->addItem(task.spec.title, task.id);
+    ui_.requestNote->setPlaceholderText(QStringLiteral("验收条件"));
+    ui_.composeTitle->setText(QStringLiteral("从 %1 发起请求").arg(SessionName(actorId_)));
+    ui_.submitRequest->setText(P::action(action));
     ui_.collaborationRequests->setEnabled(false); ui_.newCollaboration->setEnabled(false);
     ui_.collaborationPages->setCurrentWidget(ui_.composePage);
-    if (create) ui_.requestTitle->setFocus(); else ui_.requestNote->setFocus();
+    ui_.requestTitle->setFocus();
 }
 
 void CollaborationUI::CancelEdit() {
@@ -320,10 +286,7 @@ void CollaborationUI::Submit() {
         ok = collaboration_->Create(projectId_, actorId_, ui_.requestRecipient->currentData().toString(),
             ui_.requestTitle->text().trimmed(), note, ui_.dependentTask->currentData().toString(), operationId_, result, error);
     } else {
-        QStringList paths;
-        for (const auto& path : ui_.requestFiles->toPlainText().split('\n'))
-            if (!path.trimmed().isEmpty()) paths << path.trimmed();
-        ok = collaboration_->Apply(projectId_, actorId_, editingNumber_, editingRevision_, editing_, note, paths, operationId_, result, error);
+        ok = collaboration_->Apply(projectId_, actorId_, editingNumber_, editingRevision_, "withdraw", {}, {}, operationId_, result, error);
     }
     if (!ok) { SetError(error); return; }
     Inspect(actorId_, result.number);

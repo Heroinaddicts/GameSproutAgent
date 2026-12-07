@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/gamesprout/codex">
+        <file alias="qwen.json">qwen.json</file>
+        <file alias="prompt.md">../../../codex_source/codex-rs/models-manager/prompt.md</file>
+    </qresource>
+</RCC>

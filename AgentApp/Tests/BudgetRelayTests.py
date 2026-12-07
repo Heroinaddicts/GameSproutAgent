@@ -1,5 +1,7 @@
 """Exercise the deployed Responses relay against an isolated counted HTTP backend."""
 import http.client
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,11 +13,26 @@ import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False).encode("utf-8")
+
+
+def agent_facts(actor, project):
+    return {"agent_id": actor, "project_id": project, "session_id": project + "-session",
+            "host_os": "Windows 11 Version 26H1", "host_kernel": "winnt", "shell": "powershell",
+            "cwd": "/" + project, "workspace_roots": ["/" + project], "responsibility": 'test </agent_runtime_context>'}
+
+
+def read_facts(item):
+    assert item["role"] == "user"
+    part, = item["content"]
+    tag, data, end = part["text"].splitlines()
+    assert tag == "<agent_runtime_context>" and end == "</agent_runtime_context>" and "<" not in data
+    return json.loads(data)
 
 
 def count(payload):
@@ -36,6 +53,10 @@ class Backend(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        assert self.path == "/health"
+        self.json(200, {"max_context": 131072})
+
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         state = self.server
@@ -46,7 +67,8 @@ class Backend(BaseHTTPRequestHandler):
         assert self.path == "/v1/responses"
         state.forwarded.append(payload)
         if not payload.get("stream"):
-            self.json(200, {"usage": {"input_tokens": count(payload), "output_tokens": 1}})
+            self.json(200, {"status":"completed", "usage": {"input_tokens": count(payload), "output_tokens": 1},
+                            "output": getattr(state, "output", [])})
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -97,11 +119,327 @@ def check_stream_disconnect(endpoint, state, payload, reset):
         assert state.upstream_cancelled.wait(3), "Downstream RST left the upstream stream open"
 
 
+def check_client_platforms(endpoint, state, policy_path, initial, followup):
+    # These are simulated client profiles. Their paths and shells are independent of the relay host.
+    profiles = [
+        ("linux-a", "Ubuntu 24.04 LTS", "linux", "bash", "/home/dev/Sprout"),
+        ("mac", "macOS 15.4", "darwin", "zsh", "/Users/dev/Sprout"),
+        ("linux-b", "Ubuntu 24.04 LTS", "linux", "fish", "/srv/dev/Sprout"),
+    ]
+    agents = {}
+    for project, host_os, kernel, shell, root in profiles:
+        actor = project + "-core"
+        cwd = root + "/Core"
+        facts = {**agent_facts(actor, project), "host_os": host_os, "host_kernel": kernel, "shell": shell,
+                 "cwd": cwd, "workspace_roots": [cwd, root + "/Shared"]}
+        agents[actor] = {"thread": "thread-" + actor, "project": project, "target": 8192, "pinnedContext": facts}
+    policy_path.write_bytes(encode({"version": 2, "agents": agents}))
+
+    for payload in (initial, followup):
+        for row in agents.values():
+            status, response = request(endpoint, payload, row["thread"])
+            assert status == 200, (row["thread"], response)
+            inputs = state.forwarded[-1]["input"]
+            assert inputs == state.counted[-1]["input"]
+            assert read_facts(inputs[0]) == row["pinnedContext"]
+            if payload is initial:
+                assert inputs[1:] == initial["input"]
+            else:
+                assert inputs[1:-1] == followup["input"][:-1]
+                assert inputs[-1]["call_id"] == followup["input"][-1]["call_id"]
+                assert len(inputs[-1]["output"]) < len(followup["input"][-1]["output"])
+
+
+def check_session_dispatch(endpoint, state, policy_path):
+    def member(key, responsibility, roots):
+        return {"id": key, "name": key.capitalize(), "responsibility": responsibility, "relative_directories": roots}
+
+    editor = member("editor", "Own Qt", ["Editor"])
+    runtime = member("runtime", "Own runtime", ["Runtime", "Common"])
+    external = member("unrelated", "Other project", ["Private"])
+    extra = [member(f"part{i}", f"Own component {i}", [f"Part{i}"]) for i in range(8)]
+    registry = {"p": [editor, runtime, *extra], "q": [external]}
+    rows = {}
+    for actor, role in (("editor", "component_lead"), ("reader", "read")):
+        facts = {**agent_facts(actor, "p"), "session_id": "editor", "agent_role": role,
+                 "relative_directories": ["Editor", "Widgets"]}
+        rows[actor] = {"thread": actor, "project": "p", "target": 8192, "pinnedContext": facts}
+    tool = {"type": "function", "name": "collaboration_request", "parameters": {"type": "object",
+            "properties": {"action": {"type": "string", "enum": ["create", "deliver"]}, "peer": {"type": "string"}}}}
+    reads = [{"type": "function", "name": name, "parameters": {"type": "object", "properties": {"root": {"type": "string"}}}}
+             for name in ("read_file", "list_directory", "search_text")]
+    payload = {"model": "local", "input": [{"role": "user", "content": "Implement a feature"}],
+               "tools": [{"type": "namespace", "name": "mcp__gamesprout_project", "tools": [tool, *reads]}]}
+    for step in range(3):
+        policy_path.write_bytes(encode({"version": 2, "agents": rows, "projectSessions": registry}))
+        status, response = request(endpoint, payload, "editor")
+        assert status == 200, response
+        forwarded = state.forwarded[-1]
+        assert state.counted[-1]["input"] == forwarded["input"] and state.counted[-1]["tools"] == forwarded["tools"]
+        peers = read_facts(forwarded["input"][0])["callable_sessions"]
+        assert peers == registry["p"][1:]
+        fields = forwarded["tools"][0]["tools"][0]["parameters"]["properties"]
+        assert all(t["parameters"]["properties"]["root"]["enum"] == ["Editor", "Widgets"]
+                   for t in forwarded["tools"][0]["tools"][1:])
+        if peers:
+            assert fields["peer"]["enum"] == [peer["id"] for peer in peers]
+        else:
+            assert "create" not in fields["action"]["enum"]
+        # Same thread, same turn, changed configuration between two tool calls.
+        if step == 0:
+            runtime.update(name="Engine", responsibility="Own rendering", relative_directories=["Core", "Common"])
+            payload["input"].extend([{"type": "function_call", "name": "read_file", "arguments": "{}", "call_id": "a"},
+                                     {"type": "function_call_output", "call_id": "a", "output": "data"}])
+        elif step == 1:
+            registry["p"] = [editor]
+    status, response = request(endpoint, {**payload, "tools": reads}, "reader")
+    assert status == 200, response
+    assert "callable_sessions" not in read_facts(state.forwarded[-1]["input"][0])
+    assert all(t["parameters"]["properties"]["root"]["enum"] == ["Editor", "Widgets"]
+               for t in state.forwarded[-1]["tools"])
+
+
+def check_project_coordinator(endpoint, state, policy_path):
+    lead = {"id": "lead", "role": "project_main", "relative_directories": ["."]}
+    component = {"id": "core", "role": "component", "relative_directories": ["Core"]}
+    facts = {**agent_facts("lead", "p"), "session_id": "lead", "agent_role": "project_lead"}
+    registry = {"p": [lead, component], "another": [{"id": "somebody-else"}]}
+    row = {"thread": "lead", "project": "p", "target": 131072, "pinnedContext": facts}
+    policy = {"version": 2, "agents": {"lead": row}, "projectSessions": registry}
+    policy_path.write_bytes(encode(policy))
+    inbox = {"type": "function", "name": "collaboration_inbox"}
+    dispatch = {"type": "function", "name": "collaboration_request", "parameters": {
+        "type": "object", "properties": {"peer": {"type": "string"}}}}
+    shell = {"type": "function", "name": "exec_command"}
+    project = {"type": "namespace", "name": "mcp__gamesprout_project",
+               "tools": [dict(inbox, defer_loading=True), dispatch, shell, {"type": "function", "name": "delegate_tasks"}]}
+    all_tools = [project, shell, {"type": "local_shell"}, {"type": "custom", "name": "apply_patch"},
+                 {"type": "tool_search"}, {"type": "namespace", "name": "unrelated", "tools": [inbox]},
+                 {"type": "namespace", "name": "functions", "tools": [shell]},
+                 {"type": "namespace", "name": "multi_tool_use", "tools": [{"type": "function", "name": "parallel"}]}]
+    prompt = {"role": "user", "content": "Update the component and test it"}
+    for history in ([prompt], [prompt, {"type": "function_call_output", "call_id": "previous", "output": "receipt"}]):
+        status, response = request(endpoint, {"input": history, "tools": all_tools}, "lead")
+        assert status == 200, response
+        sent = state.forwarded[-1]
+        group, = sent["tools"]
+        first, second = group["tools"]
+        assert group["name"] == project["name"] and first == inbox
+        assert second["name"] == dispatch["name"] and second["parameters"]["properties"]["peer"]["enum"] == ["core"]
+        bound = read_facts(sent["input"][0])
+        assert bound["dispatch_only"] and bound["callable_sessions"] == [component]
+        assert state.counted[-1]["tools"] == sent["tools"] and state.counted[-1]["input"] == sent["input"]
+        assert (sent.get("tool_choice") == "required") == (history == [prompt])
+    # Old turns (and synthetic user-role environment) cannot suppress or manufacture a new routing decision.
+    environment = {"role": "user", "content": [{"type": "input_text", "text": "<environment_context>test"}]}
+    provenance = {"role": "user", "content": "Working directory changed",
+                  "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["environments.environment_context"]}}
+    receipt = {"type": "function_call_output", "call_id": "old", "output": "ok"}
+    for history, first in (([prompt, receipt, environment, prompt], True), ([prompt, receipt, environment], False),
+                           ([prompt, receipt, provenance], False), ([{"type": "compaction"}, environment], False),
+                           ([{"type": "compaction"}, prompt], True)):
+        assert request(endpoint, {"input": history, "tools": all_tools}, "lead")[0] == 200
+        assert (state.forwarded[-1].get("tool_choice") == "required") == first
+    compact = {"x-codex-turn-metadata": json.dumps({"request_kind": "compaction"})}
+    assert request(endpoint, {"input": [prompt], "client_metadata": compact, "tools": []}, "lead")[0] == 200
+    assert "tool_choice" not in state.forwarded[-1]
+    assert request(endpoint, {"input": [prompt], "tools": [shell]}, "lead")[0] == 400
+    prefixed = dict(inbox, name="mcp__gamesprout_project__collaboration_inbox")
+    payload = {"input": [prompt], "tools": [shell, prefixed, dispatch]}
+    status, response = request(endpoint, {**payload, "tool_choice": {"type": "function", "name": prefixed["name"]}}, "lead")
+    assert status == 200, response
+    assert [t["name"] for t in state.forwarded[-1]["tools"]] == [prefixed["name"]]
+    assert state.forwarded[-1]["tool_choice"] == "required"
+    subset = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": dispatch["name"]}]}
+    assert request(endpoint, {**payload, "tool_choice": subset}, "lead")[0] == 200
+    assert [t["name"] for t in state.forwarded[-1]["tools"]] == [dispatch["name"]]
+    assert state.forwarded[-1]["tool_choice"] == "required"
+    history = [prompt, {"type": "additional_tools", "tools": [shell, prefixed]},
+               {"type": "tool_search_output", "call_id": "old-search", "tools": [shell, dispatch, prefixed]}]
+    status, response = request(endpoint, {"input": history, "tools": [shell]}, "lead")
+    assert status == 200, response
+    sent = state.forwarded[-1]
+    assert [t["name"] for t in sent["tools"]] == [prefixed["name"], dispatch["name"]]
+    assert sent["input"][-1]["call_id"] == "old-search" and all(item["tools"] == [] for item in sent["input"][-2:])
+    before = len(state.forwarded)
+    for choice in (shell, {"type": "local_shell"}, {"type": "allowed_tools", "tools": [dispatch, shell]},
+                   {"type": "function", "name": dispatch["name"], "namespace": "unrelated"},
+                   {"type": "function", "name": dispatch["name"], "function": {"name": "exec_command"}}):
+        assert request(endpoint, {**payload, "tool_choice": choice}, "lead")[0] == 400
+    assert len(state.forwarded) == before
+    review = {"kind":"review", "number":5, "revision":2, "delivery_version":3, "requester":"lead",
+              "responder":"core", "project":"p", "event_id":"e2"}
+    event = {"type":"function_call_output", "name":"gamesprout_collaboration_event", "output":json.dumps(review)}
+    args = {"number":5, "delivery_version":3}
+    inbox_call = {"type":"function_call", "namespace":project["name"], "name":inbox["name"], "call_id":"i",
+                  "arguments":json.dumps(args)}
+    lookup = {"input":[prompt, event], "tools":all_tools}
+    # A caller supplying an event without the corresponding host-dispatched job cannot initiate a lookup.
+    assert request(endpoint, lookup, "lead")[0] == 400 and len(state.forwarded) == before
+    continued = {**lookup, "input":[*lookup["input"], inbox_call, {"type":"function_call_output","call_id":"i","output":"snapshot"}]}
+    assert request(endpoint, continued, "lead")[0] == 200
+    assert [t["name"] for t in state.forwarded[-1]["tools"][0]["tools"]] == [inbox["name"], dispatch["name"]]
+    assert "tool_choice" not in state.forwarded[-1]
+    for conflict in ({"tools":[shell]}, {"tool_choice":shell}, {"tool_choice":"none"}):
+        assert request(endpoint, {**lookup, **conflict}, "lead")[0] == 400
+    for wrong in ({"project":"other"}, {"requester":"other"}, {"delivery_version":0}, {"event_id":""}):
+        other = {**event,"output":json.dumps({**review, **wrong})}
+        assert request(endpoint, {**lookup,"input":[other]}, "lead")[0] == 400
+    registry["p"] = [lead]
+    policy_path.write_bytes(encode(policy))
+    assert request(endpoint, payload, "lead")[0] == 200
+    restored = state.forwarded[-1]
+    assert restored["tools"][0] == shell and "dispatch_only" not in read_facts(restored["input"][0])
+
+
+def check_local_dispatch_history(relay):
+    spec = importlib.util.spec_from_file_location("desktop_budget_relay", relay)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # The small and emergency budgets preserve a usable SHA and whole records,
+    # even when the original native part must be shortened more than once.
+    version = "abcd" * 16
+    record = {"ok":True,"path":"src/rate.cpp","version":version,"lines":[
+        {"number":n, "text":("auto x = 1; " * 12) + str(n),"truncated":False} for n in range(51,75)],
+        "next_line":75}
+    original_output = {"type":"function_call_output","call_id":"file","output":[
+        {"type":"input_text","text":"Wall time: 0.01 seconds\nOutput:"},
+        {"type":"input_text","text":json.dumps(record)}]}
+    for budget in (1024,160):
+        assert module.shorten_tools([original_output],budget,0,{"file":"ticket_read_file"}) == 1
+        body = json.loads(original_output["output"][1]["text"])
+        assert body["version"] == version and body["observed_range"] == [51,74] and body["record_count"] == 24
+        assert body["lines"] == record["lines"][:len(body["lines"])] and body["next_line"] == 75
+    assert not body["lines"]
+    facts = {"session_id": "core", "project_id": "p"}
+    task = {"project": "p", "requester": "lead", "responder": "core", "kind": "execute", "number": 7,
+            "revision": 2, "event_id": "e1"}
+    event = {"type": "function_call_output", "name": "gamesprout_collaboration_event", "output": json.dumps(task),
+             "internal_chat_message_metadata_passthrough": {"turn_id": "native-turn"}}
+    def call(key, args="{}", name="exec_command"):
+        return {"type": "function_call", "call_id": key, "arguments": args, "name": name}
+    def output(key, text):
+        return {"type": "function_call_output", "call_id": key, "output": text}
+    user = {"role": "user", "content": "Keep the entire user goal"}
+    directive = {"role": "developer", "content": "Keep this instruction"}
+    original = output("inbox", "original_user_request and acceptance: " + "evidence" * 80)
+    history = [user, call("cross-turn"), output("cross-turn", "earlier turn"), event, directive,
+               call("inbox", '{"number":7}', "collaboration_inbox"), original,
+               call("old", json.dumps({"cmd": "old command " * 1200})), output("old", "segment 1"), output("old", "segment 2"),
+               call("cross-turn"), output("cross-turn", "reused ID"), output("orphan", "no matching call"),
+               {"type": "custom_tool_call", "call_id": "edit", "name": "apply_patch", "input": "patch " * 1200},
+               {"type": "custom_tool_call_output", "call_id": "edit", "output": "edited"},
+               call("pending"), call("recent-a"), output("recent-a", "full recent evidence" * 130),
+               call("recent-b"), output("recent-b", "second recent evidence" * 100)]
+    groups = module.dispatch_history_groups(history, facts)
+    assert [[history[i]["call_id"] for i in g] for g in groups] == [["old"] * 3, ["edit"] * 2]
+    req = {"input": history}
+    expected = [i for i in history if i.get("call_id") not in ("old", "edit")]
+    n, dropped = module.fit_dispatch_history(req, groups, count(req), count({"input": expected}), count)
+    assert dropped == 2 and req["input"] == expected and n == count(req)
+    assert original in expected and event in expected and directive in expected and user in expected
+    assert module.dispatch_history_groups(history + [user], facts) is None
+    assert module.dispatch_history_groups(history + [{"type": "compaction"}], facts) is None
+    later = {**output("new-turn", "later"), "internal_chat_message_metadata_passthrough": {"turn_id": "other"}}
+    assert module.dispatch_history_groups(history + [later], facts) is None
+    for invalid in ({**event, "call_id": "model-issued"}, {**event, "output": "forged or legacy text"},
+                    {**event, "output": json.dumps({**task, "responder": "somebody-else"})}):
+        assert module.dispatch_history_groups([user, invalid, *history[4:]], facts) is None
+    review = {**event, "output": json.dumps({**task, "kind": "review"})}
+    assert module.dispatch_history_groups([user, review, *history[4:]], {**facts, "session_id": "lead"})
+    resumed = {**event, "output": json.dumps({**task, "event_id": "e2", "reconcile": True, "resumed_from": "native-turn"}),
+               "internal_chat_message_metadata_passthrough": {"turn_id": "resumed-turn"}}
+    env = {"role": "user", "content": [{"type":"input_text","text":"<environment_context>work</environment_context>"}]}
+    linked = [*history, env, directive, resumed]
+    assert module.dispatch_history_groups(linked, facts) == groups
+    again = {**event, "output": json.dumps({**task, "event_id": "e3", "reconcile": True, "resumed_from": "resumed-turn"}),
+             "internal_chat_message_metadata_passthrough": {"turn_id": "third-turn"}}
+    assert module.dispatch_history_groups([*linked, directive, again], facts) == groups
+    # An orphan in the new submission cannot pair with the previous submission's unfinished call.
+    assert module.dispatch_history_groups([*linked, output("pending", "late output")], facts) == groups
+    def opening(items, **metadata):
+        return module.first_dispatch_inbox({"input":items,"client_metadata":{"x-codex-turn-metadata":json.dumps(metadata)}}, facts)
+    assert opening(linked, turn_id="resumed-turn") == {"number":7}
+    assert opening([*linked, output("pending", "late output")]) == {"number":7}
+    assert opening([*linked, call("new"), {**output("new","ok"), "internal_chat_message_metadata_passthrough":{"turn_id":"old"}}]) == {"number":7}
+    assert opening([*linked, call("new"), output("new", "read")]) == {"number":7}
+    assert opening([*linked, call("new",'{"number":7}',"collaboration_inbox"), output("new", "read")]) is None
+    assert opening([*history, {**event,"call_id":"ordinary"}, user]) is None
+    assert opening([{**event,"call_id":"ordinary"}]) is None
+    assert opening([event,user]) is None and opening([user]) is None and opening(linked,request_kind="compaction") is None
+    try:
+        opening(linked, turn_id="previous-turn")
+        assert False
+    except ValueError:
+        pass
+    # The streaming native execution client must see a finalized correct function item before completion.
+    allowed = {("","collaboration_inbox")}
+    finished = {"type":"response.completed","response":{"output":[]}}
+    correct = {"type":"response.output_item.done","item":call("i",'{"number":7}',"collaboration_inbox")}
+    def stream(*events):
+        source = io.BytesIO(b"".join(b"data: " + encode(record) + b"\n\n" for record in events))
+        return list(module.coordinator_stream(source, allowed, {"number":7}))
+    assert stream(correct, finished)
+    for events in ([finished], [{**correct,"type":"response.output_item.added"},finished],
+                   [{**correct,"item":call("i",'{"number":true}',"collaboration_inbox")},finished],
+                   [{**correct,"item":call("i",'{"number":8}',"collaboration_inbox")},finished]):
+        try:
+            stream(*events)
+            assert False
+        except ValueError:
+            pass
+    assert module.dispatch_history_groups([*history, user, resumed], facts) == []
+    for wrong in ({"revision": 3}, {"number": 8}, {"resumed_from": "other-turn"}, {"reconcile": False}):
+        unlinked = {**resumed, "output": json.dumps({**json.loads(resumed["output"]), **wrong})}
+        assert module.dispatch_history_groups([*history, unlinked], facts) == []
+    assert not module.dispatch_history_groups([user, event, call("only"), output("only", "recent")], facts)
+    oversized = {"input": [*history, {"role": "developer", "content": "keep" * 12000}]}
+    n, dropped = module.fit_dispatch_history(oversized, groups, count(oversized), 4096, count)
+    assert n > 4096 and dropped == len(groups)
+
+    # Exercise the actual local-only Handler path with a deterministic tokenizer, including its final refusal.
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Backend) as upstream, \
+            ThreadingHTTPServer(("127.0.0.1", 0), module.Handler) as guard:
+        guard.upstream = urlsplit(f"http://127.0.0.1:{upstream.server_port}/v1")
+        guard.policy = Path(tmp) / "budget.json"
+        profile = {**agent_facts("core", "p"), **facts, "agent_role": "component_lead"}
+        guard.policy.write_bytes(encode({"agents": {"core": {"thread": "native", "project": "p", "target": 16384,
+                                                            "pinnedContext": profile}},
+                                         "projectSessions": {"p": [{"id": "core"}]}}))
+        guard.route = "/v1"
+        guard.admission = module.LocalAdmission()
+        guard.counter = SimpleNamespace(local=True, count=lambda body, auth: count(body))
+        upstream.forwarded = []
+        logs = []
+        module.event = lambda **record: logs.append(record)
+        for server in (upstream, guard):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        endpoint = urlsplit(f"http://127.0.0.1:{guard.server_port}/v1")
+        try:
+            status, detail = request(endpoint, {"input": history}, "native")
+            assert status == 200, detail
+            forwarded, = upstream.forwarded
+            assert count(forwarded) + 4096 + 8 <= 16384 and forwarded["max_output_tokens"] == 4096
+            assert all(item in forwarded["input"] for item in expected)
+            assert any(row.get("droppedPairs", 0) > 0 and row["effective"] == 16384 for row in logs)
+            inbox = {"type":"function","name":"collaboration_inbox"}
+            upstream.output = [call("native-lookup", '{"number":7}', inbox["name"])]
+            status, detail = request(endpoint, {"input": linked, "tools":[inbox]}, "native")
+            assert status == 400, detail  # this fixture has no host ticket journal
+            for attempt in ([*history, {"role": "developer", "content": "keep" * 12000}], [*history, user]):
+                assert request(endpoint, {"input": attempt}, "native")[0] == 400
+            assert len(upstream.forwarded) == 1
+        finally:
+            guard.shutdown()
+            upstream.shutdown()
+
+
 def exercise(endpoint, state, policy_path):
     def set_policy(small, **reviewer):
         policy_path.write_bytes(encode({"version": 2, "agents": {
-            "a": {"thread": "small", "target": small, **reviewer}, "b": {"thread": "large", "target": 131072},
-            "guardian/a": {"target": 32768}}}))
+            "a": {"thread": "small", "project": "p", "target": small, "pinnedContext": agent_facts("a", "p"), **reviewer},
+            "b": {"thread": "large", "project": "q", "target": 131072, "pinnedContext": agent_facts("b", "q")},
+            "guardian/a": {"target": 32768, "pinnedContext": agent_facts("guardian/a", "p")}}}))
 
     set_policy(8192)
     prompt = {"role": "user", "content": "Keep every word of this request."}
@@ -120,20 +458,23 @@ def exercise(endpoint, state, policy_path):
     assert request(endpoint, review, "review-thread", {})[0] == 409 and not state.forwarded
     assert request(endpoint, review, "review-thread", headers)[0] == 200
     assert state.forwarded[-1]["model"] == "local" and state.forwarded[-1]["max_output_tokens"] == 4096
+    assert read_facts(state.forwarded[-1]["input"][0]) == agent_facts("guardian/a", "p")
     long_review = {**review, "input": [{"role": "user", "content": "approval evidence " * 800}]}
     assert count(long_review) > 8192 and request(endpoint, long_review, "review-thread", headers)[0] == 200
     assert request(endpoint, {**base, "input": long_review["input"]})[0] == 400
     set_policy(8192)
     assert request(endpoint, {**base, "max_output_tokens": 13})[0] == 200
-    assert state.forwarded[-1]["max_output_tokens"] == 13 and state.counted[-1]["input"] == [prompt]
+    assert state.forwarded[-1]["max_output_tokens"] == 13 and state.counted[-1]["input"][1:] == [prompt]
+    assert read_facts(state.counted[-1]["input"][0]) == agent_facts("a", "p")
 
     tool_output = "prefix " + "project result " * 1300 + " suffix"
     result = {"type": "function_call_output", "call_id": "test-call", "output": tool_output}
     followup = {**base, "input": [prompt, call, result]}
     assert request(endpoint, followup)[0] == 200
     shortened = state.forwarded[-1]
-    assert shortened["input"][:2] == [prompt, call] and shortened["input"][2]["call_id"] == "test-call"
-    text = shortened["input"][2]["output"]
+    assert read_facts(shortened["input"][0]) == agent_facts("a", "p")
+    assert shortened["input"][1:3] == [prompt, call] and shortened["input"][3]["call_id"] == "test-call"
+    text = shortened["input"][3]["output"]
     assert len(text) < len(tool_output) and text.startswith("prefix ") and text.endswith(" suffix")
     assert count(shortened) + shortened["max_output_tokens"] + 8 <= 8192
     assert state.counted[-1]["input"] == shortened["input"]
@@ -145,27 +486,59 @@ def exercise(endpoint, state, policy_path):
     assert request(endpoint, {**base, "input": history})[0] == 200
     assert state.forwarded[-1]["input"][-4:] == history[-4:]
     assert request(endpoint, followup, "large")[0] == 200
-    assert state.forwarded[-1]["input"] == followup["input"] and count(followup) + state.forwarded[-1]["max_output_tokens"] <= 131072
+    assert state.forwarded[-1]["input"][1:] == followup["input"] and count(state.forwarded[-1]) + state.forwarded[-1]["max_output_tokens"] <= 131072
+    assert read_facts(state.forwarded[-1]["input"][0]) == agent_facts("b", "q")
 
     huge = {**base, "input": [{"role": "user", "content": "hello " * 4000}]}
     accepted = len(state.forwarded)
     status, error = request(endpoint, huge)
     assert status == 400 and "预算" in error["error"]["message"] and len(state.forwarded) == accepted
-    assert state.counted[-1]["input"] == huge["input"]
+    assert state.counted[-1]["input"][1:] == huge["input"]
     set_policy(131072)
-    assert request(endpoint, huge)[0] == 200 and state.forwarded[-1]["input"] == huge["input"]
+    assert request(endpoint, huge)[0] == 200 and state.forwarded[-1]["input"][1:] == huge["input"]
+
+    # A compacted conversation need not contain any of the previous environment messages.
+    prefix = {"role": "developer", "content": "Existing instructions."}
+    compacted = {"type": "compaction", "encrypted_content": "opaque"}
+    assert request(endpoint, {**base, "input": [prefix, compacted, prompt]})[0] == 200
+    first, summary, frame, last = state.forwarded[-1]["input"]
+    assert first == prefix and summary == compacted and last == prompt and read_facts(frame) == agent_facts("a", "p")
+    assert state.counted[-1]["input"] == state.forwarded[-1]["input"]
+    set_policy(0)
+    assert request(endpoint, {**base, "input": "continue"})[0] == 200
+    frame, last = state.forwarded[-1]["input"]
+    assert read_facts(frame) == agent_facts("a", "p") and last["content"] == "continue"
+    assert request(endpoint, {**base, "previous_response_id": "previous", "input": [result]})[0] == 200
+    receipt, = state.forwarded[-1]["input"]
+    original, facts = receipt["output"]
+    assert receipt["call_id"] == result["call_id"] and original["text"] == result["output"]
+    assert read_facts({"role":"user","content":[facts]}) == agent_facts("a", "p")
+    assert request(endpoint, {**base, "input": []})[0] == 200
+    instruction_only = state.forwarded[-1]
+    assert instruction_only["input"] == [] and "powershell" in instruction_only["instructions"]
+    assert "responsibility" not in instruction_only["instructions"] and "agent_runtime_context" not in instruction_only["instructions"]
+    set_policy(8192, pinnedContext=None)
+    accepted = len(state.forwarded)
+    assert request(endpoint, base)[0] == 409 and len(state.forwarded) == accepted
+    set_policy(131072)
 
     check_stream_disconnect(endpoint, state, base, reset=False)
     check_stream_disconnect(endpoint, state, base, reset=True)
+    check_client_platforms(endpoint, state, policy_path, base, followup)
+    check_session_dispatch(endpoint, state, policy_path)
+    check_project_coordinator(endpoint, state, policy_path)
 
 
 def main():
     relay = Path(sys.argv[1]).resolve()
+    check_local_dispatch_history(relay)
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend:
         backend.counted, backend.forwarded, backend.upstream_cancelled = [], [], threading.Event()
         threading.Thread(target=backend.serve_forever, daemon=True).start()
-        policy_path = Path(tmp) / "policy.json"
-        policy_path.write_text('{"version":2,"agents":{}}')
+        policy_path = Path(tmp) / "budget" / "policy.json"
+        policy_path.parent.mkdir()
+        policy_path.write_bytes(encode({"version":2,"agents":{}}))
+        (Path(tmp) / "projects.json").write_bytes(encode({"projects":[]}))
         proc = subprocess.Popen([sys.executable, "-u", str(relay), str(policy_path)], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, env={**os.environ, "AGENTAPP_QWEN_BASE_URL": f"http://127.0.0.1:{backend.server_port}/v1"})
         try:

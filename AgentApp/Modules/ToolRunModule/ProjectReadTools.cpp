@@ -1,7 +1,10 @@
 #include "ProjectReadTools.h"
+#include "ToolArguments.h"
 #include "../Shared/ProjectFileAccess.h"
+#include "../Shared/TicketPaths.h"
 
 #include <QDirIterator>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QQueue>
@@ -46,7 +49,7 @@ int number(const QJsonObject& args, const QString& key, int fallback, int minimu
 
 // search and read share text decoding, resource limits and the final opened-file check.
 Result loadText(const QString& root, const QString& path, const std::atomic_bool& cancel, QString& content,
-                int& bytesRead, int budget) {
+                int& bytesRead, int budget, QString* version = nullptr) {
     if (!QFileInfo(path).isFile()) return fail(QStringLiteral("路径不是普通文件。"));
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return fail(QStringLiteral("无法打开文件：") + file.errorString());
@@ -71,6 +74,7 @@ Result loadText(const QString& root, const QString& path, const std::atomic_bool
         if (c.unicode() < 32 && c != '\n' && c != '\r' && c != '\t' && c != '\f')
             return fail(QStringLiteral("跳过二进制文件。"));
     }
+    if (version) *version = QString::fromLatin1(QCryptographicHash::hash(buffer, QCryptographicHash::Sha256).toHex());
     return {true, {}};
 }
 
@@ -102,29 +106,32 @@ Result read(const QString& root, const QString& path, const QJsonObject& args, c
     if (start < 0 || count < 0) return fail(QStringLiteral("start_line 或 line_count 超出范围。"));
     QString content;
     int bytes = 0;
-    const auto loaded = loadText(root, path, cancel, content, bytes, MaxFileBytes);
+    QString version;
+    const auto loaded = loadText(root, path, cancel, content, bytes, MaxFileBytes, &version);
     if (!loaded.success) return loaded;
     QString output;
     bool more = false;
     const auto relative = QDir(root).relativeFilePath(path);
     int hits = 0;
+    QJsonArray lines;
     eachLine(content, cancel, [&](int n, QStringView line) {
         if (n < start) return true;
         const auto row = relative + ':' + QString::number(n) + ": " + excerpt(line) + '\n';
         if (hits >= count || output.size() + row.size() > MaxOutput) { more = true; return false; }
         output += row;
+        lines.append(QJsonObject{{"number",n},{"text",excerpt(line)},{"truncated",line.size()>MaxLine}});
         ++hits;
         return true;
     });
     if (cancel.load()) return stopped();
     if (more) output += QStringLiteral("结果已截断。下一页 start_line=%1。").arg(start + hits);
     if (output.isEmpty()) output = QStringLiteral("所选行范围没有内容。");
-    return {true, output};
+    return {true, output, {{"path",relative},{"version",version},{"lines",lines},{"next_line",more ? start+hits : 0}}};
 }
 
 constexpr auto Entries = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
 
-Result list(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel) {
+Result list(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
     const int offset = number(args, "offset", 0, 0, MaxOffset);
     const int limit = number(args, "limit", 80, 1, 200);
     if (offset < 0 || limit < 0) return fail(QStringLiteral("offset 或 limit 超出范围。"));
@@ -134,35 +141,42 @@ Result list(const QString& root, const QString& path, const QJsonObject& args, c
     QDirIterator entries(dir.resolved, Entries);
     int skipped = 0, emitted = 0;
     QString output;
+    QJsonArray rows;
+    bool more = false;
     while (entries.hasNext()) {
         if (cancel.load()) return stopped();
         const auto item = entries.nextFileInfo();
+        if (ticketPathsOnly && (!TicketPaths::allowedName(item.fileName()) || isLink(item))) continue;
         if (skipped++ < offset) continue;
         QString row = QDir(root).relativeFilePath(item.absoluteFilePath());
         if (isLink(item)) row += QStringLiteral(" [链接，跳过目标]");
         else if (item.isDir()) row += '/';
         if (emitted == limit || output.size() + row.size() > MaxOutput) {
+            more = true;
             output += QStringLiteral("结果已截断。下一页 offset=%1。").arg(offset + emitted);
             break;
         }
         output += row + '\n';
+        rows.append(QJsonObject{{"path",QDir(root).relativeFilePath(item.absoluteFilePath())},
+                                {"type",isLink(item) ? "link" : item.isDir() ? "directory" : "file"}});
         ++emitted;
     }
     if (output.isEmpty()) output = QStringLiteral("此页没有目录条目。");
-    return {true, output};
+    return {true, output, {{"entries",rows},{"next_offset",more ? offset+emitted : -1}}};
 }
 
 bool omitSubtree(const QString& name) {
     return name == ".git" || name == "node_modules" || name == "__pycache__";
 }
 
-Result search(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel) {
+Result search(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
     const QString query = args.value("query").toString();
     const int limit = number(args, "limit", 30, 1, 100);
     if (query.isEmpty() || query.size() > 512 || query.contains('\n') || query.contains('\r') || limit < 0)
         return fail(QStringLiteral("query 应为 1–512 字的单行文本，limit 为 1–100。"));
     QString output;
     int hits = 0, entriesSeen = 0, bytes = 0, ignored = 0;
+    QJsonArray matches;
     bool truncated = false;
     auto searchFile = [&](const QString& file) -> Result {
         QString content;
@@ -175,6 +189,7 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
             const auto row = relative + ':' + QString::number(n) + ": " + excerpt(line, match) + '\n';
             if (output.size() + row.size() > MaxOutput) { truncated = true; return false; }
             output += row;
+            matches.append(QJsonObject{{"path",relative},{"line",n},{"text",excerpt(line,match)}});
             ++hits;
             if (hits >= limit) truncated = true;
             return !truncated;
@@ -199,6 +214,7 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
             while (entries.hasNext() && !truncated && !cancel.load()) {
                 if (++entriesSeen > MaxEntries || bytes >= MaxSearchBytes) { truncated = true; break; }
                 const auto item = entries.nextFileInfo();
+                if (ticketPathsOnly && !TicketPaths::allowedName(item.fileName())) { ++ignored; continue; }
                 if (!validRelative(item.fileName()) || isLink(item)) { ++ignored; continue; }
                 if (item.isDir()) {
                     if (!omitSubtree(item.fileName())) pending.enqueue(item.absoluteFilePath());
@@ -213,12 +229,13 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
     if (!hits) output += QStringLiteral("在已检查的文本中没有匹配。\n");
     if (truncated) output += QStringLiteral("达到搜索或输出上限，请缩小 path 或细化 query。\n");
     if (ignored) output += QStringLiteral("跳过 %1 个链接、忽略目录或不可读文本。").arg(ignored);
-    return {true, output};
+    return {true, output, {{"matches",matches},{"truncated",truncated},{"skipped",ignored}}};
 }
 }
 
 QJsonArray Definitions() {
-    const auto root = text("Exact project-relative label from gamesprout_session.relative_directories. Defaults to its first entry.");
+    const auto root = text("An exact root of the calling session, from agent_runtime_context.relative_directories. "
+                           "Defaults to its first entry. For a peer-owned directory, dispatch work to its session with collaboration_request.");
     const auto path = text("Path relative to the selected root. Use . for that directory.");
     return {
         tool("list_directory", "List one directory of the current project. Use returned relative paths for further calls.",
@@ -231,21 +248,20 @@ QJsonArray Definitions() {
     };
 }
 
-Result Execute(const QString& workingDirectory, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel) {
+Result Execute(const QString& workingDirectory, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
     if (cancel.load()) return stopped();
     static const auto specs = Definitions();
-    QJsonObject properties;
+    QJsonObject schema;
     for (const auto& spec : specs) {
         const auto def = spec.toObject();
         if (def.value("name").toString() == name) {
-            properties = def.value("inputSchema").toObject().value("properties").toObject();
+            schema = def.value("inputSchema").toObject();
             break;
         }
     }
-    if (properties.isEmpty()) return fail(QStringLiteral("未注册的项目工具。"));
-    for (auto it = args.constBegin(); it != args.constEnd(); ++it) {
-        if (!properties.contains(it.key())) return fail(QStringLiteral("包含未知的工具参数。"));
-    }
+    if (schema.isEmpty()) return fail(QStringLiteral("未注册的项目工具。"));
+    const auto invalid = ToolArguments::Check(name,schema,args);
+    if (!invalid.isEmpty()) return fail(invalid);
     // The worker receives one trusted physical root. A textual selector must already have been resolved by the host.
     if (args.contains("root")) return fail(QStringLiteral("工作目录选择尚未解析。"));
     if (workingDirectory.isEmpty() || !QDir::isAbsolutePath(workingDirectory) || !QFileInfo(workingDirectory).isDir())
@@ -260,8 +276,10 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
         return fail(QStringLiteral("path 必须是会话工作目录的相对路径。"));
     const auto path = resolve(root.resolved, pathArg.toString("."));
     if (path.isEmpty()) return fail(QStringLiteral("项目路径无效、不存在、越界或经过链接。"));
-    if (name == "list_directory") return list(root.resolved, path, args, cancel);
+    if (ticketPathsOnly && !TicketPaths::allowedName(QDir(root.resolved).relativeFilePath(path)))
+        return fail(QStringLiteral("目标不在工单可访问范围内。"));
+    if (name == "list_directory") return list(root.resolved, path, args, cancel, ticketPathsOnly);
     if (name == "read_file") return read(root.resolved, path, args, cancel);
-    return search(root.resolved, path, args, cancel);
+    return search(root.resolved, path, args, cancel, ticketPathsOnly);
 }
 }

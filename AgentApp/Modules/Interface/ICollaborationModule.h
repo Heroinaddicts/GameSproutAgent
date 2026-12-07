@@ -14,11 +14,20 @@ struct CollaborationEvent {
     bool received = false;
 };
 
+struct CollaborationOrigin {
+    QString threadId, turnId, userRequest;
+    bool operator==(const CollaborationOrigin&) const = default;
+};
+
 struct CollaborationRequest {
     qint64 number = 0;
     QString projectId, requesterId, responderId, title, acceptance, taskId, status;
     int revision = 0, deliveryVersion = 0;
     QList<CollaborationEvent> history;
+    // Set by the host when an executor requests work from another session.
+    qint64 parentNumber = 0;
+    int parentRevision = 0;
+    CollaborationOrigin origin;
 };
 
 class ICollaborationModule : public AgentApp::IAgentModule {
@@ -27,7 +36,9 @@ public:
     virtual QList<CollaborationRequest> Requests(const QString& projectId, const QString& sessionId) const = 0;
     virtual bool Create(const QString& projectId, const QString& requesterId, const QString& responderId,
                         const QString& title, const QString& acceptance, const QString& taskId,
-                        const QString& operationId, CollaborationRequest& result, QString& error) = 0;
+                        const QString& operationId, CollaborationRequest& result, QString& error,
+                        qint64 parentNumber = 0, int parentRevision = 0,
+                        const CollaborationOrigin& origin = {}) = 0;
     // expectedRevision identifies the version shown to the actor. Replaying the same operationId and
     // original input returns the current request without recapturing files or applying another transition.
     // Actions: accept, deliver, return, sign, withdraw. Status: open, accepted, delivered, returned, signed, withdrawn.
@@ -39,4 +50,24 @@ public:
     // Notifies both parties by their project id and stable request number, after persistence.
     virtual quint64 Subscribe(std::function<void(const QString&, qint64)> listener) = 0;
     virtual void Unsubscribe(quint64 subscription) = 0;
+};
+
+// Optional capability for correcting an already signed delivery. Existing callers retain
+// the original Apply ABI. Its ordinary return action still accepts delivered work only.
+class ISignedDeliveryRepair {
+public:
+    virtual ~ISignedDeliveryRepair() = default;
+    virtual bool Reopen(const QString& projectId, const QString& requesterId, qint64 number,
+                        int signedRevision, int deliveryVersion, const QString& evidence,
+                        const QString& operationId, CollaborationRequest& result, QString& error) = 0;
+};
+
+// Authenticated ordinary project turns can bind repair follow-ups to the original
+// outstanding assignments. The model supplies neither the turn nor the routing table.
+class ICoordinatorDeliveryRepair : public ISignedDeliveryRepair {
+public:
+    virtual bool ReopenFromTurn(const QString& projectId, const QString& requesterId, qint64 number,
+                                int signedRevision, int deliveryVersion, const QString& evidence,
+                                const QString& operationId, const CollaborationOrigin& feedback,
+                                CollaborationRequest& result, QString& error) = 0;
 };

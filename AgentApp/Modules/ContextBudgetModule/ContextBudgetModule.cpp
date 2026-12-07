@@ -37,6 +37,7 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
     if (!state.isEmpty() && !((legacy && state["sessions"].isObject()) ||
         (state["version"].toInt() == 2 && state["agents"].isObject()))) return false;
     agents_ = state.value(legacy ? "sessions" : "agents").toObject();
+    projectSessions_ = state.value("projectSessions").toObject();
     bool dirty = legacy;
     for (auto it = agents_.begin(); it != agents_.end(); ++it) {
         auto row = it.value().toObject();
@@ -57,7 +58,7 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
     if (dirty && !Save(error)) return false;
     const auto upstream = qEnvironmentVariable("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8081/v1");
     localProvider_ = upstream == "http://127.0.0.1:8081/v1" || upstream == "http://localhost:8081/v1";
-    for (const QString& name : {QStringLiteral("budget_guard.py"),QStringLiteral("strata_count.py")}) {
+    for (const QString& name : {QStringLiteral("budget_guard.py"),QStringLiteral("strata_count.py"),QStringLiteral("ticket_context.py")}) {
         QFile resource(":/gamesprout/budget/" + name);
         if (!resource.open(QIODevice::ReadOnly)) return false;
         const auto bytes = resource.readAll();
@@ -126,7 +127,15 @@ void ContextBudgetModule::CompleteStartup(const QString& error) {
 }
 
 bool ContextBudgetModule::Save(QString& error) const {
-    return AgentApp::StateFile::Save(policy_, {{"agents",agents_}}, error, 2);
+    return AgentApp::StateFile::Save(policy_, {{"agents",agents_},{"projectSessions",projectSessions_}}, error, 2);
+}
+
+bool ContextBudgetModule::SetProjectSessions(const QJsonObject& projects, QString& error) {
+    if (projects == projectSessions_) return true;
+    auto previous = std::exchange(projectSessions_, projects);
+    if (Save(error)) return true;
+    projectSessions_ = std::move(previous);
+    return false;
 }
 
 int ContextBudgetModule::DefaultTarget(AgentContextRole role) const {
@@ -142,7 +151,7 @@ int ContextBudgetModule::DefaultTarget(AgentContextRole role) const {
 }
 
 bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const QString& thread, QString& error,
-                               const QString& reviewerModel, const QString& projectId) {
+                               const QString& reviewerModel, const QString& projectId, const QJsonObject& pinnedContext) {
     if (id.isEmpty() || thread.isEmpty()) { error = QStringLiteral("缺少 Agent 或线程标识"); return false; }
     for (auto it = agents_.constBegin(); it != agents_.constEnd(); ++it) {
         if (it.key() != id && it.value().toObject().value("thread") == thread) {
@@ -154,8 +163,15 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
     auto row = agents_.value(id).toObject();
     if (!row.contains("role")) row.insert("role", roleName(role));
     if (!row.contains("target")) row.insert("target", DefaultTarget(role));
+    if (row["thread"] != thread) row.remove("pinnedContext");
     row.insert("thread", thread);
     if (!projectId.isEmpty()) row.insert("project", projectId);
+    if (!pinnedContext.isEmpty()) {
+        auto facts = pinnedContext;
+        facts["agent_id"] = id;
+        facts["agent_role"] = roleName(role);
+        row["pinnedContext"] = facts;
+    }
     if (reviewerModel.isEmpty()) {
         row.remove("reviewerModel");
         row.remove("reviewBinding");
@@ -168,6 +184,13 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         auto reviewerRow = agents_.value(reviewer).toObject();
         reviewerRow["role"] = roleName(AgentContextRole::Guardian);
         reviewerRow["parentAgent"] = id;
+        reviewerRow["project"] = row["project"];
+        auto facts = row.value("pinnedContext").toObject();
+        if (!facts.isEmpty()) {
+            facts["agent_id"] = reviewer;
+            facts["agent_role"] = reviewerRow["role"];
+            reviewerRow["pinnedContext"] = facts;
+        } else reviewerRow.remove("pinnedContext");
         if (!reviewerRow.contains("target")) reviewerRow["target"] = DefaultTarget(AgentContextRole::Guardian);
         agents_.insert(reviewer, reviewerRow);
     }
@@ -244,6 +267,8 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
         s.lastDecision = event.value("decision").toString();
         usage.insert("id", requestId);
         usage.insert("counted", s.lastInputTokens);
+        if (event.contains("workContext")) usage.insert("workContext", event.value("workContext"));
+        else usage.remove("workContext");
     } else return;
     usage.insert("requests", s.requests);
     usage.insert("input", s.lastInputTokens);

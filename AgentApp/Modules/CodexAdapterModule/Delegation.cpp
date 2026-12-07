@@ -12,7 +12,9 @@ QJsonObject Definition() {
                            {"required",QJsonArray{"kind","goal","scope","input","acceptance"}}};
     const QJsonObject tasks{{"type","array"}, {"minItems",1}, {"maxItems",4}, {"items",task}};
     return {{"name","delegate_tasks"},
-            {"description","Delegate one or more independent goals to real child agents in the current project. "
+            {"description","Delegate independent goals inside your own session's assigned directories to temporary agents. "
+                           "They inherit the caller's roots. To have another configured session inspect or change its files, "
+                           "use collaboration_request with that session's peer ID. "
                            "Put independent tasks in one batch. Each child gets only the supplied input, scope and "
                            "acceptance criteria, with its own token budget. Omit budget to use 8192 for a focused read "
                            "or 16384 for a test; select 32768/65536 only when a larger input warrants it. A read child uses project read tools. "

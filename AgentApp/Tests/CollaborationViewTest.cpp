@@ -65,13 +65,17 @@ class CollaborationViewTest final : public IAgentView {
         QFile f(QDir(root_).filePath("game/interface.h"));
         check(f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(bytes) == bytes.size(), "Cannot write fixture");
     }
+    void event(const QString& actor, const QString& action, const QString& note = {}, const QStringList& files = {}) {
+        CollaborationRequest result;
+        QString error;
+        const auto r = request();
+        check(collaboration_->Apply("game", actor, r.number, r.revision, action, note, files,
+                                    action + QString::number(r.revision), result, error), error);
+    }
     void deliver(const QByteArray& code) {
         file(code);
-        click("deliverRequest");
-        widget<QPlainTextEdit>("requestNote")->setPlainText(code.startsWith("int")
-            ? QStringLiteral("提供资源查询的初版签名。") : QStringLiteral("查询接口返回稳定的资源句柄。"));
-        widget<QPlainTextEdit>("requestFiles")->setPlainText("interface.h");
-        click("submitRequest");
+        event("rt","deliver",code.startsWith("int") ? QStringLiteral("提供资源查询的初版签名。")
+                                                   : QStringLiteral("查询接口返回稳定的资源句柄。"), {"interface.h"});
     }
     void first() {
         click("openCollaboration");
@@ -85,13 +89,13 @@ class CollaborationViewTest final : public IAgentView {
         check(request().status == "open" && !request().history.front().received, "Creating request silently acknowledged target");
         inspect("rt");
         check(request().history.front().received, "Viewing request did not acknowledge receipt");
-        click("acceptRequest");
+        check(!window_->findChild<QPushButton*>("acceptRequest") && !window_->findChild<QPushButton*>("deliverRequest"),
+              "Peer session exposed manual acceptance/delivery controls");
+        event("rt","accept");
         deliver("int resource_v1();");
         inspect("ed");
         check(widget<QPlainTextEdit>("deliveryPreview")->toPlainText() == "int resource_v1();", "R1 snapshot missing");
-        click("returnRequest");
-        widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("请返回稳定句柄，避免暴露内部资源索引。"));
-        click("submitRequest");
+        event("ed","return",QStringLiteral("请返回稳定句柄，避免暴露内部资源索引。"));
         inspect("rt");
         deliver("Handle resource_v2();");
         check(request().status == "delivered" && request().deliveryVersion == 2, "R2 not delivered");
@@ -108,10 +112,10 @@ class CollaborationViewTest final : public IAgentView {
         auto* preview = widget<QPlainTextEdit>("deliveryPreview");
         check(versions->count() == 2 && preview->toPlainText() == "Handle resource_v2();", "R2 changed after restart");
         versions->setCurrentIndex(versions->findData(1));
-        check(preview->toPlainText() == "int resource_v1();" && !widget<QPushButton>("signRequest")->isEnabled(),
-              "An old revision was altered or can sign off on a newer revision");
+        check(preview->toPlainText() == "int resource_v1();" && !window_->findChild<QPushButton*>("signRequest"),
+              "An old revision was altered or exposed a manual review control");
         versions->setCurrentIndex(versions->findData(2));
-        click("signRequest");
+        event("ed","sign");
         check(request().status == "signed" && request().revision == 6, "Signing did not finish R2");
         auto* history = widget<QPlainTextEdit>("collaborationTimeline");
         check(history->toPlainText().contains(QStringLiteral("签收 R2")) && history->toPlainText().contains(QStringLiteral("请返回稳定句柄")), "Timeline incomplete");

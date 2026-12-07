@@ -1,5 +1,6 @@
 #include "DispatchFixtureAdapter.h"
 #include <QFile>
+#include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
@@ -59,7 +60,7 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
         auto persisted = Turns(session);
         if ((pass == "after-close" || pass == "after-review-close") && !persisted.isEmpty()) {
             auto last = persisted.last().toObject();
-            if (!last.contains("answer") && last["prompt"].toString().startsWith(QStringLiteral("【项目协作 #4 ·"))) {
+            if (!last.contains("answer") && last["event"].toObject()["number"].toInt() == 4) {
                 // Simulate the native server stopping this turn after the preceding desktop exited.
                 last["status"] = "interrupted";
                 last["answer"] = "Server closed with previous desktop";
@@ -72,9 +73,17 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
         for (const auto value : Turns(session)) {
             const auto turn = value.toObject();
             const auto id = turn["id"].toString();
-            event.history.append({id + "-input", "user", turn["prompt"].toString()});
+            if (turn.contains("event")) {
+                const auto bytes = QJsonDocument(turn["event"].toObject()).toJson(QJsonDocument::Compact);
+                event.collaborationReceipts.insert(QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()),id);
+            } else {
+                event.history.append({id + "/input", "user", turn["prompt"].toString()});
+            }
+            const auto attempts = turn["attempts"].toArray();
+            for (qsizetype i = 0; i < attempts.size(); ++i)
+                event.history.append({id + "/create-" + QString::number(i), "dispatch_attempt", attempts[i].toString()});
             const auto answer = turn["answer"].toString();
-            if (!answer.isEmpty()) event.history.append({id + "-output", "assistant", answer});
+            if (!answer.isEmpty()) event.history.append({id + "/output", "assistant", answer});
             event.lastTurnId = id;
             event.lastTurnStatus = turn["status"].toString(answer.isEmpty() ? "inProgress" : "completed");
             if (!answer.isEmpty()) {
@@ -86,20 +95,35 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
         }
         listener_(event);
     }
-    void Send(const QString& session, const QString& text, AgentApprovalMode mode, const QStringList& roots) override {
+    void Send(const QString& session, const QString& text, AgentApprovalMode mode, const QStringList& roots, CodexInputKind kind) override {
         auto turns = Turns(session);
         if (!turns.isEmpty() && !turns.last().toObject().contains("answer"))
             throw std::runtime_error("Overlapping starts on the same session");
         const auto id = session + "-" + QString::number(turns.size() + 1);
-        turns.append(QJsonObject{{"id", id}, {"prompt", text}, {"roots", QJsonArray::fromStringList(roots)},
-                                 {"approval", static_cast<int>(mode)}});
+        QJsonObject turn{{"id",id},{"roots",QJsonArray::fromStringList(roots)},{"approval",static_cast<int>(mode)}};
+        if (kind == CodexInputKind::Collaboration) turn.insert("event",QJsonDocument::fromJson(text.toUtf8()).object());
+        else turn.insert("prompt",text);
+        turns.append(turn);
         Save(session, turns);
         const auto thread = "thread-" + session;
         listener_({CodexChatEvent::TurnStarted, session, thread, id});
-        listener_({CodexChatEvent::UserMessage, session, thread, id, id + "-input", text});
+        if (kind == CodexInputKind::User) listener_({CodexChatEvent::UserMessage, session, thread, id, id + "/input", text});
     }
     void Complete(const QString& session, const QString& summary) override {
         Finish(session, summary, "completed");
+    }
+    void RecordDispatchAttempt(const QString& session, const QString& peer) override {
+        auto turns = Turns(session);
+        if (turns.isEmpty() || turns.last().toObject().contains("answer")) throw std::runtime_error("No active turn");
+        auto turn = turns.last().toObject();
+        auto attempts = turn["attempts"].toArray();
+        const auto id = turn["id"].toString();
+        const auto item = id + "/create-" + QString::number(attempts.size());
+        attempts.append(peer);
+        turn["attempts"] = attempts;
+        turns.replace(turns.size() - 1,turn);
+        Save(session,turns);
+        listener_({CodexChatEvent::DispatchAttempt,session,"thread-" + session,id,item,peer});
     }
     void ConfirmInterrupted(const QString& session) override {
         Finish(session, "Fixture reported interruption", "interrupted");
@@ -114,7 +138,7 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
         turns.replace(turns.size() - 1, turn);
         Save(session, turns);
         const auto id = turn["id"].toString(), thread = "thread-" + session;
-        listener_({CodexChatEvent::AssistantMessage, session, thread, id, id + "-output", summary});
+        listener_({CodexChatEvent::AssistantMessage, session, thread, id, id + "/output", summary});
         listener_({CodexChatEvent::TurnFinished, session, thread, id, {}, status});
     }
     void Interrupt(const QString&) override {}
