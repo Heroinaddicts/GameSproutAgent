@@ -44,7 +44,7 @@ void ProjectExecutionModule::Release(AgentApp::AgentModuleApi*) noexcept {
 
 QList<ProjectExecutionWork> ProjectExecutionModule::Work(const QString& project) const {
     QList<ProjectExecutionWork> result;
-    for (const auto& e : entries_) if (e.work.projectId == project) result.append(e.work);
+    for (const auto& e : entries_) if (project.isEmpty() || e.work.projectId == project) result.append(e.work);
     std::sort(result.begin(),result.end(),[this](const auto& a,const auto& b){
         return entries_.constFind(a.actor)->sequence < entries_.constFind(b.actor)->sequence;
     });
@@ -177,28 +177,23 @@ void ProjectExecutionModule::Changed(const QString& project) {
 }
 
 void ProjectExecutionModule::Pump() {
-    const auto projects = std::exchange(dirty_,{});
+    auto projects = std::exchange(dirty_,{});
+    const auto snapshot = Work({});
+    for (const auto& candidate : snapshot) {
+        auto entry = entries_.find(candidate.actor);
+        if (entry == entries_.end() || (entry->work.phase != "queued" && entry->work.phase != "reacquiring")) continue;
+        if (projects_->ExecutionMode() == ProjectCollaborationMode::Serial) {
+            if (!entry->ready || std::any_of(entries_.cbegin(),entries_.cend(),[](const Entry& e){
+                return e.work.phase == "running" || e.work.phase == "starting" || e.work.phase == "recovering";
+            })) break;
+        } else if (!entry->ready) continue;
+        entry->work.phase = entry->work.phase == "queued" ? "starting" : "running";
+        auto ready = std::move(entry->ready);
+        entry->cancelled = {};
+        projects.insert(candidate.projectId);
+        ready();
+    }
     for (const auto& project : projects) {
-        const auto snapshot = Work(project);
-        for (const auto& candidate : snapshot) {
-            auto entry = entries_.find(candidate.actor);
-            if (entry == entries_.end() || (entry->work.phase != "queued" && entry->work.phase != "reacquiring")) continue;
-            if (!entry->ready) {
-                if (projects_->CollaborationMode(project) == ProjectCollaborationMode::Serial) break;
-                continue;
-            }
-            if (projects_->CollaborationMode(project) == ProjectCollaborationMode::Serial) {
-                const bool occupied = std::any_of(entries_.cbegin(),entries_.cend(),[&project](const Entry& e){
-                    return e.work.projectId == project &&
-                        (e.work.phase == "running" || e.work.phase == "starting" || e.work.phase == "recovering");
-                });
-                if (occupied) break;
-            }
-            entry->work.phase = entry->work.phase == "queued" ? "starting" : "running";
-            auto ready = std::move(entry->ready);
-            entry->cancelled = {};
-            if (ready) ready();
-        }
         const auto tokens = listeners_.keys();
         for (const auto token : tokens) {
             const auto listener = listeners_.value(token);

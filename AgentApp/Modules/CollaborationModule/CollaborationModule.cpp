@@ -145,13 +145,16 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         records_.insert(request.number,std::move(request));
     }
     for (auto it = repairTurns_.cbegin(); it != repairTurns_.cend(); ++it) {
-        const auto& source = records_.constFind(it.key()).value();
+        auto& source = records_.find(it.key()).value();
         for (const auto& entry : it.value()) {
             const auto row = entry.toObject();
             const int revision = row["revision"].toInt();
             if (source.origin.turnId.isEmpty() || row["thread"].toString().isEmpty() || row["turn"].toString().isEmpty() ||
                 row["userRequest"].toString().trimmed().isEmpty() || !row["owners"].isObject() ||
                 revision < 1 || revision > source.revision || source.history.at(revision-1).action != "reopen") return false;
+            auto& event = source.history[revision-1];
+            event.sourceThread = row["thread"].toString();
+            event.sourceTurn = row["turn"].toString();
             const auto owners = row["owners"].toObject();
             for (auto peer = owners.begin(); peer != owners.end(); ++peer) {
                 const auto ticket = records_.constFind(peer.value().toInteger());
@@ -240,7 +243,7 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     if (fromCoordinator) {
         qint64 original = 0;
         for (auto it = repairTurns_.cbegin(); it != repairTurns_.cend(); ++it) {
-            const auto& source = records_.constFind(it.key()).value();
+            auto& source = records_.find(it.key()).value();
             if (source.projectId != projectId || source.requesterId != requesterId) continue;
             for (const auto& entry : it.value()) {
                 const auto repair = entry.toObject();
@@ -396,6 +399,8 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
     event.createdMs = QDateTime::currentMSecsSinceEpoch();
     QJsonObject repairTurn;
     if (!feedback.turnId.isEmpty() && !request.origin.turnId.isEmpty()) {
+        event.sourceThread = feedback.threadId;
+        event.sourceTurn = feedback.turnId;
         // Freeze the owner bindings at the successful reopen. A peer may finish
         // while the model is emitting its next call or while the app is restarting.
         QJsonObject owners{{request.responderId,request.number}};

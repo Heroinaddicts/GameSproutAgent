@@ -1,16 +1,32 @@
 #include "CollaborationUI.h"
+#include "DispatchRecordCard.h"
 #include "CollaborationPresentation.h"
 #include "IAgentTaskModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 #include "SessionDirectoryPresentation.h"
 
-#include <QDateTime>
 #include <QDockWidget>
 #include <QSignalBlocker>
 #include <QUuid>
 
 namespace P = CollaborationPresentation;
+namespace {
+struct WorkProgress { QString owner,label,detail; };
+WorkProgress progressFor(const CollaborationRequest& request,const ISessionModule& sessions) {
+    const bool atRequester=request.status=="delivered" || request.status=="signed" || request.status=="withdrawn";
+    WorkProgress p;
+    p.owner=atRequester ? request.requesterId : request.responderId;
+    const auto work=sessions.CollaborationWork(p.owner);
+    p.label=request.status=="open" ? QStringLiteral("已派单") : P::requestState(request,work);
+    QStringList details;
+    for (const auto& w : work)
+        if (w.number==request.number && w.revision==request.revision && (w.phase=="blocked" || w.phase=="waiting") && !w.detail.isEmpty())
+            details.append(w.detail);
+    p.detail=details.join('\n');
+    return p;
+}
+}
 
 bool CollaborationUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
@@ -20,18 +36,13 @@ bool CollaborationUI::Initialize(AgentApp::AgentViewApi* api) {
     ui_.setupUi(panel_);
     dock_ = api->AddDock("CollaborationUI", panel_, AgentApp::AgentDockArea::Right);
     if (!dock_) return false;
-    timeline_ = new QPlainTextEdit;
-    timeline_->setObjectName("collaborationTimeline");
-    timeline_->setWindowTitle(QStringLiteral("协作时间线"));
-    timeline_->setAccessibleName(timeline_->windowTitle());
-    timeline_->setPlaceholderText(QStringLiteral("选择请求查看收件、交付和签收记录"));
-    timeline_->setReadOnly(true);
-    timelineDock_ = api->AddDock("CollaborationTimeline", timeline_, AgentApp::AgentDockArea::Bottom);
-    if (!timelineDock_) return false;
     Hide();
     SetError({});
     QObject::connect(ui_.collaborationRequests, &QComboBox::activated, panel_, [this] {
         CancelEdit(); ShowDetails(); MarkRead();
+    });
+    QObject::connect(ui_.showOrderHistory, &QPushButton::clicked, panel_, [this] {
+        if (const auto* order = Current()) OpenRecordCard(actorId_, order->number, {}, true);
     });
     QObject::connect(ui_.deliveryVersions, &QComboBox::currentIndexChanged, panel_, [this] { ShowDelivery(); });
     QObject::connect(ui_.deliveryFiles, &QComboBox::currentIndexChanged, panel_, [this] { ShowFile(); });
@@ -66,9 +77,19 @@ bool CollaborationUI::Launch(AgentApp::AgentViewApi*) {
         if (id.isEmpty()) { Refresh(); return; }
         const auto* r = Current();
         if (r && (id == r->requesterId || id == r->responderId)) ShowProgress();
+        if (card_ && card_->isVisible()) {
+            if (sessions_->ActiveSessionId(projectId_)!=actorId_) { card_->reject(); return; }
+            for (const auto& order : records_) if (order.number==card_->Number() && (id==order.requesterId || id==order.responderId)) {
+                const auto p=progressFor(order,*sessions_);
+                card_->SetProgress(p.label,p.detail);
+                break;
+            }
+        }
     });
-    collaborationSub_ = collaboration_->Subscribe([this](const QString& project, qint64) {
-        if (project == projectId_) Refresh();
+    collaborationSub_ = collaboration_->Subscribe([this](const QString& project, qint64 number) {
+        if (project != projectId_) return;
+        Refresh();
+        if (card_ && card_->isVisible() && card_->Number()==number) RefreshCard();
     });
     Refresh();
     return projectSub_ && sessionSub_ && collaborationSub_;
@@ -90,6 +111,7 @@ void CollaborationUI::Refresh() {
     const auto actor = sessions_->ActiveSessionId(project);
     qint64 selected = ui_.collaborationRequests->currentData().toLongLong();
     if (projectId_ != project || actorId_ != actor) {
+        if (card_) card_->reject();
         if (projectId_ != project) selected = 0;
         projectId_ = project;
         actorId_ = actor;
@@ -121,8 +143,7 @@ void CollaborationUI::ShowDetails() {
     ShowProgress();
     ui_.withdrawRequest->setVisible(requester && r->status != "signed" && r->status != "withdrawn");
     ui_.collaborationDetails->clear();
-    timeline_->clear();
-    timelineDock_->setWindowTitle(r ? QStringLiteral("协作时间线 · #%1").arg(r->number) : QStringLiteral("协作时间线"));
+    ui_.showOrderHistory->setVisible(r != nullptr);
     int previous = displayedNumber_ && r && displayedNumber_ == r->number ? ui_.deliveryVersions->currentData().toInt() : 0;
     const int oldLatest = ui_.deliveryVersions->itemData(ui_.deliveryVersions->count() - 1).toInt();
     displayedNumber_ = r ? r->number : 0;
@@ -137,18 +158,10 @@ void CollaborationUI::ShowDetails() {
                 for (const auto& task : tasks_->Records(r->requesterId))
                     if (task.id == r->taskId) { details += QStringLiteral("\n\n关联任务\n") + task.spec.title; break; }
             ui_.collaborationDetails->setPlainText(details);
-            QStringList events;
             for (const auto& event : r->history) {
-                auto line = QDateTime::fromMSecsSinceEpoch(event.createdMs).toString("MM-dd HH:mm:ss") + "  "
-                    + SessionName(event.actorId) + " · " + P::action(event.action);
-                if (event.deliveryVersion > 0) line += QStringLiteral(" R%1").arg(event.deliveryVersion);
-                line += event.received ? QStringLiteral(" · 对方已收件") : QStringLiteral(" · 对方未收件");
-                if (!event.note.isEmpty()) line += "\n" + event.note;
-                events.prepend(line);
                 if (event.action == "deliver")
                     ui_.deliveryVersions->addItem(QStringLiteral("交付 R%1").arg(event.deliveryVersion), event.deliveryVersion);
             }
-            timeline_->setPlainText(events.join("\n\n"));
             int index = previous && previous != oldLatest ? ui_.deliveryVersions->findData(previous) : -1;
             ui_.deliveryVersions->setCurrentIndex(index >= 0 ? index : ui_.deliveryVersions->count() - 1);
         }
@@ -160,15 +173,10 @@ void CollaborationUI::ShowProgress() {
     const auto* r = Current();
     ui_.collaborationProgress->setVisible(r != nullptr);
     if (!r) return;
-    const bool atRequester = r->status == "delivered" || r->status == "signed" || r->status == "withdrawn";
-    const auto owner = atRequester ? r->requesterId : r->responderId;
-    const auto work = sessions_->CollaborationWork(owner);
-    QString status = r->status == "open" ? QStringLiteral("已派单") : P::requestState(*r, work);
-    for (const auto& w : work) {
-        if (w.number == r->number && w.revision == r->revision && (w.phase == "blocked" || w.phase == "waiting") && !w.detail.isEmpty())
-            status += "\n" + w.detail;
-    }
-    ui_.collaborationProgress->setText(QStringLiteral("自动协作 · %1 · %2").arg(SessionName(owner), status));
+    const auto p=progressFor(*r,*sessions_);
+    auto text=QStringLiteral("自动协作 · %1 · %2").arg(SessionName(p.owner),p.label);
+    if (!p.detail.isEmpty()) text+="\n"+p.detail;
+    ui_.collaborationProgress->setText(text);
 }
 
 void CollaborationUI::ShowDelivery() {
@@ -201,17 +209,40 @@ void CollaborationUI::ShowDelivery() {
 void CollaborationUI::ShowFile() {
     const auto i = ui_.deliveryFiles->currentIndex();
     if (i < 0 || i >= files_.size()) { ui_.deliveryPreview->clear(); return; }
-    const auto& file = files_[i];
-    const auto metadata = QStringLiteral("%1 字节 · SHA-256 %2").arg(file.content.size()).arg(file.sha256);
-    ui_.deliveryPreview->setToolTip(metadata);
-    if (file.content.contains('\0') || !file.content.isValidUtf8()) {
-        ui_.deliveryPreview->setPlainText(QStringLiteral("二进制或非 UTF-8 文件\n") + metadata);
+    ShowArchivedFile(*ui_.deliveryPreview,files_[i]);
+}
+
+void CollaborationUI::OpenRecord(const QString& session,qint64 number,const QString& turn) {
+    OpenRecordCard(session,number,turn,false);
+}
+
+void CollaborationUI::OpenRecordCard(const QString& session,qint64 number,const QString& turn,bool showHistory) {
+    if (session.isEmpty() || session!=actorId_ || projects_->ActiveProjectId()!=projectId_ ||
+        sessions_->ActiveSessionId(projectId_)!=session) return;
+    const auto orders=collaboration_->Requests(projectId_,session);
+    for (const auto& order : orders) if (order.number==number) {
+        if (!card_) card_=new DispatchRecordCard(dock_->parentWidget()->window(),*changes_);
+        QString taskTitle;
+        if (!order.taskId.isEmpty())
+            for (const auto& task : tasks_->Records(order.requesterId))
+                if (task.id==order.taskId) { taskTitle=task.spec.title; break; }
+        card_->Present(order,SessionName(order.requesterId),SessionName(order.responderId),turn,taskTitle,showHistory);
+        const auto p=progressFor(order,*sessions_);
+        card_->SetProgress(p.label,p.detail);
+        card_->open();
+        MarkRead(order);
         return;
     }
-    constexpr qsizetype previewBytes = 64 * 1024;
-    QString text = QString::fromUtf8(file.content.first(qMin(file.content.size(), previewBytes)));
-    if (file.content.size() > previewBytes) text += QStringLiteral("\n… 预览已截取");
-    ui_.deliveryPreview->setPlainText(text);
+}
+
+void CollaborationUI::RefreshCard() {
+    for (const auto& order : records_) if (order.number==card_->Number()) {
+        card_->UpdateRecord(order);
+        const auto p=progressFor(order,*sessions_);
+        card_->SetProgress(p.label,p.detail);
+        return;
+    }
+    card_->reject();
 }
 
 void CollaborationUI::Inspect(const QString& sessionId, qint64 number) {
@@ -226,9 +257,11 @@ void CollaborationUI::Inspect(const QString& sessionId, qint64 number) {
 
 void CollaborationUI::MarkRead() {
     const auto* r = Current();
-    if (!r) return;
-    const auto number = r->number;
-    const auto events = r->history; // Acknowledge may synchronously rebuild the view.
+    if (r) MarkRead(*r);
+}
+void CollaborationUI::MarkRead(const CollaborationRequest& request) {
+    const auto number = request.number;
+    const auto events = request.history; // Acknowledge may synchronously rebuild the view.
     for (const auto& e : events) if (e.actorId != actorId_ && !e.received) {
         QString error;
         if (!collaboration_->Acknowledge(projectId_, actorId_, number, e.revision, error)) { SetError(error); return; }
@@ -298,20 +331,18 @@ void CollaborationUI::SetError(const QString& error) {
 }
 
 void CollaborationUI::Show() {
-    if (timelineDock_) { timelineDock_->show(); timelineDock_->raise(); }
     if (dock_) { dock_->show(); dock_->raise(); }
     MarkRead();
 }
 void CollaborationUI::Hide() {
     if (dock_) dock_->hide();
-    if (timelineDock_) timelineDock_->hide();
 }
 
 void CollaborationUI::Release(AgentApp::AgentViewApi* api) noexcept {
     if (collaborationSub_) collaboration_->Unsubscribe(collaborationSub_);
     if (sessionSub_) sessions_->Unsubscribe(sessionSub_);
     if (projectSub_) projects_->Unsubscribe(projectSub_);
-    if (timelineDock_) api->RemoveDock(timelineDock_); else delete timeline_;
+    delete card_; card_=nullptr;
     if (dock_) api->RemoveDock(dock_); else delete panel_;
-    panel_ = nullptr; timeline_ = nullptr; dock_ = nullptr; timelineDock_ = nullptr;
+    panel_ = nullptr; dock_ = nullptr;
 }

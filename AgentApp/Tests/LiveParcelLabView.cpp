@@ -61,9 +61,9 @@ class LiveParcelLabView final : public AgentApp::IAgentView {
             project_ = projects_->ActiveProjectId();
             subscription_ = execution_->Subscribe([this](const QString& id) { observe(id); });
             main_ = sessions_->ActiveSessionId(project_);
-            check(!main_.isEmpty() && projects_->CollaborationMode(project_) == ProjectCollaborationMode::Serial,
+            check(!main_.isEmpty() && projects_->ExecutionMode() == ProjectCollaborationMode::Serial,
                   "Expected a new project with a main session in serial mode");
-            if (parallel_) check(projects_->SetCollaborationMode(project_, ProjectCollaborationMode::Parallel, error), error);
+            if (parallel_) check(projects_->SetExecutionMode(ProjectCollaborationMode::Parallel, error), error);
             for (const QString component : {QStringLiteral("Packing"), QStringLiteral("Shipping")}) {
                 check(sessions_->CreateChildSession(project_, component, "Parcel rules", component, error), error);
                 const auto owner = sessions_->ActiveSessionId(project_);

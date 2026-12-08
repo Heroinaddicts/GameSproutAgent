@@ -22,7 +22,7 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         const bool before = qEnvironmentVariable("AGENT_EXECUTION_RECOVERY") == "before";
         auto pump = [] { QCoreApplication::processEvents(); };
         if (before) {
-            require(projects_->SetCollaborationMode("p",ProjectCollaborationMode::Parallel,error),"Cannot set parallel");
+            require(projects_->SetExecutionMode(ProjectCollaborationMode::Parallel,error),"Cannot set parallel");
             require(gate_->Acquire("p","parent","parent","thread-p",[&]{
                 require(gate_->Submitting("parent","thread-p"),"Cannot write first submission");
                 gate_->Started("p","parent","parent","thread-p","turn-p");
@@ -32,7 +32,7 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
                 gate_->Started("p","owner","child","thread-c","turn-c");
             },{}),"Cannot enqueue second");
             pump();
-            require(projects_->SetCollaborationMode("p",ProjectCollaborationMode::Serial,error),"Cannot set serial");
+            require(projects_->SetExecutionMode(ProjectCollaborationMode::Serial,error),"Cannot set serial");
             bool admitted = false;
             require(gate_->Acquire("p","waiting","waiting","thread-w",[&]{ admitted = true; },{}),"Cannot enqueue third");
             pump();

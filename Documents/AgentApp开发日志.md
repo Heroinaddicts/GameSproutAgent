@@ -563,3 +563,30 @@ Windows ARM64 Debug 的 27 项离线回归全部通过。平时用 Visual Studio
 1. 在 Windows ARM64 Debug 上首次执行 30 项 AgentApp 离线 CTest，27 项通过，3 项失败。逐项核对了已注册的参数表、实际发给模型的工具菜单以及恢复后的固定上下文。文件工具的参数提示应包含 `draft_id`；草稿未恢复时仍要允许读取；排队工单恢复后应携带真实项目目录和桌面 Shell，并另外说明隔离命令使用 `/bin/sh`。更新断言后继续执行文件工具回归，又复现了上文记录的文件末尾越界提示问题。
 2. 使用独立构建目录重新编译完整的 ARM64 Debug 工程，并执行 `ctest --test-dir AgentApp/build/workspace-default -C Debug -j 3 --output-on-failure`。最终 30 项全部通过，用时 29.18 秒。覆盖派单与回执、跨重启排队、真实目录内写入与越界拒绝、失败草稿恢复、读写版本校验、上下文预算及旧插件拒载。此轮使用离线宿主和协议测试，没有向真实 Qwen 重新派单。
 3. 复核暂存的 96 个文本文件。唯一新增的 JSON 是 498 字节的 Qwen 模型能力描述；Qt 资源从已有的 Codex 子模块引用基础提示词。Git 忽略规则覆盖模型权重、专家包、运行目录和构建树。两个子模块指针均与提交基线一致。提交范围为 AgentApp 源码、测试、构建规则和三份中文文档。
+
+## 2026-12-08　Qt 工作台、工单阅读与仓库开发技能
+
+### 项目、会话与执行方式
+
+1. 左侧项目导航在同一棵树中显示所有项目。展开项目可找到主会话和职责会话，展开会话可看到主 Agent 及本轮实际创建的子 Agent。点击会话进入对话，点击 Agent 查看该轮执行记录。工作区搜索支持按项目、会话、Agent 和工单定位。[项目导航](../AgentApp/Views/HierarchyUI/HierarchyUI.cpp)
+2. 新建项目时选择根目录，默认以目录名作为项目名并创建主会话。同一窗口可一次配置多个子会话，逐项填写名称、职责和一个或多个目录。项目模块保存初始分工及子会话标识，重启时按标识恢复，避免重复创建。[项目创建窗口](../AgentApp/Views/ProjectUI/ProjectSetupDialog.cpp) · [会话初始化](../AgentApp/Modules/SessionModule/SessionAssignments.cpp)
+3. 顶栏提供全局串行与并行开关并显示运行、排队数量。串行时，跨项目的会话和子 Agent 共用执行名额。读取旧项目配置时，已有项目全部设置为并行才沿用并行，混合设置迁移为串行。启动器与视图、模块共用的插件接口版本升至 20，随本次源码一起构建。[项目配置](../AgentApp/Modules/ProjectModule/ProjectModule.cpp) · [执行调度](../AgentApp/Modules/ProjectExecutionModule/ProjectExecutionModule.cpp)
+
+### 对话、工单与执行回放
+
+1. 助手和用户分别使用左、右气泡，助手署名统一为“助手”。完整请求和最终答复默认展开。本轮公开思考摘要独立显示，宽度随中央对话区调整为可用宽度的三分之二。工具过程可在对应 Agent 的只读页按轮次和时间查看。[会话渲染](../AgentApp/Views/SessionUI/ConversationTranscript.cpp) · [执行回放](../AgentApp/Views/SessionUI/TraceWorkspace.cpp)
+2. 派单回执、正文中的有效工单编号可以直接打开对应工单卡片。卡片可查看详情、流转记录和交付内容，按事件查看发起人、时间、动作、版本和收件状态。返修意见较长时，点击该事件展开原文。右侧协作面板的“查看流转记录”直接进入所选工单的历史页。移除了常驻底部的协作时间线，避免阅读一张工单时，另一张工单的长文挤占当前对话。[工单卡片](../AgentApp/Views/CollaborationUI/DispatchRecordCard.cpp)
+3. 工单看板按状态展示待接单、执行中、待验收和已结束的工作。会话关系图用于查看项目内的会话分工与工单方向。记录派单和原单返修时关联来源线程及轮次，按宿主回执定位本轮对应的工单。[看板与关系图](../AgentApp/Views/SessionUI/TicketBoard.cpp) · [回执归属](../AgentApp/Modules/SessionModule/SessionModule.cpp)
+4. Agent 历史通过只读接口提供轮次、参与 Agent 和时间线。持久记录以会话、父线程、父轮次、子任务标识归属工具事件、公开摘要及答复，支持重新打开会话后回放。仓库保留原型 HTML 和五张界面设计稿，便于对照工作台、项目创建、会话关系、工单看板和 Agent 历史。[历史接口](../AgentApp/Modules/Interface/IAgentHistory.h) · [界面原型](Design/AgentApp-Workbench.html)
+
+### 仓库级 OpenSpec 和开发技能
+
+1. 用 OpenSpec 2.3.0 为 Codex 初始化仓库级配置，使用 `spec-driven` schema。规格正文用简体中文，结构标题及 SHALL/MUST 关键字保留英文。跟踪配置与空的规格、归档目录，使新检出的仓库可直接发起第一项变更。产品内的规格版本管理、逐条证据核验仍按阶段 D 实施。[项目配置](../openspec/config.yaml)
+2. 纳入 OpenSpec 生成的七个技能入口，以及 Superpowers 的 `systematic-debugging` 和 `verification-before-completion`。前者用于复现问题、沿调用链定位原因，后者要求用本轮命令输出核对完成结论。两项技能取自上游提交 `22f0b463e7a5e579904dd6211a520321035526f7`。附带两套上游 MIT 授权，保留调试辅助脚本的可执行位和 LF 换行。[第三方来源与授权](../.agents/THIRD_PARTY_NOTICES.md)
+
+### 提交前实测与文件核对
+
+1. 从 Git 暂存区单独导出 AgentApp 源码，复用当前子模块和本机 Qt 6.12.1，在独立目录以 Windows ARM64、Visual Studio 2026、Release 配置完整构建。启用 `BUILD_TESTING`，关闭 `AGENTAPP_TEST_LIVE_QWEN`。对该构建执行 `ctest -C Release -j 3 --output-on-failure`，33 项全部通过，用时 60.80 秒。覆盖项目创建及重启、全局调度、两轮动态子 Agent、历史归属、派单卡片，以及已有的工具和上下文回归。
+2. 对同一构建另做归档工单回放。100% 和 150% 两档缩放均通过；窗口覆盖 1024×768、1536×864 和 2560×1440。检查了点击正文编号打开正确工单、长返修意见展开收起、关闭卡片后对话可视区和滚动位置保持一致。回放使用隔离的归档副本和测试适配器，未向本地 Qwen 新派工单。
+3. `openspec list --json` 识别仓库根目录，变更列表为空。通过 Codex 的 `skills/list` 从仓库根及 `AgentApp/` 强制重新扫描，两处均发现全部九个入口。
+4. 核对 Git 暂存区的文件类型、二进制内容及子模块指针。五个二进制文件均为 1504×920 的 PNG 设计稿。模型权重、专家包、编译目录、程序二进制、本机运行记录、归档副本及测试截图均留在提交之外。审批策略和工单启动重试的独立修改保留在工作区。

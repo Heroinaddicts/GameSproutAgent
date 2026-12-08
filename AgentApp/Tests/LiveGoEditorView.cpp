@@ -63,7 +63,7 @@ class LiveGoEditorView final : public AgentApp::IAgentView {
         QString error;
         require(projects_->OpenProject(lab_.filePath("GoDesk"), error), error);
         project_ = projects_->ActiveProjectId();
-        require(projects_->CollaborationMode(project_) == ProjectCollaborationMode::Serial, "Expected serial project");
+        require(projects_->ExecutionMode() == ProjectCollaborationMode::Serial, "Expected serial project");
         if (!resumed_) {
             for (const auto& name : {QStringLiteral("Core"), QStringLiteral("Checks")}) {
                 require(sessions_->CreateChildSession(project_, name, name == "Core" ? "Implement Lookup" : "Test Lookup",

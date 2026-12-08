@@ -203,7 +203,8 @@ CodexChatMessage chatMessage(const QString& turn, const QJsonObject& item) {
 }
 
 bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi* api) {
-    if (!AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
+    trace_ = api->GetAgentModule<IAgentTraceWriter>("AgentRunModule");
+    if (!trace_ || !AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
     return AgentGetModule(api, tools_, ToolRunModule) && AgentGetModule(api, approvals_, ApprovalModule)
         && AgentGetModule(api, tasks_, AgentTaskModule) && AgentGetModule(api, runs_, AgentRunModule)
         && AgentGetModule(api, collaboration_, CollaborationModule) && AgentGetModule(api, projects_, ProjectModule)
@@ -264,6 +265,22 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         done(false, QStringLiteral("这次调用所属的会话或回合已结束，未执行项目操作。"));
         return;
     }
+    const auto ref = TraceRef(key,call.threadId,call.turnId);
+    const auto note = call.arguments.take("public_note").toString().simplified().left(240);
+    if (!note.isEmpty()) trace_->Observe(ref, "work-note", call.callId, note);
+    const auto action=call.name=="collaboration_request" ? call.arguments.value("action").toString() : QString{};
+    const auto number=CollaborationTools::IsTool(call.name) && action!="create" ? call.arguments.value("number").toInteger() : 0;
+    trace_->Observe(ref,"tool-start",call.callId,call.name,number,action);
+    done = [this,ref,id=call.callId,name=call.name,number,action,reply=std::move(done)](bool ok,const QString& output) {
+        const auto receipt=QJsonDocument::fromJson(output.toUtf8()).object();
+        const bool delivered=ok && action=="deliver" && number>0 && receipt["number"].toInteger()==number &&
+            receipt["status"]=="delivered" && receipt["delivery_version"].toInt()>0;
+        const bool created=ok && name=="collaboration_request" && action=="create" && !receipt["existing_ticket"].toBool();
+        const auto resultNumber=created ? receipt["number"].toInteger() : number;
+        trace_->Observe(ref,"tool-result",id,name + (ok ? " ✓\n" : " ×\n") + output.left(2048),
+                        resultNumber,action,delivered ? "delivered" : ok ? "ok" : "error");
+        reply(ok,output);
+    };
     if (it->isolatedWorkOrder && !CollaborationTools::IsTool(call.name)) {
         const auto owner = ProductSession(key);
         const auto work = productSessions_->CollaborationTurn(key, call.turnId);
@@ -355,11 +372,52 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
     tools_->Execute(call, std::move(done));
 }
 
-void CodexAdapterModule::SetListener(Listener listener) {
-    listener_ = std::move(listener);
+void CodexAdapterModule::SetListener(Listener listener) { listener_ = std::move(listener); }
+
+AgentTraceRef CodexAdapterModule::TraceRef(const QString& actor, const QString& thread, const QString& turn) const {
+    const auto child = children_.constFind(actor);
+    if (child == children_.cend()) return {actor, thread, turn, {}};
+    const auto& t = child->task;
+    return {t.sessionId, t.parentThreadId, t.parentTurnId, t.id};
+}
+
+void CodexAdapterModule::TraceItem(const AgentTraceRef& ref, const QJsonObject& item, bool completed, qint64 eventMs) {
+    const auto type = item["type"].toString(), id = item["id"].toString();
+    if (id.isEmpty()) return;
+    if (type == "reasoning" && completed) {
+        int part = 0;
+        for (const auto value : item["summary"].toArray()) {
+            if (!value.toString().isEmpty())
+                trace_->Observe(ref, "summary", id + "/" + QString::number(part), value.toString(),0,{},{},eventMs);
+            ++part;
+        }
+    } else if (type == "agentMessage" && completed && !item["text"].toString().isEmpty()) {
+        trace_->Observe(ref, item["phase"] == "commentary" ? "progress" : "answer", id, item["text"].toString(),0,{},{},eventMs);
+    } else if (type == "commandExecution" || type == "fileChange") {
+        QStringList details;
+        if (type == "commandExecution") {
+            details << item["command"].toString();
+            if (completed) {
+                if (item["exitCode"].isDouble()) details << QStringLiteral("退出码 %1").arg(item["exitCode"].toInt());
+                details << item["aggregatedOutput"].toString().left(2048);
+            }
+        } else {
+            details << QStringLiteral("修改文件");
+            for (const auto value : item["changes"].toArray())
+                details << value.toObject()["path"].toString();
+        }
+        if (completed) details << item["status"].toString();
+        details.removeAll(QString{});
+        trace_->Observe(ref, completed ? "tool-result" : "tool-start", id, details.join('\n'),0,{},{},eventMs);
+    }
 }
 
 void CodexAdapterModule::Notify(CodexChatEvent event) {
+    if (!children_.contains(event.sessionId) && event.kind==CodexChatEvent::TurnStarted)
+        trace_->Observe(TraceRef(event.sessionId,event.threadId,event.turnId),"state","running",QStringLiteral("开始执行"));
+    if (!children_.contains(event.sessionId) && (event.kind==CodexChatEvent::TurnFinished || event.kind==CodexChatEvent::Failure))
+        trace_->Observe(TraceRef(event.sessionId,event.threadId,event.turnId),"state",
+                        event.kind==CodexChatEvent::Failure ? QStringLiteral("failed") : event.text,event.text);
     if (children_.contains(event.sessionId)) ChildEvent(event);
     else if (listener_) listener_(event);
 }
@@ -721,6 +779,7 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
             const bool reconcilingWork = !children_.contains(sessionId) && !productSessions_->CollaborationWork(sessionId).isEmpty();
             QString active;
             QSet<QString> ended;
+            const auto recovered = isChild ? QSet<QString>{} : trace_->RestoreRollout(sessionId,id,thread["path"].toString());
             for (const auto turnValue : thread.value("turns").toArray()) {
                 const auto turn = turnValue.toObject();
                 const auto turnId = turn.value("id").toString();
@@ -739,6 +798,7 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                 if (turn.value("status") == "inProgress") active = turnId;
                 for (const auto itemValue : turn.value("items").toArray()) {
                     const auto item = itemValue.toObject();
+                    if (!recovered.contains(turnId)) TraceItem(TraceRef(sessionId,id,turnId),item,terminalTurn,item["completedAtMs"].toInteger());
                     if (item["type"] == "commandExecution" && item["status"] != "inProgress")
                         NativeCommandEvent(sessionId, id, turnId, item, true);
                     if (item["type"] == "fileChange" && item["status"] != "inProgress")
@@ -749,6 +809,8 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                         it->origin = {id,turnId,message.text};
                     if (!message.role.isEmpty()) snapshot.history.append(message);
                 }
+                if (terminalTurn && !isChild && !recovered.contains(turnId))
+                    trace_->Observe(TraceRef(sessionId,id,turnId),"state",snapshot.lastTurnStatus,snapshot.lastTurnStatus,0,{},{},turn["completedAtMs"].toInteger());
             }
             if (reconcilingWork) {
                 const auto hash = productSessions_->PendingCollaborationReceipt(sessionId);
@@ -1016,6 +1078,10 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         BindDispatch(sessionId, turnId);
     } else if (method == "turn/completed") {
         if (!it->turnId.isEmpty() && it->turnId != turnId) return;
+        const auto prefix=turnId+"/summary/";
+        for (const auto& key : it->streaming.keys()) if (key.startsWith(prefix)) {
+            trace_->Observe(TraceRef(sessionId,threadId,turnId),"summary-delta",key.mid(prefix.size()),it->streaming.take(key));
+        }
         execution_->Release(sessionId,turnId);
         CloseReviewerRoute(sessionId, it.value());
         it->startingTurn = false;
@@ -1044,6 +1110,14 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
             it->patchChanges.insert(params["itemId"].toString(), params["changes"].toArray());
     } else if (method == "item/commandExecution/outputDelta") {
         NativeOutput(sessionId,threadId,turnId,params);
+    } else if (method == "item/reasoning/summaryTextDelta" && turnId == it->turnId && !turnId.isEmpty()) {
+        const auto id=params["itemId"].toString()+"/"+QString::number(params["summaryIndex"].toInt());
+        const auto key=turnId+"/summary/"+id;
+        auto& text=it->streaming[key];
+        const auto before=text.size();
+        text+=params["delta"].toString().left(std::max<qsizetype>(0,16384-before));
+        if (before==0 || before/256!=text.size()/256)
+            trace_->Observe(TraceRef(sessionId,threadId,turnId),"summary-delta",id,text);
     } else if (method == "item/agentMessage/delta") {
         const QString id = turnId + "/" + params.value("itemId").toString();
         auto& text = it->streaming[id];
@@ -1051,6 +1125,16 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         Notify({CodexChatEvent::AssistantMessage, sessionId, threadId, turnId, id, text});
     } else if (method == "item/started" || method == "item/completed") {
         const auto raw = params.value("item").toObject();
+        if (turnId == it->turnId && !turnId.isEmpty()) {
+            if (method == "item/completed" && raw["type"] == "reasoning") {
+                const auto parts = raw["summary"].toArray();
+                for (int i = 0; i < parts.size(); ++i) {
+                    if (!parts[i].toString().isEmpty())
+                        it->streaming.remove(turnId + "/summary/" + raw["id"].toString() + "/" + QString::number(i));
+                }
+            }
+            TraceItem(TraceRef(sessionId,threadId,turnId),raw,method=="item/completed");
+        }
         if (raw["type"] == "fileChange") {
             NativeFileEvent(sessionId,threadId,turnId,raw,method == "item/completed");
             if (method == "item/completed") ResumeDelegation(sessionId,turnId);

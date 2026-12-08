@@ -6,6 +6,7 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
+#include <QDialog>
 #include <QDockWidget>
 #include <QFile>
 #include <QLabel>
@@ -13,7 +14,11 @@
 #include <QMainWindow>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTextBrowser>
 #include <QTreeWidget>
+#include <QToolButton>
+#include <QMenu>
+#include <QMouseEvent>
 #include <cstdio>
 #include <stdexcept>
 
@@ -49,10 +54,12 @@ class CollaborationViewTest final : public IAgentView {
         auto* tree = widget<QTreeWidget>("sessionTree");
         auto* row = sessionRow(id);
         row->setExpanded(false);
-        check(row->text(2).contains("#1") && !tree->isColumnHidden(2), "Collapsed session hides the request number");
-        check(row->text(2).contains(id == "ed" ? QStringLiteral("发出") : QStringLiteral("收到")), "Missing direction");
-        tree->setCurrentItem(row, 2);
-        tree->itemClicked(row, 2);
+        check(row->text(2).contains("#1") && tree->isColumnHidden(2), "Collapsed session hides the request number");
+        check(row->text(2).contains(id == "ed" ? QStringLiteral("→") : QStringLiteral("←")), "Missing direction");
+        tree->setCurrentItem(row, 0);
+        const auto point=tree->visualItemRect(row).bottomLeft()+QPoint(10,-6);
+        QMouseEvent release(QEvent::MouseButtonRelease,QPointF(point),QPointF(tree->viewport()->mapToGlobal(point)),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+        QCoreApplication::sendEvent(tree->viewport(),&release);
         check(sessions_->ActiveSessionId("game") == id, "Opened wrong actor");
         check(widget<QComboBox>("collaborationRequests")->currentData().toLongLong() == 1, "Wrong request in dock");
     }
@@ -78,7 +85,10 @@ class CollaborationViewTest final : public IAgentView {
                                                    : QStringLiteral("查询接口返回稳定的资源句柄。"), {"interface.h"});
     }
     void first() {
-        click("openCollaboration");
+        auto* menu=widget<QToolButton>("sessionActions")->menu();
+        auto* open=widget<QPushButton>("openCollaboration");
+        for(auto* action:menu->actions()) if(action->text()==open->text()) action->trigger();
+        check(widget<QComboBox>("collaborationRequests")->isVisibleTo(window_), "Session menu did not open collaboration");
         click("newCollaboration");
         auto* target = widget<QComboBox>("requestRecipient");
         check(target->count() == 2 && target->findData("rt") >= 0 && target->findData("other-ed") < 0, "Incorrect project peers");
@@ -95,7 +105,7 @@ class CollaborationViewTest final : public IAgentView {
         deliver("int resource_v1();");
         inspect("ed");
         check(widget<QPlainTextEdit>("deliveryPreview")->toPlainText() == "int resource_v1();", "R1 snapshot missing");
-        event("ed","return",QStringLiteral("请返回稳定句柄，避免暴露内部资源索引。"));
+        event("ed","return",QStringLiteral("请返回稳定句柄，避免暴露内部资源索引。\n1) 保持现有接口。\n2) 更新调用方。\n3) 附上编译记录。"));
         inspect("rt");
         deliver("Handle resource_v2();");
         check(request().status == "delivered" && request().deliveryVersion == 2, "R2 not delivered");
@@ -117,17 +127,29 @@ class CollaborationViewTest final : public IAgentView {
         versions->setCurrentIndex(versions->findData(2));
         event("ed","sign");
         check(request().status == "signed" && request().revision == 6, "Signing did not finish R2");
-        auto* history = widget<QPlainTextEdit>("collaborationTimeline");
-        check(history->toPlainText().contains(QStringLiteral("签收 R2")) && history->toPlainText().contains(QStringLiteral("请返回稳定句柄")), "Timeline incomplete");
+        click("showOrderHistory");
+        auto* history = widget<QTextBrowser>("recordHistory");
+        const auto compact = history->toPlainText();
+        check(history->isVisibleTo(window_) && widget<QLabel>("recordNumber")->text()==QStringLiteral("工单 #1") &&
+              compact.contains(QStringLiteral("签收 R2")) && compact.contains(QStringLiteral("查看返修意见")) &&
+              !compact.contains(QStringLiteral("请返回稳定句柄")), "Wrong or uncollapsed history");
+        const auto link = history->document()->find(QStringLiteral("查看返修意见")).charFormat().anchorHref();
+        check(!link.isEmpty(),"Missing repair link");
+        history->anchorClicked(QUrl(link));
+        check(history->toPlainText().contains(QStringLiteral("请返回稳定句柄")) &&
+              history->toPlainText().contains(QStringLiteral("附上编译记录")), "Missing repair note");
+        history->anchorClicked(QUrl(link));
+        check(history->toPlainText()==compact, "Timeline did not collapse");
+        widget<QDialog>("dispatchRecordCard")->reject();
         for (const auto& id : {QString("ed"),QString("rt")}) sessionRow(id)->setExpanded(false);
         window_->resize(1300,820);
         window_->resizeDocks({widget<QDockWidget>("HierarchyUI"),widget<QDockWidget>("CollaborationUI")}, {365,365}, Qt::Horizontal);
-        window_->resizeDocks({widget<QDockWidget>("CollaborationTimeline")}, {170}, Qt::Vertical);
         check(window_->grab().save(QDir(root_).filePath("collaboration.png")), "Could not save desktop screenshot");
         QString error;
         check(projects_->SelectProject("other", error), error);
         check(widget<QComboBox>("collaborationRequests")->count() == 0 && preview->toPlainText().isEmpty()
-              && history->toPlainText().isEmpty() && widget<QTreeWidget>("sessionTree")->isColumnHidden(2),
+              && widget<QPushButton>("showOrderHistory")->isHidden() && !widget<QDialog>("dispatchRecordCard")->isVisible()
+              && widget<QTreeWidget>("sessionTree")->isColumnHidden(2),
               "Another project can see old request or snapshot");
     }
     bool Initialize(AgentViewApi* api) override {

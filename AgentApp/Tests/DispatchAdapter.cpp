@@ -68,7 +68,7 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
                 Save(session, persisted);
             }
         }
-        CodexChatEvent event{CodexChatEvent::Snapshot, session, "thread-" + session};
+        CodexChatEvent event{CodexChatEvent::Snapshot, session, pass=="archive" && !savedThread.isEmpty() ? savedThread : "thread-" + session};
         if (!savedThread.isEmpty() && savedThread != event.threadId) throw std::runtime_error("Wrong thread on resume");
         for (const auto value : Turns(session)) {
             const auto turn = value.toObject();
@@ -82,6 +82,9 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
             const auto attempts = turn["attempts"].toArray();
             for (qsizetype i = 0; i < attempts.size(); ++i)
                 event.history.append({id + "/create-" + QString::number(i), "dispatch_attempt", attempts[i].toString()});
+            const auto replies=turn["replies"].toArray();
+            for (qsizetype i=0; i<replies.size(); ++i)
+                event.history.append({id+"/reply-"+QString::number(i),"assistant",replies[i].toString()});
             const auto answer = turn["answer"].toString();
             if (!answer.isEmpty()) event.history.append({id + "/output", "assistant", answer});
             event.lastTurnId = id;
@@ -111,6 +114,17 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
     }
     void Complete(const QString& session, const QString& summary) override {
         Finish(session, summary, "completed");
+    }
+    void AddAssistantReply(const QString& session,const QString& text) override {
+        auto turns=Turns(session);
+        auto turn=turns.last().toObject();
+        auto replies=turn["replies"].toArray();
+        const auto id=turn["id"].toString(), item=id+"/reply-"+QString::number(replies.size());
+        replies.append(text);
+        turn["replies"]=replies;
+        turns.replace(turns.size()-1,turn);
+        Save(session,turns);
+        listener_({CodexChatEvent::AssistantMessage,session,"thread-"+session,id,item,text});
     }
     void RecordDispatchAttempt(const QString& session, const QString& peer) override {
         auto turns = Turns(session);

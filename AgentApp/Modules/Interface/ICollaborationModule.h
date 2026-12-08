@@ -12,6 +12,7 @@ struct CollaborationEvent {
     QStringList paths;
     qint64 createdMs = 0;
     bool received = false;
+    QString sourceThread, sourceTurn; // Authenticated origin of a coordinator repair, if recorded.
 };
 
 struct CollaborationOrigin {

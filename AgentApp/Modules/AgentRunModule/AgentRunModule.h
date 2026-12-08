@@ -1,11 +1,12 @@
 #pragma once
 
 #include "Header.h"
+#include "AgentHistoryStore.h"
 #include <QHash>
 
 class IProjectModule;
 
-class AgentRunModule final : public IAgentRunModule {
+class AgentRunModule final : public IAgentRunModule, public AgentHistoryStore {
 private:
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi* api) override;
@@ -21,6 +22,7 @@ private:
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
 
     bool Load();
+    void RecordHistory(const AgentRunRecord&, const AgentTaskRecord&);
     bool Store(AgentRunRecord record, QString& error);
     IProjectModule* projects_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;

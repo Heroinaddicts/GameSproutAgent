@@ -147,6 +147,8 @@ foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode PeerDispa
         "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/${scenario}/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
     set_tests_properties(Agent.Collaboration.${scenario} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
 endforeach()
+add_collaboration_fixture(AgentProjectSetupView ProjectSetupView.cpp Agent.Desktop.ProjectSetup CheckProjectSetup.cmake)
+set_tests_properties(Agent.Desktop.ProjectSetup PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}")
 add_collaboration_fixture(AgentProjectSessionView ProjectSessionView.cpp Agent.Desktop.ProjectSessions CheckProjectSessions.cmake)
 set_tests_properties(Agent.Desktop.ProjectSessions PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa};AGENT_ASSIGN_LIVE=0")
 
@@ -168,6 +170,19 @@ endif()
 set_target_properties(AgentDispatchToolScopeTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 add_test(NAME Agent.Collaboration.DispatchToolScope COMMAND AgentDispatchToolScopeTests)
 
+add_fixture(AgentStoredTraceView StoredTraceView.cpp stored-trace-driver ZStoredTraceView)
+target_link_libraries(AgentStoredTraceView PRIVATE Qt6::Widgets)
+if(MSVC)
+    target_compile_options(AgentStoredTraceView PRIVATE /utf-8)
+endif()
+set_property(TARGET AgentStoredTraceView PROPERTY FOLDER "View/Tests")
+
+add_fixture(AgentTraceRoundsView TraceRoundsView.cpp trace-rounds-driver ZTraceRoundsView)
+target_link_libraries(AgentTraceRoundsView PRIVATE Qt6::Widgets)
+if(MSVC)
+    target_compile_options(AgentTraceRoundsView PRIVATE /utf-8)
+endif()
+set_property(TARGET AgentTraceRoundsView PROPERTY FOLDER "View/Tests")
 find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     set(relay_test_python "${Python3_EXECUTABLE}")
@@ -181,6 +196,15 @@ endif()
 if(relay_test_python)
     add_executable(AgentExecutionProtocolHost ExecutionProtocolHost.cpp)
     set_target_properties(AgentExecutionProtocolHost PROPERTIES FOLDER "Module/Tests")
+    add_test(NAME Agent.Desktop.StoredReplay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
+        "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>")
+    set_tests_properties(Agent.Desktop.StoredReplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}" TIMEOUT 150)
+    add_test(NAME Agent.Desktop.TraceRoundsProtocol COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+        "-Ddriver=$<TARGET_FILE:AgentTraceRoundsView>" "-Dprotocol=$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "-Dpython=${Python3_EXECUTABLE}" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/trace-protocol/$<CONFIG>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckTraceRounds.cmake")
+    set_tests_properties(Agent.Desktop.TraceRoundsProtocol PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}" TIMEOUT 120)
     add_fixture(AgentProjectExecutionProtocolView ProjectExecutionProtocolView.cpp execution-protocol-driver ZProjectExecutionProtocolView)
     target_link_libraries(AgentProjectExecutionProtocolView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentProjectExecutionProtocolView PROPERTY FOLDER "View/Tests")
@@ -227,6 +251,8 @@ endif()
 # Opt in on a machine with a running local Qwen service and a Codex app-server executable.
 option(AGENTAPP_TEST_LIVE_QWEN "Enable the two-process live Qwen desktop acceptance test" OFF)
 if(AGENTAPP_TEST_LIVE_QWEN)
+    add_collaboration_fixture(AgentLiveGlobalModeView LiveGlobalModeView.cpp Agent.Desktop.LiveGlobalMode CheckLiveGlobalMode.cmake)
+    set_tests_properties(Agent.Desktop.LiveGlobalMode PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}" TIMEOUT 400 LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen)
     add_fixture(AgentLiveTicketRestartView LiveTicketRestartView.cpp ticket-restart-driver ZLiveTicketRestartView)
     target_link_libraries(AgentLiveTicketRestartView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentLiveTicketRestartView PROPERTY FOLDER "View/Tests")
@@ -314,6 +340,10 @@ if(AGENTAPP_TEST_LIVE_QWEN)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCommandBudget.cmake")
     set_tests_properties(Agent.Desktop.LiveCommandBudget PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
         LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 900)
+    add_test(NAME Agent.Desktop.LiveTraceRounds
+        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentTraceRoundsView>"
+            "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/trace-rounds/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckTraceRounds.cmake")
+    set_tests_properties(Agent.Desktop.LiveTraceRounds PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}" LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 1020)
     add_fixture(AgentLiveDelegationView LiveDelegationView.cpp delegation-driver ZLiveDelegationView)
     target_link_libraries(AgentLiveDelegationView PRIVATE Qt6::Widgets)
     if(MSVC)

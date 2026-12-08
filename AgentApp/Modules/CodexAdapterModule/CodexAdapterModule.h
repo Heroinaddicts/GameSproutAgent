@@ -6,6 +6,7 @@
 #include "IApprovalModule.h"
 #include "IAgentTaskModule.h"
 #include "IAgentRunModule.h"
+#include "IAgentHistory.h"
 #include "ICollaborationModule.h"
 #include "DispatchToolScope.h"
 #include "IChangeSetModule.h"
@@ -94,6 +95,9 @@ private:
     void ApplyTurnPolicy(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind);
     void SettingsUpdated(const QString& sessionId, const QJsonObject& settings);
     void ContinuePolicyChange(const QString& sessionId);
+    IAgentTraceWriter* trace_ = nullptr;
+    AgentTraceRef TraceRef(const QString& actor, const QString& thread, const QString& turn) const;
+    void TraceItem(const AgentTraceRef&, const QJsonObject&, bool completed, qint64 eventMs=-1);
     void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done);
     std::optional<ProjectToolCall> ActiveWorkspaceOperation(const QString& owner) const;
     void Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done);

@@ -209,6 +209,7 @@ QList<AgentCollaborationWork> SessionModule::CollaborationWork(const QString& ow
     for (const auto& job : dispatches_) {
         if (job.owner != owner) continue;
         auto work = job.work;
+        work.userStopped = work.phase == "blocked" && !work.turnId.isEmpty() && work.turnId == job.userStoppedTurn;
         if (!dispatchStorageError_.isEmpty()) {
             work.phase = "blocked";
             work.detail = dispatchStorageError_;
@@ -501,14 +502,12 @@ void SessionModule::PumpDispatch() {
             heads.insert(job.owner, job.work.number);
     }
     QList<qint64> ready;
-    QSet<QString> occupied, serialProjects, readyProjects, restoringProjects;
-    for (const auto& project : projects_->Projects())
-        if (projects_->CollaborationMode(project.id) == ProjectCollaborationMode::Serial) serialProjects.insert(project.id);
+    QSet<QString> occupied, restoringProjects;
+    const bool serial = projects_->ExecutionMode() == ProjectCollaborationMode::Serial;
     for (auto it = heads.cbegin(); it != heads.cend() && dispatchStorageError_.isEmpty(); ++it) {
         const auto number = it.value();
         if (dispatches_[number].work.phase == "queued") {
             ready.append(number);
-            readyProjects.insert(sessions_.value(it.key()).projectId);
         }
         else {
             const auto project = sessions_.value(it.key()).projectId;
@@ -530,7 +529,7 @@ void SessionModule::PumpDispatch() {
         const auto session = sessions_.value(owner);
         occupied.insert(session.projectId);
         const auto state = states_.constFind(owner);
-        if (serialProjects.contains(session.projectId) && readyProjects.contains(session.projectId) &&
+        if (serial &&
             !tailRestoreAttempted_.contains(owner) && !reconnectPending_.contains(owner) &&
             (state == states_.cend() || (!state->opened && !state->opening))) {
             tailRestoreAttempted_.insert(owner);
@@ -550,8 +549,8 @@ void SessionModule::PumpDispatch() {
         // The native transport admits manual, automatic and child turns through the same project FIFO.
         // A terminal snapshot can requeue the previously admitted order. Give it a
         // chance to reclaim its position before staging a newer order in the native FIFO.
-        if (serialProjects.contains(project) && (restoringProjects.contains(project) ||
-            (!adapter_->UsesProjectExecution() && occupied.contains(project)))) continue;
+        if (serial && (!restoringProjects.isEmpty() ||
+            (!adapter_->UsesProjectExecution() && !occupied.isEmpty()))) continue;
         if (AdvanceQueue(owner, number)) occupied.insert(project);
     }
 }

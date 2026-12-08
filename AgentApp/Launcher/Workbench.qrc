@@ -1,0 +1,20 @@
+<RCC><qresource prefix="/workbench">
+  <file alias="theme.qss">Workbench/theme.qss</file>
+  <file alias="sprout.svg">Workbench/sprout.svg</file>
+  <file alias="folder.svg">Workbench/folder.svg</file>
+  <file alias="lead.svg">Workbench/lead.svg</file>
+  <file alias="session.svg">Workbench/session.svg</file>
+  <file alias="agent.svg">Workbench/agent.svg</file>
+  <file alias="cpu.svg">Workbench/cpu.svg</file>
+  <file alias="layers.svg">Workbench/layers.svg</file>
+  <file alias="search.svg">Workbench/search.svg</file>
+  <file alias="branch.svg">Workbench/branch.svg</file>
+  <file alias="terminal.svg">Workbench/terminal.svg</file>
+  <file alias="check.svg">Workbench/check.svg</file>
+  <file alias="pulse.svg">Workbench/pulse.svg</file>
+  <file alias="trace-branch.svg">Workbench/trace-branch.svg</file>
+  <file alias="trace-terminal.svg">Workbench/trace-terminal.svg</file>
+  <file alias="trace-check.svg">Workbench/trace-check.svg</file>
+  <file alias="trace-pulse.svg">Workbench/trace-pulse.svg</file>
+  <file alias="trace-session.svg">Workbench/trace-session.svg</file>
+</qresource></RCC>

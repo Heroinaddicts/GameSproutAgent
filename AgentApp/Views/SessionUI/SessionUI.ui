@@ -19,14 +19,9 @@
     <item><widget class="QComboBox" name="contextBudget"><property name="accessibleName"><string>当前主 Agent 的上下文预算</string></property></widget></item>
     <item><widget class="QLabel" name="contextUsage"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property></widget></item>
    </layout></item>
-   <item><widget class="QTextBrowser" name="messageHistory">
+   <item><widget class="ConversationTranscript" name="messageHistory">
     <property name="accessibleName"><string>会话消息</string></property>
     <property name="openLinks"><bool>false</bool></property>
-   </widget></item>
-   <item><widget class="QListWidget" name="toolHistory">
-    <property name="accessibleName"><string>本会话的项目工具记录</string></property>
-    <property name="maximumHeight"><number>110</number></property>
-    <property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAsNeeded</enum></property>
    </widget></item>
    <item><layout class="QHBoxLayout" name="sessionStatusLayout" stretch="1,0">
     <item><widget class="QLabel" name="sessionStatus">
@@ -66,6 +61,9 @@
    </layout></item>
   </layout>
  </widget>
+ <customwidgets>
+  <customwidget><class>ConversationTranscript</class><extends>QTextBrowser</extends><header>ConversationTranscript.h</header></customwidget>
+ </customwidgets>
  <resources/>
  <connections/>
 </ui>

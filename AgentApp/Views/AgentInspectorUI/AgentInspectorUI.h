@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Header.h"
+#include "IAgentTracePage.h"
 #include "IContextBudgetModule.h"
 #include "ui_AgentInspectorUI.h"
 
@@ -13,9 +14,8 @@ class IAgentTaskModule;
 class IContextBudgetModule;
 class IToolRunModule;
 class IApprovalModule;
-class ICodexAdapterModule;
 
-class AgentInspectorUI final : public IAgentInspectorUI {
+class AgentInspectorUI final : public IAgentInspectorUI, public IAgentTracePage {
 public:
     void Inspect(const QString& sessionId, const QString& taskId, bool reveal) override;
     void Show() override;
@@ -25,6 +25,14 @@ private:
     bool Initialize(AgentApp::AgentViewApi* api) override;
     bool Launch(AgentApp::AgentViewApi* api) override;
     void Release(AgentApp::AgentViewApi* api) noexcept override;
+    void InspectTrace(const AgentTraceRef& ref) override;
+    void LeaveTrace() override;
+    void Replay(const AgentTraceRef&,qint64) override;
+    qint64 cutoff_ = -1;
+    QString previousHtml_;
+    IAgentHistory* history_ = nullptr;
+    AgentTraceRef inspecting_;
+    quint64 traceSubscription_ = 0;
     void FollowSession();
     void Refresh();
 
@@ -36,7 +44,6 @@ private:
     IContextBudgetModule* budgets_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
     IToolRunModule* tools_ = nullptr;
-    ICodexAdapterModule* adapter_ = nullptr;
     QString sessionId_, taskId_;
     AgentContextRole inspectedRole_ = AgentContextRole::ComponentLead;
     quint64 projectSub_ = 0, sessionSub_ = 0, taskSub_ = 0, runSub_ = 0;

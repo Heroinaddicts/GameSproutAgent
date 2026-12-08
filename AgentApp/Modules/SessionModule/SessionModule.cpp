@@ -437,12 +437,19 @@ QList<SessionDispatchReceipt> SessionModule::DispatchReceipts(const QString& ses
         turns.insert(it.key(),row);
     }
     for (const auto& ticket : collaboration_->Requests(owner->projectId, sessionId)) {
-        if (ticket.requesterId != sessionId || ticket.origin.threadId != owner->threadId) continue;
-        auto turn = turns.find(ticket.origin.turnId);
-        if (turn == turns.end()) continue;
+        if (ticket.requesterId != sessionId) continue;
         const auto label = names.value(ticket.responderId,ticket.responderId);
-        turn->tickets.append({ticket.number,label,ticket.status});
-        turn->unconfirmedRecipients.removeIf([&](const QString& p){ return p.compare(label,Qt::CaseInsensitive)==0; });
+        auto created = turns.find(ticket.origin.turnId);
+        if (ticket.origin.threadId == owner->threadId && created != turns.end()) {
+            created->tickets.append({ticket.number,label,ticket.status,"create",ticket.title});
+            created->unconfirmedRecipients.removeIf([&](const QString& p){ return p.compare(label,Qt::CaseInsensitive)==0; });
+        }
+        for (const auto& event : ticket.history) {
+            if (event.action != "reopen" || event.actorId != sessionId || event.sourceThread != owner->threadId) continue;
+            auto repaired = turns.find(event.sourceTurn);
+            if (repaired != turns.end())
+                repaired->tickets.append({ticket.number,label,ticket.status,event.action,ticket.title});
+        }
     }
     auto result = turns.values();
     std::sort(result.begin(),result.end(),[](const SessionDispatchReceipt& a, const SessionDispatchReceipt& b) {
@@ -463,9 +470,9 @@ void SessionModule::PutMessage(State& state, const QString& itemId, const QStrin
         state.humanTurnEnds[turn] = std::max(index, state.humanTurnEnds.value(turn));
     if (pos == state.messagePositions.cend()) {
         state.messagePositions.insert(itemId,index);
-        state.chat.messages.append({role,text});
+        state.chat.messages.append({role,text,turn});
     } else {
-        state.chat.messages[index] = {role,text};
+        state.chat.messages[index] = {role,text,turn};
     }
 }
 

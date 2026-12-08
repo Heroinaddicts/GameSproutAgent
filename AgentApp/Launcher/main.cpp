@@ -74,6 +74,7 @@ int run(QApplication& app, Foundation::FoundationApi& foundation, AgentApp::Plug
             app.exit(EXIT_FAILURE);
         }
     });
+    window.MountWorkbench(plugins);
     window.show();
     timer.start(smokeTest ? 0 : 16);
     return app.exec();

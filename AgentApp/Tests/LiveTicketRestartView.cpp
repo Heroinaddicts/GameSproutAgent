@@ -49,7 +49,7 @@ class LiveTicketRestartView final : public AgentApp::IAgentView {
             if (s.parentSessionId.isEmpty()) lead_ = s.id;
             else if (s.name == "Packing" && s.relativeDirectories == QStringList{"Packing"}) worker_ = s.id;
         }
-        check(!lead_.isEmpty() && !worker_.isEmpty() && projects_->CollaborationMode(project_) == ProjectCollaborationMode::Serial,
+        check(!lead_.isEmpty() && !worker_.isEmpty() && projects_->ExecutionMode() == ProjectCollaborationMode::Serial,
               "Missing the original serial project or its assignments");
         if (!resume_) {
             check(sessions_->SelectSession(project_, lead_, error), error);

@@ -1,0 +1,61 @@
+#pragma once
+#include "IAgentHistory.h"
+#include "ISessionModule.h"
+#include <QHash>
+#include <QPointer>
+#include <QSet>
+#include <QTextBrowser>
+#include <QTextTable>
+#include <functional>
+
+class ConversationTranscript final : public QTextBrowser {
+public:
+    explicit ConversationTranscript(QWidget* parent=nullptr);
+    void Display(const QString& session, const QString& thread, const AgentConversation& chat,
+                 const QList<SessionDispatchReceipt>& receipts, const QSet<qint64>& ticketNumbers, const IAgentHistory& history);
+    void InvalidateThinking(const AgentTraceRef& actor);
+    std::function<void(qint64,QString)> openTicket;
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+    void paintEvent(QPaintEvent* event) override;
+
+private:
+    struct Update {
+        qint64 ms;
+        QString text, source;
+        qint64 ticket=0;
+        bool operator==(const Update&) const = default;
+    };
+    struct Row {
+        QString role, turn, text;
+        QList<SessionDispatchReceipt::Ticket> tickets;
+        QStringList warnings;
+        bool folded=false, streaming=false;
+        QList<Update> updates;
+        bool openByDefault=false;
+        bool operator==(const Row&) const = default;
+    };
+    struct Card {
+        QPointer<QTextTable> table;
+        int preferredWidth;
+        QColor border;
+        int column=0;
+    };
+    static QList<Update> PublicUpdates(const QList<AgentTraceEvent>& events);
+    void WriteThinking(QTextCursor& cursor, qsizetype index);
+    void LinkTicketMentions(int start, int end, qsizetype row);
+    void SetMargins();
+    void FitCard(const Card& card);
+    void BeginCard(QTextCursor& cursor, Qt::Alignment side, int width, const QColor& fill, const QColor& border);
+    void DrawRow(QTextCursor& cursor,qsizetype index);
+    void Redraw(qsizetype first,bool rebuild,bool follow);
+    QString session_, thread_;
+    QList<Row> rows_;
+    QSet<qint64> ticketNumbers_;
+    QList<int> rowStarts_;
+    QList<Card> cards_;
+    QHash<QString,QList<Update>> thinking_;
+    QHash<QString,bool> thinkingOpen_;
+    QSet<QString> toggledFolds_;
+};

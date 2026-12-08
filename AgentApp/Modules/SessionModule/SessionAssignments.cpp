@@ -1,5 +1,6 @@
 #include "SessionModule.h"
-#include "../Shared/ProjectFileAccess.h"
+#include "../Shared/SessionDirectories.h"
+#include "IProjectSetup.h"
 
 #include <QDir>
 #include <QUuid>
@@ -33,40 +34,27 @@ void SessionModule::EnsureMainSessions() {
             sessions_.insert(id, main);
             order_.append(id);
         }
+        if (const auto* setup = dynamic_cast<const IProjectSetup*>(projects_)) {
+            for (const auto& seed : setup->InitialChildren(project.id)) {
+                if (sessions_.contains(seed.id)) continue;
+                AgentSession child;
+                child.id = seed.id;
+                child.projectId = project.id;
+                child.parentSessionId = id;
+                child.name = seed.assignment.name;
+                child.responsibility = seed.assignment.responsibility;
+                child.relativeDirectories = seed.assignment.directories;
+                child.relativeDirectory = child.relativeDirectories.first();
+                sessions_.insert(child.id, child);
+                order_.append(child.id);
+            }
+        }
         if (!selected_.contains(project.id)) selected_.insert(project.id, id);
     }
 }
 
 QStringList SessionModule::WorkingDirectories(const QString& projectId, const QStringList& relativeDirectories, QString& error) const {
-    error.clear();
-    if (relativeDirectories.isEmpty()) {
-        error = QStringLiteral("请至少指定一个职责目录");
-        return {};
-    }
-    const QString projectPath = ProjectPath(projectId);
-    if (projectPath.isEmpty()) {
-        error = QStringLiteral("未找到该会话的项目");
-        return {};
-    }
-    ProjectFileAccess::Directory root(projectPath);
-    if (root.resolved != projectPath || ProjectFileAccess::isLink(QFileInfo(projectPath))) {
-        error = QStringLiteral("项目工作区不存在或路径已变化：%1").arg(projectPath);
-        return {};
-    }
-    QStringList directories;
-    for (const auto& relative : relativeDirectories) {
-        const auto path = ProjectFileAccess::resolve(root.resolved, relative);
-        if (!path.isEmpty() && QFileInfo(path).isDir()) {
-            ProjectFileAccess::Directory bound(path);
-            if (ProjectFileAccess::within(root.resolved, bound.resolved)) {
-                directories.append(bound.resolved);
-                continue;
-            }
-        }
-        error = QStringLiteral("职责目录必须是项目内已存在的目录：%1").arg(relative);
-        return {};
-    }
-    return directories;
+    return SessionDirectories::resolve(ProjectPath(projectId), relativeDirectories, error);
 }
 
 bool SessionModule::SetAssignment(AgentSession& session, const QString& name, const QString& responsibility,

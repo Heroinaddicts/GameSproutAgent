@@ -1,15 +1,22 @@
 #pragma once
 
 #include "Header.h"
+#include <QPointer>
+class QDialog;
+class QComboBox;
+class QLabel;
+#include "IWorkbenchNavigation.h"
 #include "ui_ProjectUI.h"
 
 class IProjectModule;
 class IProjectExecutionModule;
 class QDockWidget;
 
-class ProjectUI final : public IProjectUI {
+class ProjectUI final : public IProjectUI, public IProjectCreation, public IExecutionBar {
 public:
     void Show() override;
+    void CreateProject() override;
+    QWidget* ExecutionControl(QWidget* parent) override;
     void Hide() override;
 
 private:
@@ -24,6 +31,9 @@ private:
     Ui::ProjectUIPanel ui_;
     IProjectModule* projects_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;
+    QPointer<QDialog> setupDialog_;
+    QComboBox* mode_ = nullptr;
+    QLabel* counts_ = nullptr;
     QWidget* panel_ = nullptr;
     QDockWidget* dock_ = nullptr;
     quint64 subscription_ = 0;

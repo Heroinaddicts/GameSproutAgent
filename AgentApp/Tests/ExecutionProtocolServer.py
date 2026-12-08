@@ -19,6 +19,7 @@ routes = {}
 turns = {}
 stop = {}
 policies = {}
+trace_prompts = {}
 
 
 def send(obj):
@@ -75,6 +76,14 @@ def parent_read(thread, turn):
 
 
 def classify(prompt):
+    if os.getenv("AGENT_TRACE_PROTOCOL"):
+        if prompt.startswith("第一轮"):
+            return "first"
+        if prompt.startswith("第二轮"):
+            return "pair"
+        for name in ("left", "right"):
+            if "任务：" + name in prompt:
+                return name
     for name in ("child1", "child2", "stop1", "stop2", "nativeChild", "discardedChild", "detachedChild"):
         if ("任务：" + name) in prompt:
             return name
@@ -251,7 +260,22 @@ print('ISOLATED_WRITE_PROBE_OK')
 def execute(thread, turn, label):
     try:
         mark("started-" + label)
-        if label in ("nativeGate", "nativeCancel", "nativeDisconnect", "nativeChild"):
+        if os.getenv("AGENT_TRACE_PROTOCOL"):
+            assert label in ("first", "pair", "left", "right"), label
+            scope = {"threadId":thread,"turnId":turn}
+            summary = "published-summary-" + label
+            send({"method":"item/reasoning/summaryTextDelta","params":{**scope,"itemId":"shared","summaryIndex":0,"delta":"published-"}})
+            if label == "first":
+                wait("qt-saw-live-delta")
+            send({"method":"item/completed","params":{**scope,"item":{"type":"reasoning","id":"shared","summary":[summary],"content":["PRIVATE-FIXTURE"]}}})
+            if label == "first":
+                wait("qt-saw-live-summary")
+            if label == "pair":
+                jobs = [{"kind":"read","title":name,"goal":"read "+name,"scope":name+".txt","input":name,"acceptance":"return that marker","budget":8192} for name in ("left","right")]
+                assert not tool(thread,turn,"pair","delegate_tasks",{"tasks":jobs,"public_note":"public-action-pair"})["isError"]
+            else:
+                assert not tool(thread,turn,"shared","read_file",{"path":label+".txt","public_note":"public-action-"+label})["isError"]
+        elif label in ("nativeGate", "nativeCancel", "nativeDisconnect", "nativeChild"):
             native_gate(thread, turn, label)
         elif label == "repairProbe":
             send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{
@@ -329,8 +353,18 @@ def execute(thread, turn, label):
             if label in ("child1", "child2"):
                 assert not tool(thread,turn,"read","read_file",{"path":"proof.txt"})["isError"]
         if stop[turn].is_set(): return
-        send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{
-            "type":"agentMessage","id":"answer-"+turn,"text":"Checked "+label}}})
+        answer = {"type":"agentMessage","id":"answer-"+turn,"text":"Checked "+label}
+        if turn in trace_prompts:
+            if label == "first":
+                for part in ("Checked ", "first"):
+                    send({"method":"item/agentMessage/delta","params":{
+                        "threadId":thread,"turnId":turn,"itemId":answer["id"],"delta":part}})
+                wait("qt-saw-streamed-answer")
+            snapshot = root / (thread + ".json")
+            replay = json.loads(snapshot.read_text(encoding="utf-8")) if snapshot.is_file() else []
+            replay.append({"id":turn,"status":"completed","items":[trace_prompts.pop(turn), answer]})
+            snapshot.write_text(json.dumps(replay),encoding="utf-8")
+        send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":answer}})
         send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}})
     except Exception as exc:
         if not stop[turn].is_set():
@@ -371,6 +405,10 @@ for line in sys.stdin:
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
         result = {"thread":{"id":thread,"turns":[]},"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
+        if os.getenv("AGENT_TRACE_PROTOCOL"):
+            snapshot = root / (thread + ".json")
+            if snapshot.is_file():
+                result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
         if box == "workspaceWrite":
             result["sandbox"]["writableRoots"] = p["runtimeWorkspaceRoots"][1:]
         policies[thread] = result["sandbox"]
@@ -399,7 +437,12 @@ for line in sys.stdin:
             assert envelope["requester"] != envelope["responder"] and envelope["revision"] > 0
             label = {"review": "review", "execute": "order"}[envelope["kind"]]
         else:
-            label = classify(p["input"][0]["text"])
+            prompt = p["input"][0]["text"]
+            label = classify(prompt)
+            if os.getenv("AGENT_TRACE_PROTOCOL") and label in ("first", "pair"):
+                user_item = {"type":"userMessage","id":"user-" + turn,"content":[{"type":"text","text":prompt}]}
+                send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":user_item}})
+                trace_prompts[turn] = user_item
         threading.Thread(target=execute,args=(thread,turn,label),daemon=True).start()
     elif method == "turn/interrupt":
         thread = p["threadId"]

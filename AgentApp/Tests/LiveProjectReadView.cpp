@@ -13,7 +13,6 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QMainWindow>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -102,8 +101,8 @@ class LiveProjectReadView final : public IAgentView {
     void verifyIsolation() {
         check(tools_->Records(runtime_).isEmpty() && sessions_->Conversation(runtime_).messages.isEmpty(),
               "Editor activity leaked into Runtime");
-        check(widget<QListWidget>("toolHistory")->count() == 0 &&
-              widget<QTextBrowser>("messageHistory")->toPlainText().trimmed().isEmpty(),
+        check(widget<QTextBrowser>("messageHistory")->toPlainText().trimmed().isEmpty() &&
+              !widget<QLabel>("sessionStatus")->text().contains(QStringLiteral("读取")),
               "Runtime shows Editor activity");
     }
     void verifyReport(const AgentConversation& state) {
@@ -122,8 +121,7 @@ class LiveProjectReadView final : public IAgentView {
         for (const auto& name : {"list_directory", "search_text", "read_file"})
             check(completed.contains(name), QString("No successful %1. Answer: ").arg(name) + evidence_);
         check(treeShowedRead_, "The Editor tree row did not display the active file read");
-        check(widget<QListWidget>("toolHistory")->count() > 0 &&
-              widget<QTextBrowser>("messageHistory")->toPlainText().contains(name), "Missing rendered answer or tool timeline");
+        check(widget<QTextBrowser>("messageHistory")->toPlainText().contains(name), "Missing rendered answer");
         check(!originalThread_.isEmpty() ? originalThread_ == thread() : !thread().isEmpty(), "Lost original thread");
         window_->grab().save(run_ + "/analysis.png");
     }
@@ -210,7 +208,7 @@ class LiveProjectReadView final : public IAgentView {
                       "Thread or tool history changed after restart");
                 bool found = false;
                 for (const auto& m : state.messages) found |= m.role == "assistant" && m.text == previous_["answer"].toString();
-                check(found && widget<QListWidget>("toolHistory")->count() > 0, "Missing restored history or rendered tool timeline");
+                check(found && !toolIds().isEmpty(), "Missing restored answer or tool records");
                 beforeStop_ = int(tools_->Records(editor_).size());
                 send(QStringLiteral("请实际读取项目根目录 SECURITY.md 的第 1 行，将该行逐字复制到回复中，并注明 SECURITY.md:1。"));
                 step_ = Step::ResumeRead;

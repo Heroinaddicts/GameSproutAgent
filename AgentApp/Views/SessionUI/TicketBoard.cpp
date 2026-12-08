@@ -1,0 +1,228 @@
+#include "TicketBoard.h"
+#include "CollaborationPresentation.h"
+#include "IProjectModule.h"
+#include <QGraphicsScene>
+#include <QGraphicsProxyWidget>
+#include <QGraphicsView>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPainter>
+#include <QPushButton>
+#include <QStackedWidget>
+#include <QTextBrowser>
+#include <QTimer>
+#include <QUrlQuery>
+#include <algorithm>
+
+namespace {
+QString esc(const QString& s) { return s.toHtmlEscaped(); }
+QString route(const QString& p, const QString& s, qint64 n) {
+    QUrl url;
+    url.setScheme("ticket");
+    url.setPath("open");
+    QUrlQuery q;
+    q.addQueryItem("project", p);
+    q.addQueryItem("session", s);
+    q.addQueryItem("number", QString::number(n));
+    url.setQuery(q);
+    return url.toString(QUrl::FullyEncoded).toHtmlEscaped();
+}
+} // namespace
+TicketBoard::TicketBoard(IProjectModule& projects, ISessionModule& sessions, ICollaborationModule& tickets)
+    : projects_(projects), sessions_(sessions), tickets_(tickets) {
+    setObjectName("boardPage");
+    auto* col = new QVBoxLayout(this);
+    col->setContentsMargins(30, 20, 30, 22);
+    col->setSpacing(12);
+    auto* tabs = new QHBoxLayout;
+    relations_ = new QPushButton(QStringLiteral("会话关系图"));
+    all_ = new QPushButton(QStringLiteral("全部工单"));
+    relations_->setObjectName("mapTab");
+    all_->setObjectName("ticketsTab");
+    relations_->setCheckable(true);
+    all_->setCheckable(true);
+    relations_->setChecked(true);
+    tabs->addWidget(relations_);
+    tabs->addWidget(all_);
+    tabs->addStretch();
+    col->addLayout(tabs);
+    crumb_ = new QLabel;
+    crumb_->setObjectName("muted");
+    col->addWidget(crumb_);
+    auto* titleRow = new QHBoxLayout;
+    title_ = new QLabel;
+    title_->setObjectName("boardTitle");
+    title_->setTextFormat(Qt::PlainText);
+    titleRow->addWidget(title_);
+    titleRow->addStretch();
+    chat_ = new QPushButton(QStringLiteral("进入会话对话"));
+    titleRow->addWidget(chat_);
+    col->addLayout(titleRow);
+    pages_ = new QStackedWidget;
+    map_ = new QGraphicsView;
+    map_->setObjectName("relationshipMap");
+    map_->setScene(new QGraphicsScene(map_));
+    map_->setRenderHint(QPainter::Antialiasing);
+    map_->setStyleSheet("border:1px solid #cedaca;border-radius:8px;background:#f4f7ef;");
+    QPixmap dots(16, 16);
+    dots.fill(QColor("#f4f7ef"));
+    QPainter painter(&dots);
+    painter.setPen(QColor("#ccd9c9"));
+    painter.drawPoint(8, 8);
+    painter.end();
+    map_->setBackgroundBrush(QBrush(dots));
+    list_ = new QTextBrowser;
+    list_->setObjectName("ticketLanes");
+    list_->setOpenLinks(false);
+    pages_->addWidget(map_);
+    pages_->addWidget(list_);
+    col->addWidget(pages_, 1);
+    chat_->setObjectName("enterSession");
+    connect(chat_, &QPushButton::clicked, this, [this] {
+        auto p = projects_.ActiveProjectId();
+        if (navigate) navigate(p, sessions_.ActiveSessionId(p), 0);
+    });
+    connect(relations_, &QPushButton::clicked, this, [this] {
+        pages_->setCurrentWidget(map_);
+        Refresh();
+    });
+    connect(all_, &QPushButton::clicked, this, [this] {
+        pages_->setCurrentWidget(list_);
+        Refresh();
+    });
+    connect(list_, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
+        QUrlQuery q(url);
+        if (navigate)
+            navigate(q.queryItemValue("project"), q.queryItemValue("session"), q.queryItemValue("number").toLongLong());
+    });
+}
+void TicketBoard::Refresh() {
+    const auto project = projects_.ActiveProjectId(), sid = sessions_.ActiveSessionId(project);
+    const auto rows = sessions_.Sessions(project);
+    QHash<QString, QString> names;
+    for (const auto& s : rows)
+        names.insert(s.id, s.name);
+    QString projectName;
+    for (const auto& p : projects_.Projects())
+        if (p.id == project) projectName = p.name;
+    bool map = pages_->currentWidget() == map_;
+    relations_->setChecked(map);
+    all_->setChecked(!map);
+    chat_->setVisible(map && !sid.isEmpty());
+    crumb_->setText(map ? projectName + QStringLiteral("    ›    工单关系")
+                        : QStringLiteral("工作区    ›    全部项目"));
+    title_->setText(map ? names.value(sid, QStringLiteral("会话关系图")) : QStringLiteral("工单看板"));
+    if (!map) {
+        QStringList lanes[4];
+        for (const auto& p : projects_.Projects())
+            for (const auto& s : sessions_.Sessions(p.id))
+                for (const auto& t : tickets_.Requests(p.id, s.id))
+                    if (t.responderId == s.id) {
+                        int lane = t.status == "open"                                  ? 0
+                                   : t.status == "delivered"                           ? 2
+                                   : (t.status == "signed" || t.status == "withdrawn") ? 3
+                                                                                       : 1;
+                        lanes[lane] << "<p><a style='color:#196448' href='" + route(p.id, s.id, t.number) + "'>#" +
+                                           QString::number(t.number) + "　" + esc(t.title) + "</a><br>" + esc(p.name) +
+                                           " / " + esc(s.name) + "<br>" +
+                                           esc(CollaborationPresentation::state(t.status)) + "</p>";
+                    }
+        QString html = "<table width='100%' cellspacing='8' cellpadding='12'><tr>";
+        const QStringList heads = {QStringLiteral("待接单"), QStringLiteral("执行中"), QStringLiteral("待验收"),
+                                   QStringLiteral("已结束")};
+        for (int i = 0; i < 4; ++i)
+            html += "<td width='25%' valign='top' bgcolor='#edf3e9'><b>" + heads[i] + "　" +
+                    QString::number(lanes[i].size()) + "</b>" +
+                    (lanes[i].isEmpty() ? QStringLiteral("<p>暂无工单</p>") : lanes[i].join("")) + "</td>";
+        list_->setHtml(html + "</tr></table>");
+        return;
+    }
+    auto* scene = map_->scene();
+    scene->clear();
+    QHash<QString, QList<AgentSession>> children;
+    for (const auto& s : rows)
+        children[s.parentSessionId].append(s);
+    QHash<QString, QPointF> points;
+    int leaf = 0;
+    std::function<qreal(const AgentSession&, int)> place = [&](const AgentSession& s, int depth) {
+        const auto list = children.value(s.id);
+        qreal x = 0;
+        if (list.isEmpty())
+            x = leaf++ * 264;
+        else {
+            qreal first = 0, last = 0;
+            for (int i = 0; i < list.size(); ++i) {
+                last = place(list[i], depth + 1);
+                if (!i) first = last;
+            }
+            x = (first + last) / 2;
+        }
+        points.insert(s.id, {x, depth * 176.});
+        return x;
+    };
+    for (const auto& root : children.value({}))
+        place(root, 0);
+    for (const auto& s : rows)
+        if (points.contains(s.parentSessionId)) {
+            const auto a = points[s.parentSessionId] + QPointF(118, 116), b = points[s.id] + QPointF(118, 0);
+            QPainterPath path(a);
+            auto y = (a.y() + b.y()) / 2;
+            path.lineTo(a.x(), y);
+            path.lineTo(b.x(), y);
+            path.lineTo(b);
+            scene->addPath(path, QPen(QColor("#82a58a"), 2));
+        }
+    // Work sent across two branches is a different edge from the project ownership tree.
+    for (const auto& s : rows)
+        for (const auto& t : tickets_.Requests(project, s.id)) {
+            if (t.requesterId != s.id || !points.contains(t.responderId)) continue;
+            const auto direct = children.value(s.id);
+            const bool parentRoute = std::any_of(direct.cbegin(), direct.cend(),
+                                                 [&](const auto& child) { return child.id == t.responderId; });
+            if (parentRoute) continue;
+            const auto a = points[s.id] + QPointF(118, 116), b = points[t.responderId] + QPointF(118, 116);
+            qreal y = qMax(a.y(), b.y()) + 24;
+            QPainterPath wire(a);
+            wire.lineTo(a.x(), y);
+            wire.lineTo(b.x(), y);
+            wire.lineTo(b);
+            scene->addPath(wire, QPen(QColor("#a67b38"), 1.5, Qt::DashLine));
+            auto* tag = scene->addSimpleText("#" + QString::number(t.number));
+            tag->setBrush(QColor("#83612f"));
+            tag->setPos((a.x() + b.x()) / 2, y);
+        }
+    for (const auto& s : rows) {
+        auto* card = new QWidget;
+        card->setFixedSize(236, 116);
+        card->setStyleSheet(s.id == sid
+                                ? "QWidget#mapCard{background:#e6f1e4;border:2px solid #44825a;border-radius:9px;}"
+                                : "QWidget#mapCard{background:#fffefa;border:1px solid #bbcfbd;border-radius:9px;}");
+        card->setObjectName("mapCard");
+        auto* c = new QVBoxLayout(card);
+        c->setContentsMargins(12, 8, 12, 8);
+        c->addWidget(new QLabel(s.parentSessionId.isEmpty() ? QStringLiteral("协调会话") : QStringLiteral("子会话")));
+        auto* open = new QPushButton(s.name);
+        c->addWidget(open);
+        const auto req = tickets_.Requests(project, s.id);
+        QString info = s.responsibility;
+        if (!req.isEmpty()) {
+            const auto& t = req.last();
+            info =
+                "#" + QString::number(t.number) + " · " + t.title + " · " + CollaborationPresentation::state(t.status);
+            if (t.requesterId != s.id) info += QStringLiteral(" · 来自 ") + names.value(t.requesterId);
+        }
+        auto* brief = new QLabel;
+        brief->setTextFormat(Qt::PlainText);
+        brief->setText(brief->fontMetrics().elidedText(info, Qt::ElideRight, 204));
+        brief->setToolTip(info);
+        c->addWidget(brief);
+        connect(open, &QPushButton::clicked, this, [this, project, id = s.id] {
+            QTimer::singleShot(0, this, [this, project, id] {
+                if (navigate) navigate(project, id, 0);
+            });
+        });
+        scene->addWidget(card)->setPos(points.value(s.id));
+    }
+    if (rows.isEmpty()) scene->addText(QStringLiteral("新建项目后可查看会话关系。"));
+    scene->setSceneRect(scene->itemsBoundingRect().adjusted(-24, -20, 24, 20));
+}

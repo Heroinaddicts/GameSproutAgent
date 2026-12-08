@@ -42,12 +42,14 @@ class ProjectModeView final : public AgentApp::IAgentView {
     void LaunchFinished(AgentApp::AgentViewApi*) override {
         for (auto* top : QApplication::topLevelWidgets()) if ((window_ = qobject_cast<QMainWindow*>(top))) break;
         check(window_, "Missing window");
-        selector_ = window_->findChild<QComboBox*>("projectCollaborationMode");
+    }
+    void BeginScenario() {
+        selector_ = window_->findChild<QComboBox*>("globalExecutionMode");
         check(selector_ && selector_->isEnabled(), "Missing project mode selector");
         for (const auto& project : projects_->Projects()) if (project.id == "p") workspace_ = QDir(project.path);
         QString error;
         if (pass_ == "toggle") {
-            check(projects_->CollaborationMode("p") == ProjectCollaborationMode::Serial && selector_->currentText() == QStringLiteral("串行"),
+            check(projects_->ExecutionMode() == ProjectCollaborationMode::Serial && selector_->currentText() == QStringLiteral("串行"),
                   "Legacy project did not default to serial");
             check(workspace_.mkdir("worker-a"),"Could not create the isolated worker directory");
             for (const QString name : {"A","B","C"})
@@ -69,7 +71,7 @@ class ProjectModeView final : public AgentApp::IAgentView {
         check(index >= 0, "Missing selector option");
         selector_->setCurrentIndex(index);
         check(QMetaObject::invokeMethod(selector_,"activated",Qt::DirectConnection,Q_ARG(int,index)), "Could not activate selector");
-        check(projects_->CollaborationMode("p") == mode, "UI did not update project mode");
+        check(projects_->ExecutionMode() == mode, "UI did not update project mode");
     }
     void create(const QString& owner, int number) {
         CollaborationRequest result;
@@ -120,8 +122,8 @@ class ProjectModeView final : public AgentApp::IAgentView {
             const auto other = QDir(projects_->DataDirectory()).absoluteFilePath("../other");
             check(QDir().mkpath(other) && projects_->OpenProject(other,error),error);
             otherProject_ = projects_->ActiveProjectId();
-            check(projects_->CollaborationMode(otherProject_) == ProjectCollaborationMode::Serial &&
-                  selector_->currentText() == QStringLiteral("串行"),"New project inherited a different project's setting");
+            check(projects_->ExecutionMode() == ProjectCollaborationMode::Parallel &&
+                  selector_->currentText() == QStringLiteral("并行"),"New project inherited a different project's setting");
             otherMain_ = sessions_->ActiveSessionId(otherProject_);
             check(sessions_->CreateChildSession(otherProject_,"Other owner","Test independent project",".",error),error);
             otherOwner_ = sessions_->ActiveSessionId(otherProject_);
@@ -140,19 +142,19 @@ class ProjectModeView final : public AgentApp::IAgentView {
             settle_.restart();
             ++step_;
         } else if (step_ == 3 && settle_.elapsed() >= 350) {
-            if (!sessions_->Conversation(otherOwner_).canInterrupt) return;
+            check(!sessions_->Conversation(otherOwner_).canInterrupt, "Second project overlapped the draining first project");
             check(sessions_->Conversation(a_).canInterrupt && adapter_->Turns(c_).isEmpty() && adapter_->Turns(main_).isEmpty(),
                   "Serial scheduling overlapped the tail of an execution with a new execution/review");
             const auto independent = collaboration_->Requests(otherProject_,otherMain_).first();
             CollaborationRequest withdrawn;
             check(collaboration_->Apply(otherProject_,otherMain_,4,independent.revision,"withdraw",{},{},"end-test",withdrawn,error),error);
-            adapter_->Complete(otherOwner_,"Independent demonstration finished");
+
             check(workspace_.rmdir("worker-a"),"Could not simulate a temporarily unavailable empty directory");
             finish();
         }
     }
     void restore() {
-        check(projects_->CollaborationMode("p") == ProjectCollaborationMode::Serial,"Serial mode was lost on restart");
+        check(projects_->ExecutionMode() == ProjectCollaborationMode::Serial,"Serial mode was lost on restart");
         if (step_ == 0) {
             const auto state = sessions_->Conversation(a_);
             if (!restoredDirectory_) {
@@ -206,12 +208,13 @@ class ProjectModeView final : public AgentApp::IAgentView {
         }
     }
     void Update(AgentApp::AgentViewApi*) override {
+        if (!selector_) BeginScenario();
         if (step_ < 0) return;
         check(clock_.elapsed() < 15000, QStringLiteral("Mode test timed out in %1 step %2").arg(pass_).arg(step_));
         if (pass_ == "toggle") toggle();
         else if (pass_ == "restore") restore();
         else {
-            check(projects_->CollaborationMode("p") == ProjectCollaborationMode::Parallel &&
+            check(projects_->ExecutionMode() == ProjectCollaborationMode::Parallel &&
                   selector_->currentText() == QStringLiteral("并行"),"Saved parallel preference missing");
             check(adapter_->Turns(main_).size() == 3 && adapter_->Turns(c_).size() == 1,"Completed work was replayed");
             finish();

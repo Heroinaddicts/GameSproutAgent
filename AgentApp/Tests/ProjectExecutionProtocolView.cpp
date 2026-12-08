@@ -55,11 +55,11 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                                                               {"Service","Common"}, error), error);
         subscription_ = execution_->Subscribe([this](const QString& project) {
             int holders = 0;
-            for (const auto& w : execution_->Work(project)) {
+            for (const auto& w : execution_->Work({})) {
                 observed_.insert(w.actor + "/" + w.phase);
                 if (w.phase == "starting" || w.phase == "running" || w.phase == "recovering") ++holders;
             }
-            if (holders > 1 && projects_->CollaborationMode(project) == ProjectCollaborationMode::Serial)
+            if (holders > 1 && projects_->ExecutionMode() == ProjectCollaborationMode::Serial)
                 phaseError_ = "Multiple holders in serial project " + project;
         });
         clock_.start();
@@ -176,8 +176,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             send("b","holdB");
             send("q-worker","otherProject");
             ++step_;
-        } else if (step_ == 2 && file("started-otherProject") && phase("b") == "queued" &&
-                   phase("a") == "running" && phase("q-worker","q") == "running") {
+        } else if (step_ == 2 && phase("b") == "queued" &&
+                   phase("a") == "running" && phase("q-worker","q") == "queued") {
             check(!file("started-holdB"),"Queued foreground chat overlapped its project holder");
             allow("allow-holdA");
             ++step_;
@@ -190,6 +190,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             const auto pending = sessions_->CollaborationWork("a");
             check(pending.size() == 1 && pending.first().number == 1 && pending.first().phase == "queued",
                   "Tree and collaboration panel presented a waiting ticket as already starting");
+            check(!file("started-otherProject"),"Other project started before FIFO holder finished");
+            allow("allow-otherProject");
             allow("allow-holdB");
             ++step_;
         } else if (step_ == 5 && file("started-review") && execution_->Work("p").isEmpty()) {
@@ -254,12 +256,12 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else if (step_ == 18 && execution_->Work("p").isEmpty() && execution_->Work("q").isEmpty()) {
             check(!file("started-stop1") && !file("started-stop2"),"Cancelled children reached the server");
             check(observed_.contains("b/queued") && observed_.contains("a/yielded"),"Expected transfer was not observed");
-            check(projects_->SetCollaborationMode("p",ProjectCollaborationMode::Parallel,error),error);
+            check(projects_->SetExecutionMode(ProjectCollaborationMode::Parallel,error),error);
             send("a","parallelA");
-            send("b","parallelB");
+            send("q-worker","parallelB");
             ++step_;
         } else if (step_ == 19 && file("started-parallelA") && file("started-parallelB") &&
-                   phase("a") == "running" && phase("b") == "running") {
+                   phase("a") == "running" && phase("q-worker","q") == "running") {
             allow("allow-parallelA");
             allow("allow-parallelB");
             ++step_;
@@ -271,7 +273,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(receipts.size() == 1 && receipts.first().tickets.isEmpty() &&
                   receipts.first().unconfirmedRecipients == QStringList{"Session b"},
                   "Native MCP rejection, unrelated tools or an earlier review counted as a dispatch");
-            check(projects_->SetCollaborationMode("p",ProjectCollaborationMode::Serial,error),error);
+            check(projects_->SetExecutionMode(ProjectCollaborationMode::Serial,error),error);
             send(main_,"repairProbe");
             ++step_;
         } else if (step_ == 22 && file("started-repairProbe")) {

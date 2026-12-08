@@ -21,10 +21,15 @@ struct AgentSession {
 struct AgentChatMessage {
     QString role;
     QString text;
+    QString turnId;
 };
 
 struct SessionDispatchReceipt {
-    struct Ticket { qint64 number; QString recipient, status; };
+    struct Ticket {
+        qint64 number;
+        QString recipient, status, action, title;
+        bool operator==(const Ticket&) const = default;
+    };
     qsizetype afterMessage;
     QList<Ticket> tickets;
     QStringList unconfirmedRecipients;
@@ -41,9 +46,10 @@ struct AgentCollaborationWork {
     qint64 number = 0;
     int revision = 0;
     QString kind, phase, turnId, detail; // execute/review; queued/starting/running/waiting/blocked
+    bool userStopped = false;
     bool operator==(const AgentCollaborationWork& other) const {
         return number == other.number && revision == other.revision && kind == other.kind &&
-               phase == other.phase && turnId == other.turnId && detail == other.detail;
+               phase == other.phase && turnId == other.turnId && detail == other.detail && userStopped == other.userStopped;
     }
 };
 

@@ -1,47 +1,51 @@
 #include "AgentInspectorUI.h"
+#include "TracePresentation.h"
 #include "AgentPresentation.h"
 #include "CommandPresentation.h"
-#include "ICodexAdapterModule.h"
 #include "IContextBudgetModule.h"
 #include "ProjectToolPresentation.h"
 #include <QDockWidget>
 #include <QScrollBar>
+#include <QDateTime>
+#include <QTextBrowser>
 
 bool AgentInspectorUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
         || !AgentGetModule(api, tasks_, AgentTaskModule) || !AgentGetModule(api, runs_, AgentRunModule)
-        || !AgentGetModule(api, adapter_, CodexAdapterModule) || !AgentGetModule(api, tools_, ToolRunModule)
+        || !AgentGetModule(api, tools_, ToolRunModule)
         || !AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, budgets_, ContextBudgetModule))
         return false;
+    history_ = api->GetAgentModule<IAgentHistory>("AgentRunModule");
+    if (!history_) return false;
     panel_ = new QWidget;
     ui_.setupUi(panel_);
-    for (auto* picker : {ui_.agentWindow, ui_.reviewWindow}) {
-        QObject::connect(picker, &QComboBox::activated, panel_, [this, picker](int index) {
-            if (sessionId_.isEmpty() || index < 0 || !picker->isEnabled()) return;
-            const auto agent = taskId_.isEmpty() ? sessionId_ : taskId_;
-            const bool reviewer = picker == ui_.reviewWindow;
-            QString error;
-            if (!budgets_->SetTarget(reviewer ? GuardianContextId(agent) : agent, picker->itemData(index).toInt(),
-                                     error, reviewer ? AgentContextRole::Guardian : inspectedRole_)) {
-                Refresh();
-                ui_.agentDetails->appendPlainText(error);
-            }
-        });
-    }
+    ui_.inspectorLayout->setContentsMargins(16,15,16,12);
+    ui_.inspectorLayout->setSpacing(10);
+    auto* header=new QHBoxLayout;
+    auto* heading=new QLabel(QStringLiteral("Agent 详情"));heading->setObjectName("sectionTitle");
+    auto* readonly=new QLabel(QStringLiteral("只读"));readonly->setObjectName("badge");
+    header->addWidget(heading);header->addWidget(readonly);header->addStretch();
+    ui_.inspectorLayout->insertLayout(0,header);
+    auto* identity=new QHBoxLayout;
+    auto* chip=new QLabel;chip->setPixmap(QIcon(":/workbench/cpu.svg").pixmap(23,23));
+    chip->setAlignment(Qt::AlignCenter);chip->setFixedSize(38,38);
+    chip->setStyleSheet("background:#e2eee0;border:1px solid #c2d9c2;border-radius:7px;");
+    ui_.inspectorLayout->removeWidget(ui_.agentTitle);
+    identity->addWidget(chip);identity->addWidget(ui_.agentTitle,1);
+    ui_.inspectorLayout->insertLayout(1,identity);
+    ui_.agentDetails->setStyleSheet("background:#f7f8f3;border:0;");
+    ui_.agentDetails->document()->setDocumentMargin(0);
     dock_ = api->AddDock("AgentInspectorUI", panel_, AgentApp::AgentDockArea::Right);
     if (!dock_) return false;
     Hide();
     QObject::connect(dock_, &QDockWidget::visibilityChanged, panel_, [this](bool visible) {
         if (visible) Refresh();
     });
-    QObject::connect(ui_.stopAgentTask, &QPushButton::clicked, panel_, [this] {
-        if (!taskId_.isEmpty() && sessionId_ == sessions_->ActiveSessionId(projects_->ActiveProjectId()))
-            adapter_->InterruptTask(sessionId_, taskId_);
-    });
     return true;
 }
 
 bool AgentInspectorUI::Launch(AgentApp::AgentViewApi*) {
+    traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref){ if (ref==inspecting_ && dock_->isVisible()) Refresh(); });
     const auto changed = [this](const QString& id) { if (sessionId_ == id && dock_->isVisible()) Refresh(); };
     projectSub_ = projects_->Subscribe([this] { FollowSession(); });
     sessionSub_ = sessions_->Subscribe([this, changed](const QString& id) {
@@ -60,9 +64,21 @@ bool AgentInspectorUI::Launch(AgentApp::AgentViewApi*) {
     return projectSub_ && sessionSub_ && taskSub_ && runSub_ && toolSub_ && approvalSub_ && budgetSub_;
 }
 
+void AgentInspectorUI::InspectTrace(const AgentTraceRef& ref) {
+    if(inspecting_!=ref) cutoff_=-1;
+    inspecting_=ref;
+    Inspect(ref.sessionId,ref.taskId,true);
+    Refresh();
+}
+void AgentInspectorUI::Replay(const AgentTraceRef& ref,qint64 cutoff) {
+    if(ref!=inspecting_ || cutoff_==cutoff) return;
+    cutoff_=cutoff;Refresh();
+}
+void AgentInspectorUI::LeaveTrace() { cutoff_=-1; inspecting_={}; Hide(); }
 void AgentInspectorUI::FollowSession() {
     const QString id = sessions_->ActiveSessionId(projects_->ActiveProjectId());
     if (id == sessionId_) return;
+    inspecting_={};
     sessionId_ = id;
     taskId_.clear();
     Refresh();
@@ -79,27 +95,32 @@ void AgentInspectorUI::Inspect(const QString& sessionId, const QString& taskId, 
 
 void AgentInspectorUI::Refresh() {
     QString title, text, threadId, turnId;
-    bool canStop = false;
-    bool autoReview = false;
+    bool autoReview = false, historicalMain = false;
     if (!sessionId_.isEmpty()) {
         const auto tasks = tasks_->Records(sessionId_);
         const auto runs = runs_->Records(sessionId_);
         if (taskId_.isEmpty()) {
             const auto chat = sessions_->Conversation(sessionId_);
-            title = CommandPresentation::sessionTitle(projects_, sessions_, sessionId_) + QStringLiteral(" · 主 Agent");
+            title = QStringLiteral("主 Agent");
             text = QStringLiteral("状态  ") + AgentPresentation::mainState(chat, tasks, runs);
             if (!chat.error.isEmpty()) text += "\n" + chat.error;
             const QString goal = AgentPresentation::currentGoal(chat);
             if (!goal.isEmpty()) text += QStringLiteral("\n\n本轮目标\n") + goal;
-            turnId = chat.lastTurnId;
+            turnId = inspecting_.parentTurnId.isEmpty() ? chat.lastTurnId : inspecting_.parentTurnId;
+            if (!inspecting_.parentTurnId.isEmpty()) {
+                text.clear();
+                for (const auto& node : history_->Agents(inspecting_)) if (node.taskId.isEmpty())
+                    text=QStringLiteral("轮次 %1\n状态 %2\n%3").arg(turnId,AgentPresentation::state(node.status),node.activity);
+            }
             for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId())) {
                 if (session.id != sessionId_) continue;
-                threadId = session.threadId;
+                threadId = inspecting_.parentThreadId.isEmpty() ? session.threadId : inspecting_.parentThreadId;
+                historicalMain = !inspecting_.parentTurnId.isEmpty() && (threadId != session.threadId || turnId != chat.lastTurnId);
                 inspectedRole_ = session.parentSessionId.isEmpty() ? AgentContextRole::ProjectLead : AgentContextRole::ComponentLead;
                 autoReview = session.approvalMode == AgentApprovalMode::AutoReview;
                 break;
             }
-            for (const auto& task : tasks) if (task.parentTurnId == turnId) {
+            for (const auto& task : tasks) if (task.parentTurnId == turnId && task.parentThreadId == threadId) {
                 const auto run = AgentPresentation::taskRun(runs, task.id);
                 text += QStringLiteral("\n\n子任务  %1\n%2").arg(task.spec.title, AgentPresentation::state(run.status));
             }
@@ -110,7 +131,7 @@ void AgentInspectorUI::Refresh() {
                 inspectedRole_ = ChildContextRole(task.spec.kind);
                 threadId = run.threadId;
                 turnId = run.turnId;
-                canStop = AgentPresentation::active(run.status) && run.status != "stopping";
+
                 text = QStringLiteral("状态  %1\n工具权限  %2\n\n目标\n%3\n\n派单范围\n%4")
                     .arg(AgentPresentation::state(run.status),
                          task.spec.kind == "test" ? QStringLiteral("项目读取、Codex 原生终端（受执行策略约束）") : QStringLiteral("项目只读"),
@@ -126,19 +147,14 @@ void AgentInspectorUI::Refresh() {
         const auto budget = budgets_->Snapshot(agent, inspectedRole_);
         const auto review = budgets_->Snapshot(GuardianContextId(agent), AgentContextRole::Guardian);
         autoReview |= review.requests > 0;
-        const auto selectWindow = [](QComboBox* picker, bool child, int target) {
-            if (picker->count() != (child ? 4 : 6)) {
-                picker->clear();
-                if (!child) picker->addItem(QStringLiteral("服务默认"), 0);
-                for (int k : {8, 16, 32, 64, 128}) if (!child || k <= 64) picker->addItem(QStringLiteral("%1K").arg(k), k * 1024);
-            }
-            picker->setCurrentIndex(picker->findData(target));
+        const auto windowText = [](int target) {
+            return target ? QStringLiteral("%1K").arg(target / 1024) : QStringLiteral("服务默认");
         };
-        selectWindow(ui_.agentWindow, !taskId_.isEmpty(), budget.targetTokens);
-        if (autoReview) selectWindow(ui_.reviewWindow, false, review.targetTokens);
-        if (budget.requests) text += QStringLiteral("\n\n本 Agent 最近输入 %1 / 输出 %2").arg(budget.lastInputTokens).arg(budget.lastOutputTokens);
-        if (budget.lastRejected) text += "\n" + budget.lastDecision;
-        if (review.requests) text += QStringLiteral("\n审批 Agent 最近输入 %1 / 输出 %2").arg(review.lastInputTokens).arg(review.lastOutputTokens);
+        ui_.agentWindow->setText(windowText(budget.targetTokens));
+        if (autoReview) ui_.reviewWindow->setText(windowText(review.targetTokens));
+        if (!historicalMain && budget.requests) text += QStringLiteral("\n\n本 Agent 最近输入 %1 / 输出 %2").arg(budget.lastInputTokens).arg(budget.lastOutputTokens);
+        if (!historicalMain && budget.lastRejected) text += "\n" + budget.lastDecision;
+        if (!historicalMain && review.requests) text += QStringLiteral("\n审批 Agent 最近输入 %1 / 输出 %2").arg(review.lastInputTokens).arg(review.lastOutputTokens);
         if (!threadId.isEmpty() && !turnId.isEmpty()) {
             QStringList evidence;
             for (const auto& tool : tools_->Records(sessionId_)) {
@@ -154,19 +170,60 @@ void AgentInspectorUI::Refresh() {
             if (!evidence.isEmpty()) text += QStringLiteral("\n\n执行记录\n") + evidence.join('\n');
         }
     }
+    if (historicalMain) autoReview = false;
     ui_.agentTitle->setText(title);
-    ui_.agentWindowLabel->setVisible(!title.isEmpty());
-    ui_.agentWindow->setVisible(!title.isEmpty());
-    ui_.agentWindow->setEnabled(taskId_.isEmpty() || canStop);
-    ui_.reviewWindowLabel->setVisible(autoReview);
-    ui_.reviewWindow->setVisible(autoReview);
-    ui_.reviewWindow->setEnabled(taskId_.isEmpty() || canStop);
-    ui_.stopAgentTask->setVisible(canStop);
-    if (ui_.agentDetails->toPlainText() != text) {
-        auto* scroll = ui_.agentDetails->verticalScrollBar();
-        const int position = scroll->value();
-        ui_.agentDetails->setPlainText(text);
-        scroll->setValue(position);
+    for(QWidget* w : QList<QWidget*>{ui_.agentWindowLabel,ui_.agentWindow,ui_.reviewWindowLabel,ui_.reviewWindow}) w->hide();
+    QString html;
+    const auto block=[](const QString& heading, const QString& body) {
+        return "<p style='margin-top:14px;margin-bottom:7px;font-size:14px;color:#213b2d'><b>"+heading+"</b></p>"+body;
+    };
+    const auto plain=[](const QString& value){return value.toHtmlEscaped().replace('\n',"<br>");};
+    const auto field=[&](const QString& key,const QString& val) {
+        return "<tr><td width='62'><span style='color:#65756a'>"+key+"</span></td><td>"+plain(val)+"</td></tr>";
+    };
+    if(!sessionId_.isEmpty()){
+        QString projectName,sessionName,goal,accept,status,activity,latestCall,toolResult;
+        for(const auto& p:projects_->Projects()) if(p.id==projects_->ActiveProjectId()) projectName=p.name;
+        for(const auto& s:sessions_->Sessions(projects_->ActiveProjectId())) if(s.id==sessionId_) sessionName=s.name;
+        for(const auto& t:tasks_->Records(sessionId_)) if(t.id==taskId_) {goal=t.spec.goal;accept=t.spec.acceptance;}
+        const auto events=history_->Timeline(inspecting_,cutoff_);
+        for(const auto& e:events) {
+            if(e.kind=="state") status=e.itemId;
+            if(e.kind=="work-note"||e.kind=="summary"||e.kind=="answer"||e.kind=="progress") activity=e.text;
+            if(e.kind=="tool-start") {latestCall=e.text; toolResult.clear();}
+            if(e.kind=="tool-result") toolResult=e.text;
+        }
+        const auto view=TracePresentation::overview(events);
+        if (!view.result.isEmpty()) activity=view.result;
+        const auto stamp=events.isEmpty() || !events.last().observedMs ? QString{} : QDateTime::fromMSecsSinceEpoch(events.last().observedMs).toString("HH:mm:ss");
+        html="<p style='color:#586c60'>"+plain(sessionName)+(taskId_.isEmpty()?QStringLiteral(" · 主 Agent"):QStringLiteral(" · 子 Agent"))+"</p>";
+        html+="<table width='100%' cellpadding='10' cellspacing='0'><tr><td bgcolor='#e8f1e6'><span style='color:#42674e'>● "+plain(TracePresentation::state(status))+"　"+stamp+"</span>"
+              "<p>"+plain(activity.simplified().left(220))+"</p></td></tr></table>";
+        if(!latestCall.isEmpty()) html+=block(toolResult.isEmpty()?QStringLiteral("当前工具调用"):QStringLiteral("最近工具调用"),"<table width='100%' cellpadding='9' cellspacing='0'><tr><td bgcolor='#24382d'><span style='color:#f3f8f0;font-family:Consolas'>"+plain(latestCall)+"</span></td></tr></table>");
+        const auto work=sessions_->CollaborationTurn(sessionId_,inspecting_.parentTurnId);
+        QString facts=field(QStringLiteral("项目"),projectName)+field(QStringLiteral("会话"),sessionName);
+        if(!taskId_.isEmpty()) facts+=field(QStringLiteral("上级"),QStringLiteral("主 Agent"));
+        const auto ticket=view.ticket ? view.ticket : work.number;
+        facts+=field(QStringLiteral("工单"),ticket ? "#"+QString::number(ticket):QStringLiteral("无关联工单"));
+        html+=block(QStringLiteral("任务归属"),"<table width='100%' cellspacing='0' cellpadding='3'>"+facts+"</table>");
+        if(cutoff_<0 && !historicalMain) {
+            auto budget=budgets_->Snapshot(taskId_.isEmpty()?sessionId_:taskId_,inspectedRole_);
+            QString usage=QStringLiteral("预算 %1K").arg(budget.effectiveTokens/1024);
+            if(budget.requests && budget.effectiveTokens>0) {
+                const int pct=qBound(0,int(100LL*budget.lastInputTokens/budget.effectiveTokens),100);
+                usage+=QStringLiteral("　·　最近输入 %1 tokens（%2%）").arg(budget.lastInputTokens).arg(pct);
+                if(pct>0 && pct<100) usage+="<table width='100%' cellspacing='0' cellpadding='0'><tr><td width='"+QString::number(pct)+"%' bgcolor='#679670' style='font-size:4px'>&nbsp;</td><td bgcolor='#dce6d8' style='font-size:4px'>&nbsp;</td></tr></table>";
+            }
+            if(autoReview) usage+=QStringLiteral("<br>审批 Agent：")+ui_.reviewWindow->text().toHtmlEscaped();
+            html+=block(QStringLiteral("Agent 上下文"),usage);
+        }
+        if(!goal.isEmpty()) html+=block(QStringLiteral("任务与验收"),plain(goal)+"<br>"+plain(accept));
+        if(!toolResult.isEmpty() && view.result.isEmpty()) html+=block(QStringLiteral("相关证据"),plain(toolResult.left(480)));
+        if(cutoff_<0 && !text.isEmpty() && view.result.isEmpty()) html+=block(QStringLiteral("执行详情"),plain(text));
+    }
+    if(html!=previousHtml_) {
+        auto* scroll=ui_.agentDetails->verticalScrollBar();const auto pos=scroll->value();
+        previousHtml_=html;ui_.agentDetails->setHtml(html);scroll->setValue(pos);
     }
 }
 
@@ -174,6 +231,7 @@ void AgentInspectorUI::Show() { if (dock_) { dock_->show(); dock_->raise(); } }
 void AgentInspectorUI::Hide() { if (dock_) dock_->hide(); }
 
 void AgentInspectorUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (traceSubscription_) history_->UnsubscribeTrace(traceSubscription_);
     if (budgetSub_) budgets_->Unsubscribe(budgetSub_);
     if (approvalSub_) approvals_->Unsubscribe(approvalSub_);
     if (toolSub_) tools_->Unsubscribe(toolSub_);

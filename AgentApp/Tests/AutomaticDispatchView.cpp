@@ -10,6 +10,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QMainWindow>
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 
@@ -86,12 +87,15 @@ class AutomaticDispatchView final : public AgentApp::IAgentView {
         auto* tree = window_->findChild<QTreeWidget*>("sessionTree");
         require(tree, "Session tree is missing");
         auto* row = SessionTreeDriver::row(tree, actor);
-        bool found = false;
-        for (int i = 0; i < row->childCount(); ++i) {
-            const auto* item = row->child(i);
-            if (item->data(0, Qt::UserRole + 3).toInt() == number && item->text(1).contains(activity)) found = true;
-        }
+        require(row, "Missing session row");
+        const auto label = QStringLiteral("#%1 ").arg(number);
+        const auto lines=row->toolTip(2).split("<br>");
+        const bool found = std::any_of(lines.cbegin(),lines.cend(),[&](const QString& line){
+            return line.contains(label) && line.contains(activity);
+        });
         require(found, QStringLiteral("Missing activity %1 on request #%2 in the tree").arg(activity).arg(number));
+        if (running) require(row->text(2).contains(label) && row->text(2).contains(activity),
+                             "Active order was hidden by a queued order");
         if (running) {
             const auto label = QStringLiteral("#%1").arg(number);
             require(row->text(1).contains(label) && row->child(0)->text(0).contains(label),

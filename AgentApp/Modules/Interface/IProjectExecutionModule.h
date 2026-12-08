@@ -12,8 +12,9 @@ struct ProjectExecutionWork {
 class IProjectExecutionModule : public AgentApp::IAgentModule {
 public:
     using Callback = std::function<void()>;
+    // An empty project ID returns the whole client queue in admission order.
     virtual QList<ProjectExecutionWork> Work(const QString& projectId) const = 0;
-    // A new actor waits in the project's FIFO. Its callback runs on a later Qt event-loop turn.
+    // A new actor waits in the client's FIFO. Its callback runs on a later Qt event-loop turn.
     virtual bool Acquire(const QString& project, const QString& owner, const QString& actor, const QString& thread,
                          Callback ready, Callback cancelled) = 0;
     virtual bool CancelQueued(const QString& actor) = 0;

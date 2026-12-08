@@ -1,6 +1,12 @@
 #pragma once
 
 #include "Header.h"
+#include "IWorkbenchNavigation.h"
+#include "TraceWorkspace.h"
+#include "TicketBoard.h"
+#include "IAgentTracePage.h"
+#include <QStackedWidget>
+#include <QTextBrowser>
 #include "ISessionModule.h"
 #include "IContextBudgetModule.h"
 #include "IToolRunModule.h"
@@ -16,16 +22,34 @@ class IAgentTaskModule;
 class IConsoleUI;
 class QActionGroup;
 
-class SessionUI final : public ISessionUI {
+class SessionUI final : public ISessionUI, public IAgentTracePage, public IWorkbenchNavigation {
 public:
     void Show() override;
+    void ShowBoard(bool board) override;
+    void SetBoardListener(std::function<void(bool)> listener) override { boardListener_ = std::move(listener); }
     void Hide() override;
 
 private:
     bool Initialize(AgentApp::AgentViewApi* api) override;
     bool Launch(AgentApp::AgentViewApi* api) override;
     void Release(AgentApp::AgentViewApi* api) noexcept override;
+    void InspectTrace(const AgentTraceRef&) override;
+    void LeaveTrace() override;
+    void RefreshTrace();
+    IAgentHistory* history_ = nullptr;
+    AgentTraceRef inspecting_;
+    bool thinkingRefreshPending_=false;
+    quint64 traceSubscription_ = 0;
+    QStackedWidget* stack_ = nullptr;
+    TraceWorkspace* tracePage_ = nullptr;
+    TicketBoard* board_ = nullptr;
+    IAgentTracePage* detail_ = nullptr;
+    ICollaborationModule* collaboration_ = nullptr;
+    quint64 collaborationSub_ = 0;
+    std::function<void(bool)> boardListener_;
     void RefreshSelection();
+    bool RefreshTicketNumbers();
+    QSet<qint64> ticketNumbers_;
     void CreateApprovalMenu();
     void ShowApprovalMode(AgentApprovalMode mode);
     void RefreshBudget();
@@ -33,16 +57,16 @@ private:
     AgentContextRole displayedRole_ = AgentContextRole::ComponentLead;
     quint64 budgetSubscription_ = 0;
     void RefreshConversation(const AgentConversation& state);
-    void RefreshTools();
+    void RefreshActiveTools();
     void RefreshCommandStatus(const QString& turnId);
     void RememberUnsent(const QString& sessionId, const AgentConversation& state);
     void RefreshUnsentList();
     void RecoverUnsent();
-    void RenderMessages(const QList<AgentChatMessage>& messages);
     void UpdateComposerActions();
     void Send();
     void Interrupt();
 
+    class ICollaborationUI* orders_ = nullptr;
     Ui::SessionUIPanel ui_;
     QActionGroup* approvalModes_ = nullptr;
     IProjectModule* projects_ = nullptr;
@@ -51,6 +75,7 @@ private:
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
     IConsoleUI* console_ = nullptr;
+    QLabel* conversationCrumb_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
     IAgentRunModule* runs_ = nullptr;
     quint64 runSubscription_ = 0;
@@ -62,16 +87,9 @@ private:
     quint64 projectSubscription_ = 0;
     quint64 sessionSubscription_ = 0;
     quint64 toolSubscription_ = 0;
-    struct TurnTools {
-        QString activeAction;
-        bool listed = false;
-        bool searched = false;
-        bool read = false;
-    };
-    QHash<QString, TurnTools> turnTools_;
+    QHash<QString, QString> activeToolActions_;
     QString displayedSession_;
     QHash<QString, QString> drafts_;
     QHash<QString, QStringList> unsent_;
     QHash<QString, quint64> seenUnsentRevision_;
-    QList<AgentChatMessage> rendered_;
 };

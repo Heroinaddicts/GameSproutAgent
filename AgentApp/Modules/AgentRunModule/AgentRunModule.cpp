@@ -41,6 +41,7 @@ bool AgentRunModule::Load() {
     const QDir dir(QDir(projects_->DataDirectory()).filePath("agent-runs"));
     directory_ = dir.absolutePath();
     if (!dir.mkpath(".")) return false;
+    if (!OpenHistory(QDir(projects_->DataDirectory()).filePath("agent-history"))) return false;
     QSet<QString> threads;
     for (const auto& session : tasks_->SessionIds()) {
         for (const auto& task : tasks_->Records(session)) {
@@ -74,6 +75,7 @@ bool AgentRunModule::Load() {
             // A saved queue record predates the durable starting marker and thread/start.
             if (terminal(r.status) || (!obj.isEmpty() && r.AwaitingLaunch())) {
                 records_.insert(r.id, r);
+                RecordHistory(r, task);
                 continue;
             }
             r.status = "interrupted";
@@ -94,11 +96,24 @@ bool AgentRunModule::Store(AgentRunRecord r, QString& error) {
                           {"startedMs", r.startedMs}, {"updatedMs", r.updatedMs}, {"receipt", r.receipt}};
     if (!AgentApp::StateFile::Save(QDir(directory_).filePath(r.id + ".json"), obj, error)) return false;
     records_.insert(r.id, r);
+    for (const auto& task : tasks_->Records(r.sessionId)) if (task.id == r.taskId) {
+        RecordHistory(r, task);
+        break;
+    }
     for (const auto token : listeners_.keys()) {
         const auto callback = listeners_.value(token);
         if (callback) callback(r.sessionId);
     }
     return true;
+}
+
+void AgentRunModule::RecordHistory(const AgentRunRecord& r, const AgentTaskRecord& task) {
+    const AgentTraceRef ref{r.sessionId, task.parentThreadId, task.parentTurnId, task.id};
+    Observe(ref, "created", "task", task.spec.title);
+    Observe(ref, "state", r.status, r.activity.isEmpty() ? r.result : r.activity);
+    if (terminal(r.status))
+        Observe({r.sessionId, task.parentThreadId, task.parentTurnId, {}}, "receipt", task.id,
+                task.spec.title + " · " + r.status);
 }
 
 bool AgentRunModule::Begin(const AgentTaskRecord& task, AgentRunRecord& run, QString& error) {

@@ -31,7 +31,7 @@ inline QString currentGoal(const AgentConversation& conversation) {
 }
 
 inline QString executionWait(const QString& phase) {
-    if (phase == "queued") return QStringLiteral("已排队，等待项目执行位置");
+    if (phase == "queued") return QStringLiteral("已排队，等待全局执行位置");
     if (phase == "yielded") return QStringLiteral("等待子 Agent 返回");
     if (phase == "reacquiring") return QStringLiteral("子任务已返回，排队继续");
     if (phase == "recovering") return QStringLiteral("正在核对原回合状态");

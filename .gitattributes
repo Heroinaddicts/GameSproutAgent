@@ -1,2 +1,3 @@
 /deps/*.sh text eol=lf
 /deps/*.cmd text eol=crlf
+/.agents/skills/systematic-debugging/find-polluter.sh text eol=lf

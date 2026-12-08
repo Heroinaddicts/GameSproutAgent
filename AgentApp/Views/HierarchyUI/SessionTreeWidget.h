@@ -1,24 +1,46 @@
 #pragma once
 
 #include <QTreeWidget>
+#include <QMouseEvent>
+#include <QHelpEvent>
+#include <QToolTip>
+#include <functional>
 
 class SessionTreeWidget final : public QTreeWidget {
 public:
     using QTreeWidget::QTreeWidget;
 
+    std::function<void(QTreeWidgetItem*)> openTicket;
     void UpdateColumns() {
         const auto width = viewport()->width();
-        const auto em = fontMetrics().horizontalAdvance(QStringLiteral("字"));
-        // Leave space for the hierarchy and its indentation, including in a narrow dock.
-        if (isColumnHidden(2)) {
-            setColumnWidth(1, qMin(width * 62 / 100, sizeHintForColumn(1) + 4));
-        } else {
-            setColumnWidth(1, qMin(width * 32 / 100, 25 * em));
-            setColumnWidth(2, qMin(width * 31 / 100, 18 * em));
-        }
+        setColumnWidth(1, qMin(width / 3, qMax(65, sizeHintForColumn(1) + 4)));
     }
 
 protected:
+    QTreeWidgetItem* ticketAt(const QPoint& position) const {
+        auto* row = itemAt(position);
+        if (row && columnAt(position.x())==0 && !row->text(2).isEmpty() &&
+            position.y() >= visualItemRect(row).bottom()-19) return row;
+        return nullptr;
+    }
+    bool viewportEvent(QEvent* event) override {
+        if (event->type() == QEvent::ToolTip) {
+            auto* help=static_cast<QHelpEvent*>(event);
+            if (auto* row=ticketAt(help->pos())) {
+                QToolTip::showText(help->globalPos(), row->toolTip(2), viewport());
+                return true;
+            }
+        }
+        return QTreeWidget::viewportEvent(event);
+    }
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        auto* item = ticketAt(e->position().toPoint());
+        if (e->button() == Qt::LeftButton && item) {
+            if (openTicket) openTicket(item);
+            return;
+        }
+        QTreeWidget::mouseReleaseEvent(e);
+    }
     void resizeEvent(QResizeEvent* event) override {
         QTreeWidget::resizeEvent(event);
         UpdateColumns();

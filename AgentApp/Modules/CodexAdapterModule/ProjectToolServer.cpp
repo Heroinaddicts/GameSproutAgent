@@ -22,8 +22,13 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
                               std::function<bool(const QString&, const QString&)> toolAvailable) {
     for (const auto definition : definitions) {
         const auto spec = definition.toObject();
+        auto schema = spec.value("inputSchema").toObject();
+        auto properties = schema.value("properties").toObject();
+        properties["public_note"] = QJsonObject{{"type", "string"}, {"maxLength", 240},
+            {"description", "Optional user-visible activity note in the user's language: what action you are taking and its purpose. Keep it short."}};
+        schema["properties"] = properties;
         tools_.append(QJsonObject{{"name", spec.value("name")}, {"description", spec.value("description")},
-                                  {"inputSchema", spec.value("inputSchema")},
+                                  {"inputSchema", schema},
                                   {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "delegate_tasks" &&
                                                                              spec.value("name") != "collaboration_request" &&
                                                                              spec.value("name") != "run_isolated_command" &&

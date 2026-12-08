@@ -1,5 +1,7 @@
 #include "SessionUI.h"
 #include "IConsoleUI.h"
+#include "ICollaborationUI.h"
+#include <QTimer>
 #include "IProjectModule.h"
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
@@ -8,38 +10,18 @@
 #include "CollaborationPresentation.h"
 
 #include <QAction>
+#include <QDateTime>
 #include <QActionGroup>
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QMenu>
-#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QTextCursor>
 #include <utility>
 
-namespace {
-QString Speaker(const QString& role) {
-    if (role == QStringLiteral("user")) return QStringLiteral("你");
-    if (role == QStringLiteral("assistant")) return QStringLiteral("Qwen");
-    if (role == QStringLiteral("system")) return QStringLiteral("系统");
-    if (role == QStringLiteral("dispatch_receipt")) return QStringLiteral("宿主派单回执");
-    return role;
-}
-
-void AppendMessage(QTextCursor& cursor, const AgentChatMessage& message, bool first) {
-    if (!first) {
-        cursor.insertBlock();
-        cursor.insertBlock();
-    }
-    QTextCharFormat heading;
-    heading.setFontWeight(QFont::Bold);
-    cursor.insertText(Speaker(message.role), heading);
-    cursor.insertBlock();
-    cursor.insertText(message.text, QTextCharFormat{});
-}
-}
-
 bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
+    history_ = api->GetAgentModule<IAgentHistory>("AgentRunModule");
+    if (!history_) return false;
     dispatchReceipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
     if (!AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
     if (!AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, runs_, AgentRunModule)
@@ -48,7 +30,22 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         || !AgentGetModule(api, tools_, ToolRunModule)) return false;
     panel_ = new QWidget;
     ui_.setupUi(panel_);
+    ui_.conversationLayout->setContentsMargins(32,19,30,14);
+    ui_.conversationLayout->setSpacing(9);
+    conversationCrumb_=new QLabel;
+    conversationCrumb_->setObjectName("muted");conversationCrumb_->setTextFormat(Qt::PlainText);
+    ui_.conversationLayout->insertWidget(0,conversationCrumb_);
+    auto* tabs=new QHBoxLayout;
+    auto* chat=new QLabel(QStringLiteral("会话对话"));chat->setObjectName("badge");
+    auto* map=new QPushButton(QStringLiteral("会话关系图"));map->setIcon(QIcon(":/workbench/branch.svg"));
+    tabs->addWidget(chat);tabs->addWidget(map);tabs->addStretch();
+    ui_.conversationLayout->insertLayout(ui_.conversationLayout->indexOf(ui_.messageHistory),tabs);
+    QObject::connect(map,&QPushButton::clicked,panel_,[this]{ShowBoard(true);});
+    ui_.messageInput->setPlaceholderText(QStringLiteral("向当前会话发送消息…    Ctrl+Enter 发送"));
     CreateApprovalMenu();
+    ui_.budgetLabel->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Preferred);
+    ui_.contextBudget->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Fixed);
+    ui_.budgetLayout->setStretch(2,1);
     ui_.contextBudget->addItem(QStringLiteral("服务默认"), 0);
     for (const int k : {8,16,32,64,128}) ui_.contextBudget->addItem(QStringLiteral("%1K").arg(k),k*1024);
     ui_.contextBudget->setToolTip(QStringLiteral("档位从下一次模型请求生效，包括工具结果回传"));
@@ -60,9 +57,59 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
             ui_.contextUsage->setText(error);
         }
     });
-    ui_.toolHistory->hide();
     ui_.viewCommandButton->hide();
-    mounted_ = api->SetCentralPage("SessionUI", panel_);
+    stack_ = new QStackedWidget;
+    stack_->addWidget(panel_);
+    tracePage_ = new TraceWorkspace;
+    stack_->addWidget(tracePage_);
+    auto* tree = api->GetAgentView<IWorkspaceTree>("HierarchyUI");
+    detail_ = api->GetAgentView<IAgentTracePage>("AgentInspectorUI");
+    tracePage_->chooseRound = [tree](const auto& ref){ if(tree) tree->SelectRound(ref); };
+    tracePage_->replay = [this](const auto& ref,qint64 cut){ if(detail_) detail_->Replay(ref,cut); };
+    collaboration_ = api->GetAgentModule<ICollaborationModule>("CollaborationModule");
+    if (collaboration_) {
+        board_=new TicketBoard(*projects_,*sessions_,*collaboration_);
+        stack_->addWidget(board_);
+        auto* orders=api->GetAgentView<ICollaborationUI>("CollaborationUI");
+        orders_=orders;
+        auto* records=api->GetAgentView<IDispatchRecordUI>("CollaborationUI");
+        ui_.messageHistory->openTicket=[this,records](qint64 number, const QString& turn){
+            if (records) records->OpenRecord(displayedSession_,number,turn);
+        };
+        tracePage_->openTicket=[this,orders,tree](qint64 n){
+            const auto actor=inspecting_;
+            const auto project=projects_->ActiveProjectId();
+            if(!tree || !orders) return;
+            for(const auto& r:collaboration_->Requests(project,actor.sessionId))
+                if(r.number==n && tree->OpenSession(project,actor.sessionId)) { orders->Inspect(actor.sessionId,n); break; }
+        };
+        board_->navigate=[this,orders,tree](const QString& project,const QString& session,qint64 number){
+            if(!tree || !tree->OpenSession(project,session)) return;
+            inspecting_={};
+            stack_->setCurrentWidget(panel_);
+            if(detail_) detail_->LeaveTrace();
+            if (number && orders) orders->Inspect(session,number);
+        };
+        collaborationSub_=collaboration_->Subscribe([this](const QString& project,qint64){
+            if (project==projects_->ActiveProjectId() && RefreshTicketNumbers())
+                RefreshConversation(sessions_->Conversation(displayedSession_));
+            if (stack_->currentWidget()==board_) board_->Refresh();
+            else if (stack_->currentWidget()==tracePage_) RefreshTrace();
+        });
+    }
+    QObject::connect(stack_,&QStackedWidget::currentChanged,panel_,[this]{ if(boardListener_) boardListener_(stack_->currentWidget()==board_); });
+    traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref) {
+        if (ref == inspecting_) RefreshTrace();
+        if (ref.sessionId!=displayedSession_ || !ref.taskId.isEmpty()) return;
+        ui_.messageHistory->InvalidateThinking(ref);
+        if (thinkingRefreshPending_) return;
+        thinkingRefreshPending_=true;
+        QTimer::singleShot(60,panel_,[this]{
+            thinkingRefreshPending_=false;
+            RefreshConversation(sessions_->Conversation(displayedSession_));
+        });
+    });
+    mounted_ = api->SetCentralPage("SessionUI", stack_);
     if (!mounted_) return false;
     ui_.unsentSelector->hide();
     ui_.recoverUnsentButton->hide();
@@ -100,7 +147,7 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
     if (!approvalSubscription_) return false;
     toolSubscription_ = tools_->Subscribe([this](const QString& id) {
         if (displayedSession_ == id) {
-            RefreshTools();
+            RefreshActiveTools();
             RefreshConversation(sessions_->Conversation(id));
         }
     });
@@ -125,6 +172,7 @@ void SessionUI::RefreshSelection() {
     const auto projectId = projects_->ActiveProjectId();
     const auto active = sessions_->ActiveSessionId(projectId);
     if (displayedSession_ != active) {
+        LeaveTrace();
         ui_.approvalModeButton->menu()->hide();
         if (!displayedSession_.isEmpty()) {
             const auto draft = ui_.messageInput->toPlainText();
@@ -132,10 +180,9 @@ void SessionUI::RefreshSelection() {
             else drafts_.insert(displayedSession_, draft);
         }
         displayedSession_ = active;
+        RefreshTicketNumbers();
         RefreshCommandStatus(sessions_->Conversation(active).lastTurnId);
-        RefreshTools();
-        rendered_.clear();
-        ui_.messageHistory->clear();
+        RefreshActiveTools();
         ui_.messageInput->setPlainText(drafts_.value(active));
         ui_.messageInput->moveCursor(QTextCursor::End);
         RefreshUnsentList();
@@ -152,6 +199,9 @@ void SessionUI::RefreshSelection() {
             break;
         }
     }
+    QString projectName;
+    for(const auto& p:projects_->Projects()) if(p.id==projects_->ActiveProjectId()) projectName=p.name;
+    conversationCrumb_->setText(projectName.isEmpty()?QStringLiteral("工作台"):projectName+QStringLiteral("    ›    会话工作台"));
     ui_.sessionTitle->setText(title);
     ui_.sessionScope->setText(scope);
     ui_.sessionScope->setVisible(!scope.isEmpty());
@@ -176,39 +226,38 @@ void SessionUI::RefreshBudget() {
     ui_.contextUsage->setText(text + (s.lastDecision.isEmpty() ? QString() : QStringLiteral(" · ") + s.lastDecision));
 }
 
+bool SessionUI::RefreshTicketNumbers() {
+    QSet<qint64> numbers;
+    if (collaboration_ && !displayedSession_.isEmpty())
+        for (const auto& order : collaboration_->Requests(projects_->ActiveProjectId(),displayedSession_))
+            numbers.insert(order.number);
+    if (numbers==ticketNumbers_) return false;
+    ticketNumbers_=std::move(numbers);
+    return true;
+}
+
 void SessionUI::RefreshConversation(const AgentConversation& state) {
     const bool selected = !displayedSession_.isEmpty();
     if (commandTurn_ != state.lastTurnId) RefreshCommandStatus(state.lastTurnId);
     const auto receipts = dispatchReceipts_ ? dispatchReceipts_->DispatchReceipts(displayedSession_) : QList<SessionDispatchReceipt>{};
-    if (receipts.isEmpty()) {
-        RenderMessages(state.messages);
-    } else {
-        auto transcript = state.messages;
-        for (auto it=receipts.crbegin(); it!=receipts.crend(); ++it) {
-            QStringList lines{QStringLiteral("本回合实际派出 %1 单").arg(it->tickets.size())};
-            for (const auto& ticket : it->tickets)
-                lines << QStringLiteral("#%1 → %2 · %3").arg(ticket.number).arg(ticket.recipient,CollaborationPresentation::state(ticket.status));
-            if (!it->unconfirmedRecipients.isEmpty())
-                lines << QStringLiteral("未取得工单回执：%1").arg(it->unconfirmedRecipients.join(QStringLiteral("、")));
-            transcript.insert(it->afterMessage + 1, AgentChatMessage{"dispatch_receipt",lines.join('\n')});
-        }
-        RenderMessages(transcript);
-    }
+    QString thread;
+    for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId()))
+        if (session.id==displayedSession_) { thread=session.threadId; break; }
+    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_);
     QString status = state.error;
     if (!selected) {
         status = projects_->ActiveProjectId().isEmpty() ? QStringLiteral("请先打开项目工作区。")
                                                         : QStringLiteral("请在左侧新建或选择会话。");
     } else if (status.isEmpty()) {
-        const auto activity = turnTools_.constFind(state.lastTurnId);
         int delegated = 0;
         const auto tasks = tasks_->Records(displayedSession_);
         for (const auto& task : tasks)
             if (task.parentTurnId == state.lastTurnId) ++delegated;
         if (state.busy) {
-            status = state.canInterrupt ? QStringLiteral("正在等待 Qwen 回复…") : QStringLiteral("正在处理会话…");
+            status = state.canInterrupt ? QStringLiteral("正在等待助手回复…") : QStringLiteral("正在处理会话…");
             if (delegated) status = AgentPresentation::mainState(state, tasks, runs_->Records(displayedSession_));
-            if (activity != turnTools_.cend() && !activity->activeAction.isEmpty())
-                status = QStringLiteral("正在%1").arg(activity->activeAction);
+            const auto action = activeToolActions_.value(state.lastTurnId);
+            if (!action.isEmpty()) status = QStringLiteral("正在%1").arg(action);
             if (!commandActivity_.isEmpty()) status = commandActivity_;
             const auto wait = AgentPresentation::executionWait(state.executionPhase);
             if (!wait.isEmpty()) status = state.waitingGoal.isEmpty() ? wait : wait + " · " + state.waitingGoal;
@@ -218,12 +267,7 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
             if (state.interrupted) status = QStringLiteral("本轮已停止");
             else if (delegated) status = QStringLiteral("本轮已结束 · %1 个子任务，详情见会话树").arg(delegated);
             else if (!commandSummary_.isEmpty()) status = QStringLiteral("本轮已结束");
-            else if (activity == turnTools_.cend()) status = QStringLiteral("本轮已结束 · 无项目文件读取记录");
-            else if (!activity->read) {
-                if (activity->searched) status = QStringLiteral("本轮已搜索项目，未单独读取文件正文");
-                else if (activity->listed) status = QStringLiteral("本轮已列出目录，未读取文件正文");
-                else status = QStringLiteral("本轮已结束 · 项目工具未成功执行");
-            } else status = QStringLiteral("本轮已结束 · 已读取项目文件");
+            else status.clear();
             if (!commandSummary_.isEmpty()) status += QStringLiteral(" · ") + commandSummary_;
         }
     }
@@ -284,62 +328,13 @@ void SessionUI::RefreshCommandStatus(const QString& turnId) {
     }
 }
 
-void SessionUI::RefreshTools() {
+void SessionUI::RefreshActiveTools() {
+    activeToolActions_.clear();
+    if (displayedSession_.isEmpty()) return;
     const auto records = tools_->Records(displayedSession_);
-    turnTools_.clear();
-    auto* list = ui_.toolHistory;
-    const bool follow = list->verticalScrollBar()->value() >= list->verticalScrollBar()->maximum() - 1;
-    const auto runs = runs_->Records(displayedSession_);
-    const auto tasks = tasks_->Records(displayedSession_);
-    for (qsizetype i = 0; i < records.size(); ++i) {
-        const auto& r = records[i];
-        auto& activity = turnTools_[r.call.turnId];
-        if (r.status == "running") activity.activeAction = ProjectToolPresentation::action(r.call);
-        if (r.status == "completed") {
-            activity.listed |= r.call.name == "list_directory";
-            activity.searched |= r.call.name == "search_text";
-            activity.read |= r.call.name == "read_file";
-        }
-        auto* item = list->item(i);
-        if (!item) item = new QListWidgetItem(list);
-        item->setText(QStringLiteral("%1 · %2 · %3").arg(AgentPresentation::owner(r.call.threadId, runs, tasks),
-                      ProjectToolPresentation::status(r.status), ProjectToolPresentation::action(r.call)));
-        item->setData(Qt::UserRole, r.call.callId);
-        item->setToolTip(r.summary.toHtmlEscaped().replace('\n', QStringLiteral("<br>")));
-    }
-    while (list->count() > records.size()) delete list->takeItem(list->count() - 1);
-    list->setVisible(!records.isEmpty());
-    if (follow) list->scrollToBottom();
-}
-
-void SessionUI::RenderMessages(const QList<AgentChatMessage>& messages) {
-    // 已显示的前缀沿用原文档，只在切换会话或执行端订正旧记录时重建。
-    qsizetype common = 0;
-    while (common < rendered_.size() && common < messages.size() &&
-           messages[common].role == rendered_[common].role && messages[common].text == rendered_[common].text)
-        ++common;
-    if (common == rendered_.size() && common == messages.size()) return;
-
-    auto* scroll = ui_.messageHistory->verticalScrollBar();
-    const bool follow = scroll->value() >= scroll->maximum() - 1;
-    const bool extendsLast = common + 1 == rendered_.size() && common < messages.size() &&
-                             messages[common].role == rendered_[common].role &&
-                             messages[common].text.startsWith(rendered_[common].text);
-    if (common < rendered_.size() && !extendsLast) {
-        ui_.messageHistory->clear();
-        common = 0;
-    }
-    QTextCursor cursor(ui_.messageHistory->document());
-    cursor.movePosition(QTextCursor::End);
-    cursor.beginEditBlock();
-    if (extendsLast) {
-        cursor.insertText(messages[common].text.mid(rendered_[common].text.size()), QTextCharFormat{});
-        ++common;
-    }
-    for (qsizetype i = common; i < messages.size(); ++i) AppendMessage(cursor, messages[i], i == 0);
-    cursor.endEditBlock();
-    if (follow) scroll->setValue(scroll->maximum());
-    rendered_ = messages;
+    for (const auto& record : records)
+        if (record.status == "running")
+            activeToolActions_.insert(record.call.turnId, ProjectToolPresentation::action(record.call));
 }
 
 void SessionUI::RememberUnsent(const QString& sessionId, const AgentConversation& state) {
@@ -388,6 +383,7 @@ void SessionUI::UpdateComposerActions() {
 }
 
 void SessionUI::Send() {
+    if (stack_->currentWidget()!=panel_) return;
     const auto id = displayedSession_;
     const auto text = ui_.messageInput->toPlainText();
     if (id.isEmpty() || text.trimmed().isEmpty() || !canSend_) return;
@@ -402,6 +398,7 @@ void SessionUI::Send() {
 }
 
 void SessionUI::Interrupt() {
+    if (stack_->currentWidget()!=panel_) return;
     QString error;
     if (!sessions_->Interrupt(displayedSession_, error)) {
         ui_.sessionStatus->setText(error);
@@ -409,8 +406,39 @@ void SessionUI::Interrupt() {
     }
 }
 
-void SessionUI::Show() { if (panel_) panel_->show(); }
-void SessionUI::Hide() { if (panel_) panel_->hide(); }
+void SessionUI::InspectTrace(const AgentTraceRef& ref) {
+    inspecting_ = ref;
+    stack_->setCurrentWidget(tracePage_);
+    RefreshTrace();
+
+}
+void SessionUI::LeaveTrace() {
+    inspecting_ = {};
+    if (board_ && stack_->currentWidget()==board_) board_->Refresh();
+    else if (stack_) stack_->setCurrentWidget(panel_);
+}
+void SessionUI::RefreshTrace() {
+    QString project,session;
+    const auto pid=projects_->ActiveProjectId();
+    for(const auto& p:projects_->Projects()) if(p.id==pid) project=p.name;
+    for(const auto& s:sessions_->Sessions(pid)) if(s.id==inspecting_.sessionId) session=s.name;
+    tracePage_->Display(*history_,inspecting_,project,session, collaboration_ ? collaboration_->Requests(pid,inspecting_.sessionId) : QList<CollaborationRequest>{});
+}
+void SessionUI::ShowBoard(bool board) {
+    if(board && board_) {
+        if(detail_) detail_->LeaveTrace();
+        if (orders_) orders_->Hide();
+        stack_->setCurrentWidget(board_);
+        board_->Refresh();
+    } else if(!inspecting_.sessionId.isEmpty()) {
+        stack_->setCurrentWidget(tracePage_);
+        if(detail_) detail_->InspectTrace(inspecting_);
+        RefreshTrace();
+    } else stack_->setCurrentWidget(panel_);
+    if(boardListener_) boardListener_(stack_->currentWidget()==board_);
+}
+void SessionUI::Show() { if (stack_) stack_->show(); }
+void SessionUI::Hide() { if (stack_) stack_->hide(); }
 
 void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
     if (runSubscription_) runs_->Unsubscribe(runSubscription_);
@@ -422,7 +450,11 @@ void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
     if (projectSubscription_) projects_->Unsubscribe(projectSubscription_);
     if (sessionSubscription_) sessions_->Unsubscribe(sessionSubscription_);
     projectSubscription_ = sessionSubscription_ = 0;
-    if (mounted_) api->RemoveCentralPage(panel_);
+    if (collaborationSub_) collaboration_->Unsubscribe(collaborationSub_);
+    boardListener_={};
+    if (traceSubscription_) history_->UnsubscribeTrace(traceSubscription_);
+    if (mounted_) api->RemoveCentralPage(stack_);
+    else if (stack_) delete stack_;
     else delete panel_;
     mounted_ = false;
     console_ = nullptr;
@@ -434,5 +466,4 @@ void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
     drafts_.clear();
     unsent_.clear();
     seenUnsentRevision_.clear();
-    rendered_.clear();
 }

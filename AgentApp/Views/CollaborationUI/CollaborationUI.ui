@@ -19,6 +19,7 @@
       <item><widget class="QComboBox" name="deliveryFiles"><property name="accessibleName"><string>版本内的快照文件</string></property><property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property></widget></item>
       <item><widget class="QPlainTextEdit" name="deliveryPreview"><property name="readOnly"><bool>true</bool></property><property name="accessibleName"><string>快照文件预览</string></property></widget></item>
       <item><layout class="QHBoxLayout" name="requestActions">
+       <item><widget class="QPushButton" name="showOrderHistory"><property name="text"><string>查看流转记录</string></property></widget></item>
        <item><widget class="QPushButton" name="withdrawRequest"><property name="text"><string>撤回</string></property></widget></item>
       </layout></item>
      </layout>

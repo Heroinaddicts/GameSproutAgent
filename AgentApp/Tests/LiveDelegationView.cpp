@@ -1,4 +1,5 @@
 #include "SessionTreeDriver.h"
+#include "ICodexAdapterModule.h"
 #include "IAgentRunModule.h"
 #include "IAgentTaskModule.h"
 #include "IApprovalModule.h"
@@ -55,6 +56,7 @@ class LiveDelegationView final : public IAgentView {
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
     IContextBudgetModule* budgets_ = nullptr;
+    ICodexAdapterModule* adapter_ = nullptr;
     QString projectId_, editor_, runtime_, approval_, secret_, decoy_;
     QString stoppedTask_, stoppedCommand_;
     qsizetype previousTasks_ = 0, previousCommands_ = 0;
@@ -110,7 +112,7 @@ class LiveDelegationView final : public IAgentView {
         node->parent()->parent()->setExpanded(true);
         node->parent()->setExpanded(true);
         tree->setCurrentItem(node);
-        const auto text = widget<QPlainTextEdit>("agentDetails")->toPlainText();
+        const auto text = widget<QTextBrowser>("agentDetails")->toPlainText();
         check(text.contains(task.spec.goal) && text.contains(task.spec.acceptance),
               "Inspector lacks task goal or acceptance: " + text);
         return text;
@@ -122,7 +124,7 @@ class LiveDelegationView final : public IAgentView {
               && sessions_->Conversation(runtime_).messages.isEmpty(), "Editor activity leaked into Runtime");
         check(mainNode(runtime_)->childCount() == 0 && widget<QListWidget>("approvalList")->count() == 0
               && widget<QTextBrowser>("messageHistory")->toPlainText().trimmed().isEmpty(), "Runtime UI shows Editor activity");
-        check(!widget<QPlainTextEdit>("agentDetails")->toPlainText().contains(secret_), "Runtime inspector contains an Editor result");
+        check(!widget<QTextBrowser>("agentDetails")->toPlainText().contains(secret_), "Runtime inspector contains an Editor result");
         selectSession(editor_);
     }
     void start() {
@@ -134,7 +136,7 @@ class LiveDelegationView final : public IAgentView {
         check(!projectId_.isEmpty(), "No active project");
         if (!resume_ && !cancel_) {
             QString error;
-            check(projects_->SetCollaborationMode(projectId_, ProjectCollaborationMode::Parallel, error), error);
+            check(projects_->SetExecutionMode(ProjectCollaborationMode::Parallel, error), error);
             check(sessions_->CreateChildSessionWithDirectories(projectId_, "Editor", QStringLiteral("维护编辑器和编辑器测试"),
                                                                {"Editor", "EditorTests"}, error), error);
             SessionTreeDriver::create(window_, "Runtime", QStringLiteral("维护运行时"), "Runtime");
@@ -188,7 +190,7 @@ class LiveDelegationView final : public IAgentView {
         check(primary->text(0).contains(QStringLiteral("两项任务")) && primary->text(1).contains(QStringLiteral("子任务")),
               "Main agent row does not show its current objective and outstanding children");
         widget<QTreeWidget>("sessionTree")->setCurrentItem(primary);
-        const auto details = widget<QPlainTextEdit>("agentDetails")->toPlainText();
+        const auto details = widget<QTextBrowser>("agentDetails")->toPlainText();
         check(details.contains(QStringLiteral("本轮目标")) && details.contains(test.spec.title), "Main inspector stayed on child details");
         verifyIsolation();
         phase_ = Phase::ReadWhilePending;
@@ -315,7 +317,9 @@ class LiveDelegationView final : public IAgentView {
                 stoppedTask_ = t.id;
                 stoppedCommand_ = c.requestId;
                 inspect(t);
-                click("stopAgentTask");
+                // The inspector is read-only; cancellation is exercised on the host capability.
+                check(!window_->findChild<QPushButton*>("stopAgentTask"), "Inspector exposes a child control");
+                adapter_->InterruptTask(editor_,t.id);
                 phase_ = Phase::CheckCancelled;
                 return;
             }
@@ -350,7 +354,7 @@ class LiveDelegationView final : public IAgentView {
     }
     bool Initialize(AgentViewApi* api) override {
         timer_.start();
-        return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, sessions_, SessionModule)
+        return AgentGetModule(api, adapter_, CodexAdapterModule) && AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, sessions_, SessionModule)
             && AgentGetModule(api, tasks_, AgentTaskModule) && AgentGetModule(api, runs_, AgentRunModule)
             && AgentGetModule(api, tools_, ToolRunModule) && AgentGetModule(api, approvals_, ApprovalModule)
             && AgentGetModule(api, budgets_, ContextBudgetModule);

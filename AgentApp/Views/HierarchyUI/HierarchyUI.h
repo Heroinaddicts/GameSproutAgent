@@ -1,31 +1,43 @@
 #pragma once
 
 #include "Header.h"
+#include "IWorkbenchNavigation.h"
+#include "IAgentTracePage.h"
 #include "ISessionModule.h"
 #include "ui_HierarchyUI.h"
 #include "ui_SessionAssignment.h"
 #include <QHash>
 
 class IProjectModule;
+struct AgentProject;
 class IToolRunModule;
 class IApprovalModule;
 class IAgentTaskModule;
 class IAgentRunModule;
-class IAgentInspectorUI;
 class ICollaborationUI;
 class ICollaborationModule;
 class QDockWidget;
 
-class HierarchyUI final : public IHierarchyUI {
+class HierarchyUI final : public IHierarchyUI, public IWorkspaceTree {
 public:
     void Show() override;
+    void SearchWorkspace() override;
+    bool OpenSession(const QString&,const QString&) override;
+    void SelectRound(const AgentTraceRef&) override;
     void Hide() override;
 
 private:
     bool Initialize(AgentApp::AgentViewApi* api) override;
     bool Launch(AgentApp::AgentViewApi* api) override;
     void Release(AgentApp::AgentViewApi* api) noexcept override;
+    void Navigate(QTreeWidgetItem* item,int column);
+    AgentTraceRef ShownTurn(const QString& sessionId) const;
+    IAgentHistory* history_ = nullptr;
+    IAgentTracePage *centralTrace_=nullptr, *detailTrace_=nullptr;
+    AgentTraceRef pinnedTurn_, openTrace_;
+    quint64 traceSubscription_=0;
     void RefreshTree();
+    void RefreshProject(const AgentProject&, const QString& activeSession);
     void RefreshActivity(const QString& id);
     void RefreshCollaborations();
     void RefreshAgents(QTreeWidgetItem* session, const QString& id);
@@ -42,7 +54,8 @@ private:
     Ui::SessionAssignment assignment_;
     QDialog* assignmentDialog_ = nullptr;
     QString assignmentId_, projectPath_;
-    QHash<QString, QTreeWidgetItem*> sessionRows_;
+    QHash<QString, QTreeWidgetItem*> projectRows_, sessionRows_;
+    QHash<QString, QString> sessionProjects_;
     QHash<QString, QList<AgentCollaborationWork>> workBySession_;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
@@ -50,7 +63,6 @@ private:
     IApprovalModule* approvals_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
     IAgentRunModule* runs_ = nullptr;
-    IAgentInspectorUI* inspector_ = nullptr;
     ICollaborationUI* collaborationUI_ = nullptr;
     ICollaborationModule* collaboration_ = nullptr;
     QWidget* panel_ = nullptr;

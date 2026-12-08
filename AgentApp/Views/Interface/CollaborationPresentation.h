@@ -42,7 +42,11 @@ inline QString workLabel(const AgentCollaborationWork& work) {
     if (work.phase == "starting") return review ? QStringLiteral("启动验收回合") : QStringLiteral("启动执行回合");
     if (work.phase == "running") return review ? QStringLiteral("正在验收") : QStringLiteral("正在执行");
     if (work.phase == "waiting") return QStringLiteral("等待依赖工单");
-    if (work.phase == "blocked") return review ? QStringLiteral("验收受阻") : QStringLiteral("执行受阻");
+    if (work.phase == "blocked") {
+        if (work.userStopped) return QStringLiteral("用户已停止");
+        if (work.turnId.isEmpty()) return review ? QStringLiteral("验收启动受阻") : QStringLiteral("执行启动受阻");
+        return review ? QStringLiteral("验收受阻") : QStringLiteral("执行受阻");
+    }
     return work.phase;
 }
 

@@ -12,5 +12,6 @@ public:
     virtual void FailNextResume(const QString& session) = 0;
     virtual int ResumeCount(const QString& session) const = 0;
     virtual void DisconnectActive(const QString& session) = 0;
+    virtual void AddAssistantReply(const QString& session, const QString& text) = 0;
     virtual void RecordDispatchAttempt(const QString& session, const QString& peer) = 0;
 };
