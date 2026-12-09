@@ -1,7 +1,6 @@
 """Exercise a real Qwen-driven ticket across two desktop launches. Arguments: AgentApp, driver, scratch directory."""
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,8 +8,8 @@ import sys
 import time
 import uuid
 
-from CheckLiveCollaboration import wait_for_model
 from CheckLiveGoEditor import git, read, save, verify_delivery
+from CheckLiveModel import model_environment, wait_for_model
 from TicketSandboxFixture import filesystem_path, guest_command, native_path, verification_workspace
 
 
@@ -154,10 +153,10 @@ def main(agent, driver, scratch):
                                                encoding="utf-8")
     shutil.copytree(filesystem_path(agent.parent) / "Logic", plugins / "Logic", ignore=shutil.ignore_patterns("*.lib", "*.pdb", "*.exp"))
     shutil.copy2(filesystem_path(driver), plugins / "Logic/View")
-    env = dict(os.environ, AGENTAPP_DATA_DIR=str(native_path(profile)), AGENT_RESTART_LAB=str(native_path(lab)), AGENT_RESTART_GOAL=GOAL,
-               AGENTAPP_QWEN_BASE_URL="http://127.0.0.1:8081/v1", QT_QPA_PLATFORM="offscreen")
+    env = dict(model_environment(), AGENTAPP_DATA_DIR=str(native_path(profile)), AGENT_RESTART_LAB=str(native_path(lab)),
+               AGENT_RESTART_GOAL=GOAL, QT_QPA_PLATFORM="offscreen")
     print("Ticket restart evidence:", native_path(lab), flush=True)
-    wait_for_model()
+    wait_for_model(env)
     run_phase(agent, plugins, lab, env)
     checkpoint = read(lab / "checkpoint.json")
     assert {p for p, digest in manifest(host).items() if original.get(p) != digest} == {SOURCE}

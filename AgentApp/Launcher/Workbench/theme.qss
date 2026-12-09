@@ -33,6 +33,13 @@ QTabWidget#recordTabs QTabBar::tab { padding:8px 14px; color:#53675b; background
 QTabWidget#recordTabs QTabBar::tab:selected { background:#e6f0e4; color:#205a3e; border-bottom:2px solid #397653; }
 QLabel#readonlyFooter { background:#f3f6ee; color:#47614e; border-top:1px solid #d8e2d4; padding:10px 23px; }
 QFrame#headerRule { border:0; background:#dce3d8; min-height:1px; max-height:1px; }
+QFrame#dispatchNotice { background:#eff6ef; border:1px solid #c8dece; border-radius:7px; }
+QFrame#dispatchNotice[blocked="true"] { background:#fff6e8; border-color:#e8c795; }
+QFrame#dispatchNotice QLabel { background:transparent; color:#415049; }
+QFrame#dispatchNotice QLabel#dispatchTitle { font-weight:600; color:#155d45; }
+QFrame#dispatchNotice[blocked="true"] QLabel#dispatchTitle { color:#884511; }
+QPushButton#resumePeerButton:enabled { background:#196449; color:white; border-color:#196449; font-weight:600; }
+QPushButton#resumePeerButton:hover { background:#10583e; }
 QSlider::groove:horizontal { height:5px; border-radius:2px; background:#dde5da; }
 QSlider::sub-page:horizontal { background:#477452; border-radius:2px; }
 QSlider::handle:horizontal { width:13px; margin:-4px 0; border-radius:6px; background:#347648; }

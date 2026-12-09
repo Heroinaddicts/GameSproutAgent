@@ -1,12 +1,13 @@
 #include "AgentMainWindow.h"
 #include "AgentLauncherApi.h"
+#include "IModelSettings.h"
+#include "IWorkbenchNavigation.h"
 #include "ui_AgentMainWindow.h"
 
 #include <QApplication>
 #include <QCloseEvent>
 #include <QDockWidget>
 #include <QMenu>
-#include "IWorkbenchNavigation.h"
 #include <QFile>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -102,7 +103,35 @@ void AgentMainWindow::MountWorkbench(AgentViewApi& api) {
     keys->setKeys({QKeySequence::Find, QKeySequence(QStringLiteral("Ctrl+K"))});
     connect(keys, &QShortcut::activated, bar, [tree] { tree->SearchWorkspace(); });
     row->addSpacing(8);
-    row->addWidget(new QLabel(QStringLiteral("本地 Qwen")));
+    const auto* models = api.GetAgentModule<IModelSettings>("ProjectModule");
+    auto* currentModel = new QLabel(bar);
+    currentModel->setObjectName("activeModelLabel");
+    currentModel->setTextFormat(Qt::PlainText);
+    const auto active = models ? models->ActiveModel() : AgentModelProfile{};
+    if (active.model.isEmpty()) {
+        currentModel->setText(QStringLiteral("模型服务不可用"));
+        if (models) currentModel->setToolTip(models->ModelSettingsLoadError().toHtmlEscaped());
+    } else {
+        currentModel->setText(currentModel->fontMetrics().elidedText(QStringLiteral("默认 · %1").arg(active.model), Qt::ElideMiddle, 190));
+        auto description = QStringLiteral("应用默认模型：%1\n服务：%2").arg(active.model, active.name);
+        if (models->ModelEnvironmentOverride()) description += QStringLiteral("\n本次启动使用环境变量覆盖");
+        currentModel->setAccessibleDescription(description);
+        currentModel->setToolTip(QStringLiteral("<qt>%1</qt>").arg(description.toHtmlEscaped().replace('\n', "<br>")));
+    }
+    currentModel->setAccessibleName(QStringLiteral("当前模型"));
+    row->addWidget(currentModel);
+    auto* settingsButton = new QToolButton(bar);
+    settingsButton->setObjectName("workbenchSettings");
+    settingsButton->setText(QStringLiteral("设置"));
+    auto* settingsMenu = new QMenu(settingsButton);
+    auto* modelAction = settingsMenu->addAction(QStringLiteral("模型服务"));
+    modelAction->setObjectName("openModelSettings");
+    auto* modelPage = api.GetAgentView<IModelSettingsPage>("ProjectUI");
+    modelAction->setEnabled(models && modelPage);
+    if (modelPage) connect(modelAction, &QAction::triggered, bar, [modelPage] { modelPage->OpenModelSettings(); });
+    settingsButton->setMenu(settingsMenu);
+    settingsButton->setPopupMode(QToolButton::InstantPopup);
+    row->addWidget(settingsButton);
     auto* menu = new QToolButton;
     menu->setText(QStringLiteral("视图"));
     viewMenu_->setParent(bar, Qt::Popup);

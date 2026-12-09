@@ -2,6 +2,7 @@
 
 #include "AgentApprovalMode.h"
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSet>
@@ -28,6 +29,10 @@ struct CodexApprovalPolicy {
     }
 
     bool Matches(const QJsonObject& settings, const QString& sandboxKey, const QStringList& roots) const {
+        const auto cwd = settings["cwd"].toString();
+        // The native absolute path check also rejects drive-relative paths on Windows.
+        if (roots.value(0).isEmpty() || cwd.isEmpty() || cwd.contains(QChar::Null) ||
+            !QFileInfo(cwd).filesystemFilePath().is_absolute() || QDir(cwd) != QDir(roots.first())) return false;
         const auto box = settings[sandboxKey].toObject();
         // Codex grants workspace-write to cwd implicitly and reports the remaining writable roots separately.
         QSet<QString> expected, actual;

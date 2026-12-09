@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <optional>
 
 namespace {
 
@@ -88,14 +89,19 @@ int main(int argc, char** argv) {
         std::fputs("AgentApp: failed to install shutdown handlers.\n", stderr);
         return EXIT_FAILURE;
     }
+    // Qt plugins can register application-destruction callbacks in their dependent libraries.
+    // Keep those libraries loaded until QApplication has finished invoking the callbacks.
+    std::optional<AgentApp::PluginHost> pluginStorage;
     QApplication app(argc, argv);
+    // Keep the profile namespace stable even when a launcher lowercases argv[0].
+    QCoreApplication::setApplicationName(QStringLiteral("AgentApp"));
     Foundation::FoundationApi* foundation = CreateFoundation();
     if (!foundation) {
         std::fputs("AgentApp: could not create Foundation.\n", stderr);
         return EXIT_FAILURE;
     }
 
-    AgentApp::PluginHost plugins(*foundation);
+    auto& plugins = pluginStorage.emplace(*foundation);
     int result = EXIT_FAILURE;
     {
         AgentApp::AgentMainWindow window;

@@ -12,7 +12,8 @@ class ConversationTranscript final : public QTextBrowser {
 public:
     explicit ConversationTranscript(QWidget* parent=nullptr);
     void Display(const QString& session, const QString& thread, const AgentConversation& chat,
-                 const QList<SessionDispatchReceipt>& receipts, const QSet<qint64>& ticketNumbers, const IAgentHistory& history);
+                 const QList<SessionDispatchReceipt>& receipts, const QSet<qint64>& ticketNumbers, const IAgentHistory& history,
+                 qint64 blockedTicket = 0);
     void InvalidateThinking(const AgentTraceRef& actor);
     std::function<void(qint64,QString)> openTicket;
 
@@ -34,6 +35,7 @@ private:
         bool folded=false, streaming=false;
         QList<Update> updates;
         bool openByDefault=false;
+        qint64 blockedTicket=0;
         bool operator==(const Row&) const = default;
     };
     struct Card {

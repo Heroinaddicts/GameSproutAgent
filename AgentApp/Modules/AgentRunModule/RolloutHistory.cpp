@@ -18,7 +18,7 @@ QString contents(const QJsonValue& value,const QString& type) {
 struct Call {QString name, action; qint64 ticket=0; QString outcome;};
 }
 
-QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& thread,const QString& path) {
+QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,const QString& thread,const QString& path) {
     QFile file(path);
     if (thread.isEmpty() || !file.open(QIODevice::ReadOnly)) return {};
     const auto meta=QJsonDocument::fromJson(file.readLine()).object();
@@ -57,7 +57,14 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& thread,c
         }
         if (row["type"]!="response_item") continue;
         const auto id=payload["id"].toString(), callId=payload["call_id"].toString();
-        if (type=="message" && payload["role"]=="assistant") {
+        if (type=="function_call_output" && callId.isEmpty() && payload["name"]=="gamesprout_collaboration_event") {
+            const auto origin=payload["internal_chat_message_metadata_passthrough"].toObject()["turn_id"].toString();
+            const auto order=QJsonDocument::fromJson(payload["output"].toString().toUtf8()).object();
+            const bool ours=(order["kind"]=="execute" && order["responder"]==session) ||
+                            (order["kind"]=="review" && order["requester"]==session);
+            if (ours && (origin.isEmpty() || origin==turn) && !events.isEmpty() && !events.first().ticket &&
+                order["number"].toInteger()>0) events.first().ticket=order["number"].toInteger();
+        } else if (type=="message" && payload["role"]=="assistant") {
             const auto text=contents(payload["content"],"output_text");
             if (!text.isEmpty()) append(payload["phase"]=="commentary" ? "progress" : "answer",id,text);
         } else if (type=="reasoning") {

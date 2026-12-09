@@ -159,7 +159,7 @@ bool readCovered(const QStringList& receipts, const Workspace& ws, const QString
         for (const auto& value : evidence["lines"].toArray()) {
             const auto line = value.toObject();
             const int n = line["number"].toInt();
-            if (n >= first && n <= last && line["truncated"] == false) covered.insert(n);
+            if (n >= first && n <= last && line["text"].isString() && line["truncated"] == false) covered.insert(n);
         }
         if (covered.size() == last-first+1) return true;
     }
@@ -456,8 +456,10 @@ QJsonArray Definitions() {
     }
     const QJsonObject str{{"type","string"}};
     defs.append(definition("ticket_checkpoint",
-        "Record the next action for the current ticket at a host checkpoint. State the specific missing fact, "
-        "change, check or finding. The host binds the next inference to the selected action.",
+        "When this tool appears on the current menu, call it on its own to choose the ticket's next action "
+        "voluntarily or to answer a required checkpoint. State the specific missing fact, change, check or finding. "
+        "The host binds the next inference to the selected action. All actions stay within the ticket's permissions. "
+        "Delivery and sign-off require separate authorized calls.",
         {{"next",QJsonObject{{"type","string"},{"enum",QJsonArray{"inspect","change","verify","report"}}}},
          {"reason",QJsonObject{{"type","string"},{"minLength",1},{"maxLength",500}}}},{"next","reason"}));
     defs.append(definition("ticket_find_files","Find files by name or wildcard in this ticket's working directory. Paths are project-relative.",

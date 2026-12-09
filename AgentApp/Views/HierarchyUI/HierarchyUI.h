@@ -38,6 +38,7 @@ private:
     quint64 traceSubscription_=0;
     void RefreshTree();
     void RefreshProject(const AgentProject&, const QString& activeSession);
+    void ConfirmRemoval(const AgentProject& project);
     void RefreshActivity(const QString& id);
     void RefreshCollaborations();
     void RefreshAgents(QTreeWidgetItem* session, const QString& id);

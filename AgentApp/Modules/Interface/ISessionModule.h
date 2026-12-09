@@ -16,6 +16,7 @@ struct AgentSession {
     QString responsibility;
     QString relativeDirectory = QStringLiteral(".");
     QStringList relativeDirectories{relativeDirectory};  // Ordered. The first entry is the default working directory.
+    QString modelProfileId;  // Empty inherits the running application's default model profile.
 };
 
 struct AgentChatMessage {
@@ -51,6 +52,21 @@ struct AgentCollaborationWork {
         return number == other.number && revision == other.revision && kind == other.kind &&
                phase == other.phase && turnId == other.turnId && detail == other.detail && userStopped == other.userStopped;
     }
+};
+
+struct AgentOutgoingDispatch {
+    AgentCollaborationWork work;
+    QString owner, ownerName, title, originalRequest;
+    bool canContinue = false;
+};
+
+// Request recovery only for the exact blocked execution shown in the view.
+class ISessionDispatchRecovery {
+public:
+    virtual ~ISessionDispatchRecovery() = default;
+    virtual AgentCollaborationWork RecoverableDispatch(const QString& sessionId) const = 0;
+    virtual QList<AgentOutgoingDispatch> OutgoingDispatches(const QString& requester) const = 0;
+    virtual bool ContinueDispatch(const QString& sessionId, const AgentCollaborationWork& expected, QString& error) = 0;
 };
 
 struct AgentConversation {
@@ -96,4 +112,5 @@ public:
     virtual QString PendingCollaborationReceipt(const QString& sessionId) const = 0;
     // Persist the exact automatic job's submission intent before the adapter sends turn/start.
     virtual bool RecordProjectTurnSubmission(const QString& sessionId, const QString& text) = 0;
+    virtual bool SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) = 0;
 };

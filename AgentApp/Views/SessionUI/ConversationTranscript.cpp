@@ -190,7 +190,7 @@ void ConversationTranscript::InvalidateThinking(const AgentTraceRef& ref) {
 
 void ConversationTranscript::Display(const QString& session,const QString& thread,const AgentConversation& chat,
                                      const QList<SessionDispatchReceipt>& receipts,const QSet<qint64>& ticketNumbers,
-                                     const IAgentHistory& history) {
+                                     const IAgentHistory& history, qint64 blockedTicket) {
     const bool switched=session_!=session || thread_!=thread;
     const bool reuse=!switched && ticketNumbers_==ticketNumbers;
     ticketNumbers_=ticketNumbers;
@@ -228,6 +228,8 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         const bool fold=!stream && (final.role=="user" || (final.role=="assistant" && receipt)) &&
                         (final.text.size()>260 || final.text.count('\n')>7);
         next.append({final.role, final.turnId, final.text, {},{}, fold,stream});
+        if (blockedTicket && final.role == "assistant" && final.turnId == chat.lastTurnId && !stream)
+            next.last().blockedTicket = blockedTicket;
         if (final.role=="user" && !final.turnId.isEmpty() && !attached.contains(final.turnId)) {
             attached.insert(final.turnId);
             if (!thinking_.contains(final.turnId))
@@ -416,12 +418,13 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
         c.movePosition(QTextCursor::End);
         return;
     }
-    const auto speaker=user ? QStringLiteral("你") : row.role=="assistant" ? QStringLiteral("助手") : QStringLiteral("系统");
+    const auto speaker=row.blockedTicket ? QStringLiteral("助手 · 历史回复　工单 #%1 当前已受阻").arg(row.blockedTicket)
+                      : user ? QStringLiteral("你") : row.role=="assistant" ? QStringLiteral("助手") : QStringLiteral("系统");
     const auto shown=row.folded && !expanded ? preview(row.text) : row.text;
     auto bodyFont=document()->defaultFont();
     bodyFont.setPointSizeF(11.5);
     const QFontMetrics measure(bodyFont,viewport());
-    int preferred=96;
+    int preferred=qMax(96, measure.horizontalAdvance(speaker)+32);
     if (row.streaming) preferred=QWIDGETSIZE_MAX;
     else for (const auto& line : shown.split(u'\n'))
         preferred=qMax(preferred,measure.horizontalAdvance(line)+32);

@@ -16,6 +16,8 @@
 #include <QStringList>
 
 class IProjectModule;
+class IProjectExecutionModule;
+class IModelSettings;
 class IApprovalModule;
 class IAgentRunModule;
 class IAgentTaskModule;
@@ -48,7 +50,18 @@ private:
     quint64 collaborationSub_ = 0;
     std::function<void(bool)> boardListener_;
     void RefreshSelection();
+    void ReloadModelProfiles();
+    void ShowModelProfile(const QString& id);
+    bool CanChangeModel(const AgentConversation& state) const;
     bool RefreshTicketNumbers();
+    void RefreshOutgoing(const AgentConversation& state);
+    void UpdateDispatchNotice(const QString& draft);
+    void ResumeOutgoing();
+    QList<AgentOutgoingDispatch> outgoing_;
+    AgentOutgoingDispatch shownDispatch_;
+    QString lastGoal_;
+    qint64 chosenTicket_ = 0;
+    bool repeatGoal_ = false;
     QSet<qint64> ticketNumbers_;
     void CreateApprovalMenu();
     void ShowApprovalMode(AgentApprovalMode mode);
@@ -70,8 +83,13 @@ private:
     Ui::SessionUIPanel ui_;
     QActionGroup* approvalModes_ = nullptr;
     IProjectModule* projects_ = nullptr;
+    IProjectExecutionModule* execution_ = nullptr;
+    IModelSettings* models_ = nullptr;
+    quint64 modelSubscription_ = 0;
     ISessionModule* sessions_ = nullptr;
     ISessionDispatchReceipts* dispatchReceipts_ = nullptr;
+    ISessionDispatchRecovery* dispatchRecovery_ = nullptr;
+    AgentCollaborationWork recoverable_;
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
     IConsoleUI* console_ = nullptr;

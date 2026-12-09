@@ -38,10 +38,10 @@ void CodexAdapterModule::SettingsUpdated(const QString& sessionId, const QJsonOb
     auto& session = sessions_[sessionId];
     const auto child = children_.constFind(sessionId);
     const bool terminal = !session.isolatedWorkOrder && (child == children_.cend() || child->task.spec.kind == "test");
-    session.policyConfirmed = CodexApprovalPolicy::For(session.mode, terminal).Matches(settings, "sandboxPolicy", session.roots);
+    session.effectiveSettings = settings;
     auto change = policyChanges_.find(sessionId);
     if (change == policyChanges_.end()) return;
-    change->confirmed = CodexApprovalPolicy::For(change->mode, terminal).Matches(settings, "sandboxPolicy", session.roots);
+    change->confirmed = CodexApprovalPolicy::For(change->mode, terminal).Matches(session.effectiveSettings, "sandboxPolicy", session.roots);
     ContinuePolicyChange(sessionId);
 }
 
@@ -52,6 +52,5 @@ void CodexAdapterModule::ContinuePolicyChange(const QString& sessionId) {
     const auto confirmed = policyChanges_.take(sessionId);
     auto& session = sessions_[sessionId];
     session.mode = confirmed.mode;
-    session.policyConfirmed = true;
     StartTurn(sessionId, confirmed.text, confirmed.kind);
 }

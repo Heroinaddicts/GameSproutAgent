@@ -106,8 +106,9 @@ def exercise(script, root, backend):
          events=[{"action":"create"},{"action":"accept"}],origin=origin))
     save(private/"identity.json",{"projectId":"demo","number":1,"actorId":actor,"workspaceId":"snapshot"})
 
+    receipt_turn = job["resumedFrom"]
     def receipt(key, name, tm, output, status="completed", legacy=False, **overrides):
-        call = {"session":actor,"thread":thread,"turn":"old","ticketNumber":1,"ticketRevision":2,
+        call = {"session":actor,"thread":thread,"turn":receipt_turn,"ticketNumber":1,"ticketRevision":2,
                 "id":key,"name":name,"args":{"path":"src/score.cpp"},"status":status,
                 "startedMs":tm,"cwd":str(private/"workspace"),"workspaceId":"snapshot","importsVersion":digest(b""),
                 "output":json.dumps(output),**overrides}
@@ -136,17 +137,23 @@ def exercise(script, root, backend):
            {"type":"function_call_output","call_id":"old-tool","output":"OLD-ORDER-SENTINEL"}]
     req = {"input":[*old,*hist],"tools":[{"type":"function","name":"collaboration_inbox"}],
            "client_metadata":{"x-codex-turn-metadata":json.dumps({"turn_id":"resume"})}}
-    def sent(ep):
+    def sent(ep, expected_output=None):
         code, response = request(ep,req,thread)
         assert code == 200, response
+        if expected_output is not None:
+            assert response["output"] == expected_output and not response.get("end_turn"), response
         inputs = backend.forwarded[-1]["input"]
         frame = next((item for item in inputs if item.get("role") == "user"
                       and isinstance(item.get("content"),list)
                       and item["content"][0].get("text","").startswith("<agent_runtime_context>")), None)
         return (read_facts(frame).get("work_state") if frame else None), inputs
+    checkpoint_tool = {"type":"function","name":"ticket_checkpoint","parameters":{
+        "type":"object","additionalProperties":False,"required":["next","reason"],"properties":{
+            "next":{"type":"string","enum":["inspect","change","verify","report"]},
+            "reason":{"type":"string","minLength":1,"maxLength":500},"public_note":{"type":"string","maxLength":240}}}}
     with relay_process(script,root,backend) as ep:
         opening = {**req,"input":[hist[0]],"tools":[{"type":"namespace","name":"mcp__gamesprout_project",
-                                "tools":[{"type":"function","name":"collaboration_inbox"}]}]}
+                                "tools":[{"type":"function","name":"collaboration_inbox"},checkpoint_tool]}]}
         before = len(backend.forwarded)
         initial = host_lookup(ep,opening,thread,False)
         assert host_lookup(ep,opening,thread,True) == initial
@@ -212,28 +219,37 @@ def exercise(script, root, backend):
         receipt("shell","run_isolated_command",10,{"stdout":"it passed"})
         state = sent(ep)[0]
         assert not state["last_build"]["current"] and not state["edits"][0]["current"]
-        # Different page sizes over identical versioned text must cause a real change to the outgoing tool list.
+        # These requests and checkpoint decisions are made by the running worker after recovery.
+        receipt_turn = job["turn"]
+        # Directory queries that return the same records still trigger the no-progress checkpoint.
+        # RecoveredReadTests exercises the separate, range-specific rules for source reads.
         previous_tools = req["tools"]
-        specs = [{"type":"function","name":name} for name in ("ticket_read_file","ticket_read_draft","ticket_apply_patch","collaboration_request")]
-        specs.append({"type":"function","name":"ticket_checkpoint","parameters":{"type":"object","properties":{
-            "next":{"type":"string","enum":["inspect","change","verify","report"]}, "reason":{"type":"string"}}}})
+        specs = [{"type":"function","name":name} for name in ("ticket_read_file","ticket_read_draft","ticket_list_directory","ticket_apply_patch","ticket_get_changes","collaboration_request")]
+        specs.append(checkpoint_tool)
         req["tools"] = [{"type":"namespace","name":"mcp__gamesprout_project","tools":specs}]
-        def page(i, lo, hi, version="version1"):
+        def page(i, lo, hi, version="version1", path="src/ledger"):
             receipt(str(i), "ticket_read_file", i, {"ok":True,"version":version,
                 "lines":[{"number":n, "text":f"row {n}"} for n in range(lo,hi+1)]},
-                args={"path":"src/ledger","start_line":lo,"line_count":hi-lo+1})
+                args={"path":path,"start_line":lo,"line_count":hi-lo+1})
+        def directory(i, path, offset, entry="inventory.txt"):
+            receipt(str(i), "ticket_list_directory", i, {"ok": True, "entries": [entry]},
+                    args={"path": path, "offset": offset})
         def respond(name=None, args=None):
             backend.output = [{"type":"function_call","namespace":"mcp__gamesprout_project","name":name,
                                "call_id":"reply","arguments":json.dumps(args or {})}] if name else []
+        ledger, rules = "src/ledger", "src/score_rules"
         for i in range(11,23):
-            page(i, i*10, i*10+9)
+            directory(i, ledger if i < 17 else rules, i)
         state,_ = sent(ep)
         assert "lookup_control" not in state["activity"]
-        assert "ticket_checkpoint" not in str(backend.forwarded[-1]["tools"])
-        for i,lo,hi in [(23,112,121),(24,118,135),(25,205,216)]:
-            page(i,lo,hi)
-        def checkpoint(i, action):
-            args = {"next":action,"reason":"Inspect a dependency boundary"}
+        ordinary = backend.forwarded[-1]
+        names = {f["name"] for f in ordinary["tools"][0]["tools"]}
+        assert names == {f["name"] for f in specs}, names
+        assert ordinary.get("tool_choice","auto") == "auto"
+        for i,path,offset in [(23,ledger,11),(24,ledger,12),(25,rules,20)]:
+            directory(i,path,offset)
+        def checkpoint(i, action, reason="Inspect a dependency boundary"):
+            args = {"next":action,"reason":reason}
             respond("ticket_checkpoint",args)
             state,_ = sent(ep)
             forwarded = backend.forwarded[-1]
@@ -242,17 +258,52 @@ def exercise(script, root, backend):
             receipt(str(i),"ticket_checkpoint",i,{"ok":True,**args},args=args)
             respond()
             return state["activity"]["lookup_control"]
-        for i in (26,28):
+        for i,path,offset in [(26,ledger,12),(28,rules,20)]:
             assert checkpoint(i,"inspect")["allow_inspection"]
             assert sent(ep)[0]["activity"]["lookup_control"]["decision"]["next"] == "inspect"
-            assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"ticket_read_file","ticket_read_draft","ticket_checkpoint"}
-            page(i+1,120,130)
+            assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"ticket_read_file","ticket_read_draft","ticket_list_directory","ticket_checkpoint"}
+            directory(i+1,path,offset)
+        def rejected_checkpoint(*diagnostics):
+            attempts = len(backend.forwarded)
+            status, body = request(ep,req,thread)
+            assert status == 400, (status,body)
+            assert len(backend.forwarded) == attempts + 1
+            message = body["error"]["message"]
+            assert "checkpoint" in message and all(part in message for part in diagnostics), message
         respond("ticket_checkpoint", {"next":"inspect","reason":"Same already observed page"})
-        assert request(ep,req,thread)[0] == 422
-        assert not checkpoint(30,"report")["allow_inspection"]
-        assert sent(ep)[0]["activity"]["lookup_control"]["decision"]["next"] == "report"
+        rejected_checkpoint("next","inspect","change","verify","report")
+        verify_reason = "Check the current changes before reporting the score."
+        respond("ticket_checkpoint", {"next":"verify","reason":verify_reason})
+        before_report, _ = sent(ep)
+        gate = before_report["activity"]["lookup_control"]
+        assert (gate["stage"],gate["recent"],gate["covered"],gate["allow_inspection"]) == ("checkpoint",1,1,False), gate
+        receipt("sibling-patch","ticket_apply_patch",30,{"ok":True,"status":"modified","version":"sibling"},
+                ticketNumber=2)
+        assert checkpoint(30,"verify",verify_reason) == gate
+        respond("ticket_get_changes", {})
+        verifying, _ = sent(ep, expected_output=backend.output)
+        assert verifying["activity"]["lookup_control"]["decision"]["next"] == "verify"
+        receipt("30-diff","ticket_get_changes",30,{"ok":True,"changes":[],"total":0,"next_offset":-1},args={})
+        reason = "Evidence incomplete: the two directory listings do not establish the expected score."
+        report_args = {"next":"report","reason":reason}
+        respond("ticket_checkpoint",report_args)
+        ordinary, _ = sent(ep, expected_output=backend.output)
+        assert ordinary["activity"]["lookup_control"] == {"stage":"execute","allow_inspection":False}
+        receipt("30-report","ticket_checkpoint",30,{"ok":True,**report_args},args=report_args)
+        message = {"type":"message","role":"assistant","content":[{"type":"output_text","text":reason}]}
+        backend.output = [message]
+        reported, _ = sent(ep, expected_output=[message])
+        decision = reported["activity"]["lookup_control"]["decision"]
+        assert (decision["next"],decision["reason"]) == ("report",reason)
+        assert reported["edits"] == before_report["edits"] and "delivery" not in reported
+        ticket = reported["ticket"]
+        assert (ticket["number"],ticket["revision"],ticket["latest_revision"],ticket["phase"]) == (1,2,2,"running")
+        order = json.loads(fixture_path(root/"collaborations/1.json").read_bytes())
+        assert [e["action"] for e in order["events"]] == ["create","accept"]
         assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"collaboration_request","ticket_checkpoint"}
-        page(31,120,130,"version2")
+        print("PASS: repeated directory queries, sibling receipt ignored, incomplete report returned; ticket 1 revision 2 remains running")
+        respond()
+        directory(31,ledger,12,"new-inventory.txt")
         assert "lookup_control" not in sent(ep)[0]["activity"]
         # Repeating a shell request with identical output and a trusted unchanged checkout is observable too.
         shell_args = {"command":"read the selected record"}
@@ -271,7 +322,7 @@ def exercise(script, root, backend):
         green(42,"candidate-B")
         respond("ticket_checkpoint",{"next":"report","reason":"Candidate built"})
         backend.output += [{**backend.output[0],"call_id":"conflicting-choice"}]
-        assert request(ep,req,thread)[0] == 422
+        rejected_checkpoint("只能选择一个后续动作")
         handoff = checkpoint(43,"report")
         assert handoff["trigger"] == "handoff" and handoff["waiting_for_slot"] == [2] and handoff["build_call_id"] == "42"
         assert sent(ep)[0]["activity"]["lookup_control"]["decision"]["next"] == "report"
@@ -342,6 +393,12 @@ def exercise(script, root, backend):
     page("price-a",20,1,4)
     page("price-a2",21,1,4)
     page("price-b",22,6,6)
+    # The missing line exists at the same path and SHA, but these receipts belong to another ticket or workspace.
+    for key, scope in (("other-ticket", {"ticketNumber": 2}), ("other-workspace", {"workspaceId": "other"}),
+                       ("other-root", {"cwd": str(root / "other-workspace")})):
+        receipt(key, "ticket_read_file", 22, {"ok": True, "path": "src/pricing.cpp", "version": sha,
+                "lines": [{"number": 5, "text": lines[4], "truncated": False}]},
+                args={"path": "src/pricing.cpp", "start_line": 5, "line_count": 1}, **scope)
     paths = ["fixtures/" + str(i) + "/" + "long-name-" * 13 + ".txt" for i in range(100)]
     record("find","ticket_find_files",23,{"path":"fixtures","pattern":"*.txt"},
            {"ok":True,"path":"fixtures","matches":paths,"truncated":False})
@@ -361,7 +418,7 @@ def exercise(script, root, backend):
         brief = json.loads(results["find"][-1]["text"])
         assert brief["record_count"] == len(paths) and brief["matches"] == paths[:len(brief["matches"])]
         assert 0 < len(brief["matches"]) < len(paths)
-        assert "deliberately unobserved" not in str(inputs)
+        assert lines[4] not in json.dumps(inputs), "Another ticket or workspace supplied the missing source line"
         req["input"] = [{"type":"compaction","encrypted_content":"opaque"}]
         restored, _ = sent(ep)
         assert match in restored["reads"]
@@ -478,6 +535,49 @@ def exercise(script, root, backend):
         assert sum(e["end_line"]-e["start_line"]+1 for e in excerpts)<=48
         assert backend.counted[-1]["input"]==inputs and "wide pages" not in str(inputs)
 
+        # Qt marks an overlong line in each receipt. A second copy still cannot supply its missing tail.
+        path = "src/truncated.cpp"
+        tail = "SYNTHETIC-UNOBSERVED-TAIL"
+        text = "x" * 600 + tail
+        data = ("  first\n" + text + "\n\tlast\nunread\n").encode()
+        fixture_path(private / "workspace" / path).write_bytes(data)
+        args = {"path": path, "start_line": 1, "line_count": 3}
+        body = {"ok": True, "path": path, "version": digest(data), "next_line": 4, "lines": [
+            {"number": 1, "text": "  first", "truncated": False},
+            {"number": 2, "text": text[:600] + "…", "truncated": True},
+            {"number": 3, "text": "\tlast", "truncated": False}]}
+        for i in (30, 31):
+            receipt(f"long-line-{i}", "ticket_read_file", i, body, args=args)
+        pinned, inputs = sent(ep)
+        long_source = next(r for r in pinned["reads"] if r["path"] == path)
+        assert long_source["observed_ranges"] == [[1, 3]] and long_source["replayed_ranges"] == [[1, 1], [3, 3]], long_source
+        assert long_source["exact_excerpts"] == [{"start_line": 1, "end_line": 1, "text": "  first"},
+                                                 {"start_line": 3, "end_line": 3, "text": "\tlast"}], long_source
+        assert tail not in json.dumps(inputs)
+
+        # Retain native tool history while more files are read than the pinned summary can display.
+        # Replacing the oldest file must also invalidate the raw call/output pair in that history.
+        thread = "rotation-thread"
+        policy["agents"][actor].update(thread=thread, target=0)
+        save(policy_path, policy)
+        req["input"] = history = hist[:3]
+        req["tools"] = original_tools
+        for i in range(10):
+            path = f"src/source-{i}.txt"
+            text = f"synthetic source {i} before replacement"
+            data = (text + "\n").encode()
+            fixture_path(private / "workspace" / path).write_bytes(data)
+            record(f"source-{i}", "ticket_read_file", i+1, {"path": path, "start_line": 1, "line_count": 1},
+                   {"ok": True, "path": path, "version": digest(data), "next_line": 0,
+                    "lines": [{"number": 1, "text": text, "truncated": False}]})
+        _, inputs = sent(ep)
+        original = "synthetic source 0 before replacement"
+        assert original in json.dumps(inputs)
+        fixture_path(private / "workspace/src/source-0.txt").write_bytes(b"changed outside the active turn\n")
+        refreshed, inputs = sent(ep)
+        assert all(r["path"] != "src/source-0.txt" for r in refreshed["reads"])
+        assert original not in json.dumps(inputs), "A superseded native tool output survived file rotation"
+
     req["tools"] = original_tools
     thread = original_thread
     policy["agents"][actor].update(thread=thread, target=0)
@@ -506,10 +606,18 @@ def exercise(script, root, backend):
              "events":[{"action":"create"},{"action":"accept"},old]})
         receipt_item = {"type":"function_call_output","name":"gamesprout_collaboration_event",
                         "output":json.dumps({**other,"delivery_version":1})}
-        lookup = {**req,"input":[receipt_item]}
+        lookup = {**req,"input":[receipt_item],"tools":[{"type":"function","name":"collaboration_inbox"},checkpoint_tool]}
         review_call = host_lookup(ep,lookup,thread,True)
         assert json.loads(review_call["arguments"])=={"number":2,"delivery_version":1}
         assert review_call["call_id"] != initial["call_id"]
+        reviewing = {**lookup,"input":[receipt_item,review_call,{"type":"function_call_output",
+                     "call_id":review_call["call_id"],"output":"Review delivery version 1"}]}
+        assert request(ep,reviewing,thread)[0] == 200
+        assert "ticket_checkpoint" not in {f["name"] for f in backend.forwarded[-1]["tools"]}
+        backend.output = [{"type":"function_call","name":"ticket_checkpoint","call_id":"review-step",
+                           "arguments":json.dumps({"next":"report","reason":"Review must stay read-only."})}]
+        assert request(ep,reviewing,thread)[0] == 400
+        backend.output = []
         receipt_item["output"] = json.dumps({**other,"delivery_version":2})
         assert request(ep,lookup,thread)[0]==400
 
@@ -540,27 +648,71 @@ def exercise(script, root, backend):
             key, turn = "final-"+action, "closing-"+action
             op = "mcp:" + digest(json.dumps([actor,thread,turn,key],separators=(",",":")).encode())
             events = [{"action":"create"},{"action":"accept"}] + ([old] if review else [])
-            events.append({"action":action,"actor":actor,"operation":op})
+            history = [{"type":"function_call_output","name":"gamesprout_collaboration_event","output":json.dumps(env)},
+                {"type":"function_call","name":"collaboration_inbox","arguments":json.dumps({"number":number}),"call_id":"in"},
+                {"type":"function_call_output","output":"inbox","call_id":"in"}]
+            call = {"type":"function_call","name":"collaboration_request","arguments":json.dumps({"action":action}),"call_id":key}
+            req["client_metadata"]["x-codex-turn-metadata"] = json.dumps({"turn_id":turn})
+            if not review:
+                # Supply a local file and the durable receipt format consumed by the relay.
+                path, line = "src/pricing.cpp", 53
+                data = fixture_path(private/"workspace"/path).read_bytes()
+                evidence = data.decode().splitlines()[line-1]
+                active = {**env,"title":"Inventory the score source","acceptance":"Report the declaration on line 53","events":events}
+                order_file = root/f"collaborations/{number}.json"
+                save(order_file,active)
+                save(root/"collaboration-dispatch.json",{"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
+                receipt("inventory-source","ticket_read_file",64,{"ok":True,"path":path,"version":digest(data),
+                        "lines":[{"number":line,"text":evidence,"truncated":False}]},turn=turn,importsVersion=generation,
+                        args={"path":path,"start_line":line,"line_count":1})
+                req["input"] = history
+                req["tools"] = [{"type":"namespace","name":"mcp__gamesprout_project","tools":specs}]
+                args = {"next":"report","reason":"The requested declaration is present in the observed source."}
+                choice = {"type":"function_call","name":"ticket_checkpoint","namespace":"mcp__gamesprout_project",
+                          "call_id":"inventory-step","arguments":json.dumps(args)}
+                backend.output = [choice]
+                ordinary, _ = sent(ep, expected_output=[choice])
+                assert "lookup_control" not in ordinary["activity"]
+                assert any(read["path"] == path and read["version"] == digest(data) and
+                           any(excerpt["text"] == evidence for excerpt in read["exact_excerpts"])
+                           for read in ordinary["reads"]), ordinary["reads"]
+                confirmation = {"ok":True,**args}
+                history.extend([choice,{"type":"function_call_output","call_id":choice["call_id"],"output":json.dumps(confirmation)}])
+                receipt("other-order-step","ticket_checkpoint",65,confirmation,turn=turn,args=args,ticketNumber=2)
+                backend.output = []
+                assert "lookup_control" not in sent(ep)[0]["activity"]
+                receipt("failed-inventory-step","ticket_checkpoint",65,confirmation,turn=turn,args=args,status="failed")
+                assert "lookup_control" not in sent(ep)[0]["activity"]
+                receipt(choice["call_id"],"ticket_checkpoint",66,confirmation,turn=turn,args=args)
+                note = f"{path}:{line} declares {evidence.strip()}"
+                call.update(namespace="mcp__gamesprout_project",arguments=json.dumps({
+                    "action":"deliver","number":number,"revision":rev,"note":note}))
+                backend.output = [call]
+                reporting, _ = sent(ep, expected_output=[call])
+                control = reporting["activity"]["lookup_control"]
+                assert control["stage"] == "act" and control["decision"] == {**args,"call_id":choice["call_id"]}
+                assert reporting["ticket"]["phase"] == "running" and "delivery" not in reporting
+                assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"collaboration_request","ticket_checkpoint"}
+                assert json.loads(fixture_path(order_file).read_bytes()) == active
+            # Seed the collaboration event as a separate executor acknowledgement.
+            events.append({"action":action,"actor":actor,"operation":op,**({"note":note} if not review else {})})
             save(root/f"collaborations/{number}.json", {**env,"events":events})
             save(root/"collaboration-dispatch.json", {"jobs":[], "turns":[{"owner":actor,"turn":turn,
                  "number":number,"revision":rev,"kind":env["kind"],"eventId":env["event_id"]}]})
-            req["client_metadata"]["x-codex-turn-metadata"] = json.dumps({"turn_id":turn})
-            receipt = {"number":number,"revision":rev+1,"delivery_version":1,"requester":env["requester"],
+            ack = {"number":number,"revision":rev+1,"delivery_version":1,"requester":env["requester"],
                        "responder":env["responder"],"status":{"deliver":"delivered","sign":"signed","return":"returned"}[action]}
-            req["input"] = [{"type":"function_call_output","name":"gamesprout_collaboration_event","output":json.dumps(env)},
-                {"type":"function_call","name":"collaboration_inbox","arguments":json.dumps({"number":number}),"call_id":"in"},
-                {"type":"function_call_output","output":"inbox","call_id":"in"},
-                {"type":"function_call","name":"collaboration_request","arguments":json.dumps({"action":action}),"call_id":key},
+            req["input"] = [*history,call,
                 {"type":"function_call_output","output":[{"type":"input_text","text":"Wall time: 0.2 seconds\nOutput:"},
-                                                         {"type":"input_text","text":json.dumps(receipt)}],"call_id":key}]
+                                                         {"type":"input_text","text":json.dumps(ack)}],"call_id":key}]
             req["tools"] = [{"type":"function","name":n} for n in ("collaboration_inbox","collaboration_request","ticket_build")]
+            req["tools"].append(checkpoint_tool)
             before = len(backend.forwarded)
             backend.output = [{"type":"function_call","name":"ticket_build","call_id":"forbidden","arguments":"{}"}]
             response_id = host_lookup(ep,req,thread,False,terminal=True)
             assert host_lookup(ep,req,thread,True,terminal=True)==response_id and len(backend.forwarded)==before
             backend.output = []
             current_output = req["input"][-1]["output"]
-            for invalid in ("tool failed",json.dumps({**receipt,"revision":rev}),json.dumps({**receipt,"status":"error"})):
+            for invalid in ("tool failed",json.dumps({**ack,"revision":rev}),json.dumps({**ack,"status":"error"})):
                 req["input"][-1]["output"]=invalid
                 assert request(ep,req,thread)[0] == 400
             req["input"][-1]["output"]=current_output
@@ -577,6 +729,7 @@ def exercise(script, root, backend):
                 save(root/"collaboration-dispatch.json",{"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
                 req["input"][-2]["call_id"]=req["input"][-1]["call_id"]=key
                 assert request(ep,req,thread)[0]==200 and len(backend.forwarded)==before+1
+                print("PASS: voluntary report used the matching local checkpoint receipt; delivery note and terminal receipt verified")
 
 
 if __name__ == "__main__":

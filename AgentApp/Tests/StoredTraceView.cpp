@@ -64,6 +64,15 @@ class StoredTraceView final : public AgentApp::IAgentView {
         auto* orders=widget<QDockWidget>("CollaborationUI");
         check(picker->currentData()==ref.parentTurnId && !orders->isVisible(),"initial selection mixed");
         auto end=browser->toPlainText();
+        const int reference = qEnvironmentVariableIntValue("REPLAY_REFERENCE");
+        if (reference) {
+            check(events.first().ticket == number && events.at(1).ticket == reference, "Missing assignment or inbox reference");
+            slider->setValue(2);
+            check(details->toPlainText().contains("#"+QString::number(number)) &&
+                  !details->toPlainText().contains("#"+QString::number(reference)),
+                  "Reading another ticket changed the task owner in the inspector");
+            slider->setValue(slider->maximum());
+        }
         check(end.contains(QStringLiteral("修正后交付成功")) && end.contains(QStringLiteral("已签收")) &&
             details->toPlainText().contains(QStringLiteral("修正后交付成功")), "missing success, later sign or detail");
         slider->setValue(failed);

@@ -26,3 +26,8 @@ public:
     virtual ~IProjectCreation() = default;
     virtual void CreateProject() = 0;
 };
+class IModelSettingsPage {
+public:
+    virtual ~IModelSettingsPage() = default;
+    virtual void OpenModelSettings() = 0;
+};

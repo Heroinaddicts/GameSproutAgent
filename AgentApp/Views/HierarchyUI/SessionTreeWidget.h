@@ -33,6 +33,14 @@ protected:
         }
         return QTreeWidget::viewportEvent(event);
     }
+    void mousePressEvent(QMouseEvent* e) override {
+        auto* row = itemAt(e->position().toPoint());
+        if (e->button() == Qt::RightButton && row && !row->parent()) {
+            e->accept();
+            return;
+        }
+        QTreeWidget::mousePressEvent(e);
+    }
     void mouseReleaseEvent(QMouseEvent* e) override {
         auto* item = ticketAt(e->position().toPoint());
         if (e->button() == Qt::LeftButton && item) {

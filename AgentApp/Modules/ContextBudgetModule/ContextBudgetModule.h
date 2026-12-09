@@ -5,6 +5,7 @@
 #include <QProcess>
 
 class IProjectModule;
+class IModelSettings;
 class ContextBudgetModule final : public IContextBudgetModule {
     bool Initialize(AgentApp::AgentModuleApi*) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
@@ -12,7 +13,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void EnsureEndpoint(Ready ready) override;
     void SetDisconnectHandler(std::function<void(const QString&)> fn) override { disconnected_ = std::move(fn); }
     bool Bind(const QString&, AgentContextRole, const QString&, QString&, const QString& reviewerModel,
-              const QString& projectId, const QJsonObject& pinnedContext) override;
+              const QString& projectId, const QJsonObject& pinnedContext, const QString& modelProfileId) override;
     ContextBudgetSnapshot Snapshot(const QString&, AgentContextRole) const override;
     bool SetTarget(const QString&, int, QString&, AgentContextRole) override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
@@ -22,6 +23,26 @@ class ContextBudgetModule final : public IContextBudgetModule {
     bool Save(QString& error) const;
     void Notify(const QString&);
     void CompleteStartup(const QString& error);
+    void ConfigureRelay();
+    enum class Provider { Remote, Strata, Basalt };
+    struct Route {
+        Provider provider = Provider::Remote;
+        int window = 0;
+        int capacity = 0;
+        QJsonObject config;
+    };
+    static Route MakeRoute(const QString& baseUrl, int window);
+    static int InitialCapacity(const Route& route);
+    const Route& BoundRoute(const QJsonObject& row) const;
+    static int DefaultTarget(AgentContextRole role, const Route& route);
+    void ApplyDefaultTarget(QJsonObject& row, AgentContextRole role) const;
+    bool SelectRoute(QJsonObject& row, const QString& profileId, QString& error, const QString& parentToken = {});
+    void InvalidatePersistedRoutes();
+    bool PublishRoutes(QString& error);
+    void PruneRoutes();
+    const IModelSettings* settings_ = nullptr;
+    Route defaultRoute_;
+    QHash<QString,Route> routes_;
     IProjectModule* projects_ = nullptr;
     QJsonObject agents_;
     QJsonObject projectSessions_;
@@ -31,9 +52,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
     std::function<void(const QString&)> disconnected_;
     QProcess process_;
     quint64 nextId_ = 0;
-    int DefaultTarget(AgentContextRole role) const;
-    bool localProvider_ = false;
-    int capacity_ = 131072;
-    QString directory_, policy_, endpoint_, diagnostics_;
+    QString directory_, policy_, endpoint_, diagnostics_, startupError_;
+    QByteArray relayStartup_;
     QByteArray buffer_;
 };

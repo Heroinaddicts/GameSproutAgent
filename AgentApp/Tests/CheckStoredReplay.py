@@ -51,14 +51,18 @@ def example():
         rows.append(dict(timestamp=stamp, type=kind, payload=payload))
     emit("session_meta", id=thread)
     emit("event_msg", type="task_started", turn_id=turn)
+    emit("response_item", type="function_call_output", name="gamesprout_collaboration_event",
+         internal_chat_message_metadata_passthrough={"turn_id": turn},
+         output=json.dumps(dict(number=args.ticket, kind="execute", responder=sid, revision=2)))
     for number, name, action, failed in [(1,"collaboration_inbox","",False),(2,"collaboration_request","deliver",True),
                                          (3,"collaboration_request","deliver",False)]:
         cid = str(number)
+        target = args.ticket + 1 if name == "collaboration_inbox" else args.ticket
         emit("response_item", type="function_call", call_id=cid, name=name,
-             arguments=json.dumps(dict(number=args.ticket, action=action)))
+             arguments=json.dumps(dict(number=target, action=action)))
         emit("event_msg", type="item_completed", turn_id=turn, item=dict(type="McpToolCall", id=cid,
              status="failed" if failed else "completed",result=dict(isError=failed)))
-        output = "invalid field" if failed else json.dumps(dict(number=args.ticket, status="delivered", delivery_version=1))
+        output = "invalid field" if failed else json.dumps(dict(number=target, status="delivered", delivery_version=1))
         emit("response_item", type="function_call_output", call_id=cid, output=output)
     emit("response_item", type="message", role="assistant", content=[dict(type="output_text",text="交付完成")])
     emit("event_msg", type="task_complete", turn_id=turn)
@@ -89,7 +93,8 @@ shutil.copytree(args.agent.parent/"Logic",plugins,ignore=shutil.ignore_patterns(
 shutil.copy2(args.adapter,plugins/"Module")
 shutil.copy2(args.driver,plugins/"View")
 env=dict(os.environ,AGENTAPP_DATA_DIR=str(profile),REPLAY_PROJECT=project,REPLAY_SESSION=sid,REPLAY_THREAD=thread,
-         REPLAY_TURN=turn,REPLAY_TICKET=str(args.ticket),REPLAY_EVIDENCE=str(run))
+         REPLAY_TURN=turn,REPLAY_TICKET=str(args.ticket),REPLAY_EVIDENCE=str(run),
+         REPLAY_REFERENCE="" if args.source else str(args.ticket+1))
 print(run,flush=True)
 for attempt in range(2):
     result=subprocess.run([str(args.agent),"--plugin-dir="+str(plugins.parent)],env=env,capture_output=True,timeout=65)

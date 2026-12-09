@@ -14,4 +14,5 @@ public:
     virtual void DisconnectActive(const QString& session) = 0;
     virtual void AddAssistantReply(const QString& session, const QString& text) = 0;
     virtual void RecordDispatchAttempt(const QString& session, const QString& peer) = 0;
+    virtual void FailTurn(const QString& session, const QString& error) = 0;
 };

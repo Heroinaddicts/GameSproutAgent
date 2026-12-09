@@ -86,12 +86,14 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
             for (qsizetype i=0; i<replies.size(); ++i)
                 event.history.append({id+"/reply-"+QString::number(i),"assistant",replies[i].toString()});
             const auto answer = turn["answer"].toString();
-            if (!answer.isEmpty()) event.history.append({id + "/output", "assistant", answer});
+            event.lastTurnError = turn["error"].toString();
+            if (!answer.isEmpty() && event.lastTurnError.isEmpty()) event.history.append({id + "/output", "assistant", answer});
             event.lastTurnId = id;
             event.lastTurnStatus = turn["status"].toString(answer.isEmpty() ? "inProgress" : "completed");
             if (!answer.isEmpty()) {
                 CodexChatEvent terminal{CodexChatEvent::RestoredTurnResult, session, event.threadId, id};
                 terminal.lastTurnStatus = event.lastTurnStatus;
+                terminal.lastTurnError = event.lastTurnError;
                 listener_(terminal);
             }
             event.turnId = answer.isEmpty() ? id : QString{};
@@ -142,6 +144,9 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
     void ConfirmInterrupted(const QString& session) override {
         Finish(session, "Fixture reported interruption", "interrupted");
     }
+    void FailTurn(const QString& session, const QString& error) override {
+        Finish(session, error, "failed");
+    }
     void Finish(const QString& session, const QString& summary, const QString& status) {
         auto turns = Turns(session);
         if (turns.isEmpty() || turns.last().toObject().contains("answer") || summary.isEmpty())
@@ -149,9 +154,17 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
         auto turn = turns.last().toObject();
         turn["answer"] = summary;
         turn["status"] = status;
+        if (status == "failed") turn["error"] = summary;
         turns.replace(turns.size() - 1, turn);
         Save(session, turns);
         const auto id = turn["id"].toString(), thread = "thread-" + session;
+        if (status == "failed") {
+            CodexChatEvent failure{CodexChatEvent::Failure, session, thread, id};
+            failure.lastTurnStatus = status;
+            failure.text = summary;
+            listener_(failure);
+            return;
+        }
         listener_({CodexChatEvent::AssistantMessage, session, thread, id, id + "/output", summary});
         listener_({CodexChatEvent::TurnFinished, session, thread, id, {}, status});
     }

@@ -9,13 +9,15 @@ class QLabel;
 #include "ui_ProjectUI.h"
 
 class IProjectModule;
+class IModelSettings;
 class IProjectExecutionModule;
 class QDockWidget;
 
-class ProjectUI final : public IProjectUI, public IProjectCreation, public IExecutionBar {
+class ProjectUI final : public IProjectUI, public IProjectCreation, public IExecutionBar, public IModelSettingsPage {
 public:
     void Show() override;
     void CreateProject() override;
+    void OpenModelSettings() override;
     QWidget* ExecutionControl(QWidget* parent) override;
     void Hide() override;
 
@@ -30,8 +32,10 @@ private:
 
     Ui::ProjectUIPanel ui_;
     IProjectModule* projects_ = nullptr;
+    IModelSettings* models_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;
     QPointer<QDialog> setupDialog_;
+    QPointer<QDialog> modelDialog_;
     QComboBox* mode_ = nullptr;
     QLabel* counts_ = nullptr;
     QWidget* panel_ = nullptr;

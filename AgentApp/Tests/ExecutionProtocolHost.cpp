@@ -2,7 +2,12 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <string>
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
+    if (_wgetenv(L"AGENT_SESSION_ROUTE_PHASE")) {
+        for (int i = 1; i < argc; ++i)
+            if (std::wstring(argv[i]).find(L"model_providers.gamesprout=") == 0)
+                _wputenv_s(L"AGENT_PROTOCOL_PROVIDER", argv[i]);
+    }
     const auto* python = _wgetenv(L"AGENT_PROTOCOL_PYTHON");
     const auto* script = _wgetenv(L"AGENT_PROTOCOL_SCRIPT");
     if (!python || !script) return 1;
@@ -25,7 +30,13 @@ int wmain() {
 }
 #else
 #include <unistd.h>
-int main() {
+#include <string>
+int main(int argc, char** argv) {
+    if (std::getenv("AGENT_SESSION_ROUTE_PHASE")) {
+        for (int i = 1; i < argc; ++i)
+            if (std::string(argv[i]).find("model_providers.gamesprout=") == 0)
+                setenv("AGENT_PROTOCOL_PROVIDER", argv[i], 1);
+    }
     const auto* python = std::getenv("AGENT_PROTOCOL_PYTHON");
     const auto* script = std::getenv("AGENT_PROTOCOL_SCRIPT");
     if (python && script) execl(python, python, "-B", "-u", script, static_cast<const char*>(nullptr));

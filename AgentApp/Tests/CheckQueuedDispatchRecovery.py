@@ -11,6 +11,9 @@ import time
 import uuid
 
 
+CWD_CASES = ("wrong-cwd", "empty-cwd", "missing-cwd")
+
+
 def read(path, fallback=None):
     return json.loads(path.read_bytes()) if path.exists() else fallback
 
@@ -21,7 +24,9 @@ def write(path, data):
 
 def server(root):
     label = os.environ["AGENT_QUEUE_FIXTURE_PASS"]
+    disconnect = label in ("disconnect-receipt", "disconnect-unconfirmed")
     actors = {}
+    effective = {}
     output_lock = threading.Lock()
 
     def send(message):
@@ -68,9 +73,19 @@ def server(root):
                 turn["status"] = "interrupted"
             box = {"workspace-write": "workspaceWrite", "read-only": "readOnly",
                    "danger-full-access": "dangerFullAccess"}[params["sandbox"]]
+            sandbox = {"type": box}
+            if box != "dangerFullAccess":
+                sandbox["networkAccess"] = False
+            if box == "workspaceWrite":
+                sandbox["writableRoots"] = params["runtimeWorkspaceRoots"][1:]
             result = {"thread": {"id": thread, "turns": [turn] if turn else [], "path": str(root / (thread + ".jsonl"))},
-                      "approvalPolicy": params["approvalPolicy"], "approvalsReviewer": params["approvalsReviewer"],
-                      "sandbox": {"type": box, "networkAccess": False, "writableRoots": params["runtimeWorkspaceRoots"][1:]}}
+                      "cwd": params["cwd"], "approvalPolicy": params["approvalPolicy"],
+                      "approvalsReviewer": params["approvalsReviewer"], "sandbox": sandbox}
+            effective[thread] = (result["approvalPolicy"], result["approvalsReviewer"], sandbox, result["cwd"])
+            if label == "same-policy" and actor == "worker1":
+                assert effective[thread][:3] == ("never", "user", {"type": "readOnly", "networkAccess": False})
+                assert Path(result["cwd"]) == root / "project"
+                write(root / "resumed-settings.json", {key: result[key] for key in ("cwd", "sandbox", "approvalPolicy", "approvalsReviewer")})
         response = {"id": request["id"], "result": result}
         if label == "resume-active" and method == "thread/resume" and actor == "worker1":
             # A native thread with a large prior rollout can take longer to resume
@@ -80,11 +95,32 @@ def server(root):
                 barrier("thread/resume","worker1")
             threading.Timer(.75,finish_resume).start()
             continue
-        send(response)
+        if disconnect and method == "thread/resume" and actor == "worker1":
+            # The original server exited inside turn/start. Hold this new connection's
+            # reply until the driver has observed the desktop reconnect and killed it.
+            (root / f"{label}-reconnect-worker1").touch()
+            continue
+        if not (disconnect and method == "turn/start"):
+            send(response)
         if method == "thread/settings/update":
-            send({"method":"thread/settings/updated","params":{
-                "threadId":params["threadId"],"threadSettings":{
-                    key:params[key] for key in ("sandboxPolicy","approvalPolicy","approvalsReviewer")}}})
+            thread = params["threadId"]
+            trace(method, thread)
+            settings = {key: params[key] for key in ("approvalPolicy", "approvalsReviewer", "sandboxPolicy", "cwd")}
+            if label in CWD_CASES and actors[thread] == "worker1":
+                assert Path(settings["cwd"]) == root / "project", settings
+                if label == "missing-cwd":
+                    del settings["cwd"]
+                else:
+                    settings["cwd"] = "" if label == "empty-cwd" else root.as_posix()
+            policy = (settings["approvalPolicy"], settings["approvalsReviewer"], settings["sandboxPolicy"], settings.get("cwd"))
+            if policy == effective[thread]:
+                continue  # Native Codex acknowledges unchanged settings without a change event.
+            effective[thread] = policy
+            notification = {"method": "thread/settings/updated", "params": {"threadId": thread, "threadSettings": settings}}
+            send(notification)
+            if label in CWD_CASES:
+                case = label if actors[thread] == "worker1" else "valid-cwd"
+                write(root / (case + "-notification.json"), {"requestedCwd": params["cwd"], "notification": notification})
         elif method == "turn/start":
             thread = params["threadId"]
             trace(method, thread)
@@ -96,7 +132,11 @@ def server(root):
                            internal_chat_message_metadata_passthrough={"turn_id":turn["id"]})
             with (root / (thread + ".jsonl")).open("w",encoding="utf-8") as journal:
                 print(json.dumps({"type":"session_meta","payload":{"id":thread}}),file=journal)
-                print(json.dumps({"type":"response_item","payload":payload}),file=journal)
+                if label != "disconnect-unconfirmed":
+                    print(json.dumps({"type":"response_item","payload":payload}),file=journal)
+            if disconnect:
+                assert actors[thread] == "worker1" and json.loads(payload["output"])["number"] == 1
+                return  # Close the transport before the RPC reply or turn/started reaches AgentApp.
             send({"method": "turn/started", "params": {"threadId": thread, "turn": turn}})
         if method in ("thread/start", "thread/resume", "turn/start"):
             barrier(method, actors[thread])
@@ -161,6 +201,28 @@ def run(agent, host, root, label, *expected, continue_ticket=None):
     current = jobs(root)
     assert set(current) == {1, 2}, current
     return current
+
+
+def check_submitted_disconnect(agent, host, root):
+    for label in ("disconnect-receipt", "disconnect-unconfirmed"):
+        case = root / label
+        seed(case)
+        before = run(agent, host, case, label, "reconnect-worker1")
+        trace = events(case)
+        thread, = [t for method, t in trace if method == "turn/start"]
+        assert thread.startswith("worker1-") and ["thread/resume", thread] in trace, trace
+        job = before[1]
+        assert job["phase"] == "starting" and not job["awaitingAdmission"] and not job["turn"], job
+        shutil.copyfile(case / "profile/collaboration-dispatch.json", case / "before-restart-dispatch.json")
+        native_turn = read(case / (thread + ".json"))["id"]
+        receipt = label == "disconnect-receipt"
+        after = run(agent, host, case, "restart", "thread-resume-worker1", "turn-start-worker2")
+        restarted = events(case)[len(trace):]
+        assert ["thread/resume", thread] in restarted, restarted
+        second, = [t for method, t in restarted if method == "turn/start"]
+        assert second.startswith("worker2-") and after[2]["turn"] == "turn-" + second, after[2]
+        assert after[1]["phase"] == "blocked" and after[1]["turn"] == (native_turn if receipt else ""), after[1]
+        assert after[1]["eventId"] == job["eventId"] and not after[1]["resumedFrom"], after[1]
 
 
 def check_legacy_replacement(agent, host, seed_root, root, first):
@@ -237,8 +299,83 @@ def check_legacy_replacement(agent, host, seed_root, root, first):
     assert [t for m, t in events(root) if m == "turn/start"] == starts
 
 
+def check_wrong_cwd(agent, host, root, case="wrong-cwd"):
+    seed(root)
+    # The second worker can start only after the first gives up the project's serial slot.
+    state = run(agent, host, root, case, "turn-start-any")
+    trace = events(root)
+    first, = [thread for method, thread in trace if method == "thread/start" and thread.startswith("worker1-")]
+    assert ["thread/settings/update", first] in trace, trace
+    report = read(root / (case + "-notification.json"))
+    assert Path(report["requestedCwd"]) == root / "project" and report["notification"]["params"]["threadId"] == first, report
+    settings = report["notification"]["params"]["threadSettings"]
+    if case == "missing-cwd":
+        assert "cwd" not in settings, settings
+    else:
+        assert settings["cwd"] == ("" if case == "empty-cwd" else root.as_posix()), settings
+    assert state[1]["phase"] == "blocked" and not state[1]["turn"], state[1]
+    assert "未确认所选审批模式" in state[1]["detail"], state[1]
+    second, = [thread for method, thread in trace if method == "turn/start"]
+    assert second.startswith("worker2-") and state[2]["phase"] == "running" and state[2]["turn"] == "turn-" + second, state[2]
+    valid = read(root / "valid-cwd-notification.json")
+    params = valid["notification"]["params"]
+    assert params["threadId"] == second and Path(valid["requestedCwd"]) == Path(params["threadSettings"]["cwd"]) == root / "project", valid
+
+
+def check_approval_cwds(agent, host, scratch):
+    root = scratch / uuid.uuid4().hex[:12]
+    for case in CWD_CASES:
+        check_wrong_cwd(agent, host, root / case, case)
+        print(f"Verified {case} blocks ticket #1 and a matching cwd starts ticket #2 in {root / case}", flush=True)
+
+
+def check_same_policy(agent, host, same_policy):
+    seed(same_policy)
+    order_path = same_policy / "profile/collaborations/2.json"
+    second_order = read(order_path)
+    second_order["responder"] = second_order["events"][1]["actor"] = "worker1"
+    write(order_path, second_order)
+    thread = str(uuid.uuid4())
+    index_path = same_policy / "profile/sessions.json"
+    index = read(index_path)
+    next(s for s in index["sessions"] if s["id"]=="worker1")["threadId"] = thread
+    write(index_path, index)
+    write(same_policy / (thread+".json"),dict(id="stopped-turn",status="interrupted",items=[]))
+    stopped = dict(number=1, revision=2, kind="execute", owner="worker1", phase="blocked",
+                   title="Ticket 1", turn="stopped-turn", userStoppedTurn="stopped-turn")
+    pending = dict(number=2, revision=2, kind="execute", owner="worker1", phase="blocked",
+                   title="Ticket 2", turn="", awaitingAdmission=True)
+    write(same_policy / "profile/collaboration-dispatch.json", dict(version=1, jobs=[stopped,pending], turns=[]))
+    result = run(agent,host,same_policy,"same-policy","turn-start-worker1",continue_ticket=2)
+    assert result[1]["turn"] == result[1]["userStoppedTurn"] == "stopped-turn" and result[1]["phase"] == "blocked"
+    assert result[2]["phase"] == "running" and not result[2]["receiptOnly"]
+    trace = events(same_policy)
+    assert [t for method, t in trace if method == "turn/start"] == [thread], trace
+    assert all(method != "thread/settings/update" for method, _ in trace), trace
+    payload = json.loads((same_policy / (thread + ".jsonl")).read_text().splitlines()[1])["payload"]
+    envelope = json.loads(payload["output"])
+    assert (envelope["number"], envelope["revision"], envelope["kind"], envelope["responder"]) == (2, 2, "execute", "worker1"), envelope
+    assert envelope["event_id"] == result[2]["eventId"]
+    turn = read(same_policy / (thread + ".json"))["id"]
+    assert turn != "stopped-turn" and turn == result[2]["turn"] == payload["internal_chat_message_metadata_passthrough"]["turn_id"]
+
+
+def check_workspace_preflight(agent, host, root):
+    seed(root)
+    # An invalid identity for #1 must not consume a model turn or starve #2.
+    ticket = root / "profile/workspaces" / hashlib.sha256(b"p").hexdigest() / "tickets/1"
+    ticket.mkdir(parents=True)
+    write(ticket / "identity.json", {"projectRoot": "unrelated"})
+    state = run(agent, host, root, "bad-workspace", "turn-start-worker2")
+    assert state[1]["phase"] == "blocked" and state[1]["awaitingAdmission"] and not state[1]["turn"], state
+    assert "未请求模型" in state[1]["detail"], state
+    assert [t for m, t in events(root) if m == "turn/start"] == [state[2]["turn"].removeprefix("turn-")]
+
+
 def main(agent, host, scratch):
     root = scratch / uuid.uuid4().hex[:12]
+    check_workspace_preflight(agent, host, root / "bad-workspace")
+    check_same_policy(agent, host, root / "same-policy")
     original = root / "queued"
     seed(original)
     state = run(agent, host, original, "before", "turn-start-worker1", "thread-start-worker2")
@@ -255,6 +392,8 @@ def main(agent, host, scratch):
     write(budget_path, budget)
     first, = [thread for method, thread in events(original) if method == "turn/start"]
     assert first.startswith("worker1-")
+    initial = events(original)
+    assert initial.index(["thread/settings/update",first]) < initial.index(["turn/start",first])
 
     # The native turn in #1 was interrupted by closing the app. #2 only had a
     # provisional thread and never owned the serial slot. Resume #1 first.
@@ -315,6 +454,7 @@ def main(agent, host, scratch):
         assert state[1]["turn"] == ("" if case in ("forged","legacy-ambiguous") else "turn-" + first), (case,state[1])
         assert [t for m,t in events(copy) if m == "turn/start"] == [first]
 
+    check_submitted_disconnect(agent, host, root)
     check_legacy_replacement(agent, host, original, root / "old-blocked", first)
     state = run(agent, host, original, "recover", "thread-resume-worker1", "turn-start-worker2")
     assert state[1]["phase"] == "blocked" and state[2]["phase"] == "running", state
@@ -345,5 +485,7 @@ def main(agent, host, scratch):
 if __name__ == "__main__":
     if "AGENT_QUEUE_FIXTURE_SERVER" in os.environ:
         server(Path(os.environ["AGENT_QUEUE_FIXTURE_SERVER"]))
+    elif sys.argv[1:2] == ["--approval-cwd"]:
+        check_approval_cwds(*(Path(p).resolve() for p in sys.argv[2:]))
     else:
         main(*(Path(p).resolve() for p in sys.argv[1:]))

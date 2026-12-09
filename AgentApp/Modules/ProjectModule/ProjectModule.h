@@ -2,12 +2,14 @@
 
 #include "Header.h"
 #include "IProjectSetup.h"
+#include "IProjectRemoval.h"
+#include "IModelSettings.h"
 #include <QHash>
 #include <QSet>
 #include <QLockFile>
 #include <memory>
 
-class ProjectModule final : public IProjectModule, public IProjectSetup {
+class ProjectModule final : public IProjectModule, public IProjectSetup, public IModelSettings, public IProjectRemoval {
 private:
     bool Initialize(AgentApp::AgentModuleApi*) override;
     bool Launch(AgentApp::AgentModuleApi*) override { return true; }
@@ -18,6 +20,10 @@ private:
     QString DataDirectory() const override { return dataDirectory_; }
     bool OpenProject(const QString& path, QString& error) override;
     bool SelectProject(const QString& id, QString& error) override;
+    bool RemoveProject(const QString& id, QString& error) override;
+    bool IsRemoved(const QString& id) const override { return removedIds_.contains(id); }
+    QSet<QString> removedIds_;
+    AgentApp::AgentModuleApi* moduleApi_ = nullptr;
     quint64 Subscribe(std::function<void()> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
     ProjectCollaborationMode ExecutionMode() const override;
@@ -27,6 +33,24 @@ private:
     QHash<QString, QList<InitialChildSession>> initialChildren_;
     bool Save(QString& error) const;
     void Notify();
+
+    void LoadModelSettings();
+    AgentModelSettings ModelSettings() const override { return modelSettings_; }
+    AgentModelProfile ActiveModel() const override { return activeModel_; }
+    bool ModelEnvironmentOverride() const override { return modelEnvironmentOverride_; }
+    QString ModelSettingsLoadError() const override { return modelSettingsError_; }
+    bool SaveModelSettings(const AgentModelSettings& settings, QString& error) override;
+    bool ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const override;
+    quint64 SubscribeModelSettings(std::function<void()> listener) override;
+    void UnsubscribeModelSettings(quint64 token) override { modelListeners_.remove(token); }
+    QHash<quint64, std::function<void()>> modelListeners_;
+    AgentModelSettings modelSettings_;
+    AgentModelProfile activeModel_;
+    QString modelCredentialFile_;
+    bool modelEnvironmentOverride_ = false;
+    bool modelSettingsNewer_ = false;
+    QString modelSettingsError_;
+    QString modelCatalogError_;
 
     QString dataDirectory_, activeId_, statePath_;
     std::unique_ptr<QLockFile> lock_;

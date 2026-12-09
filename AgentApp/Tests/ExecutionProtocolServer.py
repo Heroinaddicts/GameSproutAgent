@@ -1,5 +1,6 @@
 """Controlled stdio app-server for the project execution test. All MCP calls target the actual Qt tool server."""
 import http.client
+from concurrent.futures import ThreadPoolExecutor
 import itertools
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from TicketSandboxFixture import filesystem_path
 
 root = Path(os.environ["AGENT_PROTOCOL_DIR"])
 sys.stdin.reconfigure(encoding="utf-8")
@@ -61,6 +63,12 @@ def rpc(cfg, method, params, sent=None, expected_error=False):
 def tool(thread, turn, call, name, arguments, sent=None):
     meta = {"threadId": thread, "callId": call, "x-codex-turn-metadata": {"turn_id": turn}}
     return rpc(routes[thread], "tools/call", {"name": name, "arguments": arguments, "_meta": meta}, sent)
+
+
+def tool_result(thread, turn, call, name, arguments):
+    reply = tool(thread, turn, call, name, arguments)
+    assert not reply["isError"], reply
+    return json.loads(reply["content"][0]["text"])
 
 
 def assignment(thread, turn, name, kind="read"):
@@ -129,16 +137,47 @@ def native_gate(thread, turn, label):
 
 
 def isolated_order(thread, turn):
+    store = filesystem_path(root / "profile") / "workspaces"
+    assert list(store.glob("*/tickets/1/identity.json")), "Worker started before workspace preflight"
     route = routes[thread]
-    listed = {row["name"] for row in rpc(route, "tools/list", {})["tools"]}
-    assert listed == {"collaboration_inbox", "collaboration_request", "run_isolated_command", "ticket_build",
+    registered = {row["name"]: row for row in rpc(route, "tools/list", {})["tools"]}
+    assert set(registered) == {"collaboration_inbox", "collaboration_request", "run_isolated_command", "ticket_build",
                       "ticket_list_directory", "ticket_find_files", "ticket_read_file", "ticket_search_text",
-                      "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_checkpoint", "ticket_read_draft"}, listed
+                      "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_checkpoint", "ticket_read_draft"}, set(registered)
+    description = registered["ticket_checkpoint"]["description"].lower()
+    assert all(part in description for part in ("current menu", "on its own", "voluntarily", "binds the next")), description
     for name in ("delegate_tasks", "read_file", "run_project_command", "exec_command", "apply_patch"):
         denied = rpc(route, "tools/call", {"name":name, "arguments":{}, "_meta":{
             "threadId":thread, "callId":"denied-"+name, "x-codex-turn-metadata":{"turn_id":turn}}}, expected_error=True)
         assert denied["code"] == -32602, denied
-    assert not tool(thread, turn, "read-order", "collaboration_inbox", {"number":1})["isError"]
+    order = tool_result(thread, turn, "read-order", "collaboration_inbox", {"number":1})
+    assert (order["number"], order["revision"], order["status"], order["responder"]) == (1, 2, "accepted", "a"), order
+    assert (order["execution_kind"], order["execution_phase"]) == ("execute", "running"), order
+    inbox = tool_result(thread, turn, "list-orders", "collaboration_inbox", {})
+    row = next(r for r in inbox["requests"] if r["number"] == 1)
+    assert (row["execution_kind"], row["execution_phase"]) == ("execute", "running"), row
+    # A provider may emit a whole read batch despite supports_parallel_tool_calls=false.
+    # First send three file reads and five directory listings. Then introduce a
+    # genuine failure and verify that all the other callers still get their own reply.
+    for attempt, middle in enumerate(("Service/go.mod", "Service/missing.txt")):
+        batch = [("ticket_read_file", path) for path in ("Service/proof.txt", middle, "proof.txt")]
+        batch += [("ticket_list_directory", path) for path in (".", "Common", "Service", "Service/extension", "Service/loader")]
+        barrier = threading.Barrier(len(batch))
+        def burst(item):
+            i, (name, path) = item
+            barrier.wait(10)
+            return tool(thread, turn, f"burst-{attempt}-{i}", name, {"path": path})
+        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            results = list(pool.map(burst, enumerate(batch)))
+        for (name, path), response in zip(batch, results):
+            text = response["content"][0]["text"]
+            assert response["isError"] == (path == "Service/missing.txt"), (path, text[:150])
+            receipt = json.loads(text)
+            assert receipt["path"] == path, (path, receipt)
+            if response["isError"]:
+                assert receipt["code"] == "NOT_FOUND", receipt
+            else:
+                assert ("lines" if name == "ticket_read_file" else "entries") in receipt, receipt
     # Replay both observed build requests, including their original nested env
     # values. Reject the extra field before setting up any build process.
     cache = {"GOCACHE":"/tmp/build-r1v5/go-build","GOTMPDIR":"/tmp/build-r1v5/tmp"}
@@ -252,9 +291,26 @@ print('ISOLATED_WRITE_PROBE_OK')
         file_tool("create-delivery", "ticket_create_file", {"path":paths[0], "content":"candidate from ticket one"})
         assert (root / "p" / paths[0]).read_text() == "candidate from ticket one"
         mark("verified-isolated-writes")
-    delivered = tool(thread,turn,"deliver","collaboration_request",{
-        "action":"deliver","number":1,"revision":2,"note":"Verified the assigned scope","path_base":"project","paths":paths})
-    assert not delivered["isError"], delivered
+    proof = tool_result(thread, turn, "read-report-source", "ticket_read_file", {"path":"Service/proof.txt"})
+    line, = proof["lines"]
+    assert proof["ok"] and (line["number"], line["text"]) == (1,"proof from fixture p"), proof
+    reason = "The assigned proof file has been read. Report its first line to the requester."
+    checkpoint = tool_result(thread, turn, "report-decision", "ticket_checkpoint", {"next":"report","reason":reason})
+    assert checkpoint["ok"] is True and checkpoint["next"] == "report" and checkpoint["reason"] == reason, checkpoint
+
+    profile = filesystem_path(root / "profile")
+    jobs = json.loads((profile / "collaboration-dispatch.json").read_bytes())["jobs"]
+    job, = [row for row in jobs if row["number"] == order["number"]]
+    assert (job["kind"], job["owner"], job["phase"], job["turn"], job["revision"]) == ("execute", "a", "running", turn, 2), job
+    note = "Service/proof.txt:1 reads " + line["text"]
+    delivery = {"action":"deliver","number":order["number"],"revision":order["revision"],"note":note}
+    if paths:
+        delivery.update(path_base="project", paths=paths)
+    receipt = tool_result(thread, turn, "deliver", "collaboration_request", delivery)
+    assert (receipt["number"], receipt["status"], receipt["revision"], receipt["delivery_version"],
+            receipt["requester"], receipt["responder"]) == (1, "delivered", 3, 1, order["requester"], "a"), receipt
+    mark("voluntary-report.json", json.dumps({"thread":thread, "turn":turn, "running":job, "checkpoint":checkpoint,
+                                               "delivery":receipt, "note":note}))
 
 
 def execute(thread, turn, label):
@@ -338,7 +394,9 @@ def execute(thread, turn, label):
                              "_meta":{"threadId":thread, "callId":"deny-"+forbidden, "x-codex-turn-metadata":{"turn_id":turn}}},
                              expected_error=True)
                 assert denied["code"] == -32602, denied
-            assert not tool(thread,turn,"read-delivery","collaboration_inbox",{"number":1,"delivery_version":1})["isError"]
+            delivery = tool_result(thread, turn, "read-delivery", "collaboration_inbox", {"number":1,"delivery_version":1})
+            assert (delivery["number"], delivery["delivery_version"], delivery["note"]) == (
+                1, 1, "Service/proof.txt:1 reads proof from fixture p"), delivery
             if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
                 stored = tool(thread,turn,"read-attachment","collaboration_inbox",{
                     "number":1,"delivery_version":1,"path":"Service/isolated-receipt.txt"})
@@ -398,12 +456,13 @@ for line in sys.stdin:
         cfg = p["config"]["mcp_servers.gamesprout_project"]
         assert cfg["supports_parallel_tool_calls"] is False
         thread = p.get("threadId", "thread-" + cfg["http_headers"]["X-GameSprout-Session"])
-        trace_instructions(method, thread=thread, cwd=p["cwd"], has_base="baseInstructions" in p,
+        trace_instructions(method, thread=thread, model=p.get("model"), cwd=p["cwd"], has_base="baseInstructions" in p,
                            developer=p.get("developerInstructions"), catalog=p["config"].get("model_catalog_json"),
+                           window=p["config"].get("model_context_window"),
                            shell=p["config"]["features.shell_tool"])
         routes[thread] = cfg
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
-        result = {"thread":{"id":thread,"turns":[]},"approvalPolicy":p["approvalPolicy"],
+        result = {"thread":{"id":thread,"turns":[]},"cwd":p["cwd"],"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
         if os.getenv("AGENT_TRACE_PROTOCOL"):
             snapshot = root / (thread + ".json")
@@ -417,15 +476,17 @@ for line in sys.stdin:
         thread = p["threadId"]
         policies[thread] = p["sandboxPolicy"]
         send({"method":"thread/settings/updated","params":{"threadId":thread,"threadSettings":{
-            k:p[k] for k in ("approvalPolicy","approvalsReviewer","sandboxPolicy")}}})
+            k:p[k] for k in ("cwd","approvalPolicy","approvalsReviewer","sandboxPolicy")}}})
     elif method == "turn/start":
         thread = p["threadId"]
         context = p["additionalContext"]["gamesprout_session"]
-        terminal_rules = p.get("collaborationMode", {}).get("settings", {}).get("developer_instructions", "")
+        settings = p.get("collaborationMode", {}).get("settings", {})
+        terminal_rules = settings.get("developer_instructions", "")
         assert "$LASTEXITCODE" not in terminal_rules  # This execution host reports bash.
         if os.name != "nt":
             assert "SBX_NONET_ACTIVE" not in terminal_rules
-        trace_instructions(method, thread=thread, context=json.loads(context["value"]), automatic="toolOutput" in p)
+        trace_instructions(method, thread=thread, model=p.get("model"), mode_model=settings.get("model"),
+                           context=json.loads(context["value"]), automatic="toolOutput" in p)
         turn = "turn-" + str(next(numbers))
         turns[thread] = turn
         stop[turn] = threading.Event()
@@ -436,6 +497,12 @@ for line in sys.stdin:
             envelope = json.loads(p["toolOutput"]["output"])
             assert envelope["requester"] != envelope["responder"] and envelope["revision"] > 0
             label = {"review": "review", "execute": "order"}[envelope["kind"]]
+            if label == "order":
+                assert all(part in terminal_rules.lower() for part in (
+                    "menu includes ticket_checkpoint", "proactively", "call it alone", "successful receipt binds")), terminal_rules
+            else:
+                assert "ticket_checkpoint" not in terminal_rules and all(part in terminal_rules for part in (
+                    "collaboration_inbox", "delivery", "sign", "return")), terminal_rules
         else:
             prompt = p["input"][0]["text"]
             label = classify(prompt)

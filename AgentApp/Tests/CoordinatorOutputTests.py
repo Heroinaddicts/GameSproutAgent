@@ -9,6 +9,8 @@ import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from BudgetRelayTests import agent_facts, encode
@@ -23,6 +25,9 @@ class Upstream(BaseHTTPRequestHandler):
         self.server.received = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if hasattr(self.server,"planned"):
             self.server.attempts.append(self.server.received)
+            if not self.server.planned:
+                self.send_error(503, "Unexpected extra upstream request")
+                return
             mime, body = self.server.planned.pop(0)
         else:
             mime, body = self.server.reply
@@ -30,6 +35,15 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        pause = getattr(self.server,"pause_after",None)
+        if pause:
+            offset, prefix_sent, send_tail = pause
+            self.wfile.write(body[:offset])
+            self.wfile.flush()
+            prefix_sent.set()
+            assert send_tail.wait(4)
+            self.wfile.write(body[offset:])
+            return
         hold = getattr(self.server,"hold",None)
         if hold:
             self.wfile.write(body[:32])
@@ -173,7 +187,8 @@ def verify_isolation(relay, backend):
             backend.reply = ("application/json",body)
             client = http.client.HTTPConnection("127.0.0.1",relay.server_port,timeout=5)
             try:
-                client.request("POST","/private/v1/responses",encode({"model":"local","input":"work","tools":definitions}),
+                client.request("POST","/private/v1/responses",encode({"model":"local","input":"work","tools":definitions,
+                                                                     "parallel_tool_calls":True}),
                                {"Content-Type":"application/json","thread-id":"child"})
                 response = client.getresponse()
                 result = response.read()
@@ -185,6 +200,7 @@ def verify_isolation(relay, backend):
                 assert advertised == [{"type":"namespace","name":ns,"tools":[*expected,schema("collaboration_inbox")]}], advertised
             else:
                 assert schema("exec_command") in advertised and all(name not in str(advertised) for name in workspace)
+                assert backend.received["parallel_tool_calls"] is True
             assert (response.status == status and result == body) if allowed else response.status >= 400, result
 
 
@@ -194,10 +210,16 @@ def verify_governed(relay, backend, guard):
     reg["agents"]["component"]["pinnedContext"].update(isolated_work_order=True,isolated_executor=True)
     relay.policy.write_bytes(encode(reg))
     choices = ["change","inspect","verify","report"]
-    check = {"type":"function","name":"ticket_checkpoint","parameters":{"properties":{"next":{"enum":choices}}}}
-    specs = [check, *({"type":"function","name":"ticket_"+tool} for tool in ("apply_patch","read_file","search_text"))]
+    check = {"type":"function","name":"ticket_checkpoint","parameters":{
+        "type":"object","properties":{"next":{"type":"string","enum":choices},
+                                      "reason":{"type":"string","minLength":1,"maxLength":500},
+                                      "public_note":{"type":"string","maxLength":240}},
+        "required":["next","reason"],"additionalProperties":False}}
+    specs = [check, *({"type":"function","name":"ticket_"+tool} for tool in (
+        "apply_patch","read_file","search_text","get_changes","build","find_files","list_directory","read_draft"))]
+    specs.append({"type":"function","name":"collaboration_request"})
     control = {"stage":"act","decision":{"next":"change"}}
-    ticket = {"number":1,"revision":2,"kind":"execute"}
+    ticket = {"number":1,"revision":2,"kind":"execute","phase":"running"}
     relay.ticket_context = lambda *unused: ({"ticket":ticket,"activity":{"lookup_control":control,"scope_counts":{}}},{})
     req = {"model":"local","input":[{"type":"compaction","encrypted_content":"restored"}],
            "tools":[{"type":"namespace","name":ns,"tools":specs}]}
@@ -208,8 +230,10 @@ def verify_governed(relay, backend, guard):
     hidden = call("ticket_apply_patch","invalid-attempt-must-never-escape")
     wrong = {**good,"name":"run_isolated_command","namespace":"unrelated","call_id":"forbidden-marker"}
     checkpoint = call("ticket_checkpoint","decision",{"next":"inspect","reason":"Locate the declaration."})
-    def reply(items, stream=True):
+    def reply(items, stream=True, usage=None):
         result = {"status":"completed","output":items}
+        if usage is not None:
+            result["usage"] = usage
         if not stream:
             return "application/json",encode(result)
         body = b": heartbeat\n\n"
@@ -223,28 +247,31 @@ def verify_governed(relay, backend, guard):
         c.request("POST",relay.route+"/responses",encode({**req,"stream":planned[0][0]=="text/event-stream"}),
                   {"Content-Type":"application/json","thread-id":"child"})
         return c
-    def exercise(planned, status):
+    def exercise(planned, status, expected_attempts=None):
+        if expected_attempts is None:
+            expected_attempts = len(planned)
         c = send(planned)
         try:
             response = c.getresponse()
             data = response.read()
-            assert response.status == status, data
+            assert response.status == status, (response.status, status, data.decode("utf-8", errors="replace"))
         finally:
             c.close()
-        assert len(backend.attempts)==len(planned) and not backend.planned
+        assert len(backend.attempts) == expected_attempts, (len(backend.attempts),expected_attempts,data[:512])
+        assert len(backend.planned) == len(planned) - expected_attempts
         assert b"invalid-attempt-must-never-escape" not in data and b"forbidden-marker" not in data
-        if len(planned)==2:
+        if expected_attempts==2:
             assert backend.attempts[0]["tools"] == backend.attempts[1]["tools"]
             assert backend.attempts[0]["input"] == backend.attempts[1]["input"]
             assert "before execution" in backend.attempts[1]["instructions"]
         if status==200:
-            assert data==planned[-1][1]
+            assert data==planned[expected_attempts-1][1]
         return data
     backend.response_code = 200
     for stream in (True,False):
         exercise([reply([good],stream)],200)
         exercise([reply([hidden,wrong],stream),reply([good],stream)],200)
-        err = exercise([reply([hidden,wrong],stream)]*2,422)
+        err = exercise([reply([hidden,wrong],stream)]*2,400)
         assert "act" in json.loads(err)["error"]["message"]
     control.update(allow_replan=True,allow_inspection=True,preparatory_read=True)
     read = call("ticket_read_file","read-1",{"path":"src/rate.cpp"})
@@ -255,7 +282,7 @@ def verify_governed(relay, backend, guard):
     exercise([reply([checkpoint])],200)
     exercise([reply([checkpoint,good]),reply([good])],200)
     control["allow_inspection"]=False
-    exercise([reply([checkpoint]),reply([good])],200)
+    exercise([reply([checkpoint]),reply([good])],400,expected_attempts=1)
     # Strata sends an announced function, argument fragments, an argument snapshot
     # and finally a completed item. Conflicting or orphaned fragments never escape.
     opened = {**good,"status":"in_progress","id":"fc-id","arguments":""}
@@ -274,6 +301,11 @@ def verify_governed(relay, backend, guard):
     incomplete = ("text/event-stream",event({"type":"response.output_item.done","item":good}))
     exercise([incomplete],502)
     exercise([("application/json",b" "*(guard.MAX_GOVERNED_RESPONSE+1))],502)
+    transient = encode({"error":{"message":"Temporary upstream failure"}})
+    for status in (429, 503):
+        backend.response_code = status
+        assert exercise([("application/json", transient)], status) == transient
+    backend.response_code = 200
     # A valid partially received item followed by a client disconnect must not be sent or retried.
     backend.hold = (threading.Event(),threading.Event())
     c = send([reply([hidden,wrong])])
@@ -284,26 +316,243 @@ def verify_governed(relay, backend, guard):
         c.close()
     assert backend.hold[1].wait(3) and len(backend.attempts)==1
     del backend.hold
-    # Reproduce the two independent reads of the implementation and its host
-    # config that the model requested together after choosing inspection.
-    control.clear()
-    control.update(stage="act",decision={"next":"inspect"},allow_inspection=True,allow_replan=True)
     pair = [read,call("ticket_read_file","read-config",{"path":"src/host.cfg"})]
     search = call("ticket_search_text","references",{"query":"Rate"})
-    for stream in (False,True):
-        exercise([reply(pair,stream)],200)
-        assert backend.attempts[0]["parallel_tool_calls"]
-        exercise([reply([*pair,search],stream)],200)
-        exercise([reply([read,checkpoint],stream),reply(pair,stream)],200)
-        exercise([reply([read,hidden],stream),reply(pair,stream)],200)
-        oversized = [call("ticket_read_file",f"p{i}",{"path":f"src/{i}"}) for i in range(guard.MAX_INSPECT_CALLS+1)]
-        exercise([reply(oversized,stream),reply(pair,stream)],200)
-        assert f"up to {guard.MAX_INSPECT_CALLS} independent read-only queries" in backend.attempts[1]["instructions"]
+    def capped_reply(item, stream):
+        result = {"status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"}, "output":[item]}
+        if stream:
+            item_done = event({"type":"response.output_item.done", "output_index":0, "item":item})
+            terminal = event({"type":"response.incomplete", "response":result})
+            return "text/event-stream", item_done + terminal + b"data: [DONE]\n\n"
+        return "application/json", encode(result)
+    partial_text = {"type":"message","role":"assistant","status":"incomplete",
+                    "content":[{"type":"output_text","text":"Inventory so far"}]}
+    partial_read = {**read, "call_id":"invalid-attempt-must-never-escape", "status":"incomplete", "arguments":"{"}
+    req["parallel_tool_calls"] = True
     control.clear()
-    control.update(stage="checkpoint",allow_inspection=False)
+    voluntary = call("ticket_checkpoint","voluntary-report",{"next":"report","reason":"The inventory is ready for review."})
+    text = {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Waiting for the next action."}]}
+    for stream in (False,True):
+        # The provider would make the same choice if retried. A registered voluntary decision needs one attempt.
+        exercise([reply([voluntary],stream)] * 2, 200, expected_attempts=1)
+        offered, = backend.attempts
+        assert offered.get("tool_choice","auto") == "auto"
+        assert check in offered["tools"][0]["tools"] and offered["parallel_tool_calls"] is False
+        for args in ({"next":"report","reason":" "}, {"next":"deliver","reason":"Report ready."},
+                     {"next":"report","reason":"Report ready.","action":"deliver"}):
+            invalid = call("ticket_checkpoint","invalid-attempt-must-never-escape",args)
+            exercise([reply([invalid],stream),reply([voluntary],stream)],400,expected_attempts=1)
+        for invalid_json in ("{", "[]"):
+            invalid = {**voluntary, "arguments":invalid_json}
+            exercise([reply([invalid],stream),reply([voluntary],stream)],400,expected_attempts=1)
+        exercise([reply([voluntary,read],stream)] * 2,400)
+
+    announced = {**voluntary, "id":"fc-checkpoint", "status":"in_progress", "arguments":""}
+    broken_arguments = ("text/event-stream", b"".join(event(record) for record in (
+        {"type":"response.output_item.added","item":announced},
+        {"type":"response.function_call_arguments.done","item_id":"fc-checkpoint","arguments":"{"},
+        {"type":"response.completed","response":{"status":"completed","output":[voluntary]}})))
+    exercise([broken_arguments,reply([voluntary])],400,expected_attempts=1)
+
+    next_field = check["parameters"]["properties"]["next"]
+    next_field["enum"] = ["report"]
+    exercise([reply([checkpoint]),reply([voluntary])],400,expected_attempts=1)
+    menu = backend.attempts[0]["tools"][0]["tools"]
+    assert [tool for tool in menu if tool["name"] == "ticket_checkpoint"] == [check]
+    exercise([reply([text])],200)
+    next_field["enum"] = choices
+
+    control.update(stage="execute",allow_inspection=False)
+    exercise([reply([checkpoint]),reply([voluntary])],400,expected_attempts=1)
+    menu = backend.attempts[0]["tools"][0]["tools"]
+    optional, = [tool for tool in menu if tool["name"] == "ticket_checkpoint"]
+    assert set(optional["parameters"]["properties"]["next"]["enum"]) == {"change","verify","report"}
+    assert backend.attempts[0].get("tool_choice","auto") == "auto"
+    exercise([reply([read])],200)
+    control.clear()
+
+    # An explicit client tool selection is narrower than the executor's registered capabilities.
+    req["tool_choice"] = {"type":"allowed_tools", "mode":"auto", "tools":[
+        {"type":"function", "namespace":ns, "name":"ticket_read_file"}]}
+    exercise([reply([voluntary]),reply([read])],200)
+    assert [tool["name"] for tool in backend.attempts[0]["tools"][0]["tools"]] == ["ticket_read_file"]
+    req["tool_choice"] = "none"
+    exercise([reply([voluntary]),reply([text])],200)
+    assert backend.attempts[0]["tool_choice"] == "none"
+    del req["tool_choice"]
+
+    # A stale executor binding alone does not identify an active assignment.
+    with patch.object(relay,"ticket_context",return_value=(None,{})), \
+            patch.dict(req,input=[{"role":"user","content":"Inspect the fixture file."}]):
+        exercise([reply([voluntary]),reply([read])],200)
+        assert all(t["name"] != "ticket_checkpoint" for t in backend.attempts[0]["tools"][0]["tools"])
+
+    for registered, stage in ((False,{}), (False,{"stage":"act","decision":{"next":"change"},"allow_replan":True}),
+                              (True,{"stage":"act","decision":{"next":"change"},"allow_replan":False})):
+        control.clear()
+        control.update(stage)
+        req["tools"][0]["tools"] = specs if registered else specs[1:]
+        exercise([reply([voluntary]),reply([good])],200)
+        first, retry = backend.attempts
+        assert all(tool["name"] != "ticket_checkpoint" for tool in first["tools"][0]["tools"])
+        assert "use ticket_checkpoint" not in first["instructions"].lower()
+        assert "ticket_checkpoint" not in retry["instructions"].removeprefix(first["instructions"])
+        exercise([reply([voluntary])] * 2,400)
+    req["tools"][0]["tools"] = specs
+    control.clear()
+    for stream in (False,True):
+        exercise([reply([read],stream)],200)
+        published, = backend.attempts
+        assert published["parallel_tool_calls"] is False
+        assert "at most one tool call" in published["instructions"].lower(), published["instructions"]
+        exercise([capped_reply(partial_text,stream)],200)
+        exercise([capped_reply(partial_read,stream)],502)
+        exercise([reply(pair,stream),reply([read],stream)],200)
+        exercise([reply(pair,stream)] * 2,400)
+
+    # DeepSeek ignores parallel_tool_calls. A batch of safe reads must reach the native
+    # runner even when the client executes them serially. A write never rides with a read.
+    with patch.object(relay,"counter",SimpleNamespace(deepseek=True),create=True):
+        for stream in (False, True):
+            exercise([reply(pair,stream)],200)
+            exercise([reply([read,good],stream)] * 2,400)
+            journal = relay.policy.parent / "provider-usage.jsonl"
+            before = len(journal.read_bytes().splitlines()) if journal.exists() else 0
+            usage = {"input_tokens":600,"output_tokens":27,"input_tokens_details":{"cached_tokens":256}}
+            exercise([reply([read,good],stream,usage),reply([read],stream,usage)],200)
+            rows = list(map(json.loads,journal.read_bytes().splitlines()[before:]))
+            assert len(rows) == 2 and rows[0]["request_id"] == rows[1]["request_id"]
+            assert all((r["input"],r["cached"],r["output"]) == (600,256,27) for r in rows)
+    for counter in (SimpleNamespace(deepseek=True), SimpleNamespace(deepseek=False,provider="basalt")):
+        with patch.object(relay,"counter",counter,create=True):
+            # Host activity changes every round. The history before the latest receipt
+            # must stay reusable without inserting a new user turn into a tool sequence.
+            history = [read, {"type":"function_call_output","call_id":read["call_id"],"output":"first evidence"},
+                       search, {"type":"function_call_output","call_id":search["call_id"],"output":"second evidence"}]
+            samples = []
+            for count in (1,2):
+                state = {"ticket":ticket,"activity":{"scope_counts":{},"completed_lookups":count}}
+                with patch.object(relay,"ticket_context",return_value=(state,{})), patch.dict(req,input=history[:2*count]):
+                    exercise([reply([search])],200)
+                    sent = backend.attempts[0]["input"]
+                    assert sent[-1]["type"] == "function_call_output" and sent[-1]["call_id"] == history[2*count-1]["call_id"]
+                    assert "completed_lookups" not in str(sent[:-1]) and "completed_lookups" in str(sent[-1])
+                    assert sent[-1]["output"][0]["text"] == history[2*count-1]["output"]
+                    samples.append(sent)
+            assert samples[0][:-1] == samples[1][:len(samples[0])-1]
+            raw = {"ok":True, "path":"src/rate.cpp", "version":"same-hash", "next_line":51,
+                   "lines":[{"number":i,"text":"\tstd::string data;  ", "truncated":i == 42} for i in range(31,51)]}
+            receipt = {"type":"function_call_output","call_id":read["call_id"],
+                       "output":[{"type":"input_text","text":json.dumps(raw)}]}
+            with patch.dict(req,input=[read, receipt]):
+                exercise([reply([search])],200)
+                sent = backend.attempts[0]["input"]
+                packed = sent[-1]["output"][0]["text"]
+                rows = json.loads(packed)
+                assert len(packed) < len(encode(raw)) * .75
+                assert rows["lines"] == [[i["number"],i["text"]] for i in raw["lines"]]
+                assert rows["truncated_lines"] == [42] and rows["version"] == "same-hash" and rows["next_line"] == 51
+                assert json.loads(guard.compact_lookup(packed,"ticket_read_file",240))["observed_range"] == [31,50]
+
+    control.update(stage="act",decision={"next":"inspect"},allow_inspection=True,allow_replan=True)
+    pages = [call("ticket_read_file", f"page-{i}", {"path":"src/ledger", "start_line":i, "line_count":1})
+             for i in range(1,4)]
+    batch = [*pair, search, call("ticket_find_files","find",{"pattern":"*.cfg"}),
+             call("ticket_list_directory","list",{"path":"src"}), *pages]
+    invalid_lead = {**read,"call_id":"invalid-attempt-must-never-escape"}
+    build = call("ticket_build","build-in-batch",{"system":"cmake","cwd":"src"})
+    for stream in (False,True):
+        exercise([reply(pair,stream)] * 2,200,expected_attempts=1)
+        exercise([reply(batch,stream)],200)
+        published, = backend.attempts
+        assert published["parallel_tool_calls"] is True
+        assert "8" in published["instructions"] and "read" in published["instructions"].lower(), published["instructions"]
+        # Checkpoint remains a separate choice when replanning is allowed.
+        exercise([reply([checkpoint],stream)],200)
+        for invalid in ([invalid_lead,checkpoint], [checkpoint,{**checkpoint,"call_id":"second-choice"}],
+                        [invalid_lead,hidden], [invalid_lead,build], [invalid_lead,wrong],
+                        [invalid_lead,invalid_lead], [invalid_lead,*batch],
+                        [read,call("ticket_read_file","explicit-defaults",{"path":"src/rate.cpp","start_line":1,"line_count":80})]):
+            result = exercise([reply(invalid,stream)] * 2,400)
+            assert "error" in json.loads(result) and b'"type":"function_call"' not in result, result
+        exercise([reply([invalid_lead,hidden],stream),reply(batch,stream)],200)
+        with patch.dict(req,parallel_tool_calls=False):
+            exercise([reply(pair,stream),reply([read],stream)],200)
+            assert backend.attempts[0]["parallel_tool_calls"] is False
+        exercise([capped_reply(partial_read,stream)],502)
+    # Pause after a complete first read. Its bytes must stay buffered while a later item can invalidate the batch.
+    invalid_sse = reply([invalid_lead,build])
+    first_done = event({"type":"response.output_item.done","item":invalid_lead})
+    split = invalid_sse[1].index(first_done) + len(first_done)
+    prefix_sent, send_tail = threading.Event(), threading.Event()
+    backend.pause_after = split,prefix_sent,send_tail
+    client = send([invalid_sse,invalid_sse])
+    try:
+        assert prefix_sent.wait(2)
+        assert not select.select([client.sock],[],[],.1)[0], "The relay released bytes from the first read"
+        send_tail.set()
+        response = client.getresponse()
+        result = response.read()
+        assert response.status == 400 and "error" in json.loads(result) and b"invalid-attempt-must-never-escape" not in result
+        assert len(backend.attempts) == 2
+    finally:
+        send_tail.set()
+        client.close()
+        del backend.pause_after
+    # Both items can look complete individually while the response as a whole is truncated.
+    cut = b"".join(event({"type":"response.output_item.done","item":item}) for item in (invalid_lead,search))
+    exercise([("text/event-stream",cut)],502)
+    control.clear()
+    ticket.update(title="Inventory component ownership",acceptance="Report verified entries and unresolved owners.")
+    control.update(stage="checkpoint",recent=1,covered=1,allow_inspection=False)
+    # A completed item is still provisional until the whole response reaches its terminal event.
+    blank = call("ticket_checkpoint","invalid-attempt-must-never-escape",{"next":"report","reason":" "})
+    complete = reply([blank])
+    cut = ("text/event-stream",event({"type":"response.output_item.done","output_index":0,"item":blank}))
+    for responses, status, rejected in (([complete,cut],400,[1]), ([cut],502,[]), ([complete,complete],400,[1])):
+        with patch.object(guard,"event",wraps=guard.event) as events:
+            data = exercise(responses,status,expected_attempts=1)
+        checks = [entry.kwargs for entry in events.call_args_list if entry.kwargs.get("kind") == "tool_validation"]
+        assert [check["attempt"] for check in checks] == rejected, checks
+        assert all(check["released"] is False and "reason" in check["decision"] for check in checks), checks
+        assert json.loads(data)["error"]["message"] and b"response.output_item" not in data
     valid = call("ticket_checkpoint","chosen",{"next":"change","reason":"Evidence includes the complete source."})
-    exercise([reply([checkpoint]),reply([valid])],200)
-    exercise([reply([valid,valid]),reply([valid])],200)
+    exercise([reply([valid])],200)
+    exercise([reply([valid,valid]),reply([valid])],400,expected_attempts=1)
+    report = call("ticket_checkpoint", "inventory-limit", {
+        "next":"report", "reason":"Two entries verified; remaining owners are unknown.",
+        "public_note":"Reporting the extent of the inventory."})
+    for stream in (False,True):
+        error = json.loads(exercise([reply([checkpoint],stream),reply([report],stream)],400,expected_attempts=1))["error"]["message"]
+        first, = backend.attempts
+        menu, = first["tools"][0]["tools"]
+        props = menu["parameters"]["properties"]
+        assert set(props["next"]["enum"]) == {"change","verify","report"}
+        assert props["reason"] == check["parameters"]["properties"]["reason"]
+        assert "If a particular fact is missing, choose inspect" not in first["instructions"], first["instructions"]
+        assert all(option in error for option in ["next", "inspect", *props["next"]["enum"]]), error
+        for selection, expected in (({}, "缺失"), ({"next":None}, "null"), ({"next":[]}, "list"),
+                                    ({"next":"sk-private-fixture"}, "长度")):
+            bad_next = call("ticket_checkpoint","invalid-attempt-must-never-escape",{**selection, "reason":"Review."})
+            data = exercise([reply([bad_next],stream),reply([report],stream)],400,expected_attempts=1)
+            assert expected in json.loads(data)["error"]["message"] and b"sk-private-fixture" not in data
+        for reason in (" ", "x" * 501, "\U0001f4c1" * 251):
+            bad_reason = call("ticket_checkpoint","invalid-attempt-must-never-escape",{"next":"report","reason":reason})
+            result = exercise([reply([bad_reason],stream),reply([report],stream)],400,expected_attempts=1)
+            error = json.loads(result)["error"]["message"]
+            assert "reason" in error and "500" in error, error
+        at_limit = call("ticket_checkpoint","limit",{"next":"report","reason":"x"*500})
+        exercise([reply([at_limit],stream)],200)
+
+    # Intersect the current gate with the tools supplied by this caller.
+    # A one-choice menu still requires an explicit selection.
+    check["parameters"]["properties"]["next"]["enum"] = ["inspect","report"]
+    for stream in (False,True):
+        for items in ([valid],[]):
+            exercise([reply(items,stream)] * 2,400,expected_attempts=1)
+            menu, = backend.attempts[0]["tools"][0]["tools"]
+            assert menu["parameters"]["properties"]["next"]["enum"] == ["report"]
+        exercise([reply([report],stream)],200)
 
 
 if __name__ == "__main__":

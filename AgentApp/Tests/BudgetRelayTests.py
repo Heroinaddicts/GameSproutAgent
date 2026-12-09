@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import queue
 import select
 import socket
 import struct
@@ -14,7 +15,16 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlsplit
+
+
+CHECKPOINT_TOOL = {"type": "namespace", "name": "mcp__gamesprout_project", "tools": [{
+    "type": "function", "name": "ticket_checkpoint", "parameters": {
+        "type": "object", "additionalProperties": False, "required": ["next", "reason"],
+        "properties": {"next": {"type": "string", "enum": ["inspect", "change", "verify", "report"]},
+                       "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+                       "public_note": {"type": "string", "maxLength": 240}}}}]}
 
 
 def encode(value):
@@ -55,16 +65,19 @@ class Backend(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/health"
-        self.json(200, {"max_context": 131072})
+        self.json(200, {"max_context": getattr(self.server, "capacity", 131072)})
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         state = self.server
-        if self.path == "/v1/responses/input_tokens":
+        prefix = getattr(state, "prefix", "/v1")
+        if self.path == prefix + "/responses/input_tokens":
             state.counted.append(payload)
+            if failure := getattr(state, "count_failure", None):
+                return self.json(*failure)
             self.json(200, {"input_tokens": count(payload)})
             return
-        assert self.path == "/v1/responses"
+        assert self.path == prefix + "/responses"
         state.forwarded.append(payload)
         if not payload.get("stream"):
             self.json(200, {"status":"completed", "usage": {"input_tokens": count(payload), "output_tokens": 1},
@@ -292,10 +305,7 @@ def check_project_coordinator(endpoint, state, policy_path):
     assert restored["tools"][0] == shell and "dispatch_only" not in read_facts(restored["input"][0])
 
 
-def check_local_dispatch_history(relay):
-    spec = importlib.util.spec_from_file_location("desktop_budget_relay", relay)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+def check_local_dispatch_history(module):
     # The small and emergency budgets preserve a usable SHA and whole records,
     # even when the original native part must be shortened more than once.
     version = "abcd" * 16
@@ -429,9 +439,187 @@ def check_local_dispatch_history(relay):
             for attempt in ([*history, {"role": "developer", "content": "keep" * 12000}], [*history, user]):
                 assert request(endpoint, {"input": attempt}, "native")[0] == 400
             assert len(upstream.forwarded) == 1
+
+            # Compaction can name the current execution turn but cannot choose its next action.
+            registry = json.loads(guard.policy.read_bytes())
+            registry["agents"]["core"]["pinnedContext"].update(isolated_work_order=True, isolated_executor=True)
+            guard.policy.write_bytes(encode(registry))
+            activity = {"scope_counts": {}}
+            guard.ticket_context = lambda *unused: ({"ticket": task, "activity": activity}, {})
+            # Native compaction can retain AdditionalTools from the executor's history.
+            cached_tools = {"type": "additional_tools", "role": "developer", "tools": [CHECKPOINT_TOOL]}
+            compact = {"input": [user, cached_tools], "tools": [], "client_metadata": {
+                "x-codex-turn-metadata": json.dumps({"turn_id": "native-turn", "request_kind": "compaction"})}}
+            summary = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Summary."}]}
+            for control in (None, {"stage": "checkpoint", "allow_inspection": True}):
+                activity["lookup_control"] = control
+                upstream.output = [summary]
+                status, body = request(endpoint, compact, "native")
+                assert status == 200 and body["output"] == [summary], (control, status, body)
+                forwarded = upstream.forwarded[-1]
+                assert not forwarded["tools"], (control, forwarded["tools"])
+                assert all(not item["tools"] for item in forwarded["input"] if item.get("type") == "additional_tools")
+                upstream.output = [{**call("compaction-decision", '{"next":"report","reason":"Summary"}', "ticket_checkpoint"),
+                                    "namespace": CHECKPOINT_TOOL["name"]}]
+                status, body = request(endpoint, compact, "native")
+                assert status == 502 and "output" not in body, (control, status, body)
         finally:
             guard.shutdown()
             upstream.shutdown()
+
+
+def check_deepseek_count_origin(module):
+    cases = [("https://api.deepseek.com", True), ("https://api.deepseek.com/v1", True),
+             ("https://api.deepseek.com:443/v1/", True), ("https://api.deepseek.com.example.invalid/v1", False),
+             ("https://api.deepseek.com:8443/v1", False), ("https://api.deepseek.com/proxy/v1", False),
+             ("http://api.deepseek.com/v1", False)]
+    with tempfile.TemporaryDirectory() as tmp, patch.object(socket, "getfqdn", return_value="localhost"), \
+            ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend, \
+            ThreadingHTTPServer(("127.0.0.1", 0), module.Handler) as guard:
+        ports = (backend.server_port, guard.server_port)
+        def loopback_address(host, port, *args, **kwargs):
+            assert host == "127.0.0.1" and port in ports, (host, port)
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (host, port))]
+
+        guard.route = "/v1"
+        guard.policy = Path(tmp) / "budget.json"
+        guard.policy.write_bytes(encode({"agents": {"a": {"thread": "small", "target": 131072,
+                                                         "pinnedContext": agent_facts("a", "p")}}}))
+        endpoint = urlsplit(f"http://127.0.0.1:{guard.server_port}/v1")
+        backend.count_failure = (503, {"error": {"message": "Synthetic upstream failure"}})
+        with patch.object(socket, "getaddrinfo", side_effect=loopback_address), \
+                patch.object(module, "connection", side_effect=lambda url, timeout=40:
+                             http.client.HTTPConnection("127.0.0.1", backend.server_port, timeout=5)):
+            for server in (backend, guard):
+                threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
+            try:
+                for address, official in cases:
+                    logical = urlsplit(address)
+                    guard.model_routes = module.ModelRoutes(logical, "probe-model", 131072, "", None)
+                    backend.prefix = logical.path.rstrip("/")
+                    backend.counted, backend.forwarded, events = [], [], []
+                    prompt = "Read the synthetic record."
+                    with patch.object(module, "event", side_effect=lambda **fields: events.append(fields)):
+                        status, body = request(endpoint, {"model": "probe-model", "input": prompt})
+                    counts = len(backend.counted), len(backend.forwarded)
+                    if official:
+                        assert status == 200 and counts == (0, 1), (address, status, counts, body)
+                        assert {"role": "user", "content": prompt} in backend.forwarded[0]["input"]
+                        checked, = [e for e in events if e.get("kind") == "checked"]
+                        assert checked.get("countMode") == "estimate" and not checked["rejected"], checked
+                        assert checked["effective"] == 131072 and checked["reserve"] == backend.forwarded[0]["max_output_tokens"] == 4096
+                        print(f"{address} effective={checked['effective']}, reserve={checked['reserve']}")
+                    else:
+                        assert status >= 400 and "503" in body["error"]["message"] and counts == (1, 0), (address, status, counts, body)
+                    print(f"{address} returned HTTP {status}, count requests {counts[0]}, inference requests {counts[1]}")
+            finally:
+                guard.shutdown()
+                backend.shutdown()
+
+
+def check_local_counters(module, relay):
+    model = "qwen3.8-flash-next-basalt"
+    rules = {"role": "developer", "content": "Cite the recorded component version."}
+    user = {"role": "user", "content": [{"type": "input_text", "text": "Summarize component alpha."}]}
+    call = {"type": "function_call", "name": "component_version", "call_id": "version-1",
+            "arguments": '{"component":"alpha"}'}
+    receipt = {"type": "function_call_output", "call_id": "version-1", "output": "alpha version 7"}
+    tool = {"type": "function", "name": call["name"], "description": "Read a component version",
+            "parameters": {"type": "object", "properties": {"component": {"type": "string"}}, "required": ["component"]}}
+    payload = {"model": model, "input": [rules, user, call, receipt], "instructions": "Summarize faithfully.",
+               "tools": [tool], "tool_choice": "auto", "parallel_tool_calls": False, "reasoning": {"effort": "none"},
+               "text": {"format": {"type": "text"}}}
+    with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend:
+        worker = threading.Thread(target=backend.serve_forever, kwargs={"poll_interval": .05})
+        worker.start()
+        try:
+            root = Path(folder)
+            policy = root / "policy.json"
+            policy.write_bytes(encode({"agents": {"a": {"thread": "small", "project": "p", "target": 8192,
+                                                        "pinnedContext": agent_facts("a", "p")}}}))
+            profile = root / "strata.json"
+            profile.write_bytes(encode({"cwd": "/fixture-strata"}))
+            for provider, port in (("basalt", 8082), ("strata", 8081)):
+                backend.counted, backend.forwarded, backend.capacity = [], [], 262144
+                selected = []
+                def connect(url, timeout=40):
+                    selected.append(url.geturl())
+                    # The real default endpoints are logical identities only.
+                    return http.client.HTTPConnection("127.0.0.1", backend.server_port, timeout=5)
+
+                child_input = io.BytesIO()
+                def count_line():
+                    req = json.loads(child_input.getvalue().splitlines()[-1])
+                    return encode({"input_tokens": count(req)}) + b"\n"
+                child = SimpleNamespace(stdin=child_input, stdout=SimpleNamespace(readline=count_line),
+                                        poll=lambda: None, wait=lambda timeout: 0)
+                ready, stop = queue.Queue(), threading.Event()
+                checked = []
+                def record(**fields):
+                    if fields.get("kind") == "ready":
+                        ready.put(fields)
+                    elif fields.get("kind") == "checked":
+                        checked.append(fields)
+
+                # Drive main with an isolated pipe lifetime, just as the desktop starts the relay.
+                with patch.dict(os.environ), patch.object(sys, "path", [str(relay.parent), *sys.path]), \
+                     patch.object(sys, "argv", [str(relay), str(policy)]), \
+                     patch.object(sys, "stdin", SimpleNamespace(buffer=SimpleNamespace(read=stop.wait))), \
+                     patch.object(module, "connection", side_effect=connect), patch.object(module, "event", side_effect=record), \
+                     patch.object(subprocess, "check_output", return_value=str(profile)), \
+                     patch.object(subprocess, "Popen", return_value=child) as launch:
+                    os.environ.pop("AGENTAPP_QWEN_BASE_URL", None)
+                    os.environ.pop("AGENTAPP_STRATA_PROFILE", None)
+                    if provider == "strata":
+                        os.environ.update(AGENTAPP_QWEN_BASE_URL="http://127.0.0.1:8081/v1", AGENTAPP_STRATA_PROFILE=str(profile))
+                    service = threading.Thread(target=module.main)
+                    service.start()
+                    try:
+                        started = ready.get(timeout=5)
+                        if provider == "basalt":
+                            assert started.get("capacity") == backend.capacity, (provider, started, selected)
+                        backend.capacity = 524288
+                        req = {**payload, "model": model if provider == "basalt" else "qwen3.8-flash-next"}
+                        status, body = request(urlsplit(started["endpoint"]), req)
+                        assert status == 200, (provider, body)
+                        assert set(selected) == {f"http://127.0.0.1:{port}/v1"}, (provider, selected)
+                        sent, = backend.forwarded
+                        if provider == "basalt":
+                            counted, = backend.counted
+                            launch.assert_not_called()
+                        else:
+                            assert not backend.counted
+                            launch.assert_called_once()
+                            assert any(Path(arg).name == "strata_count.py" for arg in launch.call_args.args[0])
+                            assert launch.call_args.args[0][-1] == str(profile)
+                            counted = json.loads(child_input.getvalue())
+                        assert counted == sent, (provider, counted, sent)
+                        assert all(sent[key] == value for key, value in req.items() if key != "input"), sent
+                        frame = sent["input"][1]
+                        assert read_facts(frame)["agent_id"] == "a"
+                        assert sent["input"] == [rules, frame, user, call, receipt]
+                        check, = checked
+                        assert check["capacity"] == backend.capacity and check["input"] == count(sent), check
+                        if provider == "basalt":
+                            backend.count_failure = (404, {"error": {"message": "Unknown endpoint /v1/responses/input_tokens"}})
+                            expected_error = "404"
+                        else:
+                            expected_error = "fixture tokenizer failed"
+                            child.stdout.readline = lambda: encode({"error": expected_error}) + b"\n"
+                        status, error = request(urlsplit(started["endpoint"]), req)
+                        assert status >= 400 and expected_error in error["error"]["message"], (provider, status, error)
+                        assert len(backend.forwarded) == 1 and len(backend.counted) == (2 if provider == "basalt" else 0)
+                        backend.count_failure = None
+                        print(f"Verified {provider} on logical port {port} through loopback fixture: "
+                              f"input={check['input']}, capacity={check['capacity']}, "
+                              f"counter failure '{expected_error}' returned HTTP {status} with no inference.")
+                    finally:
+                        stop.set()
+                        service.join(timeout=5)
+                        assert not service.is_alive()
+        finally:
+            backend.shutdown()
+            worker.join(timeout=5)
 
 
 def exercise(endpoint, state, policy_path):
@@ -449,7 +637,8 @@ def exercise(endpoint, state, policy_path):
     assert request(endpoint, base, "unknown")[0] != 200 and not state.forwarded
     parent = {"x-codex-parent-thread-id": "small", "x-openai-subagent": "guardian"}
     headers = {**parent, "session-id": "small"}
-    review = {**base, "client_metadata": {**parent, "thread_id": "review-thread"}}
+    review = {**base, "tools": [*base["tools"], CHECKPOINT_TOOL],
+              "client_metadata": {**parent, "thread_id": "review-thread"}}
     assert request(endpoint, review, "review-thread", headers)[0] == 409  # Manual approval mode.
     set_policy(8192, reviewerModel="local")
     assert request(endpoint, {**review, "model": "other"}, "review-thread", headers)[0] == 409
@@ -457,6 +646,7 @@ def exercise(endpoint, state, policy_path):
     assert request(endpoint, review, "review-thread", {**headers, "x-openai-subagent": "other"})[0] == 409
     assert request(endpoint, review, "review-thread", {})[0] == 409 and not state.forwarded
     assert request(endpoint, review, "review-thread", headers)[0] == 200
+    assert state.forwarded[-1]["tools"] == base["tools"], state.forwarded[-1]["tools"]
     assert state.forwarded[-1]["model"] == "local" and state.forwarded[-1]["max_output_tokens"] == 4096
     assert read_facts(state.forwarded[-1]["input"][0]) == agent_facts("guardian/a", "p")
     long_review = {**review, "input": [{"role": "user", "content": "approval evidence " * 800}]}
@@ -531,7 +721,12 @@ def exercise(endpoint, state, policy_path):
 
 def main():
     relay = Path(sys.argv[1]).resolve()
-    check_local_dispatch_history(relay)
+    spec = importlib.util.spec_from_file_location("desktop_budget_relay", relay)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    check_deepseek_count_origin(module)
+    check_local_counters(module, relay)
+    check_local_dispatch_history(module)
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend:
         backend.counted, backend.forwarded, backend.upstream_cancelled = [], [], threading.Event()
         threading.Thread(target=backend.serve_forever, daemon=True).start()

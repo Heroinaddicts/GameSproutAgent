@@ -11,6 +11,7 @@ import stat
 
 DISCOVERY_TOOLS = {"ticket_find_files", "ticket_list_directory", "ticket_search_text", "ticket_read_file"}
 EDIT_TOOLS = {"ticket_create_file", "ticket_apply_patch"}
+REVIEW_INTERVAL = 16
 
 
 def io_path(path):
@@ -77,7 +78,13 @@ def failure_evidence(body):
 @lru_cache(maxsize=1024)
 def receipt_header(path, file_stamp):
     # QSaveFile atomically replaces running receipts. Cache only their headers.
-    row = state_file(path)
+    try:
+        raw = path.read_bytes()
+        row = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(row, dict) or not isinstance(row.get("args", {}), dict):
+        return {}
     call_id = row.get("id")
     identity = [row.get(k) for k in ("thread", "turn", "id")]
     if not all(isinstance(x, str) and x for x in identity) or path.stem != digest("\0".join(identity).encode()):
@@ -88,6 +95,8 @@ def receipt_header(path, file_stamp):
     h["receipt_path"] = path
     arguments = row.get("args", {})
     h["path"] = arguments.get("path", "")
+    if not isinstance(h["path"], str):
+        return {}
     if row.get("status") in ("failed","cancelled") and h["name"] in EDIT_TOOLS and isinstance(arguments,dict):
         field = "content" if h["name"] == "ticket_create_file" else "new_text"
         text = arguments.get(field)
@@ -106,15 +115,34 @@ def receipt_header(path, file_stamp):
     if isinstance(h["name"], str) and h["name"].startswith("ticket_") and output:
         try:
             payload = json.loads(output)
-        except ValueError:
+        except (TypeError, ValueError):
             payload = {}
         if isinstance(payload, dict):
-            if h["name"] == "ticket_read_file" and payload.get("ok") is True:
-                lines = payload.get("lines", [])
+            if h["name"] == "ticket_read_file" and row.get("status") == "completed" and payload.get("ok") is True:
+                lines = payload.get("lines")
                 numbers = [v.get("number") for v in lines if isinstance(v, dict)] if isinstance(lines, list) else []
-                if (numbers and len(numbers) == len(lines) and all(type(n) is int for n in numbers)
-                        and numbers[0] > 0 and all(b == a + 1 for a,b in zip(numbers, numbers[1:]))):
-                    h["read_range"] = [numbers[0], numbers[-1]]
+                start, count = arguments.get("start_line", 1), arguments.get("line_count", 80)
+                if type(start) is float and start.is_integer():
+                    start = int(start)
+                if type(count) is float and count.is_integer():
+                    count = int(count)
+                numbered = (type(start) is int and 1 <= start <= 8*1024*1024 and type(count) is int and 1 <= count <= 200
+                            and isinstance(lines,list) and len(numbers) == len(lines) <= count
+                            and all(type(n) is int and n == start+i for i,n in enumerate(numbers)))
+                next_line = payload.get("next_line")
+                if numbered and ("next_line" not in payload or
+                                 type(next_line) is int and (next_line == 0 or numbers and next_line == numbers[-1]+1)):
+                    if numbers:
+                        h["read_range"] = [numbers[0], numbers[-1]]
+                    if payload.get("path") == h["path"] and isinstance(payload.get("version"),str):
+                        h["read_digest"] = digest(raw)
+                        if ("next_line" in payload and all(type(line.get("truncated")) is bool
+                                and isinstance(line.get("text"),str) for line in lines)):
+                            h["read_start"], h["read_count"], h["read_next"] = start, count, next_line
+                            delivered = [(line["number"],line["text"],line["truncated"]) for line in lines]
+                            h["page_digest"] = digest(json.dumps([next_line, delivered],separators=(",",":")).encode())
+                            h["verified_read_ranges"] = merge_ranges((n,n) for n,line in zip(numbers,lines)
+                                                                    if not line["truncated"])
             if h["name"] == "ticket_checkpoint" and payload.get("ok") is True:
                 h["decision"] = {k: payload[k] for k in ("next", "reason") if isinstance(payload.get(k), str)}
             h["result"] = {k:payload[k] for k in ("ok", "kind", "error", "code", "status", "version", "exit_code",
@@ -137,6 +165,11 @@ def receipt_header(path, file_stamp):
                     h["lookup"] = {"records_on_page":len(matches),"sample":sample,
                                    **{k:arguments[k] for k in ("query","pattern","offset") if k in arguments},
                                    **{k:payload[k] for k in ("truncated","next_offset","skipped") if k in payload}}
+                    if h["name"] == "ticket_list_directory" and not arguments.get("offset") and h["path"] in ("","."):
+                        entries = [x["path"] for x in matches[:64] if isinstance(x,dict) and
+                                   isinstance(x.get("path"),str) and len(x["path"]) <= 240]
+                        h["root_inventory"] = {"paths":entries, "complete":payload.get("next_offset")==-1
+                                               and not payload.get("truncated") and len(entries)==len(matches)}
     return h
 
 
@@ -171,35 +204,61 @@ def current_file_version(workspace, relative):
         return None
 
 
-def retained_source(pages, char_budget, locations=()):
+def retained_source(pages, byte_budget, locations=(), requested=None, max_lines=48):
     # A later page must not evict all source from an earlier patch site.
     candidates = []
-    for row in list(pages.values())[-4:][::-1]:
-        recorded = state_file(row["receipt_path"])
-        if recorded.get("id") != row["call_id"] or recorded.get("status") != "completed":
+    selected = {}
+    if requested:
+        lo, hi = requested
+    recent = set()
+    restored_deliveries = set()
+    for row in reversed(pages):
+        span = tuple(row.get("read_range", ()))
+        delivery = row.get("page_digest")
+        if not span or delivery in restored_deliveries:
+            continue
+        targeted = requested and span[0] <= hi and lo <= span[1]
+        if not targeted and (span in recent or len(recent) >= 4):
             continue
         try:
-            body = json.loads(recorded["output"])
-        except (KeyError, TypeError, ValueError):
+            raw = row["receipt_path"].read_bytes()
+            # This binds the reopened text to every original identity field, arguments and output.
+            if digest(raw) != row["read_digest"]:
+                continue
+            body = json.loads(json.loads(raw)["output"])
+        except (OSError, KeyError, TypeError, ValueError):
             continue
-        if not isinstance(body,dict) or body.get("version") != row["result"]["version"] or body.get("path") != row["path"]:
-            continue
-        lines = [(line["number"],line["text"]) for line in body.get("lines", []) if isinstance(line,dict) and
-                 line.get("truncated") is False and type(line.get("number")) is int and isinstance(line.get("text"),str)]
+        recent.add(span)
+        if delivery:
+            restored_deliveries.add(delivery)
+        lines = []
+        for line in body["lines"]:
+            if line.get("truncated") is not False or not isinstance(line.get("text"),str):
+                continue
+            text = line["text"]
+            try:
+                cost = len(text.encode("utf-8")) + 1  # Include the newline for each retained line.
+            except UnicodeEncodeError:
+                continue
+            lines.append((line["number"],text,cost))
         if lines:
+            if targeted:
+                for n,text,cost in lines:
+                    if lo <= n <= hi and n not in selected and len(selected) < max_lines and cost <= byte_budget:
+                        selected[n] = text
+                        byte_budget -= cost
             # Center the beginning of the excerpt just before the latest matching
             # search hit. Text always comes from the verified numbered read itself.
-            index = {n:i for i,(n,_) in enumerate(lines)}
-            start = next((max(0,index[n]-2) for n in locations if n in index), 0)
-            candidates.append(lines[start:] + lines[:start])
-    selected = {}
-    def take(page, available_chars, available_lines):
+            if len(candidates) < 4:
+                index = {n:i for i,(n,_,_) in enumerate(lines)}
+                start = next((max(0,index[n]-2) for n in locations if n in index), 0)
+                candidates.append(lines[start:] + lines[:start])
+    def take(page, available_bytes, available_lines):
         used = 0
-        for n, text in page:
+        for n, text, cost in page:
             if n in selected:
                 continue
-            cost = len(text) + 1
-            if cost > available_chars - used or not available_lines:
+            if cost > available_bytes - used or not available_lines:
                 break
             selected[n] = text
             available_lines -= 1
@@ -209,38 +268,60 @@ def retained_source(pages, char_budget, locations=()):
     # the most recent evidence. Overlapping lines are charged only once.
     for i, page in enumerate(candidates):
         left = len(candidates) - i
-        char_budget -= take(page, char_budget // left, (48-len(selected)) // left)
+        byte_budget -= take(page, byte_budget // left, (max_lines-len(selected)) // left)
     for page in candidates:
-        char_budget -= take(page, char_budget, 48-len(selected))
+        byte_budget -= take(page, byte_budget, max_lines-len(selected))
     blocks = []
     for start, end in merge_ranges((n, n) for n in selected):
         blocks.append({"start_line":start, "end_line":end, "text":"\n".join(selected[i] for i in range(start,end+1))})
     return blocks
 
 
-def lookup_control(rows):
+def missing_read_ranges(source, excerpts):
+    """Return requested line numbers still missing from the exact text in this request."""
+    lo, hi = source["requested_range"]
+    hi = min(hi,source.get("eof_line",hi),source.get("empty_from",hi+1)-1)
+    gaps = []
+    for block in sorted(excerpts, key=lambda entry:entry["start_line"]):
+        if block["start_line"] > hi:
+            break
+        if lo < block["start_line"]:
+            gaps.append([lo,block["start_line"]-1])
+        lo = max(lo,block["end_line"]+1)
+    if lo <= hi:
+        gaps.append([lo,hi])
+    return gaps
+
+
+def lookup_control(rows, verified_reads=(), active_turn=None):
     """Bind the next tool menu to durable evidence from this ticket revision."""
-    coverage, observed = {}, set()
+    coverage, observed = {}, {}
     recent = deque(maxlen=6)
+    # Revision history is evidence, not a failed attempt in a newly resumed turn.
+    repeated_queries = shell_observations = 0
     decision, attempted = None, False
     prepared, replans = False, 0
     empty_inspections = 0
     observations = 0
     inspect_novel = False
+    inspected_file = False
+    repeated_reads = 0
+    current = {source["path"]:source for source in verified_reads}
     for row in rows:
         name = row["name"]
         if row["status"] in ("running", "cancelled"):
             continue
         body = row.get("result", {})
         if name == "ticket_checkpoint":
-            if row.get("decision", {}).get("next"):
+            if row["status"] == "completed" and row.get("decision", {}).get("next"):
                 if decision and decision["next"] == "inspect" and attempted:
-                    empty_inspections = 0 if inspect_novel else empty_inspections + 1
+                    empty_inspections = 0 if inspect_novel or inspected_file else empty_inspections + 1
                 replans = replans + 1 if decision and not attempted else 0
                 decision = {**row["decision"], "call_id": row["call_id"]}
                 recent.clear()
                 observations = 0
-                attempted, inspect_novel, prepared = False, False, False
+                repeated_queries = shell_observations = 0
+                attempted, inspect_novel, prepared, inspected_file = False, False, False, False
             continue
         if (decision and not attempted and not prepared and decision["next"] in ("change","verify")
                 and name == "ticket_read_file"):
@@ -252,6 +333,8 @@ def lookup_control(rows):
             # Even a failed build/patch returns new diagnostics. A shell may change any file.
             recent.clear()
             observations = 0
+            repeated_queries = shell_observations = 0
+            repeated_reads = 0
             decision, empty_inspections = None, 0
             if name == "run_isolated_command":
                 coverage.clear()
@@ -260,50 +343,74 @@ def lookup_control(rows):
                 observed.clear()
                 coverage.pop(row["path"], None)
             continue
+        if name != "ticket_read_file":
+            repeated_reads = 0
         if (name not in DISCOVERY_TOOLS and not observed_command
                 or row["status"] != "completed" or body.get("ok") is False):
             continue
-        fingerprint = row["operation"], row.get("observation")
+        fingerprint = row["operation"], row.get("page_digest", row.get("observation"))
         redundant = bool(fingerprint[1]) and fingerprint in observed
-        observed.add(fingerprint)
-        if row.get("read_range") and body.get("version"):
-            lo, hi = row["read_range"]
-            version, spans = coverage.get(row["path"], (None, []))
-            if version != body["version"]:
-                spans = []
-            redundant = any(a <= lo and hi <= b for a,b in spans)
-            others = []
-            for a,b in spans:
-                if a <= hi + 1 and lo <= b + 1:
-                    lo, hi = min(lo,a), max(hi,b)
-                else:
-                    others.append((a,b))
-            coverage[row["path"]] = body["version"], [*others, (lo,hi)]
+        # A restored worker may recheck its inventory. Only a query already answered
+        # in this turn counts towards a lookup loop. File coverage remains revision-wide.
+        in_turn = not active_turn or row.get("turn") == active_turn
+        if in_turn and name != "ticket_read_file" and redundant and observed[fingerprint] == row.get("turn"):
+            repeated_queries += 1
+        else:
+            repeated_queries = 0
+        observed[fingerprint] = row.get("turn")
+        shell_observations += int(in_turn and observed_command)
+        if name == "ticket_read_file":
+            inspected_file = True
+            source = current.get(row["path"])
+            if not source or source["version"] != body.get("version") or "verified_read_ranges" not in row:
+                repeated_reads = 0
+                recent.clear()
+                observations += int(not redundant)
+                continue
+            spans = coverage.setdefault(row["path"], [])
+            interval = row.get("read_range")
+            request = [row["read_start"],row["read_start"] + row["read_count"] - 1]
+            repeated_page = redundant and request in source.get("replayed_pages", ())
+            if interval:
+                lo, hi = interval
+                redundant = repeated_page or (any(a <= lo and hi <= b for a,b in spans)
+                                               and any(a <= lo and hi <= b for a,b in source.get("replayed_ranges", ())))
+                coverage[row["path"]] = merge_ranges([*spans, *row["verified_read_ranges"]])
+            else:
+                redundant = repeated_page or redundant and request[0] >= source.get("empty_from", float("inf"))
+            repeated_reads = repeated_reads + 1 if redundant else 0
         if not redundant:
             inspect_novel = True
             empty_inspections = 0
-        observations += 1
+        observations += int(name != "ticket_read_file" or not redundant)
         recent.append(redundant)
     if decision and not attempted:
         return {"stage":"act", "decision":decision,
                 "preparatory_read":decision["next"] in ("change","verify") and not prepared,
                 "allow_replan":replans < 2, "allow_inspection":empty_inspections < 2}
+    if repeated_reads >= 2 or repeated_reads and decision and decision["next"] == "inspect":
+        return {"stage":"read_stall", "consecutive_repeats":repeated_reads}
     # Inspectors keep paging through new evidence. Repeatedly selecting inspection must
     # yield new evidence, otherwise the host offers verification, changes or a report.
     stalled_inspection = decision and decision["next"] == "inspect" and recent and not inspect_novel
-    if recent and recent[-1] and (stalled_inspection or len(recent) == recent.maxlen and sum(recent) >= 3):
+    if not repeated_reads and recent and recent[-1] and (stalled_inspection or repeated_queries >= 3):
         exhausted = bool(stalled_inspection and empty_inspections >= 1)
         return {"stage":"checkpoint", "recent":len(recent), "covered":sum(recent),
-                "allow_inspection":not exhausted}
-    if observations >= 16:
-        # Novel queries and different shell pipelines may still occupy an entire work order.
-        # Review the purpose of the next step without treating new evidence as a duplicate.
-        return {"stage":"checkpoint","trigger":"evidence_review", "observations":observations,
-                "recent":len(recent),"covered":sum(recent),"allow_inspection":True}
+                "allow_inspection":empty_inspections < 2 and not exhausted}
+    if observations >= REVIEW_INTERVAL:
+        # The periodic review is advisory for structured queries, including negative
+        # search results. Opaque shell output has no verifiable file ranges of its own.
+        stage = "checkpoint" if shell_observations >= REVIEW_INTERVAL else "execute"
+        return {"stage":stage,"trigger":"evidence_review", "observations":observations,
+                "recent":len(recent),"covered":sum(recent),"allow_inspection":empty_inspections < 2}
+    if empty_inspections >= 2:
+        # A non-discovery operation can end the chosen action without adding new evidence.
+        # Keep the normal menu while preserving the limit on another inspect decision.
+        return {"stage":"execute", "allow_inspection":False}
     return None
 
 
-def lookup_progress(rows, assigned, siblings):
+def lookup_progress(rows, assigned, siblings, verified_reads=(), active_turn=None):
     """Summarize actual calls. Directory ownership never restricts read access."""
     queries = [r for r in rows if r["name"] in DISCOVERY_TOOLS and r["status"] == "completed"]
     recent = queries[-16:]
@@ -321,7 +428,7 @@ def lookup_progress(rows, assigned, siblings):
         if fingerprint[1]:
             repeated += fingerprint in seen
             seen.add(fingerprint)
-    control = lookup_control(rows)
+    control = lookup_control(rows, verified_reads, active_turn)
     return {**({"lookup_control":control} if control else {}), "completed_lookups":len(queries),
             "completed_edits":sum(r["name"] in EDIT_TOOLS and r["status"] == "completed"
                                   and r.get("result",{}).get("status") in ("added","modified") for r in rows),
@@ -329,7 +436,47 @@ def lookup_progress(rows, assigned, siblings):
             "same_query_and_result_repeats":repeated}
 
 
-def tool_progress(profile, project, actor, thread, number, revision, assigned, siblings):
+def previous_read_evidence(sources, workspace, turn, budget):
+    """Carry only exact lines from completed reads of the bound predecessor and a still-current file."""
+    if not turn or budget < 1024:
+        return None
+    candidates = []
+    for src in sorted(sources,key=lambda s:s["path"]):
+        pages = [p for p in src["pages"] if p["turn"] == turn and p.get("read_digest")]
+        if pages and current_file_version(workspace, src["path"]) == src["version"]:
+            candidates.append((src, pages))
+            if len(candidates) == 64:
+                break
+    files = []
+    left = budget - 256
+    for i, (src,pages) in enumerate(candidates):
+        quota = left // (len(candidates)-i)
+        if quota < 256:
+            continue
+        # Allocate fairly across verified files and return exact contiguous blocks only.
+        chunks = retained_source(pages, quota, max_lines=min(1000,max(48,quota//8)))
+        entry = {"path":src["path"],"version":src["version"],"blocks":[[x["start_line"],x["text"]] for x in chunks]}
+        size = len(json.dumps(entry,ensure_ascii=False).encode("utf8"))+1
+        # JSON quoting and the file metadata also count. Keep whole source lines when
+        # the encoded entry crosses its share instead of dropping the last file.
+        while entry["blocks"] and size > quota:
+            block = entry["blocks"][-1]
+            head, sep, tail = block[1].rpartition("\n")
+            if sep:
+                block[1] = head
+                size -= len(json.dumps(tail,ensure_ascii=False).encode("utf8"))
+            else:
+                entry["blocks"].pop()
+                size = len(json.dumps(entry,ensure_ascii=False).encode("utf8"))+1
+        if entry["blocks"] and size <= left:
+            files.append(entry)
+            left -= size
+    return {"turn":turn,"files":files,"verified_files":len(candidates)} if files else None
+
+
+def tool_progress(profile, project, actor, thread, number, revision, assigned, siblings,
+                  requested_read=None, native_read_ids=(), active_turn=None, previous_turn=None, recovery_bytes=0,
+                  review_recovery=False):
     ticket_dir = profile / "workspaces" / digest(project.encode()) / "tickets" / str(number)
     identity = state_file(ticket_dir / "identity.json")
     workspace = io_path(identity["projectRoot"]) if identity.get("projectRoot") else ticket_dir / "workspace"
@@ -343,7 +490,7 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         row = receipt_header(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
         if ((row.get("session"), row.get("thread"), row.get("ticketNumber"), row.get("ticketRevision"), row.get("workspaceId")) ==
                 (actor, thread, number, revision, identity["workspaceId"])
-                and Path(row["cwd"]).is_absolute() and io_path(row["cwd"]) == workspace):
+                and isinstance(row.get("cwd"),str) and Path(row["cwd"]).is_absolute() and io_path(row["cwd"]) == workspace):
             rows.append(row)
     rows.sort(key=lambda r:(r["startedMs"], r["call_id"]))
     edits, reads, recent_reads, folded, pending = {}, {}, {}, {}, {}
@@ -359,6 +506,8 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         result["imported_files"] = {"count":len(paths), "paths":paths[:16], "version":imports_version,
                                     "pending":(imported.get("pending") or {}).get("path")}
     drafts = {}
+    previous_sources = {}
+    previous_root = None
     for row in rows:
         key, name, status, path = (row[k] for k in ("call_id","name","status","path"))
         if row.get("draft"):
@@ -367,6 +516,15 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         if path:
             entry["path"] = path
         body = row.get("result", {})
+        if previous_turn and row["turn"] == previous_turn and row.get("root_inventory"):
+            previous_root = row["root_inventory"]
+        if (previous_turn and recovery_bytes and row["turn"] == previous_turn and not imported.get("pending")
+                and name == "ticket_read_file" and status == "completed" and row.get("read_digest")):
+            # Mutable edit/build evidence below is invalidated by opaque commands. Historical
+            # read receipts are independently reusable only after matching the file's live hash.
+            version = body.get("version")
+            src = previous_sources.setdefault((path,version), {"path":path,"version":version,"pages":[]})
+            src["pages"].append(row)
         # Older Qt hosts only stamped build receipts. In workspaces with imports,
         # accept unstamped observations strictly after the latest import ledger write.
         # Source excerpts additionally require an exact current SHA below.
@@ -416,20 +574,18 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         elif name == "ticket_read_file" and status == "completed" and path and body.get("ok") is True:
             # Numbered source reads can survive an unrelated, completed import:
             # their original bytes are independently provable by file hash.
-            verify_source = not imported.get("pending") and bool(row.get("read_range"))
+            verify_source = not imported.get("pending") and bool(row.get("read_digest"))
             if not current_generation and not verify_source:
                 folded[key] = f"Historical read of {path} before an import. Revalidate its version before editing."
                 continue
             previous = recent_reads.pop(path,None) or {}
-            pages = previous.get("pages", {})
+            pages = previous.get("pages", [])
             if previous.get("version") != body.get("version"):
                 for old in reads.pop(path,[]):
                     folded[old] = f"Earlier file version superseded by read {key}."
-                pages = {}
-            if row.get("read_range"):
-                interval = tuple(row["read_range"])
-                pages.pop(interval,None)
-                pages[interval] = row
+                pages = []
+            if row.get("read_digest"):
+                pages.append(row)
             reads.setdefault(path,[]).append(key)
             recent_reads[path] = {**entry, "version":body.get("version"), "pages":pages}
             if path in edits:
@@ -457,37 +613,139 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             for old in calls[:-1]:
                 folded.setdefault(old, receipt)
     kept = []
-    for source in list(recent_reads.values())[-8:]:
+    requested_path = requested_read[0] if requested_read else None
+    sources = list(recent_reads.values())
+    if previous_turn and not requested_read:
+        carried = previous_read_evidence(previous_sources.values(),workspace,previous_turn,recovery_bytes)
+        if carried:
+            if previous_root and len(json.dumps(previous_root,ensure_ascii=False).encode("utf8")) <= 4096:
+                carried["root_listing_at_time_of_read"] = previous_root
+            result["previous_read_evidence"] = carried
+    if requested_path:
+        sources.sort(key=lambda source:source["path"] == requested_path)
+    for i,source in enumerate(sources):
         pages = source.pop("pages")
-        if not pages:
+        summarize = i >= len(sources)-8
+        if not pages or (not summarize and not any(key in native_read_ids for key in reads[source["path"]])):
             continue
-        if current_file_version(workspace, source["path"]) != source["version"]:
+        if not source["version"] or current_file_version(workspace, source["path"]) != source["version"]:
             for old in reads[source["path"]]:
                 folded[old] = f"Historical read of {source['path']}. Its version is no longer current."
             continue
-        ranges = merge_ranges(pages)
+        if not summarize:
+            continue
+        confirmed = []
+        for row in pages:
+            try:
+                if digest(row["receipt_path"].read_bytes()) == row["read_digest"]:
+                    confirmed.append(row)
+            except OSError:
+                pass
+        if not confirmed:
+            continue
+        source["call_id"] = confirmed[-1]["call_id"]
+        ranges = merge_ranges(row["read_range"] for row in confirmed if "read_range" in row)
         source["observed_ranges"] = ranges[-8:]
         if len(ranges) > 8:
             source["omitted_range_count"] = len(ranges) - 8
-        kept.append((source, pages))
+        # Count distinct durable pages, including overlapping pages with different request sizes.
+        events, eof, empty, deliveries = {}, set(), [], {}
+        for row in confirmed:
+            if "page_digest" in row:
+                request = row["read_start"], row["read_start"]+row["read_count"]-1
+                original, count = deliveries.pop(request,(row["page_digest"],0))
+                # Inconsistent deliveries of the same request cannot establish an exact repeated page.
+                deliveries[request] = (original,count+1 if original == row["page_digest"] and count >= 0 else -1)
+            for a,b in row.get("verified_read_ranges", ()):
+                events[a] = events.get(a,0) + 1
+                events[b+1] = events.get(b+1,0) - 1
+            if row.get("read_next") == 0:
+                if "read_range" in row:
+                    eof.add(row["read_range"][1])
+                else:
+                    empty.append(row["read_start"])
+        coverage, repeats = 0, []
+        for n,delta in sorted(events.items()):
+            if coverage < 2 <= coverage+delta:
+                start = n
+            if coverage >= 2 > coverage+delta:
+                repeats.append([start,n-1])
+            coverage += delta
+        known_line = max((row.get("read_next",0) for row in confirmed),default=0)
+        if ranges:
+            known_line = max(known_line,ranges[-1][1])
+        if len(eof) == 1 and min(eof) >= known_line:
+            source["eof_line"] = min(eof)
+        empty = sorted(n for n in empty if n > known_line)
+        if len(empty) >= 2:
+            source["empty_from"] = empty[1]
+        repeated_pages = [list(request) for request,(_,count) in deliveries.items() if count >= 2]
+        latest = confirmed[-1]
+        if requested_read is None and latest is rows[-1] and "verified_read_ranges" in latest:
+            full_lines = latest["verified_read_ranges"]
+            repeated = full_lines and all(any(c <= a and b <= d for c,d in repeats) for a,b in full_lines)
+            repeated_empty = (not latest.get("read_range") and latest["read_next"] == 0 and
+                              "empty_from" in source and latest["read_start"] >= source["empty_from"])
+            latest_request = [latest["read_start"], latest["read_start"]+latest["read_count"]-1]
+            if repeated or repeated_empty or latest_request in repeated_pages:
+                requested_read = source["path"], latest["read_start"], latest["read_start"]+latest["read_count"]-1
+                requested_path = source["path"]
+        if requested_read and source["path"] == requested_path:
+            lo, hi = requested_read[1:]
+            end = min(hi,source.get("eof_line",hi),source.get("empty_from",hi+1)-1)
+            # The relay forwards only this turn's native receipts. A historical
+            # replay must not exhaust the first read in a newly resumed turn.
+            if active_turn:
+                active_pages = [r for r in confirmed if r["turn"] == active_turn and "verified_read_ranges" in r]
+                active_ranges = merge_ranges(span for r in active_pages for span in r["verified_read_ranges"])
+                source["available_this_turn"] = (
+                    any(r["read_start"] == lo and r["read_count"] == hi-lo+1 for r in active_pages)
+                    or any(a <= lo <= end <= b for a,b in active_ranges)
+                    or any(r["read_next"] == 0 and lo > r.get("read_range",[0,r["read_start"]-1])[1]
+                           and lo >= r["read_start"] for r in active_pages))
+            repeats.sort(key=lambda span:(span[0] <= end and lo <= span[1], span[0] <= lo and end <= span[1]))
+            repeated_pages.sort(key=lambda span:span == [lo,hi])
+        if repeats:
+            source["replayed_ranges"] = sorted(repeats[-8:])
+        if repeated_pages:
+            source["replayed_pages"] = repeated_pages[-8:]
+        kept.append((source, confirmed))
     # Retain code even after native compaction/recovery erased the preceding tool pairs.
     # Give owned files first claim on four excerpt slots, then most recently read dependencies.
     def priority(pair):
         path = pair[0]["path"]
-        return any(d == "." or path == d or path.startswith(d + "/") for d in assigned)
+        return path == requested_path, any(d == "." or path == d or path.startswith(d + "/") for d in assigned)
     locations = {}
     for lookup in reversed(list(lookups.values())[-8:]):
         for hit in lookup["sample"]:
             if type(hit.get("line")) is int:
                 locations.setdefault(hit["path"],[]).append(hit["line"])
     for source, pages in sorted(reversed(kept), key=priority, reverse=True)[:4]:
-        source["exact_excerpts"] = retained_source(pages, 960, locations.get(source["path"], ()))
+        wanted = requested_read[1:] if source["path"] == requested_path else None
+        excerpts = retained_source(pages, 960, locations.get(source["path"], ()), wanted)
+        source["exact_excerpts"] = excerpts
+        if wanted:
+            source["requested_range"] = list(wanted)
+            source["missing_ranges"] = missing_read_ranges(source, excerpts)
     result.update(saved_drafts=list(drafts.values())[-16:], workspace_id=identity["workspaceId"], edits=list(edits.values())[-16:],
                   reads=[source for source, _ in kept], edited_path_count=len(edits),
                   pending=list(pending.values())[-12:], pending_count=len(pending))
     if lookups:
         result["recent_discovery_pages"] = list(lookups.values())[-3:]
-    result["activity"] = lookup_progress(rows, assigned, siblings)
+    result["activity"] = lookup_progress(rows, assigned, siblings, result["reads"], active_turn)
+    recovered = result.get("previous_read_evidence",{}).get("files",[])
+    if review_recovery and recovered and not pending and not drafts:
+        # Repeated recoveries of a sizeable investigation should start with a decision,
+        # not another unbounded tour. The executor may identify a missing fact or action.
+        selected = [r for r in rows if r["turn"] == active_turn and r["status"]=="completed"]
+        decisions = [i for i,r in enumerate(selected) if r["name"]=="ticket_checkpoint" and r.get("decision")]
+        after = selected[decisions[-1]+1:] if decisions else selected
+        previous_reads = sum(r["turn"]==previous_turn and bool(r.get("read_digest")) for r in rows)
+        control = result["activity"].get("lookup_control") or {}
+        if (previous_reads >= REVIEW_INTERVAL and len(recovered)>=4 and
+            (not selected or (control.get("stage") in (None,"execute") and
+             sum(r["name"] in DISCOVERY_TOOLS for r in after)>=REVIEW_INTERVAL))):
+            result["activity"]["lookup_control"] = {"stage":"recovery_review","allow_inspection":True}
     build = result.get("last_build")
     waiting = [s["number"] for s in siblings if s.get("status") == "accepted"
                and s.get("phase") in ("queued","waiting","starting")]
@@ -592,7 +850,7 @@ def terminal_receipt(index, profile, actor, project, thread, turn, boundary, ite
     return None
 
 
-def work_context(profile, context, thread, turn, boundary, items=()):
+def work_context(profile, context, thread, turn, boundary, items=(), requested_read=None):
     profile = io_path(profile)
     actor, project = context["agent_id"], context["project_id"]
     if actor != context["session_id"] or not context.get("isolated_work_order"):
@@ -650,7 +908,13 @@ def work_context(profile, context, thread, turn, boundary, items=()):
             if siblings:
                 state["sibling_assignments"] = siblings[:16]
                 state["sibling_count"] = len(siblings)
-            progress, folded = tool_progress(profile,project,actor,thread,number,rev,context.get("relative_directories",[]),siblings)
+            native_read_ids = {item.get("call_id") for item in items if item.get("type") == "function_call" and
+                               item.get("name") in ("ticket_read_file","mcp__gamesprout_project__ticket_read_file")
+                               and isinstance(item.get("call_id"),str)}
+            progress, folded = tool_progress(profile,project,actor,thread,number,rev,context.get("relative_directories",[]),
+                                             siblings,requested_read,native_read_ids,active_turn=job.get("turn") or turn,
+                                             previous_turn=job.get("resumedFrom"), recovery_bytes=context.get("_recovery_bytes",8192),
+                                             review_recovery=len(set(job.get("continuedTurns",[])))>=2)
             state.update(progress)
             return state, folded
         return state, {}

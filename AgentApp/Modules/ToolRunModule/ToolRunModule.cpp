@@ -136,7 +136,8 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& call, const QStringLi
         const auto& history = History(call.sessionId);
         for (auto it = history.crbegin(); it != history.crend(); ++it) {
             const auto& prior = it->call;
-            if (it->status == "completed" && prior.name == "ticket_read_file" && prior.cwd == call.cwd
+            if (it->status == "completed" && prior.name == "ticket_read_file" && prior.threadId == call.threadId
+                && prior.cwd == call.cwd
                 && prior.ticketNumber == call.ticketNumber && prior.ticketRevision == call.ticketRevision
                 && prior.arguments.value("path") == call.arguments.value("path"))
                 readReceipts.append(directory.filePath(filename(prior)));

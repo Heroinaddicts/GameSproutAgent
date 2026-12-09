@@ -3,10 +3,13 @@
 #include "ICollaborationUI.h"
 #include <QTimer>
 #include "IProjectModule.h"
+#include "IProjectExecutionModule.h"
+#include "IModelSettings.h"
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
 #include "AgentPresentation.h"
 #include "SessionDirectoryPresentation.h"
+#include "SessionErrorText.h"
 #include "CollaborationPresentation.h"
 
 #include <QAction>
@@ -16,18 +19,37 @@
 #include <QGuiApplication>
 #include <QMenu>
 #include <QSignalBlocker>
+#include <QStandardItemModel>
+#include <QStyle>
 #include <QTextCursor>
 #include <utility>
+
+namespace {
+QString failureSummary(const QString& message) {
+    if (message.contains("reasoning_text") && message.contains("must be passed back"))
+        return QStringLiteral("上次请求缺少工具调用前的推理记录，模型服务拒绝了请求。");
+    return message;
+}
+
+void disableModelChoice(QComboBox* box, int index, const QString& reason) {
+    auto* item = static_cast<QStandardItemModel*>(box->model())->item(index);
+    item->setEnabled(false);
+    item->setToolTip(reason);
+}
+}
 
 bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     history_ = api->GetAgentModule<IAgentHistory>("AgentRunModule");
     if (!history_) return false;
     dispatchReceipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
+    dispatchRecovery_ = api->GetAgentModule<ISessionDispatchRecovery>("SessionModule");
     if (!AgentGetModule(api, budgets_, ContextBudgetModule)) return false;
     if (!AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, runs_, AgentRunModule)
         || !AgentGetModule(api, tasks_, AgentTaskModule)) return false;
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
         || !AgentGetModule(api, tools_, ToolRunModule)) return false;
+    models_ = api->GetAgentModule<IModelSettings>("ProjectModule");
+    execution_ = api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
     panel_ = new QWidget;
     ui_.setupUi(panel_);
     ui_.conversationLayout->setContentsMargins(32,19,30,14);
@@ -43,6 +65,18 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     QObject::connect(map,&QPushButton::clicked,panel_,[this]{ShowBoard(true);});
     ui_.messageInput->setPlaceholderText(QStringLiteral("向当前会话发送消息…    Ctrl+Enter 发送"));
     CreateApprovalMenu();
+    QObject::connect(ui_.sessionModelProfile, &QComboBox::activated, panel_, [this](int index) {
+        auto* box = ui_.sessionModelProfile;
+        const auto owner = displayedSession_;
+        if (!box->isEnabled() || stack_->currentWidget() != panel_ || owner.isEmpty() ||
+            index < 0 || index >= box->count()) return;
+        QString error;
+        if (!sessions_->SetModelProfile(owner, box->itemData(index).toString(), error) && displayedSession_ == owner) {
+            RefreshSelection();
+            ui_.sessionStatus->setText(error);
+            ui_.sessionStatus->show();
+        }
+    });
     ui_.budgetLabel->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Preferred);
     ui_.contextBudget->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Fixed);
     ui_.budgetLayout->setStretch(2,1);
@@ -58,6 +92,8 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         }
     });
     ui_.viewCommandButton->hide();
+    ui_.continueTicketButton->hide();
+    ui_.dispatchNotice->hide();
     stack_ = new QStackedWidget;
     stack_->addWidget(panel_);
     tracePage_ = new TraceWorkspace;
@@ -91,8 +127,10 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
             if (number && orders) orders->Inspect(session,number);
         };
         collaborationSub_=collaboration_->Subscribe([this](const QString& project,qint64){
-            if (project==projects_->ActiveProjectId() && RefreshTicketNumbers())
+            if (project==projects_->ActiveProjectId()) {
+                RefreshTicketNumbers();
                 RefreshConversation(sessions_->Conversation(displayedSession_));
+            }
             if (stack_->currentWidget()==board_) board_->Refresh();
             else if (stack_->currentWidget()==tracePage_) RefreshTrace();
         });
@@ -129,8 +167,41 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
 
 bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
     if (!AgentGetView(api, console_, ConsoleUI)) return false;
+    ReloadModelProfiles();
+    if (models_) {
+        modelSubscription_ = models_->SubscribeModelSettings([this] {
+            ReloadModelProfiles();
+            RefreshSelection();
+        });
+        if (!modelSubscription_) return false;
+    }
     QObject::connect(ui_.viewCommandButton, &QPushButton::clicked, panel_, [this] {
         if (!commandRequestId_.isEmpty()) console_->ShowCommand(displayedSession_, commandRequestId_);
+    });
+    QObject::connect(ui_.dispatchChoice, &QComboBox::activated, panel_, [this](int index) {
+        chosenTicket_ = ui_.dispatchChoice->itemData(index).toLongLong();
+        UpdateComposerActions();
+    });
+    QObject::connect(ui_.resumePeerButton, &QPushButton::clicked, panel_, [this] { ResumeOutgoing(); });
+    QObject::connect(ui_.blockedPeerButton, &QPushButton::clicked, panel_, [this] {
+        const auto peer = shownDispatch_.owner;
+        QString error;
+        if (!peer.isEmpty() && !sessions_->SelectSession(projects_->ActiveProjectId(), peer, error)) {
+            ui_.sessionStatus->setText(error);
+            ui_.sessionStatus->show();
+        }
+    });
+    QObject::connect(ui_.continueTicketButton, &QPushButton::clicked, panel_, [this] {
+        if (!dispatchRecovery_ || !recoverable_.number) return;
+        const auto owner = displayedSession_;
+        const auto expected = recoverable_;
+        ui_.continueTicketButton->setEnabled(false);
+        QString error;
+        if (!dispatchRecovery_->ContinueDispatch(owner, expected, error) && owner == displayedSession_) {
+            RefreshConversation(sessions_->Conversation(owner));
+            ui_.sessionStatus->setText(error);
+            ui_.sessionStatus->show();
+        }
     });
     runSubscription_ = runs_->Subscribe([this](const QString& id) {
         if (id == displayedSession_) RefreshConversation(sessions_->Conversation(id));
@@ -162,6 +233,10 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
         if (id == displayedSession_) {
             if (state.busy) RefreshConversation(state);
             else RefreshSelection();
+        } else if (displayedRole_ == AgentContextRole::ProjectLead &&
+                   (!state.busy || (id == shownDispatch_.owner && shownDispatch_.work.phase != "running"))) {
+            const auto active = sessions_->Conversation(displayedSession_);
+            if (!active.busy) RefreshConversation(active);
         }
     });
     RefreshSelection();
@@ -173,6 +248,7 @@ void SessionUI::RefreshSelection() {
     const auto active = sessions_->ActiveSessionId(projectId);
     if (displayedSession_ != active) {
         LeaveTrace();
+        ui_.sessionModelProfile->hidePopup();
         ui_.approvalModeButton->menu()->hide();
         if (!displayedSession_.isEmpty()) {
             const auto draft = ui_.messageInput->toPlainText();
@@ -180,6 +256,9 @@ void SessionUI::RefreshSelection() {
             else drafts_.insert(displayedSession_, draft);
         }
         displayedSession_ = active;
+        chosenTicket_ = 0;
+        outgoing_.clear();
+        lastGoal_.clear();
         RefreshTicketNumbers();
         RefreshCommandStatus(sessions_->Conversation(active).lastTurnId);
         RefreshActiveTools();
@@ -189,6 +268,7 @@ void SessionUI::RefreshSelection() {
     }
     QString title = QStringLiteral("对话");
     QString scope;
+    QString modelId;
     auto mode = AgentApprovalMode::Ask;
     for (const auto& session : sessions_->Sessions(projectId)) {
         if (session.id == active) {
@@ -196,6 +276,7 @@ void SessionUI::RefreshSelection() {
             displayedRole_ = session.parentSessionId.isEmpty() ? AgentContextRole::ProjectLead : AgentContextRole::ComponentLead;
             scope = QStringLiteral("职责：%1　%2").arg(session.responsibility, SessionDirectoryPresentation::details(session));
             mode = session.approvalMode;
+            modelId = session.modelProfileId;
             break;
         }
     }
@@ -206,10 +287,73 @@ void SessionUI::RefreshSelection() {
     ui_.sessionScope->setText(scope);
     ui_.sessionScope->setVisible(!scope.isEmpty());
     ShowApprovalMode(mode);
+    ShowModelProfile(modelId);
     RefreshBudget();
     const auto state = active.isEmpty() ? AgentConversation{} : sessions_->Conversation(active);
     RememberUnsent(active, state);
     RefreshConversation(state);
+}
+
+void SessionUI::ReloadModelProfiles() {
+    auto* box = ui_.sessionModelProfile;
+    const QSignalBlocker blocker(box);
+    box->hidePopup();
+    box->clear();
+    AgentModelProfile resolved;
+    QString error;
+    const bool available = models_ && models_->ResolveModelProfile({}, resolved, error);
+    box->addItem(available ? QStringLiteral("跟随应用默认 · %1 · %2").arg(resolved.name, resolved.model)
+                           : QStringLiteral("跟随应用默认（不可用）"), QString{});
+    if (!available)
+        box->setItemData(0, QStringLiteral("请在设置中修复应用默认模型，或选择可用的会话模型。"), Qt::ToolTipRole);
+    if (!models_) return;
+
+    const auto settings = models_->ModelSettings();
+    const auto title = [](const AgentModelProfile& p) { return QStringLiteral("%1 · %2").arg(p.name, p.model); };
+    QHash<QString, int> titleCounts;
+    for (const auto& profile : settings.profiles) ++titleCounts[title(profile)];
+    for (const auto& profile : settings.profiles) {
+        auto label = title(profile);
+        if (titleCounts.value(label) > 1) label += QStringLiteral(" · ") + profile.id;
+        const bool valid = models_->ResolveModelProfile(profile.id, resolved, error);
+        if (!valid) label.prepend(QStringLiteral("不可用 · "));
+        box->addItem(label, profile.id);
+        if (!valid) disableModelChoice(box, box->count() - 1, QStringLiteral("请在模型服务设置中检查此配置。"));
+    }
+}
+
+void SessionUI::ShowModelProfile(const QString& id) {
+    auto* box = ui_.sessionModelProfile;
+    const QSignalBlocker blocker(box);
+    // Keep a deleted selection visible only in the session that still references it.
+    constexpr int missingProfileRole = Qt::UserRole + 1;
+    const int last = box->count() - 1;
+    if (last >= 0 && box->itemData(last, missingProfileRole).toBool() && box->itemData(last).toString() != id)
+        box->removeItem(last);
+    int index = box->findData(id);
+    if (index < 0) {
+        box->addItem(QStringLiteral("配置已移除 · %1（不可用）").arg(id), id);
+        index = box->count() - 1;
+        box->setItemData(index, true, missingProfileRole);
+        disableModelChoice(box, index, QStringLiteral("此配置已移除，请重新选择会话模型。"));
+    }
+    box->setCurrentIndex(index);
+    const auto issue = box->itemData(index, Qt::ToolTipRole).toString();
+    ui_.sessionModelHint->setText(issue.isEmpty() ? QStringLiteral("下一轮生效") : QStringLiteral("请重新选择"));
+    const auto tip = issue.isEmpty() ? box->itemText(index) : issue;
+    box->setToolTip(QStringLiteral("<qt>%1</qt>").arg(tip.toHtmlEscaped()));
+}
+
+bool SessionUI::CanChangeModel(const AgentConversation& state) const {
+    if (!models_ || displayedSession_.isEmpty() || state.busy || !state.executionPhase.isEmpty()) return false;
+    // A child can hold the execution slot while its owning session is waiting.
+    if (execution_) {
+        for (const auto& work : execution_->Work(projects_->ActiveProjectId()))
+            if (work.owner == displayedSession_) return false;
+    }
+    for (const auto& work : sessions_->CollaborationWork(displayedSession_))
+        if (work.phase != "blocked") return false;
+    return true;
 }
 
 void SessionUI::RefreshBudget() {
@@ -218,6 +362,16 @@ void SessionUI::RefreshBudget() {
     ui_.contextUsage->setVisible(selected);
     const auto s = budgets_->Snapshot(displayedSession_, displayedRole_);
     const QSignalBlocker blocker(ui_.contextBudget);
+    AgentModelProfile profile;
+    QString modelError;
+    const int limit = selected && models_ && models_->ResolveModelProfile(ui_.sessionModelProfile->currentData().toString(),profile,modelError)
+                      ? profile.EffectiveContextWindow() : 0;
+    for (int k : {256,512,1024}) {
+        const int tokens = k*1024, index = ui_.contextBudget->findData(tokens);
+        if (index < 0 && limit >= tokens)
+            ui_.contextBudget->addItem(k==1024 ? QStringLiteral("1M") : QStringLiteral("%1K").arg(k),tokens);
+        if (index >= 0 && limit < tokens) ui_.contextBudget->removeItem(index);
+    }
     ui_.contextBudget->setCurrentIndex(ui_.contextBudget->findData(s.targetTokens));
     QString text = s.targetTokens ? QStringLiteral("有效 %1 · 输出预留 %2").arg(s.effectiveTokens).arg(s.reserveTokens)
                                   : QStringLiteral("使用模型服务窗口");
@@ -236,6 +390,112 @@ bool SessionUI::RefreshTicketNumbers() {
     return true;
 }
 
+void SessionUI::RefreshOutgoing(const AgentConversation& state) {
+    outgoing_.clear();
+    lastGoal_.clear();
+    if (!dispatchRecovery_ || state.busy || displayedRole_ != AgentContextRole::ProjectLead || displayedSession_.isEmpty()) return;
+    outgoing_ = dispatchRecovery_->OutgoingDispatches(displayedSession_);
+    for (auto it = state.messages.crbegin(); it != state.messages.crend(); ++it) {
+        if (it->turnId == state.lastTurnId && it->role == "user") {
+            lastGoal_ = it->text.trimmed();
+            break;
+        }
+    }
+}
+
+void SessionUI::UpdateDispatchNotice(const QString& draft) {
+    repeatGoal_ = false;
+    shownDispatch_ = {};
+    ui_.sendButton->setText(QStringLiteral("发送"));
+    ui_.sendButton->setToolTip({});
+    // Exact user text from the same project thread is the only shortcut.
+    // Changed requirements always take the normal conversation path.
+    QList<AgentOutgoingDispatch> matches, paused;
+    for (const auto& order : outgoing_) {
+        if (order.work.userStopped) continue;
+        if (!draft.isEmpty() && order.originalRequest == draft) matches.append(order);
+        if (order.work.phase == "blocked") paused.append(order);
+    }
+    repeatGoal_ = !matches.isEmpty();
+    if (!repeatGoal_ && !lastGoal_.isEmpty()) {
+        for (const auto& order : outgoing_)
+            if (!order.work.userStopped && order.originalRequest == lastGoal_) matches.append(order);
+    }
+    if (matches.isEmpty()) matches = paused;
+    if (matches.isEmpty()) {
+        ui_.dispatchNotice->hide();
+        return;
+    }
+    auto* choice = ui_.dispatchChoice;
+    const QSignalBlocker blocker(choice);
+    if (choice->count() != matches.size()) choice->clear();
+    int selected = 0;
+    for (qsizetype i = 0; i < matches.size(); ++i) {
+        const auto number = matches[i].work.number;
+        if (!choice->itemData(i).isValid() || choice->itemData(i).toLongLong() != number) {
+            if (choice->count() > i) choice->removeItem(i);
+            choice->insertItem(i, QStringLiteral("#%1").arg(number), number);
+        }
+        if (number == chosenTicket_ || (!chosenTicket_ && matches[selected].work.phase != "blocked" &&
+            matches[i].work.phase == "blocked")) selected = int(i);
+    }
+    choice->setCurrentIndex(selected);
+    choice->setVisible(matches.size() > 1);
+    shownDispatch_ = matches[selected];
+    const auto& order = shownDispatch_;
+    const auto& work = order.work;
+    const bool blocked = work.phase == "blocked";
+    const auto ticket = QStringLiteral("工单 #%1").arg(work.number);
+    const auto resume = QStringLiteral("继续原单 #%1").arg(work.number);
+    const auto phase = blocked ? QStringLiteral("执行受阻") : work.phase == "running" ? QStringLiteral("执行中")
+                     : work.phase == "queued" ? QStringLiteral("已排队") : work.phase == "waiting" ? QStringLiteral("等待依赖")
+                     : QStringLiteral("正在核对并启动");
+    auto* frame = ui_.dispatchNotice;
+    if (frame->property("blocked").toBool() != blocked) {
+        frame->setProperty("blocked", blocked);
+        for (QWidget* w : {static_cast<QWidget*>(frame), static_cast<QWidget*>(ui_.dispatchTitle)}) {
+            w->style()->unpolish(w);
+            w->style()->polish(w);
+        }
+    }
+    ui_.dispatchTitle->setText(QStringLiteral("%1 · %2　%3").arg(ticket, order.ownerName, phase));
+    const auto detail = blocked ? sessionErrorText(work.detail) : order.title;
+    ui_.dispatchReason->setText(blocked ? failureSummary(detail).simplified().left(160) : order.title.simplified().left(100));
+    frame->setToolTip(QStringLiteral("<qt>%1<br/>%2</qt>").arg(order.title.toHtmlEscaped(), detail.toHtmlEscaped()));
+    ui_.blockedPeerButton->setAccessibleName(QStringLiteral("查看 %1 的%2").arg(order.ownerName, ticket));
+    ui_.resumePeerButton->setText(resume);
+    const bool singleRepeat = repeatGoal_ && matches.size() == 1;
+    ui_.resumePeerButton->setVisible(order.canContinue && !singleRepeat);
+    ui_.resumePeerButton->setEnabled(order.canContinue && canSend_ && !singleRepeat);
+    if (repeatGoal_) {
+        ui_.sendButton->setEnabled(canSend_ && singleRepeat && order.canContinue);
+        ui_.sendButton->setText(!singleRepeat ? QStringLiteral("请选择工单") : order.canContinue ? resume : phase);
+        ui_.sendButton->setToolTip(order.canContinue ? ui_.resumePeerButton->toolTip() :
+            QStringLiteral("已有相同需求，请查看当前工单。修改消息内容可以发送新的要求。"));
+    }
+    frame->show();
+}
+
+void SessionUI::ResumeOutgoing() {
+    if (!dispatchRecovery_ || !shownDispatch_.canContinue || !canSend_ || stack_->currentWidget() != panel_) return;
+    const auto actor = displayedSession_;
+    const auto order = shownDispatch_;
+    const auto draft = ui_.messageInput->toPlainText();
+    const bool consume = repeatGoal_ && order.originalRequest == draft.trimmed() && ui_.sendButton->isEnabled();
+    QString error;
+    const bool accepted = dispatchRecovery_->ContinueDispatch(actor, order.work, error);
+    if (displayedSession_ != actor) return;
+    if (accepted) {
+        chosenTicket_ = order.work.number;
+        if (consume && ui_.messageInput->toPlainText() == draft) ui_.messageInput->clear();
+    }
+    RefreshConversation(sessions_->Conversation(actor));
+    if (!accepted) {
+        ui_.sessionStatus->setText(error);
+        ui_.sessionStatus->show();
+    }
+}
+
 void SessionUI::RefreshConversation(const AgentConversation& state) {
     const bool selected = !displayedSession_.isEmpty();
     if (commandTurn_ != state.lastTurnId) RefreshCommandStatus(state.lastTurnId);
@@ -243,11 +503,29 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     QString thread;
     for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId()))
         if (session.id==displayedSession_) { thread=session.threadId; break; }
-    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_);
-    QString status = state.error;
+    RefreshOutgoing(state);
+    qint64 blockedTicket = 0;
+    for (const auto& order : outgoing_) {
+        if (!lastGoal_.isEmpty() && order.originalRequest == lastGoal_ && order.work.phase == "blocked" && !order.work.userStopped) {
+            blockedTicket = order.work.number;
+            break;
+        }
+    }
+    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_,blockedTicket);
+    QString status = sessionErrorText(state.error);
+    recoverable_ = selected && dispatchRecovery_ ? dispatchRecovery_->RecoverableDispatch(displayedSession_)
+                                                  : AgentCollaborationWork{};
+    ui_.continueTicketButton->setVisible(recoverable_.number != 0);
+    ui_.continueTicketButton->setEnabled(recoverable_.number != 0);
+    ui_.sessionStatus->setToolTip({});
     if (!selected) {
         status = projects_->ActiveProjectId().isEmpty() ? QStringLiteral("请先打开项目工作区。")
                                                         : QStringLiteral("请在左侧新建或选择会话。");
+    } else if (recoverable_.number) {
+        ui_.continueTicketButton->setText(QStringLiteral("继续原单 #%1").arg(recoverable_.number));
+        if (status.isEmpty() || recoverable_.turnId.isEmpty()) status = sessionErrorText(recoverable_.detail);
+        ui_.sessionStatus->setToolTip(QStringLiteral("<qt>%1</qt>").arg(status.toHtmlEscaped()));
+        status = QStringLiteral("工单 #%1 上次未交付。%2").arg(recoverable_.number).arg(failureSummary(status));
     } else if (status.isEmpty()) {
         int delegated = 0;
         const auto tasks = tasks_->Records(displayedSession_);
@@ -276,6 +554,9 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     ui_.viewCommandButton->setVisible(selected && !state.busy && !commandRequestId_.isEmpty());
     ui_.messageInput->setEnabled(selected);
     const bool queued = state.executionPhase == "queued";
+    const bool canChangeModel = CanChangeModel(state);
+    if (!canChangeModel && ui_.sessionModelProfile->isEnabled()) ui_.sessionModelProfile->hidePopup();
+    ui_.sessionModelProfile->setEnabled(canChangeModel);
     ui_.interruptButton->setText(queued ? QStringLiteral("取消排队") : QStringLiteral("停止"));
     ui_.interruptButton->setEnabled(selected && (queued || state.canInterrupt));
     canSend_ = selected && !state.busy;
@@ -378,6 +659,7 @@ void SessionUI::RecoverUnsent() {
 void SessionUI::UpdateComposerActions() {
     const auto draft = ui_.messageInput->toPlainText();
     ui_.sendButton->setEnabled(canSend_ && !draft.trimmed().isEmpty());
+    UpdateDispatchNotice(draft.trimmed());
     if (ui_.unsentSelector->count() > 0)
         ui_.recoverUnsentButton->setText(draft.isEmpty() ? QStringLiteral("恢复到输入框") : QStringLiteral("复制原文"));
 }
@@ -387,6 +669,10 @@ void SessionUI::Send() {
     const auto id = displayedSession_;
     const auto text = ui_.messageInput->toPlainText();
     if (id.isEmpty() || text.trimmed().isEmpty() || !canSend_) return;
+    if (repeatGoal_) {
+        if (shownDispatch_.canContinue && ui_.sendButton->isEnabled()) ResumeOutgoing();
+        return;
+    }
     QString error;
     if (sessions_->Send(id, text, error)) {
         drafts_.remove(id);
@@ -441,6 +727,10 @@ void SessionUI::Show() { if (stack_) stack_->show(); }
 void SessionUI::Hide() { if (stack_) stack_->hide(); }
 
 void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (modelSubscription_) models_->UnsubscribeModelSettings(modelSubscription_);
+    modelSubscription_ = 0;
+    models_ = nullptr;
+    execution_ = nullptr;
     if (runSubscription_) runs_->Unsubscribe(runSubscription_);
     if (budgetSubscription_) budgets_->Unsubscribe(budgetSubscription_);
     if (approvalSubscription_) approvals_->Unsubscribe(approvalSubscription_);

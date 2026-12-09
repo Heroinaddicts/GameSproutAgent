@@ -2,6 +2,7 @@
 #include "CodexApprovalPolicy.h"
 #include "NativeApproval.h"
 #include <QCoreApplication>
+#include <QDir>
 #include <algorithm>
 #include <stdexcept>
 
@@ -39,15 +40,25 @@ class ApprovalStateView final : public IAgentView {
         throw std::runtime_error("Missing native item");
     }
     void permissionDecisions(bool restore) {
-        const QStringList roots{"C:/work/Impl","C:/work/Api","C:/work/Tests"};
+        const QDir fixture(qEnvironmentVariable("AGENTAPP_DATA_DIR"));
+        const QStringList roots{fixture.absoluteFilePath("Impl"), fixture.absoluteFilePath("Api"), fixture.absoluteFilePath("Tests")};
+        for (const auto& root : roots) verify(fixture.mkpath(root), "Cannot create approval fixture directory");
         const auto policy = CodexApprovalPolicy::For(AgentApprovalMode::Ask, true);
         const auto settings = policy.TurnSettings("thread", roots);
         verify(settings["cwd"] == roots.first() &&
                settings["sandboxPolicy"].toObject()["writableRoots"].toArray() == QJsonArray::fromStringList(roots.mid(1)) &&
                policy.Matches(settings, "sandboxPolicy", roots), "Incorrect default cwd or writable roots");
         verify(!policy.Matches(settings, "sandboxPolicy", roots.mid(0,2)) &&
-               !policy.Matches(settings, "sandboxPolicy", roots + QStringList{"C:/work/Tools"}),
+               !policy.Matches(settings, "sandboxPolicy", QStringList{fixture.absoluteFilePath("Other")} + roots.mid(1)) &&
+               !policy.Matches(settings, "sandboxPolicy", roots + QStringList{fixture.absoluteFilePath("Tools")}),
                "Accepted a different workspace scope from Codex");
+        auto reported = settings;
+        reported.remove("cwd");
+        verify(!policy.Matches(reported, "sandboxPolicy", roots), "Accepted settings with missing cwd");
+        reported["cwd"] = "";
+        verify(!policy.Matches(reported, "sandboxPolicy", roots), "Accepted settings with empty cwd");
+        reported["cwd"] = roots.first();
+        verify(policy.Matches(reported, "sandboxPolicy", roots), "Rejected settings with confirmed cwd");
         const QJsonObject profile{{"fileSystem",QJsonObject{{"write",QJsonArray{"C:/export"}}}},{"network",QJsonValue::Null}};
         const auto offer = NativeApproval::describe("item/permissions/requestApproval", {{"permissions",profile}}, {});
         const auto allowed = offer.reply("accept");

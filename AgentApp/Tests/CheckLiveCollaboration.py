@@ -1,32 +1,13 @@
 """Exercise the production Qt dispatcher and local Qwen with two independent components."""
 import json
-import http.client
-import os
 from pathlib import Path
 import secrets
 import shutil
 import subprocess
 import sys
-import time
 import uuid
 
-
-def wait_for_model():
-    deadline = time.monotonic() + int(os.getenv("AGENT_LAB_WAIT_READY", "20"))
-    while True:
-        client = http.client.HTTPConnection("127.0.0.1", 8081, timeout=3)
-        try:
-            client.request("GET", "/health")
-            response = client.getresponse()
-            if response.status == 200 and json.loads(response.read()).get("loaded"):
-                return
-        except (OSError, http.client.HTTPException, ValueError):
-            pass
-        finally:
-            client.close()
-        if time.monotonic() >= deadline:
-            raise RuntimeError("Local Strata on port 8081 did not report a loaded model")
-        time.sleep(3)
+from CheckLiveModel import model_environment, wait_for_model
 
 
 def main(agent, driver, scratch, mode):
@@ -48,12 +29,11 @@ def main(agent, driver, scratch, mode):
             expected = value + number if operation == "+" else value * number
             checks.append(f"assert run_path('{component}/rule.py')['amount']({value}) == {expected}")
     (project / "verify.py").write_text("from runpy import run_path\n" + "\n".join(checks) + "\n", encoding="utf-8")
-    env = dict(os.environ, AGENTAPP_DATA_DIR=str(profile), AGENT_LAB_DIRECTORY=str(root),
-               AGENT_LAB_MODE=mode, AGENTAPP_QWEN_BASE_URL="http://127.0.0.1:8081/v1",
-               QT_QPA_PLATFORM="offscreen")
+    env = dict(model_environment(), AGENTAPP_DATA_DIR=str(profile), AGENT_LAB_DIRECTORY=str(root),
+               AGENT_LAB_MODE=mode, QT_QPA_PLATFORM="offscreen")
     subprocess.run(["git", "init", "-q", str(project)], check=True)
     print("ParcelLab:", root, flush=True)
-    wait_for_model()
+    wait_for_model(env)
     shutil.copytree(agent.parent / "Logic", plugins / "Logic")
     shutil.copy2(driver, plugins / "Logic/View")
     with (root / "desktop.log").open("wb") as log:

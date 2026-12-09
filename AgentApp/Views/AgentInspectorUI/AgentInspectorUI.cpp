@@ -203,7 +203,7 @@ void AgentInspectorUI::Refresh() {
         const auto work=sessions_->CollaborationTurn(sessionId_,inspecting_.parentTurnId);
         QString facts=field(QStringLiteral("项目"),projectName)+field(QStringLiteral("会话"),sessionName);
         if(!taskId_.isEmpty()) facts+=field(QStringLiteral("上级"),QStringLiteral("主 Agent"));
-        const auto ticket=view.ticket ? view.ticket : work.number;
+        const auto ticket=work.number ? work.number : view.ticket;
         facts+=field(QStringLiteral("工单"),ticket ? "#"+QString::number(ticket):QStringLiteral("无关联工单"));
         html+=block(QStringLiteral("任务归属"),"<table width='100%' cellspacing='0' cellpadding='3'>"+facts+"</table>");
         if(cutoff_<0 && !historicalMain) {

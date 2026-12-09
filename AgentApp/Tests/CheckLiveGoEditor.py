@@ -3,7 +3,6 @@ import base64
 from collections import Counter
 import hashlib
 import json
-import os
 from pathlib import Path
 import secrets
 import shutil
@@ -11,7 +10,7 @@ import subprocess
 import sys
 import uuid
 
-from CheckLiveCollaboration import wait_for_model
+from CheckLiveModel import model_environment, wait_for_model
 from TicketSandboxFixture import verification_workspace, guest_command
 
 
@@ -128,10 +127,10 @@ def main(agent, driver, scratch):
     label = "parcel-" + secrets.token_hex(3)
     edit = "ticket_apply_patch"
     save(root / "specification.json", {"expectedLabel": label, "editTool": edit})
-    env = dict(os.environ, AGENTAPP_DATA_DIR=str(profile), AGENT_GO_LAB=str(root), AGENT_GO_LABEL=label,
-               AGENTAPP_QWEN_BASE_URL="http://127.0.0.1:8081/v1", QT_QPA_PLATFORM="offscreen")
+    env = dict(model_environment(), AGENTAPP_DATA_DIR=str(profile), AGENT_GO_LAB=str(root), AGENT_GO_LABEL=label,
+               QT_QPA_PLATFORM="offscreen")
     print("Go editor lab:", root, flush=True)
-    wait_for_model()
+    wait_for_model(env)
     run_desktop(agent, plugins, root, env, "fresh")
     waiting = read(root / "waiting.json")
     checkpoint = queued_before_restart(profile, waiting)

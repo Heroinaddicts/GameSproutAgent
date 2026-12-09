@@ -1,5 +1,6 @@
 #include "ProjectModule.h"
 #include "AgentStateFile.h"
+#include "../Shared/ProjectFileAccess.h"
 #include "../Shared/SessionDirectories.h"
 
 #include <QDebug>
@@ -8,16 +9,35 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QUuid>
+#include <algorithm>
 #include <utility>
 
-bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
+bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
+    moduleApi_ = api;
     auto location = qEnvironmentVariable("AGENTAPP_DATA_DIR");
     if (location.isEmpty()) location = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     if (location.isEmpty() || !QDir().mkpath(location)) {
         qCritical() << "Cannot create AgentApp data directory" << location;
         return false;
     }
-    const QDir dir(QDir(location).absolutePath());
+    QDir dir(QDir(location).absolutePath());
+#ifdef Q_OS_WIN
+    // Use the spelling returned by Windows for the existing profile. Never turn
+    // a reparse point into a trusted root by resolving it here.
+    {
+        const ProjectFileAccess::Directory opened(dir.path());
+        if (dir.path() != opened.resolved && dir.path().compare(opened.resolved, Qt::CaseInsensitive) == 0) {
+            auto parent = dir;
+            while (!ProjectFileAccess::isLink(QFileInfo(parent.path()))) {
+                if (parent.isRoot()) {
+                    dir.setPath(opened.resolved);
+                    break;
+                }
+                if (!parent.cdUp()) break;
+            }
+        }
+    }
+#endif
     dataDirectory_ = dir.absolutePath();
     statePath_ = dir.filePath("projects.json");
     lock_ = std::make_unique<QLockFile>(dir.filePath("client.lock"));
@@ -26,6 +46,7 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
         qCritical() << "AgentApp data directory already in use or not writable:" << dataDirectory_;
         return false;
     }
+    LoadModelSettings();
     QString error;
     QJsonObject state;
     if (!AgentApp::StateFile::Load(statePath_, state, error)) {
@@ -33,6 +54,12 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
         return false;
     }
     if (state.isEmpty()) return true;
+    const auto removed = state.value("removedIds");
+    if (!removed.isUndefined() && !removed.isArray()) return false;
+    for (const auto& entry : removed.toArray()) {
+        if (entry.toString().isEmpty()) return false;
+        removedIds_.insert(entry.toString());
+    }
     activeId_ = state.value("activeProject").toString();
     if (!state.value("projects").isArray()) return false;
     bool allParallel = !state.value("projects").toArray().isEmpty();
@@ -40,7 +67,7 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
     for (const auto value : state.value("projects").toArray()) {
         const auto row = value.toObject();
         AgentProject project{row.value("id").toString(), row.value("name").toString(), row.value("path").toString()};
-        if (project.id.isEmpty() || project.name.isEmpty() || !QDir::isAbsolutePath(project.path) || ids.contains(project.id))
+        if (project.id.isEmpty() || project.name.isEmpty() || !QDir::isAbsolutePath(project.path) || ids.contains(project.id) || IsRemoved(project.id))
             return false;
         allParallel &= row.value("collaborationMode") == "parallel";
         const auto initial = row.value("initialChildren");
@@ -154,6 +181,38 @@ bool ProjectModule::SelectProject(const QString& id, QString& error) {
     return false;
 }
 
+bool ProjectModule::RemoveProject(const QString& id, QString& error) {
+    error.clear();
+    const auto it = std::find_if(projects_.cbegin(), projects_.cend(),
+        [&](const AgentProject& project) { return project.id == id; });
+    if (it == projects_.cend()) {
+        error = QStringLiteral("该项目已从工作区移除。");
+        return false;
+    }
+    const auto* roster = moduleApi_->GetAgentModule<IProjectRemovalRoster>("SessionModule");
+    if (!roster) {
+        error = QStringLiteral("无法核对项目会话的执行状态。");
+        return false;
+    }
+    QStringList ids{id};
+    if (!roster->CollectIdleSessions(id, ids, error)) return false;
+    const auto index = it - projects_.cbegin();
+    const auto previous = activeId_;
+    const auto project = projects_.takeAt(index);
+    if (activeId_ == id)
+        activeId_ = projects_.isEmpty() ? QString{} : projects_.at(qMin(index, projects_.size()-1)).id;
+    for (const auto& key : ids) removedIds_.insert(key);
+    if (!Save(error)) {
+        for (const auto& key : ids) removedIds_.remove(key);
+        projects_.insert(index, project);
+        activeId_ = previous;
+        return false;
+    }
+    initialChildren_.remove(id);
+    Notify();
+    return true;
+}
+
 bool ProjectModule::Save(QString& error) const {
     QJsonArray rows;
     for (const auto& project : projects_) {
@@ -167,8 +226,14 @@ bool ProjectModule::Save(QString& error) const {
         if (!children.isEmpty()) row.insert("initialChildren", children);
         rows.append(row);
     }
-    return AgentApp::StateFile::Save(statePath_, {{"activeProject", activeId_}, {"projects", rows},
-        {"executionMode", mode_ == ProjectCollaborationMode::Parallel ? "parallel" : "serial"}}, error);
+    QJsonObject state{{"activeProject", activeId_}, {"projects", rows},
+        {"executionMode", mode_ == ProjectCollaborationMode::Parallel ? "parallel" : "serial"}};
+    if (!removedIds_.isEmpty()) {
+        auto keys = removedIds_.values();
+        std::sort(keys.begin(), keys.end());
+        state["removedIds"] = QJsonArray::fromStringList(keys);
+    }
+    return AgentApp::StateFile::Save(statePath_, state, error);
 }
 
 ProjectCollaborationMode ProjectModule::ExecutionMode() const { return mode_; }
@@ -201,8 +266,11 @@ void ProjectModule::Notify() {
 }
 
 void ProjectModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    modelListeners_.clear();
     listeners_.clear();
     projects_.clear();
+    removedIds_.clear();
+    moduleApi_ = nullptr;
     initialChildren_.clear();
     mode_ = ProjectCollaborationMode::Serial;
     activeId_.clear();

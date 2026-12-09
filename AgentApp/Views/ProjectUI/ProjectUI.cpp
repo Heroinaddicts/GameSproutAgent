@@ -1,4 +1,6 @@
 #include "ProjectUI.h"
+#include "IModelSettings.h"
+#include "ModelSettingsDialog.h"
 #include "IProjectModule.h"
 #include "IProjectExecutionModule.h"
 #include "ProjectSetupDialog.h"
@@ -12,6 +14,7 @@
 
 bool ProjectUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule)) return false;
+    models_ = api->GetAgentModule<IModelSettings>("ProjectModule");
     execution_ = api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
     panel_ = new QWidget;
     ui_.setupUi(panel_);
@@ -113,6 +116,17 @@ void ProjectUI::OpenProject() {
     SetError(error);
 }
 
+void ProjectUI::OpenModelSettings() {
+    if (!models_) return;
+    if (!modelDialog_ || !modelDialog_->isVisible()) {
+        modelDialog_ = new ModelSettingsDialog(*models_, panel_->window());
+        modelDialog_->setAttribute(Qt::WA_DeleteOnClose);
+        modelDialog_->show();
+    }
+    modelDialog_->raise();
+    modelDialog_->activateWindow();
+}
+
 void ProjectUI::SetError(const QString& error) {
     ui_.projectError->setText(error);
     ui_.projectError->setVisible(!error.isEmpty());
@@ -130,6 +144,8 @@ void ProjectUI::Hide() {
 }
 
 void ProjectUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    delete modelDialog_.data();
+    models_ = nullptr;
     delete setupDialog_.data();
     if (mode_) delete mode_->parentWidget();
     mode_=nullptr;

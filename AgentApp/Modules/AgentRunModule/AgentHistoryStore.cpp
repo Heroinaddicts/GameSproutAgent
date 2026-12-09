@@ -68,7 +68,7 @@ bool AgentHistoryStore::OpenHistory(const QString& path) {
 
 QSet<QString> AgentHistoryStore::RestoreRollout(const QString& session,const QString& thread,const QString& path) {
     QSet<QString> restored;
-    const auto history = ReadRolloutHistory(thread,path);
+    const auto history = ReadRolloutHistory(session,thread,path);
     for (auto it = history.cbegin(); it != history.cend(); ++it) {
         const AgentTraceRef ref{session,thread,it.key(),{}};
         const auto id = key(ref);
@@ -84,6 +84,9 @@ QSet<QString> AgentHistoryStore::RestoreRollout(const QString& session,const QSt
         if (finishedHere) {
             t=previous;
             for (const auto& row : it.value()) {
+                // task_complete also closes failed native turns. Never let this
+                // generic boundary overwrite the live failure or interruption.
+                if (row.kind=="state" && row.itemId!="running") continue;
                 auto match=std::find_if(t.events.begin(),t.events.end(),[&](const auto& e) {
                     return e.taskId.isEmpty() && e.kind==row.kind &&
                            (e.itemId==row.itemId || (row.itemId.startsWith("rollout-") && e.text==row.text));

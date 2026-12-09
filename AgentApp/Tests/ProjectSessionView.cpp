@@ -4,11 +4,13 @@
 #include "SessionTreeDriver.h"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QDir>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonDocument>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
 #include <QMainWindow>
@@ -29,7 +31,8 @@ class ProjectSessionView final : public AgentApp::IAgentView {
     QElapsedTimer timer_;
     const QDir run_{qEnvironmentVariable("AGENT_ASSIGN_ROOT")};
     const QString workspace_ = run_.filePath("GameSprout");
-    const bool restore_ = qEnvironmentVariable("AGENT_ASSIGN_PASS") == "restore";
+    const QString pass_ = qEnvironmentVariable("AGENT_ASSIGN_PASS");
+    const bool restore_ = pass_ == "restore" || pass_ == "defaults";
     const bool live_ = qEnvironmentVariableIntValue("AGENT_ASSIGN_LIVE") == 1;
     const QString runtimeDuty_ = live_ ? "ENGINE-DUTY-" + run_.dirName() : QStringLiteral("维护运行时资源接口与生命周期");
     const QStringList foundationRoots_{"GFoundation","GFoundationApi","GFoundationTests"};
@@ -50,6 +53,49 @@ class ProjectSessionView final : public AgentApp::IAgentView {
         auto* tree = widget<QTreeWidget>("sessionTree");
         tree->setCurrentItem(SessionTreeDriver::row(tree,id), 0);
         check(sessions_->ActiveSessionId(project_) == id, "Tree selected wrong conversation");
+    }
+    void selectModel(const QString& session, const QString& expected, const QString& target) {
+        select(session);
+        auto* combo = widget<QComboBox>("sessionModelProfile");
+        const int first = combo->findData(QStringLiteral("service-a"));
+        const int second = combo->findData(QStringLiteral("service-b"));
+        check(combo->isVisibleTo(window_) && combo->isEnabled() && first >= 0 && second >= 0 &&
+              combo->findData(QStringLiteral("")) >= 0 && combo->itemText(first) != combo->itemText(second),
+              "The model selector must distinguish the startup default and both saved services");
+        check(combo->currentIndex() >= 0 && combo->currentData().toString() == expected &&
+              find(session).modelProfileId == expected, "Wrong model selection before editing session " + session);
+        const int offset = combo->findData(target) - combo->currentIndex();
+        combo->setFocus();
+        for (int i = 0; i < qAbs(offset); ++i) {
+            const auto key = offset < 0 ? Qt::Key_Up : Qt::Key_Down;
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
+            QApplication::sendEvent(combo, &press);
+            QApplication::sendEvent(combo, &release);
+        }
+        check(combo->currentData().toString() == target && find(session).modelProfileId == target,
+              "The model selected in the UI did not reach session " + session);
+    }
+    void verifyModelSelections() {
+        const QString startup = QStringLiteral("");
+        const QString first = QStringLiteral("service-a");
+        const QString second = QStringLiteral("service-b");
+        const QString mainTarget = restore_ ? startup : second;
+        const QString childTarget = restore_ ? startup : first;
+        selectModel(main_, pass_ == "restore" ? second : startup, mainTarget);
+        selectModel(runtime_, pass_ == "restore" ? first : startup, childTarget);
+        if (!restore_) {
+            QString error;
+            check(!sessions_->SetModelProfile(runtime_, "missing-service", error) && !error.isEmpty(),
+                  "An unknown model service must produce an error");
+            check(find(runtime_).modelProfileId == childTarget &&
+                  widget<QComboBox>("sessionModelProfile")->currentData().toString() == childTarget,
+                  "Rejecting an unknown service changed the child's current model");
+        }
+        selectModel(main_, mainTarget, mainTarget);
+        selectModel(runtime_, childTarget, childTarget);
+        check(find(foundation_).modelProfileId.isEmpty(), "Editing a model changed an unrelated session");
+        std::printf("Verified session model selections %s\n", qPrintable(pass_));
     }
     QJsonObject graph() const {
         QJsonObject rows;
@@ -138,6 +184,7 @@ class ProjectSessionView final : public AgentApp::IAgentView {
             check(f.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(f.readAll()).object()==graph(),
                   "A restart changed project topology, assignments or threads");
             check(sessions_->ActiveSessionId(project_)==runtime_, "Restart lost the current session");
+            if (!live_) verifyModelSelections();
             initialThread_=find(runtime_).threadId;
             if (live_) select(foundation_);
             step_=live_ ? Step::Foundation : Step::Finish;
@@ -166,7 +213,7 @@ class ProjectSessionView final : public AgentApp::IAgentView {
         check(find(runtime_).relativeDirectory=="GameSproutRuntime" && find(runtime_).responsibility==runtimeDuty_, "Invalid edit damaged assignment");
         if (live_) { select(main_); step_=Step::Roster; }
         else {
-            select(runtime_);
+            verifyModelSelections();
             screenshot("team.png");
             check(QDir(workspace_).rename("GameSproutRuntime","MovedRuntime"),"Cannot simulate a moved directory");
             check(!sessions_->Send(runtime_,"cwd probe",error) && !error.isEmpty(), "Missing directory silently fell back to root");

@@ -29,7 +29,7 @@ public:
     // A primary agent keeps its session's stable ID. Each delegated agent uses its own task ID.
     virtual bool Bind(const QString& agentId, AgentContextRole role, const QString& threadId,
                       QString& error, const QString& reviewerModel = {}, const QString& projectId = {},
-                      const QJsonObject& pinnedContext = {}) = 0;
+                      const QJsonObject& pinnedContext = {}, const QString& modelProfileId = {}) = 0;
     virtual ContextBudgetSnapshot Snapshot(const QString& agentId, AgentContextRole role = AgentContextRole::ComponentLead) const = 0;
     virtual bool SetTarget(const QString& agentId, int tokens, QString& error, AgentContextRole role = AgentContextRole::ComponentLead) = 0;
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;

@@ -28,6 +28,11 @@ file(WRITE "${profile}/sessions.json" [=[
  {"id":"outside","projectId":"q","name":"Runtime","threadId":""}]}
 ]=])
 set(ENV{AGENTAPP_DATA_DIR} "${profile}")
+if(WIN32)
+    # A launcher and a profile override can use a different case from the files on disk.
+    string(TOLOWER "${agent}" agent)
+    set(ENV{AGENTAPP_DATA_DIR} "${root}/PROFILE")
+endif()
 foreach(pass IN ITEMS first restore signed origin workspaces restored-repair-turn)
     set(ENV{AGENT_TEST_COLLABORATION_PASS} "${pass}")
     execute_process(COMMAND "${agent}" "--plugin-dir=${plugins}" RESULT_VARIABLE code

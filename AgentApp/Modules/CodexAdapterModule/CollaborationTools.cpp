@@ -90,8 +90,23 @@ QJsonObject summary(const CollaborationRequest& r) {
             {"status",r.status},{"title",r.title},{"requester",r.requesterId},{"responder",r.responderId}};
 }
 
-QJsonObject details(const CollaborationRequest& r, int offset) {
+QJsonObject inboxSummary(const CollaborationRequest& r, const ISessionModule& sessions) {
     auto row = summary(r);
+    const bool review = r.status == "delivered";
+    if (!review && r.status != "accepted" && r.status != "returned") return row;
+    // Acceptance is durable. Runtime progress belongs to the matching scheduler
+    // revision only. Do not disclose the worker's raw error, paths or turn IDs.
+    for (const auto& work : sessions.CollaborationWork(review ? r.requesterId : r.responderId)) {
+        if (work.number != r.number || work.revision != r.revision || work.kind != (review ? "review" : "execute")) continue;
+        row["execution_kind"] = work.kind;
+        row["execution_phase"] = work.userStopped ? QStringLiteral("stopped") : work.phase;
+        break;
+    }
+    return row;
+}
+
+QJsonObject details(const CollaborationRequest& r, int offset, const ISessionModule& sessions) {
+    auto row = inboxSummary(r, sessions);
     row["acceptance"] = r.acceptance;
     if (!r.origin.userRequest.isEmpty()) row["original_user_request"] = r.origin.userRequest;
     if (r.parentNumber) {
@@ -172,6 +187,8 @@ QJsonArray CollaborationTools::Definitions() {
                "List project sessions with their role, responsibility and ordered project-relative working directories. "
                "The session and peers entries are the source of truth for configured responsibility and relative_directories. "
                "Use them to answer questions about project assignments. Also lists your incoming and outgoing requests. "
+               "status=accepted only acknowledges receipt. Only execution_phase=running confirms active work. "
+               "Report blocked or stopped work as paused; do not create a duplicate ticket. "
                "A host gamesprout_collaboration_event arrives as tool output JSON with kind, number, revision, requester, "
                "responder and delivery_version. On kind=execute read inbox(number) for your assignment and acceptance criteria. "
                "original_user_request is the user's original goal for context; implement your assigned part. "
@@ -243,6 +260,13 @@ bool CodexAdapterModule::RefreshSessionDirectory(QString& error) {
 
 bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread, const QStringList& roots,
                                     const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error) {
+    ModelSelection model;
+    if (!ResolveModel(actor, model, error)) return false;
+    const auto live = sessions_.constFind(actor);
+    if (live == sessions_.cend() || live->model != model) {
+        error = QStringLiteral("会话模型配置在绑定期间已更改，请重新发送。");
+        return false;
+    }
     if (!RefreshSessionDirectory(error)) return false;
     const auto owner = ProductSession(ExecutionOwner(actor));
     for (const auto& project : projects_->Projects()) {
@@ -256,8 +280,7 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             {"workspace_roots",QJsonArray::fromStringList(roots)},{"responsibility",responsibility},
             {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
         if (child != children_.cend()) facts["session_responsibility"] = owner.responsibility;
-        const auto live = sessions_.constFind(actor);
-        if (live != sessions_.cend() && live->isolatedWorkOrder) {
+        if (live->isolatedWorkOrder) {
             facts["isolated_work_order"] = true;
             facts["isolated_executor"] = live->isolatedExecutor && !owner.parentSessionId.isEmpty();
             facts["desktop_shell"] = localShell_;
@@ -267,19 +290,25 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                     "Command tools use /bin/sh in isolated Linux with read-only project source and writable /tmp.";
                 facts["project_root"] = project.path;
                 facts["workspace_mode"] = "project";
-                return budgets_->Bind(actor,ContextRole(actor),thread,error,reviewerModel,project.id,facts);
+            } else {
+                facts["execution_os"] = "Linux";
+                facts["execution_environment"] = live->isolatedExecutor
+                    ? "Private ticket snapshot. File tools use paths relative to /workspace. Commands run in isolated Linux."
+                    : "Review the exact immutable delivery with collaboration_inbox.";
+                facts["cwd"] = QStringLiteral("/workspace/") + owner.relativeDirectories.value(0);
+                QStringList guestRoots;
+                for (const auto& path : owner.relativeDirectories) guestRoots.append(QDir::cleanPath("/workspace/" + path));
+                facts["workspace_roots"] = QJsonArray::fromStringList(guestRoots);
+                facts["shell"] = "/bin/sh";
             }
-            facts["execution_os"] = "Linux";
-            facts["execution_environment"] = live->isolatedExecutor
-                ? "Private ticket snapshot. File tools use paths relative to /workspace. Commands run in isolated Linux."
-                : "Review the exact immutable delivery with collaboration_inbox.";
-            facts["cwd"] = QStringLiteral("/workspace/") + owner.relativeDirectories.value(0);
-            QStringList guestRoots;
-            for (const auto& path : owner.relativeDirectories) guestRoots.append(QDir::cleanPath("/workspace/" + path));
-            facts["workspace_roots"] = QJsonArray::fromStringList(guestRoots);
-            facts["shell"] = "/bin/sh";
         }
-        return budgets_->Bind(actor, ContextRole(actor), thread, error, reviewerModel, project.id, facts);
+        const auto role = ContextRole(actor);
+        if (!budgets_->Bind(actor, role, thread, error, reviewerModel, project.id, facts, model.profileId)) return false;
+        auto current = sessions_.find(actor);
+        if (current != sessions_.end() && current->threadId == thread) {
+            current->reviewerRole = reviewerModel.isEmpty() ? std::nullopt : std::optional(role);
+        }
+        return true;
     }
     error = QStringLiteral("无法确认该 Agent 的所属项目和会话。");
     return false;
@@ -375,7 +404,7 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
                         if (ok) live->dispatch.ObserveDelivery(number, version);
                         done(ok, output);
                     });
-                } else done(true,json(details(r,offset)));
+                } else done(true,json(details(r,offset,*productSessions_)));
                 return;
             }
             done(false,QStringLiteral("本会话没有该协作请求。")); return;
@@ -383,7 +412,7 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         std::sort(requests.begin(),requests.end(),[](const auto& l, const auto& r) { return l.number > r.number; });
         QJsonArray rows, peers;
         for (qsizetype i=offset; i<requests.size() && rows.size()<pageSize; ++i)
-            rows.append(summary(requests[i]));
+            rows.append(inboxSummary(requests[i],*productSessions_));
         const auto members = productSessions_->Sessions(owner.projectId);
         int peerCount = 0;
         for (const auto& s : members) {
@@ -429,7 +458,7 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
                                     a["task_id"].toString(),operation,result,error,
                                     live->dispatch.number,live->dispatch.revision,origin);
         if (ok) {
-            auto receipt = summary(result);
+            auto receipt = inboxSummary(result, *productSessions_);
             receipt["acceptance"] = result.acceptance;
             receipt["existing_ticket"] = std::any_of(before.cbegin(),before.cend(),[&](const CollaborationRequest& request) {
                 return request.number == result.number;

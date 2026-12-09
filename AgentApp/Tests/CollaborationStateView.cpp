@@ -170,6 +170,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         return repair_ && workspace_ && AgentGetModule(api,collab_,CollaborationModule) && AgentGetModule(api,changes_,ChangeSetModule);
     }
     void workspaces() {
+        check(QCoreApplication::applicationName() == QStringLiteral("AgentApp"), "Unstable application data namespace");
         const auto repaired = collab_->Requests("p","editor").first();
         check(repaired.number == 1 && repaired.revision == 9 && repaired.deliveryVersion == 3 &&
               repaired.history[5].action == "sign" && repaired.history[6].action == "reopen" &&

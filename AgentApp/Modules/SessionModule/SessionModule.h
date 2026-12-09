@@ -4,6 +4,7 @@
 #include "ICodexAdapterModule.h"
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
+#include "IProjectRemoval.h"
 #include "IProjectExecutionModule.h"
 
 #include <QHash>
@@ -11,7 +12,7 @@
 #include <QObject>
 #include <QSet>
 
-class SessionModule final : public ISessionModule, public ISessionDispatchReceipts {
+class SessionModule final : public ISessionModule, public ISessionDispatchReceipts, public ISessionDispatchRecovery, public IProjectRemovalRoster {
 private:
     struct State {
         struct RestoredTurn { QString status, error; };
@@ -23,6 +24,7 @@ private:
         qint64 queuedDispatchNumber = 0;
         QString unconfirmedText;
         QString turnId;
+        QString lastTurnStatus;
         QHash<QString, RestoredTurn> restoredTurnResults;
         bool opened = false;
         bool opening = false;
@@ -46,9 +48,17 @@ private:
                                               const QStringList& relativeDirectories, QString& error) override;
     bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) override;
     bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) override;
+    bool SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) override;
+    bool HasPendingModelWork(const AgentSession& session) const;
+    bool CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const override;
+    void DropRemovedSessions();
+    const IProjectRemoval* removal_ = nullptr;
     AgentConversation Conversation(const QString& sessionId) const override;
     QList<AgentCollaborationWork> CollaborationWork(const QString& sessionId) const override;
     AgentCollaborationWork CollaborationTurn(const QString& sessionId, const QString& turnId) const override;
+    AgentCollaborationWork RecoverableDispatch(const QString& sessionId) const override;
+    QList<AgentOutgoingDispatch> OutgoingDispatches(const QString& requester) const override;
+    bool ContinueDispatch(const QString& sessionId, const AgentCollaborationWork& expected, QString& error) override;
     bool Send(const QString& sessionId, const QString& text, QString& error) override;
     bool SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber);
     bool Interrupt(const QString& sessionId, QString& error) override;
@@ -89,11 +99,20 @@ private:
         QStringList continuedTurns;
         QString userStoppedTurn;
         QString closingTurn;
+        // Native evidence only. A completed reply can still leave the ticket undelivered.
+        QString terminalTurn, terminalStatus;
+        void RecordTerminal(const QString& status) {
+            const bool ended = status == "failed" || status == "interrupted" || status == "completed";
+            terminalTurn = ended ? work.turnId : QString{};
+            terminalStatus = ended ? status : QString{};
+        }
     };
+    bool CanContinue(const Dispatch& job) const;
     struct Continuation {
         qint64 number = 0;
         int revision = 0;
         QString owner, thread, turn;
+        bool requireTerminal = false;
     };
     void ReadContinuation();
     void ReadContinuation(qint64 number);

@@ -1,5 +1,6 @@
 #include "SessionModule.h"
 #include "AgentStateFile.h"
+#include "IModelSettings.h"
 #include "../Shared/ProjectFileAccess.h"
 
 #include <QDebug>
@@ -58,6 +59,7 @@ bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
 }
 
 bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
+    removal_ = dynamic_cast<const IProjectRemoval*>(projects_);
     statePath_ = QDir(projects_->DataDirectory()).filePath("sessions.json");
     dispatchPath_ = QDir(projects_->DataDirectory()).filePath("collaboration-dispatch.json");
     QString error;
@@ -70,7 +72,7 @@ bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
         return false;
     }
     adapter_->SetListener([this](const CodexChatEvent& event) { Handle(event); });
-    projectSubscription_ = projects_->Subscribe([this] { RestoreSelection(); ScheduleDispatch(); });
+    projectSubscription_ = projects_->Subscribe([this] { DropRemovedSessions(); RestoreSelection(); ScheduleDispatch(); });
     return projectSubscription_ != 0;
 }
 
@@ -111,10 +113,17 @@ bool SessionModule::Load(QString& error) {
     bool migrated = false;
     for (const auto value : state.value("sessions").toArray()) {
         const auto row = value.toObject();
+        if (removal_ && removal_->IsRemoved(row.value("projectId").toString())) continue;
         AgentSession session{row.value("id").toString(), row.value("projectId").toString(),
                              row.value("name").toString(), row.value("threadId").toString(), loadMode(row)};
         if (session.id.isEmpty() || session.name.isEmpty() || sessions_.contains(session.id) ||
             ProjectPath(session.projectId).isEmpty()) return false;
+        const auto profileId = row.value("modelProfileId");
+        if (!profileId.isUndefined() && !profileId.isString()) {
+            error = QStringLiteral("会话 %1 的模型配置标识无效").arg(session.name);
+            return false;
+        }
+        session.modelProfileId = profileId.toString();
         const auto rootId = MainSessionId(session.projectId);
         if (!row.contains("parentSessionId")) {
             // Preserve every legacy conversation (including one named "项目主会话") as its own child.
@@ -150,6 +159,7 @@ bool SessionModule::Load(QString& error) {
     }
     const auto selected = state.value("selected").toObject();
     for (auto it = selected.begin(); it != selected.end(); ++it) {
+        if (removal_ && removal_->IsRemoved(it.key())) continue;
         const auto id = it.value().toString();
         if (!sessions_.contains(id) || sessions_.value(id).projectId != it.key()) return false;
         selected_.insert(it.key(), id);
@@ -167,6 +177,7 @@ bool SessionModule::Save(QString& error) const {
                                    {"approvalMode", storedMode(s.approvalMode)}, {"parentSessionId", s.parentSessionId},
                                    {"responsibility", s.responsibility}, {"relativeDirectory", s.relativeDirectory},
                         {"relativeDirectories", QJsonArray::fromStringList(s.relativeDirectories)}};
+        if (!s.modelProfileId.isEmpty()) row.insert("modelProfileId", s.modelProfileId);
         const auto it = states_.constFind(id);
         if (it != states_.cend()) {
             const auto& input = it->unconfirmedText.isEmpty() ? it->chat.unsentText : it->unconfirmedText;
@@ -282,6 +293,92 @@ bool SessionModule::SetApprovalMode(const QString& sessionId, AgentApprovalMode 
         return false;
     }
     if (revokeGrant) recoveringAskTurn_.clear();
+    Notify(sessionId);
+    return true;
+}
+
+bool SessionModule::HasPendingModelWork(const AgentSession& session) const {
+    const auto state = states_.constFind(session.id);
+    if (state != states_.cend() && (state->opening || state->chat.busy || !state->turnId.isEmpty() ||
+                                    !state->queuedText.isEmpty())) return true;
+    if (unfinishedOwners_.contains(session.id) || reconnectPending_.contains(session.id)) return true;
+    if (execution_) {
+        for (const auto& work : execution_->Work(session.projectId))
+            if (work.owner == session.id || work.actor == session.id) return true;
+    }
+    // A dispatch may be waiting for a dependency or a slot before the adapter sees it.
+    for (const auto& job : dispatches_)
+        if (job.owner == session.id && job.work.phase != "blocked") return true;
+    return false;
+}
+
+bool SessionModule::CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const {
+    for (const auto& session : Sessions(projectId)) {
+        if (HasPendingModelWork(session)) {
+            error = QStringLiteral("「%1」还有待处理的工作。请先停止任务或等它结束，再删除项目。").arg(session.name);
+            return false;
+        }
+        ids.append(session.id);
+    }
+    if (execution_ && !execution_->Work(projectId).isEmpty()) {
+        error = QStringLiteral("该项目的 Agent 仍在执行或排队，请先停止任务或等它结束。");
+        return false;
+    }
+    return true;
+}
+
+void SessionModule::DropRemovedSessions() {
+    if (!removal_) return;
+    bool changed = false;
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+        if (!removal_->IsRemoved(it->projectId)) { ++it; continue; }
+        const auto id = it.key();
+        selected_.remove(it->projectId);
+        order_.removeAll(id);
+        states_.remove(id);
+        provisionalThreads_.remove(id);
+        lastDispatchTurn_.remove(id);
+        lastDispatchEventId_.remove(id);
+        it = sessions_.erase(it);
+        changed = true;
+    }
+    if (!changed) return;
+    for (auto it = dispatches_.begin(); it != dispatches_.end();) {
+        if (removal_->IsRemoved(it->owner)) it = dispatches_.erase(it);
+        else ++it;
+    }
+    if (removal_->IsRemoved(guardianGrant_.project)) guardianGrant_ = {};
+    QString error;
+    if (!Save(error)) qWarning().noquote() << error;
+    SaveDispatches();
+}
+
+bool SessionModule::SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) {
+    error.clear();
+    auto session = sessions_.find(sessionId);
+    if (session == sessions_.end()) {
+        error = QStringLiteral("未找到指定会话");
+        return false;
+    }
+    if (!profileId.isEmpty()) {
+        const auto* settings = dynamic_cast<const IModelSettings*>(projects_);
+        if (!settings) {
+            error = QStringLiteral("当前项目模块未提供模型配置");
+            return false;
+        }
+        AgentModelProfile profile;
+        if (!settings->ResolveModelProfile(profileId, profile, error)) return false;
+    }
+    if (session->modelProfileId == profileId) return true;
+    if (HasPendingModelWork(*session)) {
+        error = QStringLiteral("会话有待处理的工作，请等会话空闲后再切换模型配置");
+        return false;
+    }
+    const auto previous = std::exchange(session->modelProfileId, profileId);
+    if (!Save(error)) {
+        session->modelProfileId = previous;
+        return false;
+    }
     Notify(sessionId);
     return true;
 }
@@ -526,6 +623,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.chat.busy = !state.turnId.isEmpty();
         state.chat.canInterrupt = state.chat.busy;
         state.chat.lastTurnId = state.turnId.isEmpty() ? event.lastTurnId : state.turnId;
+        state.lastTurnStatus = state.turnId.isEmpty() ? event.lastTurnStatus : QString{};
         state.chat.interrupted = event.lastTurnStatus == QStringLiteral("interrupted");
         if (!state.chat.busy && (event.lastTurnStatus == QStringLiteral("failed") || !event.lastTurnError.isEmpty()))
             state.chat.error = event.lastTurnError.isEmpty() ? QStringLiteral("Codex 回合失败。") : event.lastTurnError;
@@ -582,12 +680,14 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.turnId = event.turnId;
         state.chat.queueCancelled = false;
         state.chat.lastTurnId = event.turnId;
+        state.lastTurnStatus.clear();
         state.chat.interrupted = false;
         state.chat.busy = true;
         state.chat.canInterrupt = true;
         break;
     case CodexChatEvent::TurnFinished:
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
+        if (!event.turnId.isEmpty() && event.turnId == state.chat.lastTurnId) state.lastTurnStatus = event.text;
         state.chat.busy = false;
         state.chat.canInterrupt = false;
         state.chat.interrupted = event.text == QStringLiteral("interrupted");
@@ -601,6 +701,8 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         break;
     case CodexChatEvent::Failure:
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
+        state.lastTurnStatus = !event.turnId.isEmpty() && event.turnId == state.chat.lastTurnId
+            ? event.lastTurnStatus : QString{};
         state.chat.error = event.text;
         state.chat.busy = false;
         state.chat.canInterrupt = false;

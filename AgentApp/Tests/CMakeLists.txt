@@ -148,6 +148,11 @@ foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode PeerDispa
     set_tests_properties(Agent.Collaboration.${scenario} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
 endforeach()
 add_collaboration_fixture(AgentProjectSetupView ProjectSetupView.cpp Agent.Desktop.ProjectSetup CheckProjectSetup.cmake)
+add_collaboration_fixture(AgentProjectRemovalView ProjectRemovalView.cpp Agent.Desktop.ProjectRemoval CheckProjectRemoval.cmake)
+add_collaboration_fixture(AgentModelSettingsView ModelSettingsView.cpp Agent.Desktop.ModelSettings CheckModelSettings.cmake)
+if(WIN32)
+    target_link_libraries(AgentModelSettingsView PRIVATE Crypt32)
+endif()
 set_tests_properties(Agent.Desktop.ProjectSetup PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}")
 add_collaboration_fixture(AgentProjectSessionView ProjectSessionView.cpp Agent.Desktop.ProjectSessions CheckProjectSessions.cmake)
 set_tests_properties(Agent.Desktop.ProjectSessions PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa};AGENT_ASSIGN_LIVE=0")
@@ -194,8 +199,24 @@ elseif(WIN32)
     endif()
 endif()
 if(relay_test_python)
+    add_test(NAME Agent.Desktop.ModelSettingsConnection COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsConnection.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentModelSettingsView>" "${CMAKE_CURRENT_BINARY_DIR}/model-settings-connection/$<CONFIG>"
+        "${CMAKE_COMMAND}")
+    set_tests_properties(Agent.Desktop.ModelSettingsConnection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
     add_executable(AgentExecutionProtocolHost ExecutionProtocolHost.cpp)
     set_target_properties(AgentExecutionProtocolHost PROPERTIES FOLDER "Module/Tests")
+    add_fixture(AgentSessionModelRoutingView SessionModelRoutingView.cpp session-model-routing-driver ZSessionModelRoutingView)
+    target_link_libraries(AgentSessionModelRoutingView PRIVATE Qt6::Widgets)
+    if(MSVC)
+        target_compile_options(AgentSessionModelRoutingView PRIVATE /utf-8)
+    endif()
+    set_property(TARGET AgentSessionModelRoutingView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Desktop.SessionModelRouting COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckSessionModelRouting.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentSessionModelRoutingView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/session-model-routing/$<CONFIG>")
+    set_tests_properties(Agent.Desktop.SessionModelRouting PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Desktop.StoredReplay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
         "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>")
@@ -208,14 +229,18 @@ if(relay_test_python)
     add_fixture(AgentProjectExecutionProtocolView ProjectExecutionProtocolView.cpp execution-protocol-driver ZProjectExecutionProtocolView)
     target_link_libraries(AgentProjectExecutionProtocolView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentProjectExecutionProtocolView PROPERTY FOLDER "View/Tests")
-    add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${relay_test_python} -B
+    set(project_protocol_command ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectExecutionProtocol.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
+    add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
-    add_test(NAME Agent.Execution.NativeReview COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectExecutionProtocol.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+    foreach(provider IN ITEMS strata remote stored-remote stored-legacy-override)
+        add_test(NAME Agent.Execution.ProjectProtocol.${provider} COMMAND ${project_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/${provider}/$<CONFIG>" "${provider}")
+        set_tests_properties(Agent.Execution.ProjectProtocol.${provider} PROPERTIES TIMEOUT 120)
+    endforeach()
+    add_test(NAME Agent.Execution.NativeReview COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/native-review/$<CONFIG>")
     set_tests_properties(Agent.Execution.NativeReview PROPERTIES ENVIRONMENT "AGENT_PROTOCOL_CASE=native-review" TIMEOUT 120)
     add_test(NAME Agent.Collaboration.QueuedDispatchRecovery COMMAND ${relay_test_python} -B
@@ -223,14 +248,57 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/queued-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.QueuedDispatchRecovery PROPERTIES TIMEOUT 90)
+    add_test(NAME Agent.Commands.ApprovalWorkingDirectory COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --approval-cwd
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/approval-working-directory/$<CONFIG>")
+    set_tests_properties(Agent.Commands.ApprovalWorkingDirectory PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Context.BudgetRelay COMMAND ${relay_test_python}
         "${CMAKE_CURRENT_SOURCE_DIR}/BudgetRelayTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
     set_tests_properties(Agent.Context.BudgetRelay PROPERTIES TIMEOUT 45)
+    foreach(scenario IN ITEMS core budget failures)
+        add_test(NAME Agent.Context.OptionalRemoteCount.${scenario} COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/OptionalRemoteCountTests.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py"
+            "${CMAKE_CURRENT_BINARY_DIR}/optional-remote-count/$<CONFIG>" "${scenario}")
+        set_tests_properties(Agent.Context.OptionalRemoteCount.${scenario} PROPERTIES TIMEOUT 90)
+    endforeach()
+    foreach(scenario IN ITEMS core boundaries)
+        add_test(NAME Agent.Context.DeepSeekFineCount.${scenario} COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/DeepSeekFineCountTests.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py"
+            "${CMAKE_CURRENT_BINARY_DIR}/deepseek-fine-count/$<CONFIG>" "${scenario}")
+        set_tests_properties(Agent.Context.DeepSeekFineCount.${scenario} PROPERTIES TIMEOUT 60)
+    endforeach()
+    add_fixture(AgentModelSettingsRelayView ModelSettingsRelayView.cpp model-settings-relay-driver ZModelSettingsRelayView)
+    target_link_libraries(AgentModelSettingsRelayView PRIVATE Qt6::Core)
+    set_property(TARGET AgentModelSettingsRelayView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Context.ModelSettingsRelay COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/model-settings-relay/$<CONFIG>")
+    set_tests_properties(Agent.Context.ModelSettingsRelay PROPERTIES TIMEOUT 90)
+    add_test(NAME Agent.Context.OptionalRemoteCount.usage COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOptionalCountUsage.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/optional-remote-count/$<CONFIG>")
+    set_tests_properties(Agent.Context.OptionalRemoteCount.usage PROPERTIES TIMEOUT 60)
+    add_test(NAME Agent.Context.DeepSeekFineCount.usage COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOptionalCountUsage.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/deepseek-fine-count/$<CONFIG>" --fine)
+    set_tests_properties(Agent.Context.DeepSeekFineCount.usage PROPERTIES TIMEOUT 60)
+    add_test(NAME Agent.Context.SessionModelRelay COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/session-model-relay/$<CONFIG>" --sessions)
+    set_tests_properties(Agent.Context.SessionModelRelay PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Context.TicketWorkState COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/TicketWorkStateTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
     set_tests_properties(Agent.Context.TicketWorkState PROPERTIES TIMEOUT 45)
+    add_test(NAME Agent.Context.RecoveredRead COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/RecoveredReadTests.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/recovered-read/$<CONFIG>")
+    set_tests_properties(Agent.Context.RecoveredRead PROPERTIES TIMEOUT 60)
     add_test(NAME Agent.Collaboration.CoordinatorOutput COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CoordinatorOutputTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
@@ -246,6 +314,19 @@ if(relay_test_python)
         set_tests_properties(Agent.Execution.TicketNamespace PROPERTIES TIMEOUT 90)
         set_property(TEST Agent.Execution.ProjectProtocol APPEND PROPERTY ENVIRONMENT "AGENT_VERIFY_ISOLATED_EXEC=1")
     endif()
+endif()
+
+# The optional Basalt checkout supplies a byte tokenizer, a scripted engine, and its HTTP fixture.
+set(basalt_runtime "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/basalt")
+if(WIN32)
+    set(basalt_python "${basalt_runtime}/py/Scripts/python.exe")
+else()
+    set(basalt_python "${basalt_runtime}/py/bin/python3")
+endif()
+if(EXISTS "${basalt_python}" AND EXISTS "${basalt_runtime}/src/serve/tests/test_responses.py")
+    add_test(NAME Agent.Context.BasaltResponseCount COMMAND "${basalt_python}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckBasaltResponseCount.py" "${basalt_runtime}/src")
+    set_tests_properties(Agent.Context.BasaltResponseCount PROPERTIES TIMEOUT 30)
 endif()
 
 # Opt in on a machine with a running local Qwen service and a Codex app-server executable.

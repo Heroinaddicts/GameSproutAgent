@@ -138,7 +138,7 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
         ProjectToolCall call{session, meta.value("threadId").toString(), turn.value("turn_id").toString(),
                              meta.value("callId").toString(), {}, name, arguments.toObject()};
         QByteArray key;
-        if (name == "delegate_tasks") {
+        if (name == "delegate_tasks" || IIsolatedCommand::IsFileQuery(name)) {
             key = pendingKey(id);
             if (pendingCommands_.contains(key)) { responder.write(Status::Conflict); return; }
             pendingCommands_.insert(key, call);

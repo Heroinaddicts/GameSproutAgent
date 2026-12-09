@@ -1,7 +1,5 @@
 """Drive fixed actor tool calls through the desktop; send Guardian reviews to real local Qwen."""
-import http.client
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,6 +7,9 @@ import sys
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from CheckLiveModel import connection, model_environment, wait_for_model
 
 
 def encode(value):
@@ -29,9 +30,10 @@ class Actor(BaseHTTPRequestHandler):
         if meta.get("x-openai-subagent") == "guardian":
             # The fixture supplies no review verdict. Only the original local model
             # endpoint can produce this response, which Codex must then interpret.
-            upstream = http.client.HTTPConnection("127.0.0.1", 8081, timeout=100)
+            target = self.server.upstream
+            upstream = connection(target, timeout=100)
             try:
-                upstream.request("POST", "/v1/responses", raw, {"Content-Type": "application/json"})
+                upstream.request("POST", target.path.rstrip("/") + "/responses", raw, {"Content-Type": "application/json"})
                 response = upstream.getresponse()
                 self.reply(response.status, response.getheader("Content-Type"), response.read())
                 self.server.reviews.append({"reviewer": meta["thread_id"], "parent": meta["x-codex-parent-thread-id"],
@@ -87,10 +89,13 @@ def main(agent, driver, scratch):
     plugins = root / "plugins"
     shutil.copytree(agent.parent / "Logic", plugins / "Logic")
     shutil.copy2(driver, plugins / "Logic" / "View")
+    upstream_env = model_environment()
+    wait_for_model(upstream_env)
     with ThreadingHTTPServer(("127.0.0.1", 0), Actor) as server:
+        server.upstream = urlsplit(upstream_env["AGENTAPP_QWEN_BASE_URL"])
         server.root, server.sent, server.reviews, server.guidance = root, set(), [], {}
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = {**os.environ, "AGENTAPP_QWEN_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+        env = {**upstream_env, "AGENTAPP_QWEN_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
                "AGENT_TEST_LIVE_MODES": str(root), "AGENTAPP_DATA_DIR": str(root / "profile")}
         proc = subprocess.run([str(agent), "--plugin-dir=" + str(plugins)], env=env,
                               capture_output=True, timeout=220)
@@ -113,7 +118,7 @@ def main(agent, driver, scratch):
             sandbox = "danger-full-access" if stage == "FULL" else "workspace-write"
             assert sandbox in policy, f"Wrong effective permissions in {stage} model input"
             assert ("require_escalated" in policy) == (stage != "FULL"), f"Wrong escalation guidance in {stage} turn"
-        assert all(r["httpStatus"] == 200 and r["model"] == env.get("AGENTAPP_QWEN_MODEL", "qwen3.8-flash-next")
+        assert all(r["httpStatus"] == 200 and r["model"] == env["AGENTAPP_QWEN_MODEL"]
                    and r["parent"] == result["thread"] and r["reviewer"] != r["parent"] for r in server.reviews)
         print("Verified three modes on", result["thread"], "with", len(server.reviews), "local Guardian request(s)")
 

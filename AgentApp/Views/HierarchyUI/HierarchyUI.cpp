@@ -1,5 +1,6 @@
 #include "HierarchyUI.h"
 #include "IProjectModule.h"
+#include "IProjectRemoval.h"
 #include "IDispatchWorkspace.h"
 #include "ISessionModule.h"
 #include "ProjectToolPresentation.h"
@@ -18,6 +19,7 @@
 #include <QDialogButtonBox>
 #include <QToolButton>
 #include <QMenu>
+#include <QMessageBox>
 #include <QDir>
 #include <QFileDialog>
 #include <QHash>
@@ -141,6 +143,14 @@ bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
     ui_.sessionTree->setIconSize(QSize(15,15));
     ui_.sessionTree->setItemDelegateForColumn(1,new StatusPill(ui_.sessionTree));
     ui_.sessionTree->setItemDelegateForColumn(0,new SessionTitle(ui_.sessionTree));
+    ui_.sessionTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    QObject::connect(ui_.sessionTree, &QWidget::customContextMenuRequested, panel_, [this](const QPoint& pos) {
+        auto* tree = ui_.sessionTree;
+        auto* row = tree->itemAt(pos);
+        if (!row || row->parent()) return;
+        auto* button = qobject_cast<QToolButton*>(tree->itemWidget(row, 1));
+        if (button && button->menu()) button->menu()->popup(tree->viewport()->mapToGlobal(pos));
+    });
     auto* relationHead=new QHBoxLayout;
     relationHead->addStretch();
     auto* more=new QToolButton;more->setObjectName("sessionActions");more->setText(QStringLiteral("会话操作"));
@@ -372,6 +382,27 @@ bool HierarchyUI::Launch(AgentApp::AgentViewApi*) {
 void HierarchyUI::RefreshTree() {
     QSignalBlocker guard(ui_.sessionTree);
     const auto projectId = projects_->ActiveProjectId();
+    const auto projects = projects_->Projects();
+    for (auto it = projectRows_.begin(); it != projectRows_.end();) {
+        const auto id = it.key();
+        if (std::any_of(projects.cbegin(), projects.cend(), [&](const AgentProject& p) { return p.id == id; })) {
+            ++it;
+            continue;
+        }
+        for (const auto& session : sessionProjects_.keys(id)) {
+            sessionRows_.remove(session);
+            workBySession_.remove(session);
+            sessionProjects_.remove(session);
+        }
+        if (id == displayedProject_) {
+            openTrace_ = {};
+            centralTrace_->LeaveTrace();
+            detailTrace_->LeaveTrace();
+            collaborationUI_->Hide();
+        }
+        delete it.value();
+        it = projectRows_.erase(it);
+    }
     if (displayedProject_ != projectId) {
         assignmentDialog_->reject();
         pinnedTurn_ = {};
@@ -384,11 +415,32 @@ void HierarchyUI::RefreshTree() {
     ui_.editSessionButton->setEnabled(false);
     ui_.openCollaboration->setEnabled(!active.isEmpty());
     if (projectId.isEmpty()) ui_.sessionTree->setColumnHidden(2, true);
-    for (const auto& project : projects_->Projects()) {
+    for (const auto& project : projects) {
         if (project.id == projectId) projectPath_ = project.path;
         RefreshProject(project, active);
     }
     RefreshCollaborations();
+}
+
+void HierarchyUI::ConfirmRemoval(const AgentProject& project) {
+    auto* box = new QMessageBox(QMessageBox::Question, QStringLiteral("删除项目"),
+        QStringLiteral("从 AgentApp 删除「%1」？").arg(project.name), QMessageBox::NoButton, panel_);
+    box->setTextFormat(Qt::PlainText);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setInformativeText(QStringLiteral("项目和所属会话将从工作区移除，磁盘上的源码会保留。\n%1")
+        .arg(QDir::toNativeSeparators(project.path)));
+    auto* confirm = box->addButton(QStringLiteral("删除项目"), QMessageBox::DestructiveRole);
+    auto* cancel = box->addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+    box->setDefaultButton(cancel);
+    box->setEscapeButton(cancel);
+    QObject::connect(box, &QMessageBox::buttonClicked, panel_, [this, confirm, id=project.id](QAbstractButton* clicked) {
+        if (clicked != confirm) return;
+        QString error;
+        if (auto* removal = dynamic_cast<IProjectRemoval*>(projects_)) removal->RemoveProject(id, error);
+        else error = QStringLiteral("当前项目模块未提供删除项目接口。");
+        SetError(error);
+    });
+    box->open();
 }
 
 void HierarchyUI::RefreshProject(const AgentProject& project, const QString& active) {
@@ -400,6 +452,16 @@ void HierarchyUI::RefreshProject(const AgentProject& project, const QString& act
         root->setToolTip(0, project.path);
         root->setIcon(0,QIcon(":/workbench/folder.svg"));
         root->setExpanded(project.id == displayedProject_);
+        auto* button = new QToolButton;
+        button->setText(QStringLiteral("⋯"));
+        button->setToolTip(QStringLiteral("项目操作 · %1").arg(project.name));
+        button->setAccessibleName(button->toolTip());
+        button->setAutoRaise(true);
+        button->setPopupMode(QToolButton::InstantPopup);
+        auto* menu = new QMenu(button);
+        menu->addAction(QStringLiteral("删除项目…"), panel_, [this, project] { ConfirmRemoval(project); });
+        button->setMenu(menu);
+        ui_.sessionTree->setItemWidget(root, 1, button);
     }
     root->setText(1, {});
     root->setBackground(0,QColor("#e8eee4"));

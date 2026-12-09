@@ -1,15 +1,33 @@
 #include "ContextBudgetModule.h"
+#include "IModelSettings.h"
 #include "IProjectModule.h"
 #include "AgentStateFile.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QStandardPaths>
 #include <QUuid>
 #include <QDebug>
 
 namespace {
+constexpr qsizetype MaxRoutesFrame = 1024 * 1024;
+
+QString estimateLabel(const QString& source) {
+    if (source == "service") return QStringLiteral("同服务估算");
+    if (source == "local") return QStringLiteral("本地保守估算");
+    return QStringLiteral("估算");
+}
+
+void copyRoute(QJsonObject& row, const QJsonObject& parent) {
+    for (const auto* key : {"modelProfileId","modelRoute","modelRouteError"}) {
+        if (parent.contains(key)) row.insert(key,parent.value(key));
+        else row.remove(key);
+    }
+}
+
 QString roleName(AgentContextRole role) {
     switch (role) {
     case AgentContextRole::ProjectLead: return QStringLiteral("project_lead");
@@ -26,7 +44,7 @@ bool ContextBudgetModule::Initialize(AgentApp::AgentModuleApi* api) {
     return AgentGetModule(api, projects_, ProjectModule);
 }
 
-bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
+bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     directory_ = QDir(projects_->DataDirectory()).absoluteFilePath("budget");
     if (!QDir().mkpath(directory_)) return false;
     policy_ = QDir(directory_).filePath("sessions.json");
@@ -55,9 +73,11 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
         snapshot.lastRejected = usage.value("rejected").toBool();
         snapshot.lastDecision = usage.value("decision").toString();
     }
-    if (dirty && !Save(error)) return false;
-    const auto upstream = qEnvironmentVariable("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8081/v1");
-    localProvider_ = upstream == "http://127.0.0.1:8081/v1" || upstream == "http://localhost:8081/v1";
+    settings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
+    ConfigureRelay();
+    const auto previous = agents_;
+    InvalidatePersistedRoutes();
+    if ((dirty || agents_ != previous) && !Save(error)) return false;
     for (const QString& name : {QStringLiteral("budget_guard.py"),QStringLiteral("strata_count.py"),QStringLiteral("ticket_context.py")}) {
         QFile resource(":/gamesprout/budget/" + name);
         if (!resource.open(QIODevice::ReadOnly)) return false;
@@ -65,16 +85,14 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
         QSaveFile file(QDir(directory_).filePath(name));
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return false;
     }
-    auto env = QProcessEnvironment::systemEnvironment();
-    if (!env.contains("AGENTAPP_STRATA_PROFILE")) {
-        QDir path(QCoreApplication::applicationDirPath());
-        do {
-            const auto profile = path.filePath("runtime/strata/qwen-local.json");
-            if (QFileInfo::exists(profile)) { env.insert("AGENTAPP_STRATA_PROFILE", profile); break; }
-        } while (path.cdUp());
-    }
-    process_.setProcessEnvironment(env);
     process_.setWorkingDirectory(directory_);
+    QObject::connect(&process_, &QProcess::started, &process_, [this] {
+        QString error;
+        if (process_.write(relayStartup_) != relayStartup_.size() || !PublishRoutes(error)) {
+            diagnostics_ = QStringLiteral("无法写入模型中继的启动参数。");
+            process_.kill();
+        }
+    });
     QObject::connect(&process_, &QProcess::readyReadStandardOutput, &process_, [this] {
         buffer_ += process_.readAllStandardOutput();
         qsizetype pos;
@@ -90,6 +108,9 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
     QObject::connect(&process_, &QProcess::finished, &process_, [this] {
         const bool wasReady = !endpoint_.isEmpty();
         endpoint_.clear();
+        if (defaultRoute_.provider == Provider::Basalt) defaultRoute_.capacity = 0;
+        for (auto& route : routes_)
+            if (route.provider == Provider::Basalt) route.capacity = 0;
         const auto error = QStringLiteral("上下文预算服务已退出，请重新打开会话。") + diagnostics_.trimmed();
         CompleteStartup(error);
         if (wasReady && disconnected_) disconnected_(error);
@@ -98,6 +119,156 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi*) {
         if (e == QProcess::FailedToStart) CompleteStartup(QStringLiteral("无法启动 Python 预算服务：") + process_.errorString());
     });
     return true;
+}
+
+void ContextBudgetModule::ConfigureRelay() {
+    auto env = QProcessEnvironment::systemEnvironment();
+    AgentModelProfile model;
+    startupError_.clear();
+    if (settings_) {
+        model = settings_->ActiveModel();
+        startupError_ = settings_->ModelSettingsLoadError();
+        if (startupError_.isEmpty() && (model.baseUrl.isEmpty() || model.model.isEmpty()))
+            startupError_ = QStringLiteral("活动模型服务缺少基础地址或模型 ID");
+    } else {
+        model.baseUrl = env.value("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8082/v1");
+    }
+
+    defaultRoute_ = MakeRoute(model.baseUrl,model.EffectiveContextWindow());
+    const bool legacyUrl = !settings_ || (settings_->ModelEnvironmentOverride() && env.contains("AGENTAPP_QWEN_BASE_URL"));
+    // Strip old credential sources even on a URL override and for unselected profiles.
+    if (settings_) {
+        const auto stored = settings_->ModelSettings();
+        for (const auto& profile : stored.profiles)
+            if (!profile.apiKeyEnv.isEmpty()) env.remove(profile.apiKeyEnv);
+    }
+    if (!model.apiKeyEnv.isEmpty()) env.remove(model.apiKeyEnv);
+    env.remove("AGENTAPP_RELAY_AUTH_MODE");
+    env.remove("AGENTAPP_RELAY_API_KEY");
+    env.remove("AGENTAPP_RELAY_CONTEXT_WINDOW");
+    env.remove("AGENTAPP_RELAY_MODEL");
+    env.remove("AGENTAPP_RELAY_DEFAULT_UNAVAILABLE");
+    const QString key = legacyUrl ? QString{} : model.apiKey;
+    if (startupError_.isEmpty() && !legacyUrl && !model.HasValidApiKey())
+        startupError_ = QStringLiteral("模型服务的 API 密钥无法用于 HTTP Bearer 认证。");
+    const QJsonObject startup{{"auth_mode", legacyUrl ? QStringLiteral("legacy") : QStringLiteral("profile")}, {"api_key", key}};
+    relayStartup_ = QJsonDocument(startup).toJson(QJsonDocument::Compact) + '\n';
+    if (startupError_.isEmpty() && relayStartup_.size() > 128 * 1024)
+        startupError_ = QStringLiteral("模型中继的认证启动参数过长。");
+    if (!startupError_.isEmpty()) {
+        // The shared relay can still serve an explicitly selected, valid profile.
+        defaultRoute_ = {};
+        env.remove("AGENTAPP_QWEN_BASE_URL");
+        env.insert("AGENTAPP_RELAY_DEFAULT_UNAVAILABLE","1");
+        relayStartup_ = QByteArrayLiteral("{\"auth_mode\":\"legacy\",\"api_key\":\"\"}\n");
+    } else {
+        env.insert("AGENTAPP_QWEN_BASE_URL", model.baseUrl);
+        if (settings_) env.insert("AGENTAPP_RELAY_MODEL", model.model);
+    }
+    env.insert("AGENTAPP_RELAY_CONTEXT_WINDOW", QString::number(defaultRoute_.window));
+    if (!env.contains("AGENTAPP_STRATA_PROFILE")) {
+        QDir path(QCoreApplication::applicationDirPath());
+        do {
+            const auto profile = path.filePath("runtime/strata/qwen-local.json");
+            if (QFileInfo::exists(profile)) { env.insert("AGENTAPP_STRATA_PROFILE", profile); break; }
+        } while (path.cdUp());
+    }
+    process_.setProcessEnvironment(env);
+}
+
+ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const QString& baseUrl, int window) {
+    static const QRegularExpression localEndpoint(QStringLiteral(R"(\A(?i:http://(?:127\.0\.0\.1|localhost|\[::1\])):(8081|8082)/v1/?\z)"));
+    Route route;
+    const auto match = localEndpoint.match(baseUrl);
+    if (match.hasMatch()) route.provider = match.captured(1) == "8082" ? Provider::Basalt : Provider::Strata;
+    route.window = window;
+    route.capacity = InitialCapacity(route);
+    return route;
+}
+
+int ContextBudgetModule::InitialCapacity(const Route& route) {
+    if (route.provider == Provider::Basalt) return 0;
+    return route.provider == Provider::Remote && route.window > 0 ? route.window : 131072;
+}
+
+const ContextBudgetModule::Route& ContextBudgetModule::BoundRoute(const QJsonObject& row) const {
+    static const Route unavailable;
+    if (row.contains("modelRouteError")) return unavailable;
+    if (!row.contains("modelProfileId") && !row.contains("modelRoute")) return defaultRoute_;
+    const auto it = routes_.constFind(row.value("modelRoute").toString());
+    return it == routes_.cend() ? unavailable : it.value();
+}
+
+bool ContextBudgetModule::SelectRoute(QJsonObject& row, const QString& profileId, QString& error, const QString& parentToken) {
+    if (profileId.isEmpty()) {
+        row.remove("modelProfileId");
+        row.remove("modelRoute");
+        row.remove("modelRouteError");
+        return true;
+    }
+    const auto oldId = row.value("modelProfileId").toString();
+    const auto oldToken = row.value("modelRoute").toString();
+    row["modelProfileId"] = profileId;
+    row.remove("modelRoute");
+    row.remove("modelRouteError");
+    AgentModelProfile profile;
+    if (!settings_ || !settings_->ResolveModelProfile(profileId,profile,error)) {
+        if (error.isEmpty()) error = QStringLiteral("找不到会话所选的模型配置，请重新选择。");
+        row["modelRouteError"] = error;
+        return false;
+    }
+    if (!parentToken.isEmpty()) {
+        row["modelRoute"] = parentToken;
+        return true;
+    }
+    const QJsonObject config{{"base_url",profile.baseUrl},{"model",profile.model},
+                             {"context_window",profile.EffectiveContextWindow()},{"api_key",profile.apiKey}};
+    const auto old = routes_.constFind(oldToken);
+    if (oldId == profile.id && old != routes_.cend() && old->config == config) {
+        row["modelRoute"] = oldToken;
+        return true;
+    }
+    auto route = MakeRoute(profile.baseUrl,profile.EffectiveContextWindow());
+    route.config = config;
+    const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    routes_.insert(token,route);
+    row["modelRoute"] = token;
+    return true;
+}
+
+void ContextBudgetModule::InvalidatePersistedRoutes() {
+    // The previous host's turn snapshots lived only in its memory. A new turn must
+    // bind the explicit profile again, even when its saved ID still exists.
+    routes_.clear();
+    for (auto it = agents_.begin(); it != agents_.end(); ++it) {
+        auto row = it.value().toObject();
+        if (!row.contains("modelProfileId") || !row.contains("modelRoute")) continue;
+        row.remove("modelRoute");
+        row["modelRouteError"] = QStringLiteral("宿主已重启，请重新绑定本回合的模型配置。");
+        it.value() = row;
+    }
+}
+
+bool ContextBudgetModule::PublishRoutes(QString& error) {
+    QJsonObject entries;
+    for (auto it = routes_.cbegin(); it != routes_.cend(); ++it) entries.insert(it.key(),it->config);
+    const QJsonObject frame{{"op","routes"},{"routes",entries}};
+    const QByteArray bytes = QJsonDocument(frame).toJson(QJsonDocument::Compact) + '\n';
+    if (bytes.size() > MaxRoutesFrame) {
+        error = QStringLiteral("会话路由快照超过 1 MiB，请减少活动配置或缩短凭据。");
+        return false;
+    }
+    if (process_.state() == QProcess::Running && process_.write(bytes) != bytes.size()) {
+        error = QStringLiteral("无法向上下文中继发布会话路由。");
+        return false;
+    }
+    return true;
+}
+
+void ContextBudgetModule::PruneRoutes() {
+    QSet<QString> used;
+    for (const auto& agent : agents_) used.insert(agent.toObject().value("modelRoute").toString());
+    routes_.removeIf([&used](QHash<QString,Route>::iterator it){ return !used.contains(it.key()); });
 }
 
 void ContextBudgetModule::EnsureEndpoint(Ready ready) {
@@ -117,7 +288,7 @@ void ContextBudgetModule::EnsureEndpoint(Ready ready) {
     if (exe.isEmpty()) { CompleteStartup(QStringLiteral("未找到 Python 3，请配置 AGENTAPP_PYTHON")); return; }
     diagnostics_.clear();
     buffer_.clear();
-    args << "-u" << QDir(directory_).filePath("budget_guard.py") << policy_;
+    args << "-u" << QDir(directory_).filePath("budget_guard.py") << policy_ << "--parent-stdin";
     process_.start(exe, args);
 }
 
@@ -138,8 +309,8 @@ bool ContextBudgetModule::SetProjectSessions(const QJsonObject& projects, QStrin
     return false;
 }
 
-int ContextBudgetModule::DefaultTarget(AgentContextRole role) const {
-    if (!localProvider_) return 0;
+int ContextBudgetModule::DefaultTarget(AgentContextRole role, const Route& route) {
+    if (route.provider == Provider::Remote) return 0;
     switch (role) {
     case AgentContextRole::ProjectLead: return 65536;
     case AgentContextRole::Reader: return 8192;
@@ -150,8 +321,16 @@ int ContextBudgetModule::DefaultTarget(AgentContextRole role) const {
     return 32768;
 }
 
+void ContextBudgetModule::ApplyDefaultTarget(QJsonObject& row, AgentContextRole role) const {
+    if (!row.contains("target") || row.value("targetAutomatic").toBool()) {
+        row["target"] = DefaultTarget(role,BoundRoute(row));
+        row["targetAutomatic"] = true;
+    }
+}
+
 bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const QString& thread, QString& error,
-                               const QString& reviewerModel, const QString& projectId, const QJsonObject& pinnedContext) {
+                               const QString& reviewerModel, const QString& projectId, const QJsonObject& pinnedContext,
+                               const QString& modelProfileId) {
     if (id.isEmpty() || thread.isEmpty()) { error = QStringLiteral("缺少 Agent 或线程标识"); return false; }
     for (auto it = agents_.constBegin(); it != agents_.constEnd(); ++it) {
         if (it.key() != id && it.value().toObject().value("thread") == thread) {
@@ -160,9 +339,40 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         }
     }
     const auto prior = agents_;
+    const auto priorRoutes = routes_;
     auto row = agents_.value(id).toObject();
+    const auto oldToken = row.value("modelRoute");
+    const bool closeReview = row.value("thread") == thread && reviewerModel.isEmpty() && projectId.isEmpty() &&
+                             pinnedContext.isEmpty() && modelProfileId.isEmpty();
+    QString routeError;
+    if (!closeReview) {
+        QString parentToken;
+        const auto owner = pinnedContext.value("session_id").toString();
+        const bool delegated = role == AgentContextRole::Reader || role == AgentContextRole::Tester;
+        if (delegated) row.remove("parentAgent");
+        if (delegated && !owner.isEmpty() && owner != id) {
+            row["parentAgent"] = owner;
+            const auto parent = agents_.value(owner).toObject();
+            const auto token = parent.value("modelRoute").toString();
+            if (projectId.isEmpty() || parent.value("project") != projectId || parent.value("thread").toString().isEmpty() ||
+                parent.contains("modelRouteError") || parent.value("modelProfileId").toString() != modelProfileId ||
+                (modelProfileId.isEmpty() ? parent.contains("modelRoute") : !routes_.contains(token))) {
+                routeError = QStringLiteral("子任务与父会话的项目或模型绑定不一致，请重新启动该任务。");
+            } else {
+                parentToken = token;
+            }
+        }
+        if (routeError.isEmpty()) {
+            SelectRoute(row,modelProfileId,routeError,parentToken);
+        } else {
+            copyRoute(row,{});
+            if (!modelProfileId.isEmpty()) row["modelProfileId"] = modelProfileId;
+            row["modelRouteError"] = routeError;
+        }
+    }
+    if (routeError.isEmpty() && !row.contains("modelProfileId") && modelProfileId.isEmpty()) routeError = startupError_;
     if (!row.contains("role")) row.insert("role", roleName(role));
-    if (!row.contains("target")) row.insert("target", DefaultTarget(role));
+    if (routeError.isEmpty()) ApplyDefaultTarget(row,role);
     if (row["thread"] != thread) row.remove("pinnedContext");
     row.insert("thread", thread);
     if (!projectId.isEmpty()) row.insert("project", projectId);
@@ -172,15 +382,21 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         facts["agent_role"] = roleName(role);
         row["pinnedContext"] = facts;
     }
-    if (reviewerModel.isEmpty()) {
+    const auto reviewer = GuardianContextId(id);
+    if (reviewerModel.isEmpty() || !routeError.isEmpty()) {
         row.remove("reviewerModel");
         row.remove("reviewBinding");
+        if (agents_.contains(reviewer)) {
+            auto reviewerRow = agents_.value(reviewer).toObject();
+            copyRoute(reviewerRow,row);
+            if (routeError.isEmpty()) ApplyDefaultTarget(reviewerRow,AgentContextRole::Guardian);
+            agents_.insert(reviewer,reviewerRow);
+        }
     }
     else {
-        if (row.value("reviewerModel") != reviewerModel || !row.contains("reviewBinding"))
+        if (row.value("reviewerModel") != reviewerModel || !row.contains("reviewBinding") || oldToken != row.value("modelRoute"))
             row.insert("reviewBinding", QUuid::createUuid().toString(QUuid::WithoutBraces));
         row.insert("reviewerModel", reviewerModel);
-        const auto reviewer = GuardianContextId(id);
         auto reviewerRow = agents_.value(reviewer).toObject();
         reviewerRow["role"] = roleName(AgentContextRole::Guardian);
         reviewerRow["parentAgent"] = id;
@@ -191,28 +407,58 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
             facts["agent_role"] = reviewerRow["role"];
             reviewerRow["pinnedContext"] = facts;
         } else reviewerRow.remove("pinnedContext");
-        if (!reviewerRow.contains("target")) reviewerRow["target"] = DefaultTarget(AgentContextRole::Guardian);
+        copyRoute(reviewerRow,row);
+        ApplyDefaultTarget(reviewerRow,AgentContextRole::Guardian);
         agents_.insert(reviewer, reviewerRow);
     }
     agents_.insert(id, row);
-    if (agents_ == prior) return true;
-    if (Save(error)) return true;
-    agents_ = prior;
-    return false;
+    if (agents_ != prior) {
+        // Publish both generations before switching the atomic binding on disk. Requests
+        // that already resolved the older token may finish with their original route.
+        const bool added = routes_.size() != priorRoutes.size();
+        if ((added && !PublishRoutes(error)) || !Save(error)) {
+            agents_ = prior;
+            routes_ = priorRoutes;
+            if (added) { QString ignored; PublishRoutes(ignored); }
+            return false;
+        }
+        const auto size = routes_.size();
+        PruneRoutes();
+        if (routes_.size() != size && !PublishRoutes(error)) {
+            // A relay that missed revocation must not keep accepting stale snapshots.
+            process_.kill();
+            return false;
+        }
+        if (oldToken != row.value("modelRoute")) {
+            Notify(id);
+            if (agents_.contains(reviewer)) Notify(reviewer);
+        }
+    }
+    if (!routeError.isEmpty()) { error = routeError; return false; }
+    return true;
 }
 
 ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentContextRole role) const {
     const auto row = agents_.value(id).toObject();
     ContextBudgetSnapshot s = measurements_.value(id);
-    s.targetTokens = row.value("target").toInt(DefaultTarget(role));
-    s.effectiveTokens = std::min(capacity_, s.targetTokens);
+    const auto& route = BoundRoute(row);
+    s.targetTokens = row.value("target").toInt(DefaultTarget(role,route));
+    s.effectiveTokens = std::min(route.capacity, s.targetTokens);
+    if (route.window > 0) s.effectiveTokens = std::min(s.effectiveTokens, route.window);
     s.reserveTokens = std::min(s.effectiveTokens / 4, 4096);
+    const auto usage = row.value("usage").toObject();
+    if (usage["modelRoute"].toString() == row["modelRoute"].toString()
+        && usage["effectiveWindow"].toInt() == s.effectiveTokens && usage["outputReserve"].toInt() > 0)
+        s.reserveTokens = std::min(s.effectiveTokens / 4,usage["outputReserve"].toInt());
     return s;
 }
 
 bool ContextBudgetModule::SetTarget(const QString& id, int tokens, QString& error, AgentContextRole role) {
     const bool delegated = role == AgentContextRole::Reader || role == AgentContextRole::Tester;
-    if (id.isEmpty() || !QList<int>{0,8192,16384,32768,65536,131072}.contains(tokens) ||
+    const auto& route = BoundRoute(agents_.value(id).toObject());
+    const bool largeWindow = ((tokens == 262144 || tokens == 524288) && route.provider == Provider::Basalt) ||
+        ((tokens == 262144 || tokens == 524288 || tokens == 1048576) && route.provider == Provider::Remote && route.window >= tokens);
+    if (id.isEmpty() || (!largeWindow && !QList<int>{0,8192,16384,32768,65536,131072}.contains(tokens)) ||
         (delegated && (tokens == 0 || tokens > 65536))) {
         error = QStringLiteral("Agent 或上下文档位无效"); return false;
     }
@@ -220,6 +466,7 @@ bool ContextBudgetModule::SetTarget(const QString& id, int tokens, QString& erro
     auto row = agents_.value(id).toObject();
     if (!row.contains("role")) row.insert("role", roleName(role));
     row.insert("target",tokens);
+    row.remove("targetAutomatic");
     agents_.insert(id,row);
     if (!Save(error)) { agents_ = prior; return false; }
     Notify(id);
@@ -239,9 +486,19 @@ void ContextBudgetModule::Notify(const QString& id) {
 void ContextBudgetModule::Receive(const QJsonObject& event) {
     const auto kind = event.value("kind").toString();
     if (kind == "ready") {
-        capacity_ = event.value("capacity").toInt(131072);
+        defaultRoute_.capacity = startupError_.isEmpty() ? std::max(0,event.value("capacity").toInt(InitialCapacity(defaultRoute_))) : 0;
         endpoint_ = event.value("endpoint").toString();
         CompleteStartup({});
+        return;
+    }
+    if (kind == "capacity") {
+        const int capacity = event.value("capacity").toInt(-1);
+        if (capacity < 0 || !startupError_.isEmpty() || event.contains("modelRoute") || defaultRoute_.capacity == capacity) return;
+        defaultRoute_.capacity = capacity;
+        for (const auto& id : agents_.keys()) {
+            const auto row = agents_.value(id).toObject();
+            if (!row.contains("modelProfileId") && !row.contains("modelRoute") && !row.contains("modelRouteError")) Notify(id);
+        }
         return;
     }
     const auto id = event.value("agent").toString();
@@ -250,26 +507,74 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
     auto row = agents_.value(id).toObject();
     auto usage = row.value("usage").toObject();
     const auto requestId = event.value("requestId").toString();
-    if (kind == "usage") {
-        if (usage.value("id").toString() != requestId) return;
-        const auto actualInput = event.value("input").toInt();
-        if (usage.value("counted").toInt() > 0 && usage.value("counted").toInt() != actualInput)
-            s.lastDecision += QStringLiteral(" · 请求计数 %1，服务实际 %2").arg(usage.value("counted").toInt()).arg(actualInput);
-        s.lastInputTokens = actualInput;
-        s.lastOutputTokens = event.value("output").toInt();
-        if (event.value("capped").toBool()) s.lastDecision += QStringLiteral(" · 已达到输出上限");
+    const auto token = row.value("modelRoute").toString();
+    if (row.contains("modelRouteError") || ((row.contains("modelProfileId") || row.contains("modelRoute")) && !routes_.contains(token))) return;
+    if (event.value("modelRoute").toString() != token) return;
+    const auto mode = event.value("countMode").toString();
+    const bool measured = mode == "estimate" || mode == "exact";
+    QString estimateSource = event.value("estimateSource").toString();
+    if (mode != "estimate" || (estimateSource != "service" && estimateSource != "local")) estimateSource.clear();
+    if (kind == "usage" || kind == "recounted") {
+        if (requestId.isEmpty() || usage.value("id").toString() != requestId || usage.value("modelRoute").toString() != token) return;
+        if (event.value("input").toInt(-1) < 0) return;
+        if (kind == "recounted" && (!measured || usage.value("countMode") == "actual")) return;
+        if (kind == "usage" && event.value("output").toInt(-1) < 0) return;
+        if (kind == "recounted" && (usage.value("countedMode").toString() != mode ||
+                                    usage.value("estimateSource").toString() != estimateSource))
+            usage["checkedDecisionSuperseded"] = true;
     } else if (kind == "checked" || kind == "error") {
-        if (event.contains("capacity")) capacity_ = event.value("capacity").toInt(capacity_);
+        if (event.contains("capacity")) {
+            auto& route = token.isEmpty() ? defaultRoute_ : routes_[token];
+            route.capacity = std::max(0,event.value("capacity").toInt(route.capacity));
+        }
         ++s.requests;
-        s.lastInputTokens = event.value("input").toInt();
         s.lastOutputTokens = 0;
         s.lastRejected = kind == "error" || event.value("rejected").toBool();
-        s.lastDecision = event.value("decision").toString();
+        usage["checkedDecision"] = event.value("decision").toString();
+        usage.remove("checkedDecisionSuperseded");
         usage.insert("id", requestId);
-        usage.insert("counted", s.lastInputTokens);
+        usage.insert("outputReserve",event.value("reserve").toInt());
+        usage.insert("effectiveWindow",event.value("effective").toInt());
+        if (token.isEmpty()) usage.remove("modelRoute"); else usage["modelRoute"] = token;
         if (event.contains("workContext")) usage.insert("workContext", event.value("workContext"));
         else usage.remove("workContext");
     } else return;
+    // Retain the original policy decision separately so retries and repeated usage reports
+    // can replace the displayed measurement without accumulating obsolete summaries.
+    if (!usage.contains("checkedDecision")) usage["checkedDecision"] = usage.value("decision").toString();
+    s.lastDecision = usage.value("checkedDecisionSuperseded").toBool() ? QString() : usage.value("checkedDecision").toString();
+    s.lastInputTokens = event.value("input").toInt();
+    QString detail;
+    if (kind == "usage") {
+        s.lastOutputTokens = event.value("output").toInt();
+        const int counted = usage.value("counted").toInt();
+        const auto countedMode = usage.value("countedMode").toString();
+        detail = QStringLiteral("服务实际输入 %1").arg(s.lastInputTokens);
+        if (countedMode == "estimate")
+            detail += QStringLiteral("（提交前%1 %2）").arg(estimateLabel(usage.value("estimateSource").toString())).arg(counted);
+        else if (counted != s.lastInputTokens && (countedMode == "exact" || counted > 0))
+            detail += QStringLiteral("（提交前计数 %1）").arg(counted);
+        if (event.value("capped").toBool()) detail += QStringLiteral(" · 已达到输出上限");
+        usage["countMode"] = QStringLiteral("actual");
+    } else {
+        usage["counted"] = s.lastInputTokens;
+        if (estimateSource.isEmpty()) usage.remove("estimateSource");
+        else usage["estimateSource"] = estimateSource;
+        if (measured) {
+            usage["countedMode"] = mode;
+            usage["countMode"] = mode;
+            const auto label = mode == "estimate" ? estimateLabel(estimateSource) : QStringLiteral("精确计数");
+            if (kind == "recounted") detail = QStringLiteral("重计输入%1 %2").arg(label).arg(s.lastInputTokens);
+            else if (!s.lastDecision.contains(label)) detail = QStringLiteral("输入%1 %2").arg(label).arg(s.lastInputTokens);
+        } else {
+            usage.remove("countMode");
+            usage.remove("countedMode");
+        }
+    }
+    if (!detail.isEmpty()) {
+        if (!s.lastDecision.isEmpty()) s.lastDecision += QStringLiteral(" · ");
+        s.lastDecision += detail;
+    }
     usage.insert("requests", s.requests);
     usage.insert("input", s.lastInputTokens);
     usage.insert("output", s.lastOutputTokens);
@@ -291,4 +596,7 @@ void ContextBudgetModule::Release(AgentApp::AgentModuleApi*) {
         process_.closeWriteChannel();
         if (!process_.waitForFinished(2500)) { process_.kill(); process_.waitForFinished(1000); }
     }
+    endpoint_.clear();
+    routes_.clear();
+    relayStartup_.clear();
 }

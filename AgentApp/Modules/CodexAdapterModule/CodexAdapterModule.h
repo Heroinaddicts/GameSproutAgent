@@ -11,6 +11,7 @@
 #include "DispatchToolScope.h"
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
+#include "IModelSettings.h"
 #include "IProjectExecutionModule.h"
 #include "ISessionModule.h"
 
@@ -34,11 +35,21 @@ public:
     bool UsesProjectExecution() const override { return true; }
 
 private:
+    struct ModelSelection {
+        QString profileId, model, baseUrl;
+        int contextWindow = 0;
+        bool operator==(const ModelSelection&) const = default;
+    };
     struct Session {
         QStringList roots;
         QString threadId;
         AgentApprovalMode mode = AgentApprovalMode::Ask;
-        bool policyConfirmed = false;
+        ModelSelection model;
+        ModelSelection nativeModel;
+        std::optional<AgentContextRole> reviewerRole;
+        QJsonObject projectToolConfig;
+        QJsonObject effectiveSettings;
+        QJsonObject pendingModelResume;
         bool isolatedWorkOrder = false;
         bool isolatedExecutor = false;
         qint64 activeTicket = 0;
@@ -87,6 +98,9 @@ private:
     void Request(const QString& method, const QJsonObject& params, Reply callback, int timeoutMs = 0);
     void OpenThread(const QString& sessionId);
     void OpenConfiguredThread(const QString& sessionId, const QJsonObject& config);
+    QJsonObject ThreadParams(const QString& sessionId, const QJsonObject& config, QString& error) const;
+    bool ResolveModel(const QString& actor, ModelSelection& model, QString& error) const;
+    void PrepareTurn(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind);
     QString ExecutionOwner(const QString& actor) const;
     void RecoverExecution(const ProjectExecutionWork& work);
     AgentContextRole ContextRole(const QString& agentId) const;
@@ -98,7 +112,11 @@ private:
     IAgentTraceWriter* trace_ = nullptr;
     AgentTraceRef TraceRef(const QString& actor, const QString& thread, const QString& turn) const;
     void TraceItem(const AgentTraceRef&, const QJsonObject&, bool completed, qint64 eventMs=-1);
-    void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done);
+    struct FileQuery { ProjectToolCall call; IToolRunModule::Completion reply; };
+    QHash<QString, QList<FileQuery>> fileQueries_;
+    void StartNextQuery(const QString& session);
+    void CancelQueuedQueries(const QString& session, const QString& turn = {}, const QString& callId = {});
+    void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done, bool dequeued = false);
     std::optional<ProjectToolCall> ActiveWorkspaceOperation(const QString& owner) const;
     void Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done);
     void BindDispatch(const QString& owner, const QString& turnId);
@@ -177,7 +195,9 @@ private:
     QHash<QString, QString> sessionByThread_;
     QHash<int, Reply> pending_;
     QByteArray output_;
-    QString model_;
+    const IModelSettings* modelSettings_ = nullptr;
+    ModelSelection legacyModel_;
+    QStringList credentialEnvironment_;
     QString localShell_;
     QString disconnectCause_;
     int nextRequest_ = 0;
