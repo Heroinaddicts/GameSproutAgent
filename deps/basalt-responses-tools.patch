@@ -1,0 +1,375 @@
+diff --git a/serve/api/responses.py b/serve/api/responses.py
+index 6636692..39c267a 100644
+--- a/serve/api/responses.py
++++ b/serve/api/responses.py
+@@ -24,8 +24,6 @@ from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPR
+ from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
+ 
+ ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
+-HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
+-                "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
+ 
+ 
+ class ResponsesError(ValueError):
+@@ -164,6 +162,8 @@ def input_messages(req: dict) -> list[dict]:
+         if not isinstance(item, dict):
+             raise ResponsesError("expected an input item object", param)
+         kind = item.get("type") or ("message" if "role" in item else None)
++        if kind == "additional_tools":
++            continue                                 # schema updates are rendered by the standard tool menu
+         if kind == "message":
+             role = item.get("role")
+             if role not in ("user", "assistant", "system", "developer"):
+@@ -235,27 +235,126 @@ def _order_tool_results(messages):
+             c.pop("_call_id", None)
+ 
+ 
++def _checked_tool(tool, path):
++    kind = tool.get("type")
++    if not isinstance(kind, str):
++        raise ResponsesError("a tool needs a type", path + ".type")
++    if kind in ("function", "custom"):
++        name = tool.get("name")
++        if not isinstance(name, str) or not name:
++            raise ResponsesError("a tool needs a name", path + ".name")
++        if kind == "function" and tool.get("parameters") is not None and not isinstance(tool["parameters"], dict):
++            raise ResponsesError(f'tool "{name}": "parameters" must be an object (its JSON schema)', path + ".parameters")
++    return tool
++
++
++def _tool_groups(given, param):
++    """Validate declarations with their wire locations and yield (namespace, tool)."""
++    if not isinstance(given, list):
++        raise ResponsesError("tools must be an array", param)
++    for i, group in enumerate(given):
++        path = f"{param}[{i}]"
++        if not isinstance(group, dict):
++            raise ResponsesError("expected a tool object", path)
++        if group.get("type") == "namespace":
++            if not isinstance(group.get("name"), str) or not group["name"]:
++                raise ResponsesError("a namespace needs a name", path + ".name")
++            members = group.get("tools", [])
++            if not isinstance(members, list):
++                raise ResponsesError("namespace tools must be an array", path + ".tools")
++            for j, member in enumerate(members):
++                if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
++                    raise ResponsesError("a namespace holds function tools", f"{path}.tools[{j}]")
++                yield group, _checked_tool({"type": "function", **member}, f"{path}.tools[{j}]")
++        else:
++            yield None, _checked_tool(group, path)
++
++
++def _withdrawn_tools(message):
++    """Codex sends withdrawals as developer text, sometimes with a per-content attribution tag."""
++    if message.get("role") != "developer" or message.get("type", "message") != "message":
++        return
++    content = message.get("content")
++    parts = [{"type": "input_text", "text": content}] if isinstance(content, str) else content
++    if not isinstance(parts, list):
++        return
++    metadata = message.get("internal_chat_message_metadata_passthrough")
++    kinds = metadata.get("content_item_kinds") if isinstance(metadata, dict) else None
++    headers = ("The following tools are no longer available. Do not call them:",
++               "The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:")
++    for index, part in enumerate(parts):
++        if not isinstance(part, dict) or part.get("type") != "input_text" or not isinstance(part.get("text"), str):
++            continue
++        tagged = isinstance(kinds, list) and index < len(kinds) and kinds[index] == "tools.removed_definition"
++        for section in part["text"].split("\n\n"):
++            lines = section.splitlines()
++            if len(lines) > 1 and (tagged or lines[0] in headers) and all(line.startswith("- ") for line in lines[1:]):
++                yield from (line[2:] for line in lines[1:])
++
++
++def _incremental_menu(req):
++    items = req.get("input")
++    if not isinstance(items, list):
++        return None
++    has_declarations = False
++    for i, item in enumerate(items):
++        if not isinstance(item, dict) or item.get("type") != "additional_tools":
++            continue
++        if item.get("role", "developer") != "developer":
++            raise ResponsesError("additional_tools requires the developer role", f"input[{i}].role")
++        if not isinstance(item.get("tools"), list):
++            raise ResponsesError("tools must be an array", f"input[{i}].tools")
++        has_declarations |= bool(item["tools"])
++    if not has_declarations:
++        return None
++    active, headers = {}, {}
++
++    def declare(given, param):
++        for group, tool in _tool_groups(given, param):
++            namespace = group["name"] if group else None
++            if group:
++                headers[namespace] = group
++            name = tool["name"] if tool["type"] in ("function", "custom") else tool["type"]
++            active[namespace, name] = tool
++
++    for i, item in enumerate(items):
++        if not isinstance(item, dict):
++            continue                                 # input_messages reports the malformed item
++        if item.get("type") == "additional_tools":
++            declare(item["tools"], f"input[{i}].tools")
++        else:
++            for name in _withdrawn_tools(item):
++                active = {key: value for key, value in active.items()
++                          if key[0] != name and ".".join(filter(None, key)) != name}
++    declare(req.get("tools") or [], "tools")          # the explicitly published schema wins on collision
++    menu, namespaces = [], {}
++    for (namespace, _), tool in active.items():
++        if namespace is None:
++            menu.append(tool)
++        else:
++            if namespace not in namespaces:
++                namespaces[namespace] = {**headers[namespace], "tools": []}
++                menu.append(namespaces[namespace])
++            namespaces[namespace]["tools"].append(tool)
++    return menu
++
++
+ def request_tools(req: dict):
+     """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
+     tools, names, skipped = [], {}, []
+-    given = req.get("tools") or []
+-    if not isinstance(given, list):
+-        raise ResponsesError("tools must be an array", "tools")
++    given = _incremental_menu(req)
++    if given is None:
++        given = req.get("tools") or []
+ 
+-    def add(tool, param, namespace=None, ns_description=""):
++    def add(tool, namespace=None, ns_description=""):
+         kind = tool.get("type")
+         name = tool.get("name")
+-        if not isinstance(name, str) or not name:
+-            raise ResponsesError("a tool needs a name", param + ".name")
+         flat = f"{namespace}.{name}" if namespace else name
+         description = tool.get("description") or ""
+         if ns_description:
+             description = ns_description + ("\n\n" + description if description else "")
+         if kind == "function":
+             params = tool.get("parameters")
+-            if params is not None and not isinstance(params, dict):
+-                raise ResponsesError(f'tool "{name}": "parameters" must be an object (its JSON schema)',
+-                                     param + ".parameters")
+             params = params or {"type": "object", "properties": {}}
+         else:                                        # custom: free-form text, maybe in a grammar the model reads
+             fmt = tool.get("format") or {}
+@@ -266,23 +365,12 @@ def request_tools(req: dict):
+         tools.append({"name": flat, "description": description, "parameters": params})
+         names[flat] = (namespace, name, kind)
+ 
+-    for i, tool in enumerate(given):
+-        param = f"tools[{i}]"
+-        if not isinstance(tool, dict):
+-            raise ResponsesError("expected a tool object", param)
++    for group, tool in _tool_groups(given, "tools"):
+         kind = tool.get("type")
+         if kind in ("function", "custom"):
+-            add(tool, param)
+-        elif kind == "namespace":
+-            for j, member in enumerate(tool.get("tools") or []):
+-                if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
+-                    raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
+-                add({"type": "function", **member}, f"{param}.tools[{j}]", tool.get("name"),
+-                    tool.get("description") or "")
+-        elif kind in HOSTED_TOOLS or isinstance(kind, str):
+-            skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
++            add(tool, group["name"] if group else None, (group.get("description") or "") if group else "")
+         else:
+-            raise ResponsesError("a tool needs a type", param + ".type")
++            skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
+     choice = req.get("tool_choice")
+     if choice == "none":
+         return None, names, skipped
+@@ -332,6 +420,12 @@ def check_request(req: dict) -> None:
+     reasoning = req.get("reasoning")
+     if reasoning is not None and not isinstance(reasoning, dict):
+         raise ResponsesError("reasoning must be an object", "reasoning")
++    # Both HTTP routes use this same request-local menu, including the raw strict flags used by the grammar.
++    menu = _incremental_menu(req)
++    if menu is not None:
++        req["tools"] = menu
++        req["input"] = [{**i, "tools": []} if isinstance(i, dict) and i.get("type") == "additional_tools" else i
++                        for i in req["input"]]
+ 
+ 
+ def requested_logprobs(req: dict) -> int | None:
+diff --git a/serve/tests/test_responses_additional_tools.py b/serve/tests/test_responses_additional_tools.py
+new file mode 100644
+index 0000000..8b384c8
+--- /dev/null
++++ b/serve/tests/test_responses_additional_tools.py
+@@ -0,0 +1,171 @@
++"""Incremental Responses tool declarations on the stateless chat and count paths."""
++import copy
++import json
++import unittest
++from unittest.mock import patch
++
++from serve.api.responses import input_messages, request_tools
++from serve.tests.test_responses import Server
++
++
++def function(name, version):
++    return {"type": "function", "name": name, "description": version,
++            "parameters": {"type": "object", "properties": {"tag": {"type": "string", "enum": [version]}},
++                           "required": ["tag"], "additionalProperties": False}}
++
++
++def namespace(name, *members):
++    return {"type": "namespace", "name": name, "tools": list(members)}
++
++
++def additional(*tools):
++    return {"type": "additional_tools", "role": "developer", "tools": list(tools)}
++
++
++class Declarations(unittest.TestCase):
++    def test_latest_history_updates_members_and_explicit_tools_win(self):
++        req = {"tools": [function("lookup", "explicit"),
++                         namespace("files", function("read", "explicit member"))],
++               "input": [additional(function("lookup", "old flat"),
++                                    namespace("files", function("read", "old read"), function("list", "old list"),
++                                              function("stat", "unchanged"))),
++                         additional(function("lookup", "changed flat"),
++                                    namespace("files", function("read", "changed read"), function("list", "new list")),
++                                    namespace("other", function("read", "other read")))]}
++        original = copy.deepcopy(req)
++        tools, names, skipped = request_tools(req)
++        expected = {"lookup": "explicit", "files.read": "explicit member", "files.list": "new list",
++                    "files.stat": "unchanged", "other.read": "other read"}
++        self.assertCountEqual((t["name"] for t in tools), expected)
++        for tool in tools:
++            self.assertEqual(tool["parameters"], function("unused", expected[tool["name"]])["parameters"])
++        self.assertEqual(names["lookup"], (None, "lookup", "function"))
++        self.assertEqual(names["other.read"], ("other", "read", "function"))
++        self.assertEqual(skipped, [])
++        self.assertEqual(req, original)
++
++    def test_declaration_is_metadata_and_does_not_split_replayed_turn(self):
++        history = [{"role": "user", "content": "Check the label."},
++                   {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Inspect."}]},
++                   {"role": "assistant", "content": "Checking."},
++                   {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "c1"},
++                   {"type": "function_call_output", "call_id": "c1", "output": "ok"}]
++        declaration = {"type": "additional_tools", "tools": [function("lookup", "one")]}
++        with_declaration = [*history[:3], declaration, *history[3:]]
++        self.assertEqual(input_messages({"input": with_declaration}), input_messages({"input": history}))
++        self.assertEqual(request_tools({"input": with_declaration})[0][0]["name"], "lookup")
++
++    def test_cleared_history_cannot_republish_an_old_function(self):
++        old = additional(function("archived", "previous"))
++        old["id"] = "at_catalog"
++        history = [old, {"role": "user", "content": "Check the label."},
++                   {"type": "function_call", "name": "archived", "arguments": "{}", "call_id": "c1"},
++                   {"type": "function_call_output", "call_id": "c1", "output": "ok"}]
++        self.assertEqual(request_tools({"input": history})[0][0]["name"], "archived")
++        filtered = [{**old, "tools": []}, *history[1:]]
++        request = {"input": filtered, "tools": [function("inbox", "current")]}
++        tools, names, _ = request_tools(request)
++        self.assertEqual([t["name"] for t in tools], ["inbox"])
++        self.assertEqual(set(names), {"inbox"})
++        self.assertEqual(input_messages(request), input_messages({"input": history[1:]}))
++
++    def test_developer_withdrawals_remove_members_and_namespaces_until_redeclared(self):
++        original = additional(namespace("files", function("read", "one"), function("stat", "keep")),
++                              namespace("archive", function("read", "old"), function("list", "old")),
++                              function("read", "standalone"))
++        notice = {"type": "message", "role": "developer",
++                  "content": [{"type": "input_text", "text":
++                               "The following namespaces are no longer available. Do not call tools in them "
++                               "unless those tools are declared in a later update:\n- archive\n\n"
++                               "The following tools are no longer available. Do not call them:\n- files.read"}],
++                  "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["tools.removed_definition"]}}
++        self.assertEqual(set(request_tools({"input": [original, {**notice, "role": "user"}]})[1]),
++                         {"files.read", "files.stat", "archive.read", "archive.list", "read"})
++        self.assertEqual(set(request_tools({"input": [original, notice]})[1]), {"files.stat", "read"})
++        updates = [original, notice, additional(namespace("archive", function("read", "reintroduced")))]
++        tools, names, _ = request_tools({"input": updates})
++        self.assertEqual(set(names), {"files.stat", "read", "archive.read"})
++        restored, = [t for t in tools if t["name"] == "archive.read"]
++        self.assertEqual(restored["parameters"], function("read", "reintroduced")["parameters"])
++
++
++class OverHttp(Server):
++    script = ("</think>\n\n<tool_call>\n<function=files.read>\n<parameter=tag>\nactive\n"
++              "</parameter>\n</function>\n</tool_call>")
++
++    def test_count_and_generation_render_same_prompt_and_effective_schemas(self):
++        active = function("read", "active")
++        declaration = additional(namespace("files", active))
++        req = {"model": "basalt", "tools": [function("info", "current")],
++               "input": [additional(namespace("files", function("read", "obsolete"))),
++                         {"role": "user", "content": "Read the label."}, declaration]}
++        renders = []
++        render = self.svc.render_text
++
++        def capture(messages, tools, kwargs):
++            rendered = render(messages, tools, kwargs)
++            renders.append((rendered[0], copy.deepcopy(tools)))
++            return rendered
++
++        with patch.object(self.svc, "render_text", side_effect=capture):
++            status, counted = self.post(req, path="/v1/responses/input_tokens")
++            self.assertEqual(status, 200, counted)
++            counted_render, = renders
++            self.assertEqual(self.engine.requests, [])
++            renders.clear()
++            status, generated = self.post(req)
++            self.assertEqual(status, 200, generated)
++        self.assertEqual(renders, [counted_render])
++        rendered, tools = counted_render
++        self.assertNotIn("obsolete", rendered)
++        self.assertIn("files.read", rendered)
++        self.assertCountEqual((t["name"] for t in tools), ["info", "files.read"])
++        self.assertEqual(next(t["parameters"] for t in tools if t["name"] == "files.read"), active["parameters"])
++        grammar_tools = self.engine.requests[-1][1]["_grammar"]["tools"]
++        self.assertCountEqual((entry["function"] for entry in grammar_tools), tools)
++        self.assertEqual(counted["input_tokens"], len(self.engine.last_prompt))
++        self.assertEqual(counted["input_tokens"], generated["usage"]["input_tokens"])
++        call, = [o for o in generated["output"] if o["type"] == "function_call"]
++        self.assertEqual((call["namespace"], call["name"], json.loads(call["arguments"])),
++                         ("files", "read", {"tag": "active"}))
++
++    def test_incremental_strict_flag_enables_grammar_when_server_default_is_off(self):
++        self.svc.grammar = False
++        tool = function("read", "active")
++        req = {"model": "basalt", "input": [additional(namespace("files", {**tool, "strict": True})),
++                                            {"role": "user", "content": "Read the label."}]}
++        status, result = self.post(req)
++        self.assertEqual(status, 200, result)
++        grammar = self.engine.requests[-1][1]["_grammar"]
++        self.assertEqual(grammar["kind"], "tools")
++        compiled, = grammar["tools"]
++        self.assertEqual(compiled["function"]["name"], "files.read")
++        self.assertEqual(compiled["function"]["parameters"], tool["parameters"])
++        req["input"].append(additional(namespace("files", {**tool, "strict": False})))
++        status, result = self.post(req)
++        self.assertEqual(status, 200, result)
++        self.assertIsNone(self.engine.requests[-1][1]["_grammar"])
++
++    def test_invalid_declarations_are_request_errors_for_both_routes(self):
++        invalid = [({**additional(), "role": "user"}, "input[1].role"),
++                   ({**additional(), "tools": {}}, "input[1].tools"),
++                   (additional("broken"), "input[1].tools[0]"),
++                   (additional({"type": "function", "name": "read", "parameters": 7}),
++                    "input[1].tools[0].parameters")]
++        for item, field in invalid:
++            for path in ("/v1/responses", "/v1/responses/input_tokens"):
++                with self.subTest(field=field, path=path):
++                    req = {"model": "basalt", "input": [{"role": "user", "content": "hi"}, item]}
++                    status, body = self.post(req, path=path)
++                    self.assertEqual(status, 400, body)
++                    self.assertEqual(body["error"]["type"], "invalid_request_error")
++                    self.assertEqual(body["error"]["param"], field)
++        self.assertEqual(self.engine.requests, [])
++
++    def test_error_after_a_declaration_keeps_its_wire_index(self):
++        req = {"model": "basalt", "input": [additional(), {"type": "unknown_item"}]}
++        for path in ("/v1/responses", "/v1/responses/input_tokens"):
++            with self.subTest(path=path):
++                status, body = self.post(req, path=path)
++                self.assertEqual(status, 400, body)
++                self.assertEqual(body["error"]["param"], "input[1].type")

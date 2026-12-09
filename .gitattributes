@@ -1,3 +1,5 @@
 /deps/*.sh text eol=lf
 /deps/*.cmd text eol=crlf
+# Unified diffs use a single space to mark an empty context line.
+/deps/basalt-*.patch text eol=lf whitespace=-blank-at-eol
 /.agents/skills/systematic-debugging/find-polluter.sh text eol=lf

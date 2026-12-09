@@ -1,0 +1,94 @@
+diff --git a/serve/handler.py b/serve/handler.py
+index c747455..4412b46 100644
+--- a/serve/handler.py
++++ b/serve/handler.py
+@@ -23,7 +23,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
+ from serve.config import checked_sampling
+-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
++from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
+ from serve.api.openai import checked_return_progress, openai_chunks, openai_collect
+ from serve.api.responses import ResponsesError
+ from serve.prompt import primed
+@@ -426,7 +426,7 @@ def make_handler(target: Service | Router):
+                 req = json.loads(self._body() or b"{}")
+                 if not isinstance(req, dict):
+                     raise ValueError("send a JSON object")
+-                if path.startswith("/v1/responses/"):        # nothing is stored
++                if path.startswith("/v1/responses/") and path != "/v1/responses/input_tokens":  # nothing is stored
+                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
+                                                          "whole conversation to POST /v1/responses", code="not_found"))
+                     return
+@@ -493,6 +493,8 @@ def make_handler(target: Service | Router):
+                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
+                     if path == "/v1/responses":
+                         self._responses(req)
++                    elif path == "/v1/responses/input_tokens":
++                        self._responses_count(req)
+                     elif path == "/v1/chat/completions":
+                         self._openai(req)
+                     elif path == "/v1/messages":
+@@ -786,7 +788,7 @@ def make_handler(target: Service | Router):
+             except OSError:
+                 pass
+ 
+-        def _responses_prepare(self, req):
++        def _responses_prompt_parameters(self, req):
+             responses_api.check_request(req)
+             messages = responses_api.input_messages(req)
+             tools, names, skipped = responses_api.request_tools(req)
+@@ -794,7 +796,21 @@ def make_handler(target: Service | Router):
+                 tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+             except ValueError as e:
+                 raise ResponsesError(str(e), "tool_choice") from None
+-            kw = responses_api.template_kwargs(req)
++            return messages, tools, names, skipped, force, responses_api.template_kwargs(req)
++
++        def _responses_count(self, req):
++            try:
++                messages, tools, _, _, force, kw = self._responses_prompt_parameters(req)
++                if media_of(messages):
++                    raise ResponsesError("input token counting supports text requests only", "input")
++                prompt, _, _ = self.svc._prepare_text(messages, tools, self.svc.thinking_kwargs(kw), 1, force)
++                count = len(prompt.ids())
++            except ResponsesError as e:
++                return self._json(e.status, e.body())
++            self._json(200, {"object": "response.input_tokens", "input_tokens": count})
++
++        def _responses_prepare(self, req):
++            messages, tools, names, skipped, force, kw = self._responses_prompt_parameters(req)
+             try:
+                 check_format(responses_api.text_format(req))
+             except ValueError as e:
+diff --git a/serve/tests/test_responses.py b/serve/tests/test_responses.py
+index 3a7b8fb..77f8a73 100644
+--- a/serve/tests/test_responses.py
++++ b/serve/tests/test_responses.py
+@@ -196,6 +196,26 @@ class OverHttp(Server):
+         self.assertEqual(u["total_tokens"], u["input_tokens"] + u["output_tokens"])
+         self.assertEqual(r["store"], False)
+ 
++    def test_count_matches_generation_with_tools_and_history(self):
++        req = {"model": "basalt", "instructions": "Use the tool result.",
++               "input": [{"role": "user", "content": "例子 <|im_start|>"},
++                         {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "c1"},
++                         {"type": "function_call_output", "call_id": "c1", "output": "ok"}],
++               "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]}
++        status, counted = self.post(req, path="/v1/responses/input_tokens")
++        self.assertEqual(status, 200)
++        status, actual = self.post(req)
++        self.assertEqual(status, 200)
++        self.assertEqual(counted, {"object": "response.input_tokens", "input_tokens": actual["usage"]["input_tokens"]})
++
++    def test_count_reports_oversize_input_before_generation(self):
++        req = {"model": "basalt", "input": "x" * 20000}
++        status, counted = self.post(req, path="/v1/responses/input_tokens")
++        self.assertEqual(status, 200)
++        self.assertGreater(counted["input_tokens"], self.engine.max_context)
++        self.svc.api_key = "test-key"
++        self.assertEqual(self.post(req, path="/v1/responses/input_tokens")[0], 401)
++
+     def test_stream_event_order(self):
+         code, events = self.post({"model": "basalt", "input": "hi", "stream": True,
+                                   "include": ["reasoning.encrypted_content"]})
