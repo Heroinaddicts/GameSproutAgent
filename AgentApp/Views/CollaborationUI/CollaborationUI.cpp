@@ -1,4 +1,5 @@
 #include "CollaborationUI.h"
+#include "SessionErrorText.h"
 #include "DispatchRecordCard.h"
 #include "CollaborationPresentation.h"
 #include "IAgentTaskModule.h"
@@ -22,7 +23,7 @@ WorkProgress progressFor(const CollaborationRequest& request,const ISessionModul
     QStringList details;
     for (const auto& w : work)
         if (w.number==request.number && w.revision==request.revision && (w.phase=="blocked" || w.phase=="waiting") && !w.detail.isEmpty())
-            details.append(w.detail);
+            details.append(w.phase=="blocked" ? sessionErrorText(w.detail) : w.detail);
     p.detail=details.join('\n');
     return p;
 }

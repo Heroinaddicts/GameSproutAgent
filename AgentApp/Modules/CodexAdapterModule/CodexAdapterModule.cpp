@@ -346,14 +346,14 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
     if (!note.isEmpty()) trace_->Observe(ref, "work-note", call.callId, note);
     const auto action=call.name=="collaboration_request" ? call.arguments.value("action").toString() : QString{};
     const auto number=CollaborationTools::IsTool(call.name) && action!="create" ? call.arguments.value("number").toInteger() : 0;
-    trace_->Observe(ref,"tool-start",call.callId,call.name,number,action);
+    trace_->Observe(ref,"tool-start",call.callId,call.name,number,action,{},-1,AgentToolTarget(call.arguments));
     done = [this,ref,id=call.callId,name=call.name,number,action,reply=std::move(done)](bool ok,const QString& output) {
         const auto receipt=QJsonDocument::fromJson(output.toUtf8()).object();
         const bool delivered=ok && action=="deliver" && number>0 && receipt["number"].toInteger()==number &&
             receipt["status"]=="delivered" && receipt["delivery_version"].toInt()>0;
         const bool created=ok && name=="collaboration_request" && action=="create" && !receipt["existing_ticket"].toBool();
         const auto resultNumber=created ? receipt["number"].toInteger() : number;
-        trace_->Observe(ref,"tool-result",id,name + (ok ? " ✓\n" : " ×\n") + output.left(2048),
+        trace_->Observe(ref,"tool-result",id,name + (ok ? " ✓\n" : " ×\n") + output,
                         resultNumber,action,delivered ? "delivered" : ok ? "ok" : "error");
         reply(ok,output);
     };
@@ -470,21 +470,31 @@ void CodexAdapterModule::TraceItem(const AgentTraceRef& ref, const QJsonObject& 
     } else if (type == "agentMessage" && completed && !item["text"].toString().isEmpty()) {
         trace_->Observe(ref, item["phase"] == "commentary" ? "progress" : "answer", id, item["text"].toString(),0,{},{},eventMs);
     } else if (type == "commandExecution" || type == "fileChange") {
+        if (!completed) {
+            auto target=AgentToolTarget(item);
+            if (type=="fileChange") {
+                const auto changes=item["changes"].toArray();
+                if (!changes.isEmpty()) target["path"]=changes.first().toObject()["path"].toString().left(1024);
+                target["fileCount"]=changes.size();
+            }
+            trace_->Observe(ref,"tool-start",id,type,0,{},{},eventMs,target);
+            return;
+        }
         QStringList details;
         if (type == "commandExecution") {
             details << item["command"].toString();
-            if (completed) {
-                if (item["exitCode"].isDouble()) details << QStringLiteral("退出码 %1").arg(item["exitCode"].toInt());
-                details << item["aggregatedOutput"].toString().left(2048);
-            }
+            if (item["exitCode"].isDouble()) details << QStringLiteral("退出码 %1").arg(item["exitCode"].toInt());
+            details << item["aggregatedOutput"].toString();
         } else {
             details << QStringLiteral("修改文件");
             for (const auto value : item["changes"].toArray())
                 details << value.toObject()["path"].toString();
         }
-        if (completed) details << item["status"].toString();
+        const auto status=item["status"].toString();
+        details << status;
         details.removeAll(QString{});
-        trace_->Observe(ref, completed ? "tool-result" : "tool-start", id, details.join('\n'),0,{},{},eventMs);
+        const bool failed=status=="failed" || status=="declined" || item["exitCode"].toInt()!=0;
+        trace_->Observe(ref,"tool-result",id,details.join('\n'),0,{},failed ? "error" : status=="completed" ? "ok" : "",eventMs);
     }
 }
 

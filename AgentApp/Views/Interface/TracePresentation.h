@@ -1,14 +1,35 @@
 #pragma once
 #include "AgentPresentation.h"
 #include "IAgentHistory.h"
+#include "ProjectToolPresentation.h"
+#include <QJsonDocument>
 
 namespace TracePresentation {
+inline QString toolAction(const AgentTraceEvent& start) {
+    auto target=start.toolTarget;
+    if (start.ticket) target["number"]=start.ticket;
+    if (!start.action.isEmpty()) target["action"]=start.action;
+    return ProjectToolPresentation::action(start.text,target);
+}
+
+inline QString failureReason(const QString& receipt) {
+    const int line=receipt.indexOf('\n');
+    const QString body=receipt.left(line).endsWith(QStringLiteral(" ×")) ? receipt.mid(line+1).trimmed() : receipt.trimmed();
+    const auto json=QJsonDocument::fromJson(body.toUtf8()).object();
+    if (json["message"].isString()) return json["message"].toString().simplified().left(160);
+    if (json["exit_code"].isDouble()) return QStringLiteral("退出码 %1").arg(json["exit_code"].toInt());
+    if (body.startsWith('{')) return {};
+    return body.section('\n',0,0).simplified().left(160);
+}
 inline QString state(const QString& status) {
     if (status.isEmpty()) return QStringLiteral("状态未记录");
     if (status == "completed") return QStringLiteral("本轮已结束");
     return AgentPresentation::state(status);
 }
 struct Overview { QString status, result; qint64 ticket = 0; };
+inline bool ended(const QString& status) {
+    return status=="completed" || status=="failed" || status=="interrupted" || status=="cancelled" || status=="stopped";
+}
 inline Overview overview(const QList<AgentTraceEvent>& events) {
     Overview view;
     QSet<qint64> rejected;

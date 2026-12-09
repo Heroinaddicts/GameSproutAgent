@@ -1,6 +1,8 @@
 #include "TraceWorkspace.h"
 #include "AgentPresentation.h"
 #include "TracePresentation.h"
+#include "SessionErrorText.h"
+#include "ToolReceiptPresentation.h"
 #include <QComboBox>
 #include <QDateTime>
 #include <QFrame>
@@ -172,10 +174,10 @@ void TraceWorkspace::PaintTimeline() {
         html="<h3>"+view.result.toHtmlEscaped()+"</h3>";
     if (view.ticket) html+=QStringLiteral("<p><a href='ticket:%1'>查看工单 #%1</a></p>").arg(view.ticket);
     QSet<QString> received;
-    QHash<QString,QString> toolNames;
+    QHash<QString,AgentTraceEvent> starts;
     for (int i=0;i<=last;++i) {
         const auto& e=events_[i];
-        if (e.kind=="tool-start") toolNames.insert(e.itemId,e.text);
+        if (e.kind=="tool-start") starts.insert(e.itemId,e);
         if (e.kind=="tool-result") received.insert(e.itemId);
     }
     int lastAnswer=-1;
@@ -192,6 +194,7 @@ void TraceWorkspace::PaintTimeline() {
             name = TracePresentation::state(e.itemId);
             icon = "check";
             if (e.itemId == "completed" || detail == e.itemId) detail.clear();
+            else if (e.itemId == "failed") detail = sessionErrorText(detail);
         } else if (e.kind == "created") {
             name = QStringLiteral("接收委派任务");
             icon = "branch";
@@ -203,17 +206,14 @@ void TraceWorkspace::PaintTimeline() {
         else if (e.kind == "progress")
             name = QStringLiteral("公开进展");
         else if (e.kind == "tool-start") {
-            name = e.action=="deliver" ? QStringLiteral("提交工单 #%1").arg(e.ticket) :
-                e.text=="collaboration_inbox" && e.ticket ? QStringLiteral("核对工单 #%1").arg(e.ticket) :
-                QStringLiteral("调用工具  ·  ") + e.text;
+            name = TracePresentation::toolAction(e) + (TracePresentation::ended(view.status) ?
+                QStringLiteral(" · 未收到回执") : QStringLiteral(" · 执行中"));
             detail.clear();
             icon = "terminal";
         } else if (evidence) {
-            const auto tool=toolNames.value(e.itemId);
-            const auto label = e.action=="deliver" ? QStringLiteral("交付工单 #%1").arg(e.ticket) :
-                tool=="collaboration_inbox" && e.ticket ? QStringLiteral("核对工单 #%1").arg(e.ticket) : tool;
-            name = label + (e.outcome=="error" ? QStringLiteral(" · 失败") :
-                e.outcome=="delivered" ? QStringLiteral(" · 交付成功") : QStringLiteral(" · 工具回执"));
+            const auto start=starts.value(e.itemId);
+            name = TracePresentation::toolAction(start) + (e.outcome=="error" ? QStringLiteral(" · 失败") :
+                e.outcome=="delivered" ? QStringLiteral(" · 交付成功") : e.outcome=="ok" ? QStringLiteral(" · 已完成") : QStringLiteral(" · 已返回"));
             icon = "terminal";
         } else if (e.kind == "answer") {
             name = i==lastAnswer && view.status=="completed" ? QStringLiteral("最终答复") : QStringLiteral("Agent 消息");
@@ -230,14 +230,15 @@ void TraceWorkspace::PaintTimeline() {
         if (fold && !detail.isEmpty()) {
             content += QStringLiteral("　<a href='event:%1'>%2</a>").arg(e.sequence)
                        .arg(expanded_.contains(e.sequence) ? QStringLiteral("收起") : QStringLiteral("展开"));
-            if (e.outcome=="error" && !expanded_.contains(e.sequence))
-                content+="<br>"+lines(detail.simplified().left(120));
+            if (e.outcome=="error" && !expanded_.contains(e.sequence)) {
+                const auto reason=TracePresentation::failureReason(e.text);
+                if (!reason.isEmpty()) content+="<br>"+lines(reason);
+            }
         }
         if (!detail.isEmpty() && (!fold || expanded_.contains(e.sequence))) {
             if (evidence)
-                content += "<table width='100%' cellspacing='0' cellpadding='9'><tr><td bgcolor='#24382d'><span "
-                           "style='color:#f0f7ed;font-family:Consolas;font-size:12px'>" +
-                           lines(detail.trimmed()) + "</span></td></tr></table>";
+                content += "<table width='100%' cellspacing='0' cellpadding='9'><tr><td bgcolor='#eff4ef' style='color:#24382d'>" +
+                           ToolReceiptPresentation::render(starts.value(e.itemId), e) + "</td></tr></table>";
             else
                 if (e.kind=="answer") {
                     QTextDocument markdown;

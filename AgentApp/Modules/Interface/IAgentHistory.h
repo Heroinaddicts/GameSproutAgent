@@ -1,9 +1,12 @@
 #pragma once
 
 #include <QList>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <QString>
 #include <QSet>
 #include <functional>
+#include <algorithm>
 
 // A main agent has an empty taskId. Child thread/turn IDs are never used as parent IDs.
 struct AgentTraceRef {
@@ -15,8 +18,26 @@ struct AgentTraceEvent {
     QString taskId, kind, itemId, text;
     qint64 ticket = 0;
     QString action, outcome;
+    QJsonObject toolTarget;
     bool operator==(const AgentTraceEvent&) const = default;
 };
+// Target metadata for display. File contents and replacement text belong to the tool receipt.
+inline QJsonObject AgentToolTarget(const QJsonObject& args) {
+    QJsonObject target;
+    for (const auto key : {"path","root","cwd","system","mode","query","pattern","next","title","peer","action","start_line","number"}) {
+        const auto v=args.value(key);
+        if (v.isString()) target.insert(key,v.toString().left(1024));
+        else if (v.isDouble()) target.insert(key,v);
+    }
+    if (args.value("command").isString()) {
+        const auto first=args["command"].toString().simplified().section(' ',0,0);
+        if (!first.isEmpty() && first.size()<=80 && std::all_of(first.begin(),first.end(),[](QChar c){
+                return c.isLetterOrNumber() || QStringLiteral("./_:-\\").contains(c);
+            })) target["program"]=first;
+    }
+    if (args.value("tasks").isArray()) target["taskCount"]=args["tasks"].toArray().size();
+    return target;
+}
 struct AgentTraceTurn {
     AgentTraceRef root;
     qint64 startedMs = 0;
@@ -39,5 +60,6 @@ public:
     virtual ~IAgentTraceWriter() = default;
     virtual QSet<QString> RestoreRollout(const QString& session, const QString& thread, const QString& path) = 0;
     virtual void Observe(const AgentTraceRef& actor, const QString& kind, const QString& itemId,
-                         const QString& text, qint64 ticket=0, const QString& action={}, const QString& outcome={}, qint64 eventMs=-1) = 0;
+                         const QString& text, qint64 ticket=0, const QString& action={}, const QString& outcome={}, qint64 eventMs=-1,
+                         const QJsonObject& toolTarget={}) = 0;
 };

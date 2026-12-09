@@ -1,5 +1,6 @@
 #include "ProjectSetupDialog.h"
 #include "DirectoryPicker.h"
+#include "ModelProfileChoice.h"
 
 #include <QDir>
 #include <QFileDialog>
@@ -32,7 +33,7 @@ QLineEdit* field(const char* id, const QString& hint) {
 
 class ChildSetupCard final : public QFrame {
 public:
-    explicit ChildSetupCard(QWidget* parent) : QFrame(parent) {
+    ChildSetupCard(const IModelSettings* models, QWidget* parent) : QFrame(parent) {
         setObjectName("childSetupCard");
         auto* grid = new QGridLayout(this);
         grid->setContentsMargins(14, 10, 14, 12);
@@ -55,6 +56,11 @@ public:
         grid->addWidget(label(QStringLiteral("职责目录"), choose), 2, 0);
         grid->addWidget(scopes, 3, 0, 1, 2);
         grid->addWidget(choose, 3, 2);
+        model = new QComboBox;
+        model->setObjectName("childModelProfile");
+        ModelProfileChoice::populate(model, models);
+        grid->addWidget(label(QStringLiteral("会话模型"), model), 4, 0);
+        grid->addWidget(model, 5, 0, 1, 3);
     }
     void SetDirectories(const QStringList& selection) {
         directories = selection;
@@ -62,13 +68,14 @@ public:
         scopes->setCursorPosition(0);
         scopes->setToolTip(selection.join('\n'));
     }
+    QComboBox* model;
     QLineEdit *name, *task, *scopes;
     QPushButton *remove, *choose;
     QStringList directories;
 };
 
-ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, QWidget* parent)
-    : QDialog(parent), projects_(projects) {
+ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSettings* models, QWidget* parent)
+    : QDialog(parent), projects_(projects), models_(models) {
     setObjectName("projectSetupDialog");
     setWindowTitle(QStringLiteral("新建项目"));
     const auto available = screen()->availableGeometry().size();
@@ -112,6 +119,11 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, QWidget* parent)
     mainScope_ = new QLabel(QStringLiteral("创建时自动生成"));
     mainRow->addWidget(mainScope_);
     form->addWidget(main);
+    mainModel_ = new QComboBox;
+    mainModel_->setObjectName("mainModelProfile");
+    ModelProfileChoice::populate(mainModel_, models_);
+    form->addWidget(label(QStringLiteral("主会话模型"), mainModel_));
+    form->addWidget(mainModel_);
     auto* childTitle = new QHBoxLayout;
     childTitle->addWidget(label(QStringLiteral("子会话")));
     auto* optional = new QLabel(QStringLiteral("可选"));
@@ -177,7 +189,7 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, QWidget* parent)
 }
 
 void ProjectSetupDialog::AddChild() {
-    auto* card = new ChildSetupCard(scroll_->widget());
+    auto* card = new ChildSetupCard(models_, scroll_->widget());
     cards_.append(card);
     children_->addWidget(card);
     const int desiredHeight = 450 + int(cards_.size()) * (card->sizeHint().height() + children_->spacing());
@@ -212,9 +224,9 @@ void ProjectSetupDialog::ChooseDirectories(ChildSetupCard* card) {
 
 void ProjectSetupDialog::Save() {
     ProjectSetup setup{root_->text().trimmed(), name_->text().trimmed(),
-        {}};
+        {}, mainModel_->currentData().toString()};
     for (const auto* card : cards_)
-        setup.children.append({card->name->text(), card->task->text(), card->directories});
+        setup.children.append({card->name->text(), card->task->text(), card->directories, card->model->currentData().toString()});
     QString error;
     if (projects_.CreateProject(setup, error)) accept();
     else {

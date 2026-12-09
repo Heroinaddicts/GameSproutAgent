@@ -16,8 +16,10 @@ QString key(const AgentTraceRef& a) {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 }
 QJsonObject pack(const AgentTraceEvent& e) {
-    return {{"seq", e.sequence}, {"ms", e.observedMs}, {"actor", e.taskId},
+    QJsonObject row{{"seq", e.sequence}, {"ms", e.observedMs}, {"actor", e.taskId},
             {"kind", e.kind},    {"item", e.itemId},   {"text", e.text}, {"ticket",e.ticket}, {"action",e.action}, {"outcome",e.outcome}};
+    if (!e.toolTarget.isEmpty()) row["toolTarget"]=e.toolTarget;
+    return row;
 }
 } // namespace
 
@@ -41,7 +43,7 @@ bool AgentHistoryStore::OpenHistory(const QString& path) {
             const auto r = value.toObject();
             AgentTraceEvent e{r["seq"].toInteger(), r["ms"].toInteger(),  r["actor"].toString(),
                               r["kind"].toString(), r["item"].toString(), r["text"].toString(),
-                              r["ticket"].toInteger(),r["action"].toString(),r["outcome"].toString()};
+                              r["ticket"].toInteger(),r["action"].toString(),r["outcome"].toString(),r["toolTarget"].toObject()};
             if (e.sequence != t.events.size() + 1 || e.kind.isEmpty() || e.itemId.isEmpty()) return false;
             t.events << e;
         }
@@ -116,13 +118,21 @@ QSet<QString> AgentHistoryStore::RestoreRollout(const QString& session,const QSt
     return restored;
 }
 
-void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, const QString& item, const QString& text, qint64 ticket, const QString& action, const QString& outcome, qint64 eventMs) {
+void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, const QString& item, const QString& text, qint64 ticket, const QString& action, const QString& outcome, qint64 eventMs, const QJsonObject& toolTarget) {
     if (historyDirectory_.isEmpty() || a.sessionId.isEmpty() || a.parentThreadId.isEmpty() ||
         a.parentTurnId.isEmpty() || kind.isEmpty() || item.isEmpty())
         return;
     const auto id = key(a);
     auto t = turns_.value(id);
-    const QString bounded = text.left(16384);
+    auto metadata = toolTarget;
+    QString tool;
+    if (kind == "tool-result" && text.size() > TraceTextLimit) {
+        const auto start = std::find_if(t.events.crbegin(), t.events.crend(), [&](const auto& e) {
+            return e.taskId == a.taskId && e.itemId == item && e.kind == "tool-start";
+        });
+        if (start != t.events.crend()) tool = start->text;
+    }
+    const QString bounded = BoundedTraceText(kind, text, metadata, tool);
     // Completed items are authoritative, even if a final summary corrects a longer streamed draft.
     for (auto it = t.events.crbegin(); it != t.events.crend(); ++it) {
         if (it->taskId != a.taskId) continue;
@@ -138,7 +148,7 @@ void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, con
     }
     const auto now = eventMs<0 ? QDateTime::currentMSecsSinceEpoch() : eventMs;
     if (t.events.isEmpty()) t.info = {{a.sessionId, a.parentThreadId, a.parentTurnId, {}}, now};
-    t.events << AgentTraceEvent{t.events.size() + 1, now, a.taskId, kind, item, bounded,ticket,action,outcome};
+    t.events << AgentTraceEvent{t.events.size() + 1, now, a.taskId, kind, item, bounded,ticket,action,outcome,metadata};
     Commit(id,t,a);
 }
 

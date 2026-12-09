@@ -14,6 +14,17 @@ EDIT_TOOLS = {"ticket_create_file", "ticket_apply_patch"}
 REVIEW_INTERVAL = 16
 
 
+def effective_read_page(args):
+    """Match the host's page size without crediting any lines until a receipt arrives."""
+    start, count = args.get("start_line", 1), args.get("line_count", 80)
+    for value in (start, count):
+        if type(value) is not int and not (type(value) is float and value.is_integer()):
+            return None
+    if not 1 <= start <= 8 * 1024 * 1024 or count < 1:
+        return None
+    return int(start), int(min(count, 200))
+
+
 def io_path(path):
     """Use Win32 extended-length names for host I/O, including descendants and UNC shares."""
     if os.name != "nt":
@@ -121,12 +132,8 @@ def receipt_header(path, file_stamp):
             if h["name"] == "ticket_read_file" and row.get("status") == "completed" and payload.get("ok") is True:
                 lines = payload.get("lines")
                 numbers = [v.get("number") for v in lines if isinstance(v, dict)] if isinstance(lines, list) else []
-                start, count = arguments.get("start_line", 1), arguments.get("line_count", 80)
-                if type(start) is float and start.is_integer():
-                    start = int(start)
-                if type(count) is float and count.is_integer():
-                    count = int(count)
-                numbered = (type(start) is int and 1 <= start <= 8*1024*1024 and type(count) is int and 1 <= count <= 200
+                start, count = effective_read_page(arguments) or (0, 0)
+                numbered = (start > 0
                             and isinstance(lines,list) and len(numbers) == len(lines) <= count
                             and all(type(n) is int and n == start+i for i,n in enumerate(numbers)))
                 next_line = payload.get("next_line")
@@ -434,6 +441,28 @@ def lookup_progress(rows, assigned, siblings, verified_reads=(), active_turn=Non
                                   and r.get("result",{}).get("status") in ("added","modified") for r in rows),
             "recent_lookups":len(recent), "scope_counts":counts, "recent_paths":list(paths)[-4:],
             "same_query_and_result_repeats":repeated}
+
+
+@lru_cache(maxsize=32)
+def recovery_progress(path, stamp, actor, thread, turn, number):
+    """Use only public progress from the root agent of the exact prior assignment."""
+    try:
+        record = state_file(path)
+        if (record["session"], record["thread"], record["turn"]) != (actor, thread, turn):
+            return []
+        events = record["events"]
+        if not any(not e.get("actor") and e.get("kind") == "state" and e.get("item") == "running"
+                   and e.get("ticket") == number for e in events):
+            return []
+        notes = deque(maxlen=3)
+        for event in events:
+            if not event.get("actor") and event.get("kind") == "progress" and isinstance(event.get("text"), str):
+                note = event["text"].strip()[:600]
+                if note and note not in notes:
+                    notes.append(note)
+        return list(notes)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
 
 
 def previous_read_evidence(sources, workspace, turn, budget):
@@ -898,6 +927,16 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
             state["blocked_reason"] = job.get("detail")
         if job.get("resumedFrom"):
             state["resumed_from"] = job["resumedFrom"]
+            if job.get("outputLimitRecoveryTurn") == job["resumedFrom"]:
+                source_turn = job["resumedFrom"]
+                key = digest(json.dumps([actor,thread,source_turn], ensure_ascii=False, separators=(",",":")).encode())
+                path = profile / "agent-history" / (key + ".json")
+                try:
+                    stamp = path.stat()
+                    notes = recovery_progress(path, (stamp.st_mtime_ns, stamp.st_size), actor, thread, source_turn, number)
+                except OSError:
+                    notes = []
+                state["output_limit_recovery"] = {"public_progress":notes}
         delivery = next((e for e in reversed(exact) if e["action"] == "deliver"), None)
         if delivery:
             state["delivery"] = {"snapshot":delivery.get("snapshot"), "files":delivery.get("paths",[]),

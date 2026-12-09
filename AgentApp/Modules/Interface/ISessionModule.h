@@ -3,6 +3,7 @@
 #include "AgentApprovalMode.h"
 #include "AgentLauncherApi.h"
 #include <QList>
+#include <optional>
 #include <QString>
 #include <QStringList>
 
@@ -93,9 +94,9 @@ public:
     virtual bool ConfigureChildSession(const QString& sessionId, const QString& name, const QString& responsibility,
                                        const QString& relativeDirectory, QString& error) = 0;
     virtual bool CreateChildSessionWithDirectories(const QString& projectId, const QString& name, const QString& responsibility,
-                                                   const QStringList& relativeDirectories, QString& error) = 0;
+                                                   const QStringList& relativeDirectories, QString& error, const QString& modelProfileId = {}) = 0;
     virtual bool ConfigureChildSessionWithDirectories(const QString& sessionId, const QString& name, const QString& responsibility,
-                                                      const QStringList& relativeDirectories, QString& error) = 0;
+                                                      const QStringList& relativeDirectories, QString& error, std::optional<QString> modelProfileId = std::nullopt) = 0;
     virtual bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) = 0;
     virtual bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) = 0;
     virtual AgentConversation Conversation(const QString& sessionId) const = 0;

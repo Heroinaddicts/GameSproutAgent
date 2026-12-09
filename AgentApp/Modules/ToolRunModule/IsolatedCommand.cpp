@@ -14,6 +14,9 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
+#ifdef Q_OS_WIN
+#include <QSettings>
+#endif
 
 namespace {
 using Result = ProjectReadTools::Result;
@@ -21,12 +24,53 @@ constexpr int timeoutSeconds = 180;
 constexpr qsizetype outputLimit = 48 * 1024;
 
 #ifdef Q_OS_WIN
-QString guestPath(const QString& wsl, const QString& host) {
+Result guestPath(const QString& wsl, const QString& host, const QString& role) {
+    constexpr int timeoutMs = 10000;
     QProcess converter;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("WSL_UTF8","1");
+    converter.setProcessEnvironment(environment);
     converter.start(wsl, {"--cd", "/", "--exec", "/usr/bin/wslpath", "-a", "-u", QDir::toNativeSeparators(host)});
-    if (!converter.waitForFinished(10000) || converter.exitStatus() != QProcess::NormalExit || converter.exitCode()) return {};
-    const auto path = QString::fromUtf8(converter.readAllStandardOutput()).trimmed();
-    return path.startsWith('/') && !path.contains('\n') ? path : QString{};
+    QJsonObject detail{{"ok", false}, {"code", "WSL_PATH_CONVERSION_FAILED"}, {"path_role", role}};
+    QString failure;
+    QByteArray output;
+    if (!converter.waitForFinished(timeoutMs)) {
+        if (converter.error() == QProcess::Timedout) {
+            failure = QStringLiteral("wslpath 转换超时（%1 ms）").arg(timeoutMs);
+            detail["timeout_ms"] = timeoutMs;
+            converter.kill();
+            converter.waitForFinished(3000);
+        } else {
+            failure = converter.error() == QProcess::FailedToStart ? QStringLiteral("无法启动 wsl.exe") : QStringLiteral("wsl.exe 进程出错");
+            failure += QStringLiteral("：") + converter.errorString();
+        }
+        if (converter.isOpen()) output = converter.readAllStandardOutput();
+    } else {
+        output = converter.readAllStandardOutput();
+        detail["wsl_exit_code"] = converter.exitCode();
+        if (converter.exitStatus() == QProcess::CrashExit) {
+            failure = QStringLiteral("wsl.exe 异常退出（%1）").arg(converter.exitCode());
+        } else if (converter.exitCode() != 0) {
+            failure = QStringLiteral("wslpath 调用退出码为 %1").arg(converter.exitCode());
+        } else {
+            const auto path = QString::fromUtf8(output).trimmed();
+            if (path.startsWith('/') && !path.contains('\n') && !path.contains('\r') && !path.contains(QChar::Null))
+                return {true, path};
+            failure = QStringLiteral("wslpath 未返回有效的绝对路径");
+        }
+    }
+    const QSettings registry(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss"),
+                             QSettings::NativeFormat);
+    const auto id = registry.value("DefaultDistribution").toString();
+    const auto distro = id.isEmpty() ? QString{} : registry.value(id + "/DistributionName").toString();
+    if (!distro.isEmpty()) detail["default_distribution"] = distro;
+    const auto label = role == "workspace" ? QStringLiteral("工单工作区") : QStringLiteral("隔离工具脚本");
+    detail["message"] = QStringLiteral("WSL 默认发行版%1无法转换%2路径：%3")
+                            .arg(distro.isEmpty() ? QString{} : " " + distro + " ", label, failure);
+    if (!output.isEmpty()) detail["stdout"] = WslDiagnostics(output).trimmed().left(1000);
+    const auto errors = converter.isOpen() ? converter.readAllStandardError() : QByteArray{};
+    if (!errors.isEmpty()) detail["stderr"] = WslDiagnostics(errors).trimmed().left(1000);
+    return {false, QString::fromUtf8(QJsonDocument(detail).toJson(QJsonDocument::Compact)), detail};
 }
 #endif
 }
@@ -95,9 +139,12 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     const auto systemRoot = qEnvironmentVariable("SystemRoot");
     if (systemRoot.isEmpty()) return {false,QStringLiteral("无法定位系统的 WSL 程序。")};
     program = QDir(systemRoot).filePath("System32/wsl.exe");
-    workspacePath = guestPath(program, sourcePath);
-    scriptPath = guestPath(program, script);
-    if (workspacePath.isEmpty() || scriptPath.isEmpty()) return {false,QStringLiteral("WSL 无法定位本次工单工作区或工具。")};
+    const auto workspace = guestPath(program, sourcePath, "workspace");
+    if (!workspace.success) return workspace;
+    const auto tool = guestPath(program, script, "tool_script");
+    if (!tool.success) return tool;
+    workspacePath = workspace.text;
+    scriptPath = tool.text;
     args << "--cd" << "/" << "--exec" << "/usr/bin/python3";
 #elif defined(Q_OS_LINUX)
     program = "/usr/bin/python3";

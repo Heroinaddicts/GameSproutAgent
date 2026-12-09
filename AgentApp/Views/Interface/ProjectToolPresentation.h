@@ -2,29 +2,80 @@
 
 #include "CollaborationPresentation.h"
 #include "IToolRunModule.h"
+#include "IAgentHistory.h"
 
 namespace ProjectToolPresentation {
+inline QString action(QString name, const QJsonObject& args) {
+    if (name.startsWith("mcp__gamesprout_project__")) name.remove(0,QStringLiteral("mcp__gamesprout_project__").size());
+    const bool ticket=name.startsWith("ticket_");
+    const QString verb=ticket ? name.mid(7) : name;
+    auto path=args["path"].toString();
+    const auto root=args["root"].toString();
+    if (!root.isEmpty() && root!=".") path=path.isEmpty() || path=="." ? root : root+'/'+path;
+    const auto here=ticket ? QStringLiteral("工单根目录") : root=="." ? QStringLiteral("项目根目录") : QStringLiteral("当前目录");
+    const auto directory=path.isEmpty() || path=="." ? here : path;
+    auto label=[](QString verb, const QString& target) {
+        if (!target.isEmpty()) verb+=QStringLiteral(" · ")+target;
+        return verb;
+    };
+    if (verb=="list_directory") return label(QStringLiteral("扫描目录"),directory);
+    if (verb=="read_file") {
+        auto result=label(QStringLiteral("读取文件"),path);
+        const auto start=args["start_line"].toInteger();
+        if (start>1) result+=QStringLiteral("（从第 %1 行起）").arg(start);
+        return result;
+    }
+    if (verb=="find_files" || verb=="search_text") {
+        const bool find=verb=="find_files";
+        const auto term=args[find?"pattern":"query"].toString().simplified();
+        return label(find ? QStringLiteral("查找文件") : QStringLiteral("搜索文本"),
+                     term.isEmpty() ? directory : QStringLiteral("%1 中的「%2」").arg(directory,term));
+    }
+    if (verb=="create_file") return label(QStringLiteral("创建文件"),path);
+    if (verb=="apply_patch") return label(QStringLiteral("修改文件"),path);
+    if (verb=="read_draft") return label(QStringLiteral("读取草稿"),path);
+    if (verb=="get_changes") return label(QStringLiteral("查看文件改动"),directory);
+    if (name=="fileChange") {
+        auto result=label(QStringLiteral("修改文件"),path);
+        const int count=args["fileCount"].toInt();
+        if (count>1) result+=QStringLiteral(" 等 %1 个文件").arg(count);
+        return result;
+    }
+    if (verb=="build" || name=="run_isolated_command" || name=="commandExecution") {
+        auto cwd=args["cwd"].toString();
+        if (cwd==".") cwd=QStringLiteral("工单根目录");
+        if (verb=="build") {
+            const auto system=args["system"].toString();
+            const auto build=system=="go" ? QStringLiteral("编译 Go 包") : system=="cmake" ? QStringLiteral("构建 CMake 项目") : QStringLiteral("构建项目");
+            return label(build,cwd);
+        }
+        return label(label(name=="commandExecution" ? QStringLiteral("运行命令") : QStringLiteral("运行隔离命令"),args["program"].toString()),cwd);
+    }
+    if (verb=="checkpoint") {
+        const auto next=args["next"].toString();
+        static const QHash<QString,QString> steps{{"inspect",QStringLiteral("继续检查")},{"change",QStringLiteral("修改文件")},
+            {"verify",QStringLiteral("验证结果")},{"report",QStringLiteral("报告结果")}};
+        return label(QStringLiteral("工单检查点"),steps.value(next));
+    }
+    if (name=="delegate_tasks") {
+        const auto count=args["taskCount"].toInt();
+        return count>0 ? QStringLiteral("向子 Agent 分派 %1 项任务").arg(count) : QStringLiteral("分派子任务");
+    }
+    const auto number=args["number"].toInteger();
+    if (name == "collaboration_inbox") {
+        return number ? QStringLiteral("核对工单 #%1").arg(number) : QStringLiteral("查看协作收件箱");
+    }
+    if (name == "collaboration_request") {
+        const auto op=args["action"].toString();
+        if (op=="create") return label(QStringLiteral("派发工单"),args["title"].toString());
+        const auto desc=op.isEmpty() ? QStringLiteral("处理工单") : CollaborationPresentation::action(op)+QStringLiteral("工单");
+        return number ? desc+QStringLiteral(" #%1").arg(number) : desc;
+    }
+    return name.isEmpty() ? QStringLiteral("工具调用") : name;
+}
+
 inline QString action(const ProjectToolCall& call) {
-    auto path = call.arguments.value("path").toString(".");
-    const auto root = call.arguments.value("root").toString();
-    if (!root.isEmpty() && root != ".") path = path == "." ? root : root + '/' + path;
-    const auto rootLabel = root == "." ? QStringLiteral("（项目根目录）") : QString{};
-    if (call.name == "list_directory") return QStringLiteral("列目录 %1").arg(path) + rootLabel;
-    if (call.name == "search_text")
-        return QStringLiteral("搜索「%1」 · %2").arg(call.arguments.value("query").toString(), path) + rootLabel;
-    if (call.name == "read_file")
-        return QStringLiteral("读取 %1:%2").arg(path).arg(call.arguments.value("start_line").toInt(1)) + rootLabel;
-    if (call.name == "collaboration_inbox") {
-        const auto number = call.arguments.value("number").toInteger();
-        return number ? QStringLiteral("查看协作单 #%1").arg(number) : QStringLiteral("查询协作收件箱");
-    }
-    if (call.name == "collaboration_request") {
-        const auto action = call.arguments.value("action").toString();
-        if (action == "create") return QStringLiteral("向 %1 派单").arg(call.arguments.value("peer").toString());
-        return QStringLiteral("%1协作单 #%2").arg(CollaborationPresentation::action(action))
-            .arg(call.arguments.value("number").toInteger());
-    }
-    return call.name;
+    return action(call.name,AgentToolTarget(call.arguments));
 }
 
 inline QString status(const QString& value) {

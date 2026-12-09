@@ -23,6 +23,7 @@ constexpr int MaxEntries = 30000;
 constexpr int MaxOffset = std::numeric_limits<int>::max() - 200;
 constexpr int MaxOutput = 16000;
 constexpr int MaxLine = 600;
+constexpr ToolArguments::PageSize ReadPage{80,200}, DirectoryPage{80,200}, SearchPage{30,100};
 
 Result fail(const QString& reason) { return {false, reason}; }
 Result stopped() { return fail(QStringLiteral("工具调用已取消。")); }
@@ -37,14 +38,6 @@ QJsonObject tool(const QString& name, const QString& description, const QJsonObj
     return {{"name", name}, {"description", description},
             {"inputSchema", QJsonObject{{"type", "object"}, {"properties", props}, {"required", required},
                                         {"additionalProperties", false}}}};
-}
-
-int number(const QJsonObject& args, const QString& key, int fallback, int minimum, int maximum) {
-    if (!args.contains(key)) return fallback;
-    const auto raw = args.value(key);
-    const double n = raw.toDouble(-1);
-    if (!raw.isDouble() || n < minimum || n > maximum || n != std::floor(n)) return -1;
-    return static_cast<int>(n);
 }
 
 // search and read share text decoding, resource limits and the final opened-file check.
@@ -101,9 +94,8 @@ void eachLine(const QString& content, const std::atomic_bool& cancel, F visit) {
 }
 
 Result read(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel) {
-    const int start = number(args, "start_line", 1, 1, MaxFileBytes);
-    const int count = number(args, "line_count", 80, 1, 200);
-    if (start < 0 || count < 0) return fail(QStringLiteral("start_line 或 line_count 超出范围。"));
+    const int start = args.value("start_line").toInt(1);
+    const int count = ReadPage.from(args, "line_count");
     QString content;
     int bytes = 0;
     QString version;
@@ -132,9 +124,8 @@ Result read(const QString& root, const QString& path, const QJsonObject& args, c
 constexpr auto Entries = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
 
 Result list(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
-    const int offset = number(args, "offset", 0, 0, MaxOffset);
-    const int limit = number(args, "limit", 80, 1, 200);
-    if (offset < 0 || limit < 0) return fail(QStringLiteral("offset 或 limit 超出范围。"));
+    const int offset = args.value("offset").toInt(0);
+    const int limit = DirectoryPage.from(args, "limit");
     if (!QFileInfo(path).isDir() || !QFileInfo(path).isReadable()) return fail(QStringLiteral("路径不是可读目录。"));
     Directory dir(path);
     if (!within(root, dir.resolved)) return fail(QStringLiteral("项目目录无法访问。"));
@@ -171,9 +162,9 @@ bool omitSubtree(const QString& name) {
 
 Result search(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
     const QString query = args.value("query").toString();
-    const int limit = number(args, "limit", 30, 1, 100);
-    if (query.isEmpty() || query.size() > 512 || query.contains('\n') || query.contains('\r') || limit < 0)
-        return fail(QStringLiteral("query 应为 1–512 字的单行文本，limit 为 1–100。"));
+    const int limit = SearchPage.from(args, "limit");
+    if (query.isEmpty() || query.size() > 512 || query.contains('\n') || query.contains('\r'))
+        return fail(QStringLiteral("query 应为 1–512 字的单行文本。"));
     QString output;
     int hits = 0, entriesSeen = 0, bytes = 0, ignored = 0;
     QJsonArray matches;
@@ -239,12 +230,13 @@ QJsonArray Definitions() {
     const auto path = text("Path relative to the selected root. Use . for that directory.");
     return {
         tool("list_directory", "List one directory of the current project. Use returned relative paths for further calls.",
-             {{"root", root}, {"path", path}, {"offset", integer(0, MaxOffset)}, {"limit", integer(1, 200)}}, {}),
+             {{"root", root}, {"path", path}, {"offset", integer(0, MaxOffset)}, {"limit", DirectoryPage.schema()}}, {}),
         tool("search_text", "Find a literal, case-insensitive string in project text files. Returns path:line matches. "
              "Recursive search skips .git, node_modules, __pycache__, links and files over 8 MiB; narrow path to search more.",
-             {{"root", root}, {"query", text("Literal single-line search text.")}, {"path", path}, {"limit", integer(1, 100)}}, {"query"}),
-        tool("read_file", "Read numbered lines from a UTF text file in this project (up to 8 MiB). Line numbers start at 1.",
-             {{"root", root}, {"path", path}, {"start_line", integer(1, MaxFileBytes)}, {"line_count", integer(1, 200)}}, {"path"})
+             {{"root", root}, {"query", text("Literal single-line search text.")}, {"path", path}, {"limit", SearchPage.schema()}}, {"query"}),
+        tool("read_file", "Read one bounded page of numbered lines from a UTF text file (up to 8 MiB). "
+             "Continue at the returned next_line when positive; zero means end of file.",
+             {{"root", root}, {"path", path}, {"start_line", integer(1, MaxFileBytes)}, {"line_count", ReadPage.schema()}}, {"path"})
     };
 }
 

@@ -222,9 +222,9 @@ policy = json.loads((profile / "budget/sessions.json").read_bytes())
 registry = policy["agents"]
 if model_case in ("default", "strata"):
     for agent_row in registry.values():
-        expected_target = {"read":8192, "test":16384, "component_lead":32768, "guardian":32768}.get(agent_row["role"])
-        if expected_target is not None:
-            assert agent_row["target"] == expected_target, (model_case, agent_row["role"], agent_row["target"])
+        expected_target = {"project_lead": 0, "component_lead": 0, "read": 8192,
+                           "test": 16384, "guardian": 32768}[agent_row["role"]]
+        assert agent_row["target"] == expected_target, (model_case, agent_row["role"], agent_row["target"])
 if model_case == "default":
     assert any((a["host"], a["port"]) == ("127.0.0.1", 8082) for a in attempts), (model_case, attempts)
 for project_id, members in policy["projectSessions"].items():

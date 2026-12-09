@@ -142,6 +142,7 @@ def verify(relay, backend):
 
 
 def main():
+    sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
     spec = importlib.util.spec_from_file_location("budget_guard", sys.argv[1])
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
@@ -319,7 +320,8 @@ def verify_governed(relay, backend, guard):
     pair = [read,call("ticket_read_file","read-config",{"path":"src/host.cfg"})]
     search = call("ticket_search_text","references",{"query":"Rate"})
     def capped_reply(item, stream):
-        result = {"status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"}, "output":[item]}
+        result = {"status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"}, "output":[item],
+                  "usage":{"input_tokens":93452,"output_tokens":4096}}
         if stream:
             item_done = event({"type":"response.output_item.done", "output_index":0, "item":item})
             terminal = event({"type":"response.incomplete", "response":result})
@@ -405,15 +407,27 @@ def verify_governed(relay, backend, guard):
         published, = backend.attempts
         assert published["parallel_tool_calls"] is False
         assert "at most one tool call" in published["instructions"].lower(), published["instructions"]
-        exercise([capped_reply(partial_text,stream)],200)
-        exercise([capped_reply(partial_read,stream)],502)
+        for partial in (partial_text, partial_read):
+            err = exercise([capped_reply(partial,stream), reply([read],stream)],400,expected_attempts=1)
+            assert json.loads(err)["error"]["code"] == "max_output_tokens"
         exercise([reply(pair,stream),reply([read],stream)],200)
         exercise([reply(pair,stream)] * 2,400)
 
     # DeepSeek ignores parallel_tool_calls. A batch of safe reads must reach the native
     # runner even when the client executes them serially. A write never rides with a read.
     with patch.object(relay,"counter",SimpleNamespace(deepseek=True),create=True):
+        # SSE framing for a long generation can exceed the short-response buffer.
+        mime, wire = reply([read], True)
+        with patch.dict(req, max_output_tokens=16384):
+            exercise([(mime, b":" + b" " * guard.MAX_GOVERNED_RESPONSE + b"\n\n" + wire)], 200)
         for stream in (False, True):
+            for partial in (partial_text, partial_read):
+                with patch.dict(req, max_output_tokens=4096):
+                    failure = exercise([capped_reply(partial,stream), reply([read],stream)],400,expected_attempts=1)
+                error = json.loads(failure)["error"]
+                assert error["code"] == "max_output_tokens" and "4096" in error["message"], error
+                assert "输入 93452、输出 4096" in error["message"], error
+                assert "Inventory so far" not in error["message"]
             exercise([reply(pair,stream)],200)
             exercise([reply([read,good],stream)] * 2,400)
             journal = relay.policy.parent / "provider-usage.jsonl"
@@ -472,6 +486,7 @@ def verify_governed(relay, backend, guard):
         for invalid in ([invalid_lead,checkpoint], [checkpoint,{**checkpoint,"call_id":"second-choice"}],
                         [invalid_lead,hidden], [invalid_lead,build], [invalid_lead,wrong],
                         [invalid_lead,invalid_lead], [invalid_lead,*batch],
+                        [call("ticket_read_file",f"requested-{n}",{"path":"src/rate.cpp","line_count":n}) for n in (400,500)],
                         [read,call("ticket_read_file","explicit-defaults",{"path":"src/rate.cpp","start_line":1,"line_count":80})]):
             result = exercise([reply(invalid,stream)] * 2,400)
             assert "error" in json.loads(result) and b'"type":"function_call"' not in result, result
@@ -479,7 +494,7 @@ def verify_governed(relay, backend, guard):
         with patch.dict(req,parallel_tool_calls=False):
             exercise([reply(pair,stream),reply([read],stream)],200)
             assert backend.attempts[0]["parallel_tool_calls"] is False
-        exercise([capped_reply(partial_read,stream)],502)
+        exercise([capped_reply(partial_read,stream)],400)
     # Pause after a complete first read. Its bytes must stay buffered while a later item can invalidate the batch.
     invalid_sse = reply([invalid_lead,build])
     first_done = event({"type":"response.output_item.done","item":invalid_lead})

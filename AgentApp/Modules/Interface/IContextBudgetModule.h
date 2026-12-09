@@ -14,10 +14,15 @@ struct ContextBudgetSnapshot {
     int targetTokens = 131072;
     int effectiveTokens = 131072;
     int reserveTokens = 4096;
-    int lastInputTokens = 0;
-    int lastOutputTokens = 0;
+    // -1 means the latest request has no count. Output is known only from response usage.
+    int lastInputTokens = -1;
+    int lastOutputTokens = -1;
+    QString preflightCountLabel;
+    int previousReportedInput = -1;
+    int previousReportedOutput = -1;
     int requests = 0;
     bool lastRejected = false;
+    bool usesFallbackCapacity = false;
     QString lastDecision;
 };
 
@@ -30,7 +35,9 @@ public:
     virtual bool Bind(const QString& agentId, AgentContextRole role, const QString& threadId,
                       QString& error, const QString& reviewerModel = {}, const QString& projectId = {},
                       const QJsonObject& pinnedContext = {}, const QString& modelProfileId = {}) = 0;
-    virtual ContextBudgetSnapshot Snapshot(const QString& agentId, AgentContextRole role = AgentContextRole::ComponentLead) const = 0;
+    // Pass the selected session profile to preview the next turn before a route is bound.
+    virtual ContextBudgetSnapshot Snapshot(const QString& agentId, AgentContextRole role = AgentContextRole::ComponentLead,
+                                           const QString* selectedProfile = nullptr) const = 0;
     virtual bool SetTarget(const QString& agentId, int tokens, QString& error, AgentContextRole role = AgentContextRole::ComponentLead) = 0;
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
     virtual void Unsubscribe(quint64 token) = 0;

@@ -59,6 +59,15 @@ void exerciseTicketFiles() {
     check(invoke("read_file",{{"path","Owner/missing.go"}})["code"]=="NOT_FOUND","missing file receipt");
     check(invoke("list_directory",{{"path","Owner"}})["entries"].toArray().size()==1,"bad listing");
     check(invoke("search_text",{{"query","second"}})["matches"].toArray().size()==1,"missing text");
+    for (int count : {400,500}) {
+        const auto shortPage = invoke("read_file",{{"path",rel},{"line_count",count}});
+        check(shortPage["ok"]==true && shortPage["lines"].toArray().size()==2 && shortPage["next_line"]==0,
+              "Large read request failed instead of returning all available lines");
+    }
+    check(invoke("find_files",{{"path","."},{"pattern","**/*"},{"limit",400}})["matches"].toArray().size()==2,
+          "Recursive basename glob or large inventory limit rejected");
+    check(invoke("find_files",{{"pattern","../*"},{"limit",400}})["code"]=="INVALID_ARGUMENT","accepted a path in basename glob");
+    check(invoke("read_file",{{"path",rel},{"start_line",0}})["code"]=="INVALID_ARGUMENT","invalid start reported as I/O failure");
     const auto read=invoke("read_file",{{"path",rel}});
     check(read["version"]==hash(before) && read["lines"].toArray().size()==2,"bad read receipt");
     QJsonObject edit{{"path",rel},{"expected_version",read["version"]},{"old_text","first\n"},{"new_text","new\nlines\n"}};

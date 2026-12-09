@@ -25,8 +25,8 @@ if(NOT "$ENV{AGENT_ASSIGN_LIVE}" STREQUAL "1")
     file(MAKE_DIRECTORY "${root}/profile")
     file(WRITE "${root}/profile/model-services.json" [=[
 {"version":2,"defaultId":"service-a","profiles":[
-  {"id":"service-a","name":"Fixture A","baseUrl":"http://127.0.0.1:1/a/v1","model":"shared-fixture-model"},
-  {"id":"service-b","name":"Fixture B","baseUrl":"http://127.0.0.1:1/b/v1","model":"shared-fixture-model"}
+  {"id":"service-a","name":"Fixture A","baseUrl":"http://127.0.0.1:1/a/v1","model":"shared-fixture-model","contextWindow":98304},
+  {"id":"service-b","name":"Fixture B","baseUrl":"http://127.0.0.1:1/b/v1","model":"shared-fixture-model","contextWindow":1048576}
 ]}
 ]=])
 endif()
@@ -38,18 +38,6 @@ foreach(pass IN LISTS passes)
     endforeach()
     if(pass STREQUAL "restore")
         file(WRITE "${work}/GameSproutRuntime/Api/scope.txt" "RESTORED-${nonce}")
-        # Pre-multi-directory format: preserve the single assignment and the selected chat.
-        set(index "${root}/profile/sessions.json")
-        file(READ "${index}" state)
-        string(JSON count LENGTH "${state}" sessions)
-        math(EXPR last "${count}-1")
-        foreach(i RANGE 0 ${last})
-            string(JSON name GET "${state}" sessions ${i} name)
-            if(name STREQUAL "GRHI")
-                string(JSON state REMOVE "${state}" sessions ${i} relativeDirectories)
-                file(WRITE "${index}" "${state}")
-            endif()
-        endforeach()
     endif()
     execute_process(COMMAND "${agent}" "--plugin-dir=${root}/plugins" RESULT_VARIABLE code
         OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 230)

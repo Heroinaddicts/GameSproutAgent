@@ -20,6 +20,7 @@ using Result = ProjectReadTools::Result;
 using namespace ProjectFileAccess;
 constexpr int MaxFileBytes = 8 * 1024 * 1024;
 constexpr int MaxEntries = 30000;
+constexpr ToolArguments::PageSize FindPage{100,200};
 
 Result result(bool ok, QJsonObject body) {
     body["ok"] = ok;
@@ -462,8 +463,9 @@ QJsonArray Definitions() {
         "Delivery and sign-off require separate authorized calls.",
         {{"next",QJsonObject{{"type","string"},{"enum",QJsonArray{"inspect","change","verify","report"}}}},
          {"reason",QJsonObject{{"type","string"},{"minLength",1},{"maxLength",500}}}},{"next","reason"}));
-    defs.append(definition("ticket_find_files","Find files by name or wildcard in this ticket's working directory. Paths are project-relative.",
-        {{"pattern",str},{"path",str},{"limit",QJsonObject{{"type","integer"},{"minimum",1},{"maximum",200}}}},{"pattern"}));
+    defs.append(definition("ticket_find_files","Recursively find files under path by basename wildcard, e.g. *.go or **/*.go. "
+        "If truncated, narrow path or pattern.",
+        {{"pattern",str},{"path",str},{"limit",FindPage.schema()}},{"pattern"}));
     defs.append(definition("ticket_read_draft","Read saved text from a failed write in this ticket revision. Offset counts UTF-16 units.",
         {{"path",str},{"draft_id",str},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}}},{"path","draft_id"}));
     defs.append(definition("ticket_create_file","Create a missing UTF-8 text file in an assigned directory. Provide exactly one of complete content or a saved full-file draft_id. An existing file is never overwritten.",
@@ -556,18 +558,22 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
     const auto path=resolve(ws.root,rel);
     if(path.isEmpty()) return error("NOT_FOUND","No accessible entry at this path.",rel);
     if(name=="ticket_find_files") {
-        const auto pattern=args["pattern"].toString();
-        const int limit=args.contains("limit") ? args["limit"].toInt(-1) : 100;
-        if (pattern.isEmpty() || pattern.size()>255 || pattern.contains('/') || pattern.contains('\\') || limit<1 || limit>200 || !QFileInfo(path).isDir())
-            return error("INVALID_ARGUMENT","Expected a filename pattern, directory and limit 1..200.",rel);
+        auto pattern=args["pattern"].toString();
+        if (pattern.startsWith("**/")) pattern.remove(0,3);
+        const int limit=FindPage.from(args,"limit");
+        if (pattern.isEmpty() || pattern.size()>255 || pattern.contains('/') || pattern.contains('\\') || !QFileInfo(path).isDir())
+            return error("INVALID_ARGUMENT","Use a basename glob such as *.go, and supply the directory in path.",rel);
         const auto matcher=QRegularExpression::fromWildcard(pattern,Qt::CaseInsensitive);
         QJsonArray matches;
         bool stopped=false;
         int seen=0;
         QString failure;
         if (!walk(ws.root,path,cancel,[&](const QString& file,const QString& physical) {
-            if (matcher.match(QFileInfo(physical).fileName()).hasMatch()) matches.append(file);
-            return matches.size()<limit;
+            if (matcher.match(QFileInfo(physical).fileName()).hasMatch()) {
+                if (matches.size()==limit) return false;
+                matches.append(file);
+            }
+            return true;
         },stopped,failure,seen)) return error(cancel.load()?"CANCELLED":"READ_FAILED",failure,rel);
         return result(true,{{"path",rel},{"matches",matches},{"truncated",stopped}});
     }

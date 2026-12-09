@@ -8,6 +8,17 @@ file(COPY "${bin}/Logic/" DESTINATION "${run}/plugins/Logic" FILES_MATCHING PATT
 file(COPY "${driver}" DESTINATION "${run}/plugins/Logic/View")
 set(ENV{AGENTAPP_DATA_DIR} "${run}/profile")
 set(ENV{AGENT_SETUP_WORK} "${run}")
+file(MAKE_DIRECTORY "${run}/profile")
+file(WRITE "${run}/profile/model-services.json" [=[
+{"version":2,"defaultId":"compact","profiles":[
+  {"id":"compact","name":"Small fixture","baseUrl":"http://127.0.0.1:1","model":"small","contextWindow":98304},
+  {"id":"long","name":"Long fixture","baseUrl":"http://127.0.0.1:1","model":"long","contextWindow":1048576}
+]}
+]=])
+unset(ENV{AGENTAPP_QWEN_BASE_URL})
+unset(ENV{AGENTAPP_QWEN_MODEL})
+set(ENV{AGENTAPP_CODEX_EXE} "${run}/unused-codex")
+set(ENV{AGENTAPP_PYTHON} "${run}/unused-python")
 foreach(pass IN ITEMS create restore)
     set(ENV{AGENT_SETUP_PASS} "${pass}")
     execute_process(COMMAND "${agent}" "--plugin-dir=${run}/plugins" RESULT_VARIABLE status

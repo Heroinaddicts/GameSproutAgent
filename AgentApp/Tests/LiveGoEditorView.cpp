@@ -78,8 +78,7 @@ class LiveGoEditorView final : public AgentApp::IAgentView {
         require(!main_.isEmpty() && !core_.isEmpty() && !checks_.isEmpty(), "Missing original session identities");
         for (const auto& id : {main_, core_, checks_}) {
             const auto role = id == main_ ? AgentContextRole::ProjectLead : AgentContextRole::ComponentLead;
-            if (!resumed_) require(budgets_->SetTarget(id, 32768, error, role), error);
-            require(budgets_->Snapshot(id, role).targetTokens == 32768, "Expected 32K per Agent");
+            require(budgets_->Snapshot(id, role).targetTokens == 0, "Session must follow its model window");
         }
         if (!resumed_) require(sessions_->SelectSession(project_, main_, error), error);
     }

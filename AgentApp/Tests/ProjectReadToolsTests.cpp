@@ -41,6 +41,15 @@ void exercise() {
         return ProjectReadTools::Execute(root, name, args, cancel);
     };
     expect(ProjectReadTools::Definitions().size() == 3, "Tool definitions missing");
+    write(temp.filePath("project/pages"), QByteArray("a\n").repeated(300));
+    const auto bounded = invoke("read_file", {{"path","pages"},{"start_line",81},{"line_count",220}});
+    expect(bounded.success && bounded.details["lines"].toArray().size()==200 && bounded.details["next_line"]==281,
+           "Oversized read must return one bounded page from requested start");
+    const auto remaining = invoke("read_file", {{"path","pages"},{"start_line",281},{"line_count",1e30}});
+    expect(remaining.success && remaining.details["lines"].toArray().size()==20 && remaining.details["next_line"]==0,
+           "Oversized request lost the end of the file");
+    expect(invoke("list_directory", {{"limit",400}}).success && invoke("search_text", {{"path","pages"},{"query","a"},{"limit",400}}).details["matches"].toArray().size()==100,
+           "Large inventory requests should respect bounded output");
     const auto folders = invoke("list_directory", {});
     expect(folders.success && folders.text.contains("src/") && folders.text.contains("notes16"), "Directory listing incomplete");
     const auto page = invoke("list_directory", {{"limit", 1}});

@@ -10,6 +10,7 @@ struct AgentProject {
     QString id;
     QString name;
     QString path;
+    QString initialMainModelProfileId;
 };
 
 class IProjectModule : public AgentApp::IAgentModule {

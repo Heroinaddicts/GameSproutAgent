@@ -1,5 +1,7 @@
 #include "AgentInspectorUI.h"
 #include "TracePresentation.h"
+#include "SessionErrorText.h"
+#include "ToolReceiptPresentation.h"
 #include "AgentPresentation.h"
 #include "CommandPresentation.h"
 #include "IContextBudgetModule.h"
@@ -95,6 +97,7 @@ void AgentInspectorUI::Inspect(const QString& sessionId, const QString& taskId, 
 
 void AgentInspectorUI::Refresh() {
     QString title, text, threadId, turnId;
+    ContextBudgetSnapshot budget, review;
     bool autoReview = false, historicalMain = false;
     if (!sessionId_.isEmpty()) {
         const auto tasks = tasks_->Records(sessionId_);
@@ -103,14 +106,15 @@ void AgentInspectorUI::Refresh() {
             const auto chat = sessions_->Conversation(sessionId_);
             title = QStringLiteral("主 Agent");
             text = QStringLiteral("状态  ") + AgentPresentation::mainState(chat, tasks, runs);
-            if (!chat.error.isEmpty()) text += "\n" + chat.error;
+            if (!chat.error.isEmpty()) text += "\n" + sessionErrorText(chat.error);
             const QString goal = AgentPresentation::currentGoal(chat);
             if (!goal.isEmpty()) text += QStringLiteral("\n\n本轮目标\n") + goal;
             turnId = inspecting_.parentTurnId.isEmpty() ? chat.lastTurnId : inspecting_.parentTurnId;
             if (!inspecting_.parentTurnId.isEmpty()) {
                 text.clear();
                 for (const auto& node : history_->Agents(inspecting_)) if (node.taskId.isEmpty())
-                    text=QStringLiteral("轮次 %1\n状态 %2\n%3").arg(turnId,AgentPresentation::state(node.status),node.activity);
+                    text=QStringLiteral("轮次 %1\n状态 %2\n%3").arg(turnId,AgentPresentation::state(node.status),
+                        node.status=="failed" ? sessionErrorText(node.activity) : node.activity);
             }
             for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId())) {
                 if (session.id != sessionId_) continue;
@@ -138,23 +142,22 @@ void AgentInspectorUI::Refresh() {
                          task.spec.goal, task.spec.scope);
                 if (!task.spec.input.isEmpty()) text += QStringLiteral("\n\n输入材料\n") + task.spec.input;
                 text += QStringLiteral("\n\n完成条件\n") + task.spec.acceptance;
-                if (!run.activity.isEmpty()) text += QStringLiteral("\n\n最近操作\n") + run.activity;
+                if (!run.activity.isEmpty()) text += QStringLiteral("\n\n最近操作\n") +
+                    (run.status=="failed" ? sessionErrorText(run.activity) : run.activity);
                 if (!run.result.isEmpty()) text += QStringLiteral("\n\n执行结果\n") + run.result;
                 break;
             }
         }
         const auto agent = taskId_.isEmpty() ? sessionId_ : taskId_;
-        const auto budget = budgets_->Snapshot(agent, inspectedRole_);
-        const auto review = budgets_->Snapshot(GuardianContextId(agent), AgentContextRole::Guardian);
+        budget = budgets_->Snapshot(agent, inspectedRole_);
+        review = budgets_->Snapshot(GuardianContextId(agent), AgentContextRole::Guardian);
         autoReview |= review.requests > 0;
         const auto windowText = [](int target) {
             return target ? QStringLiteral("%1K").arg(target / 1024) : QStringLiteral("服务默认");
         };
         ui_.agentWindow->setText(windowText(budget.targetTokens));
         if (autoReview) ui_.reviewWindow->setText(windowText(review.targetTokens));
-        if (!historicalMain && budget.requests) text += QStringLiteral("\n\n本 Agent 最近输入 %1 / 输出 %2").arg(budget.lastInputTokens).arg(budget.lastOutputTokens);
         if (!historicalMain && budget.lastRejected) text += "\n" + budget.lastDecision;
-        if (!historicalMain && review.requests) text += QStringLiteral("\n审批 Agent 最近输入 %1 / 输出 %2").arg(review.lastInputTokens).arg(review.lastOutputTokens);
         if (!threadId.isEmpty() && !turnId.isEmpty()) {
             QStringList evidence;
             for (const auto& tool : tools_->Records(sessionId_)) {
@@ -182,24 +185,48 @@ void AgentInspectorUI::Refresh() {
         return "<tr><td width='62'><span style='color:#65756a'>"+key+"</span></td><td>"+plain(val)+"</td></tr>";
     };
     if(!sessionId_.isEmpty()){
-        QString projectName,sessionName,goal,accept,status,activity,latestCall,toolResult;
+        QString projectName,sessionName,goal,accept,status,activity,latestCall;
+        AgentTraceEvent latestResult;
         for(const auto& p:projects_->Projects()) if(p.id==projects_->ActiveProjectId()) projectName=p.name;
         for(const auto& s:sessions_->Sessions(projects_->ActiveProjectId())) if(s.id==sessionId_) sessionName=s.name;
         for(const auto& t:tasks_->Records(sessionId_)) if(t.id==taskId_) {goal=t.spec.goal;accept=t.spec.acceptance;}
         const auto events=history_->Timeline(inspecting_,cutoff_);
+        QString failure;
+        bool awaitingReceipt=false;
+        QSet<QString> completedCalls;
+        QHash<QString,AgentTraceEvent> starts;
         for(const auto& e:events) {
-            if(e.kind=="state") status=e.itemId;
+            if(e.kind=="state") {
+                status=e.itemId;
+                failure=status=="failed" ? sessionErrorText(e.text) : QString{};
+            }
             if(e.kind=="work-note"||e.kind=="summary"||e.kind=="answer"||e.kind=="progress") activity=e.text;
-            if(e.kind=="tool-start") {latestCall=e.text; toolResult.clear();}
-            if(e.kind=="tool-result") toolResult=e.text;
+            if(e.kind=="tool-start") starts.insert(e.itemId,e);
+            if(e.kind=="tool-result") {
+                completedCalls.insert(e.itemId);
+                latestCall=TracePresentation::toolAction(starts.value(e.itemId));
+                latestResult=e;
+            }
+        }
+        for (auto it=events.crbegin(); it!=events.crend(); ++it) {
+            if (it->kind=="tool-start" && !completedCalls.contains(it->itemId)) {
+                latestCall=TracePresentation::toolAction(*it);
+                awaitingReceipt=true;
+                break;
+            }
         }
         const auto view=TracePresentation::overview(events);
-        if (!view.result.isEmpty()) activity=view.result;
+        if (!failure.isEmpty()) activity=failure;
+        else if (!view.result.isEmpty()) activity=view.result;
         const auto stamp=events.isEmpty() || !events.last().observedMs ? QString{} : QDateTime::fromMSecsSinceEpoch(events.last().observedMs).toString("HH:mm:ss");
         html="<p style='color:#586c60'>"+plain(sessionName)+(taskId_.isEmpty()?QStringLiteral(" · 主 Agent"):QStringLiteral(" · 子 Agent"))+"</p>";
         html+="<table width='100%' cellpadding='10' cellspacing='0'><tr><td bgcolor='#e8f1e6'><span style='color:#42674e'>● "+plain(TracePresentation::state(status))+"　"+stamp+"</span>"
               "<p>"+plain(activity.simplified().left(220))+"</p></td></tr></table>";
-        if(!latestCall.isEmpty()) html+=block(toolResult.isEmpty()?QStringLiteral("当前工具调用"):QStringLiteral("最近工具调用"),"<table width='100%' cellpadding='9' cellspacing='0'><tr><td bgcolor='#24382d'><span style='color:#f3f8f0;font-family:Consolas'>"+plain(latestCall)+"</span></td></tr></table>");
+        if(!latestCall.isEmpty()) {
+            if (awaitingReceipt && TracePresentation::ended(view.status)) latestCall+=QStringLiteral(" · 未收到回执");
+            const auto heading=awaitingReceipt && !TracePresentation::ended(view.status) ? QStringLiteral("当前工具调用") : QStringLiteral("最近工具调用");
+            html+=block(heading,"<table width='100%' cellpadding='9' cellspacing='0'><tr><td bgcolor='#24382d'><span style='color:#f3f8f0'>"+plain(latestCall)+"</span></td></tr></table>");
+        }
         const auto work=sessions_->CollaborationTurn(sessionId_,inspecting_.parentTurnId);
         QString facts=field(QStringLiteral("项目"),projectName)+field(QStringLiteral("会话"),sessionName);
         if(!taskId_.isEmpty()) facts+=field(QStringLiteral("上级"),QStringLiteral("主 Agent"));
@@ -207,18 +234,23 @@ void AgentInspectorUI::Refresh() {
         facts+=field(QStringLiteral("工单"),ticket ? "#"+QString::number(ticket):QStringLiteral("无关联工单"));
         html+=block(QStringLiteral("任务归属"),"<table width='100%' cellspacing='0' cellpadding='3'>"+facts+"</table>");
         if(cutoff_<0 && !historicalMain) {
-            auto budget=budgets_->Snapshot(taskId_.isEmpty()?sessionId_:taskId_,inspectedRole_);
             QString usage=QStringLiteral("预算 %1K").arg(budget.effectiveTokens/1024);
-            if(budget.requests && budget.effectiveTokens>0) {
-                const int pct=qBound(0,int(100LL*budget.lastInputTokens/budget.effectiveTokens),100);
-                usage+=QStringLiteral("　·　最近输入 %1 tokens（%2%）").arg(budget.lastInputTokens).arg(pct);
+            if(budget.requests) usage+="<br>"+plain(AgentPresentation::budgetUsage(budget));
+            if(budget.lastInputTokens>=0 && budget.effectiveTokens>0) {
+                const auto pct=100LL*budget.lastInputTokens/budget.effectiveTokens;
+                usage+=(budget.lastOutputTokens>=0 ? QStringLiteral("<br>服务回报输入占预算 %1%")
+                                                  : QStringLiteral("<br>提交前输入占预算 %1%")).arg(pct);
                 if(pct>0 && pct<100) usage+="<table width='100%' cellspacing='0' cellpadding='0'><tr><td width='"+QString::number(pct)+"%' bgcolor='#679670' style='font-size:4px'>&nbsp;</td><td bgcolor='#dce6d8' style='font-size:4px'>&nbsp;</td></tr></table>";
             }
-            if(autoReview) usage+=QStringLiteral("<br>审批 Agent：")+ui_.reviewWindow->text().toHtmlEscaped();
+            if(autoReview) {
+                usage+=QStringLiteral("<br>审批 Agent：")+ui_.reviewWindow->text().toHtmlEscaped();
+                if(review.requests) usage+=" · "+plain(AgentPresentation::budgetUsage(review));
+            }
             html+=block(QStringLiteral("Agent 上下文"),usage);
         }
         if(!goal.isEmpty()) html+=block(QStringLiteral("任务与验收"),plain(goal)+"<br>"+plain(accept));
-        if(!toolResult.isEmpty() && view.result.isEmpty()) html+=block(QStringLiteral("相关证据"),plain(toolResult.left(480)));
+        if(!awaitingReceipt && !latestResult.text.isEmpty())
+            html+=block(QStringLiteral("相关证据"),ToolReceiptPresentation::render(starts.value(latestResult.itemId),latestResult,true));
         if(cutoff_<0 && !text.isEmpty() && view.result.isEmpty()) html+=block(QStringLiteral("执行详情"),plain(text));
     }
     if(html!=previousHtml_) {

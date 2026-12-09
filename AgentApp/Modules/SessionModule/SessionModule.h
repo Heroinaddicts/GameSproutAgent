@@ -43,12 +43,13 @@ private:
     bool ConfigureChildSession(const QString& sessionId, const QString& name, const QString& responsibility,
                                const QString& relativeDirectory, QString& error) override;
     bool CreateChildSessionWithDirectories(const QString& projectId, const QString& name, const QString& responsibility,
-                                           const QStringList& relativeDirectories, QString& error) override;
+                                           const QStringList& relativeDirectories, QString& error, const QString& modelProfileId = {}) override;
     bool ConfigureChildSessionWithDirectories(const QString& sessionId, const QString& name, const QString& responsibility,
-                                              const QStringList& relativeDirectories, QString& error) override;
+                                              const QStringList& relativeDirectories, QString& error, std::optional<QString> modelProfileId = std::nullopt) override;
     bool SelectSession(const QString& projectId, const QString& sessionId, QString& error) override;
     bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) override;
     bool SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) override;
+    bool AssignModel(AgentSession& session, const QString& id, QString& error) const;
     bool HasPendingModelWork(const AgentSession& session) const;
     bool CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const override;
     void DropRemovedSessions();
@@ -95,6 +96,7 @@ private:
         bool awaitingAdmission = false;
         bool guardianApplied = false;
         bool guardianRecoveryUsed = false;
+        QString outputLimitRecoveryTurn;
         QString resumedFrom;
         QStringList continuedTurns;
         QString userStoppedTurn;

@@ -1,7 +1,9 @@
 #include "ConversationTranscript.h"
+#include "CollaborationPresentation.h"
 #include <QAbstractTextDocumentLayout>
 #include <QDateTime>
 #include <QFontDatabase>
+#include <QFontInfo>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPaintEvent>
@@ -51,6 +53,23 @@ ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(p
     setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     connect(this,&QTextBrowser::anchorClicked,this,[this](const QUrl& url) {
         const auto parts=url.path().split('/');
+        if (url.scheme()=="report") {
+            if (!openReport || parts.size()!=3) return;
+            bool numberOk=false, versionOk=false, indexOk=false;
+            const auto number=parts[0].toLongLong(&numberOk);
+            const auto version=parts[1].toInt(&versionOk);
+            const auto file=parts[2].toInt(&indexOk);
+            const bool note=parts[2]=="note";
+            if (!numberOk || !versionOk || (!note && (!indexOk || file<0))) return;
+            for (const auto& row : std::as_const(rows_))
+                for (const auto& delivery : row.deliveries) {
+                    if (delivery.number!=number || delivery.version!=version) continue;
+                    if (note && !delivery.inlineNote.isEmpty()) openReport(delivery,{});
+                    else if (!note && file<delivery.paths.size()) openReport(delivery,delivery.paths[file]);
+                    return;
+                }
+            return;
+        }
         bool valid=false;
         const int index=parts.first().toInt(&valid);
         if (!valid || index<0 || index>=rows_.size()) return;
@@ -185,12 +204,15 @@ QList<ConversationTranscript::Update> ConversationTranscript::PublicUpdates(cons
 }
 
 void ConversationTranscript::InvalidateThinking(const AgentTraceRef& ref) {
-    if (ref.sessionId==session_ && ref.parentThreadId==thread_ && ref.taskId.isEmpty()) thinking_.remove(ref.parentTurnId);
+    if (ref.sessionId==session_ && ref.parentThreadId==thread_ && ref.taskId.isEmpty()) {
+        thinking_.remove(ref.parentTurnId);
+        reviewTickets_.remove(ref.parentTurnId);
+    }
 }
 
 void ConversationTranscript::Display(const QString& session,const QString& thread,const AgentConversation& chat,
                                      const QList<SessionDispatchReceipt>& receipts,const QSet<qint64>& ticketNumbers,
-                                     const IAgentHistory& history, qint64 blockedTicket) {
+                                     const IAgentHistory& history, qint64 blockedTicket, const QList<ConversationDelivery>& deliveries) {
     const bool switched=session_!=session || thread_!=thread;
     const bool reuse=!switched && ticketNumbers_==ticketNumbers;
     ticketNumbers_=ticketNumbers;
@@ -200,6 +222,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         toggledFolds_.clear();
         thinking_.clear();
         thinkingOpen_.clear();
+        reviewTickets_.clear();
     }
     QHash<QString,QList<SessionDispatchReceipt::Ticket>> confirmed;
     for (const auto& receipt : receipts)
@@ -210,12 +233,51 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     for (const auto& receipt : receipts)
         if (!receipt.tickets.isEmpty() || !receipt.unconfirmedRecipients.isEmpty()) after.insert(receipt.afterMessage,&receipt);
     QList<Row> next;
+    QHash<QString,QList<ConversationDelivery>> byRequest;
+    QSet<qint64> resultTickets;
+    for (const auto& delivery : deliveries) {
+        if (delivery.thread!=thread || delivery.turn.isEmpty()) continue;
+        byRequest[delivery.turn].append(delivery);
+        resultTickets.insert(delivery.number);
+    }
+    // Keep the result at the end of its human request, after any automatic review messages.
+    QString requestTurn;
+    const auto finishRequest=[&] {
+        auto results=byRequest.take(requestTurn);
+        if (results.isEmpty()) return;
+        Row card{"results",requestTurn};
+        card.deliveries=std::move(results);
+        next.append(std::move(card));
+    };
     for (qsizetype i=0;i<chat.messages.size();) {
         const auto& first=chat.messages[i];
+        if (first.role=="user" && first.turnId!=requestTurn) {
+            finishRequest();
+            requestTurn=first.turnId;
+        }
         auto last=i;
         if (first.role=="assistant" && !first.turnId.isEmpty()) {
             while (last+1<chat.messages.size() && chat.messages[last+1].role=="assistant" &&
                    chat.messages[last+1].turnId==first.turnId) ++last;
+        }
+        const bool stream=chat.busy && last+1==chat.messages.size() && first.role=="assistant";
+        if (!stream && first.role=="assistant" && first.turnId!=requestTurn && !first.turnId.isEmpty() && !resultTickets.isEmpty()) {
+            if (!reviewTickets_.contains(first.turnId)) {
+                const auto events=history.Timeline({session,thread,first.turnId,{}});
+                const auto assigned=!events.isEmpty() && events.first().kind=="state" && events.first().itemId=="running"
+                                  ? events.first().ticket : 0;
+                reviewTickets_.insert(first.turnId,assigned);
+            }
+            const auto ticket=reviewTickets_.value(first.turnId);
+            if (resultTickets.contains(ticket)) {
+                QStringList notes;
+                for (auto j=i;j<=last;++j) notes.append(chat.messages[j].text);
+                Row progress{"progress",first.turnId,notes.join("\n\n"),{},{},true};
+                progress.reviewTicket=ticket;
+                next.append(std::move(progress));
+                i=last+1;
+                continue;
+            }
         }
         if (last>i) {
             QStringList earlier;
@@ -224,7 +286,6 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         }
         const auto& final=chat.messages[last];
         const auto* receipt=after.value(last);
-        const bool stream=chat.busy && last+1==chat.messages.size() && final.role=="assistant";
         const bool fold=!stream && (final.role=="user" || (final.role=="assistant" && receipt)) &&
                         (final.text.size()>260 || final.text.count('\n')>7);
         next.append({final.role, final.turnId, final.text, {},{}, fold,stream});
@@ -252,6 +313,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         if (receipt) next.append({"receipt",final.turnId,{},receipt->tickets,receipt->unconfirmedRecipients});
         i=last+1;
     }
+    finishRequest();
 
     const bool follow=switched || verticalScrollBar()->value()>=verticalScrollBar()->maximum()-2;
     qsizetype common=0;
@@ -372,6 +434,62 @@ void ConversationTranscript::WriteThinking(QTextCursor& c,qsizetype i) {
     }
 }
 
+void ConversationTranscript::WriteResults(QTextCursor& c,qsizetype index) {
+    const auto& deliveries=rows_[index].deliveries;
+    const auto signedCount=std::count_if(deliveries.cbegin(),deliveries.cend(),[](const auto& d){ return d.status=="signed"; });
+    const auto green=ink(QColor("#205940"),true);
+    const auto muted=ink(QColor("#54685d"));
+    const auto prose=ink(QColor("#22332f"));
+    BeginCard(c,Qt::AlignLeft,890,QColor("#f4f8f2"),QColor("#c6d8c4"));
+    auto title=green;
+    title.setFontPointSize(QFontInfo(document()->defaultFont()).pointSizeF()+2);
+    c.insertText(QStringLiteral("任务结果"),title);
+    c.insertText(QStringLiteral("    已签收 %1/%2").arg(signedCount).arg(deliveries.size()),muted);
+    QTextBlockFormat heading;
+    heading.setTopMargin(10);
+    QTextBlockFormat body;
+    body.setTopMargin(4);
+    body.setLineHeight(135,QTextBlockFormat::ProportionalHeight);
+    for (const auto& d : deliveries) {
+        c.insertBlock(heading,green);
+        link(c,QStringLiteral("工单 #%1").arg(d.number),QStringLiteral("order:%1/%2").arg(index).arg(d.number));
+        c.insertText(QStringLiteral("  %1").arg(d.title),green);
+        c.insertText(QStringLiteral("    ")+CollaborationPresentation::state(d.status),muted);
+        if (!d.version) continue;
+        if (d.status=="returned" || d.status=="withdrawn") {
+            c.insertBlock(body,muted);
+            c.insertText(QStringLiteral("上次交付 R%1").arg(d.version));
+        }
+        if (!d.summary.conclusions.isEmpty()) {
+            c.insertBlock(body,prose);
+            c.insertText(QStringLiteral("主要结论  "),green);
+            c.insertText(d.summary.conclusions,prose);
+        }
+        if (!d.summary.verification.isEmpty()) {
+            c.insertBlock(body,prose);
+            c.insertText(QStringLiteral("验证与限制  "),green);
+            c.insertText(d.summary.verification,prose);
+        } else if (!d.paths.isEmpty()) {
+            c.insertBlock(body,muted);
+            c.insertText(QStringLiteral("本轮验证情况请查阅交付原文。"));
+        }
+        for (qsizetype n=0;n<d.paths.size();++n) {
+            const auto& path=d.paths[n];
+            const auto markdown=path.endsWith(".md",Qt::CaseInsensitive) || path.endsWith(".markdown",Qt::CaseInsensitive);
+            c.insertBlock(body,prose);
+            link(c,(markdown ? QStringLiteral("打开报告") : QStringLiteral("打开附件"))+QStringLiteral("  ·  ")+path,
+                 QStringLiteral("report:%1/%2/%3").arg(d.number).arg(d.version).arg(n));
+            c.insertText(QStringLiteral("    R%1").arg(d.version),muted);
+        }
+        if (!d.inlineNote.isEmpty()) {
+            c.insertBlock(body,prose);
+            link(c,QStringLiteral("查看完整交付说明"),QStringLiteral("report:%1/%2/note").arg(d.number).arg(d.version));
+            c.insertText(QStringLiteral("    R%1").arg(d.version),muted);
+        }
+    }
+    c.movePosition(QTextCursor::End);
+}
+
 void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     const auto& row=rows_[i];
     const bool user=row.role=="user", receipt=row.role=="receipt", progress=row.role=="progress";
@@ -383,6 +501,10 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     block.setTopMargin(receipt || progress ? 4 : 12);
     block.setBottomMargin(5);
     c.setBlockFormat(block);
+    if (row.role=="results") {
+        WriteResults(c,i);
+        return;
+    }
     if (receipt) {
         for (qsizetype n=0;n<row.tickets.size();++n) {
             const auto& t=row.tickets[n];
@@ -403,7 +525,9 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
         return;
     }
     if (progress) {
-        link(c,expanded ? QStringLiteral("收起过程回复") : QStringLiteral("查看本轮过程回复"),"fold:"+QString::number(i));
+        const auto caption=row.reviewTicket ? QStringLiteral("%1工单 #%2 验收过程").arg(expanded ? QStringLiteral("收起") : QStringLiteral("查看")).arg(row.reviewTicket)
+                                            : expanded ? QStringLiteral("收起过程回复") : QStringLiteral("查看本轮过程回复");
+        link(c,caption,"fold:"+QString::number(i));
         if (expanded) {
             c.insertBlock();
             const int start=c.position();

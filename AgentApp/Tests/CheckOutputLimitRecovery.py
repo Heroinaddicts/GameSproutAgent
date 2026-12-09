@@ -1,0 +1,221 @@
+"""Exercise bounded ticket recovery through AgentApp's native dispatch and Qt MCP."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+import uuid
+
+from CheckQueuedDispatchRecovery import jobs, read, seed, write
+
+
+NATIVE_LIMIT = "Incomplete response returned, reason: max_output_tokens"
+RELAY_ERROR = {"message": "本次模型回复达到单次输出上限（16384 tokens），已停止自动重试。可继续原工单。",
+               "type": "invalid_request_error", "code": "max_output_tokens"}
+UNRELATED = "Invalid request: max_output_tokens must be a positive integer"
+PAYMENT = "unexpected status 402 Payment Required: Insufficient Balance (request_id: fixture), url: http://127.0.0.1:1/internal/v1/responses"
+REPORT = "proof.txt contains the assigned verification message."
+RELAY_LIMIT = ("unexpected status 400 Bad Request: " + json.dumps({"error": RELAY_ERROR}, ensure_ascii=False)
+               + ", url: http://127.0.0.1/v1/responses")
+
+# (ticket, kind, MCP action before the model stops, native terminal error)
+LIMIT = (1, "execute", None, NATIVE_LIMIT)
+DELIVER = (1, "execute", "deliver", "")
+REVIEW_LIMIT = (1, "review", None, NATIVE_LIMIT)
+SIGN = (1, "review", "sign", "")
+INITIAL = {
+    "native": (LIMIT, DELIVER, SIGN),
+    "relay": ((1, "execute", None, RELAY_LIMIT), DELIVER, SIGN),
+    "already-delivered": ((1, "execute", "deliver", NATIVE_LIMIT), (1, "review", "sign", NATIVE_LIMIT)),
+    "twice": (LIMIT, LIMIT),
+    "lost-terminal": (LIMIT, LIMIT),
+    "closed-during-recovery": (LIMIT, (1, "execute", None, "")),
+    "review-twice": (LIMIT, DELIVER, REVIEW_LIMIT, REVIEW_LIMIT),
+    "other": ((1, "execute", None, UNRELATED),),
+    "payment": ((1, "execute", None, PAYMENT),),
+    "payment-review": (DELIVER, (1, "review", None, PAYMENT)),
+}
+
+
+def steps(case, phase):
+    if phase == "initial":
+        return INITIAL[case]
+    if phase == "reopen":
+        # This unrelated owner confirms startup dispatch ran in the same serial project.
+        return [(2, "execute", None, "Fixture sentinel completed with a terminal failure")]
+    assert phase == "manual"
+    return [SIGN] if case in ("review-twice", "payment-review") else [DELIVER, SIGN]
+
+
+def exercise_turn(root, thread, params, send, tool_result, wait):
+    """The execution-protocol host supplies the provider outcome, AgentApp owns all ticket transitions."""
+    try:
+        case = os.environ["AGENT_OUTPUT_LIMIT_CASE"]
+        phase = os.environ["AGENT_OUTPUT_LIMIT_PHASE"]
+        assert params["input"] == [] and params["turnTrigger"] == params["toolOutput"]["name"] == "gamesprout_collaboration_event"
+        event = json.loads(params["toolOutput"]["output"])
+        actor = json.loads(params["additionalContext"]["gamesprout_session"]["value"])["id"]
+        turn = "turn-" + uuid.uuid4().hex
+        started = {"id": turn, "status": "inProgress", "items": []}
+        ordinal = sum(row["phase"] == phase for row in starts(root))
+        trace = root / "starts.jsonl"
+        with trace.open("a", encoding="utf-8") as output:
+            print(json.dumps({"turn": turn, "thread": thread, "actor": actor, "phase": phase, **event}), file=output)
+        send({"method": "turn/started", "params": {"threadId": thread, "turn": started}})
+        # HTTP tools run on a separate transport. Wait for Qt to consume the turn/start event.
+        send({"id": "ready-" + turn, "method": "fixture/barrier", "params": {}})
+        wait("ready-" + turn)
+        ticket = {"number": event["number"], "revision": event["revision"]}
+
+        def call(name, arguments):
+            return tool_result(thread, turn, "call-" + uuid.uuid4().hex, name, arguments)
+
+        order = call("collaboration_inbox", {"number": ticket["number"]})
+        assert (order["revision"], order["execution_kind"], order["execution_phase"]) == (
+            ticket["revision"], event["kind"], "running"), order
+        number, kind, action, error = steps(case, phase)[ordinal]
+        assert (event["number"], event["kind"]) == (number, kind), event
+        if kind == "review":
+            assert actor == event["requester"] and order["status"] == "delivered"
+            delivery = call("collaboration_inbox", {"number": ticket["number"], "delivery_version": 1})
+            assert delivery["note"] == REPORT, delivery
+            if action == "sign":
+                receipt = call("collaboration_request", dict(ticket, action="sign"))
+                assert receipt["revision"] == 4 and receipt["status"] == "signed", receipt
+        else:
+            assert actor == event["responder"] == f"worker{number}" and order["status"] == "accepted"
+            assert ticket["revision"] == 2, event
+            if action == "deliver":
+                proof = call("ticket_read_file", {"path": "proof.txt"})
+                assert proof["lines"][0]["text"] == "verified", proof
+                receipt = call("collaboration_request", dict(ticket, action="deliver", note=REPORT))
+                assert receipt["revision"] == 3 and receipt["status"] == "delivered", receipt
+        result = dict(started, status="failed" if error else "completed")
+        if error:
+            result["error"] = {"message": error}
+        recovery_interrupted = (case, phase, ordinal) == ("closed-during-recovery", "initial", 1)
+        if recovery_interrupted:
+            result["status"] = "interrupted"
+        snapshot = root / (thread + ".json")
+        write(snapshot, read(snapshot, []) + [result])
+        if (case, phase, ordinal) != ("lost-terminal", "initial", 1) and not recovery_interrupted:
+            send({"method": "turn/completed", "params": {"threadId": thread, "turn": result}})
+        # Wait until AgentApp consumes all preceding notifications before killing the desktop.
+        send({"id": "done-" + turn, "method": "fixture/barrier", "params": {}})
+    except Exception:
+        (root / "fixture-error").write_text(traceback.format_exc(), encoding="utf-8")
+
+
+def starts(root):
+    trace = root / "starts.jsonl"
+    return [json.loads(line) for line in trace.read_bytes().splitlines() if line] if trace.exists() else []
+
+
+def run(agent, host, root, case, phase):
+    env = {**os.environ, "AGENTAPP_DATA_DIR": str(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
+           "AGENTAPP_PYTHON": sys.executable, "AGENTAPP_QWEN_BASE_URL": "http://127.0.0.1:1/v1",
+           "AGENT_PROTOCOL_DIR": str(root), "AGENT_PROTOCOL_PYTHON": sys.executable,
+           "AGENT_PROTOCOL_SCRIPT": str(Path(__file__).with_name("ExecutionProtocolServer.py").resolve()),
+           "AGENT_OUTPUT_LIMIT_CASE": case, "AGENT_OUTPUT_LIMIT_PHASE": phase, "QT_QPA_PLATFORM": "offscreen"}
+    command = [str(agent)]
+    if phase == "manual":
+        command.append("--continue-collaboration=1")
+    print(f"{case}/{phase}: {root}", flush=True)
+    before = len(starts(root))
+    expected = [(number, kind) for number, kind, action, error in steps(case, phase)]
+    ready = root / "server-ready"
+    ready.unlink(missing_ok=True)
+    with (root / (phase + ".log")).open("wb") as log:
+        app = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            # Loading Debug plugins on a cold Windows host can take longer than the entire dispatch.
+            startup_deadline = time.monotonic() + 90
+            while not ready.exists() and app.poll() is None and time.monotonic() < startup_deadline:
+                time.sleep(.05)
+            assert ready.exists(), f"Protocol host did not start; desktop exit={app.poll()}, see {log.name}"
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and app.poll() is None:
+                if (root / "fixture-error").exists():
+                    raise AssertionError((root / "fixture-error").read_text(encoding="utf-8"))
+                # Only read protocol-host files during execution. On Windows a reader can block Qt's atomic journal replacement.
+                current = starts(root)[before:]
+                observed = [(row["number"], row["kind"]) for row in current]
+                assert observed == expected[:len(observed)], (expected, observed)
+                if observed == expected and all((root / ("done-" + r["turn"])).exists() for r in current):
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError(f"Expected {expected}, saw {starts(root)[before:]}; "
+                                     f"desktop exit={app.poll()}, see {log.name}")
+        finally:
+            if app.poll() is None:
+                app.kill()
+            app.wait(timeout=6)
+    return current
+
+
+def verify_signed(root):
+    order = read(root / "profile/collaborations/1.json")
+    main, worker = order["requester"], order["responder"]
+    events = order["events"]
+    assert [(e["action"], e["actor"]) for e in events] == [
+        ("create", main), ("accept", worker), ("deliver", worker), ("sign", main)], events
+    assert all(e["operation"].startswith("mcp:") for e in events[2:]), events
+    assert 1 not in jobs(root), jobs(root)
+
+
+def check_case(agent, host, root, case):
+    seed(root)
+    (root / "project/proof.txt").write_text("verified", encoding="utf-8")
+    sentinel = root / "profile/collaborations/2.json"
+    sentinel.rename(root / "sentinel.json")
+    initial = run(agent, host, root, case, "initial")
+    assert len({row["event_id"] for row in initial}) == len({row["turn"] for row in initial}) == len(initial)
+    previous = None
+    for row in initial:
+        if row["kind"] == "review":
+            assert row["actor"] == initial[0]["requester"] and (row["revision"], row["delivery_version"]) == (3, 1)
+        if previous and previous["kind"] == row["kind"]:
+            assert row["thread"] == previous["thread"] and row["revision"] == previous["revision"]
+            assert row["resumed_from"] == previous["turn"] and row["reconcile"] is True, row
+        else:
+            assert not row.get("resumed_from"), row
+        previous = row
+    if case in ("native", "relay", "already-delivered"):
+        verify_signed(root)
+        return
+    job, last = jobs(root)[1], initial[-1]
+    phase = "running" if case in ("lost-terminal", "closed-during-recovery") else "blocked"
+    assert (job["phase"], job["turn"], job["revision"]) == (phase, last["turn"], last["revision"]), job
+    actions = [e["action"] for e in read(root / "profile/collaborations/1.json")["events"]]
+    assert actions == (["create", "accept", "deliver"] if last["kind"] == "review" else ["create", "accept"])
+    if case in ("other", "payment", "payment-review"):
+        assert not job.get("outputLimitRecoveryTurn") and not job["resumedFrom"], job
+    else:
+        assert job["outputLimitRecoveryTurn"] == job["resumedFrom"] == initial[-2]["turn"], job
+    if case == "closed-during-recovery":
+        # The native host observed the interrupt after the desktop journaled its closing turn.
+        journal_path = root / "profile/collaboration-dispatch.json"
+        journal = read(journal_path)
+        next(item for item in journal["jobs"] if item["number"] == 1)["closingTurn"] = last["turn"]
+        write(journal_path, journal)
+    (root / "sentinel.json").rename(sentinel)
+    run(agent, host, root, case, "reopen")
+    restored = jobs(root)[1]
+    assert restored["phase"] == "blocked" and restored["turn"] == last["turn"], restored
+    assert restored.get("outputLimitRecoveryTurn") == job.get("outputLimitRecoveryTurn"), restored
+    if case in ("twice", "review-twice", "payment", "payment-review"):
+        manual = run(agent, host, root, case, "manual")[0]
+        assert manual["resumed_from"] == last["turn"] and manual["thread"] == last["thread"]
+        assert manual["revision"] == last["revision"] and manual["kind"] == last["kind"]
+        verify_signed(root)
+
+
+if __name__ == "__main__":
+    agent, host, scratch = (Path(arg).resolve() for arg in sys.argv[1:4])
+    root = scratch / uuid.uuid4().hex[:12]
+    for case in sys.argv[4:] or (name for name in INITIAL if not name.startswith("payment")):
+        check_case(agent, host, root / case, case)
+    print(f"Verified work-order dispatch outcomes in {root}")

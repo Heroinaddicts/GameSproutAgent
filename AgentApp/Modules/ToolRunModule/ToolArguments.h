@@ -3,12 +3,27 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QStringList>
+#include <algorithm>
 #include <cmath>
 
 namespace ToolArguments {
 
-// Compare the supplied shape to the very definition published through tools/list.
-// Tool-specific constraints (paths, numeric bounds, mode combinations) remain in the executor.
+struct PageSize {
+    int defaultSize;
+    int cap;
+
+    QJsonObject schema() const {
+        return {{"type","integer"},{"minimum",1},
+                {"description",QStringLiteral("Requested page size. Defaults to %1. The host returns at most %2 per call.").arg(defaultSize).arg(cap)}};
+    }
+
+    // Called after Check. Clamp before converting to support large JSON integers.
+    int from(const QJsonObject& args, const QString& key) const {
+        return static_cast<int>(std::min(args.value(key).toDouble(defaultSize), static_cast<double>(cap)));
+    }
+};
+
+// Validate against the same definition published through tools/list.
 inline QString Check(const QString& name, const QJsonObject& schema, const QJsonObject& args) {
     const auto properties = schema["properties"].toObject();
     QStringList extra, missing, issues;
@@ -24,8 +39,12 @@ inline QString Check(const QString& name, const QJsonObject& schema, const QJson
         const auto type = spec["type"].toString();
         const auto& value = it.value();
         if ((type == "string" && !value.isString()) ||
-            (type == "integer" && (!value.isDouble() || std::trunc(value.toDouble()) != value.toDouble()))) {
+            (type == "integer" && (!value.isDouble() || !std::isfinite(value.toDouble()) || std::trunc(value.toDouble()) != value.toDouble()))) {
             issues.append(QStringLiteral("字段 %1 必须为 %2").arg(it.key(),type));
+        } else if (type=="integer" && spec.contains("minimum") && value.toDouble()<spec["minimum"].toDouble()) {
+            issues.append(QStringLiteral("字段 %1 最小值为 %2").arg(it.key()).arg(spec["minimum"].toDouble()));
+        } else if (type=="integer" && spec.contains("maximum") && value.toDouble()>spec["maximum"].toDouble()) {
+            issues.append(QStringLiteral("字段 %1 最大值为 %2").arg(it.key()).arg(spec["maximum"].toDouble()));
         } else if (const auto choices = spec["enum"].toArray(); !choices.isEmpty() && !choices.contains(value)) {
             QStringList valid;
             for (const auto choice : choices) valid.append(choice.toString());

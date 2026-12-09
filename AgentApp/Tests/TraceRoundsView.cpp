@@ -77,9 +77,14 @@ class TraceRoundsView final : public AgentApp::IAgentView {
         }
         tree->setCurrentItem(row);
         const auto page = widget<QTextBrowser>("agentTimeline");
+        QSet<QString> collapsed;
+        QTextCursor cursor(page->document());
+        while (!(cursor=page->document()->find(QStringLiteral("展开"),cursor)).isNull())
+            collapsed.insert(cursor.charFormat().anchorHref());
         for (const auto& e : history_->Timeline(ref)) {
-            if (e.kind == "tool-result" && !page->toPlainText().contains(e.text))
-                page->anchorClicked(QUrl("event:"+QString::number(e.sequence)));
+            const auto href="event:"+QString::number(e.sequence);
+            if (e.kind == "tool-result" && collapsed.contains(href))
+                page->anchorClicked(QUrl(href));
         }
         const auto text = page->toPlainText();
         require(page->isVisibleTo(window_) && !widget<QPlainTextEdit>("messageInput")->isVisibleTo(window_),
@@ -90,6 +95,8 @@ class TraceRoundsView final : public AgentApp::IAgentView {
             require(text.contains("published-summary-" + label) && !text.contains("PRIVATE-FIXTURE"),
                     "Wrong summary ownership");
             require(text.contains("public-action-" + label), "Missing actor-provided public tool note");
+            if (label!="pair")
+                require(text.contains(QStringLiteral("读取文件 · %1.txt").arg(label)), "Missing the actual read target on the agent timeline");
             for (const auto& other : QStringList{"first", "pair", "left", "right"})
                 if (label != other) require(!text.contains("published-summary-" + other) && !text.contains("public-action-" + other), "Sibling activity leaked");
         }

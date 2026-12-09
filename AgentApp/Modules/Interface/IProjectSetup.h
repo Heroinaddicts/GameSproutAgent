@@ -7,12 +7,14 @@ struct ProjectChildSetup {
     QString name;
     QString responsibility;
     QStringList directories;
+    QString modelProfileId;
 };
 
 struct ProjectSetup {
     QString root;
     QString name;
     QList<ProjectChildSetup> children;
+    QString mainModelProfileId;
 };
 
 struct InitialChildSession {

@@ -2,6 +2,7 @@
 #include "IApprovalModule.h"
 #include "IContextBudgetModule.h"
 #include "IProjectModule.h"
+#include "IModelSettings.h"
 #include "ISessionModule.h"
 
 #include <QApplication>
@@ -211,17 +212,25 @@ class LiveCommandBudgetView final : public IAgentView {
         }
     }
     void setBudget(int tokens) {
-        auto* combo = widget<QComboBox>("contextBudget");
-        const int row = combo->findData(tokens);
-        check(row >= 0, "Missing budget option " + QString::number(tokens));
-        combo->setCurrentIndex(row);
-        check(budgets_->Snapshot(sessions_->ActiveSessionId(project_)).targetTokens == tokens, "Budget selection was ignored");
+        auto* models = dynamic_cast<IModelSettings*>(projects_);
+        check(models, "Missing model registry");
+        const auto id = QStringLiteral("fixture-%1").arg(tokens);
+        auto settings = models->ModelSettings();
+        QString error;
+        if (std::none_of(settings.profiles.cbegin(), settings.profiles.cend(), [&](const auto& p) { return p.id == id; })) {
+            auto profile = models->ActiveModel();
+            profile.id = id;
+            profile.contextWindow = tokens;
+            settings.profiles.append(profile);
+            check(models->SaveModelSettings(settings, error), error);
+        }
+        check(sessions_->SetModelProfile(sessions_->ActiveSessionId(project_), id, error), error);
     }
     void measureBudget(int target) {
         const auto b = budgets_->Snapshot(session());
         // Codex can end the turn immediately when the user declines the terminal command.
         const int minimum = sessions_->Conversation(session()).interrupted && attempt_ == 1 ? 1 : 2;
-        check(b.targetTokens == target && b.requests >= requestsBefore_ + minimum && !b.lastRejected,
+        check(b.effectiveTokens == target && b.requests >= requestsBefore_ + minimum && !b.lastRejected,
               "Missing budget enforcement on the model requests made by this turn");
         check(b.lastInputTokens > 0 && b.reserveTokens > 0 && b.lastInputTokens + b.reserveTokens <= target,
               "Input exceeds the selected budget with the output reserve");
@@ -307,8 +316,10 @@ class LiveCommandBudgetView final : public IAgentView {
         if (phase_ == Phase::Restored) {
             if (sessions_->Conversation(editor_).busy) return;
             check(requestIds_.size() == scripts_.size(), "Stored request identities missing");
-            check(budgets_->Snapshot(editor_).targetTokens == 8192 && budgets_->Snapshot(runtime_).targetTokens == 131072,
-                  "Per-session budgets changed after restart");
+            for (const auto& s : sessions_->Sessions(project_)) {
+                if (s.id == editor_) check(s.modelProfileId == "fixture-8192", "Editor lost its model");
+                if (s.id == runtime_) check(s.modelProfileId == "fixture-131072", "Runtime lost its model");
+            }
             for (int i = 0; i < scripts_.size(); ++i) verifyRecord(i);
             finish();
         } else if (phase_ == Phase::Send) requestCommand();
@@ -330,7 +341,7 @@ class LiveCommandBudgetView final : public IAgentView {
             check(b.lastRejected && b.requests > requestsBefore_ && b.lastDecision.contains(QStringLiteral("超出输入预算")),
                   "Oversized input did not trigger an explicit budget refusal: " + b.lastDecision);
             check(approvals_->Records(editor_).size() == 3, "Budget refusal caused an additional command");
-            measurements_.append(QJsonObject{{"target", b.targetTokens}, {"rejected", true}, {"reason", b.lastDecision},
+            measurements_.append(QJsonObject{{"target", b.effectiveTokens}, {"rejected", true}, {"reason", b.lastDecision},
                 {"input", b.lastInputTokens}});
             setBudget(16384);
             requestsBefore_ = b.requests;
@@ -339,7 +350,7 @@ class LiveCommandBudgetView final : public IAgentView {
         } else if (phase_ == Phase::Recover && !sessions_->Conversation(editor_).busy) {
             const auto b = budgets_->Snapshot(editor_);
             const auto state = sessions_->Conversation(editor_);
-            check(editorThread() == recoveryThread_ && b.targetTokens == 16384 && !b.lastRejected
+            check(editorThread() == recoveryThread_ && b.effectiveTokens == 16384 && !b.lastRejected
                   && b.requests > requestsBefore_ && !state.messages.isEmpty(),
                   "Raising the budget did not recover the same thread: " + b.lastDecision);
             check(state.messages.last().role == "assistant" && state.messages.last().text.contains("BUDGET-" + expected_),
@@ -353,7 +364,7 @@ class LiveCommandBudgetView final : public IAgentView {
             }
             check(b.lastInputTokens + 2048 + 8 > 8192 && b.lastInputTokens + b.reserveTokens + 8 <= 16384,
                   "The larger budget did not admit a request above the 8K input allowance");
-            measurements_.append(QJsonObject{{"target", b.targetTokens}, {"thread", recoveryThread_}, {"lastInput", b.lastInputTokens},
+            measurements_.append(QJsonObject{{"target", b.effectiveTokens}, {"thread", recoveryThread_}, {"lastInput", b.lastInputTokens},
                 {"reserve", b.reserveTokens}, {"lastOutput", b.lastOutputTokens}, {"resent", resentLongInput_}});
             setBudget(8192);
             finish();

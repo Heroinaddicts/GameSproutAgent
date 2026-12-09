@@ -134,7 +134,7 @@ add_test(NAME Agent.Collaboration.AutomaticDispatch COMMAND "${CMAKE_COMMAND}" "
     "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:AgentAutomaticDispatchView>"
     "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/dispatch/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
 set_tests_properties(Agent.Collaboration.AutomaticDispatch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
-foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode PeerDispatch DispatchTranscript)
+foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode PeerDispatch DispatchTranscript DispatchResults)
     set(driver Agent${scenario}View)
     add_fixture(${driver} ${scenario}View.cpp ${scenario}-driver Z${scenario}View)
     target_link_libraries(${driver} PRIVATE Qt6::Widgets)
@@ -147,6 +147,7 @@ foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode PeerDispa
         "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/${scenario}/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
     set_tests_properties(Agent.Collaboration.${scenario} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
 endforeach()
+set_tests_properties(Agent.Collaboration.DispatchResults PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}")
 add_collaboration_fixture(AgentProjectSetupView ProjectSetupView.cpp Agent.Desktop.ProjectSetup CheckProjectSetup.cmake)
 add_collaboration_fixture(AgentProjectRemovalView ProjectRemovalView.cpp Agent.Desktop.ProjectRemoval CheckProjectRemoval.cmake)
 add_collaboration_fixture(AgentModelSettingsView ModelSettingsView.cpp Agent.Desktop.ModelSettings CheckModelSettings.cmake)
@@ -220,7 +221,11 @@ if(relay_test_python)
     add_test(NAME Agent.Desktop.StoredReplay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
         "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>")
+    add_test(NAME Agent.Desktop.PaymentFailureReplay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
+        "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>" --payment)
     set_tests_properties(Agent.Desktop.StoredReplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}" TIMEOUT 150)
+    set_tests_properties(Agent.Desktop.PaymentFailureReplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
     add_test(NAME Agent.Desktop.TraceRoundsProtocol COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
         "-Ddriver=$<TARGET_FILE:AgentTraceRoundsView>" "-Dprotocol=$<TARGET_FILE:AgentExecutionProtocolHost>"
         "-Dpython=${Python3_EXECUTABLE}" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/trace-protocol/$<CONFIG>"
@@ -248,6 +253,16 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/queued-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.QueuedDispatchRecovery PROPERTIES TIMEOUT 90)
+    add_test(NAME Agent.Collaboration.OutputLimitRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/output-limit-recovery/$<CONFIG>")
+    set_tests_properties(Agent.Collaboration.OutputLimitRecovery PROPERTIES TIMEOUT 300)
+    add_test(NAME Agent.Collaboration.PaymentRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/payment-recovery/$<CONFIG>" payment payment-review)
+    set_tests_properties(Agent.Collaboration.PaymentRecovery PROPERTIES TIMEOUT 300)
     add_test(NAME Agent.Commands.ApprovalWorkingDirectory COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --approval-cwd
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"

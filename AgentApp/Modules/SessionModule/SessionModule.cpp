@@ -221,12 +221,13 @@ bool SessionModule::CreateChildSession(const QString& projectId, const QString& 
 }
 
 bool SessionModule::CreateChildSessionWithDirectories(const QString& projectId, const QString& name, const QString& responsibility,
-                                                      const QStringList& relativeDirectories, QString& error) {
+                                                      const QStringList& relativeDirectories, QString& error, const QString& modelProfileId) {
     AgentSession s;
     s.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     s.projectId = projectId;
     s.parentSessionId = MainSessionId(projectId);
     if (!SetAssignment(s, name, responsibility, relativeDirectories, error)) return false;
+    if (!AssignModel(s, modelProfileId, error)) return false;
     const auto previous = selected_.value(projectId);
     sessions_.insert(s.id, s);
     order_.append(s.id);
@@ -360,26 +361,30 @@ bool SessionModule::SetModelProfile(const QString& sessionId, const QString& pro
         error = QStringLiteral("未找到指定会话");
         return false;
     }
-    if (!profileId.isEmpty()) {
-        const auto* settings = dynamic_cast<const IModelSettings*>(projects_);
-        if (!settings) {
-            error = QStringLiteral("当前项目模块未提供模型配置");
-            return false;
-        }
-        AgentModelProfile profile;
-        if (!settings->ResolveModelProfile(profileId, profile, error)) return false;
-    }
     if (session->modelProfileId == profileId) return true;
-    if (HasPendingModelWork(*session)) {
-        error = QStringLiteral("会话有待处理的工作，请等会话空闲后再切换模型配置");
-        return false;
-    }
-    const auto previous = std::exchange(session->modelProfileId, profileId);
+    const auto previous = session->modelProfileId;
+    if (!AssignModel(*session, profileId, error)) return false;
     if (!Save(error)) {
         session->modelProfileId = previous;
         return false;
     }
     Notify(sessionId);
+    return true;
+}
+
+bool SessionModule::AssignModel(AgentSession& session, const QString& id, QString& error) const {
+    if (session.modelProfileId == id) return true;
+    if (!id.isEmpty()) {
+        const auto* settings = dynamic_cast<const IModelSettings*>(projects_);
+        AgentModelProfile profile;
+        if (!settings) { error = QStringLiteral("当前项目模块未提供模型配置"); return false; }
+        if (!settings->ResolveModelProfile(id, profile, error)) return false;
+    }
+    if (HasPendingModelWork(session)) {
+        error = QStringLiteral("会话有待处理的工作，请等会话空闲后再切换模型配置");
+        return false;
+    }
+    session.modelProfileId = id;
     return true;
 }
 

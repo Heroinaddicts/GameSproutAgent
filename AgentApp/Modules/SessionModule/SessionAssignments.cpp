@@ -26,6 +26,7 @@ void SessionModule::EnsureMainSessions() {
             AgentSession main;
             main.id = id;
             main.projectId = project.id;
+            main.modelProfileId = project.initialMainModelProfileId;
             const auto baseName = QStringLiteral("项目主会话");
             main.name = baseName;
             for (int suffix = 2; NameInUse(project.id, main.name); ++suffix)
@@ -42,6 +43,7 @@ void SessionModule::EnsureMainSessions() {
                 child.projectId = project.id;
                 child.parentSessionId = id;
                 child.name = seed.assignment.name;
+                child.modelProfileId = seed.assignment.modelProfileId;
                 child.responsibility = seed.assignment.responsibility;
                 child.relativeDirectories = seed.assignment.directories;
                 child.relativeDirectory = child.relativeDirectories.first();
@@ -92,7 +94,7 @@ bool SessionModule::ConfigureChildSession(const QString& sessionId, const QStrin
 }
 
 bool SessionModule::ConfigureChildSessionWithDirectories(const QString& sessionId, const QString& name, const QString& responsibility,
-                                                        const QStringList& relativeDirectories, QString& error) {
+                                                        const QStringList& relativeDirectories, QString& error, std::optional<QString> modelProfileId) {
     auto session = sessions_.find(sessionId);
     if (session == sessions_.end() || session->parentSessionId.isEmpty()) {
         error = QStringLiteral("请选择一个项目子会话");
@@ -106,6 +108,7 @@ bool SessionModule::ConfigureChildSessionWithDirectories(const QString& sessionI
     const AgentSession previous = *session;
     AgentSession updated = previous;
     if (!SetAssignment(updated, name, responsibility, relativeDirectories, error)) return false;
+    if (modelProfileId && !AssignModel(updated, *modelProfileId, error)) return false;
     *session = updated;
     if (!Save(error)) {
         *session = previous;

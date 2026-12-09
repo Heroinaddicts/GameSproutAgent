@@ -5,14 +5,21 @@ get_filename_component(bin "${agent}" DIRECTORY)
 file(GLOB module_files "${bin}/Logic/Module/ProjectModule.*" "${bin}/Logic/Module/ContextBudgetModule.*")
 file(COPY ${module_files} DESTINATION "${root}/plugins/Logic/Module")
 file(COPY "${driver}" DESTINATION "${root}/plugins/Logic/View")
-file(WRITE "${root}/profile/budget/sessions.json" [=[
-{"version":1,"sessions":{"old-main":{"thread":"primary","target":131072,"reviewerModel":"obsolete","usage":{"requests":7,"input":532}},
-             "old-child":{"thread":"child","target":65536}}}
-]=])
 set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
+file(WRITE "${root}/profile/budget/sessions.json" [=[{
+    "version": 2,
+    "agents": {
+        "estimated": {"usage": {"requests": 1, "input": 1234, "output": 0, "countMode": "estimate", "estimateSource": "local"}},
+        "service-estimate": {"usage": {"requests": 2, "input": 251, "countMode": "estimate", "estimateSource": "service",
+                                       "previousReported": {"input": 250, "output": 0}}},
+        "exact": {"usage": {"requests": 1, "input": 252, "countMode": "exact"}},
+        "reported": {"usage": {"requests": 1, "input": 250, "output": 0, "countMode": "actual"}},
+        "uncounted": {"usage": {"requests": 1, "input": 0, "output": 0}}
+    }
+}]=])
 unset(ENV{AGENTAPP_QWEN_BASE_URL})
 unset(ENV{AGENT_BUDGET_RESTORE})
-foreach(pass IN ITEMS migrate restore_basalt restore_strata)
+foreach(pass IN ITEMS create restore_basalt restore_strata)
     if(pass STREQUAL "restore_basalt")
         set(ENV{AGENT_BUDGET_RESTORE} "1")
         set(ENV{AGENTAPP_QWEN_BASE_URL} "http://localhost:8082/v1")

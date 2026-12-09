@@ -66,7 +66,8 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
     QSet<QString> ids, childIds;
     for (const auto value : state.value("projects").toArray()) {
         const auto row = value.toObject();
-        AgentProject project{row.value("id").toString(), row.value("name").toString(), row.value("path").toString()};
+        AgentProject project{row.value("id").toString(), row.value("name").toString(), row.value("path").toString(),
+                             row.value("initialMainModelProfileId").toString()};
         if (project.id.isEmpty() || project.name.isEmpty() || !QDir::isAbsolutePath(project.path) || ids.contains(project.id) || IsRemoved(project.id))
             return false;
         allParallel &= row.value("collaborationMode") == "parallel";
@@ -75,7 +76,7 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
         for (const auto& value : initial.toArray()) {
             const auto child = value.toObject();
             InitialChildSession seed{child.value("id").toString(),
-                {child.value("name").toString(), child.value("responsibility").toString(), {}}};
+                {child.value("name").toString(), child.value("responsibility").toString(), {}, child.value("modelProfileId").toString()}};
             for (const auto& dir : child.value("directories").toArray())
                 seed.assignment.directories.append(dir.toString());
             if (QUuid(seed.id).isNull() || childIds.contains(seed.id) || seed.assignment.name.isEmpty() ||
@@ -125,11 +126,17 @@ bool ProjectModule::CreateProject(const ProjectSetup& setup, QString& error) {
             return false;
         }
     }
+    AgentModelProfile profile;
+    if (!setup.mainModelProfileId.isEmpty() && !ResolveModelProfile(setup.mainModelProfileId, profile, error)) return false;
     QSet<QString> names{QStringLiteral("项目主会话")};
     QList<InitialChildSession> seeds;
     for (const auto& child : setup.children) {
-        ProjectChildSetup entry{child.name.trimmed(), child.responsibility.trimmed(), {}};
+        ProjectChildSetup entry{child.name.trimmed(), child.responsibility.trimmed(), {}, child.modelProfileId};
         const auto field = QStringLiteral("第 %1 个子会话：").arg(seeds.size() + 1);
+        if (!entry.modelProfileId.isEmpty() && !ResolveModelProfile(entry.modelProfileId, profile, error)) {
+            error.prepend(field);
+            return false;
+        }
         if (entry.name.isEmpty() || entry.responsibility.isEmpty()) {
             error = field + QStringLiteral("请填写名称与负责的任务。");
             return false;
@@ -152,7 +159,7 @@ bool ProjectModule::CreateProject(const ProjectSetup& setup, QString& error) {
     }
     const QString previous = activeId_;
     activeId_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    projects_.append({activeId_, name, root});
+    projects_.append({activeId_, name, root, setup.mainModelProfileId});
     if (!seeds.isEmpty()) initialChildren_.insert(activeId_, seeds);
     if (!Save(error)) {
         initialChildren_.remove(activeId_);
@@ -217,10 +224,11 @@ bool ProjectModule::Save(QString& error) const {
     QJsonArray rows;
     for (const auto& project : projects_) {
         QJsonObject row{{"id", project.id}, {"name", project.name}, {"path", project.path}};
+        if (!project.initialMainModelProfileId.isEmpty()) row.insert("initialMainModelProfileId", project.initialMainModelProfileId);
         QJsonArray children;
         for (const auto& seed : initialChildren_.value(project.id)) {
             children.append(QJsonObject{{"id", seed.id}, {"name", seed.assignment.name},
-                {"responsibility", seed.assignment.responsibility},
+                {"responsibility", seed.assignment.responsibility}, {"modelProfileId", seed.assignment.modelProfileId},
                 {"directories", QJsonArray::fromStringList(seed.assignment.directories)}});
         }
         if (!children.isEmpty()) row.insert("initialChildren", children);

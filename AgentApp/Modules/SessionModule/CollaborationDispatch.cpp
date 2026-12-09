@@ -1,4 +1,5 @@
 #include "SessionModule.h"
+#include "ModelServiceError.h"
 #include "AgentStateFile.h"
 
 #include <QCoreApplication>
@@ -13,6 +14,24 @@
 namespace {
 QString hashPrompt(const QString& text) {
     return QString::fromLatin1(QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+// A terminal native Responses error or the relay's typed HTTP 400 body is evidence
+// of an exhausted output budget. Other failures can mention the parameter by name.
+QString outputLimitDiagnostic(const QString& error) {
+    const QString native = QStringLiteral("Incomplete response returned, reason: max_output_tokens");
+    if (error == native || error == QStringLiteral("stream disconnected before completion: ") + native)
+        return QStringLiteral("模型达到本次回复的输出上限。");
+    const auto begin = error.indexOf('{');
+    if (begin < 0 || (begin && !error.startsWith("unexpected status 400 ") && !error.startsWith("HTTP 400:"))) return {};
+    const auto bytes = error.mid(begin).toUtf8();
+    QJsonParseError parsed;
+    auto document = QJsonDocument::fromJson(bytes, &parsed);
+    if (parsed.error == QJsonParseError::GarbageAtEnd && bytes.sliced(parsed.offset).startsWith(", url:"))
+        document = QJsonDocument::fromJson(bytes.first(parsed.offset));
+    const auto failure = document.object()["error"].toObject();
+    if (failure["code"] != "max_output_tokens") return {};
+    return failure["message"].toString(QStringLiteral("模型达到本次回复的输出上限。"));
 }
 QList<qint64> ticketNumbers(const QString& name, bool multiple) {
     QStringList flags;
@@ -119,12 +138,16 @@ void SessionModule::ReadContinuation() {
 
 void SessionModule::ReadContinuation(qint64 number) {
     auto job = dispatches_.find(number);
-    if (job != dispatches_.end() && job->work.kind == "execute") {
+    if (job != dispatches_.end() && (job->work.kind == "execute" || !job->outputLimitRecoveryTurn.isEmpty() ||
+                                      modelPaymentRequired(job->work.detail))) {
         const auto session = sessions_.value(job->owner);
         for (const auto& r : collaboration_->Requests(session.projectId, session.id)) {
-            if (r.number != number || r.revision != job->work.revision || r.responderId != session.id ||
-                sessions_.value(r.requesterId).projectId != session.projectId ||
-                (r.status != "accepted" && r.status != "returned")) continue;
+            const bool review = job->work.kind == "review";
+            if (r.number != number || r.revision != job->work.revision ||
+                (review ? r.requesterId : r.responderId) != session.id ||
+                sessions_.value(review ? r.responderId : r.requesterId).projectId != session.projectId ||
+                (review ? r.status != "delivered" || r.deliveryVersion != job->deliveryVersion :
+                          r.status != "accepted" && r.status != "returned")) continue;
             const auto missing = QStringLiteral("no rollout found for thread id ");
             if (job->work.phase == "blocked" && job->work.turnId.isEmpty() && job->resumedFrom.isEmpty() &&
                 provisionalThreads_.contains(session.id) && !lastDispatchTurn_.contains(session.id) &&
@@ -171,7 +194,7 @@ void SessionModule::ReadContinuation(qint64 number) {
 bool SessionModule::CanContinue(const Dispatch& job) const {
     const auto& work = job.work;
     const auto owner = sessions_.value(job.owner);
-    if (work.phase != "blocked" || work.kind != "execute" ||
+    if (work.phase != "blocked" || (work.kind != "execute" && job.outputLimitRecoveryTurn.isEmpty() && !modelPaymentRequired(work.detail)) ||
         owner.threadId.isEmpty() || !dispatchStorageError_.isEmpty() || HasPendingModelWork(owner)) return false;
     if (work.turnId.isEmpty()) return job.awaitingAdmission && job.userStoppedTurn.isEmpty();
     if (job.userStoppedTurn == work.turnId || job.continuedTurns.contains(work.turnId)) return false;
@@ -217,7 +240,7 @@ AgentCollaborationWork SessionModule::RecoverableDispatch(const QString& owner) 
     if (!state->opened || state->chat.lastTurnId.isEmpty()) return {};
     const auto source = CollaborationTurn(owner, state->chat.lastTurnId);
     const auto job = dispatches_.constFind(source.number);
-    if (!source.number || source.kind != "execute" || job == dispatches_.cend() || job->owner != owner ||
+    if (!source.number || job == dispatches_.cend() || job->owner != owner || job->work.kind != source.kind ||
         job->work.revision != source.revision || job->work.turnId != source.turnId || !CanContinue(*job)) return {};
     return job->work;
 }
@@ -275,7 +298,7 @@ bool SessionModule::ContinueDispatch(const QString& actor, const AgentCollaborat
 bool SessionModule::MatchesContinuation(const Dispatch& job) const {
     const auto grant = continuations_.constFind(job.work.number);
     return grant != continuations_.cend() && grant->revision == job.work.revision && grant->owner == job.owner &&
-           grant->thread == sessions_.value(job.owner).threadId && job.work.kind == "execute" &&
+           grant->thread == sessions_.value(job.owner).threadId &&
            !job.continuedTurns.contains(job.work.turnId);
 }
 
@@ -380,6 +403,7 @@ bool SessionModule::LoadDispatches(QString& error) {
         job.awaitingAdmission = row["awaitingAdmission"].toBool() && job.work.phase == "blocked" && job.work.turnId.isEmpty();
         job.guardianApplied = row["guardianApplied"].toBool();
         job.guardianRecoveryUsed = row["guardianRecoveryUsed"].toBool();
+        job.outputLimitRecoveryTurn = row["outputLimitRecoveryTurn"].toString();
         job.resumedFrom = row["resumedFrom"].toString();
         for (const auto source : row["continuedTurns"].toArray()) job.continuedTurns.append(source.toString());
         if (!job.resumedFrom.isEmpty() && job.resumedFrom != "queued" && !job.continuedTurns.contains(job.resumedFrom))
@@ -415,6 +439,7 @@ bool SessionModule::SaveDispatches() {
             {"deliveryVersion",job.deliveryVersion},{"readyMs",job.readyMs},{"receiptOnly",job.receiptOnly},
             {"resumedThroughDependency",job.resumedThroughDependency},
             {"guardianApplied",job.guardianApplied},{"guardianRecoveryUsed",job.guardianRecoveryUsed},{"resumedFrom",job.resumedFrom},
+            {"outputLimitRecoveryTurn",job.outputLimitRecoveryTurn},
             {"continuedTurns",QJsonArray::fromStringList(job.continuedTurns)},{"userStoppedTurn",job.userStoppedTurn},
             {"closingTurn", job.closingTurn},{"awaitingAdmission",job.awaitingAdmission}});
     }
@@ -475,6 +500,8 @@ void SessionModule::Block(Dispatch& job, const QString& reason) {
 }
 
 QString SessionModule::ActiveDispatchDetail(const Dispatch& job) {
+    if (!job.resumedFrom.isEmpty() && job.resumedFrom == job.outputLimitRecoveryTurn)
+        return QStringLiteral("输出截断后接续 · %1").arg(job.title);
     if (!job.resumedFrom.isEmpty() || job.guardianRecoveryUsed) return QStringLiteral("接续 · %1").arg(job.title);
     if (job.receiptOnly) return QStringLiteral("核对回执 · %1").arg(job.title);
     return job.title;
@@ -594,7 +621,6 @@ void SessionModule::PumpDispatch() {
             job.readyMs = dependencies.readyMs;
             job.work.phase = "queued";
             job.work.detail = QStringLiteral("依赖工单已结束，继续原单");
-            job.receiptOnly = false;
         }
         changed.insert(job.owner);
     }
@@ -760,35 +786,69 @@ void SessionModule::FinishDispatch(Dispatch& job, const QString& status, const Q
         Block(job, QStringLiteral("无法确认原回合已结束，已保留现场，未重复执行。"));
         return;
     }
-    const bool closedWithApp = status == "interrupted" && !turn.isEmpty() && job.closingTurn == turn &&
+    const bool closedWithApp = status == "interrupted" && job.outputLimitRecoveryTurn.isEmpty() &&
+                               !turn.isEmpty() && job.closingTurn == turn &&
                                job.userStoppedTurn != turn && !job.continuedTurns.contains(turn);
     job.closingTurn.clear();
     const bool requested = (status == "completed" || status == "interrupted" || status == "failed") &&
                            MatchesContinuation(job) && !turn.isEmpty() && turn == continuations_.value(job.work.number).turn;
-    if (job.work.kind == "execute" && (closedWithApp || requested || (status == "completed" && turn != job.userStoppedTurn))) {
+    const auto cap = status == "failed" && !turn.isEmpty() && turn != job.userStoppedTurn
+                   ? outputLimitDiagnostic(error) : QString{};
+    bool resumeAfterLimit = false;
+    if (!cap.isEmpty() && !requested) {
+        const auto owner = sessions_.value(job.owner);
+        const auto orders = collaboration_->Requests(owner.projectId, owner.id);
+        const auto order = std::find_if(orders.cbegin(), orders.cend(), [&](const auto& r){ return r.number == job.work.number; });
+        if (order == orders.cend()) {
+            Block(job, QStringLiteral("无法核对原工单回执，已停止自动接续。"));
+            return;
+        }
+        // A committed delivery / signature / return wins even if the final model
+        // message failed. PumpDispatch will consume the new revision once.
+        const bool review = job.work.kind == "review";
+        if (order->revision != job.work.revision) return;
+        if (review ? order->status != "delivered" || order->deliveryVersion != job.deliveryVersion :
+                     order->status != "accepted" && order->status != "returned") {
+            Block(job, QStringLiteral("工单状态与当前回合不匹配，已停止自动接续。"));
+            return;
+        }
+        if (!job.outputLimitRecoveryTurn.isEmpty()) {
+            Block(job, QStringLiteral("%1 本修订已自动接续一次，可手动继续原单。").arg(cap));
+            return;
+        }
+        resumeAfterLimit = true;
+        job.outputLimitRecoveryTurn = turn;
+    }
+    if (job.work.kind == "execute" && (closedWithApp || requested || resumeAfterLimit || (status == "completed" && turn != job.userStoppedTurn))) {
         const auto owner = sessions_.value(job.owner);
         const auto dependencies = dependenciesSince(collaboration_->Requests(owner.projectId, owner.id),
                                                    job.work.number, job.work.revision, job.resumedThroughDependency);
         if (dependencies.latest) {
             if (requested) continuations_.remove(job.work.number);
+            job.receiptOnly = resumeAfterLimit;
+            if (resumeAfterLimit) {
+                job.resumedFrom = turn;
+                job.continuedTurns.append(turn);
+            }
             job.work.turnId.clear();
             job.work.phase = "waiting";
             job.work.detail = QStringLiteral("等待依赖工单");
             return;
         }
     }
-    if (closedWithApp || requested) {
+    if (closedWithApp || requested || resumeAfterLimit) {
         job.resumedFrom = job.work.turnId;
         job.continuedTurns.append(job.work.turnId);
         continuations_.remove(job.work.number);
         job.receiptOnly = true;
         job.work.phase = "queued";
         job.work.turnId.clear();
-        job.work.detail = QStringLiteral("已核对原回合终态，接续未完成工作");
+        job.work.detail = resumeAfterLimit ? QStringLiteral("输出截断，依据已有回执自动接续一次") :
+                                             QStringLiteral("已核对原回合终态，接续未完成工作");
     } else if (!job.work.turnId.isEmpty() && job.work.turnId == job.userStoppedTurn) {
         Block(job, QStringLiteral("用户已停止 · %1").arg(job.title));
-    } else if ((status == "interrupted" || status == "failed") && IsGuardianDispatch(job) &&
-        !job.guardianApplied && !job.guardianRecoveryUsed && !recoveringAskTurn_.isEmpty() &&
+    } else if ((status == "interrupted" || status == "failed") && !modelPaymentRequired(error) && IsGuardianDispatch(job) &&
+        job.outputLimitRecoveryTurn.isEmpty() && !job.guardianApplied && !job.guardianRecoveryUsed && !recoveringAskTurn_.isEmpty() &&
         job.work.turnId == recoveringAskTurn_) {
         recoveringAskTurn_.clear();
         job.guardianRecoveryUsed = true;

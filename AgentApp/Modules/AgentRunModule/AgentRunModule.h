@@ -5,6 +5,7 @@
 #include <QHash>
 
 class IProjectModule;
+class IToolRunModule;
 
 class AgentRunModule final : public IAgentRunModule, public AgentHistoryStore {
 private:
@@ -18,6 +19,7 @@ private:
     bool Finish(const QString& id, const QString& status, const QString& result, QString& error,
                 const QJsonObject& receipt) override;
     QList<AgentRunRecord> Records(const QString& sessionId) const override;
+    QList<AgentTraceEvent> Timeline(const AgentTraceRef& actor, qint64 through) const override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
 
@@ -25,6 +27,7 @@ private:
     void RecordHistory(const AgentRunRecord&, const AgentTaskRecord&);
     bool Store(AgentRunRecord record, QString& error);
     IProjectModule* projects_ = nullptr;
+    IToolRunModule* tools_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
     QString directory_;
     QHash<QString, AgentRunRecord> records_;

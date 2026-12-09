@@ -129,7 +129,7 @@ class RecoveredReadFixture:
         text = {"type": "string"}
         functions.append({"type": "function", "name": "ticket_read_file", "parameters": {"type": "object",
             "properties": {"path": text, "start_line": {**positive, "maximum": 8*1024*1024},
-                           "line_count": {**positive, "maximum": 200}}, "required": ["path"], "additionalProperties": False}})
+                           "line_count": positive}, "required": ["path"], "additionalProperties": False}})
         functions.append({"type": "function", "name": "collaboration_request", "parameters": {"type": "object",
             "properties": {"action": {**text, "enum": ["create", "deliver", "return", "sign", "reopen", "withdraw", "ack"]},
                            "number": positive, "revision": positive, "delivery_version": positive, "peer": text,
@@ -339,7 +339,7 @@ def exercise(script, root, backend):
     partial_data = ("\n".join(partial_lines) + "\n").encode()
     fixture_path(fixture.workspace / partial_path).write_bytes(partial_data)
     morning.extend(fixture.record("partial", "morning", "ticket_read_file", {
-        "path": partial_path, "start_line": 1, "line_count": 2}, {
+        "path": partial_path, "start_line": 1, "line_count": 500}, {
         "ok": True, "path": partial_path, "version": digest(partial_data), "next_line": 3,
         "lines": [{"number": 1, "text": partial_lines[0], "truncated": False},
                   {"number": 2, "text": partial_lines[1][:600] + "…", "truncated": True}]}))
@@ -349,6 +349,15 @@ def exercise(script, root, backend):
         assert all(line in str(sent["input"]) for line in fixture.lines[:240])
 
     turn = "recovered"
+    fixture.job["outputLimitRecoveryTurn"] = "morning"
+    prior = [fixture.actor, fixture.thread, "morning"]
+    source = digest(json.dumps(prior, separators=(",",":")).encode())
+    save(root / "agent-history" / (source + ".json"), {
+        **dict(zip(("session","thread","turn"), prior)),
+        "events":[{"kind":"state","item":"running","ticket":1},
+                  {"kind":"progress","text":"Confirmed the ledger declarations. Check the tail."},
+                  {"kind":"answer","text":"UNFINISHED-DELIVERY"},
+                  {"kind":"progress","actor":"sibling","text":"OTHER-ACTOR"}]})
     fixture.dispatch(turn, resumed_from="morning")
     items = [{"type": "compaction", "encrypted_content": "old tool history"}, *fixture.opening(turn)]
     with relay_process(script, root, backend) as endpoint:
@@ -381,6 +390,9 @@ def exercise(script, root, backend):
             sent, selected = probe(label, choose)
             state = work_state(sent)
             assert state["resumed_from"] == "morning"
+            assert state["output_limit_recovery"]["public_progress"] == ["Confirmed the ledger declarations. Check the tail."]
+            assert all(marker not in str(sent) for marker in ("UNFINISHED-DELIVERY","OTHER-ACTOR"))
+            assert "truncated tool arguments" in sent["instructions"]
             seen, = (source for source in state["reads"] if source["path"] == fixture.path)
             assert seen["path"] == fixture.path and seen["version"] == fixture.version
             assert seen["observed_ranges"] == [[1, 240]]

@@ -12,6 +12,10 @@ import time
 import urllib.parse
 from TicketSandboxFixture import filesystem_path
 
+output_limit_fixture = os.getenv("AGENT_OUTPUT_LIMIT_CASE")
+if output_limit_fixture:
+    from CheckOutputLimitRecovery import exercise_turn
+
 root = Path(os.environ["AGENT_PROTOCOL_DIR"])
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
@@ -434,7 +438,10 @@ for line in sys.stdin:
     req = json.loads(line)
     if "id" not in req: continue
     if "method" not in req:
-        if req["id"] == "fixture-human-approval":
+        if output_limit_fixture and str(req["id"]).startswith(("done-", "ready-")):
+            assert req["error"]["code"] == -32601
+            mark(req["id"])
+        elif req["id"] == "fixture-human-approval":
             assert req["result"]["decision"] == "decline"
             mark("human-declined")
         continue
@@ -464,7 +471,7 @@ for line in sys.stdin:
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
         result = {"thread":{"id":thread,"turns":[]},"cwd":p["cwd"],"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
-        if os.getenv("AGENT_TRACE_PROTOCOL"):
+        if os.getenv("AGENT_TRACE_PROTOCOL") or output_limit_fixture:
             snapshot = root / (thread + ".json")
             if snapshot.is_file():
                 result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
@@ -479,6 +486,9 @@ for line in sys.stdin:
             k:p[k] for k in ("cwd","approvalPolicy","approvalsReviewer","sandboxPolicy")}}})
     elif method == "turn/start":
         thread = p["threadId"]
+        if output_limit_fixture:
+            threading.Thread(target=exercise_turn, args=(root, thread, p, send, tool_result, wait), daemon=True).start()
+            continue
         context = p["additionalContext"]["gamesprout_session"]
         settings = p.get("collaborationMode", {}).get("settings", {})
         terminal_rules = settings.get("developer_instructions", "")

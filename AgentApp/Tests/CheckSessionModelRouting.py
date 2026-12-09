@@ -147,13 +147,14 @@ def exercise(agent, driver, host, root, servers):
     for label, server in zip(("a", "b"), servers):
         key_var = "AGENT_FIXTURE_SESSION_KEY_" + label.upper()
         env[key_var] = uuid.uuid4().hex
+        server.input_tokens = 71 if label == "a" else 200000
         server.expected_authorization = ["Bearer " + env[key_var]]
         server.prefix, server.receipts, server.reply_text = "/" + label + "/v1", [], "answer from " + label.upper()
         server.response_output = lambda body, current=server: model_output(current, body)
         profiles.append({"id": "service-" + label, "name": "Service " + label, "model": SHARED_MODEL,
                          "baseUrl": f"http://127.0.0.1:{server.server_port}{server.prefix}",
-                         "apiKeyEnv": key_var, "contextWindow": 8192 if label == "a" else 16384})
-    save(profile / "model-services.json", {"version": 1, "defaultId": "service-a", "profiles": profiles})
+                         "contextWindow": 98304 if label == "a" else 1048576})
+    save(profile / "model-services.json", {"version": 2, "defaultId": "service-a", "profiles": profiles})
     ports = [s.server_port for s in servers]
     assert not {8081, 8082}.intersection(ports)
     (root / "sitecustomize.py").write_text(f'''import sys
@@ -181,12 +182,18 @@ if Path(sys.argv[0]).name == "budget_guard.py":
         child = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
                                env={**env, "AGENT_SESSION_ROUTE_PHASE": phase}, capture_output=True, timeout=48)
         log = child.stdout + child.stderr
-        assert all(env[p["apiKeyEnv"]].encode() not in log for p in profiles), "Fixture credential leaked in desktop log"
+        assert all(env["AGENT_FIXTURE_SESSION_KEY_" + key].encode() not in log for key in ("A", "B")), "Fixture credential leaked in desktop log"
         (root / (phase + ".log")).write_bytes(log)
         exits[phase] = child.returncode
         save(root / "phase-exits.json", exits)
         save(root / "receipts.json", {s.prefix: s.receipts for s in servers})
         assert child.returncode == 0 and b"Verified session routing transcript" in log, (phase, child.returncode, root)
+
+        if phase == "first":
+            states = json.loads((profile / "budget/sessions.json").read_bytes())["agents"]
+            windows = {row["modelProfileId"]: row["usage"] for row in states.values() if row.get("usage")}
+            assert windows["service-a"]["effectiveWindow"] == 98304
+            assert windows["service-b"]["effectiveWindow"] == 1048576 and windows["service-b"]["input"] == 200000
 
     assert (root / "guard-audited").exists() and not (root / "blocked-upstream").exists(), root
     rows = [json.loads(line) for line in (root / "native.jsonl").read_bytes().splitlines()]
@@ -197,25 +204,27 @@ if Path(sys.argv[0]).name == "budget_guard.py":
     assert main != component and [r["thread"] for r in turns] == [main, component, main, component, component], turns
     started = [r for r in rows if r["method"] == "thread/start"]
     assert [(r["phase"], r["thread"], r["window"]) for r in started] == [
-        ("first", main, 8192), ("first", component, 16384)], started
+        ("first", main, 98304), ("first", component, 1048576)], started
     assert all(r["model"] == SHARED_MODEL for r in started)
     resumed = next(i for i, r in enumerate(rows) if r["phase"] == "resume" and r["method"] == "thread/resume" and r["thread"] == component)
-    assert rows[resumed]["model"] == SHARED_MODEL and rows[resumed]["window"] == 16384, rows[resumed]
+    assert rows[resumed]["model"] == SHARED_MODEL and rows[resumed]["window"] == 1048576, rows[resumed]
     assert resumed < rows.index(turns[3])
     switched = [r for r in rows[rows.index(turns[3]) + 1:rows.index(turns[4])] if r.get("thread") == component]
     assert [r["method"] for r in switched] == ["thread/unsubscribe", "thread/resume"], switched
-    assert switched[-1]["model"] == SHARED_MODEL and switched[-1]["window"] == 8192, switched
+    assert switched[-1]["model"] == SHARED_MODEL and switched[-1]["window"] == 98304, switched
     calls = [row for row in rows if row["method"] == "tools/call"]
     assert [(r["thread"], r["prompt"]) for r in calls] == [(main, "main-first"), (main, "main-again")], calls
     agents = json.loads((profile / "budget/sessions.json").read_bytes())["agents"]
     assert [(agents[r["actor"]]["thread"], agents[r["actor"]]["target"]) for r in started] == [(main, 0), (component, 0)]
     for server, prompts in zip(servers, (("main-first", "main-first", "main-again", "main-again", "child-default"),
                                          ("child-first", "child-resumed"))):
-        assert len(server.receipts) == len(prompts), (server.prefix, [r["path"] for r in server.receipts])
-        for receipt, prompt in zip(server.receipts, prompts):
-            assert receipt["path"] == server.prefix + "/responses" and receipt["model"] == SHARED_MODEL, receipt
-            assert receipt["auth_matches"] and receipt["authorization_count"] == 1, receipt
-            assert {"role": "user", "content": prompt} in receipt["input"], receipt
+        assert len(server.receipts) == 2 * len(prompts), (server.prefix, [r["path"] for r in server.receipts])
+        for i, prompt in enumerate(prompts):
+            counted, response = server.receipts[2*i:2*i+2]
+            assert counted["path"] == server.prefix + "/responses/input_tokens" and response["path"] == server.prefix + "/responses"
+            for receipt in (counted, response):
+                assert receipt["model"] == SHARED_MODEL and receipt["auth_matches"] and receipt["authorization_count"] == 1
+                assert {"role": "user", "content": prompt} in receipt["input"], receipt
     replies = [item for receipt in servers[0].receipts if receipt["path"] == servers[0].prefix + "/responses"
                for item in receipt["input"] if item.get("type") == "function_call_output"]
     assert [(r["call_id"], json.loads(r["output"])["self"]) for r in replies] == [

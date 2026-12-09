@@ -105,7 +105,7 @@ void ProjectUI::CreateProject() {
     }
     auto* setup = dynamic_cast<IProjectSetup*>(projects_);
     if (!setup) return;
-    setupDialog_ = new ProjectSetupDialog(*setup, panel_->window());
+    setupDialog_ = new ProjectSetupDialog(*setup, models_, panel_->window());
     setupDialog_->setAttribute(Qt::WA_DeleteOnClose);
     setupDialog_->open();
 }

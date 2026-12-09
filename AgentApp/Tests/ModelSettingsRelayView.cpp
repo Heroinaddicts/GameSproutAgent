@@ -26,11 +26,16 @@ class ModelSettingsRelayView final : public AgentApp::IAgentView {
         if (waitingForUsage_.isValid()) {
             // The relay client completes before Qt consumes the checked/usage events from the relay process.
             const auto snapshot = budgets_->Snapshot("optional-session", AgentContextRole::ComponentLead);
-            if (snapshot.lastOutputTokens == 0 && waitingForUsage_.elapsed() < 5000) return;
-            const bool ok = snapshot.targetTokens == 131072 && snapshot.effectiveTokens == 131072 &&
-                snapshot.reserveTokens == 4096 && snapshot.requests == 1 && !snapshot.lastRejected &&
-                snapshot.lastInputTokens == 613 && snapshot.lastOutputTokens == 17;
-            if (!ok) std::fputs("Desktop budget snapshot did not receive upstream usage for the 128K turn\n", stderr);
+            const bool failed = qEnvironmentVariableIsSet("AGENT_TEST_FAILED_USAGE");
+            const bool received = failed ? snapshot.requests == 2 : snapshot.lastOutputTokens >= 0;
+            if (!received && waitingForUsage_.elapsed() < 5000) return;
+            const bool ok = snapshot.targetTokens == 0 && snapshot.effectiveTokens == 131072 &&
+                snapshot.reserveTokens == 4096 && !snapshot.lastRejected &&
+                (failed ? snapshot.requests == 2 && snapshot.lastOutputTokens < 0 && snapshot.lastInputTokens > 0 &&
+                          snapshot.preflightCountLabel == QStringLiteral("本地保守估算") &&
+                          snapshot.previousReportedInput == 613 && snapshot.previousReportedOutput == 17
+                        : snapshot.requests == 1 && snapshot.lastInputTokens == 613 && snapshot.lastOutputTokens == 17);
+            if (!ok) std::fputs("Desktop budget snapshot confused preflight counts with upstream usage\n", stderr);
             waitingForUsage_.invalidate();
             QCoreApplication::exit(ok ? 0 : 1);
             return;
@@ -77,8 +82,7 @@ class ModelSettingsRelayView final : public AgentApp::IAgentView {
             facts["session_id"] = id;
             const QJsonArray members{QJsonObject{{"id", id}, {"name", "Count fixture"}}};
             bound = budgets_->SetProjectSessions({{project, members}}, error) &&
-                budgets_->Bind(id, AgentContextRole::ComponentLead, "settings-thread", error, {}, project, facts, profile.id) &&
-                budgets_->SetTarget(id, 131072, error, AgentContextRole::ComponentLead);
+                budgets_->Bind(id, AgentContextRole::ComponentLead, "settings-thread", error, {}, project, facts, profile.id);
         } else {
             bound = bind("settings-reader", "settings-thread");
         }

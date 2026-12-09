@@ -157,7 +157,7 @@ class LiveProjectReadView final : public IAgentView {
                     if (top.column() > 1 || bottom.column() < 1) return;
                     const auto status = top.siblingAtColumn(1).data().toString();
                     if (top.siblingAtColumn(0).data(Qt::UserRole).toString() == editor_ &&
-                        status.contains(QStringLiteral("读取 package.json"))) treeShowedRead_ = true;
+                        status.contains(QStringLiteral("读取文件 · package.json"))) treeShowedRead_ = true;
                 });
                 break;
             }

@@ -1,11 +1,20 @@
 #pragma once
 
+#include "ModelServiceError.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 
 inline QString sessionErrorText(const QString& error) {
     if (error.isEmpty()) return error;
+    if (modelPaymentRequired(error)) {
+        const auto diagnostic = error.section(QStringLiteral(", url:"), 0, 0);
+        const auto reason = diagnostic.contains(QStringLiteral("Insufficient Balance"), Qt::CaseInsensitive) ||
+                            diagnostic.contains(QStringLiteral("余额不足"))
+            ? QStringLiteral("模型服务账户余额不足（HTTP 402）。")
+            : QStringLiteral("模型服务要求处理账户账单（HTTP 402）。");
+        return reason + QStringLiteral("请检查服务账户，或切换到其他可用的模型配置后继续。");
+    }
 
     // Codex can wrap the response in a turn error and append transport diagnostics.
     static const QRegularExpression prefixPattern(QStringLiteral(

@@ -53,7 +53,10 @@ private:
     void ReloadModelProfiles();
     void ShowModelProfile(const QString& id);
     bool CanChangeModel(const AgentConversation& state) const;
-    bool RefreshTicketNumbers();
+    void RefreshDeliveries();
+    void OpenReport(const ConversationDelivery& delivery, const QString& path);
+    IChangeSetModule* changes_ = nullptr;
+    QList<ConversationDelivery> deliveries_;
     void RefreshOutgoing(const AgentConversation& state);
     void UpdateDispatchNotice(const QString& draft);
     void ResumeOutgoing();

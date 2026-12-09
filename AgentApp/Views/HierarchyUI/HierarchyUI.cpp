@@ -1,8 +1,10 @@
 #include "HierarchyUI.h"
+#include "SessionErrorText.h"
 #include "IProjectModule.h"
 #include "IProjectRemoval.h"
 #include "IDispatchWorkspace.h"
 #include "ISessionModule.h"
+#include "ModelProfileChoice.h"
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
 #include "AgentPresentation.h"
@@ -615,7 +617,7 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
         else if (working) ++active;
         child->setText(1, working && !run.activity.isEmpty() ? run.activity : state);
         child->setToolTip(0, (task.spec.goal + "\n" + state).toHtmlEscaped());
-        child->setToolTip(1, (state + "\n" + run.activity).toHtmlEscaped());
+        child->setToolTip(1, (state + "\n" + (run.status=="failed" ? sessionErrorText(run.activity) : run.activity)).toHtmlEscaped());
     }
     while (main->childCount() > tasks.size()) delete main->takeChild(main->childCount() - 1);
     if ((active || waitingChildren) && item->data(1, Qt::UserRole).toString().isEmpty()) {
@@ -627,7 +629,7 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
     // For a main-only turn preserve the actual read / command operation from the session row.
     if (pinnedTurn_.sessionId == id) {
         for (const auto& node : history_->Agents(ref)) if (node.taskId.isEmpty()) {
-            main->setToolTip(0, node.activity.toHtmlEscaped());
+            main->setToolTip(0, (node.status=="failed" ? sessionErrorText(node.activity) : node.activity).toHtmlEscaped());
             main->setToolTip(1, main->toolTip(0));
         }
         return;
@@ -647,7 +649,7 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
         main->setText(1, activity);
     } else if (blocked && (!blocked->userStopped || !queued)) {
         activity = QStringLiteral("%1 #%2").arg(CollaborationPresentation::workLabel(*blocked)).arg(blocked->number);
-        detail = blocked->detail;
+        detail = sessionErrorText(blocked->detail);
         main->setText(1, activity);
     }
     if (chat.busy && tool.isEmpty() && !recent.isEmpty()) {
@@ -667,7 +669,7 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
     }
     if ((!wait.isEmpty() || !work.isEmpty() || !recent.isEmpty() || !fullCommand.isEmpty()) && !activity.isEmpty()) {
         item->setText(1, activity);
-        QStringList tooltip{activity, scheduled, detail, chat.error, fullCommand};
+        QStringList tooltip{activity, scheduled, detail, sessionErrorText(chat.error), fullCommand};
         tooltip.removeAll(QString{});
         tooltip.removeDuplicates();
         item->setToolTip(1, "<qt>" + tooltip.join('\n').toHtmlEscaped().replace('\n', "<br>") + "</qt>");
@@ -766,6 +768,8 @@ void HierarchyUI::EditAssignment(const QString& sessionId) {
         if (selected.parentSessionId.isEmpty()) return;
     }
     assignmentId_ = sessionId;
+    ModelProfileChoice::populate(assignment_.assignmentModel, dynamic_cast<IModelSettings*>(projects_));
+    ModelProfileChoice::select(assignment_.assignmentModel, selected.modelProfileId);
     assignment_.assignmentError->hide();
     assignment_.assignmentProject->setText(QDir::toNativeSeparators(projectPath_));
     assignment_.sessionNameEdit->setText(selected.name);
@@ -825,9 +829,10 @@ void HierarchyUI::SaveAssignment(bool addAnother) {
     for (int row = 0; row < assignment_.sessionDirectoryList->count(); ++row)
         directories.append(assignment_.sessionDirectoryList->item(row)->text());
     QString error;
+    const auto modelId = assignment_.assignmentModel->currentData().toString();
     const bool saved = assignmentId_.isEmpty()
-        ? sessions_->CreateChildSessionWithDirectories(displayedProject_, name, duty, directories, error)
-        : sessions_->ConfigureChildSessionWithDirectories(assignmentId_, name, duty, directories, error);
+        ? sessions_->CreateChildSessionWithDirectories(displayedProject_, name, duty, directories, error, modelId)
+        : sessions_->ConfigureChildSessionWithDirectories(assignmentId_, name, duty, directories, error, modelId);
     if (!saved) {
         assignment_.assignmentError->setText(error);
         assignment_.assignmentError->show();

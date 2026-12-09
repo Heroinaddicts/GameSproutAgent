@@ -2,7 +2,9 @@
 #include "ISessionModule.h"
 #include "SessionTreeDriver.h"
 #include <QApplication>
+#include <QComboBox>
 #include <QDialog>
+#include <QDockWidget>
 #include <QDir>
 #include <QFile>
 #include <QFileSystemModel>
@@ -40,6 +42,8 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         for (auto* w : QApplication::topLevelWidgets())
             if ((window_ = qobject_cast<QMainWindow*>(w))) {
                 window_->setAttribute(Qt::WA_DontShowOnScreen);
+                window_->resize(1500, 900);
+                window_->resizeDocks({control<QDockWidget>(window_, "HierarchyUI")}, {340}, Qt::Horizontal);
                 break;
             }
     }
@@ -96,6 +100,10 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         const auto ss = sessions_->Sessions(project.id);
         require(ss.size() == 3 && ss[0].parentSessionId.isEmpty() && sessions_->ActiveSessionId(project.id) == ss[0].id,
                 "main session missing or wrong selection");
+        require(ss[0].modelProfileId == "long" && ss[1].modelProfileId == "compact" && ss[2].modelProfileId.isEmpty(),
+                "Project setup lost independent model selections");
+        require(control<QLabel>(window_, "modelWindow")->text() == "1M" && !window_->findChild<QComboBox*>("contextBudget"),
+                "Main session must show its model window read-only before first use");
         auto* tree = control<QTreeWidget>(window_, "sessionTree");
         auto* main = SessionTreeDriver::row(tree, ss[0].id);
         require(tree->currentItem() == main && main->parent()->text(0) == project.name &&
@@ -150,7 +158,11 @@ class ProjectSetupView final : public AgentApp::IAgentView {
             open("Engine");
             control<QLineEdit>(dialog_, "setupName")->setText("Engine Studio");
             require(!dialog_->findChild<QRadioButton*>("setupParallel"), "project contains a global setting");
+            auto* mainModel = control<QComboBox>(dialog_, "mainModelProfile");
+            mainModel->setCurrentIndex(mainModel->findData("long"));
             runtime_ = add("Runtime", QStringLiteral("维护运行时"));
+            auto* childModel = control<QComboBox>(runtime_, "childModelProfile");
+            childModel->setCurrentIndex(childModel->findData("compact"));
             auto* disposable = add("Unused", "Unused");
             control<QPushButton>(disposable, "removeSetupChild")->click();
             editor_ = add("Editor", QStringLiteral("开发编辑器"));

@@ -4,13 +4,15 @@
 #include <QTimer>
 #include "IProjectModule.h"
 #include "IProjectExecutionModule.h"
-#include "IModelSettings.h"
+#include "ModelProfileChoice.h"
 #include "ProjectToolPresentation.h"
 #include "CommandPresentation.h"
 #include "AgentPresentation.h"
 #include "SessionDirectoryPresentation.h"
 #include "SessionErrorText.h"
 #include "CollaborationPresentation.h"
+#include "DeliveryReportDialog.h"
+#include "IChangeSetModule.h"
 
 #include <QAction>
 #include <QDateTime>
@@ -18,6 +20,7 @@
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QMenu>
+#include <QMessageBox>
 #include <QSignalBlocker>
 #include <QStandardItemModel>
 #include <QStyle>
@@ -31,11 +34,6 @@ QString failureSummary(const QString& message) {
     return message;
 }
 
-void disableModelChoice(QComboBox* box, int index, const QString& reason) {
-    auto* item = static_cast<QStandardItemModel*>(box->model())->item(index);
-    item->setEnabled(false);
-    item->setToolTip(reason);
-}
 }
 
 bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
@@ -78,19 +76,8 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         }
     });
     ui_.budgetLabel->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Preferred);
-    ui_.contextBudget->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Fixed);
+    ui_.modelWindow->setSizePolicy(QSizePolicy::Maximum,QSizePolicy::Preferred);
     ui_.budgetLayout->setStretch(2,1);
-    ui_.contextBudget->addItem(QStringLiteral("服务默认"), 0);
-    for (const int k : {8,16,32,64,128}) ui_.contextBudget->addItem(QStringLiteral("%1K").arg(k),k*1024);
-    ui_.contextBudget->setToolTip(QStringLiteral("档位从下一次模型请求生效，包括工具结果回传"));
-    QObject::connect(ui_.contextBudget, &QComboBox::currentIndexChanged, panel_, [this] {
-        QString error;
-        if (!displayedSession_.isEmpty() &&
-            !budgets_->SetTarget(displayedSession_, ui_.contextBudget->currentData().toInt(), error, displayedRole_)) {
-            RefreshBudget();
-            ui_.contextUsage->setText(error);
-        }
-    });
     ui_.viewCommandButton->hide();
     ui_.continueTicketButton->hide();
     ui_.dispatchNotice->hide();
@@ -103,6 +90,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     tracePage_->chooseRound = [tree](const auto& ref){ if(tree) tree->SelectRound(ref); };
     tracePage_->replay = [this](const auto& ref,qint64 cut){ if(detail_) detail_->Replay(ref,cut); };
     collaboration_ = api->GetAgentModule<ICollaborationModule>("CollaborationModule");
+    changes_ = api->GetAgentModule<IChangeSetModule>("ChangeSetModule");
     if (collaboration_) {
         board_=new TicketBoard(*projects_,*sessions_,*collaboration_);
         stack_->addWidget(board_);
@@ -111,6 +99,9 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         auto* records=api->GetAgentView<IDispatchRecordUI>("CollaborationUI");
         ui_.messageHistory->openTicket=[this,records](qint64 number, const QString& turn){
             if (records) records->OpenRecord(displayedSession_,number,turn);
+        };
+        ui_.messageHistory->openReport=[this](const ConversationDelivery& delivery,const QString& path){
+            OpenReport(delivery,path);
         };
         tracePage_->openTicket=[this,orders,tree](qint64 n){
             const auto actor=inspecting_;
@@ -128,7 +119,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         };
         collaborationSub_=collaboration_->Subscribe([this](const QString& project,qint64){
             if (project==projects_->ActiveProjectId()) {
-                RefreshTicketNumbers();
+                RefreshDeliveries();
                 RefreshConversation(sessions_->Conversation(displayedSession_));
             }
             if (stack_->currentWidget()==board_) board_->Refresh();
@@ -259,7 +250,8 @@ void SessionUI::RefreshSelection() {
         chosenTicket_ = 0;
         outgoing_.clear();
         lastGoal_.clear();
-        RefreshTicketNumbers();
+        deliveries_.clear();
+        RefreshDeliveries();
         RefreshCommandStatus(sessions_->Conversation(active).lastTurnId);
         RefreshActiveTools();
         ui_.messageInput->setPlainText(drafts_.value(active));
@@ -295,49 +287,13 @@ void SessionUI::RefreshSelection() {
 }
 
 void SessionUI::ReloadModelProfiles() {
-    auto* box = ui_.sessionModelProfile;
-    const QSignalBlocker blocker(box);
-    box->hidePopup();
-    box->clear();
-    AgentModelProfile resolved;
-    QString error;
-    const bool available = models_ && models_->ResolveModelProfile({}, resolved, error);
-    box->addItem(available ? QStringLiteral("跟随应用默认 · %1 · %2").arg(resolved.name, resolved.model)
-                           : QStringLiteral("跟随应用默认（不可用）"), QString{});
-    if (!available)
-        box->setItemData(0, QStringLiteral("请在设置中修复应用默认模型，或选择可用的会话模型。"), Qt::ToolTipRole);
-    if (!models_) return;
-
-    const auto settings = models_->ModelSettings();
-    const auto title = [](const AgentModelProfile& p) { return QStringLiteral("%1 · %2").arg(p.name, p.model); };
-    QHash<QString, int> titleCounts;
-    for (const auto& profile : settings.profiles) ++titleCounts[title(profile)];
-    for (const auto& profile : settings.profiles) {
-        auto label = title(profile);
-        if (titleCounts.value(label) > 1) label += QStringLiteral(" · ") + profile.id;
-        const bool valid = models_->ResolveModelProfile(profile.id, resolved, error);
-        if (!valid) label.prepend(QStringLiteral("不可用 · "));
-        box->addItem(label, profile.id);
-        if (!valid) disableModelChoice(box, box->count() - 1, QStringLiteral("请在模型服务设置中检查此配置。"));
-    }
+    ModelProfileChoice::populate(ui_.sessionModelProfile, models_);
 }
 
 void SessionUI::ShowModelProfile(const QString& id) {
     auto* box = ui_.sessionModelProfile;
-    const QSignalBlocker blocker(box);
-    // Keep a deleted selection visible only in the session that still references it.
-    constexpr int missingProfileRole = Qt::UserRole + 1;
-    const int last = box->count() - 1;
-    if (last >= 0 && box->itemData(last, missingProfileRole).toBool() && box->itemData(last).toString() != id)
-        box->removeItem(last);
-    int index = box->findData(id);
-    if (index < 0) {
-        box->addItem(QStringLiteral("配置已移除 · %1（不可用）").arg(id), id);
-        index = box->count() - 1;
-        box->setItemData(index, true, missingProfileRole);
-        disableModelChoice(box, index, QStringLiteral("此配置已移除，请重新选择会话模型。"));
-    }
-    box->setCurrentIndex(index);
+    ModelProfileChoice::select(box, id);
+    const int index = box->currentIndex();
     const auto issue = box->itemData(index, Qt::ToolTipRole).toString();
     ui_.sessionModelHint->setText(issue.isEmpty() ? QStringLiteral("下一轮生效") : QStringLiteral("请重新选择"));
     const auto tip = issue.isEmpty() ? box->itemText(index) : issue;
@@ -358,36 +314,88 @@ bool SessionUI::CanChangeModel(const AgentConversation& state) const {
 
 void SessionUI::RefreshBudget() {
     const bool selected = !displayedSession_.isEmpty();
-    ui_.contextBudget->setEnabled(selected);
+    ui_.budgetLabel->setVisible(selected);
+    ui_.modelWindow->setVisible(selected);
     ui_.contextUsage->setVisible(selected);
-    const auto s = budgets_->Snapshot(displayedSession_, displayedRole_);
-    const QSignalBlocker blocker(ui_.contextBudget);
+    if (!selected) return;
+    const auto profileId = ui_.sessionModelProfile->currentData().toString();
     AgentModelProfile profile;
-    QString modelError;
-    const int limit = selected && models_ && models_->ResolveModelProfile(ui_.sessionModelProfile->currentData().toString(),profile,modelError)
-                      ? profile.EffectiveContextWindow() : 0;
-    for (int k : {256,512,1024}) {
-        const int tokens = k*1024, index = ui_.contextBudget->findData(tokens);
-        if (index < 0 && limit >= tokens)
-            ui_.contextBudget->addItem(k==1024 ? QStringLiteral("1M") : QStringLiteral("%1K").arg(k),tokens);
-        if (index >= 0 && limit < tokens) ui_.contextBudget->removeItem(index);
+    QString error;
+    if (!models_ || !models_->ResolveModelProfile(profileId, profile, error)) {
+        ui_.modelWindow->setText(QStringLiteral("模型不可用"));
+        ui_.contextUsage->setText(error);
+        ui_.contextUsage->setToolTip({});
+        return;
     }
-    ui_.contextBudget->setCurrentIndex(ui_.contextBudget->findData(s.targetTokens));
-    QString text = s.targetTokens ? QStringLiteral("有效 %1 · 输出预留 %2").arg(s.effectiveTokens).arg(s.reserveTokens)
-                                  : QStringLiteral("使用模型服务窗口");
-    if (s.requests || s.lastOutputTokens)
-        text += QStringLiteral(" · 最近输入 %1 / 输出 %2").arg(s.lastInputTokens).arg(s.lastOutputTokens);
-    ui_.contextUsage->setText(text + (s.lastDecision.isEmpty() ? QString() : QStringLiteral(" · ") + s.lastDecision));
+    const auto s = budgets_->Snapshot(displayedSession_, displayedRole_, &profileId);
+    const int tokens = s.effectiveTokens;
+    const auto windowText = [](int n) {
+        if (n == 1048576) return QStringLiteral("1M");
+        if (n % 1024 == 0) return QStringLiteral("%1K").arg(n/1024);
+        return QStringLiteral("%1 tokens").arg(n);
+    };
+    ui_.modelWindow->setText(tokens ? windowText(tokens) : QStringLiteral("等待服务确认"));
+    ui_.modelWindow->setToolTip(QStringLiteral("跟随模型配置 · %1").arg(profile.name));
+    QString text = tokens ? QStringLiteral("%1 tokens · 输出预留 %2").arg(tokens).arg(s.reserveTokens) : QString{};
+    if (s.usesFallbackCapacity) text += QStringLiteral(" · 服务未声明窗口，使用默认预算");
+    if (!tokens && profile.EffectiveContextWindow() > 0)
+        text = QStringLiteral("模型配置 %1 tokens").arg(profile.EffectiveContextWindow());
+    if (s.requests) text += QStringLiteral(" · ") + AgentPresentation::budgetUsage(s);
+    if (s.lastRejected && !s.lastDecision.isEmpty()) text += QStringLiteral(" · ") + s.lastDecision;
+    ui_.contextUsage->setText(text);
+    ui_.contextUsage->setToolTip(s.lastDecision);
 }
 
-bool SessionUI::RefreshTicketNumbers() {
-    QSet<qint64> numbers;
-    if (collaboration_ && !displayedSession_.isEmpty())
-        for (const auto& order : collaboration_->Requests(projects_->ActiveProjectId(),displayedSession_))
-            numbers.insert(order.number);
-    if (numbers==ticketNumbers_) return false;
-    ticketNumbers_=std::move(numbers);
-    return true;
+void SessionUI::RefreshDeliveries() {
+    const auto previous=std::move(deliveries_);
+    deliveries_.clear();
+    ticketNumbers_.clear();
+    const auto project=projects_->ActiveProjectId();
+    if (!collaboration_ || displayedSession_.isEmpty()) return;
+    for (const auto& order : collaboration_->Requests(project,displayedSession_)) {
+        ticketNumbers_.insert(order.number);
+        if (order.requesterId!=displayedSession_ || order.origin.turnId.isEmpty() || order.origin.threadId.isEmpty()) continue;
+        ConversationDelivery result{order.number,order.deliveryVersion,order.origin.threadId,order.origin.turnId,order.title,order.status};
+        const auto submitted=std::find_if(order.history.crbegin(),order.history.crend(),[](const auto& e){return e.action=="deliver";});
+        if (submitted!=order.history.crend()) {
+            result.snapshot=submitted->snapshotId;
+            result.paths=submitted->paths;
+            if (result.paths.isEmpty()) result.inlineNote=submitted->note;
+            const auto cached=std::find_if(previous.cbegin(),previous.cend(),[&](const auto& old){
+                return old.number==result.number && old.version==result.version && old.snapshot==result.snapshot;
+            });
+            if (cached!=previous.cend()) result.summary=cached->summary;
+            else {
+                QList<ChangeSetFile> files;
+                const bool hasReport=std::any_of(result.paths.cbegin(),result.paths.cend(),[](const QString& path){
+                    return path.endsWith(".md",Qt::CaseInsensitive) || path.endsWith(".markdown",Qt::CaseInsensitive);
+                });
+                QString error;
+                if (changes_ && hasReport) files=changes_->Files(project,result.snapshot,error);
+                result.summary=SummarizeDelivery(submitted->note,files);
+            }
+        }
+        deliveries_.append(std::move(result));
+    }
+    std::sort(deliveries_.begin(),deliveries_.end(),[](const auto& a,const auto& b){ return a.number<b.number; });
+}
+
+void SessionUI::OpenReport(const ConversationDelivery& delivery,const QString& path) {
+    const auto title=QStringLiteral("工单 #%1 · 交付 R%2").arg(delivery.number).arg(delivery.version);
+    if (path.isEmpty()) {
+        if (!delivery.inlineNote.isEmpty()) ShowDeliveryNote(panel_,title,delivery.inlineNote);
+        return;
+    }
+    const auto project=projects_->ActiveProjectId();
+    QString error;
+    const auto files=changes_ ? changes_->Files(project,delivery.snapshot,error) : QList<ChangeSetFile>{};
+    for (const auto& file : files) {
+        if (file.path!=path) continue;
+        ShowDeliveryReport(panel_,title,file);
+        return;
+    }
+    QMessageBox::warning(panel_,QStringLiteral("无法打开交付附件"),
+                         error.isEmpty() ? QStringLiteral("该版本的快照中找不到此附件。") : error);
 }
 
 void SessionUI::RefreshOutgoing(const AgentConversation& state) {
@@ -511,7 +519,7 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
             break;
         }
     }
-    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_,blockedTicket);
+    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_,blockedTicket,deliveries_);
     QString status = sessionErrorText(state.error);
     recoverable_ = selected && dispatchRecovery_ ? dispatchRecovery_->RecoverableDispatch(displayedSession_)
                                                   : AgentCollaborationWork{};
@@ -523,9 +531,11 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
                                                         : QStringLiteral("请在左侧新建或选择会话。");
     } else if (recoverable_.number) {
         ui_.continueTicketButton->setText(QStringLiteral("继续原单 #%1").arg(recoverable_.number));
-        if (status.isEmpty() || recoverable_.turnId.isEmpty()) status = sessionErrorText(recoverable_.detail);
+        if (!recoverable_.detail.isEmpty()) status = sessionErrorText(recoverable_.detail);
         ui_.sessionStatus->setToolTip(QStringLiteral("<qt>%1</qt>").arg(status.toHtmlEscaped()));
-        status = QStringLiteral("工单 #%1 上次未交付。%2").arg(recoverable_.number).arg(failureSummary(status));
+        status = (recoverable_.kind == "review" ? QStringLiteral("工单 #%1 已交付，等待验收。%2") :
+                                                 QStringLiteral("工单 #%1 上次未交付。%2"))
+                     .arg(recoverable_.number).arg(failureSummary(status));
     } else if (status.isEmpty()) {
         int delegated = 0;
         const auto tasks = tasks_->Records(displayedSession_);

@@ -1,6 +1,7 @@
 #pragma once
 #include "IAgentHistory.h"
 #include "ISessionModule.h"
+#include "DeliverySummary.h"
 #include <QHash>
 #include <QPointer>
 #include <QSet>
@@ -8,14 +9,25 @@
 #include <QTextTable>
 #include <functional>
 
+struct ConversationDelivery {
+    qint64 number = 0;
+    int version = 0;
+    QString thread, turn, title, status, snapshot;
+    QStringList paths;
+    DeliverySummary summary;
+    QString inlineNote;
+    bool operator==(const ConversationDelivery&) const = default;
+};
+
 class ConversationTranscript final : public QTextBrowser {
 public:
     explicit ConversationTranscript(QWidget* parent=nullptr);
     void Display(const QString& session, const QString& thread, const AgentConversation& chat,
                  const QList<SessionDispatchReceipt>& receipts, const QSet<qint64>& ticketNumbers, const IAgentHistory& history,
-                 qint64 blockedTicket = 0);
+                 qint64 blockedTicket = 0, const QList<ConversationDelivery>& deliveries = {});
     void InvalidateThinking(const AgentTraceRef& actor);
     std::function<void(qint64,QString)> openTicket;
+    std::function<void(const ConversationDelivery&, const QString&)> openReport;
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -36,6 +48,8 @@ private:
         QList<Update> updates;
         bool openByDefault=false;
         qint64 blockedTicket=0;
+        QList<ConversationDelivery> deliveries;
+        qint64 reviewTicket=0;
         bool operator==(const Row&) const = default;
     };
     struct Card {
@@ -46,6 +60,7 @@ private:
     };
     static QList<Update> PublicUpdates(const QList<AgentTraceEvent>& events);
     void WriteThinking(QTextCursor& cursor, qsizetype index);
+    void WriteResults(QTextCursor& cursor, qsizetype index);
     void LinkTicketMentions(int start, int end, qsizetype row);
     void SetMargins();
     void FitCard(const Card& card);
@@ -58,6 +73,7 @@ private:
     QList<int> rowStarts_;
     QList<Card> cards_;
     QHash<QString,QList<Update>> thinking_;
+    QHash<QString,qint64> reviewTickets_;
     QHash<QString,bool> thinkingOpen_;
     QSet<QString> toggledFolds_;
 };

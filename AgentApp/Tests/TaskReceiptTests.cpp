@@ -17,6 +17,20 @@ void checkReceipts() {
     ProjectToolRecord read;
     read.call = {"session", "child", "turn", "read-call", "root", "read_file", {{"path", "proof.txt"}}};
     read.status = "completed";
+    const auto label=[](const QString& tool, const QJsonObject& args) {
+        return ProjectToolPresentation::action(tool,AgentToolTarget(args));
+    };
+    check(label("ticket_find_files",{{"path","src"},{"pattern","*.go"}})==QStringLiteral("查找文件 · src 中的「*.go」") &&
+          label("ticket_search_text",{{"path","src"},{"query","Flush"}}).contains(QStringLiteral("src 中的「Flush」")),
+          "Discovery label omitted its query or scope");
+    check(label("ticket_read_file",{{"path","src/file.go"},{"start_line",81}})==QStringLiteral("读取文件 · src/file.go（从第 81 行起）") &&
+          label("ticket_list_directory",{{"path","."}})==QStringLiteral("扫描目录 · 工单根目录"),
+          "File and directory labels lost the requested location");
+    check(label("ticket_build",{{"system","go"},{"cwd","tests"}})==QStringLiteral("编译 Go 包 · tests") &&
+          label("run_isolated_command",{{"command","go version"},{"cwd","src"}})==QStringLiteral("运行隔离命令 · go · src"),
+          "Build and shell operations lack a concrete target");
+    check(!AgentToolTarget({{"path","src/file.go"},{"new_text","private body"}}).contains("new_text"),
+          "File replacement content was copied into a display label");
     read.summary = "proof.txt:1: B3-SXHDDW3JLLNX\n";
     auto foreign = read;
     foreign.call.threadId = "other-child";

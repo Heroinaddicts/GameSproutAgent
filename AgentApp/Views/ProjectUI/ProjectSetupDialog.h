@@ -4,6 +4,8 @@
 #include <QDialog>
 
 class ChildSetupCard;
+class QComboBox;
+class IModelSettings;
 class QLabel;
 class QLineEdit;
 class QScrollArea;
@@ -11,13 +13,15 @@ class QVBoxLayout;
 
 class ProjectSetupDialog final : public QDialog {
 public:
-    ProjectSetupDialog(IProjectSetup& projects, QWidget* parent);
+    ProjectSetupDialog(IProjectSetup& projects, const IModelSettings* models, QWidget* parent);
 private:
     void AddChild();
     void ChooseDirectories(ChildSetupCard* child);
     void Save();
 
     IProjectSetup& projects_;
+    const IModelSettings* models_;
+    QComboBox* mainModel_;
     QLineEdit *root_, *name_;
     QLabel *mainScope_, *error_;
     QScrollArea* scroll_;

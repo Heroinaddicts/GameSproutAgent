@@ -94,7 +94,7 @@ def mock_service(root, origin=ORIGIN):
 
 
 @contextmanager
-def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=131072):
+def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=131072, assigned=None):
     spec = importlib.util.spec_from_file_location("deepseek_fixture_guard", guard)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -145,6 +145,9 @@ def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=13107
         relay.policy = state.root / "budget.json"
         relay.projects = state.root / "projects.json"
         facts = {**agent_facts("component", "fixture"), "agent_role": "component_lead", "session_id": "component"}
+        if assigned:
+            facts.update(isolated_work_order=True, isolated_executor=assigned == "execute")
+            relay.ticket_context = lambda *args: ({"ticket":{"number":6,"revision":2,"kind":assigned}}, {})
         relay.policy.write_bytes(encode({"version": 2, "agents": {"component": {"thread": "small", "project": "fixture",
                                         "target": target, "role": "component_lead", "pinnedContext": facts}},
                                         "projectSessions": {"fixture": [{"id": "component"}]}}))
@@ -189,12 +192,36 @@ def check_core(guard, root):
     assert window == [extra,{"role":"user","content":mixed["content"][:1]},new,new_order], window
     assert projection.ticket_input([old,extra,new_order,new],2) == [extra,new_order,new]
     resumed = {"ticket":{"kind":"execute"},"resumed_from":"previous","previous_read_evidence":{"files":[{"path":"module.go"}]}}
+    for kind in ("execute", "review"):
+        fresh = {"ticket":{"kind":kind}}
+        assert projection.output_allowance(1048576,None,True,fresh) == 16384, kind
+        assert projection.output_allowance(1048576,2048,True,fresh) == 2048
     assert projection.output_allowance(131072,None,True,resumed) == 16384
     assert projection.output_allowance(131072,None,True,{k:v for k,v in resumed.items() if k!="previous_read_evidence"}) == 16384
     assert projection.output_allowance(131072,2048,True,resumed) == 2048
     assert projection.output_allowance(131072,None,False,resumed) == 4096
     assert projection.output_allowance(8192,None,True,resumed) == 2048
     assert projection.output_allowance(131072,None,True,{}) == 4096
+    for kind in ("execute", "review"):
+        with harness(guard, root / ("first-ticket-" + kind), target=0, window=1048576, assigned=kind) as h:
+            def long_reply(req):
+                budget = req["max_output_tokens"]
+                used = min(5200, budget)
+                return {"status":"completed" if used == 5200 else "incomplete",
+                        "incomplete_details":None if used == 5200 else {"reason":"max_output_tokens"},
+                        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Report ready."}]}],
+                        "usage":{"input_tokens":93452,"output_tokens":used}}
+            h.response_body = long_reply
+            status, response = h.request({"model":MODEL,"input":[{"role":"user","content":"Summarize the review."}],
+                                          "tools":[{"type":"namespace","name":"mcp__gamesprout_project",
+                                                    "tools":[{"type":"function","name":"collaboration_request"}]}]})
+            assert status == 200 and response["status"] == "completed", (kind, status, response)
+            sent, = [r["body"] for r in h.records if r["path"].endswith("/responses")]
+            checked, = [e for e in h.events if e.get("kind") == "checked"]
+            assert checked["effective"] == 1048576 and checked["reserve"] == sent["max_output_tokens"] == 16384
+            receipt, = (h.root / "provider-usage.jsonl").read_bytes().splitlines()
+            usage = json.loads(receipt)
+            assert (usage["ticket"], usage["output"]) == (6, 5200)
     for chosen in (131072,1048576):
         with harness(guard, root / f"million-window-{chosen}", target=chosen, window=1048576) as h:
             status, body = h.request({"model":MODEL,"input":"Short fixture message."})

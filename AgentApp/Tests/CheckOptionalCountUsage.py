@@ -1,5 +1,6 @@
 """Verify the desktop's public budget snapshot and persisted usage after estimated admission."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,7 +25,8 @@ def saved_usage(profile, actual):
     states = json.loads((profile / "budget/sessions.json").read_bytes())["agents"]
     binding = states["optional-session"]
     usage = binding["usage"]
-    assert binding["target"] == 131072 and usage["requests"] == 1 and not usage["rejected"], usage
+    assert binding["target"] == 0 and usage["effectiveWindow"] == 131072, usage
+    assert usage["requests"] == 1 and not usage["rejected"], usage
     assert usage["countMode"] == "actual" and usage["countedMode"] == "estimate", usage
     assert usage["counted"] > 0 and usage["counted"] != actual["input_tokens"], usage
     assert (usage["input"], usage["output"]) == (actual["input_tokens"], actual["output_tokens"]), usage
@@ -38,7 +40,13 @@ def main(agent, driver, scratch):
     actual = {"input_tokens": 613, "output_tokens": 17}
     reply = {"id": "settings-response", "status": "completed", "output": [], "usage": actual}
     missing = {"error": {"type": "not_found_error", "message": "Unknown endpoint: /v1/responses/input_tokens"}}
-    with upstream(root, "remote", 404, missing, response_body=reply) as server:
+    def respond(body):
+        if {"role": "user", "content": "Fail without usage."} in body["input"]:
+            return {"id": "settings-response", "status": "failed", "output": [],
+                    "error": {"message": "Fixture failure without usage"}}
+        return reply
+
+    with upstream(root, "remote", 404, missing, response_body=respond) as server:
         profile, command, env = desktop_fixture(agent, driver, root, [server.server_port])
         settings = {"version": 2, "defaultId": "selected", "profiles": [
             {"id": "selected", "name": "Optional count fixture", "baseUrl": server.url,
@@ -48,7 +56,18 @@ def main(agent, driver, scratch):
         assert [(r["path"], r["status"]) for r in server.records] == [
             ("/v1/responses/input_tokens", 404), ("/v1/responses", 200)], root
         assert server.records[-1]["body"]["max_output_tokens"] == 4096
-    saved_usage(profile, actual)
+        saved_usage(profile, actual)
+
+        failed = root / "failed"
+        failed.mkdir()
+        profile, command, env = desktop_fixture(agent, driver, failed, [server.server_port])
+        (profile / "model-services.json").write_text(json.dumps(settings), encoding="utf-8")
+        env["AGENT_TEST_MODEL_RELAY_DRIVER"] = str(Path(__file__).resolve())
+        env["AGENT_TEST_FAILED_USAGE"] = "1"
+        desktop_turn(failed, command, env)
+        usage = json.loads((profile / "budget/sessions.json").read_bytes())["agents"]["optional-session"]["usage"]
+        assert usage["requests"] == 2 and usage["countMode"] == "estimate" and usage["estimateSource"] == "local", usage
+        assert "output" not in usage and usage["previousReported"] == {"input": 613, "output": 17}, usage
 
 
 def fine_prompt():
@@ -104,7 +123,11 @@ if Path(sys.argv[0]).name == "budget_guard.py":
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--request"]:
+    if sys.argv[1:2] == ["--request"] and os.environ.get("AGENT_TEST_FAILED_USAGE"):
+        assert request(*sys.argv[2:])["status"] == "completed"
+        failed = request(*sys.argv[2:], prompt="Fail without usage.")
+        assert failed["status"] == "failed" and "usage" not in failed, failed
+    elif sys.argv[1:2] == ["--request"]:
         if not Path("fine-transport-ready").is_file():
             raise RuntimeError("The private relay did not install the loopback transport")
         request(*sys.argv[2:], prompt=fine_prompt())

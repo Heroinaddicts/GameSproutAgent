@@ -1,6 +1,7 @@
 #include "AgentRunModule.h"
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
+#include "IToolRunModule.h"
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
@@ -30,12 +31,35 @@ AgentRunRecord newRun(const AgentTaskRecord& task) {
 }
 
 bool AgentRunModule::Initialize(AgentApp::AgentModuleApi* api) {
+    tools_=api->GetAgentModule<IToolRunModule>("ToolRunModule");
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, tasks_, AgentTaskModule)) return false;
     // The task ledger must be loaded before reconciling an interrupted dispatch.
     return GSRegLaunchedCallback(tasks_, [this](AgentApp::AgentModuleApi*) { return Load(); });
 }
 
 bool AgentRunModule::Launch(AgentApp::AgentModuleApi*) { return true; }
+
+QList<AgentTraceEvent> AgentRunModule::Timeline(const AgentTraceRef& actor, qint64 through) const {
+    auto events=AgentHistoryStore::Timeline(actor,through);
+    if (!tools_) return events;
+    QHash<QString,qsizetype> starts;
+    for (qsizetype i=0; i<events.size(); ++i) {
+        if (events[i].kind=="tool-start" && events[i].toolTarget.isEmpty())
+            starts.insert(events[i].itemId,i);
+    }
+    if (starts.isEmpty()) return events;
+    const auto run=records_.value("run-"+actor.taskId);
+    const auto thread=actor.taskId.isEmpty() ? actor.parentThreadId : run.threadId;
+    const auto turn=actor.taskId.isEmpty() ? actor.parentTurnId : run.turnId;
+    for (const auto& record : tools_->Records(actor.sessionId)) {
+        const auto& call=record.call;
+        if (call.threadId!=thread || call.turnId!=turn) continue;
+        const auto it=starts.constFind(call.callId);
+        if (it!=starts.cend() && events[*it].text==call.name)
+            events[*it].toolTarget=AgentToolTarget(call.arguments);
+    }
+    return events;
+}
 
 bool AgentRunModule::Load() {
     const QDir dir(QDir(projects_->DataDirectory()).filePath("agent-runs"));
@@ -212,5 +236,6 @@ void AgentRunModule::Release(AgentApp::AgentModuleApi*) noexcept {
     listeners_.clear();
     records_.clear();
     tasks_ = nullptr;
+    tools_ = nullptr;
     projects_ = nullptr;
 }

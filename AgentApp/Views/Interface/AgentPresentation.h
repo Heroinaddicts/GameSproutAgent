@@ -1,9 +1,24 @@
 #pragma once
 
 #include "IAgentRunModule.h"
+#include "IContextBudgetModule.h"
 #include "ISessionModule.h"
 
 namespace AgentPresentation {
+
+inline QString budgetUsage(const ContextBudgetSnapshot& budget) {
+    if (!budget.requests) return {};
+    if (budget.lastOutputTokens >= 0)
+        return QStringLiteral("服务回报用量：输入 %1 / 输出 %2 tokens").arg(budget.lastInputTokens).arg(budget.lastOutputTokens);
+    QString text;
+    if (!budget.preflightCountLabel.isEmpty())
+        text = QStringLiteral("%1输入 %2 tokens · ").arg(budget.preflightCountLabel).arg(budget.lastInputTokens);
+    text += QStringLiteral("本次未收到服务用量");
+    if (budget.previousReportedInput >= 0 && budget.previousReportedOutput >= 0)
+        text += QStringLiteral(" · 上次服务回报：输入 %1 / 输出 %2 tokens")
+                    .arg(budget.previousReportedInput).arg(budget.previousReportedOutput);
+    return text;
+}
 
 inline bool active(const QString& status) {
     return status == "queued" || status == "starting" || status == "running" || status == "waiting_approval" || status == "stopping";

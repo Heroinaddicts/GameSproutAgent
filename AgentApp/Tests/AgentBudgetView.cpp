@@ -1,4 +1,5 @@
 #include "IContextBudgetModule.h"
+#include "AgentPresentation.h"
 #include "IProjectModule.h"
 #include <QApplication>
 #include <QFile>
@@ -23,17 +24,33 @@ class AgentBudgetView final : public AgentApp::IAgentView {
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
         done_ = true;
-        const auto legacy = budgets_->Snapshot("old-main", AgentContextRole::ProjectLead);
-        require(legacy.targetTokens == 131072 && legacy.requests == 7 && legacy.lastInputTokens == 532,
-                "Legacy main-agent override or usage was lost");
-        require(budgets_->Snapshot("old-child", AgentContextRole::Reader).targetTokens == 65536,
-                "An existing execution-agent override was replaced");
-        require(budgets_->Snapshot("new-main", AgentContextRole::ProjectLead).targetTokens == 65536 &&
-                budgets_->Snapshot("component", AgentContextRole::ComponentLead).targetTokens == 32768 &&
+        const auto estimated = budgets_->Snapshot("estimated");
+        const auto reported = budgets_->Snapshot("reported");
+        const auto uncounted = budgets_->Snapshot("uncounted");
+        const auto estimateText = AgentPresentation::budgetUsage(estimated);
+        require(estimated.lastInputTokens == 1234 && estimated.lastOutputTokens < 0 &&
+                estimateText.contains(QStringLiteral("本地保守估算输入 1234")) && !estimateText.contains(QStringLiteral("输出 0")),
+                "Admission estimate with no response usage displayed a known output");
+        require(reported.lastInputTokens == 250 && reported.lastOutputTokens == 0 &&
+                AgentPresentation::budgetUsage(reported).contains(QStringLiteral("服务回报用量：输入 250 / 输出 0")),
+                "Lost the zero output actually reported by the service");
+        require(uncounted.lastInputTokens < 0 && uncounted.lastOutputTokens < 0 &&
+                AgentPresentation::budgetUsage(uncounted) == QStringLiteral("本次未收到服务用量"),
+                "Legacy unmeasured request displayed known token counts");
+        const auto serviceEstimate = AgentPresentation::budgetUsage(budgets_->Snapshot("service-estimate"));
+        require(serviceEstimate.contains(QStringLiteral("同服务估算输入 251")) &&
+                serviceEstimate.contains(QStringLiteral("上次服务回报：输入 250 / 输出 0")),
+                "Restored estimate lost its source or the previous reported usage");
+        require(AgentPresentation::budgetUsage(budgets_->Snapshot("exact")).contains(QStringLiteral("提交前精确计数输入 252")),
+                "Preflight exact count lost its source");
+        require(budgets_->Snapshot("new-main", AgentContextRole::ProjectLead).targetTokens == 0 &&
+                budgets_->Snapshot("component", AgentContextRole::ComponentLead).targetTokens == 0 &&
                 budgets_->Snapshot("reader", AgentContextRole::Reader).targetTokens == 8192, "Incorrect role defaults");
         const auto reviewer = GuardianContextId("component");
         const bool restored = qEnvironmentVariableIsSet("AGENT_BUDGET_RESTORE");
         QString error;
+        require(budgets_->Bind("new-main", AgentContextRole::ProjectLead, "primary", error), "Cannot bind main session");
+        require(!budgets_->SetTarget("new-main", 32768, error, AgentContextRole::ProjectLead), "Session window override accepted");
         require(!budgets_->Bind("tester", AgentContextRole::Tester, "primary", error),
                 "A child was allowed to use another agent's thread");
         if (!restored) {
@@ -60,9 +77,8 @@ class AgentBudgetView final : public AgentApp::IAgentView {
                 "A replacement thread or its guardian retained another thread's facts");
         require(agents["component"].toObject()["project"] == "fixture-project",
                 "Updating or restoring the reviewer lost its parent's project");
-        require(root["version"].toInt() == 2 && !root.contains("sessions") && agents.contains("old-child"), "Migration missing");
+        require(agents["new-main"].toObject()["target"].toInt(-1) == 0, "Main agent must follow model window");
         require(agents["component"].toObject().contains("reviewerModel") != restored, "Unexpected persisted reviewer permission");
-        require(!agents["old-main"].toObject().contains("reviewerModel"), "A stale review grant was restored");
         require(budgets_->Snapshot("tester").targetTokens == 32768 &&
                 budgets_->Snapshot(reviewer).targetTokens == 16384, "Isolated overrides lost");
         for (auto* item : QApplication::topLevelWidgets())

@@ -15,7 +15,7 @@ QString contents(const QJsonValue& value,const QString& type) {
     }
     return lines.join('\n');
 }
-struct Call {QString name, action; qint64 ticket=0; QString outcome;};
+struct Call {QString name, action; qint64 ticket=0; QString outcome; QJsonObject target;};
 }
 
 QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,const QString& thread,const QString& path) {
@@ -35,7 +35,9 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,
         if (ms<=0) continue;
         auto append=[&](QString kind,QString id,QString text,const Call& call={},QString outcome={}) {
             if (id.isEmpty()) id="rollout-"+QString::number(events.size()+1);
-            events.append({events.size()+1,ms,{},kind,id,text.left(16384),call.ticket,call.action,outcome});
+            auto metadata = kind=="tool-start" ? call.target : QJsonObject{};
+            const auto bounded = BoundedTraceText(kind,text,metadata,call.name);
+            events.append({events.size()+1,ms,{},kind,id,bounded,call.ticket,call.action,outcome,metadata});
         };
         if (row["type"]=="event_msg" && type=="task_started") {
             turn=payload["turn_id"].toString(); events.clear(); calls.clear();
@@ -73,6 +75,7 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,
         } else if (type=="function_call" || type=="custom_tool_call") {
             auto args=QJsonDocument::fromJson(payload["arguments"].toString().toUtf8()).object();
             Call call{payload["name"].toString(),{},0};
+            call.target=AgentToolTarget(args);
             if (call.name=="collaboration_inbox" || call.name=="collaboration_request") {
                 if (call.name=="collaboration_request") call.action=args["action"].toString();
                 if (call.action!="create") call.ticket=args["number"].toInteger();

@@ -51,12 +51,10 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     QJsonObject state;
     QString error;
     if (!AgentApp::StateFile::Load(policy_, state, error, 2)) { qCritical().noquote() << error; return false; }
-    const bool legacy = state.value("version").toInt() == 1 && state.contains("sessions") && !state.contains("agents");
-    if (!state.isEmpty() && !((legacy && state["sessions"].isObject()) ||
-        (state["version"].toInt() == 2 && state["agents"].isObject()))) return false;
-    agents_ = state.value(legacy ? "sessions" : "agents").toObject();
+    if (!state.isEmpty() && (state["version"].toInt() != 2 || !state["agents"].isObject())) return false;
+    agents_ = state.value("agents").toObject();
     projectSessions_ = state.value("projectSessions").toObject();
-    bool dirty = legacy;
+    bool dirty = false;
     for (auto it = agents_.begin(); it != agents_.end(); ++it) {
         auto row = it.value().toObject();
         if (row.contains("reviewerModel")) {
@@ -65,13 +63,6 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
             it.value() = row;
             dirty = true;
         }
-        const auto usage = row.value("usage").toObject();
-        auto& snapshot = measurements_[it.key()];
-        snapshot.requests = usage.value("requests").toInt();
-        snapshot.lastInputTokens = usage.value("input").toInt();
-        snapshot.lastOutputTokens = usage.value("output").toInt();
-        snapshot.lastRejected = usage.value("rejected").toBool();
-        snapshot.lastDecision = usage.value("decision").toString();
     }
     settings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
     ConfigureRelay();
@@ -187,8 +178,8 @@ ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const QString& baseUrl
 }
 
 int ContextBudgetModule::InitialCapacity(const Route& route) {
-    if (route.provider == Provider::Basalt) return 0;
-    return route.provider == Provider::Remote && route.window > 0 ? route.window : 131072;
+    if (route.provider != Provider::Remote) return 0;
+    return route.window > 0 ? route.window : 131072;
 }
 
 const ContextBudgetModule::Route& ContextBudgetModule::BoundRoute(const QJsonObject& row) const {
@@ -312,17 +303,18 @@ bool ContextBudgetModule::SetProjectSessions(const QJsonObject& projects, QStrin
 int ContextBudgetModule::DefaultTarget(AgentContextRole role, const Route& route) {
     if (route.provider == Provider::Remote) return 0;
     switch (role) {
-    case AgentContextRole::ProjectLead: return 65536;
+    case AgentContextRole::ProjectLead:
+    case AgentContextRole::ComponentLead: return 0;
     case AgentContextRole::Reader: return 8192;
     case AgentContextRole::Tester: return 16384;
-    case AgentContextRole::ComponentLead:
     case AgentContextRole::Guardian: return 32768;
     }
     return 32768;
 }
 
 void ContextBudgetModule::ApplyDefaultTarget(QJsonObject& row, AgentContextRole role) const {
-    if (!row.contains("target") || row.value("targetAutomatic").toBool()) {
+    if (role == AgentContextRole::ProjectLead || role == AgentContextRole::ComponentLead ||
+        !row.contains("target") || row.value("targetAutomatic").toBool()) {
         row["target"] = DefaultTarget(role,BoundRoute(row));
         row["targetAutomatic"] = true;
     }
@@ -371,7 +363,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         }
     }
     if (routeError.isEmpty() && !row.contains("modelProfileId") && modelProfileId.isEmpty()) routeError = startupError_;
-    if (!row.contains("role")) row.insert("role", roleName(role));
+    row.insert("role", roleName(role));
     if (routeError.isEmpty()) ApplyDefaultTarget(row,role);
     if (row["thread"] != thread) row.remove("pinnedContext");
     row.insert("thread", thread);
@@ -438,22 +430,69 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
     return true;
 }
 
-ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentContextRole role) const {
+ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentContextRole role, const QString* selectedProfile) const {
     const auto row = agents_.value(id).toObject();
-    ContextBudgetSnapshot s = measurements_.value(id);
-    const auto& route = BoundRoute(row);
-    s.targetTokens = row.value("target").toInt(DefaultTarget(role,route));
-    s.effectiveTokens = std::min(route.capacity, s.targetTokens);
+    const auto usage = row.value("usage").toObject();
+    ContextBudgetSnapshot s;
+    s.requests = usage.value("requests").toInt();
+    s.lastRejected = usage.value("rejected").toBool();
+    s.lastDecision = usage.value("decision").toString();
+    const auto mode = usage.value("countMode").toString();
+    const int input = usage.value("input").toInt(-1);
+    if (mode == "actual" && input >= 0 && usage.value("output").toInt(-1) >= 0) {
+        s.lastInputTokens = input;
+        s.lastOutputTokens = usage.value("output").toInt();
+    } else {
+        if (input >= 0 && (mode == "estimate" || mode == "exact")) {
+            s.lastInputTokens = input;
+            s.preflightCountLabel = mode == "estimate" ? estimateLabel(usage.value("estimateSource").toString())
+                                                      : QStringLiteral("提交前精确计数");
+        }
+        const auto previous = usage.value("previousReported").toObject();
+        s.previousReportedInput = previous.value("input").toInt(-1);
+        s.previousReportedOutput = previous.value("output").toInt(-1);
+    }
+    auto route = BoundRoute(row);
+    if (selectedProfile) {
+        AgentModelProfile profile;
+        QString error;
+        if (!settings_ || !settings_->ResolveModelProfile(*selectedProfile, profile, error)) {
+            route = {};
+            s = {};
+        } else if (selectedProfile->isEmpty()) {
+            route = defaultRoute_;
+            if (row.contains("modelProfileId")) s = {};
+        } else if (row["modelProfileId"].toString() != *selectedProfile || route.config.isEmpty() ||
+                   route.config["base_url"] != profile.baseUrl || route.config["model"] != profile.model ||
+                   route.config["api_key"] != profile.apiKey || route.window != profile.EffectiveContextWindow()) {
+            route = MakeRoute(profile.baseUrl, profile.EffectiveContextWindow());
+            s = {};
+        }
+        if (row["usage"].toObject()["modelRoute"] != row["modelRoute"]) s = {};
+    }
+    const QString storedRole = row.value("role").toString(roleName(role));
+    const bool sessionLead = storedRole == "project_lead" || storedRole == "component_lead";
+    s.targetTokens = sessionLead ? 0 : row.value("target").toInt(DefaultTarget(role,route));
+    s.effectiveTokens = s.targetTokens ? std::min(route.capacity, s.targetTokens) : route.capacity;
     if (route.window > 0) s.effectiveTokens = std::min(s.effectiveTokens, route.window);
     s.reserveTokens = std::min(s.effectiveTokens / 4, 4096);
-    const auto usage = row.value("usage").toObject();
-    if (usage["modelRoute"].toString() == row["modelRoute"].toString()
+    s.usesFallbackCapacity = route.provider == Provider::Remote && route.window == 0 && route.capacity > 0;
+    if (s.requests && usage["modelRoute"].toString() == row["modelRoute"].toString()
         && usage["effectiveWindow"].toInt() == s.effectiveTokens && usage["outputReserve"].toInt() > 0)
         s.reserveTokens = std::min(s.effectiveTokens / 4,usage["outputReserve"].toInt());
     return s;
 }
 
 bool ContextBudgetModule::SetTarget(const QString& id, int tokens, QString& error, AgentContextRole role) {
+    if (role == AgentContextRole::ProjectLead || role == AgentContextRole::ComponentLead) {
+        error = QStringLiteral("主会话和子会话的窗口跟随模型，请在模型服务设置中修改。");
+        return false;
+    }
+    const auto storedRole = agents_.value(id).toObject().value("role");
+    if (!storedRole.isUndefined() && storedRole != roleName(role)) {
+        error = QStringLiteral("Agent 职责与预算配置不一致");
+        return false;
+    }
     const bool delegated = role == AgentContextRole::Reader || role == AgentContextRole::Tester;
     const auto& route = BoundRoute(agents_.value(id).toObject());
     const bool largeWindow = ((tokens == 262144 || tokens == 524288) && route.provider == Provider::Basalt) ||
@@ -503,7 +542,6 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
     }
     const auto id = event.value("agent").toString();
     if (!agents_.contains(id)) return;
-    auto& s = measurements_[id];
     auto row = agents_.value(id).toObject();
     auto usage = row.value("usage").toObject();
     const auto requestId = event.value("requestId").toString();
@@ -527,9 +565,14 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
             auto& route = token.isEmpty() ? defaultRoute_ : routes_[token];
             route.capacity = std::max(0,event.value("capacity").toInt(route.capacity));
         }
-        ++s.requests;
-        s.lastOutputTokens = 0;
-        s.lastRejected = kind == "error" || event.value("rejected").toBool();
+        if (usage.value("modelRoute").toString() != token) {
+            usage.remove("previousReported");
+        } else if (usage.value("countMode") == "actual" && usage.value("input").toInt(-1) >= 0 && usage.value("output").toInt(-1) >= 0) {
+            usage["previousReported"] = QJsonObject{{"input",usage.value("input")}, {"output",usage.value("output")}};
+        }
+        usage.remove("output");
+        usage["requests"] = usage.value("requests").toInt() + 1;
+        usage["rejected"] = kind == "error" || event.value("rejected").toBool();
         usage["checkedDecision"] = event.value("decision").toString();
         usage.remove("checkedDecisionSuperseded");
         usage.insert("id", requestId);
@@ -542,44 +585,44 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
     // Retain the original policy decision separately so retries and repeated usage reports
     // can replace the displayed measurement without accumulating obsolete summaries.
     if (!usage.contains("checkedDecision")) usage["checkedDecision"] = usage.value("decision").toString();
-    s.lastDecision = usage.value("checkedDecisionSuperseded").toBool() ? QString() : usage.value("checkedDecision").toString();
-    s.lastInputTokens = event.value("input").toInt();
+    QString decision = usage.value("checkedDecisionSuperseded").toBool() ? QString() : usage.value("checkedDecision").toString();
+    const int input = event.value("input").toInt(-1);
     QString detail;
     if (kind == "usage") {
-        s.lastOutputTokens = event.value("output").toInt();
+        usage["output"] = event.value("output");
+        usage.remove("previousReported");
         const int counted = usage.value("counted").toInt();
         const auto countedMode = usage.value("countedMode").toString();
-        detail = QStringLiteral("服务实际输入 %1").arg(s.lastInputTokens);
+        detail = QStringLiteral("服务实际输入 %1").arg(input);
         if (countedMode == "estimate")
             detail += QStringLiteral("（提交前%1 %2）").arg(estimateLabel(usage.value("estimateSource").toString())).arg(counted);
-        else if (counted != s.lastInputTokens && (countedMode == "exact" || counted > 0))
+        else if (counted != input && (countedMode == "exact" || counted > 0))
             detail += QStringLiteral("（提交前计数 %1）").arg(counted);
         if (event.value("capped").toBool()) detail += QStringLiteral(" · 已达到输出上限");
         usage["countMode"] = QStringLiteral("actual");
     } else {
-        usage["counted"] = s.lastInputTokens;
+        if (measured && input >= 0) usage["counted"] = input;
+        else usage.remove("counted");
         if (estimateSource.isEmpty()) usage.remove("estimateSource");
         else usage["estimateSource"] = estimateSource;
-        if (measured) {
+        if (measured && input >= 0) {
             usage["countedMode"] = mode;
             usage["countMode"] = mode;
             const auto label = mode == "estimate" ? estimateLabel(estimateSource) : QStringLiteral("精确计数");
-            if (kind == "recounted") detail = QStringLiteral("重计输入%1 %2").arg(label).arg(s.lastInputTokens);
-            else if (!s.lastDecision.contains(label)) detail = QStringLiteral("输入%1 %2").arg(label).arg(s.lastInputTokens);
+            if (kind == "recounted") detail = QStringLiteral("重计输入%1 %2").arg(label).arg(input);
+            else if (!decision.contains(label)) detail = QStringLiteral("输入%1 %2").arg(label).arg(input);
         } else {
             usage.remove("countMode");
             usage.remove("countedMode");
         }
     }
     if (!detail.isEmpty()) {
-        if (!s.lastDecision.isEmpty()) s.lastDecision += QStringLiteral(" · ");
-        s.lastDecision += detail;
+        if (!decision.isEmpty()) decision += QStringLiteral(" · ");
+        decision += detail;
     }
-    usage.insert("requests", s.requests);
-    usage.insert("input", s.lastInputTokens);
-    usage.insert("output", s.lastOutputTokens);
-    usage.insert("rejected", s.lastRejected);
-    usage.insert("decision", s.lastDecision);
+    if ((kind == "usage" || measured) && input >= 0) usage["input"] = input;
+    else usage.remove("input");
+    usage.insert("decision", decision);
     row.insert("usage", usage);
     agents_.insert(id, row);
     QString error;

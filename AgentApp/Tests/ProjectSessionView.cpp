@@ -75,6 +75,8 @@ class ProjectSessionView final : public AgentApp::IAgentView {
         }
         check(combo->currentData().toString() == target && find(session).modelProfileId == target,
               "The model selected in the UI did not reach session " + session);
+        check(widget<QLabel>("modelWindow")->text() == (target == "service-b" ? "1M" : "96K"),
+              "The session window did not follow its selected model");
     }
     void verifyModelSelections() {
         const QString startup = QStringLiteral("");
@@ -83,7 +85,7 @@ class ProjectSessionView final : public AgentApp::IAgentView {
         const QString mainTarget = restore_ ? startup : second;
         const QString childTarget = restore_ ? startup : first;
         selectModel(main_, pass_ == "restore" ? second : startup, mainTarget);
-        selectModel(runtime_, pass_ == "restore" ? first : startup, childTarget);
+        selectModel(runtime_, pass_ == "defaults" ? startup : first, childTarget);
         if (!restore_) {
             QString error;
             check(!sessions_->SetModelProfile(runtime_, "missing-service", error) && !error.isEmpty(),
@@ -156,6 +158,11 @@ class ProjectSessionView final : public AgentApp::IAgentView {
             check(rows.size()==1 && sessions_->ActiveSessionId(project_)==main_ && rows.first().threadId.isEmpty(),
                   "A new project must select one cold coordinator");
             auto* form=SessionTreeDriver::openForm(window_,"createSessionButton");
+            if (!live_) {
+                auto* model = form->findChild<QComboBox*>("assignmentModel");
+                check(model && model->findData("service-a") >= 0, "Missing model picker in add-session dialog");
+                model->setCurrentIndex(model->findData("service-a"));
+            }
             SessionTreeDriver::fill(form,"Runtime",runtimeDuty_,"GameSproutRuntime","addAnotherSessionButton");
             check(form->isVisible() && form->findChild<QLineEdit*>("sessionNameEdit")->text().isEmpty(),"Cannot add the next assignment");
             SessionTreeDriver::fill(form,"GRHI",QStringLiteral("图形硬件抽象"),"GRHI","addAnotherSessionButton");

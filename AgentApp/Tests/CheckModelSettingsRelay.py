@@ -36,10 +36,10 @@ class Backend(BaseHTTPRequestHandler):
         if not authenticated:
             status, response = 401, {"error": "Unexpected fixture authentication"}
         elif self.path == self.server.prefix + "/responses/input_tokens":
-            status, response = 200, {"input_tokens": 71}
+            status, response = 200, {"input_tokens": getattr(self.server, "input_tokens", 71)}
         elif self.path == self.server.prefix + "/responses":
             status, response = 200, {"id": "settings-response", "status": "completed", "output": [],
-                                     "usage": {"input_tokens": 71, "output_tokens": 1}}
+                                     "usage": {"input_tokens": getattr(self.server, "input_tokens", 71), "output_tokens": 1}}
             if response_output := getattr(self.server, "response_output", None):
                 response["output"] = response_output(body)
             elif reply := getattr(self.server, "reply_text", ""):

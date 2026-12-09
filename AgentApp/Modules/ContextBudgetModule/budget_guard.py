@@ -325,6 +325,8 @@ def require_completed_stream(body):
 
 
 MAX_GOVERNED_RESPONSE = 2 * 1024 * 1024
+DEFAULT_OUTPUT_TOKENS = 4096
+DEEPSEEK_TICKET_OUTPUT_TOKENS = 16384
 FILE_DISCOVERY = frozenset({"ticket_find_files", "ticket_list_directory", "ticket_search_text"})
 FILE_QUERIES = FILE_DISCOVERY | {"ticket_read_file"}
 TICKET_QUERIES = FILE_QUERIES | {"ticket_read_draft"}
@@ -390,7 +392,10 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                     raise ToolSelectionError(f"批量取证仅允许文件查询，已注册工具 {name} 须单独调用")
                 args = finished_calls[item["call_id"]]
                 if name == "ticket_read_file":
-                    args = {"start_line":1, "line_count":80, **args}
+                    from ticket_context import effective_read_page
+                    page = effective_read_page(args)
+                    if page:
+                        args = {**args, "start_line":page[0], "line_count":page[1]}
                 query = name, json.dumps(args, sort_keys=True)
                 if query in queries:
                     raise ToolSelectionError("同一批取证包含重复查询")
@@ -1286,10 +1291,9 @@ def local_capacity(url):
 
 
 def output_allowance(window, requested, deepseek, work):
-    # Reserve belongs to the authenticated assignment. A changing tool result (including
-    # a missing or stale excerpt) must not silently shrink it between provider requests.
-    ceiling = 16384 if (deepseek and window >= 65536 and work.get("resumed_from")
-                         and work.get("ticket",{}).get("kind") == "execute") else 4096
+    # Reasoning and visible output share one allowance, including on the first attempt.
+    assigned = work.get("ticket", {}).get("kind") in ("execute", "review")
+    ceiling = DEEPSEEK_TICKET_OUTPUT_TOKENS if deepseek and assigned and window >= 65536 else DEFAULT_OUTPUT_TOKENS
     allowed = min(ceiling, window // 4)
     return min(requested,allowed) if type(requested) is int and requested > 0 else allowed
 
@@ -1512,6 +1516,9 @@ def pack_file_receipts(items):
         items[index] = {**item, "output":output}
 
 
+STABLE_WORK_FIELDS = ("ticket", "background", "return_reason", "resumed_from", "previous_read_evidence", "output_limit_recovery")
+
+
 def split_work_state(items, frame, context):
     """Keep volatile work data out of the cached prefix without adding a user turn."""
     work = context.get("work_state")
@@ -1522,7 +1529,7 @@ def split_work_state(items, frame, context):
     if not key or not inline_text(output) or not any(
             item.get("type") == "function_call" and item.get("call_id") == key for item in items[:-1]):
         return None
-    stable = {k:v for k,v in work.items() if k in ("ticket","background","return_reason","resumed_from","previous_read_evidence")}
+    stable = {k:v for k,v in work.items() if k in STABLE_WORK_FIELDS}
     changes = {k:v for k,v in work.items() if k not in stable}
     if not changes:
         return None
@@ -1750,8 +1757,8 @@ class Handler(BaseHTTPRequestHandler):
             return "模型服务的诊断包含认证信息，详情已省略"
         return text
 
-    def fail(self, status, message):
-        body = encode({"error":{"message":self.diagnostic(message), "type":"invalid_request_error", "code":"budget_guard"}})
+    def fail(self, status, message, code="budget_guard"):
+        body = encode({"error":{"message":self.diagnostic(message), "type":"invalid_request_error", "code":code}})
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1818,6 +1825,7 @@ class Handler(BaseHTTPRequestHandler):
             target = row["target"]
             if target not in (0,8192,16384,32768,65536,131072,262144,524288,1048576):
                 return self.fail(400, "Agent 目标窗口无效")
+            follows_model = target == 0 and row.get("role") in ("project_lead", "component_lead")
             serial = False
             if project and (routes or isinstance(endpoint.admission, RemoteAdmission)):
                 # ProjectModule writes this file atomically, including mode changes between turns.
@@ -1882,6 +1890,8 @@ class Handler(BaseHTTPRequestHandler):
             self.try_service_estimate = False
             self.service_estimates = {}
             receipt = None
+            # Host-only receipts can complete without probing a local model server.
+            work_window = target or (getattr(endpoint, "context_window", 0) if follows_model else 0)
             if context.get("isolated_work_order") and hasattr(s, "ticket_context"):
                 items = req.get("input", [])
                 boundary = {}
@@ -1897,7 +1907,7 @@ class Handler(BaseHTTPRequestHandler):
                             start = index
                             break
                 current_items = items[start:] if isinstance(items,list) and start is not None else []
-                work_args = (s.policy.parent.parent, {**context,"_recovery_bytes":min(192*1024,target//2) if deepseek and target>=65536 else 0},
+                work_args = (s.policy.parent.parent, {**context,"_recovery_bytes":min(192*1024,work_window//2) if deepseek and work_window>=65536 else 0},
                              thread, turn.get("turn_id"), boundary, current_items)
                 state, folded = s.ticket_context(*work_args)
                 if boundary and not state:
@@ -1942,6 +1952,8 @@ class Handler(BaseHTTPRequestHandler):
                                     self.governed_stage = control["stage"]
                         req["instructions"] = (req.get("instructions") or "") + (
                             "\nDeliver the title and acceptance criteria of work_state.ticket. The original user request is background. "
+                            "In the delivery note, use short '本次结论' and '验证与限制' sections (or their equivalents in the requested language). "
+                            "Give the concrete findings, checks run this revision, and any untested scope. Label historical evidence. "
                             "Sibling assignments have their own owners. Read their directories when needed for an interface or dependency. "
                             "In work_state.reads, observed_ranges records past inspection. exact_excerpts contains verified source text "
                             "at the stated file version; use its exact lines and version for a patch when sufficient.")
@@ -2011,6 +2023,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
             self.runtime_context = context
+            if context.get("work_state", {}).get("output_limit_recovery"):
+                req["instructions"] = (req.get("instructions") or "") + (
+                    "\nThe previous generation reached its output limit. Continue this ticket from its recorded "
+                    "receipts. Public progress notes describe earlier observations or intentions, not verified results. "
+                    "Compare the acceptance criteria with the recorded edits, builds and source evidence. "
+                    "Check only an outstanding criterion. Never reconstruct truncated tool arguments. "
+                    "Submit a concise delivery or review decision through the assigned collaboration tool once ready.")
             if context.get("work_state",{}).get("previous_read_evidence"):
                 req["instructions"] = (req.get("instructions") or "") + (
                     "\nYou are continuing the same work order. previous_read_evidence contains previously read source, verified "
@@ -2043,7 +2062,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.governed_stage == "execute":
                 req["instructions"] = (req.get("instructions") or "") + (
                     "\nUse only tools published for this round. Return at most one tool call and wait for its receipt.")
-            if target == 0:
+            if target == 0 and not follows_model:
                 report = {"kind":"checked"}
                 event(kind="checked", agent=agent_id, requestId=self.receipt, input=0, reserve=0, effective=0,
                       rejected=False, decision="服务默认窗口", **trace)
@@ -2054,7 +2073,7 @@ class Handler(BaseHTTPRequestHandler):
             if not endpoint.counter.local and any(req.get(k) for k in ("prompt", "tool_resources", "tool_results", "attachments")):
                 raise ValueError("无法计量服务端模板或外置工具资源，请使用完整的本地会话输入")
             capacity = budget_capacity(endpoint)
-            effective = min(target, capacity)
+            effective = capacity if follows_model else min(target, capacity)
             work = context.get("work_state",{})
             reserve = output_allowance(effective,None,deepseek,work)
             req["max_output_tokens"] = output_allowance(effective,req.get("max_output_tokens"),deepseek,work)
@@ -2165,11 +2184,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         args = json.loads(item["arguments"])
         path = args.get("path")
-        lo, count = args.get("start_line", 1), args.get("line_count", 80)
-        if (not isinstance(path,str) or type(lo) not in (int,float) or type(count) not in (int,float)
-                or not 1 <= lo <= 8 * 1024 * 1024 or not 1 <= count <= 200 or int(lo) != lo or int(count) != count):
+        from ticket_context import effective_read_page
+        page = effective_read_page(args)
+        if not isinstance(path,str) or page is None:
             return
-        lo, count = int(lo), int(count)
+        lo, count = page
         hi = lo + count - 1
         state = self.runtime_context["work_state"]
         # A prompt shows at most eight files and ranges. Reopen the selected interval, even after eviction.
@@ -2193,7 +2212,7 @@ class Handler(BaseHTTPRequestHandler):
         state = self.runtime_context["work_state"]
         if self.work_part is not None:
             tail = items[-1]
-            changed = {k:v for k,v in state.items() if k not in ("ticket","background","return_reason","resumed_from","previous_read_evidence")}
+            changed = {k:v for k,v in state.items() if k not in STABLE_WORK_FIELDS}
             part = runtime_part({"work_state":{**changed, "reads":reads}})
             return [*items[:-1], {**tail, "output":[*tail["output"][:-1], part]}]
         part = runtime_part({**self.runtime_context, "work_state":{**state, "reads":reads}})
@@ -2323,35 +2342,56 @@ class Handler(BaseHTTPRequestHandler):
                 content_type = "text/event-stream" if streaming else "application/json"
             allowed = self.coordinator_tools if 200 <= response.status < 300 else None
             governed = self.governed_stage is not None and allowed is not None
-            if governed:
+            ticket = allowed is not None and bool(self.runtime_context.get("work_state", {}).get("ticket"))
+            buffered = governed or ticket
+            if buffered:
+                limit = req.get("max_output_tokens")
+                buffer_limit = MAX_GOVERNED_RESPONSE
+                if paid and ticket and streaming and type(limit) is int and limit > DEFAULT_OUTPUT_TOKENS:
+                    # SSE may carry a separate JSON envelope for each generated token.
+                    buffer_limit = buffer_limit * min(limit, DEEPSEEK_TICKET_OUTPUT_TOKENS) // DEFAULT_OUTPUT_TOKENS
                 length = response.length
-                if length is not None and length > MAX_GOVERNED_RESPONSE:
+                if length is not None and length > buffer_limit:
                     raise ValueError("模型响应超出工单验证缓冲上限")
-                body = response.read(MAX_GOVERNED_RESPONSE+1)
-                if len(body) > MAX_GOVERNED_RESPONSE or length is not None and length != len(body):
+                body = response.read(buffer_limit+1)
+                if len(body) > buffer_limit or length is not None and length != len(body):
                     raise ValueError("模型响应被截断或超出工单验证缓冲上限")
-                if paid:
+                if paid or ticket:
                     if streaming:
-                        for line in io.BytesIO(body):
-                            if line.startswith(b"data:") and any(k in line for k in
-                                    (b"response.completed", b"response.incomplete", b"response.failed")):
-                                try:
-                                    packet = json.loads(line[5:])
-                                except ValueError:
-                                    continue
-                                if isinstance(packet,dict) and packet.get("type") in (
-                                        "response.completed","response.incomplete","response.failed"):
-                                    self.provider_usage(req, packet.get("response"))
+                        results = (packet["response"] for _, packet in response_packets(io.BytesIO(body))
+                                   if isinstance(packet, dict) and "response" in packet and packet.get("type") in
+                                   ("response.completed", "response.incomplete", "response.failed"))
                     else:
-                        self.provider_usage(req, json.loads(body))
+                        results = (json.loads(body),)
+                    for result in results:
+                        if paid:
+                            self.provider_usage(req, result)
+                        details = result.get("incomplete_details") if isinstance(result, dict) else None
+                        if (ticket and isinstance(details, dict) and details.get("reason") == "max_output_tokens"
+                                and result.get("status") == "incomplete"):
+                            # Check the provider's terminal status before parsing any partial tool arguments.
+                            # HTTP 502 causes the native client to replay the same paid request.
+                            self.usage(agent_id, result)
+                            amount = f"（{limit} tokens）" if limit else ""
+                            evidence = self.runtime_context["work_state"].get("activity", {})
+                            detail = ""
+                            usage = result.get("usage") or {}
+                            if all(type(usage.get(k)) is int for k in ("input_tokens","output_tokens")):
+                                detail += f"本次输入 {usage['input_tokens']}、输出 {usage['output_tokens']} tokens。"
+                            if "completed_lookups" in evidence:
+                                detail += f"本单已完成 {evidence['completed_lookups']} 次查询。"
+                            self.fail(400, f"本次模型回复达到单次输出上限{amount}。{detail}",
+                                      code="max_output_tokens")
+                            return False
+            else:
+                body = None if streaming else response.read()
+            if governed:
                 validate_governed(body,streaming,allowed,self.governed_stage == "checkpoint",self.checkpoint_fields,
                                   allow_text_terminal=self.governed_stage in ("execute", "read_stall"),
                                   check_action=self.check_ticket_action,
                                   parallel_inspection=self.allow_file_batch)
                 if self.disconnected():
                     return False
-            else:
-                body = None if streaming else response.read()
             if key and not streaming and not 200 <= response.status < 300 and self.echoes_key(body, key):
                 self.fail(response.status, f"模型服务请求失败（HTTP {response.status}）")
                 return False
@@ -2359,7 +2399,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = json.loads(body)
                 if isinstance(result, dict) and (result.get("status") == "failed" or result.get("error")):
                     body = encode({"status":"failed", "error":{"code":"upstream_error", "message":"模型服务请求失败"}})
-            if not governed and allowed is not None and body is not None:
+            if not governed and allowed is not None and not streaming:
                 try:
                     called = check_coordinator_output(json.loads(body).get("output") or [], allowed,
                                                       work_args=self.opening_work_inbox)
@@ -2374,8 +2414,9 @@ class Handler(BaseHTTPRequestHandler):
             self.upstream_started = True
             finished, tool = {}, False
             if streaming:
-                lines = (io.BytesIO(body) if governed else response if allowed is None else
-                         coordinator_stream(response, allowed, self.opening_work_inbox))
+                source = io.BytesIO(body) if buffered else response
+                lines = (source if governed or allowed is None else
+                         coordinator_stream(source, allowed, self.opening_work_inbox))
                 try:
                     for line in lines:
                         if key and not 200 <= response.status < 300 and self.echoes_key(line, key):

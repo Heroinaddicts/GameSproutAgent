@@ -14,7 +14,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void SetDisconnectHandler(std::function<void(const QString&)> fn) override { disconnected_ = std::move(fn); }
     bool Bind(const QString&, AgentContextRole, const QString&, QString&, const QString& reviewerModel,
               const QString& projectId, const QJsonObject& pinnedContext, const QString& modelProfileId) override;
-    ContextBudgetSnapshot Snapshot(const QString&, AgentContextRole) const override;
+    ContextBudgetSnapshot Snapshot(const QString&, AgentContextRole, const QString*) const override;
     bool SetTarget(const QString&, int, QString&, AgentContextRole) override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
@@ -46,7 +46,6 @@ class ContextBudgetModule final : public IContextBudgetModule {
     IProjectModule* projects_ = nullptr;
     QJsonObject agents_;
     QJsonObject projectSessions_;
-    QHash<QString,ContextBudgetSnapshot> measurements_;
     QHash<quint64,std::function<void(const QString&)>> listeners_;
     QList<Ready> waiting_;
     std::function<void(const QString&)> disconnected_;
