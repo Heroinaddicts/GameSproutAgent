@@ -125,7 +125,8 @@ void ContextBudgetModule::ConfigureRelay() {
         model.baseUrl = env.value("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8082/v1");
     }
 
-    defaultRoute_ = MakeRoute(model.baseUrl,model.EffectiveContextWindow());
+    defaultRoute_ = MakeRoute(model);
+    defaultRoute_.config.remove("api_key"); // Only the startup pipe carries default credentials.
     const bool legacyUrl = !settings_ || (settings_->ModelEnvironmentOverride() && env.contains("AGENTAPP_QWEN_BASE_URL"));
     // Strip old credential sources even on a URL override and for unselected profiles.
     if (settings_) {
@@ -157,6 +158,8 @@ void ContextBudgetModule::ConfigureRelay() {
         if (settings_) env.insert("AGENTAPP_RELAY_MODEL", model.model);
     }
     env.insert("AGENTAPP_RELAY_CONTEXT_WINDOW", QString::number(defaultRoute_.window));
+    env.insert("AGENTAPP_RELAY_MAX_OUTPUT_TOKENS", QString::number(model.maxOutputTokens));
+    env.insert("AGENTAPP_RELAY_OUTPUT_BUDGET_TOKENS", QString::number(model.outputBudgetTokens));
     if (!env.contains("AGENTAPP_STRATA_PROFILE")) {
         QDir path(QCoreApplication::applicationDirPath());
         do {
@@ -167,12 +170,18 @@ void ContextBudgetModule::ConfigureRelay() {
     process_.setProcessEnvironment(env);
 }
 
-ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const QString& baseUrl, int window) {
+ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const AgentModelProfile& profile) {
     static const QRegularExpression localEndpoint(QStringLiteral(R"(\A(?i:http://(?:127\.0\.0\.1|localhost|\[::1\])):(8081|8082)/v1/?\z)"));
     Route route;
-    const auto match = localEndpoint.match(baseUrl);
+    const auto match = localEndpoint.match(profile.baseUrl);
     if (match.hasMatch()) route.provider = match.captured(1) == "8082" ? Provider::Basalt : Provider::Strata;
-    route.window = window;
+    const QUrl url(profile.baseUrl);
+    route.deepseek = url.scheme() == "https" && url.host() == "api.deepseek.com" && url.port(443) == 443 &&
+                     (url.path().isEmpty() || url.path() == "/" || url.path() == "/v1" || url.path() == "/v1/");
+    route.window = profile.EffectiveContextWindow();
+    route.config = {{"base_url",profile.baseUrl},{"model",profile.model},{"api_key",profile.apiKey},
+                    {"context_window",route.window},{"max_output_tokens",profile.maxOutputTokens},
+                    {"output_budget_tokens",profile.outputBudgetTokens}};
     route.capacity = InitialCapacity(route);
     return route;
 }
@@ -212,15 +221,12 @@ bool ContextBudgetModule::SelectRoute(QJsonObject& row, const QString& profileId
         row["modelRoute"] = parentToken;
         return true;
     }
-    const QJsonObject config{{"base_url",profile.baseUrl},{"model",profile.model},
-                             {"context_window",profile.EffectiveContextWindow()},{"api_key",profile.apiKey}};
+    const auto route = MakeRoute(profile);
     const auto old = routes_.constFind(oldToken);
-    if (oldId == profile.id && old != routes_.cend() && old->config == config) {
+    if (oldId == profile.id && old != routes_.cend() && old->config == route.config) {
         row["modelRoute"] = oldToken;
         return true;
     }
-    auto route = MakeRoute(profile.baseUrl,profile.EffectiveContextWindow());
-    route.config = config;
     const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     routes_.insert(token,route);
     row["modelRoute"] = token;
@@ -462,10 +468,9 @@ ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentCont
         } else if (selectedProfile->isEmpty()) {
             route = defaultRoute_;
             if (row.contains("modelProfileId")) s = {};
-        } else if (row["modelProfileId"].toString() != *selectedProfile || route.config.isEmpty() ||
-                   route.config["base_url"] != profile.baseUrl || route.config["model"] != profile.model ||
-                   route.config["api_key"] != profile.apiKey || route.window != profile.EffectiveContextWindow()) {
-            route = MakeRoute(profile.baseUrl, profile.EffectiveContextWindow());
+        } else if (const auto selected = MakeRoute(profile);
+                   row["modelProfileId"].toString() != *selectedProfile || route.config != selected.config) {
+            route = selected;
             s = {};
         }
         if (row["usage"].toObject()["modelRoute"] != row["modelRoute"]) s = {};
@@ -475,11 +480,15 @@ ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentCont
     s.targetTokens = sessionLead ? 0 : row.value("target").toInt(DefaultTarget(role,route));
     s.effectiveTokens = s.targetTokens ? std::min(route.capacity, s.targetTokens) : route.capacity;
     if (route.window > 0) s.effectiveTokens = std::min(s.effectiveTokens, route.window);
-    s.reserveTokens = std::min(s.effectiveTokens / 4, 4096);
+    const int capability = route.config["max_output_tokens"].toInt();
+    const int budget = route.config["output_budget_tokens"].toInt();
+    const int automatic = route.deepseek && s.effectiveTokens >= 65536 ? 16384 : 4096;
+    s.reserveTokens = std::min(s.effectiveTokens / 4, capability > 0 ? capability : automatic);
+    if (budget > 0) s.reserveTokens = std::min(s.reserveTokens, budget);
     s.usesFallbackCapacity = route.provider == Provider::Remote && route.window == 0 && route.capacity > 0;
     if (s.requests && usage["modelRoute"].toString() == row["modelRoute"].toString()
         && usage["effectiveWindow"].toInt() == s.effectiveTokens && usage["outputReserve"].toInt() > 0)
-        s.reserveTokens = std::min(s.effectiveTokens / 4,usage["outputReserve"].toInt());
+        s.reserveTokens = std::min(s.reserveTokens,usage["outputReserve"].toInt());
     return s;
 }
 
@@ -598,7 +607,10 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
             detail += QStringLiteral("（提交前%1 %2）").arg(estimateLabel(usage.value("estimateSource").toString())).arg(counted);
         else if (counted != input && (countedMode == "exact" || counted > 0))
             detail += QStringLiteral("（提交前计数 %1）").arg(counted);
-        if (event.value("capped").toBool()) detail += QStringLiteral(" · 已达到输出上限");
+        if (event.value("capped").toBool()) {
+            detail += QStringLiteral(" · 已达到输出上限");
+            if (!usage.contains("workContext")) detail += QStringLiteral("，已暂停，请核对此前操作的回执后继续");
+        }
         usage["countMode"] = QStringLiteral("actual");
     } else {
         if (measured && input >= 0) usage["counted"] = input;

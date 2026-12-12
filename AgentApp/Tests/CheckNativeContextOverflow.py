@@ -1,0 +1,234 @@
+"""Exercise native Codex compaction through budget_guard and a loopback Responses fixture."""
+import argparse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+from OptionalRemoteCountTests import AGENT, MODEL, encode, relay
+
+
+LARGE, SMALL = 131072, 8192
+BLOCK = "native-history-block"
+CURRENT = "native-current-question"
+SUMMARY = "native-summary"
+SINGLE = "native-oversize-input"
+
+
+class Responses(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data, mime="application/json"):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        peer = self.server
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        items = body["input"]
+        text = json.dumps(items)
+        # Synthetic usage keeps the sample small. Three 3300-token replies force
+        # native pre-turn compaction when the same thread resumes at 8192.
+        size = 9500 if peer.exhausted or SINGLE in text else 300 + text.count(BLOCK) * 3300
+        if self.path == "/v1/responses/input_tokens":
+            peer.counted.append((len(items), size))
+            if len(peer.counted) > 20:
+                return self.send_error(400, "native retry bound exceeded")
+            return self.reply(encode({"input_tokens": size}))
+        if self.path != "/v1/responses":
+            return self.send_error(404)
+        peer.forwarded.append(text)
+        peer.responses += 1
+        index = peer.responses
+        answer = "done" if CURRENT in text else SUMMARY
+        if peer.seeding:
+            answer = BLOCK
+        output = 3300 if peer.seeding else 5
+        usage = {"input_tokens": size, "output_tokens": output, "total_tokens": size + output}
+        item = {"type": "message", "role": "assistant", "id": f"msg_{index}", "status": "completed",
+                "content": [{"type": "output_text", "text": answer}]}
+        events = [
+            {"type": "response.created", "response": {"id": f"resp_{index}"}},
+            {"type": "response.output_item.done", "item": item},
+            {"type": "response.completed", "response": {"id": f"resp_{index}", "status": "completed",
+                                                       "output": [item], "usage": usage}},
+        ]
+        self.reply(b"".join(b"data: " + encode(event) + b"\n\n" for event in events), "text/event-stream")
+
+
+@contextmanager
+def native(exe, root, client, window, thread=None):
+    home, work, staging = root / "codex", root / "work", root / "tmp"
+    for directory in (home, work, staging):
+        directory.mkdir(exist_ok=True)
+    # No inherited auth, MCP configuration, plugins or user rollout directory.
+    env = {k: v for k, v in os.environ.items() if k.upper() in {
+        "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROGRAMW6432", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "OS"}}
+    env.update(CODEX_HOME=str(home), USERPROFILE=str(root), HOME=str(root), APPDATA=str(root),
+               LOCALAPPDATA=str(root), TEMP=str(staging), TMP=str(staging), TMPDIR=str(staging),
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, NO_PROXY="127.0.0.1,localhost",
+               HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9")
+    provider = ('model_providers.gamesprout={name="AgentApp",wire_api="responses",supports_websockets=false,'
+                f'base_url="{client.endpoint.geturl()}"}}')
+    args = [exe, "-c", 'model_provider="gamesprout"', "-c", provider, "-c", "features.plugins=false",
+            "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
+            "-c", "skills.bundled.enabled=false", "app-server", "--listen", "stdio://"]
+    with (root / "codex.stderr").open("ab") as errors, subprocess.Popen(
+            args, env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        inbox = queue.Queue()
+
+        def read():
+            for line in proc.stdout:
+                inbox.put(json.loads(line))
+            inbox.put(None)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+
+        def send(message):
+            proc.stdin.write(encode(message) + b"\n")
+            proc.stdin.flush()
+
+        def receive(deadline):
+            try:
+                message = inbox.get(timeout=max(.01, deadline - time.monotonic()))
+            except queue.Empty:
+                raise AssertionError("Codex did not respond within 15 seconds") from None
+            assert message and time.monotonic() < deadline, "Codex closed or exceeded the response deadline"
+            return message
+
+        def request(number, method, params):
+            send({"id": number, "method": method, "params": params})
+            deadline = time.monotonic() + 15
+            while (message := receive(deadline)).get("id") != number:
+                pass
+            assert "result" in message, message
+            return message["result"]
+
+        def turn(prompt, number=3):
+            result = request(number, "turn/start", {"threadId": active, "input": [{"type": "text", "text": prompt}]})
+            deadline = time.monotonic() + 15
+            compacted, errors = False, []
+            while True:
+                message = receive(deadline)
+                method, params = message.get("method"), message.get("params", {})
+                if method == "error":
+                    errors.append(params["willRetry"])
+                if method == "item/completed" and params["item"]["type"] == "contextCompaction":
+                    compacted = True
+                if method == "turn/completed":
+                    completed = params["turn"]
+                    assert completed["id"] == result["turn"]["id"] and params["threadId"] == active
+                    return completed, compacted, errors
+
+        try:
+            info = request(1, "initialize", {"clientInfo": {"name": "gamesprout_agent", "version": "0.1"},
+                                            "capabilities": {"experimentalApi": True, "requiredHumanApproval": True}})
+            assert Path(info["codexHome"]).samefile(home)
+            send({"method": "initialized"})
+            config = {"features.shell_tool": False, "agents.enabled": False, "web_search": "disabled",
+                      "model_context_window": window, "model_reasoning_effort": "none", "features.tool_search": False}
+            params = {"model": MODEL, "modelProvider": "gamesprout", "cwd": str(work),
+                      "runtimeWorkspaceRoots": [str(work)], "approvalPolicy": "never",
+                      "sandbox": "read-only", "config": config}
+            if thread:
+                params["threadId"] = thread
+            opened = request(2, "thread/resume" if thread else "thread/start", params)
+            active = opened["thread"]["id"]
+            assert opened["modelProvider"] == "gamesprout" and (not thread or thread == active)
+            registry = json.loads(client.policy.read_bytes())
+            entry = registry["agents"][AGENT]
+            entry.update(thread=active, target=window)
+            entry["pinnedContext"].update(cwd=str(work), workspace_roots=[str(work)], sandbox="read-only")
+            client.policy.write_bytes(encode(registry))
+            yield active, turn, info["userAgent"]
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            reader.join(timeout=2)
+            assert proc.returncode == 0 and not reader.is_alive()
+
+
+def check(exe, guard, root, peer, case):
+    peer.counted, peer.forwarded = [], []
+    peer.seeding, peer.exhausted = False, False
+    thread = None
+    with relay(guard, root, peer) as client:
+        if case != "single":
+            peer.seeding = True
+            with native(exe, root, client, LARGE) as (thread, turn, _):
+                for index in range(3):
+                    completed, compacted, errors = turn(f"history-{index}", 3 + index)
+                    assert completed["status"] == "completed" and not compacted and not errors, completed
+            assert len(peer.forwarded) == len(peer.counted) == 3
+            peer.counted.clear()
+            peer.forwarded.clear()
+            peer.seeding = False
+        peer.exhausted = case == "exhausted"
+        with native(exe, root, client, SMALL, thread) as (_, turn, version):
+            completed, compacted, errors = turn(SINGLE if case == "single" else CURRENT)
+    checks = [r for r in client.events if r["kind"] == "checked" and r["effective"] == SMALL]
+    rejected = [r["rejected"] for r in checks]
+    lengths = [n for n, _ in peer.counted]
+    assert [r["input"] for r in checks] == [size for _, size in peer.counted]
+    if case == "resume":
+        assert completed["status"] == "completed" and compacted and not errors, completed
+        assert rejected == [True] * (len(checks) - 2) + [False, False]
+        summary, answer = peer.forwarded
+        assert BLOCK in summary and CURRENT not in summary
+        assert SUMMARY in answer and CURRENT in answer and BLOCK not in answer
+        assert any(item.get("text") == "done" for item in completed["items"])
+        lengths = lengths[:-1]  # The final request answers the pending user question.
+    else:
+        assert completed["status"] == "failed" and not compacted and errors == [False], completed
+        assert completed["error"]["codexErrorInfo"] == "contextWindowExceeded", completed
+        assert all(rejected) and not peer.forwarded
+    if case == "single":
+        assert len(lengths) == 1
+    else:
+        assert 1 < len(lengths) <= lengths[0] and all(a > b for a, b in zip(lengths, lengths[1:])), lengths
+    outcome = (completed.get("error") or {}).get("codexErrorInfo", completed["status"])
+    print("PASS", version.split()[0], case, "input items", lengths, "rejected", sum(rejected),
+          "forwarded", len(peer.forwarded), "outcome", outcome, "willRetry", errors)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--relay", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "Modules/ContextBudgetModule/budget_guard.py")
+    parser.add_argument("--scratch", type=Path)
+    args = parser.parse_args()
+    exe = os.environ.get("AGENTAPP_CODEX_EXE") or shutil.which("codex")
+    if not exe:
+        parser.error("Set AGENTAPP_CODEX_EXE to the Codex CLI used by AgentApp")
+    if args.scratch:
+        args.scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.scratch) as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Responses) as peer:
+        assert peer.server_port not in (8081, 8082)
+        peer.url, peer.api_key, peer.responses = f"http://127.0.0.1:{peer.server_port}/v1", "", 0
+        worker = threading.Thread(target=peer.serve_forever, daemon=True)
+        worker.start()
+        try:
+            for case in ("resume", "exhausted", "single"):
+                check(exe, args.relay, Path(tmp).resolve() / case, peer, case)
+        finally:
+            peer.shutdown()
+            worker.join()

@@ -4,7 +4,7 @@
 def check_boundaries(guard, root):
     from DeepSeekFineCountTests import FINE_PATH, MODEL, harness
 
-    window, reserve = 131072, 4096
+    window, reserve = 131072, 16384
     input_limit = window - reserve - 8
     raw = input_limit - 1
     long_text = "合成文字" * 12000

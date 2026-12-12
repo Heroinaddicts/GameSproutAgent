@@ -326,7 +326,7 @@ def require_completed_stream(body):
 
 MAX_GOVERNED_RESPONSE = 2 * 1024 * 1024
 DEFAULT_OUTPUT_TOKENS = 4096
-DEEPSEEK_TICKET_OUTPUT_TOKENS = 16384
+DEEPSEEK_OUTPUT_TOKENS = 16384
 FILE_DISCOVERY = frozenset({"ticket_find_files", "ticket_list_directory", "ticket_search_text"})
 FILE_QUERIES = FILE_DISCOVERY | {"ticket_read_file"}
 TICKET_QUERIES = FILE_QUERIES | {"ticket_read_draft"}
@@ -619,7 +619,7 @@ def host_inbox_response(model, binding, tool, arguments, stream):
 
 TICKET_TOOLS = frozenset({
     "ticket_list_directory", "ticket_find_files", "ticket_search_text", "ticket_read_file",
-    "ticket_create_file", "ticket_apply_patch", "ticket_read_draft", "ticket_get_changes", "ticket_build", "run_isolated_command", "ticket_checkpoint",
+    "ticket_create_file", "ticket_apply_patch", "ticket_stage_text", "ticket_read_draft", "ticket_get_changes", "ticket_build", "run_isolated_command", "ticket_checkpoint",
 })
 
 
@@ -660,7 +660,7 @@ def delivery_parameters(params, ticket):
 
 def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(), parallel_requested=False):
     """Select only registered capabilities. No checkpoint authorizes applying or delivering a change."""
-    menus = {"inspect":TICKET_QUERIES, "change":{"ticket_apply_patch", "ticket_create_file"},
+    menus = {"inspect":TICKET_QUERIES, "change":{"ticket_apply_patch", "ticket_create_file", "ticket_stage_text"},
              "verify":{"ticket_get_changes", "ticket_build", "run_isolated_command"},
              "report":{"collaboration_request"}}
     active = (control or {}).get("stage")
@@ -882,6 +882,9 @@ def omit_ticket_tools(req, names=TICKET_TOOLS):
         item["tools"] = kept
 
 
+PROJECT_WRITES = frozenset({"create_file", "edit_file"})
+
+
 def bind_session_tools(req, context, directory):
     """Bind session-scoped tool choices after admission, before counting or forwarding."""
     role = context.get("agent_role")
@@ -890,6 +893,27 @@ def bind_session_tools(req, context, directory):
         raise ValueError("自动工单需要已绑定的职责会话，不能转交给未隔离的 Agent")
     if not context.get("isolated_work_order"):
         omit_ticket_tools(req)
+    # A model's native patch tool can overwrite an existing file without a
+    # version check. Use the same edit contract for every AgentApp role.
+    excluded = {"apply_patch"} if primary or role in ("read", "test") else set()
+    if excluded and isinstance(req.get("instructions"), str) and "`apply_patch`" in req["instructions"]:
+        # Only adjust the native base prompt. User messages and historical
+        # tool receipts in input must remain verbatim.
+        base = req["instructions"].splitlines(keepends=True)
+        native_advice = ("- Use the `apply_patch` tool to edit files",
+                         "- Do not waste tokens by re-reading files after calling `apply_patch`")
+        req["instructions"] = "".join(
+            line.replace("modified files using `apply_patch`", "modified files using an available file tool")
+            for line in base if not line.startswith(native_advice))
+    if not primary or context.get("sandbox") == "read-only" or context.get("isolated_work_order"):
+        excluded.update(PROJECT_WRITES)
+    omit_ticket_tools(req, excluded)
+    choice = req.get("tool_choice")
+    if isinstance(choice, dict):
+        targets = choice.get("tools", []) if choice.get("type") == "allowed_tools" else [choice]
+        if any(t.get("namespace") in (None, "", "functions", "mcp__gamesprout_project") and
+               t.get("name", "").removeprefix("mcp__gamesprout_project__") in excluded for t in targets):
+            raise ValueError("本轮未开放此文件写入工具")
     if not primary and role not in ("read", "test"):
         return context
     candidates = []
@@ -931,7 +955,7 @@ def bind_session_tools(req, context, directory):
         for tool in tools:
             name = tool.get("name", "").removeprefix("mcp__gamesprout_project__")
             fields = tool.get("parameters", {}).get("properties", {})
-            if name in ("read_file", "list_directory", "search_text"):
+            if name in ("read_file", "list_directory", "search_text") or name in PROJECT_WRITES:
                 root = fields.get("root")
                 if isinstance(root, dict) and context.get("relative_directories"):
                     root["enum"] = context["relative_directories"]
@@ -944,6 +968,25 @@ def bind_session_tools(req, context, directory):
             if isinstance(action.get("enum"), list):
                 action["enum"] = [value for value in action["enum"] if (value != "create" or candidates)
                                   and (value != "reopen" or not context.get("isolated_work_order"))]
+    choice = req.get("tool_choice")
+    if primary and is_execution_turn(request_turn(req)) and choice != "none":
+        available = set()
+        for ns, tool in declared_functions(req.get("tools")):
+            if ns not in ("", "functions", "mcp__gamesprout_project") or tool.get("defer_loading"):
+                continue
+            if isinstance(choice, dict):
+                targets = choice.get("tools", []) if choice.get("type") == "allowed_tools" else [choice]
+                if not any(t.get("name") == tool["name"] and t.get("namespace", ns) == ns for t in targets):
+                    continue
+            available.add(tool["name"].removeprefix("mcp__gamesprout_project__"))
+        hints = []
+        if "create_file" in available:
+            hints.append("Use create_file for a new project file.")
+        if "edit_file" in available:
+            hints.append("Use edit_file for existing project files with the current version from read_file."
+                         if "read_file" in available else "Use edit_file for existing project files.")
+        if hints:
+            req["instructions"] = (req.get("instructions") or "") + "\n" + " ".join(hints) + " Do not emulate patches in a shell."
     return context
 
 
@@ -1105,6 +1148,49 @@ def host_context_item(item):
     return True
 
 
+def ticket_boundary(items, turn, thread):
+    if not isinstance(items, list):
+        return None, {}
+    compact = turn.get("request_kind") == "compaction"
+    turn_id = turn.get("turn_id")
+    if compact and turn.get("thread_id", thread) != thread:
+        raise ValueError("摘要线程与已绑定的工单线程不匹配。")
+    fallback = None
+    retained = None
+    for index in range(len(items) - 1, -1, -1):
+        item = items[index]
+        origin = item.get("internal_chat_message_metadata_passthrough") or {}
+        if collaboration_event(item):
+            boundary = dispatch_boundary(item)
+            if compact:
+                if (not boundary or origin.get("thread_id", thread) != thread
+                        or origin.get("turn_id", turn_id) != turn_id):
+                    raise ValueError("摘要中的工单事件与本轮线程或回合不匹配。")
+            return index, boundary
+        if item.get("type") == "compaction":
+            return index, {}
+        if (compact and turn_id and item.get("role") not in ("system", "developer")
+                and not (item.get("role") == "user" and host_context_item(item))):
+            # Local Codex compaction replaces the event with a turn-tagged summary.
+            # Keep the contiguous tail from this turn only, including subsequent tools.
+            if origin.get("thread_id", thread) != thread or origin.get("turn_id", turn_id) != turn_id:
+                if retained is not None:
+                    return retained, {}
+                if fallback is not None:
+                    return fallback, {}
+                raise ValueError("摘要中的原生记录不属于当前回合。")
+            if origin.get("turn_id") == turn_id:
+                retained = index
+        if item.get("role") == "user" and not host_context_item(item):
+            if not compact:
+                return index, {}
+            # Codex appends a user-role summary prompt to this same turn. Never
+            # use it to discard the assignment's intervening messages and receipts.
+            if fallback is None:
+                fallback = index
+    return retained if retained is not None else fallback, {}
+
+
 def ticket_input(items, start):
     """Forward the current native assignment, plus applicable instructions at their original priority."""
     if not isinstance(items, list) or start is None:
@@ -1135,8 +1221,11 @@ def ticket_input(items, start):
     # Opaque compaction can embed another order. The ledger supplies the current task and evidence.
     window = items[start + (items[start].get("type") == "compaction"):]
     calls = {item.get("call_id") for item in window if item.get("type") in ("function_call", "custom_tool_call")}
-    return rules + [item for item in window if item.get("type") not in ("function_call_output","custom_tool_call_output")
-                    or not item.get("call_id") or item["call_id"] in calls]
+    return rules + [item for i,item in enumerate(window, len(items)-len(window))
+                    if not (item.get("role") == "developer" and native_kinds(item) == ["model_switch.instructions"]
+                            and i != last_switch)
+                    and (item.get("type") not in ("function_call_output","custom_tool_call_output")
+                         or not item.get("call_id") or item["call_id"] in calls)]
 
 
 def dispatch_history_groups(items, context, keep_recent=True):
@@ -1290,17 +1379,38 @@ def local_capacity(url):
         client.close()
 
 
-def output_allowance(window, requested, deepseek, work):
+def output_allowance(window, requested, deepseek, capability=0, budget=0):
     # Reasoning and visible output share one allowance, including on the first attempt.
-    assigned = work.get("ticket", {}).get("kind") in ("execute", "review")
-    ceiling = DEEPSEEK_TICKET_OUTPUT_TOKENS if deepseek and assigned and window >= 65536 else DEFAULT_OUTPUT_TOKENS
-    allowed = min(ceiling, window // 4)
-    return min(requested,allowed) if type(requested) is int and requested > 0 else allowed
+    automatic = DEEPSEEK_OUTPUT_TOKENS if deepseek and window >= 65536 else DEFAULT_OUTPUT_TOKENS
+    if requested is not None and (type(requested) is not int or requested <= 0):
+        raise ValueError("max_output_tokens 须为正整数")
+    if window < 4:
+        raise ValueError("模型窗口不足以预留输出")
+    return min(window // 4, capability or automatic, budget or window, requested or window)
+
+
+def ordinary_limit_hint(req, result):
+    # A failed ordinary turn has no ticket revision for safe automatic replay.
+    # Receipts show that a tool ran, not that a mutation was committed.
+    items = req.get("input")
+    items = items if isinstance(items, list) else []
+    history = [item for item in items if isinstance(item, dict)]
+    start = next((i for i in range(len(history)-1, -1, -1) if history[i].get("role") == "user"), 0)
+    current = history[start:]
+    paused = "已暂停，未执行本次残缺调用。"
+    if any(str(item.get("type", "")).endswith("_call_output") for item in current):
+        return paused + "本轮已有工具回执，继续时请先核对结果，跳过已完成的操作。"
+    output = result.get("output")
+    if (isinstance(output, list) and output and all(isinstance(item, dict) and item.get("type") in
+            ("message","reasoning") for item in output) and not req.get("previous_response_id")
+            and not req.get("conversation") and not any(client_tool(item) for item in current)):
+        return paused + "如只需补全答复，可要求从中断处续写正文。"
+    return paused + "此前操作可能已生效，请核对回执后继续。"
 
 
 def budget_capacity(server):
     limit = getattr(server, "context_window", 0)
-    if server.counter.local:
+    if getattr(getattr(server, "counter", None), "local", False):
         live = local_capacity(server.upstream)
         return min(live, limit) if limit else live
     return limit or 131072
@@ -1567,6 +1677,8 @@ def responses_frame_count(req):
 
 
 class Counter:
+    STRATA_TIMEOUT = 40
+
     def __init__(self, url, profile):
         self.url, self.profile = url, profile
         self.provider = local_provider(url)
@@ -1576,7 +1688,7 @@ class Counter:
         self.worker = None
         self.lock = threading.Lock()
 
-    def count(self, req, authorization=None):
+    def count(self, req, authorization=None, disconnected=None):
         # The official DeepSeek Responses API reports usage at inference and has no count endpoint.
         if self.deepseek:
             raise CountEndpointUnavailable()
@@ -1600,35 +1712,76 @@ class Counter:
             finally:
                 client.close()
         else:
-            with self.lock:
-                if not self.worker or self.worker.poll() is not None:
-                    if self.profile is None:
-                        raise ValueError("未找到本机 Strata 配置，可设置 AGENTAPP_STRATA_PROFILE")
-                    cfg = json.loads(self.profile.read_text(encoding="utf-8-sig"))
-                    directory = Path(__file__).resolve().parent
-                    if os.name == "nt":
-                        linux_profile = subprocess.check_output(["wsl", "-d", "Strata-Ubuntu", "--exec",
-                            "wslpath", "-a", str(self.profile)], text=True, encoding="utf-8",
-                            creationflags=subprocess.CREATE_NO_WINDOW).strip()
-                        args = ["wsl", "-d", "Strata-Ubuntu", "-u", "root", "--cd", str(directory),
-                            "--exec", cfg["cwd"] + "/python/bin/python3", "-u", "strata_count.py", linux_profile]
-                    else:
-                        args = [cfg["cwd"] + "/python/bin/python3", "-u", str(directory / "strata_count.py"),
-                                str(self.profile)]
-                    self.worker = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-                self.worker.stdin.write(encode(req) + b"\n")
-                self.worker.stdin.flush()
-                line = self.worker.stdout.readline()
-                if not line:
-                    raise ValueError("Strata 分词进程已退出，请检查模型配置和分词器")
-                data = json.loads(line)
-                if "error" in data:
-                    raise ValueError(data["error"])
-                n = data["input_tokens"]
+            n = self.count_strata(req, disconnected)
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:
             raise ValueError("分词器返回了无效的输入 token 数")
         return n
+
+    def start_strata(self):
+        if self.profile is None:
+            raise ValueError("未找到本机 Strata 配置，可设置 AGENTAPP_STRATA_PROFILE")
+        cfg = json.loads(self.profile.read_text(encoding="utf-8-sig"))
+        directory = Path(__file__).resolve().parent
+        if os.name == "nt":
+            linux_profile = subprocess.check_output(["wsl", "-d", "Strata-Ubuntu", "--exec",
+                "wslpath", "-a", str(self.profile)], text=True, encoding="utf-8", timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW).strip()
+            args = ["wsl", "-d", "Strata-Ubuntu", "-u", "root", "--cd", str(directory),
+                    "--exec", cfg["cwd"] + "/python/bin/python3", "-u", "strata_count.py", linux_profile]
+        else:
+            args = [cfg["cwd"] + "/python/bin/python3", "-u", str(directory / "strata_count.py"), str(self.profile)]
+        return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+
+    def count_strata(self, req, disconnected):
+        deadline = time.monotonic() + self.STRATA_TIMEOUT
+        def check_deadline():
+            if disconnected and disconnected():
+                raise ConnectionResetError("分词请求已取消")
+            if time.monotonic() >= deadline:
+                raise BudgetServiceUnavailable(504, "本机 Strata 输入计数超时，已停止本次计数")
+
+        while not self.lock.acquire(timeout=.1):
+            check_deadline()
+        try:
+            check_deadline()
+            if not self.worker or self.worker.poll() is not None:
+                self.worker = self.start_strata()
+            worker = self.worker
+            # Windows pipe handles cannot be monitored by select. Include the write:
+            # a stalled process can also block before it consumes a long request.
+            done = threading.Event()
+            line = None
+            def exchange():
+                nonlocal line
+                try:
+                    worker.stdin.write(encode(req) + b"\n")
+                    worker.stdin.flush()
+                    line = worker.stdout.readline()
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    done.set()
+
+            io_thread = threading.Thread(target=exchange, daemon=True)
+            io_thread.start()
+            try:
+                while not done.wait(.1):
+                    check_deadline()
+                check_deadline()
+                if not line:
+                    raise ValueError("Strata 分词进程已退出，请检查模型配置和分词器")
+                data = json.loads(line)
+            except (OSError, ValueError):
+                # Never allow a late response from a cancelled exchange into the next count.
+                self.worker = None
+                self.stop_strata(worker, io_thread)
+                raise
+            if "error" in data:
+                raise ValueError(data["error"])
+            return data["input_tokens"]
+        finally:
+            self.lock.release()
 
     def count_deepseek_text(self, model, serialized, authorization):
         # Count a lossless projection at the selected origin. Never follow redirects or retry with another provider.
@@ -1667,20 +1820,51 @@ class Counter:
             if client is not None:
                 client.close()
 
+    @staticmethod
+    def stop_strata(worker, io_thread):
+        try:
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        io_thread.join(timeout=.5)
+        if not io_thread.is_alive():
+            for pipe in (worker.stdin, worker.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
     def close(self):
         if self.worker and self.worker.poll() is None:
-            self.worker.stdin.close()
+            # An active exchange may hold a buffered IO lock. Terminate before
+            # closing either pipe, so relay shutdown cannot block behind it.
+            if not self.lock.acquire(timeout=.1):
+                worker = self.worker
+                if worker:
+                    worker.kill()
+                return
             try:
-                self.worker.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.worker.terminate()
+                if self.worker:
+                    self.worker.stdin.close()
+                    try:
+                        self.worker.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        self.worker.kill()
+                        self.worker.wait(timeout=1)
+                    self.worker = None
+            finally:
+                self.lock.release()
 
 
 class ModelEndpoint:
-    def __init__(self, url, model, window, authorization, counter, admission):
+    def __init__(self, url, model, window, authorization, counter, admission, capability, budget):
         self.upstream = url
         self.model = model
         self.context_window = window
+        self.max_output_tokens = capability
+        self.output_budget_tokens = budget
         self.profile_authorization = authorization
         self.counter = counter
         self.admission = admission
@@ -1688,31 +1872,33 @@ class ModelEndpoint:
 
 class ModelRoutes:
     """Only the parent pipe can publish endpoints. A handler holds its selected snapshot throughout a request."""
-    def __init__(self, url, model, window, authorization, strata_profile):
+    def __init__(self, url, model, window, authorization, strata_profile, capability=0, budget=0):
         self.condition = threading.Condition()
         self.routes = {}
         self.closed = False
         self.local_gate = LocalAdmission()
         self.project_gate = RemoteAdmission()
         self.strata_counter = Counter(urlsplit("http://127.0.0.1:8081/v1"), strata_profile)
-        self.default = self.endpoint(url, model, window, authorization) if url is not None else None
+        self.default = self.endpoint(url, model, window, authorization, capability, budget) if url is not None else None
 
-    def endpoint(self, url, model, window, authorization):
+    def endpoint(self, url, model, window, authorization, capability, budget):
         counter = self.strata_counter if local_provider(url) == "strata" else Counter(url, None)
         return ModelEndpoint(url, model, window, authorization, counter,
-                             self.local_gate if counter.local else self.project_gate)
+                             self.local_gate if counter.local else self.project_gate, capability, budget)
 
     def replace(self, frame):
         if not isinstance(frame, dict) or frame.keys() != {"op","routes"} or frame["op"] != "routes" or not isinstance(frame["routes"],dict):
             raise ValueError("模型中继路由更新格式无效")
         next_routes = {}
         for token, spec in frame["routes"].items():
-            if (not token or not isinstance(spec,dict) or spec.keys() != {"base_url","model","context_window","api_key"}):
+            if (not token or not isinstance(spec,dict) or spec.keys() != {
+                    "base_url","model","context_window","api_key","max_output_tokens","output_budget_tokens"}):
                 raise ValueError("模型中继路由配置无效")
             base, model, window, key = (spec[k] for k in ("base_url","model","context_window","api_key"))
+            capability, budget = spec["max_output_tokens"], spec["output_budget_tokens"]
             if (not isinstance(base,str) or not isinstance(model,str) or not model.strip()
                     or any(ord(c) < 32 or ord(c) == 127 for c in base + model)
-                    or type(window) is not int or not 0 <= window <= 2147483647
+                    or any(type(n) is not int or not 0 <= n <= 2147483647 for n in (window, capability, budget))
                     or not isinstance(key,str) or any(not "!" <= ch <= "~" for ch in key)):
                 raise ValueError("模型中继路由字段无效")
             url = urlsplit(base)
@@ -1721,9 +1907,10 @@ class ModelRoutes:
                 raise ValueError("模型中继路由地址无效")
             auth = "Bearer " + key if key else ""
             existing = self.routes.get(token)
-            if existing and (existing.upstream, existing.model, existing.context_window, existing.profile_authorization) != (url,model,window,auth):
+            if existing and (existing.upstream, existing.model, existing.context_window, existing.profile_authorization,
+                             existing.max_output_tokens, existing.output_budget_tokens) != (url,model,window,auth,capability,budget):
                 raise ValueError("已绑定的模型路由不能原地替换")
-            next_routes[token] = existing or self.endpoint(url, model, window, auth)
+            next_routes[token] = existing or self.endpoint(url, model, window, auth, capability, budget)
         with self.condition:
             self.routes = next_routes
             self.condition.notify_all()
@@ -1894,23 +2081,13 @@ class Handler(BaseHTTPRequestHandler):
             work_window = target or (getattr(endpoint, "context_window", 0) if follows_model else 0)
             if context.get("isolated_work_order") and hasattr(s, "ticket_context"):
                 items = req.get("input", [])
-                boundary = {}
-                start = None
-                if isinstance(items, list):
-                    for index in range(len(items) - 1, -1, -1):
-                        item = items[index]
-                        if collaboration_event(item):
-                            start = index
-                            boundary = dispatch_boundary(item)
-                            break
-                        if item.get("type") == "compaction" or item.get("role") == "user" and not host_context_item(item):
-                            start = index
-                            break
+                start, boundary = ticket_boundary(items, turn, thread)
                 current_items = items[start:] if isinstance(items,list) and start is not None else []
                 work_args = (s.policy.parent.parent, {**context,"_recovery_bytes":min(192*1024,work_window//2) if deepseek and work_window>=65536 else 0},
                              thread, turn.get("turn_id"), boundary, current_items)
                 state, folded = s.ticket_context(*work_args)
-                if boundary and not state:
+                if not state and (boundary or turn.get("request_kind") == "compaction" and start is not None
+                                  and start < len(items)-1):
                     raise ValueError("工单上下文与本机调度记录的会话、回合或修订不匹配。")
                 if state:
                     context = {**context, "work_state": state}
@@ -1944,7 +2121,8 @@ class Handler(BaseHTTPRequestHandler):
                                 self.work_args = work_args
                             if drafts:
                                 req["instructions"] = (req.get("instructions") or "") + (
-                                    "\nYour failed writes are saved in work_state.saved_drafts. When the current menu permits editing, "
+                                    "\nYour drafts are saved in work_state.saved_drafts. For kind=more continue ticket_stage_text "
+                                    "using the saved draft_id as previous_id. When the current menu permits editing, "
                                     "reuse draft_id with the current file version and follow any missing-range receipt.")
                             if control:
                                 trace["lookupControl"] = control
@@ -2062,9 +2240,15 @@ class Handler(BaseHTTPRequestHandler):
             elif self.governed_stage == "execute":
                 req["instructions"] = (req.get("instructions") or "") + (
                     "\nUse only tools published for this round. Return at most one tool call and wait for its receipt.")
+            capability = getattr(endpoint, "max_output_tokens", 0)
+            budget = getattr(endpoint, "output_budget_tokens", 0)
             if target == 0 and not follows_model:
+                # Even a client with external history must obey per-request output limits.
+                window = budget_capacity(endpoint)
+                reserve = output_allowance(window, req.get("max_output_tokens"), deepseek, capability, budget)
+                req["max_output_tokens"] = reserve
                 report = {"kind":"checked"}
-                event(kind="checked", agent=agent_id, requestId=self.receipt, input=0, reserve=0, effective=0,
+                event(kind="checked", agent=agent_id, requestId=self.receipt, input=0, reserve=reserve, effective=window, capacity=window,
                       rejected=False, decision="服务默认窗口", **trace)
                 keep_warm = self.forward(agent_id, req, 0)
                 return
@@ -2074,9 +2258,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("无法计量服务端模板或外置工具资源，请使用完整的本地会话输入")
             capacity = budget_capacity(endpoint)
             effective = capacity if follows_model else min(target, capacity)
-            work = context.get("work_state",{})
-            reserve = output_allowance(effective,None,deepseek,work)
-            req["max_output_tokens"] = output_allowance(effective,req.get("max_output_tokens"),deepseek,work)
+            reserve = output_allowance(effective, req.get("max_output_tokens"), deepseek, capability, budget)
+            req["max_output_tokens"] = reserve
             if not (req.get("reasoning") or {}).get("effort"):
                 req["reasoning"] = {**(req.get("reasoning") or {}), "effort":"none"}
             input_limit = effective - reserve - 8
@@ -2110,7 +2293,7 @@ class Handler(BaseHTTPRequestHandler):
             if count + reserve + 8 > effective:
                 reason = f"超出输入预算：{label} {count}，输出预留 {reserve}，窗口 {effective}"
                 event(**report, rejected=True, decision=reason)
-                return self.fail(400, reason)
+                return self.fail(400, reason, code="context_length_exceeded")
             decision = f"已截断工具输出并重新计数（{shortened} 处）" if shortened else "已按完整请求计数"
             if dropped:
                 decision = f"本次推理已省略本工单早期已结束的工具调用及回执（{dropped} 组），已重新计数"
@@ -2136,6 +2319,8 @@ class Handler(BaseHTTPRequestHandler):
     def count_input(self, req):
         if self.count_mode == "exact":
             try:
+                if getattr(self.endpoint.counter, "provider", None) == "strata":
+                    return self.endpoint.counter.count(req, self.upstream_authorization, self.disconnected)
                 return self.endpoint.counter.count(req, self.upstream_authorization)
             except CountEndpointUnavailable:
                 # Cache capability only for this request and its budget/validation retries.
@@ -2302,6 +2487,49 @@ class Handler(BaseHTTPRequestHandler):
                     self.fail(502,f"隔离工单 {stage} 阶段的模型响应未完成验证：{exc}")
                 return False
 
+    def begin_response(self, status, content_type):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.end_headers()
+        self.upstream_started = True
+
+    def ordinary_stream_tail(self, response, content_type, limit):
+        # Keep live text streaming. Once a tool starts, withhold the entire remaining
+        # sequence until the terminal status is known, including argument deltas.
+        pending = bytearray()
+        held = False
+        terminal = False
+        for packet, record in response_packets(response):
+            pending.extend(b"".join(packet))
+            if len(pending) > limit:
+                raise ValueError("模型响应超过验证缓冲上限")
+            if not isinstance(record, dict):
+                continue
+            kind = record.get("type", "")
+            if kind in ("response.completed", "response.incomplete", "response.failed", "error"):
+                terminal = True
+            if held:
+                continue
+            item = record.get("item") or {}
+            if (kind in ("response.created", "response.queued", "response.in_progress")
+                    and not record.get("response", {}).get("output")):
+                continue
+            if (kind.startswith(("response.output_text.", "response.reasoning_", "response.content_part."))
+                    or kind in ("response.output_item.added", "response.output_item.done")
+                    and item.get("type") in ("message", "reasoning")):
+                if not getattr(self, "upstream_started", False):
+                    if not kind.endswith(".delta"):
+                        continue
+                    self.begin_response(response.status, content_type)
+                self.wfile.write(pending)
+                self.wfile.flush()
+                pending.clear()
+            else:
+                held = True
+        if held and not terminal:
+            raise BudgetServiceUnavailable(502, "模型推理流中断，未下发工具调用")
+        return bytes(pending)
+
     def forward_once(self, agent_id, req, counted_input):
         s = self.endpoint
         # A rejected tool batch can still consume paid inference. Each upstream attempt
@@ -2343,45 +2571,64 @@ class Handler(BaseHTTPRequestHandler):
             allowed = self.coordinator_tools if 200 <= response.status < 300 else None
             governed = self.governed_stage is not None and allowed is not None
             ticket = allowed is not None and bool(self.runtime_context.get("work_state", {}).get("ticket"))
-            buffered = governed or ticket
+            buffered = 200 <= response.status < 300
             if buffered:
                 limit = req.get("max_output_tokens")
                 buffer_limit = MAX_GOVERNED_RESPONSE
-                if paid and ticket and streaming and type(limit) is int and limit > DEFAULT_OUTPUT_TOKENS:
+                if type(limit) is int and limit > DEFAULT_OUTPUT_TOKENS:
                     # SSE may carry a separate JSON envelope for each generated token.
-                    buffer_limit = buffer_limit * min(limit, DEEPSEEK_TICKET_OUTPUT_TOKENS) // DEFAULT_OUTPUT_TOKENS
+                    buffer_limit = buffer_limit * min(limit, 131072 if streaming else 32768) // DEFAULT_OUTPUT_TOKENS
                 length = response.length
                 if length is not None and length > buffer_limit:
-                    raise ValueError("模型响应超出工单验证缓冲上限")
-                body = response.read(buffer_limit+1)
-                if len(body) > buffer_limit or length is not None and length != len(body):
-                    raise ValueError("模型响应被截断或超出工单验证缓冲上限")
-                if paid or ticket:
+                    raise ValueError("模型响应超出验证缓冲上限")
+                if streaming and allowed is None:
+                    body = self.ordinary_stream_tail(response, content_type, buffer_limit)
+                    if response.length:
+                        raise ValueError("模型响应被截断")
+                else:
+                    body = response.read(buffer_limit+1)
+                    if len(body) > buffer_limit or length is not None and length != len(body):
+                        raise ValueError("模型响应被截断或超出验证缓冲上限")
+                if body:
                     if streaming:
-                        results = (packet["response"] for _, packet in response_packets(io.BytesIO(body))
+                        results = ((packet["type"], packet["response"]) for _, packet in response_packets(io.BytesIO(body))
                                    if isinstance(packet, dict) and "response" in packet and packet.get("type") in
                                    ("response.completed", "response.incomplete", "response.failed"))
                     else:
-                        results = (json.loads(body),)
-                    for result in results:
+                        results = ((None, json.loads(body)),)
+                    for terminal_kind, result in results:
+                        if terminal_kind == "response.incomplete" and "status" not in result:
+                            result = {**result, "status":"incomplete"}
                         if paid:
                             self.provider_usage(req, result)
                         details = result.get("incomplete_details") if isinstance(result, dict) else None
-                        if (ticket and isinstance(details, dict) and details.get("reason") == "max_output_tokens"
+                        if (isinstance(details, dict) and details.get("reason") == "max_output_tokens"
                                 and result.get("status") == "incomplete"):
                             # Check the provider's terminal status before parsing any partial tool arguments.
                             # HTTP 502 causes the native client to replay the same paid request.
                             self.usage(agent_id, result)
                             amount = f"（{limit} tokens）" if limit else ""
-                            evidence = self.runtime_context["work_state"].get("activity", {})
+                            evidence = self.runtime_context.get("work_state", {}).get("activity", {})
                             detail = ""
-                            usage = result.get("usage") or {}
-                            if all(type(usage.get(k)) is int for k in ("input_tokens","output_tokens")):
+                            usage = result.get("usage")
+                            if isinstance(usage, dict) and all(type(usage.get(k)) is int for k in ("input_tokens","output_tokens")):
                                 detail += f"本次输入 {usage['input_tokens']}、输出 {usage['output_tokens']} tokens。"
                             if "completed_lookups" in evidence:
                                 detail += f"本单已完成 {evidence['completed_lookups']} 次查询。"
-                            self.fail(400, f"本次模型回复达到单次输出上限{amount}。{detail}",
-                                      code="max_output_tokens")
+                            if not ticket:
+                                detail += ordinary_limit_hint(req, result)
+                            message = f"本次模型回复达到单次输出上限{amount}。{detail}"
+                            if getattr(self, "upstream_started", False):
+                                # HTTP headers have already gone out with ordinary text.
+                                # Codex treats this native terminal event as non-retryable.
+                                terminal = {"status":"incomplete", "output":[], "incomplete_details":{"reason":"max_output_tokens"},
+                                            "usage":usage, "error":{"code":"max_output_tokens","message":message}}
+                                if result.get("id"):
+                                    terminal["id"] = result["id"]
+                                self.wfile.write(b"data: " + encode({"type":"response.incomplete","response":terminal}) + b"\n\n")
+                                self.wfile.flush()
+                            else:
+                                self.fail(400, message, code="max_output_tokens")
                             return False
             else:
                 body = None if streaming else response.read()
@@ -2408,10 +2655,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self.fail(502, str(exc))
                     return False
-            self.send_response(response.status)
-            self.send_header("Content-Type", content_type)
-            self.end_headers()
-            self.upstream_started = True
+            if not getattr(self, "upstream_started", False):
+                self.begin_response(response.status, content_type)
             finished, tool = {}, False
             if streaming:
                 source = io.BytesIO(body) if buffered else response
@@ -2549,14 +2794,16 @@ def main():
     authorization = startup_authorization(sys.argv[2:], sys.stdin.buffer)
     if not unavailable and authorization is not None and not os.environ.get("AGENTAPP_QWEN_BASE_URL"):
         raise ValueError("所选模型配置缺少服务地址")
-    context_window = 0
+    context_window = capability = budget = 0
     if not unavailable and authorization is not None:
         try:
             context_window = int(os.environ.get("AGENTAPP_RELAY_CONTEXT_WINDOW", "0"))
-            if not 0 <= context_window <= 2147483647:
+            capability = int(os.environ.get("AGENTAPP_RELAY_MAX_OUTPUT_TOKENS", "0"))
+            budget = int(os.environ.get("AGENTAPP_RELAY_OUTPUT_BUDGET_TOKENS", "0"))
+            if any(not 0 <= n <= 2147483647 for n in (context_window, capability, budget)):
                 raise ValueError
         except ValueError:
-            raise ValueError("模型服务上下文窗口须为非负整数") from None
+            raise ValueError("模型服务上下文窗口、输出能力和费用上限须为非负整数") from None
     upstream = os.environ.get("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8082/v1")
     url = None if unavailable else urlsplit(upstream)
     if url is not None:
@@ -2574,7 +2821,8 @@ def main():
         server.projects = policy.parent.parent / "projects.json"
         server.ticket_context = work_context
         model = os.environ.get("AGENTAPP_RELAY_MODEL", "") if managed else ""
-        routes = server.model_routes = ModelRoutes(url, model, context_window, authorization, Path(profile) if profile else None)
+        routes = server.model_routes = ModelRoutes(url, model, context_window, authorization,
+                                                  Path(profile) if profile else None, capability, budget)
         ready = {"kind":"ready", "endpoint":f"http://127.0.0.1:{server.server_port}{server.route}"}
         def initial_capacity():
             try:

@@ -7,7 +7,6 @@
     "supported_in_api": true,
     "priority": 99,
     "support_verbosity": false,
-    "apply_patch_tool_type": "freeform",
     "truncation_policy": {"mode": "bytes", "limit": 10000},
     "experimental_supported_tools": [],
     "context_window": 131072,

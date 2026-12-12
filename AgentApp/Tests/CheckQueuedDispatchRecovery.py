@@ -394,6 +394,51 @@ def check_workspace_preflight(agent, host, root):
     assert [t for m, t in events(root) if m == "turn/start"] == [state[2]["turn"].removeprefix("turn-")]
 
 
+def check_first_open(agent, host, scratch):
+    root = scratch / uuid.uuid4().hex[:12]
+    seed(root)
+    profile = root / "profile"
+    index = read(profile / "sessions.json")
+    next(s for s in index["sessions"] if s["id"] == "worker1")["relativeDirectories"] = ["component"]
+    write(profile / "sessions.json", index)
+    ticket = profile / "collaborations/1.json"
+    accepted = read(ticket)
+
+    # No thread exists and even thread/start must be absent for the missing directory.
+    state = run(agent, host, root, "absent", "turn-start-worker2")
+    first = state[1]
+    assert (first["phase"], first["revision"], first["owner"]) == ("blocked", 2, "worker1"), state
+    assert first["awaitingAdmission"] and not first["turn"] and not first["eventId"], first
+    assert not any(t.startswith("worker1-") for m, t in events(root)), events(root)
+    other, = [t for m, t in events(root) if m == "turn/start"]
+    assert other.startswith("worker2-")
+
+    (root / "project/component").mkdir()
+    (root / "finish-second").touch()
+    state = run(agent, host, root, "fixed", "thread-resume-worker2")
+    assert state[1] == first and state[2]["phase"] == "blocked", state
+    assert not any(t.startswith("worker1-") for m, t in events(root)), events(root)
+    paused = state[2]
+
+    state = run(agent, host, root, "explicit", "turn-start-worker1", continue_ticket=1)
+    current = state[1]
+    assert state[2] == paused and current["phase"] == "running" and not current["awaitingAdmission"], state
+    trace = events(root)
+    previous, thread = [t for m, t in trace if m == "turn/start"]
+    assert previous == other and thread.startswith("worker1-") and current["turn"] == "turn-" + thread
+    assert trace.index(["thread/settings/update", thread]) < trace.index(["turn/start", thread])
+    payload = json.loads((root / (thread + ".jsonl")).read_text().splitlines()[1])["payload"]
+    event = json.loads(payload["output"])
+    assert (event["number"], event["revision"], event["kind"], event["responder"]) == (1, 2, "execute", "worker1")
+    assert event["event_id"] == current["eventId"] and not event.get("resumed_from"), event
+    binding = read(profile / "workspaces" / hashlib.sha256(b"p").hexdigest() / "tickets/1/identity.json")
+    assert binding["actorId"] == "worker1" and binding["writableDirectories"] == ["component"], binding
+    restored = run(agent, host, root, "verify", "thread-resume-worker1")
+    assert restored[1]["turn"] == current["turn"] and restored[2] == paused, restored
+    assert read(ticket) == accepted and [t for m, t in events(root) if m == "turn/start"] == [other, thread]
+    print(f"Verified single explicit admission after repairing the first open in {root}")
+
+
 def main(agent, host, scratch):
     root = scratch / uuid.uuid4().hex[:12]
     check_workspace_preflight(agent, host, root / "bad-workspace")
@@ -507,6 +552,8 @@ def main(agent, host, scratch):
 if __name__ == "__main__":
     if "AGENT_QUEUE_FIXTURE_SERVER" in os.environ:
         server(Path(os.environ["AGENT_QUEUE_FIXTURE_SERVER"]))
+    elif sys.argv[1:2] == ["--first-open"]:
+        check_first_open(*(Path(p).resolve() for p in sys.argv[2:]))
     elif sys.argv[1:2] == ["--approval-cwd"]:
         check_approval_cwds(*(Path(p).resolve() for p in sys.argv[2:]))
     else:

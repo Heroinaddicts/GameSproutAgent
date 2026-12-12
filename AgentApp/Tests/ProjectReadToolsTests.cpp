@@ -1,13 +1,19 @@
 #include "ProjectReadTools.h"
 #include "WslDiagnostics.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
 #include <QTemporaryDir>
 #ifdef Q_OS_WIN
 #include <QProcess>
 #endif
 #include <cstdio>
+#include <barrier>
+#include <filesystem>
+#include <future>
 #include <stdexcept>
 
 void exerciseTicketFiles();
@@ -19,6 +25,114 @@ void expect(bool condition, const char* check) {
 void write(const QString& path, const QByteArray& contents) {
     QFile file(path);
     expect(file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size(), "Could not make test file");
+}
+QByteArray readBytes(const QString& path) {
+    QFile input(path);
+    expect(input.open(QIODevice::ReadOnly), "File not readable after edit");
+    return input.readAll();
+}
+QString sha(const QByteArray& bytes) {
+    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+void exerciseEdits() {
+    QTemporaryDir temp;
+    expect(temp.isValid(), "Could not create edit fixture");
+    const auto root = temp.path();
+    std::atomic_bool cancel(false);
+    auto call = [&](const QString& tool, const QJsonObject& args) {
+        const auto r = ProjectReadTools::Execute(root, tool, args, cancel);
+        const auto body = QJsonDocument::fromJson(r.text.toUtf8()).object();
+        expect(body == r.details && body["ok"] == r.success && body["path"] == args["path"], "Bad edit receipt");
+        return body;
+    };
+    const auto definitions = ProjectReadTools::Definitions(true);
+    int edits = 0;
+    for (const auto value : definitions) {
+        const auto def = value.toObject();
+        if (!ProjectReadTools::IsEditTool(def["name"].toString())) continue;
+        const auto schema = def["inputSchema"].toObject();
+        expect(schema["properties"].toObject().contains("root") && schema["additionalProperties"] == false, "Invalid edit schema");
+        ++edits;
+    }
+    expect(definitions.size() == 5 && edits == 2, "Ordinary edit menu incomplete");
+    const QString path = "src/sub/notes.txt";
+    const auto file = temp.filePath(path);
+    const auto original = QStringLiteral("\ufeff甲\r\nbeta\r\nbeta\r\nend").toUtf8();
+    const auto modified = QStringLiteral("\ufeff乙\r\nnext\r\nbeta\r\nend").toUtf8();
+    QJsonObject create{{"path", path}, {"content", QStringLiteral("\ufeff甲\r\nbeta\r\nbeta\r\nend")}};
+    expect(!ProjectReadTools::Execute(root, "create_file", create, cancel, true).success, "Ticket mode admitted ordinary writes");
+    auto spoof = create;
+    spoof["root"] = "other";
+    expect(call("create_file", spoof)["code"] == "INVALID_ARGUMENT", "Worker accepted an unresolved root");
+    const auto added = call("create_file", create);
+    expect(added["status"] == "added" && added["version"] == sha(original) && readBytes(file) == original, "Incorrect creation");
+    create["content"] = "overwrite";
+    expect(call("create_file", create)["code"] == "ALREADY_EXISTS" && readBytes(file) == original, "Creation overwrote a file");
+    const auto read = ProjectReadTools::Execute(root, "read_file", {{"path", path}}, cancel);
+    expect(read.success && read.details["version"] == sha(original) && read.text.startsWith("version=" + sha(original) + '\n'),
+           "read_file did not expose the raw byte version");
+    QJsonObject edit{{"path", path}, {"expected_version", read.details["version"]}, {"old_text", "beta"}, {"new_text", "n"}};
+    expect(call("edit_file", edit)["code"] == "CONTEXT_MISMATCH", "Ambiguous text replaced");
+    edit["old_text"] = "";
+    expect(call("edit_file", edit)["code"] == "CONTEXT_MISMATCH", "Empty anchor matched nonempty file");
+    edit["old_text"] = QStringLiteral("甲\nbeta");
+    edit["new_text"] = QStringLiteral("乙\nnext");
+    auto bad = edit;
+    bad.remove("expected_version");
+    expect(call("edit_file", bad)["code"] == "INVALID_ARGUMENT", "No version required");
+    bad["expected_version"] = "absent";
+    expect(call("edit_file", bad)["code"] == "INVALID_ARGUMENT", "Edit treated absent version as create");
+    bad = edit;
+    bad["extra"] = 1;
+    expect(call("edit_file", bad)["code"] == "INVALID_ARGUMENT", "Unknown field accepted");
+    bad = edit;
+    bad["new_text"] = QString(QChar::Null);
+    expect(call("edit_file", bad)["code"] == "INVALID_ARGUMENT", "Binary replacement accepted");
+    cancel = true;
+    expect(call("edit_file", edit)["code"] == "CANCELLED" && readBytes(file) == original, "Cancelled edit published");
+    cancel = false;
+#ifndef Q_OS_WIN
+    expect(QFile::setPermissions(file, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner), "chmod failed");
+#endif
+    const auto permissions = QFile::permissions(file);
+    const auto done = call("edit_file", edit);
+    expect(done["status"] == "modified" && done["base_version"] == sha(original) && done["version"] == sha(modified)
+           && readBytes(file) == modified && QFile::permissions(file) == permissions, "Edit changed permissions, BOM, CRLF or final newline");
+    expect(call("edit_file", edit)["code"] == "VERSION_CHANGED", "Stale write accepted");
+    edit["old_text"] = "end";
+    edit["new_text"] = "end";
+    expect(call("edit_file", edit)["code"] == "VERSION_CHANGED", "Matching substring bypassed whole-file version");
+    edit["expected_version"] = done["version"];
+    expect(call("edit_file", edit)["status"] == "unchanged", "No-op reported as mutation");
+    edit["new_text"] = "tail";
+    std::barrier start(2);
+    auto race = [&] { start.arrive_and_wait(); return call("edit_file", edit); };
+    auto other = std::async(std::launch::async, race);
+    const auto a = race();
+    const auto b = other.get();
+    expect((a["status"] == "modified" && b["code"] == "VERSION_CHANGED")
+        || (b["status"] == "modified" && a["code"] == "VERSION_CHANGED"), "Two writers committed against one version");
+
+    for (const auto& target : QStringList{"../escape", "src/../../escape", "c:/other", "src/file:alt", "NUL", ".git/config",
+                                         ".ENV.production", "src/.ssh/id_rsa", "src/secret.pem", "src/.codex/config.toml"}) {
+        create["path"] = target;
+        edit["path"] = target;
+        expect(call("create_file", create)["code"] == "INVALID_PATH" && call("edit_file", edit)["code"] == "INVALID_PATH",
+               "Accepted an escaping or sensitive write");
+    }
+    edit["path"] = "binary";
+    const QByteArray binary("abc\0", 4);
+    write(temp.filePath("binary"), binary);
+    edit["old_text"] = "abc";
+    edit["expected_version"] = sha(binary);
+    expect(call("edit_file", edit)["code"] == "NON_TEXT" && readBytes(temp.filePath("binary")) == binary, "Binary file modified");
+    const auto alias = temp.filePath("alias");
+    std::filesystem::create_hard_link(QFileInfo(file).filesystemFilePath(), QFileInfo(alias).filesystemFilePath());
+    edit["path"] = "alias";
+    edit["old_text"] = "tail";
+    edit["new_text"] = "wrong";
+    edit["expected_version"] = sha(readBytes(file));
+    expect(call("edit_file", edit)["code"] == "UNREADABLE" && readBytes(alias) == readBytes(file), "Hard link edited");
 }
 void exercise() {
     QTemporaryDir fixture;
@@ -88,6 +202,11 @@ void exercise() {
     expect(QFile::link(temp.filePath("other"), link), "Could not create isolated symlink");
 #endif
     expect(!invoke("read_file", {{"path", "jump/outside"}}).success, "Followed linked file");
+    expect(!invoke("create_file", {{"path", "jump/new"}, {"content", "outside"}}).success && !temp.exists("other/new"),
+           "Created file through directory link");
+    expect(!invoke("edit_file", {{"path", "jump/outside"}, {"expected_version", sha("OUTSIDE_SENTINEL")},
+                                  {"old_text", "OUTSIDE_SENTINEL"}, {"new_text", "wrong"}}).success
+           && readBytes(temp.filePath("other/outside")) == "OUTSIDE_SENTINEL", "Edited through directory link");
     expect(!invoke("list_directory", {{"path", "jump"}}).success, "Listed external directory");
     expect(!ProjectReadTools::Execute(link, "list_directory", {}, cancel).success,
            "Rebound an existing session root to a linked directory");
@@ -113,6 +232,7 @@ int main(int argc, char** argv) {
                "Mixed WSL UTF-16LE lines and Linux UTF-8 stderr were not preserved");
         expect(WslDiagnostics((diagnostic+guest).toUtf8()) == diagnostic+guest, "WSL UTF-8 stderr was changed");
         exercise();
+        exerciseEdits();
         exerciseTicketFiles();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

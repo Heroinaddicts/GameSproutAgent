@@ -298,7 +298,7 @@ bool SessionModule::SetApprovalMode(const QString& sessionId, AgentApprovalMode 
     return true;
 }
 
-bool SessionModule::HasPendingModelWork(const AgentSession& session) const {
+bool SessionModule::HasPendingModelWork(const AgentSession& session, bool includeWaiting) const {
     const auto state = states_.constFind(session.id);
     if (state != states_.cend() && (state->opening || state->chat.busy || !state->turnId.isEmpty() ||
                                     !state->queuedText.isEmpty())) return true;
@@ -309,7 +309,8 @@ bool SessionModule::HasPendingModelWork(const AgentSession& session) const {
     }
     // A dispatch may be waiting for a dependency or a slot before the adapter sees it.
     for (const auto& job : dispatches_)
-        if (job.owner == session.id && job.work.phase != "blocked") return true;
+        if (job.owner == session.id && job.work.phase != "blocked" &&
+            (includeWaiting || job.work.phase != "waiting")) return true;
     return false;
 }
 
@@ -441,6 +442,7 @@ void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) 
         state.queuedDispatchNumber = 0;
         const auto job = dispatches_.find(number);
         if (job != dispatches_.end() && job->owner == owner && job->work.phase == "queued") {
+            job->awaitingAdmission = false;
             Block(*job,QStringLiteral("工单排队已取消，未启动回合"));
             SaveDispatches();
         }

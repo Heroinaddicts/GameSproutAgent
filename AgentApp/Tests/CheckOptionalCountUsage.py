@@ -105,7 +105,7 @@ if Path(sys.argv[0]).name == "budget_guard.py":
         env["AGENT_TEST_MODEL_RELAY_DRIVER"] = str(Path(__file__).resolve())
         settings = {"version": 1, "defaultId": "selected", "profiles": [
             {"id": "selected", "name": "Fine count fixture", "baseUrl": ORIGIN, "model": MODEL,
-             "contextWindow": 131072, "apiKeyEnv": key_name}]}
+             "contextWindow": 131072, "apiKeyEnv": key_name, "outputBudgetTokens": 4096}]}
         (profile / "model-services.json").write_text(json.dumps(settings), encoding="utf-8")
         actual = {"input_tokens": 613, "output_tokens": 17}
         peer.response_body = {"id": "settings-response", "status": "completed", "output": [], "usage": actual}

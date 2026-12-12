@@ -21,6 +21,27 @@ QJsonObject pack(const AgentTraceEvent& e) {
     if (!e.toolTarget.isEmpty()) row["toolTarget"]=e.toolTarget;
     return row;
 }
+
+bool terminal(const QString& status) {
+    return status=="completed" || status=="failed" || status=="interrupted";
+}
+
+bool pending(const AgentTraceEvent& e) {
+    return e.taskId.isEmpty() && e.kind=="state" && (e.itemId=="unknown" || e.itemId=="disconnected");
+}
+
+// Merge only the two observations of the same main-agent call. In particular
+// an error cannot be upgraded by a success-shaped body from an unsuccessful call.
+void mergeTicket(AgentTraceEvent& event,const AgentTraceEvent& other) {
+    if (other.ticket<=0 || (event.ticket && event.ticket!=other.ticket) ||
+        (!event.action.isEmpty() && event.action!=other.action)) return;
+    event.ticket=other.ticket;
+    event.action=other.action;
+    if (event.outcome.isEmpty() || other.outcome=="error" ||
+        (event.outcome=="ok" && other.outcome=="delivered")) event.outcome=other.outcome;
+    if (event.kind=="tool-start" && !event.action.isEmpty() && event.action!="create")
+        event.toolTarget["number"]=event.ticket;
+}
 } // namespace
 
 bool AgentHistoryStore::OpenHistory(const QString& path) {
@@ -51,19 +72,22 @@ bool AgentHistoryStore::OpenHistory(const QString& path) {
         t.info.startedMs = t.events.first().observedMs;
         turns_.insert(id, std::move(t));
     }
-    // Older snapshots may contain only replies stamped at resume. Recover from
-    // the matching native journal even when Qwen is offline and no chat is opened.
-    QHash<QString,QString> legacy;
+    // Also recover turns whose last notification was lost, even before reconnect.
+    QHash<QString,QString> incomplete;
     for (const auto& t : std::as_const(turns_)) {
-        if (std::all_of(t.events.cbegin(),t.events.cend(),[](const auto& e){return e.kind=="answer" || e.kind=="progress";}))
-            legacy.insert(t.info.root.parentThreadId,t.info.root.sessionId);
+        const auto state=std::find_if(t.events.crbegin(),t.events.crend(),[](const auto& e) {
+            return e.taskId.isEmpty() && e.kind=="state";
+        });
+        if ((state!=t.events.crend() && (pending(*state) || state->itemId=="running")) ||
+            std::all_of(t.events.cbegin(),t.events.cend(),[](const auto& e){return e.kind=="answer" || e.kind=="progress";}))
+            incomplete.insert(t.info.root.parentThreadId,t.info.root.sessionId);
     }
     QDirIterator it(dir.absoluteFilePath("../codex/sessions"), {"rollout-*.jsonl"}, QDir::Files, QDirIterator::Subdirectories);
-    while (!legacy.isEmpty() && it.hasNext()) {
+    while (!incomplete.isEmpty() && it.hasNext()) {
         const auto path = it.next();
         const auto thread = it.fileInfo().completeBaseName().right(36);
-        if (legacy.contains(thread))
-            RestoreRollout(legacy.take(thread),thread,path);
+        if (incomplete.contains(thread))
+            RestoreRollout(incomplete.take(thread),thread,path);
     }
     return true;
 }
@@ -79,9 +103,12 @@ QSet<QString> AgentHistoryStore::RestoreRollout(const QString& session,const QSt
         // A fully observed turn already has the timestamps and tool receipts shown live.
         // The journal can spell the same event differently (e.g. an unwrapped tool result).
         const auto& recorded=previous.events;
+        const auto bound=std::find_if(recorded.cbegin(),recorded.cend(),[](const auto& e) {
+            return e.taskId.isEmpty() && e.kind=="state" && e.itemId=="running" && e.ticket>0;
+        });
+        if (bound!=recorded.cend() && it->first().ticket && bound->ticket!=it->first().ticket) continue;
         const bool finishedHere=std::any_of(recorded.cbegin(),recorded.cend(),[](const auto& e) {
-            return e.taskId.isEmpty() && e.kind=="state" &&
-                   (e.itemId=="completed" || e.itemId=="failed" || e.itemId=="interrupted");
+            return e.taskId.isEmpty() && e.kind=="state" && terminal(e.itemId);
         });
         if (finishedHere) {
             t=previous;
@@ -91,24 +118,28 @@ QSet<QString> AgentHistoryStore::RestoreRollout(const QString& session,const QSt
                 if (row.kind=="state" && row.itemId!="running") continue;
                 auto match=std::find_if(t.events.begin(),t.events.end(),[&](const auto& e) {
                     return e.taskId.isEmpty() && e.kind==row.kind &&
-                           (e.itemId==row.itemId || (row.itemId.startsWith("rollout-") && e.text==row.text));
+                           (e.itemId==row.itemId || (!row.kind.startsWith("tool-") &&
+                            row.itemId.startsWith("rollout-") && e.text==row.text));
                 });
                 if (match==t.events.end()) t.events.append(row);
-                else if (!match->ticket && row.ticket>0) {
-                    match->ticket=row.ticket;
-                    match->action=row.action;
-                    match->outcome=row.outcome;
-                }
+                else mergeTicket(*match,row);
             }
             if (t.events==recorded) { restored.insert(it.key()); continue; }
         } else for (const auto& e : recorded) {
-            const bool matched = e.taskId.isEmpty() && std::any_of(it->cbegin(),it->cend(),[&](const auto& row) {
+            // A late disconnect can be timestamped after the native terminal.
+            // It is only a placeholder until that terminal is known.
+            if (pending(e)) continue;
+            if (!e.taskId.isEmpty()) { t.events.append(e); continue; }
+            auto match=std::find_if(t.events.begin(),t.events.end(),[&](const auto& row) {
+                if (!row.taskId.isEmpty()) return false;
                 if (row.kind == e.kind && row.itemId == e.itemId) return true;
+                if (e.kind.startsWith("tool-")) return false;
                 if ((e.kind=="answer" || e.kind=="progress") && (row.kind=="answer" || row.kind=="progress"))
                     return row.text == e.text;
                 return row.kind == e.kind && row.text == e.text;
             });
-            if (!matched) t.events.append(e);
+            if (match==t.events.end()) t.events.append(e);
+            else mergeTicket(*match,e);
         }
         std::stable_sort(t.events.begin(),t.events.end(),[](const auto& a,const auto& b){return a.observedMs<b.observedMs;});
         for (int i=0; i<t.events.size(); ++i) t.events[i].sequence=i+1;
@@ -133,6 +164,22 @@ void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, con
         if (start != t.events.crend()) tool = start->text;
     }
     const QString bounded = BoundedTraceText(kind, text, metadata, tool);
+    if (a.taskId.isEmpty() && kind=="state") {
+        // A thread snapshot can correct a generic task_complete. Keep one
+        // terminal per turn and do not replace a detailed live error by "failed".
+        const auto last=std::find_if(t.events.rbegin(),t.events.rend(),[](const auto& e) {
+            return e.taskId.isEmpty() && e.kind=="state";
+        });
+        if (last!=t.events.rend() && terminal(last->itemId)) {
+            if (!terminal(item) || (last->itemId==item && (last->text!=item || bounded==item))) return;
+            last->itemId=item;
+            last->text=bounded;
+            Commit(id,t,a);
+            return;
+        }
+        if (terminal(item) && t.events.removeIf(pending))
+            for (qsizetype i=0; i<t.events.size(); ++i) t.events[i].sequence=i+1;
+    }
     // Completed items are authoritative, even if a final summary corrects a longer streamed draft.
     for (auto it = t.events.crbegin(); it != t.events.crend(); ++it) {
         if (it->taskId != a.taskId) continue;

@@ -1,6 +1,7 @@
 #include "CodexAdapterModule.h"
 #include "Delegation.h"
 #include "TaskReceipt.h"
+#include "ModelServiceError.h"
 
 #include <QJsonDocument>
 #include <algorithm>
@@ -59,7 +60,7 @@ void CodexAdapterModule::Delegate(const ProjectToolCall& parent, IToolRunModule:
         AgentRunRecord run;
         bool created = false;
         if (!tasks_->Create(owner, specs[i], task, created, error) || !runs_->Begin(task, run, error)) {
-            ReturnChild(key, i, {{"status","failed"}, {"result",error}});
+            ReturnChild(key, i, {{"status","failed"}, {"result",modelServiceErrorText(error)}});
             continue;
         }
         if (!run.AwaitingLaunch()) {
@@ -181,7 +182,7 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
     case CodexChatEvent::InterruptFailed: {
         child->stopping = false;
         QString error;
-        if (!runs_->StopFailed(child->runId,event.text,error)) qWarning().noquote() << error;
+        if (!runs_->StopFailed(child->runId,modelServiceErrorText(event.text),error)) qWarning().noquote() << modelServiceErrorText(error);
         break;
     }
     case CodexChatEvent::UserMessage:
@@ -207,7 +208,7 @@ void CodexAdapterModule::EndChild(const QString& id, QString status, QString res
     auto receipt = TaskReceipt::Build(child.task,session.threadId,child.turnId,status,child.answer,result,
                 tools_->Records(child.task.sessionId),approvals_->Records(child.task.sessionId),child.receiptLimit);
     if (!runs_->Finish(child.runId,receipt.status,receipt.text,error,receipt.json)) {
-        receipt.json = {{"task_id",id}, {"status","failed"}, {"message",QStringLiteral("无法保存子任务结果：") + error.left(128)}};
+        receipt.json = {{"task_id",id}, {"status","failed"}, {"message",QStringLiteral("无法保存子任务结果：") + modelServiceErrorText(error).left(128)}};
     }
     ReturnChild(child.batch,child.index,receipt.json);
 }

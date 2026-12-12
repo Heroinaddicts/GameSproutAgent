@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -210,6 +211,26 @@ def check_session_dispatch(endpoint, state, policy_path):
     assert "callable_sessions" not in read_facts(state.forwarded[-1]["input"][0])
     assert all(t["parameters"]["properties"]["root"]["enum"] == ["Editor", "Widgets"]
                for t in state.forwarded[-1]["tools"])
+    writes = [{**reads[0], "name":name} for name in ("create_file", "edit_file")]
+    raw_patch = {"type":"custom","name":"apply_patch"}
+    write_menu = {**payload, "tools":[*reads, *writes, raw_patch],
+                  "instructions":"Keep this.\n- Use the `apply_patch` tool to edit files.\nOnly project tasks.",
+                  "input":[{"type":"additional_tools","tools":[*writes,raw_patch]}, *payload["input"]]}
+    assert request(endpoint,write_menu,"editor")[0] == 200
+    sent = state.forwarded[-1]
+    assert "create_file" in sent["instructions"] and "edit_file" in sent["instructions"]
+    assert "apply_patch" not in str(sent) and "Keep this." in sent["instructions"] and "Only project tasks." in sent["instructions"]
+    policy = "- Never run `apply_patch` through the terminal."
+    assert request(endpoint,{**write_menu,"instructions":policy},"editor")[0] == 200
+    assert policy in state.forwarded[-1]["instructions"]
+    assert request(endpoint,{**write_menu,"tool_choice":raw_patch},"editor")[0] == 400
+    assert all(t["parameters"]["properties"]["root"]["enum"] == ["Editor","Widgets"] for t in sent["tools"])
+    assert request(endpoint,{**write_menu,"tool_choice":{"type":"function","name":"read_file"}},"editor")[0] == 200
+    assert "edit_file" not in state.forwarded[-1].get("instructions","")
+    assert request(endpoint,write_menu,"reader")[0] == 200
+    sent = state.forwarded[-1]
+    assert not any(name in str(sent) for name in ("create_file","edit_file"))
+    assert request(endpoint,{**write_menu,"tool_choice":{"type":"function","name":"edit_file"}},"reader")[0] == 400
 
 
 def check_project_coordinator(endpoint, state, policy_path):
@@ -226,7 +247,8 @@ def check_project_coordinator(endpoint, state, policy_path):
     shell = {"type": "function", "name": "exec_command"}
     project = {"type": "namespace", "name": "mcp__gamesprout_project",
                "tools": [dict(inbox, defer_loading=True), dispatch, shell, {"type": "function", "name": "delegate_tasks"}]}
-    all_tools = [project, shell, {"type": "local_shell"}, {"type": "custom", "name": "apply_patch"},
+    all_tools = [project, shell, {"type":"function","name":"mcp__gamesprout_project__edit_file"},
+                 {"type":"function","name":"create_file"}, {"type": "local_shell"}, {"type": "custom", "name": "apply_patch"},
                  {"type": "tool_search"}, {"type": "namespace", "name": "unrelated", "tools": [inbox]},
                  {"type": "namespace", "name": "functions", "tools": [shell]},
                  {"type": "namespace", "name": "multi_tool_use", "tools": [{"type": "function", "name": "parallel"}]}]
@@ -507,7 +529,7 @@ def check_deepseek_count_origin(module):
                         assert {"role": "user", "content": prompt} in backend.forwarded[0]["input"]
                         checked, = [e for e in events if e.get("kind") == "checked"]
                         assert checked.get("countMode") == "estimate" and not checked["rejected"], checked
-                        assert checked["effective"] == 131072 and checked["reserve"] == backend.forwarded[0]["max_output_tokens"] == 4096
+                        assert checked["effective"] == 131072 and checked["reserve"] == backend.forwarded[0]["max_output_tokens"] == 16384
                         print(f"{address} effective={checked['effective']}, reserve={checked['reserve']}")
                     else:
                         assert status >= 400 and "503" in body["error"]["message"] and counts == (1, 0), (address, status, counts, body)
@@ -683,9 +705,17 @@ def exercise(endpoint, state, policy_path):
     accepted = len(state.forwarded)
     status, error = request(endpoint, huge)
     assert status == 400 and "预算" in error["error"]["message"] and len(state.forwarded) == accepted
+    assert error["error"]["code"] == "context_length_exceeded"
     assert state.counted[-1]["input"][1:] == huge["input"]
     set_policy(131072)
     assert request(endpoint, huge)[0] == 200 and state.forwarded[-1]["input"][1:] == huge["input"]
+    set_policy(8192)
+    before = len(state.forwarded)
+    compact = {**huge, "client_metadata":{"x-codex-turn-metadata":json.dumps({"request_kind":"compaction"})}}
+    code, error = request(endpoint, compact)
+    assert code == 400 and error["error"]["code"] == "context_length_exceeded" and len(state.forwarded) == before
+    assert request(endpoint,{**compact,"input":[prompt]})[0] == 200 and len(state.forwarded) == before + 1
+    set_policy(131072)
 
     # A compacted conversation need not contain any of the previous environment messages.
     prefix = {"role": "developer", "content": "Existing instructions."}
@@ -719,6 +749,59 @@ def exercise(endpoint, state, policy_path):
     check_project_coordinator(endpoint, state, policy_path)
 
 
+def check_strata_stall(module):
+    # No WSL or tokenizer. The fake worker either consumes no stdin or never replies.
+    counter = module.Counter(urlsplit("http://127.0.0.1:8081/v1"), None)
+    idle = "import time; time.sleep(30)"
+    healthy = 'import sys; [print(\'{"input_tokens":17}\',flush=True) for line in sys.stdin]'
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend, \
+            ThreadingHTTPServer(("127.0.0.1", 0), module.Handler) as guard:
+        guard.upstream, guard.counter, guard.route = counter.url, counter, "/v1"
+        guard.policy = Path(tmp) / "budget.json"
+        guard.policy.write_bytes(encode({"agents":{"a":{"thread":"small","target":8192,"pinnedContext":agent_facts("a","p")}}}))
+        guard.admission = module.LocalAdmission()
+        backend.counted, backend.forwarded = [], []
+        processes, started = [], threading.Event()
+        def launch():
+            worker = subprocess.Popen([sys.executable,"-I","-u","-c", idle if len(processes)<2 else healthy],
+                                      stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                      creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            processes.append(worker)
+            started.set()
+            return worker
+        endpoint = urlsplit(f"http://127.0.0.1:{guard.server_port}/v1")
+        with patch.object(counter,"start_strata",side_effect=launch), patch.object(module,"event"), \
+                patch.object(module,"connection",side_effect=lambda *a,**kw:
+                    http.client.HTTPConnection("127.0.0.1",backend.server_port,timeout=4)):
+            for server in (backend,guard):
+                threading.Thread(target=server.serve_forever, kwargs={"poll_interval":.05}, daemon=True).start()
+            try:
+                counter.STRATA_TIMEOUT = .35
+                code, error = request(endpoint,{"input":"small"})
+                assert code == 504 and "超时" in error["error"]["message"] and not backend.forwarded
+                assert processes[0].poll() is not None and counter.worker is None
+                started.clear()
+                counter.STRATA_TIMEOUT = 10
+                client = http.client.HTTPConnection(endpoint.hostname,endpoint.port,timeout=3)
+                client.request("POST","/v1/responses",encode({"input":"x"*1000000}),{"thread-id":"small"})
+                assert started.wait(2)
+                client.close()
+                deadline = time.monotonic()+3
+                while guard.admission.active and time.monotonic()<deadline:
+                    time.sleep(.02)
+                assert not guard.admission.active and processes[1].poll() is not None and not counter.worker
+                assert request(endpoint,{"input":"next"})[0] == 200
+                assert len(processes)==3 and len(backend.forwarded)==1 and not backend.counted
+            finally:
+                counter.close()
+                for worker in processes:
+                    if worker.poll() is None:
+                        worker.kill()
+                        worker.wait(timeout=2)
+                guard.shutdown()
+                backend.shutdown()
+
+
 def main():
     relay = Path(sys.argv[1]).resolve()
     spec = importlib.util.spec_from_file_location("desktop_budget_relay", relay)
@@ -726,6 +809,7 @@ def main():
     spec.loader.exec_module(module)
     check_deepseek_count_origin(module)
     check_local_counters(module, relay)
+    check_strata_stall(module)
     check_local_dispatch_history(module)
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend:
         backend.counted, backend.forwarded, backend.upstream_cancelled = [], [], threading.Event()

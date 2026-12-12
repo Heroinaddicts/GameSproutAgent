@@ -12,6 +12,10 @@
 
 namespace {
 using Status = QHttpServerResponder::StatusCode;
+constexpr qsizetype MaxCallBytes = 64 * 1024;
+bool projectEdit(const QString& name) {
+    return name == "create_file" || name == "edit_file";
+}
 
 void reply(QHttpServerResponder& responder, const QJsonValue& id, const QJsonObject& result) {
     responder.write(QJsonDocument(QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"result", result}}));
@@ -32,6 +36,8 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
                                   {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "delegate_tasks" &&
                                                                              spec.value("name") != "collaboration_request" &&
                                                                              spec.value("name") != "run_isolated_command" &&
+                                                                             !projectEdit(spec.value("name").toString()) &&
+                                                                             spec.value("name") != "ticket_stage_text" &&
                                                                              spec.value("name") != "ticket_create_file" &&
                                                                              spec.value("name") != "ticket_apply_patch" &&
                                                                              spec.value("name") != "ticket_build"},
@@ -41,7 +47,9 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
     cancel_ = std::move(cancel);
     toolAvailable_ = std::move(toolAvailable);
     auto config = http_.configuration();
-    config.setMaximumBodySize(64 * 1024);
+    // Allow one bounded overflow band so a caller gets actionable feedback
+    // instead of a dropped HTTP connection. The dispatch limit remains 64 KiB.
+    config.setMaximumBodySize(2 * MaxCallBytes);
     http_.setConfiguration(config);
     http_.route("/mcp", [this](const QHttpServerRequest& request, QHttpServerResponder& responder) {
         Handle(request, responder);
@@ -64,7 +72,7 @@ QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString
     Access access{token};
     for (const auto value : tools_) {
         const auto name = value.toObject().value("name").toString();
-        if (role != "main" && (name == "delegate_tasks" || IIsolatedCommand::IsTool(name) || CollaborationTools::IsTool(name))) continue;
+        if (role != "main" && (projectEdit(name) || name == "delegate_tasks" || IIsolatedCommand::IsTool(name) || CollaborationTools::IsTool(name))) continue;
         access.tools.append(value);
     }
     tokens_.insert(sessionId, access);
@@ -93,6 +101,21 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
     }
     const auto id = message.value("id");
     const auto params = message.value("params").toObject();
+    if (request.body().size() > MaxCallBytes) {
+        const auto name = params.value("name").toString();
+        QString reason = QStringLiteral("请求正文为 %1 字节，含 JSON 转义和元数据最多 65536 字节。未执行工具，请缩小请求。")
+                             .arg(request.body().size());
+        if (method == "tools/call" && !id.isUndefined()) {
+            if ((name == "ticket_create_file" || name == "ticket_apply_patch" || name == "ticket_stage_text")
+                && toolAvailable_(session, "ticket_stage_text"))
+                reason += QStringLiteral("用 ticket_stage_text 分段保存正文，每段建议不超过 4096 字符，最后用 draft_id 提交。");
+            const QJsonArray content{QJsonObject{{"type","text"},{"text",reason}}};
+            reply(responder,id,{{"isError",true},{"content",content}});
+        } else {
+            responder.write(Status::BadRequest);
+        }
+        return;
+    }
     const auto pendingKey = [&session, &credential](const QJsonValue& requestId) {
         return QJsonDocument(QJsonArray{session, QString::fromLatin1(credential->token), requestId}).toJson(QJsonDocument::Compact);
     };

@@ -144,7 +144,8 @@ void AgentInspectorUI::Refresh() {
                 text += QStringLiteral("\n\n完成条件\n") + task.spec.acceptance;
                 if (!run.activity.isEmpty()) text += QStringLiteral("\n\n最近操作\n") +
                     (run.status=="failed" ? sessionErrorText(run.activity) : run.activity);
-                if (!run.result.isEmpty()) text += QStringLiteral("\n\n执行结果\n") + run.result;
+                if (!run.result.isEmpty()) text += QStringLiteral("\n\n执行结果\n") +
+                    (run.status=="failed" ? failedRunText(run.result) : run.result);
                 break;
             }
         }
@@ -157,7 +158,7 @@ void AgentInspectorUI::Refresh() {
         };
         ui_.agentWindow->setText(windowText(budget.targetTokens));
         if (autoReview) ui_.reviewWindow->setText(windowText(review.targetTokens));
-        if (!historicalMain && budget.lastRejected) text += "\n" + budget.lastDecision;
+        if (!historicalMain && budget.lastRejected) text += "\n" + sessionErrorText(budget.lastDecision);
         if (!threadId.isEmpty() && !turnId.isEmpty()) {
             QStringList evidence;
             for (const auto& tool : tools_->Records(sessionId_)) {
@@ -198,7 +199,7 @@ void AgentInspectorUI::Refresh() {
         for(const auto& e:events) {
             if(e.kind=="state") {
                 status=e.itemId;
-                failure=status=="failed" ? sessionErrorText(e.text) : QString{};
+                failure=status=="failed" ? (taskId_.isEmpty() ? sessionErrorText(e.text) : failedRunText(e.text)) : QString{};
             }
             if(e.kind=="work-note"||e.kind=="summary"||e.kind=="answer"||e.kind=="progress") activity=e.text;
             if(e.kind=="tool-start") starts.insert(e.itemId,e);

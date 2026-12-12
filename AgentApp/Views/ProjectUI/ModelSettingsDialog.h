@@ -35,7 +35,7 @@ private:
     QListWidget* list_;
     QWidget* editor_;
     QLineEdit *name_, *url_, *model_, *key_;
-    QSpinBox* context_;
+    QSpinBox *context_, *maxOutput_, *outputBudget_;
     QLabel *error_, *testStatus_;
     QPushButton *remove_, *makeDefault_, *test_;
     int selected_ = -1;

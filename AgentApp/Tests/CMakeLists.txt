@@ -42,6 +42,26 @@ endif()
 set_target_properties(AgentProjectReadTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 add_test(NAME Agent.Tools.ProjectRead COMMAND AgentProjectReadTests)
 
+find_package(Qt6 REQUIRED COMPONENTS Concurrent)
+add_executable(AgentTicketWriteTests TicketWriteTests.cpp
+    ../Modules/ToolRunModule/ToolRunModule.cpp ../Modules/ToolRunModule/ProjectReadTools.cpp
+    ../Modules/ToolRunModule/TicketFileTools.cpp ../Modules/ToolRunModule/IsolatedCommand.cpp)
+target_include_directories(AgentTicketWriteTests PRIVATE ../Modules/ToolRunModule)
+target_compile_definitions(AgentTicketWriteTests PRIVATE AGENT_TEST_TICKET_WRITES)
+target_link_libraries(AgentTicketWriteTests PRIVATE Qt6::Concurrent)
+add_executable(AgentHistoryRecoveryTests AgentHistoryRecoveryTests.cpp
+    ../Modules/AgentRunModule/AgentHistoryStore.cpp ../Modules/AgentRunModule/RolloutHistory.cpp)
+target_include_directories(AgentHistoryRecoveryTests PRIVATE ../Modules/AgentRunModule)
+foreach(driver IN ITEMS AgentTicketWriteTests AgentHistoryRecoveryTests)
+    target_compile_features(${driver} PRIVATE cxx_std_20)
+    target_link_libraries(${driver} PRIVATE Qt6::Core AgentApp::LauncherApi)
+    target_compile_options(${driver} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    set_target_properties(${driver} PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+endforeach()
+add_test(NAME Agent.Tools.WriteRecovery COMMAND AgentTicketWriteTests)
+add_test(NAME Agent.Execution.HistoryRecovery COMMAND AgentHistoryRecoveryTests)
+set_tests_properties(Agent.Tools.WriteRecovery Agent.Execution.HistoryRecovery PROPERTIES TIMEOUT 60)
+
 add_fixture(AgentApprovalStateView ApprovalStateView.cpp approval-state-driver ZApprovalStateView)
 target_sources(AgentApprovalStateView PRIVATE ../Modules/CodexAdapterModule/NativeApproval.cpp)
 target_include_directories(AgentApprovalStateView PRIVATE ../Modules/CodexAdapterModule)
@@ -253,6 +273,11 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/queued-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.QueuedDispatchRecovery PROPERTIES TIMEOUT 90)
+    add_test(NAME Agent.Collaboration.FirstOpenRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --first-open
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/first-open-recovery/$<CONFIG>")
+    set_tests_properties(Agent.Collaboration.FirstOpenRecovery PROPERTIES TIMEOUT 180)
     add_test(NAME Agent.Execution.MissingRolloutRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckMissingRolloutRecovery.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
@@ -263,11 +288,32 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/delivery-inputs/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.DeliveryInputs PROPERTIES TIMEOUT 120)
+    set(ticket_integrity_command ${relay_test_python} -B "${CMAKE_CURRENT_SOURCE_DIR}/CheckTicketIntegrity.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/ticket-integrity/$<CONFIG>")
+    add_test(NAME Agent.Collaboration.TicketHistory COMMAND ${ticket_integrity_command} explicit bound)
+    set_tests_properties(Agent.Collaboration.TicketHistory PROPERTIES TIMEOUT 180)
+    if(WIN32)
+        add_test(NAME Agent.Tools.LockedFileRecovery COMMAND ${ticket_integrity_command} write)
+        set_tests_properties(Agent.Tools.LockedFileRecovery PROPERTIES TIMEOUT 180)
+    endif()
+    find_program(agent_codex_cli NAMES codex)
+    if(agent_codex_cli OR DEFINED ENV{AGENTAPP_CODEX_EXE})
+        add_test(NAME Agent.Context.NativeOverflow COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeContextOverflow.py"
+            --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-overflow/$<CONFIG>")
+        set_tests_properties(Agent.Context.NativeOverflow PROPERTIES TIMEOUT 120)
+    endif()
     add_test(NAME Agent.Collaboration.OutputLimitRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/output-limit-recovery/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.OutputLimitRecovery PROPERTIES TIMEOUT 300)
+    add_test(NAME Agent.Collaboration.ReviewRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/review-recovery/$<CONFIG>" --review-recovery)
+    set_tests_properties(Agent.Collaboration.ReviewRecovery PROPERTIES TIMEOUT 300)
     add_test(NAME Agent.Collaboration.PaymentRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"

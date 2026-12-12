@@ -129,6 +129,10 @@ def receipt_header(path, file_stamp):
         except (TypeError, ValueError):
             payload = {}
         if isinstance(payload, dict):
+            if (h["name"] == "ticket_stage_text" and h["status"] == "completed" and payload.get("ok") is True
+                    and payload.get("draft_id") == path.stem and payload.get("path") == h["path"]
+                    and payload.get("kind") in ("more","file","replacement")):
+                h["draft"] = {k:payload.get(k) for k in ("draft_id","path","kind","parts","bytes")}
             if h["name"] == "ticket_read_file" and row.get("status") == "completed" and payload.get("ok") is True:
                 lines = payload.get("lines")
                 numbers = [v.get("number") for v in lines if isinstance(v, dict)] if isinstance(lines, list) else []
@@ -577,6 +581,17 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         if mutation:
             repeated_queries.clear()
             lookups.clear()
+        if status == "unknown" and name in EDIT_TOOLS and path:
+            # The process died between staging and the final receipt. The file
+            # may already be updated. Do not offer an earlier draft for replay.
+            pending[("write",path)] = {**entry,"outcome":"read_current_file_before_retry"}
+            if path in edits:
+                edits[path]["current"] = False
+            drafts.pop(path,None)
+            recent_reads.pop(path,None)
+            for old in reads.pop(path,[]):
+                folded[old] = f"Interrupted edit {key}. Read {path} again before changing it."
+            continue
         if status in ("running", "cancelled"):
             # A supervisor crash may leave private files even when the command's final exit is unknown.
             pending[row["operation"]] = {**entry,"outcome":"confirm_before_retry"}
@@ -590,6 +605,7 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             if (name,path) == (failed["tool"],failed.get("path","")):
                 result["last_failure"] = None
         if name in EDIT_TOOLS and status == "completed" and body.get("ok") is True and path:
+            pending.pop(("write",path),None)
             if row.get("used_draft") and row["used_draft"] == drafts.get(path,{}).get("draft_id"):
                 if result["last_failure"] and result["last_failure"].get("path")==path:
                     result["last_failure"] = None
@@ -607,6 +623,8 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             if not current_generation and not verify_source:
                 folded[key] = f"Historical read of {path} before an import. Revalidate its version before editing."
                 continue
+            if current_generation and body.get("version"):
+                pending.pop(("write",path),None)
             previous = recent_reads.pop(path,None) or {}
             pages = previous.get("pages", [])
             if previous.get("version") != body.get("version"):

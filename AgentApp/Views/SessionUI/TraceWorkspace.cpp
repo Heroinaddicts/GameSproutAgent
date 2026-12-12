@@ -194,7 +194,8 @@ void TraceWorkspace::PaintTimeline() {
             name = TracePresentation::state(e.itemId);
             icon = "check";
             if (e.itemId == "completed" || detail == e.itemId) detail.clear();
-            else if (e.itemId == "failed") detail = sessionErrorText(detail);
+            else if (e.itemId == "failed")
+                detail = actor_.taskId.isEmpty() ? sessionErrorText(detail) : failedRunText(detail);
         } else if (e.kind == "created") {
             name = QStringLiteral("接收委派任务");
             icon = "branch";

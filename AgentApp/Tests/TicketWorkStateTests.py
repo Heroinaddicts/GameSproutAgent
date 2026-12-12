@@ -186,6 +186,45 @@ def exercise(script, root, backend):
         assert "obsolete source" not in str(inputs) and "LEAK" not in str(inputs)
         assert inputs[0] == rule and "OLD-ORDER-SENTINEL" not in str(inputs)
         assert inputs[-4:] == hist[-4:]
+        # Native compaction appends the summary request as a user message, even
+        # when the current ticket already carries a full tool/result pair.
+        compact_meta = {"x-codex-turn-metadata":json.dumps({"turn_id":"resume","request_kind":"compaction"})}
+        def switch(text):
+            return {"role":"developer","content":text,"internal_chat_message_metadata_passthrough":{
+                "content_item_kinds":["model_switch.instructions"]}}
+        event = {**hist[0],"internal_chat_message_metadata_passthrough":{"turn_id":"resume","thread_id":thread}}
+        prior = {**hist[0],"output":json.dumps({**boundary,"number":2,"event_id":"previous-ticket"})}
+        summary = {"role":"user","content":"SUMMARY-REQUEST"}
+        analysis = {"role":"assistant","content":"CURRENT-ANALYSIS"}
+        proof = [{"type":"function_call","name":"ticket_read_file","call_id":"proof","arguments":"{}"},
+                 {"type":"function_call_output","call_id":"proof","output":"CURRENT-RECEIPT"}]
+        opaque = {"type":"compaction","encrypted_content":"opaque-previous"}
+        old_summary = {"role":"user","content":"OLD-ORDER-SENTINEL",
+                       "internal_chat_message_metadata_passthrough":{"turn_id":"old"}}
+        current_summary = {"role":"user","content":"current summary",
+                           "internal_chat_message_metadata_passthrough":{"turn_id":"resume"}}
+        for anchor in ([event], [opaque], [event,opaque], [old_summary,current_summary]):
+            for pair in ([], proof):
+                history = [prior,*old,switch("previous-model"),*anchor,switch("superseded-model"),
+                           analysis,*pair,switch("latest-model"),summary]
+                compact = {**req,"input":history,"client_metadata":compact_meta,
+                           "tools":[*req["tools"],{"type":"function","name":"edit_file"},{"type":"function","name":"create_file"}]}
+                for repeat in range(2):
+                    code, reply = request(ep,compact,thread)
+                    assert code == 200, reply
+                    sent_request = backend.forwarded[-1]
+                    visible = sent_request["input"]
+                    assert not sent_request["tools"] and "tool_choice" not in sent_request
+                    assert all(item in visible for item in (analysis, *pair, summary, switch("latest-model")))
+                    if current_summary in anchor:
+                        assert current_summary in visible
+                    assert not any(marker in str(visible) for marker in (
+                        "previous-ticket","OLD-ORDER-SENTINEL","previous-model","superseded-model","opaque-previous"))
+        for invalid in (prior, {**event,"internal_chat_message_metadata_passthrough":{"turn_id":"another"}},
+                        {**event,"internal_chat_message_metadata_passthrough":{"thread_id":"other"}}):
+            before = len(backend.forwarded)
+            code, _ = request(ep,{**compact,"input":[invalid,analysis,*proof,summary]},thread)
+            assert code == 400 and len(backend.forwarded) == before
         original = req["input"]
         req["input"]=[{**hist[0],"output":json.dumps({**boundary,"event_id":"from-another-work-order"})},*hist[1:]]
         forwarded = len(backend.forwarded)
@@ -349,6 +388,34 @@ def exercise(script, root, backend):
                 args={"path":draft["path"],"draft_id":draft["draft_id"]})
         recovered, _ = sent(ep)
         assert not recovered["saved_drafts"] and "lookup_control" not in recovered["activity"]
+        # A restart should restore the latest chunk handle, without copying its body into the prompt.
+        previous = None
+        for index, kind in enumerate(("more", "replacement"), 1):
+            key = f"stage-{index}"
+            handle = digest("\0".join((thread,receipt_turn,key)).encode())
+            staged = {"path":draft["path"],"draft_id":handle,"kind":kind,"parts":index,"bytes":index*13}
+            receipt(key,"ticket_stage_text",63+index,dict(staged,ok=True),
+                    args={"path":draft["path"],"text":"STAGED-SECRET","kind":kind,
+                          **({"previous_id":previous} if index>1 else {})})
+            restored, actual_input = sent(ep)
+            assert restored["saved_drafts"] == [staged] and "STAGED-SECRET" not in json.dumps(actual_input)
+            previous = handle
+        receipt("staged-done","ticket_apply_patch",66,{"ok":True,"status":"modified","version":"changed"},
+                args={"path":draft["path"],"draft_id":handle})
+        assert not sent(ep)[0]["saved_drafts"]
+        receipt("lost-write","ticket_apply_patch",67,{"ok":False,"code":"WRITE_OUTCOME_UNKNOWN"},status="unknown",
+                args={"path":draft["path"],"new_text":"DO-NOT-REPLAY"})
+        uncertain, _ = sent(ep)
+        assert not uncertain["saved_drafts"] and not uncertain["edits"][-1]["current"]
+        assert any(p.get("outcome") == "read_current_file_before_retry" and p["path"] == draft["path"]
+                   for p in uncertain["pending"])
+        page(68,1,1,"changed",draft["path"])
+        # A read against a previous import generation is not confirmation.
+        assert any(p["call_id"] == "lost-write" for p in sent(ep)[0]["pending"])
+        receipt("verified-read","ticket_read_file",69,{"ok":True,"path":draft["path"],"version":"changed",
+                "lines":[{"number":1,"text":"verified","truncated":False}]},args={"path":draft["path"]},
+                importsVersion=digest(fixture_path(private/"imports.json").read_bytes()))
+        assert not any(p["call_id"] == "lost-write" for p in sent(ep)[0]["pending"])
         req["tools"] = previous_tools
         req["input"]=[*old, {"type":"compaction","encrypted_content":"opaque"}]
         state, forwarded = sent(ep)
@@ -662,7 +729,7 @@ def exercise(script, root, backend):
                 order_file = root/f"collaborations/{number}.json"
                 save(order_file,active)
                 save(root/"collaboration-dispatch.json",{"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
-                receipt("inventory-source","ticket_read_file",64,{"ok":True,"path":path,"version":digest(data),
+                receipt("inventory-source","ticket_read_file",70,{"ok":True,"path":path,"version":digest(data),
                         "lines":[{"number":line,"text":evidence,"truncated":False}]},turn=turn,importsVersion=generation,
                         args={"path":path,"start_line":line,"line_count":1})
                 req["input"] = history
@@ -678,12 +745,12 @@ def exercise(script, root, backend):
                            for read in ordinary["reads"]), ordinary["reads"]
                 confirmation = {"ok":True,**args}
                 history.extend([choice,{"type":"function_call_output","call_id":choice["call_id"],"output":json.dumps(confirmation)}])
-                receipt("other-order-step","ticket_checkpoint",65,confirmation,turn=turn,args=args,ticketNumber=2)
+                receipt("other-order-step","ticket_checkpoint",71,confirmation,turn=turn,args=args,ticketNumber=2)
                 backend.output = []
                 assert "lookup_control" not in sent(ep)[0]["activity"]
-                receipt("failed-inventory-step","ticket_checkpoint",65,confirmation,turn=turn,args=args,status="failed")
+                receipt("failed-inventory-step","ticket_checkpoint",71,confirmation,turn=turn,args=args,status="failed")
                 assert "lookup_control" not in sent(ep)[0]["activity"]
-                receipt(choice["call_id"],"ticket_checkpoint",66,confirmation,turn=turn,args=args)
+                receipt(choice["call_id"],"ticket_checkpoint",72,confirmation,turn=turn,args=args)
                 note = f"{path}:{line} declares {evidence.strip()}"
                 call.update(namespace="mcp__gamesprout_project",arguments=json.dumps({
                     "action":"deliver","number":number,"revision":rev,"note":note}))

@@ -108,7 +108,7 @@ def check_role(profile, owner, ticket_number, tool):
     edits = [read(file) for file in receipts.glob("*.json")]
     assert any(r["id"] in calls and r["name"] == tool and r["status"] == "completed" for r in edits), (owner,calls)
     assert set(names) <= {"ticket_list_directory", "ticket_find_files", "ticket_search_text", "ticket_read_file",
-                          "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_build", "run_isolated_command",
+                          "ticket_create_file", "ticket_apply_patch", "ticket_stage_text", "ticket_get_changes", "ticket_build", "run_isolated_command",
                           "collaboration_inbox", "collaboration_request", "ticket_checkpoint", "ticket_read_draft"}, names
     commands = {i["call_id"] for i, name in zip(trace, names) if name == "run_isolated_command"}
     results = [i for i in items if i.get("call_id") in commands and i["type"] in ("custom_tool_call_output", "function_call_output")]

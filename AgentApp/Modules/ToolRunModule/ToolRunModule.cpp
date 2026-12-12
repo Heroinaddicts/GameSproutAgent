@@ -4,6 +4,7 @@
 #include "IsolatedCommand.h"
 #include "TicketBuildTool.h"
 #include "TicketFileTools.h"
+#include "../Shared/TicketPaths.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -23,6 +24,59 @@ QString filename(const ProjectToolCall& c) {
 
 bool sameCall(const ProjectToolCall& a, const ProjectToolCall& b) {
     return a.sessionId == b.sessionId && a.threadId == b.threadId && a.turnId == b.turnId && a.callId == b.callId;
+}
+
+bool ticketEdit(const QString& name) {
+    return name == "ticket_create_file" || name == "ticket_apply_patch";
+}
+
+bool fileEdit(const QString& name) {
+    return ticketEdit(name) || ProjectReadTools::IsEditTool(name);
+}
+
+// This proof is produced only by a successful worker. An intent or a matching
+// version from another write to the same path is not proof of this call.
+QString publicationId(const ProjectToolRecord& r, const QString& output) {
+    const auto& c = r.call;
+    const QJsonArray binding{c.sessionId,c.threadId,c.turnId,c.callId,c.cwd,c.name,c.arguments,
+                             c.ticketNumber,c.ticketRevision,c.ticketDirectory,r.workspaceId,r.startedMs,output};
+    return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(binding).toJson(QJsonDocument::Compact),
+                                                      QCryptographicHash::Sha256).toHex());
+}
+
+bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) {
+    const auto& c = r.call;
+    const auto output = proof["output"].toString();
+    if (output.isEmpty() || proof["id"]!=publicationId(r,output)) return false;
+    const auto response = QJsonDocument::fromJson(output.toUtf8()).object();
+    const auto rel = c.arguments["path"].toString();
+    const auto version = response["version"].toString();
+    if (!response["ok"].toBool() || response["path"]!=rel || version.size()!=64
+        || !TicketPaths::safeRelative(rel) || !TicketPaths::allowedName(rel) || rel=="."
+        || c.cwd.isEmpty() || QFileInfo(c.cwd).canonicalFilePath()!=c.cwd
+        || ProjectFileAccess::isLink(QFileInfo(c.cwd))) return false;
+    if (ticketEdit(c.name)) {
+        const auto order = c.ticketDirectory.isEmpty() ? QFileInfo(c.cwd).absolutePath() : c.ticketDirectory;
+        QJsonObject binding;
+        QString error;
+        const auto file = ProjectFileAccess::resolve(order,"identity.json");
+        if (r.workspaceId.isEmpty() || c.ticketNumber<=0 || c.ticketRevision<=0 || file.isEmpty()
+            || QFileInfo(order).canonicalFilePath()!=order || !AgentApp::StateFile::Load(file,binding,error)
+            || binding["workspaceId"]!=r.workspaceId || binding["number"].toInteger()!=c.ticketNumber
+            || binding["actorId"]!=c.sessionId
+            || binding["projectRoot"].toString(QDir(order).filePath("workspace"))!=c.cwd) return false;
+        QStringList writable;
+        for (const auto& dir : binding["writableDirectories"].toArray()) writable.append(dir.toString());
+        if (!TicketPaths::inScope(writable,rel)) return false;
+    }
+    const auto path = ProjectFileAccess::resolve(c.cwd,rel);
+    QFile file(path);
+    constexpr int maxBytes = 8 * 1024 * 1024;
+    if (path.isEmpty() || !QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly)
+        || !ProjectFileAccess::openedWithin(c.cwd,file) || file.size()>maxBytes) return false;
+    const auto bytes = file.read(maxBytes+1);
+    return file.error()==QFile::NoError && bytes.size()<=maxBytes && bytes.size()==file.size()
+        && QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex())==version;
 }
 
 void captureWorkspace(ProjectToolRecord& record) {
@@ -52,7 +106,7 @@ bool ToolRunModule::Launch(AgentApp::AgentModuleApi*) {
 }
 
 QJsonArray ToolRunModule::Definitions() const {
-    auto defs = ProjectReadTools::Definitions();
+    auto defs = ProjectReadTools::Definitions(true);
     defs.append(IsolatedCommand::Definition());
     defs.append(TicketBuildTool::Definition());
     for (const auto& def : TicketFileTools::Definitions()) defs.append(def);
@@ -73,6 +127,8 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
     QJsonObject row{{"session", c.sessionId}, {"thread", c.threadId}, {"turn", c.turnId}, {"id", c.callId},
          {"cwd", c.cwd}, {"name", c.name}, {"args", c.arguments}, {"status", r.status},
          {"startedMs", r.startedMs}, {"summary", r.summary}, {"output", output}};
+    if (r.status=="running" && details.contains("publication"))
+        row["publication"] = details["publication"];
     if (c.ticketNumber > 0) {
         row["ticketNumber"] = c.ticketNumber;
         row["ticketRevision"] = c.ticketRevision;
@@ -105,9 +161,32 @@ QList<ProjectToolRecord>& ToolRunModule::History(const QString& sessionId) const
         ProjectToolRecord record{call, json["status"].toString(), json["summary"].toString(),
                                  json["startedMs"].toInteger(), json["workspaceId"].toString(), json["importsVersion"].toString()};
         if (record.status == "running") {
-            record.status = "cancelled";
-            record.summary = QStringLiteral("上次运行在工具完成前结束");
-            if (!Save(record, record.summary, error)) qWarning().noquote() << error;
+            QString output;
+            if (fileEdit(call.name)) {
+                const auto proof = json.value("publication").toObject();
+                if (confirmedPublication(record,proof)) {
+                    record.status = "completed";
+                    output = proof["output"].toString();
+                } else {
+                    // Failed/cancelled ticket writes are offered as drafts. Never offer
+                    // an interrupted edit for reapplication when its effect is unknown.
+                    record.status = "unknown";
+                    const QJsonObject body{{"ok",false},{"code","WRITE_OUTCOME_UNKNOWN"},
+                        {"path",call.arguments.value("path")},{"message","Interrupted write. Read the current file before editing again."}};
+                    output = QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact));
+                }
+            } else {
+                record.status = "cancelled";
+                output = QStringLiteral("上次运行在工具完成前结束");
+            }
+            record.summary = output.left(1000);
+            if (!Save(record, output, error)) {
+                qWarning().noquote() << error;
+                if (fileEdit(call.name)) {
+                    record.status = "unknown";
+                    record.summary = error;
+                }
+            }
         }
         list.append(record);
     }
@@ -179,7 +258,7 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         QJsonObject prior;
         QString error;
         if (!AgentApp::StateFile::Load(QDir(Directory(call.sessionId)).filePath(filename(call)), prior, error)
-            || !prior.contains("output")) {
+            || prior["status"]!=r.status || !prior.contains("output")) {
             completion(false, r.status != "completed" && !r.summary.isEmpty() ? r.summary : QStringLiteral("无法恢复已执行的工具结果"));
             return;
         }
@@ -203,8 +282,16 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
     job->cancelled = std::make_shared<std::atomic_bool>(false);
     records.append(job->record);
     jobs_.append(job);
-    job->result = QtConcurrent::run(&pool_, [operation=std::move(operation), flag = job->cancelled] {
-        return operation(*flag);
+    job->result = QtConcurrent::run(&pool_, [this,operation=std::move(operation),flag=job->cancelled,record=job->record] {
+        const auto result = operation(*flag);
+        if (result.success && fileEdit(record.call.name)) {
+            // Leave the host's running state in place until Finish. The atomic
+            // receipt now also survives loss of the process before Update/Release.
+            const QJsonObject proof{{"id",publicationId(record,result.text)},{"output",result.text}};
+            QString failure;
+            if (!Save(record,{},failure,{{"publication",proof}})) qWarning().noquote() << failure;
+        }
+        return result;
     });
     Notify(call.sessionId);
 }
@@ -218,22 +305,25 @@ void ToolRunModule::Cancel(const QString& sessionId, const QString& turnId) {
 
 void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     auto& r = job->record;
+    const auto& call = r.call;
+    const auto result = job->result.result();
+    const bool edit = fileEdit(call.name);
     QString output;
     QJsonObject details;
     bool success = false;
-    if (job->cancelled->load()) {
+    // File tools check cancellation immediately before publishing. A later stop
+    // (including Release before the next Update) cannot turn a saved edit into a draft.
+    if (job->cancelled->load() && !(edit && result.success)) {
         r.status = "cancelled";
         output = QStringLiteral("已停止本次项目工具调用");
     } else {
-        const auto result = job->result.result();
         success = result.success;
         output = result.text;
         details = result.details;
         r.status = success ? "completed" : "failed";
     }
-    const auto& call = r.call;
     const auto bodyField = call.name == "ticket_create_file" ? "content" : "new_text";
-    if (!success && !r.workspaceId.isEmpty() && (call.name=="ticket_create_file" || call.name=="ticket_apply_patch")
+    if (!success && !r.workspaceId.isEmpty() && ticketEdit(call.name)
         && call.arguments[bodyField].isString()) {
         auto failure = QJsonDocument::fromJson(output.toUtf8()).object();
         if (failure.isEmpty()) failure["message"] = output;

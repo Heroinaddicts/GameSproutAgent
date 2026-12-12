@@ -1,4 +1,5 @@
 """Send normal desktop chats through the native protocol and the deployed, thread-bound relay."""
+import hashlib
 import json
 import os
 from http.client import HTTPConnection
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import uuid
 from urllib.parse import urlsplit
@@ -21,16 +23,125 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2), encoding="utf-8")
 
 
-def mcp(config, method, params):
+def mcp(config, method, params, unavailable=False):
     url = urlsplit(config["url"])
     assert url.scheme == "http" and url.hostname == "127.0.0.1" and url.port not in (None, 8081, 8082)
     connection = HTTPConnection(url.hostname, url.port, timeout=8)
     try:
         body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         connection.request("POST", url.path, json.dumps(body), {**config["http_headers"], "Content-Type": "application/json"})
-        return json.load(connection.getresponse())["result"]
+        response = json.load(connection.getresponse())
+        if unavailable:
+            assert response["error"]["code"] == -32602, response
+            return
+        return response["result"]
     finally:
         connection.close()
+
+
+EDIT_TOOLS = {"create_file", "edit_file"}
+
+
+def seed_running_ticket(root, profile):
+    # Reopen the component on an isolated turn before the driver sends child-resumed.
+    index = json.loads((profile / "sessions.json").read_bytes())
+    worker, = [s for s in index["sessions"] if s["parentSessionId"]]
+    owner, main = worker["id"], worker["parentSessionId"]
+    index["selected"]["p"] = owner
+    save(profile / "sessions.json", index)
+    orders = profile / "collaborations"
+    orders.mkdir(exist_ok=True)
+    events = [{"action": action, "actor": actor, "operation": "route-" + action,
+               "received": True, "paths": [], "createdMs": i}
+              for i, (action, actor) in enumerate((("create", main), ("accept", owner)), 1)]
+    save(orders / "1.json", {"version": 1, "number": 1, "project": "p", "requester": main, "responder": owner,
+                             "title": "Route test", "acceptance": "Check tools", "events": events})
+    turn = uuid.uuid4().hex
+    binding = dict(owner=owner, turn=turn, number=1, revision=2, kind="execute")
+    save(profile / "collaboration-dispatch.json", {"version": 1, "turns": [dict(binding, unfinished=True)],
+         "jobs": [dict(binding, phase="running", title="Route test", userStoppedTurn=turn)]})
+    snapshot = root / (worker["threadId"] + ".json")
+    save(snapshot, [*json.loads(snapshot.read_bytes()), {"id": turn, "status": "inProgress", "items": []}])
+
+
+def live_menu(config, *, ticket):
+    # Stdio turn events and MCP discovery travel on different transports. A
+    # pre-turn component catalog contains both families until the event lands.
+    inactive = "read_file" if ticket else "ticket_create_file"
+    deadline = time.monotonic() + 3
+    while True:
+        tools = mcp(config, "tools/list", {})["tools"]
+        if all(d["name"] != inactive for d in tools):
+            return tools
+        assert time.monotonic() < deadline, [t["name"] for t in tools]
+        time.sleep(0.01)
+
+
+def verify_ticket(root, config, thread, turn):
+    listed = {t["name"] for t in live_menu(config, ticket=True)}
+    assert "ticket_create_file" in listed and EDIT_TOOLS.isdisjoint(listed), listed
+    meta = {"threadId": thread, "x-codex-turn-metadata": {"turn_id": turn}}
+    for name in EDIT_TOOLS:
+        mcp(config, "tools/call", {"name": name, "arguments": {"path": "denied.txt", "content": "denied"},
+            "_meta": {**meta, "callId": "deny-" + name}}, unavailable=True)
+    assert not (root / "project/denied.txt").exists()
+    for label, extra in (("bad-field", {}), ("stale", {"revision": 1})):
+        result = mcp(config, "tools/call", {"name": "collaboration_request", "_meta": {**meta, "callId": label},
+                     "arguments": {"action": "deliver", "delivery_version": 1, **extra}})
+        assert result["isError"] and "delivery_version" in result["content"][0]["text"], result
+
+
+def verify_project_edits(root, config, prompt, params, turn, definitions, notify):
+    coordinator = prompt.startswith("main-")
+    listed = {d["name"]: d for d in definitions}
+    instructions = params["collaborationMode"]["settings"]["developer_instructions"]
+    path = "protocol-edit-" + prompt + ".txt"
+    file = root / "project" / path
+
+    def call(name, arguments, *, success=True, unavailable=False, turn_id=turn):
+        result = mcp(config, "tools/call", {"name": name, "arguments": arguments, "_meta": {
+            "threadId": params["threadId"], "callId": uuid.uuid4().hex,
+            "x-codex-turn-metadata": {"turn_id": turn_id}}}, unavailable=unavailable)
+        if not unavailable:
+            assert result["isError"] is not success, result
+            return result["content"][0]["text"]
+
+    create = {"path": path, "content": "version one\n"}
+    if coordinator:
+        assert params["sandboxPolicy"]["type"] == "readOnly"
+        assert EDIT_TOOLS.isdisjoint(listed) and all(name not in instructions for name in EDIT_TOOLS)
+        call("create_file", create, unavailable=True)
+        call("edit_file", {"path": path}, unavailable=True)
+        assert not file.exists()
+        return
+    assert params["sandboxPolicy"]["type"] == "workspaceWrite"
+    assert all(not listed[name]["annotations"]["readOnlyHint"] and name in instructions for name in EDIT_TOOLS)
+    assert "expected_version" in listed["edit_file"]["inputSchema"]["required"]
+    call("create_file", create, success=False, turn_id="other-turn")
+    call("create_file", {**create, "root": "unassigned"}, success=False)
+    assert not file.exists()
+    call("create_file", {**create, "root": "."})
+    assert file.read_bytes() == b"version one\n"
+    call("create_file", {**create, "content": "overwrite"}, success=False)
+    read = call("read_file", {"path": path})
+    version = hashlib.sha256(file.read_bytes()).hexdigest()
+    assert read.startswith("version=" + version + "\n"), read
+    edit = {"path": path, "expected_version": version, "old_text": "one", "new_text": "two"}
+    call("edit_file", edit)
+    stale = call("edit_file", {**edit, "old_text": "two", "new_text": "stale"}, success=False)
+    assert json.loads(stale)["code"] == "VERSION_CHANGED", stale
+    settings = {key: params[key] for key in ("cwd", "approvalPolicy", "approvalsReviewer", "sandboxPolicy")}
+    notify("thread/settings/updated", threadId=params["threadId"],
+           threadSettings={**settings, "sandboxPolicy": {"type": "readOnly", "networkAccess": False}})
+    # The settings notification travels over stdio, independently of the MCP socket.
+    deadline = time.monotonic() + 3
+    while not EDIT_TOOLS.isdisjoint(t["name"] for t in mcp(config, "tools/list", {})["tools"]):
+        assert time.monotonic() < deadline, "Unconfirmed edit permission remained published"
+        time.sleep(0.01)
+    call("edit_file", {**edit, "expected_version": hashlib.sha256(file.read_bytes()).hexdigest(),
+                       "old_text": "two", "new_text": "forbidden"}, unavailable=True)
+    notify("thread/settings/updated", threadId=params["threadId"], threadSettings=settings)
+    assert file.read_bytes() == b"version two\n"
 
 
 def native(root):
@@ -41,6 +152,7 @@ def native(root):
     assert url.hostname == "127.0.0.1" and url.port not in json.loads(os.environ["AGENT_ROUTE_UPSTREAM_PORTS"])
     phase = os.environ["AGENT_SESSION_ROUTE_PHASE"]
     routes = {}
+    catalogs = {}
 
     def trace(method, **fields):
         with (root / "native.jsonl").open("a", encoding="utf-8") as log:
@@ -60,6 +172,7 @@ def native(root):
         elif method == "config/read":
             result = {"config": {}, "origins": {}}
         elif method in ("thread/start", "thread/resume"):
+            assert "model_catalog_json" not in params["config"]
             config = params["config"]["mcp_servers.gamesprout_project"]
             actor = config["http_headers"]["X-GameSprout-Session"]
             if method == "thread/start":
@@ -69,6 +182,8 @@ def native(root):
                 thread = params["threadId"]
             turns = json.loads((root / (thread + ".json")).read_bytes())
             routes[thread] = config
+            # Native Codex keeps the connection's discovery result across turn boundaries.
+            catalogs[thread] = mcp(config, "tools/list", {})["tools"]
             trace(method, actor=actor, thread=thread, model=params["model"], window=params["config"].get("model_context_window"))
             box = {"read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}
             sandbox = {"type": box[params["sandbox"]]}
@@ -76,14 +191,28 @@ def native(root):
                 sandbox["networkAccess"] = False
             if sandbox["type"] == "workspaceWrite":
                 sandbox["writableRoots"] = params["runtimeWorkspaceRoots"][1:]
-            result = {"thread": {"id": thread, "turns": turns, "status": {"type": "idle"}}, "model": params["model"],
+            active = bool(turns) and turns[-1]["status"] == "inProgress"
+            if active:
+                # A cached declaration cannot authorize a call before resume is confirmed.
+                denied = mcp(config, "tools/call", {"name": "create_file",
+                    "arguments": {"path": "denied.txt", "content": "denied"},
+                    "_meta": {"threadId": thread, "callId": "before-resume",
+                              "x-codex-turn-metadata": {"turn_id": turns[-1]["id"]}}})
+                assert denied["isError"] and not (root / "project/denied.txt").exists(), denied
+            result = {"thread": {"id": thread, "turns": turns, "status": {"type": "active" if active else "idle"}}, "model": params["model"],
                       "cwd": params["cwd"], "sandbox": sandbox, "approvalPolicy": params["approvalPolicy"],
                       "approvalsReviewer": params["approvalsReviewer"]}
         elif method == "thread/unsubscribe":
             trace(method, thread=params["threadId"])
             result = {"status": "unsubscribed"}
         print(json.dumps({"id": req["id"], "result": result}), flush=True)
-        if method == "thread/settings/update":
+        if method == "thread/resume" and active:
+            assert phase == "resume" and params["sandbox"] == "read-only"
+            verify_ticket(root, config, thread, turns[-1]["id"])
+            turns[-1]["status"] = "interrupted"
+            save(root / (thread + ".json"), turns)
+            notify("turn/completed", threadId=thread, turn=turns[-1])
+        elif method == "thread/settings/update":
             settings = {key: params[key] for key in ("approvalPolicy", "approvalsReviewer", "sandboxPolicy", "cwd")}
             notify("thread/settings/updated", threadId=params["threadId"], threadSettings=settings)
         elif method == "turn/start":
@@ -93,10 +222,17 @@ def native(root):
                   mode_model=params.get("collaborationMode", {}).get("settings", {}).get("model"))
             notify("turn/started", threadId=thread, turn={"id": turn, "status": "inProgress"})
             config = routes[thread]
-            definitions = mcp(config, "tools/list", {})["tools"]
+            definitions = live_menu(config, ticket=False)
+            verify_project_edits(root, config, prompt, params, turn, definitions, notify)
+            cached = {d["name"] for d in catalogs[thread]}
+            if prompt.startswith("main-"):
+                assert EDIT_TOOLS.isdisjoint(cached)
+            else:
+                assert EDIT_TOOLS | {"ticket_create_file"} <= cached, cached
             prefix = "mcp__gamesprout_project__"
             tools = [{"type": "function", "name": prefix + d["name"], "parameters": d["inputSchema"]}
-                     for d in definitions if d["name"] in ("collaboration_inbox", "collaboration_request")]
+                     for d in catalogs[thread] if d["name"] in EDIT_TOOLS | {
+                         "ticket_create_file", "collaboration_inbox", "collaboration_request"}]
             response = request(endpoint, model, thread, prompt, tools)
             first, = response["output"]
             if first["type"] == "function_call":
@@ -138,6 +274,11 @@ def exercise(agent, driver, host, root, servers):
         env.pop(key, None)
     profiles = []
     def model_output(server, body):
+        names = {t["name"].removeprefix("mcp__gamesprout_project__") for t in body["tools"]}
+        prompt = next(item["content"] for item in body["input"] if item.get("role") == "user" and
+                      isinstance(item.get("content"), str) and item["content"].startswith(("main-", "child-")))
+        assert (names & EDIT_TOOLS) == (set() if prompt.startswith("main-") else EDIT_TOOLS), names
+        assert "ticket_create_file" not in names, names
         if body.get("tool_choice") == "required":
             tool, = [t for t in body["tools"] if t["name"].endswith("__collaboration_inbox")]
             return [{"type": "function_call", "name": tool["name"], "call_id": uuid.uuid4().hex, "arguments": "{}"}]
@@ -194,7 +335,13 @@ if Path(sys.argv[0]).name == "budget_guard.py":
             windows = {row["modelProfileId"]: row["usage"] for row in states.values() if row.get("usage")}
             assert windows["service-a"]["effectiveWindow"] == 98304
             assert windows["service-b"]["effectiveWindow"] == 1048576 and windows["service-b"]["input"] == 200000
+            seed_running_ticket(root, profile)
 
+    attempts = [(e["item"], e["kind"], e["ticket"], e["outcome"], e.get("toolTarget", {}).get("number"))
+                for path in (profile / "agent-history").glob("*.json") for e in json.loads(path.read_bytes())["events"]
+                if e.get("action") == "deliver" and e["kind"] in ("tool-start", "tool-result")]
+    assert attempts == [("bad-field", "tool-start", 1, "", 1), ("bad-field", "tool-result", 1, "error", None),
+                        ("stale", "tool-start", 0, "", None), ("stale", "tool-result", 0, "error", None)], attempts
     assert (root / "guard-audited").exists() and not (root / "blocked-upstream").exists(), root
     rows = [json.loads(line) for line in (root / "native.jsonl").read_bytes().splitlines()]
     turns = [r for r in rows if r["method"] == "turn/start"]

@@ -32,7 +32,8 @@ inline QString action(QString name, const QJsonObject& args) {
                      term.isEmpty() ? directory : QStringLiteral("%1 中的「%2」").arg(directory,term));
     }
     if (verb=="create_file") return label(QStringLiteral("创建文件"),path);
-    if (verb=="apply_patch") return label(QStringLiteral("修改文件"),path);
+    if (name=="edit_file" || verb=="apply_patch") return label(QStringLiteral("修改文件"),path);
+    if (name=="ticket_stage_text") return label(QStringLiteral("暂存草稿"),path);
     if (verb=="read_draft") return label(QStringLiteral("读取草稿"),path);
     if (verb=="get_changes") return label(QStringLiteral("查看文件改动"),directory);
     if (name=="fileChange") {

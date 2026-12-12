@@ -1,4 +1,5 @@
 #include "TaskReceipt.h"
+#include "ModelServiceError.h"
 #include <QJsonDocument>
 #include <algorithm>
 
@@ -32,8 +33,11 @@ QString fittingPrefix(const QString& text, int limit, Put put) {
 }
 
 TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QString& thread, const QString& turn,
-        QString status, const QString& answer, QString message, const QList<ProjectToolRecord>& tools,
+        QString status, const QString& rawAnswer, QString message, const QList<ProjectToolRecord>& tools,
         const QList<ProjectCommandRecord>& commands, int limit) {
+    // Remove service diagnostics before either the display text or the byte-limited JSON is built.
+    message = modelServiceErrorText(message);
+    const auto answer = status == "completed" ? rawAnswer : modelServiceErrorText(rawAnswer);
     bool observedCommand = false, unsuccessfulCommand = false, observedRead = false;
     QList<QJsonObject> entries;
     const auto note = [&message](const QString& detail) {
@@ -48,7 +52,7 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         const auto cmd = it->command.join(' ');
         QJsonObject row{{"tool",it->native ? "commandExecution" : "run_project_command"}, {"call_id",it->callId.left(96)},
                         {"approval_id",it->requestId.left(96)}, {"command",commandPreview(cmd)},
-                        {"status",it->status}, {"excerpt",it->output}};
+                        {"status",it->status}, {"excerpt",it->status == "failed" ? modelServiceErrorText(it->output) : it->output}};
         if (it->exitCode) row["exit_code"] = *it->exitCode;
         if (cmd.size() > 160) row["command_truncated"] = true;
         entries << row;
@@ -63,7 +67,8 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
             const auto root = it->call.arguments["root"].toString();
             if (!root.isEmpty() && root != ".") path = path == "." ? root : root + '/' + path;
             entries << QJsonObject{{"tool",it->call.name}, {"call_id",it->call.callId.left(96)},
-                {"status",it->status}, {"path",prefix(path,120)}, {"excerpt",it->summary},
+                {"status",it->status}, {"path",prefix(path,120)},
+                {"excerpt",it->status == "failed" ? modelServiceErrorText(it->summary) : it->summary},
                 {"truncated",it->summary.size() >= 1000 || path.size() > 120}};
         }
     }

@@ -12,8 +12,11 @@ import time
 import urllib.parse
 from TicketSandboxFixture import filesystem_path
 
-output_limit_fixture = os.getenv("AGENT_OUTPUT_LIMIT_CASE")
-if output_limit_fixture:
+integrity_fixture = os.getenv("AGENT_TICKET_INTEGRITY")
+scripted_turns = integrity_fixture or os.getenv("AGENT_OUTPUT_LIMIT_CASE")
+if integrity_fixture:
+    from CheckTicketIntegrity import exercise_turn
+elif scripted_turns:
     from CheckOutputLimitRecovery import exercise_turn
 
 root = Path(os.environ["AGENT_PROTOCOL_DIR"])
@@ -75,6 +78,22 @@ def tool_result(thread, turn, call, name, arguments, *, expect_error=False):
     if expect_error:
         return reply["content"][0]["text"]
     return json.loads(reply["content"][0]["text"])
+
+
+def check_file_permissions(thread, turn, writable):
+    route = routes[thread]
+    tools = {row["name"]: row for row in rpc(route, "tools/list", {})["tools"]}
+    assert tools["read_file"]["annotations"]["readOnlyHint"] is True
+    for name, args in (("create_file", {"path": "forbidden.txt", "content": "denied"}),
+                       ("edit_file", {"path": "proof.txt", "old_text": "proof", "new_text": "denied"})):
+        if writable:
+            assert name in tools and tools[name]["annotations"]["readOnlyHint"] is False, (name, list(tools))
+        else:
+            assert name not in tools, (thread, name)
+            denied = rpc(route, "tools/call", {"name": name, "arguments": args, "_meta": {
+                "threadId": thread, "callId": "deny-" + name, "x-codex-turn-metadata": {"turn_id": turn}}},
+                expected_error=True)
+            assert denied["code"] == -32602 and "unavailable" in denied["message"], denied
 
 
 def assignment(thread, turn, name, kind="read"):
@@ -149,10 +168,11 @@ def isolated_order(thread, turn):
     registered = {row["name"]: row for row in rpc(route, "tools/list", {})["tools"]}
     assert set(registered) == {"collaboration_inbox", "collaboration_request", "run_isolated_command", "ticket_build",
                       "ticket_list_directory", "ticket_find_files", "ticket_read_file", "ticket_search_text",
-                      "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_checkpoint", "ticket_read_draft"}, set(registered)
+                      "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_checkpoint",
+                      "ticket_read_draft", "ticket_stage_text"}, set(registered)
     description = registered["ticket_checkpoint"]["description"].lower()
     assert all(part in description for part in ("current menu", "on its own", "voluntarily", "binds the next")), description
-    for name in ("delegate_tasks", "read_file", "run_project_command", "exec_command", "apply_patch"):
+    for name in ("delegate_tasks", "read_file", "create_file", "edit_file", "run_project_command", "exec_command", "apply_patch"):
         denied = rpc(route, "tools/call", {"name":name, "arguments":{}, "_meta":{
             "threadId":thread, "callId":"denied-"+name, "x-codex-turn-metadata":{"turn_id":turn}}}, expected_error=True)
         assert denied["code"] == -32602, denied
@@ -203,6 +223,8 @@ def isolated_order(thread, turn):
     direct = tool(thread, turn, "create-assigned-file", "ticket_create_file",
                   {"path":direct_path, "content":"written in the project"})
     assert not direct["isError"] and (root / "p" / direct_path).read_bytes() == b"written in the project", direct
+    from CheckTicketChunks import check_chunks
+    check_chunks(routes[thread], thread, turn)
     outside = tool(thread, turn, "deny-unassigned-file", "ticket_create_file",
                    {"path":"outside.txt", "content":"outside the assignment"})
     assert outside["isError"] and not (root / "p/outside.txt").exists(), outside
@@ -238,7 +260,10 @@ def isolated_order(thread, turn):
         assert duplicate["code"] == "ALREADY_EXISTS"
         assert file_tool("read-created", "ticket_read_file", {"path":new_path})["version"] == created["version"]
         assert (root / "p" / new_path).read_bytes() == new_args["content"].encode()
-        file_tool("reject-stale-source", "ticket_apply_patch", edit, False)
+        patched = (root / "p" / target).read_bytes()
+        assert b"return 7" in patched and b"unknownCapacity" not in patched
+        stale = file_tool("reject-stale-source", "ticket_apply_patch", edit, False)
+        assert stale["code"] == "VERSION_CHANGED" and (root / "p" / target).read_bytes() == patched, stale
         changes = file_tool("changes", "ticket_get_changes", {})
         assert target in json.dumps(changes), changes
         green = file_tool("build-edited", "ticket_build", build_args)
@@ -288,7 +313,9 @@ def isolated_order(thread, turn):
         probe = """import errno, pathlib, sys
 P = pathlib.Path
 assert P('/workspace/Service/proof.txt').read_text() == 'proof from fixture p'
-for path in [P('/workspace/proof.txt'), P('/workspace/Service/proof.txt'), P(sys.argv[1])]:
+assert 'return 7' in P('/workspace/Service/parcel.go').read_text()
+for path in [P('/workspace/proof.txt'), P('/workspace/Service/proof.txt'), P(sys.argv[1]),
+             P('/workspace/Service/parcel.go'), P(sys.argv[1]).with_name('parcel.go')]:
     try:
         with path.open('a') as f: f.write('fixture-write')
     except OSError as e:
@@ -303,6 +330,7 @@ print('ISOLATED_WRITE_PROBE_OK')
         checked = tool(thread,turn,"check-writes","run_isolated_command",{"command":command,"cwd":"."})
         assert not checked["isError"] and "ISOLATED_WRITE_PROBE_OK" in checked["content"][0]["text"], checked
         assert host_marker.read_text() == "proof from fixture p"
+        assert (root / "p" / target).read_bytes() == patched
         assert not (host_marker.parent / "isolated-receipt.txt").exists()
         paths = ["Service/isolated-receipt.txt"]
         file_tool("create-delivery", "ticket_create_file", {"path":paths[0], "content":"candidate from ticket one"})
@@ -412,7 +440,7 @@ def execute(thread, turn, label):
         elif label == "review":
             route = routes[thread]
             assert {t["name"] for t in rpc(route,"tools/list",{})["tools"]} == {"collaboration_inbox","collaboration_request"}
-            for forbidden in ("delegate_tasks", "read_file", "exec_command", "apply_patch"):
+            for forbidden in ("delegate_tasks", "read_file", "create_file", "edit_file", "exec_command", "apply_patch"):
                 denied = rpc(route, "tools/call", {"name":forbidden, "arguments":{},
                              "_meta":{"threadId":thread, "callId":"deny-"+forbidden, "x-codex-turn-metadata":{"turn_id":turn}}},
                              expected_error=True)
@@ -431,7 +459,10 @@ def execute(thread, turn, label):
                 assert not tool(thread,turn,"holder-proof","read_file",{"path":"proof.txt"})["isError"]
                 mark("holder-read")
             wait("allow-" + label)
+            if label == "holdA":
+                check_file_permissions(thread, turn, writable=True)
             if label in ("child1", "child2"):
+                check_file_permissions(thread, turn, writable=False)
                 assert not tool(thread,turn,"read","read_file",{"path":"proof.txt"})["isError"]
         if stop[turn].is_set(): return
         answer = {"type":"agentMessage","id":"answer-"+turn,"text":"Checked "+label}
@@ -457,7 +488,7 @@ for line in sys.stdin:
     req = json.loads(line)
     if "id" not in req: continue
     if "method" not in req:
-        if output_limit_fixture and str(req["id"]).startswith(("done-", "ready-")):
+        if scripted_turns and str(req["id"]).startswith(("done-", "ready-")):
             assert req["error"]["code"] == -32601
             mark(req["id"])
         elif req["id"] == "fixture-human-approval":
@@ -490,16 +521,20 @@ for line in sys.stdin:
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
         result = {"thread":{"id":thread,"turns":[]},"cwd":p["cwd"],"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
-        if os.getenv("AGENT_TRACE_PROTOCOL") or output_limit_fixture:
+        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns:
             snapshot = root / (thread + ".json")
             if snapshot.is_file():
                 result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
+                if integrity_fixture:
+                    result["thread"]["path"] = str(root / (thread + ".jsonl"))
         active = any(turn["status"] == "inProgress" for turn in result["thread"]["turns"])
         result["thread"]["status"] = {"type": "active", "activeFlags": []} if active else {"type": "idle"}
         if box == "workspaceWrite":
             result["sandbox"]["writableRoots"] = p["runtimeWorkspaceRoots"][1:]
         policies[thread] = result["sandbox"]
     send({"id":req["id"],"result":result})
+    if integrity_fixture and method == "thread/resume" and thread == "thread-worker1":
+        send({"id": "ready-replayed", "method": "fixture/barrier", "params": {}})
     if method == "thread/settings/update":
         thread = p["threadId"]
         policies[thread] = p["sandboxPolicy"]
@@ -507,7 +542,7 @@ for line in sys.stdin:
             k:p[k] for k in ("cwd","approvalPolicy","approvalsReviewer","sandboxPolicy")}}})
     elif method == "turn/start":
         thread = p["threadId"]
-        if output_limit_fixture:
+        if scripted_turns:
             threading.Thread(target=exercise_turn, args=(root, thread, p, send, tool_result, wait), daemon=True).start()
             continue
         context = p["additionalContext"]["gamesprout_session"]

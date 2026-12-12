@@ -4,6 +4,7 @@
 #include "../Shared/TicketPaths.h"
 
 #include <QCryptographicHash>
+#include <QDebug>
 #include <QDirIterator>
 #include <QQueue>
 #include <QLockFile>
@@ -15,6 +16,9 @@
 #include <algorithm>
 
 namespace TicketFileTools {
+#ifdef AGENT_TEST_TICKET_WRITES
+void beforePublish(QFileDevice& staged);
+#endif
 namespace {
 using Result = ProjectReadTools::Result;
 using namespace ProjectFileAccess;
@@ -39,6 +43,7 @@ QJsonObject definition(const QString& name, const QString& description, QJsonObj
 
 struct Workspace {
     QString root, baseline, imports, id, liveLedger;
+    QStringList writable;
 };
 bool bind(const ProjectToolCall& call, const QStringList& writable, const QString& ticket, Workspace& ws) {
     const QFileInfo root(call.cwd);
@@ -60,7 +65,7 @@ bool bind(const ProjectToolCall& call, const QStringList& writable, const QStrin
         || QString::number(id["number"].toInteger()) != ticket || id["writableDirectories"].toArray() != QJsonArray::fromStringList(writable)) return false;
     if (id.contains("projectRoot")) {
         if (call.ticketDirectory.isEmpty() || id["projectRoot"].toString()!=call.cwd) return false;
-        ws = {call.cwd,resolve(order.path(),"originals"),{},id["workspaceId"].toString(),order.filePath("edits.json")};
+        ws = {call.cwd,resolve(order.path(),"originals"),{},id["workspaceId"].toString(),order.filePath("edits.json"),writable};
         return !ws.baseline.isEmpty() && !isLink(QFileInfo(ws.liveLedger));
     }
     if (root.fileName()!="workspace" || root.dir()!=order || !validGroup.match(group).hasMatch()) return false;
@@ -92,28 +97,77 @@ QString targetPath(const QString& root, const QString& rel, bool createParents) 
     return current;
 }
 
-// Persist only the original bytes of paths this ticket actually attempts to change.
-bool recordIntent(const Workspace& ws, const QString& rel, const QString& previous,
-                  const QByteArray& original, const QString& candidate, QString& failure) {
-    if (ws.liveLedger.isEmpty()) return true;
-    QJsonObject ledger;
-    if (!AgentApp::StateFile::Load(ws.liveLedger,ledger,failure)) return false;
-    auto files = ledger["files"].toObject();
-    auto entry = files[rel].toObject();
-    if (entry.isEmpty()) {
-        if (previous != "absent") {
-            const auto path = targetPath(ws.baseline,rel,true);
-            QSaveFile out(path);
-            if (path.isEmpty() || !out.open(QIODevice::WriteOnly) || out.write(original)!=original.size() || !out.commit()) {
-                failure = out.errorString();
-                return false;
-            }
-        }
-        entry["base"] = previous;
+// One writer holds source-write.lock. Keep the last confirmed versions intact until
+// the atomic rename/commit succeeds. A crash can leave at most one intent per ticket.
+bool settleIntent(const Workspace& ws, QJsonObject& ledger, bool published, QString& failure) {
+    const auto pending = ledger.take("pending").toObject();
+    if (published) {
+        auto files = ledger["files"].toObject();
+        files[pending["path"].toString()] = QJsonObject{{"base",pending["base"]},{"committed",pending["version"]}};
+        ledger["files"] = files;
     }
-    entry["candidate"] = candidate;
-    files[rel] = entry;
-    return AgentApp::StateFile::Save(ws.liveLedger,{{"files",files}},failure);
+    return AgentApp::StateFile::Save(ws.liveLedger,ledger,failure);
+}
+
+// Called under the same project lock as publication, including when recovering on a read.
+bool loadEdits(const Workspace& ws, QJsonObject& ledger, QString& failure) {
+    if (!AgentApp::StateFile::Load(ws.liveLedger,ledger,failure)) return false;
+    const auto pending = ledger.value("pending").toObject();
+    if (pending.isEmpty()) return true;
+    const auto rel = pending["path"].toString();
+    bool published = false;
+    if (rel=="." || !TicketPaths::safeRelative(rel) || !TicketPaths::allowedName(rel)
+            || !TicketPaths::inScope(ws.writable,rel) || pending["version"].toString().size()!=64) {
+        failure = "Cannot resolve the interrupted ticket write.";
+        return false;
+    }
+    if (QFileInfo::exists(QDir(ws.root).filePath(rel))) {
+        const auto path = targetPath(ws.root,rel,false);
+        QFile current(path);
+        if (path.isEmpty() || !QFileInfo(path).isFile() || !current.open(QIODevice::ReadOnly) || !openedWithin(ws.root,current)) {
+            failure = "Cannot verify the interrupted ticket write.";
+            return false;
+        }
+        const auto bytes = current.read(MaxFileBytes+1);
+        if (current.error()!=QFileDevice::NoError) { failure=current.errorString(); return false; }
+        published = bytes.size()<=MaxFileBytes && sha(bytes)==pending["version"].toString();
+    }
+    return settleIntent(ws,ledger,published,failure);
+}
+
+bool recordIntent(const Workspace& ws, const QString& rel, const QString& previous, const QByteArray& original,
+                  const QString& candidate, QJsonObject& ledger, QString& failure) {
+    if (!loadEdits(ws,ledger,failure)) return false;
+    const auto entry = ledger.value("files").toObject().value(rel).toObject();
+    if (entry.isEmpty() && previous != "absent") {
+        const auto path = targetPath(ws.baseline,rel,true);
+        QSaveFile out(path);
+        if (path.isEmpty() || !out.open(QIODevice::WriteOnly) || out.write(original)!=original.size() || !out.commit()) {
+            failure = out.errorString();
+            return false;
+        }
+    }
+    ledger["pending"] = QJsonObject{{"path",rel},{"base",entry["base"].toString(previous)},{"version",candidate}};
+    return AgentApp::StateFile::Save(ws.liveLedger,ledger,failure);
+}
+
+template<class File, class Commit>
+Result publish(const Workspace& ws, const QString& rel, const QString& previous, const QByteArray& original,
+               const QByteArray& updated, const std::atomic_bool& cancelled, File& staged, Commit commit) {
+    const auto version = sha(updated);
+    QString failure;
+    QJsonObject ledger;
+    if (!ws.liveLedger.isEmpty() && !recordIntent(ws,rel,previous,original,version,ledger,failure))
+        return error("WRITE_FAILED",failure,rel);
+#ifdef AGENT_TEST_TICKET_WRITES
+    beforePublish(staged);
+#endif
+    auto outcome = cancelled.load() ? error("CANCELLED","Operation cancelled.",rel) : commit(staged,version);
+    // Publication cannot be undone by a failure to update the ledger. The durable
+    // pending record will be resolved against actual bytes on the next access.
+    if (!ws.liveLedger.isEmpty() && !settleIntent(ws,ledger,outcome.success,failure))
+        qWarning().noquote() << failure;
+    return outcome;
 }
 
 Result createFile(const Workspace& ws, const QStringList& writable, const QString& rel, const QString& text,
@@ -140,11 +194,11 @@ Result createFile(const Workspace& ws, const QStringList& writable, const QStrin
 #endif
     if (cancelled.load()) return error("CANCELLED","Operation cancelled.",rel);
     // Publish complete bytes without replacing an entry created after the existence check.
-    QString failure;
-    if (!recordIntent(ws,rel,"absent",{},sha(bytes),failure)) return error("WRITE_FAILED",failure,rel);
-    if (!staged.rename(path)) return QFileInfo::exists(path) ? exists() : error("WRITE_FAILED",staged.errorString(),rel);
-    staged.setAutoRemove(false);
-    return result(true,{{"path",rel},{"base_version","absent"},{"version",sha(bytes)},{"status","added"}});
+    return publish(ws,rel,"absent",{},bytes,cancelled,staged,[&](QTemporaryFile& file,const QString& version) {
+        if (!file.rename(path)) return QFileInfo::exists(path) ? exists() : error("WRITE_FAILED",file.errorString(),rel);
+        file.setAutoRemove(false);
+        return result(true,{{"path",rel},{"base_version","absent"},{"version",version},{"status","added"}});
+    });
 }
 
 bool readCovered(const QStringList& receipts, const Workspace& ws, const QString& rel,
@@ -209,7 +263,8 @@ Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject
     const bool selectorValid = range
         ? !args.contains("old_text") && first >= 1 && last >= first && last <= MaxFileBytes && version.match(expected).hasMatch()
         : args["old_text"].isString() && (version.match(expected).hasMatch() || (expected=="absent" && oldText.isEmpty()));
-    if (!selectorValid || !args["new_text"].isString() || oldText.size()+newText.size() > MaxFileBytes
+    // The selector is removed, so it does not count against the encoded result size.
+    if (!selectorValid || !args["new_text"].isString() || oldText.size() > MaxFileBytes || newText.size() > MaxFileBytes
         || newText.contains(QChar::Null) || oldText.contains(QChar::Null))
         return error("INVALID_ARGUMENT","Use a SHA-256 and either inclusive start_line/end_line or exact old_text. For a new file call ticket_create_file(path, content).",rel);
     if (expected=="absent") return createFile(ws,writable,rel,newText,cancelled,"VERSION_CHANGED");
@@ -271,20 +326,20 @@ Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject
     const bool changed = updated!=bytes;
     if (cancelled.load()) return error("CANCELLED","Operation cancelled.",rel);
     if (changed) {
-        QString failure;
-        if (!recordIntent(ws,rel,expected,bytes,sha(updated),failure)) return error("WRITE_FAILED",failure,rel);
         QSaveFile out(path);
-        if (!out.open(QIODevice::WriteOnly) || out.write(updated)!=updated.size() || cancelled.load())
+        if (!out.open(QIODevice::WriteOnly) || out.write(updated)!=updated.size())
             return error("WRITE_FAILED",out.errorString(),rel);
-        QFile current(targetPath(ws.root,rel,false));
-        if (!current.open(QIODevice::ReadOnly) || !openedWithin(ws.root,current) || current.read(MaxFileBytes+1)!=bytes)
-            return error("VERSION_CHANGED","The working file changed during the edit.",rel);
-        current.close();
-        if (!out.commit())
-            return error("WRITE_FAILED",out.errorString(),rel);
+        return publish(ws,rel,expected,bytes,updated,cancelled,out,[&](QSaveFile& file,const QString& version) {
+            QFile current(targetPath(ws.root,rel,false));
+            if (!current.open(QIODevice::ReadOnly) || !openedWithin(ws.root,current) || current.read(MaxFileBytes+1)!=bytes)
+                return error("VERSION_CHANGED","The working file changed during the edit.",rel);
+            current.close();
+            if (cancelled.load()) return error("CANCELLED","Operation cancelled.",rel);
+            if (!file.commit()) return error("WRITE_FAILED",file.errorString(),rel);
+            return result(true,{{"path",rel},{"base_version",expected},{"version",version},{"status","modified"}});
+        });
     }
-    return result(true,{{"path",rel},{"base_version",expected},{"version",sha(updated)},
-            {"status",changed ? "modified" : "unchanged"}});
+    return result(true,{{"path",rel},{"base_version",expected},{"version",expected},{"status","unchanged"}});
 }
 
 bool walk(const QString& root, const QString& start, const std::atomic_bool& cancel,
@@ -369,7 +424,13 @@ Result changes(const Workspace& ws, const QStringList& writable, const QJsonObje
     QJsonObject ledger;
     QString failure;
     if (!AgentApp::StateFile::Load(ws.liveLedger.isEmpty()?ws.imports:ws.liveLedger,ledger,failure)) return error("READ_FAILED",failure);
-    if (!ledger["pending"].toObject().isEmpty()) return error("WORKSPACE_BUSY","An import must finish before inspecting the candidate.");
+    if (!ledger.value("pending").toObject().isEmpty()) {
+        if (ws.liveLedger.isEmpty()) return error("WORKSPACE_BUSY","An import must finish before inspecting the candidate.");
+        QLockFile lock(QFileInfo(ws.liveLedger).dir().absoluteFilePath("../../source-write.lock"));
+        if (!lock.tryLock(5000)) return error("WORKSPACE_BUSY","Another ticket is writing to the project.");
+        ledger = {};
+        if (!loadEdits(ws,ledger,failure)) return error("READ_FAILED",failure);
+    }
     QMap<QString,QString> base, current;
     auto inventory = [&](const QString& root, QMap<QString,QString>& files) {
         if (!path.isEmpty()) {
@@ -402,10 +463,12 @@ Result changes(const Workspace& ws, const QStringList& writable, const QJsonObje
         return true;
     };
     const auto tracked = ledger["files"].toObject();
+    QSet<QString> paths;
     if (!ws.liveLedger.isEmpty()) {
         for (auto it=tracked.begin();it!=tracked.end();++it) {
             const auto rel=it.key();
             if ((!path.isEmpty() && path!=rel) || !TicketPaths::inScope(writable,rel)) continue;
+            paths.insert(rel);
             const auto original=it.value().toObject()["base"].toString();
             if (original!="absent") base[rel]=original;
             if (!QFileInfo::exists(QDir(ws.root).filePath(rel))) continue;
@@ -419,7 +482,6 @@ Result changes(const Workspace& ws, const QStringList& writable, const QJsonObje
     const auto imports=ws.liveLedger.isEmpty()?tracked:QJsonObject{};
     for (auto it=imports.begin(); it!=imports.end(); ++it)
         if (TicketPaths::inScope(writable,it.key())) base[it.key()]=it.value().toString();
-    QSet<QString> paths;
     for(auto it=base.cbegin();it!=base.cend();++it) paths.insert(it.key());
     for(auto it=current.cbegin();it!=current.cend();++it) paths.insert(it.key());
     auto ordered=paths.values();
@@ -428,13 +490,13 @@ Result changes(const Workspace& ws, const QStringList& writable, const QJsonObje
     int total=0;
     for (const auto& rel:ordered) {
         if (!path.isEmpty() && rel!=path) continue;
-        if (base.value(rel)==current.value(rel)) continue;
-        if (total++ < offset || changed.size()>=limit) continue;
         const auto previous=base.value(rel,"absent"), version=current.value(rel,"absent");
+        const bool external = !ws.liveLedger.isEmpty() && tracked[rel].toObject()["committed"].toString()!=version;
+        if (!external && previous==version) continue;
+        if (total++ < offset || changed.size()>=limit) continue;
         QJsonObject entry{{"path",rel},{"base_version",previous},{"version",version},
                           {"status",!base.contains(rel)?"added":!current.contains(rel)?"deleted":"modified"}};
-        if (!ws.liveLedger.isEmpty() && tracked[rel].toObject()["candidate"].toString()!=version)
-            entry["status"]="changed_outside_ticket";
+        if (external) entry["status"]="changed_outside_ticket";
         if (!path.isEmpty()) entry["diff"]=changePreview(ws,rel,previous,version);
         changed.append(entry);
     }
@@ -466,16 +528,24 @@ QJsonArray Definitions() {
     defs.append(definition("ticket_find_files","Recursively find files under path by basename wildcard, e.g. *.go or **/*.go. "
         "If truncated, narrow path or pattern.",
         {{"pattern",str},{"path",str},{"limit",FindPage.schema()}},{"pattern"}));
-    defs.append(definition("ticket_read_draft","Read saved text from a failed write in this ticket revision. Offset counts UTF-16 units.",
+    defs.append(definition("ticket_stage_text","Save one ordered chunk in this ticket without changing project files. "
+        "Use up to 4096 characters per call (32768 UTF-8 bytes max, entire JSON request <=65536 bytes). "
+        "Omit previous_id for the first part. For each next part pass the last returned draft_id as previous_id. "
+        "Use kind=more until the last part, then kind=file for creation or replacement for a patch. "
+        "Commit the final draft_id via ticket_create_file or ticket_apply_patch. Total <=8 MiB and <=2048 parts.",
+        {{"path",str},{"text",str},{"previous_id",str},
+         {"kind",QJsonObject{{"type","string"},{"enum",QJsonArray{"more","file","replacement"}}}}},
+        {"path","text","kind"}));
+    defs.append(definition("ticket_read_draft","Read staged or failed text from this ticket revision. Offset counts UTF-16 units.",
         {{"path",str},{"draft_id",str},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}}},{"path","draft_id"}));
-    defs.append(definition("ticket_create_file","Create a missing UTF-8 text file in an assigned directory. Provide exactly one of complete content or a saved full-file draft_id. An existing file is never overwritten.",
+    defs.append(definition("ticket_create_file","Create a missing UTF-8 text file in an assigned directory. Provide exactly one of complete content or a saved full-file draft_id. An existing file is never overwritten. For large content use ticket_stage_text first (entire JSON request <=65536 bytes, file <=8 MiB).",
         {{"path",str},{"content",str},{"draft_id",str}},{"path"}));
     const QJsonObject lineNumber{{"type","integer"},{"minimum",1}};
     defs.append(definition("ticket_apply_patch","Atomically edit a file using its ticket_read_file SHA-256. "
         "Replace complete lines using inclusive 1-based start_line and end_line already read on that version. "
         "new_text contains replacement lines without number prefixes; the final line ending is preserved, "
         "one trailing newline is optional, and empty text deletes the selected lines. "
-        "Use draft_id instead of new_text to reuse a failed write. For a full-file creation draft, omit selectors to replace the entire observed file. "
+        "Use draft_id instead of new_text to reuse a failed write or a ticket_stage_text replacement (entire JSON request <=65536 bytes). For a full-file creation draft, omit selectors to replace the entire observed file. "
         "Alternatively omit both line numbers and supply unique exact old_text for a substring replacement.",
         {{"path",str},{"expected_version",str},{"start_line",lineNumber},{"end_line",lineNumber},{"old_text",str},{"new_text",str},{"draft_id",str}},
         {"path","expected_version"}));
@@ -483,6 +553,78 @@ QJsonArray Definitions() {
         {{"path",str},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}},
          {"limit",QJsonObject{{"type","integer"},{"minimum",1},{"maximum",100}}}},{}));
     return defs;
+}
+
+// Each immutable part lives in its normal persisted tool receipt. Extending a
+// draft only reads the previous receipt. Assemble it once at read/commit time.
+static bool loadDraft(const ProjectToolCall& call, const Workspace& ws, const QString& directory,
+                      const QString& id, QJsonObject& row) {
+    static const QRegularExpression hashId("^[a-f0-9]{64}\\z");
+    if (directory.isEmpty() || !hashId.match(id).hasMatch()) return false;
+    const auto file = resolve(directory,id+".json");
+    QString failure;
+    row = {};
+    return !file.isEmpty() && AgentApp::StateFile::Load(file,row,failure)
+        && row["session"] == call.sessionId && row["workspaceId"] == ws.id
+        && row["ticketNumber"].toInteger() == call.ticketNumber && row["ticketRevision"].toInt() == call.ticketRevision
+        && row["args"].toObject()["path"] == call.arguments["path"];
+}
+
+static QJsonObject partInfo(const QJsonObject& row, const QString& id) {
+    if (row["name"] != "ticket_stage_text" || row["status"] != "completed") return {};
+    const auto body = QJsonDocument::fromJson(row["output"].toString().toUtf8()).object();
+    if (body["draft_id"] != id || !body["ok"].toBool() || body["kind"] != row["args"].toObject()["kind"]
+        || body["parts"].toInt() < 1 || body["parts"].toInt() > 2048
+        || body["bytes"].toInt() < 1 || body["bytes"].toInt() > MaxFileBytes) return {};
+    return body;
+}
+
+static Result stageText(const ProjectToolCall& call, const Workspace& ws, const QString& directory) {
+    const auto& args = call.arguments;
+    const auto path = args["path"].toString();
+    const auto text = args["text"].toString();
+    QStringEncoder encoder(QStringEncoder::Utf8);
+    const QByteArray chunk = encoder(text);
+    if (chunk.isEmpty() || chunk.size() > 32768 || encoder.hasError() || chunk.contains('\0'))
+        return error("INVALID_CHUNK","Send 1..32768 UTF-8 bytes of text per chunk, without NUL.",path);
+    int parts = 1, bytes = int(chunk.size());
+    if (args.contains("previous_id")) {
+        QJsonObject row;
+        const auto prev = args["previous_id"].toString();
+        if (!loadDraft(call,ws,directory,prev,row))
+            return error("INVALID_DRAFT","Expected a previous part for this ticket revision and path.",path);
+        const auto info = partInfo(row,prev);
+        if (info["kind"] != "more") return error("INVALID_DRAFT","Only unfinished drafts can be extended.",path);
+        parts += info["parts"].toInt();
+        bytes += info["bytes"].toInt();
+    }
+    if (parts > 2048 || bytes > MaxFileBytes || (args["kind"] == "more" && (parts == 2048 || bytes == MaxFileBytes)))
+        return error("DRAFT_LIMIT","Draft exceeds 2048 parts or 8 MiB.",path);
+    const auto id = sha((call.threadId + QChar(0) + call.turnId + QChar(0) + call.callId).toUtf8());
+    return result(true,{{"path",path},{"draft_id",id},{"kind",args["kind"]},{"parts",parts},{"bytes",bytes}});
+}
+
+static bool assembleDraft(const ProjectToolCall& call, const Workspace& ws, const QString& directory,
+                          QString id, QJsonObject row, const std::atomic_bool& cancel, QString& text) {
+    const auto head = partInfo(row,id);
+    int remaining = head["bytes"].toInt(), count = head["parts"].toInt();
+    if (!count) return false;
+    QStringList chunks;
+    while (count > 0) {
+        const auto info = partInfo(row,id);
+        if (cancel.load() || info["parts"].toInt() != count || info["bytes"].toInt() != remaining
+            || (!chunks.isEmpty() && info["kind"] != "more")) return false;
+        const auto args = row["args"].toObject();
+        const auto chunk = args["text"].toString();
+        remaining -= int(chunk.toUtf8().size());
+        if (chunk.isEmpty() || remaining < 0) return false;
+        chunks.prepend(chunk);
+        id = args["previous_id"].toString();
+        if (--count && !loadDraft(call,ws,directory,id,row)) return false;
+    }
+    if (!id.isEmpty() || remaining) return false;
+    text = chunks.join(QString{});
+    return true;
 }
 
 Result Execute(const ProjectToolCall& call,const QStringList& writable,const QString& ticket,
@@ -502,30 +644,39 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
         return error("OUT_OF_SCOPE","Path must be a valid project-relative path.",rel);
     auto edit = args;
     bool wholeDraft = false;
+    if (name == "ticket_stage_text") {
+        if (receiptDirectory.isEmpty() || rel == "." || !TicketPaths::inScope(writable,rel))
+            return error("OUT_OF_SCOPE","Stage only text for files in the assigned directories.",rel);
+        return stageText(call,ws,receiptDirectory);
+    }
     if (args.contains("draft_id")) {
         const auto id=args["draft_id"].toString();
-        static const QRegularExpression hashId("^[a-f0-9]{64}\\z");
-        if (receiptDirectory.isEmpty() || !hashId.match(id).hasMatch() || !TicketPaths::inScope(writable,rel))
-            return error("INVALID_DRAFT","Expected a draft from this ticket and path.",rel);
         QJsonObject row;
-        QString failure;
-        const auto recordPath=resolve(receiptDirectory,id+".json");
-        if (recordPath.isEmpty() || !AgentApp::StateFile::Load(recordPath,row,failure)
-            || row["session"]!=call.sessionId || row["workspaceId"]!=ws.id
-            || row["ticketNumber"].toInteger()!=call.ticketNumber || row["ticketRevision"].toInt()!=call.ticketRevision
-            || (row["status"]!="failed" && row["status"]!="cancelled"))
-            return error("INVALID_DRAFT","No matching failed write in this ticket revision.",rel);
+        if (!TicketPaths::inScope(writable,rel) || !loadDraft(call,ws,receiptDirectory,id,row))
+            return error("INVALID_DRAFT","Expected a draft from this ticket revision and path.",rel);
         const auto original=row["args"].toObject();
-        const bool full=row["name"]=="ticket_create_file";
-        const auto value=original[full?"content":"new_text"];
-        if ((!full && row["name"]!="ticket_apply_patch") || original["path"]!=rel || !value.isString())
-            return error("INVALID_DRAFT","Saved write does not match the path or type.",rel);
-        const auto text=value.toString();
+        const bool staged = row["name"] == "ticket_stage_text";
+        const bool full = staged ? original["kind"] == "file" : row["name"] == "ticket_create_file";
+        QString text;
+        if (staged) {
+            if (name != "ticket_read_draft" && !full && original["kind"] != "replacement")
+                return error("INCOMPLETE_DRAFT","Stage a final file or replacement chunk before committing.",rel);
+            if (!assembleDraft(call,ws,receiptDirectory,id,row,cancel,text))
+                return error("INVALID_DRAFT","Incomplete or inconsistent staged text.",rel);
+        } else {
+            const auto value=original[full?"content":"new_text"];
+            if ((row["status"]!="failed" && row["status"]!="cancelled")
+                || (!full && row["name"]!="ticket_apply_patch") || !value.isString())
+                return error("INVALID_DRAFT","Saved write does not match the path or type.",rel);
+            text=value.toString();
+        }
         if (name=="ticket_read_draft") {
             const int offset=args["offset"].toInt(0);
-            if (offset<0 || offset>text.size()) return error("INVALID_ARGUMENT","Invalid draft offset.",rel);
-            const auto page=text.mid(offset,4096);
-            return result(true,{{"draft_id",id},{"path",rel},{"kind",full?"file":"replacement"},{"text",page},
+            if (offset<0 || offset>text.size() || (offset<text.size() && text.at(offset).isLowSurrogate()))
+                return error("INVALID_ARGUMENT","Invalid draft offset. Use next_offset from the previous page.",rel);
+            auto page=text.mid(offset,4096);
+            if (!page.isEmpty() && page.back().isHighSurrogate()) page.chop(1);
+            return result(true,{{"draft_id",id},{"path",rel},{"kind",staged?original["kind"]:QJsonValue(full?"file":"replacement")},{"text",page},
                 {"length",text.size()},{"next_offset",offset+page.size()<text.size()?offset+page.size():-1}});
         }
         const auto field=name=="ticket_create_file"?"content":"new_text";

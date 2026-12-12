@@ -3,6 +3,7 @@
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
@@ -97,6 +98,22 @@ class CollaborationViewTest final : public IAgentView {
         widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("Editor 能按资源名取得稳定的句柄。"));
         click("submitRequest");
         check(request().status == "open" && !request().history.front().received, "Creating request silently acknowledged target");
+        auto* tree = widget<QTreeWidget>("sessionTree");
+        auto* dock = widget<QDockWidget>("CollaborationUI");
+        auto* toggle = dock->toggleViewAction();
+        auto* create = widget<QPushButton>("newCollaboration");
+        auto* withdraw = widget<QPushButton>("withdrawRequest");
+        check(withdraw->isVisibleTo(window_) && withdraw->isEnabled(), "Requester cannot withdraw an open request");
+        tree->setCurrentItem(sessionRow("ed")->child(0));
+        toggle->trigger();
+        create->click();
+        withdraw->click();
+        check(!toggle->isEnabled() && dock->isHidden() && !create->isEnabled() && !withdraw->isEnabled()
+              && request().status == "open" && request().revision == 1, "Replay allowed a live collaboration operation");
+        tree->setCurrentItem(sessionRow("ed"));
+        toggle->trigger();
+        check(toggle->isEnabled() && dock->isVisibleTo(window_) && create->isEnabled() && withdraw->isEnabled(),
+              "Returning to the session did not restore collaboration");
         inspect("rt");
         check(request().history.front().received, "Viewing request did not acknowledge receipt");
         check(!window_->findChild<QPushButton*>("acceptRequest") && !window_->findChild<QPushButton*>("deliverRequest"),

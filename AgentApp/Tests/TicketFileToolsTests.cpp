@@ -169,6 +169,15 @@ void exerciseTicketFiles() {
     write(workspace+"/"+rangePath,QByteArray(4000,'x')+"\n");
     range["expected_version"]=portion(1,1)["version"];
     check(invoke("apply_patch",range)["code"]=="RANGE_NOT_READ","truncated read authorized replacing hidden bytes");
+    // At this layer a replacement draft has already been assembled. Only resulting bytes count.
+    const QString edgePath="Owner/edge.txt";
+    write(workspace+"/"+edgePath,"x");
+    const int limit=8*1024*1024;
+    QJsonObject edge{{"path",edgePath},{"expected_version",hash("x")},{"old_text","x"},
+                     {"new_text",QString(limit-1,'a')+QStringLiteral("汉")}};
+    check(invoke("apply_patch",edge)["code"]=="SIZE_OR_ENCODING","incorrect UTF-8 result size validation");
+    edge["new_text"]=QString(limit,'a');
+    check(invoke("apply_patch",edge)["version"]==hash(QByteArray(limit,'a')),"valid 8 MiB replacement was rejected");
     auto stopped=call;
     stopped.name="ticket_create_file";
     stopped.arguments={{"path","Owner/new/cancelled"},{"content","cancelled"}};

@@ -37,6 +37,10 @@ QString validate(AgentModelProfile& profile) {
         return QStringLiteral("API Key 含空白或无效字符，请重新粘贴。");
     if (profile.contextWindow < 0)
         return QStringLiteral("上下文窗口应为非负整数，0 表示自动。");
+    if (profile.maxOutputTokens < 0)
+        return QStringLiteral("单次最大输出应为非负整数，0 表示自动。");
+    if (profile.outputBudgetTokens < 0)
+        return QStringLiteral("单次输出预算应为非负整数，0 表示自动。");
     return {};
 }
 
@@ -84,10 +88,15 @@ bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer
             error = QStringLiteral("旧模型凭据配置无法识别。");
             return false;
         }
+        const auto tokens = [&row](const QString& key) {
+            const auto value = row.value(key);
+            return value.isUndefined() ? 0 : value.toInt(-1);
+        };
         result.profiles.append({row.value("id").toString(), row.value("name").toString(),
                                 row.value("baseUrl").toString(), row.value("model").toString(), {},
-                                row.contains("contextWindow") ? row.value("contextWindow").toInt(-1) : 0, ref,
-                                !ref.isEmpty() && (version == 1 || row.value("legacyKeyPending").toBool())});
+                                tokens("contextWindow"), ref,
+                                !ref.isEmpty() && (version == 1 || row.value("legacyKeyPending").toBool()),
+                                tokens("maxOutputTokens"), tokens("outputBudgetTokens")});
     }
     if (!validateSettings(result, error)) return false;
     settings = std::move(result);
@@ -151,7 +160,10 @@ void ProjectModule::LoadModelSettings() {
         selected = environmentEndpoint(qEnvironmentVariable("AGENTAPP_QWEN_BASE_URL"));
     if (qEnvironmentVariableIsSet("AGENTAPP_QWEN_MODEL")) {
         const auto overrideModel = qEnvironmentVariable("AGENTAPP_QWEN_MODEL");
-        if (selected.model != overrideModel) selected.contextWindow = 0;
+        if (selected.model != overrideModel) {
+            selected.contextWindow = 0;
+            selected.maxOutputTokens = 0;
+        }
         selected.model = overrideModel;
     }
     modelSettingsError_ = validate(selected);
@@ -202,7 +214,8 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
     QJsonObject keys;
     for (const auto& p : std::as_const(next.profiles)) {
         QJsonObject row{{"id", p.id}, {"name", p.name}, {"baseUrl", p.baseUrl}, {"model", p.model},
-                        {"contextWindow", p.contextWindow}};
+                        {"contextWindow", p.contextWindow}, {"maxOutputTokens", p.maxOutputTokens},
+                        {"outputBudgetTokens", p.outputBudgetTokens}};
         if (!p.apiKeyEnv.isEmpty()) row.insert("legacyKeyEnv", p.apiKeyEnv);
         if (p.legacyKeyPending && p.apiKey.isEmpty()) row.insert("legacyKeyPending", true);
         if (!p.apiKey.isEmpty())

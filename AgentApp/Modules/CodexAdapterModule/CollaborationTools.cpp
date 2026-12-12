@@ -26,13 +26,18 @@ bool allowed(const QJsonObject& args, const QStringList& names) {
     return true;
 }
 
-QString requestFieldsError(const QJsonObject& args, const QString& action) {
+QStringList requestFields(const QString& action) {
     QStringList names{"action","number","revision"};
     if (action == "create") names = {"action","peer","title","acceptance","task_id"};
     else if (action == "deliver") names.append({"note","paths","path_base","root"});
     else if (action == "reopen") names.append({"delivery_version","note"});
     else if (action == "return" || action == "sign" || action == "withdraw") names.append("note");
-    else if (action != "ack")
+    else if (action != "ack") return {};
+    return names;
+}
+
+QString requestFieldsError(const QJsonObject& args, const QString& action, const QStringList& names) {
+    if (names.isEmpty())
         return QStringLiteral("可调用的操作为 create、deliver、return、sign、reopen、withdraw、ack。接单由项目调度器自动完成。");
     QStringList extra;
     for (auto it = args.cbegin(); it != args.cend(); ++it)
@@ -425,13 +430,23 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     }
 
     const auto action = a["action"].toString();
-    if (live->isolatedWorkOrder && (!live->dispatch.number || live->dispatch.turnId != call.turnId)) {
-        done(false,QStringLiteral("自动工单未绑定到当前回合，无法变更工单。")); return;
-    }
-    const auto fieldsError = requestFieldsError(a, action);
-    if (!fieldsError.isEmpty()) { done(false,fieldsError); return; }
-    const auto [number, revision] = live->dispatch.ResolveTarget(action, a);
-    const auto scopeError = live->dispatch.Check(action, number, revision);
+    const auto fields = requestFields(action);
+    const auto& scope = live->dispatch;
+    const auto [number, revision] = scope.ResolveTarget(action, a);
+    const bool boundHere = scope.number > 0 && scope.turnId == call.turnId;
+    // Attribute a rejected attempt to its authenticated target even if the payload
+    // is invalid or a required review has not yet been performed.
+    const bool targeted = number > 0 && revision > 0 && fields.contains("number") &&
+        (scope.number ? boundHere && scope.OwnsAction(action) && number == scope.number && revision == scope.revision
+                      : !live->isolatedWorkOrder);
+
+    auto scopeError = requestFieldsError(a, action, fields);
+    if (live->isolatedWorkOrder && !boundHere)
+        scopeError = QStringLiteral("自动工单未绑定到当前回合，无法变更工单。");
+    if (scopeError.isEmpty()) scopeError = scope.Check(action, number, revision);
+    if (scopeError.isEmpty() && action != "create" && (number < 1 || revision < 1))
+        scopeError = QStringLiteral("%1 需要正整数 number 和 revision。请从收件箱或上次操作的回执读取。").arg(action);
+    done = TraceTool(call, std::move(done), targeted ? number : 0, revision);
     if (!scopeError.isEmpty()) { done(false, scopeError); return; }
     const auto op = QJsonDocument(QJsonArray{owner.id,call.threadId,call.turnId,call.callId}).toJson(QJsonDocument::Compact);
     const QString operation = "mcp:" + QString::fromLatin1(QCryptographicHash::hash(op,QCryptographicHash::Sha256).toHex());
@@ -468,9 +483,6 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
             return;
         }
     } else {
-        if (number < 1 || revision < 1) {
-            done(false,QStringLiteral("%1 需要正整数 number 和 revision。请从收件箱或上次操作的回执读取。").arg(action)); return;
-        }
         if (action == "ack") {
             ok = collaboration_->Acknowledge(owner.projectId,owner.id,number,revision,error);
             done(ok,ok ? json({{"number",number},{"acknowledged_revision",revision}}) : error); return;

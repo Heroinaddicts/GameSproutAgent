@@ -16,6 +16,8 @@ RELAY_ERROR = {"message": "本次模型回复达到单次输出上限（16384 to
                "type": "invalid_request_error", "code": "max_output_tokens"}
 UNRELATED = "Invalid request: max_output_tokens must be a positive integer"
 PAYMENT = "unexpected status 402 Payment Required: Insufficient Balance (request_id: fixture), url: http://127.0.0.1:1/internal/v1/responses"
+SERVICE = "unexpected status 503 Service Unavailable: fixture review unavailable"
+TIMEOUT = "stream disconnected before completion: request timed out"
 REPORT = "proof.txt contains the assigned verification message."
 RELAY_LIMIT = ("unexpected status 400 Bad Request: " + json.dumps({"error": RELAY_ERROR}, ensure_ascii=False)
                + ", url: http://127.0.0.1/v1/responses")
@@ -25,6 +27,8 @@ LIMIT = (1, "execute", None, NATIVE_LIMIT)
 DELIVER = (1, "execute", "deliver", "")
 REVIEW_LIMIT = (1, "review", None, NATIVE_LIMIT)
 SIGN = (1, "review", "sign", "")
+REVIEW_GUARDS = ("review-unknown", "review-stopped", "review-version", "review-completed")
+REVIEW_CASES = ("review-503", "review-timeout", "review-dependency", *REVIEW_GUARDS)
 INITIAL = {
     "native": (LIMIT, DELIVER, SIGN),
     "relay": ((1, "execute", None, RELAY_LIMIT), DELIVER, SIGN),
@@ -43,12 +47,18 @@ def steps(case, phase):
     if phase == "initial":
         if case == "delivery-inputs":
             return DELIVER, SIGN
+        if case == "review-dependency":
+            return (1, "execute", "create", ""), (2, "execute", "deliver", ""), (2, "review", None, SERVICE)
+        if case in REVIEW_CASES:
+            return DELIVER, (1, "review", None, TIMEOUT if case in ("review-timeout", "review-unknown") else SERVICE)
         return INITIAL[case]
-    if phase == "reopen":
+    if phase in ("reopen", "after-sign"):
         # This unrelated owner confirms startup dispatch ran in the same serial project.
         return [(2, "execute", None, "Fixture sentinel completed with a terminal failure")]
     assert phase == "manual"
-    return [SIGN] if case in ("review-twice", "payment-review") else [DELIVER, SIGN]
+    if case == "review-dependency":
+        return (2, "review", "sign", ""), DELIVER, SIGN
+    return [SIGN] if case in ("review-twice", "payment-review", "review-503", "review-timeout") else [DELIVER, SIGN]
 
 
 def exercise_turn(root, thread, params, send, tool_result, wait):
@@ -84,6 +94,7 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
             check_turn(kind, actor, ticket, order, call)
         elif kind == "review":
             assert actor == event["requester"] and order["status"] == "delivered"
+            assert (event["revision"], event["delivery_version"]) == (3, 1), event
             delivery = call("collaboration_inbox", {"number": ticket["number"], "delivery_version": 1})
             assert delivery["note"] == REPORT, delivery
             if action == "sign":
@@ -92,7 +103,11 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
         else:
             assert actor == event["responder"] == f"worker{number}" and order["status"] == "accepted"
             assert ticket["revision"] == 2, event
-            if action == "deliver":
+            if action == "create":
+                child = call("collaboration_request", {"action": "create", "peer": "worker2",
+                                                       "title": "Check dependency", "acceptance": REPORT})
+                assert child["number"] == 2 and not child["existing_ticket"], child
+            elif action == "deliver":
                 proof = call("ticket_read_file", {"path": "proof.txt"})
                 assert proof["lines"][0]["text"] == "verified", proof
                 receipt = call("collaboration_request", dict(ticket, action="deliver", note=REPORT))
@@ -126,7 +141,11 @@ def run(agent, host, root, case, phase, *, timeout=20):
            "AGENT_OUTPUT_LIMIT_CASE": case, "AGENT_OUTPUT_LIMIT_PHASE": phase, "QT_QPA_PLATFORM": "offscreen"}
     command = [str(agent)]
     if phase == "manual":
+        command.append("--continue-collaboration=2" if case == "review-dependency" else "--continue-collaboration=1")
+    elif phase == "reopen" and case in REVIEW_GUARDS:
         command.append("--continue-collaboration=1")
+    elif phase == "after-sign":
+        command.append("--continue-collaboration=1,2")
     print(f"{case}/{phase}: {root}", flush=True)
     before = len(starts(root))
     expected = [(number, kind) for number, kind, action, error in steps(case, phase)]
@@ -161,14 +180,84 @@ def run(agent, host, root, case, phase, *, timeout=20):
     return current
 
 
-def verify_signed(root):
-    order = read(root / "profile/collaborations/1.json")
+def verify_signed(root, number=1):
+    order = read(root / f"profile/collaborations/{number}.json")
     main, worker = order["requester"], order["responder"]
     events = order["events"]
     assert [(e["action"], e["actor"]) for e in events] == [
         ("create", main), ("accept", worker), ("deliver", worker), ("sign", main)], events
     assert all(e["operation"].startswith("mcp:") for e in events[2:]), events
-    assert 1 not in jobs(root), jobs(root)
+    assert number not in jobs(root), jobs(root)
+
+
+def check_review(agent, host, root, case):
+    seed(root)
+    (root / "project/proof.txt").write_text("verified", encoding="utf-8")
+    profile = root / "profile"
+    sentinel = profile / "collaborations/2.json"
+    sentinel.rename(root / "sentinel.json")
+    initial = run(agent, host, root, case, "initial")
+    last = initial[-1]
+    number = last["number"]
+    job = jobs(root)[number]
+    assert (job["kind"], job["phase"], job["revision"], job["deliveryVersion"]) == ("review", "blocked", 3, 1), job
+    assert job["turn"] == last["turn"] and not job["outputLimitRecoveryTurn"] and not job["resumedFrom"], job
+    assert steps(case, "initial")[-1][-1] in job["detail"], job
+    path = profile / f"collaborations/{number}.json"
+    delivered = read(path)
+    assert [e["action"] for e in delivered["events"]] == ["create", "accept", "deliver"]
+    if case == "review-dependency":
+        assert number == 2 and delivered["parentNumber"] == 1 and delivered["parentRevision"] == 2
+        assert jobs(root)[1]["phase"] == "waiting"
+    else:
+        if case in REVIEW_GUARDS:
+            # Even an explicit request cannot rely on error prose or a stale journal.
+            journal_path = profile / "collaboration-dispatch.json"
+            journal = read(journal_path)
+            review = next(j for j in journal["jobs"] if j["number"] == number)
+            snapshot = root / (last["thread"] + ".json")
+            turns = read(snapshot)
+            assert turns[-1]["id"] == last["turn"]
+            if case == "review-unknown":
+                turns[-1]["id"] = "another-turn"
+            elif case == "review-stopped":
+                review["userStoppedTurn"] = last["turn"]
+                turns[-1] = dict(id=last["turn"], status="interrupted", items=[])
+            elif case == "review-completed":
+                turns[-1] = dict(id=last["turn"], status="completed", items=[])
+            elif case == "review-version":
+                review["deliveryVersion"] += 1
+            write(journal_path, journal)
+            write(snapshot, turns)
+        (root / "sentinel.json").rename(sentinel)
+        run(agent, host, root, case, "reopen")
+        restored = jobs(root)[number]
+        assert restored["phase"] == "blocked" and restored["turn"] == last["turn"], restored
+        assert read(path) == delivered and not restored["continuedTurns"], restored
+        if case in REVIEW_GUARDS:
+            return
+    dispatch = profile / "collaboration-dispatch.json"
+    before_retry = read(dispatch)
+    manual = run(agent, host, root, case, "manual")
+    resumed = manual[0]
+    for key in ("thread", "actor", "requester", "responder", "number", "kind", "revision", "delivery_version"):
+        assert resumed[key] == last[key], (key, resumed, last)
+    assert resumed["resumed_from"] == last["turn"] and resumed["reconcile"] is True
+    assert resumed["event_id"] != last["event_id"] and resumed["turn"] != last["turn"]
+    assert sum(s["number"] == number and s["kind"] == "execute" for s in starts(root)) == 1
+    verify_signed(root, number)
+    if case == "review-503":
+        # A crash can leave a stale dispatch journal behind a committed signature.
+        # Explicitly request both tickets. Only the independent sentinel may run.
+        signed = read(path)
+        write(dispatch, before_retry)
+        run(agent, host, root, case, "after-sign")
+        assert read(path) == signed and sum(s["number"] == 1 for s in starts(root)) == 3
+        verify_signed(root)
+    if case == "review-dependency":
+        assert manual[1]["dependencies"] == [{"number": 2, "status": "signed", "delivery_version": 1}]
+        assert sum(s["number"] == 1 and s["kind"] == "execute" for s in manual) == 1
+        verify_signed(root)
 
 
 def check_case(agent, host, root, case):
@@ -221,6 +310,7 @@ def check_case(agent, host, root, case):
 if __name__ == "__main__":
     agent, host, scratch = (Path(arg).resolve() for arg in sys.argv[1:4])
     root = scratch / uuid.uuid4().hex[:12]
-    for case in sys.argv[4:] or (name for name in INITIAL if not name.startswith("payment")):
-        check_case(agent, host, root / case, case)
+    cases = REVIEW_CASES if sys.argv[4:] == ["--review-recovery"] else sys.argv[4:]
+    for case in cases or (name for name in INITIAL if not name.startswith("payment")):
+        (check_review if case in REVIEW_CASES else check_case)(agent, host, root / case, case)
     print(f"Verified work-order dispatch outcomes in {root}")

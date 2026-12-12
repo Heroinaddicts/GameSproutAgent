@@ -71,7 +71,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         QString error;
         if (!sessions_->SetModelProfile(owner, box->itemData(index).toString(), error) && displayedSession_ == owner) {
             RefreshSelection();
-            ui_.sessionStatus->setText(error);
+            ui_.sessionStatus->setText(sessionErrorText(error));
             ui_.sessionStatus->show();
         }
     });
@@ -126,7 +126,11 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
             else if (stack_->currentWidget()==tracePage_) RefreshTrace();
         });
     }
-    QObject::connect(stack_,&QStackedWidget::currentChanged,panel_,[this]{ if(boardListener_) boardListener_(stack_->currentWidget()==board_); });
+    auto* playback = api->GetAgentView<ICollaborationPlayback>("CollaborationUI");
+    QObject::connect(stack_, &QStackedWidget::currentChanged, panel_, [this, playback] {
+        if (playback) playback->SetReplayActive(stack_->currentWidget() == tracePage_);
+        if (boardListener_) boardListener_(stack_->currentWidget() == board_);
+    });
     traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref) {
         if (ref == inspecting_) RefreshTrace();
         if (ref.sessionId!=displayedSession_ || !ref.taskId.isEmpty()) return;
@@ -178,7 +182,7 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
         const auto peer = shownDispatch_.owner;
         QString error;
         if (!peer.isEmpty() && !sessions_->SelectSession(projects_->ActiveProjectId(), peer, error)) {
-            ui_.sessionStatus->setText(error);
+            ui_.sessionStatus->setText(sessionErrorText(error));
             ui_.sessionStatus->show();
         }
     });
@@ -190,7 +194,7 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
         QString error;
         if (!dispatchRecovery_->ContinueDispatch(owner, expected, error) && owner == displayedSession_) {
             RefreshConversation(sessions_->Conversation(owner));
-            ui_.sessionStatus->setText(error);
+            ui_.sessionStatus->setText(sessionErrorText(error));
             ui_.sessionStatus->show();
         }
     });
@@ -323,7 +327,7 @@ void SessionUI::RefreshBudget() {
     QString error;
     if (!models_ || !models_->ResolveModelProfile(profileId, profile, error)) {
         ui_.modelWindow->setText(QStringLiteral("模型不可用"));
-        ui_.contextUsage->setText(error);
+        ui_.contextUsage->setText(sessionErrorText(error));
         ui_.contextUsage->setToolTip({});
         return;
     }
@@ -341,9 +345,10 @@ void SessionUI::RefreshBudget() {
     if (!tokens && profile.EffectiveContextWindow() > 0)
         text = QStringLiteral("模型配置 %1 tokens").arg(profile.EffectiveContextWindow());
     if (s.requests) text += QStringLiteral(" · ") + AgentPresentation::budgetUsage(s);
-    if (s.lastRejected && !s.lastDecision.isEmpty()) text += QStringLiteral(" · ") + s.lastDecision;
+    const auto decision = s.lastRejected ? sessionErrorText(s.lastDecision) : s.lastDecision;
+    if (s.lastRejected && !decision.isEmpty()) text += QStringLiteral(" · ") + decision;
     ui_.contextUsage->setText(text);
-    ui_.contextUsage->setToolTip(s.lastDecision);
+    ui_.contextUsage->setToolTip(decision.toHtmlEscaped());
 }
 
 void SessionUI::RefreshDeliveries() {
@@ -499,7 +504,7 @@ void SessionUI::ResumeOutgoing() {
     }
     RefreshConversation(sessions_->Conversation(actor));
     if (!accepted) {
-        ui_.sessionStatus->setText(error);
+        ui_.sessionStatus->setText(sessionErrorText(error));
         ui_.sessionStatus->show();
     }
 }
@@ -688,7 +693,7 @@ void SessionUI::Send() {
         drafts_.remove(id);
         if (displayedSession_ == id) ui_.messageInput->clear();
     } else if (displayedSession_ == id) {
-        ui_.sessionStatus->setText(error);
+        ui_.sessionStatus->setText(sessionErrorText(error));
         ui_.sessionStatus->show();
     }
 }
@@ -697,7 +702,7 @@ void SessionUI::Interrupt() {
     if (stack_->currentWidget()!=panel_) return;
     QString error;
     if (!sessions_->Interrupt(displayedSession_, error)) {
-        ui_.sessionStatus->setText(error);
+        ui_.sessionStatus->setText(sessionErrorText(error));
         ui_.sessionStatus->show();
     }
 }

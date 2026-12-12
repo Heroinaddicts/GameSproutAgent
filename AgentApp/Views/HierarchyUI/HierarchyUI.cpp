@@ -113,7 +113,7 @@ void ShowActivity(QTreeWidgetItem* item, const AgentConversation& state) {
     }
     item->setText(1, status.isEmpty() ? item->data(1, DirectoryRole).toString() : status);
     item->setToolTip(1, status.isEmpty() ? item->toolTip(0)
-        : (state.error.isEmpty() ? status.toHtmlEscaped() : state.error.toHtmlEscaped()));
+        : (state.error.isEmpty() ? status.toHtmlEscaped() : sessionErrorText(state.error).toHtmlEscaped()));
 }
 }
 
@@ -280,7 +280,13 @@ void HierarchyUI::Navigate(QTreeWidgetItem* item,int column) {
         QSignalBlocker guard(ui_.sessionTree);
         ui_.sessionTree->setCurrentIndex(selection);
     }
-    if (request) { collaborationUI_->Inspect(id,request); return; }
+    if (request) {
+        openTrace_={};
+        centralTrace_->LeaveTrace();
+        detailTrace_->LeaveTrace();
+        collaborationUI_->Inspect(id,request);
+        return;
+    }
     if (agent) {
         openTrace_ = ShownTurn(id);
         if (!task.isEmpty() && !openTrace_.parentTurnId.isEmpty()) {
@@ -617,7 +623,10 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const QString& id) {
         else if (working) ++active;
         child->setText(1, working && !run.activity.isEmpty() ? run.activity : state);
         child->setToolTip(0, (task.spec.goal + "\n" + state).toHtmlEscaped());
-        child->setToolTip(1, (state + "\n" + (run.status=="failed" ? sessionErrorText(run.activity) : run.activity)).toHtmlEscaped());
+        QString activity = run.activity;
+        if (run.status == "failed")
+            activity = activity.isEmpty() ? failedRunText(run.result).left(320) : sessionErrorText(activity);
+        child->setToolTip(1, (state + "\n" + activity).toHtmlEscaped());
     }
     while (main->childCount() > tasks.size()) delete main->takeChild(main->childCount() - 1);
     if ((active || waitingChildren) && item->data(1, Qt::UserRole).toString().isEmpty()) {

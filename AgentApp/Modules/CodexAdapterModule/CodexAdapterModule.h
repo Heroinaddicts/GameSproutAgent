@@ -114,6 +114,7 @@ private:
     IAgentTraceWriter* trace_ = nullptr;
     AgentTraceRef TraceRef(const QString& actor, const QString& thread, const QString& turn) const;
     void TraceItem(const AgentTraceRef&, const QJsonObject&, bool completed, qint64 eventMs=-1);
+    IToolRunModule::Completion TraceTool(const ProjectToolCall&, IToolRunModule::Completion, qint64 number, int revision = 0);
     struct FileQuery { ProjectToolCall call; IToolRunModule::Completion reply; };
     QHash<QString, QList<FileQuery>> fileQueries_;
     void StartNextQuery(const QString& session);
@@ -124,6 +125,8 @@ private:
     void BindDispatch(const QString& owner, const QString& turnId);
     AgentSession ProductSession(const QString& sessionId) const;
     bool CoordinatesProject(const QString& actor) const;
+    bool CanUseTerminal(const QString& actor, const Session& session) const;
+    bool CanEditProject(const QString& actor, const Session& session) const;
     bool BindContext(const QString& actor, const QString& thread, const QStringList& roots,
                      const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error);
     QJsonObject SessionContext(const QString& ownerId, const QStringList& roots, bool includeInbox) const;

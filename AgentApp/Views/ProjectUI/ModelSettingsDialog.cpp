@@ -32,6 +32,14 @@ QLineEdit* field(const char* id, const QString& hint) {
     return result;
 }
 
+QSpinBox* tokenField(const char* id) {
+    auto* result = new QSpinBox;
+    result->setObjectName(id);
+    result->setRange(0, std::numeric_limits<int>::max());
+    result->setSpecialValueText(QStringLiteral("自动"));
+    return result;
+}
+
 QLabel* message(const char* id) {
     auto* result = new QLabel;
     result->setObjectName(id);
@@ -95,16 +103,21 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     model_ = field("modelId", QStringLiteral("服务端使用的模型 ID"));
     key_ = field("modelApiKey", QStringLiteral("粘贴服务提供的 API Key，无需鉴权时留空"));
     key_->setEchoMode(QLineEdit::Password);
-    context_ = new QSpinBox;
-    context_->setObjectName("modelContextWindow");
-    context_->setRange(0, std::numeric_limits<int>::max());
-    context_->setSpecialValueText(QStringLiteral("自动"));
+    context_ = tokenField("modelContextWindow");
+    maxOutput_ = tokenField("modelMaxOutputTokens");
+    outputBudget_ = tokenField("modelOutputBudgetTokens");
     fields->addRow(QStringLiteral("服务名称"), name_);
     fields->addRow(QStringLiteral("OpenAI Responses 基础 URL"), url_);
     fields->addRow(QStringLiteral("模型 ID"), model_);
     fields->addRow(QStringLiteral("API Key"), key_);
     fields->addRow(QStringLiteral("上下文窗口（tokens）"), context_);
+    fields->addRow(QStringLiteral("单次最大输出（tokens）"), maxOutput_);
+    fields->addRow(QStringLiteral("单次输出预算（tokens）"), outputBudget_);
     form->addWidget(editor_);
+    auto* limits = message("modelOutputHelp");
+    limits->setText(QStringLiteral("填 0 表示自动。最大输出按模型能力填写，预算用于限制每次请求的输出 token 数。"
+                                   "两者取较小值，还受窗口和请求限制。实际费用以服务商账单为准。"));
+    form->addWidget(limits);
     auto* testRow = new QHBoxLayout;
     test_ = button("modelTestConnection", QStringLiteral("测试连接"));
     testStatus_ = message("modelTestStatus");
@@ -133,7 +146,8 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     connect(makeDefault_, &QPushButton::clicked, this, &ModelSettingsDialog::MakeDefault);
     for (auto* edit : {name_, url_, model_, key_})
         connect(edit, &QLineEdit::textChanged, this, &ModelSettingsDialog::FormEdited);
-    connect(context_, &QSpinBox::valueChanged, this, &ModelSettingsDialog::FormEdited);
+    for (auto* spin : {context_, maxOutput_, outputBudget_})
+        connect(spin, &QSpinBox::valueChanged, this, &ModelSettingsDialog::FormEdited);
     connect(test_, &QPushButton::clicked, this, &ModelSettingsDialog::TestConnection);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(save, &QPushButton::clicked, this, &ModelSettingsDialog::Save);
@@ -173,6 +187,8 @@ void ModelSettingsDialog::SelectProfile(int row) {
     model_->setText(profile.model);
     key_->setText(profile.apiKey);
     context_->setValue(profile.contextWindow);
+    maxOutput_->setValue(profile.maxOutputTokens);
+    outputBudget_->setValue(profile.outputBudgetTokens);
     editor_->setEnabled(selected);
     remove_->setEnabled(selected);
     makeDefault_->setEnabled(selected && profile.id != draft_.defaultId);
@@ -191,6 +207,8 @@ void ModelSettingsDialog::FormEdited() {
         profile.legacyKeyPending = false;
     }
     profile.contextWindow = context_->value();
+    profile.maxOutputTokens = maxOutput_->value();
+    profile.outputBudgetTokens = outputBudget_->value();
     UpdateListLabel(selected_);
     error_->hide();
     ResetTest();

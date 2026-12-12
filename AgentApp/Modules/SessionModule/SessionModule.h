@@ -50,7 +50,7 @@ private:
     bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) override;
     bool SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) override;
     bool AssignModel(AgentSession& session, const QString& id, QString& error) const;
-    bool HasPendingModelWork(const AgentSession& session) const;
+    bool HasPendingModelWork(const AgentSession& session, bool includeWaiting = true) const;
     bool CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const override;
     void DropRemovedSessions();
     const IProjectRemoval* removal_ = nullptr;
@@ -109,6 +109,7 @@ private:
             terminalStatus = ended ? status : QString{};
         }
     };
+    bool MatchesRequest(const Dispatch& job, const CollaborationRequest& request) const;
     bool CanContinue(const Dispatch& job) const;
     struct Continuation {
         qint64 number = 0;

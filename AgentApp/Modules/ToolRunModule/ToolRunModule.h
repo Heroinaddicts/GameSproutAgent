@@ -13,6 +13,9 @@ class IProjectModule;
 
 class ToolRunModule final : public IToolRunModule, public IIsolatedCommand {
 private:
+#ifdef AGENT_TEST_TICKET_WRITES
+    friend struct TicketWriteFixture;
+#endif
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
     void Update(AgentApp::AgentModuleApi*) override;

@@ -169,7 +169,7 @@ for row in rows:
             model, = json.loads(catalog_path.read_bytes())["models"]
             assert model["slug"] == expected_model, (model_case, model["slug"])
             assert model["context_window"] == model["max_context_window"] == catalog_window, (model_case, model["context_window"])
-            assert model.get("apply_patch_tool_type") == (None if coordinator else "freeform")
+            assert "apply_patch_tool_type" not in model
             assert model["base_instructions"] == model["model_messages"]["instructions_template"]
             assert model["base_instructions"].encode("utf-8") == prompt_source.read_bytes()
         assert Path(row["cwd"]) == roots[0], (actor, row["cwd"], roots)
@@ -252,8 +252,9 @@ for actor in instructions:
     if child:
         assert facts["session_responsibility"] == session["responsibility"]
     assert facts["host_os"] and facts["host_kernel"] == expected_kernel and facts["shell"] == "bash", facts
-    expected_policy = ("read-only", "never") if role == "read" else ("workspace-write", "on-request")
-    assert (facts["sandbox"], facts["approval_policy"]) == expected_policy
+    coordinator = role == "project_lead" and len(policy["projectSessions"][project["id"]]) > 1
+    expected_policy = ("read-only", "never") if role == "read" or coordinator else ("workspace-write", "on-request")
+    assert (facts["sandbox"], facts["approval_policy"]) == expected_policy, (actor, role, expected_policy)
 guardian = registry["guardian/b"]
 assert guardian["parentAgent"] == "b" and guardian["pinnedContext"] == {
     **registry["b"]["pinnedContext"], "agent_id": "guardian/b", "agent_role": "guardian"}
@@ -270,6 +271,12 @@ if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
     proof = json.loads((root / "verified-structured-build").read_text())
     assert proof["before"]["exit_code"] != 0 and proof["after"]["exit_code"] == 0
     assert proof["before"]["candidate_version"] != proof["after"]["candidate_version"]
+    fixed, stale = receipts["fix-source"], receipts["reject-stale-source"]
+    assert fixed["status"] == "completed" and stale["status"] == "failed"
+    assert json.loads(stale["output"])["code"] == "VERSION_CHANGED", stale
+    source = (root / "p" / proof["path"]).read_bytes()
+    assert b"return 7" in source and b"unknownCapacity" not in source
+    assert hashlib.sha256(source).hexdigest() == json.loads(fixed["output"])["version"]
     loaded = json.loads((root / "verified-go-plugin").read_bytes())
     assert loaded["plugin"]["mode"] == "plugin" and loaded["ordinary"]["mode"] == "default"
     assert loaded["plugin"]["candidate_version"] == loaded["ordinary"]["candidate_version"]

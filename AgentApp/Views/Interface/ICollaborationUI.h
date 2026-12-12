@@ -8,6 +8,12 @@ public:
     virtual void Inspect(const QString& sessionId, qint64 number) = 0;
 };
 
+class ICollaborationPlayback {
+public:
+    virtual ~ICollaborationPlayback() = default;
+    virtual void SetReplayActive(bool active) = 0;
+};
+
 class IDispatchRecordUI {
 public:
     virtual ~IDispatchRecordUI() = default;

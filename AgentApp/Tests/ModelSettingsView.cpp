@@ -13,6 +13,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMainWindow>
 #include <QPointer>
 #include <QPushButton>
@@ -78,6 +79,8 @@ AgentModelProfile fixtureProfile(const QString& id, const QString& key = fixture
     result.baseUrl = "https://fixture.invalid/openai/v1";
     result.model = "fixture-model";
     result.contextWindow = 32768;
+    result.maxOutputTokens = 12288;
+    result.outputBudgetTokens = 3072;
     result.apiKey = key;
     return result;
 }
@@ -138,11 +141,27 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         auto* dialog = openSettings(window);
         control<QPushButton>(dialog, "modelAdd")->click();
         const auto expected = fixtureProfile({});
+        auto* context = control<QSpinBox>(dialog, "modelContextWindow");
+        auto* capacity = control<QSpinBox>(dialog, "modelMaxOutputTokens");
+        auto* budget = control<QSpinBox>(dialog, "modelOutputBudgetTokens");
+        for (auto* field : {context, capacity, budget})
+            require(field->value() == 0 && field->text() == QStringLiteral("自动"),
+                    "A new service did not default to automatic token limits");
         control<QLineEdit>(dialog, "modelProfileName")->setText(expected.name);
         control<QLineEdit>(dialog, "modelBaseUrl")->setText(expected.baseUrl);
         control<QLineEdit>(dialog, "modelId")->setText(expected.model);
         pasteKey(passwordField(dialog), expected.apiKey);
-        control<QSpinBox>(dialog, "modelContextWindow")->setValue(expected.contextWindow);
+        context->setValue(expected.contextWindow);
+        capacity->setValue(expected.maxOutputTokens);
+        budget->setValue(expected.outputBudgetTokens);
+        auto* profiles = control<QListWidget>(dialog, "modelProfileList");
+        const auto added = profiles->currentRow();
+        profiles->setCurrentRow(0);
+        require(context->value() == 0 && capacity->value() == 0 && budget->value() == 0,
+                "Token settings leaked into another service");
+        profiles->setCurrentRow(added);
+        require(context->value() == expected.contextWindow && capacity->value() == expected.maxOutputTokens &&
+                budget->value() == expected.outputBudgetTokens, "Switching services lost independent token settings");
         control<QPushButton>(dialog, "modelMakeDefault")->click();
         control<QPushButton>(dialog, "modelSave")->click();
         require(!dialog->isVisible(), "Save did not accept the valid settings");
@@ -177,8 +196,18 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         invalid = saved;
         invalid.profiles.append(byId(saved, saved.defaultId));
         reject(invalid);
+        for (auto limit : {&AgentModelProfile::contextWindow, &AgentModelProfile::maxOutputTokens,
+                           &AgentModelProfile::outputBudgetTokens}) {
+            invalid = saved;
+            invalid.profiles.last().*limit = -1;
+            reject(invalid);
+        }
 
         dialog = openSettings(window);
+        require(control<QSpinBox>(dialog, "modelMaxOutputTokens")->value() == expected.maxOutputTokens &&
+                control<QSpinBox>(dialog, "modelOutputBudgetTokens")->value() == expected.outputBudgetTokens,
+                "Reopening lost the output capacity or budget");
+        control<QSpinBox>(dialog, "modelOutputBudgetTokens")->setValue(0);
         auto* key = passwordField(dialog);
         require(key->text() == fixtureKey && key->displayText() != fixtureKey, "Reopening lost or exposed the saved credential");
         pasteKey(key, QStringLiteral("fixture-cancelled-replacement"));
@@ -203,14 +232,15 @@ class ModelSettingsView final : public AgentApp::IAgentView {
 
     void verify(QMainWindow* window, const QString& pass) {
         const auto active = models_->ActiveModel();
-        if (pass == "damaged") {
+        if (pass == "damaged" || pass.startsWith("invalid_")) {
             require(!models_->ModelSettingsLoadError().isEmpty() && active.baseUrl.isEmpty() && active.model.isEmpty(),
                     "Damaged settings silently selected a service");
+            const auto before = savedFile();
             auto* dialog = openSettings(window);
             require(control<QLabel>(dialog, "modelSettingsNotice")->text().contains(models_->ModelSettingsLoadError()),
                     "Settings did not show the load error");
             control<QPushButton>(dialog, "modelCancel")->click();
-            require(savedFile() == "{broken", "Opening damaged settings rewrote the original");
+            require(savedFile() == before, "Opening damaged settings rewrote the original");
             return;
         }
         const auto settings = models_->ModelSettings();
@@ -219,6 +249,8 @@ class ModelSettingsView final : public AgentApp::IAgentView {
             const QString oldKey = QStringLiteral("fixture-legacy-env-value");
             const auto expectedKey = pass == "cleared_migrated" ? QString{} : (pass == "legacy" ? oldKey : fixtureKey);
             auto expected = fixtureProfile("legacy", expectedKey);
+            expected.maxOutputTokens = 0;
+            expected.outputBudgetTokens = 0;
             expected.apiKeyEnv = QStringLiteral("AGENT_MODEL_FIXTURE_KEY");
             require(settings.defaultId == "legacy" && active == expected,
                     "Legacy migration selected the wrong model or credential");
@@ -274,8 +306,9 @@ class ModelSettingsView final : public AgentApp::IAgentView {
             if (urlOverride || modelOverride) {
                 const auto slug = modelOverride ? QStringLiteral("fixture-environment-model") : strata.model;
                 require(active.baseUrl == (urlOverride ? strata.baseUrl : expected.baseUrl) && active.model == slug &&
-                        active.apiKey == (urlOverride ? QString{} : expected.apiKey) && active.contextWindow == 0,
-                        "Environment overrides selected the wrong endpoint, model, key reference or window");
+                        active.apiKey == (urlOverride ? QString{} : expected.apiKey) && active.contextWindow == 0 &&
+                        active.maxOutputTokens == 0 && active.outputBudgetTokens == (urlOverride ? 0 : expected.outputBudgetTokens),
+                        "Environment overrides selected the wrong endpoint, model, key reference or token limits");
             } else {
                 require(active == expected, "Restart did not activate the saved default");
             }

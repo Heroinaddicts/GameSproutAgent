@@ -5,6 +5,8 @@
 #include "IDispatchWorkspace.h"
 #include "IIsolatedCommand.h"
 #include "Delegation.h"
+#include "ModelServiceError.h"
+#include "../Shared/SessionDirectories.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -29,6 +31,19 @@ constexpr auto basaltModel = "qwen3.8-flash-next-basalt";
 constexpr auto strataModel = "qwen3.8-flash-next";
 constexpr int basaltContextWindow = 262144;
 
+bool projectEdit(const QString& tool) {
+    return tool == "create_file" || tool == "edit_file";
+}
+
+QString projectEditInstructions() {
+    return QStringLiteral(
+        "For ordinary project edits, use only the file tools published in this turn's menu. "
+        "Use create_file(path, content) for missing files. For existing files use read_file, then edit_file "
+        "with the same root and path, expected_version from the returned version, unique old_text without line "
+        "numbers and the replacement new_text. Read again on a version conflict. Check the result and test it. "
+        "If the edit tools are unavailable, report the limitation. Do not use shell commands to edit files. ");
+}
+
 QString localQwenModel(const QString& upstream) {
     static const QRegularExpression localEndpoint(QStringLiteral(R"(\A(?i:http://(?:127\.0\.0\.1|localhost|\[::1\])):(8081|8082)/v1/?\z)"));
     const auto match = localEndpoint.match(upstream);
@@ -43,6 +58,13 @@ QJsonObject effectiveThreadSettings(const QJsonObject& result) {
 
 bool terminalTurnStatus(const QString& status) {
     return status == "completed" || status == "failed" || status == "interrupted";
+}
+
+void observeTerminal(IAgentTraceWriter& trace, const AgentTraceRef& ref, const QJsonObject& turn) {
+    const auto status = turn["status"].toString();
+    const auto error = turn["error"].toObject()["message"].toString();
+    trace.Observe(ref,"state",status,error.isEmpty() ? status : modelServiceErrorText(error),
+                  0,{},{},turn["completedAtMs"].toInteger(-1));
 }
 
 struct ThreadExecutionSnapshot {
@@ -73,7 +95,7 @@ ThreadExecutionSnapshot threadExecutionSnapshot(const QJsonObject& thread, const
 
 // Codex needs a native file path. Store the plugin's version of the catalog in
 // AgentApp data, outside the Codex config layers and the user's project.
-QString localQwenCatalog(const QString& codexHome, const QString& slug, int contextWindow, bool coordinator, QString& error) {
+QString localQwenCatalog(const QString& codexHome, const QString& slug, int contextWindow, QString& error) {
     QFile metadata(":/gamesprout/codex/qwen.json");
     QFile prompt(":/gamesprout/codex/prompt.md");
     if (!metadata.open(QIODevice::ReadOnly) || !prompt.open(QIODevice::ReadOnly)) {
@@ -91,7 +113,6 @@ QString localQwenCatalog(const QString& codexHome, const QString& slug, int cont
         model["context_window"] = window;
         model["max_context_window"] = window;
     }
-    if (coordinator) model.remove("apply_patch_tool_type");
     const auto base = QString::fromUtf8(prompt.readAll());
     model["base_instructions"] = base;
     model["model_messages"] = QJsonObject{{"instructions_template", base}};
@@ -209,8 +230,6 @@ QString roleInstructions(bool isChild, bool projectLead, bool coordinator) {
         "When you personally handle a source code or build question, inspect the workspace with list_directory, "
         "search_text and read_file. Cite the files and line numbers actually read. For broad analysis "
         "inspect key manifests, docs and source, then report coverage. "
-        "For an implementation request, once you have the affected contract and files, make the change "
-        "using the patch tool or a targeted native terminal edit within the assigned workspace. Inspect the diff and test it. "
         "When you personally build or test, call the native terminal in the project working directory. Choose the toolchain "
         "from project files. Wait for completion, check the exit code and requested artifact; use the "
         "actual tool error when diagnosing failures. Respect a denied command and do not retry it. "
@@ -305,15 +324,36 @@ bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
     }, [this](const QString& actor, const QString& name) {
         if (CoordinatesProject(actor)) return CollaborationTools::IsTool(name);
         const auto live = sessions_.constFind(actor);
+        // Codex caches tools/list when opening the thread, even when resuming a
+        // ticket. Cache both menus for a permanent worker. The relay filters
+        // each model request and DispatchTool requires an authenticated live turn.
+        if (projectEdit(name)) {
+            if (live == sessions_.cend() || children_.contains(actor)) return false;
+            return live->turnId.isEmpty() || CanEditProject(actor, *live);
+        }
         if (live != sessions_.cend() && !live->turnId.isEmpty()) {
             if (live->isolatedWorkOrder)
                 return CollaborationTools::IsTool(name) || (live->isolatedExecutor && IIsolatedCommand::IsTool(name));
             return !IIsolatedCommand::IsTool(name);
         }
-        // The native client caches the MCP catalog while opening a thread.
-        // The live turn and actual sender are checked again on every call.
         return true;
     });
+}
+
+bool CodexAdapterModule::CanUseTerminal(const QString& actor, const Session& session) const {
+    const auto child = children_.constFind(actor);
+    return !session.isolatedWorkOrder && !CoordinatesProject(actor) &&
+           (child == children_.cend() || child->task.spec.kind == "test");
+}
+
+bool CodexAdapterModule::CanEditProject(const QString& actor, const Session& session) const {
+    if (children_.contains(actor) || !CanUseTerminal(actor, session) || session.turnId.isEmpty() ||
+        session.opening || session.startingTurn || session.interrupting || policyChanges_.contains(actor) ||
+        sessionByThread_.value(session.threadId) != actor || session.roots.isEmpty()) return false;
+    const auto owner = ProductSession(actor);
+    if (owner.id != actor || owner.threadId != session.threadId ||
+        productSessions_->CollaborationTurn(actor, session.turnId).number > 0) return false;
+    return CodexApprovalPolicy::For(session.mode, true).Matches(session.effectiveSettings, "sandboxPolicy", session.roots);
 }
 
 std::optional<ProjectToolCall> CodexAdapterModule::ActiveWorkspaceOperation(const QString& owner) const {
@@ -353,6 +393,31 @@ void CodexAdapterModule::CancelQueuedQueries(const QString& session, const QStri
     for (const auto& query : cancelled) query.reply(false, QStringLiteral("已取消排队中的工单读取，未执行。"));
 }
 
+IToolRunModule::Completion CodexAdapterModule::TraceTool(const ProjectToolCall& call, IToolRunModule::Completion reply,
+                                                        qint64 number, int revision) {
+    const auto ref = TraceRef(call.sessionId,call.threadId,call.turnId);
+    const auto action = call.name == "collaboration_request" ? call.arguments.value("action").toString() : QString{};
+    auto target = AgentToolTarget(call.arguments);
+    if (call.name == "collaboration_request") {
+        if (number > 0) target["number"] = number;
+        else target.remove("number");
+    }
+    trace_->Observe(ref,"tool-start",call.callId,call.name,number,action,{},-1,target);
+    return [this,ref,id=call.callId,name=call.name,actor=call.sessionId,number,revision,action,reply=std::move(reply)]
+            (bool ok,const QString& output) {
+        const auto receipt = ok && !action.isEmpty() ? QJsonDocument::fromJson(output.toUtf8()).object() : QJsonObject{};
+        const auto confirmed = receipt["number"].toInteger();
+        const bool delivered = action=="deliver" && number>0 && confirmed==number && revision>0 &&
+            receipt["revision"].toInteger()==qint64(revision)+1 && receipt["responder"]==actor &&
+            receipt["status"]=="delivered" && receipt["delivery_version"].toInt()>0;
+        const bool created = action=="create" && confirmed>0 && !receipt["status"].toString().isEmpty() &&
+            !receipt["existing_ticket"].toBool();
+        trace_->Observe(ref,"tool-result",id,name + (ok ? " ✓\n" : " ×\n") + (ok ? output : modelServiceErrorText(output)),
+                        created ? confirmed : number,action,delivered ? "delivered" : ok ? "ok" : "error");
+        reply(ok,output);
+    };
+}
+
 void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Completion done, bool dequeued) {
     const auto key = call.sessionId;
     const auto it = sessions_.constFind(key);
@@ -374,19 +439,10 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
     const auto ref = TraceRef(key,call.threadId,call.turnId);
     const auto note = call.arguments.take("public_note").toString().simplified().left(240);
     if (!note.isEmpty()) trace_->Observe(ref, "work-note", call.callId, note);
-    const auto action=call.name=="collaboration_request" ? call.arguments.value("action").toString() : QString{};
-    const auto number=CollaborationTools::IsTool(call.name) && action!="create" ? call.arguments.value("number").toInteger() : 0;
-    trace_->Observe(ref,"tool-start",call.callId,call.name,number,action,{},-1,AgentToolTarget(call.arguments));
-    done = [this,ref,id=call.callId,name=call.name,number,action,reply=std::move(done)](bool ok,const QString& output) {
-        const auto receipt=QJsonDocument::fromJson(output.toUtf8()).object();
-        const bool delivered=ok && action=="deliver" && number>0 && receipt["number"].toInteger()==number &&
-            receipt["status"]=="delivered" && receipt["delivery_version"].toInt()>0;
-        const bool created=ok && name=="collaboration_request" && action=="create" && !receipt["existing_ticket"].toBool();
-        const auto resultNumber=created ? receipt["number"].toInteger() : number;
-        trace_->Observe(ref,"tool-result",id,name + (ok ? " ✓\n" : " ×\n") + output,
-                        resultNumber,action,delivered ? "delivered" : ok ? "ok" : "error");
-        reply(ok,output);
-    };
+    // Collaboration mutations resolve their target once, after authenticating the dispatch scope.
+    if (call.name != "collaboration_request")
+        // Observing an optional argument must not insert null into a valid list request.
+        done = TraceTool(call,std::move(done),call.name=="collaboration_inbox" ? call.arguments.value("number").toInteger() : 0);
     if (it->isolatedWorkOrder && !CollaborationTools::IsTool(call.name)) {
         const auto owner = ProductSession(key);
         const auto work = productSessions_->CollaborationTurn(key, call.turnId);
@@ -430,6 +486,18 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
     if (CoordinatesProject(key) && !CollaborationTools::IsTool(call.name)) {
         done(false, QStringLiteral("当前项目已配置职责会话。请通过协作工具派单，并按交付快照验收。"));
         return;
+    }
+    if (projectEdit(call.name)) {
+        if (!CanEditProject(key, *it)) {
+            done(false,QStringLiteral("当前回合未确认普通项目文件写入权限。")); return;
+        }
+        const auto owner = ProductSession(key);
+        QString projectPath, error;
+        for (const auto& project : projects_->Projects())
+            if (project.id == owner.projectId) { projectPath = project.path; break; }
+        if (SessionDirectories::resolve(projectPath, owner.relativeDirectories, error) != it->roots) {
+            done(false,QStringLiteral("当前职责目录与本轮已确认的工作目录不一致，未写入文件。")); return;
+        }
     }
     const auto roots = it->roots;
     call.cwd = roots.first();
@@ -534,9 +602,13 @@ void CodexAdapterModule::Notify(CodexChatEvent event) {
         const auto ticket = session != sessions_.cend() && session->isolatedWorkOrder ? session->activeTicket : 0;
         trace_->Observe(TraceRef(event.sessionId,event.threadId,event.turnId),"state","running",QStringLiteral("开始执行"),ticket);
     }
-    if (!children_.contains(event.sessionId) && (event.kind==CodexChatEvent::TurnFinished || event.kind==CodexChatEvent::Failure))
-        trace_->Observe(TraceRef(event.sessionId,event.threadId,event.turnId),"state",
-                        event.kind==CodexChatEvent::Failure ? QStringLiteral("failed") : event.text,event.text);
+    if (!children_.contains(event.sessionId) && (event.kind==CodexChatEvent::TurnFinished || event.kind==CodexChatEvent::Failure)) {
+        const bool failed = event.kind == CodexChatEvent::Failure;
+        const auto state = !failed ? event.text : event.lastTurnStatus == "disconnected"
+            ? QStringLiteral("unknown") : QStringLiteral("failed");
+        trace_->Observe(TraceRef(event.sessionId,event.threadId,event.turnId),"state",state,
+                        failed ? modelServiceErrorText(event.text) : event.text);
+    }
     if (children_.contains(event.sessionId)) ChildEvent(event);
     else if (listener_) listener_(event);
 }
@@ -812,10 +884,20 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work, bool
                 return;
             }
             if (!includeTurns) return;
-            const auto snapshot = threadExecutionSnapshot(reply["result"].toObject()["thread"].toObject(), work.threadId);
+            const auto thread = reply["result"].toObject()["thread"].toObject();
+            const auto snapshot = threadExecutionSnapshot(thread, work.threadId);
             // thread/read does not subscribe to terminal notifications. Keep polling detached live turns.
-            if (snapshot.idle && (work.turnId.isEmpty() || snapshot.ended.contains(work.turnId)))
-                execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},snapshot.ended);
+            if (!snapshot.idle || (!work.turnId.isEmpty() && !snapshot.ended.contains(work.turnId))) return;
+            if (work.actor == work.owner && !work.turnId.isEmpty()) {
+                for (const auto value : thread["turns"].toArray()) {
+                    const auto turn = value.toObject();
+                    if (turn["id"] == work.turnId) {
+                        observeTerminal(*trace_, TraceRef(work.actor,work.threadId,work.turnId), turn);
+                        break;
+                    }
+                }
+            }
+            execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},snapshot.ended);
         },10000);
 }
 
@@ -842,7 +924,7 @@ QJsonObject CodexAdapterModule::ThreadParams(const QString& sessionId, const QJs
     const bool isChild = child != children_.cend();
     const bool terminal = !isChild || child->task.spec.kind == "test";
     const bool coordinator = CoordinatesProject(sessionId);
-    const auto policy = CodexApprovalPolicy::For(session.mode, terminal && !session.isolatedWorkOrder);
+    const auto policy = CodexApprovalPolicy::For(session.mode, CanUseTerminal(sessionId, session));
     QJsonObject chatConfig{
         {"model_reasoning_effort", "none"},
         {"features.shell_tool", terminal && !coordinator}, {"features.unified_exec_tty", false}, {"features.view_image", false}, {"features.goals", false},
@@ -856,7 +938,7 @@ QJsonObject CodexAdapterModule::ThreadParams(const QString& sessionId, const QJs
     if (model.model == localQwenModel(model.baseUrl)
         && config.value("model_catalog_json").toString().isEmpty()) {
         if (!isChild && QFile::exists(":/gamesprout/codex/prompt.md")) {
-            const auto catalog = localQwenCatalog(process_->workingDirectory(), model.model, model.contextWindow, coordinator, error);
+            const auto catalog = localQwenCatalog(process_->workingDirectory(), model.model, model.contextWindow, error);
             if (catalog.isEmpty()) return {};
             chatConfig.insert("model_catalog_json", catalog);
         } else if (model.model == basaltModel && model.contextWindow == 0 && !config.value("model_context_window").isDouble()) {
@@ -915,7 +997,7 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
     }
     const auto child = children_.constFind(sessionId);
     const bool isChild = child != children_.cend();
-    const auto policy = CodexApprovalPolicy::For(opening.mode, !opening.isolatedWorkOrder && (!isChild || child->task.spec.kind == "test"));
+    const auto policy = CodexApprovalPolicy::For(opening.mode, CanUseTerminal(sessionId, opening));
     Request(opening.threadId.isEmpty() ? "thread/start" : "thread/resume", params,
         [this, sessionId, policy, isChild, params, needsReload](const QJsonObject& result, const QString& error) {
             auto it = sessions_.find(sessionId);
@@ -1036,8 +1118,9 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                         it->origin = {id,turnId,message.text};
                     if (!message.role.isEmpty()) snapshot.history.append(message);
                 }
-                if (terminalTurn && !isChild && !recovered.contains(turnId))
-                    trace_->Observe(TraceRef(sessionId,id,turnId),"state",snapshot.lastTurnStatus,snapshot.lastTurnStatus,0,{},{},turn["completedAtMs"].toInteger());
+                // Rollout import can restore items without the authoritative native outcome.
+                if (terminalTurn && !isChild && !turnId.isEmpty())
+                    observeTerminal(*trace_, TraceRef(sessionId,id,turnId), turn);
             }
             if (reconcilingWork) {
                 const auto hash = productSessions_->PendingCollaborationReceipt(sessionId);
@@ -1092,8 +1175,7 @@ void CodexAdapterModule::PrepareTurn(const QString& sessionId, const QString& te
         return;
     }
     if (session.pendingModelResume.isEmpty()) {
-        const auto child = children_.constFind(sessionId);
-        const auto policy = CodexApprovalPolicy::For(mode, !session.isolatedWorkOrder && (child == children_.cend() || child->task.spec.kind == "test"));
+        const auto policy = CodexApprovalPolicy::For(mode, CanUseTerminal(sessionId, session));
         if (policy.Matches(session.effectiveSettings, "sandboxPolicy", session.roots)) {
             session.mode = mode;
             StartTurn(sessionId,text,kind);
@@ -1219,8 +1301,8 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         }
     }
     const auto child = children_.constFind(sessionId);
-    const bool terminal = child == children_.cend() || child->task.spec.kind == "test";
-    const auto policy = CodexApprovalPolicy::For(it->mode, terminal && !it->isolatedWorkOrder);
+    const bool terminal = CanUseTerminal(sessionId, *it);
+    const auto policy = CodexApprovalPolicy::For(it->mode, terminal);
     QString budgetError;
     if (!BindContext(sessionId, it->threadId, it->roots, policy, policy.reviewer == "auto_review" ? selected.model : QString{}, budgetError)) {
         sessions_[sessionId].startingTurn = false;
@@ -1256,7 +1338,8 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
                 "ticket environment to verify loading. A stale or failed build needs verification; "
                 "a successful compile does not verify runtime behavior. In the bound workspace shown by agent_runtime_context, use ticket_find_files, ticket_list_directory, "
                 "ticket_search_text and ticket_read_file for project-relative paths. Create a missing file with "
-                "ticket_create_file(path, content). Edit an existing file with ticket_apply_patch using the "
+                "ticket_create_file(path, content). When published, use ticket_stage_text for large text and "
+                "commit its draft_id with the appropriate ticket edit tool. Edit an existing file with ticket_apply_patch using the "
                 "SHA-256 from ticket_read_file. For whole lines pass the observed inclusive start_line/end_line "
                 "and new_text. After a failed write reuse its saved draft_id instead of retyping the text. For a substring pass the exact unique old_text and new_text. Use ticket_get_changes to inspect your own changes. "
                 "When your ticket requires compilation, use ticket_build on the edited candidate and use its diagnostics "
@@ -1275,7 +1358,8 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         params["collaborationMode"] = QJsonObject{{"mode","default"},{"settings",settings}};
     } else if (terminal) {
         // The active mode updates resumed threads; Codex only adds its instructions when they change.
-        QString instructions = QStringLiteral(
+        QString instructions = isProductSession ? projectEditInstructions() : QString{};
+        instructions += QStringLiteral(
             "Use the command syntax of the active shell in environment_context and the working directory of this agent. "
             "Use the project's normal build command. For an offline dependency error, check explicit flags and config. "
             "If the sandbox blocked a download, request approval to retry the original command with its flags, "
@@ -1442,7 +1526,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         approvals_->EndNativeTurn(owner, threadId, turnId);
         ForgetNativeTurn(threadId, turnId);
         const QString error = turn.value("error").toObject().value("message").toString();
-        if (!error.isEmpty() || turn.value("status") == "failed") {
+        if (turn.value("status") == "failed" || (!error.isEmpty() && turn.value("status") != "interrupted")) {
             CodexChatEvent failure{CodexChatEvent::Failure, sessionId, threadId, turnId, {},
                                    error.isEmpty() ? QStringLiteral("Codex 回合失败。") : error};
             failure.lastTurnStatus = QStringLiteral("failed");

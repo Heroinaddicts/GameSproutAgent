@@ -12,7 +12,7 @@ public:
     }
     static bool IsFileTool(const QString& name) {
         return IsFileQuery(name) || name == "ticket_create_file" || name == "ticket_apply_patch"
-            || name == "ticket_read_draft" || name == "ticket_get_changes" || name == "ticket_checkpoint";
+            || name == "ticket_stage_text" || name == "ticket_read_draft" || name == "ticket_get_changes" || name == "ticket_checkpoint";
     }
     static bool IsTool(const QString& name) {
         return name == "run_isolated_command" || name == "ticket_build" || IsFileTool(name);

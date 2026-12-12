@@ -55,9 +55,17 @@ class Backend(BaseHTTPRequestHandler):
                "body": body, "status": status, "response": reply}
         state.records.append(row)
         log(state.root, "upstream", row)
+        stream = body.get("stream") is True and self.path.endswith("/responses")
         raw = encode(reply)
+        if stream:
+            events = [{"type":"response.created","response":{"status":"in_progress","output":[]}}]
+            if getattr(state, "text_first", False):
+                events.append({"type":"response.output_text.delta","delta":"current progress"})
+            events.extend({"type":"response.output_item.done","item":item} for item in reply["output"])
+            events.append({"type":"response." + reply["status"],"response":reply})
+            raw = b"".join(b"data: " + encode(e) + b"\n\n" for e in events) + b"data: [DONE]\n\n"
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -152,6 +160,7 @@ def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=13107
                                         "target": target, "role": "component_lead", "pinnedContext": facts}},
                                         "projectSessions": {"fixture": [{"id": "component"}]}}))
         relay.model_routes = module.ModelRoutes(logical, model, window, "Bearer " + state.api_key, None)
+        state.routes, state.policy = relay.model_routes, relay.policy
 
         def event(**fields):
             state.events.append(fields)
@@ -166,6 +175,7 @@ def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=13107
         stack.enter_context(patch.object(module, "event", side_effect=event))
         stack.enter_context(serving(relay))
         state.request = send
+        state.endpoint = urlsplit(f"http://127.0.0.1:{relay.server_port}{relay.route}")
         try:
             yield state
         finally:
@@ -191,18 +201,12 @@ def check_core(guard, root):
     window = projection.ticket_input([old,extra,mixed,new,new_order],4)
     assert window == [extra,{"role":"user","content":mixed["content"][:1]},new,new_order], window
     assert projection.ticket_input([old,extra,new_order,new],2) == [extra,new_order,new]
-    resumed = {"ticket":{"kind":"execute"},"resumed_from":"previous","previous_read_evidence":{"files":[{"path":"module.go"}]}}
-    for kind in ("execute", "review"):
-        fresh = {"ticket":{"kind":kind}}
-        assert projection.output_allowance(1048576,None,True,fresh) == 16384, kind
-        assert projection.output_allowance(1048576,2048,True,fresh) == 2048
-    assert projection.output_allowance(131072,None,True,resumed) == 16384
-    assert projection.output_allowance(131072,None,True,{k:v for k,v in resumed.items() if k!="previous_read_evidence"}) == 16384
-    assert projection.output_allowance(131072,2048,True,resumed) == 2048
-    assert projection.output_allowance(131072,None,False,resumed) == 4096
-    assert projection.output_allowance(8192,None,True,resumed) == 2048
-    assert projection.output_allowance(131072,None,True,{}) == 4096
-    for kind in ("execute", "review"):
+    assert projection.output_allowance(131072,None,True) == 16384
+    assert projection.output_allowance(131072,2048,True) == 2048
+    assert projection.output_allowance(131072,None,False) == 4096
+    assert projection.output_allowance(8192,None,True) == 2048
+    assert projection.output_allowance(8192,10000,True,9000,8000) == 2048
+    for kind in ("", "execute", "review"):
         with harness(guard, root / ("first-ticket-" + kind), target=0, window=1048576, assigned=kind) as h:
             def long_reply(req):
                 budget = req["max_output_tokens"]
@@ -221,19 +225,76 @@ def check_core(guard, root):
             assert checked["effective"] == 1048576 and checked["reserve"] == sent["max_output_tokens"] == 16384
             receipt, = (h.root / "provider-usage.jsonl").read_bytes().splitlines()
             usage = json.loads(receipt)
-            assert (usage["ticket"], usage["output"]) == (6, 5200)
+            assert (usage["ticket"], usage["output"]) == (6 if kind else None, 5200)
+            partial = {"type":"function_call","status":"incomplete","name":"edit_file","call_id":"no-release",
+                       "arguments":'{"content":"private-payload'}
+            for streaming in (False, True):
+                h.response_body = {"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                                   "output":[partial],"usage":{"input_tokens":6500,"output_tokens":16384}}
+                history = [{"role":"user","content":"Continue."},
+                           {"type":"function_call","name":"edit_file","call_id":"prior","arguments":"{}"},
+                           {"type":"function_call_output","call_id":"prior","output":"confirmed"}]
+                before = len(h.records)
+                status, error = h.request({"model":MODEL,"input":history,"stream":streaming})
+                assert status == 400 and error["error"]["code"] == "max_output_tokens", error
+                assert "no-release" not in str(error) and "private-payload" not in str(error)
+                assert len(h.records) == before + 1 and h.records[-1]["body"]["max_output_tokens"] == 16384
+                if not kind:
+                    assert "已暂停" in error["error"]["message"] and "跳过已完成" in error["error"]["message"]
+                    h.response_body = long_reply
+                    before = len(h.records)
+                    status, error = h.request({"model":MODEL,"input":history[:1],"max_output_tokens":1024,"stream":streaming})
+                    assert status == 400 and "续写正文" in error["error"]["message"] and len(h.records) == before+1
+                    h.response_body = {"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                                       "output":[partial],"usage":{"input_tokens":6500,"output_tokens":16384}}
+            if not kind:
+                # HTTP 200 has already started. The native terminal must still
+                # be recognizable without exposing a single tool argument.
+                h.text_first = True
+                client = http.client.HTTPConnection(h.endpoint.hostname,h.endpoint.port,timeout=5)
+                try:
+                    before = len(h.records)
+                    client.request("POST","/v1/responses",encode({"model":MODEL,"input":history,"stream":True}),
+                                   {"thread-id":"small"})
+                    response = client.getresponse()
+                    body = response.read()
+                    assert response.status == 200 and b"current progress" in body and b"response.incomplete" in body
+                    assert b"max_output_tokens" in body and b"no-release" not in body and b"private-payload" not in body
+                    assert len(h.records) == before + 1
+                finally:
+                    client.close()
     for chosen in (131072,1048576):
         with harness(guard, root / f"million-window-{chosen}", target=chosen, window=1048576) as h:
             status, body = h.request({"model":MODEL,"input":"Short fixture message."})
             assert status == 200 and any(e.get("effective")==chosen for e in h.events), (status,h.events)
-            assert h.records[-1]["body"]["max_output_tokens"] == 4096
+            assert h.records[-1]["body"]["max_output_tokens"] == 16384
+    with harness(guard, root / "routing-limits") as h:
+        policy = json.loads(h.policy.read_bytes())
+        for token,cap,cost,requested,expected in (("a",20000,9000,30000,9000), ("b",20000,0,24000,20000),
+                                                   ("c",14000,15000,11000,11000), ("d",12000,15000,16000,12000)):
+            spec = dict(base_url=ORIGIN, model=MODEL, api_key=h.api_key, context_window=131072,
+                        max_output_tokens=cap, output_budget_tokens=cost)
+            h.routes.replace({"op":"routes","routes":{token:spec}})
+            policy["agents"]["component"].update(modelRoute=token, modelProfileId="same")
+            h.policy.write_bytes(encode(policy))
+            status, result = h.request({"model":MODEL,"input":"Fixture.","max_output_tokens":requested})
+            assert status == 200, result
+            checked = [e for e in h.events if e["kind"] == "checked"][-1]
+            assert checked["reserve"] == h.records[-1]["body"]["max_output_tokens"] == expected
+            for key in ("max_output_tokens","output_budget_tokens"):
+                try:
+                    h.routes.replace({"op":"routes","routes":{token:{**spec,key:spec[key]+1}}})
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("Rebound an existing turn's output limit")
     with harness(guard, root / "usage-receipt") as h:
         h.response_body.update(status="incomplete", incomplete_details={"reason":"max_output_tokens"},
                                reasoning={"effort":"high"}, usage={"input_tokens":600,"output_tokens":128,
                                "input_tokens_details":{"cached_tokens":512},"output_tokens_details":{"reasoning_tokens":128}})
         status, _ = h.request({"model":MODEL,"input":"private-fixture-prompt","reasoning":{"effort":"none"},
                                "max_output_tokens":128})
-        assert status == 200
+        assert status == 400 and next(e for e in h.events if e["kind"] == "checked")["reserve"] == 128
         rows = (h.root / "provider-usage.jsonl").read_text(encoding="utf-8").splitlines()
         assert len(rows) == 1 and "private-fixture" not in rows[0] and h.api_key not in rows[0]
         row = json.loads(rows[0])

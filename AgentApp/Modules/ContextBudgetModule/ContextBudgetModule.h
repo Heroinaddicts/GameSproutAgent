@@ -6,6 +6,7 @@
 
 class IProjectModule;
 class IModelSettings;
+struct AgentModelProfile;
 class ContextBudgetModule final : public IContextBudgetModule {
     bool Initialize(AgentApp::AgentModuleApi*) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
@@ -29,9 +30,10 @@ class ContextBudgetModule final : public IContextBudgetModule {
         Provider provider = Provider::Remote;
         int window = 0;
         int capacity = 0;
+        bool deepseek = false;
         QJsonObject config;
     };
-    static Route MakeRoute(const QString& baseUrl, int window);
+    static Route MakeRoute(const AgentModelProfile& profile);
     static int InitialCapacity(const Route& route);
     const Route& BoundRoute(const QJsonObject& row) const;
     static int DefaultTarget(AgentContextRole role, const Route& route);

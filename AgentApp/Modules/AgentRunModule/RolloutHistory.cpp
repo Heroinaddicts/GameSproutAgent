@@ -1,4 +1,5 @@
 #include "RolloutHistory.h"
+#include "ModelServiceError.h"
 #include <QFile>
 #include <QDateTime>
 #include <QJsonArray>
@@ -15,7 +16,53 @@ QString contents(const QJsonValue& value,const QString& type) {
     }
     return lines.join('\n');
 }
-struct Call {QString name, action; qint64 ticket=0; QString outcome; QJsonObject target;};
+struct Call {
+    QString name, action;
+    qint64 ticket=0;
+    QString outcome;
+    QJsonObject target;
+    int revision=0;
+};
+
+struct Assignment {
+    QJsonObject order;
+    bool present=false;
+};
+
+// Only the dispatch event for this turn can supply omitted arguments. In
+// particular, neither an inbox lookup nor a previous receipt is a binding.
+void resolveTarget(Call& call,const QJsonObject& args,const Assignment& binding) {
+    if (call.name=="collaboration_inbox") {
+        call.ticket=args["number"].toInteger();
+        return;
+    }
+    if (call.name!="collaboration_request") return;
+    call.action=args["action"].toString();
+    call.target.remove("number");
+    if (call.action=="create") return;
+    const auto number=args["number"];
+    const auto revision=args["revision"];
+    if (binding.present) {
+        const auto& assignment=binding.order;
+        const bool owns=(assignment["kind"]=="execute" && call.action=="deliver") ||
+                        (assignment["kind"]=="review" && (call.action=="sign" || call.action=="return"));
+        if (!owns || (!number.isUndefined() && number!=assignment["number"]) ||
+            (!revision.isUndefined() && revision!=assignment["revision"])) return;
+        call.ticket=assignment["number"].toInteger();
+        call.revision=assignment["revision"].toInt();
+    } else if (number.toInteger()>0 && revision.toInt()>0) {
+        call.ticket=number.toInteger();
+        call.revision=revision.toInt();
+    }
+    if (call.ticket>0) call.target["number"]=call.ticket;
+}
+
+bool delivered(const Call& call,const QJsonObject& receipt,const QString& session,const QJsonObject& assignment) {
+    return call.ticket>0 && call.revision>0 && receipt["number"].toInteger()==call.ticket &&
+           receipt["revision"].toInteger()==qint64(call.revision)+1 && receipt["status"]=="delivered" &&
+           receipt["delivery_version"].toInt()>0 && receipt["responder"]==session &&
+           (!assignment.contains("requester") || receipt["requester"]==assignment["requester"]);
+}
 }
 
 QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,const QString& thread,const QString& path) {
@@ -27,6 +74,8 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,
     QString turn;
     QList<AgentTraceEvent> events;
     QHash<QString,Call> calls;
+    Assignment binding;
+    QString failure;
     while (!file.atEnd()) {
         const auto row=QJsonDocument::fromJson(file.readLine()).object();
         const auto payload=row["payload"].toObject();
@@ -41,15 +90,32 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,
         };
         if (row["type"]=="event_msg" && type=="task_started") {
             turn=payload["turn_id"].toString(); events.clear(); calls.clear();
+            binding={};
+            failure.clear();
             append("state","running","running");
         }
         if (turn.isEmpty()) continue;
+        if (row["type"]=="event_msg" && !payload["turn_id"].toString().isEmpty() && payload["turn_id"]!=turn)
+            continue;
+        if (row["type"]=="event_msg" && type=="error") {
+            // Same non-terminal exceptions as protocol::ErrorEvent::affects_turn_status.
+            const auto info=payload["codex_error_info"];
+            if (info!="ThreadRollbackFailed" && !info.toObject().contains("ActiveTurnNotSteerable")) {
+                failure=payload["message"].toString();
+                if (failure.isEmpty()) failure="failed";
+            }
+        }
         if (row["type"]=="event_msg" && (type=="task_complete" || type=="turn_aborted")) {
-            if (!payload["turn_id"].toString().isEmpty() && payload["turn_id"]!=turn) continue;
-            const QString status=type=="task_complete" ? "completed" : "interrupted";
-            append("state",status,status);
+            const bool aborted=type=="turn_aborted";
+            const auto error=payload["error"].toObject();
+            const QString status=aborted ? "interrupted" :
+                                 (payload["error"].isObject() || !failure.isEmpty()) ? "failed" : "completed";
+            auto detail=error["message"].toString();
+            if (detail.isEmpty() && !aborted) detail=failure;
+            append("state",status,detail.isEmpty() ? status : modelServiceErrorText(detail));
             result.insert(turn,events);
             turn.clear();
+            continue;
         }
         if (row["type"]=="event_msg" && type=="item_completed" && payload["turn_id"]==turn) {
             const auto item=payload["item"].toObject();
@@ -59,13 +125,19 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,
         }
         if (row["type"]!="response_item") continue;
         const auto id=payload["id"].toString(), callId=payload["call_id"].toString();
+        const auto origin=payload["internal_chat_message_metadata_passthrough"].toObject()["turn_id"].toString();
+        if (!origin.isEmpty() && origin!=turn) continue;
         if (type=="function_call_output" && callId.isEmpty() && payload["name"]=="gamesprout_collaboration_event") {
-            const auto origin=payload["internal_chat_message_metadata_passthrough"].toObject()["turn_id"].toString();
             const auto order=QJsonDocument::fromJson(payload["output"].toString().toUtf8()).object();
             const bool ours=(order["kind"]=="execute" && order["responder"]==session) ||
                             (order["kind"]=="review" && order["requester"]==session);
-            if (ours && (origin.isEmpty() || origin==turn) && !events.isEmpty() && !events.first().ticket &&
-                order["number"].toInteger()>0) events.first().ticket=order["number"].toInteger();
+            if (binding.present) continue;
+            // A malformed or foreign dispatch must not turn into an unbound manual call.
+            binding.present=true;
+            if (ours && order["number"].toInteger()>0 && order["revision"].toInt()>0) {
+                binding.order=order;
+                events.first().ticket=order["number"].toInteger();
+            }
         } else if (type=="message" && payload["role"]=="assistant") {
             const auto text=contents(payload["content"],"output_text");
             if (!text.isEmpty()) append(payload["phase"]=="commentary" ? "progress" : "answer",id,text);
@@ -73,13 +145,14 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,
             const auto summary=contents(payload["summary"],"summary_text");
             if (!summary.isEmpty()) append("summary",id,summary);
         } else if (type=="function_call" || type=="custom_tool_call") {
-            auto args=QJsonDocument::fromJson(payload["arguments"].toString().toUtf8()).object();
-            Call call{payload["name"].toString(),{},0};
+            if (callId.isEmpty()) continue;
+            const auto args=QJsonDocument::fromJson(payload["arguments"].toString().toUtf8()).object();
+            Call call;
+            call.name=payload["name"].toString();
+            const QString prefix="mcp__gamesprout_project__";
+            if (call.name.startsWith(prefix)) call.name.remove(0,prefix.size());
             call.target=AgentToolTarget(args);
-            if (call.name=="collaboration_inbox" || call.name=="collaboration_request") {
-                if (call.name=="collaboration_request") call.action=args["action"].toString();
-                if (call.action!="create") call.ticket=args["number"].toInteger();
-            }
+            resolveTarget(call,args,binding);
             calls.insert(callId,call);
             append("tool-start",callId,call.name,call);
         } else if ((type=="function_call_output" || type=="custom_tool_call_output") && calls.contains(callId)) {
@@ -94,12 +167,9 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,
                 call.ticket=receipt["number"].toInteger();
                 outcome="ok";
             }
-            if (outcome!="error" && call.name=="collaboration_request" && call.action=="deliver") {
-                if (receipt["number"].toInteger()==call.ticket && receipt["delivery_version"].toInt()>0 &&
-                    receipt["status"]=="delivered") outcome="delivered";
-
-            }
-            append("tool-result",callId,body,call,outcome);
+            if (outcome!="error" && call.action=="deliver" && delivered(call,receipt,session,binding.order))
+                outcome="delivered";
+            append("tool-result",callId,outcome=="error" ? modelServiceErrorText(body) : body,call,outcome);
         }
     }
     return result;

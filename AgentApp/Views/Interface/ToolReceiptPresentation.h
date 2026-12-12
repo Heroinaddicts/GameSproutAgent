@@ -1,6 +1,8 @@
 #pragma once
 
 #include "IAgentHistory.h"
+#include "ProjectToolPresentation.h"
+#include "SessionErrorText.h"
 #include <QJsonDocument>
 
 namespace ToolReceiptPresentation {
@@ -46,11 +48,24 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
         body.remove(0, line + 1);
     QString verb = start.text;
     if (verb.startsWith("mcp__gamesprout_project__")) verb.remove(0, QStringLiteral("mcp__gamesprout_project__").size());
+    const bool edit = verb == "edit_file", stage = verb == "ticket_stage_text";
     if (verb.startsWith("ticket_")) verb.remove(0, 7);
     const bool read = verb == "read_file", directory = verb == "list_directory";
     const bool find = verb == "find_files", search = verb == "search_text";
     const auto key = read ? "lines" : directory ? "entries" : "matches";
-    const auto document = QJsonDocument::fromJson(body.toUtf8());
+    auto document = QJsonDocument::fromJson(body.toUtf8());
+    // A successful batch may contain individual failures. Answers and evidence are user content.
+    if (verb == "delegate_tasks" && document.isArray()) {
+        auto tasks = document.array();
+        for (qsizetype i = 0; i < tasks.size(); ++i) {
+            auto task = tasks.at(i).toObject();
+            if (task.value("status") != "failed") continue;
+            for (const auto field : {"message", "result"})
+                if (task.value(field).isString()) task[field] = sessionErrorText(task.value(field).toString());
+            tasks.replace(i, task);
+        }
+        document.setArray(tasks);
+    }
     auto obj = document.object();
     const bool known = read || directory || find || search;
     const bool incomplete = known && document.isNull() && body.trimmed().startsWith('{');
@@ -67,14 +82,36 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
         });
     QString heading, sourceRows;
     QStringList rows, notes;
-    if (result.outcome == "error" && obj["message"].isString()) {
-        heading = obj["code"].toString();
-        rows << obj["message"].toString();
-        if (obj["path"].isString()) notes << obj["path"].toString();
-        if (!compact) {
-            for (const auto field : {"code","message","path","ok"}) obj.remove(field);
-            if (!obj.isEmpty()) rows << QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Indented)).trimmed();
+    const bool commandOutput = verb == "commandExecution" || verb == "fileChange" ||
+        (verb == "run_isolated_command" && body.startsWith("exit_code=")) || obj.value("exit_code").isDouble();
+    const bool diagnostic = (edit || stage) ? result.outcome == "error" || obj.value("ok") == false
+                                            : result.outcome == "error" && !commandOutput;
+    if (verb == "delegate_tasks" && document.isNull() && body.trimmed().startsWith('[')) {
+        rows << QStringLiteral("子任务回执不完整，无法读取。");
+    } else if (diagnostic && obj.value("error").isObject()) {
+        rows << sessionErrorText(body);
+    } else if (diagnostic && obj.value("message").isString()) {
+        heading = sessionErrorText(obj.value("code").toString());
+        rows << sessionErrorText(obj.value("message").toString());
+        if (obj.value("path").isString()) notes << sessionErrorText(obj.value("path").toString());
+    } else if ((edit || stage) && !diagnostic) {
+        // A write receipt records the outcome, never the requested text or its arguments.
+        auto target = start.toolTarget;
+        if (!target.contains("path")) target.insert("path", obj.value("path"));
+        heading = ProjectToolPresentation::action(start.text, target);
+        QJsonObject receipt;
+        const auto keep = [&](const char* key) {
+            const auto value = obj.value(key);
+            if (value.isString() || value.isDouble() || value.isBool()) receipt.insert(key, value);
+        };
+        for (const auto key : {"ok", "path"}) keep(key);
+        if (edit) {
+            for (const auto key : {"status", "base_version", "version"}) keep(key);
+        } else {
+            for (const auto key : {"kind", "parts", "bytes", "draft_id"}) keep(key);
         }
+        if (!receipt.isEmpty()) rows << QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Indented)).trimmed();
+        else if (!clipped) notes << QStringLiteral("未保留完整的写入回执。");
     } else if (validRows) {
         if (read && !items.isEmpty()) {
             heading = QStringLiteral("第 %1–%2 行").arg(items.first().toObject()["number"].toInt())
@@ -115,7 +152,9 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
         if (read && !compact && !obj["version"].toString().isEmpty()) notes << QStringLiteral("文件版本 ") + obj["version"].toString();
     } else if (!incomplete) {
         heading = start.text;
-        const auto raw = document.isNull() ? body : QString::fromUtf8(document.toJson(QJsonDocument::Indented)).trimmed();
+        const auto raw = diagnostic && !(verb == "delegate_tasks" && document.isArray())
+            ? sessionErrorText(body)
+            : (document.isNull() ? body : QString::fromUtf8(document.toJson(QJsonDocument::Indented)).trimmed());
         rows << (compact && raw.size() > 480 ? raw.left(480) + QStringLiteral("…") : raw);
     }
     if (clipped) notes << QStringLiteral("记录达到长度上限，仅显示已保留的内容。");

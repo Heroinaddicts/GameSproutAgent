@@ -14,6 +14,8 @@ struct AgentModelProfile {
     int contextWindow = 0;
     QString apiKeyEnv; // Legacy name to strip from child-process environments.
     bool legacyKeyPending = false;
+    int maxOutputTokens = 0; // Model capacity per response, 0 for automatic.
+    int outputBudgetTokens = 0; // User limit per response in tokens, 0 for automatic.
     int EffectiveContextWindow() const {
         if (contextWindow != 0) return contextWindow;
         const QUrl url(baseUrl);

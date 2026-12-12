@@ -60,16 +60,20 @@ def example():
     emit("event_msg", type="task_started", turn_id=turn)
     emit("response_item", type="function_call_output", name="gamesprout_collaboration_event",
          internal_chat_message_metadata_passthrough={"turn_id": turn},
-         output=json.dumps(dict(number=args.ticket, kind="execute", responder=sid, revision=2)))
+         output=json.dumps(dict(number=args.ticket, kind="execute", requester=main, responder=sid, revision=2)))
     for number, name, action, failed in [(1,"collaboration_inbox","",False),(2,"collaboration_request","deliver",True),
                                          (3,"collaboration_request","deliver",False)]:
         cid = str(number)
         target = args.ticket + 1 if name == "collaboration_inbox" else args.ticket
-        emit("response_item", type="function_call", call_id=cid, name=name,
-             arguments=json.dumps(dict(number=target, action=action)))
+        # The rejected delivery specifies its target. The retry relies on the turn's assignment.
+        fields = dict(number=target) if not action else dict(action=action)
+        if failed:
+            fields.update(number=target, revision=2)
+        emit("response_item", type="function_call", call_id=cid, name=name, arguments=json.dumps(fields))
         emit("event_msg", type="item_completed", turn_id=turn, item=dict(type="McpToolCall", id=cid,
              status="failed" if failed else "completed",result=dict(isError=failed)))
-        output = "invalid field" if failed else json.dumps(dict(number=target, status="delivered", delivery_version=1))
+        output = "invalid field" if failed else json.dumps(dict(number=target, status="delivered", delivery_version=1,
+                                                                requester=main, responder=sid, revision=3))
         emit("response_item", type="function_call_output", call_id=cid, output=output)
     for cid, name, path in [("read", "ticket_read_file", "src/one.go"), ("list", "ticket_list_directory", "tests/Bin")]:
         emit("response_item", type="function_call", call_id=cid, name=name, arguments=json.dumps({"path":path}))
@@ -135,3 +139,11 @@ for attempt in range(2):
     print((result.stdout+result.stderr).decode("utf-8",errors="replace"),flush=True)
     if result.returncode or b"Verified native replay" not in result.stdout:
         raise SystemExit(1)
+    if not args.source and not args.payment:
+        history = read(profile/"agent-history"/(key+".json"))
+        ledger = read(profile/"collaborations"/f"{args.ticket}.json")
+        delivered, = [e for e in ledger["events"] if e["action"] == "deliver"]
+        assert history["session"] == delivered["actor"]
+        assert [(e["item"], e["ticket"], e["outcome"]) for e in history["events"] if e["action"] == "deliver"] == [
+            ("2", ledger["number"], ""), ("2", ledger["number"], "error"),
+            ("3", ledger["number"], ""), ("3", ledger["number"], "delivered")]

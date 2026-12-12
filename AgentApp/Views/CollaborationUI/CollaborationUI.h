@@ -11,8 +11,9 @@ class IAgentTaskModule;
 class QDockWidget;
 class DispatchRecordCard;
 
-class CollaborationUI final : public ICollaborationUI, public IDispatchRecordUI {
+class CollaborationUI final : public ICollaborationUI, public IDispatchRecordUI, public ICollaborationPlayback {
 public:
+    void SetReplayActive(bool active) override;
     void Inspect(const QString& sessionId, qint64 number) override;
     void OpenRecord(const QString& session, qint64 number, const QString& turn) override;
     void Show() override;
@@ -45,6 +46,7 @@ private:
     QWidget* panel_ = nullptr;
     QDockWidget* dock_ = nullptr;
     DispatchRecordCard* card_ = nullptr;
+    bool replayActive_ = false;
     QString projectId_, actorId_, editing_, operationId_, loadedSnapshot_, pressedActor_;
     qint64 editingNumber_ = 0, displayedNumber_ = 0, pressedNumber_ = 0;
     int editingRevision_ = 0, pressedRevision_ = 0;

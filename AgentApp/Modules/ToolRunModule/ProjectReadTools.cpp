@@ -1,4 +1,5 @@
 #include "ProjectReadTools.h"
+#include "ProjectEditTools.h"
 #include "ToolArguments.h"
 #include "../Shared/ProjectFileAccess.h"
 #include "../Shared/TicketPaths.h"
@@ -118,7 +119,8 @@ Result read(const QString& root, const QString& path, const QJsonObject& args, c
     if (cancel.load()) return stopped();
     if (more) output += QStringLiteral("结果已截断。下一页 start_line=%1。").arg(start + hits);
     if (output.isEmpty()) output = QStringLiteral("所选行范围没有内容。");
-    return {true, output, {{"path",relative},{"version",version},{"lines",lines},{"next_line",more ? start+hits : 0}}};
+    return {true, "version=" + version + '\n' + output,
+            {{"path",relative},{"version",version},{"lines",lines},{"next_line",more ? start+hits : 0}}};
 }
 
 constexpr auto Entries = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
@@ -224,25 +226,44 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
 }
 }
 
-QJsonArray Definitions() {
+QJsonArray Definitions(bool includeEdits) {
     const auto root = text("An exact root of the calling session, from agent_runtime_context.relative_directories. "
                            "Defaults to its first entry. For a peer-owned directory, dispatch work to its session with collaboration_request.");
     const auto path = text("Path relative to the selected root. Use . for that directory.");
-    return {
+    QJsonArray definitions{
         tool("list_directory", "List one directory of the current project. Use returned relative paths for further calls.",
              {{"root", root}, {"path", path}, {"offset", integer(0, MaxOffset)}, {"limit", DirectoryPage.schema()}}, {}),
         tool("search_text", "Find a literal, case-insensitive string in project text files. Returns path:line matches. "
              "Recursive search skips .git, node_modules, __pycache__, links and files over 8 MiB; narrow path to search more.",
              {{"root", root}, {"query", text("Literal single-line search text.")}, {"path", path}, {"limit", SearchPage.schema()}}, {"query"}),
-        tool("read_file", "Read one bounded page of numbered lines from a UTF text file (up to 8 MiB). "
+        tool("read_file", "Read one bounded page of numbered lines and the SHA-256 version of a UTF text file (up to 8 MiB). "
              "Continue at the returned next_line when positive; zero means end of file.",
              {{"root", root}, {"path", path}, {"start_line", integer(1, MaxFileBytes)}, {"line_count", ReadPage.schema()}}, {"path"})
     };
+    if (includeEdits) {
+        const auto target = text("File path relative to the selected root. Use / separators. Links and sensitive paths are excluded.");
+        definitions.append(tool("create_file", "Create a missing UTF-8 text file. Never overwrites an existing file. "
+            "The entire JSON request including metadata must fit in 65536 bytes. For large files start small, then use versioned edits.",
+            {{"root", root}, {"path", target}, {"content", text("Complete file content.")}}, {"path", "content"}));
+        definitions.append(tool("edit_file", "Atomically replace one unique exact substring in an existing UTF-8 file. "
+            "If its version changed, read the file again before editing. Keep the whole JSON request within 65536 bytes. "
+            "For sequential edits use the version returned by the previous successful edit.",
+            {{"root", root}, {"path", target}, {"expected_version", text("SHA-256 from read_file's version line.")},
+             {"old_text", text("Unique text without line number prefixes. Empty only for an empty file.")},
+             {"new_text", text("Replacement text. Empty deletes the matched text.")}},
+            {"path", "expected_version", "old_text", "new_text"}));
+    }
+    return definitions;
 }
 
 Result Execute(const QString& workingDirectory, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
-    if (cancel.load()) return stopped();
-    static const auto specs = Definitions();
+    const bool edit = IsEditTool(name);
+    const auto reject = [&](const QString& message, const QString& code = "INVALID_ARGUMENT") {
+        return edit ? ProjectEditTools::error(code, message, args["path"].toString()) : fail(message);
+    };
+    if (cancel.load()) return reject(QStringLiteral("工具调用已取消。"), "CANCELLED");
+    if (edit && ticketPathsOnly) return reject(QStringLiteral("工单必须使用专属写入工具。"), "OUT_OF_SCOPE");
+    static const auto specs = Definitions(true);
     QJsonObject schema;
     for (const auto& spec : specs) {
         const auto def = spec.toObject();
@@ -253,16 +274,17 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
     }
     if (schema.isEmpty()) return fail(QStringLiteral("未注册的项目工具。"));
     const auto invalid = ToolArguments::Check(name,schema,args);
-    if (!invalid.isEmpty()) return fail(invalid);
+    if (!invalid.isEmpty()) return reject(invalid);
     // The worker receives one trusted physical root. A textual selector must already have been resolved by the host.
-    if (args.contains("root")) return fail(QStringLiteral("工作目录选择尚未解析。"));
+    if (args.contains("root")) return reject(QStringLiteral("工作目录选择尚未解析。"));
     if (workingDirectory.isEmpty() || !QDir::isAbsolutePath(workingDirectory) || !QFileInfo(workingDirectory).isDir())
-        return fail(QStringLiteral("会话未绑定有效的工作目录。"));
+        return reject(QStringLiteral("会话未绑定有效的工作目录。"), "INVALID_WORKSPACE");
     // The product validated this binding before starting the turn. Check again when opening the directory.
     const auto boundRoot = QDir::cleanPath(QDir::fromNativeSeparators(workingDirectory));
     Directory root(boundRoot);
     if (root.resolved.isEmpty() || isLink(QFileInfo(boundRoot)) || root.resolved != boundRoot)
-        return fail(QStringLiteral("会话工作目录无法访问或已改为其他目标，请检查目录配置。"));
+        return reject(QStringLiteral("会话工作目录无法访问或已改为其他目标，请检查目录配置。"), "INVALID_WORKSPACE");
+    if (edit) return ProjectEditTools::execute(root.resolved, name, args, cancel, MaxFileBytes);
     const auto pathArg = args.value("path");
     if ((!pathArg.isUndefined() && !pathArg.isString()) || (name == "read_file" && pathArg.isUndefined()))
         return fail(QStringLiteral("path 必须是会话工作目录的相对路径。"));

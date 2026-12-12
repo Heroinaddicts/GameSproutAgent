@@ -7,6 +7,7 @@
 #include "ISessionModule.h"
 #include "SessionDirectoryPresentation.h"
 
+#include <QAction>
 #include <QDockWidget>
 #include <QSignalBlocker>
 #include <QUuid>
@@ -218,6 +219,7 @@ void CollaborationUI::OpenRecord(const QString& session,qint64 number,const QStr
 }
 
 void CollaborationUI::OpenRecordCard(const QString& session,qint64 number,const QString& turn,bool showHistory) {
+    if (replayActive_) return;
     if (session.isEmpty() || session!=actorId_ || projects_->ActiveProjectId()!=projectId_ ||
         sessions_->ActiveSessionId(projectId_)!=session) return;
     const auto orders=collaboration_->Requests(projectId_,session);
@@ -247,6 +249,7 @@ void CollaborationUI::RefreshCard() {
 }
 
 void CollaborationUI::Inspect(const QString& sessionId, qint64 number) {
+    if (replayActive_) return;
     Refresh();
     if (actorId_.isEmpty() || sessionId != actorId_) return;
     const int index = ui_.collaborationRequests->findData(number);
@@ -261,6 +264,7 @@ void CollaborationUI::MarkRead() {
     if (r) MarkRead(*r);
 }
 void CollaborationUI::MarkRead(const CollaborationRequest& request) {
+    if (replayActive_) return;
     const auto number = request.number;
     const auto events = request.history; // Acknowledge may synchronously rebuild the view.
     for (const auto& e : events) if (e.actorId != actorId_ && !e.received) {
@@ -270,6 +274,7 @@ void CollaborationUI::MarkRead(const CollaborationRequest& request) {
 }
 
 void CollaborationUI::StartAction(const QString& action) {
+    if (replayActive_) return;
     const auto* r = Current();
     if (actorId_.isEmpty() || (action != "create" && !r)) return;
     editing_ = action;
@@ -310,7 +315,7 @@ void CollaborationUI::CancelEdit() {
 }
 
 void CollaborationUI::Submit() {
-    if (editing_.isEmpty()) return;
+    if (replayActive_ || editing_.isEmpty()) return;
     if (projectId_ != projects_->ActiveProjectId() || actorId_ != sessions_->ActiveSessionId(projectId_)) { Refresh(); return; }
     CollaborationRequest result;
     QString error;
@@ -331,7 +336,20 @@ void CollaborationUI::SetError(const QString& error) {
     ui_.collaborationError->setVisible(!error.isEmpty());
 }
 
+void CollaborationUI::SetReplayActive(bool active) {
+    if (!dock_ || replayActive_ == active) return;
+    replayActive_ = active;
+    dock_->toggleViewAction()->setEnabled(!active);
+    panel_->setEnabled(!active);
+    if (active) {
+        pressedActor_.clear();
+        Hide();
+        if (card_) card_->reject();
+    }
+}
+
 void CollaborationUI::Show() {
+    if (replayActive_) return;
     if (dock_) { dock_->show(); dock_->raise(); }
     MarkRead();
 }

@@ -2,6 +2,9 @@
 #include "IAgentHistory.h"
 #include "IWorkbenchNavigation.h"
 #include "SessionTreeDriver.h"
+#include "ToolReceiptPresentation.h"
+#include "TracePresentation.h"
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QDateTime>
@@ -18,6 +21,87 @@
 
 namespace {
 void check(bool ok,const char* msg) { if (!ok) throw std::runtime_error(msg); }
+
+void checkWritePresentation() {
+    for (const bool stage : {false, true}) {
+        ProjectToolCall call;
+        call.name = stage ? "ticket_stage_text" : "edit_file";
+        call.arguments = stage
+            ? QJsonObject{{"path","src/a.cpp"}, {"text","PRIVATE_CHUNK"}, {"kind","more"}, {"previous_id","PRIVATE_PREVIOUS"}}
+            : QJsonObject{{"root","Engine"}, {"path","src/a.cpp"}, {"expected_version","PRIVATE_EXPECTED"},
+                          {"old_text","PRIVATE_OLD"}, {"new_text","PRIVATE_NEW"}};
+        const auto label = stage ? QStringLiteral("暂存草稿 · src/a.cpp") : QStringLiteral("修改文件 · Engine/src/a.cpp");
+        check(ProjectToolPresentation::action(call) == label, "Live write action lost its target");
+        AgentTraceEvent start, result;
+        start.text = "mcp__gamesprout_project__" + call.name;
+        start.toolTarget = AgentToolTarget(call.arguments);
+        check(TracePresentation::toolAction(start) == label &&
+              !QJsonDocument(start.toolTarget).toJson().contains("PRIVATE_"), "Write target exposed input text");
+        auto body = stage ? QJsonObject{{"kind","more"}, {"parts",2}, {"bytes",50}, {"draft_id","saved-id"}}
+                          : QJsonObject{{"status","modified"}, {"base_version","before"}, {"version","after"}};
+        body["ok"] = true;
+        body["path"] = "src/a.cpp";
+        body["args"] = call.arguments;
+        body[stage ? "text" : "new_text"] = "PRIVATE_ECHO";
+        result.outcome = "ok";
+        result.text = start.text + QStringLiteral(" ✓\n") + QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact));
+        for (const bool compact : {false, true}) {
+            const auto html = ToolReceiptPresentation::render(start,result,compact);
+            check(html.contains(label) && html.contains(stage ? "parts" : "modified") && !html.contains("PRIVATE_"),
+                  "Write evidence lost its outcome or leaked input text");
+        }
+        result.text = QStringLiteral(R"({"text":"PRIVATE_TRUNCATED)");
+        result.toolTarget["receiptTruncated"] = true;
+        check(!ToolReceiptPresentation::render(start,result).contains("PRIVATE_"), "Truncated write receipt exposed raw data");
+        result.outcome = "error";
+        result.text = QStringLiteral(R"({"ok":false,"message":"Conflict, url: https://service.invalid/?key=PRIVATE_QUERY","args":"PRIVATE_ARGS"})");
+        const auto failure = ToolReceiptPresentation::render(start,result);
+        check(failure.contains("Conflict") && !failure.contains("PRIVATE_"), "Write failure exposed request parameters");
+    }
+}
+
+void checkErrorPresentation() {
+    const auto native = QStringLiteral("Incomplete response returned, reason: max_output_tokens");
+    check(sessionErrorText(native).contains(QStringLiteral("单次回复")) &&
+          sessionErrorText("stream disconnected before completion: " + native).contains(QStringLiteral("工具回执")) &&
+          sessionErrorText("invalid max_output_tokens") == "invalid max_output_tokens",
+          "Native output cutoff should be actionable without reclassifying parameter errors");
+    const QString url = "https://service.invalid/responses?key=PRIVATE_QUERY";
+    const QString userText = "https://docs.invalid/guide?example=KEEP_QUERY";
+    const QString busy = "HTTP 503 Service Unavailable: busy, url: " + url + ", request id: PRIVATE_REQUEST";
+    const QString limit = QStringLiteral(R"({"error":{"code":"budget_guard","message":"超出预算 %1"}})").arg(url);
+    const QString output = QStringLiteral(R"(unexpected status 400 Bad Request: {"error":{"code":"max_output_tokens","message":"输出超限"}}, url: %1)").arg(url);
+    const auto safe = [](const QString& text) {
+        return !text.contains("PRIVATE_") && !text.contains("service.invalid");
+    };
+    const auto result = failedRunText(QStringLiteral("子 Agent 回复\n%1\n\n执行说明\n%2\n\n本机执行证据\n%1")
+                                      .arg(userText, busy));
+    check(safe(result) && result.contains("503") && result.count(userText) == 2,
+          "Failed child run exposed diagnostics or changed answer/evidence");
+    AgentTraceEvent start, receipt;
+    start.text = "delegate_tasks";
+    receipt.outcome = "ok";
+    receipt.text = QString::fromUtf8(QJsonDocument(QJsonArray{
+        QJsonObject{{"status","failed"}, {"message",limit}, {"agent_answer",userText}},
+        QJsonObject{{"status","completed"}, {"message",userText}}}).toJson());
+    for (bool compact : {false, true}) {
+        const auto text = QTextDocumentFragment::fromHtml(ToolReceiptPresentation::render(start, receipt, compact)).toPlainText();
+        check(safe(text) && text.contains(QStringLiteral("超出预算")) && text.count(userText) == 2,
+              "Child receipt lost normal content or exposed model error URL");
+    }
+    start.text = "ticket_read_file";
+    receipt.outcome = "error";
+    for (const auto& error : {busy, limit, output, "unexpected status 402 Payment Required: Insufficient Balance, url: " + url}) {
+        receipt.text = start.text + QStringLiteral(" ×\n") + error;
+        const auto summary = TracePresentation::failureReason(receipt.text);
+        const auto expanded = QTextDocumentFragment::fromHtml(ToolReceiptPresentation::render(start,receipt)).toPlainText();
+        check(safe(summary) && safe(expanded) && !summary.isEmpty() && expanded.contains(summary),
+              "Collapsed and expanded failures disagree or expose request details");
+    }
+    start.text = "commandExecution";
+    receipt.text = "exit_code=1\n" + userText;
+    check(ToolReceiptPresentation::render(start,receipt).contains(userText), "Command output was treated as an error diagnostic");
+}
 
 class StoredTraceView final : public AgentApp::IAgentView {
     QMainWindow* window_=nullptr;
@@ -44,6 +128,8 @@ class StoredTraceView final : public AgentApp::IAgentView {
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
         done_=true;
+        checkWritePresentation();
+        checkErrorPresentation();
         AgentTraceRef ref{qEnvironmentVariable("REPLAY_SESSION"),qEnvironmentVariable("REPLAY_THREAD"),qEnvironmentVariable("REPLAY_TURN"),{}};
         const auto pid=qEnvironmentVariable("REPLAY_PROJECT");
         const auto home=qEnvironmentVariable("REPLAY_EVIDENCE");
@@ -70,11 +156,25 @@ class StoredTraceView final : public AgentApp::IAgentView {
         auto* picker=widget<QComboBox>("workbenchTurn");
         auto* slider=widget<QSlider>("traceReplay");
         auto* orders=widget<QDockWidget>("CollaborationUI");
-        check(picker->currentData()==ref.parentTurnId && !orders->isVisible(),"initial selection mixed");
+        auto* toggle = orders->toggleViewAction();
+        toggle->trigger();
+        check(picker->currentData()==ref.parentTurnId && orders->isHidden() && !toggle->isEnabled()
+              && !widget<QPushButton>("newCollaboration")->isEnabled() && !widget<QPushButton>("withdrawRequest")->isEnabled(),
+              "Historical replay exposed live collaboration controls");
         auto end=browser->toPlainText();
         if (payment) {
             const auto cause=QStringLiteral("余额不足（HTTP 402）");
             const auto detail=details->toPlainText();
+            auto* row=SessionTreeDriver::row(widget<QTreeWidget>("sessionTree"),ref.sessionId);
+            const auto tooltip=row->child(0)->toolTip(0);
+            check(tooltip.contains(cause) && !tooltip.contains("private-route"), "Replay tree tooltip lost the failure or exposed its URL");
+            for (auto* view : {browser, details}) {
+                QTextCursor cursor(view->document());
+                cursor.select(QTextCursor::Document);
+                const auto copied = cursor.selection();
+                check(copied.toPlainText().contains(cause) && !copied.toHtml().contains("private-route"),
+                      "Copying replay content exposed request metadata");
+            }
             check(end.contains(cause) && detail.contains(cause) && !end.contains("private-route") && !detail.contains("private-route"),
                   "Payment failure missing from terminal event or inspector, or internal route visible");
             slider->setValue(slider->maximum()-1);
@@ -162,10 +262,10 @@ class StoredTraceView final : public AgentApp::IAgentView {
         QCoreApplication::sendPostedEvents(nullptr,QEvent::LayoutRequest);
         check(window_->grab().save(home+"/replay.png"),"capture failed");
         browser->anchorClicked(QUrl("ticket:"+QString::number(number)));
-        check(orders->isVisibleTo(window_) && widget<QWidget>("showOrderHistory")->isVisibleTo(window_) &&
+        check(toggle->isEnabled() && orders->isVisibleTo(window_) && widget<QWidget>("showOrderHistory")->isVisibleTo(window_) &&
               widget<QComboBox>("collaborationRequests")->currentData().toLongLong()==number,"ticket opens wrong dock");
         nav_->SelectRound(ref);
-        check(!orders->isVisible(),"ticket actions leaked into read-only Agent page");
+        check(!toggle->isEnabled() && orders->isHidden(),"ticket actions leaked into read-only Agent page");
         std::printf("Verified native replay %d events, %d calls, %d receipts, span %lld ms\n",
                     int(events.size()),calls,outputs,events.last().observedMs-events.first().observedMs);
         window_->close();

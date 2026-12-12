@@ -741,3 +741,132 @@ Windows ARM64 Debug 的 27 项离线回归全部通过。平时用 Visual Studio
 13. CheckTicketNamespace.py 验证稳定工作区复用缓存时清单一致，修改后摘要变化。ExecutionProtocolServer.py 区分复制时间变化引发的重新编译和缓存命中，分别校验调用来源与产物，补测构建后新增附件必须重新构建。
 14. 为自动派单和桌面协作的测试项目分别初始化独立 Git 仓库，避免测试工程继承外层构建目录的忽略规则。修正实编用例对真实工作区修改结果的断言。
 15. 两项 P0 合并验收使用 Windows ARM64 Debug、Qt 离屏和 WSL 隔离构建。CTest 共 61 项，全部通过，未跳过。模型响应及签收决策由测试程序模拟，没有调用收费模型或启动本地模型服务。
+
+## 2026-12-13 · 修复全量扫描的 15 项 P1 问题
+
+本次以 `8d4e906` 为基线，沿用全量扫描编号。以下分别记录触发条件、处理办法和验证结果。每节的回归用例使用 CTest 注册名，便于按问题复查。
+
+### P1-03　统一普通会话与工单的单次输出限制
+
+1. 相同的 1M 窗口下，普通会话会在 4096 个输出 token 处中断，执行和验收工单却可使用 16384。模型服务设置新增 `maxOutputTokens` 和 `outputBudgetTokens`，分别表示单次输出能力和用户愿意分配的输出额度。两项均以 token 计，0 表示自动，负值拒绝保存。模型配置、会话路由和预算中继传递同一份设置。
+2. `budget_guard.py` 取模型输出能力、单次预算、调用方请求上限与有效窗口四分之一中的最小值。DeepSeek 窗口至少为 64K 时，三类请求默认使用 16384。预算限制单次生成量，不包含输入成本，也不代表整单费用上限。
+3. 普通文本保持流式显示，出现工具调用时暂存参数直到取得终态。JSON 和 SSE 均识别 `max_output_tokens` 并丢弃残缺调用。正文已开始发送时使用原生中断事件，清空工具输出。普通会话暂停，提示续写正文或核对已完成操作。工单按原修订核对回执，最多自动接续一次，已交付或已签收的动作不重放。
+4. 模型设置和中继用例验证配置保存、路由切换与较小请求上限。模拟 5200 个输出 token 时三类请求均完成。截断用例检查参数不会外发、先前的编辑不会被自动重发，普通的参数错误不会触发接续。
+
+关联测试　`Agent.Desktop.ModelSettings`、`Agent.Context.DeepSeekFineCount.core`、`Agent.Context.DeepSeekFineCount.boundaries`、`Agent.Context.ModelSettingsRelay`、`Agent.Collaboration.OutputLimitRecovery`。
+
+### P1-04　普通会话按职责和审批状态提供结构化编辑
+
+1. 原生补丁工具随模型清单变化，新增文件也可能覆盖同名文件。普通可写会话增加 `create_file` 与 `edit_file`。创建时拒绝覆盖，修改时核对 `read_file` 返回的整文件 SHA-256，要求原文唯一匹配，保留 UTF-8 BOM 和原有换行格式，发布前再次核对文件内容。
+2. 协议层逐次校验会话、线程、回合、审批设置和有效职责目录。文件工具拒绝越界路径、链接及多重硬链接。协调主会话仅获得协作工具，临时子 Agent 和自动工单不能调用普通编辑。工单执行仍使用绑定本单的专用工具。
+3. 移除内置 `qwen.json` 的原生补丁声明。职责会话允许原生客户端预先缓存两套工具，预算中继按当前回合过滤工具和历史声明，按最终可用菜单生成编辑提示。恢复工单后，同一线程回到普通会话可以再次使用普通编辑。
+4. 用 `ProjectReadToolsTests.cpp` 和 `CheckSessionModelRouting.py` 覆盖多根目录、重复创建、并发修改、版本过期、权限撤销、恢复前拒写及角色切换。协议用例分别检查本地和外部模型配置。
+
+关联测试　`Agent.Tools.ProjectRead`、`Agent.Desktop.SessionModelRouting`、`Agent.Context.BudgetRelay`、`Agent.Execution.ProjectProtocol`、`Agent.Execution.ProjectProtocol.strata`、`Agent.Execution.ProjectProtocol.remote`、`Agent.Execution.ProjectProtocol.stored-remote`、`Agent.Collaboration.DispatchToolScope`。
+
+### P1-05　目录修复后允许接续尚未提交的原单
+
+1. 首次接单时职责目录缺失，原先会把尚未提交给原生客户端的任务与提交结果不明的任务混在一起。调度器在打开目录前保存 `awaitingAdmission`，显式取消排队时清除该标记。
+2. 用户明确接续时重新核对项目、派发方、执行方、修订、目录和权限。对已提交但缺回执的回合仍先查原生结果，避免重复派发。
+3. `CheckQueuedDispatchRecovery.py --first-open` 先构造目录缺失，再修复目录并重启。检查原单只启动一次，其他暂停工单保持原状。
+
+关联测试　`Agent.Collaboration.FirstOpenRecovery`、`Agent.Collaboration.QueuedDispatchRecovery`。
+
+### P1-06　服务失败后只重试原版本的验收
+
+1. 交付成功后遇到 503 等服务错误时，允许显式接续验收。`MatchesRequest` 校验双方项目、工单号、修订、派发方和交付版本，调度器再核对原生回合是否已经失败。原生结果未知、用户手停、交付已变化或原回合已完成时禁止重复验收。
+2. 区分余额不足、服务错误和超时后的终态不明。父单等待依赖期间不再占住其子单的验收机会。已经签收的版本不会再触发执行方返工。
+3. `CheckOutputLimitRecovery.py --review-recovery` 覆盖七种恢复情形，另用付款失败用例核对 402。逐次检查执行方启动数、签收次数和依赖唤醒次数，回放旧记录不得重复签收。
+
+关联测试　`Agent.Collaboration.ReviewRecovery`、`Agent.Collaboration.PaymentRecovery`、`Agent.Collaboration.OutputLimitRecovery`。
+
+### P1-07　摘要请求保留当前工单的直接证据
+
+1. 摘要指令也可能使用用户角色，按最后一条用户消息截取内容会丢掉前面的文件证据。`ticket_boundary` 优先识别当前派单事件，对压缩请求核验线程和回合来源。
+2. 原生摘要替换派单事件后，仅保留本轮连续的摘要和后续工具记录。保留系统与开发者指令的原有优先级。明确来自其他线程或回合的记录不得拼入本单。
+3. `TicketWorkStateTests.py` 对照实际转发给模拟服务的请求，覆盖两张工单、重复压缩、切换模型、有工具回执与无工具回执的输入。
+
+关联测试　`Agent.Context.TicketWorkState`、`Agent.Context.RecoveredRead`。
+
+### P1-08　写入失败后保留上次成功版本
+
+1. 将准备写入的 `pending` 与已经落盘的 `committed` 分开。持有项目写锁时先记录写入意图，文件发布成功后才更新已提交哈希。后续提交失败时保留首次成功内容和基线。
+2. 进程中断遗留的意图在下次访问时按路径权限和实际文件哈希核对。只有候选版本确实落盘才更新账本，真正的外部修改仍报告冲突。
+3. `CheckTicketIntegrity.py` 在 Windows 持有文件句柄，制造首次写入成功、第二次替换失败的现场。检查即时查询与重启查询一致，再外部修改文件，验证仍能识别冲突。
+
+关联测试　`Agent.Tools.LockedFileRecovery`、`Agent.Tools.WriteRecovery`。
+
+### P1-09　统一交付回执与历史中的工单归属
+
+1. 把工单目标核验和业务参数校验分开。按本轮绑定解析显式编号或缺省编号，核实身份、动作和修订。目标合法但交付字段或附件错误时保留工单号并记录失败，错号、过期修订或错误动作不得继承当前绑定。
+2. 正式交付回执还需匹配执行方、编号、递增修订、已交付状态及交付版本。实时记录和重启回放采用一致判据。读取收件箱可选编号改用只读访问，避免给空请求插入 `null`。
+3. 使用 `CheckTicketIntegrity.py` 和历史恢复用例，逐项对比显式编号、绑定编号、无效目标、先失败后交付及重启后的时间线和工单账。补修空参数查询后复测会话路由与五组执行协议。
+
+关联测试　`Agent.Collaboration.TicketHistory`、`Agent.Execution.HistoryRecovery`、`Agent.Desktop.StoredReplay`。
+
+### P1-10　取消和异常退出时核对实际写入结果
+
+1. 写入前最后一次检查取消标志。提交前停止时保留未写入草稿，已发布成功后收到停止或关闭通知时保留成功回执。普通编辑和工单写入采用相同的成功判据。
+2. 工作线程写入成功后，在原工具记录中原子保存调用身份、参数、工作区及成功结果的绑定摘要。重启核对该凭据、当前目录、工单身份和磁盘 SHA-256。凭据缺失、错配或文件已经变化时标记 `WRITE_OUTCOME_UNKNOWN`，不把它作为失败草稿自动重放。
+3. 中继撤销相关旧读结果和旧草稿的有效性，提示先确认当前文件。此前导入批次的读取不能解除待确认状态。`TicketWriteTests.cpp` 在提交前后设置同步屏障，并模拟工作线程完成后主线程未收尾就退出，覆盖新建、修改、错配凭据、外部改动及工作区变化。
+
+关联测试　`Agent.Tools.WriteRecovery`、`Agent.Context.TicketWorkState`。
+
+### P1-11　断线后按原生终态修正执行历史
+
+1. 连接中断只能说明最后一次通知可能丢失。适配器先把结果记为未知，重连查询、恢复快照和本地原生记录再提供权威终态。已有历史的回合也允许补写终态。
+2. `AgentHistoryStore` 按会话、线程、回合和关联工单合并事件。已完成回合保留原有时间与工具记录，多次恢复不重复追加。`AgentHistoryRecoveryTests.cpp` 模拟缺失末次通知，检查成功、失败、中断及再次打开后的状态和失败详情。
+
+关联测试　`Agent.Execution.HistoryRecovery`、`Agent.Execution.MissingRolloutRecovery`、`Agent.Desktop.StoredReplay`。
+
+### P1-12　历史回放禁止操作实时协作
+
+1. 会话页切换到只读 Agent 回放时，同步关闭协作面板入口，阻止从菜单重新打开，并拦截已打开窗口的发起和撤回操作。切回正常会话后按当前会话恢复权限。
+2. `CollaborationViewTest.cpp` 对同一张待处理工单实际触发菜单和按钮，核对回放期间状态和修订不变，返回会话后恢复正常操作。
+
+关联测试　`Agent.Desktop.Collaboration`、`Agent.Desktop.StoredReplay`。
+
+### P1-13　统一错误展示与工具回执脱敏
+
+1. 复用 `ModelServiceError.h` 处理 HTTP 402、503 和单次输出超限。剥离错误中的服务地址、查询参数与传输诊断，对疑似包含认证头或原始响应的异常文本使用安全提示。正常答复、用户正文与主动提供的链接保留原文。
+2. 项目树、会话气泡、Agent 详情、子任务回执和历史展示使用同一过滤逻辑。普通编辑和分段暂存显示操作、目标路径与执行结果，隐藏输入正文。截断的回执不再直接展示残缺 JSON。
+3. `StoredTraceView.cpp` 和 `CheckStoredReplay.py` 使用虚构敏感参数检查错误展示、展开、复制选区和重启回放，并核对正常正文中的链接没有被误删。
+
+关联测试　`Agent.Desktop.PaymentFailureReplay`、`Agent.Desktop.StoredReplay`、`Agent.Tasks.Receipt`、`Agent.Desktop.Collaboration`。
+
+### P1-14　让原生客户端识别输入超限并缩减历史
+
+1. 中继完成输入计量后，若请求仍超出有效窗口，返回 HTTP 400 与 `context_length_exceeded`，让原生客户端进入已有的压缩流程。输入超限和输出截断分别处理。
+2. `CheckNativeContextOverflow.py` 将实际绑定的 Codex CLI 接到环回模拟上游。从 128K 切到 8K 时，逐步缩短历史，保留摘要与当前问题。持续超限和单条不可缩减输入均检查有限次终止，且不向推理端转发无效请求。
+
+关联测试　`Agent.Context.NativeOverflow`、`Agent.Context.BudgetRelay`。
+
+### P1-15　本地分词进程停顿时释放执行位置
+
+1. 为 Strata 计数进程设置 40 秒超时，等待写入和读取期间检查客户端是否断开。遇到阻塞、超时或断开时停止本次工作进程并回收管道和工作线程，后续计数能够重新启动。
+2. `BudgetRelayTests.py` 使用不读标准输入、读取后不应答的测试进程，缩短测试等待时长并检查超时与断开两条路径。随后换成能应答的进程，确认后续请求正常完成。
+
+关联测试　`Agent.Context.BudgetRelay`、`Agent.Context.LocalAdmission`。
+
+### P1-16　按传输字节限制分段保存大文件草稿
+
+1. 项目工具按完整 UTF-8 JSON 正文检查 65536 字节的调用上限，元数据和转义均计入。在 128 KiB 的 HTTP 接收范围内，对超过调用上限的工单写入返回分段指引，不执行写入。更大的请求由 HTTP 层拒绝。普通文件工具也明确说明单次请求限制。
+2. 新增 `ticket_stage_text`，每段 1 到 32768 个 UTF-8 字节，最多 2048 段、共 8 MiB。通过 `previous_id` 串联持久化回执，核对会话、工作区、工单号、修订和路径。中继只带回草稿编号与进度，未结束的草稿不能写入项目。
+3. `ticket_read_draft` 支持按偏移量恢复阅读，分页避开 UTF-16 代理对中间位置。末段标明整文件或替换文本后才能使用 `draft_id` 提交。新建仍拒绝覆盖，替换仍校验版本与目标范围。结果大小按编码后的文件字节计算，不重复计入被替换的旧文本。
+4. `CheckTicketChunks.py` 在实际 MCP 入口验证 65536 和 65537 字节、中文多行、引号、表情、恢复续传、错路径、过期版本和重复匹配。工具测试覆盖恰好 8 MiB 可写及编码后越界拒写。
+
+关联测试　`Agent.Execution.ProjectProtocol`、`Agent.Tools.ProjectRead`、`Agent.Context.TicketWorkState`、`Agent.Desktop.StoredReplay`。
+
+### P1-20　按真实项目写入与隔离命令的不同权限验收
+
+1. 更新执行协议样例，在独立测试仓库中先让 Go 构建因未定义符号失败，再由工单工具修改职责目录内的源码，检查实际项目已包含修正结果，并拒绝携带旧版本的重复写入。
+2. 启用 WSL 隔离实编，核对修正后编译通过。另行尝试从隔离命令访问工作区和宿主映射路径，核对测试项目的内容未被改写。校验新增文件工具对不同角色的开放范围。
+
+关联测试　`Agent.Execution.ProjectProtocol`、`Agent.Execution.TicketNamespace`、`Agent.Collaboration.BuiltDeliveryInputs`。
+
+### 提交前联合验收
+
+1. 使用 Windows ARM64 Debug 和 Qt 6.12.1 离屏环境重新构建，启用 WSL 隔离测试，关闭真实模型测试。使用真实 AgentApp、MCP 工具和独立测试项目，模型返回和签收决策由模拟服务提供。本轮没有调用收费模型或启动本地模型推理服务。
+2. 在原 61 项基础上新增写入恢复、历史恢复、首次打开恢复、验收重试、工单历史、Windows 文件锁和原生超限 7 项测试。提交前重新运行 CTest，68 项全部通过，无跳过，耗时 151.52 秒。
+3. 实际绑定的 Codex CLI 0.177.1 使用模拟计数服务。窗口缩小时输入条目由 11 项逐步减到 5 项后完成。持续超限用例经过 9 次计数停止，单条超限用例只计数 1 次，后两组均未转发推理请求。
+4. 按上次验收清单逐个核对 64 个文件的 SHA-256，涵盖 27 个模块文件、13 个界面文件和 24 个测试及测试配置文件。另更新本开发日志。Foundation 与 codex_source 的子模块引用保持不变。模型权重、构建产物、会话数据和原始运行日志留在本机。
