@@ -3,6 +3,7 @@
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
+#include "../Shared/TicketBuildEvidence.h"
 #include "../Shared/TicketSource.h"
 
 #include <QCryptographicHash>
@@ -16,6 +17,12 @@ namespace {
 bool fail(QString& error, const QString& message) {
     error = message;
     return false;
+}
+
+QString projectDirectory(const IProjectModule& projects, const QString& projectId) {
+    for (const auto& project : projects.Projects())
+        if (project.id == projectId) return project.path;
+    return {};
 }
 
 QString hash(const QByteArray& bytes) {
@@ -209,8 +216,7 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     if (request == records_.cend() || request->projectId != projectId || request->responderId != sessionId
         || (request->status != "accepted" && request->status != "returned"))
         return fail(error, QStringLiteral("当前会话没有可执行的这张工单。"));
-    QString projectRoot;
-    for (const auto& project : projects_->Projects()) if (project.id == projectId) projectRoot = project.path;
+    const auto projectRoot = projectDirectory(*projects_, projectId);
     QStringList directories;
     for (const auto& session : sessions_->Sessions(projectId)) if (session.id == sessionId) directories = session.relativeDirectories;
     const QString store = WorkspaceStore(projectId);
@@ -288,15 +294,36 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     return true;
 }
 
-bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, QString& snapshot, QString& error) {
+bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, bool fromWorkOrder,
+                                          QString& snapshot, QString& error) {
     QString root;
     QStringList dirs;
-    if (!PrepareWorkspace(request.projectId, request.responderId, request.number, root, dirs, error)) return false;
+    if (fromWorkOrder && !PrepareWorkspace(request.projectId, request.responderId, request.number, root, dirs, error)) return false;
     if (paths.isEmpty()) return true;
-    for (const auto& path : paths)
-        if (!safeRelative(path) || !allowedName(path) || !inScope(dirs, path))
+    const auto projectRoot = projectDirectory(*projects_, request.projectId);
+    const auto& sourceRoot = fromWorkOrder ? root : projectRoot;
+    if (projectRoot.isEmpty() || sourceRoot.isEmpty()) return fail(error, QStringLiteral("项目不存在。"));
+
+    // Reject excluded files before Capture can persist their names or contents.
+    QStringList attachments;
+    for (auto path : paths) {
+        // Manual delivery accepts native separators and explicit current-directory components.
+        // Validate before normalizing so a parent hop cannot disappear.
+        if (!fromWorkOrder && ProjectFileAccess::validRelative(path))
+            path = QDir::cleanPath(path.replace('\\', '/'));
+        if (!safeRelative(path) || !allowedName(path) || path == ".")
+            return fail(error, QStringLiteral("交付附件路径无效或属于受保护文件。"));
+        if (fromWorkOrder && !inScope(dirs, path))
             return fail(error, QStringLiteral("此附件不属于接单会话的职责目录：") + path);
+        attachments.append(path);
+    }
+    // Private workspaces are already filtered by the host. Their parent repository may ignore the entire store.
+    if (sourceRoot == projectRoot && !TicketSource::checkIncluded(sourceRoot, attachments, error)) return false;
     const auto writer = dynamic_cast<IWorkspaceSnapshotWriter*>(changes_);
     if (!writer) return fail(error, QStringLiteral("快照模块无法归档本工单的文件。"));
-    return writer->CaptureWorkspace(request.projectId, root, paths, snapshot, error);
+    const auto validate = [this, &request, &sourceRoot](const QList<ChangeSetFile>& files, QString& reason) {
+        if (files.isEmpty()) return fail(reason, QStringLiteral("交付快照中没有可核对的附件。"));
+        return TicketBuildEvidence::validate(TicketDirectory(request.projectId, request.number), sourceRoot, request, files, reason);
+    };
+    return writer->CaptureWorkspace(request.projectId, sourceRoot, attachments, validate, snapshot, error);
 }

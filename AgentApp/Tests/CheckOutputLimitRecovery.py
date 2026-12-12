@@ -41,6 +41,8 @@ INITIAL = {
 
 def steps(case, phase):
     if phase == "initial":
+        if case == "delivery-inputs":
+            return DELIVER, SIGN
         return INITIAL[case]
     if phase == "reopen":
         # This unrelated owner confirms startup dispatch ran in the same serial project.
@@ -69,15 +71,18 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
         wait("ready-" + turn)
         ticket = {"number": event["number"], "revision": event["revision"]}
 
-        def call(name, arguments):
-            return tool_result(thread, turn, "call-" + uuid.uuid4().hex, name, arguments)
+        def call(name, arguments, *, expect_error=False):
+            return tool_result(thread, turn, "call-" + uuid.uuid4().hex, name, arguments, expect_error=expect_error)
 
         order = call("collaboration_inbox", {"number": ticket["number"]})
         assert (order["revision"], order["execution_kind"], order["execution_phase"]) == (
             ticket["revision"], event["kind"], "running"), order
         number, kind, action, error = steps(case, phase)[ordinal]
         assert (event["number"], event["kind"]) == (number, kind), event
-        if kind == "review":
+        if case == "delivery-inputs":
+            from CheckDeliveryInputs import check_turn
+            check_turn(kind, actor, ticket, order, call)
+        elif kind == "review":
             assert actor == event["requester"] and order["status"] == "delivered"
             delivery = call("collaboration_inbox", {"number": ticket["number"], "delivery_version": 1})
             assert delivery["note"] == REPORT, delivery
@@ -113,7 +118,7 @@ def starts(root):
     return [json.loads(line) for line in trace.read_bytes().splitlines() if line] if trace.exists() else []
 
 
-def run(agent, host, root, case, phase):
+def run(agent, host, root, case, phase, *, timeout=20):
     env = {**os.environ, "AGENTAPP_DATA_DIR": str(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
            "AGENTAPP_PYTHON": sys.executable, "AGENTAPP_QWEN_BASE_URL": "http://127.0.0.1:1/v1",
            "AGENT_PROTOCOL_DIR": str(root), "AGENT_PROTOCOL_PYTHON": sys.executable,
@@ -135,7 +140,7 @@ def run(agent, host, root, case, phase):
             while not ready.exists() and app.poll() is None and time.monotonic() < startup_deadline:
                 time.sleep(.05)
             assert ready.exists(), f"Protocol host did not start; desktop exit={app.poll()}, see {log.name}"
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline and app.poll() is None:
                 if (root / "fixture-error").exists():
                     raise AssertionError((root / "fixture-error").read_text(encoding="utf-8"))

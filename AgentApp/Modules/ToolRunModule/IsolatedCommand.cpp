@@ -1,4 +1,5 @@
 #include "IsolatedCommand.h"
+#include "../Shared/TicketBuildEvidence.h"
 #include "../Shared/TicketSource.h"
 #include <optional>
 #include "TicketBuildTool.h"
@@ -206,9 +207,12 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         QFile file(staging.filePath("build-result.json"));
         QJsonObject receipt;
         if (file.open(QIODevice::ReadOnly)) receipt = QJsonDocument::fromJson(file.readAll()).object();
+        // The supervisor's file inventory is private host evidence, including on reused builds.
+        const auto manifest = receipt.take("input_files").toObject();
         const bool freshPlugin = ok && mode == "plugin" && !receipt.value("reused").toBool();
         const QString artifactDir = receipt.value("artifact_dir").toString();
         if (process.exitStatus() != QProcess::NormalExit || receipt.value("kind") != "build"
+                || !receipt.value("ok").isBool() || receipt.value("ok").toBool() != ok
                 || receipt.value("exit_code").toInt(-1) != process.exitCode()
                 || receipt.value("system") != system || receipt.value("cwd") != cwd || receipt.value("mode") != mode
                 || !receipt.value("reused").isBool() || receipt.value("original_call_id").toString().isEmpty()
@@ -217,8 +221,13 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
                 || (freshPlugin ? (!artifactDir.startsWith("/tmp/build-") || artifactDir.indexOf('/',5) >= 0
                                    || receipt.value("artifact_path") != artifactDir + "/plugin.so")
                                 : receipt.contains("artifact_path"))
-                || receipt.value("candidate_version").toString().size() != 64)
+                || !TicketBuildEvidence::digest(receipt.value("candidate_version").toString()))
             return {false,QStringLiteral("隔离构建未产生可验证的退出回执。\n") + text};
+        if (ok) {
+            QString error;
+            if (!TicketBuildEvidence::record(call,receipt,manifest,error))
+                return {false,QStringLiteral("无法保存本次构建的输入证据：") + error};
+        }
         receipt["output"] = text;
         receipt["truncated"] = truncated;
         return {ok,QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact))};

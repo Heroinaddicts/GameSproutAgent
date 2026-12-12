@@ -386,9 +386,7 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
         return reject(error,QStringLiteral("交付时请填写交付说明，退回时请填写理由。仅交付可附带文件。"));
     auto request = *found;
     CollaborationEvent event;
-    if (fromWorkOrder) {
-        if (!CaptureDelivery(request,paths,event.snapshotId,error)) return false;
-    } else if (!paths.isEmpty() && !changes_->Capture(projectId,paths,event.snapshotId,error)) return false;
+    if (action == "deliver" && !CaptureDelivery(request,paths,fromWorkOrder,event.snapshotId,error)) return false;
     event.revision = request.revision + 1;
     event.deliveryVersion = request.deliveryVersion + (action == "deliver");
     event.action = action;

@@ -116,8 +116,10 @@ def run(args, root):
         return json.loads(proof.read_bytes()) if proof.is_file() else None
     compiled = build(first, "original")
     assert compiled["reused"] is False and compiled["artifact_dir"]
+    assert compiled["input_files"]["Owner/p.go"] == hashlib.sha256((first / "Owner/p.go").read_bytes()).hexdigest()
     again = build(first, "same")
     assert again["reused"] is True and again["original_call_id"] == "original" and "artifact_dir" not in again
+    assert again["input_files"] == compiled["input_files"]
     assert build(first, "wrong-owner", owner="2", expected=125) is None
     assert build(second, "other-order")["reused"] is False
     assert build(first, "new-revision", revision=3)["reused"] is False
@@ -133,6 +135,8 @@ def run(args, root):
     (first / "Owner/p.go").write_text("package p\nconst Value = 8\n")
     green = build(first, "fixed", revision=3)
     assert green["reused"] is False and green["candidate_version"] != red["candidate_version"]
+    assert green["input_files"]["Owner/p.go"] == hashlib.sha256((first / "Owner/p.go").read_bytes()).hexdigest()
+    assert green["input_files"]["Owner/p.go"] != compiled["input_files"]["Owner/p.go"]
     print("PASS: own writes, read-only peers, inaccessible source, capabilities and network, persistent private temp,"
           " separate tickets, provenance validation, rejected symlink, cancellation of descendants; "
           "scoped build evidence, stale revisions, mutable temporary inputs and failed build invalidation.")

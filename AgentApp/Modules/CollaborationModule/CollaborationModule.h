@@ -48,7 +48,8 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                      const QString& note, const QStringList& paths, const QString& operationId, CollaborationRequest& result,
                      QString& error, bool fromWorkOrder, int signedVersion = 0, const CollaborationOrigin& feedback = {});
     QString WorkspaceStore(const QString& projectId) const;
-    bool CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, QString& snapshot, QString& error);
+    bool CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, bool fromWorkOrder,
+                         QString& snapshot, QString& error);
     bool Save(const CollaborationRequest& request, QString& error, const QJsonObject& repairTurn = {});
     void Notify(const QString& projectId, qint64 number);
     IProjectModule* projects_ = nullptr;

@@ -39,11 +39,11 @@ QString ChangeSetModule::Directory(const QString& id) const {
 }
 
 bool ChangeSetModule::Capture(const QString& projectId, const QStringList& paths, QString& snapshotId, QString& error) {
-    return CaptureWorkspace(projectId, Root(projectId), paths, snapshotId, error);
+    return CaptureWorkspace(projectId, Root(projectId), paths, {}, snapshotId, error);
 }
 
 bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& rootPath, const QStringList& paths,
-                                       QString& snapshotId, QString& error) {
+                                       const Validator& validate, QString& snapshotId, QString& error) {
     error.clear();
     snapshotId.clear();
     if (paths.isEmpty() || paths.size() > MaxFiles)
@@ -69,6 +69,13 @@ bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& 
             return fail(error, QStringLiteral("交付附件合计超过 8 MiB，请缩小文件范围。"));
         remaining -= bytes.size();
         contents.insert(name, bytes);
+    }
+    if (validate) {
+        QList<ChangeSetFile> files;
+        files.reserve(contents.size());
+        for (auto it = contents.cbegin(); it != contents.cend(); ++it)
+            files.append({it.key(), digest(it.value()), it.value()});
+        if (!validate(files, error)) return false;
     }
     QJsonArray entries;
     for (auto it = contents.cbegin(); it != contents.cend(); ++it)

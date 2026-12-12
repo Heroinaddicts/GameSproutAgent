@@ -69,9 +69,11 @@ def tool(thread, turn, call, name, arguments, sent=None):
     return rpc(routes[thread], "tools/call", {"name": name, "arguments": arguments, "_meta": meta}, sent)
 
 
-def tool_result(thread, turn, call, name, arguments):
+def tool_result(thread, turn, call, name, arguments, *, expect_error=False):
     reply = tool(thread, turn, call, name, arguments)
-    assert not reply["isError"], reply
+    assert reply["isError"] == expect_error, reply
+    if expect_error:
+        return reply["content"][0]["text"]
     return json.loads(reply["content"][0]["text"])
 
 
@@ -242,11 +244,21 @@ def isolated_order(thread, turn):
         green = file_tool("build-edited", "ticket_build", build_args)
         assert green["ok"] and green["exit_code"] == 0 and green["candidate_version"] != red["candidate_version"], green
         assert green["reused"] is False and green["original_call_id"] == "build-edited"
-        reused = file_tool("build-unchanged", "ticket_build", build_args)
-        assert reused["reused"] is True and reused["evidence_kind"] == "prior_success" and "artifact_dir" not in reused, reused
-        assert reused["original_call_id"] == green["original_call_id"] and reused["candidate_version"] == green["candidate_version"]
-        assert b"unknownCapacity" in (root / "p" / target).read_bytes()
-        mark("verified-structured-build", json.dumps({"before":red, "after":green, "reused":reused, "path":target}))
+        def repeat_build(call, args, previous):
+            # A live project gets a fresh read-only tree. Copy timestamps can invalidate
+            # the cache key even when all bytes match. CheckTicketNamespace covers a stable tree.
+            repeat = file_tool(call, "ticket_build", args)
+            assert repeat["ok"] and repeat["candidate_version"] == previous["candidate_version"], repeat
+            assert "input_files" not in repeat and "input_files" not in previous
+            if repeat["reused"]:
+                assert repeat["original_call_id"] == previous["original_call_id"]
+                assert repeat["evidence_kind"] == "prior_success" and "artifact_dir" not in repeat and "artifact_path" not in repeat
+            else:
+                assert repeat["original_call_id"] == call and repeat["evidence_kind"] == "executed" and repeat["artifact_dir"]
+            return repeat
+        repeated = repeat_build("build-unchanged", build_args, green)
+        assert b"return 7" in (root / "p" / target).read_bytes()
+        mark("verified-structured-build", json.dumps({"before":red, "after":green, "repeated":repeated, "path":target}))
         plugin_args = {"system":"go", "cwd":"Service/extension", "mode":"plugin"}
         bad_mode = tool(thread, turn, "reject-cmake-mode", "ticket_build", {**plugin_args, "system":"cmake"})
         assert bad_mode["isError"] and "仅 Go 接受 mode" in bad_mode["content"][0]["text"], bad_mode
@@ -254,9 +266,10 @@ def isolated_order(thread, turn):
         artifact = plugin["artifact_path"]
         assert plugin["mode"] == "plugin" and not plugin["reused"]
         assert artifact == plugin["artifact_dir"] + "/plugin.so" and artifact.startswith("/tmp/build-")
-        saved = file_tool("repeat-plugin", "ticket_build", plugin_args)
-        assert saved["mode"] == "plugin" and saved["reused"] and saved["original_call_id"] == "build-plugin"
-        assert "artifact_path" not in saved and "artifact_dir" not in saved
+        saved = repeat_build("repeat-plugin", plugin_args, plugin)
+        assert saved["mode"] == "plugin"
+        if not saved["reused"]:
+            assert saved["artifact_path"] == saved["artifact_dir"] + "/plugin.so"
         ordinary = file_tool("default-after-plugin", "ticket_build", {"system":"go", "cwd":"Service/extension"}, False)
         assert not ordinary["reused"] and ordinary["mode"] == "default" and "main" in ordinary["output"], ordinary
         loaded = tool(thread, turn, "load-go-plugin", "run_isolated_command",
@@ -294,6 +307,12 @@ print('ISOLATED_WRITE_PROBE_OK')
         paths = ["Service/isolated-receipt.txt"]
         file_tool("create-delivery", "ticket_create_file", {"path":paths[0], "content":"candidate from ticket one"})
         assert (root / "p" / paths[0]).read_text() == "candidate from ticket one"
+        refused = tool(thread, turn, "unbuilt-attachment", "collaboration_request",
+                       {"action":"deliver", "number":order["number"], "revision":order["revision"],
+                        "note":"Created after build", "path_base":"project", "paths":paths})
+        assert refused["isError"] and paths[0] in refused["content"][0]["text"], refused
+        built = file_tool("build-delivery", "ticket_build", build_args)
+        assert built["ok"] and built["candidate_version"] != green["candidate_version"], built
         mark("verified-isolated-writes")
     proof = tool_result(thread, turn, "read-report-source", "ticket_read_file", {"path":"Service/proof.txt"})
     line, = proof["lines"]

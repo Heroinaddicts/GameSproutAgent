@@ -258,6 +258,11 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/missing-rollout/$<CONFIG>")
     set_tests_properties(Agent.Execution.MissingRolloutRecovery PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Collaboration.DeliveryInputs COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckDeliveryInputs.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/delivery-inputs/$<CONFIG>")
+    set_tests_properties(Agent.Collaboration.DeliveryInputs PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Collaboration.OutputLimitRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
@@ -329,6 +334,11 @@ if(relay_test_python)
     set_tests_properties(Agent.Context.LocalAdmission PROPERTIES TIMEOUT 30)
     option(AGENTAPP_TEST_LINUX_ISOLATION "Exercise the installed Linux or WSL work-order isolation backend" OFF)
     if(AGENTAPP_TEST_LINUX_ISOLATION)
+        add_test(NAME Agent.Collaboration.BuiltDeliveryInputs COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckDeliveryInputs.py"
+            "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+            "${CMAKE_CURRENT_BINARY_DIR}/built-delivery-inputs/$<CONFIG>" --build)
+        set_tests_properties(Agent.Collaboration.BuiltDeliveryInputs PROPERTIES TIMEOUT 220)
         add_test(NAME Agent.Execution.TicketNamespace COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckTicketNamespace.py" --scratch "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(Agent.Execution.TicketNamespace PROPERTIES TIMEOUT 90)

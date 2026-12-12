@@ -302,9 +302,13 @@ def private_dir(path):
     require(st.st_uid == 0 and st.st_mode & 0o077 == 0, "unsafe private state directory")
 
 
-def candidate_version(root):
+def candidate_version(root, *, input_files=None):
     manifest = [(p.as_posix(), digest.hex() if digest is not None else None)
                 for p, digest in sorted(inventory(root).items())]
+    if input_files is not None:
+        # Keep the exact input bytes' digests alongside the private build receipt.
+        # Both fresh and cached successes must refer to this same inventory.
+        input_files.update((path, digest) for path, digest in manifest if digest is not None)
     return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -366,9 +370,11 @@ def run(args):
         if build:
             # Only the supervisor can write the companion receipt beside Qt's temporary script.
             # Build output and project-controlled stdout are deliberately kept separate from it.
-            version = candidate_version(workspace)
+            inputs = {}
+            version = candidate_version(workspace, input_files=inputs)
             key = build_key(args, work_key, workspace, modules, version)
-            evidence = dict(kind="build", system=build, mode=mode, cwd=args.cwd, candidate_version=version)
+            evidence = dict(kind="build", system=build, mode=mode, cwd=args.cwd, candidate_version=version,
+                            input_files=inputs)
             if key and witness.is_file():
                 try:
                     previous = json.loads(witness.read_bytes())

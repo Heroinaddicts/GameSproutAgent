@@ -4,6 +4,7 @@
 #include <QByteArray>
 #include <QList>
 #include <QStringList>
+#include <functional>
 
 struct ChangeSetFile {
     QString path, sha256;
@@ -13,9 +14,11 @@ struct ChangeSetFile {
 // Internal archive entry point for host-created workspaces. No model-provided absolute path enters here.
 class IWorkspaceSnapshotWriter {
 public:
+    // Runs synchronously on the captured bytes before writing or reusing an archive.
+    using Validator = std::function<bool(const QList<ChangeSetFile>&, QString&)>;
     virtual ~IWorkspaceSnapshotWriter() = default;
     virtual bool CaptureWorkspace(const QString& projectId, const QString& root, const QStringList& paths,
-                                  QString& snapshotId, QString& error) = 0;
+                                  const Validator& validate, QString& snapshotId, QString& error) = 0;
 };
 
 class IChangeSetModule : public AgentApp::IAgentModule {

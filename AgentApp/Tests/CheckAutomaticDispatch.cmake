@@ -3,6 +3,8 @@ set(root "${scratch}/${run}")
 set(plugins "${root}/plugins")
 get_filename_component(bin "${agent}" DIRECTORY)
 file(MAKE_DIRECTORY "${root}/project/GFoundation" "${root}/profile" "${plugins}/Logic/Module")
+find_program(git git REQUIRED)
+execute_process(COMMAND "${git}" -C "${root}/project" init -q COMMAND_ERROR_IS_FATAL ANY)
 file(WRITE "${root}/project/GFoundation/log-result.txt" "Fixture artifact for the delivery snapshot.\n")
 if(NOT scenario STREQUAL "ProjectMode" AND NOT scenario STREQUAL "PeerDispatch")
     # These queue/recovery scenarios deliberately exercise concurrent owners.

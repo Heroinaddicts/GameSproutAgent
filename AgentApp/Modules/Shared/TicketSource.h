@@ -53,20 +53,75 @@ inline bool copyTree(const QString& source, const QString& destination, const QS
     return true;
 }
 
-inline bool copySource(const QString& source, const QString& destination, QString& error) {
+inline QString repositoryRoot(const QString& source) {
     QDir probe(source);
     while (!QFileInfo::exists(probe.filePath(".git"))) {
-        if (!probe.cdUp()) return copyTree(source, destination, {}, error);
+        if (!probe.cdUp()) return {};
     }
+    return probe.absolutePath();
+}
+
+inline bool listGitFiles(const QString& source, const QStringList& paths, QByteArray& listed, QString& error) {
     // Read the working bytes, including untracked, non-ignored files. No checkout, hooks or source writes.
+    QStringList args{"--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs", "-C", source,
+                     "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"};
+    // Delivery runs on the UI thread. Query all attachments together, with a short timeout.
+    // For unusually long batches use the same full listing as copySource instead of exceeding argv limits.
+    qsizetype length = source.size();
+    for (const auto& path : paths) length += path.size() + 3;
+    if (length < 30000) args += paths;
     QProcess git;
-    git.start("git", {"--no-optional-locks", "-c", "core.fsmonitor=false", "-C", source,
-                      "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"});
-    if (!git.waitForFinished(30000) || git.exitStatus() != QProcess::NormalExit || git.exitCode() != 0)
+    git.start("git", args);
+    if (!git.waitForFinished(paths.isEmpty() ? 30000 : 1500)) {
+        const auto reason = git.errorString();
+        if (git.state() != QProcess::NotRunning) {
+            git.kill();
+            git.waitForFinished(100);
+        }
+        return fail(error, QStringLiteral("Git 枚举工作树失败或超时：") + reason);
+    }
+    if (git.exitStatus() != QProcess::NormalExit || git.exitCode() != 0)
         return fail(error, QStringLiteral("Git 无法枚举工作树：") + QString::fromUtf8(git.readAllStandardError()).left(512));
+    listed = git.readAllStandardOutput();
+    return true;
+}
+
+inline bool checkIncluded(const QString& root, const QStringList& paths, QString& error) {
+    if (paths.isEmpty()) return true;
+    const QFileInfo project(root);
+    if (root.isEmpty() || !project.isDir() || project.canonicalFilePath() != root || ProjectFileAccess::isLink(project))
+        return fail(error, QStringLiteral("无法核对构建源码根目录。"));
+    for (const auto& path : paths) {
+        if (!safeRelative(path) || !allowedName(path) || path == ".")
+            return fail(error, QStringLiteral("构建源码不允许该附件路径：") + path);
+    }
+    if (!repositoryRoot(root).isEmpty()) {
+        QByteArray listed;
+        if (!listGitFiles(root,paths,listed,error)) return false;
+        const auto names = listed.split('\0');
+        const QSet<QByteArray> included(names.cbegin(),names.cend());
+        for (const auto& path : paths) {
+            if (!included.contains(path.toUtf8()))
+                return fail(error, QStringLiteral("构建源码未包含该附件，请检查 Git 忽略规则或子模块：") + path);
+        }
+    }
+    for (const auto& path : paths) {
+        const auto actual = ProjectFileAccess::resolve(root,path);
+        QFile file(actual);
+        if (actual.isEmpty() || !QFileInfo(actual).isFile() || !file.open(QIODevice::ReadOnly)
+                || !ProjectFileAccess::openedWithin(root,file))
+            return fail(error, QStringLiteral("附件不是可读取的构建源文件：") + path);
+    }
+    return true;
+}
+
+inline bool copySource(const QString& source, const QString& destination, QString& error) {
+    const auto repository = repositoryRoot(source);
+    if (repository.isEmpty()) return copyTree(source, destination, {}, error);
+    QByteArray listed;
+    if (!listGitFiles(source,{},listed,error)) return false;
     QSet<QString> seen;
-    const auto listed = git.readAllStandardOutput();
-    if (listed.isEmpty() && probe.absolutePath() != source
+    if (listed.isEmpty() && repository != source
         && !QDir(source).isEmpty(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden))
         return fail(error, QStringLiteral("父 Git 仓库未列出该非空项目的任何文件。请检查忽略规则或在该项目建立独立仓库。"));
     for (const auto& bytes : listed.split('\0')) {
