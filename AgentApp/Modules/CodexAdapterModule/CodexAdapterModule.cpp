@@ -41,6 +41,36 @@ QJsonObject effectiveThreadSettings(const QJsonObject& result) {
             {"sandboxPolicy",result["sandbox"]},{"cwd",result["cwd"]}};
 }
 
+bool terminalTurnStatus(const QString& status) {
+    return status == "completed" || status == "failed" || status == "interrupted";
+}
+
+struct ThreadExecutionSnapshot {
+    QString active;
+    QSet<QString> ended;
+    bool idle = false;
+};
+
+ThreadExecutionSnapshot threadExecutionSnapshot(const QJsonObject& thread, const QString& expectedId) {
+    ThreadExecutionSnapshot snapshot;
+    if (expectedId.trimmed().isEmpty() || thread["id"] != expectedId || !thread["turns"].isArray()) return snapshot;
+    const auto turns = thread["turns"].toArray();
+    for (const auto value : turns) {
+        const auto turn = value.toObject();
+        const auto id = turn["id"].toString();
+        if (id.trimmed().isEmpty()) continue;
+        const auto status = turn["status"].toString();
+        if (status == "inProgress") snapshot.active = id;
+        else if (terminalTurnStatus(status)) snapshot.ended.insert(id);
+    }
+    if (!snapshot.active.isEmpty()) snapshot.ended.remove(snapshot.active);
+    // A live turn may not be in the rollout yet. Require an inactive thread and
+    // one distinct terminal ID per entry, including when the history is empty.
+    const auto state = thread["status"].toObject()["type"].toString();
+    snapshot.idle = (state == "idle" || state == "notLoaded") && snapshot.ended.size() == turns.size();
+    return snapshot;
+}
+
 // Codex needs a native file path. Store the plugin's version of the catalog in
 // AgentApp data, outside the Codex config layers and the user's project.
 QString localQwenCatalog(const QString& codexHome, const QString& slug, int contextWindow, bool coordinator, QString& error) {
@@ -688,13 +718,21 @@ void CodexAdapterModule::Write(const QJsonObject& object) {
 }
 
 void CodexAdapterModule::Request(const QString& method, const QJsonObject& params, Reply callback, int timeoutMs) {
+    RequestRpc(method, params, [callback = std::move(callback)](const QJsonObject& message) {
+        if (callback) callback(message.value("result").toObject(), message.value("error").toObject().value("message").toString());
+    }, timeoutMs);
+}
+
+void CodexAdapterModule::RequestRpc(const QString& method, const QJsonObject& params, RpcReply callback, int timeoutMs) {
     const int id = ++nextRequest_;
     pending_.insert(id, std::move(callback));
     Write({{"id", id}, {"method", method}, {"params", params}});
     if (timeoutMs > 0) {
         QTimer::singleShot(timeoutMs, process_.get(), [this, id, method] {
             const auto reply = pending_.take(id);
-            if (reply) reply({}, QStringLiteral("Codex %1 超时，尚未发送本轮请求。").arg(method));
+            if (!reply) return;
+            const auto error = QStringLiteral("Codex %1 超时，尚未发送本轮请求。").arg(method);
+            reply({{"error", QJsonObject{{"message", error}}}});
         });
     }
 }
@@ -749,38 +787,36 @@ bool CodexAdapterModule::ResolveModel(const QString& actor, ModelSelection& mode
     return true;
 }
 
-void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
-    if (!ready_ || recoveringThreads_.contains(work.threadId)) return;
+void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work, bool includeTurns) {
+    if (!ready_ || work.threadId.trimmed().isEmpty() || recoveringThreads_.contains(work.threadId)) return;
     const auto attached = sessions_.constFind(work.actor);
     if (attached != sessions_.cend() && attached->opening) return;
-    const int requestId = nextRequest_ + 1;
-    recoveringThreads_.insert(work.threadId,requestId);
-    Request("thread/read",{{"threadId",work.threadId},{"includeTurns",true}},
-        [this,work,requestId](const QJsonObject& result,const QString& error) {
-            if (recoveringThreads_.value(work.threadId) != requestId) return;
+    recoveringThreads_.insert(work.threadId);
+    RequestRpc("thread/read",{{"threadId",work.threadId},{"includeTurns",includeTurns}},
+        [this,work,includeTurns](const QJsonObject& reply) {
             recoveringThreads_.remove(work.threadId);
-            const auto thread = result["thread"].toObject();
-            if (!error.isEmpty() || thread["id"] != work.threadId || !thread["turns"].isArray()) return;
-            QString active;
-            QSet<QString> ended;
-            for (const auto value : thread["turns"].toArray()) {
-                const auto turn = value.toObject();
-                const auto id = turn["id"].toString();
-                if (id.isEmpty()) return;
-                const auto status = turn["status"].toString();
-                if (status == "inProgress") active = id;
-                else if (status == "completed" || status == "failed" || status == "interrupted") ended.insert(id);
-                else return;
+            if (!ready_ || reply.contains("method")) return;
+            const auto current = sessions_.constFind(work.actor);
+            if (current != sessions_.cend() && current->threadId == work.threadId &&
+                (current->opening || current->startingTurn || !current->turnId.isEmpty())) return;
+            if (reply.contains("error")) {
+                const auto error = reply["error"].toObject();
+                if (!work.turnId.isEmpty() || reply.contains("result") || error["code"].toInt() != -32600) return;
+                const auto message = error["message"].toString();
+                if (message != QStringLiteral("no rollout found for thread id ") + work.threadId &&
+                    message != QStringLiteral("thread not loaded: ") + work.threadId) return;
+                // History can be unavailable for a live thread. A metadata-only read also checks
+                // the in-memory thread, even before its first rollout has been materialized.
+                if (includeTurns) RecoverExecution(work, false);
+                else execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},{});
+                return;
             }
+            if (!includeTurns) return;
+            const auto snapshot = threadExecutionSnapshot(reply["result"].toObject()["thread"].toObject(), work.threadId);
             // thread/read does not subscribe to terminal notifications. Keep polling detached live turns.
-            if (active.isEmpty()) execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},ended);
-        });
-    QTimer::singleShot(10000,process_.get(),[this,thread=work.threadId,requestId] {
-        if (recoveringThreads_.value(thread) != requestId) return;
-        // An unanswered check is not a terminal receipt. Leave ownership intact and allow a fresh check.
-        recoveringThreads_.remove(thread);
-        pending_.remove(requestId);
-    });
+            if (snapshot.idle && (work.turnId.isEmpty() || snapshot.ended.contains(work.turnId)))
+                execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},snapshot.ended);
+        },10000);
 }
 
 void CodexAdapterModule::OpenThread(const QString& sessionId) {
@@ -971,8 +1007,8 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
             sessionByThread_.insert(id, sessionId);
             CodexChatEvent snapshot{CodexChatEvent::Snapshot, sessionId, id};
             const bool reconcilingWork = !children_.contains(sessionId) && !productSessions_->CollaborationWork(sessionId).isEmpty();
-            QString active;
-            QSet<QString> ended;
+            const auto execution = threadExecutionSnapshot(thread, params["threadId"].toString(id));
+            const auto& active = execution.active;
             const auto recovered = isChild ? QSet<QString>{} : trace_->RestoreRollout(sessionId,id,thread["path"].toString());
             for (const auto turnValue : thread.value("turns").toArray()) {
                 const auto turn = turnValue.toObject();
@@ -980,16 +1016,13 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                 snapshot.lastTurnId = turnId;
                 snapshot.lastTurnStatus = turn.value("status").toString();
                 snapshot.lastTurnError = turn.value("error").toObject().value("message").toString();
-                const bool terminalTurn = snapshot.lastTurnStatus == "completed" || snapshot.lastTurnStatus == "interrupted" ||
-                                          snapshot.lastTurnStatus == "failed";
-                if (terminalTurn) ended.insert(turnId);
+                const bool terminalTurn = terminalTurnStatus(snapshot.lastTurnStatus);
                 if (terminalTurn && (reconcilingWork || productSessions_->CollaborationTurn(sessionId, turnId).number)) {
                     CodexChatEvent terminal{CodexChatEvent::RestoredTurnResult, sessionId, id, turnId};
                     terminal.lastTurnStatus = snapshot.lastTurnStatus;
                     terminal.lastTurnError = snapshot.lastTurnError;
                     Notify(std::move(terminal));
                 }
-                if (turn.value("status") == "inProgress") active = turnId;
                 for (const auto itemValue : turn.value("items").toArray()) {
                     const auto item = itemValue.toObject();
                     if (!recovered.contains(turnId)) TraceItem(TraceRef(sessionId,id,turnId),item,terminalTurn,item["completedAtMs"].toInteger());
@@ -1016,9 +1049,9 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
             snapshot.turnId = active;
             it->turnId = active;
             const auto owner = ExecutionOwner(sessionId);
-            if (thread["turns"].isArray())
-                execution_->Reconcile(ProductSession(owner).projectId,owner,sessionId,id,active,ended);
-            if (!isChild) CancelDetachedChildren(sessionId, id, ended);
+            if (!active.isEmpty() || execution.idle)
+                execution_->Reconcile(ProductSession(owner).projectId,owner,sessionId,id,active,execution.ended);
+            if (!isChild) CancelDetachedChildren(sessionId, id, execution.ended);
             Notify(std::move(snapshot));
             if (!active.isEmpty()) {
                 Notify({CodexChatEvent::TurnStarted, sessionId, id, active});
@@ -1351,7 +1384,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
             return;
         }
         auto callback = pending_.take(message.value("id").toInt(-1));
-        if (callback) callback(message.value("result").toObject(), message.value("error").toObject().value("message").toString());
+        if (callback) callback(message);
         return;
     }
     const auto params = message.value("params").toObject();

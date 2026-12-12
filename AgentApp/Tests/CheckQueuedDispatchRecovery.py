@@ -22,7 +22,7 @@ def write(path, data):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def server(root):
+def server(root, read_thread=None):
     label = os.environ["AGENT_QUEUE_FIXTURE_PASS"]
     disconnect = label in ("disconnect-receipt", "disconnect-unconfirmed")
     actors = {}
@@ -58,6 +58,10 @@ def server(root):
             result = {"shell": {"name": shell, "path": "/bin/" + shell}, "cwd": root.as_uri()}
         elif method == "config/read":
             result = {"config": {}, "origins": {}}
+        elif method == "thread/read" and read_thread:
+            trace(method, params["threadId"])
+            send({"id": request["id"], **read_thread(params)})
+            continue
         elif method in ("thread/start", "thread/resume"):
             headers = params["config"]["mcp_servers.gamesprout_project"]["http_headers"]
             actor = headers["X-GameSprout-Session"]
@@ -78,9 +82,13 @@ def server(root):
                 sandbox["networkAccess"] = False
             if box == "workspaceWrite":
                 sandbox["writableRoots"] = params["runtimeWorkspaceRoots"][1:]
-            result = {"thread": {"id": thread, "turns": [turn] if turn else [], "path": str(root / (thread + ".jsonl"))},
+            status = {"type": "active", "activeFlags": []} if turn and turn["status"] == "inProgress" else {"type": "idle"}
+            result = {"thread": {"id": thread, "turns": [turn] if turn else [], "status": status,
+                                 "path": str(root / (thread + ".jsonl"))},
                       "cwd": params["cwd"], "approvalPolicy": params["approvalPolicy"],
                       "approvalsReviewer": params["approvalsReviewer"], "sandbox": sandbox}
+            if label == "resume-before-history" and method == "thread/resume" and actor == "worker1":
+                result["thread"].update(status={"type": "active", "activeFlags": []}, turns=[])
             effective[thread] = (result["approvalPolicy"], result["approvalsReviewer"], sandbox, result["cwd"])
             if label == "same-policy" and actor == "worker1":
                 assert effective[thread][:3] == ("never", "user", {"type": "readOnly", "networkAccess": False})
@@ -174,9 +182,9 @@ def events(root):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def run(agent, host, root, label, *expected, continue_ticket=None):
+def drive(agent, host, root, label, *expected, continue_ticket=None, script=__file__):
     env = {**os.environ, "AGENTAPP_DATA_DIR": str(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
-           "AGENT_PROTOCOL_PYTHON": sys.executable, "AGENT_PROTOCOL_SCRIPT": str(Path(__file__).resolve()),
+           "AGENT_PROTOCOL_PYTHON": sys.executable, "AGENT_PROTOCOL_SCRIPT": str(Path(script).resolve()),
            "AGENT_QUEUE_FIXTURE_SERVER": str(root), "AGENTAPP_QWEN_BASE_URL": "http://127.0.0.1:1/v1",
            "QT_QPA_PLATFORM": "offscreen", "QT_FORCE_STDERR_LOGGING": "1", "AGENT_QUEUE_FIXTURE_PASS": label}
     markers = [root / f"{label}-{name}" for name in expected]
@@ -198,6 +206,10 @@ def run(agent, host, root, label, *expected, continue_ticket=None):
     # Inspect QSaveFile journals only after the desktop exits. A live reader on Windows
     # can otherwise prevent the very atomic replacement being tested.
     assert all(path.exists() for path in markers), (label, jobs(root), events(root), root)
+
+
+def run(agent, host, root, label, *expected, continue_ticket=None):
+    drive(agent, host, root, label, *expected, continue_ticket=continue_ticket)
     current = jobs(root)
     assert set(current) == {1, 2}, current
     return current
@@ -216,6 +228,16 @@ def check_submitted_disconnect(agent, host, root):
         shutil.copyfile(case / "profile/collaboration-dispatch.json", case / "before-restart-dispatch.json")
         native_turn = read(case / (thread + ".json"))["id"]
         receipt = label == "disconnect-receipt"
+        if not receipt:
+            # Resume is another source of snapshots. An active thread may predate its first rollout entry.
+            pending = root / "resume-before-history"
+            shutil.copytree(case, pending)
+            journal = pending / "profile/project-execution.json"
+            previous, = read(journal)["submitted"]
+            assert previous["thread"] == thread and not previous["turn"], previous
+            run(agent, host, pending, "resume-before-history", "thread-resume-worker1")
+            assert read(journal)["submitted"] == [previous], read(journal)
+            assert [t for m, t in events(pending) if m == "turn/start"] == [thread], events(pending)
         after = run(agent, host, case, "restart", "thread-resume-worker1", "turn-start-worker2")
         restarted = events(case)[len(trace):]
         assert ["thread/resume", thread] in restarted, restarted

@@ -125,7 +125,8 @@ bool ProjectExecutionModule::Submitting(const QString& actor,const QString& thre
 void ProjectExecutionModule::Started(const QString& project,const QString& owner,const QString& actor,const QString& thread,const QString& turn) {
     if (project.isEmpty() || actor.isEmpty() || owner.isEmpty() || thread.isEmpty() || turn.isEmpty()) return;
     auto it = entries_.find(actor);
-    if (it != entries_.end() && it->work.turnId == turn && it->work.phase != "recovering") return;
+    if (it != entries_.end() && it->work.turnId == turn &&
+        (it->work.phase != "recovering" || it->releasePending)) return;
     entries_.insert(actor,{{project,owner,actor,thread,turn,"running"},{},{},++sequence_,true});
     Save();
     Changed(project);
@@ -152,17 +153,34 @@ void ProjectExecutionModule::Disconnected() {
 void ProjectExecutionModule::Reconcile(const QString& project,const QString& owner,const QString& actor,const QString& thread,
                                        const QString& active,const QSet<QString>& terminal) {
     auto it = entries_.find(actor);
-    if (it != entries_.end() && (it->work.projectId != project || it->work.owner != owner ||
-        (!it->work.threadId.isEmpty() && it->work.threadId != thread))) return;
+    if (it != entries_.end()) {
+        const auto& work = it->work;
+        if (work.projectId != project || work.owner != owner ||
+            (!work.threadId.isEmpty() && work.threadId != thread)) return;
+        if (!work.turnId.isEmpty() && work.turnId != active && !terminal.contains(work.turnId)) return;
+    }
     if (!active.isEmpty()) { Started(project,owner,actor,thread,active); return; }
     if (it == entries_.end() || !it->submitted) return;
-    if (!it->work.turnId.isEmpty() && !terminal.contains(it->work.turnId)) return;
-    const bool unboundSnapshot = it->work.turnId.isEmpty() && it->work.phase == "recovering";
-    if (unboundSnapshot || terminal.contains(it->work.turnId)) {
+    if (it->work.turnId.isEmpty() && it->work.phase != "recovering") return;
+    CommitReconciledRelease(it);
+}
+
+void ProjectExecutionModule::CommitReconciledRelease(QHash<QString,Entry>::iterator it) {
+    const auto project = it->work.projectId;
+    if (Save(it->work.actor)) {
         entries_.erase(it);
-        Save();
+        Changed(project);
+        return;
+    }
+    // Keep the confirmation on this entry. A replacement turn gets its own entry and cannot inherit a retry.
+    it->releasePending = true;
+    if (it->work.phase != "recovering") {
+        it->work.phase = "recovering";
+        it->ready = {};
+        it->cancelled = {};
         Changed(project);
     }
+    if (!recovery_.isActive()) recovery_.start();
 }
 
 quint64 ProjectExecutionModule::Subscribe(std::function<void(const QString&)> listener) {
@@ -202,9 +220,9 @@ void ProjectExecutionModule::Pump() {
     }
 }
 
-bool ProjectExecutionModule::Save() const {
+bool ProjectExecutionModule::Save(const QString& releasedActor) const {
     QJsonArray rows;
-    for (const auto& e : entries_) if (e.submitted) {
+    for (const auto& e : entries_) if (e.submitted && e.work.actor != releasedActor) {
         const auto& w = e.work;
         rows.append(QJsonObject{{"project",w.projectId},{"owner",w.owner},{"actor",w.actor},{"thread",w.threadId},{"turn",w.turnId}});
     }
@@ -231,10 +249,15 @@ void ProjectExecutionModule::Remember(const QString& project,const QString& owne
 void ProjectExecutionModule::Recheck() {
     bool outstanding = false;
     for (const auto& actor : entries_.keys()) {
-        const auto work = entries_.value(actor).work;
-        if (work.phase != "recovering") continue;
+        auto it = entries_.find(actor);
+        if (it == entries_.end() || it->work.phase != "recovering") continue;
         outstanding = true;
-        if (recover_) recover_(work);
+        if (it->releasePending) {
+            CommitReconciledRelease(it);
+        } else if (recover_) {
+            const auto work = it->work;
+            recover_(work);
+        }
     }
     if (outstanding && !recovery_.isActive()) recovery_.start();
     if (!outstanding) recovery_.stop();

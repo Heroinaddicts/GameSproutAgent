@@ -64,6 +64,7 @@ private:
         bool queued = false;
     };
     using Reply = std::function<void(const QJsonObject&, const QString&)>;
+    using RpcReply = std::function<void(const QJsonObject&)>;
     struct Child {
         AgentTaskRecord task;
         QString runId;
@@ -96,13 +97,14 @@ private:
     void Receive(const QJsonObject& message);
     void Write(const QJsonObject& object);
     void Request(const QString& method, const QJsonObject& params, Reply callback, int timeoutMs = 0);
+    void RequestRpc(const QString& method, const QJsonObject& params, RpcReply callback, int timeoutMs);
     void OpenThread(const QString& sessionId);
     void OpenConfiguredThread(const QString& sessionId, const QJsonObject& config);
     QJsonObject ThreadParams(const QString& sessionId, const QJsonObject& config, QString& error) const;
     bool ResolveModel(const QString& actor, ModelSelection& model, QString& error) const;
     void PrepareTurn(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind);
     QString ExecutionOwner(const QString& actor) const;
-    void RecoverExecution(const ProjectExecutionWork& work);
+    void RecoverExecution(const ProjectExecutionWork& work, bool includeTurns = true);
     AgentContextRole ContextRole(const QString& agentId) const;
     void StartTurn(const QString& sessionId, const QString& text, CodexInputKind kind);
     void CloseReviewerRoute(const QString& sessionId, const Session& session);
@@ -166,7 +168,7 @@ private:
     IChangeSetModule* changes_ = nullptr;
     IProjectModule* projects_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;
-    QHash<QString,int> recoveringThreads_;
+    QSet<QString> recoveringThreads_;
     ISessionModule* productSessions_ = nullptr;
     quint64 sessionDirectorySubscription_ = 0;
     QHash<QString, Child> children_;
@@ -193,7 +195,7 @@ private:
     QHash<QString, PolicyChange> policyChanges_;
     quint64 policySerial_ = 0;
     QHash<QString, QString> sessionByThread_;
-    QHash<int, Reply> pending_;
+    QHash<int, RpcReply> pending_;
     QByteArray output_;
     const IModelSettings* modelSettings_ = nullptr;
     ModelSelection legacyModel_;

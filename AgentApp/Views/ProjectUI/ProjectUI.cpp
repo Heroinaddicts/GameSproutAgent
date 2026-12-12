@@ -10,7 +10,11 @@
 #include <QFileDialog>
 #include <QDialog>
 #include <QComboBox>
+#include <QHash>
 #include <QHBoxLayout>
+#include <QPushButton>
+#include <QStringList>
+#include <QVBoxLayout>
 
 bool ProjectUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule)) return false;
@@ -61,7 +65,18 @@ QWidget* ProjectUI::ExecutionControl(QWidget* parent) {
     auto* bar = new QWidget(parent);
     auto* layout = new QHBoxLayout(bar);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(new QLabel(QStringLiteral("执行方式"), bar));
+    auto* caption = new QVBoxLayout;
+    caption->setSpacing(1);
+    caption->addWidget(new QLabel(QStringLiteral("执行方式"), bar), 0, Qt::AlignCenter);
+    recheck_ = new QPushButton(QStringLiteral("重新核对"), bar);
+    recheck_->setObjectName("recheckExecution");
+    recheck_->setStyleSheet("QPushButton#recheckExecution { padding: 2px 5px; border: 1px solid #81a591; border-radius: 4px; }");
+    recheck_->hide();
+    caption->addWidget(recheck_, 0, Qt::AlignCenter);
+    layout->addLayout(caption);
+    if (execution_) {
+        QObject::connect(recheck_, &QPushButton::clicked, bar, [this] { execution_->Recheck(); });
+    }
     mode_ = new QComboBox(bar);
     mode_->setObjectName("globalExecutionMode");
     mode_->setAccessibleName(QStringLiteral("所有项目的执行方式"));
@@ -84,17 +99,35 @@ void ProjectUI::RefreshExecution() {
     if (!mode_) return;
     mode_->setCurrentIndex(projects_->ExecutionMode() == ProjectCollaborationMode::Parallel ? 1 : 0);
     int active = 0, queued = 0;
+    QList<ProjectExecutionWork> recovering;
     if (execution_) {
         for (const auto& work : execution_->Work({})) {
             if (work.phase == "queued" || work.phase == "reacquiring") ++queued;
-            else if (work.phase == "starting" || work.phase == "running" || work.phase == "recovering") ++active;
+            else if (work.phase == "starting" || work.phase == "running") ++active;
+            else if (work.phase == "recovering") recovering.append(work);
         }
     }
     const bool serial = projects_->ExecutionMode() == ProjectCollaborationMode::Serial;
-    const auto label = serial && active > 1
+    auto label = serial && active > 1
         ? QStringLiteral("正在切换到串行 · %1 个在途 Agent · %2 个排队").arg(active).arg(queued)
         : QStringLiteral("运行 %1 · 排队 %2").arg(active).arg(queued);
+    QStringList details;
+    if (!recovering.isEmpty()) {
+        label += QStringLiteral("\n待核对 %1").arg(recovering.size());
+        details << QStringLiteral("以下回合仍保留执行位置，等待核对原线程状态或保存核对结果。");
+        QHash<QString, QString> names;
+        for (const auto& project : projects_->Projects()) names.insert(project.id, project.name);
+        for (const auto& work : recovering) {
+            const auto turn = work.turnId.isEmpty() ? QStringLiteral("待确认") : work.turnId;
+            details << QStringLiteral("项目 %1 · 线程 %2 · 回合 %3")
+                           .arg(names.value(work.projectId, work.projectId), work.threadId, turn);
+        }
+    }
     counts_->setText(label);
+    const auto description = details.join('\n');
+    recheck_->setAccessibleDescription(description);
+    recheck_->setToolTip(description.toHtmlEscaped().replace('\n', "<br>"));
+    recheck_->setVisible(!recovering.isEmpty());
 }
 
 void ProjectUI::CreateProject() {
@@ -150,6 +183,7 @@ void ProjectUI::Release(AgentApp::AgentViewApi* api) noexcept {
     if (mode_) delete mode_->parentWidget();
     mode_=nullptr;
     counts_=nullptr;
+    recheck_=nullptr;
     if (execution_ && executionSubscription_) execution_->Unsubscribe(executionSubscription_);
     executionSubscription_ = 0;
     execution_ = nullptr;

@@ -253,6 +253,11 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/queued-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.QueuedDispatchRecovery PROPERTIES TIMEOUT 90)
+    add_test(NAME Agent.Execution.MissingRolloutRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckMissingRolloutRecovery.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/missing-rollout/$<CONFIG>")
+    set_tests_properties(Agent.Execution.MissingRolloutRecovery PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Collaboration.OutputLimitRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"

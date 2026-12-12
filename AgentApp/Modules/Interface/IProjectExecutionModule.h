@@ -36,4 +36,6 @@ public:
     // Preserve send order while an unselected session's thread is being opened. Acquire supplies its ready callback.
     virtual bool Prepare(const QString& project,const QString& owner,const QString& actor,const QString& thread,
                          Callback cancelled) = 0;
+    // Run the scheduled recovery check now. A release still requires confirmation and a journal commit.
+    virtual void Recheck() = 0;
 };

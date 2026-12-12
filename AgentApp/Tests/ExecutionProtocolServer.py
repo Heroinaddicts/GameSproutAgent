@@ -475,6 +475,8 @@ for line in sys.stdin:
             snapshot = root / (thread + ".json")
             if snapshot.is_file():
                 result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
+        active = any(turn["status"] == "inProgress" for turn in result["thread"]["turns"])
+        result["thread"]["status"] = {"type": "active", "activeFlags": []} if active else {"type": "idle"}
         if box == "workspaceWrite":
             result["sandbox"]["writableRoots"] = p["runtimeWorkspaceRoots"][1:]
         policies[thread] = result["sandbox"]

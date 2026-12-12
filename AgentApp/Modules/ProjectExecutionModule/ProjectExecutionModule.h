@@ -7,11 +7,16 @@
 #include <QTimer>
 
 class ProjectExecutionModule final : public IProjectExecutionModule {
+public:
+    void Recheck() override;
+
+private:
     struct Entry {
         ProjectExecutionWork work;
         Callback ready, cancelled;
         quint64 sequence = 0;
         bool submitted = false;
+        bool releasePending = false;
     };
     bool Initialize(AgentApp::AgentModuleApi*) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
@@ -33,8 +38,8 @@ class ProjectExecutionModule final : public IProjectExecutionModule {
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
     void Changed(const QString& project);
     void Pump();
-    void Recheck();
-    bool Save() const;
+    void CommitReconciledRelease(QHash<QString,Entry>::iterator entry);
+    bool Save(const QString& releasedActor = {}) const;
     IProjectModule* projects_ = nullptr;
     QString path_;
     QHash<QString,Entry> entries_;

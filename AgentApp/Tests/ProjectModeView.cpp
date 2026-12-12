@@ -1,13 +1,16 @@
 #include "DispatchFixtureAdapter.h"
 #include "ICollaborationModule.h"
+#include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QJsonObject>
+#include <QLabel>
 #include <QMainWindow>
 #include <cstdio>
 #include <stdexcept>
@@ -19,6 +22,7 @@ void check(bool ok, const QString& error) {
 
 class ProjectModeView final : public AgentApp::IAgentView {
     IProjectModule* projects_ = nullptr;
+    IProjectExecutionModule* execution_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     ICollaborationModule* collaboration_ = nullptr;
     DispatchFixtureAdapter* adapter_ = nullptr;
@@ -36,7 +40,7 @@ class ProjectModeView final : public AgentApp::IAgentView {
     bool Initialize(AgentApp::AgentViewApi* api) override {
         adapter_ = api->GetAgentModule<DispatchFixtureAdapter>("CodexAdapterModule");
         return adapter_ && AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
-               AgentGetModule(api,collaboration_,CollaborationModule);
+               AgentGetModule(api,collaboration_,CollaborationModule) && AgentGetModule(api,execution_,ProjectExecutionModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void LaunchFinished(AgentApp::AgentViewApi*) override {
@@ -62,9 +66,46 @@ class ProjectModeView final : public AgentApp::IAgentView {
             else if (session.name == "C") c_ = session.id;
         }
         check(!main_.isEmpty() && !a_.isEmpty() && !b_.isEmpty() && !c_.isEmpty(), "Missing sessions");
+        if (pass_ == "toggle") checkManualRecheck();
         if (pass_ == "restore") adapter_->FailNextResume(a_);
         clock_.start();
         settle_.start();
+    }
+    void checkManualRecheck() {
+        auto* button = window_->findChild<QAbstractButton*>("recheckExecution");
+        auto* counts = window_->findChild<QLabel*>("globalExecutionCount");
+        check(counts && button && !button->isVisible(), "Recheck should be hidden without recovering work");
+        execution_->Remember("p",a_,a_,"old-thread","old-turn");
+        int starts = 0;
+        check(execution_->Acquire("p",b_,b_,"waiting-thread",[&]{ ++starts; },{}), "Cannot queue waiting owner");
+        QCoreApplication::processEvents();
+        check(button->isVisible() && button->isEnabled() && !starts, "Recovery control unavailable or queue already released");
+        check(counts->text().contains(QStringLiteral("待核对 1")) && counts->text().contains(QStringLiteral("排队 1")) &&
+              button->toolTip().contains("old-thread") && button->toolTip().contains("old-turn"),
+              "Recovery count or original thread and turn missing from the workbench");
+
+        // Capture only synchronous requests from the click, never the periodic recovery poll.
+        QList<ProjectExecutionWork> requests;
+        execution_->SetRecoveryHandler([&](const auto& work){ requests.append(work); });
+        button->click();
+        execution_->SetRecoveryHandler({});
+        check(requests.size() == 1, "Recheck did not immediately query exactly one recovering owner");
+        const auto& work = requests.first();
+        check(work.projectId == "p" && work.actor == a_ && work.owner == a_ && work.threadId == "old-thread" &&
+              work.turnId == "old-turn" && work.phase == "recovering", "Recheck queried the wrong submission");
+        execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},{"unrelated-turn"});
+        QCoreApplication::processEvents();
+        const auto held = execution_->Work("p");
+        check(!starts && button->isVisible() && held.size() == 2 && held.first().phase == "recovering" &&
+              held.last().phase == "queued", "Manual recheck released unconfirmed work");
+
+        execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},{work.turnId});
+        QCoreApplication::processEvents();
+        check(starts == 1 && !button->isVisible() && !counts->text().contains(QStringLiteral("待核对")),
+              "Confirmed recovery did not hide recheck and admit the waiting owner");
+        execution_->Release(b_,{});
+        QCoreApplication::processEvents();
+        check(starts == 1 && execution_->Work({}).isEmpty(), "Manual recovery left work in the queue");
     }
     void choose(ProjectCollaborationMode mode) {
         const int index = selector_->findText(mode == ProjectCollaborationMode::Parallel ? QStringLiteral("并行") : QStringLiteral("串行"));

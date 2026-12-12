@@ -1,6 +1,11 @@
 #include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
+#include "AgentStateFile.h"
 #include <QApplication>
+#include <QDir>
+#include <QEventLoop>
+#include <QJsonArray>
+#include <QTimer>
 #include <cstdio>
 #include <stdexcept>
 
@@ -15,6 +20,49 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         return AgentGetModule(api,gate_,ProjectExecutionModule) && AgentGetModule(api,projects_,ProjectModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
+    void CheckUnboundRecovery() {
+        require(gate_->Acquire("p","owner","child","thread-c",[]{},{}),"Cannot reserve child");
+        QCoreApplication::processEvents();
+        require(gate_->Submitting("child","thread-c"),"Cannot persist unbound submission");
+        gate_->Reconcile("p","owner","child","thread-c",{},{});
+        gate_->Reconcile("p","owner","child","thread-c",{},{QString{}});
+        require(gate_->Work("p").size() == 1,"Late snapshot released a new submission");
+        gate_->Disconnected();
+
+        int starts = 0;
+        QEventLoop retry;
+        require(gate_->Acquire("q","next","next","thread-q",[&]{ ++starts; retry.quit(); },{}),
+                "Cannot queue another project");
+        gate_->Reconcile("q","owner","child","thread-c",{},{});
+        gate_->Reconcile("p","other","child","thread-c",{},{});
+        gate_->Reconcile("p","owner","other","thread-c",{},{});
+        gate_->Reconcile("p","owner","child","other",{},{});
+        gate_->Release("child",{});
+        QCoreApplication::processEvents();
+        require(starts == 0 && gate_->Work("p").size() == 1,"Unrelated receipt released recovery");
+
+        // A directory at the journal path makes QSaveFile fail even under a privileged test account.
+        const auto path = QDir(projects_->DataDirectory()).filePath("project-execution.json");
+        const auto backup = path + ".saved";
+        require(QFile::rename(path,backup) && QDir().mkdir(path),"Cannot obstruct the test journal");
+        gate_->Reconcile("p","owner","child","thread-c",{},{});
+        QCoreApplication::processEvents();
+        const auto held = gate_->Work("p");
+        require(starts == 0 && held.size() == 1 && held.first().phase == "recovering",
+                "Failed journal commit allowed cross-project admission");
+        require(QDir().rmdir(path) && QFile::rename(backup,path),"Cannot restore the test journal");
+        QTimer::singleShot(8000,&retry,&QEventLoop::quit);
+        retry.exec();
+        require(starts == 1 && gate_->Work("p").isEmpty(),"Journal retry needed another backend receipt");
+        gate_->Reconcile("p","owner","child","thread-c",{},{});
+        QCoreApplication::processEvents();
+        require(starts == 1,"Duplicate recovery receipt admitted the waiting project twice");
+        QJsonObject saved;
+        QString error;
+        require(AgentApp::StateFile::Load(path,saved,error) && saved["submitted"].isArray() &&
+                saved["submitted"].toArray().isEmpty(),"Released actor remained in the journal");
+        gate_->Release("next",{});
+    }
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
         done_ = true;
@@ -44,6 +92,8 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
             for (const auto& w : work) require(w.phase == "recovering","Unverified turn is not reserved");
             bool admitted = false;
             require(gate_->Acquire("p","waiting","waiting","thread-w",[&]{ admitted = true; },{}),"Queue rejected");
+            gate_->Reconcile("p","parent","parent","thread-p",{},{});
+            gate_->Reconcile("p","parent","parent","thread-p","other-turn",{});
             gate_->Reconcile("p","parent","parent","thread-p",{},{"other-turn"});
             gate_->Reconcile("p","parent","parent","wrong-thread",{},{"turn-p"});
             pump();
@@ -73,6 +123,7 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
             pump();
             require(order == QStringList{"cold","warm"},"Wrong second turn");
             gate_->Release("warm",{});
+            CheckUnboundRecovery();
         }
         std::puts("Verified execution recovery");
         QApplication::quit();

@@ -5,6 +5,7 @@
 class QDialog;
 class QComboBox;
 class QLabel;
+class QPushButton;
 #include "IWorkbenchNavigation.h"
 #include "ui_ProjectUI.h"
 
@@ -38,6 +39,7 @@ private:
     QPointer<QDialog> modelDialog_;
     QComboBox* mode_ = nullptr;
     QLabel* counts_ = nullptr;
+    QPushButton* recheck_ = nullptr;
     QWidget* panel_ = nullptr;
     QDockWidget* dock_ = nullptr;
     quint64 subscription_ = 0;
