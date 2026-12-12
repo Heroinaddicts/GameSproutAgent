@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "IProjectModule.h"
+#include "../Shared/BackgroundQueue.h"
 #include <QHash>
 #include <QObject>
 #include <QTimer>
@@ -47,5 +48,7 @@ private:
     std::function<void(const ProjectExecutionWork&)> recover_;
     QSet<QString> dirty_;
     QTimer pump_, recovery_;
+    AgentApp::BackgroundQueue planner_;
+    bool planning_ = false;
     quint64 sequence_ = 0, subscription_ = 0, token_ = 0;
 };

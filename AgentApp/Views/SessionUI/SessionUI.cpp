@@ -82,6 +82,9 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     ui_.continueTicketButton->hide();
     ui_.dispatchNotice->hide();
     stack_ = new QStackedWidget;
+    refreshTimer_ = new QTimer(panel_);
+    refreshTimer_->setSingleShot(true);
+    QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] { FlushVisiblePage(); });
     stack_->addWidget(panel_);
     tracePage_ = new TraceWorkspace;
     stack_->addWidget(tracePage_);
@@ -123,24 +126,25 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
                 RefreshConversation(sessions_->Conversation(displayedSession_));
             }
             if (stack_->currentWidget()==board_) board_->Refresh();
-            else if (stack_->currentWidget()==tracePage_) RefreshTrace();
+            else if (stack_->currentWidget()==tracePage_ && project==projects_->ActiveProjectId()) RefreshTrace();
         });
     }
     auto* playback = api->GetAgentView<ICollaborationPlayback>("CollaborationUI");
     QObject::connect(stack_, &QStackedWidget::currentChanged, panel_, [this, playback] {
+        ++reportRequest_;
         if (playback) playback->SetReplayActive(stack_->currentWidget() == tracePage_);
         if (boardListener_) boardListener_(stack_->currentWidget() == board_);
+        if (stack_->currentWidget()==panel_ && conversationDirty_ &&
+            displayedSession_==sessions_->ActiveSessionId(projects_->ActiveProjectId())) RefreshSelection();
     });
     traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref) {
-        if (ref == inspecting_) RefreshTrace();
+        if (ref == inspecting_ && stack_->currentWidget()==tracePage_) {
+            traceDirty_=true;
+            if (!refreshTimer_->isActive()) refreshTimer_->start(120);
+        }
         if (ref.sessionId!=displayedSession_ || !ref.taskId.isEmpty()) return;
         ui_.messageHistory->InvalidateThinking(ref);
-        if (thinkingRefreshPending_) return;
-        thinkingRefreshPending_=true;
-        QTimer::singleShot(60,panel_,[this]{
-            thinkingRefreshPending_=false;
-            RefreshConversation(sessions_->Conversation(displayedSession_));
-        });
+        QueueConversation();
     });
     mounted_ = api->SetCentralPage("SessionUI", stack_);
     if (!mounted_) return false;
@@ -199,22 +203,23 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
         }
     });
     runSubscription_ = runs_->Subscribe([this](const QString& id) {
-        if (id == displayedSession_) RefreshConversation(sessions_->Conversation(id));
+        if (id == displayedSession_) QueueConversation();
     });
     budgetSubscription_ = budgets_->Subscribe([this](const QString& id) {
-        if (id == displayedSession_) RefreshBudget();
+        if (id != displayedSession_) return;
+        if (stack_->currentWidget()==panel_) RefreshBudget();
+        else conversationDirty_=true;
     });
     approvalSubscription_ = approvals_->Subscribe([this](const QString& id) {
         if (id != displayedSession_) return;
-        const auto state = sessions_->Conversation(id);
-        RefreshCommandStatus(state.lastTurnId);
-        RefreshConversation(state);
+        commandsDirty_=true;
+        QueueConversation();
     });
     if (!approvalSubscription_) return false;
     toolSubscription_ = tools_->Subscribe([this](const QString& id) {
         if (displayedSession_ == id) {
-            RefreshActiveTools();
-            RefreshConversation(sessions_->Conversation(id));
+            toolsDirty_=true;
+            QueueConversation();
         }
     });
     projectSubscription_ = projects_->Subscribe([this] { RefreshSelection(); });
@@ -226,7 +231,11 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
         const auto state = sessions_->Conversation(id);
         RememberUnsent(id, state);
         if (id == displayedSession_) {
-            if (state.busy) RefreshConversation(state);
+            // Start, cancellation and completion must change composer controls immediately.
+            if (stack_->currentWidget()!=panel_) conversationDirty_=true;
+            else if (state.busy && !canSend_ && ui_.interruptButton->isEnabled()==
+                     (state.canInterrupt || state.executionPhase=="queued")) QueueConversation();
+            else if (state.busy) RefreshConversation(state);
             else RefreshSelection();
         } else if (displayedRole_ == AgentContextRole::ProjectLead &&
                    (!state.busy || (id == shownDispatch_.owner && shownDispatch_.work.phase != "running"))) {
@@ -238,10 +247,23 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
     return projectSubscription_ && sessionSubscription_ && toolSubscription_ && runSubscription_;
 }
 
+void SessionUI::QueueConversation() {
+    conversationDirty_=true;
+    if (stack_->currentWidget()==panel_ && !refreshTimer_->isActive()) refreshTimer_->start(45);
+}
+
+void SessionUI::FlushVisiblePage() {
+    if (stack_->currentWidget()==tracePage_ && traceDirty_) RefreshTrace();
+    else if (stack_->currentWidget()==panel_ && conversationDirty_)
+        RefreshConversation(sessions_->Conversation(displayedSession_));
+}
+
 void SessionUI::RefreshSelection() {
     const auto projectId = projects_->ActiveProjectId();
     const auto active = sessions_->ActiveSessionId(projectId);
     if (displayedSession_ != active) {
+        ++selectionEpoch_;
+        ++reportRequest_;
         LeaveTrace();
         ui_.sessionModelProfile->hidePopup();
         ui_.approvalModeButton->menu()->hide();
@@ -258,6 +280,7 @@ void SessionUI::RefreshSelection() {
         RefreshDeliveries();
         RefreshCommandStatus(sessions_->Conversation(active).lastTurnId);
         RefreshActiveTools();
+        commandsDirty_=toolsDirty_=false;
         ui_.messageInput->setPlainText(drafts_.value(active));
         ui_.messageInput->moveCursor(QTextCursor::End);
         RefreshUnsentList();
@@ -371,13 +394,11 @@ void SessionUI::RefreshDeliveries() {
             });
             if (cached!=previous.cend()) result.summary=cached->summary;
             else {
-                QList<ChangeSetFile> files;
                 const bool hasReport=std::any_of(result.paths.cbegin(),result.paths.cend(),[](const QString& path){
                     return path.endsWith(".md",Qt::CaseInsensitive) || path.endsWith(".markdown",Qt::CaseInsensitive);
                 });
-                QString error;
-                if (changes_ && hasReport) files=changes_->Files(project,result.snapshot,error);
-                result.summary=SummarizeDelivery(submitted->note,files);
+                result.summary=SummarizeDelivery(submitted->note,{});
+                if (changes_ && hasReport) ReadSummary(project,result,submitted->note);
             }
         }
         deliveries_.append(std::move(result));
@@ -385,22 +406,57 @@ void SessionUI::RefreshDeliveries() {
     std::sort(deliveries_.begin(),deliveries_.end(),[](const auto& a,const auto& b){ return a.number<b.number; });
 }
 
+void SessionUI::ReadSummary(const QString& project, const ConversationDelivery& delivery, const QString& note) {
+    const auto current=[this, panel=QPointer<QWidget>(panel_), project, epoch=selectionEpoch_, owner=displayedSession_] {
+        return panel && epoch==selectionEpoch_ && owner==displayedSession_ && project==projects_->ActiveProjectId();
+    };
+    const auto publish=[this,current,number=delivery.number,version=delivery.version,snapshot=delivery.snapshot](
+            const DeliverySummary& summary) {
+        if (!current()) return;
+        for (auto& row : deliveries_) {
+            if (row.number!=number || row.version!=version || row.snapshot!=snapshot) continue;
+            if (row.summary!=summary) {
+                row.summary=summary;
+                QueueConversation();
+            }
+            return;
+        }
+    };
+    changes_->ReadAsync(project,delivery.snapshot,[this,current,note,publish](const auto& files,const auto& error) {
+        if (current() && error.isEmpty())
+            summaries_.Post([note,files] { return SummarizeDelivery(note,files); },publish);
+    });
+}
+
 void SessionUI::OpenReport(const ConversationDelivery& delivery,const QString& path) {
+    const auto request=++reportRequest_;
     const auto title=QStringLiteral("工单 #%1 · 交付 R%2").arg(delivery.number).arg(delivery.version);
     if (path.isEmpty()) {
         if (!delivery.inlineNote.isEmpty()) ShowDeliveryNote(panel_,title,delivery.inlineNote);
         return;
     }
     const auto project=projects_->ActiveProjectId();
-    QString error;
-    const auto files=changes_ ? changes_->Files(project,delivery.snapshot,error) : QList<ChangeSetFile>{};
-    for (const auto& file : files) {
-        if (file.path!=path) continue;
-        ShowDeliveryReport(panel_,title,file);
+    if (!changes_) {
+        QMessageBox::warning(panel_,QStringLiteral("无法打开交付附件"),QStringLiteral("交付快照服务不可用。"));
         return;
     }
-    QMessageBox::warning(panel_,QStringLiteral("无法打开交付附件"),
-                         error.isEmpty() ? QStringLiteral("该版本的快照中找不到此附件。") : error);
+    changes_->ReadAsync(project,delivery.snapshot,
+        [this,panel=QPointer<QWidget>(panel_),project,request,title,path,number=delivery.number,
+         version=delivery.version,snapshot=delivery.snapshot](const QList<ChangeSetFile>& files,const QString& error) {
+            if (!panel || request!=reportRequest_ || project!=projects_->ActiveProjectId() ||
+                stack_->currentWidget()!=panel_) return;
+            const auto current=std::any_of(deliveries_.cbegin(),deliveries_.cend(),[&](const auto& row) {
+                return row.number==number && row.version==version && row.snapshot==snapshot;
+            });
+            if (!current) return;
+            for (const auto& file : files) {
+                if (file.path!=path) continue;
+                ShowDeliveryReport(panel_,title,file);
+                return;
+            }
+            QMessageBox::warning(panel_,QStringLiteral("无法打开交付附件"),
+                                 error.isEmpty() ? QStringLiteral("该版本的快照中找不到此附件。") : error);
+        });
 }
 
 void SessionUI::RefreshOutgoing(const AgentConversation& state) {
@@ -510,8 +566,15 @@ void SessionUI::ResumeOutgoing() {
 }
 
 void SessionUI::RefreshConversation(const AgentConversation& state) {
+    if (stack_->currentWidget()!=panel_) {
+        conversationDirty_=true;
+        return;
+    }
+    conversationDirty_=false;
     const bool selected = !displayedSession_.isEmpty();
-    if (commandTurn_ != state.lastTurnId) RefreshCommandStatus(state.lastTurnId);
+    if (commandTurn_ != state.lastTurnId || commandsDirty_) RefreshCommandStatus(state.lastTurnId);
+    if (toolsDirty_) RefreshActiveTools();
+    commandsDirty_=toolsDirty_=false;
     const auto receipts = dispatchReceipts_ ? dispatchReceipts_->DispatchReceipts(displayedSession_) : QList<SessionDispatchReceipt>{};
     QString thread;
     for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId()))
@@ -593,16 +656,16 @@ void SessionUI::RefreshCommandStatus(const QString& turnId) {
         if (session.id == displayedSession_) { thread = session.threadId; break; }
     }
     if (thread.isEmpty()) return;
-    QList<ProjectCommandRecord> records;
-    for (const auto& r : approvals_->Records(displayedSession_))
-        if (r.threadId == thread && r.turnId == turnId) records.append(r);
-    if (records.isEmpty()) return;
-    commandActivity_ = CommandPresentation::activity(records);
+    const auto records=approvals_->Records(displayedSession_);
+    commandActivity_ = CommandPresentation::activity(records,thread,turnId);
 
     int executed = 0, nonzero = 0;
     const ProjectCommandRecord* latestCommand = nullptr;
     const ProjectCommandRecord* latestNonzero = nullptr;
-    for (const auto& r : std::as_const(records)) {
+    const ProjectCommandRecord* last = nullptr;
+    for (const auto& r : records) {
+        if (r.threadId != thread || r.turnId != turnId) continue;
+        last=&r;
         // A network checkpoint can share a terminal item. Its exit code confirms execution.
         if (r.kind != "command" && !(r.kind == "network" && r.exitCode)) continue;
         latestCommand = &r;
@@ -610,6 +673,7 @@ void SessionUI::RefreshCommandStatus(const QString& turnId) {
         ++executed;
         if (*r.exitCode != 0) { ++nonzero; latestNonzero = &r; }
     }
+    if (!last) return;
     const auto* detail = latestNonzero ? latestNonzero : latestCommand;
     if (detail) commandRequestId_ = detail->requestId;
     if (executed) {
@@ -619,7 +683,7 @@ void SessionUI::RefreshCommandStatus(const QString& turnId) {
         if (!latestCommand->exitCode)
             commandSummary_ += QStringLiteral(" · 最近命令%1").arg(CommandPresentation::status(*latestCommand));
     } else {
-        const auto& r = latestCommand ? *latestCommand : records.last();
+        const auto& r = latestCommand ? *latestCommand : *last;
         commandSummary_ = (r.kind == "autoReview" ? QString{} : CommandPresentation::operation(r)) + CommandPresentation::status(r);
     }
 }
@@ -627,7 +691,7 @@ void SessionUI::RefreshCommandStatus(const QString& turnId) {
 void SessionUI::RefreshActiveTools() {
     activeToolActions_.clear();
     if (displayedSession_.isEmpty()) return;
-    const auto records = tools_->Records(displayedSession_);
+    const auto records = tools_->DisplayRecords(displayedSession_);
     for (const auto& record : records)
         if (record.status == "running")
             activeToolActions_.insert(record.call.turnId, ProjectToolPresentation::action(record.call));
@@ -719,6 +783,7 @@ void SessionUI::LeaveTrace() {
     else if (stack_) stack_->setCurrentWidget(panel_);
 }
 void SessionUI::RefreshTrace() {
+    traceDirty_=false;
     QString project,session;
     const auto pid=projects_->ActiveProjectId();
     for(const auto& p:projects_->Projects()) if(p.id==pid) project=p.name;
@@ -742,6 +807,9 @@ void SessionUI::Show() { if (stack_) stack_->show(); }
 void SessionUI::Hide() { if (stack_) stack_->hide(); }
 
 void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    ++selectionEpoch_;
+    ++reportRequest_;
+    summaries_.Close();
     if (modelSubscription_) models_->UnsubscribeModelSettings(modelSubscription_);
     modelSubscription_ = 0;
     models_ = nullptr;

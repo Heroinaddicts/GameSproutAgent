@@ -51,9 +51,11 @@ inline QString status(const ProjectCommandRecord& r) {
     return status(r.status);
 }
 
-inline const ProjectCommandRecord* activeRecord(const QList<ProjectCommandRecord>& records) {
+inline const ProjectCommandRecord* activeRecord(const QList<ProjectCommandRecord>& records,
+                                                 const QString& thread, const QString& turn) {
     const ProjectCommandRecord* running = nullptr;
     for (auto it = records.crbegin(); it != records.crend(); ++it) {
+        if (it->threadId != thread || it->turnId != turn) continue;
         if (it->status == "pending") return &*it;
         if (it->kind == "autoReview") {
             if (!running && it->status == "inProgress") running = &*it;
@@ -65,8 +67,8 @@ inline const ProjectCommandRecord* activeRecord(const QList<ProjectCommandRecord
     return running;
 }
 
-inline QString activity(const QList<ProjectCommandRecord>& records) {
-    const auto* record = activeRecord(records);
+inline QString activity(const QList<ProjectCommandRecord>& records, const QString& thread, const QString& turn) {
+    const auto* record = activeRecord(records, thread, turn);
     if (!record) return {};
     const auto name = record->native ? record->command.join(' ').simplified().left(70)
                                      : QFileInfo(record->command.value(0)).fileName();

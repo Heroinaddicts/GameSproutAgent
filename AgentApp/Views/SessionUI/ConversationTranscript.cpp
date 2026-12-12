@@ -18,6 +18,7 @@
 #include <algorithm>
 
 namespace {
+constexpr qsizetype ProgressPageSize=12;
 QTextCharFormat ink(const QColor& color,bool bold=false) {
     QTextCharFormat style;
     style.setForeground(color);
@@ -81,6 +82,11 @@ ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(p
         }
         if (url.scheme()=="thinking" && row.role=="thinking") {
             thinkingOpen_.insert(row.turn,!thinkingOpen_.value(row.turn,row.openByDefault));
+        } else if (url.scheme()=="progress" && row.role=="thinking" && parts.size()==2) {
+            const auto end=parts.last().toLongLong(&valid);
+            if (!valid || end<=0 || end>row.updates.size()) return;
+            if (end==row.updates.size()) thinkingPageEnd_.remove(row.turn);
+            else thinkingPageEnd_.insert(row.turn,end);
         } else if (url.scheme()=="fold" && row.folded) {
             const auto id=key(row.role,row.turn,index);
             if (!toggledFolds_.remove(id)) toggledFolds_.insert(id);
@@ -91,7 +97,7 @@ ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(p
             return cursorRect(cursor).top();
         };
         const int desiredY=qMax(0,rowY());
-        Redraw(0,true,false);
+        if (row.role!="thinking" || !RefreshThinking(index)) Redraw(0,true,false);
         verticalScrollBar()->setValue(verticalScrollBar()->value()+rowY()-desiredY);
     });
 }
@@ -156,7 +162,7 @@ void ConversationTranscript::BeginCard(QTextCursor& c,Qt::Alignment side,int wid
     auto style=cell.format().toTableCellFormat();
     style.setBackground(fill);
     cell.setFormat(style);
-    cards_.append({table,width,border,column});
+    cards_.append({table,width,border,column,rowStarts_.size()-1});
     FitCard(cards_.last());
     c=cell.firstCursorPosition();
 }
@@ -222,6 +228,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         toggledFolds_.clear();
         thinking_.clear();
         thinkingOpen_.clear();
+        thinkingPageEnd_.clear();
         reviewTickets_.clear();
     }
     QHash<QString,QList<SessionDispatchReceipt::Ticket>> confirmed;
@@ -263,7 +270,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         const bool stream=chat.busy && last+1==chat.messages.size() && first.role=="assistant";
         if (!stream && first.role=="assistant" && first.turnId!=requestTurn && !first.turnId.isEmpty() && !resultTickets.isEmpty()) {
             if (!reviewTickets_.contains(first.turnId)) {
-                const auto events=history.Timeline({session,thread,first.turnId,{}});
+                const auto events=history.DisplayTimeline({session,thread,first.turnId,{}});
                 const auto assigned=!events.isEmpty() && events.first().kind=="state" && events.first().itemId=="running"
                                   ? events.first().ticket : 0;
                 reviewTickets_.insert(first.turnId,assigned);
@@ -294,7 +301,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         if (final.role=="user" && !final.turnId.isEmpty() && !attached.contains(final.turnId)) {
             attached.insert(final.turnId);
             if (!thinking_.contains(final.turnId))
-                thinking_.insert(final.turnId,PublicUpdates(history.Timeline({session,thread,final.turnId,{}})));
+                thinking_.insert(final.turnId,PublicUpdates(history.DisplayTimeline({session,thread,final.turnId,{}})));
             auto updates=thinking_.value(final.turnId);
             for (const auto& ticket : confirmed.value(final.turnId)) {
                 if (std::any_of(updates.cbegin(),updates.cend(),[&](const Update& u){return u.ticket==ticket.number;})) continue;
@@ -329,23 +336,17 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         cursor.insertText(next.last().text.mid(rows_.last().text.size()));
         if (follow) verticalScrollBar()->setValue(verticalScrollBar()->maximum());
     }
-    const bool updatingCard=reuse && common+1==rows_.size() && rows_.size()==next.size() &&
-                            rows_.last().role=="thinking" && next.last().role=="thinking" &&
-                            rows_.last().turn==next.last().turn && !cards_.isEmpty() && cards_.last().table;
+    const bool updatingCard=reuse && common<rows_.size() && rows_.size()==next.size() &&
+                            rows_.at(common).role=="thinking" && next.at(common).role=="thinking" &&
+                            rows_.at(common).turn==next.at(common).turn &&
+                            std::equal(rows_.cbegin()+common+1,rows_.cend(),next.cbegin()+common+1);
     if (updatingCard) {
-        rows_.last()=std::move(next.last());
-        auto cell=cards_.last().table->cellAt(0,0);
-        auto cursor=cell.firstCursorPosition();
-        const auto header=cursor.blockFormat();
+        rows_[common]=next.at(common);
         const auto previous=verticalScrollBar()->value();
-        cursor.beginEditBlock();
-        cursor.setPosition(cell.lastCursorPosition().position(),QTextCursor::KeepAnchor);
-        cursor.removeSelectedText();
-        cursor.setBlockFormat(header);
-        WriteThinking(cursor,common);
-        cursor.endEditBlock();
-        verticalScrollBar()->setValue(follow ? verticalScrollBar()->maximum() : previous);
-        return;
+        if (RefreshThinking(common)) {
+            verticalScrollBar()->setValue(follow ? verticalScrollBar()->maximum() : previous);
+            return;
+        }
     }
     const bool rebuild=!reuse || common<rows_.size();
     rows_=std::move(next);
@@ -394,6 +395,24 @@ void ConversationTranscript::LinkTicketMentions(int start,int end,qsizetype row)
     }
 }
 
+bool ConversationTranscript::RefreshThinking(qsizetype index) {
+    const auto card=std::find_if(cards_.crbegin(),cards_.crend(),[&](const auto& item){return item.row==index;});
+    if (card==cards_.crend() || !card->table) return false;
+    const auto before=document()->characterCount();
+    auto cell=card->table->cellAt(0,0);
+    auto cursor=cell.firstCursorPosition();
+    const auto header=cursor.blockFormat();
+    cursor.beginEditBlock();
+    cursor.setPosition(cell.lastCursorPosition().position(),QTextCursor::KeepAnchor);
+    cursor.removeSelectedText();
+    cursor.setBlockFormat(header);
+    WriteThinking(cursor,index);
+    cursor.endEditBlock();
+    const auto shift=document()->characterCount()-before;
+    for (auto j=index+1; j<rowStarts_.size(); ++j) rowStarts_[j]+=shift;
+    return true;
+}
+
 void ConversationTranscript::WriteThinking(QTextCursor& c,qsizetype i) {
     const auto& row=rows_[i];
     const bool open=thinkingOpen_.value(row.turn,row.openByDefault);
@@ -416,7 +435,24 @@ void ConversationTranscript::WriteThinking(QTextCursor& c,qsizetype i) {
         c.insertText(QStringLiteral("等待公开进展…"),ink(QColor("#647167")));
     }
     if (!open) return;
-    for (const auto& update : row.updates) {
+    const auto countAll=row.updates.size();
+    const auto end=qMin(countAll,thinkingPageEnd_.value(row.turn,countAll));
+    const auto startIndex=qMax<qsizetype>(0,end-ProgressPageSize);
+    if (countAll>ProgressPageSize) {
+        QTextBlockFormat nav;
+        nav.setTopMargin(6);
+        c.insertBlock(nav);
+        c.insertText(QStringLiteral("第 %1–%2 条    ").arg(startIndex+1).arg(end),ink(QColor("#657468")));
+        const auto jump=[&](const QString& caption,qsizetype target) {
+            link(c,caption,QStringLiteral("progress:%1/%2").arg(i).arg(target));
+            c.insertText("    ",QTextCharFormat{});
+        };
+        if (startIndex>0) jump(QStringLiteral("更早进展"),startIndex);
+        if (end+ProgressPageSize<countAll) jump(QStringLiteral("下一页"),end+ProgressPageSize);
+        if (end<countAll) jump(QStringLiteral("最新进展"),countAll);
+    }
+    for (auto n=startIndex; n<end; ++n) {
+        const auto& update=row.updates.at(n);
         QTextBlockFormat line;
         line.setTopMargin(6);
         c.insertBlock(line);

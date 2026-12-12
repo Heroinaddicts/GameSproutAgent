@@ -7,18 +7,22 @@
 #include "Delegation.h"
 #include "ModelServiceError.h"
 #include "../Shared/SessionDirectories.h"
+#include "../AgentRunModule/RolloutHistory.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTimer>
 #include <algorithm>
+#include <atomic>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -134,13 +138,15 @@ QString localQwenCatalog(const QString& codexHome, const QString& slug, int cont
 // thread/resume projects visible items and omits externally supplied tool outputs. Only an
 // ambiguous post-submission restart needs the native rollout receipt. A user message or
 // model tool call with the same text cannot produce a named, call-id-less host output.
-QString collaborationReceiptTurn(const QString& path, const QString& thread, const QString& expected) {
+QString collaborationReceiptTurn(const QString& path, const QString& thread, const QString& expected,
+                                 const std::atomic_bool& cancelled) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return {};
     const auto first = QJsonDocument::fromJson(file.readLine()).object();
     if (first["type"] != "session_meta" || first["payload"].toObject()["id"] != thread) return {};
     QString activeTurn, matchedTurn;
     while (!file.atEnd()) {
+        if (cancelled) return {};
         const auto line = file.readLine();
         if (!line.contains("task_started") && !line.contains("gamesprout_collaboration_event")) continue;
         const auto row = QJsonDocument::fromJson(line).object();
@@ -287,6 +293,7 @@ bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi* api) {
 }
 
 bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
+    historyPool_.setMaxThreadCount(2);
     modelSettings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
     if (modelSettings_) {
         for (const auto& profile : modelSettings_->ModelSettings().profiles)
@@ -307,16 +314,26 @@ bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
     execution_->SetRecoveryHandler([this](const auto& work){ RecoverExecution(work); });
     budgets_->SetDisconnectHandler([this](const QString& cause) {
         ready_ = false;
-        if (process_ && process_->state() != QProcess::NotRunning) {
+        if (transport_ && transport_->Active()) {
             disconnectCause_ = cause;
-            process_->kill();
+            transport_->Kill();
         } else ProcessLost(cause);
     });
     auto definitions = tools_->Definitions();
     definitions.append(Delegation::Definition());
     for (const auto& tool : CollaborationTools::Definitions()) definitions.append(tool);
     return toolServer_->Start(definitions, [this](ProjectToolCall call, IToolRunModule::Completion done) {
-        DispatchTool(std::move(call), std::move(done));
+        if (call.name == "delegate_tasks" || (CollaborationTools::IsTool(call.name) &&
+            call.arguments.value("action").toString() != "deliver")) {
+            DispatchTool(std::move(call),std::move(done));
+            return;
+        }
+        const auto child = children_.constFind(call.sessionId);
+        const auto owner = child == children_.cend() ? call.sessionId : child->task.sessionId;
+        tools_->WhenReady(owner,[this,call=std::move(call),done=std::move(done),generation=connectionGeneration_]() mutable {
+            if (generation != connectionGeneration_) { done(false,QStringLiteral("连接已更换，未执行项目操作。")); return; }
+            DispatchTool(std::move(call),std::move(done));
+        });
     }, [this](const ProjectToolCall& call) {
         if (call.name == "delegate_tasks") StopBatch(call);
         else if (IIsolatedCommand::IsFileQuery(call.name))
@@ -419,11 +436,18 @@ IToolRunModule::Completion CodexAdapterModule::TraceTool(const ProjectToolCall& 
 }
 
 void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Completion done, bool dequeued) {
+    if (call.cancelled && call.cancelled->load()) {
+        done(false,QStringLiteral("调用已取消，未执行项目操作。")); return;
+    }
     const auto key = call.sessionId;
     const auto it = sessions_.constFind(key);
     if (!ready_ || it == sessions_.cend() || call.callId.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty()
         || it->threadId != call.threadId || it->turnId != call.turnId || it->interrupting) {
         done(false, QStringLiteral("这次调用所属的会话或回合已结束，未执行项目操作。"));
+        return;
+    }
+    if (it->deliveryPending && call.name != "collaboration_inbox") {
+        done(false, QStringLiteral("交付文件正在归档，请等待本次交付回执。"));
         return;
     }
     if (!dequeued && it->isolatedExecutor && IIsolatedCommand::IsFileQuery(call.name)) {
@@ -627,6 +651,7 @@ void CodexAdapterModule::Failure(const QString& sessionId, const QString& messag
 }
 
 void CodexAdapterModule::ProcessLost(const QString& cause) {
+    CancelRestore();
     ready_ = false;
     localShell_.clear();
     execution_->Disconnected();
@@ -634,7 +659,6 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
     for (const auto& key : nativeStops_.keys()) FinishNativeStop(key,false);
     pending_.clear();
     policyChanges_.clear();
-    output_.clear();
     sessionByThread_.clear();
     toolServer_->InvalidateSessions();
     for (const auto& session : fileQueries_.keys()) CancelQueuedQueries(session);
@@ -680,8 +704,6 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
     if (modelSettings_)
         for (const auto& profile : modelSettings_->ModelSettings().profiles)
             if (!profile.apiKeyEnv.isEmpty()) environment.remove(profile.apiKeyEnv);
-    process_->setProcessEnvironment(environment);
-    process_->setWorkingDirectory(home);
     // 用 TOML 字符串传递 provider 的用户配置，QProcess 逐参数启动。
     const auto tomlString = [](const QString& value) {
         QByteArray array = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
@@ -692,7 +714,7 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
         "-c", "model_providers.gamesprout={name=\"AgentApp\",wire_api=\"responses\",supports_websockets=false,base_url=" + tomlString(endpoint) + "}"
     };
     args << "app-server" << "--listen" << "stdio://";
-    process_->start(exe, args);
+    transport_->Start(exe, args, home, environment);
 }
 
 void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) {
@@ -725,29 +747,21 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
         OpenThread(sessionId);
         return;
     }
-    if (!process_) {
-        process_ = std::make_unique<QProcess>();
-        QObject::connect(process_.get(), &QProcess::readyReadStandardOutput, process_.get(), [this] { ReadOutput(); });
-        QObject::connect(process_.get(), &QProcess::readyReadStandardError, process_.get(), [this] {
-            // Consume stderr independently: it is diagnostic output, never part of the protocol stream.
-            auto bytes = process_->readAllStandardError();
-            if (!bytes.isEmpty()) qDebug().noquote() << QString::fromUtf8(bytes).trimmed();
-        });
-        QObject::connect(process_.get(), &QProcess::started, process_.get(), [this] {
-            const auto pid = process_->processId();
-            QTimer::singleShot(30000, process_.get(), [this, pid] {
-                if (!ready_ && process_->state() == QProcess::Running && process_->processId() == pid) {
-                    process_->kill();
-                    ProcessLost(QStringLiteral("Codex 初始化超时，请检查 AGENTAPP_CODEX_EXE。"));
+    if (!transport_) {
+        transport_ = std::make_unique<CodexTransport>([this] {
+            const auto generation = ++connectionGeneration_;
+            QTimer::singleShot(30000, transport_.get(), [this, generation] {
+                if (!ready_ && transport_->Active() && connectionGeneration_ == generation) {
+                    disconnectCause_ = QStringLiteral("Codex 初始化超时，请检查 AGENTAPP_CODEX_EXE。");
+                    transport_->Kill();
                 }
             });
-            ++connectionGeneration_;
             Request("initialize", {{"clientInfo", QJsonObject{{"name", "gamesprout_agent"}, {"version", "0.1"}}},
                                    {"capabilities", QJsonObject{{"experimentalApi",true},{"requiredHumanApproval",true}}}},
                 [this](const QJsonObject&, const QString& error) {
                     if (!error.isEmpty()) {
-                        process_->kill();
-                        ProcessLost(error);
+                        disconnectCause_ = error;
+                        transport_->Kill();
                         return;
                     }
                     Write({{"method", "initialized"}});
@@ -758,7 +772,7 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
                             if (!error.isEmpty() || name.isEmpty() || shell["path"].toString().trimmed().isEmpty()) {
                                 disconnectCause_ = QStringLiteral("Codex 无法确认本地执行 Shell：%1").arg(
                                     error.isEmpty() ? QStringLiteral("environment/info 缺少 shell.name 或 shell.path") : error);
-                                process_->kill();
+                                transport_->Kill();
                                 return;
                             }
                             localShell_ = name;
@@ -767,26 +781,24 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
                             for (const auto& id : waiting) if (sessions_.value(id).opening) OpenThread(id);
                         }, 10000);
                 });
-        });
-        QObject::connect(process_.get(), &QProcess::errorOccurred, process_.get(), [this](QProcess::ProcessError e) {
-            if (e == QProcess::FailedToStart) ProcessLost(QStringLiteral("无法启动 Codex：") + process_->errorString());
-        });
-        QObject::connect(process_.get(), &QProcess::finished, process_.get(), [this](int code, QProcess::ExitStatus) {
+        }, [this](const QJsonObject& message) { Receive(message); }, [this](int code, QString error) {
             auto cause = std::exchange(disconnectCause_, {});
+            if (cause.isEmpty()) cause = std::move(error);
             if (cause.isEmpty()) cause = QStringLiteral("Codex 已断开（退出码 %1）。重新打开会话可恢复已保存的消息。").arg(code);
             ProcessLost(cause);
         });
     }
-    if (process_->state() == QProcess::NotRunning) {
-        budgets_->EnsureEndpoint([this](const QString& endpoint, const QString& error) {
+    if (!transport_->Active()) {
+        budgets_->EnsureEndpoint([this, context=QPointer(transport_.get())](const QString& endpoint, const QString& error) {
+            if (!context || context->Active()) return;
             if (!error.isEmpty()) { ProcessLost(error); return; }
-            if (process_ && process_->state() == QProcess::NotRunning) StartServer(endpoint);
+            StartServer(endpoint);
         });
     }
 }
 
 void CodexAdapterModule::Write(const QJsonObject& object) {
-    process_->write(QJsonDocument(object).toJson(QJsonDocument::Compact) + '\n');
+    transport_->Write(object);
 }
 
 void CodexAdapterModule::Request(const QString& method, const QJsonObject& params, Reply callback, int timeoutMs) {
@@ -800,7 +812,7 @@ void CodexAdapterModule::RequestRpc(const QString& method, const QJsonObject& pa
     pending_.insert(id, std::move(callback));
     Write({{"id", id}, {"method", method}, {"params", params}});
     if (timeoutMs > 0) {
-        QTimer::singleShot(timeoutMs, process_.get(), [this, id, method] {
+        QTimer::singleShot(timeoutMs, transport_.get(), [this, id, method] {
             const auto reply = pending_.take(id);
             if (!reply) return;
             const auto error = QStringLiteral("Codex %1 超时，尚未发送本轮请求。").arg(method);
@@ -938,7 +950,7 @@ QJsonObject CodexAdapterModule::ThreadParams(const QString& sessionId, const QJs
     if (model.model == localQwenModel(model.baseUrl)
         && config.value("model_catalog_json").toString().isEmpty()) {
         if (!isChild && QFile::exists(":/gamesprout/codex/prompt.md")) {
-            const auto catalog = localQwenCatalog(process_->workingDirectory(), model.model, model.contextWindow, error);
+            const auto catalog = localQwenCatalog(transport_->WorkingDirectory(), model.model, model.contextWindow, error);
             if (catalog.isEmpty()) return {};
             chatConfig.insert("model_catalog_json", catalog);
         } else if (model.model == basaltModel && model.contextWindow == 0 && !config.value("model_context_window").isDouble()) {
@@ -1056,14 +1068,14 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                     it->effectiveSettings = {};
                     if (!BindContext(sessionId,id,it->roots,effectivePolicy,{},budgetError)) {
                         disconnectCause_ = QStringLiteral("无法收紧恢复工单的模型路由，已停止本地任务服务。") + budgetError;
-                        process_->kill();
+                        transport_->Kill();
                         return;
                     }
                     Request("turn/interrupt", {{"threadId",id},{"turnId",activeWorkTurn}},
                         [this,sessionId,id](const QJsonObject&, const QString& error) {
                             if (!error.isEmpty()) {
                                 disconnectCause_ = QStringLiteral("恢复工单权限不符且无法确认中断，已停止本地任务服务。") + error;
-                                if (process_) process_->kill();
+                                if (transport_) transport_->Kill();
                                 return;
                             }
                             Request("thread/unsubscribe", {{"threadId",id}}, {});
@@ -1087,60 +1099,177 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                 return;
             }
             sessionByThread_.insert(id, sessionId);
-            CodexChatEvent snapshot{CodexChatEvent::Snapshot, sessionId, id};
-            const bool reconcilingWork = !children_.contains(sessionId) && !productSessions_->CollaborationWork(sessionId).isEmpty();
-            const auto execution = threadExecutionSnapshot(thread, params["threadId"].toString(id));
-            const auto& active = execution.active;
-            const auto recovered = isChild ? QSet<QString>{} : trace_->RestoreRollout(sessionId,id,thread["path"].toString());
-            for (const auto turnValue : thread.value("turns").toArray()) {
-                const auto turn = turnValue.toObject();
-                const auto turnId = turn.value("id").toString();
+            Restore(sessionId, thread, isChild);
+        }, 30000);
+}
+
+// Native history and its host receipt are read without touching any mutable
+// plugin state. Only this thread's notifications wait for its snapshot.
+struct CodexAdapterModule::Resume {
+    QString session, id;
+    QJsonObject thread;
+    QJsonArray turns, items;
+    CodexChatEvent snapshot{CodexChatEvent::Snapshot};
+    QHash<QString,QList<AgentTraceEvent>> history;
+    QSet<QString> recovered;
+    std::deque<QJsonObject> deferred;
+    qsizetype turnIndex = 0, itemIndex = -1;
+    bool child = false, reconciling = false, published = false;
+    std::atomic_bool cancelled{false};
+};
+
+void CodexAdapterModule::CancelRestore() {
+    for (const auto& state : std::as_const(restoring_)) state->cancelled = true;
+    restoring_.clear();
+    deferredServerCalls_.clear();
+    historyPool_.clear();
+}
+
+void CodexAdapterModule::FinishRestore(const QString& id) {
+    restoring_.remove(id);
+    if (restoring_.isEmpty() && !deferredServerCalls_.empty()) DrainServerCalls();
+}
+
+void CodexAdapterModule::DrainServerCalls() {
+    QElapsedTimer timer;
+    timer.start();
+    while (!deferredServerCalls_.empty() && restoring_.isEmpty()) {
+        auto message = std::move(deferredServerCalls_.front());
+        deferredServerCalls_.pop_front();
+        Receive(message, true);
+        if (timer.nsecsElapsed() >= 4000000) {
+            QTimer::singleShot(0, transport_.get(), [this] { DrainServerCalls(); });
+            return;
+        }
+    }
+}
+
+void CodexAdapterModule::Restore(const QString& sessionId, const QJsonObject& thread, bool isChild) {
+    const auto state = std::make_shared<Resume>();
+    const auto id = thread["id"].toString();
+    state->session = sessionId;
+    state->id = id;
+    state->thread = thread;
+    state->turns = thread["turns"].toArray();
+    state->child = isChild;
+    state->snapshot = {CodexChatEvent::Snapshot, sessionId, id};
+    state->reconciling = !isChild && !productSessions_->CollaborationWork(sessionId).isEmpty();
+    const auto receipt = state->reconciling ? productSessions_->PendingCollaborationReceipt(sessionId) : QString{};
+    restoring_.insert(id, state);
+    sessions_[sessionId].opening = true;
+    const auto path = thread["path"].toString();
+    if (isChild || path.isEmpty()) {
+        RestoreBatch(state);
+        return;
+    }
+    historyPool_.start([this, context=transport_.get(), state, path, receipt] {
+        if (!state->cancelled && QFileInfo(path).isFile()) {
+            state->history = ReadRolloutHistory(state->session, state->id, path, &state->cancelled);
+            if (!state->cancelled && !receipt.isEmpty()) {
+                const auto turnId = collaborationReceiptTurn(path, state->id, receipt, state->cancelled);
+                if (!turnId.isEmpty()) state->snapshot.collaborationReceipts.insert(receipt, turnId);
+            }
+        }
+        // Release joins this pool before destroying the receiver. Its queued
+        // calls are dropped by QObject on teardown and checked again on reconnect.
+        if (!state->cancelled)
+            QMetaObject::invokeMethod(context, [this, state] { RestoreBatch(state); }, Qt::QueuedConnection);
+    });
+}
+
+void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
+    const auto& sessionId = state->session;
+    const auto& id = state->id;
+    if (state->cancelled || restoring_.value(id) != state) return;
+    const auto session = sessions_.constFind(sessionId);
+    if (session == sessions_.cend() || session->threadId != id) {
+        FinishRestore(id);
+        return;
+    }
+    auto& snapshot = state->snapshot;
+    QElapsedTimer timer;
+    timer.start();
+    for (int steps = 0; steps < 32 && timer.nsecsElapsed() < 4000000; ++steps) {
+        if (!state->history.isEmpty()) {
+            auto entry = state->history.begin();
+            state->recovered.unite(trace_->ImportRollout(sessionId, id, {{entry.key(), entry.value()}}));
+            state->history.erase(entry);
+            continue;
+        }
+        if (state->turnIndex < state->turns.size()) {
+            const auto turn = state->turns.at(state->turnIndex).toObject();
+            const auto turnId = turn["id"].toString();
+            if (state->itemIndex < 0) {
                 snapshot.lastTurnId = turnId;
-                snapshot.lastTurnStatus = turn.value("status").toString();
-                snapshot.lastTurnError = turn.value("error").toObject().value("message").toString();
-                const bool terminalTurn = terminalTurnStatus(snapshot.lastTurnStatus);
-                if (terminalTurn && (reconcilingWork || productSessions_->CollaborationTurn(sessionId, turnId).number)) {
+                snapshot.lastTurnStatus = turn["status"].toString();
+                snapshot.lastTurnError = turn["error"].toObject()["message"].toString();
+                state->items = turn["items"].toArray();
+                state->itemIndex = 0;
+                if (terminalTurnStatus(snapshot.lastTurnStatus) &&
+                    (state->reconciling || productSessions_->CollaborationTurn(sessionId, turnId).number)) {
                     CodexChatEvent terminal{CodexChatEvent::RestoredTurnResult, sessionId, id, turnId};
                     terminal.lastTurnStatus = snapshot.lastTurnStatus;
                     terminal.lastTurnError = snapshot.lastTurnError;
                     Notify(std::move(terminal));
                 }
-                for (const auto itemValue : turn.value("items").toArray()) {
-                    const auto item = itemValue.toObject();
-                    if (!recovered.contains(turnId)) TraceItem(TraceRef(sessionId,id,turnId),item,terminalTurn,item["completedAtMs"].toInteger());
-                    if (item["type"] == "commandExecution" && item["status"] != "inProgress")
-                        NativeCommandEvent(sessionId, id, turnId, item, true);
-                    if (item["type"] == "fileChange" && item["status"] != "inProgress")
-                        NativeFileEvent(sessionId, id, turnId, item, true);
-                    auto message = chatMessage(turnId, item);
-                    if (turn["status"] == "inProgress" && message.role == "user" && !message.text.isEmpty() &&
-                        !turnId.isEmpty() && it->origin.turnId != turnId)
-                        it->origin = {id,turnId,message.text};
-                    if (!message.role.isEmpty()) snapshot.history.append(message);
-                }
-                // Rollout import can restore items without the authoritative native outcome.
-                if (terminalTurn && !isChild && !turnId.isEmpty())
-                    observeTerminal(*trace_, TraceRef(sessionId,id,turnId), turn);
             }
-            if (reconcilingWork) {
-                const auto hash = productSessions_->PendingCollaborationReceipt(sessionId);
-                if (!hash.isEmpty()) {
-                    const auto turnId = collaborationReceiptTurn(thread["path"].toString(), id, hash);
-                    if (!turnId.isEmpty()) snapshot.collaborationReceipts.insert(hash,turnId);
+            const bool terminal = terminalTurnStatus(snapshot.lastTurnStatus);
+            if (state->itemIndex < state->items.size()) {
+                const auto item = state->items.at(state->itemIndex++).toObject();
+                if (!state->recovered.contains(turnId))
+                    TraceItem(TraceRef(sessionId,id,turnId), item, terminal, item["completedAtMs"].toInteger());
+                if (item["type"] == "commandExecution" && item["status"] != "inProgress")
+                    NativeCommandEvent(sessionId, id, turnId, item, true);
+                if (item["type"] == "fileChange" && item["status"] != "inProgress")
+                    NativeFileEvent(sessionId, id, turnId, item, true);
+                auto message = chatMessage(turnId, item);
+                if (snapshot.lastTurnStatus == "inProgress" && message.role == "user" &&
+                    !message.text.isEmpty() && !turnId.isEmpty()) {
+                    auto current = sessions_.find(sessionId);
+                    if (current != sessions_.end() && current->origin.turnId != turnId)
+                        current->origin = {id,turnId,message.text};
                 }
+                if (!message.role.isEmpty()) snapshot.history.append(std::move(message));
+                continue;
             }
+            // A rollout can restore events without the authoritative native outcome.
+            if (terminal && !state->child && !turnId.isEmpty())
+                observeTerminal(*trace_, TraceRef(sessionId,id,turnId), turn);
+            state->itemIndex = -1;
+            ++state->turnIndex;
+            continue;
+        }
+        if (!state->published) {
+            state->published = true;
+            const auto execution = threadExecutionSnapshot(state->thread, id);
+            const auto& active = execution.active;
             snapshot.turnId = active;
-            it->turnId = active;
+            auto current = sessions_.find(sessionId);
+            if (current == sessions_.end() || current->threadId != id) {
+                FinishRestore(id);
+                return;
+            }
+            current->opening = false;
+            current->turnId = active;
             const auto owner = ExecutionOwner(sessionId);
             if (!active.isEmpty() || execution.idle)
                 execution_->Reconcile(ProductSession(owner).projectId,owner,sessionId,id,active,execution.ended);
-            if (!isChild) CancelDetachedChildren(sessionId, id, execution.ended);
+            if (!state->child) CancelDetachedChildren(sessionId, id, execution.ended);
             Notify(std::move(snapshot));
             if (!active.isEmpty()) {
                 Notify({CodexChatEvent::TurnStarted, sessionId, id, active});
                 BindDispatch(sessionId, active);
             }
-        }, 30000);
+        }
+        if (state->deferred.empty()) {
+            FinishRestore(id);
+            return;
+        }
+        auto message = std::move(state->deferred.front());
+        state->deferred.pop_front();
+        Receive(message, true);
+    }
+    QTimer::singleShot(0, transport_.get(), [this,state] { RestoreBatch(state); });
 }
 
 void CodexAdapterModule::PrepareTurn(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind) {
@@ -1446,21 +1575,24 @@ void CodexAdapterModule::Interrupt(const QString& sessionId) {
     if (!commands.isEmpty()) StopNativeCommands(thread, turn, std::move(commands));
 }
 
-void CodexAdapterModule::ReadOutput() {
-    output_ += process_->readAllStandardOutput();
-    qsizetype start = 0;
-    for (;;) {
-        const auto end = output_.indexOf('\n', start);
-        if (end < 0) break;
-        const auto message = QJsonDocument::fromJson(output_.sliced(start, end - start));
-        start = end + 1;
-        if (message.isObject()) Receive(message.object());
-    }
-    output_.remove(0, start);
-}
-
-void CodexAdapterModule::Receive(const QJsonObject& message) {
+void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
     const QString method = message.value("method").toString();
+    if (!replay && !method.isEmpty() && (!restoring_.isEmpty() || !deferredServerCalls_.empty())) {
+        const auto thread = message["params"].toObject()["threadId"].toString();
+        const auto state = restoring_.value(thread);
+        // A connection-wide RPC observes all earlier notifications. Its response
+        // must not be sent before preceding snapshots have been published.
+        if (state || (thread.isEmpty() && message.contains("id"))) {
+            auto& queue = state ? state->deferred : deferredServerCalls_;
+            if (queue.size() >= 4096) {
+                disconnectCause_ = QStringLiteral("恢复会话期间实时通知过多，已断开连接，请重新打开会话。");
+                transport_->Kill();
+                return;
+            }
+            queue.push_back(message);
+            return;
+        }
+    }
     if (message.contains("id")) {
         if (!method.isEmpty()) {
             if (NativeRequest(method, message["id"], message["params"].toObject())) return;
@@ -1604,22 +1736,13 @@ void CodexAdapterModule::Release(AgentApp::AgentModuleApi*) noexcept {
     listener_ = {};
     policyChanges_.clear();
     pending_.clear();
-    if (process_) {
-        QObject::disconnect(process_.get(), nullptr, nullptr, nullptr);
-        if (process_->state() != QProcess::NotRunning) {
-            process_->closeWriteChannel();
-            if (!process_->waitForFinished(1500)) {
-                process_->kill();
-                process_->waitForFinished(1000);
-            }
-        }
-        process_.reset();
-    }
+    CancelRestore();
+    historyPool_.waitForDone();
+    transport_.reset();
     fileQueries_.clear();
     toolServer_.reset();
     tools_ = nullptr;
     sessions_.clear();
     sessionByThread_.clear();
     ready_ = false;
-    output_.clear();
 }

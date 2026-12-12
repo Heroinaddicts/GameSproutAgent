@@ -55,7 +55,7 @@ bool loadDirectories(const QJsonObject& row, AgentSession& session, bool& migrat
 bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
     execution_ = api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
     return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, adapter_, CodexAdapterModule) &&
-           AgentGetModule(api, collaboration_, CollaborationModule);
+           AgentGetModule(api, collaboration_, CollaborationModule) && dynamic_cast<IDispatchLedger*>(collaboration_);
 }
 
 bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
@@ -94,7 +94,14 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
     });
     ReadGuardianGrant();
     ReadContinuation();
-    collaborationSubscription_ = collaboration_->Subscribe([this](const QString& project, qint64) {
+    collaborationSubscription_ = collaboration_->Subscribe([this](const QString& project, qint64 number) {
+        // The signed receipt may be followed immediately by process loss. The
+        // persisted queue must stop advertising this job before acknowledging it.
+        if (dispatches_.contains(number) && dispatchStorageError_.isEmpty()) {
+            const auto ledger = dynamic_cast<IDispatchLedger*>(collaboration_)->DispatchSnapshot();
+            const auto ticket = ledger.constFind(number);
+            if (ticket != ledger.cend() && ticket->status == "signed") SaveDispatches();
+        }
         ScheduleDispatch();
         Notify(MainSessionId(project));
     });
@@ -780,6 +787,8 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
         }
     }
     if (saveClosingTurns && dispatchStorageError_.isEmpty()) SaveDispatches();
+    dispatchPlanner_.Close();
+    dispatchDirty_ = false;
     delete dispatchContext_;
     dispatchContext_ = nullptr;
     if (collaborationSubscription_) collaboration_->Unsubscribe(collaborationSubscription_);

@@ -1,27 +1,13 @@
 #include "AgentHistoryStore.h"
-#include "AgentStateFile.h"
-#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDebug>
 #include <QDirIterator>
+#include <QPointer>
 #include "RolloutHistory.h"
 #include <QDir>
-#include <QJsonArray>
 #include <algorithm>
 
 namespace {
-QString key(const AgentTraceRef& a) {
-    const auto bytes =
-        QJsonDocument(QJsonArray{a.sessionId, a.parentThreadId, a.parentTurnId}).toJson(QJsonDocument::Compact);
-    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-}
-QJsonObject pack(const AgentTraceEvent& e) {
-    QJsonObject row{{"seq", e.sequence}, {"ms", e.observedMs}, {"actor", e.taskId},
-            {"kind", e.kind},    {"item", e.itemId},   {"text", e.text}, {"ticket",e.ticket}, {"action",e.action}, {"outcome",e.outcome}};
-    if (!e.toolTarget.isEmpty()) row["toolTarget"]=e.toolTarget;
-    return row;
-}
-
 bool terminal(const QString& status) {
     return status=="completed" || status=="failed" || status=="interrupted";
 }
@@ -44,62 +30,128 @@ void mergeTicket(AgentTraceEvent& event,const AgentTraceEvent& other) {
 }
 } // namespace
 
-bool AgentHistoryStore::OpenHistory(const QString& path) {
-    const QDir dir(path);
-    if (!dir.mkpath(".")) return false;
-    historyDirectory_ = path;
+AgentHistoryStore::~AgentHistoryStore() { CloseHistory(); }
+
+bool AgentHistoryStore::FlushHistory() {
+    if (!writer_) return true;
+    const auto failed=writer_->Drain();
+    if (failed.isEmpty()) return true;
+    // Failed append sequences must never be resumed across a gap. Rebuild
+    // the entire affected turn once from the intact owner-side state.
+    for (const auto& id : failed) writer_->Publish(id,turns_[id]);
+    return writer_->Drain().isEmpty();
+}
+
+bool AgentHistoryStore::CloseHistory() {
+    if (!writer_) return true;
+    readers_.clear();
+    readers_.waitForDone();
+    displayContext_.reset(); // Also discards completions queued by the old directory.
+    displayWaiters_.clear();
+    for (auto it=turns_.cbegin(); it!=turns_.cend(); ++it)
+        if (it->dirty) writer_->Publish(it.key(),it.value());
+    const bool ok=FlushHistory();
+    writer_.reset();
+    historyDirectory_.clear();
+    observers_.clear();
+    positions_.clear();
     turns_.clear();
-    for (const auto& file : dir.entryList({"*.json"}, QDir::Files)) {
-        QJsonObject o;
-        QString error;
-        if (!AgentApp::StateFile::Load(dir.filePath(file), o, error)) {
-            qCritical().noquote() << error;
-            return false;
-        }
-        Turn t;
-        t.info.root = {o["session"].toString(), o["thread"].toString(), o["turn"].toString(), {}};
-        const auto id = key(t.info.root);
-        if (file != id + ".json" || !o["events"].isArray()) return false;
-        for (const auto value : o["events"].toArray()) {
-            const auto r = value.toObject();
-            AgentTraceEvent e{r["seq"].toInteger(), r["ms"].toInteger(),  r["actor"].toString(),
-                              r["kind"].toString(), r["item"].toString(), r["text"].toString(),
-                              r["ticket"].toInteger(),r["action"].toString(),r["outcome"].toString(),r["toolTarget"].toObject()};
-            if (e.sequence != t.events.size() + 1 || e.kind.isEmpty() || e.itemId.isEmpty()) return false;
-            t.events << e;
-        }
-        if (t.events.isEmpty()) return false;
-        t.info.startedMs = t.events.first().observedMs;
-        turns_.insert(id, std::move(t));
-    }
-    // Also recover turns whose last notification was lost, even before reconnect.
+    return ok;
+}
+
+AgentHistoryStore::Turn* AgentHistoryStore::Find(const QString& id) const {
+    auto it=turns_.find(id);
+    if (it==turns_.end() || !AgentHistoryJournal::Read(historyDirectory_,id,it.value())) return nullptr;
+    return &it.value();
+}
+
+bool AgentHistoryStore::ReadyForDisplay(const AgentTraceRef& actor) const {
+    const auto id=AgentHistoryJournal::Key(actor);
+    const auto indexed=turns_.constFind(id);
+    if (indexed==turns_.cend() || !displayContext_) return false;
+    if (!indexed->events.isEmpty()) return true;
+    auto& waiters=displayWaiters_[id];
+    const bool start=waiters.isEmpty();
+    waiters.insert(actor.taskId);
+    if (!start) return false;
+
+    // Only the immutable index and path are read on the worker. The context
+    // outlives the pool jobs, and queued completions run on the store owner.
+    readers_.start([this, target=displayContext_.get(), directory=historyDirectory_, id, turn=*indexed]() mutable {
+        const bool ok=AgentHistoryJournal::Read(directory,id,turn);
+        QMetaObject::invokeMethod(target,[this, id, ok, turn=std::move(turn)]() mutable {
+            const auto waiting=displayWaiters_.take(id);
+            auto current=turns_.find(id);
+            if (current==turns_.end()) return;
+            // An authoritative lookup or a live event may already have won
+            // the race. Never replace its state with a late disk snapshot.
+            if (current->events.isEmpty()) {
+                if (!ok || current->revision!=turn.revision) return;
+                current.value()=std::move(turn);
+            }
+            auto ref=current->info.root;
+            QPointer<QObject> context=displayContext_.get();
+            for (const auto& task : waiting) {
+                ref.taskId=task;
+                Notify(ref);
+                if (!context) return;
+            }
+        },Qt::QueuedConnection);
+    });
+    return false;
+}
+
+bool AgentHistoryStore::OpenHistory(const QString& path) {
+    if (!CloseHistory() || !AgentHistoryJournal::Scan(path,turns_)) return false;
+    historyDirectory_=path;
+    writer_=std::make_unique<AgentHistoryJournal>(path);
+    readers_.setMaxThreadCount(2);
+    displayContext_=std::make_unique<QObject>();
     QHash<QString,QString> incomplete;
-    for (const auto& t : std::as_const(turns_)) {
-        const auto state=std::find_if(t.events.crbegin(),t.events.crend(),[](const auto& e) {
-            return e.taskId.isEmpty() && e.kind=="state";
-        });
-        if ((state!=t.events.crend() && (pending(*state) || state->itemId=="running")) ||
-            std::all_of(t.events.cbegin(),t.events.cend(),[](const auto& e){return e.kind=="answer" || e.kind=="progress";}))
-            incomplete.insert(t.info.root.parentThreadId,t.info.root.sessionId);
+    for (auto it=turns_.begin(); it!=turns_.end(); ++it) {
+        if (it->dirty) {
+            writer_->Publish(it.key(),it.value());
+            it->dirty=false;
+        }
+        if (it->incomplete) incomplete.insert(it->info.root.parentThreadId,it->info.root.sessionId);
     }
+    if (incomplete.isEmpty()) return true;
+    // Also recover turns whose last notification was lost, even before reconnect.
+    const QDir dir(path);
     QDirIterator it(dir.absoluteFilePath("../codex/sessions"), {"rollout-*.jsonl"}, QDir::Files, QDirIterator::Subdirectories);
     while (!incomplete.isEmpty() && it.hasNext()) {
         const auto path = it.next();
         const auto thread = it.fileInfo().completeBaseName().right(36);
-        if (incomplete.contains(thread))
-            RestoreRollout(incomplete.take(thread),thread,path);
+        if (incomplete.contains(thread)) {
+            const auto session=incomplete.take(thread);
+            auto history=ReadRolloutHistory(session,thread,path);
+            // Opening one interrupted turn should not hydrate every completed
+            // snapshot for that thread. Explicit resume still reconciles all.
+            for (auto turn=history.begin(); turn!=history.end();) {
+                const auto found=turns_.constFind(AgentHistoryJournal::Key({session,thread,turn.key(),{}}));
+                if (found!=turns_.cend() && !found->incomplete) turn=history.erase(turn);
+                else ++turn;
+            }
+            ImportRollout(session,thread,history);
+        }
     }
     return true;
 }
 
 QSet<QString> AgentHistoryStore::RestoreRollout(const QString& session,const QString& thread,const QString& path) {
+    return ImportRollout(session,thread,ReadRolloutHistory(session,thread,path));
+}
+
+QSet<QString> AgentHistoryStore::ImportRollout(const QString& session,const QString& thread,
+                                              const QHash<QString,QList<AgentTraceEvent>>& history) {
     QSet<QString> restored;
-    const auto history = ReadRolloutHistory(session,thread,path);
     for (auto it = history.cbegin(); it != history.cend(); ++it) {
         const AgentTraceRef ref{session,thread,it.key(),{}};
-        const auto id = key(ref);
-        Turn t{{ref,it->first().observedMs},*it};
-        const auto previous = turns_.value(id);
+        if (!writer_ || it->isEmpty() || it.key().isEmpty()) continue;
+        const auto id=AgentHistoryJournal::Key(ref);
+        if (turns_.contains(id) && !Find(id)) continue;
+        const auto previous=turns_.value(id);
+        Turn t{{ref,it->first().observedMs},*it,previous.revision};
         // A fully observed turn already has the timestamps and tool receipts shown live.
         // The journal can spell the same event differently (e.g. an unwrapped tool result).
         const auto& recorded=previous.events;
@@ -110,40 +162,43 @@ QSet<QString> AgentHistoryStore::RestoreRollout(const QString& session,const QSt
         const bool finishedHere=std::any_of(recorded.cbegin(),recorded.cend(),[](const auto& e) {
             return e.taskId.isEmpty() && e.kind=="state" && terminal(e.itemId);
         });
-        if (finishedHere) {
-            t=previous;
-            for (const auto& row : it.value()) {
-                // task_complete also closes failed native turns. Never let this
-                // generic boundary overwrite the live failure or interruption.
-                if (row.kind=="state" && row.itemId!="running") continue;
-                auto match=std::find_if(t.events.begin(),t.events.end(),[&](const auto& e) {
-                    return e.taskId.isEmpty() && e.kind==row.kind &&
-                           (e.itemId==row.itemId || (!row.kind.startsWith("tool-") &&
-                            row.itemId.startsWith("rollout-") && e.text==row.text));
-                });
-                if (match==t.events.end()) t.events.append(row);
-                else mergeTicket(*match,row);
-            }
-            if (t.events==recorded) { restored.insert(it.key()); continue; }
-        } else for (const auto& e : recorded) {
-            // A late disconnect can be timestamped after the native terminal.
-            // It is only a placeholder until that terminal is known.
-            if (pending(e)) continue;
-            if (!e.taskId.isEmpty()) { t.events.append(e); continue; }
-            auto match=std::find_if(t.events.begin(),t.events.end(),[&](const auto& row) {
-                if (!row.taskId.isEmpty()) return false;
-                if (row.kind == e.kind && row.itemId == e.itemId) return true;
-                if (e.kind.startsWith("tool-")) return false;
-                if ((e.kind=="answer" || e.kind=="progress") && (row.kind=="answer" || row.kind=="progress"))
-                    return row.text == e.text;
-                return row.kind == e.kind && row.text == e.text;
-            });
-            if (match==t.events.end()) t.events.append(e);
-            else mergeTicket(*match,e);
+        if (finishedHere) t=previous;
+        // Index the first match, preserving the original order when both
+        // identifiers and text can match. Keep child receipts separate.
+        using Match = QPair<QString,QString>;
+        QHash<Match,qsizetype> byItem,byText;
+        auto textKey=[&](const AgentTraceEvent& e) -> Match {
+            return {!finishedHere && e.kind=="progress" ? QString("answer") : e.kind,e.text};
+        };
+        auto index=[&](qsizetype i) {
+            const auto& e=t.events.at(i);
+            if (!e.taskId.isEmpty()) return;
+            const Match k{e.kind,e.itemId};
+            if (!byItem.contains(k)) byItem.insert(k,i);
+            if (!e.kind.startsWith("tool-") && !byText.contains(textKey(e))) byText.insert(textKey(e),i);
+        };
+        for (qsizetype i=0; i<t.events.size(); ++i) index(i);
+        for (const auto& row : finishedHere ? it.value() : recorded) {
+            // A generic task_complete never overrides a known native failure.
+            if (finishedHere && row.kind=="state" && row.itemId!="running") continue;
+            if (!finishedHere && pending(row)) continue;
+            if (!row.taskId.isEmpty()) { t.events.append(row); continue; }
+            auto match=byItem.value({row.kind,row.itemId},t.events.size());
+            if (!row.kind.startsWith("tool-") && (!finishedHere || row.itemId.startsWith("rollout-")))
+                match=std::min(match,byText.value(textKey(row),t.events.size()));
+            if (match==t.events.size()) {
+                t.events.append(row);
+                index(match);
+            } else if (row.ticket>0) mergeTicket(t.events[match],row);
         }
+        if (t.events==recorded) { restored.insert(it.key()); continue; }
         std::stable_sort(t.events.begin(),t.events.end(),[](const auto& a,const auto& b){return a.observedMs<b.observedMs;});
         for (int i=0; i<t.events.size(); ++i) t.events[i].sequence=i+1;
-        if (t.events != previous.events && !Commit(id,t,ref)) continue;
+        if (t.events != previous.events) {
+            auto& target=turns_[id];
+            target=std::move(t);
+            Commit(id,target,ref,true);
+        }
         restored.insert(it.key());
     }
     return restored;
@@ -153,69 +208,80 @@ void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, con
     if (historyDirectory_.isEmpty() || a.sessionId.isEmpty() || a.parentThreadId.isEmpty() ||
         a.parentTurnId.isEmpty() || kind.isEmpty() || item.isEmpty())
         return;
-    const auto id = key(a);
-    auto t = turns_.value(id);
+    const auto id=AgentHistoryJournal::Key(a);
+    if (turns_.contains(id) && !Find(id)) return;
+    auto& t=turns_[id];
+    // Position lookups are local to an actor. Index once after replay or a
+    // corrected snapshot instead of rescanning every prior tool per append.
+    auto& positions=positions_[id];
+    if (positions.isEmpty()) {
+        for (qsizetype i=0; i<t.events.size(); ++i) {
+            const auto& e=t.events.at(i);
+            positions.insert({e.taskId,{e.kind,e.kind=="state" ? QString{} : e.itemId}},i);
+        }
+    }
+    const EventKey current{a.taskId,{kind,kind=="state" ? QString{} : item}};
+    const auto last=positions.value(current,-1);
+    if (kind=="summary-delta" && positions.contains({a.taskId,{"summary",item}})) return;
     auto metadata = toolTarget;
     QString tool;
     if (kind == "tool-result" && text.size() > TraceTextLimit) {
-        const auto start = std::find_if(t.events.crbegin(), t.events.crend(), [&](const auto& e) {
-            return e.taskId == a.taskId && e.itemId == item && e.kind == "tool-start";
-        });
-        if (start != t.events.crend()) tool = start->text;
+        const auto start=positions.value({a.taskId,{"tool-start",item}},-1);
+        if (start>=0) tool=t.events.at(start).text;
     }
     const QString bounded = BoundedTraceText(kind, text, metadata, tool);
+    const bool boundary=a.taskId.isEmpty() && kind=="state" &&
+                        (terminal(item) || item=="disconnected" || item=="unknown");
     if (a.taskId.isEmpty() && kind=="state") {
         // A thread snapshot can correct a generic task_complete. Keep one
         // terminal per turn and do not replace a detailed live error by "failed".
-        const auto last=std::find_if(t.events.rbegin(),t.events.rend(),[](const auto& e) {
-            return e.taskId.isEmpty() && e.kind=="state";
-        });
-        if (last!=t.events.rend() && terminal(last->itemId)) {
-            if (!terminal(item) || (last->itemId==item && (last->text!=item || bounded==item))) return;
-            last->itemId=item;
-            last->text=bounded;
-            Commit(id,t,a);
+        if (last>=0 && terminal(t.events.at(last).itemId)) {
+            const auto& e=t.events.at(last);
+            if (!terminal(item) || (e.itemId==item && (e.text!=item || bounded==item))) return;
+            t.events[last].itemId=item;
+            t.events[last].text=bounded;
+            Commit(id,t,a,true);
             return;
         }
-        if (terminal(item) && t.events.removeIf(pending))
-            for (qsizetype i=0; i<t.events.size(); ++i) t.events[i].sequence=i+1;
     }
-    // Completed items are authoritative, even if a final summary corrects a longer streamed draft.
-    for (auto it = t.events.crbegin(); it != t.events.crend(); ++it) {
-        if (it->taskId != a.taskId) continue;
-        if (kind == "state" && it->kind == "state") {
-            if (it->itemId == item) return;
-            break;
-        }
-        if (it->itemId != item) continue;
-        if (kind == "summary-delta" && it->kind == "summary") return;
-        if (it->kind != kind) continue;
-        if (kind != "summary-delta" || it->text.startsWith(bounded)) return;
-        break;
+    if (last>=0) {
+        const auto& e=t.events.at(last);
+        if (kind=="state" ? e.itemId==item : kind!="summary-delta" || e.text.startsWith(bounded)) return;
     }
+    if (boundary && terminal(item) && t.events.removeIf(pending))
+        for (qsizetype i=0; i<t.events.size(); ++i) t.events[i].sequence=i+1;
     const auto now = eventMs<0 ? QDateTime::currentMSecsSinceEpoch() : eventMs;
     if (t.events.isEmpty()) t.info = {{a.sessionId, a.parentThreadId, a.parentTurnId, {}}, now};
+    positions.insert(current,t.events.size());
     t.events << AgentTraceEvent{t.events.size() + 1, now, a.taskId, kind, item, bounded,ticket,action,outcome,metadata};
-    Commit(id,t,a);
+    Commit(id,t,a,boundary);
 }
 
-bool AgentHistoryStore::Commit(const QString& id,const Turn& t,const AgentTraceRef& changed) {
-    const auto a=t.info.root;
-    QJsonArray rows;
-    for (const auto& e : t.events)
-        rows.append(pack(e));
-    QString error;
-    if (!AgentApp::StateFile::Save(
-            QDir(historyDirectory_).filePath(id + ".json"),
-            {{"session", a.sessionId}, {"thread", a.parentThreadId}, {"turn", a.parentTurnId}, {"events", rows}},
-            error)) {
-        qCritical().noquote() << error;
-        return false;
+void AgentHistoryStore::Commit(const QString& id, Turn& t, const AgentTraceRef& changed, bool snapshot) {
+    ++t.revision;
+    t.dirty=!snapshot;
+    if (snapshot) {
+        positions_.remove(id);
+        t.info.startedMs=t.events.first().observedMs;
+        writer_->Publish(id,t);
+        // An output-limit retry may read the failed turn from a different
+        // process immediately. Publish it before notifying the scheduler.
+        const auto& last=t.events.constLast();
+        const auto assigned=[](const AgentTraceEvent& e) {
+            return e.taskId.isEmpty() && e.kind=="state" && e.itemId=="running" && e.ticket>0;
+        };
+        if (last.kind=="state" && last.itemId=="failed" &&
+            std::any_of(t.events.cbegin(),t.events.cend(),assigned) && !FlushHistory())
+            qCritical() << "Could not publish the failed turn" << id;
+    } else {
+        writer_->Append(id,t);
     }
-    turns_.insert(id, t);
+    Notify(changed);
+}
+
+void AgentHistoryStore::Notify(const AgentTraceRef& changed) const {
     for (auto token : observers_.keys())
         if (auto cb = observers_.value(token)) cb(changed);
-    return true;
 }
 
 QList<AgentTraceTurn> AgentHistoryStore::Turns(const QString& session) const {
@@ -230,8 +296,7 @@ QList<AgentTraceTurn> AgentHistoryStore::Turns(const QString& session) const {
 
 QList<AgentTraceEvent> AgentHistoryStore::Timeline(const AgentTraceRef& a, qint64 through) const {
     QList<AgentTraceEvent> result;
-    const auto it = turns_.constFind(key(a));
-    if (it != turns_.cend())
+    if (const auto* it=Find(AgentHistoryJournal::Key(a)))
         for (const auto& e : it->events) {
             if (through >= 0 && e.sequence > through) break;
             if (e.taskId != a.taskId) continue;
@@ -248,8 +313,8 @@ QList<AgentTraceEvent> AgentHistoryStore::Timeline(const AgentTraceRef& a, qint6
 
 QList<AgentTraceNode> AgentHistoryStore::Agents(const AgentTraceRef& a, qint64 through) const {
     QList<AgentTraceNode> nodes;
-    const auto it = turns_.constFind(key(a));
-    if (it == turns_.cend()) return nodes;
+    const auto* it=Find(AgentHistoryJournal::Key(a));
+    if (!it) return nodes;
     nodes << AgentTraceNode{{}, QStringLiteral("主 Agent"), {}, {}};
     for (const auto& e : it->events) {
         if (through >= 0 && e.sequence > through) break;

@@ -2,16 +2,27 @@
 
 #include "Header.h"
 #include <QHash>
+#include <QSet>
+#include <QThreadPool>
+#include <atomic>
+#include <memory>
+#include <mutex>
 
 class IProjectModule;
 
 class ApprovalModule final : public IApprovalModule {
 private:
+    struct NativeWrite {
+        std::mutex mutex;
+        std::atomic<quint64> generation{0};
+        bool retry = false;
+    };
     struct Entry {
         ProjectCommandRecord record;
         Start start;
         QList<IToolRunModule::Completion> replies;
         QString stopError;
+        std::shared_ptr<NativeWrite> write;
     };
     struct NativePrompt {
         QString recordId, approvalId, command, cwd, reason, kind;
@@ -45,10 +56,14 @@ private:
     void ClearNativePrompts(const QString& recordId, const QString& decision, bool reply);
     void Close(const QString& id, const QString& status, const QString& message = {});
     bool Save(const ProjectCommandRecord& record, QString& error) const;
-    void Notify(QString sessionId);
+    void SaveObservation(Entry& entry);
+    void Notify(QString sessionId, const QString& nativeId = {});
     IProjectModule* projects_ = nullptr;
     QString directory_;
     QHash<QString, Entry> entries_;
+    mutable QHash<QString,QList<ProjectCommandRecord>> rows_;
+    QSet<QString> manualPending_;
+    QThreadPool observations_;
     QHash<QString, NativePrompt> nativePrompts_;
     QHash<quint64, std::function<void(const QString&)>> listeners_;
     quint64 nextId_ = 0;

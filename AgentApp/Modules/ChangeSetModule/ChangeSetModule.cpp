@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QSaveFile>
+#include <algorithm>
 
 namespace {
 constexpr int MaxFiles = 32;
@@ -28,6 +29,11 @@ bool ChangeSetModule::Initialize(AgentApp::AgentModuleApi* api) {
     return AgentGetModule(api, projects_, ProjectModule);
 }
 
+bool ChangeSetModule::Launch(AgentApp::AgentModuleApi*) {
+    dataDirectory_ = projects_->DataDirectory();
+    return !dataDirectory_.isEmpty();
+}
+
 QString ChangeSetModule::Root(const QString& id) const {
     for (const auto& project : projects_->Projects())
         if (project.id == id) return project.path;
@@ -35,7 +41,7 @@ QString ChangeSetModule::Root(const QString& id) const {
 }
 
 QString ChangeSetModule::Directory(const QString& id) const {
-    return QDir(projects_->DataDirectory()).filePath("change-sets/" + digest(id.toUtf8()));
+    return QDir(dataDirectory_).filePath("change-sets/" + digest(id.toUtf8()));
 }
 
 bool ChangeSetModule::Capture(const QString& projectId, const QStringList& paths, QString& snapshotId, QString& error) {
@@ -99,18 +105,41 @@ bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& 
 }
 
 QList<ChangeSetFile> ChangeSetModule::Files(const QString& projectId, const QString& id, QString& error) const {
-    error.clear();
+    return ReadArchive(ArchivePath(projectId,id),id,error);
+}
+
+void ChangeSetModule::ReadAsync(const QString& projectId, const QString& id, ReadReply reply) {
+    struct Result { QList<ChangeSetFile> files; QString error; };
+    reads_.Post([this, path=ArchivePath(projectId,id), id] {
+        Result result;
+        result.files = ReadArchive(path,id,result.error);
+        return result;
+    }, [reply=std::move(reply)](const Result& result) { reply(result.files,result.error); });
+}
+
+QString ChangeSetModule::ArchivePath(const QString& projectId, const QString& id) const {
     static const QRegularExpression sha(QStringLiteral("^[0-9a-f]{64}\\z"));
-    if (Root(projectId).isEmpty() || !sha.match(id).hasMatch()) {
+    if (Root(projectId).isEmpty() || !sha.match(id).hasMatch()) return {};
+    return QDir(Directory(projectId)).filePath(id + ".json");
+}
+
+QList<ChangeSetFile> ChangeSetModule::ReadArchive(const QString& path, const QString& id, QString& error) const {
+    error.clear();
+    if (path.isEmpty()) {
         error = QStringLiteral("无效的项目或快照编号。");
         return {};
     }
-    QFile file(QDir(Directory(projectId)).filePath(id + ".json"));
+    QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         error = QStringLiteral("无法打开此项目的交付快照：") + file.errorString();
         return {};
     }
     const auto bytes = file.read(MaxArchiveBytes + 1);
+    // Reuse decoding across pages only if every byte still matches the verified archive.
+    if (file.error() == QFileDevice::NoError) {
+        QMutexLocker lock(&mutex_);
+        if (const auto* cached = verified_.object(path); cached && cached->bytes == bytes) return cached->files;
+    }
     if (bytes.size() > MaxArchiveBytes || file.error() != QFileDevice::NoError || digest(bytes) != id) {
         error = QStringLiteral("交付快照校验失败。");
         return {};
@@ -122,10 +151,17 @@ QList<ChangeSetFile> ChangeSetModule::Files(const QString& projectId, const QStr
         return {};
     }
     QList<ChangeSetFile> result;
+    qsizetype cost = bytes.size() + 512;
     for (const auto& entry : entries) {
         const auto row = entry.toObject();
         const auto content = QByteArray::fromBase64(row.value("data").toString().toLatin1());
-        result.append({row.value("path").toString(), digest(content), content});
+        const bool text = content.isValidUtf8() && std::none_of(content.cbegin(),content.cend(),[](unsigned char ch) {
+            return ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r';
+        });
+        result.append({row.value("path").toString(), digest(content), content, text});
+        cost += content.size() + result.last().path.size() * 2 + 256;
     }
+    QMutexLocker lock(&mutex_);
+    verified_.insert(path,new Verified{bytes,result},cost);
     return result;
 }

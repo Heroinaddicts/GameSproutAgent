@@ -6,6 +6,8 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QEventLoop>
+#include <QTimer>
 #include <QJsonArray>
 #include <QUuid>
 #include <stdexcept>
@@ -229,7 +231,25 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         write(implRoot,"candidate R1");
         check(read(testRoot) == "baseline" && read(realRoot) == "baseline","Mutable draft leaked at write time");
         check(!workspace_->DeliverWorkspace("p","impl-sandbox",impl,2,"wrong root",{"Checks/file.go"},"bad-scope",result_,error_),"Out-of-scope delivery");
-        check(workspace_->DeliverWorkspace("p","impl-sandbox",impl,2,"candidate",{file},"candidate-1",result_,error_),error_);
+        // A stop before the archive callback cannot publish the delivery, or
+        // consume its idempotency key. A subsequent retry commits exactly once.
+        for (const bool cancel : {true,false}) {
+            QEventLoop loop;
+            bool active = true, replied = false, success = false;
+            workspace_->DeliverAsync("p","impl-sandbox",impl,2,"candidate",{file},"candidate-1",
+                [&]{ return active; },[&](bool ok, const CollaborationRequest& record, const QString& reason) {
+                    replied = true;
+                    success = ok;
+                    result_ = record;
+                    error_ = reason;
+                    loop.quit();
+                });
+            check(!replied, "Attachment was captured inline");
+            active = !cancel;
+            QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+            loop.exec();
+            check(replied && success == active,"Stale or missing archive result: " + error_);
+        }
         auto files = changes_->Files("p",result_.history.last().snapshotId,error_);
         check(files.size() == 1 && files.first().content == "candidate R1","Snapshot read from real project");
         check(workspace_->PrepareWorkspace("p","test-sandbox",tests,testRoot,dirs,error_) && read(testRoot) == "candidate R1",error_);

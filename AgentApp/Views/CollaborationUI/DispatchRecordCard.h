@@ -1,17 +1,14 @@
 #pragma once
 
 #include "ICollaborationModule.h"
-#include "IChangeSetModule.h"
+#include "DeliveryPreview.h"
 #include <QDialog>
 #include <QSet>
 
 class QComboBox;
 class QLabel;
-class QPlainTextEdit;
 class QTabWidget;
 class QTextBrowser;
-
-void ShowArchivedFile(QPlainTextEdit& preview, const ChangeSetFile& file);
 
 class DispatchRecordCard final : public QDialog {
 public:
@@ -27,15 +24,13 @@ private:
     void RenderHistory();
     QString Note(const QString& key, const QString& text) const;
     void ShowVersion();
-    void ShowFile();
-    IChangeSetModule& changes_;
+    void hideEvent(QHideEvent* event) override;
     CollaborationRequest record_;
-    QString requester_, responder_, turn_, taskTitle_, detail_, loadedSnapshot_;
+    QString requester_, responder_, turn_, taskTitle_, detail_;
     QSet<QString> expanded_;
-    QList<ChangeSetFile> files_;
+    DeliveryPreview preview_;
     QLabel *number_, *route_, *status_;
     QTabWidget* tabs_;
     QTextBrowser *overview_, *history_, *deliveryNote_;
-    QComboBox *versions_, *paths_;
-    QPlainTextEdit* preview_;
+    QComboBox* versions_;
 };

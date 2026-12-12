@@ -36,6 +36,9 @@ bool ProjectExecutionModule::Launch(AgentApp::AgentModuleApi*) {
 void ProjectExecutionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     pump_.stop();
     recovery_.stop();
+    planner_.Close();
+    planning_ = false;
+    dirty_.clear();
     if (projects_ && subscription_) projects_->Unsubscribe(subscription_);
     listeners_.clear();
     recover_ = {};
@@ -191,33 +194,61 @@ quint64 ProjectExecutionModule::Subscribe(std::function<void(const QString&)> li
 
 void ProjectExecutionModule::Changed(const QString& project) {
     dirty_.insert(project);
-    if (!pump_.isActive()) pump_.start(0);
+    if (!planning_ && !pump_.isActive()) pump_.start(0);
 }
 
 void ProjectExecutionModule::Pump() {
     auto projects = std::exchange(dirty_,{});
-    const auto snapshot = Work({});
-    for (const auto& candidate : snapshot) {
-        auto entry = entries_.find(candidate.actor);
-        if (entry == entries_.end() || (entry->work.phase != "queued" && entry->work.phase != "reacquiring")) continue;
-        if (projects_->ExecutionMode() == ProjectCollaborationMode::Serial) {
-            if (!entry->ready || std::any_of(entries_.cbegin(),entries_.cend(),[](const Entry& e){
-                return e.work.phase == "running" || e.work.phase == "starting" || e.work.phase == "recovering";
-            })) break;
-        } else if (!entry->ready) continue;
-        entry->work.phase = entry->work.phase == "queued" ? "starting" : "running";
-        auto ready = std::move(entry->ready);
-        entry->cancelled = {};
-        projects.insert(candidate.projectId);
-        ready();
-    }
-    for (const auto& project : projects) {
-        const auto tokens = listeners_.keys();
-        for (const auto token : tokens) {
-            const auto listener = listeners_.value(token);
-            if (listener) listener(project);
+    struct Candidate { QString actor, phase; quint64 order; bool ready; };
+    QList<Candidate> snapshot;
+    snapshot.reserve(entries_.size());
+    for (const auto& e : std::as_const(entries_))
+        snapshot.append({e.work.actor,e.work.phase,e.sequence,bool(e.ready)});
+    const auto mode = projects_->ExecutionMode();
+    planning_ = true;
+    // The short queue must publish a recovery/queue transition on this pump.
+    // Only send bulk sorts across threads, never callbacks or mutable entries.
+    const bool bulk = snapshot.size() > 16;
+    auto plan = [items=std::move(snapshot),mode]() mutable {
+        QList<Candidate> result;
+        const bool serial = mode == ProjectCollaborationMode::Serial;
+        std::sort(items.begin(),items.end(),[](const auto& a,const auto& b){ return a.order<b.order; });
+        for (const auto& item : std::as_const(items)) {
+            if (serial && (item.phase=="running" || item.phase=="starting" || item.phase=="recovering"))
+                return QList<Candidate>{};
+            if (item.phase!="queued" && item.phase!="reacquiring") continue;
+            // A prepared but not yet open session retains the first position in serial mode.
+            if (serial || item.ready) result.append(item);
         }
-    }
+        if (serial && !result.isEmpty()) result.resize(result.first().ready ? 1 : 0);
+        return result;
+    };
+    auto commit = [this,projects=std::move(projects),mode](const QList<Candidate>& ready) mutable {
+        planning_ = false;
+        // Reentrant starts change the global gate in serial mode. In parallel
+        // mode recheck each actor's generation, including after a cancellation.
+        for (const auto& candidate : ready) {
+            if ((mode==ProjectCollaborationMode::Serial && !dirty_.isEmpty()) || mode!=projects_->ExecutionMode()) break;
+            auto entry=entries_.find(candidate.actor);
+            if (entry==entries_.end() || entry->sequence!=candidate.order ||
+                entry->work.phase!=candidate.phase || !entry->ready) continue;
+            entry->work.phase = entry->work.phase == "queued" ? "starting" : "running";
+            auto start=std::move(entry->ready);
+            entry->cancelled={};
+            projects.insert(entry->work.projectId);
+            start();
+        }
+        if (!dirty_.isEmpty() && !pump_.isActive()) pump_.start(0);
+        for (const auto& project : projects) {
+            const auto tokens = listeners_.keys();
+            for (const auto token : tokens) {
+                const auto listener = listeners_.value(token);
+                if (listener) listener(project);
+            }
+        }
+    };
+    if (bulk) planner_.Post(std::move(plan),std::move(commit));
+    else commit(plan());
 }
 
 bool ProjectExecutionModule::Save(const QString& releasedActor) const {

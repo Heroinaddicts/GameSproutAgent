@@ -23,7 +23,7 @@ void CodexAdapterModule::ApplyTurnPolicy(const QString& sessionId, const QString
             ContinuePolicyChange(sessionId);
         });
     // A constrained server can retain its old settings and emit no change event.
-    QTimer::singleShot(10000, process_.get(), [this, sessionId, serial] {
+    QTimer::singleShot(10000, transport_.get(), [this, sessionId, serial] {
         const auto change = policyChanges_.constFind(sessionId);
         if (change == policyChanges_.cend() || change->serial != serial) return;
         policyChanges_.remove(sessionId);

@@ -6,6 +6,7 @@
 #include "IProjectModule.h"
 #include "IProjectRemoval.h"
 #include "IProjectExecutionModule.h"
+#include "../Shared/BackgroundQueue.h"
 
 #include <QHash>
 #include <QMap>
@@ -132,7 +133,12 @@ private:
     bool LoadDispatches(QString& error);
     bool SaveDispatches();
     void ScheduleDispatch();
-    void PumpDispatch();
+    struct DispatchPlan {
+        QList<CollaborationRequest> tickets;
+        QSet<qint64> withdrawnParents;
+        QHash<qint64,QList<CollaborationRequest>> dependencies;
+    };
+    void PumpDispatch(const DispatchPlan& plan);
     bool AdvanceQueue(const QString& owner, qint64 number);
     void RetryTailRestore(const QString& owner);
     void RetryDispatchConnection(const QString& owner);
@@ -166,6 +172,8 @@ private:
     QSet<QString> stopPendingTurns_;
     QObject* dispatchContext_ = nullptr;
     bool dispatchScheduled_ = false;
+    bool dispatchDirty_ = false;
+    AgentApp::BackgroundQueue dispatchPlanner_;
     QString dispatchStorageError_;
     GuardianGrant guardianGrant_;
     QString recoveringAskTurn_;

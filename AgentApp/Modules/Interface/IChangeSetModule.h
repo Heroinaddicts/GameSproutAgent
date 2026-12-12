@@ -9,6 +9,7 @@
 struct ChangeSetFile {
     QString path, sha256;
     QByteArray content;
+    bool utf8Text = false;
 };
 
 // Internal archive entry point for host-created workspaces. No model-provided absolute path enters here.
@@ -26,4 +27,6 @@ public:
     // Capture the exact bytes of the named workspace files. The id is scoped to the project.
     virtual bool Capture(const QString& projectId, const QStringList& paths, QString& snapshotId, QString& error) = 0;
     virtual QList<ChangeSetFile> Files(const QString& projectId, const QString& snapshotId, QString& error) const = 0;
+    using ReadReply = std::function<void(const QList<ChangeSetFile>&, const QString&)>;
+    virtual void ReadAsync(const QString& projectId, const QString& snapshotId, ReadReply reply) = 0;
 };

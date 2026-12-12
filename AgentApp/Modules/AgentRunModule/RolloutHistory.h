@@ -2,8 +2,10 @@
 #include "IAgentHistory.h"
 #include "IIsolatedCommand.h"
 #include <QHash>
+#include <atomic>
 
-QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,const QString& thread,const QString& path);
+QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,const QString& thread,const QString& path,
+                                                         const std::atomic_bool* cancelled=nullptr);
 
 // A read page can contain 16K of source plus JSON encoding and per-line metadata.
 inline constexpr qsizetype TraceTextLimit = 16384;

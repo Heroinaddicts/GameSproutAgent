@@ -57,9 +57,11 @@ private:
         int preferredWidth;
         QColor border;
         int column=0;
+        qsizetype row=0;
     };
     static QList<Update> PublicUpdates(const QList<AgentTraceEvent>& events);
     void WriteThinking(QTextCursor& cursor, qsizetype index);
+    bool RefreshThinking(qsizetype index);
     void WriteResults(QTextCursor& cursor, qsizetype index);
     void LinkTicketMentions(int start, int end, qsizetype row);
     void SetMargins();
@@ -75,5 +77,6 @@ private:
     QHash<QString,QList<Update>> thinking_;
     QHash<QString,qint64> reviewTickets_;
     QHash<QString,bool> thinkingOpen_;
+    QHash<QString,qsizetype> thinkingPageEnd_;
     QSet<QString> toggledFolds_;
 };

@@ -67,7 +67,7 @@ ctest --test-dir AgentApp/build/arm64 -C Debug --output-on-failure
 
 ## 注册与生命周期
 
-每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主先检查 `GetAgentPluginApiVersion`，再查找 `GetAgentModule` 或 `GetAgentView`。当前插件 ABI 为 **19**。IProjectModule 提供项目协作模式，IContextBudgetModule 按 Agent 身份绑定线程、窗口及每次模型请求需要的执行环境。SessionModule 提供按会话查询自动协作工作的接口，供会话树显示排队、执行和验收。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
+每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主先检查 `GetAgentPluginApiVersion`，再查找 `GetAgentModule` 或 `GetAgentView`。当前插件 ABI 为 **24**。IProjectModule 提供全局串行与并行模式，IContextBudgetModule 按 Agent 身份绑定线程、窗口及每次模型请求需要的执行环境。SessionModule 提供按会话查询自动协作工作的接口，供会话树显示排队、执行和验收。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
 
 | 时点 | 组件要做的事 |
 |---|---|

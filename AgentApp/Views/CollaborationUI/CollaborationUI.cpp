@@ -47,7 +47,11 @@ bool CollaborationUI::Initialize(AgentApp::AgentViewApi* api) {
         if (const auto* order = Current()) OpenRecordCard(actorId_, order->number, {}, true);
     });
     QObject::connect(ui_.deliveryVersions, &QComboBox::currentIndexChanged, panel_, [this] { ShowDelivery(); });
-    QObject::connect(ui_.deliveryFiles, &QComboBox::currentIndexChanged, panel_, [this] { ShowFile(); });
+    preview_.Bind(*changes_, *ui_.deliveryFiles, *ui_.deliveryPreview, DeliveryPreview::Selection::FirstFile);
+    QObject::connect(dock_, &QDockWidget::visibilityChanged, panel_, [this](bool visible) {
+        if (visible) ShowDelivery();
+        else preview_.Clear();
+    });
     const auto bind = [this](QPushButton* button, const QString& action) {
         // A newer delivery can arrive between pressing and releasing the same button.
         QObject::connect(button, &QPushButton::pressed, panel_, [this] {
@@ -118,8 +122,7 @@ void CollaborationUI::Refresh() {
         projectId_ = project;
         actorId_ = actor;
         displayedNumber_ = 0;
-        loadedSnapshot_.clear();
-        files_.clear();
+        preview_.Clear();
         CancelEdit();
     }
     records_ = actor.isEmpty() ? QList<CollaborationRequest>{} : collaboration_->Requests(project, actor);
@@ -148,6 +151,7 @@ void CollaborationUI::ShowDetails() {
     ui_.showOrderHistory->setVisible(r != nullptr);
     int previous = displayedNumber_ && r && displayedNumber_ == r->number ? ui_.deliveryVersions->currentData().toInt() : 0;
     const int oldLatest = ui_.deliveryVersions->itemData(ui_.deliveryVersions->count() - 1).toInt();
+    if (displayedNumber_ != (r ? r->number : 0)) preview_.Clear();
     displayedNumber_ = r ? r->number : 0;
     {
         QSignalBlocker guard(ui_.deliveryVersions);
@@ -192,26 +196,7 @@ void CollaborationUI::ShowDelivery() {
             snapshot = e.snapshotId; note = e.note; break;
         }
     ui_.deliveryNote->setPlainText(note);
-    if (snapshot != loadedSnapshot_ || (snapshot.isEmpty() && ui_.deliveryFiles->count())) {
-        loadedSnapshot_ = snapshot;
-        QString error;
-        files_ = snapshot.isEmpty() ? QList<ChangeSetFile>{} : changes_->Files(projectId_, snapshot, error);
-        QSignalBlocker guard(ui_.deliveryFiles);
-        ui_.deliveryFiles->clear();
-        for (const auto& file : files_) ui_.deliveryFiles->addItem(file.path);
-        if (!error.isEmpty()) {
-            loadedSnapshot_.clear(); SetError(error);
-        }
-    }
-    ui_.deliveryFiles->setVisible(!files_.isEmpty());
-    ui_.deliveryPreview->setVisible(!files_.isEmpty());
-    ShowFile();
-}
-
-void CollaborationUI::ShowFile() {
-    const auto i = ui_.deliveryFiles->currentIndex();
-    if (i < 0 || i >= files_.size()) { ui_.deliveryPreview->clear(); return; }
-    ShowArchivedFile(*ui_.deliveryPreview,files_[i]);
+    if (dock_->isVisible()) preview_.Load(projectId_, snapshot);
 }
 
 void CollaborationUI::OpenRecord(const QString& session,qint64 number,const QString& turn) {

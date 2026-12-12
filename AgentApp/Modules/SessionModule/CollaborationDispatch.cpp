@@ -447,8 +447,11 @@ bool SessionModule::LoadDispatches(QString& error) {
 
 bool SessionModule::SaveDispatches() {
     QJsonArray jobs;
-    for (const auto& job : dispatches_) {
+    const auto ledger = dynamic_cast<IDispatchLedger*>(collaboration_)->DispatchSnapshot();
+    for (const auto& job : std::as_const(dispatches_)) {
         const auto& w = job.work;
+        const auto ticket = ledger.constFind(w.number);
+        if (ticket != ledger.cend() && ticket->status == "signed") continue;
         jobs.append(QJsonObject{{"number",w.number},{"revision",w.revision},{"kind",w.kind},{"phase",w.phase},
             {"turn",w.turnId},{"detail",w.detail},{"owner",job.owner},{"title",job.title},{"promptHash",job.promptHash},{"hostEvent",job.hostEvent},{"eventId",job.eventId},
             {"deliveryVersion",job.deliveryVersion},{"readyMs",job.readyMs},{"receiptOnly",job.receiptOnly},
@@ -501,11 +504,37 @@ QString SessionModule::PendingCollaborationReceipt(const QString& owner) const {
 }
 
 void SessionModule::ScheduleDispatch() {
-    if (!dispatchContext_ || dispatchScheduled_ || !dispatchStorageError_.isEmpty()) return;
+    if (!dispatchContext_ || !dispatchStorageError_.isEmpty()) return;
+    if (dispatchScheduled_) { dispatchDirty_ = true; return; }
     dispatchScheduled_ = true;
     QTimer::singleShot(0, dispatchContext_, [this] {
-        dispatchScheduled_ = false;
-        PumpDispatch();
+        dispatchDirty_ = false;
+        // Qt containers share immutable storage. Never dereference a live module
+        // from the planner or keep an iterator into records_ across a callback.
+        const auto ledger = dynamic_cast<IDispatchLedger*>(collaboration_)->DispatchSnapshot();
+        dispatchPlanner_.Post([ledger,members=sessions_,jobs=dispatches_,grant=guardianGrant_.number] {
+            DispatchPlan plan;
+            for (const auto& request : ledger) {
+                const auto from=members.constFind(request.requesterId), to=members.constFind(request.responderId);
+                if (from==members.cend() || to==members.cend() ||
+                    from->projectId!=request.projectId || to->projectId!=request.projectId) continue;
+                if (request.parentNumber)
+                    plan.dependencies[request.parentNumber].append(request);
+                if (request.status=="withdrawn") plan.withdrawnParents.insert(request.number);
+                // Keep withdrawn ancestors for cascading cancellation. Finished
+                // signed records only participate in dependency/guardian cleanup.
+                if (request.status=="signed" && request.number!=grant) continue;
+                if (request.status=="withdrawn" && !jobs.contains(request.number) &&
+                    request.number!=grant)
+                    continue;
+                plan.tickets.append(request);
+            }
+            return plan;
+        },[this](const DispatchPlan& plan) {
+            dispatchScheduled_ = false;
+            if (dispatchDirty_) { ScheduleDispatch(); return; }
+            if (dispatchStorageError_.isEmpty()) PumpDispatch(plan);
+        });
     });
 }
 
@@ -522,21 +551,12 @@ QString SessionModule::ActiveDispatchDetail(const Dispatch& job) {
     return job.title;
 }
 
-void SessionModule::PumpDispatch() {
+void SessionModule::PumpDispatch(const DispatchPlan& plan) {
     QSet<qint64> live;
     QSet<QString> changed;
     QHash<QString, QString> withdrawnTurns;
-    // Participant-scoped queries keep peer tickets private. The scheduler reads
-    // each ticket once on the sender's side, in creation order (parent first).
-    QMap<qint64, CollaborationRequest> requests;
-    for (const auto& requester : sessions_) {
-        for (const auto& request : collaboration_->Requests(requester.projectId, requester.id)) {
-            if (request.requesterId == requester.id && sessions_.value(request.responderId).projectId == requester.projectId)
-                requests.insert(request.number, request);
-        }
-    }
-    QSet<qint64> withdrawn;
-    for (auto request : std::as_const(requests)) {
+    auto withdrawn = plan.withdrawnParents;
+    for (auto request : plan.tickets) {
         if (request.status != "signed" && request.status != "withdrawn" && withdrawn.contains(request.parentNumber)) {
             CollaborationRequest cancelled;
             QString error;
@@ -618,8 +638,7 @@ void SessionModule::PumpDispatch() {
     }
     for (auto& job : dispatches_) {
         if (job.work.phase != "waiting") continue;
-        const auto& owner = sessions_.value(job.owner);
-        const auto dependencies = dependenciesSince(collaboration_->Requests(owner.projectId, owner.id),
+        const auto dependencies = dependenciesSince(plan.dependencies.value(job.work.number),
             job.work.number, job.work.revision, job.resumedThroughDependency);
         if (!dependencies.pending.isEmpty()) {
             const auto detail = QStringLiteral("等待依赖工单 %1").arg(dependencies.pending.join(", "));

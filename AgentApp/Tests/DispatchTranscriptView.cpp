@@ -17,7 +17,9 @@
 #include <QTextTable>
 #include <QScrollBar>
 #include <QComboBox>
+#include <QDeadlineTimer>
 #include <QElapsedTimer>
+#include <QThread>
 #include <QMainWindow>
 #include <QTextBrowser>
 #include <cstdio>
@@ -191,6 +193,11 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
         if (!archive) {
             auto* files=card->findChild<QComboBox*>("recordFiles");
             auto* preview=card->findChild<QPlainTextEdit*>("recordFilePreview");
+            QDeadlineTimer deadline(5000);
+            while (files && !files->count() && !deadline.hasExpired()) {
+                QCoreApplication::sendPostedEvents(nullptr,QEvent::MetaCall);
+                if (!files->count()) QThread::msleep(1);
+            }
             check(files && files->count()==2 && preview && !preview->isVisible(),"File preview should start collapsed");
             files->setCurrentIndex(1);
             check(preview->isVisible() && preview->toPlainText().contains("Fixture artifact"),"Archived file preview unavailable");

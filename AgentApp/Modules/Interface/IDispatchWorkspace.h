@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QStringList>
+#include <functional>
 
 struct CollaborationRequest;
 
@@ -17,4 +18,8 @@ public:
     virtual bool DeliverWorkspace(const QString& projectId, const QString& actorId, qint64 number, int revision,
                                   const QString& note, const QStringList& paths, const QString& operationId,
                                   CollaborationRequest& result, QString& error) = 0;
+    using DeliveryReply = std::function<void(bool,const CollaborationRequest&,const QString&)>;
+    virtual void DeliverAsync(const QString& project, const QString& actor, qint64 number, int revision,
+                              const QString& note, const QStringList& paths, const QString& operation,
+                              std::function<bool()> stillCurrent, DeliveryReply reply) = 0;
 };

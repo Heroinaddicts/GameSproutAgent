@@ -20,6 +20,27 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         return AgentGetModule(api,gate_,ProjectExecutionModule) && AgentGetModule(api,projects_,ProjectModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
+    void CheckBulkAdmission() {
+        // Exercise the asynchronous gate, invalidating the plan between
+        // snapshot and commit. In serial mode only the next FIFO actor may run.
+        QStringList starts;
+        QEventLoop loop;
+        for (int i=0; i<64; ++i) {
+            const auto actor = QString::number(i);
+            require(gate_->Acquire("p",actor,actor,"thread-"+actor,[&,actor] {
+                starts.append(actor);
+                loop.quit();
+            },{}),"Cannot queue bulk work");
+        }
+        QCoreApplication::processEvents();
+        require(gate_->CancelQueued("0"),"First actor was not cancelled");
+        QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+        loop.exec();
+        require(starts == QStringList{"1"}, "Stale bulk plan admitted the wrong actor");
+        for (int i=2; i<64; ++i) require(gate_->CancelQueued(QString::number(i)), "Lost queued actor");
+        gate_->Release("1",{});
+        require(gate_->Work({}).isEmpty(), "Bulk gate did not drain");
+    }
     void CheckUnboundRecovery() {
         require(gate_->Acquire("p","owner","child","thread-c",[]{},{}),"Cannot reserve child");
         QCoreApplication::processEvents();
@@ -124,6 +145,7 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
             require(order == QStringList{"cold","warm"},"Wrong second turn");
             gate_->Release("warm",{});
             CheckUnboundRecovery();
+            CheckBulkAdmission();
         }
         std::puts("Verified execution recovery");
         QApplication::quit();

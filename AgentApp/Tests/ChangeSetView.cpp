@@ -3,6 +3,8 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
+#include <QEventLoop>
+#include <QTimer>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -57,10 +59,27 @@ class ChangeSetView final : public AgentApp::IAgentView {
         QFile ids(proof);
         require(ids.open(QIODevice::ReadOnly), "Missing ids");
         const auto versions = QJsonDocument::fromJson(ids.readAll()).object();
+        auto readAsync = [&](const QString& id) {
+            QList<ChangeSetFile> files;
+            QEventLoop loop;
+            bool replied = false;
+            changes_->ReadAsync(owner,id,[&](const auto& result, const QString& reason) {
+                files = result;
+                error = reason;
+                replied = true;
+                loop.quit();
+            });
+            require(!replied,"Archive read ran inline");
+            QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+            loop.exec();
+            require(replied,"Archive reader timed out");
+            return files;
+        };
         for (const auto& key : {QString("first"), QString("second")}) {
             const auto id = versions.value(key).toString();
-            const auto files = changes_->Files(owner, id, error);
+            const auto files = readAsync(id);
             require(error.isEmpty() && files.size() == 2, "Stored files unavailable");
+            require(files.first().utf8Text && !files.last().utf8Text, "Invalid text detection");
             require(files[0].path == "api.h" && files[0].sha256.size() == 64 &&
                     files[0].content == (key == "first" ? "R1\n" : "R2\n") && files[1].content == binary,
                     "Delivered bytes changed");
@@ -71,6 +90,7 @@ class ChangeSetView final : public AgentApp::IAgentView {
             QDirIterator stored(projects_->DataDirectory(), {id + ".json"}, QDir::Files, QDirIterator::Subdirectories);
             require(stored.hasNext(), "Fixture snapshot not found");
             put(stored.next(), "{}");
+            require(readAsync(id).isEmpty() && !error.isEmpty(), "Stale archive was served from cache");
             require(changes_->Files(owner, id, error).isEmpty() && !error.isEmpty(), "Damaged snapshot passed validation");
         }
         std::puts("Verified immutable project snapshots");

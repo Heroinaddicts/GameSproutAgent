@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "IDispatchWorkspace.h"
+#include "../Shared/BackgroundQueue.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QHash>
@@ -12,7 +13,9 @@ class IProjectModule;
 class IAgentTaskModule;
 class IChangeSetModule;
 
-class CollaborationModule final : public ICollaborationModule, public IDispatchWorkspace, public ICoordinatorDeliveryRepair {
+class CollaborationModule final : public ICollaborationModule, public IDispatchWorkspace, public ICoordinatorDeliveryRepair,
+                                  public IDispatchLedger {
+    QMap<qint64,CollaborationRequest> DispatchSnapshot() const override { return records_; }
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
     void Release(AgentApp::AgentModuleApi*) override;
@@ -44,12 +47,18 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     bool DeliverWorkspace(const QString& projectId, const QString& actorId, qint64 number, int revision,
                           const QString& note, const QStringList& paths, const QString& operationId,
                           CollaborationRequest& result, QString& error) override;
+    void DeliverAsync(const QString&, const QString&, qint64, int, const QString&, const QStringList&,
+                      const QString&, std::function<bool()>, DeliveryReply) override;
+    struct Archive { QString id, error; };
+    using Capture = std::function<Archive()>;
+    AgentApp::BackgroundQueue archives_;
     bool ApplyAction(const QString& projectId, const QString& actorId, qint64 number, int revision, const QString& action,
                      const QString& note, const QStringList& paths, const QString& operationId, CollaborationRequest& result,
-                     QString& error, bool fromWorkOrder, int signedVersion = 0, const CollaborationOrigin& feedback = {});
+                     QString& error, bool fromWorkOrder, int signedVersion = 0, const CollaborationOrigin& feedback = {},
+                     Capture* prepare = nullptr, const QString& captured = {});
     QString WorkspaceStore(const QString& projectId) const;
     bool CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, bool fromWorkOrder,
-                         QString& snapshot, QString& error);
+                         Capture& capture, QString& error);
     bool Save(const CollaborationRequest& request, QString& error, const QJsonObject& repairTurn = {});
     void Notify(const QString& projectId, qint64 number);
     IProjectModule* projects_ = nullptr;

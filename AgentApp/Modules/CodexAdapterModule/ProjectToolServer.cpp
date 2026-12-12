@@ -122,6 +122,7 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
     if (id.isUndefined()) {
         if (method == "notifications/cancelled") {
             const auto call = pendingCommands_.take(pendingKey(params.value("requestId")));
+            if (call.cancelled) call.cancelled->store(true);
             if (!call.callId.isEmpty()) cancel_(call);
         }
         responder.write(Status::Accepted);
@@ -160,15 +161,14 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
         const auto turn = meta.value("x-codex-turn-metadata").toObject();
         ProjectToolCall call{session, meta.value("threadId").toString(), turn.value("turn_id").toString(),
                              meta.value("callId").toString(), {}, name, arguments.toObject()};
-        QByteArray key;
-        if (name == "delegate_tasks" || IIsolatedCommand::IsFileQuery(name)) {
-            key = pendingKey(id);
-            if (pendingCommands_.contains(key)) { responder.write(Status::Conflict); return; }
-            pendingCommands_.insert(key, call);
-        }
+        const auto key = pendingKey(id);
+        if (pendingCommands_.contains(key)) { responder.write(Status::Conflict); return; }
+        const auto cancelled = std::make_shared<std::atomic_bool>(false);
+        call.cancelled = cancelled;
+        pendingCommands_.insert(key, call);
         auto response = std::make_shared<QHttpServerResponder>(std::move(responder));
-        dispatch_(std::move(call), [this, response, id, key](bool ok, const QString& text) {
-            if (!key.isEmpty()) pendingCommands_.remove(key);
+        dispatch_(std::move(call), [this, response, id, key, cancelled](bool ok, const QString& text) {
+            if (pendingCommands_.value(key).cancelled == cancelled) pendingCommands_.remove(key);
             const QJsonArray content{QJsonObject{{"type", "text"}, {"text", text}}};
             reply(*response, id, {{"content", content}, {"isError", !ok}});
         });

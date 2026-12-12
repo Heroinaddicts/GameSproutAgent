@@ -2,6 +2,7 @@
 
 #include "AgentLauncherApi.h"
 #include <QList>
+#include <QMap>
 #include <QString>
 #include <QStringList>
 
@@ -29,6 +30,13 @@ struct CollaborationRequest {
     qint64 parentNumber = 0;
     int parentRevision = 0;
     CollaborationOrigin origin;
+};
+
+// Host-only scheduler input. Keep it separate from the actor-scoped inbox.
+class IDispatchLedger {
+public:
+    virtual ~IDispatchLedger() = default;
+    virtual QMap<qint64,CollaborationRequest> DispatchSnapshot() const = 0;
 };
 
 class ICollaborationModule : public AgentApp::IAgentModule {

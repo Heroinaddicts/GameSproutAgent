@@ -4,7 +4,12 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QElapsedTimer>
+#include <QProcess>
 #include <QTemporaryDir>
+#include <QThread>
+#include <cstdlib>
+#include <cstdio>
 
 namespace {
 void check(bool ok, const char* reason) {
@@ -13,14 +18,148 @@ void check(bool ok, const char* reason) {
 QString json(const QJsonObject& value) {
     return QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact));
 }
+
+const AgentTraceRef liveRef{"worker","worker-thread","stream",{}};
+
+// Deliberately skip destructors: only complete appended rows are available
+// after a hard stop. A copied tail models the commit/unlink crash window.
+void crashWriter(const QString& directory) {
+    AgentHistoryStore live;
+    check(live.OpenHistory(directory), "open streaming history");
+    QElapsedTimer clock;
+    clock.start();
+    live.Observe(liveRef,"state","running","running",3);
+    for (int i=0; i<1000; ++i)
+        live.Observe(liveRef,"tool-result",QString::number(i),QString(500,'x'));
+    const auto posted=clock.elapsed();
+    check(live.FlushHistory(),"flush streaming journal");
+    check(QDir(directory).entryList({"*.json"},QDir::Files).isEmpty(),"a running turn has been fully serialized");
+    std::printf("Posted 1001 events in %lld ms, drained in %lld ms total\n",
+                static_cast<long long>(posted),static_cast<long long>(clock.elapsed()));
+    std::fflush(stdout);
+    std::_Exit(0);
+}
+
+void checkJournal(const QDir& dir) {
+    QProcess child;
+    child.setProcessChannelMode(QProcess::ForwardedChannels);
+    child.start(QCoreApplication::applicationFilePath(),{"--crash-writer",dir.path()});
+    check(child.waitForFinished(20000) && child.exitStatus()==QProcess::NormalExit && !child.exitCode(),"writer child");
+    const auto base=dir.filePath(AgentHistoryJournal::Key(liveRef));
+    const auto path=base+".pending", saved=base+".json";
+    QFile file(path);
+    check(file.open(QIODevice::ReadOnly),"read journal");
+    const auto body=file.readAll();
+    file.close();
+    check(body.count('\n')==1001 && body.size()<1024*1024,"not one compact row per event");
+    check(file.open(QIODevice::Append) && file.write("{\"torn\":")>0,"append torn tail");
+    file.close();
+
+    AgentHistoryStore store;
+    check(store.OpenHistory(dir.path()),"recover completed rows");
+    auto events=store.Timeline(liveRef,-1);
+    check(events.size()==1001 && events.first().itemId=="running","lost journal");
+    for (qsizetype i=1; i<events.size(); ++i)
+        check(events[i].sequence==i+1 && events[i].itemId==QString::number(i-1),"out-of-order append");
+    store.Observe(liveRef,"tool-result","1","duplicate");
+    store.Observe(liveRef,"summary-delta","s","draft");
+    store.Observe(liveRef,"summary","s","final");
+    store.Observe(liveRef,"summary-delta","s","ignored");
+    store.Observe(liveRef,"state","failed","failure");
+    check(QFileInfo::exists(saved) && !QFileInfo::exists(path),"failure checkpoint not published");
+    check(store.CloseHistory(),"close corrected journal");
+
+    // Reading the turn list should not deserialize the event body.
+    AgentHistoryStore indexed;
+    check(indexed.OpenHistory(dir.path()) && indexed.Turns("worker").size()==1,"read index");
+    check(QFile::rename(saved,saved+".hold"),"temporarily detach snapshot");
+    check(indexed.Timeline(liveRef,-1).isEmpty(),"eager snapshot read");
+    check(QFile::rename(saved+".hold",saved),"restore snapshot");
+    const auto rows=indexed.Timeline(liveRef,-1);
+    check(rows.size()==1003 && rows.at(1001).text=="final" && rows.last().text=="failure","recover snapshot");
+    check(indexed.CloseHistory(),"close index");
+
+    // A cold UI lookup returns before any completion can run, even on a
+    // warm filesystem. Multiple views share a read but receive actor-specific
+    // notifications. An authoritative update must win over a late snapshot.
+    check(indexed.OpenHistory(dir.path()),"open display index");
+    auto nested=liveRef;
+    nested.taskId="child";
+    indexed.Observe(nested,"created","task","Child title");
+    check(indexed.CloseHistory() && indexed.OpenHistory(dir.path()),"reopen display index");
+    int rootReady=0, childReady=0;
+    indexed.SubscribeTrace([&](const AgentTraceRef& who) {
+        check(QThread::currentThread()==QCoreApplication::instance()->thread(),"notified off owner thread");
+        if (who==liveRef) ++rootReady;
+        else if (who==nested) ++childReady;
+        else check(false,"foreign turn callback");
+    });
+    check(indexed.DisplayTimeline(liveRef).isEmpty() && indexed.DisplayAgents(liveRef).isEmpty() &&
+          indexed.DisplayTimeline(nested).isEmpty() && !childReady && !rootReady,"blocking display lookup");
+    auto waitForDisplay=[&] {
+        QElapsedTimer timer;
+        timer.start();
+        while ((!rootReady || !childReady) && timer.elapsed()<5000) {
+            QCoreApplication::processEvents();
+            QThread::msleep(1);
+        }
+        check(rootReady==1 && childReady==1,"missing or duplicated ready callback");
+    };
+    waitForDisplay();
+    check(indexed.DisplayTimeline(liveRef)==rows && indexed.DisplayAgents(liveRef).size()==2 &&
+          indexed.DisplayTimeline(nested).size()==1,"wrong display projection");
+    check(indexed.CloseHistory() && indexed.OpenHistory(dir.path()),"reopen for race");
+    check(indexed.DisplayTimeline(nested).isEmpty(),"display changed before completion");
+    rootReady=childReady=0;
+    indexed.SubscribeTrace([&](const AgentTraceRef& who) {
+        if (who==liveRef) ++rootReady;
+        if (who==nested) ++childReady;
+    });
+    indexed.Observe(liveRef,"answer","late","new live event");
+    waitForDisplay();
+    check(indexed.DisplayTimeline(liveRef).size()==rows.size()+1,"lost live state to stale display read");
+    check(indexed.CloseHistory() && indexed.OpenHistory(dir.path()),"reopen for cancellation");
+    check(indexed.DisplayTimeline(liveRef).isEmpty() && indexed.CloseHistory(),"cancel display read");
+    check(indexed.OpenHistory(dir.path()),"reopen cancelled reader");
+    indexed.SubscribeTrace([](const AgentTraceRef&){ check(false,"stale callback after reopen"); });
+    QCoreApplication::processEvents();
+    const auto latest=indexed.Timeline(liveRef,-1);
+    check(latest.size()==rows.size()+1 && indexed.CloseHistory(),"state after cancelled reader");
+
+    check(file.open(QIODevice::WriteOnly) && file.write(body)==body.size(),"simulate stale journal");
+    file.close();
+    check(store.OpenHistory(dir.path()) && store.Timeline(liveRef,-1)==latest,"log replayed after snapshot commit");
+    check(store.CloseHistory(),"close stale log");
+    check(file.open(QIODevice::WriteOnly) && file.write("invalid\n")>0,"committed invalid row");
+    file.close();
+    check(!store.OpenHistory(dir.path()),"accepted malformed committed row");
+}
+
+void checkWriteFailure(const QDir& dir) {
+    AgentHistoryStore store;
+    check(store.OpenHistory(dir.path()),"open failure test");
+    check(QDir().rmdir(dir.path()),"simulate missing disk");
+    store.Observe(liveRef,"answer","first","keep");
+    check(!store.FlushHistory(),"failure hidden");
+    check(dir.mkpath("."),"restore disk");
+    store.Observe(liveRef,"answer","second","also keep");
+    check(store.FlushHistory(),"retry failed snapshot");
+    store.Observe(liveRef,"answer","third","after recovery");
+    const auto expected=store.Timeline(liveRef,-1);
+    check(store.CloseHistory() && store.OpenHistory(dir.path()),"reopen recovered disk");
+    check(expected.size()==3 && store.Timeline(liveRef,-1)==expected,"lost row on write failure");
+}
 }
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
+    if (argc==3 && app.arguments().at(1)=="--crash-writer") crashWriter(app.arguments().at(2));
     QTemporaryDir temp;
     const QString thread = "bb6af606-30f2-4724-b998-30293fd49d80";
     const auto dir = temp.filePath("agent-history");
     check(temp.isValid() && QDir().mkpath(temp.filePath("codex/sessions")), "temporary storage");
+    checkJournal(QDir(temp.filePath("stream")));
+    checkWriteFailure(QDir(temp.filePath("write-failure")));
     QFile journal(temp.filePath("codex/sessions/rollout-test-" + thread + ".jsonl"));
     check(journal.open(QIODevice::WriteOnly), "open journal");
     qint64 ms = 1000;
@@ -105,6 +244,7 @@ int main(int argc, char** argv) {
         finish(turn);
     }
     journal.close();
+    check(history.CloseHistory(),"drain before restart");
 
     AgentHistoryStore restored;
     check(restored.OpenHistory(dir), "offline restart");
@@ -159,6 +299,7 @@ int main(int argc, char** argv) {
         verify(restored,"snapshot","failed");
         check(restored.Timeline(ref("order"),-1)==order, "non-idempotent journal replay");
     }
+    check(restored.CloseHistory(),"drain before corrected restart");
     AgentHistoryStore reopened;
     check(reopened.OpenHistory(dir), "reopen corrected history");
     verify(reopened,"snapshot","failed");

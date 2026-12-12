@@ -133,27 +133,18 @@ QJsonObject details(const CollaborationRequest& r, int offset, const ISessionMod
     return row;
 }
 
-void readDelivery(IChangeSetModule* changes, const CollaborationRequest& request, int version,
-                  const QString& path, int offset, const IToolRunModule::Completion& done) {
-    const auto event = std::find_if(request.history.cbegin(),request.history.cend(),[&](const CollaborationEvent& e) {
-        return e.action == "deliver" && e.deliveryVersion == version;
-    });
-    if (event == request.history.cend()) { done(false,QStringLiteral("找不到该版本的交付。")); return; }
-    QString error;
-    QList<ChangeSetFile> files;
-    if (!event->snapshotId.isEmpty()) files = changes->Files(request.projectId,event->snapshotId,error);
-    if (!error.isEmpty()) { done(false,error); return; }
-    QJsonObject result{{"number",request.number},{"delivery_version",version},{"snapshot",event->snapshotId},
-                       {"note",event->note}};
+void formatDelivery(qint64 number, const CollaborationEvent& event, const QList<ChangeSetFile>& files,
+                    const QString& path, int offset, const IToolRunModule::Completion& done) {
+    const int version = event.deliveryVersion;
+    QJsonObject result{{"number",number},{"delivery_version",version},{"snapshot",event.snapshotId},
+                       {"note",event.note}};
     QJsonArray manifest;
     for (const auto& file : files) {
         QJsonObject entry{{"path",file.path},{"bytes",file.content.size()},{"sha256",file.sha256}};
         if (path.isEmpty()) { manifest.append(entry); continue; }
         if (file.path != path) continue;
         const auto& bytes = file.content;
-        const bool text = bytes.isValidUtf8() && std::none_of(bytes.cbegin(),bytes.cend(),[](unsigned char ch) {
-            return ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r';
-        });
+        const bool text = file.utf8Text;
         entry["format"] = text ? "utf8" : "binary";
         if (text) {
             auto continuation = [&](qsizetype pos) { return pos < bytes.size() && (bytes.at(pos) & 0xc0) == 0x80; };
@@ -179,9 +170,23 @@ void readDelivery(IChangeSetModule* changes, const CollaborationRequest& request
     if (!manifest.isEmpty()) {
         const auto firstPath = manifest.first().toObject().value("path");
         result["read_file_with"] = QJsonObject{{"tool","collaboration_inbox"},
-            {"arguments",QJsonObject{{"number",request.number},{"delivery_version",version},{"path",firstPath}}}};
+            {"arguments",QJsonObject{{"number",number},{"delivery_version",version},{"path",firstPath}}}};
     }
     done(true,json(result));
+}
+
+void readDelivery(IChangeSetModule* changes, const CollaborationRequest& request, int version,
+                  const QString& path, int offset, IToolRunModule::Completion done) {
+    const auto event = std::find_if(request.history.cbegin(),request.history.cend(),[&](const CollaborationEvent& e) {
+        return e.action == "deliver" && e.deliveryVersion == version;
+    });
+    if (event == request.history.cend()) { done(false,QStringLiteral("找不到该版本的交付。")); return; }
+    if (event->snapshotId.isEmpty()) { formatDelivery(request.number,*event,{},path,offset,done); return; }
+    changes->ReadAsync(request.projectId,event->snapshotId,
+        [number=request.number,event=*event,path,offset,done=std::move(done)](const auto& files, const QString& error) {
+            if (!error.isEmpty()) { done(false,error); return; }
+            formatDelivery(number,event,files,path,offset,done);
+        });
 }
 }
 
@@ -405,8 +410,15 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
                         return;
                     }
                     const int version = a["delivery_version"].toInt();
-                    readDelivery(changes_,r,version,a["path"].toString(),offset,[&](bool ok, const QString& output) {
-                        if (ok) live->dispatch.ObserveDelivery(number, version);
+                    readDelivery(changes_,r,version,a["path"].toString(),offset,
+                            [this,call,number,version,generation=connectionGeneration_,done=std::move(done)](bool ok, const QString& output) {
+                        auto current = sessions_.find(call.sessionId);
+                        if (!ready_ || generation != connectionGeneration_ || (call.cancelled && call.cancelled->load()) ||
+                            current == sessions_.end() || current->interrupting ||
+                            current->threadId != call.threadId || current->turnId != call.turnId) {
+                            done(false,QStringLiteral("读取交付时会话已结束。")); return;
+                        }
+                        if (ok) current->dispatch.ObserveDelivery(number, version);
                         done(ok, output);
                     });
                 } else done(true,json(details(r,offset,*productSessions_)));
@@ -497,7 +509,25 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
             if (!workspace || (live->isolatedWorkOrder && !live->isolatedExecutor)) {
                 done(false,QStringLiteral("当前会话无法归档本工单的交付文件。")); return;
             }
-            ok = workspace->DeliverWorkspace(owner.projectId,owner.id,number,revision,a["note"].toString(),paths,operation,result,error);
+            live->deliveryPending = true;
+            auto current = [this,owner,turn=call.turnId,generation=connectionGeneration_,cancelled=call.cancelled] {
+                if (cancelled && cancelled->load()) return false;
+                const auto active = sessions_.constFind(owner.id);
+                if (!ready_ || connectionGeneration_ != generation || active == sessions_.cend() ||
+                    active->threadId != owner.threadId || active->turnId != turn || active->interrupting ||
+                    !active->deliveryPending || ActiveWorkspaceOperation(owner.id)) return false;
+                const auto assignment = ProductSession(owner.id);
+                return assignment.projectId == owner.projectId && assignment.relativeDirectories == owner.relativeDirectories;
+            };
+            workspace->DeliverAsync(owner.projectId,owner.id,number,revision,a["note"].toString(),paths,operation,
+                std::move(current),[this,actor=owner.id,thread=owner.threadId,generation=connectionGeneration_,
+                                    done=std::move(done)](bool saved,const CollaborationRequest& receipt,const QString& reason) {
+                    auto active = sessions_.find(actor);
+                    if (generation == connectionGeneration_ && active != sessions_.end() && active->threadId == thread)
+                        active->deliveryPending = false;
+                    done(saved,saved ? json(summary(receipt)) : reason);
+                });
+            return;
         } else if (action == "reopen") {
             auto* repair = dynamic_cast<ISignedDeliveryRepair*>(collaboration_);
             if (!repair) { done(false,QStringLiteral("当前协作模块不支持已签收工单返修。")); return; }

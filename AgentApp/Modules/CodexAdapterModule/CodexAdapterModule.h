@@ -17,8 +17,9 @@
 
 #include <QHash>
 #include <QJsonObject>
-#include <QProcess>
+#include "CodexTransport.h"
 #include <QSet>
+#include <QThreadPool>
 
 #include <memory>
 #include <optional>
@@ -62,6 +63,7 @@ private:
         bool startingTurn = false;
         bool interrupting = false;
         bool queued = false;
+        bool deliveryPending = false;
     };
     using Reply = std::function<void(const QJsonObject&, const QString&)>;
     using RpcReply = std::function<void(const QJsonObject&)>;
@@ -93,8 +95,13 @@ private:
     void Release(AgentApp::AgentModuleApi*) noexcept override;
     void StartServer(const QString& endpoint);
     void ProcessLost(const QString& cause);
-    void ReadOutput();
-    void Receive(const QJsonObject& message);
+    void Receive(const QJsonObject& message, bool replay = false);
+    struct Resume;
+    void Restore(const QString& sessionId, const QJsonObject& thread, bool isChild);
+    void RestoreBatch(const std::shared_ptr<Resume>& state);
+    void FinishRestore(const QString& id);
+    void DrainServerCalls();
+    void CancelRestore();
     void Write(const QJsonObject& object);
     void Request(const QString& method, const QJsonObject& params, Reply callback, int timeoutMs = 0);
     void RequestRpc(const QString& method, const QJsonObject& params, RpcReply callback, int timeoutMs);
@@ -185,7 +192,10 @@ private:
     QHash<QByteArray, NativeStop> nativeStops_;
     quint64 connectionGeneration_ = 0;
     std::unique_ptr<ProjectToolServer> toolServer_;
-    std::unique_ptr<QProcess> process_;
+    std::unique_ptr<CodexTransport> transport_;
+    QThreadPool historyPool_;
+    QHash<QString,std::shared_ptr<Resume>> restoring_;
+    std::deque<QJsonObject> deferredServerCalls_;
     QHash<QString, Session> sessions_;
     struct PolicyChange {
         quint64 serial;
@@ -199,7 +209,6 @@ private:
     quint64 policySerial_ = 0;
     QHash<QString, QString> sessionByThread_;
     QHash<int, RpcReply> pending_;
-    QByteArray output_;
     const IModelSettings* modelSettings_ = nullptr;
     ModelSelection legacyModel_;
     QStringList credentialEnvironment_;

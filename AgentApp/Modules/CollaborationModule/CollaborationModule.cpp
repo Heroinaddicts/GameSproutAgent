@@ -330,6 +330,30 @@ bool CollaborationModule::DeliverWorkspace(const QString& projectId, const QStri
     return ApplyAction(projectId,actorId,number,revision,"deliver",note,paths,operationId,result,error,true);
 }
 
+void CollaborationModule::DeliverAsync(const QString& project, const QString& actor, qint64 number, int revision,
+                                        const QString& note, const QStringList& paths, const QString& operation,
+                                        std::function<bool()> stillCurrent, DeliveryReply reply) {
+    Capture capture;
+    CollaborationRequest result;
+    QString error;
+    const bool ok=ApplyAction(project,actor,number,revision,"deliver",note,paths,operation,result,error,true,0,{},&capture);
+    if (!ok || !capture) { reply(ok,result,error); return; }
+    archives_.Post(std::move(capture),[this,project,actor,number,revision,note,paths,operation,
+                                     stillCurrent=std::move(stillCurrent),reply=std::move(reply)](Archive archive) {
+        if (!stillCurrent()) {
+            reply(false,{},QStringLiteral("归档时回合已停止，未提交交付。"));
+            return;
+        }
+        if (archive.id.isEmpty()) { reply(false,{},archive.error); return; }
+        // Recheck actor, operation identity, revision and dependencies after I/O.
+        CollaborationRequest saved;
+        QString reason;
+        const bool committed=ApplyAction(project,actor,number,revision,"deliver",note,paths,operation,
+                                         saved,reason,true,0,{},nullptr,archive.id);
+        reply(committed,saved,reason);
+    });
+}
+
 bool CollaborationModule::Reopen(const QString& projectId, const QString& requesterId, qint64 number, int signedRevision,
                                  int deliveryVersion, const QString& evidence, const QString& operationId,
                                  CollaborationRequest& result, QString& error) {
@@ -347,7 +371,8 @@ bool CollaborationModule::ReopenFromTurn(const QString& projectId, const QString
 bool CollaborationModule::ApplyAction(const QString& projectId, const QString& actorId, qint64 number, int expectedRevision,
                                       const QString& action, const QString& note, const QStringList& paths,
                                       const QString& operationId, CollaborationRequest& result, QString& error,
-                                      bool fromWorkOrder, int signedVersion, const CollaborationOrigin& feedback) {
+                                      bool fromWorkOrder, int signedVersion, const CollaborationOrigin& feedback,
+                                      Capture* prepare, const QString& captured) {
     error.clear();
     auto found = records_.constFind(number);
     if (found == records_.cend() || found->projectId != projectId || !InProject(projectId,actorId) ||
@@ -386,7 +411,19 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
         return reject(error,QStringLiteral("交付时请填写交付说明，退回时请填写理由。仅交付可附带文件。"));
     auto request = *found;
     CollaborationEvent event;
-    if (action == "deliver" && !CaptureDelivery(request,paths,fromWorkOrder,event.snapshotId,error)) return false;
+    if (action == "deliver") {
+        event.snapshotId=captured;
+        if (captured.isEmpty()) {
+            Capture capture;
+            if (!CaptureDelivery(request,paths,fromWorkOrder,capture,error)) return false;
+            if (capture && prepare) { *prepare=std::move(capture); return true; }
+            if (capture) {
+                auto archive=capture();
+                if (archive.id.isEmpty()) return reject(error,archive.error);
+                event.snapshotId=archive.id;
+            }
+        }
+    }
     event.revision = request.revision + 1;
     event.deliveryVersion = request.deliveryVersion + (action == "deliver");
     event.action = action;
@@ -450,6 +487,7 @@ void CollaborationModule::Notify(const QString& projectId, qint64 number) {
 }
 
 void CollaborationModule::Release(AgentApp::AgentModuleApi*) {
+    archives_.Close();
     repairTurns_.clear();
     listeners_.clear();
     records_.clear();

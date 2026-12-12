@@ -6,6 +6,7 @@
 
 class QDockWidget;
 class QWidget;
+class QTimer;
 class IAgentRunModule;
 class IAgentTaskModule;
 
@@ -32,7 +33,8 @@ private:
     IAgentRunModule* runs_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
     QString sessionId_;
-    QString outputId_;
+    QTimer* refreshTimer_ = nullptr;
+    QString outputId_, outputText_;
     QList<ProjectCommandRecord> records_;
     quint64 projectSubscription_ = 0;
     quint64 sessionSubscription_ = 0;

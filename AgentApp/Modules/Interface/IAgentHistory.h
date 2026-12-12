@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QList>
+#include <QHash>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QString>
@@ -53,12 +54,26 @@ public:
     virtual QList<AgentTraceEvent> Timeline(const AgentTraceRef& actor, qint64 through = -1) const = 0;
     virtual quint64 SubscribeTrace(std::function<void(const AgentTraceRef&)> callback) = 0;
     virtual void UnsubscribeTrace(quint64 id) = 0;
+
+    // UI projections never open a snapshot on the caller's thread. A cold
+    // projection is empty until SubscribeTrace signals the requested actor.
+    QList<AgentTraceNode> DisplayAgents(const AgentTraceRef& turn, qint64 through = -1) const {
+        return ReadyForDisplay(turn) ? Agents(turn, through) : QList<AgentTraceNode>{};
+    }
+    QList<AgentTraceEvent> DisplayTimeline(const AgentTraceRef& actor, qint64 through = -1) const {
+        return ReadyForDisplay(actor) ? Timeline(actor, through) : QList<AgentTraceEvent>{};
+    }
+private:
+    virtual bool ReadyForDisplay(const AgentTraceRef&) const = 0;
 };
 // Producer capability. Views request only IAgentHistory.
 class IAgentTraceWriter {
 public:
     virtual ~IAgentTraceWriter() = default;
     virtual QSet<QString> RestoreRollout(const QString& session, const QString& thread, const QString& path) = 0;
+    // The transport can parse a rollout off-thread. Only the owner merges it with live events.
+    virtual QSet<QString> ImportRollout(const QString& session, const QString& thread,
+                                        const QHash<QString,QList<AgentTraceEvent>>& records) = 0;
     virtual void Observe(const AgentTraceRef& actor, const QString& kind, const QString& itemId,
                          const QString& text, qint64 ticket=0, const QString& action={}, const QString& outcome={}, qint64 eventMs=-1,
                          const QJsonObject& toolTarget={}) = 0;

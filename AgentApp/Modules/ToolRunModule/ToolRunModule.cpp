@@ -97,6 +97,7 @@ void captureWorkspace(ProjectToolRecord& record) {
 
 bool ToolRunModule::Initialize(AgentApp::AgentModuleApi* api) {
     pool_.setMaxThreadCount(2);
+    reader_.setMaxThreadCount(2);
     return AgentGetModule(api, projects_, ProjectModule);
 }
 
@@ -144,7 +145,38 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
 QList<ProjectToolRecord>& ToolRunModule::History(const QString& sessionId) const {
     auto it = history_.find(sessionId);
     if (it != history_.end()) return it.value();
-    auto& list = history_[sessionId];
+    // Command replay must observe interrupted publications before admitting a
+    // new write. Never treat an incomplete display cache as an empty ledger.
+    auto* pending = loading_.value(sessionId);
+    return history_.insert(sessionId, pending ? pending->result() : ReadHistory(sessionId)).value();
+}
+
+QList<ProjectToolRecord> ToolRunModule::DisplayRecords(const QString& sessionId) {
+    if (sessionId.isEmpty()) return {};
+    if (history_.contains(sessionId)) return history_.value(sessionId);
+    if (!loading_.contains(sessionId)) {
+        auto* load = new Load(&loadContext_);
+        loading_.insert(sessionId,load);
+        QObject::connect(load,&Load::finished,&loadContext_,[this,load,sessionId] {
+            loading_.remove(sessionId);
+            if (!history_.contains(sessionId)) history_.insert(sessionId,load->result());
+            load->deleteLater();
+            Notify(sessionId);
+        });
+        load->setFuture(QtConcurrent::run(&reader_,[this,sessionId]{return ReadHistory(sessionId);}));
+    }
+    return {};
+}
+
+void ToolRunModule::WhenReady(const QString& sessionId, std::function<void()> ready) {
+    if (history_.contains(sessionId) || sessionId.isEmpty()) { ready(); return; }
+    DisplayRecords(sessionId);
+    // DisplayRecords installs the history and notifies listeners first.
+    QObject::connect(loading_.value(sessionId), &Load::finished, &loadContext_, std::move(ready));
+}
+
+QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) const {
+    QList<ProjectToolRecord> list;
     const QDir dir(Directory(sessionId));
     for (const auto& file : dir.entryList({"*.json"}, QDir::Files)) {
         QJsonObject json;
@@ -376,6 +408,9 @@ void ToolRunModule::Release(AgentApp::AgentModuleApi*) {
     const auto pending = jobs_;
     for (const auto& job : pending) job->cancelled->store(true);
     pool_.waitForDone();
+    reader_.waitForDone();
+    qDeleteAll(loading_);
+    loading_.clear();
     for (const auto& job : pending) Finish(job, true);
     history_.clear();
     projects_ = nullptr;

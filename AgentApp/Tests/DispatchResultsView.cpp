@@ -1,5 +1,7 @@
 #include "DispatchFixtureAdapter.h"
 #include "ICollaborationModule.h"
+#include "IChangeSetModule.h"
+#include "IAgentHistory.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 
@@ -8,10 +10,13 @@
 #include <QFontInfo>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QMainWindow>
 #include <QMouseEvent>
+#include <QScopedValueRollback>
 #include <QScrollBar>
+#include <QTimer>
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <cstdio>
@@ -26,6 +31,8 @@ class DispatchResultsView final : public AgentApp::IAgentView {
     DispatchFixtureAdapter* adapter_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     ICollaborationModule* orders_ = nullptr;
+    IChangeSetModule* changes_ = nullptr;
+    IAgentTraceWriter* writer_ = nullptr;
     IProjectModule* projects_ = nullptr;
     QMainWindow* window_ = nullptr;
     QTextBrowser* transcript_ = nullptr;
@@ -38,10 +45,12 @@ class DispatchResultsView final : public AgentApp::IAgentView {
     const QString supportingFile_ = "GFoundation/build.txt";
     QElapsedTimer timer_;
     int step_ = 0;
+    bool verifying_ = false;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         adapter_ = api->GetAgentModule<DispatchFixtureAdapter>("CodexAdapterModule");
-        return adapter_ && AgentGetModule(api, sessions_, SessionModule) &&
+        writer_=dynamic_cast<IAgentTraceWriter*>(api->GetAgentModule<IAgentHistory>("AgentRunModule"));
+        return adapter_ && writer_ && AgentGetModule(api, sessions_, SessionModule) && AgentGetModule(api, changes_, ChangeSetModule) &&
                AgentGetModule(api, orders_, CollaborationModule) && AgentGetModule(api, projects_, ProjectModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
@@ -149,7 +158,35 @@ class DispatchResultsView final : public AgentApp::IAgentView {
         const auto path = QDir(projects_->DataDirectory()).absoluteFilePath("../" + file + ".png");
         check(widget->grab().save(path), "Could not save " + path);
     }
-    void openReport(const QString& href, const QString& content) const {
+    template<class Ready>
+    void awaitView(Ready ready, const QString& message) const {
+        if (ready()) return;
+        QEventLoop loop;
+        QTimer timer;
+        QObject::connect(&timer,&QTimer::timeout,&loop,[&] { if (ready()) loop.quit(); });
+        timer.start(10);
+        QTimer::singleShot(4000,&loop,&QEventLoop::quit);
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+        check(ready(),message);
+    }
+    void verifyProgress() const {
+        const AgentTraceRef actor{main_,"thread-"+main_,turn_,{}};
+        for (int i=0;i<32;++i) writer_->Observe(actor,"progress",QString::number(i),QString("event-%1.").arg(i));
+        awaitView([this] { return transcript_->toPlainText().contains("event-31."); },"Latest progress did not render");
+        auto jump=[this](const QString& text) {
+            const auto link=transcript_->document()->find(text).charFormat().anchorHref();
+            check(link.startsWith("progress:"),"Missing progress action: "+text);
+            transcript_->anchorClicked(QUrl(link));
+        };
+        check(!transcript_->toPlainText().contains("event-0."),"Progress card is unbounded");
+        jump(QStringLiteral("更早进展"));
+        check(!transcript_->toPlainText().contains("event-31."),"Still following latest page");
+        jump(QStringLiteral("更早进展"));
+        check(transcript_->toPlainText().contains("event-0."),"First progress inaccessible");
+        jump(QStringLiteral("最新进展"));
+        check(transcript_->toPlainText().contains("event-31."),"Could not resume latest progress");
+    }
+    void clickReport(const QString& href) const {
         const auto links = reportLinks();
         check(links.contains(href), "Missing report action " + href + " in " + links.keys().join(", "));
         const auto cursor = links.value(href);
@@ -165,6 +202,11 @@ class DispatchResultsView final : public AgentApp::IAgentView {
                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
         QCoreApplication::sendEvent(surface, &down);
         QCoreApplication::sendEvent(surface, &up);
+    }
+    void openReport(const QString& href, const QString& content) const {
+        clickReport(href);
+        awaitView([this] { return window_->findChild<QDialog*>("deliveryReportDialog")!=nullptr; },
+                  "Report did not open " + href);
         auto* dialog = window_->findChild<QDialog*>("deliveryReportDialog");
         auto* body = dialog ? dialog->findChild<QTextBrowser*>("deliveryReportBody") : nullptr;
         check(body && body->isVisible() && body->toPlainText().simplified().contains(content.simplified()) &&
@@ -206,6 +248,11 @@ class DispatchResultsView final : public AgentApp::IAgentView {
         openReport("report:8/2/note", signedNote);
     }
     void verify(bool signedBoth) const {
+        awaitView([&] {
+            const auto current=transcript_->toPlainText();
+            return current.contains(QStringLiteral("资源接口保留了现有签名。")) &&
+                   (!signedBoth || current.contains(QStringLiteral("调试构建和回归测试已通过。")));
+        },"Archived report summaries did not arrive");
         const auto text = transcript_->toPlainText();
         const auto heading = QStringLiteral("任务结果");
         const auto title = transcript_->document()->find(heading);
@@ -247,7 +294,8 @@ class DispatchResultsView final : public AgentApp::IAgentView {
         screenshot(window_, signedBoth ? "signed-results" : "partial-results");
     }
     void Update(AgentApp::AgentViewApi*) override {
-        if (step_ < 0) return;
+        if (step_ < 0 || verifying_) return;
+        QScopedValueRollback<bool> guard(verifying_,true);
         check(timer_.elapsed() < 15000, "Result card fixture timed out at step " + QString::number(step_));
         QString error;
         if (pass_ == "restore-results" || pass_ == "restore-note") {
@@ -262,6 +310,7 @@ class DispatchResultsView final : public AgentApp::IAgentView {
             const auto chat = sessions_->Conversation(main_);
             if (!chat.canInterrupt) return;
             turn_ = chat.lastTurnId;
+            verifyProgress();
             adapter_->Complete(main_, QStringLiteral("将分别核对这两份报告。"));
             check(sessions_->Send(main_, followUp_, error), error);
             ++step_;
@@ -274,7 +323,13 @@ class DispatchResultsView final : public AgentApp::IAgentView {
             signBoth();
             verify(true);
         }
+        clickReport("report:6/1/0");
         check(sessions_->SelectSession("p", tests_, error), error);
+        // The worker is serial. Drain past the clicked report without a timing guess.
+        bool drained=false;
+        changes_->ReadAsync("p",{},[&](const auto&,const auto&) { drained=true; });
+        awaitView([&] { return drained; },"Report load did not drain");
+        check(!window_->findChild<QDialog*>("deliveryReportDialog"),"Stale report opened in another session");
         check(!transcript_->toPlainText().contains(QStringLiteral("任务结果")) && reportLinks().isEmpty(),
               "Switching sessions leaked the main request's report card");
         std::printf("Verified automatic collaboration %s\n", pass_.toUtf8().constData());

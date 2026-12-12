@@ -1,4 +1,5 @@
 #include "SessionTreeDriver.h"
+#include "IChangeSetModule.h"
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
@@ -6,6 +7,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QDialog>
 #include <QDockWidget>
@@ -15,12 +17,15 @@
 #include <QMainWindow>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTabWidget>
 #include <QTextBrowser>
+#include <QThread>
 #include <QTreeWidget>
 #include <QToolButton>
 #include <QMenu>
 #include <QMouseEvent>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -29,10 +34,21 @@ void check(bool ok, const QString& message) {
     if (!ok) throw std::runtime_error(message.toUtf8().constData());
 }
 
+template<class Ready> bool awaitRead(Ready ready) {
+    // Deliver queued read replies without re-entering the host's Update timer.
+    QDeadlineTimer deadline(5000);
+    while (!ready() && !deadline.hasExpired()) {
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        if (!ready()) QThread::msleep(1);
+    }
+    return ready();
+}
+
 class CollaborationViewTest final : public IAgentView {
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     ICollaborationModule* collaboration_ = nullptr;
+    IChangeSetModule* changes_ = nullptr;
     QMainWindow* window_ = nullptr;
     const QString root_ = qEnvironmentVariable("AGENT_TEST_COLLABORATION_DIR");
     bool done_ = false;
@@ -121,7 +137,8 @@ class CollaborationViewTest final : public IAgentView {
         event("rt","accept");
         deliver("int resource_v1();");
         inspect("ed");
-        check(widget<QPlainTextEdit>("deliveryPreview")->toPlainText() == "int resource_v1();", "R1 snapshot missing");
+        auto* preview = widget<QPlainTextEdit>("deliveryPreview");
+        check(awaitRead([&] { return preview->toPlainText() == "int resource_v1();"; }), "R1 snapshot missing");
         event("ed","return",QStringLiteral("请返回稳定句柄，避免暴露内部资源索引。\n1) 保持现有接口。\n2) 更新调用方。\n3) 附上编译记录。"));
         inspect("rt");
         deliver("Handle resource_v2();");
@@ -137,11 +154,17 @@ class CollaborationViewTest final : public IAgentView {
         inspect("ed");
         auto* versions = widget<QComboBox>("deliveryVersions");
         auto* preview = widget<QPlainTextEdit>("deliveryPreview");
-        check(versions->count() == 2 && preview->toPlainText() == "Handle resource_v2();", "R2 changed after restart");
+        check(versions->count() == 2 && awaitRead([&] { return preview->toPlainText() == "Handle resource_v2();"; }),
+              "R2 changed after restart");
         versions->setCurrentIndex(versions->findData(1));
-        check(preview->toPlainText() == "int resource_v1();" && !window_->findChild<QPushButton*>("signRequest"),
+        check(preview->toPlainText().isEmpty() && preview->toolTip().isEmpty(), "R2 survived a pending R1 read");
+        versions->setCurrentIndex(versions->findData(2));
+        versions->setCurrentIndex(versions->findData(1));
+        check(awaitRead([&] { return preview->toPlainText() == "int resource_v1();"; })
+              && !window_->findChild<QPushButton*>("signRequest"),
               "An old revision was altered or exposed a manual review control");
         versions->setCurrentIndex(versions->findData(2));
+        check(awaitRead([&] { return preview->toPlainText() == "Handle resource_v2();"; }), "Could not return to R2");
         event("ed","sign");
         check(request().status == "signed" && request().revision == 6, "Signing did not finish R2");
         click("showOrderHistory");
@@ -157,13 +180,21 @@ class CollaborationViewTest final : public IAgentView {
               history->toPlainText().contains(QStringLiteral("附上编译记录")), "Missing repair note");
         history->anchorClicked(QUrl(link));
         check(history->toPlainText()==compact, "Timeline did not collapse");
+        widget<QTabWidget>("recordTabs")->setCurrentIndex(2);
         widget<QDialog>("dispatchRecordCard")->reject();
         for (const auto& id : {QString("ed"),QString("rt")}) sessionRow(id)->setExpanded(false);
         window_->resize(1300,820);
         window_->resizeDocks({widget<QDockWidget>("HierarchyUI"),widget<QDockWidget>("CollaborationUI")}, {365,365}, Qt::Horizontal);
         check(window_->grab().save(QDir(root_).filePath("collaboration.png")), "Could not save desktop screenshot");
         QString error;
+        versions->setCurrentIndex(versions->findData(1));
         check(projects_->SelectProject("other", error), error);
+        // A following read on the same worker confirms the pending R1 reply has arrived.
+        const auto drained = std::make_shared<bool>(false);
+        changes_->ReadAsync("game", {}, [drained](const auto&, const auto&) { *drained = true; });
+        check(awaitRead([&] { return *drained; }), "Pending snapshot replies did not drain");
+        check(widget<QComboBox>("recordFiles")->count() == 0 && widget<QPlainTextEdit>("recordFilePreview")->toPlainText().isEmpty(),
+              "A closed record card accepted a stale snapshot");
         check(widget<QComboBox>("collaborationRequests")->count() == 0 && preview->toPlainText().isEmpty()
               && widget<QPushButton>("showOrderHistory")->isHidden() && !widget<QDialog>("dispatchRecordCard")->isVisible()
               && widget<QTreeWidget>("sessionTree")->isColumnHidden(2),
@@ -171,7 +202,7 @@ class CollaborationViewTest final : public IAgentView {
     }
     bool Initialize(AgentViewApi* api) override {
         return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, sessions_, SessionModule)
-            && AgentGetModule(api, collaboration_, CollaborationModule);
+            && AgentGetModule(api, collaboration_, CollaborationModule) && AgentGetModule(api, changes_, ChangeSetModule);
     }
     bool Launch(AgentViewApi*) override { return true; }
     void LaunchFinished(AgentViewApi*) override {

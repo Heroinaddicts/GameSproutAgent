@@ -65,7 +65,8 @@ bool delivered(const Call& call,const QJsonObject& receipt,const QString& sessio
 }
 }
 
-QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,const QString& thread,const QString& path) {
+QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,const QString& thread,const QString& path,
+                                                         const std::atomic_bool* cancelled) {
     QFile file(path);
     if (thread.isEmpty() || !file.open(QIODevice::ReadOnly)) return {};
     const auto meta=QJsonDocument::fromJson(file.readLine()).object();
@@ -77,6 +78,7 @@ QHash<QString,QList<AgentTraceEvent>> ReadRolloutHistory(const QString& session,
     Assignment binding;
     QString failure;
     while (!file.atEnd()) {
+        if (cancelled && cancelled->load()) return {};
         const auto row=QJsonDocument::fromJson(file.readLine()).object();
         const auto payload=row["payload"].toObject();
         const auto type=payload["type"].toString();

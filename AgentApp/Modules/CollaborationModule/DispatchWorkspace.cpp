@@ -295,7 +295,7 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
 }
 
 bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, bool fromWorkOrder,
-                                          QString& snapshot, QString& error) {
+                                          Capture& capture, QString& error) {
     QString root;
     QStringList dirs;
     if (fromWorkOrder && !PrepareWorkspace(request.projectId, request.responderId, request.number, root, dirs, error)) return false;
@@ -318,12 +318,20 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
         attachments.append(path);
     }
     // Private workspaces are already filtered by the host. Their parent repository may ignore the entire store.
-    if (sourceRoot == projectRoot && !TicketSource::checkIncluded(sourceRoot, attachments, error)) return false;
     const auto writer = dynamic_cast<IWorkspaceSnapshotWriter*>(changes_);
     if (!writer) return fail(error, QStringLiteral("快照模块无法归档本工单的文件。"));
-    const auto validate = [this, &request, &sourceRoot](const QList<ChangeSetFile>& files, QString& reason) {
-        if (files.isEmpty()) return fail(reason, QStringLiteral("交付快照中没有可核对的附件。"));
-        return TicketBuildEvidence::validate(TicketDirectory(request.projectId, request.number), sourceRoot, request, files, reason);
+    const auto ticket = TicketDirectory(request.projectId, request.number);
+    capture = [writer,ticket,sourceRoot,projectRoot,attachments,request] {
+        Archive result;
+        if (sourceRoot == projectRoot && !TicketSource::checkIncluded(sourceRoot,attachments,result.error))
+            return result;
+        const auto validate = [&](const QList<ChangeSetFile>& files, QString& reason) {
+            if (files.isEmpty()) return fail(reason, QStringLiteral("交付快照中没有可核对的附件。"));
+            return TicketBuildEvidence::validate(ticket, sourceRoot, request, files, reason);
+        };
+        if (!writer->CaptureWorkspace(request.projectId, sourceRoot, attachments, validate, result.id, result.error))
+            result.id.clear();
+        return result;
     };
-    return writer->CaptureWorkspace(request.projectId, sourceRoot, attachments, validate, snapshot, error);
+    return true;
 }

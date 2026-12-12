@@ -14,6 +14,7 @@ bool ApprovalUI::Initialize(AgentApp::AgentViewApi* api) {
     dock_ = api->AddDock("ApprovalUI", panel_, AgentApp::AgentDockArea::Right);
     if (!dock_) return false;
     Hide();
+    ShowDetails();
     ui_.approvalError->hide();
     QObject::connect(ui_.approvalList, &QListWidget::currentRowChanged, panel_, [this] { ShowDetails(); });
     // Clicking approves the request shown at press time, even if a background event changes the selection.
@@ -49,11 +50,13 @@ void ApprovalUI::SelectSession() {
 }
 
 void ApprovalUI::Refresh(bool reveal) {
+    const auto latest=approvals_->Pending(sessionId_);
+    if (pending_.isEmpty() && latest.isEmpty() && !ui_.approvalList->count()) return;
     const auto previous = ui_.approvalList->currentItem();
     const auto request = previous ? previous->data(Qt::UserRole).toString() : QString();
     QList<ProjectCommandRecord> pending;
     bool added = false;
-    for (const auto& r : approvals_->Pending(sessionId_)) {
+    for (const auto& r : latest) {
         const bool known = std::any_of(pending_.cbegin(), pending_.cend(),
             [&](const auto& old) { return old.requestId == r.requestId; });
         added |= !known;

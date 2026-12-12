@@ -65,7 +65,7 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
     // Read the working bytes, including untracked, non-ignored files. No checkout, hooks or source writes.
     QStringList args{"--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs", "-C", source,
                      "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"};
-    // Delivery runs on the UI thread. Query all attachments together, with a short timeout.
+    // The archive worker queries all attachments together, with a short timeout.
     // For unusually long batches use the same full listing as copySource instead of exceeding argv limits.
     qsizetype length = source.size();
     for (const auto& path : paths) length += path.size() + 3;

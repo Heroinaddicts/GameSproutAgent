@@ -10,6 +10,7 @@
 #include <QScrollBar>
 #include <QDateTime>
 #include <QTextBrowser>
+#include <QTimer>
 
 bool AgentInspectorUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule)
@@ -20,6 +21,11 @@ bool AgentInspectorUI::Initialize(AgentApp::AgentViewApi* api) {
     history_ = api->GetAgentModule<IAgentHistory>("AgentRunModule");
     if (!history_) return false;
     panel_ = new QWidget;
+    refreshTimer_ = new QTimer(panel_);
+    refreshTimer_->setSingleShot(true);
+    QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] {
+        if (dock_->isVisible() && cutoff_ < 0) Refresh();
+    });
     ui_.setupUi(panel_);
     ui_.inspectorLayout->setContentsMargins(16,15,16,12);
     ui_.inspectorLayout->setSpacing(10);
@@ -47,8 +53,8 @@ bool AgentInspectorUI::Initialize(AgentApp::AgentViewApi* api) {
 }
 
 bool AgentInspectorUI::Launch(AgentApp::AgentViewApi*) {
-    traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref){ if (ref==inspecting_ && dock_->isVisible()) Refresh(); });
-    const auto changed = [this](const QString& id) { if (sessionId_ == id && dock_->isVisible()) Refresh(); };
+    traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref){ if (ref==inspecting_) QueueRefresh(); });
+    const auto changed = [this](const QString& id) { if (sessionId_ == id) QueueRefresh(); };
     projectSub_ = projects_->Subscribe([this] { FollowSession(); });
     sessionSub_ = sessions_->Subscribe([this, changed](const QString& id) {
         if (id.isEmpty()) FollowSession();
@@ -60,17 +66,22 @@ bool AgentInspectorUI::Launch(AgentApp::AgentViewApi*) {
     approvalSub_ = approvals_->Subscribe(changed);
     budgetSub_ = budgets_->Subscribe([this](const QString& id) {
         const auto inspected = taskId_.isEmpty() ? sessionId_ : taskId_;
-        if (dock_->isVisible() && (id == inspected || id == GuardianContextId(inspected))) Refresh();
+        if (id == inspected || id == GuardianContextId(inspected)) QueueRefresh();
     });
     FollowSession();
     return projectSub_ && sessionSub_ && taskSub_ && runSub_ && toolSub_ && approvalSub_ && budgetSub_;
 }
 
 void AgentInspectorUI::InspectTrace(const AgentTraceRef& ref) {
-    if(inspecting_!=ref) cutoff_=-1;
+    if (ref.sessionId != sessions_->ActiveSessionId(projects_->ActiveProjectId())) return;
+    const bool switched=inspecting_!=ref;
+    if (switched) cutoff_=-1;
     inspecting_=ref;
-    Inspect(ref.sessionId,ref.taskId,true);
-    Refresh();
+    sessionId_=ref.sessionId;
+    taskId_=ref.taskId;
+    if (dock_->isVisible()) Refresh();
+    Show();
+    if (switched) ui_.agentDetails->verticalScrollBar()->setValue(0);
 }
 void AgentInspectorUI::Replay(const AgentTraceRef& ref,qint64 cutoff) {
     if(ref!=inspecting_ || cutoff_==cutoff) return;
@@ -81,6 +92,7 @@ void AgentInspectorUI::FollowSession() {
     const QString id = sessions_->ActiveSessionId(projects_->ActiveProjectId());
     if (id == sessionId_) return;
     inspecting_={};
+    cutoff_=-1;
     sessionId_ = id;
     taskId_.clear();
     Refresh();
@@ -95,8 +107,15 @@ void AgentInspectorUI::Inspect(const QString& sessionId, const QString& taskId, 
     if (reveal) Show();
 }
 
+void AgentInspectorUI::QueueRefresh() {
+    // Live changes can arrive from several subscriptions in the same batch.
+    // A pinned replay stays immutable until the cursor or selected actor changes.
+    if (dock_->isVisible() && cutoff_<0 && !refreshTimer_->isActive()) refreshTimer_->start(120);
+}
+
 void AgentInspectorUI::Refresh() {
-    QString title, text, threadId, turnId;
+    refreshTimer_->stop();
+    QString title, text;
     ContextBudgetSnapshot budget, review;
     bool autoReview = false, historicalMain = false;
     if (!sessionId_.isEmpty()) {
@@ -109,12 +128,10 @@ void AgentInspectorUI::Refresh() {
             if (!chat.error.isEmpty()) text += "\n" + sessionErrorText(chat.error);
             const QString goal = AgentPresentation::currentGoal(chat);
             if (!goal.isEmpty()) text += QStringLiteral("\n\n本轮目标\n") + goal;
-            turnId = inspecting_.parentTurnId.isEmpty() ? chat.lastTurnId : inspecting_.parentTurnId;
+            const auto turnId = inspecting_.parentTurnId.isEmpty() ? chat.lastTurnId : inspecting_.parentTurnId;
+            QString threadId;
             if (!inspecting_.parentTurnId.isEmpty()) {
-                text.clear();
-                for (const auto& node : history_->Agents(inspecting_)) if (node.taskId.isEmpty())
-                    text=QStringLiteral("轮次 %1\n状态 %2\n%3").arg(turnId,AgentPresentation::state(node.status),
-                        node.status=="failed" ? sessionErrorText(node.activity) : node.activity);
+                text=QStringLiteral("轮次 %1").arg(turnId);
             }
             for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId())) {
                 if (session.id != sessionId_) continue;
@@ -133,8 +150,6 @@ void AgentInspectorUI::Refresh() {
                 const auto run = AgentPresentation::taskRun(runs, taskId_);
                 title = task.spec.title;
                 inspectedRole_ = ChildContextRole(task.spec.kind);
-                threadId = run.threadId;
-                turnId = run.turnId;
 
                 text = QStringLiteral("状态  %1\n工具权限  %2\n\n目标\n%3\n\n派单范围\n%4")
                     .arg(AgentPresentation::state(run.status),
@@ -159,20 +174,6 @@ void AgentInspectorUI::Refresh() {
         ui_.agentWindow->setText(windowText(budget.targetTokens));
         if (autoReview) ui_.reviewWindow->setText(windowText(review.targetTokens));
         if (!historicalMain && budget.lastRejected) text += "\n" + sessionErrorText(budget.lastDecision);
-        if (!threadId.isEmpty() && !turnId.isEmpty()) {
-            QStringList evidence;
-            for (const auto& tool : tools_->Records(sessionId_)) {
-                if (tool.call.threadId == threadId && tool.call.turnId == turnId)
-                    evidence << ProjectToolPresentation::action(tool.call) + QStringLiteral(" · ") + ProjectToolPresentation::status(tool.status);
-            }
-            for (const auto& command : approvals_->Records(sessionId_)) {
-                if (command.threadId != threadId || command.turnId != turnId) continue;
-                QString item = CommandPresentation::commandText(command) + QStringLiteral(" · ") + CommandPresentation::status(command);
-                if (command.exitCode) item += QStringLiteral(" · 退出码 %1").arg(*command.exitCode);
-                evidence << item;
-            }
-            if (!evidence.isEmpty()) text += QStringLiteral("\n\n执行记录\n") + evidence.join('\n');
-        }
     }
     if (historicalMain) autoReview = false;
     ui_.agentTitle->setText(title);
@@ -183,7 +184,7 @@ void AgentInspectorUI::Refresh() {
     };
     const auto plain=[](const QString& value){return value.toHtmlEscaped().replace('\n',"<br>");};
     const auto field=[&](const QString& key,const QString& val) {
-        return "<tr><td width='62'><span style='color:#65756a'>"+key+"</span></td><td>"+plain(val)+"</td></tr>";
+        return "<p style='margin:4px 0'><span style='color:#65756a'>"+key+"　</span>"+plain(val)+"</p>";
     };
     if(!sessionId_.isEmpty()){
         QString projectName,sessionName,goal,accept,status,activity,latestCall;
@@ -191,21 +192,21 @@ void AgentInspectorUI::Refresh() {
         for(const auto& p:projects_->Projects()) if(p.id==projects_->ActiveProjectId()) projectName=p.name;
         for(const auto& s:sessions_->Sessions(projects_->ActiveProjectId())) if(s.id==sessionId_) sessionName=s.name;
         for(const auto& t:tasks_->Records(sessionId_)) if(t.id==taskId_) {goal=t.spec.goal;accept=t.spec.acceptance;}
-        const auto events=history_->Timeline(inspecting_,cutoff_);
+        const auto events=history_->DisplayTimeline(inspecting_,cutoff_);
         QString failure;
         bool awaitingReceipt=false;
         QSet<QString> completedCalls;
-        QHash<QString,AgentTraceEvent> starts;
+        QHash<QString,const AgentTraceEvent*> starts;
+        starts.reserve(events.size()/2);
         for(const auto& e:events) {
             if(e.kind=="state") {
                 status=e.itemId;
                 failure=status=="failed" ? (taskId_.isEmpty() ? sessionErrorText(e.text) : failedRunText(e.text)) : QString{};
             }
             if(e.kind=="work-note"||e.kind=="summary"||e.kind=="answer"||e.kind=="progress") activity=e.text;
-            if(e.kind=="tool-start") starts.insert(e.itemId,e);
+            if(e.kind=="tool-start") starts.insert(e.itemId,&e);
             if(e.kind=="tool-result") {
                 completedCalls.insert(e.itemId);
-                latestCall=TracePresentation::toolAction(starts.value(e.itemId));
                 latestResult=e;
             }
         }
@@ -216,24 +217,26 @@ void AgentInspectorUI::Refresh() {
                 break;
             }
         }
+        const auto* latestStart=starts.value(latestResult.itemId);
+        if (!awaitingReceipt && latestStart) latestCall=TracePresentation::toolAction(*latestStart);
         const auto view=TracePresentation::overview(events);
         if (!failure.isEmpty()) activity=failure;
         else if (!view.result.isEmpty()) activity=view.result;
         const auto stamp=events.isEmpty() || !events.last().observedMs ? QString{} : QDateTime::fromMSecsSinceEpoch(events.last().observedMs).toString("HH:mm:ss");
         html="<p style='color:#586c60'>"+plain(sessionName)+(taskId_.isEmpty()?QStringLiteral(" · 主 Agent"):QStringLiteral(" · 子 Agent"))+"</p>";
-        html+="<table width='100%' cellpadding='10' cellspacing='0'><tr><td bgcolor='#e8f1e6'><span style='color:#42674e'>● "+plain(TracePresentation::state(status))+"　"+stamp+"</span>"
-              "<p>"+plain(activity.simplified().left(220))+"</p></td></tr></table>";
+        html+="<p style='background-color:#e8f1e6;color:#42674e'>● "+plain(TracePresentation::state(status))+"　"+stamp+
+              "<br>"+plain(activity.simplified().left(220))+"</p>";
         if(!latestCall.isEmpty()) {
             if (awaitingReceipt && TracePresentation::ended(view.status)) latestCall+=QStringLiteral(" · 未收到回执");
             const auto heading=awaitingReceipt && !TracePresentation::ended(view.status) ? QStringLiteral("当前工具调用") : QStringLiteral("最近工具调用");
-            html+=block(heading,"<table width='100%' cellpadding='9' cellspacing='0'><tr><td bgcolor='#24382d'><span style='color:#f3f8f0'>"+plain(latestCall)+"</span></td></tr></table>");
+            html+=block(heading,"<p style='background-color:#24382d;color:#f3f8f0'>"+plain(latestCall)+"</p>");
         }
         const auto work=sessions_->CollaborationTurn(sessionId_,inspecting_.parentTurnId);
         QString facts=field(QStringLiteral("项目"),projectName)+field(QStringLiteral("会话"),sessionName);
         if(!taskId_.isEmpty()) facts+=field(QStringLiteral("上级"),QStringLiteral("主 Agent"));
         const auto ticket=work.number ? work.number : view.ticket;
         facts+=field(QStringLiteral("工单"),ticket ? "#"+QString::number(ticket):QStringLiteral("无关联工单"));
-        html+=block(QStringLiteral("任务归属"),"<table width='100%' cellspacing='0' cellpadding='3'>"+facts+"</table>");
+        html+=block(QStringLiteral("任务归属"),facts);
         if(cutoff_<0 && !historicalMain) {
             QString usage=QStringLiteral("预算 %1K").arg(budget.effectiveTokens/1024);
             if(budget.requests) usage+="<br>"+plain(AgentPresentation::budgetUsage(budget));
@@ -251,7 +254,11 @@ void AgentInspectorUI::Refresh() {
         }
         if(!goal.isEmpty()) html+=block(QStringLiteral("任务与验收"),plain(goal)+"<br>"+plain(accept));
         if(!awaitingReceipt && !latestResult.text.isEmpty())
-            html+=block(QStringLiteral("相关证据"),ToolReceiptPresentation::render(starts.value(latestResult.itemId),latestResult,true));
+            html+=block(QStringLiteral("相关证据"),ToolReceiptPresentation::render(latestStart ? *latestStart : AgentTraceEvent{},latestResult,true));
+        // The central trace owns individual commands and receipts. The inspector
+        // stays bounded even when the current turn contains thousands of calls.
+        if(!starts.isEmpty())
+            html+=block(QStringLiteral("执行记录"),QStringLiteral("%1 次工具调用 · %2 条回执").arg(starts.size()).arg(completedCalls.size()));
         if(cutoff_<0 && !text.isEmpty() && view.result.isEmpty()) html+=block(QStringLiteral("执行详情"),plain(text));
     }
     if(html!=previousHtml_) {

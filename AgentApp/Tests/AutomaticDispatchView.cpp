@@ -29,6 +29,7 @@ class AutomaticDispatchView final : public AgentApp::IAgentView {
     const QString pass_ = qEnvironmentVariable("AGENT_DISPATCH_PASS");
     QElapsedTimer elapsed_;
     int step_ = 0;
+    int previewStep_ = 0;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         transport_ = api->GetAgentModule<DispatchFixtureAdapter>("CodexAdapterModule");
@@ -122,20 +123,31 @@ class AutomaticDispatchView final : public AgentApp::IAgentView {
         std::printf("Verified automatic collaboration %s\n", pass_.toUtf8().constData());
         window_->close();
     }
-    void checkCommandPreview() {
+    bool checkCommandPreview() {
         const QString payload = "wsl go test -race ./...";
         const QString command = QStringLiteral(R"pwsh("C:\Program Files\WindowsApps\runtime\pwsh.exe" -NoLogo -NoProfile -Command )pwsh") + payload;
         const auto turn = sessions_->Conversation(owner_).lastTurnId;
         const NativeCommandItem item{owner_, "thread-" + owner_, turn, "native-build", command, "GFoundation"};
         auto* tree = window_->findChild<QTreeWidget*>("sessionTree");
         auto* row = SessionTreeDriver::row(tree, owner_);
-        for (const auto& status : {QStringLiteral("running"), QStringLiteral("completed")}) {
-            approvals_->ObserveNative(item, status, {}, status == "completed" ? std::optional<int>{0} : std::nullopt);
-            for (const auto* node : {row, row->child(0)}) {
-                require(node->text(1).contains(payload) && !node->text(1).contains("WindowsApps"),
-                        "Tree shortened the shell path before reaching the operation");
-                require(node->toolTip(1).contains(command.toHtmlEscaped()), "Full shell command missing from tooltip");
-            }
+        // Wait for the real coalesced tree refresh on each transition. Do not
+        // emit completion until the running presentation has been checked.
+        if (!previewStep_) {
+            approvals_->ObserveNative(item, "running", {}, std::nullopt);
+            ++previewStep_;
+            return false;
+        }
+        if (!row->text(1).contains(payload) || (previewStep_ == 2 && !row->text(1).contains(QStringLiteral("上步"))))
+            return false;
+        for (const auto* node : {row, row->child(0)}) {
+            require(node->text(1).contains(payload) && !node->text(1).contains("WindowsApps"),
+                    "Tree shortened the shell path before reaching the operation");
+            require(node->toolTip(1).contains(command.toHtmlEscaped()), "Full shell command missing from tooltip");
+        }
+        if (previewStep_ == 1) {
+            approvals_->ObserveNative(item, "completed", {}, 0);
+            ++previewStep_;
+            return false;
         }
         auto r = approvals_->Records(owner_).last();
         require(CommandPresentation::commandText(r) == command, "Original command was changed");
@@ -146,6 +158,7 @@ class AutomaticDispatchView final : public AgentApp::IAgentView {
             r.command = {QString::fromLatin1(script)};
             require(CommandPresentation::treeCommand(r) == script, "Mistook a literal script for a shell wrapper");
         }
+        return true;
     }
     void start() {
         if (step_ == 0) {
@@ -160,9 +173,11 @@ class AutomaticDispatchView final : public AgentApp::IAgentView {
             ++step_;
         } else if (step_ == 2 && request(2).status == "accepted") {
             checkTurn(owner_, 1, 1, QStringLiteral("执行"));
-            checkTree(owner_, 1, QStringLiteral("正在执行"), true);
-            checkTree(owner_, 2, QStringLiteral("排队"));
-            checkCommandPreview();
+            if (!previewStep_) {
+                checkTree(owner_, 1, QStringLiteral("正在执行"), true);
+                checkTree(owner_, 2, QStringLiteral("排队"));
+            }
+            if (!checkCommandPreview()) return;
             QString error;
             require(sessions_->SelectSession("p", owner_, error), error);
             const auto* progress = window_->findChild<QLabel*>("collaborationProgress");

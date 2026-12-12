@@ -51,21 +51,8 @@ void replaceText(QTextBrowser& page, const QString& html) {
 }
 }
 
-void ShowArchivedFile(QPlainTextEdit& preview,const ChangeSetFile& file) {
-    const auto meta=QStringLiteral("%1 字节 · SHA-256 %2").arg(file.content.size()).arg(file.sha256);
-    preview.setToolTip(meta);
-    if (file.content.contains('\0') || !file.content.isValidUtf8()) {
-        preview.setPlainText(QStringLiteral("二进制或非 UTF-8 文件\n")+meta);
-        return;
-    }
-    constexpr qsizetype limit=64*1024;
-    auto text=QString::fromUtf8(file.content.first(qMin(file.content.size(),limit)));
-    if (file.content.size()>limit) text+=QStringLiteral("\n… 预览已截取");
-    preview.setPlainText(text);
-}
-
 DispatchRecordCard::DispatchRecordCard(QWidget* parent,IChangeSetModule& changes)
-    : QDialog(parent),changes_(changes) {
+    : QDialog(parent) {
     setObjectName("dispatchRecordCard");
     setWindowTitle(QStringLiteral("派单记录"));
     setWindowFlag(Qt::WindowContextHelpButtonHint,false);
@@ -106,17 +93,18 @@ DispatchRecordCard::DispatchRecordCard(QWidget* parent,IChangeSetModule& changes
     versions_=new QComboBox;
     versions_->setAccessibleName(QStringLiteral("交付版本"));
     deliveryNote_=reader("recordDelivery");
-    paths_=new QComboBox;
-    paths_->setObjectName("recordFiles");
-    paths_->setAccessibleName(QStringLiteral("交付文件"));
-    paths_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    preview_=new QPlainTextEdit;
-    preview_->setObjectName("recordFilePreview");
-    preview_->setReadOnly(true);
+    auto* paths=new QComboBox;
+    paths->setObjectName("recordFiles");
+    paths->setAccessibleName(QStringLiteral("交付文件"));
+    paths->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    auto* preview=new QPlainTextEdit;
+    preview->setObjectName("recordFilePreview");
+    preview->setReadOnly(true);
     form->addWidget(versions_,0,Qt::AlignLeft);
     form->addWidget(deliveryNote_,1);
-    form->addWidget(paths_);
-    form->addWidget(preview_,2);
+    form->addWidget(paths);
+    form->addWidget(preview,2);
+    preview_.Bind(changes, *paths, *preview, DeliveryPreview::Selection::Explicit);
     tabs_->addTab(delivery,QStringLiteral("交付内容"));
     layout->addWidget(tabs_,1);
     auto* footer=new QDialogButtonBox;
@@ -124,9 +112,16 @@ DispatchRecordCard::DispatchRecordCard(QWidget* parent,IChangeSetModule& changes
     close->setObjectName("closeRecord");
     connect(footer,&QDialogButtonBox::rejected,this,&QDialog::reject);
     layout->addWidget(footer);
-    connect(tabs_,&QTabWidget::currentChanged,this,[this](int i){ if (i==2) ShowVersion(); });
+    connect(tabs_,&QTabWidget::currentChanged,this,[this](int i){
+        if (i==2) ShowVersion();
+        else preview_.Clear();
+    });
     connect(versions_,&QComboBox::currentIndexChanged,this,[this]{ ShowVersion(); });
-    connect(paths_,&QComboBox::currentIndexChanged,this,[this]{ ShowFile(); });
+}
+
+void DispatchRecordCard::hideEvent(QHideEvent* event) {
+    preview_.Clear();
+    QDialog::hideEvent(event);
 }
 
 void DispatchRecordCard::Present(const CollaborationRequest& request,const QString& requester,const QString& responder,
@@ -138,10 +133,7 @@ void DispatchRecordCard::Present(const CollaborationRequest& request,const QStri
     detail_.clear();
     expanded_.clear();
     tabs_->setCurrentWidget(showHistory ? history_ : overview_);
-    loadedSnapshot_.clear();
-    files_.clear();
-    paths_->clear();
-    preview_->clear();
+    preview_.Clear();
     deliveryNote_->clear();
     { QSignalBlocker guard(versions_); versions_->clear(); }
     UpdateRecord(request);
@@ -245,33 +237,16 @@ QString DispatchRecordCard::Note(const QString& key,const QString& text) const {
     return html;
 }
 void DispatchRecordCard::ShowVersion() {
+    if (!isVisible() || tabs_->currentIndex()!=2) return;
     const int version=versions_->currentData().toInt();
     for (const auto& e : record_.history) {
         if (e.action!="deliver" || e.deliveryVersion!=version) continue;
         QString html=section(QStringLiteral("交付说明"),e.note);
         if (!e.paths.isEmpty()) html+=section(QStringLiteral("涉及文件"),e.paths.join('\n'));
         if (html.isEmpty()) html=QStringLiteral("<p>此版本未附交付说明。</p>");
-        if (!e.snapshotId.isEmpty() && loadedSnapshot_!=e.snapshotId) {
-            QString error;
-            files_=changes_.Files(record_.projectId,e.snapshotId,error);
-            if (error.isEmpty()) loadedSnapshot_=e.snapshotId;
-            else { loadedSnapshot_.clear(); html+=section(QStringLiteral("读取快照失败"),error); }
-            QSignalBlocker guard(paths_);
-            paths_->clear();
-            paths_->addItem(QStringLiteral("选择文件预览"));
-            for (const auto& file : files_) paths_->addItem(file.path);
-        }
-        if (e.snapshotId.isEmpty()) { loadedSnapshot_.clear(); files_.clear(); }
         replaceText(*deliveryNote_,html);
-        paths_->setVisible(!files_.isEmpty());
-        ShowFile();
+        preview_.Load(record_.projectId, e.snapshotId);
         return;
     }
-}
-void DispatchRecordCard::ShowFile() {
-    const int i=paths_->currentIndex()-1;
-    const bool selected=i>=0 && i<files_.size();
-    preview_->setVisible(selected);
-    if (selected) ShowArchivedFile(*preview_,files_[i]);
-    else preview_->clear();
+    preview_.Clear();
 }

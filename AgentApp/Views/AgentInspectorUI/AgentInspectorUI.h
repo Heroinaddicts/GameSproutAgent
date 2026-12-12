@@ -14,6 +14,7 @@ class IAgentTaskModule;
 class IContextBudgetModule;
 class IToolRunModule;
 class IApprovalModule;
+class QTimer;
 
 class AgentInspectorUI final : public IAgentInspectorUI, public IAgentTracePage {
 public:
@@ -34,7 +35,9 @@ private:
     AgentTraceRef inspecting_;
     quint64 traceSubscription_ = 0;
     void FollowSession();
+    void QueueRefresh();
     void Refresh();
+    QTimer* refreshTimer_ = nullptr;
 
     Ui::AgentInspectorUIPanel ui_;
     IProjectModule* projects_ = nullptr;

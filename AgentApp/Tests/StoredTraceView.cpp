@@ -10,6 +10,7 @@
 #include <QDateTime>
 #include <QDockWidget>
 #include <QMainWindow>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSlider>
 #include <QTextBrowser>
@@ -266,6 +267,35 @@ class StoredTraceView final : public AgentApp::IAgentView {
               widget<QComboBox>("collaborationRequests")->currentData().toLongLong()==number,"ticket opens wrong dock");
         nav_->SelectRound(ref);
         check(!toggle->isEnabled() && orders->isHidden(),"ticket actions leaked into read-only Agent page");
+        if (reference) {
+            // Exercise paging against the real history provider without changing the replayed turn.
+            auto* writer=dynamic_cast<IAgentTraceWriter*>(history_);
+            check(writer,"test history missing producer capability");
+            auto longTurn=ref;
+            longTurn.parentTurnId="trace-page-test";
+            for (int i=0;i<65;++i)
+                writer->Observe(longTurn,"progress",QString::number(i),QStringLiteral("page-marker-%1.").arg(i));
+            nav_->SelectRound(longTurn);
+            auto* older=widget<QPushButton>("traceOlder");
+            auto* newer=widget<QPushButton>("traceNewer");
+            auto* latest=widget<QPushButton>("traceLatest");
+            check(slider->maximum()==64 && older->isEnabled() && !newer->isEnabled()
+                && browser->toPlainText().contains("page-marker-64.") && !browser->toPlainText().contains("page-marker-0."),
+                "Long trace did not start on a bounded latest page");
+            older->click();
+            check(!browser->toPlainText().contains("page-marker-64.") && newer->isEnabled(),"Older page showed a future row");
+            newer->click();
+            check(browser->toPlainText().contains("page-marker-64."),"Cannot navigate back to newest page");
+            for (int i=0;i<65 && older->isEnabled();++i) older->click();
+            check(browser->toPlainText().contains("page-marker-0."),"Oldest evidence inaccessible");
+            latest->click();
+            check(browser->toPlainText().contains("page-marker-64."),"Follow latest did not resume");
+            slider->setValue(1);
+            check(browser->toPlainText().contains("page-marker-1.") && !browser->toPlainText().contains("page-marker-2.")
+                && !details->toPlainText().contains("page-marker-64."),"Page navigation leaked events beyond replay cursor");
+            nav_->SelectRound(ref);
+            check(!browser->toPlainText().contains("page-marker-"),"Long trace leaked into previous turn");
+        }
         std::printf("Verified native replay %d events, %d calls, %d receipts, span %lld ms\n",
                     int(events.size()),calls,outputs,events.last().observedMs-events.first().observedMs);
         window_->close();

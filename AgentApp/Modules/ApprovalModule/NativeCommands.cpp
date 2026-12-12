@@ -49,8 +49,9 @@ QString ApprovalModule::EnsureNative(const NativeCommandItem& item) {
 
 QList<ProjectCommandRecord> ApprovalModule::Pending(const QString& sessionId) const {
     QList<ProjectCommandRecord> rows;
-    for (const auto& e : entries_) {
-        if (!e.record.native && e.record.sessionId == sessionId && e.record.status == "pending") rows << e.record;
+    for (const auto& id : manualPending_) {
+        const auto it=entries_.constFind(id);
+        if (it!=entries_.cend() && it->record.sessionId==sessionId && it->record.status=="pending") rows << it->record;
     }
     for (auto it = nativePrompts_.cbegin(); it != nativePrompts_.cend(); ++it) {
         const auto entry = entries_.constFind(it->recordId);
@@ -146,6 +147,7 @@ bool ApprovalModule::FinishPrompt(const QString& promptId, const QString& decisi
         }
     }
     const auto owner = record.sessionId;
+    rows_.remove(owner); // A decision callback may synchronously inspect or update its command.
     if (answer) for (const auto& reply : prompt.replies) reply(saved ? decision : QStringLiteral("cancel"));
     Notify(owner);
     return saved;
@@ -191,11 +193,10 @@ void ApprovalModule::ObserveNative(const NativeCommandItem& item, const QString&
     }
     // The final snapshot includes aggregate output. Avoid synchronous disk I/O on each streamed delta.
     if (r.status != oldStatus || status != "running") {
-        QString error;
-        if (!Save(r, error)) qWarning().noquote() << error;
+        SaveObservation(entries_[id]);
     }
     if (status != "running") ClearNativePrompts(id, "resolved", false);
-    Notify(item.sessionId);
+    Notify(item.sessionId,id);
 }
 
 void ApprovalModule::CancelNative(const QString& id, bool disconnected) {

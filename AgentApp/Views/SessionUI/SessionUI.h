@@ -11,6 +11,7 @@
 #include "IContextBudgetModule.h"
 #include "IToolRunModule.h"
 #include "ui_SessionUI.h"
+#include "../../Modules/Shared/BackgroundQueue.h"
 
 #include <QHash>
 #include <QStringList>
@@ -23,6 +24,7 @@ class IAgentRunModule;
 class IAgentTaskModule;
 class IConsoleUI;
 class QActionGroup;
+class QTimer;
 
 class SessionUI final : public ISessionUI, public IAgentTracePage, public IWorkbenchNavigation {
 public:
@@ -40,7 +42,10 @@ private:
     void RefreshTrace();
     IAgentHistory* history_ = nullptr;
     AgentTraceRef inspecting_;
-    bool thinkingRefreshPending_=false;
+    void QueueConversation();
+    void FlushVisiblePage();
+    QTimer* refreshTimer_ = nullptr;
+    bool traceDirty_=false, conversationDirty_=false, commandsDirty_=false, toolsDirty_=false;
     quint64 traceSubscription_ = 0;
     QStackedWidget* stack_ = nullptr;
     TraceWorkspace* tracePage_ = nullptr;
@@ -54,8 +59,11 @@ private:
     void ShowModelProfile(const QString& id);
     bool CanChangeModel(const AgentConversation& state) const;
     void RefreshDeliveries();
+    void ReadSummary(const QString& project, const ConversationDelivery& delivery, const QString& note);
     void OpenReport(const ConversationDelivery& delivery, const QString& path);
     IChangeSetModule* changes_ = nullptr;
+    AgentApp::BackgroundQueue summaries_;
+    quint64 selectionEpoch_=0, reportRequest_=0;
     QList<ConversationDelivery> deliveries_;
     void RefreshOutgoing(const AgentConversation& state);
     void UpdateDispatchNotice(const QString& draft);

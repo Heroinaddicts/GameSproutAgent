@@ -44,14 +44,17 @@ QList<AgentTraceEvent> AgentRunModule::Timeline(const AgentTraceRef& actor, qint
     if (!tools_) return events;
     QHash<QString,qsizetype> starts;
     for (qsizetype i=0; i<events.size(); ++i) {
-        if (events[i].kind=="tool-start" && events[i].toolTarget.isEmpty())
+        // Native executions are owned by the command ledger. Their original
+        // command may not have a display-safe target; no MCP lookup can fill it.
+        if (events[i].kind=="tool-start" && events[i].toolTarget.isEmpty() &&
+            events[i].text!="commandExecution" && events[i].text!="fileChange")
             starts.insert(events[i].itemId,i);
     }
     if (starts.isEmpty()) return events;
     const auto run=records_.value("run-"+actor.taskId);
     const auto thread=actor.taskId.isEmpty() ? actor.parentThreadId : run.threadId;
     const auto turn=actor.taskId.isEmpty() ? actor.parentTurnId : run.turnId;
-    for (const auto& record : tools_->Records(actor.sessionId)) {
+    for (const auto& record : tools_->DisplayRecords(actor.sessionId)) {
         const auto& call=record.call;
         if (call.threadId!=thread || call.turnId!=turn) continue;
         const auto it=starts.constFind(call.callId);
@@ -233,6 +236,8 @@ quint64 AgentRunModule::Subscribe(std::function<void(const QString&)> listener) 
 }
 
 void AgentRunModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    // Join before unloading the plugin, including partial initialization.
+    if (!CloseHistory()) qCritical("Not all execution history could be saved");
     listeners_.clear();
     records_.clear();
     tasks_ = nullptr;

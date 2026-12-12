@@ -44,6 +44,8 @@ private:
     void RefreshAgents(QTreeWidgetItem* session, const QString& id);
     void RefreshToolActivity(QTreeWidgetItem* item, const QString& id, const AgentConversation& chat);
     void ActivityChanged(const QString& id);
+    void QueueActivity(const QString& id);
+    QSet<QString> pendingActivity_;
     void EditAssignment(const QString& sessionId);
     QString BrowseDirectory(const QString& initial) const;
     QString RelativeDirectory(const QString& directory) const;

@@ -4,6 +4,8 @@
 #include <QDockWidget>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QTextCursor>
+#include <QTimer>
 
 namespace {
 QString RiskLabel(const QString& level) {
@@ -20,7 +22,12 @@ bool ConsoleUI::Initialize(AgentApp::AgentViewApi* api) {
         || !AgentGetModule(api, approvals_, ApprovalModule) || !AgentGetModule(api, runs_, AgentRunModule)
         || !AgentGetModule(api, tasks_, AgentTaskModule)) return false;
     panel_ = new QWidget;
+    refreshTimer_ = new QTimer(panel_);
+    refreshTimer_->setSingleShot(true);
+    QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] { Refresh(true); });
     ui_.setupUi(panel_);
+    ui_.commandList->setUniformItemSizes(true);
+    ui_.commandList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     dock_ = api->AddDock("ConsoleUI", panel_, AgentApp::AgentDockArea::Bottom);
     if (!dock_) return false;
     Hide();
@@ -31,8 +38,13 @@ bool ConsoleUI::Initialize(AgentApp::AgentViewApi* api) {
 
 bool ConsoleUI::Launch(AgentApp::AgentViewApi*) {
     projectSubscription_ = projects_->Subscribe([this] { SelectSession(); });
-    sessionSubscription_ = sessions_->Subscribe([this](const QString& id) { if (id.isEmpty()) SelectSession(); });
-    approvalSubscription_ = approvals_->Subscribe([this](const QString& id) { if (id == sessionId_) Refresh(true); });
+    sessionSubscription_ = sessions_->Subscribe([this](const QString& id) {
+        if (id.isEmpty()) SelectSession();
+        else if (id==sessionId_ && refreshTimer_->isActive() && !sessions_->Conversation(id).busy) Refresh(true);
+    });
+    approvalSubscription_ = approvals_->Subscribe([this](const QString& id) {
+        if (id == sessionId_ && !refreshTimer_->isActive()) refreshTimer_->start(45);
+    });
     SelectSession();
     return projectSubscription_ && sessionSubscription_ && approvalSubscription_;
 }
@@ -49,6 +61,7 @@ void ConsoleUI::SelectSession() {
 }
 
 void ConsoleUI::Refresh(bool revealRunning) {
+    refreshTimer_->stop();
     auto* list = ui_.commandList;
     const int oldRow = list->currentRow();
     const bool follow = oldRow < 0 || oldRow == records_.size() - 1;
@@ -60,17 +73,27 @@ void ConsoleUI::Refresh(bool revealRunning) {
         QSignalBlocker guard(list);
         for (int i = 0; i < latest.size(); ++i) {
             const auto& r = latest[i];
+            if (i<records_.size()) {
+                const auto& old=records_.at(i);
+                if (old.requestId==r.requestId && old.status==r.status && old.kind==r.kind &&
+                    old.riskLevel==r.riskLevel && old.command==r.command) {
+                    if (!follow && r.requestId==selected) nextRow=i;
+                    continue;
+                }
+            }
             if ((r.status == "running" || (r.kind == "autoReview" && r.status == "inProgress")) &&
-                (i >= records_.size() || records_[i].requestId != r.requestId || records_[i].status != r.status)) began = true;
+                (i >= records_.size() || records_.at(i).requestId != r.requestId || records_.at(i).status != r.status)) began = true;
             auto* item = list->item(i);
             if (!item) item = new QListWidgetItem(list);
-            item->setText(CommandPresentation::status(r) + QStringLiteral(" · ") + r.command.join(' '));
+            // Keep the list to one bounded line. The selected row's complete
+            // command, including newlines, lives in the adjacent output pane.
+            item->setText(CommandPresentation::status(r) + QStringLiteral(" · ") + CommandPresentation::treeCommand(r).left(160));
             item->setData(Qt::UserRole, r.requestId);
             if (!follow && r.requestId == selected) nextRow = i;
         }
         while (list->count() > latest.size()) delete list->takeItem(list->count()-1);
         records_ = latest;
-        list->setCurrentRow(nextRow);
+        if (list->currentRow()!=nextRow) list->setCurrentRow(nextRow);
     }
     ShowOutput();
     if (revealRunning && began) Show();
@@ -78,8 +101,8 @@ void ConsoleUI::Refresh(bool revealRunning) {
 
 void ConsoleUI::ShowOutput() {
     const int i = ui_.commandList->currentRow();
-    if (i < 0 || i >= records_.size()) { ui_.commandOutput->clear(); outputId_.clear(); return; }
-    const auto& r = records_[i];
+    if (i < 0 || i >= records_.size()) { ui_.commandOutput->clear(); outputId_.clear(); outputText_.clear(); return; }
+    const auto& r = records_.at(i);
     QString text = QStringLiteral("%1 · %2\n工作目录  %3\n%4  %5")
         .arg(AgentPresentation::owner(r.threadId, runs_->Records(sessionId_), tasks_->Records(sessionId_)),
              CommandPresentation::status(r), r.cwd, CommandPresentation::operation(r), CommandPresentation::commandText(r));
@@ -92,13 +115,18 @@ void ConsoleUI::ShowOutput() {
     if (r.exitCode.has_value()) text += QStringLiteral("\n退出码  %1").arg(*r.exitCode);
     if (!r.output.isEmpty()) text += QStringLiteral("\n\n") + r.output;
     auto* output = ui_.commandOutput;
-    if (output->toPlainText() == text) return;
+    if (outputId_==r.requestId && outputText_==text) return;
     auto* scroll = output->verticalScrollBar();
     const int position = scroll->value();
     const bool follow = outputId_ == r.requestId && position == scroll->maximum();
     const bool changed = outputId_ != r.requestId;
+    if (!changed && text.startsWith(outputText_)) {
+        QTextCursor cursor(output->document());
+        cursor.movePosition(QTextCursor::End);
+        cursor.insertText(text.mid(outputText_.size()));
+    } else output->setPlainText(text);
     outputId_ = r.requestId;
-    output->setPlainText(text);
+    outputText_ = std::move(text);
     scroll->setValue(follow ? scroll->maximum() : changed ? 0 : position);
 }
 
@@ -108,7 +136,7 @@ void ConsoleUI::ShowCommand(const QString& sessionId, const QString& requestId) 
         sessions_->ActiveSessionId(projects_->ActiveProjectId()) != sessionId) return;
     SelectSession();
     for (int row = 0; row < records_.size(); ++row) {
-        if (records_[row].requestId != requestId) continue;
+        if (records_.at(row).requestId != requestId) continue;
         ui_.commandList->setCurrentRow(row);
         Show();
         ui_.commandList->scrollToItem(ui_.commandList->item(row));

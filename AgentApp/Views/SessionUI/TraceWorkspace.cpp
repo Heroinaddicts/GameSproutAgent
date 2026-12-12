@@ -8,20 +8,23 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSlider>
-#include <QTextDocumentFragment>
+#include <QTextCursor>
+#include <QTextBlockFormat>
+#include <QTextImageFormat>
 #include <QTextBrowser>
 
 namespace {
+constexpr int PageSize = 18;
 QLabel* label(const char* name) {
     auto* value = new QLabel;
     value->setObjectName(name);
     value->setTextFormat(Qt::PlainText);
     return value;
 }
-QString lines(const QString& text) { return text.toHtmlEscaped().replace('\n', "<br>"); }
 QString clockTime(qint64 ms) { return ms>0 ? QDateTime::fromMSecsSinceEpoch(ms).toString("HH:mm:ss") : QStringLiteral("时间未记录"); }
 } // namespace
 
@@ -80,6 +83,33 @@ TraceWorkspace::TraceWorkspace() {
     heading->addStretch();
     count_ = label("muted");
     heading->addWidget(count_);
+    auto pageButton = [heading](const char* name, const QString& text) {
+        auto* button = new QPushButton(text);
+        button->setObjectName(name);
+        button->hide();
+        heading->addWidget(button);
+        return button;
+    };
+    older_ = pageButton("traceOlder", QStringLiteral("上一页"));
+    newer_ = pageButton("traceNewer", QStringLiteral("下一页"));
+    latest_ = pageButton("traceLatest", QStringLiteral("跟随最新"));
+    connect(older_, &QPushButton::clicked, this, [this] {
+        followLatest_ = false;
+        pageEnd_ = pageStart_;
+        PaintTimeline(false);
+        timeline_->verticalScrollBar()->setValue(0);
+    });
+    connect(newer_, &QPushButton::clicked, this, [this] {
+        pageEnd_ += PageSize;
+        followLatest_ = pageEnd_ >= visibleCount_;
+        PaintTimeline();
+        timeline_->verticalScrollBar()->setValue(0);
+    });
+    connect(latest_, &QPushButton::clicked, this, [this] {
+        followLatest_ = true;
+        PaintTimeline();
+        timeline_->verticalScrollBar()->setValue(timeline_->verticalScrollBar()->maximum());
+    });
     column->addLayout(heading);
     timeline_ = new QTextBrowser;
     timeline_->setObjectName("agentTimeline");
@@ -89,7 +119,7 @@ TraceWorkspace::TraceWorkspace() {
         if (url.scheme()=="ticket" && openTicket && n>0) { openTicket(n); return; }
         if (url.scheme()!="event" || n<=0) return;
         if (!expanded_.remove(n)) expanded_.insert(n);
-        PaintTimeline();
+        PaintTimeline(false);
     });
     timeline_->document()->setDefaultStyleSheet("p { margin-top:4px; margin-bottom:7px }");
     timeline_->setFrameShape(QFrame::NoFrame);
@@ -108,7 +138,11 @@ TraceWorkspace::TraceWorkspace() {
                          rounds_->itemData(index).toString(),
                          {}});
     });
-    connect(cursor_, &QSlider::valueChanged, this, [this] { PaintTimeline(); });
+    connect(cursor_, &QSlider::valueChanged, this, [this] {
+        followLatest_ = true;
+        expanded_.clear();
+        PaintTimeline();
+    });
 }
 
 void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, const QString& project,
@@ -116,7 +150,11 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
     orders_=orders;
     const bool changed = ref != actor_;
     const bool follow = changed || cursor_->value() == cursor_->maximum();
-    if (changed) expanded_.clear();
+    if (changed) {
+        expanded_.clear();
+        shown_.clear();
+        followLatest_ = true;
+    }
     history_ = &history;
     actor_ = ref;
     const auto rounds = history.Turns(ref.sessionId);
@@ -140,14 +178,14 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
     const auto kind = ref.taskId.isEmpty() ? QStringLiteral("主 Agent") : QStringLiteral("子 Agent");
     crumb_->setText(QStringList{project, session, kind}.join(QStringLiteral("    ›    ")));
     QString name = kind;
-    for (const auto& node : history.Agents(ref))
+    for (const auto& node : history.DisplayAgents(ref))
         if (node.taskId == ref.taskId) name = node.title;
     title_->setToolTip(name);
     title_->setText(title_->fontMetrics().elidedText(name, Qt::ElideRight, qMax(170, width() - 185)));
     const auto id = ref.taskId.isEmpty() ? ref.parentTurnId : ref.taskId;
     subtitle_->setText((ref.taskId.isEmpty() ? QStringLiteral("会话主 Agent") : QStringLiteral("由主 Agent 委派")) +
                        (id.isEmpty() ? QString{} : QStringLiteral("  ·  记录 %1").arg(id.left(12))));
-    events_ = history.Timeline(ref);
+    events_ = history.DisplayTimeline(ref);
     {
         QSignalBlocker freeze(cursor_);
         cursor_->setRange(0, qMax(0, int(events_.size()) - 1));
@@ -158,39 +196,63 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
     if (changed) timeline_->verticalScrollBar()->setValue(0);
 }
 
-void TraceWorkspace::PaintTimeline() {
+void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
     if (!history_) return;
     const int last = events_.isEmpty() ? -1 : cursor_->value();
     const qint64 cut = last < 0 || last == events_.size() - 1 ? -1 : events_[last].sequence;
     QString status;
-    for (const auto& n : history_->Agents(actor_, cut))
+    for (const auto& n : history_->DisplayAgents(actor_, cut))
         if (n.taskId == actor_.taskId) status = n.status;
     badge_->setText(TracePresentation::state(status));
     clock_->setText(last < 0 ? QStringLiteral("—") : clockTime(events_[last].observedMs));
-    count_->setText(QStringLiteral("%1 / %2 条事件").arg(last + 1).arg(events_.size()));
     const auto view=TracePresentation::overview(events_.mid(0,last+1));
+    QList<Row> rows;
+    rows.reserve(PageSize+2);
     QString html;
     if (!view.result.isEmpty())
         html="<h3>"+view.result.toHtmlEscaped()+"</h3>";
     if (view.ticket) html+=QStringLiteral("<p><a href='ticket:%1'>查看工单 #%1</a></p>").arg(view.ticket);
+    if (!html.isEmpty()) rows.emplaceBack().html=std::move(html);
     QSet<QString> received;
-    QHash<QString,AgentTraceEvent> starts;
+    QHash<QString,int> starts;
+    starts.reserve((last+1)/2);
+    received.reserve((last+1)/2);
     for (int i=0;i<=last;++i) {
-        const auto& e=events_[i];
-        if (e.kind=="tool-start") starts.insert(e.itemId,e);
+        const auto& e=events_.at(i);
+        if (e.kind=="tool-start") starts.insert(e.itemId,i);
         if (e.kind=="tool-result") received.insert(e.itemId);
     }
+    // Pair receipts across the whole replay prefix before slicing. A start and
+    // its result may be separated by a page boundary or another tool call.
+    QList<int> visible;
     int lastAnswer=-1;
-    for(int i=0;i<=last;++i) if(events_[i].kind=="answer") lastAnswer=i;
     for (int i = 0; i <= last; ++i) {
-        const auto& e = events_[i];
+        const auto& e = events_.at(i);
+        if (e.kind=="tool-start" && received.contains(e.itemId)) continue;
+        if (e.kind=="state" && !actor_.taskId.isEmpty() &&
+            (e.itemId=="queued" || e.itemId=="starting" || e.itemId=="running")) continue;
+        if (e.kind=="answer") lastAnswer=i;
+        visible.append(i);
+    }
+    visibleCount_=int(visible.size());
+    pageEnd_=followLatest_ ? visibleCount_ : qMin(pageEnd_,visibleCount_);
+    pageStart_=qMax(0,pageEnd_-PageSize);
+    const bool paged=visibleCount_>PageSize;
+    for (auto* button : {older_,newer_,latest_}) button->setVisible(paged);
+    older_->setEnabled(pageStart_>0);
+    newer_->setEnabled(pageEnd_<visibleCount_);
+    latest_->setEnabled(!followLatest_);
+    auto count=QStringLiteral("%1 / %2 条事件").arg(last+1).arg(events_.size());
+    if (paged) count+=QStringLiteral("　显示第 %1–%2 项").arg(pageStart_+1).arg(pageEnd_);
+    count_->setText(count);
+    for (int row = pageStart_; row < pageEnd_; ++row) {
+        const int i = visible.at(row);
+        const auto& e = events_.at(i);
         QString name, icon = "pulse", detail = e.text;
         const bool evidence = e.kind == "tool-result";
-        if (e.kind=="tool-start" && received.contains(e.itemId)) continue;
+        const auto start = evidence ? events_.value(starts.value(e.itemId,-1)) : AgentTraceEvent{};
         const bool note = e.kind == "summary" || e.kind == "work-note" || e.kind == "progress";
         if (e.kind == "state") {
-            if (!actor_.taskId.isEmpty() && (e.itemId == "queued" || e.itemId == "starting" || e.itemId == "running"))
-                continue;
             name = TracePresentation::state(e.itemId);
             icon = "check";
             if (e.itemId == "completed" || detail == e.itemId) detail.clear();
@@ -212,7 +274,6 @@ void TraceWorkspace::PaintTimeline() {
             detail.clear();
             icon = "terminal";
         } else if (evidence) {
-            const auto start=starts.value(e.itemId);
             name = TracePresentation::toolAction(start) + (e.outcome=="error" ? QStringLiteral(" · 失败") :
                 e.outcome=="delivered" ? QStringLiteral(" · 交付成功") : e.outcome=="ok" ? QStringLiteral(" · 已完成") : QStringLiteral(" · 已返回"));
             icon = "terminal";
@@ -224,41 +285,29 @@ void TraceWorkspace::PaintTimeline() {
             icon = "check";
         } else
             name = e.kind;
-        const QString tag = note ? QStringLiteral("公开记录") : evidence ? QStringLiteral("执行证据") : QString{};
-        QString content =
-            "<b>" + name.toHtmlEscaped() + "</b>　<span style='font-size:10px;color:#627066'>" + tag + "</span>";
-        const bool fold = evidence || (e.kind=="answer" && (detail.size()>180 || i!=lastAnswer));
+        auto& line=rows.emplaceBack();
+        line.time=clockTime(e.observedMs);
+        line.title=name;
+        line.icon=icon;
+        line.note=note;
+        line.tag=note ? QStringLiteral("公开记录") : evidence ? QStringLiteral("执行证据") : QString{};
+        const bool fold = evidence || (e.kind=="answer" && (detail.size()>180 || i!=lastAnswer)) ||
+                          (detail.size()>640 && e.kind!="state");
         if (fold && !detail.isEmpty()) {
-            content += QStringLiteral("　<a href='event:%1'>%2</a>").arg(e.sequence)
-                       .arg(expanded_.contains(e.sequence) ? QStringLiteral("收起") : QStringLiteral("展开"));
-            if (e.outcome=="error" && !expanded_.contains(e.sequence)) {
-                const auto reason=TracePresentation::failureReason(e.text);
-                if (!reason.isEmpty()) content+="<br>"+lines(reason);
+            line.toggle=e.sequence;
+            line.expanded=expanded_.contains(e.sequence);
+            if (e.outcome=="error" && !line.expanded) line.text=TracePresentation::failureReason(e.text);
+        }
+        if (!detail.isEmpty() && (!fold || line.expanded)) {
+            if (evidence) line.html=ToolReceiptPresentation::render(start,e);
+            else {
+                line.text=detail;
+                line.markdown=e.kind=="answer";
             }
         }
-        if (!detail.isEmpty() && (!fold || expanded_.contains(e.sequence))) {
-            if (evidence)
-                content += "<table width='100%' cellspacing='0' cellpadding='9'><tr><td bgcolor='#eff4ef' style='color:#24382d'>" +
-                           ToolReceiptPresentation::render(starts.value(e.itemId), e) + "</td></tr></table>";
-            else
-                if (e.kind=="answer") {
-                    QTextDocument markdown;
-                    markdown.setMarkdown(detail,QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub)|QTextDocument::MarkdownNoHTML);
-                    const auto body=markdown.toHtml().section("<body",1).section('>',1).section("</body>",0,0);
-                    content += "<br>"+body;
-                } else content += "<br><span style='color:#465d4e'>" + lines(detail) + "</span>";
-        }
-        html += "<table width='100%' cellspacing='0' cellpadding='5'><tr><td width='66' valign='top' nowrap><span "
-                "style='font-size:11px;font-family:Consolas;color:#607467;white-space:nowrap'>" +
-                clockTime(e.observedMs) +
-                "</span></td>"
-                "<td width='22' valign='top' style='border-left:1px solid #cbddc9'><img width='23' height='23' "
-                "src=':/workbench/trace-" +
-                icon + ".svg'></td><td " + (note ? QString("bgcolor='#eef5ea'") : QString{}) + ">" + content +
-                "</td></tr></table><p style='font-size:3px;margin:0'>&nbsp;</p>";
     }
-    if (last<0) html+=QStringLiteral("<p>本轮还没有执行记录。</p>");
-    if (last>=0 && cut<0 && view.ticket && events_[last].observedMs>0 && view.status=="completed") {
+    if (last<0) rows.emplaceBack().text=QStringLiteral("本轮还没有执行记录。");
+    if (pageEnd_==visibleCount_ && last>=0 && cut<0 && view.ticket && events_[last].observedMs>0 && view.status=="completed") {
         for (const auto& order : orders_) {
             if (order.number!=view.ticket) continue;
             for (const auto& event : order.history) {
@@ -268,13 +317,75 @@ void TraceWorkspace::PaintTimeline() {
                 else if(event.action=="reopen" || event.action=="return") label=QStringLiteral("已退回修订");
                 else if(event.action=="deliver") label=QStringLiteral("已提交新交付");
                 else if(event.action=="withdraw") label=QStringLiteral("已撤回");
-                if(!label.isEmpty()) html+=QStringLiteral("<p><b>后续工单动态</b>　%1　工单 #%2 %3</p>")
+                if(!label.isEmpty()) rows.emplaceBack().text=QStringLiteral("后续工单动态　%1　工单 #%2 %3")
                     .arg(clockTime(event.createdMs)).arg(order.number).arg(label);
             }
         }
     }
-    int pos = timeline_->verticalScrollBar()->value();
-    timeline_->setHtml(html);
-    timeline_->verticalScrollBar()->setValue(pos);
+    ShowPage(std::move(rows),scrollToLatest);
     if (replay) replay(actor_, cut);
+}
+
+void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
+    if (shown_==rows) return;
+    auto* scroll=timeline_->verticalScrollBar();
+    const int pos=scroll->value();
+    const bool bottom=scrollToLatest && followLatest_ && !shown_.isEmpty() && pos==scroll->maximum();
+    // Appends keep all existing blocks. A changed receipt or a shifted page
+    // replaces at most PageSize entries, never the whole turn.
+    const bool append=!shown_.isEmpty() && shown_.size()<rows.size() &&
+        std::equal(shown_.cbegin(),shown_.cend(),rows.cbegin());
+    if (!append) timeline_->clear();
+    QTextCursor cursor(timeline_->document());
+    cursor.movePosition(QTextCursor::End);
+    cursor.beginEditBlock();
+    QTextCharFormat title, time, tag, text;
+    title.setFontWeight(QFont::DemiBold);
+    time.setForeground(QColor("#607467"));
+    time.setFontFamilies({"Consolas", "monospace"});
+    time.setFontPointSize(8);
+    tag.setFontPointSize(8);
+    tag.setForeground(QColor("#627066"));
+    text.setForeground(QColor("#465d4e"));
+    for (qsizetype i=append ? shown_.size() : 0; i<rows.size(); ++i) {
+        const auto& row=rows.at(i);
+        QTextBlockFormat block;
+        block.setTopMargin(6);
+        block.setBottomMargin(8);
+        if (row.note) block.setBackground(QColor("#eef5ea"));
+        if (i) cursor.insertBlock(block,QTextCharFormat{});
+        else cursor.setBlockFormat(block);
+        if (!row.title.isEmpty()) {
+            cursor.insertText(row.time+"   ",time);
+            QTextImageFormat icon;
+            icon.setName(":/workbench/trace-"+row.icon+".svg");
+            icon.setWidth(20);
+            icon.setHeight(20);
+            icon.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+            cursor.insertImage(icon);
+            cursor.insertText("  "+row.title,title);
+            if (!row.tag.isEmpty()) cursor.insertText("  "+row.tag,tag);
+            if (row.toggle) {
+                QTextCharFormat link;
+                link.setAnchor(true);
+                link.setAnchorHref("event:"+QString::number(row.toggle));
+                link.setForeground(QColor("#23654d"));
+                link.setFontUnderline(true);
+                cursor.insertText(row.expanded ? QStringLiteral("  收起") : QStringLiteral("  展开"),link);
+            }
+            if (!row.html.isEmpty() || !row.text.isEmpty()) {
+                block.setTopMargin(0);
+                block.setLeftMargin(94);
+                cursor.insertBlock(block,text);
+            }
+        }
+        if (!row.html.isEmpty()) cursor.insertHtml(row.html);
+        else if (row.markdown) cursor.insertMarkdown(row.text,QTextDocument::MarkdownFeatures(
+            QTextDocument::MarkdownDialectGitHub)|QTextDocument::MarkdownNoHTML);
+        else if (!row.text.isEmpty()) cursor.insertText(row.text,text);
+        cursor.movePosition(QTextCursor::End);
+    }
+    cursor.endEditBlock();
+    shown_=std::move(rows);
+    scroll->setValue(bottom ? scroll->maximum() : pos);
 }

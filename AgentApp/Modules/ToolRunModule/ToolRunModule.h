@@ -4,6 +4,7 @@
 #include "ProjectReadTools.h"
 #include "IIsolatedCommand.h"
 #include <QFuture>
+#include <QFutureWatcher>
 #include <QHash>
 #include <QThreadPool>
 #include <atomic>
@@ -27,6 +28,8 @@ private:
                   std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation);
     void Cancel(const QString& sessionId, const QString& turnId) override;
     QList<ProjectToolRecord> Records(const QString& sessionId) const override;
+    QList<ProjectToolRecord> DisplayRecords(const QString& sessionId) override;
+    void WhenReady(const QString& sessionId, std::function<void()> ready) override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
 
@@ -39,6 +42,11 @@ private:
     QString Directory(const QString& sessionId) const;
     bool Save(const ProjectToolRecord& record, const QString& output, QString& error, const QJsonObject& details = {}) const;
     QList<ProjectToolRecord>& History(const QString& sessionId) const;
+    QList<ProjectToolRecord> ReadHistory(const QString& sessionId) const;
+    using Load = QFutureWatcher<QList<ProjectToolRecord>>;
+    QHash<QString,Load*> loading_;
+    QObject loadContext_;
+    QThreadPool reader_;
     void Notify(const QString& sessionId);
     void Finish(const std::shared_ptr<Job>& job, bool shuttingDown);
 

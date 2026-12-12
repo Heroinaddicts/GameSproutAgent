@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QTimer>
 
 #include <atomic>
@@ -53,6 +54,9 @@ int run(QApplication& app, Foundation::FoundationApi& foundation, AgentApp::Plug
     }
 
     const bool smokeTest = foundation.GetLaunchArg("smoke-test") != nullptr;
+    const bool diagnose = qEnvironmentVariableIntValue("AGENTAPP_UI_TIMING") == 1;
+    QElapsedTimer frame;
+    qint64 longestGap = 0, slowestUpdate = 0;
     QTimer timer;
     QObject::connect(&timer, &QTimer::timeout, &app, [&]() {
         if (stopRequested.load(std::memory_order_relaxed)) {
@@ -61,8 +65,19 @@ int run(QApplication& app, Foundation::FoundationApi& foundation, AgentApp::Plug
         }
         // Exceptions from plugins must not unwind through Qt's event dispatcher.
         try {
+            if (diagnose) {
+                const auto gap = frame.restart();
+                if (gap > longestGap) app.setProperty("agentappMaxFrameGapMs", longestGap = gap);
+                if (gap >= 100)
+                    std::fprintf(stderr, "AgentApp UI gap_ms=%lld backlog=%d\n",
+                        static_cast<long long>(gap), app.property("agentappCodexBacklog").toInt());
+            }
             foundation.Update();
             plugins.Update();
+            if (diagnose) {
+                const auto elapsed = frame.nsecsElapsed() / 1000;
+                if (elapsed > slowestUpdate) app.setProperty("agentappMaxUpdateUs", slowestUpdate = elapsed);
+            }
             if (smokeTest) {
                 std::puts("AgentApp: Foundation and plugins completed one update.");
                 app.quit();
@@ -77,6 +92,7 @@ int run(QApplication& app, Foundation::FoundationApi& foundation, AgentApp::Plug
     });
     window.MountWorkbench(plugins);
     window.show();
+    if (diagnose) frame.start();
     timer.start(smokeTest ? 0 : 16);
     return app.exec();
 }
