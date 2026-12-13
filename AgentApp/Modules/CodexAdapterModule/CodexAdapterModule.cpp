@@ -1,6 +1,7 @@
 #include "CodexAdapterModule.h"
 #include "AgentToolchainPath.h"
 #include "CodexApprovalPolicy.h"
+#include "CodexExecutable.h"
 #include "CollaborationTools.h"
 #include "IDispatchWorkspace.h"
 #include "IIsolatedCommand.h"
@@ -25,11 +26,6 @@
 #include <QTimer>
 #include <algorithm>
 #include <atomic>
-
-#ifdef Q_OS_WIN
-#include <windows.h>
-#include <appmodel.h>
-#endif
 
 namespace {
 
@@ -183,36 +179,6 @@ QString collaborationReceiptTurn(const QString& path, const QString& thread, con
         }
     }
     return matchedTurn;
-}
-
-QString codexExecutable() {
-    const QString override = qEnvironmentVariable("AGENTAPP_CODEX_EXE");
-    if (!override.isEmpty()) return override;
-    const QString path = QStandardPaths::findExecutable("codex");
-    if (!path.isEmpty()) return path;
-#ifdef Q_OS_WIN
-    // MSIX 桌面安装的命令行程序有独立目录，在资源管理器双击启动时通常不在 PATH。
-    const wchar_t* family = L"OpenAI.Codex_2p2nqsd0c76g0";
-    UINT32 count = 0, characters = 0;
-    if (GetPackagesByPackageFamily(family, &count, nullptr, &characters, nullptr) == ERROR_INSUFFICIENT_BUFFER) {
-        std::vector<PWSTR> names(count);
-        std::vector<wchar_t> backing(characters);
-        if (GetPackagesByPackageFamily(family, &count, names.data(), &characters, backing.data()) == ERROR_SUCCESS) {
-            for (const auto* name : names) {
-                UINT32 size = 0;
-                if (GetPackagePathByFullName(name, &size, nullptr) != ERROR_INSUFFICIENT_BUFFER) continue;
-                std::vector<wchar_t> location(size);
-                if (GetPackagePathByFullName(name, &size, location.data()) != ERROR_SUCCESS) continue;
-                const QString binary = QDir(QString::fromWCharArray(location.data())).filePath("app/resources/codex.exe");
-                if (QFileInfo(binary).isFile()) return binary;
-            }
-        }
-    }
-#elif defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
-    // Desktop launchers may omit the Codex installer's default per-user bin directory from PATH.
-    return QStandardPaths::findExecutable("codex", {QDir::home().filePath(".local/bin")});
-#endif
-    return {};
 }
 
 QString coordinatorInstructions() {
@@ -783,9 +749,14 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
 }
 
 void CodexAdapterModule::StartServer(const QString& endpoint) {
-    const QString exe = codexExecutable();
+    const QString applicationDir = QCoreApplication::applicationDirPath();
+    const QString exe = CodexExecutable::resolve(applicationDir);
     if (exe.isEmpty()) {
-        ProcessLost(QStringLiteral("找不到 Codex 可执行文件。请安装 Codex 或设置 AGENTAPP_CODEX_EXE。"));
+        const auto bundled = CodexExecutable::bundledPath(applicationDir);
+        ProcessLost(bundled.isEmpty()
+            ? QStringLiteral("未找到 Codex。请部署应用配套的 codex-runtime 目录，安装系统 Codex，或设置 AGENTAPP_CODEX_EXE。")
+            : QStringLiteral("配套的 Codex 缺失或不可执行（%1）。请重新部署 codex-runtime 目录，或设置 AGENTAPP_CODEX_EXE。")
+                  .arg(QDir::toNativeSeparators(bundled)));
         return;
     }
     const QString data = qEnvironmentVariable("AGENTAPP_DATA_DIR", QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
@@ -856,7 +827,7 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
             const auto generation = ++connectionGeneration_;
             QTimer::singleShot(30000, transport_.get(), [this, generation] {
                 if (!ready_ && transport_->Active() && connectionGeneration_ == generation) {
-                    disconnectCause_ = QStringLiteral("Codex 初始化超时，请检查 AGENTAPP_CODEX_EXE。");
+                    disconnectCause_ = QStringLiteral("Codex 初始化超时，请检查当前 Codex 安装、配套目录 codex-runtime 或 AGENTAPP_CODEX_EXE 设置。");
                     transport_->Kill();
                 }
             });

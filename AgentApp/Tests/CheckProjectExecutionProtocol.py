@@ -119,8 +119,10 @@ for key, value in (("AGENTAPP_QWEN_BASE_URL", upstream), ("AGENTAPP_QWEN_MODEL",
         env.pop(key, None)
     else:
         env[key] = value
-if not rea_case and (sys.platform == "darwin" or sys.platform.startswith("linux")) and env.get("AGENT_PROTOCOL_CASE") != "native-review":
+if (not rea_case and (sys.platform == "darwin" or sys.platform.startswith("linux"))
+        and env.get("AGENT_PROTOCOL_CASE") != "native-review" and not os.path.lexists(agent.parent / "codex-runtime")):
     # Launch as a desktop client with the CLI installed by Codex's Unix installer, outside PATH.
+    # A packaged app must keep the explicit mock above so the offline test never starts its real CLI.
     home = root / "home"
     user_bin = home / ".local/bin"
     user_bin.mkdir(parents=True)
