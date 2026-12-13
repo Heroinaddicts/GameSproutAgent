@@ -379,8 +379,8 @@ bool HierarchyUI::Launch(AgentApp::AgentViewApi*) {
     });
     taskSubscription_ = tasks_->Subscribe([this](const QString& id) { ActivityChanged(id); });
     runSubscription_ = runs_->Subscribe([this](const QString& id) { ActivityChanged(id); });
-    collaborationSubscription_ = collaboration_->Subscribe([this](const QString&, qint64) {
-        RefreshCollaborations();
+    collaborationSubscription_ = collaboration_->Subscribe([this](const QString&, qint64 number) {
+        if (number) RefreshCollaborations();
     });
     projectSubscription_ = projects_->Subscribe([this] { RefreshTree(); });
     sessionSubscription_ = sessions_->Subscribe([this](const QString& id) {

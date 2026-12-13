@@ -2,6 +2,7 @@
 #include "SessionErrorText.h"
 #include "DispatchRecordCard.h"
 #include "CollaborationPresentation.h"
+#include "WorkflowDetails.h"
 #include "IAgentTaskModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
@@ -9,6 +10,8 @@
 
 #include <QAction>
 #include <QDockWidget>
+#include <QInputDialog>
+#include <QMessageBox>
 #include <QSignalBlocker>
 #include <QUuid>
 
@@ -16,6 +19,8 @@ namespace P = CollaborationPresentation;
 namespace {
 struct WorkProgress { QString owner,label,detail; };
 WorkProgress progressFor(const CollaborationRequest& request,const ISessionModule& sessions) {
+    if (WorkflowPresentation::requesterAction(request, request.requesterId) == "resume")
+        return {request.requesterId, QStringLiteral("等待复核解锁"), {}};
     const bool atRequester=request.status=="delivered" || request.status=="signed" || request.status=="withdrawn";
     WorkProgress p;
     p.owner=atRequester ? request.requesterId : request.responderId;
@@ -72,6 +77,7 @@ bool CollaborationUI::Initialize(AgentApp::AgentViewApi* api) {
     };
     bind(ui_.newCollaboration, "create");
     bind(ui_.withdrawRequest, "withdraw");
+    BindWorkflowButton(ui_.workflowAction);
     QObject::connect(ui_.cancelRequestEdit, &QPushButton::clicked, panel_, [this] { CancelEdit(); });
     QObject::connect(ui_.submitRequest, &QPushButton::clicked, panel_, [this] { Submit(); });
     return true;
@@ -93,7 +99,7 @@ bool CollaborationUI::Launch(AgentApp::AgentViewApi*) {
         }
     });
     collaborationSub_ = collaboration_->Subscribe([this](const QString& project, qint64 number) {
-        if (project != projectId_) return;
+        if (!number || project != projectId_) return;
         Refresh();
         if (card_ && card_->isVisible() && card_->Number()==number) RefreshCard();
     });
@@ -146,6 +152,7 @@ void CollaborationUI::ShowDetails() {
     const auto* r = Current();
     const bool requester = r && r->requesterId == actorId_;
     ShowProgress();
+    UpdateWorkflowButton(ui_.workflowAction, r);
     ui_.withdrawRequest->setVisible(requester && r->status != "signed" && r->status != "withdrawn");
     ui_.collaborationDetails->clear();
     ui_.showOrderHistory->setVisible(r != nullptr);
@@ -157,8 +164,11 @@ void CollaborationUI::ShowDetails() {
         QSignalBlocker guard(ui_.deliveryVersions);
         ui_.deliveryVersions->clear();
         if (r) {
-            QString details = QStringLiteral("#%1  %2\n%3 → %4  ·  %5\n\n验收条件\n%6")
-                .arg(r->number).arg(r->title, SessionName(r->requesterId), SessionName(r->responderId), P::state(r->status), r->acceptance);
+            QString details = QStringLiteral("#%1  %2\n%3 → %4  ·  %5")
+                .arg(r->number).arg(r->title, SessionName(r->requesterId), SessionName(r->responderId), P::state(r->status));
+            for (const auto& entry : WorkflowPresentation::details(*r))
+                details += QStringLiteral("\n\n") + entry.title + '\n' + entry.body;
+            details += QStringLiteral("\n\n验收条件\n") + r->acceptance;
             if (r->parentNumber) details += QStringLiteral("\n\n上游工单 #%1").arg(r->parentNumber);
             if (!r->taskId.isEmpty())
                 for (const auto& task : tasks_->Records(r->requesterId))
@@ -209,12 +219,16 @@ void CollaborationUI::OpenRecordCard(const QString& session,qint64 number,const 
         sessions_->ActiveSessionId(projectId_)!=session) return;
     const auto orders=collaboration_->Requests(projectId_,session);
     for (const auto& order : orders) if (order.number==number) {
-        if (!card_) card_=new DispatchRecordCard(dock_->parentWidget()->window(),*changes_);
+        if (!card_) {
+            card_=new DispatchRecordCard(dock_->parentWidget()->window(),*changes_);
+            BindWorkflowButton(card_->WorkflowButton());
+        }
         QString taskTitle;
         if (!order.taskId.isEmpty())
             for (const auto& task : tasks_->Records(order.requesterId))
                 if (task.id==order.taskId) { taskTitle=task.spec.title; break; }
         card_->Present(order,SessionName(order.requesterId),SessionName(order.responderId),turn,taskTitle,showHistory);
+        UpdateWorkflowButton(card_->WorkflowButton(), &order);
         const auto p=progressFor(order,*sessions_);
         card_->SetProgress(p.label,p.detail);
         card_->open();
@@ -226,11 +240,99 @@ void CollaborationUI::OpenRecordCard(const QString& session,qint64 number,const 
 void CollaborationUI::RefreshCard() {
     for (const auto& order : records_) if (order.number==card_->Number()) {
         card_->UpdateRecord(order);
+        UpdateWorkflowButton(card_->WorkflowButton(), &order);
         const auto p=progressFor(order,*sessions_);
         card_->SetProgress(p.label,p.detail);
         return;
     }
     card_->reject();
+}
+
+const CollaborationRequest* CollaborationUI::ButtonOrder(QPushButton* button) const {
+    if (replayActive_ || !button->isVisible()) return nullptr;
+    return button == ui_.workflowAction ? Current() : &card_->Record();
+}
+
+void CollaborationUI::UpdateWorkflowButton(QPushButton* button, const CollaborationRequest* order) {
+    const auto action = order ? WorkflowPresentation::requesterAction(*order, actorId_) : QString{};
+    button->setVisible(!action.isEmpty());
+    if (action == "resume") {
+        button->setText(QStringLiteral("复核解锁"));
+        button->setToolTip(QStringLiteral("说明复核结论和新的修复思路，允许继续调试。"));
+    } else if (action == "sync") {
+        button->setText(QStringLiteral("同步规格"));
+        button->setToolTip(QStringLiteral("将签收版本同步到 AgentApp 的项目规格记录。"));
+    } else if (action == "archive") {
+        button->setText(QStringLiteral("归档变更"));
+        button->setToolTip(QStringLiteral("在项目规格记录中归档已同步的签收版本。"));
+    }
+}
+
+void CollaborationUI::BindWorkflowButton(QPushButton* button) {
+    QObject::connect(button, &QPushButton::pressed, panel_, [this, button] {
+        const auto* order = ButtonOrder(button);
+        pressedWorkflow_ = order ? *order : CollaborationRequest{};
+    });
+    QObject::connect(button, &QPushButton::clicked, panel_, [this, button] {
+        const auto expected = pressedWorkflow_;
+        pressedWorkflow_ = {};
+        const auto action = WorkflowPresentation::requesterAction(expected, actorId_);
+        if (action.isEmpty() || !ButtonOrder(button)) return;
+        if (action == "resume") {
+            auto* dialog = new QInputDialog(button->window());
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->setWindowTitle(QStringLiteral("复核工单 #%1").arg(expected.number));
+            dialog->setLabelText(QStringLiteral("三次修复后仍未通过验证。请说明复核结论和下一步方案。"));
+            dialog->setOption(QInputDialog::UsePlainTextEditForTextInput);
+            dialog->setOkButtonText(QStringLiteral("解锁调试"));
+            dialog->setCancelButtonText(QStringLiteral("取消"));
+            QObject::connect(dialog, &QInputDialog::textValueSelected, button, [this, button, expected](const QString& reason) {
+                Advance(button, expected, reason.trimmed());
+            });
+            dialog->open();
+        } else if (action == "archive") {
+            auto* dialog = new QMessageBox(QMessageBox::Question, QStringLiteral("归档变更"),
+                QStringLiteral("将工单 #%1 的交付 R%2 归档到 AgentApp 项目规格记录？").arg(expected.number).arg(expected.deliveryVersion),
+                QMessageBox::Ok | QMessageBox::Cancel, button->window());
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->button(QMessageBox::Ok)->setText(QStringLiteral("归档变更"));
+            dialog->button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
+            dialog->setDefaultButton(QMessageBox::Cancel);
+            QObject::connect(dialog, &QMessageBox::finished, button, [this, button, expected](int result) {
+                if (result == QMessageBox::Ok) Advance(button, expected, {});
+            });
+            dialog->open();
+        } else Advance(button, expected, {});
+    });
+}
+
+void CollaborationUI::Advance(QPushButton* button, const CollaborationRequest& expected, const QString& reason) {
+    const auto* order = ButtonOrder(button);
+    if (!order || projects_->ActiveProjectId() != expected.projectId ||
+        sessions_->ActiveSessionId(expected.projectId) != expected.requesterId) return;
+    const auto action = WorkflowPresentation::requesterAction(expected, actorId_);
+    QString error;
+    // Workflow steps do not increment the delivery revision. Check both before acting on a dialog.
+    if (action.isEmpty() || order->number != expected.number || order->revision != expected.revision ||
+        order->workflow != expected.workflow) {
+        error = QStringLiteral("工单已更新，请核对当前步骤后重试。");
+    } else if (action == "resume" && reason.isEmpty()) {
+        error = QStringLiteral("请填写复核结论和下一步方案。");
+    } else {
+        QJsonObject data;
+        if (action == "resume") data["reason"] = reason;
+        CollaborationRequest result;
+        SetError({});
+        if (collaboration_->AdvanceWorkflow(expected.projectId, expected.requesterId, expected.number, expected.revision,
+                                            action, data, result, error)) return;
+    }
+    if (button == ui_.workflowAction) SetError(error);
+    else {
+        auto* message = new QMessageBox(QMessageBox::Warning, QStringLiteral("无法推进工单"), error, QMessageBox::Ok, card_);
+        message->setAttribute(Qt::WA_DeleteOnClose);
+        message->setTextFormat(Qt::PlainText);
+        message->open();
+    }
 }
 
 void CollaborationUI::Inspect(const QString& sessionId, qint64 number) {
@@ -283,7 +385,6 @@ void CollaborationUI::StartAction(const QString& action) {
     ui_.dependentTask->clear();
     ui_.dependentTask->addItem(QStringLiteral("无关联任务"), QString());
     for (const auto& task : tasks_->Records(actorId_)) ui_.dependentTask->addItem(task.spec.title, task.id);
-    ui_.requestNote->setPlaceholderText(QStringLiteral("验收条件"));
     ui_.composeTitle->setText(QStringLiteral("从 %1 发起请求").arg(SessionName(actorId_)));
     ui_.submitRequest->setText(P::action(action));
     ui_.collaborationRequests->setEnabled(false); ui_.newCollaboration->setEnabled(false);

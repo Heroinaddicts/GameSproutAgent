@@ -1,0 +1,439 @@
+#pragma once
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QMap>
+#include <QRegularExpression>
+#include <QSet>
+#include <QStringList>
+
+// Per-task state. Only observe() consumes host receipts. User-supplied workflow
+// arguments can describe a finding or cite a call, never mint a successful build.
+namespace WorkflowRules {
+inline QJsonObject initial(const QString& mode) {
+    if (mode == "standard") return {{"mode",mode},{"stage","work"}};
+    if (mode == "explore") return {{"mode",mode},{"stage","explore"}};
+    if (mode == "change") return {{"mode",mode},{"stage","build"}};
+    if (mode == "debug") return {{"mode",mode},{"stage","reproduce"},{"attempts",0}};
+    if (mode == "spec") return {{"mode",mode},{"stage","propose"},{"version",0},{"items",QJsonArray{}}};
+    return {};
+}
+
+namespace detail {
+inline QString field(const QJsonObject& obj, const QString& key, qsizetype limit = 512) {
+    const auto text = obj.value(key).toString();
+    return text.size() > limit || text.contains(QChar::Null) ? QString{} : text.trimmed();
+}
+
+inline bool fields(const QJsonObject& obj, const QStringList& names) {
+    if (obj.size() != names.size()) return false;
+    for (const auto& name : names)
+        if (field(obj,name).isEmpty()) return false;
+    return true;
+}
+
+inline bool fresh(const QJsonObject& receipt, const QString& callId, bool ok) {
+    static const QRegularExpression digest(QStringLiteral("^[0-9a-f]{64}\\z"));
+    const auto code = receipt["exit_code"].toInt(-1);
+    const auto system = receipt["system"], mode = receipt["mode"];
+    return !callId.trimmed().isEmpty() && receipt["kind"] == "build"
+        && receipt["evidence_kind"] == "executed" && receipt["reused"] == false
+        && receipt["original_call_id"] == callId && receipt["ok"] == ok
+        && code >= 0 && (code == 0) == ok && !receipt["cwd"].toString().trimmed().isEmpty()
+        && (system == "go" || system == "cmake")
+        && (mode == "default" || mode == "test" || (system == "go" && mode == "plugin"))
+        && digest.match(receipt["candidate_version"].toString()).hasMatch();
+}
+
+inline bool sameTarget(const QJsonObject& a, const QJsonObject& b) {
+    return a["system"] == b["system"] && a["mode"] == b["mode"] && a["cwd"] == b["cwd"];
+}
+
+inline bool verified(const QJsonObject& item, const QJsonObject& build) {
+    const auto proof = item["verification"].toObject();
+    return !item["requiresBuild"].toBool() && !field(item,"result").isEmpty() && !field(proof,"evidence").isEmpty()
+        && !field(proof,"callId").isEmpty() && !build.isEmpty()
+        && proof["candidate_version"] == build["candidate_version"]
+        && (item["check"] == "build" || (item["check"] == "test" && proof["mode"] == "test"));
+}
+
+inline void specProgress(QJsonObject& state) {
+    const auto build = state.value("build").toObject();
+    bool ready = !build.isEmpty();
+    for (const auto& value : state.value("items").toArray()) {
+        const auto item = value.toObject();
+        if (field(item,"result").isEmpty()) {
+            state["stage"] = "implement";
+            return;
+        }
+        ready &= verified(item,build);
+    }
+    state["stage"] = ready ? "ready" : "verify";
+}
+
+inline void invalidate(QJsonObject& state) {
+    state.remove("build");
+    if (state["mode"] == "change") state["stage"] = "build";
+    if (state["mode"] == "debug" && state["stage"] == "ready") state["stage"] = "retest";
+    if (state["mode"] == "spec" && state["stage"] != "propose" && state["stage"] != "apply") {
+        QJsonArray items;
+        for (const auto& value : state.value("items").toArray()) {
+            auto item = value.toObject();
+            item.remove("verification");
+            items.append(item);
+        }
+        state["items"] = items;
+        specProgress(state);
+    }
+}
+
+inline QString plan(QJsonObject& state, const QJsonObject& data, bool update) {
+    const auto proposal = field(data,"proposal",1024), design = field(data,"design",1024);
+    const auto input = data["items"].toArray();
+    if (proposal.isEmpty() || design.isEmpty() || input.isEmpty() || input.size() > 16
+        || data.size() != (update ? 4 : 3) || (update && field(data,"reason").isEmpty()))
+        return QStringLiteral("请提供 proposal、design（各限 1024 字）和 1 到 16 个 items，更新时还需 reason（限 512 字）。");
+    QMap<QString,QJsonObject> previous;
+    for (const auto& value : state.value("items").toArray()) {
+        const auto old = value.toObject();
+        previous.insert(old["id"].toString(),old);
+    }
+    QJsonArray items;
+    QSet<QString> ids;
+    static const QRegularExpression idFormat(QStringLiteral("^[\\p{L}\\p{N}][\\p{L}\\p{N}_.-]{0,63}\\z"));
+    for (const auto& value : input) {
+        const auto entry = value.toObject();
+        const auto id = field(entry,"id",64);
+        const auto requirement = field(entry,"requirement",256), task = field(entry,"task",256);
+        const auto check = entry.value("check").isUndefined() ? QStringLiteral("build") : field(entry,"check");
+        if (!idFormat.match(id).hasMatch() || ids.contains(id))
+            return QStringLiteral("验收项 id 须唯一，限 1 到 64 位字母、数字和 ._-，以字母或数字开头。");
+        if (entry.size() != (entry.contains("check") ? 4 : 3) || requirement.isEmpty()
+            || task.isEmpty() || (check != "build" && check != "test"))
+            return QStringLiteral("每项须含 id、requirement、task（各限 256 字），可选 check 为 build 或 test。");
+        ids.insert(id);
+        const auto old = previous.take(id);
+        if (old["check"] == "test" && check != "test")
+            return QStringLiteral("更新不能将测试验收项降为仅构建：") + id;
+        if (old["requirement"] == requirement && old["task"] == task && old["check"] == check) {
+            items.append(old);
+        } else {
+            QJsonObject item{{"id",id},{"requirement",requirement},{"task",task},{"check",check}};
+            if (state.contains("build")) item["requiresBuild"] = true;
+            items.append(item);
+        }
+    }
+    if (!previous.isEmpty()) return QStringLiteral("更新须保留原验收项 id：") + previous.firstKey();
+    state["proposal"] = proposal;
+    state["design"] = design;
+    state["items"] = items;
+    state["version"] = state.value("version").toInt() + 1;
+    if (update) state["reason"] = field(data,"reason");
+    state["stage"] = "apply";
+    return {};
+}
+
+inline QString specStep(QJsonObject& state, const QString& action, const QJsonObject& data) {
+    const auto stage = state.value("stage").toString();
+    if ((action == "propose" && stage == "propose") || (action == "update" && stage != "propose"))
+        return plan(state,data,action == "update");
+    if (action == "apply" && stage == "apply" && data.isEmpty()) {
+        specProgress(state);
+        return {};
+    }
+    if (stage != "implement" && stage != "verify" && stage != "ready")
+        return QStringLiteral("先 propose 制订方案，再仅传 action=apply 开始实施。");
+    const bool task = action == "task";
+    if (!task && action != "verify") return QStringLiteral("请用 task、verify 或 update。");
+    if (task && !fields(data,{"id","result"})) return QStringLiteral("task 需提供 id 和实施结果 result。");
+    const auto build = state.value("build").toObject();
+    if (!task && (stage == "implement" || !fields(data,{"id","callId","evidence"})
+                  || build["callId"] != field(data,"callId")))
+        return QStringLiteral("完成全部 task 后，verify 需提供 id、最近成功构建的 callId 和逐项证据 evidence。");
+    auto items = state.value("items").toArray();
+    for (qsizetype i = 0; i < items.size(); ++i) {
+        auto item = items.at(i).toObject();
+        if (item["id"] != field(data,"id")) continue;
+        if (task) {
+            if (item.value("result") != field(data,"result")) item.remove("verification");
+            item["result"] = field(data,"result");
+        } else {
+            if (item.value("requiresBuild").toBool())
+                return QStringLiteral("此项在上次构建后新增或修改，请重新执行 ticket_build。");
+            if (item["check"] == "test" && build["mode"] != "test")
+                return QStringLiteral("此验收项需要 ticket_build 使用 mode=test 运行并通过测试。");
+            item["verification"] = QJsonObject{{"callId",build["callId"]},{"mode",build["mode"]},
+                {"system",build["system"]},{"cwd",build["cwd"]},
+                {"candidate_version",build["candidate_version"]},{"evidence",field(data,"evidence")}};
+        }
+        items.replace(i,item);
+        state["items"] = items;
+        specProgress(state);
+        return {};
+    }
+    return QStringLiteral("方案中没有这个验收项 id。");
+}
+
+inline void debugBuild(QJsonObject& state, const QJsonObject& receipt, bool ok) {
+    const auto stage = state.value("stage").toString();
+    const bool retest = stage == "retest" || stage == "ready";
+    const auto failure = state.value("failure").toObject();
+    if (retest) {
+        if (!sameTarget(failure,receipt) || receipt["candidate_version"] == failure["candidate_version"]) {
+            invalidate(state);
+            return;
+        }
+        if (ok) {
+            state["build"] = receipt;
+            state["stage"] = "ready";
+            return;
+        }
+        if (stage == "retest") {
+            // The next comparison replaces the active hypothesis. Preserve the
+            // failed experiments for the requester reviewing the escalation.
+            auto attempts = state.value("failedAttempts").toArray();
+            auto attempt = state.value("hypothesis").toObject();
+            attempt["callId"] = receipt["callId"];
+            attempt["exit_code"] = receipt["exit_code"];
+            attempts.append(attempt);
+            state["failedAttempts"] = attempts;
+            state["attempts"] = int(attempts.size());
+        }
+    }
+    if (ok) return; // A passing baseline cannot establish a failure or a fix.
+    state.remove("build");
+    state.remove("comparison");
+    state.remove("hypothesis");
+    state["failure"] = receipt;
+    state["stage"] = state.value("attempts").toInt() >= 3 ? "escalated" : "compare";
+}
+} // namespace detail
+
+inline QString advance(QJsonObject& state, const QString& action, const QJsonObject& data) {
+    const auto mode = state.value("mode"), stage = state.value("stage");
+    if (mode == "spec") return detail::specStep(state,action,data);
+    if (mode != "debug") return QStringLiteral("当前工作流无需手动推进。");
+    if (stage == "compare" && action == "compare" && detail::fields(data,{"reference","difference"})) {
+        state["comparison"] = data;
+        state["stage"] = "hypothesize";
+    } else if (stage == "hypothesize" && action == "hypothesize" && detail::fields(data,{"cause","experiment"})) {
+        state["hypothesis"] = data;
+        state["stage"] = "fix";
+    } else if (stage == "escalated" && action == "resume" && detail::fields(data,{"reason"})) {
+        // The host authorizes this operation for the requester only.
+        state["resumeReason"] = detail::field(data,"reason");
+        state["attempts"] = 0;
+        state.remove("failedAttempts");
+        state["stage"] = "compare";
+    } else {
+        return QStringLiteral("请按当前调试阶段操作。compare 需 reference、difference，hypothesize 需 cause、experiment，主程恢复需 reason。");
+    }
+    return {};
+}
+
+inline QString checkTool(const QJsonObject& state, const QString& tool) {
+    const auto mode = state["mode"], stage = state["stage"];
+    const bool shell = tool == "run_isolated_command", build = tool == "ticket_build";
+    const bool write = tool == "ticket_apply_patch" || tool == "ticket_create_file" || tool == "ticket_stage_text";
+    if (mode == "standard" || mode == "change" || (!write && !shell && !build)) return {};
+    if (mode == "explore") return QStringLiteral("探索只读，请查阅项目后交付分析。");
+    if (mode == "spec") {
+        if (stage == "implement" || stage == "verify" || stage == "ready") return {};
+        return QStringLiteral("请先用 ticket_workflow 提出方案并执行 apply。");
+    }
+    if (mode == "debug") {
+        if (stage == "escalated") return QStringLiteral("三次修复失败，已暂停，请主程复核方案后恢复。");
+        if (shell) return QStringLiteral("调试请使用结构化读写工具和 ticket_build。");
+        if (build || stage == "fix" || stage == "retest" || stage == "ready") return {};
+        return QStringLiteral("先用 ticket_build 复现失败，再完成 compare 和 hypothesize。");
+    }
+    return QStringLiteral("工作流无效。");
+}
+
+// The host binds each result to this ticket and revision and de-duplicates call IDs.
+inline void observe(QJsonObject& state, const QString& tool, const QString& callId, bool ok,
+                    const QJsonObject& receipt) {
+    const auto mode = state.value("mode");
+    if (mode == "standard" || mode == "explore" || !checkTool(state,tool).isEmpty()) return;
+    if (tool == "ticket_apply_patch" || tool == "ticket_create_file") {
+        if (!ok || receipt["status"] == "unchanged") return;
+        detail::invalidate(state);
+        if (mode == "debug") state["stage"] = "retest";
+        return;
+    }
+    if (tool == "run_isolated_command") {
+        if (receipt["workspaceChanged"] != false) detail::invalidate(state);
+        return;
+    }
+    if (tool != "ticket_build") return;
+    if (!detail::fresh(receipt,callId,ok)) {
+        detail::invalidate(state);
+        return;
+    }
+    // Do not persist project output, compiler logs, or artifact paths in workflow state.
+    QJsonObject proof{{"callId",callId}};
+    for (const auto key : {"kind","system","cwd","mode","candidate_version","exit_code","ok",
+                           "original_call_id","reused","evidence_kind"})
+        proof.insert(key,receipt[key]);
+    if (mode == "debug") {
+        detail::debugBuild(state,proof,ok);
+        return;
+    }
+    if (!ok || state.value("build").toObject()["candidate_version"] != receipt["candidate_version"])
+        detail::invalidate(state);
+    if (!ok) return;
+    state["build"] = proof;
+    if (mode == "spec") {
+        auto items = state.value("items").toArray();
+        for (qsizetype i = 0; i < items.size(); ++i) {
+            auto item = items.at(i).toObject();
+            if (!item.take("requiresBuild").isUndefined()) items.replace(i,item);
+        }
+        state["items"] = items;
+        detail::specProgress(state);
+    } else state["stage"] = "ready";
+}
+
+inline void returned(QJsonObject& state) {
+    detail::invalidate(state);
+}
+
+inline QString canDeliver(const QJsonObject& state, const QStringList& paths) {
+    const auto mode = state["mode"];
+    if (mode == "standard" || (mode == "explore" && paths.isEmpty())) return {};
+    if (mode == "explore") return QStringLiteral("探索只交付分析，不附带文件。");
+    if (mode != "change" && mode != "debug" && mode != "spec") return QStringLiteral("工作流无效。");
+    if (state["stage"] == "escalated") return QStringLiteral("请主程先复核三次修复失败的原因。");
+    if (paths.isEmpty()) return QStringLiteral("请附上本次修改的文件。");
+    for (const auto& path : paths)
+        if (path.trimmed().isEmpty()) return QStringLiteral("附件路径不能为空。");
+    const auto build = state["build"].toObject();
+    if (!detail::fresh(build,build["callId"].toString(),true))
+        return QStringLiteral("需要最近一次修改后实际执行且成功的 ticket_build。");
+    if (mode == "debug") {
+        const auto failure = state["failure"].toObject();
+        if (!detail::fresh(failure,failure["callId"].toString(),false) || !detail::sameTarget(build,failure)
+            || build["candidate_version"] == failure["candidate_version"]
+            || !detail::fields(state["comparison"].toObject(),{"reference","difference"})
+            || !detail::fields(state["hypothesis"].toObject(),{"cause","experiment"}))
+            return QStringLiteral("需复现失败、分析差异、提出单一假设并在修复后复验同一目标。");
+    }
+    if (mode == "spec") {
+        if (state["items"].toArray().isEmpty()) return QStringLiteral("方案缺少验收项。");
+        for (const auto& value : state["items"].toArray()) {
+            const auto item = value.toObject();
+            if (!detail::verified(item,build)) return QStringLiteral("请完成并验证验收项 ") + item["id"].toString();
+        }
+    }
+    if (state["stage"] != "ready") return QStringLiteral("请先完成当前工作流。");
+    return {};
+}
+
+// Keep the projection independent of the host's replay log and of compiler output.
+inline QJsonObject summary(const QJsonObject& state) {
+    const auto mode = state["mode"], stage = state["stage"];
+    QJsonObject out{{"mode",mode},{"stage",stage}};
+    QJsonArray actions, missing;
+    QString next;
+    const auto build = state["build"].toObject();
+    if (!build.isEmpty()) out["build"] = build;
+    if (mode == "standard") next = QStringLiteral("按工单验收条件交付，说明实际完成的验证。");
+    if (mode == "explore") next = QStringLiteral("只读查阅项目，交付分析、依据及待确认问题，不附文件。");
+    if (mode == "change" && build.isEmpty()) {
+        missing.append("修改后的构建回执");
+        next = QStringLiteral("修改文件后执行 ticket_build，检查退出码和输出。");
+    }
+    if (mode == "debug") {
+        for (const auto key : {"attempts","failedAttempts","failure","comparison","hypothesis","resumeReason"})
+            if (state.contains(key)) out.insert(key,state[key]);
+        if (stage == "reproduce") {
+            missing.append("失败回执");
+            next = QStringLiteral("用 ticket_build 复现问题，测试失败请设 mode=test。");
+        } else if (stage == "compare") {
+            actions.append("compare");
+            missing.append("对比结果");
+            next = QStringLiteral("查阅错误和正常实现，compare 记录 reference、difference。");
+        } else if (stage == "hypothesize") {
+            actions.append("hypothesize");
+            missing.append("根因假设");
+            next = QStringLiteral("hypothesize 记录一个根因 cause 和最小验证方法 experiment。");
+        } else if (stage == "fix") {
+            missing.append("修复改动");
+            next = QStringLiteral("针对假设做最小修改，再复验原失败目标。");
+        } else if (stage == "retest") {
+            missing.append("同一目标的成功回执");
+            const auto failure = state["failure"].toObject();
+            next = QStringLiteral("用 ticket_build 复验 %1 目录的 %2 目标，保持 %3 模式。")
+                .arg(failure["cwd"].toString(),failure["system"].toString(),failure["mode"].toString());
+        } else if (stage == "escalated") {
+            actions.append("resume");
+            missing.append("主程复核");
+            next = QStringLiteral("三次修复失败，暂停修改。请主程复核架构，用 collaboration_request 的 resume 在 note 中说明决定。");
+        }
+    }
+    if (mode == "spec") {
+        for (const auto key : {"version","proposal","design","reason","synced","archived"})
+            if (state.contains(key)) out.insert(key,state[key]);
+        QJsonArray items;
+        QStringList pending, unchecked;
+        bool needsTest = false, needsBuild = build.isEmpty(), canVerify = false;
+        for (const auto& value : state["items"].toArray()) {
+            const auto item = value.toObject();
+            const auto id = item["id"].toString();
+            const bool done = !detail::field(item,"result").isEmpty(), verified = detail::verified(item,build);
+            const bool requiresBuild = !verified && (build.isEmpty() || item["requiresBuild"].toBool()
+                                        || (item["check"] == "test" && build["mode"] != "test"));
+            if (!done) pending.append(id);
+            if (!verified) {
+                unchecked.append(id);
+                needsTest |= item["check"] == "test";
+                needsBuild |= requiresBuild;
+                canVerify |= !requiresBuild;
+            }
+            items.append(QJsonObject{{"id",id},{"requirement",item["requirement"]},{"task",item["task"]},
+                {"check",item["check"]},{"done",done},{"verified",verified},{"requiresBuild",requiresBuild}});
+        }
+        out["items"] = items;
+        if (stage == "propose") {
+            actions.append("propose");
+            missing.append("方案与验收项");
+            next = QStringLiteral("用 propose 提交 proposal、design 和 items，每项含 id、requirement、task，可选 check=test。");
+        } else if (stage == "apply") {
+            actions = {"apply","update"};
+            missing.append("实施确认");
+            next = QStringLiteral("核对方案，使用 ticket_workflow 仅传 action=apply 开始实施，调整方案用 update。");
+        } else if (!state["synced"].toBool()) {
+            actions = {"task","update"};
+            if (!pending.isEmpty()) missing.append(QStringLiteral("待实施 ") + pending.join(", "));
+            if (needsBuild) missing.append(needsTest ? "最新测试回执" : "最新构建回执");
+            if (!unchecked.isEmpty()) missing.append(QStringLiteral("待验证 ") + unchecked.join(", "));
+            if (!pending.isEmpty()) {
+                next = QStringLiteral("实施 %1，用 task 提交 id、result。").arg(pending.first());
+            } else {
+                if (canVerify) actions.append("verify");
+                if (needsTest && needsBuild)
+                    next = QStringLiteral("用 ticket_build 设置 mode=test 运行测试。");
+                else if (needsBuild) next = QStringLiteral("执行 ticket_build，核对构建结果。");
+                else if (!unchecked.isEmpty())
+                    next = QStringLiteral("用 verify 提交 %1 的 id、当前构建 callId 及逐项证据 evidence。").arg(unchecked.first());
+            }
+        }
+    }
+    if (state["archived"].toBool()) next = QStringLiteral("已同步并归档。");
+    else if (state["synced"].toBool()) {
+        actions.append("archive");
+        next = QStringLiteral("规格已同步，发起人可以归档。");
+    } else if (stage == "ready") {
+        next = QStringLiteral("交付已验证的修改文件，说明实际检查结果和剩余风险。");
+    }
+    out["next"] = next;
+    out["actions"] = actions;
+    out["missing"] = missing;
+    QJsonArray denied;
+    for (const auto* name : {"ticket_create_file","ticket_apply_patch","ticket_stage_text","run_isolated_command","ticket_build"})
+        if (!checkTool(state,name).isEmpty()) denied.append(name);
+    out["denied_tools"] = denied;
+    return out;
+}
+
+} // namespace WorkflowRules

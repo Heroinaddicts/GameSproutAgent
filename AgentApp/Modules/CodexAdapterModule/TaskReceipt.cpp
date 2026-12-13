@@ -57,11 +57,12 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         if (cmd.size() > 160) row["command_truncated"] = true;
         entries << row;
     }
-    // Recent reads precede directory/search context. read_file output includes the relative path and line numbers.
+    // Keep direct file evidence ahead of directory and search context in a bounded receipt.
     for (const bool preferRead : {true,false}) {
         for (auto it = tools.crbegin(); it != tools.crend(); ++it) {
+            const bool fileRead = it->call.name == "read_file" || it->call.name == "rea_inspect";
             if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
-                (it->call.name == "read_file") != preferRead) continue;
+                fileRead != preferRead) continue;
             observedRead |= it->status == "completed";
             QString path = it->call.arguments["path"].toString(".");
             const auto root = it->call.arguments["root"].toString();

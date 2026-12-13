@@ -39,6 +39,7 @@ inline QString Check(const QString& name, const QJsonObject& schema, const QJson
         const auto type = spec["type"].toString();
         const auto& value = it.value();
         if ((type == "string" && !value.isString()) ||
+            (type == "boolean" && !value.isBool()) ||
             (type == "integer" && (!value.isDouble() || !std::isfinite(value.toDouble()) || std::trunc(value.toDouble()) != value.toDouble()))) {
             issues.append(QStringLiteral("字段 %1 必须为 %2").arg(it.key(),type));
         } else if (type=="integer" && spec.contains("minimum") && value.toDouble()<spec["minimum"].toDouble()) {

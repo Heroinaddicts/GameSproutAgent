@@ -9,7 +9,7 @@ import re
 import stat
 
 
-DISCOVERY_TOOLS = {"ticket_find_files", "ticket_list_directory", "ticket_search_text", "ticket_read_file"}
+DISCOVERY_TOOLS = {"ticket_find_files", "ticket_list_directory", "ticket_search_text", "ticket_read_file", "rea_inspect"}
 EDIT_TOOLS = {"ticket_create_file", "ticket_apply_patch"}
 REVIEW_INTERVAL = 16
 
@@ -123,12 +123,21 @@ def receipt_header(path, file_stamp):
         h["workspace_changed"] = row["workspaceChanged"]
         if not row["workspaceChanged"] and isinstance(output, str):
             h["observation"] = digest(output.encode())
-    if isinstance(h["name"], str) and h["name"].startswith("ticket_") and output:
+    if isinstance(h["name"], str) and (h["name"].startswith("ticket_") or h["name"] == "rea_inspect") and output:
         try:
             payload = json.loads(output)
         except (TypeError, ValueError):
             payload = {}
         if isinstance(payload, dict):
+            if h["name"] == "rea_inspect":
+                # Count an inspection as a lookup only. Never promote binary strings
+                # into source excerpts, workflow proof or a new instruction.
+                h["result"] = {"ok":payload.get("ok") is True}
+                if h["result"]["ok"] and h["status"] == "completed":
+                    h["observation"] = digest(output.encode())
+                elif h["status"] == "failed":
+                    h["failure"] = failure_evidence(payload)
+                return h
             if (h["name"] == "ticket_stage_text" and h["status"] == "completed" and payload.get("ok") is True
                     and payload.get("draft_id") == path.stem and payload.get("path") == h["path"]
                     and payload.get("kind") in ("more","file","replacement")):
@@ -935,6 +944,11 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
         if ticket.get("parentNumber"):
             assignment["parent"] = {"number":ticket["parentNumber"], "revision":ticket["parentRevision"]}
         state = {"ticket":assignment}
+        # The host publishes only the projection for this revision. Do not copy
+        # private call IDs, archived plans or a future repair into an older turn.
+        workflow = ticket.get("workflowSummary")
+        if len(events) == rev and isinstance(workflow, dict) and workflow.get("mode") != "standard":
+            state["workflow"] = workflow
         if ticket.get("origin",{}).get("userRequest"):
             state["background"] = {"original_user_request":ticket["origin"]["userRequest"]}
         if len(events) > rev:

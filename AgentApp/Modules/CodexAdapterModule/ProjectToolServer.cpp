@@ -35,6 +35,7 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
                                   {"inputSchema", schema},
                                   {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "delegate_tasks" &&
                                                                              spec.value("name") != "collaboration_request" &&
+                                                                             spec.value("name") != "ticket_workflow" &&
                                                                              spec.value("name") != "run_isolated_command" &&
                                                                              !projectEdit(spec.value("name").toString()) &&
                                                                              spec.value("name") != "ticket_stage_text" &&

@@ -5,6 +5,14 @@
 #include "IAgentHistory.h"
 
 namespace ProjectToolPresentation {
+inline QString reaViewName(const QString& view) {
+    if (view=="overview") return QStringLiteral("概览");
+    if (view=="strings") return QStringLiteral("字符串");
+    if (view=="imports") return QStringLiteral("导入");
+    if (view=="exports") return QStringLiteral("导出");
+    return {};
+}
+
 inline QString action(QString name, const QJsonObject& args) {
     if (name.startsWith("mcp__gamesprout_project__")) name.remove(0,QStringLiteral("mcp__gamesprout_project__").size());
     const bool ticket=name.startsWith("ticket_");
@@ -18,6 +26,8 @@ inline QString action(QString name, const QJsonObject& args) {
         if (!target.isEmpty()) verb+=QStringLiteral(" · ")+target;
         return verb;
     };
+    if (name=="rea_inspect")
+        return label(label(QStringLiteral("REA 分析"),args["path"].toString()),reaViewName(args["view"].toString("overview")));
     if (verb=="list_directory") return label(QStringLiteral("扫描目录"),directory);
     if (verb=="read_file") {
         auto result=label(QStringLiteral("读取文件"),path);
@@ -47,10 +57,21 @@ inline QString action(QString name, const QJsonObject& args) {
         if (cwd==".") cwd=QStringLiteral("工单根目录");
         if (verb=="build") {
             const auto system=args["system"].toString();
+            if (args["mode"] == "test")
+                return label(system=="go" ? QStringLiteral("运行 Go 测试") : system=="cmake" ?
+                    QStringLiteral("构建并运行 CTest") : QStringLiteral("运行项目测试"),cwd);
             const auto build=system=="go" ? QStringLiteral("编译 Go 包") : system=="cmake" ? QStringLiteral("构建 CMake 项目") : QStringLiteral("构建项目");
             return label(build,cwd);
         }
         return label(label(name=="commandExecution" ? QStringLiteral("运行命令") : QStringLiteral("运行隔离命令"),args["program"].toString()),cwd);
+    }
+    if (name=="ticket_workflow") {
+        static const QHash<QString,QString> steps{
+            {"compare",QStringLiteral("对比正常案例")}, {"hypothesize",QStringLiteral("记录根因假设")},
+            {"propose",QStringLiteral("提交规格提案")}, {"update",QStringLiteral("更新变更方案")},
+            {"apply",QStringLiteral("开始实施方案")}, {"task",QStringLiteral("记录任务结果")},
+            {"verify",QStringLiteral("核对验收项证据")}};
+        return steps.value(args["action"].toString(),QStringLiteral("推进工单工作流"));
     }
     if (verb=="checkpoint") {
         const auto next=args["next"].toString();
@@ -69,6 +90,8 @@ inline QString action(QString name, const QJsonObject& args) {
     if (name == "collaboration_request") {
         const auto op=args["action"].toString();
         if (op=="create") return label(QStringLiteral("派发工单"),args["title"].toString());
+        if (op=="resume" || op=="sync" || op=="archive")
+            return label(CollaborationPresentation::action(op),number ? QStringLiteral("工单 #%1").arg(number) : QString{});
         const auto desc=op.isEmpty() ? QStringLiteral("处理工单") : CollaborationPresentation::action(op)+QStringLiteral("工单");
         return number ? desc+QStringLiteral(" #%1").arg(number) : desc;
     }

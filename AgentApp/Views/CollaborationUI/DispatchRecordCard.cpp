@@ -1,5 +1,6 @@
 #include "DispatchRecordCard.h"
 #include "CollaborationPresentation.h"
+#include "WorkflowDetails.h"
 
 #include <QComboBox>
 #include <QDateTime>
@@ -108,6 +109,9 @@ DispatchRecordCard::DispatchRecordCard(QWidget* parent,IChangeSetModule& changes
     tabs_->addTab(delivery,QStringLiteral("交付内容"));
     layout->addWidget(tabs_,1);
     auto* footer=new QDialogButtonBox;
+    workflowButton_=footer->addButton(QString(),QDialogButtonBox::ActionRole);
+    workflowButton_->setObjectName("recordWorkflowAction");
+    workflowButton_->setAutoDefault(false);
     auto* close=footer->addButton(QStringLiteral("关闭"),QDialogButtonBox::RejectRole);
     close->setObjectName("closeRecord");
     connect(footer,&QDialogButtonBox::rejected,this,&QDialog::reject);
@@ -171,6 +175,12 @@ void DispatchRecordCard::UpdateRecord(const CollaborationRequest& request) {
 void DispatchRecordCard::RenderOverview() {
     QString html=QStringLiteral("<h2>%1</h2>").arg(prose(record_.title));
     html+=section(QStringLiteral("执行情况"),detail_);
+    const auto details=WorkflowPresentation::details(record_);
+    for (qsizetype i=0; i<details.size(); ++i) {
+        const auto& entry=details.at(i);
+        html+=QStringLiteral("<h3>%1</h3>").arg(prose(entry.title))
+              +Note(QStringLiteral("workflow-%1").arg(i),entry.body);
+    }
     for (const auto& e : record_.history)
         if (e.action=="reopen" && !turn_.isEmpty() && e.sourceTurn==turn_ && e.sourceThread==record_.origin.threadId) {
             html+=QStringLiteral("<h3>本轮返修要求</h3>")+Note("repair",e.note);

@@ -11,7 +11,10 @@
 #include "SessionDirectoryPresentation.h"
 #include "SessionErrorText.h"
 #include "CollaborationPresentation.h"
+#include "WorkflowPresentation.h"
 #include "DeliveryReportDialog.h"
+#include "ReaAnalysisDialog.h"
+#include "IReaPreview.h"
 #include "IChangeSetModule.h"
 
 #include <QAction>
@@ -58,7 +61,19 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     auto* tabs=new QHBoxLayout;
     auto* chat=new QLabel(QStringLiteral("会话对话"));chat->setObjectName("badge");
     auto* map=new QPushButton(QStringLiteral("会话关系图"));map->setIcon(QIcon(":/workbench/branch.svg"));
-    tabs->addWidget(chat);tabs->addWidget(map);tabs->addStretch();
+    reaAnalysisButton_ = new QPushButton(QIcon(":/workbench/cpu.svg"), QStringLiteral("REA 分析"));
+    reaAnalysisButton_->setObjectName("reaAnalysisButton");
+    reaAnalysisButton_->setToolTip(QStringLiteral("本地只读分析项目中的二进制文件，无需模型。也可将请求插入草稿。"));
+    reaAnalysisButton_->setEnabled(false);
+    tabs->addWidget(chat);tabs->addWidget(map);tabs->addWidget(reaAnalysisButton_);tabs->addStretch();
+    QObject::connect(reaAnalysisButton_, &QPushButton::clicked, panel_, [this] { OpenReaAnalysis(); });
+    sessionWorkflow_=new QLabel;
+    sessionWorkflow_->setObjectName("sessionWorkflow");
+    sessionWorkflow_->setAccessibleName(QStringLiteral("当前会话的自动工作流"));
+    sessionWorkflow_->setTextFormat(Qt::PlainText);
+    sessionWorkflow_->setWordWrap(true);
+    sessionWorkflow_->hide();
+    tabs->addWidget(sessionWorkflow_);
     ui_.conversationLayout->insertLayout(ui_.conversationLayout->indexOf(ui_.messageHistory),tabs);
     QObject::connect(map,&QPushButton::clicked,panel_,[this]{ShowBoard(true);});
     ui_.messageInput->setPlaceholderText(QStringLiteral("向当前会话发送消息…    Ctrl+Enter 发送"));
@@ -120,7 +135,12 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
             if(detail_) detail_->LeaveTrace();
             if (number && orders) orders->Inspect(session,number);
         };
-        collaborationSub_=collaboration_->Subscribe([this](const QString& project,qint64){
+        collaborationSub_=collaboration_->Subscribe([this](const QString& project,qint64 number){
+            // Session progress has no ticket. Keep the transcript, board and trace untouched.
+            if (!number) {
+                if (project==projects_->ActiveProjectId()) RefreshWorkflow();
+                return;
+            }
             if (project==projects_->ActiveProjectId()) {
                 RefreshDeliveries();
                 RefreshConversation(sessions_->Conversation(displayedSession_));
@@ -132,6 +152,9 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     auto* playback = api->GetAgentView<ICollaborationPlayback>("CollaborationUI");
     QObject::connect(stack_, &QStackedWidget::currentChanged, panel_, [this, playback] {
         ++reportRequest_;
+        const bool composing = stack_->currentWidget() == panel_;
+        if (!composing && reaDialog_) reaDialog_->reject();
+        reaAnalysisButton_->setEnabled(composing && !displayedSession_.isEmpty());
         if (playback) playback->SetReplayActive(stack_->currentWidget() == tracePage_);
         if (boardListener_) boardListener_(stack_->currentWidget() == board_);
         if (stack_->currentWidget()==panel_ && conversationDirty_ &&
@@ -261,6 +284,7 @@ void SessionUI::FlushVisiblePage() {
 void SessionUI::RefreshSelection() {
     const auto projectId = projects_->ActiveProjectId();
     const auto active = sessions_->ActiveSessionId(projectId);
+    if (reaDialog_ && (reaDialog_->projectId()!=projectId || displayedSession_!=active)) reaDialog_->reject();
     if (displayedSession_ != active) {
         ++selectionEpoch_;
         ++reportRequest_;
@@ -308,9 +332,54 @@ void SessionUI::RefreshSelection() {
     ShowApprovalMode(mode);
     ShowModelProfile(modelId);
     RefreshBudget();
+    RefreshWorkflow();
     const auto state = active.isEmpty() ? AgentConversation{} : sessions_->Conversation(active);
     RememberUnsent(active, state);
     RefreshConversation(state);
+}
+
+void SessionUI::RefreshWorkflow() {
+    const auto* workflows = dynamic_cast<const ISessionWorkflow*>(collaboration_);
+    const auto state = workflows && !displayedSession_.isEmpty() &&
+                       displayedSession_ == sessions_->ActiveSessionId(projects_->ActiveProjectId())
+                       ? workflows->SessionProgress(displayedSession_) : QJsonObject{};
+    const auto mode = state["mode"].toString(), stage = state["stage"].toString();
+    if (mode != "debug" && mode != "change" && mode != "spec" && mode != "explore") {
+        sessionWorkflow_->hide();
+        sessionWorkflow_->clear();
+        sessionWorkflow_->setToolTip({});
+        return;
+    }
+    const auto proof = state["build"].toObject();
+    const auto proofId = proof["callId"].toString();
+    const bool completed = state["completed"].toBool();
+    QStringList label{WorkflowPresentation::modeName(mode)}, reasons;
+    if (stage == "escalated") {
+        label << QStringLiteral("已暂停，等待复核");
+        reasons << QStringLiteral("三次修复后仍未通过验证，需要复核修复方案。");
+    } else if (completed || stage == "ready") {
+        if (!proofId.isEmpty())
+            label << (proof["mode"] == "test" ? QStringLiteral("测试通过") : QStringLiteral("构建通过"));
+        if (completed) label << QStringLiteral("已完成");
+        else if (proofId.isEmpty()) label << WorkflowPresentation::stageName(stage);
+    } else {
+        const auto step = WorkflowPresentation::stageName(stage);
+        if (!step.isEmpty()) label << step;
+        if (stage == "verify" || stage == "retest" || stage == "build") label << QStringLiteral("待验证");
+        reasons = WorkflowPresentation::pending(state);
+    }
+    const auto reason = state["reason"].toString();
+    if (!reason.isEmpty()) reasons << reason;
+    const auto failure = state["failure"].toObject();
+    if (!completed && stage != "ready" && failure.contains("exit_code"))
+        reasons << QStringLiteral("上次%1失败，退出码 %2").arg(failure["mode"] == "test" ? QStringLiteral("测试") : QStringLiteral("构建"))
+                   .arg(failure["exit_code"].toInt());
+    if (!proofId.isEmpty()) reasons << QStringLiteral("验证调用编号  ") + proofId;
+    const auto text = label.join(QStringLiteral(" · "));
+    reasons.prepend(text);
+    sessionWorkflow_->setText(text);
+    sessionWorkflow_->setToolTip(QStringLiteral("<qt>%1</qt>").arg(reasons.join('\n').toHtmlEscaped().replace('\n', "<br>")));
+    sessionWorkflow_->show();
 }
 
 void SessionUI::ReloadModelProfiles() {
@@ -384,6 +453,7 @@ void SessionUI::RefreshDeliveries() {
         ticketNumbers_.insert(order.number);
         if (order.requesterId!=displayedSession_ || order.origin.turnId.isEmpty() || order.origin.threadId.isEmpty()) continue;
         ConversationDelivery result{order.number,order.deliveryVersion,order.origin.threadId,order.origin.turnId,order.title,order.status};
+        result.workflow = WorkflowPresentation::progress(order);
         const auto submitted=std::find_if(order.history.crbegin(),order.history.crend(),[](const auto& e){return e.action=="deliver";});
         if (submitted!=order.history.crend()) {
             result.snapshot=submitted->snapshotId;
@@ -631,6 +701,7 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     ui_.sessionStatus->setVisible(!status.isEmpty());
     ui_.viewCommandButton->setVisible(selected && !state.busy && !commandRequestId_.isEmpty());
     ui_.messageInput->setEnabled(selected);
+    reaAnalysisButton_->setEnabled(selected);
     const bool queued = state.executionPhase == "queued";
     const bool canChangeModel = CanChangeModel(state);
     if (!canChangeModel && ui_.sessionModelProfile->isEnabled()) ui_.sessionModelProfile->hidePopup();
@@ -743,6 +814,32 @@ void SessionUI::UpdateComposerActions() {
         ui_.recoverUnsentButton->setText(draft.isEmpty() ? QStringLiteral("恢复到输入框") : QStringLiteral("复制原文"));
 }
 
+void SessionUI::OpenReaAnalysis() {
+    const auto project = projects_->ActiveProjectId();
+    const auto owner = displayedSession_;
+    if (reaDialog_ || stack_->currentWidget()!=panel_ || project.isEmpty() || owner.isEmpty() ||
+        owner!=sessions_->ActiveSessionId(project) || !ui_.messageInput->isEnabled()) return;
+    QString root;
+    for (const auto& entry : projects_->Projects())
+        if (entry.id==project) { root=entry.path; break; }
+    auto* dialog = new ReaAnalysisDialog(project, root, dynamic_cast<IReaPreview*>(tools_), panel_);
+    reaDialog_ = dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    QObject::connect(dialog, &QDialog::finished, panel_, [this, dialog, project, owner](int result) {
+        reaDialog_ = nullptr;
+        if (result!=QDialog::Accepted || stack_->currentWidget()!=panel_ ||
+            project!=projects_->ActiveProjectId() || owner!=displayedSession_ ||
+            owner!=sessions_->ActiveSessionId(project) || dialog->request().isEmpty()) return;
+        auto* input = ui_.messageInput;
+        QTextCursor cursor(input->document());
+        cursor.movePosition(QTextCursor::End);
+        cursor.insertText((input->document()->isEmpty() ? QString{} : QStringLiteral("\n\n")) + dialog->request());
+        input->setTextCursor(cursor);
+        input->setFocus();
+    });
+    dialog->open();
+}
+
 void SessionUI::Send() {
     if (stack_->currentWidget()!=panel_) return;
     const auto id = displayedSession_;
@@ -807,6 +904,7 @@ void SessionUI::Show() { if (stack_) stack_->show(); }
 void SessionUI::Hide() { if (stack_) stack_->hide(); }
 
 void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (reaDialog_) reaDialog_->reject();
     ++selectionEpoch_;
     ++reportRequest_;
     summaries_.Close();

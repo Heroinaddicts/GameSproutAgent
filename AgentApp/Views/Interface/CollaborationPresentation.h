@@ -23,6 +23,9 @@ inline QString action(const QString& value) {
     if (value == "sign") return QStringLiteral("签收");
     if (value == "withdraw") return QStringLiteral("撤回");
     if (value == "ack") return QStringLiteral("确认收到");
+    if (value == "resume") return QStringLiteral("复核并解锁调试");
+    if (value == "sync") return QStringLiteral("同步规格");
+    if (value == "archive") return QStringLiteral("归档变更");
     return value;
 }
 

@@ -15,7 +15,7 @@ struct ConversationDelivery {
     QString thread, turn, title, status, snapshot;
     QStringList paths;
     DeliverySummary summary;
-    QString inlineNote;
+    QString inlineNote, workflow;
     bool operator==(const ConversationDelivery&) const = default;
 };
 

@@ -1,4 +1,5 @@
 #include "TicketFileTools.h"
+#include "ReaInspect.h"
 #include "ToolArguments.h"
 #include "AgentStateFile.h"
 #include "../Shared/TicketPaths.h"
@@ -630,6 +631,13 @@ static bool assembleDraft(const ProjectToolCall& call, const Workspace& ws, cons
 Result Execute(const ProjectToolCall& call,const QStringList& writable,const QString& ticket,
                const std::atomic_bool& cancel,const QStringList& readReceipts,const QString& receiptDirectory) {
     Workspace ws;
+    if (call.name=="rea_inspect") {
+        if (call.ticketNumber<=0 || call.ticketRevision<=0 || QString::number(call.ticketNumber)!=ticket
+            || call.ticketDirectory.isEmpty() || QFileInfo(call.ticketDirectory).canonicalFilePath()!=call.ticketDirectory
+            || isLink(QFileInfo(call.ticketDirectory)) || !bind(call,writable,ticket,ws))
+            return ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("无法确认本次分析所属的工单、工作区或接单会话。"));
+        return ReaInspect::Execute(call,cancel);
+    }
     if (!bind(call,writable,ticket,ws)) return error("INVALID_WORKSPACE","Ticket workspace, owner or scope no longer matches.");
     const auto& args=call.arguments;
     const auto name=call.name;

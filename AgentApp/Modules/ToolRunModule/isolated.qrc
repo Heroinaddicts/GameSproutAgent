@@ -1,3 +1,4 @@
 <RCC><qresource prefix="/gamesprout/isolation">
     <file>isolated_exec.py</file>
+    <file>rea_inspect.mjs</file>
 </qresource></RCC>

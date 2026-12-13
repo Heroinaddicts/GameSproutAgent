@@ -1,5 +1,6 @@
 #include "TicketBoard.h"
 #include "CollaborationPresentation.h"
+#include "WorkflowPresentation.h"
 #include "IProjectModule.h"
 #include <QGraphicsScene>
 #include <QGraphicsProxyWidget>
@@ -122,10 +123,13 @@ void TicketBoard::Refresh() {
                                    : t.status == "delivered"                           ? 2
                                    : (t.status == "signed" || t.status == "withdrawn") ? 3
                                                                                        : 1;
+                        auto status = CollaborationPresentation::state(t.status);
+                        const auto progress = WorkflowPresentation::progress(t);
+                        if (!progress.isEmpty()) status += QStringLiteral(" · ") + progress;
                         lanes[lane] << "<p><a style='color:#196448' href='" + route(p.id, s.id, t.number) + "'>#" +
                                            QString::number(t.number) + "　" + esc(t.title) + "</a><br>" + esc(p.name) +
                                            " / " + esc(s.name) + "<br>" +
-                                           esc(CollaborationPresentation::state(t.status)) + "</p>";
+                                           esc(status) + "</p>";
                     }
         QString html = "<table width='100%' cellspacing='8' cellpadding='12'><tr>";
         const QStringList heads = {QStringLiteral("待接单"), QStringLiteral("执行中"), QStringLiteral("待验收"),

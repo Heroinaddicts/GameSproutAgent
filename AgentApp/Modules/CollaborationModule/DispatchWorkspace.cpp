@@ -213,8 +213,11 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     writableDirectories.clear();
     error.clear();
     const auto request = records_.constFind(number);
-    if (request == records_.cend() || request->projectId != projectId || request->responderId != sessionId
-        || (request->status != "accepted" && request->status != "returned"))
+    const auto local = sessionWork_.value(sessionId);
+    const bool direct = number > 0 && local["number"].toInteger() == number && local["project"] == projectId
+        && local["actor"] == sessionId && !local["completed"].toBool() && request == records_.cend();
+    if (!direct && (request == records_.cend() || request->projectId != projectId || request->responderId != sessionId
+        || (request->status != "accepted" && request->status != "returned")))
         return fail(error, QStringLiteral("当前会话没有可执行的这张工单。"));
     const auto projectRoot = projectDirectory(*projects_, projectId);
     QStringList directories;
@@ -229,7 +232,7 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
         if (!safeRelative(dir) || !allowedName(dir) || !QFileInfo(ProjectFileAccess::resolve(projectRoot, dir)).isDir())
             return fail(error, QStringLiteral("职责目录不是项目内的普通目录：") + dir);
 
-    if (UsesProjectDirectory(projectId, number)) {
+    if (direct || UsesProjectDirectory(projectId, number)) {
         const auto ticket = TicketDirectory(projectId, number);
         if (!ensureStore(projects_->DataDirectory(), QFileInfo(ticket).absolutePath(), error)) return false;
         const QJsonObject identity{{"projectId",projectId},{"actorId",sessionId},{"number",number},{"projectRoot",projectRoot},
@@ -327,7 +330,9 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
             return result;
         const auto validate = [&](const QList<ChangeSetFile>& files, QString& reason) {
             if (files.isEmpty()) return fail(reason, QStringLiteral("交付快照中没有可核对的附件。"));
-            return TicketBuildEvidence::validate(ticket, sourceRoot, request, files, reason);
+            const auto proof = request.workflow.value("build").toObject();
+            return TicketBuildEvidence::validate(ticket, sourceRoot, request, files, reason,
+                proof.value("callId").toString(),proof.value("candidate_version").toString());
         };
         if (!writer->CaptureWorkspace(request.projectId, sourceRoot, attachments, validate, result.id, result.error))
             result.id.clear();

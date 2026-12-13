@@ -50,6 +50,16 @@ int main() {
     check(resolves("sign", {}) && !resolves("sign", {{"revision",3}}),
           "verified reviewer could not sign the bound ticket or signed a stale revision");
     check(scope.Check("sign", 18, 5).isEmpty(), "verified delivery cannot be signed after consulting related work");
+    request.status = "delivered";
+    request.deliveryVersion = 2;
+    request.history.last().paths = {"first.go","second.go"};
+    check(!scope.CheckEvidence(request).isEmpty(), "file list stood in for content inspection");
+    scope.ObserveDelivery(18,1,"second.go");
+    scope.ObserveDelivery(17,2,"second.go");
+    scope.ObserveDelivery(18,2,"first.go");
+    check(scope.CheckEvidence(request).contains("second.go"), "cross-version or cross-ticket file admitted");
+    scope.ObserveDelivery(18,2,"second.go");
+    check(scope.CheckEvidence(request).isEmpty(), "all current attachments inspected");
     check(scope.Check("return", 18, 5).isEmpty(), "reviewer cannot return the assigned revision");
     for (auto action : {"create", "accept", "ack", "deliver", "reopen", "withdraw"}) {
         check(!scope.Check(action, 18, 5).isEmpty(), "reviewer can mutate work outside its role");

@@ -3,6 +3,7 @@
 #include "CodexAdapterModule.h"
 #include "CodexApprovalPolicy.h"
 #include "../Shared/ProjectFileAccess.h"
+#include "../Shared/WorkflowRules.h"
 
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -31,14 +32,14 @@ QStringList requestFields(const QString& action) {
     if (action == "create") names = {"action","peer","title","acceptance","task_id"};
     else if (action == "deliver") names.append({"note","paths","path_base","root"});
     else if (action == "reopen") names.append({"delivery_version","note"});
-    else if (action == "return" || action == "sign" || action == "withdraw") names.append("note");
-    else if (action != "ack") return {};
+    else if (action == "return" || action == "sign" || action == "withdraw" || action == "resume") names.append("note");
+    else if (action != "ack" && action != "sync" && action != "archive") return {};
     return names;
 }
 
 QString requestFieldsError(const QJsonObject& args, const QString& action, const QStringList& names) {
     if (names.isEmpty())
-        return QStringLiteral("可调用的操作为 create、deliver、return、sign、reopen、withdraw、ack。接单由项目调度器自动完成。");
+        return QStringLiteral("可调用的操作为 create、deliver、return、sign、reopen、withdraw、ack、resume、sync、archive。接单由项目调度器自动完成。");
     QStringList extra;
     for (auto it = args.cbegin(); it != args.cend(); ++it)
         if (!names.contains(it.key())) extra.append(it.key());
@@ -92,6 +93,7 @@ QJsonObject sessionAssignment(const AgentSession& session) {
 
 QJsonObject summary(const CollaborationRequest& r) {
     return {{"number",r.number},{"revision",r.revision},{"delivery_version",r.deliveryVersion},
+            {"workflow",r.workflow.value("mode")},{"stage",r.workflow.value("stage")},
             {"status",r.status},{"title",r.title},{"requester",r.requesterId},{"responder",r.responderId}};
 }
 
@@ -113,6 +115,13 @@ QJsonObject inboxSummary(const CollaborationRequest& r, const ISessionModule& se
 QJsonObject details(const CollaborationRequest& r, int offset, const ISessionModule& sessions) {
     auto row = inboxSummary(r, sessions);
     row["acceptance"] = r.acceptance;
+    row["workflow_state"] = WorkflowRules::summary(r.workflow);
+    if (r.workflow.value("mode") == "spec") {
+        row["spec_synced"] = r.workflow.value("synced").toBool();
+        row["archived"] = r.workflow.value("archived").toBool();
+        for (auto field : {"proposal","design","items"}) row[field] = r.workflow.value(field);
+        if (!r.publishedSpecs.isEmpty()) row["published_spec"] = r.publishedSpecs.last();
+    }
     if (!r.origin.userRequest.isEmpty()) row["original_user_request"] = r.origin.userRequest;
     if (r.parentNumber) {
         row["parent_number"] = r.parentNumber;
@@ -193,6 +202,20 @@ void readDelivery(IChangeSetModule* changes, const CollaborationRequest& request
 QJsonArray CollaborationTools::Definitions() {
     const QJsonObject str{{"type","string"}}, positive{{"type","integer"},{"minimum",1}};
     return {
+        schema("ticket_workflow",
+               "Advance the host-bound execution step from work_state.workflow.actions. "
+               "debug: compare(reference,difference), hypothesize(cause,experiment). "
+               "spec: propose(proposal,design,items), update(reason,proposal,design,items) with the full plan, "
+               "apply(), task(id,result), verify(id,callId,evidence) using the current host build or test callId. "
+               "No self-certified result, ticket selector or permission change is accepted.",
+               {{"action",QJsonObject{{"type","string"},{"enum",QJsonArray{"compare","hypothesize","propose","update","apply","task","verify"}}}},
+                {"reference",str},{"difference",str},{"cause",str},{"experiment",str},{"proposal",str},{"design",str},
+                {"reason",str},{"id",str},{"result",str},{"callId",str},{"evidence",str},
+                {"items",QJsonObject{{"type","array"},{"items",QJsonObject{{"type","object"},{"additionalProperties",false},
+                    {"required",QJsonArray{"id","requirement","task"}},
+                    {"properties",QJsonObject{{"id",str},{"requirement",str},{"task",str},
+                        {"check",QJsonObject{{"type","string"},{"enum",QJsonArray{"build","test"}}}}}}}}}}},
+               {"action"}),
         schema("collaboration_inbox",
                "List project sessions with their role, responsibility and ordered project-relative working directories. "
                "The session and peers entries are the source of truth for configured responsibility and relative_directories. "
@@ -214,7 +237,10 @@ QJsonArray CollaborationTools::Definitions() {
                "agent_runtime_context.callable_sessions. Route the peer-owned part before inspecting implementation details: "
                "that peer's team uses its own project tools. Check the inbox for an existing request for this goal. "
                "To create, send action=create, peer, title and verifiable acceptance criteria. The host determines the caller "
-               "and return address, returns the ticket number, and queues the recipient. When the remaining work depends "
+               "and selects the workflow from the requested work and acceptance criteria. "
+               "Use sign with a note after reading the delivered attachments. Only the requester can resume an escalated "
+               "debug ticket with a decision in note, or sync then archive a signed specification. "
+               "The host returns the ticket number and queues the recipient. When the remaining work depends "
                "on a delivery, finish the current turn so the recipient can run. The host schedules review in the requesting session. "
                "On a gamesprout_collaboration_event the host has accepted the work. For kind=execute, implement and verify "
                "the ticket read from collaboration_inbox, then call action=deliver with evidence. For kind=review inspect the "
@@ -229,7 +255,7 @@ QJsonArray CollaborationTools::Definitions() {
                "on the original ticket with number, latest signed revision, delivery_version and note describing "
                "the observed failure. This schedules the original responder for repair. "
                "ack is for an incoming event only; do not ack your own operation.",
-               {{"action",QJsonObject{{"type","string"},{"enum",QJsonArray{"create","deliver","return","sign","reopen","withdraw","ack"}}}},
+               {{"action",QJsonObject{{"type","string"},{"enum",QJsonArray{"create","deliver","return","sign","reopen","withdraw","ack","resume","sync","archive"}}}},
                 {"number",positive},{"revision",positive},{"delivery_version",positive},
                 {"peer",QJsonObject{{"type","string"},{"description","Use the ID of the selected entry in agent_runtime_context.callable_sessions."}}},
                 {"title",str},{"acceptance",str},
@@ -291,8 +317,11 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
         if (child != children_.cend()) facts["session_responsibility"] = owner.responsibility;
         if (live->isolatedWorkOrder) {
-            facts["isolated_work_order"] = true;
-            facts["isolated_executor"] = live->isolatedExecutor && !owner.parentSessionId.isEmpty();
+            if (!live->sessionWork.isEmpty()) facts["session_work"] = live->sessionWork;
+            else {
+                facts["isolated_work_order"] = true;
+                facts["isolated_executor"] = live->isolatedExecutor && !owner.parentSessionId.isEmpty();
+            }
             facts["desktop_shell"] = localShell_;
             const auto* workspaces=dynamic_cast<const IDispatchWorkspace*>(collaboration_);
             if (live->isolatedExecutor && workspaces && workspaces->UsesProjectDirectory(project.id,live->activeTicket)) {
@@ -374,10 +403,12 @@ QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, const QSt
 void CodexAdapterModule::BindDispatch(const QString& id, const QString& turnId) {
     auto live = sessions_.find(id);
     if (turnId.isEmpty() || live == sessions_.end() || children_.contains(id)) return;
-    if (live->dispatch.number && live->dispatch.turnId == turnId) return;
-    live->dispatch = {};
+    if (live->dispatch.turnId == turnId && live->dispatch.number) return;
     const auto work = productSessions_->CollaborationTurn(id, turnId);
+    if (!work.number && live->dispatch.turnId == turnId) return;
+    live->dispatch = {};
     if (work.number) live->dispatch.Bind(work, collaboration_->Requests(ProductSession(id).projectId, id));
+    else live->dispatch.turnId = turnId;
 }
 
 void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done) {
@@ -390,6 +421,35 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     auto live = sessions_.find(owner.id);
     if (live == sessions_.end()) { done(false,QStringLiteral("执行会话已结束。")); return; }
     BindDispatch(owner.id, call.turnId);
+    if (!live->sessionWork.isEmpty()) {
+        auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
+        if (call.name != "ticket_workflow" || !flow || ActiveWorkspaceOperation(owner.id)) {
+            done(false,QStringLiteral("本轮直接处理用户任务，不能执行协作动作或与文件操作同时推进。"));
+            return;
+        }
+        auto data = a;
+        const auto action = data.take("action").toString();
+        QString error;
+        const bool advanced = flow->AdvanceSessionWork(owner.id,live->activeTicket,action,data,error);
+        done(advanced,advanced ? json(flow->SessionProgress(owner.id)) : error);
+        return;
+    }
+    if (call.name == "ticket_workflow") {
+        const auto scope = live->dispatch;
+        if (!live->isolatedExecutor || scope.kind != "execute" || scope.number < 1 || scope.turnId != call.turnId ||
+            ActiveWorkspaceOperation(owner.id)) {
+            done(false,QStringLiteral("只能在本次执行工单内推进开发步骤，请先等待工作区工具回执。")); return;
+        }
+        auto data = a;
+        const auto step = data.take("action").toString();
+        CollaborationRequest accepted;
+        QString reason;
+        if (!collaboration_->AdvanceWorkflow(owner.projectId,owner.id,scope.number,scope.revision,step,data,accepted,reason)) {
+            done(false,reason); return;
+        }
+        done(true,json(WorkflowRules::summary(accepted.workflow)));
+        return;
+    }
     if (call.name == "collaboration_inbox") {
         const auto number = a["number"].toInteger(-1);
         const int offset = a.contains("offset") ? a["offset"].toInt(-1) : 0;
@@ -418,7 +478,8 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
                             current->threadId != call.threadId || current->turnId != call.turnId) {
                             done(false,QStringLiteral("读取交付时会话已结束。")); return;
                         }
-                        if (ok) current->dispatch.ObserveDelivery(number, version);
+                        if (ok && !call.arguments.value("offset").toInt())
+                            current->dispatch.ObserveDelivery(number,version,call.arguments.value("path").toString());
                         done(ok, output);
                     });
                 } else done(true,json(details(r,offset,*productSessions_)));
@@ -456,6 +517,11 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     if (live->isolatedWorkOrder && !boundHere)
         scopeError = QStringLiteral("自动工单未绑定到当前回合，无法变更工单。");
     if (scopeError.isEmpty()) scopeError = scope.Check(action, number, revision);
+    if (scopeError.isEmpty() && action == "sign") {
+        for (const auto& request : collaboration_->Requests(owner.projectId,owner.id))
+            if (request.number == number && request.revision == revision)
+                scopeError = scope.CheckEvidence(request);
+    }
     if (scopeError.isEmpty() && action != "create" && (number < 1 || revision < 1))
         scopeError = QStringLiteral("%1 需要正整数 number 和 revision。请从收件箱或上次操作的回执读取。").arg(action);
     done = TraceTool(call, std::move(done), targeted ? number : 0, revision);
@@ -495,6 +561,11 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
             return;
         }
     } else {
+        if (action == "resume" || action == "sync" || action == "archive") {
+            const auto data = action == "resume" ? QJsonObject{{"reason",a["note"]}} : QJsonObject{};
+            ok = collaboration_->AdvanceWorkflow(owner.projectId,owner.id,number,revision,action,data,result,error);
+            done(ok,ok ? json(details(result,0,*productSessions_)) : error); return;
+        }
         if (action == "ack") {
             ok = collaboration_->Acknowledge(owner.projectId,owner.id,number,revision,error);
             done(ok,ok ? json({{"number",number},{"acknowledged_revision",revision}}) : error); return;

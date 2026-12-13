@@ -20,6 +20,7 @@
       <item><widget class="QPlainTextEdit" name="deliveryPreview"><property name="readOnly"><bool>true</bool></property><property name="accessibleName"><string>快照文件预览</string></property></widget></item>
       <item><layout class="QHBoxLayout" name="requestActions">
        <item><widget class="QPushButton" name="showOrderHistory"><property name="text"><string>查看流转记录</string></property></widget></item>
+       <item><widget class="QPushButton" name="workflowAction"/></item>
        <item><widget class="QPushButton" name="withdrawRequest"><property name="text"><string>撤回</string></property></widget></item>
       </layout></item>
      </layout>
@@ -30,7 +31,8 @@
       <item><widget class="QComboBox" name="requestRecipient"><property name="accessibleName"><string>接收会话</string></property></widget></item>
       <item><widget class="QLineEdit" name="requestTitle"><property name="accessibleName"><string>请求标题</string></property><property name="placeholderText"><string>请求标题</string></property></widget></item>
       <item><widget class="QComboBox" name="dependentTask"><property name="accessibleName"><string>关联的发起方任务</string></property></widget></item>
-      <item><widget class="QPlainTextEdit" name="requestNote"><property name="accessibleName"><string>验收条件、交付说明或退回原因</string></property></widget></item>
+      <item><widget class="QPlainTextEdit" name="requestNote"><property name="accessibleName"><string>验收条件</string></property><property name="placeholderText"><string>说明需要交付的内容和验收条件。</string></property></widget></item>
+      <item><widget class="QLabel" name="workflowHint"><property name="text"><string>工作流按任务自动匹配</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
       <item><layout class="QHBoxLayout" name="editActions">
        <item><widget class="QPushButton" name="cancelRequestEdit"><property name="text"><string>取消</string></property></widget></item>
        <item><widget class="QPushButton" name="submitRequest"><property name="text"><string>提交</string></property></widget></item>

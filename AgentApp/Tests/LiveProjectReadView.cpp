@@ -118,7 +118,7 @@ class LiveProjectReadView final : public IAgentView {
               "Missing correct manifest name or exact source location: " + evidence_);
         QSet<QString> completed;
         for (const auto& r : tools_->Records(editor_)) if (r.status == "completed") completed.insert(r.call.name);
-        for (const auto& name : {"list_directory", "search_text", "read_file"})
+        for (const auto& name : {"ticket_list_directory", "ticket_search_text", "ticket_read_file"})
             check(completed.contains(name), QString("No successful %1. Answer: ").arg(name) + evidence_);
         check(treeShowedRead_, "The Editor tree row did not display the active file read");
         check(widget<QTextBrowser>("messageHistory")->toPlainText().contains(name), "Missing rendered answer");
@@ -214,8 +214,8 @@ class LiveProjectReadView final : public IAgentView {
                 step_ = Step::ResumeRead;
             } else {
                 if (legacy_) check(!state.messages.isEmpty(), "Missing original Phase A messages");
-                send(QStringLiteral("全量分析当前项目。先用 list_directory 列根目录，再用 search_text 在 package.json 中定位 name 字段，"
-                    "最后用 read_file 读取 package.json 的头几行核对。三步都实际执行。只用两句话总结，"
+                send(QStringLiteral("全量分析当前项目。先列根目录，再在 package.json 中搜索 name 字段，"
+                    "最后读取 package.json 的头几行核对。三步都实际执行。只用两句话总结，"
                     "须引用清单中 name 的实际值及行号，行号格式为 package.json:N。"));
                 step_ = Step::Analyzing;
             }
@@ -226,7 +226,7 @@ class LiveProjectReadView final : public IAgentView {
                 evidence_ = state.messages.last().text;
                 for (const auto& record : tools_->Records(editor_)) {
                     const QString path = record.call.arguments.value("path").toString();
-                    if (record.status == "completed" && record.call.name == "read_file" && !path.isEmpty() &&
+                    if (record.status == "completed" && record.call.name == "ticket_read_file" && !path.isEmpty() &&
                         QFileInfo::exists(QDir(workspace_).filePath(path)) && evidence_.contains(path, Qt::CaseInsensitive)) {
                         finish();
                         return;

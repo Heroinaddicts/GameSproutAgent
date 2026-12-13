@@ -5,10 +5,11 @@
 #include "ICollaborationModule.h"
 #include "IToolRunModule.h"
 #include "TicketSource.h"
+#include <QCryptographicHash>
 #include <QUuid>
 
-// A successful ticket_build proves which files were in its isolated source view.
-// It does not prove that the compiler consumed every file, or that tests passed.
+// An input manifest proves which files were in the isolated source view. It
+// does not imply the compiler consumed each file. Only mode=test runs tests.
 namespace TicketBuildEvidence {
 inline QString path(const QString& ticket, int revision) {
     return QDir(ticket).filePath(QStringLiteral("build-inputs-%1.json").arg(revision));
@@ -45,16 +46,46 @@ inline bool record(const ProjectToolCall& call, const QJsonObject& receipt, cons
         return TicketSource::fail(error, QStringLiteral("工单构建清单路径无效。"));
     return AgentApp::StateFile::Save(target, {{"workspaceId",binding["workspaceId"]}, {"root",call.cwd},
         {"revision",call.ticketRevision}, {"callId",call.callId},
+        {"reused",receipt["reused"]}, {"originalCallId",receipt["original_call_id"]}, {"evidenceKind",receipt["evidence_kind"]},
         {"candidate",receipt["candidate_version"]}, {"files",files}}, error);
 }
 
+// Only a required proof pays for a full scan, on the archive worker. Stream
+// files in place, including dependencies outside this ticket's writable scope.
+inline bool verifyInputs(const QString& root, bool live, const QJsonObject& inputs, QString& error) {
+    if (inputs.isEmpty() || QFileInfo(root).canonicalFilePath() != root || ProjectFileAccess::isLink(QFileInfo(root)))
+        return TicketSource::fail(error, QStringLiteral("构建源码根目录或输入清单无效。"));
+    qsizetype matched = 0;
+    const auto check = [&](const QString& path, bool directory) {
+        if (directory) return true;
+        const auto expected = inputs.value(path).toString();
+        if (!digest(expected))
+            return TicketSource::fail(error, QStringLiteral("源码文件未包含在验证清单中，请重新验证：") + path);
+        const auto source = ProjectFileAccess::resolve(root,path);
+        QFile input(source);
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (source.isEmpty() || !QFileInfo(source).isFile() || !input.open(QIODevice::ReadOnly)
+            || !ProjectFileAccess::openedWithin(root,input) || !hash.addData(&input) || input.error() != QFile::NoError)
+            return TicketSource::fail(error, QStringLiteral("无法核对构建输入：") + path);
+        if (hash.result().toHex() != expected.toLatin1())
+            return TicketSource::fail(error, QStringLiteral("验证后源码已变化，请重新验证：") + path);
+        ++matched;
+        return true;
+    };
+    // Older private workspaces are already filtered and may be in a Git-ignored store.
+    if (!(live ? TicketSource::visitSource(root,check,error) : TicketSource::visitTree(root,{},check,error))) return false;
+    return matched == inputs.size() || TicketSource::fail(error, QStringLiteral("验证后源码文件已删除或被排除，请重新验证。"));
+}
+
 inline bool validate(const QString& ticket, const QString& root, const CollaborationRequest& request,
-                     const QList<ChangeSetFile>& files, QString& error) {
+                     const QList<ChangeSetFile>& files, QString& error, const QString& requiredCallId = {},
+                     const QString& requiredCandidate = {}) {
     // Reports and other deliveries without a successful build have no build claim.
+    const bool required = !requiredCallId.isEmpty() || !requiredCandidate.isEmpty();
     const QFileInfo proof(path(ticket, request.revision));
     if (ProjectFileAccess::isLink(proof))
         return TicketSource::fail(error, QStringLiteral("工单构建清单路径无效。"));
-    if (!proof.exists()) return true;
+    if (!proof.exists()) return !required || TicketSource::fail(error, QStringLiteral("缺少本次验证清单，请重新验证。"));
     QJsonObject binding, evidence;
     if (!identity(ticket, root, request.responderId, request.number, binding, error)
         || !AgentApp::StateFile::Load(proof.filePath(), evidence, error)) return false;
@@ -62,6 +93,12 @@ inline bool validate(const QString& ticket, const QString& root, const Collabora
         || evidence["revision"].toInt() != request.revision || evidence["callId"].toString().isEmpty()
         || !digest(evidence["candidate"].toString()) || !evidence["files"].isObject())
         return TicketSource::fail(error, QStringLiteral("构建输入清单与当前工单不符，请重新构建。"));
+    if (required && (requiredCallId.isEmpty() || evidence["callId"] != requiredCallId
+        || evidence["reused"] != false || evidence["evidenceKind"] != "executed" || evidence["originalCallId"] != requiredCallId
+        || (!requiredCandidate.isEmpty() && evidence["candidate"] != requiredCandidate)))
+        return TicketSource::fail(error, QStringLiteral("缺少与当前候选版本一致的实际执行回执，请重新验证。"));
+    if (required && files.isEmpty())
+        return TicketSource::fail(error, QStringLiteral("请附上本次验证覆盖的文件。"));
     const auto inputs = evidence["files"].toObject();
     for (const auto& file : files) {
         if (!inputs.contains(file.path))
@@ -69,6 +106,6 @@ inline bool validate(const QString& ticket, const QString& root, const Collabora
         if (!digest(file.sha256) || inputs[file.path] != file.sha256)
             return TicketSource::fail(error, QStringLiteral("此附件与上次成功构建的文件版本不一致，请重新构建：") + file.path);
     }
-    return true;
+    return !required || verifyInputs(root,binding.contains("projectRoot"),inputs,error);
 }
 } // namespace TicketBuildEvidence

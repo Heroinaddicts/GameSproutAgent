@@ -240,6 +240,36 @@ def restrict_kernel():
         sc.seccomp_release(ctx)
 
 
+def run_tests(command, env):
+    """Run as the unprivileged guest. A zero exit with no passing test is inconclusive."""
+    go = command[0] == "go"
+    passed = False
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE) as process:
+        for line in process.stdout:
+            if go:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    sys.stdout.buffer.write(line)
+                    continue
+                if event.get("Action") == "pass" and event.get("Test"):
+                    passed = True
+                if "Output" in event:
+                    sys.stdout.buffer.write(event["Output"].encode())
+            else:
+                sys.stdout.buffer.write(line)
+                # CTest also exits zero if every registered test was skipped or disabled.
+                if re.match(rb"\s*\d+/\d+\s+Test\s+#\d+: .*\sPassed\s+[\d.]+ sec\s*$", line):
+                    passed = True
+        code = process.wait()
+    if code:
+        return code if code >= 0 else 128 - code
+    if not passed:
+        print("No passing test cases (empty or skipped suite).", file=sys.stderr)
+        return 1
+    return 0
+
+
 def inner(config):
     data = json.loads(config.read_bytes())
     jail = Path(data["jail"])
@@ -292,6 +322,12 @@ def inner(config):
     env = dict(PATH=SAFE_PATH, HOME="/tmp", TMPDIR="/tmp", LANG="C.UTF-8", SHELL="/bin/sh",
                GOCACHE="/tmp/go-cache", GOPATH="/tmp/go", GOTOOLCHAIN="local",
                GOPROXY="file:///public-go-proxy", GOSUMDB="off", GOTELEMETRY="off", GOMAXPROCS="4")
+    if data["test"]:
+        if data["prepare"]:
+            status = subprocess.run(data["prepare"], env=env).returncode
+            if status:
+                sys.exit(status if status >= 0 else 128 - status)
+        sys.exit(run_tests(data["command"], env))
     os.execvpe(data["command"][0], data["command"], env)
 
 
@@ -344,11 +380,17 @@ def emit_build(receipt):
 def run(args):
     require(os.geteuid() == 0, "a trusted Linux namespace launcher with mount privileges is required")
     build = args.build_system
-    require(args.build_mode is None or build == "go", "build mode applies only to the Go build system")
+    require(args.build_mode is None or build == "go" or (build == "cmake" and args.build_mode == "test"),
+            "unsupported mode for this build system")
+    require(not args.build_fresh or build, "fresh requires a build")
     mode = args.build_mode or "default"
     require(1 <= args.timeout <= 600 and (not args.command if build else args.command[:1] == ["--"] and len(args.command) > 1),
             "expected a bounded timeout and -- followed by a program")
     workspace, scopes, work_key = ticket(args)
+    if mode == "test":
+        # Missing infrastructure is not a failed test or a reproduced project defect.
+        for tool in (("go",) if build == "go" else ("cmake", "ctest")):
+            require(shutil.which(tool, path=SAFE_PATH), "test tool unavailable in the isolated environment: " + tool)
     private_dir(PRIVATE)
     state = PRIVATE / work_key
     private_dir(state)
@@ -367,15 +409,16 @@ def run(args):
         live = getattr(args, "live_view", False)
         public_modules(workspace, modules, workspace.parents[5] if live else None)
         witness = state / "last-success.json"
+        prepare = None
         if build:
             # Only the supervisor can write the companion receipt beside Qt's temporary script.
             # Build output and project-controlled stdout are deliberately kept separate from it.
             inputs = {}
             version = candidate_version(workspace, input_files=inputs)
-            key = build_key(args, work_key, workspace, modules, version)
+            key = None if mode == "test" else build_key(args, work_key, workspace, modules, version)
             evidence = dict(kind="build", system=build, mode=mode, cwd=args.cwd, candidate_version=version,
                             input_files=inputs)
-            if key and witness.is_file():
+            if key and not args.build_fresh and witness.is_file():
                 try:
                     previous = json.loads(witness.read_bytes())
                 except (OSError, ValueError):
@@ -388,13 +431,18 @@ def run(args):
             output = Path(tempfile.mkdtemp(prefix="build-", dir=local_tmp))
             os.chown(output, UID, UID)
             artifacts = "/tmp/" + output.name
-            if build == "go":
+            if build == "go" and mode == "test":
+                command = ["go", "test", "-mod=readonly", "-count=1", "-json", "."]
+            elif build == "go":
                 flags = ["-buildmode=plugin"] if mode == "plugin" else []
                 filename = "plugin.so" if mode == "plugin" else "output"
                 command = ["go", "build", "-mod=readonly", *flags, "-o", artifacts + "/" + filename, "."]
             else:
                 command = ["/bin/sh", "-ec", 'cmake -S . -B "$1" -DCMAKE_BUILD_TYPE=Debug && cmake --build "$1" --config Debug',
                            "cmake-build", artifacts]
+                if mode == "test":
+                    prepare = command
+                    command = ["ctest", "--test-dir", artifacts, "-C", "Debug", "--no-tests=error", "--output-on-failure"]
         else:
             command = args.command[1:]
             for i, s in enumerate(() if live else scopes):
@@ -409,7 +457,7 @@ def run(args):
         descriptor = stage / "config.json"
         descriptor.write_text(json.dumps(dict(jail=str(jail), workspace=str(workspace), modules=str(modules),
                                               mirrors={str(s):str(p) for s,p in mirrors.items()}, temp=str(local_tmp),
-                                              cwd=str(relative(args.cwd)), command=command)))
+                                              cwd=str(relative(args.cwd)), command=command, test=mode == "test", prepare=prepare)))
         require(not args.watch_stdin or not watch.poll(0), "execution owner disconnected")
         runner = ["/usr/bin/unshare", "--mount", "--propagation", "private", "--net", "--uts", "--ipc",
                   "--pid", "--fork", "--kill-child=KILL", "/usr/bin/python3", "-I", str(Path(__file__).resolve()),
@@ -473,7 +521,8 @@ if __name__ == "__main__":
             parser.add_argument("--command-receipt", action="store_true")
             parser.add_argument("--timeout", type=int, default=120)
             parser.add_argument("--build-system", choices=("go", "cmake"))
-            parser.add_argument("--build-mode", choices=("default", "plugin"))
+            parser.add_argument("--build-mode", choices=("default", "plugin", "test"))
+            parser.add_argument("--build-fresh", action="store_true")
             parser.add_argument("--build-revision", type=int)
             parser.add_argument("--build-call")
             parser.add_argument("--build-owner")

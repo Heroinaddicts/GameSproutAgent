@@ -2,6 +2,7 @@
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
 #include "IsolatedCommand.h"
+#include "ReaInspect.h"
 #include "TicketBuildTool.h"
 #include "TicketFileTools.h"
 #include "../Shared/TicketPaths.h"
@@ -108,6 +109,7 @@ bool ToolRunModule::Launch(AgentApp::AgentModuleApi*) {
 
 QJsonArray ToolRunModule::Definitions() const {
     auto defs = ProjectReadTools::Definitions(true);
+    defs.append(ReaInspect::Definition());
     defs.append(IsolatedCommand::Definition());
     defs.append(TicketBuildTool::Definition());
     for (const auto& def : TicketFileTools::Definitions()) defs.append(def);
@@ -232,8 +234,52 @@ QList<ProjectToolRecord> ToolRunModule::Records(const QString& sessionId) const 
     return sessionId.isEmpty() ? QList<ProjectToolRecord>{} : History(sessionId);
 }
 
+QString ToolRunModule::PreviewRoot(const QString& projectId) const {
+    if (!projects_ || projectId.isEmpty() || projects_->ActiveProjectId()!=projectId) return {};
+    for (const auto& project : projects_->Projects())
+        if (project.id==projectId) return project.path;
+    return {};
+}
+
+void ToolRunModule::InspectLocal(const QString& projectId,const QJsonObject& args,
+                                 std::shared_ptr<std::atomic_bool> cancelled,Completion done) {
+    if (!done) return;
+    const auto root = PreviewRoot(projectId);
+    if (root.isEmpty()) {
+        done(false,ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("请在当前已打开的项目内选择文件。")).text);
+        return;
+    }
+    if (cancelled && cancelled->load()) { done(false,ReaInspect::stopped().text); return; }
+    if (previews_.size()>=2) {
+        done(false,ReaInspect::failure("REA_BUSY",QStringLiteral("已有分析正在进行，请稍后重试。")).text);
+        return;
+    }
+    // A switch away and back between two Update ticks must also retire a preview.
+    if (!previewWatch_) previewWatch_ = projects_->Subscribe([this] {
+        for (const auto& preview : previews_)
+            if (PreviewRoot(preview->projectId)!=preview->root) preview->invalidated.store(true);
+    });
+    // Manual previews have no session or ticket, and must never enter Schedule/Save.
+    auto preview = std::make_shared<Preview>();
+    preview->projectId = projectId;
+    preview->root = root;
+    preview->cancelled = cancelled ? std::move(cancelled) : std::make_shared<std::atomic_bool>(false);
+    preview->done = std::move(done);
+    preview->result = QtConcurrent::run(&pool_,[preview,args] {
+        return ReaInspect::Execute(preview->root,args,[&] {
+            return preview->cancelled->load() || preview->invalidated.load();
+        });
+    });
+    previews_.append(preview);
+}
+
 void ToolRunModule::Execute(const ProjectToolCall& call, Completion completion) {
     Schedule(call, std::move(completion), [call](const std::atomic_bool& flag) {
+        if (call.name=="rea_inspect") {
+            if (call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty())
+                return ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("工单分析必须通过已绑定的工单工作区执行。"));
+            return ReaInspect::Execute(call,flag);
+        }
         auto args = call.arguments;
         args.remove("root");
         return ProjectReadTools::Execute(call.cwd, call.name, args, flag);
@@ -256,7 +302,7 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& call, const QStringLi
     }
     const auto receiptDirectory = Directory(call.sessionId);
     Schedule(call, std::move(completion), [call,writable,ticket,readReceipts,receiptDirectory](const std::atomic_bool& flag) {
-        if (IIsolatedCommand::IsFileTool(call.name))
+        if (call.name=="rea_inspect" || IIsolatedCommand::IsFileTool(call.name))
             return TicketFileTools::Execute(call, writable, ticket, flag, readReceipts, receiptDirectory);
         return IsolatedCommand::Execute(call, writable, ticket, flag);
     });
@@ -265,6 +311,10 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& call, const QStringLi
 void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
                             std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation) {
     if (!completion) return;
+    if (call.name=="rea_inspect" && ReaInspect::rpcStopped(call)) {
+        completion(false,ReaInspect::stopped().text);
+        return;
+    }
     if (call.sessionId.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty() ||
         call.callId.isEmpty() || call.cwd.isEmpty()) {
         completion(false, QStringLiteral("项目工具请求缺少会话或工作区"));
@@ -277,6 +327,7 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         // session, thread, turn, call ID, command and private directory in that case.
         const bool legacyCommand = !r.call.ticketNumber && call.ticketNumber > 0 && r.call.name == "run_isolated_command";
         if (r.call.name != call.name || r.call.arguments != call.arguments || r.call.cwd != call.cwd ||
+            (call.name=="rea_inspect" && r.call.ticketDirectory!=call.ticketDirectory) ||
             (!legacyCommand && (r.call.ticketNumber != call.ticketNumber || r.call.ticketRevision != call.ticketRevision))) {
             completion(false, QStringLiteral("重复调用的参数与原记录不符"));
             return;
@@ -345,9 +396,10 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     bool success = false;
     // File tools check cancellation immediately before publishing. A later stop
     // (including Release before the next Update) cannot turn a saved edit into a draft.
-    if (job->cancelled->load() && !(edit && result.success)) {
+    const bool inspection = call.name=="rea_inspect";
+    if ((job->cancelled->load() || (inspection && ReaInspect::rpcStopped(call))) && !(edit && result.success)) {
         r.status = "cancelled";
-        output = QStringLiteral("已停止本次项目工具调用");
+        output = inspection ? ReaInspect::stopped().text : QStringLiteral("已停止本次项目工具调用");
     } else {
         success = result.success;
         output = result.text;
@@ -383,6 +435,14 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
 }
 
 void ToolRunModule::Update(AgentApp::AgentModuleApi*) {
+    const auto previews = previews_;
+    for (const auto& preview : previews) {
+        if (!preview->result.isFinished() || !previews_.removeOne(preview)) continue;
+        const bool current = !preview->invalidated.load() && PreviewRoot(preview->projectId)==preview->root;
+        const auto result = !current ? ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("当前项目已变化，已停止分析。"))
+                          : preview->cancelled->load() ? ReaInspect::stopped() : preview->result.result();
+        preview->done(result.success,result.text);
+    }
     const auto snapshot = jobs_;
     for (const auto& job : snapshot) {
         if (job->result.isFinished()) Finish(job, false);
@@ -405,9 +465,13 @@ void ToolRunModule::Notify(const QString& id) {
 
 void ToolRunModule::Release(AgentApp::AgentModuleApi*) {
     listeners_.clear();
+    if (projects_ && previewWatch_) projects_->Unsubscribe(previewWatch_);
+    previewWatch_ = 0;
+    for (const auto& preview : previews_) preview->invalidated.store(true);
     const auto pending = jobs_;
     for (const auto& job : pending) job->cancelled->store(true);
     pool_.waitForDone();
+    previews_.clear();
     reader_.waitForDone();
     qDeleteAll(loading_);
     loading_.clear();

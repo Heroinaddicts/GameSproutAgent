@@ -3,6 +3,9 @@
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
+#include "ProjectToolPresentation.h"
+#include "ToolReceiptPresentation.h"
+#include "../Views/CollaborationUI/WorkflowDetails.h"
 
 #include <QAction>
 #include <QApplication>
@@ -12,6 +15,7 @@
 #include <QDialog>
 #include <QDockWidget>
 #include <QFile>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -107,11 +111,14 @@ class CollaborationViewTest final : public IAgentView {
         for(auto* action:menu->actions()) if(action->text()==open->text()) action->trigger();
         check(widget<QComboBox>("collaborationRequests")->isVisibleTo(window_), "Session menu did not open collaboration");
         click("newCollaboration");
+        auto* hint = widget<QLabel>("workflowHint");
+        check(hint->isVisibleTo(window_) && hint->text().contains(QStringLiteral("按任务自动匹配"))
+              && !window_->findChild<QComboBox*>("requestWorkflow"), "Workflow should be selected automatically");
         auto* target = widget<QComboBox>("requestRecipient");
         check(target->count() == 2 && target->findData("rt") >= 0 && target->findData("other-ed") < 0, "Incorrect project peers");
         target->setCurrentIndex(target->findData("rt"));
-        widget<QLineEdit>("requestTitle")->setText(QStringLiteral("增加资源查询接口"));
-        widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("Editor 能按资源名取得稳定的句柄。"));
+        widget<QLineEdit>("requestTitle")->setText(QStringLiteral("共享现有资源句柄声明"));
+        widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("附上资源句柄声明示例供 Editor 参考。"));
         click("submitRequest");
         check(request().status == "open" && !request().history.front().received, "Creating request silently acknowledged target");
         auto* tree = widget<QTreeWidget>("sessionTree");
@@ -199,6 +206,100 @@ class CollaborationViewTest final : public IAgentView {
               && widget<QPushButton>("showOrderHistory")->isHidden() && !widget<QDialog>("dispatchRecordCard")->isVisible()
               && widget<QTreeWidget>("sessionTree")->isColumnHidden(2),
               "Another project can see old request or snapshot");
+        check(projects_->SelectProject("game", error), error);
+        workflow();
+    }
+    void workflow() {
+        click("newCollaboration");
+        auto* target = widget<QComboBox>("requestRecipient");
+        target->setCurrentIndex(target->findData("rt"));
+        widget<QLineEdit>("requestTitle")->setText(QStringLiteral("排查构建失败"));
+        widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("重现失败并复测。"));
+        click("submitRequest");
+        const auto orders = collaboration_->Requests("game", "ed");
+        const auto number = widget<QComboBox>("collaborationRequests")->currentData().toLongLong();
+        check(orders.size() == 2 && number == orders.last().number && orders.last().workflow["mode"] == "debug",
+              "Build failure request did not automatically start debugging");
+        auto* details = widget<QPlainTextEdit>("collaborationDetails");
+        check(details->isReadOnly() && details->toPlainText().contains(QStringLiteral("系统化调试"))
+              && details->toPlainText().contains(QStringLiteral("复现"))
+              && widget<QPushButton>("workflowAction")->isHidden(), "Incorrect initial workflow status");
+        click("showOrderHistory");
+        widget<QTabWidget>("recordTabs")->setCurrentIndex(0);
+        const auto overview = widget<QTextBrowser>("recordOverview")->toPlainText();
+        check(overview.contains(QStringLiteral("系统化调试")) && overview.contains(QStringLiteral("复现"))
+              && !overview.contains("reproduce") && widget<QPushButton>("recordWorkflowAction")->isHidden(),
+              "Record card disagrees with the request");
+        auto* journal = dynamic_cast<IWorkflowJournal*>(collaboration_);
+        check(journal, "Missing workflow journal");
+        CollaborationRequest result;
+        QString error;
+        check(collaboration_->Apply("game", "rt", number, 1, "accept", {}, {}, "accept-debug", result, error), error);
+        // Feed the fixture's host-side failures without launching a compiler or model.
+        for (int trial = 0; trial <= 3; ++trial) {
+            const auto call = QStringLiteral("debug-test-%1").arg(trial);
+            if (trial) {
+                check(collaboration_->AdvanceWorkflow("game", "rt", number, 2, "compare",
+                    {{"reference","control"}, {"difference","version"}}, result, error), error);
+                check(collaboration_->AdvanceWorkflow("game", "rt", number, 2, "hypothesize",
+                    {{"cause","input"}, {"experiment","rebuild"}}, result, error), error);
+                check(journal->ObserveWorkflow("game", "rt", number, 2, "ticket_apply_patch", call + "-edit", true,
+                    {{"status","changed"}}, error), error);
+            }
+            const QJsonObject failure{{"kind","build"}, {"mode","test"}, {"system","cmake"}, {"cwd","."},
+                {"candidate_version",QString(64, QChar('a' + trial))}, {"ok",false}, {"exit_code",2},
+                {"evidence_kind","executed"}, {"original_call_id",call}, {"reused",false}};
+            check(journal->ObserveWorkflow("game", "rt", number, 2, "ticket_build", call, false, failure, error), error);
+        }
+        const auto paused = widget<QTextBrowser>("recordOverview")->toPlainText();
+        check(paused.contains(QStringLiteral("等待发起方复核")) && paused.contains("debug-test-3") && paused.contains("debug-test-1") &&
+              paused.contains(QStringLiteral("测试失败")) && !paused.contains("candidate_version"),
+              "Missing failure evidence or requester escalation");
+        click("recordWorkflowAction");
+        auto* decision = window_->findChild<QInputDialog*>();
+        check(decision && decision->isVisible(), "Missing requester decision");
+        decision->setTextValue(QStringLiteral("重新核对边界输入"));
+        decision->accept();
+        const auto resumed = widget<QTextBrowser>("recordOverview")->toPlainText();
+        check(resumed.contains(QStringLiteral("对比正常案例")) && resumed.contains(QStringLiteral("重新核对边界输入"))
+              && widget<QPushButton>("recordWorkflowAction")->isHidden() && widget<QPushButton>("workflowAction")->isHidden(),
+              "Resuming debug did not refresh both viewers");
+        widget<QDialog>("dispatchRecordCard")->reject();
+        check(ProjectToolPresentation::action("ticket_build", {{"mode","test"}, {"system","cmake"}}).contains("CTest"),
+              "Test run was described as build only");
+        AgentTraceEvent start, receipt;
+        start.text = "ticket_workflow";
+        start.toolTarget = {{"action","verify"}};
+        receipt.text = R"({"stage":"ready","mode":"spec","build":{"callId":"ui-call"}})";
+        const auto rendered = ToolReceiptPresentation::render(start, receipt);
+        check(rendered.contains(QStringLiteral("规格驱动")) && rendered.contains("ui-call") && !rendered.contains("callId"),
+              "Technical workflow JSON leaked into the receipt");
+        signedSpec();
+    }
+    void signedSpec() {
+        // Independent presentation fixture for the signed revision and its immutable archived entry.
+        CollaborationRequest order;
+        order.requesterId = "ed";
+        order.responderId = "rt";
+        order.status = "signed";
+        order.deliveryVersion = 2;
+        order.history.append(CollaborationEvent{6, 2, "sign", "ed", QStringLiteral("已核对边界用例")});
+        const QJsonObject proof{{"callId","test-2"}, {"mode","test"}, {"system","cmake"}, {"cwd","."},
+                                 {"candidate_version",QString(64, 'b')}, {"evidence",QStringLiteral("边界用例通过")}};
+        const QJsonObject item{{"id","A1"}, {"requirement","boundary"}, {"task","cover boundary"},
+                                {"result","covered"}, {"check","test"}, {"verification",proof}};
+        order.workflow = {{"mode","spec"}, {"stage","ready"}, {"version",3}, {"items",QJsonArray{item}}, {"build",proof}};
+        check(WorkflowPresentation::requesterAction(order, "ed") == "sync" &&
+              WorkflowPresentation::requesterAction(order, "rt").isEmpty(), "Wrong specification publisher");
+        order.workflow["synced"] = true;
+        check(WorkflowPresentation::requesterAction(order, "ed") == "archive", "Synced spec cannot be archived");
+        order.workflow["archived"] = true;
+        order.publishedSpecs.append(QJsonObject{{"version",3}, {"deliveryVersion",2}, {"archivedMs",1000}});
+        QString text;
+        for (const auto& entry : WorkflowPresentation::details(order)) text += entry.title + entry.body;
+        check(WorkflowPresentation::requesterAction(order, "ed").isEmpty() && text.contains(QStringLiteral("已核对边界用例"))
+              && text.contains(QStringLiteral("规格 V3 · 交付 R2 · 已同步并归档")) && text.contains(QStringLiteral("边界用例通过"))
+              && text.contains("test-2") && !text.contains(QStringLiteral("可交付")), "Missing or stale specification evidence");
     }
     bool Initialize(AgentViewApi* api) override {
         return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, sessions_, SessionModule)

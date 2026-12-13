@@ -491,6 +491,7 @@ void ConversationTranscript::WriteResults(QTextCursor& c,qsizetype index) {
         link(c,QStringLiteral("工单 #%1").arg(d.number),QStringLiteral("order:%1/%2").arg(index).arg(d.number));
         c.insertText(QStringLiteral("  %1").arg(d.title),green);
         c.insertText(QStringLiteral("    ")+CollaborationPresentation::state(d.status),muted);
+        if (!d.workflow.isEmpty()) c.insertText(QStringLiteral(" · ")+d.workflow,muted);
         if (!d.version) continue;
         if (d.status=="returned" || d.status=="withdrawn") {
             c.insertBlock(body,muted);

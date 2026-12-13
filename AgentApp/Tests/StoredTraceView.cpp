@@ -8,8 +8,13 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDialog>
 #include <QDockWidget>
+#include <QElapsedTimer>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMainWindow>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSlider>
@@ -18,6 +23,7 @@
 #include <QTextDocumentFragment>
 #include <QTextLayout>
 #include <QTextTable>
+#include <QTreeView>
 #include <cstdio>
 
 namespace {
@@ -59,6 +65,35 @@ void checkWritePresentation() {
         const auto failure = ToolReceiptPresentation::render(start,result);
         check(failure.contains("Conflict") && !failure.contains("PRIVATE_"), "Write failure exposed request parameters");
     }
+}
+
+void checkReaPresentation() {
+    ProjectToolCall call;
+    call.name = "rea_inspect";
+    call.arguments = {{"path","Service/sample.bin"},{"view","strings"},{"limit",2}};
+    const auto label = ProjectToolPresentation::action(call);
+    AgentTraceEvent start, result;
+    start.text = "mcp__gamesprout_project__rea_inspect";
+    start.toolTarget = AgentToolTarget(call.arguments);
+    check(label.contains("REA") && label.contains("Service/sample.bin") && label.contains(QStringLiteral("字符串"))
+          && start.toolTarget["view"] == "strings" && TracePresentation::toolAction(start) == label,
+          "REA inspection lost its title or target during replay");
+    const auto item = QStringLiteral("<b>marker</b> & sample");
+    const QJsonObject body{{"ok",true},{"path","Service/sample.bin"},{"view","strings"},{"engine","REA"},
+                           {"summary","sample summary"},{"items",QJsonArray{item,"other marker"}},{"truncated",true},
+                           {"args","PRIVATE_ARGS"},{"stderr","PRIVATE_DIAGNOSTIC"}};
+    result.outcome = "ok";
+    result.text = start.text + QStringLiteral(" ✓\n") + QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact));
+    for (const bool compact : {false,true}) {
+        const auto html = ToolReceiptPresentation::render(start,result,compact);
+        const auto text = QTextDocumentFragment::fromHtml(html).toPlainText();
+        check(text.contains("sample summary") && text.contains(item) && !html.contains("PRIVATE_"),
+              "REA receipt lost its summary, interpreted markup or exposed unlisted fields");
+    }
+    result.outcome = "error";
+    result.text = QStringLiteral(R"({"ok":false,"message":"Fixture failed","args":"PRIVATE_ARGS","stderr":"PRIVATE_DIAGNOSTIC"})");
+    const auto error = ToolReceiptPresentation::render(start,result);
+    check(error.contains("Fixture failed") && !error.contains("PRIVATE_"),"REA error exposed raw parameters or diagnostics");
 }
 
 void checkErrorPresentation() {
@@ -109,10 +144,110 @@ class StoredTraceView final : public AgentApp::IAgentView {
     IWorkspaceTree* nav_=nullptr;
     IAgentHistory* history_=nullptr;
     bool done_=false;
+    QElapsedTimer previewClock_;
+    int previewStep_=0;
+    QList<AgentTraceEvent> originalEvents_;
     template<class T> T* widget(const char* name) {
         auto* w=window_->findChild<T*>(name);
         check(w,name);
         return w;
+    }
+    void preview(const AgentTraceRef& ref, const QString& mode) {
+        const auto draft = QStringLiteral("保留我的原始草稿\n第二行");
+        const auto path = QStringLiteral("sample data.bin");
+        const auto filter = QStringLiteral("fIXture tWO");
+        auto* input = widget<QPlainTextEdit>("messageInput");
+        auto* open = widget<QPushButton>("reaAnalysisButton");
+        if (!previewStep_) {
+            checkReaPresentation();
+            originalEvents_ = history_->Timeline(ref);
+            check(!originalEvents_.isEmpty() && nav_->OpenSession(qEnvironmentVariable("REPLAY_PROJECT"),ref.sessionId),
+                  "Missing preview fixture or session");
+            previewClock_.start();
+            ++previewStep_;
+            return;
+        }
+        check(previewClock_.elapsed() < 30000,"Timed out waiting for offline REA preview");
+        if (previewStep_ == 1) {
+            if (!open->isEnabled() || !open->isVisibleTo(window_)) return;
+            input->setPlainText(draft);
+            open->click();
+            check(widget<QDialog>("reaAnalysisDialog")->isVisible(),"REA picker did not open");
+            check(widget<QTreeView>("reaFileTree")->editTriggers()==QAbstractItemView::NoEditTriggers,
+                  "REA file picker permits editing");
+            widget<QLineEdit>("reaFilePath")->setText("../outside.bin");
+            widget<QPushButton>("reaPreviewButton")->click();
+            auto* error = widget<QLabel>("reaError");
+            check(error->isVisible() && !error->text().isEmpty(),"Preview accepted an out-of-project file");
+            widget<QPushButton>("reaInsertButton")->click();
+            check(error->isVisible() && !error->text().isEmpty(),"Picker accepted an out-of-project file");
+            widget<QPushButton>("reaCancelButton")->click();
+            check(input->toPlainText() == draft,"Cancelling inspection changed the draft");
+        } else if (previewStep_ == 2) {
+            // WA_DeleteOnClose defers deletion of the cancelled picker until the next event loop.
+            if (window_->findChild<QDialog*>("reaAnalysisDialog")) return;
+            open->click();
+            auto* views = widget<QComboBox>("reaView");
+            check(views->count()==4 && views->currentData()=="overview","Missing REA views or wrong default");
+            for (const auto key : {"overview","strings","imports","exports"})
+                check(views->findData(QString::fromLatin1(key))>=0,"REA view missing");
+            widget<QLineEdit>("reaFilePath")->setText(path);
+            views->setCurrentIndex(views->findData("exports"));
+            auto* run = widget<QPushButton>("reaPreviewButton");
+            check(run->isEnabled(),"Local preview unavailable");
+            run->click();
+        } else if (previewStep_ == 3) {
+            if (!widget<QPushButton>("reaPreviewButton")->isEnabled()) return;
+            auto* result = widget<QTextBrowser>("reaPreviewResult");
+            check(result->isReadOnly() && !result->openLinks() && !result->openExternalLinks(),
+                  "Preview permits editing or link navigation");
+            const auto output = result->toPlainText();
+            if (mode == "Runtime") {
+                check(output.contains("rea-agents 7.1.0") && output.contains("ExampleExport")
+                      && !output.contains("ExampleImport"),"Local REA preview did not return the selected exports");
+                const auto home = qEnvironmentVariable("REPLAY_EVIDENCE");
+                check(!home.isEmpty() && widget<QDialog>("reaAnalysisDialog")->grab().save(home+"/rea-preview.png"),
+                      "REA preview capture failed");
+            } else {
+                check(output.contains(QStringLiteral("分析失败")) && output.contains("REA") && !output.contains("ExampleExport"),
+                      "Missing REA runtime was not reported as an error");
+            }
+            check(input->toPlainText()==draft && widget<QDialog>("reaAnalysisDialog")->isVisible(),
+                  "Preview altered the draft or closed the picker");
+            auto* views = widget<QComboBox>("reaView");
+            views->setCurrentIndex(views->findData("strings"));
+            check(result->toPlainText().isEmpty(),"Changing REA view retained stale results");
+            auto* query = widget<QLineEdit>("reaQuery");
+            check(query->maxLength()==128 && query->isEnabled(),"Incorrect local REA filter limit");
+            query->setText(filter);
+            if (mode == "Runtime") widget<QPushButton>("reaPreviewButton")->click();
+        } else if (previewStep_ == 4) {
+            if (!widget<QPushButton>("reaPreviewButton")->isEnabled()) return;
+            if (mode == "Runtime") {
+                const auto text = widget<QTextBrowser>("reaPreviewResult")->toPlainText();
+                check(text.contains("ReaFixture two") && !text.contains("ReaFixture one") && !text.contains("ExampleExport"),
+                      "Local REA filtering ignored the query or retained another view");
+            }
+            check(input->toPlainText()==draft,"Local filtering changed the draft");
+            widget<QPushButton>("reaInsertButton")->click();
+            const auto updated = input->toPlainText();
+            check(updated.startsWith(draft) && updated.contains(path) && updated.contains("REA",Qt::CaseInsensitive)
+                  && (updated.contains(QStringLiteral("字符串")) || updated.contains("strings"))
+                  && !updated.contains(filter,Qt::CaseInsensitive) && !updated.contains("ReaFixture"),
+                  "Inserted request lost the draft or target, or copied local-only filter data");
+            nav_->SelectRound(ref);
+        } else {
+            check(!open->isEnabled() && !open->isVisibleTo(window_),"Read-only Agent page exposes REA");
+            open->click();
+            for (auto* dialog : window_->findChildren<QDialog*>("reaAnalysisDialog"))
+                check(!dialog->isVisible(),"Read-only Agent page opened an inspection");
+            check(history_->Timeline(ref)==originalEvents_,"Manual preview altered Agent history");
+            std::puts("Verified local REA preview, retained draft, read-only Agent and unchanged timeline");
+            done_=true;
+            window_->close();
+            return;
+        }
+        ++previewStep_;
     }
     bool Initialize(AgentApp::AgentViewApi* api) override {
         nav_=api->GetAgentView<IWorkspaceTree>("HierarchyUI");
@@ -128,10 +263,13 @@ class StoredTraceView final : public AgentApp::IAgentView {
     }
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
+        AgentTraceRef ref{qEnvironmentVariable("REPLAY_SESSION"),qEnvironmentVariable("REPLAY_THREAD"),qEnvironmentVariable("REPLAY_TURN"),{}};
+        const auto mode = qEnvironmentVariable("AGENT_REA_PREVIEW");
+        if (!mode.isEmpty()) { preview(ref,mode); return; }
         done_=true;
         checkWritePresentation();
+        checkReaPresentation();
         checkErrorPresentation();
-        AgentTraceRef ref{qEnvironmentVariable("REPLAY_SESSION"),qEnvironmentVariable("REPLAY_THREAD"),qEnvironmentVariable("REPLAY_TURN"),{}};
         const auto pid=qEnvironmentVariable("REPLAY_PROJECT");
         const auto home=qEnvironmentVariable("REPLAY_EVIDENCE");
         const auto number=qEnvironmentVariableIntValue("REPLAY_TICKET");

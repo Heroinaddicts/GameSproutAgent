@@ -16,6 +16,7 @@ for arg in ("agent", "driver", "adapter", "scratch"):
 parser.add_argument("--source", type=Path)
 parser.add_argument("--turn")
 parser.add_argument("--payment", action="store_true")
+parser.add_argument("--rea-preview", choices=("Offline","Runtime"))
 parser.add_argument("--ticket", type=int, default=2)
 args = parser.parse_args()
 args.scratch.mkdir(parents=True, exist_ok=True)
@@ -134,11 +135,35 @@ env=dict(os.environ,AGENTAPP_DATA_DIR=str(profile),REPLAY_PROJECT=project,REPLAY
          REPLAY_PAYMENT=str(int(args.payment)),
          REPLAY_REFERENCE="" if args.source else str(args.ticket+1))
 print(run,flush=True)
-for attempt in range(2):
+if args.rea_preview:
+    from ReaInspection import configure_runtime, sample
+    configure_runtime(run, env, args.rea_preview == "Runtime")
+    if args.rea_preview == "Runtime" and os.name == "nt" and not env.get("QT_QPA_FONTDIR") and env.get("SYSTEMROOT"):
+        env["QT_QPA_FONTDIR"] = str(Path(env["SYSTEMROOT"]) / "Fonts")
+    env["AGENT_REA_PREVIEW"] = args.rea_preview
+    (workspace / "sample data.bin").write_bytes(sample())
+    (run / "outside.bin").write_bytes(b"outside the fixture project")
+for attempt in range(1 if args.rea_preview else 2):
     result=subprocess.run([str(args.agent),"--plugin-dir="+str(plugins.parent)],env=env,capture_output=True,timeout=65)
     print((result.stdout+result.stderr).decode("utf-8",errors="replace"),flush=True)
-    if result.returncode or b"Verified native replay" not in result.stdout:
+    marker = b"Verified local REA preview" if args.rea_preview else b"Verified native replay"
+    if result.returncode or marker not in result.stdout:
         raise SystemExit(1)
+    if args.rea_preview:
+        if args.rea_preview == "Runtime":
+            screenshot = run / "rea-preview.png"
+            with screenshot.open("rb") as image:
+                assert image.read(8) == b"\x89PNG\r\n\x1a\n", screenshot
+            print("REA preview:", screenshot, flush=True)
+        # The fake adapter saves every Send. Manual preview must not generate a turn or a tool receipt.
+        assert not (profile/"fixture-rollouts.json").exists()
+        assert not any((profile/"project-tool-runs").rglob("*.json"))
+        assert not any((profile/"session-work").glob("*.json"))
+        assert len(list((profile/"agent-history").glob("*.json"))) == 1
+        assert [event["action"] for event in read(profile/"collaborations"/f"{args.ticket}.json")["events"]] == [
+            event["action"] for event in order["events"]]
+        assert (workspace / "sample data.bin").read_bytes() == sample()
+        continue
     if not args.source and not args.payment:
         history = read(profile/"agent-history"/(key+".json"))
         ledger = read(profile/"collaborations"/f"{args.ticket}.json")

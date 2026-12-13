@@ -24,6 +24,7 @@ class IAgentRunModule;
 class IAgentTaskModule;
 class IConsoleUI;
 class QActionGroup;
+class ReaAnalysisDialog;
 class QTimer;
 
 class SessionUI final : public ISessionUI, public IAgentTracePage, public IWorkbenchNavigation {
@@ -55,6 +56,7 @@ private:
     quint64 collaborationSub_ = 0;
     std::function<void(bool)> boardListener_;
     void RefreshSelection();
+    void RefreshWorkflow();
     void ReloadModelProfiles();
     void ShowModelProfile(const QString& id);
     bool CanChangeModel(const AgentConversation& state) const;
@@ -87,6 +89,9 @@ private:
     void RefreshUnsentList();
     void RecoverUnsent();
     void UpdateComposerActions();
+    void OpenReaAnalysis();
+    QPushButton* reaAnalysisButton_ = nullptr;
+    ReaAnalysisDialog* reaDialog_ = nullptr;
     void Send();
     void Interrupt();
 
@@ -105,6 +110,7 @@ private:
     IApprovalModule* approvals_ = nullptr;
     IConsoleUI* console_ = nullptr;
     QLabel* conversationCrumb_ = nullptr;
+    QLabel* sessionWorkflow_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
     IAgentRunModule* runs_ = nullptr;
     quint64 runSubscription_ = 0;

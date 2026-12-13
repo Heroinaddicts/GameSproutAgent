@@ -146,12 +146,21 @@ bool SessionModule::MatchesRequest(const Dispatch& job, const CollaborationReque
     return request.responderId == job.owner && (request.status == "accepted" || request.status == "returned");
 }
 
+bool SessionModule::AwaitingWorkflowReview(const Dispatch& job) const {
+    if (job.work.kind != "execute") return false;
+    const auto ledger = dynamic_cast<IDispatchLedger*>(collaboration_);
+    if (!ledger) return false;
+    const auto order = ledger->DispatchSnapshot().value(job.work.number);
+    return MatchesRequest(job,order) && order.workflow.value("stage") == "escalated";
+}
+
 void SessionModule::ReadContinuation(qint64 number) {
     auto job = dispatches_.find(number);
     if (job != dispatches_.end() && (job->userStoppedTurn.isEmpty() || job->userStoppedTurn != job->work.turnId)) {
         const auto session = sessions_.value(job->owner);
         for (const auto& r : collaboration_->Requests(session.projectId, session.id)) {
             if (!MatchesRequest(*job, r)) continue;
+            if (r.workflow.value("stage") == "escalated") break;
             const bool review = job->work.kind == "review";
             // A failed review may only retry the exact delivered version, on explicit request.
             // Reconcile its native result before admitting a new turn, regardless of the error text.
@@ -205,7 +214,8 @@ bool SessionModule::CanContinue(const Dispatch& job) const {
     const auto owner = sessions_.value(job.owner);
     const bool review = work.kind == "review";
     // A suspended parent may itself be waiting for this review, without occupying a turn.
-    if (work.phase != "blocked" || !dispatchStorageError_.isEmpty() || HasPendingModelWork(owner, !review)) return false;
+    if (work.phase != "blocked" || !dispatchStorageError_.isEmpty() || HasPendingModelWork(owner, !review)
+        || AwaitingWorkflowReview(job)) return false;
     if (review || work.turnId.isEmpty()) {
         const auto requests = collaboration_->Requests(owner.projectId, owner.id);
         if (std::none_of(requests.cbegin(), requests.cend(), [&](const auto& r){ return MatchesRequest(job, r); })) return false;
@@ -616,6 +626,8 @@ void SessionModule::PumpDispatch(const DispatchPlan& plan) {
         job.work = {request.number, request.revision, review ? "review" : "execute", "queued", {}, request.title};
         job.readyMs = request.history.last().createdMs;
         job.deliveryVersion = request.deliveryVersion;
+        if (request.workflow.value("stage") == "escalated")
+            Block(job, QStringLiteral("三次修复验证失败，等待发起方复核方案并解锁调试。"));
         if (!error.isEmpty()) Block(job, error);
         if (existing != dispatches_.end()) changed.insert(existing->owner);
         dispatches_.insert(request.number, job);
@@ -821,6 +833,12 @@ void SessionModule::RetryTailRestore(const QString& owner) {
 void SessionModule::FinishDispatch(Dispatch& job, const QString& status, const QString& error) {
     const auto& turn = job.work.turnId;
     job.RecordTerminal(status);
+    if (AwaitingWorkflowReview(job) && turn != job.userStoppedTurn) {
+        continuations_.remove(job.work.number);
+        job.closingTurn.clear();
+        Block(job, QStringLiteral("三次修复验证失败，等待发起方复核方案并解锁调试。"));
+        return;
+    }
     const auto grant = continuations_.value(job.work.number);
     const bool explicitTurn = !turn.isEmpty() && turn == grant.turn && MatchesContinuation(job);
     const bool review = job.work.kind == "review";

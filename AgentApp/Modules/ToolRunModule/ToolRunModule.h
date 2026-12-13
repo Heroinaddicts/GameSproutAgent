@@ -3,6 +3,7 @@
 #include "Header.h"
 #include "ProjectReadTools.h"
 #include "IIsolatedCommand.h"
+#include "IReaPreview.h"
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QHash>
@@ -12,7 +13,7 @@
 
 class IProjectModule;
 
-class ToolRunModule final : public IToolRunModule, public IIsolatedCommand {
+class ToolRunModule final : public IToolRunModule, public IIsolatedCommand, public IReaPreview {
 private:
 #ifdef AGENT_TEST_TICKET_WRITES
     friend struct TicketWriteFixture;
@@ -24,6 +25,9 @@ private:
     QJsonArray Definitions() const override;
     void Execute(const ProjectToolCall& call, Completion completion) override;
     void ExecuteIsolated(const ProjectToolCall& call, const QStringList& writable, const QString& ticket, Completion completion) override;
+    void InspectLocal(const QString& projectId, const QJsonObject& args,
+                      std::shared_ptr<std::atomic_bool> cancelled, Completion done) override;
+    QString PreviewRoot(const QString& projectId) const;
     void Schedule(const ProjectToolCall& call, Completion completion,
                   std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation);
     void Cancel(const QString& sessionId, const QString& turnId) override;
@@ -39,6 +43,15 @@ private:
         QFuture<ProjectReadTools::Result> result;
         QList<Completion> callbacks;
     };
+    struct Preview {
+        QString projectId, root;
+        std::shared_ptr<std::atomic_bool> cancelled;
+        std::atomic_bool invalidated{false};
+        QFuture<ProjectReadTools::Result> result;
+        Completion done;
+    };
+    QList<std::shared_ptr<Preview>> previews_;
+    quint64 previewWatch_ = 0;
     QString Directory(const QString& sessionId) const;
     bool Save(const ProjectToolRecord& record, const QString& output, QString& error, const QJsonObject& details = {}) const;
     QList<ProjectToolRecord>& History(const QString& sessionId) const;

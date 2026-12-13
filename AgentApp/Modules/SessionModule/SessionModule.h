@@ -111,6 +111,7 @@ private:
         }
     };
     bool MatchesRequest(const Dispatch& job, const CollaborationRequest& request) const;
+    bool AwaitingWorkflowReview(const Dispatch& job) const;
     bool CanContinue(const Dispatch& job) const;
     struct Continuation {
         qint64 number = 0;

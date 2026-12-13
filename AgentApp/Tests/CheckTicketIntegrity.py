@@ -126,7 +126,7 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
         (root / "fixture-error").write_text(traceback.format_exc(), encoding="utf-8")
 
 
-def launch(agent, host, root, case, phase):
+def launch(agent, host, root, case, phase, *, replay_path=None):
     print(f"{case}/{phase}: {root}", flush=True)
     env = {**os.environ, "AGENTAPP_DATA_DIR": str(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
            "AGENTAPP_PYTHON": sys.executable, "AGENTAPP_QWEN_BASE_URL": "http://127.0.0.1:1/v1",
@@ -139,6 +139,9 @@ def launch(agent, host, root, case, phase):
     expected = [f"done-{phase}-execute"]
     if case != "write":
         expected = ["ready-replayed"] if phase == "replay" else expected + ["done-initial-review"]
+    # The protocol barrier can arrive before the history writer commits its atomic save.
+    if replay_path is not None:
+        expected.append(replay_path.relative_to(root))
     with (root / (phase + ".log")).open("wb") as log:
         app = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -146,11 +149,12 @@ def launch(agent, host, root, case, phase):
             while app.poll() is None and time.monotonic() < deadline:
                 if (root / "fixture-error").exists():
                     raise AssertionError((root / "fixture-error").read_text(encoding="utf-8"))
-                if all((root / marker).exists() for marker in expected):
+                if all((root / marker).is_file() for marker in expected):
                     break
                 time.sleep(.05)
             else:
-                raise AssertionError(f"Missing {expected}, desktop exit={app.poll()}, see {log.name}")
+                missing = [root / marker for marker in expected if not (root / marker).is_file()]
+                raise AssertionError(f"Missing {missing}, desktop exit={app.poll()}, see {log.name}")
         finally:
             if app.poll() is None:
                 app.kill()
@@ -187,7 +191,7 @@ def check(agent, host, root, case):
     sessions = read(index)
     sessions["selected"]["p"] = "worker1"
     write(index, sessions)
-    launch(agent, host, root, case, "replay")
+    launch(agent, host, root, case, "replay", replay_path=path)
     verify_signed(root)
     replayed = history(path)
     expected = []

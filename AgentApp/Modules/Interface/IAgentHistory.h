@@ -30,6 +30,9 @@ inline QJsonObject AgentToolTarget(const QJsonObject& args) {
         if (v.isString()) target.insert(key,v.toString().left(1024));
         else if (v.isDouble()) target.insert(key,v);
     }
+    const auto view=args.value("view").toString();
+    if (view=="overview" || view=="strings" || view=="imports" || view=="exports")
+        target["view"]=view;
     if (args.value("command").isString()) {
         const auto first=args["command"].toString().simplified().section(' ',0,0);
         if (!first.isEmpty() && first.size()<=80 && std::all_of(first.begin(),first.end(),[](QChar c){

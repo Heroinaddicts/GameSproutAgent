@@ -1,0 +1,172 @@
+#include "CollaborationModule.h"
+#include "AgentStateFile.h"
+#include "IProjectModule.h"
+#include "../Shared/TaskIntent.h"
+#include "../Shared/TicketBuildEvidence.h"
+#include "../Shared/WorkflowRules.h"
+#include <QRandomGenerator>
+#include <QUuid>
+
+namespace {
+QString slot(const QString& project, const QString& actor, const QString& thread) {
+    const auto name = QJsonDocument(QJsonArray{project,actor,thread}).toJson(QJsonDocument::Compact);
+    return QUuid::createUuidV5(QUuid{},name).toString(QUuid::WithoutBraces);
+}
+
+QString verifySession(const QJsonObject& work, const QString& ticket, const QString& root) {
+    const auto state = work["workflow"].toObject();
+    if (state["mode"] == "explore") return {};
+    if (state["stage"] != "ready") return WorkflowRules::summary(state)["next"].toString();
+    QString error;
+    QJsonObject edits;
+    const auto path = ProjectFileAccess::resolve(ticket,"edits.json");
+    if (path.isEmpty() || !AgentApp::StateFile::Load(path,edits,error) || edits.contains("pending"))
+        return QStringLiteral("无法确认项目文件改动，请检查写入结果。");
+    const auto committed = edits["files"].toObject();
+    QList<ChangeSetFile> files;
+    for (auto it = committed.begin(); it != committed.end(); ++it) {
+        const auto entry = it.value().toObject();
+        if (entry["base"] != entry["committed"])
+            files.append({it.key(),entry["committed"].toString()});
+    }
+    if (files.isEmpty()) return QStringLiteral("未找到本次任务的实际文件改动。");
+    const auto missing = WorkflowRules::canDeliver(state,committed.keys());
+    if (!missing.isEmpty()) return missing;
+    CollaborationRequest owner;
+    owner.number = work["number"].toInteger();
+    owner.projectId = work["project"].toString();
+    owner.responderId = work["actor"].toString();
+    owner.revision = 1;
+    const auto build = state["build"].toObject();
+    if (!TicketBuildEvidence::validate(ticket,root,owner,files,error,build["callId"].toString(),
+                                       build["candidate_version"].toString()))
+        return error.isEmpty() ? QStringLiteral("无法复核本次任务的构建输入。") : error;
+    return {};
+}
+}
+
+QJsonObject CollaborationModule::SessionProgress(const QString& actor) const {
+    return sessionWork_.value(actor).value("workflowSummary").toObject();
+}
+
+bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
+    const auto actor = work["actor"].toString();
+    const auto state = work["workflow"].toObject();
+    auto summary = WorkflowRules::summary(state);
+    summary["completed"] = work["completed"];
+    if (summary["completed"].toBool()) summary["next"] = QStringLiteral("本次任务已完成。");
+    else if (state["stage"] == "ready") summary["next"] = QStringLiteral("核对验收条件、说明验证结果和未覆盖的范围，直接答复用户。");
+    else if (state["mode"] == "explore") summary["next"] = QStringLiteral("只读调查，直接答复用户并给出依据。");
+    else if (state["stage"] == "escalated") summary["next"] = QStringLiteral("三次修复验证失败，已暂停。请补充新的排查方向后再继续。");
+    work["workflowSummary"] = summary;
+    const QDir dir(QDir(projects_->DataDirectory()).filePath("session-work"));
+    if (!dir.mkpath(".") || ProjectFileAccess::isLink(QFileInfo(dir.path()))) {
+        error = QStringLiteral("无法建立会话任务记录目录。");
+        return false;
+    }
+    if (!AgentApp::StateFile::Save(dir.filePath(work["id"].toString()+".json"),work,error)) return false;
+    sessionWork_[actor] = work;
+    Notify(work["project"].toString(),0);
+    return true;
+}
+
+bool CollaborationModule::BeginSessionWork(const QString& project, const QString& actor, const QString& thread,
+                                            const QString& request, QJsonObject& binding, QString& error) {
+    binding = {};
+    error.clear();
+    if (thread.isEmpty() || !InProject(project,actor)) {
+        error = QStringLiteral("无法绑定当前会话和项目。");
+        return false;
+    }
+    const auto mode = TaskIntent::classify(request);
+    const auto id = slot(project,actor,thread);
+    QJsonObject work;
+    // A short follow-up must retain the original task and its actual receipts,
+    // including after a process restart. A fresh request gets a new workspace key.
+    const bool follow = TaskIntent::continuation(request);
+    const bool redirect = request.trimmed().startsWith(QStringLiteral("继续")) && !follow;
+    if (follow || (redirect && mode != "explore")) {
+        const auto path = QDir(projects_->DataDirectory()).filePath("session-work/" + id + ".json");
+        if (!AgentApp::StateFile::Load(path,work,error)) return false;
+        if (!work.isEmpty() && (work["id"] != id || work["actor"] != actor || work["project"] != project
+            || work["thread"] != thread || work["number"].toInteger() < 1 ||
+            WorkflowRules::initial(work["workflow"].toObject().value("mode").toString()).isEmpty())) {
+            error = QStringLiteral("原任务与当前项目或会话不匹配，未复用记录。");
+            return false;
+        }
+        if (work.value("completed").toBool()) work = {};
+        auto state = work.value("workflow").toObject();
+        if (state["stage"] == "escalated") {
+            if (follow) {
+                error = QStringLiteral("三次修复未通过，已暂停。请用“继续”并补充新的排查方向。");
+                return false;
+            }
+            error = WorkflowRules::advance(state,"resume",{{"reason",request.trimmed().mid(2).trimmed()}});
+            if (!error.isEmpty()) return false;
+            work["workflow"] = state;
+        } else if (redirect && mode != "standard" && mode != state["mode"]) work = {};
+    }
+    if (work.isEmpty()) {
+        if (mode == "standard") {
+            if (sessionWork_.remove(actor)) Notify(project,0);
+            return true;
+        }
+        // Keep IDs exactly representable in JSON and separate from the sequential dispatch counter.
+        qint64 key;
+        do {
+            key = qint64(QRandomGenerator::system()->generate64() & ((quint64(1)<<51)-1)) + (qint64(1)<<51);
+        } while (records_.contains(key) || QFileInfo::exists(TicketDirectory(project,key)));
+        work = {{"number",key},{"id",id},{"project",project},{"actor",actor},{"thread",thread},
+                {"workflow",WorkflowRules::initial(mode)},{"completed",false}};
+    }
+    if (!SaveSessionWork(work,error)) return false;
+    binding = {{"number",work["number"]},{"id",id}};
+    return true;
+}
+
+bool CollaborationModule::AdvanceSessionWork(const QString& actor, qint64 key, const QString& action,
+                                             const QJsonObject& data, QString& error) {
+    auto work = sessionWork_.value(actor);
+    if (key <= 0 || work["number"].toInteger() != key || work["completed"].toBool() || action == "resume") {
+        error = QStringLiteral("当前操作不能推进此会话任务。");
+        return false;
+    }
+    auto state = work["workflow"].toObject();
+    error = WorkflowRules::advance(state,action,data);
+    if (!error.isEmpty()) return false;
+    work["workflow"] = state;
+    return SaveSessionWork(work,error);
+}
+
+void CollaborationModule::FinishSessionWork(const QString& actor, qint64 key, std::function<bool()> current,
+                                            std::function<void(QString)> done) {
+    const auto work = sessionWork_.value(actor);
+    const auto project = work["project"].toString();
+    QString root, error;
+    QStringList writable;
+    if (key <= 0 || work["number"].toInteger() != key ||
+        !PrepareWorkspace(project,actor,key,root,writable,error)) {
+        done(error.isEmpty() ? QStringLiteral("当前任务身份已变化。") : error);
+        return;
+    }
+    archives_.Post([work,root,dir=TicketDirectory(project,key)] { return verifySession(work,dir,root); },
+        [this,work,actor,current=std::move(current),done=std::move(done)](QString reason) {
+            if (!current()) return;
+            if (work != sessionWork_.value(actor)) {
+                reason = QStringLiteral("核验期间任务状态已更新，请重新验证。");
+            } else if (reason.isEmpty()) {
+                auto finished = work;
+                finished["completed"] = true;
+                SaveSessionWork(finished,reason);
+            } else if (work["workflow"].toObject().value("stage") == "ready") {
+                // A stale candidate must not look verified in the UI or on the next turn.
+                auto pending = work;
+                auto state = work["workflow"].toObject();
+                WorkflowRules::returned(state);
+                pending["workflow"] = state;
+                QString saveError;
+                if (!SaveSessionWork(pending,saveError)) reason += saveError;
+            }
+            done(reason);
+        });
+}

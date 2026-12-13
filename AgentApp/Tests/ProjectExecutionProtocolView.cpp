@@ -50,6 +50,11 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     void LaunchFinished(AgentApp::AgentViewApi*) override {
         for (const auto& s : sessions_->Sessions("p")) if (s.parentSessionId.isEmpty()) main_ = s.id;
         check(!main_.isEmpty(), "No project coordinator");
+        if (qEnvironmentVariableIsSet("AGENT_DIRECT_WORKFLOW")) {
+            check(sessions_->Sessions("p").size() == 1,"Unexpected peer");
+            clock_.start();
+            return;
+        }
         QString error;
         check(sessions_->ConfigureChildSessionWithDirectories("a", "Session a", "Maintain parcel rules",
                                                               {"Service","Common"}, error), error);
@@ -153,6 +158,52 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else return;
         ++step_;
     }
+    void directWork() {
+        const auto conversation = sessions_->Conversation(main_);
+        if (conversation.busy || !execution_->Work("p").isEmpty()) return;
+        auto* workflow = dynamic_cast<ISessionWorkflow*>(collaboration_);
+        check(workflow && collaboration_->Requests("p",main_).isEmpty(),"Unexpected self-assignment");
+        const auto progress = workflow->SessionProgress(main_);
+        const bool rea = qEnvironmentVariable("AGENT_DIRECT_WORKFLOW").startsWith("rea");
+        if (step_ == 0) {
+            send(main_,rea ? QStringLiteral("只读分析 Service/sample data.bin，使用 REA，禁止修改文件。")
+                           : QStringLiteral("只分析 Service 目录，不修改文件。"));
+        } else if (step_ == 1 && file("started-directRead")) {
+            check(conversation.error.isEmpty(),conversation.error);
+            check(progress["mode"] == "explore" && progress["completed"].toBool(),"Read-only task not complete");
+            if (rea) {
+                std::puts("Verified project execution protocol");
+                step_ = -1;
+                QApplication::quit();
+                return;
+            }
+            send(main_,QStringLiteral("在 Service/extension 里新增一个 Go 函数并构建"));
+        } else if (step_ == 2 && file("started-directChange")) {
+            check(!conversation.error.isEmpty() && progress["mode"] == "change" &&
+                  progress["stage"] == "build" && !progress.contains("build") &&
+                  !progress["completed"].toBool(),"Stale direct proof survived an external file edit");
+            send(main_,QStringLiteral("接着做"));
+        } else if (step_ == 3 && file("started-directRebuild")) {
+            check(conversation.error.isEmpty(),conversation.error);
+            check(progress["mode"] == "change" && progress["completed"].toBool(),"Direct feature was not verified");
+            send(main_,QStringLiteral("修复 Service/parcel.go 编译失败，先复现再修复并运行单元测试"));
+        } else if (step_ == 4 && file("started-directFalseClaim")) {
+            check(!conversation.error.isEmpty() && progress["mode"] == "debug" &&
+                  !progress["completed"].toBool(),"Accepted a success claim without evidence");
+            send(main_,QStringLiteral("继续"));
+        } else if (step_ == 5 && file("started-directFix")) {
+            check(conversation.error.isEmpty(),conversation.error);
+            check(progress["mode"] == "debug" && progress["completed"].toBool(),"Unverified direct fix");
+            send(main_,QStringLiteral("你好"));
+        } else if (step_ == 6 && file("started-directChat")) {
+            check(conversation.error.isEmpty() && progress.isEmpty(),"Chat retained the previous task");
+            std::puts("Verified project execution protocol");
+            step_ = -1;
+            QApplication::quit();
+            return;
+        } else return;
+        ++step_;
+    }
     void Update(AgentApp::AgentViewApi*) override {
         if (step_ < 0) return;
         check(phaseError_.isEmpty(),phaseError_);
@@ -160,6 +211,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         if (failed.open(QIODevice::ReadOnly)) check(false,QString::fromUtf8(failed.readAll()));
         check(clock_.elapsed() < 65000,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-review") { nativeReview(); return; }
+        if (qEnvironmentVariableIsSet("AGENT_DIRECT_WORKFLOW")) { directWork(); return; }
         QString error;
         if (step_ == 0) {
             send("a","holdA");
@@ -183,7 +235,13 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             ++step_;
         } else if (step_ == 3 && file("started-holdB")) {
             CollaborationRequest created;
-            check(collaboration_->Create("p",main_,"a","Inspect two fixtures","Read proof.txt",{},"protocol-order",created,error),error);
+            const auto mode = qEnvironmentVariable("AGENT_NATIVE_WORKFLOW",QStringLiteral("standard"));
+            const bool native = mode != "standard";
+            const QString title = mode == "spec" ? "Implement the specification for Capacity" :
+                                  native ? "Fix Capacity" : "Inspect two fixtures";
+            check(collaboration_->Create("p",main_,"a",title,
+                native ? "Test that Capacity returns seven" : "Read proof.txt",{},"protocol-order",created,error),error);
+            if (native) check(created.workflow.value("mode") == mode,"Incorrect automatic workflow");
             ++step_;
         } else if (step_ == 4 && phase("a") == "queued" && phase("b") == "running") {
             check(!file("started-order"),"Ticket preempted a foreground chat");
@@ -197,6 +255,16 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else if (step_ == 5 && file("started-review") && execution_->Work("p").isEmpty()) {
             const auto orders = collaboration_->Requests("p",main_);
             check(orders.size() == 1 && orders.first().status == "signed","Isolated order was not signed");
+            if (orders.first().workflow.value("mode") == "spec") {
+                CollaborationRequest row;
+                const auto advance = [&](const QString& actor,const QString& action) {
+                    return collaboration_->AdvanceWorkflow("p",actor,1,4,action,{},row,error);
+                };
+                check(!advance("a","sync") && !advance(main_,"archive"),"Premature publication");
+                check(advance(main_,"sync") && advance(main_,"sync") && advance(main_,"archive"),error);
+                check(row.publishedSpecs.size() == 1 && row.publishedSpecs.first().value("archivedMs").toInteger() > 0 &&
+                      row.publishedSpecs.first().value("snapshotId") == row.history.at(2).snapshotId,"Wrong spec snapshot");
+            }
             send("a","ordinaryDelegation");
             ++step_;
         } else if (step_ == 6 && file("started-ordinaryDelegation")) {
@@ -279,9 +347,10 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else if (step_ == 22 && file("started-repairProbe")) {
             QString thread;
             for (const auto& session : sessions_->Sessions("p")) if (session.id == main_) thread = session.threadId;
-            const CollaborationOrigin original{thread,"prior-human-turn","Implement an interface and test it independently."};
+            const CollaborationOrigin original{thread,"prior-human-turn","Share the interface contract and its independent results."};
             CollaborationRequest row;
-            check(collaboration_->Create("p",main_,"a","Implement","Verify the contract",{},"seed-impl",row,error,0,0,original),error);
+            // Seed a historic text-only handoff for the repair protocol.
+            check(collaboration_->Create("p",main_,"a","Provide interface","Verify the contract",{},"seed-impl",row,error,0,0,original),error);
             const auto impl = row.number;
             check(collaboration_->Apply("p","a",impl,1,"accept",{},{},"seed-accept",row,error),error);
             check(collaboration_->Apply("p","a",impl,2,"deliver","R1",{},"seed-deliver",row,error),error);

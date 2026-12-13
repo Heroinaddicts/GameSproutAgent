@@ -161,15 +161,59 @@ def native_gate(thread, turn, label):
     worker.join(45)
 
 
+def native_order(thread, turn, mode, direct=False):
+    path = "Service/parcel.go"
+    def run(key, name, args, blocked=False):
+        return tool_result(thread, turn, key, name, args, expect_error=blocked)
+    def step(action, **fields):
+        return run(action, "ticket_workflow", dict(action=action, **fields))
+    if not direct:
+        ticket = run("assignment", "collaboration_inbox", {"number":1})
+        assert ticket["workflow_state"]["mode"] == mode
+    read = run("read-source", "ticket_read_file", {"path":path})
+    patch = dict(path=path, expected_version=read["version"], start_line=3, end_line=3,
+                 new_text="func Capacity() int { return 7 }")
+    run("no-early-edit","ticket_apply_patch",patch,True)
+    run("no-fake-proof","ticket_workflow",{"action":"verify","id":"A","callId":"invented","evidence":"passed"},True)
+    build = {"system":"go","cwd":"Service","mode":"test"}
+    if mode == "debug":
+        red = json.loads(run("reproduce","ticket_build",build,True))
+        assert red["exit_code"] != 0 and "unknownCapacity" in red["output"], red
+        run("no-fix-before-analysis","ticket_apply_patch",patch,True)
+        assert step("compare",reference="TestCapacity",difference="missing symbol")["stage"] == "hypothesize"
+        assert step("hypothesize",cause="undefined constant",experiment="return the expected value")["stage"] == "fix"
+    else:
+        item = dict(id="A",requirement="Capacity must be seven",task="fix return value",check="test")
+        assert step("propose",proposal="repair package",design="use constant",items=[item])["stage"] == "apply"
+        run("no-edit-before-apply","ticket_apply_patch",patch,True)
+        assert step("apply")["stage"] == "implement"
+    run("edit","ticket_apply_patch",patch)
+    delivery = dict(action="deliver",note="TestCapacity passed",path_base="project",paths=[path])
+    if not direct:
+        run("missing-proof","collaboration_request",delivery,True)
+    if mode == "spec":
+        step("task",id="A",result="restored constant")
+        run("compile","ticket_build",dict(system="go",cwd="Service"))
+        run("compile-only","ticket_workflow",dict(action="verify",id="A",callId="compile",evidence="ok"),True)
+    green = run("retest","ticket_build",build)
+    assert green["exit_code"] == 0 and green["reused"] is False, green
+    if mode == "spec":
+        assert step("verify",id="A",callId="retest",evidence="TestCapacity passed")["stage"] == "ready"
+    if not direct:
+        assert run("deliver","collaboration_request",delivery)["status"] == "delivered"
+
+
 def isolated_order(thread, turn):
+    if mode := os.getenv("AGENT_NATIVE_WORKFLOW"):
+        return native_order(thread, turn, mode)
     store = filesystem_path(root / "profile") / "workspaces"
     assert list(store.glob("*/tickets/1/identity.json")), "Worker started before workspace preflight"
     route = routes[thread]
     registered = {row["name"]: row for row in rpc(route, "tools/list", {})["tools"]}
-    assert set(registered) == {"collaboration_inbox", "collaboration_request", "run_isolated_command", "ticket_build",
+    assert set(registered) == {"collaboration_inbox", "collaboration_request", "run_isolated_command", "ticket_build", "ticket_workflow",
                       "ticket_list_directory", "ticket_find_files", "ticket_read_file", "ticket_search_text",
                       "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_checkpoint",
-                      "ticket_read_draft", "ticket_stage_text"}, set(registered)
+                      "ticket_read_draft", "ticket_stage_text", "rea_inspect"}, set(registered)
     description = registered["ticket_checkpoint"]["description"].lower()
     assert all(part in description for part in ("current menu", "on its own", "voluntarily", "binds the next")), description
     for name in ("delegate_tasks", "read_file", "create_file", "edit_file", "run_project_command", "exec_command", "apply_patch"):
@@ -179,6 +223,9 @@ def isolated_order(thread, turn):
     order = tool_result(thread, turn, "read-order", "collaboration_inbox", {"number":1})
     assert (order["number"], order["revision"], order["status"], order["responder"]) == (1, 2, "accepted", "a"), order
     assert (order["execution_kind"], order["execution_phase"]) == ("execute", "running"), order
+    if os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch":
+        from ReaInspection import exercise
+        exercise(root, thread, turn, registered.values(), tool_result)
     inbox = tool_result(thread, turn, "list-orders", "collaboration_inbox", {})
     row = next(r for r in inbox["requests"] if r["number"] == 1)
     assert (row["execution_kind"], row["execution_phase"]) == ("execute", "running"), row
@@ -215,7 +262,8 @@ def isolated_order(thread, turn):
         return error["message"]
     for key, env in (("with-flags", {**cache,"GOFLAGS":"-trimpath"}), ("without-flags", cache)):
         reason = invalid_build(key, {"system":"go","cwd":"GFoundation","env":env})
-        assert "未注册字段 env" in reason and "允许字段：cwd, mode, system" in reason and "缺少" not in reason, reason
+        assert "未注册字段 env" in reason and "允许字段：cwd, fresh, mode, system" in reason and "缺少" not in reason, reason
+    assert "字段 fresh 必须为 boolean" in invalid_build("wrong-fresh", {"system":"go","cwd":"Service","fresh":"true"})
     assert "缺少必填字段 cwd" in invalid_build("missing-cwd", {"system":"go"})
     assert "字段 system 只接受 go, cmake" in invalid_build("bad-system", {"system":"cargo","cwd":"Service"})
     assert "字段 cwd 必须为 string" in invalid_build("wrong-type", {"system":"go","cwd":False})
@@ -287,7 +335,7 @@ def isolated_order(thread, turn):
         plugin_args = {"system":"go", "cwd":"Service/extension", "mode":"plugin"}
         bad_mode = tool(thread, turn, "reject-cmake-mode", "ticket_build", {**plugin_args, "system":"cmake"})
         assert bad_mode["isError"] and "仅 Go 接受 mode" in bad_mode["content"][0]["text"], bad_mode
-        plugin = file_tool("build-plugin", "ticket_build", plugin_args)
+        plugin = file_tool("build-plugin", "ticket_build", {**plugin_args, "fresh":True})
         artifact = plugin["artifact_path"]
         assert plugin["mode"] == "plugin" and not plugin["reused"]
         assert artifact == plugin["artifact_dir"] + "/plugin.so" and artifact.startswith("/tmp/build-")
@@ -367,8 +415,47 @@ print('ISOLATED_WRITE_PROBE_OK')
 def execute(thread, turn, label):
     try:
         mark("started-" + label)
-        if os.getenv("AGENT_TRACE_PROTOCOL"):
+        if os.getenv("AGENT_DIRECT_WORKFLOW"):
+            send({"id":"ready-" + turn,"method":"fixture/barrier","params":{}})
+            wait("ready-" + turn)
+            if label == "directChat":
+                check_file_permissions(thread, turn, writable=True)
+            else:
+                assert policies[thread]["type"] == "readOnly", policies[thread]
+                listed = rpc(routes[thread], "tools/list", {})["tools"]
+                names = {t["name"] for t in listed}
+                assert "ticket_read_file" in names and not names.intersection(
+                    {"edit_file","create_file","delegate_tasks","collaboration_request"}), names
+                if os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime"):
+                    from ReaInspection import exercise
+                    assert label == "directRead"
+                    exercise(root, thread, turn, listed, tool_result)
+                elif label == "directRead":
+                    path = "Service/parcel.go"
+                    original = tool_result(thread, turn, "scan-only","ticket_read_file",{"path":path})
+                    tool_result(thread,turn,"forbidden","ticket_apply_patch",dict(path=path,
+                                expected_version=original["version"],start_line=3,end_line=3,new_text="forbidden"),expect_error=True)
+                elif label in ("directChange","directRebuild"):
+                    if label == "directChange":
+                        tool_result(thread,turn,"create-helper","ticket_create_file",dict(
+                            path="Service/extension/helper.go", content="package main\n\nfunc Extra() int { return 42 }\n"))
+                    proof = tool_result(thread,turn,"build-helper-"+turn,"ticket_build",dict(
+                        system="go",cwd="Service/extension",mode="plugin"))
+                    assert proof["exit_code"] == 0 and not proof["reused"], proof
+                    if label == "directChange":
+                        # An external edit after a real build invalidates the just-issued proof.
+                        with (root / "p/Service/extension/main.go").open("ab") as dependency:
+                            dependency.write(b"\n// changed externally\n")
+                elif label == "directFix":
+                    native_order(thread,turn,"debug",direct=True)
+                else:
+                    assert label == "directFalseClaim"
+        elif os.getenv("AGENT_TRACE_PROTOCOL"):
             assert label in ("first", "pair", "left", "right"), label
+            # MCP arrives on a different transport. Confirm Qt processed the
+            # simulated turn/start before sending the first child tool call.
+            send({"id":"ready-" + turn, "method":"fixture/barrier", "params":{}})
+            wait("ready-" + turn)
             scope = {"threadId":thread,"turnId":turn}
             summary = "published-summary-" + label
             send({"method":"item/reasoning/summaryTextDelta","params":{**scope,"itemId":"shared","summaryIndex":0,"delta":"published-"}})
@@ -381,13 +468,21 @@ def execute(thread, turn, label):
                 jobs = [{"kind":"read","title":name,"goal":"read "+name,"scope":name+".txt","input":name,"acceptance":"return that marker","budget":8192} for name in ("left","right")]
                 assert not tool(thread,turn,"pair","delegate_tasks",{"tasks":jobs,"public_note":"public-action-pair"})["isError"]
             else:
-                assert not tool(thread,turn,"shared","read_file",{"path":label+".txt","public_note":"public-action-"+label})["isError"]
+                read = tool(thread,turn,"shared","read_file",{"path":label+".txt","public_note":"public-action-"+label})
+                assert not read["isError"], read
         elif label in ("nativeGate", "nativeCancel", "nativeDisconnect", "nativeChild"):
             native_gate(thread, turn, label)
         elif label == "repairProbe":
             send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{
                 "type":"userMessage","id":"repair-feedback","content":[{"type":"text","text":label}]}}})
             wait("seeded-repair-ids")
+            # A coordinating main session cannot use a cached worker inspection declaration.
+            route = routes[thread]
+            assert "rea_inspect" not in {t["name"] for t in rpc(route,"tools/list",{})["tools"]}
+            denied = rpc(route,"tools/call",{"name":"rea_inspect","arguments":{"path":"Service/proof.txt"},
+                         "_meta":{"threadId":thread,"callId":"deny-rea","x-codex-turn-metadata":{"turn_id":turn}}},
+                         expected_error=True)
+            assert denied["code"] == -32602, denied
             impl, tests = json.loads((root / "seeded-repair-ids").read_text())
             def mutate(key, arguments):
                 reply = tool(thread, turn, key, "collaboration_request", arguments)
@@ -440,19 +535,27 @@ def execute(thread, turn, label):
         elif label == "review":
             route = routes[thread]
             assert {t["name"] for t in rpc(route,"tools/list",{})["tools"]} == {"collaboration_inbox","collaboration_request"}
-            for forbidden in ("delegate_tasks", "read_file", "create_file", "edit_file", "exec_command", "apply_patch"):
+            for forbidden in ("delegate_tasks", "read_file", "create_file", "edit_file", "exec_command", "apply_patch", "rea_inspect"):
                 denied = rpc(route, "tools/call", {"name":forbidden, "arguments":{},
                              "_meta":{"threadId":thread, "callId":"deny-"+forbidden, "x-codex-turn-metadata":{"turn_id":turn}}},
                              expected_error=True)
                 assert denied["code"] == -32602, denied
             delivery = tool_result(thread, turn, "read-delivery", "collaboration_inbox", {"number":1,"delivery_version":1})
-            assert (delivery["number"], delivery["delivery_version"], delivery["note"]) == (
-                1, 1, "Service/proof.txt:1 reads proof from fixture p"), delivery
-            if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
-                stored = tool(thread,turn,"read-attachment","collaboration_inbox",{
-                    "number":1,"delivery_version":1,"path":"Service/isolated-receipt.txt"})
-                assert not stored["isError"] and "candidate from ticket one" in stored["content"][0]["text"], stored
-            assert not tool(thread,turn,"sign","collaboration_request",{"action":"sign","number":1,"revision":3})["isError"]
+            if os.getenv("AGENT_NATIVE_WORKFLOW"):
+                decision = dict(action="sign",number=1,revision=3,note="checked return value against TestCapacity")
+                tool_result(thread,turn,"reject-manifest","collaboration_request",decision,expect_error=True)
+                stored = tool_result(thread,turn,"inspect-source","collaboration_inbox",{
+                    "number":1,"delivery_version":1,"path":"Service/parcel.go"})
+                assert "return 7" in stored["file"]["text"]
+                assert tool_result(thread,turn,"approve","collaboration_request",decision)["status"] == "signed"
+            else:
+                assert (delivery["number"], delivery["delivery_version"], delivery["note"]) == (
+                    1, 1, "Service/proof.txt:1 reads proof from fixture p"), delivery
+                if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
+                    stored = tool(thread,turn,"read-attachment","collaboration_inbox",{
+                        "number":1,"delivery_version":1,"path":"Service/isolated-receipt.txt"})
+                    assert not stored["isError"] and "candidate from ticket one" in stored["content"][0]["text"], stored
+                assert not tool(thread,turn,"sign","collaboration_request",{"action":"sign","number":1,"revision":3})["isError"]
         else:
             if label == "during":
                 wait("sent-parent-proof")
@@ -480,7 +583,8 @@ def execute(thread, turn, label):
         send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}})
     except Exception as exc:
         if not stop[turn].is_set():
-            mark("protocol-failure", label + ": " + repr(exc))
+            with (root / "protocol-failure").open("a", encoding="utf-8") as errors:
+                print(label + ": " + repr(exc), file=errors)
 
 
 mark("server-ready")
@@ -488,7 +592,7 @@ for line in sys.stdin:
     req = json.loads(line)
     if "id" not in req: continue
     if "method" not in req:
-        if scripted_turns and str(req["id"]).startswith(("done-", "ready-")):
+        if (scripted_turns or os.getenv("AGENT_TRACE_PROTOCOL") or os.getenv("AGENT_DIRECT_WORKFLOW")) and str(req["id"]).startswith(("done-", "ready-")):
             assert req["error"]["code"] == -32601
             mark(req["id"])
         elif req["id"] == "fixture-human-approval":
@@ -551,8 +655,13 @@ for line in sys.stdin:
         assert "$LASTEXITCODE" not in terminal_rules  # This execution host reports bash.
         if os.name != "nt":
             assert "SBX_NONET_ACTIVE" not in terminal_rules
+        metadata = {}
+        if os.getenv("AGENT_DIRECT_WORKFLOW"):
+            registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
+            owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
+            metadata["binding"] = owner["pinnedContext"].get("session_work")
         trace_instructions(method, thread=thread, model=p.get("model"), mode_model=settings.get("model"),
-                           context=json.loads(context["value"]), automatic="toolOutput" in p)
+                           context=json.loads(context["value"]), automatic="toolOutput" in p, **metadata)
         turn = "turn-" + str(next(numbers))
         turns[thread] = turn
         stop[turn] = threading.Event()
@@ -576,7 +685,15 @@ for line in sys.stdin:
                     "collaboration_inbox", "delivery", "sign", "return")), terminal_rules
         else:
             prompt = p["input"][0]["text"]
-            label = classify(prompt)
+            if os.getenv("AGENT_DIRECT_WORKFLOW"):
+                label = {"只分析 Service 目录，不修改文件。":"directRead",
+                         "只读分析 Service/sample data.bin，使用 REA，禁止修改文件。":"directRead",
+                         "在 Service/extension 里新增一个 Go 函数并构建":"directChange",
+                         "接着做":"directRebuild",
+                         "修复 Service/parcel.go 编译失败，先复现再修复并运行单元测试":"directFalseClaim",
+                         "继续":"directFix","你好":"directChat"}[prompt]
+            else:
+                label = classify(prompt)
             if os.getenv("AGENT_TRACE_PROTOCOL") and label in ("first", "pair"):
                 user_item = {"type":"userMessage","id":"user-" + turn,"content":[{"type":"text","text":prompt}]}
                 send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":user_item}})

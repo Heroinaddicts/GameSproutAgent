@@ -95,6 +95,7 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
     ReadGuardianGrant();
     ReadContinuation();
     collaborationSubscription_ = collaboration_->Subscribe([this](const QString& project, qint64 number) {
+        if (!number) return; // Session-local progress does not schedule a dispatch.
         // The signed receipt may be followed immediately by process loss. The
         // persisted queue must stop advertising this job before acknowledging it.
         if (dispatches_.contains(number) && dispatchStorageError_.isEmpty()) {

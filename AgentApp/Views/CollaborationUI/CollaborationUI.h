@@ -26,6 +26,10 @@ private:
     void ShowDetails();
     void ShowProgress();
     void ShowDelivery();
+    void BindWorkflowButton(QPushButton* button);
+    void UpdateWorkflowButton(QPushButton* button, const CollaborationRequest* order);
+    const CollaborationRequest* ButtonOrder(QPushButton* button) const;
+    void Advance(QPushButton* button, const CollaborationRequest& expected, const QString& reason);
     void MarkRead();
     void MarkRead(const CollaborationRequest& request);
     void RefreshCard();
@@ -50,6 +54,7 @@ private:
     qint64 editingNumber_ = 0, displayedNumber_ = 0, pressedNumber_ = 0;
     int editingRevision_ = 0, pressedRevision_ = 0;
     QList<CollaborationRequest> records_;
+    CollaborationRequest pressedWorkflow_;
     DeliveryPreview preview_;
     quint64 projectSub_ = 0, sessionSub_ = 0, collaborationSub_ = 0;
 };

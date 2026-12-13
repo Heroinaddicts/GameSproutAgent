@@ -106,13 +106,14 @@ def run(args, root):
     for work in (first, second):
         (work / "Owner/go.mod").write_text("module fixture\n\ngo 1.22\n")
         (work / "Owner/p.go").write_text("package p\nconst Value = 7\n")
-    def build(work, call, revision=2, cwd="Owner", owner=None, expected=0):
+    def build(work, call, revision=2, cwd="Owner", owner=None, expected=0, fresh=False, mode=None, system="go"):
         proof = backend.with_name("build-result.json")
         proof.unlink(missing_ok=True)
         actor = work.parent.name
         check([*entry[:-1], linux_path(backend), "--workspace", linux_path(work), "--ticket", actor,
-               "--writable", "Owner", "--cwd", cwd, "--build-system", "go", "--build-owner", owner or actor,
-               "--build-revision", str(revision), "--build-call", call], expected)
+               "--writable", "Owner", "--cwd", cwd, "--build-system", system, "--build-owner", owner or actor,
+               "--build-revision", str(revision), "--build-call", call, *(["--build-fresh"] if fresh else []),
+               *(["--build-mode", mode] if mode else [])], expected)
         return json.loads(proof.read_bytes()) if proof.is_file() else None
     compiled = build(first, "original")
     assert compiled["reused"] is False and compiled["artifact_dir"]
@@ -120,6 +121,11 @@ def run(args, root):
     again = build(first, "same")
     assert again["reused"] is True and again["original_call_id"] == "original" and "artifact_dir" not in again
     assert again["input_files"] == compiled["input_files"]
+    forced = build(first, "forced", fresh=True)
+    assert forced["reused"] is False and forced["evidence_kind"] == "executed" and forced["original_call_id"] == "forced"
+    assert forced["input_files"] == compiled["input_files"] and forced["artifact_dir"] != compiled["artifact_dir"]
+    cached = build(first, "reuse-forced")
+    assert cached["reused"] and cached["original_call_id"] == "forced"
     assert build(first, "wrong-owner", owner="2", expected=125) is None
     assert build(second, "other-order")["reused"] is False
     assert build(first, "new-revision", revision=3)["reused"] is False
@@ -137,9 +143,28 @@ def run(args, root):
     assert green["reused"] is False and green["candidate_version"] != red["candidate_version"]
     assert green["input_files"]["Owner/p.go"] == hashlib.sha256((first / "Owner/p.go").read_bytes()).hexdigest()
     assert green["input_files"]["Owner/p.go"] != compiled["input_files"]["Owner/p.go"]
+    empty = build(first, "no-tests", mode="test", expected=1)
+    assert not empty["ok"] and empty["mode"] == "test" and not empty["reused"]
+    tests = first / "Owner/p_test.go"
+    for name, body in (("skipped", "t.Skip()"), ("failed", "t.Fail()"), ("passing", "if Value != 8 {t.Fail()}")):
+        tests.write_text('package p\nimport "testing"\nfunc TestValue(t *testing.T) {' + body + '}\n')
+        receipt = build(first, name, mode="test", expected=0 if name == "passing" else 1)
+        assert receipt["mode"] == "test" and receipt["ok"] == (name == "passing") and not receipt["reused"]
+    repeated = build(first, "repeat-test", mode="test")
+    assert repeated["evidence_kind"] == "executed" and repeated["original_call_id"] == "repeat-test"
+    assert repeated["candidate_version"] == receipt["candidate_version"] and not repeated["reused"]
+    if check(command(first, "import shutil; print(bool(shutil.which('cmake') and shutil.which('ctest')))")).strip() == "True":
+        project = first / "Owner/CMakeLists.txt"
+        setup = "cmake_minimum_required(VERSION 3.20)\nproject(fixture NONE)\nenable_testing()\n"
+        project.write_text(setup)
+        assert not build(first, "no-ctest", system="cmake", mode="test", expected=8)["ok"]
+        project.write_text(setup + 'add_test(NAME probe COMMAND "${CMAKE_COMMAND}" -E true)\n')
+        assert build(first, "ctest", system="cmake", mode="test")["ok"]
+    else:
+        assert build(first, "missing-ctest", system="cmake", mode="test", expected=125) is None
     print("PASS: own writes, read-only peers, inaccessible source, capabilities and network, persistent private temp,"
           " separate tickets, provenance validation, rejected symlink, cancellation of descendants; "
-          "scoped build evidence, stale revisions, mutable temporary inputs and failed build invalidation.")
+          "scoped build evidence, forced builds, fresh tests, empty suites, stale revisions and failed build invalidation.")
 
 
 if __name__ == "__main__":

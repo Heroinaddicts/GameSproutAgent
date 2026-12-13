@@ -7,6 +7,7 @@
 
 class QComboBox;
 class QLabel;
+class QPushButton;
 class QTabWidget;
 class QTextBrowser;
 
@@ -18,6 +19,8 @@ public:
     void UpdateRecord(const CollaborationRequest& request);
     void SetProgress(const QString& progress, const QString& detail);
     qint64 Number() const { return record_.number; }
+    const CollaborationRequest& Record() const { return record_; }
+    QPushButton* WorkflowButton() const { return workflowButton_; }
 private:
     QString ActorName(const QString& id) const;
     void RenderOverview();
@@ -33,4 +36,5 @@ private:
     QTabWidget* tabs_;
     QTextBrowser *overview_, *history_, *deliveryNote_;
     QComboBox* versions_;
+    QPushButton* workflowButton_;
 };

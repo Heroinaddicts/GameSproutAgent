@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AgentLauncherApi.h"
+#include <QJsonObject>
 #include <QList>
 #include <QMap>
 #include <QString>
@@ -30,6 +31,31 @@ struct CollaborationRequest {
     qint64 parentNumber = 0;
     int parentRevision = 0;
     CollaborationOrigin origin;
+    QJsonObject workflow; // Owned by the host. Never populated from model-supplied receipts.
+    QList<QJsonObject> publishedSpecs; // Immutable, signed versions in this project's specification ledger.
+};
+
+// A user turn can own a development task without sending a collaboration
+// request. Its private workspace key is never a ticket in the dispatch ledger.
+class ISessionWorkflow {
+public:
+    virtual ~ISessionWorkflow() = default;
+    virtual bool BeginSessionWork(const QString& project, const QString& actor, const QString& thread,
+                                  const QString& userRequest, QJsonObject& binding, QString& error) = 0;
+    virtual QJsonObject SessionProgress(const QString& actor) const = 0;
+    virtual bool AdvanceSessionWork(const QString& actor, qint64 key, const QString& action,
+                                    const QJsonObject& data, QString& error) = 0;
+    virtual void FinishSessionWork(const QString& actor, qint64 key, std::function<bool()> current,
+                                   std::function<void(QString)> done) = 0;
+};
+
+// Tool completion boundary. No MCP route accepts a caller-supplied receipt.
+class IWorkflowJournal {
+public:
+    virtual ~IWorkflowJournal() = default;
+    virtual bool ObserveWorkflow(const QString& project, const QString& actor, qint64 number, int revision,
+                                 const QString& tool, const QString& callId, bool ok, const QJsonObject& receipt,
+                                 QString& error) = 0;
 };
 
 // Host-only scheduler input. Keep it separate from the actor-scoped inbox.
@@ -48,6 +74,10 @@ public:
                         const QString& operationId, CollaborationRequest& result, QString& error,
                         qint64 parentNumber = 0, int parentRevision = 0,
                         const CollaborationOrigin& origin = {}) = 0;
+    // A workflow transition never consumes a dispatch revision or moves a ticket between actors.
+    virtual bool AdvanceWorkflow(const QString& projectId, const QString& actorId, qint64 number, int revision,
+                                 const QString& action, const QJsonObject& data, CollaborationRequest& result,
+                                 QString& error) = 0;
     // expectedRevision identifies the version shown to the actor. Replaying the same operationId and
     // original input returns the current request without recapturing files or applying another transition.
     // Actions: accept, deliver, return, sign, withdraw. Status: open, accepted, delivered, returned, signed, withdrawn.

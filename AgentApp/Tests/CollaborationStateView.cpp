@@ -26,10 +26,11 @@ class CollaborationStateView final : public AgentApp::IAgentView {
     QString error_;
     bool done_ = false;
     const QString lead_ = "0147f4ef-98a1-547f-9bcb-a0d497a31c73";
-    const CollaborationOrigin origin_{"lead-thread","first-turn","Implement the public query and test it independently."};
-    const CollaborationOrigin feedback_{"lead-thread","human-feedback","Repair the signed result and keep the independent tests."};
+    const CollaborationOrigin origin_{"lead-thread","first-turn","Share the public query snapshot and its independent results."};
+    const CollaborationOrigin feedback_{"lead-thread","human-feedback","Resubmit the signed snapshot and keep the independent results."};
 
     bool dispatch(const QString& actor, const QString& peer, const CollaborationOrigin& origin, const QString& op) {
+        // These fixtures exercise archival and recovery with manually prepared snapshots.
         return collab_->Create("p",actor,peer,"Public query "+op,"Acceptance "+op,{},op,result_,error_,0,0,origin);
     }
 
@@ -244,7 +245,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
                     error_ = reason;
                     loop.quit();
                 });
-            check(!replied, "Attachment was captured inline");
+            check(!replied, "Attachment failed before asynchronous capture: " + error_);
             active = !cancel;
             QTimer::singleShot(5000,&loop,&QEventLoop::quit);
             loop.exec();
@@ -338,6 +339,80 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         check(dispatch(lead_,"test-sandbox",changed,"independent-owner") && result_.origin == changed,
               "A new user turn inherited an earlier repair");
     }
+    void workflow() {
+        const CollaborationOrigin origin{"lead-thread","workflow-spec","Handle an empty query."};
+        const auto open = [&](const QString& title) {
+            return collab_->Create("p",lead_,"impl-sandbox",title,"Reject empty queries",{},
+                                   "spec-create",result_,error_,0,0,origin);
+        };
+        check(open("Implement the specification for the query contract"),error_);
+        const auto number = result_.number;
+        check(result_.workflow["mode"] == "spec" && result_.workflow["stage"] == "propose"
+              && !open("Share the current query contract"),"A replay changed the ticket workflow");
+        const QJsonObject item{{"id","empty-input"},{"requirement","Reject empty queries"},
+                               {"task","Guard the entry point"},{"check","test"}};
+        const QJsonObject plan{{"proposal","Query contract"},{"design","Validate before lookup"},
+                               {"items",QJsonArray{item}}};
+        const auto propose = [&](const QString& actor, int revision) {
+            return collab_->AdvanceWorkflow("p",actor,number,revision,"propose",plan,result_,error_);
+        };
+        check(!propose("impl-sandbox",1),"Unaccepted ticket admitted a plan");
+        check(collab_->Apply("p","impl-sandbox",number,1,"accept","",{},"spec-accept",result_,error_),error_);
+        check(!propose(lead_,2) && !propose("test-sandbox",2) && !propose("impl-sandbox",1)
+              && !propose("impl-sandbox",3),"Wrong actor or revision admitted a plan");
+        check(propose("impl-sandbox",2) && result_.workflow["stage"] == "apply",error_);
+        check(!collab_->Create("p","impl-sandbox","test-sandbox","Implement a change","Edit the source file",{},
+                               "spec-child",result_,error_,number,2),"Planning ticket delegated an implementation");
+        check(collab_->AdvanceWorkflow("p","impl-sandbox",number,2,"apply",{},result_,error_)
+              && result_.workflow["stage"] == "implement",error_);
+        check(collab_->AdvanceWorkflow("p","impl-sandbox",number,2,"task",
+                  {{"id","empty-input"},{"result","Added a guard"}},result_,error_),error_);
+        check(result_.revision == 2 && result_.history.size() == 2 && result_.workflow["stage"] == "verify"
+              && !result_.workflow.contains("build"),"Planning consumed a dispatch revision or certified an untested change");
+    }
+    void restoredWorkflow() {
+        const auto read = [&] {
+            const auto inbox = collab_->Requests("p","impl-sandbox");
+            const auto found = std::find_if(inbox.cbegin(),inbox.cend(),[](const auto& r) {
+                return r.origin.turnId == "workflow-spec";
+            });
+            check(found != inbox.cend(),"Lost spec ticket on restart");
+            return *found;
+        };
+        const auto saved = read();
+        const auto& state = saved.workflow;
+        const auto items = state["items"].toArray();
+        check(saved.requesterId == lead_ && saved.status == "accepted" && saved.revision == 2
+              && saved.history.size() == 2 && saved.deliveryVersion == 0 && state["mode"] == "spec"
+              && state["stage"] == "verify" && state["version"] == 1 && state["proposal"] == "Query contract"
+              && state["design"] == "Validate before lookup" && !state.contains("build") && items.size() == 1,
+              "Workflow or dispatch state did not survive restart");
+        const auto item = items.first().toObject();
+        check(item["id"] == "empty-input" && item["requirement"] == "Reject empty queries"
+              && item["task"] == "Guard the entry point" && item["check"] == "test"
+              && item["result"] == "Added a guard" && !item.contains("verification"),
+              "Restored task lost its identity, result or test requirement");
+        const auto number = saved.number;
+        auto* journal = dynamic_cast<IWorkflowJournal*>(collab_);
+        check(journal && !journal->ObserveWorkflow("p",lead_,number,2,"ticket_build","foreign",true,{},error_)
+              && !journal->ObserveWorkflow("p","impl-sandbox",number,1,"ticket_build","old",true,{},error_),
+              "Receipt admitted from the requester or a stale revision");
+        const QJsonObject claim{{"id","empty-input"},{"callId","invented"},{"evidence","All tests passed"}};
+        check(!collab_->AdvanceWorkflow("p","impl-sandbox",number,2,"verify",claim,result_,error_),
+              "Self-reported evidence verified a task without a host receipt");
+        const QStringList files{"Implementation/contract.go"};
+        check(!collab_->Apply("p","impl-sandbox",number,2,"deliver","Ready",files,"spec-direct",result_,error_)
+              && error_.contains("ticket_build"),"Direct delivery bypassed the build requirement");
+        check(!workspace_->DeliverWorkspace("p","impl-sandbox",number,2,"Ready",files,"spec-deliver",result_,error_)
+              && error_.contains("ticket_build"),"Workspace delivery bypassed the build requirement");
+        check(!collab_->AdvanceWorkflow("p",lead_,number,2,"sync",{},result_,error_)
+              && !collab_->AdvanceWorkflow("p",lead_,number,2,"archive",{},result_,error_),
+              "An unsigned spec was published");
+        const auto after = read();
+        check(after.workflow == state && after.revision == 2 && after.history.size() == 2
+              && after.deliveryVersion == 0 && after.publishedSpecs.isEmpty(),
+              "Rejected operations changed the restored ticket");
+    }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void Release(AgentApp::AgentViewApi*) override {}
     void Update(AgentApp::AgentViewApi*) override {
@@ -349,6 +424,8 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         else if (pass == "signed") signedDelivery();
         else if (pass == "origin") restoredOrigin();
         else if (pass == "restored-repair-turn") restoredRepairTurn();
+        else if (pass == "workflow") workflow();
+        else if (pass == "workflow-restore") restoredWorkflow();
         else workspaces();
         std::puts("Verified collaboration state");
         QCoreApplication::quit();

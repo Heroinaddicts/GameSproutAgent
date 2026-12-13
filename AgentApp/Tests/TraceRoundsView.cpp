@@ -259,6 +259,11 @@ class TraceRoundsView final : public AgentApp::IAgentView {
     void Update(AgentApp::AgentViewApi*) override {
         require(window_ && elapsed_.elapsed() < 480000, "Two-round acceptance timed out");
         if (phase_ == Done) return;
+        if (qEnvironmentVariableIsSet("AGENT_TRACE_PROTOCOL")) {
+            QFile failure(root_ + "/protocol-failure");
+            if (failure.open(QIODevice::ReadOnly))
+                require(false, QString::fromUtf8(failure.readAll()));
+        }
         if (phase_ == Open) {
             if (!restore_) {
                 require(QDir().mkpath(root_ + "/other"), "Could not create second project");

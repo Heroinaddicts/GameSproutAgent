@@ -33,7 +33,7 @@ if(WIN32)
     string(TOLOWER "${agent}" agent)
     set(ENV{AGENTAPP_DATA_DIR} "${root}/PROFILE")
 endif()
-foreach(pass IN ITEMS first restore signed origin workspaces restored-repair-turn)
+foreach(pass IN ITEMS first restore signed origin workspaces restored-repair-turn workflow workflow-restore)
     set(ENV{AGENT_TEST_COLLABORATION_PASS} "${pass}")
     execute_process(COMMAND "${agent}" "--plugin-dir=${plugins}" RESULT_VARIABLE code
         OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 45)

@@ -38,17 +38,19 @@ inline bool copyFile(const QString& source, const QString& destination, const QS
     return true;
 }
 
-inline bool copyTree(const QString& source, const QString& destination, const QString& relative, QString& error) {
+template<class Visitor>
+inline bool visitTree(const QString& source, const QString& relative, const Visitor& visit, QString& error) {
     const auto folder = relative.isEmpty() ? source : ProjectFileAccess::resolve(source, relative);
     ProjectFileAccess::Directory opened(folder);
-    if (folder.isEmpty() || opened.resolved != folder || !QDir(destination).mkpath(relative.isEmpty() ? "." : relative))
-        return fail(error, QStringLiteral("无法建立独立目录：") + relative);
+    if (folder.isEmpty() || opened.resolved != folder)
+        return fail(error, QStringLiteral("无法读取源码目录：") + relative);
+    if (!visit(relative,true)) return false;
     for (const auto& info : QDir(folder).entryInfoList(QDir::Dirs | QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot)) {
         const auto path = relative.isEmpty() ? info.fileName() : relative + "/" + info.fileName();
         if (!safeRelative(path) || !allowedName(path) || ProjectFileAccess::isLink(info)) continue;
         if (info.isDir()) {
-            if (!copyTree(source, destination, path, error)) return false;
-        } else if (info.isFile() && !copyFile(source, destination, path, error)) return false;
+            if (!visitTree(source, path, visit, error)) return false;
+        } else if (info.isFile() && !visit(path,false)) return false;
     }
     return true;
 }
@@ -115,9 +117,11 @@ inline bool checkIncluded(const QString& root, const QStringList& paths, QString
     return true;
 }
 
-inline bool copySource(const QString& source, const QString& destination, QString& error) {
+// Keep build staging and delivery revalidation on exactly the same source filters.
+template<class Visitor>
+inline bool visitSource(const QString& source, const Visitor& visit, QString& error) {
     const auto repository = repositoryRoot(source);
-    if (repository.isEmpty()) return copyTree(source, destination, {}, error);
+    if (repository.isEmpty()) return visitTree(source, {}, visit, error);
     QByteArray listed;
     if (!listGitFiles(source,{},listed,error)) return false;
     QSet<QString> seen;
@@ -132,9 +136,17 @@ inline bool copySource(const QString& source, const QString& destination, QStrin
         seen.insert(path);
         const auto actual = ProjectFileAccess::resolve(source, path);
         if (actual.isEmpty() || !QFileInfo(actual).isFile()) continue; // Deleted working files, links and submodules.
-        if (!copyFile(source, destination, path, error)) return false;
+        if (!visit(path,false)) return false;
     }
     return true;
+}
+
+inline bool copySource(const QString& source, const QString& destination, QString& error) {
+    return visitSource(source, [&](const QString& path, bool directory) {
+        if (!directory) return copyFile(source, destination, path, error);
+        return QDir(destination).mkpath(path.isEmpty() ? "." : path)
+            || fail(error, QStringLiteral("无法建立独立目录：") + path);
+    }, error);
 }
 
 #ifndef Q_OS_WIN

@@ -42,6 +42,21 @@ endif()
 set_target_properties(AgentProjectReadTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 add_test(NAME Agent.Tools.ProjectRead COMMAND AgentProjectReadTests)
 
+add_executable(AgentTaskIntentTests TaskIntentTests.cpp)
+target_link_libraries(AgentTaskIntentTests PRIVATE Qt6::Core)
+target_include_directories(AgentTaskIntentTests PRIVATE ../Modules/Shared)
+target_compile_options(AgentTaskIntentTests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+set_target_properties(AgentTaskIntentTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+add_test(NAME Agent.Workflow.TaskIntent COMMAND AgentTaskIntentTests)
+foreach(check IN ITEMS WorkflowRules WorkflowProof)
+    add_executable(Agent${check}Tests ${check}Test.cpp)
+    target_link_libraries(Agent${check}Tests PRIVATE Qt6::Core AgentApp::LauncherApi)
+    target_include_directories(Agent${check}Tests PRIVATE ../Modules/Shared)
+    target_compile_options(Agent${check}Tests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    set_target_properties(Agent${check}Tests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+    add_test(NAME Agent.Collaboration.${check} COMMAND Agent${check}Tests)
+endforeach()
+
 find_package(Qt6 REQUIRED COMPONENTS Concurrent)
 add_executable(AgentTicketWriteTests TicketWriteTests.cpp
     ../Modules/ToolRunModule/ToolRunModule.cpp ../Modules/ToolRunModule/ProjectReadTools.cpp
@@ -94,7 +109,7 @@ set_property(TARGET AgentApprovalModeView PROPERTY FOLDER "View/Tests")
 add_test(NAME Agent.Desktop.ApprovalModes COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
     "-Ddriver=$<TARGET_FILE:AgentApprovalModeView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/approval-modes/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApprovalModes.cmake")
-if(WIN32)
+if(WIN32 AND NOT "$ENV{QT_QPA_PLATFORM}" STREQUAL "offscreen")
     # The Windows platform plugin also renders the menu's real system fonts for the screenshot.
     set(approval_qpa windows)
 else()
@@ -258,6 +273,14 @@ if(relay_test_python)
         "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>" --payment)
     set_tests_properties(Agent.Desktop.StoredReplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}" TIMEOUT 150)
     set_tests_properties(Agent.Desktop.PaymentFailureReplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
+    foreach(mode IN ITEMS Offline Runtime)
+        add_test(NAME Agent.Desktop.ReaPreview${mode} COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py" "$<TARGET_FILE:AgentApp>"
+            "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
+            "${CMAKE_CURRENT_BINARY_DIR}/rea-preview/$<CONFIG>" --rea-preview ${mode})
+        set_tests_properties(Agent.Desktop.ReaPreview${mode} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
+    endforeach()
+    set_tests_properties(Agent.Desktop.ReaPreviewRuntime PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;local-rea")
     add_test(NAME Agent.Desktop.TraceRoundsProtocol COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
         "-Ddriver=$<TARGET_FILE:AgentTraceRoundsView>" "-Dprotocol=$<TARGET_FILE:AgentExecutionProtocolHost>"
         "-Dpython=${Python3_EXECUTABLE}" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/trace-protocol/$<CONFIG>"
@@ -272,6 +295,17 @@ if(relay_test_python)
     add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Tools.ReaOffline COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/rea-offline/$<CONFIG>")
+    set_tests_properties(Agent.Tools.ReaOffline PROPERTIES TIMEOUT 120 ENVIRONMENT "AGENT_DIRECT_WORKFLOW=rea")
+    add_test(NAME Agent.Tools.ReaRuntime COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/rea-runtime/$<CONFIG>")
+    set_tests_properties(Agent.Tools.ReaRuntime PROPERTIES TIMEOUT 120 ENVIRONMENT "AGENT_DIRECT_WORKFLOW=rea-runtime"
+        SKIP_RETURN_CODE 77 LABELS "integration;local-rea")
+    add_test(NAME Agent.Tools.ReaDispatch COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/rea-dispatch/$<CONFIG>")
+    set_tests_properties(Agent.Tools.ReaDispatch PROPERTIES TIMEOUT 120 ENVIRONMENT "AGENT_PROTOCOL_CASE=rea-dispatch"
+        SKIP_RETURN_CODE 77 LABELS "integration;local-rea")
     foreach(provider IN ITEMS strata remote stored-remote stored-legacy-override)
         add_test(NAME Agent.Execution.ProjectProtocol.${provider} COMMAND ${project_protocol_command}
             "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/${provider}/$<CONFIG>" "${provider}")
@@ -392,6 +426,16 @@ if(relay_test_python)
     set_tests_properties(Agent.Context.LocalAdmission PROPERTIES TIMEOUT 30)
     option(AGENTAPP_TEST_LINUX_ISOLATION "Exercise the installed Linux or WSL work-order isolation backend" OFF)
     if(AGENTAPP_TEST_LINUX_ISOLATION)
+        add_test(NAME Agent.Workflow.Direct COMMAND ${project_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/workflow-direct/$<CONFIG>")
+        set_tests_properties(Agent.Workflow.Direct PROPERTIES TIMEOUT 150
+            ENVIRONMENT "AGENT_DIRECT_WORKFLOW=1")
+        foreach(mode IN ITEMS debug spec)
+            add_test(NAME Agent.Workflow.${mode} COMMAND ${project_protocol_command}
+                "${CMAKE_CURRENT_BINARY_DIR}/workflow-${mode}/$<CONFIG>")
+            set_tests_properties(Agent.Workflow.${mode} PROPERTIES TIMEOUT 150
+                ENVIRONMENT "AGENT_NATIVE_WORKFLOW=${mode}")
+        endforeach()
         add_test(NAME Agent.Collaboration.BuiltDeliveryInputs COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckDeliveryInputs.py"
             "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"

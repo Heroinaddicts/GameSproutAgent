@@ -14,7 +14,7 @@ class IAgentTaskModule;
 class IChangeSetModule;
 
 class CollaborationModule final : public ICollaborationModule, public IDispatchWorkspace, public ICoordinatorDeliveryRepair,
-                                  public IDispatchLedger {
+                                  public IDispatchLedger, public IWorkflowJournal, public ISessionWorkflow {
     QMap<qint64,CollaborationRequest> DispatchSnapshot() const override { return records_; }
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
@@ -24,6 +24,16 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                 const QString& acceptance, const QString& taskId, const QString& operationId,
                 CollaborationRequest& result, QString& error, qint64 parentNumber, int parentRevision,
                 const CollaborationOrigin& origin) override;
+    bool AdvanceWorkflow(const QString&, const QString&, qint64, int, const QString&, const QJsonObject&,
+                         CollaborationRequest&, QString&) override;
+    bool ObserveWorkflow(const QString&, const QString&, qint64, int, const QString&, const QString&, bool,
+                         const QJsonObject&, QString&) override;
+    bool BeginSessionWork(const QString&, const QString&, const QString&, const QString&, QJsonObject&, QString&) override;
+    bool AdvanceSessionWork(const QString&, qint64, const QString&, const QJsonObject&, QString&) override;
+    QJsonObject SessionProgress(const QString&) const override;
+    void FinishSessionWork(const QString&, qint64, std::function<bool()>, std::function<void(QString)>) override;
+    bool SaveSessionWork(QJsonObject work, QString& error);
+    QHash<QString,QJsonObject> sessionWork_;
     bool Apply(const QString& projectId, const QString& actorId, qint64 number, int expectedRevision,
                const QString& action, const QString& note, const QStringList& paths, const QString& operationId,
                CollaborationRequest& result, QString& error) override;

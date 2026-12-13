@@ -53,6 +53,13 @@ def check_turn(kind, actor, ticket, order, call):
         delivery = call("collaboration_inbox", {"number": ticket["number"], "delivery_version": 1})
         assert {f["path"]: f["sha256"] for f in delivery["files"]} == {
             path: hashlib.sha256(content.encode()).hexdigest() for path, content in FILES.items()}, delivery
+        # A manifest is not a content review. Reading one attachment cannot
+        # authorize signing the other, even on a standard collaboration.
+        for path, expected in FILES.items():
+            rejected = call("collaboration_request", dict(ticket, action="sign"), expect_error=True)
+            assert path in rejected, rejected
+            opened = call("collaboration_inbox", {"number":ticket["number"], "delivery_version":1, "path":path})
+            assert opened["file"]["text"] == expected, opened
         receipt = call("collaboration_request", dict(ticket, action="sign"))
         assert (receipt["status"], receipt["revision"]) == ("signed", 4), receipt
 

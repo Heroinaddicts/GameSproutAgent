@@ -3,6 +3,7 @@
 #include "IAgentHistory.h"
 #include "ProjectToolPresentation.h"
 #include "SessionErrorText.h"
+#include "WorkflowPresentation.h"
 #include <QJsonDocument>
 
 namespace ToolReceiptPresentation {
@@ -41,6 +42,44 @@ inline QJsonObject completePrefix(const QString& body) {
     return QJsonDocument::fromJson((body.left(end) + closing).toUtf8()).object();
 }
 
+// Manual previews and Agent receipts share rendering only. Binary strings are
+// untrusted text, never markup, links or instructions to the viewer.
+inline QString reaResult(const QJsonObject& target, const QString& body, bool failed,
+                         bool compact = false, bool clipped = false) {
+    auto data = QJsonDocument::fromJson(body.toUtf8()).object();
+    if (data.isEmpty() && clipped) data = completePrefix(body);
+    QJsonObject fields = target;
+    for (const auto key : {"path", "view"})
+        if (data.value(key).isString()) fields.insert(key, data.value(key));
+    const auto title = ProjectToolPresentation::action("rea_inspect", fields);
+    QString html = "<p style='margin:0 0 6px'><b>" + title.toHtmlEscaped() + "</b></p>";
+    if (failed || data.value("ok") == false) {
+        const auto cause = sessionErrorText(data.value("message").toString(body));
+        return html + "<p>" + QStringLiteral("分析失败 · ") +
+            (cause.isEmpty() ? QStringLiteral("未收到错误说明。") : cause.toHtmlEscaped()) + "</p>";
+    }
+    const auto items = data.value("items").toArray();
+    const auto summary = data.value("summary").toString();
+    if (!data.value("items").isArray() || (!clipped && (!data.value("ok").toBool() || summary.isEmpty())))
+        return html + QStringLiteral("分析回执不完整，无法显示结果。");
+    if (!summary.isEmpty()) html += "<p style='margin:5px 0'>" + summary.toHtmlEscaped() + "</p>";
+    if (data.value("truncated").toBool())
+        html += QStringLiteral("<p style='color:#58705e'>已达到结果上限，仅显示部分条目。可在本地分析中使用“筛选条目”缩小范围。</p>");
+    const auto count = compact ? qMin(qsizetype(4), items.size()) : items.size();
+    for (qsizetype i = 0; i < count; ++i) {
+        if (!items.at(i).isString()) continue;
+        html += "<p style='margin:4px 0;font-family:Consolas,monospace;white-space:pre-wrap'>"
+                "<span style='color:#58705e'>" + QString::number(i+1) + "　</span>" +
+                items.at(i).toString().toHtmlEscaped() + "</p>";
+    }
+    QStringList notes;
+    if (items.isEmpty() && !clipped) notes << QStringLiteral("没有匹配的条目");
+    if (count < items.size()) notes << QStringLiteral("另有 %1 条，可在执行过程中展开").arg(items.size()-count);
+    if (clipped) notes << QStringLiteral("历史记录已截断");
+    if (!notes.isEmpty()) html += "<p style='color:#58705e'>" + notes.join(QStringLiteral(" · ")).toHtmlEscaped() + "</p>";
+    return html;
+}
+
 inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& result, bool compact = false) {
     QString body = result.text;
     const auto line = body.indexOf('\n');
@@ -48,6 +87,9 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
         body.remove(0, line + 1);
     QString verb = start.text;
     if (verb.startsWith("mcp__gamesprout_project__")) verb.remove(0, QStringLiteral("mcp__gamesprout_project__").size());
+    if (verb == "rea_inspect")
+        return reaResult(start.toolTarget, body, result.outcome=="error", compact,
+                         result.toolTarget.value("receiptTruncated").toBool());
     const bool edit = verb == "edit_file", stage = verb == "ticket_stage_text";
     if (verb.startsWith("ticket_")) verb.remove(0, 7);
     const bool read = verb == "read_file", directory = verb == "list_directory";
@@ -94,6 +136,15 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
         heading = sessionErrorText(obj.value("code").toString());
         rows << sessionErrorText(obj.value("message").toString());
         if (obj.value("path").isString()) notes << sessionErrorText(obj.value("path").toString());
+    } else if (verb == "workflow" && !diagnostic) {
+        heading = ProjectToolPresentation::action(start.text, start.toolTarget);
+        const auto mode = obj["mode"].toString(), current = obj["stage"].toString();
+        if (!mode.isEmpty() && !current.isEmpty()) {
+            rows << WorkflowPresentation::modeName(mode) + QStringLiteral(" · ") + WorkflowPresentation::stageName(current);
+            rows.append(WorkflowPresentation::pending(obj));
+            const auto id = obj["build"].toObject()["callId"].toString();
+            if (!id.isEmpty()) rows << QStringLiteral("验证调用编号  ") + id;
+        } else notes << QStringLiteral("请在工单详情中查看最新进度。");
     } else if ((edit || stage) && !diagnostic) {
         // A write receipt records the outcome, never the requested text or its arguments.
         auto target = start.toolTarget;

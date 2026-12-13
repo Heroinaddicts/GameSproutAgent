@@ -3,6 +3,7 @@
 #include "ICollaborationModule.h"
 #include "ISessionModule.h"
 #include <QJsonObject>
+#include <QSet>
 
 // Bound from the scheduler for one authenticated turn. The request can move on to
 // another owner or revision while that turn is still emitting tool calls.
@@ -12,6 +13,7 @@ struct DispatchToolScope {
     QString kind, turnId;
     int expectedDelivery = 0;
     bool inspected = false;
+    QMap<QPair<qint64,int>, QSet<QString>> inspectedPaths;
 
     void Bind(const AgentCollaborationWork& work, const QList<CollaborationRequest>& requests) {
         number = work.number;
@@ -20,6 +22,7 @@ struct DispatchToolScope {
         turnId = work.turnId;
         expectedDelivery = 0;
         inspected = false;
+        inspectedPaths.clear();
         if (kind != "review") return;
         for (const auto& request : requests) {
             if (request.number != number) continue;
@@ -32,8 +35,21 @@ struct DispatchToolScope {
         }
     }
 
-    void ObserveDelivery(qint64 request, int version) {
+    void ObserveDelivery(qint64 request, int version, const QString& path = {}) {
         if (request == number && version > 0 && version == expectedDelivery) inspected = true;
+        if (version > 0) inspectedPaths[{request,version}].insert(path);
+    }
+
+    QString CheckEvidence(const CollaborationRequest& request) const {
+        if (request.status != "delivered" || request.history.isEmpty()) return {};
+        const auto& event = request.history.last();
+        const auto seen = inspectedPaths.value({request.number,request.deliveryVersion});
+        if (seen.isEmpty())
+            return QStringLiteral("请先核对工单 #%1 的交付 R%2。").arg(request.number).arg(request.deliveryVersion);
+        for (const auto& path : event.paths)
+            if (!seen.contains(path))
+                return QStringLiteral("已取到清单，尚未查看附件。请用 collaboration_inbox 指定 path 读取：") + path;
+        return {};
     }
 
     bool OwnsAction(const QString& action) const {

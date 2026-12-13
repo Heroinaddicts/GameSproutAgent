@@ -40,7 +40,7 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
     QString main_, implementation_, tests_;
     const QString longRequest_ = QStringLiteral("对原单 #2 的交付补充审阅。")+QStringLiteral("请按审阅意见修改原工单。保留接口并检查所有交付证据。").repeated(16)+QStringLiteral("请求末尾标记");
     const QString pass_ = qEnvironmentVariable("AGENT_DISPATCH_PASS");
-    const QString goal_ = "Implement and independently verify the Log API.";
+    const QString goal_ = "Share the Log API snapshot and independent results.";
     QElapsedTimer timer_;
     int step_ = 0;
 
@@ -102,7 +102,7 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
         const CollaborationOrigin origin{"thread-"+main_,turn,reopen ? longRequest_ : goal_};
         CollaborationRequest result;
         if (!reopen) {
-            check(collaboration_->Create("p",main_,implementation_,"修复日志编译","保留公开接口",{},"second",result,error,0,0,origin),error);
+            check(collaboration_->Create("p",main_,implementation_,"提供日志编译记录","保留公开接口",{},"second",result,error,0,0,origin),error);
             for (const auto& action : {QString("accept"),QString("deliver"),QString("sign")}) {
                 result=collaboration_->Requests("p",main_).last();
                 if (action=="accept" && result.status=="accepted") continue;

@@ -54,6 +54,8 @@ private:
         bool isolatedWorkOrder = false;
         bool isolatedExecutor = false;
         qint64 activeTicket = 0;
+        QJsonObject sessionWork;
+        bool verifying = false;
         QString turnId;
         QHash<QString, QString> streaming;
         QHash<QString, QJsonArray> patchChanges;

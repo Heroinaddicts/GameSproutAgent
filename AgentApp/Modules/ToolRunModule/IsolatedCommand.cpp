@@ -99,6 +99,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     if (!invalid.isEmpty()) return rejectArguments(invalid);
     const auto system = call.arguments.value("system").toString();
     const auto mode = call.arguments.value("mode").toString("default");
+    const bool fresh = mode == "test" || call.arguments.value("fresh").toBool();
     const auto command = call.arguments.value("command").toString();
     const auto cwd = call.arguments.value("cwd").toString(writable.value(0));
     if (writable.isEmpty() || ticket.isEmpty()) return {false,QStringLiteral("工单尚未绑定有效的可写工作区。")};
@@ -107,8 +108,8 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         return rejectArguments(QStringLiteral("cwd 必须是有效的项目相对路径。"));
     }
     if (build) {
-        if (call.arguments.contains("mode") && system != "go")
-            return rejectArguments(QStringLiteral("仅 Go 接受 mode；CMake 构建使用 system 和 cwd。"));
+        if (call.arguments.contains("mode") && system != "go" && mode != "test")
+            return rejectArguments(QStringLiteral("仅 Go 接受 mode=default 或 plugin。CMake 测试请使用 mode=test。"));
     } else if (command.trimmed().isEmpty() || command.size() > 16000 || command.contains(QChar::Null)) {
         return rejectArguments(QStringLiteral("command 需要 1 到 16000 字符的非空命令文本，不能包含 NUL。"));
     }
@@ -159,7 +160,8 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     if (build) args << "--build-system" << system << "--build-revision" << QString::number(call.ticketRevision)
                     << "--build-call" << call.callId << "--build-owner" << call.sessionId;
     else args << "--command-receipt" << "--" << "/bin/sh" << "-c" << command;
-    if (build && system == "go") args << "--build-mode" << mode;
+    if (build && (system == "go" || mode == "test")) args << "--build-mode" << mode;
+    if (build && fresh) args << "--build-fresh";
     QProcess process;
     process.setWorkingDirectory(staging.path());
 #ifdef Q_OS_WIN
@@ -216,8 +218,10 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
                 || receipt.value("exit_code").toInt(-1) != process.exitCode()
                 || receipt.value("system") != system || receipt.value("cwd") != cwd || receipt.value("mode") != mode
                 || !receipt.value("reused").isBool() || receipt.value("original_call_id").toString().isEmpty()
-                || (receipt.value("reused").toBool() ? (!ok || receipt.contains("artifact_dir") || receipt.contains("artifact_path"))
-                                                     : receipt.value("original_call_id") != call.callId)
+                || (receipt.value("reused").toBool()
+                    ? (fresh || !ok || receipt.value("evidence_kind") != "prior_success"
+                       || receipt.contains("artifact_dir") || receipt.contains("artifact_path"))
+                    : (receipt.value("original_call_id") != call.callId || receipt.value("evidence_kind") != "executed"))
                 || (freshPlugin ? (!artifactDir.startsWith("/tmp/build-") || artifactDir.indexOf('/',5) >= 0
                                    || receipt.value("artifact_path") != artifactDir + "/plugin.so")
                                 : receipt.contains("artifact_path"))

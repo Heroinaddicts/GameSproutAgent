@@ -55,6 +55,9 @@ for pid in ("p","q"):
 shutil.copyfile(root / "p/proof.txt", root / "p/Service/proof.txt")
 (root / "p/Service/go.mod").write_bytes(b"module fixtures.local/parcel\n\ngo 1.20\n")
 (root / "p/Service/parcel.go").write_bytes(b"package parcel\n\nfunc Capacity() int { return unknownCapacity }\n")
+if os.getenv("AGENT_NATIVE_WORKFLOW") or os.getenv("AGENT_DIRECT_WORKFLOW"):
+    (root / "p/Service/parcel_test.go").write_bytes(
+        b'package parcel\nimport "testing"\nfunc TestCapacity(t *testing.T) { if Capacity()!=7 { t.Fatal("expected seven") } }\n')
 for label, source in {
     "extension": "package main\nfunc Capacity() int { return 21 }\n",
     "loader": '''package main
@@ -75,11 +78,18 @@ subprocess.run(["git", "-C", str(root / "p"), "init", "-q"], check=True)
 sessions = [{"id":actor,"projectId":project,"name":"Session " + actor,"threadId":"thread-b" if actor == "b" else "",
              "approvalMode":"auto-review" if actor == "b" else "ask"}
             for project, actor in (("p","a"),("p","b"),("q","q-worker"))]
+if os.getenv("AGENT_DIRECT_WORKFLOW"):
+    sessions = []
 (profile / "sessions.json").write_text(json.dumps({"version":1,"selected":{},"sessions":sessions}))
 env = {**os.environ,"AGENTAPP_DATA_DIR":str(profile),"AGENTAPP_CODEX_EXE":str(mock),
        "AGENT_PROTOCOL_DIR":str(root),"AGENT_PROTOCOL_PYTHON":sys.executable,
        "AGENT_PROTOCOL_SCRIPT":str(Path(__file__).resolve().with_name("ExecutionProtocolServer.py")),
        "AGENTAPP_PYTHON":sys.executable,"QT_QPA_PLATFORM":"offscreen"}
+rea_case = env.get("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
+rea_dispatch = env.get("AGENT_PROTOCOL_CASE") == "rea-dispatch"
+if rea_case or rea_dispatch:
+    import ReaInspection
+    ReaInspection.prepare(root, env, agent)
 # The real relay can probe /health on startup. Give it the offline-service path before DNS or connect.
 network_fixture = root / "offline-network"
 network_fixture.mkdir()
@@ -109,7 +119,7 @@ for key, value in (("AGENTAPP_QWEN_BASE_URL", upstream), ("AGENTAPP_QWEN_MODEL",
         env.pop(key, None)
     else:
         env[key] = value
-if (sys.platform == "darwin" or sys.platform.startswith("linux")) and env.get("AGENT_PROTOCOL_CASE") != "native-review":
+if not rea_case and (sys.platform == "darwin" or sys.platform.startswith("linux")) and env.get("AGENT_PROTOCOL_CASE") != "native-review":
     # Launch as a desktop client with the CLI installed by Codex's Unix installer, outside PATH.
     home = root / "home"
     user_bin = home / ".local/bin"
@@ -137,7 +147,33 @@ if use_stored_service:
 # Validate what the real adapter sent. Keep tool credentials and conversation bodies out of this trace.
 rows = [json.loads(line) for line in (root / "instruction-trace.jsonl").read_text(encoding="utf-8").splitlines()]
 stored = {s["id"]: s for s in json.loads((profile / "sessions.json").read_bytes())["sessions"]}
+if os.getenv("AGENT_DIRECT_WORKFLOW"):
+    main, = [s for s in stored.values() if s["projectId"] == "p"]
+    record, = (profile / "session-work").glob("*.json")
+    work = json.loads(record.read_bytes())
+    assert work["actor"] == main["id"] and work["thread"] == main["threadId"]
+    turns = [r for r in rows if r["method"] == "turn/start"]
+    if rea_case:
+        ReaInspection.verify(profile, main, work, turns)
+        raise SystemExit(0)
+    assert work["completed"] and work["workflow"]["mode"] == "debug"
+    assert "return 7" in (root / "p/Service/parcel.go").read_text()
+    assert "return 42" in (root / "p/Service/extension/helper.go").read_text()
+    assert len(turns) == 6 and not any(t["automatic"] for t in turns)
+    assert all("session_work" not in t["context"] for t in turns)
+    assert not turns[-1]["binding"]
+    assert turns[1]["binding"] == turns[2]["binding"]
+    assert turns[3]["binding"] == turns[4]["binding"] == {"number":work["number"],"id":work["id"]}
+    assert len({t["binding"]["number"] for t in turns[:5]}) == 3
+    raise SystemExit(0)
 projects_by_id = {p["id"]: p for p in projects}
+if rea_dispatch:
+    assigned, = [r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
+                 if (r := json.loads(path.read_bytes()))["id"] == "rea-assigned"]
+    assert (assigned["session"], assigned["ticketNumber"], assigned["ticketRevision"], assigned["status"]) == (
+        "a", 1, 2, "completed"), assigned
+    assert json.loads(assigned["output"])["items"] == ["ExampleExport"]
+    print("Verified assigned REA receipt on worker a, ticket 1 revision 2")
 assert stored["a"]["relativeDirectories"] == ["Service", "Common"]
 assert stored["a"]["responsibility"] == "Maintain parcel rules"
 instructions = {}
@@ -259,6 +295,17 @@ guardian = registry["guardian/b"]
 assert guardian["parentAgent"] == "b" and guardian["pinnedContext"] == {
     **registry["b"]["pinnedContext"], "agent_id": "guardian/b", "agent_role": "guardian"}
 print("Verified primary/child instruction layers, scoped config and per-turn project assignments.")
+if mode := os.getenv("AGENT_NATIVE_WORKFLOW"):
+    record = json.loads((profile / "collaborations/1.json").read_bytes())
+    state = record["workflow"]
+    assert state["mode"] == mode and state["stage"] == "ready"
+    assert state["build"]["mode"] == "test" and state["build"]["reused"] is False
+    assert [row["action"] for row in record["events"]] == ["create","accept","deliver","sign"]
+    if mode == "spec":
+        assert state["archived"] and len(record["publishedSpecs"]) == 1 and state["items"][0]["verification"]["mode"] == "test"
+    else:
+        assert state["failure"]["mode"] == "test" and state["failure"]["exit_code"] != 0
+    print("Verified native workflow", mode, "on the real MCP and isolated Go toolchain")
 if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
     assert (root / "verified-isolated-writes").is_file()
     receipts = {r["id"]:r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
