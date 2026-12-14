@@ -34,7 +34,7 @@ bool CodexAdapterModule::NativeRequest(const QString& method, const QJsonValue& 
     const auto offer = NativeApproval::describe(method, params, changes);
     if (!ready_ || session == sessions_.cend() || thread.isEmpty() || turn.isEmpty() || itemId.isEmpty() ||
         session->threadId != thread || session->turnId != turn || session->interrupting || offer.action.isEmpty() ||
-        session->isolatedWorkOrder || CoordinatesProject(sessionKey) || (isChild && (child->task.spec.kind != "test" || child->stopping))) {
+        !CanUseTerminal(sessionKey,*session) || (isChild && child->stopping)) {
         Write({{"id",id},{"result",offer.reply("cancel")}});
         return true;
     }
@@ -53,8 +53,8 @@ bool CodexAdapterModule::NativeRequest(const QString& method, const QJsonValue& 
             const auto session = sessions_.constFind(sessionKey);
             const auto child = children_.constFind(sessionKey);
             const bool current = session != sessions_.cend() && session->threadId == thread && session->turnId == turn &&
-                !session->interrupting && !session->isolatedWorkOrder && !CoordinatesProject(sessionKey) &&
-                (child == children_.cend() || (!child->stopping && child->task.spec.kind == "test")) &&
+                !session->interrupting && CanUseTerminal(sessionKey,*session) &&
+                (child == children_.cend() || !child->stopping) &&
                 (offer.kind != "fileChange" || session->patchChanges.value(itemId) == changes);
             Write({{"id",id},{"result",offer.reply(decision == "accept" && !current ? QStringLiteral("cancel") : decision)}});
             ResumeDelegation(sessionKey,turn);

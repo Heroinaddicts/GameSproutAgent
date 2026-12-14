@@ -11,6 +11,7 @@
 #include <QDialog>
 #include <QDockWidget>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -28,6 +29,102 @@
 
 namespace {
 void check(bool ok,const char* msg) { if (!ok) throw std::runtime_error(msg); }
+
+void checkOutputPresentation() {
+    ProjectToolCall output;
+    output.name = "create_file";
+    output.arguments = {{"path",QStringLiteral("@output/报告.md")}, {"content","PRIVATE_CONTENT"}};
+    const auto title = QStringLiteral("输出文件 · 报告.md");
+    const auto actual = QStringLiteral("D:/导出 & <b>测试</b>/报告.md");
+    AgentTraceEvent write, saved;
+    write.text = "mcp__gamesprout_project__create_file";
+    write.toolTarget = AgentToolTarget(output.arguments);
+    check(ProjectToolPresentation::action(output) == title && TracePresentation::toolAction(write) == title,
+          "Output file title exposed its alias or lost the file name");
+    const QJsonObject receipt{{"ok",true}, {"path",output.arguments.value("path")}, {"output_path",actual},
+                              {"content","PRIVATE_ECHO"}, {"args",output.arguments}, {"command","PRIVATE_COMMAND"}};
+    saved.outcome = "ok";
+    saved.text = write.text + QStringLiteral(" ✓\n") + QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact));
+    for (const bool compact : {false,true}) {
+        const auto html = ToolReceiptPresentation::render(write,saved,compact);
+        const auto text = QTextDocumentFragment::fromHtml(html).toPlainText();
+        check(text.contains(title) && text.split('\n').contains(actual) && !html.contains("PRIVATE_") && !html.contains("@output/"),
+              "Output receipt lost its standalone path, rendered markup or exposed arguments");
+    }
+    saved.text = QStringLiteral(R"({"ok":false,"message":"Write failed","output_path":"PRIVATE_PATH","content":"PRIVATE_ECHO"})");
+    const auto failure = ToolReceiptPresentation::render(write,saved);
+    check(failure.contains("Write failed") && !failure.contains("PRIVATE_"), "Failed output advertised a path or leaked content");
+    saved.text = QStringLiteral(R"({"content":"PRIVATE_TRUNCATED)");
+    saved.toolTarget["receiptTruncated"] = true;
+    check(!ToolReceiptPresentation::render(write,saved).contains("PRIVATE_"), "Truncated output leaked raw input");
+    check(ProjectToolPresentation::action("create_file", QJsonObject{{"path","src/new.cpp"}}) == QStringLiteral("创建文件 · src/new.cpp") &&
+          ProjectToolPresentation::action("ticket_create_file", write.toolTarget).startsWith(QStringLiteral("创建文件")),
+          "Output alias changed ordinary or ticket file creation");
+    write.toolTarget = {{"path","src/new.cpp"}};
+    saved.toolTarget = {};
+    saved.text = QStringLiteral(R"({"ok":true,"path":"src/new.cpp","version":"normal-version"})");
+    check(ToolReceiptPresentation::render(write,saved).contains("normal-version"), "Ordinary creation receipt lost its version");
+}
+
+void checkCommandExportPresentation() {
+    ProjectToolCall call;
+    call.name = "export_command";
+    call.arguments = {{"path",QStringLiteral("@output/汇总.csv")}, {"cwd","PRIVATE_CWD"},
+                      {"command","PRIVATE_PROGRAM PRIVATE_ARGUMENT"}};
+    AgentTraceEvent start, result;
+    start.text = "mcp__gamesprout_project__export_command";
+    start.toolTarget = AgentToolTarget(call.arguments);
+    const auto title = QStringLiteral("命令行导出 · 汇总.csv");
+    const auto path = QStringLiteral("D:/数据 & 报告/tables/汇总.csv");
+    check(ProjectToolPresentation::action(call) == title && TracePresentation::toolAction(start) == title,
+          "Command export title lost the file name or exposed command details");
+    start.toolTarget["path"] = QStringLiteral("汇总.csv");
+    check(TracePresentation::toolAction(start) == title, "Bare export file name missing from the trace title");
+    const QJsonObject receipt{{"ok",true}, {"path",call.arguments.value("path")}, {"output_path",path},
+        {"exit_code",0}, {"args",call.arguments}, {"stdout","PRIVATE_OUTPUT"}, {"stderr","PRIVATE_ERROR"},
+        {"content","PRIVATE_CONTENT"}, {"command","PRIVATE_COMMAND"}};
+    result.outcome = "ok";
+    result.text = start.text + QStringLiteral(" ✓\n") + QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact));
+    for (const bool compact : {false,true}) {
+        const auto html = ToolReceiptPresentation::render(start,result,compact);
+        const auto text = QTextDocumentFragment::fromHtml(html).toPlainText();
+        check(text.contains(title) && text.split('\n').contains(path) && !html.contains("@output/") && !html.contains("PRIVATE_"),
+              "Command export receipt exposed arguments or streams, or lost its destination");
+    }
+    result.outcome = "error";
+    const QHash<QString,QString> failures{
+        {"ALREADY_EXISTS",QStringLiteral("文件已存在")}, {"OUT_OF_SCOPE",QStringLiteral("未授权")},
+        {"INVALID_PATH",QStringLiteral("文件名无效")}, {"INVALID_ARGUMENT",QStringLiteral("参数无效")},
+        {"INVALID_WORKSPACE",QStringLiteral("工作区")}, {"ISOLATION_UNAVAILABLE",QStringLiteral("隔离环境不可用")},
+        {"INVALID_OUTPUT",QStringLiteral("输出不完整")}, {"EMPTY_OUTPUT",QStringLiteral("标准输出为空")},
+        {"OUTPUT_LIMIT",QStringLiteral("超过 8 MiB")}, {"SIZE_OR_ENCODING",QStringLiteral("超过 8 MiB")},
+        {"WRITE_FAILED",QStringLiteral("写入输出文件失败")}, {"CANCELLED",QStringLiteral("已取消")},
+        {"TIMEOUT",QStringLiteral("导出超时")}, {"COMMAND_FAILED",QStringLiteral("退出码 7")},
+        {"PRIVATE_UNKNOWN_CODE",QStringLiteral("命令行导出失败。")}
+    };
+    for (auto it = failures.cbegin(); it != failures.cend(); ++it) {
+        auto error = receipt;
+        error["ok"] = false;
+        error["code"] = it.key();
+        error["exit_code"] = 7;
+        error["message"] = "PRIVATE_DIAGNOSTIC";
+        error["output_path"] = "PRIVATE_PATH";
+        result.text = start.text + QStringLiteral(" ×\n") + QString::fromUtf8(QJsonDocument(error).toJson(QJsonDocument::Compact));
+        for (const bool compact : {false,true}) {
+            const auto html = ToolReceiptPresentation::render(start,result,compact);
+            check(html.contains(title) && html.contains(it.value()) && !html.contains("PRIVATE_") &&
+                  html.contains(QStringLiteral("退出码")) == (it.key() == "COMMAND_FAILED"),
+                  "Command export lost its failure reason or exposed an untrusted field");
+        }
+    }
+    result.text = QStringLiteral(R"({"ok":false,"code":"COMMAND_FAILED","exit_code":"PRIVATE_CODE","stderr":"PRIVATE_STDERR"})");
+    const auto failure = ToolReceiptPresentation::render(start,result);
+    check(failure.contains(QStringLiteral("命令执行失败")) && !failure.contains(QStringLiteral("退出码")) && !failure.contains("PRIVATE_"),
+          "Command export printed a non-numeric exit code");
+    start.toolTarget = {};
+    result.text = "PRIVATE_RAW_ERROR";
+    check(!ToolReceiptPresentation::render(start,result,true).contains("PRIVATE_"), "Missing export target exposed command output");
+}
 
 void checkWritePresentation() {
     for (const bool stage : {false, true}) {
@@ -267,6 +364,8 @@ class StoredTraceView final : public AgentApp::IAgentView {
         const auto mode = qEnvironmentVariable("AGENT_REA_PREVIEW");
         if (!mode.isEmpty()) { preview(ref,mode); return; }
         done_=true;
+        checkOutputPresentation();
+        checkCommandExportPresentation();
         checkWritePresentation();
         checkReaPresentation();
         checkErrorPresentation();

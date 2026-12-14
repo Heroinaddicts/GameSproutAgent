@@ -2,6 +2,7 @@
 #include "ReaInspect.h"
 #include "ToolArguments.h"
 #include "AgentStateFile.h"
+#include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
 
 #include <QCryptographicHash>
@@ -630,6 +631,8 @@ static bool assembleDraft(const ProjectToolCall& call, const Workspace& ws, cons
 
 Result Execute(const ProjectToolCall& call,const QStringList& writable,const QString& ticket,
                const std::atomic_bool& cancel,const QStringList& readReceipts,const QString& receiptDirectory) {
+    if (!call.outputDirectory.isEmpty() || ProjectOutputPath::isReserved(call.arguments.value("path").toString()))
+        return error("OUT_OF_SCOPE","Ticket tools cannot use @output/.",call.arguments.value("path").toString());
     Workspace ws;
     if (call.name=="rea_inspect") {
         if (call.ticketNumber<=0 || call.ticketRevision<=0 || QString::number(call.ticketNumber)!=ticket

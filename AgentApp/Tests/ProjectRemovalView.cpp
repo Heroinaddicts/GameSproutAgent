@@ -37,8 +37,8 @@ class ProjectRemovalView final : public AgentApp::IAgentView {
         emit tree->customContextMenuRequested(tree->visualItemRect(row).center());
         require(menu->isVisible(), "right click did not open this project's menu");
         menu->hide();
-        auto* action = menu->actions().value(0);
-        require(action && action->text().contains(QStringLiteral("删除项目")), "missing remove action");
+        auto* action = menu->findChild<QAction*>("removeProject");
+        require(action && menu->actions().contains(action) && action->text() == QStringLiteral("删除项目…"), "missing remove action");
         action->trigger();
         auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
         require(box && box->text().contains(row->text(0)) &&

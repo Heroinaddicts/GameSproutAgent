@@ -134,6 +134,48 @@ void exerciseEdits() {
     edit["expected_version"] = sha(readBytes(file));
     expect(call("edit_file", edit)["code"] == "UNREADABLE" && readBytes(alias) == readBytes(file), "Hard link edited");
 }
+void exerciseOutput(const QDir& temp) {
+    const auto root = temp.filePath("project");
+    const auto output = temp.filePath(QStringLiteral("交付 文档/本周"));
+    const auto path = QStringLiteral("@output/报告/摘要.md");
+    const auto file = QDir(output).filePath(QStringLiteral("报告/摘要.md"));
+    const auto content = QStringLiteral("# 工作摘要\r\n已完成。\n");
+    std::atomic_bool cancel(false);
+    const auto create = [&](const QString& target, const QString& directory, const QString& text) {
+        return ProjectReadTools::Execute(root, "create_file", {{"path", target}, {"content", text}}, cancel, false, directory);
+    };
+    expect(!create(path, {}, content).success && !temp.exists("project/@output"), "Unconfigured output fell back to source");
+    expect(!ProjectReadTools::Execute(root, "create_file", {{"path", path}, {"content", content}, {"output_directory", output}},
+                                     cancel).success, "Tool arguments supplied their own output directory");
+    expect(!ProjectReadTools::Execute(root, "create_file", {{"path", path}, {"content", content}, {"root", root}},
+                                     cancel, false, output).success, "Output creation accepted a root selector");
+    expect(!ProjectReadTools::Execute(root, "create_file", {{"path", path}, {"content", content}}, cancel, true, output).success,
+           "Ticket mode accepted an ordinary output creation");
+    expect(!create("src/ordinary.md", output, "wrong").success && !temp.exists("project/src/ordinary.md")
+           && !QFileInfo::exists(output), "Output authorization applied to an ordinary path");
+    expect(create("src/ordinary.md", {}, "source").success && readBytes(temp.filePath("project/src/ordinary.md")) == "source",
+           "Ordinary creation no longer writes to the project");
+
+    const auto added = create(path, output, content);
+    const auto receipt = QJsonDocument::fromJson(added.text.toUtf8()).object();
+    expect(added.success && receipt == added.details && receipt["ok"] == true && receipt["path"] == path
+           && QDir::fromNativeSeparators(receipt["output_path"].toString()) == file
+           && readBytes(file) == content.toUtf8(), "Output creation returned an incorrect path or changed UTF-8 content");
+    const auto duplicate = create(path, output, "overwrite");
+    expect(!duplicate.success && duplicate.details["code"] == "ALREADY_EXISTS" && readBytes(file) == content.toUtf8(),
+           "Repeated output creation overwrote the original");
+    for (const auto& bad : QStringList{"@output/", "@output/../escape.md", "@output/sub/../../escape.md",
+                                      "@output/.git/config", "@output/NUL.txt", "@output\\alias.md"})
+        expect(!create(bad, output, content).success, "Unsafe output path accepted");
+    expect(!QFileInfo::exists(QDir(output).filePath("../escape.md")) && !temp.exists("project/@output"),
+           "Output escaped the configured directory or created a literal @output folder");
+
+    // Reuse the fixture's project/jump link to other, both inside and above the configured output directory.
+    expect(!create("@output/jump/through.md", root, content).success && !temp.exists("other/through.md"),
+           "Output creation followed a linked subdirectory");
+    expect(!create(path, temp.filePath("project/jump/missing"), content).success && !temp.exists("other/missing"),
+           "Output directory creation followed a linked ancestor");
+}
 void exercise() {
     QTemporaryDir fixture;
     expect(fixture.isValid(), "Could not make isolated directory");
@@ -213,6 +255,7 @@ void exercise() {
     const auto escaped = invoke("search_text", {{"query", "OUTSIDE_SENTINEL"}});
     expect(escaped.success && !escaped.text.contains("OUTSIDE_SENTINEL"), "Searched external directory");
     expect(invoke("list_directory", {}).text.contains("jump"), "Link missing from directory listing");
+    exerciseOutput(temp);
     cancel = true;
     expect(!invoke("search_text", {{"query", "third"}}).success, "Cancelled operation succeeded");
 }

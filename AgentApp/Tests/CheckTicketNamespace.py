@@ -7,10 +7,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import textwrap
-import time
 import uuid
 
 
@@ -50,8 +48,39 @@ def run(args, root):
             raise AssertionError((result.returncode, result.stdout.decode(errors="replace"),
                                   result.stderr.decode(errors="replace")))
         return result.stdout.decode()
+    # Simulate an unclean supervisor exit and a concurrent session in a dedicated
+    # Linux test root. Never enumerate or clean any real ticket or command state.
+    recovery = """
+        import importlib.util, os, sys, tempfile
+        from contextlib import ExitStack
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location("isolated_exec", sys.argv[1])
+        backend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backend)
+        with tempfile.TemporaryDirectory(prefix="agentapp-ns-check-") as base:
+            backend.PRIVATE = Path(base)
+            with ExitStack() as active:
+                live = backend.allocate_stage(active)
+                unknown = live.parent / "unrelated"
+                unknown.mkdir()
+                marker = live / "flag"
+                marker.touch()
+                child = os.fork()
+                if child == 0:
+                    with ExitStack() as lost:
+                        abandoned = backend.allocate_stage(lost)
+                        (abandoned / "link").symlink_to(unknown)
+                        os._exit(0)
+                assert os.waitpid(child, 0)[1] == 0
+                assert len(list(live.parent.iterdir())) == 3
+                with ExitStack() as new:
+                    other = backend.allocate_stage(new)
+                    assert set(live.parent.iterdir()) == {live, other, unknown} and marker.exists()
+            assert list(live.parent.iterdir()) == [unknown]
+    """
+    check([*entry[:-1], "-B", "-c", textwrap.dedent(recovery), script])
     guest = """
-        import errno, os, socket
+        import errno, os, socket, subprocess, sys
         from pathlib import Path
         assert os.getuid() == 65534 and os.getgid() == 65534
         facts = dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
@@ -73,23 +102,29 @@ def run(args, root):
             assert local.family == socket.AF_UNIX
         Path('owned').write_text('owner')
         Path('/tmp/ticket-marker').write_text('private')
+        assert all(os.environ[k] == '/tmp' for k in ('TMPDIR','TMP','TEMP','AGENTAPP_SCRATCH','HOME'))
+        subprocess.run([sys.executable,'-c',"import os, pathlib, tempfile;"
+                        "assert tempfile.gettempdir() == os.environ['AGENTAPP_SCRATCH'] == '/tmp';"
+                        "pathlib.Path(os.environ['TEMP'], 'child.txt').write_text('child');"
+                        "pathlib.Path('child-build').mkdir()"], check=True)
+        assert Path('/tmp/child.txt').read_text() == 'child'
     """
     check(command(first, guest.replace("REAL_MARKER", repr(linux_path(real_project / "marker")))))
-    assert (first / "Owner/owned").read_text()=="owner"
+    assert not (first / "Owner/owned").exists() and not (first / "Owner/child-build").exists()
     assert (first / "Other/marker").read_text()=="original" and (real_project / "marker").read_text()=="original"
-    check(command(first, "from pathlib import Path; assert Path('/tmp/ticket-marker').read_text()=='private'"))
+    check(command(first, "from pathlib import Path; assert not Path('/tmp/ticket-marker').exists() and not Path('/tmp/child.txt').exists()"))
     check(command(second, "from pathlib import Path; assert not Path('/tmp/ticket-marker').exists()"))
     check(command(first, "raise AssertionError('must never execute')", scope="Other"), 125)
     check(command(real_project, "raise AssertionError('must never execute')"), 125)
-    check(command(first, "from pathlib import Path; Path('invalid').symlink_to('/tmp/ticket-marker')"), 125)
+    check(command(first, "from pathlib import Path; Path('invalid').symlink_to('/tmp/ticket-marker')"))
     assert not (first / "Owner/invalid").exists()
-    # Wait for a live grandchild (in a separate process group), then drop the owner's
-    # pipe. A fresh invocation checks that it did not survive namespace shutdown.
+    # Wait for the grandchild (in its own process group) to announce itself.
+    # It inherits our pipe. Even though each invocation has a fresh /tmp, we can
+    # still observe a leak directly if it prints its second message.
     snippet = """
         import subprocess, sys, time
-        subprocess.Popen([sys.executable, '-c', "import time;from pathlib import Path;time.sleep(2);Path('/tmp/survived').touch()"],
-                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print('ready', flush=True)
+        subprocess.Popen([sys.executable, '-c', "import time;print('ready',flush=True);time.sleep(2);print('survived',flush=True)"],
+                         start_new_session=True)
         time.sleep(30)
     """
     with subprocess.Popen(command(first, snippet, ["--watch-stdin"]), stdin=subprocess.PIPE,
@@ -97,12 +132,35 @@ def run(args, root):
         assert running.stdout.readline().strip()==b"ready"
         running.stdin.close()
         assert running.wait(timeout=8)==125
-    time.sleep(2.4)
-    check(command(first, "from pathlib import Path; assert not Path('/tmp/survived').exists()"))
+        assert not running.stdout.read()
     # Reproduce Qt's per-invocation private receipt path. No repository source or real project's files are writable.
     backend = root / "supervisor" / "isolated_exec.py"
     backend.parent.mkdir()
     shutil.copyfile(Path(__file__).resolve().parents[1] / "Modules/ToolRunModule/isolated_exec.py", backend)
+    view = backend.parent / "workspace"
+    (view / "src").mkdir(parents=True)
+    (view / "src/input.txt").write_text("original")
+    def project(command, *options):
+        return [*entry[:-1], linux_path(backend), "--workspace", linux_path(view),
+                "--project", "--cwd", "src", *options, "--", "/bin/sh", "-c", command]
+    shell = """set -eu
+test "$PWD" = /workspace/src
+test "$(cat input.txt)" = original
+test ! -e ../ExportedFBX_model_test
+test ! -e /tmp/test-file
+echo changed > input.txt
+/bin/sh -c 'mkdir ../ExportedFBX_model_test && touch "$AGENTAPP_SCRATCH/test-file"'
+test -f /tmp/test-file
+test -d ../ExportedFBX_model_test
+"""
+    check(project(shell, "--command-receipt"))
+    receipt = json.loads(backend.with_name("command-result.json").read_bytes())
+    assert receipt == {"exit_code":0, "workspaceChanged":False}
+    check(project(shell + "exit 19"), 19)
+    check(project(shell + "sleep 20", "--timeout", "1"), 125)
+    check(project(shell))
+    check(project(shell, "--writable", "src"), 125)
+    assert (view / "src/input.txt").read_text() == "original" and not (view / "ExportedFBX_model_test").exists()
     for work in (first, second):
         (work / "Owner/go.mod").write_text("module fixture\n\ngo 1.22\n")
         (work / "Owner/p.go").write_text("package p\nconst Value = 7\n")
@@ -129,7 +187,7 @@ def run(args, root):
     assert build(first, "wrong-owner", owner="2", expected=125) is None
     assert build(second, "other-order")["reused"] is False
     assert build(first, "new-revision", revision=3)["reused"] is False
-    # Even with identical source, an intervening command may have changed /tmp and its build products.
+    # An intervening command invalidates reuse, but does not inherit the last build's files.
     check(command(first, "from pathlib import Path; Path('/tmp/extra-input').write_text('different')"))
     assert build(first, "new-temp", revision=3)["reused"] is False
     same = build(first, "same-again", revision=3)
@@ -162,8 +220,8 @@ def run(args, root):
         assert build(first, "ctest", system="cmake", mode="test")["ok"]
     else:
         assert build(first, "missing-ctest", system="cmake", mode="test", expected=125) is None
-    print("PASS: own writes, read-only peers, inaccessible source, capabilities and network, persistent private temp,"
-          " separate tickets, provenance validation, rejected symlink, cancellation of descendants; "
+    print("PASS: disposable project and ticket writes, private child temp, read-only peers, inaccessible source,"
+          " capabilities and network, independent tickets, crash recovery and active leases, timeout and cancellation; "
           "scoped build evidence, forced builds, fresh tests, empty suites, stale revisions and failed build invalidation.")
 
 

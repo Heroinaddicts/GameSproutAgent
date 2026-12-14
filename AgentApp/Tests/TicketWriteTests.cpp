@@ -5,8 +5,11 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QSemaphore>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QUuid>
 #include <stdexcept>
 
@@ -142,6 +145,45 @@ struct TicketWriteFixture {
 
     void restart() { tools.Release(nullptr); } // Clear memory and reopen receipts from the same data directory.
 
+    void collectCommand() {
+        check(tools.pool_.waitForDone(30000),"command did not finish or stop");
+        tools.Update(nullptr);
+    }
+
+    QJsonObject command(const QString& id, const QString& outputDirectory, const QString& path,
+                        const QString& script, const QString& expectedError = {}) {
+        ProjectToolCall c{"actor","thread","turn",id,root,"export_command",{{"path",path},{"command",script}}};
+        c.outputDirectory = outputDirectory;
+        const bool cancel = expectedError == "CANCELLED";
+        int replies = 0;
+        bool success = false;
+        QString result;
+        tools.Execute(c,[&](bool ok,const QString& text) { ++replies; success = ok; result = text; });
+        if (cancel) tools.Cancel(c.sessionId,c.turnId);
+        check(tools.pool_.waitForDone(120000),"export worker timeout");
+        tools.Update(nullptr);
+        const auto body = QJsonDocument::fromJson(result.toUtf8()).object();
+        if (replies != 1 || success != expectedError.isEmpty() || body["ok"] != success ||
+            (!success && body["code"] != expectedError)) {
+            qCritical().noquote() << id << "replies" << replies << "success" << success << result.left(800);
+            throw std::runtime_error("unexpected export_command response");
+        }
+        if (success || cancel) {
+            const auto row = load(receipts+"/"+receiptId(c)+".json");
+            check(row["status"] == (cancel ? "cancelled" : "completed") && row["output"] == result &&
+                  row["outputDirectory"] == outputDirectory,
+                  "export callback disagreed with durable receipt");
+        }
+        if (success) {
+            const auto saved = outputDirectory + "/" + path.section('/',1);
+            check(body["path"] == path && body["output_path"] == saved &&
+                  body["exit_code"].toInt(-1) == 0 && body["bytes"].toInteger() == QFileInfo(saved).size() &&
+                  body["version"] == version(saved), "export receipt disagreed with the published file");
+        }
+        qInfo().noquote() << id << (success ? QString::number(body["bytes"].toInteger()) + " bytes" : expectedError);
+        return body;
+    }
+
     void restartAndReplay(const ProjectToolCall& c, const QJsonObject& row) {
         restart();
         bool replayed = false;
@@ -203,6 +245,109 @@ struct TicketWriteFixture {
 };
 
 namespace {
+QString shellPath(QString path) {
+#ifdef Q_OS_WIN
+    // Use the actual WSL mapping for our own marker, including non-default drive mounts.
+    QProcess wsl;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("WSL_UTF8","1");
+    wsl.setProcessEnvironment(env);
+    wsl.start(QDir(qEnvironmentVariable("SystemRoot")).filePath("System32/wsl.exe"),
+              {"--cd","/","--exec","/usr/bin/wslpath","-a","-u",QDir::toNativeSeparators(path)});
+    check(wsl.waitForFinished(15000) && wsl.exitStatus()==QProcess::NormalExit && wsl.exitCode()==0,
+          "cannot convert fixture path through WSL");
+    path = QString::fromUtf8(wsl.readAllStandardOutput()).trimmed();
+#endif
+    check(path.startsWith('/') && !path.contains('\n'),"invalid guest path");
+    return "'" + path.replace("'","'\\''") + "'";
+}
+
+void projectCommand() {
+    TicketWriteFixture f;
+    const QString base = QFileInfo(f.root).absolutePath();
+    const QString marker = base + "/untouched";
+    writeFile(marker,"keep");
+    const auto run = [&](QString id, QString command, QString expected, QString cwd = "Owner", bool cancel = false) {
+        ProjectToolCall call{"actor","thread","turn",id,f.root,"run_project_command",
+                             {{"cwd",cwd},{"command",command}}};
+        call.cancelled = std::make_shared<std::atomic_bool>(false);
+        QString reply;
+        int count = 0;
+        f.execute(call,[&](bool, const QString& text) { reply=text; ++count; });
+        if (cancel) {
+            QThread::msleep(1500);
+            call.cancelled->store(true);
+        }
+        f.collectCommand();
+        const auto row = load(f.receipts+"/"+f.receiptId(call)+".json");
+        if (row["status"] != expected) qWarning() << id << row["status"] << reply;
+        check(count == 1 && row["status"] == expected && row["output"] == reply,"command outcome not preserved");
+        check(version(marker)==hash("keep") && version(f.target)==hash("old") &&
+              !QFileInfo::exists(f.root+"/Owner/run-test") && !QFileInfo::exists(base+"/ExportedFBX_animtest"),
+              "a subprocess wrote outside its private copy");
+        return reply;
+    };
+    const auto script = QStringLiteral(
+        "set -eu\n"
+        "test \"$(cat example.txt)\" = old\n"
+        "test \"$TEMP:$TMP:$TMPDIR:$AGENTAPP_SCRATCH\" = /tmp:/tmp:/tmp:/tmp\n"
+        "mkdir run-test\n"
+        "/bin/sh -ec 'echo trial > example.txt; echo child > \"$TMP/child.tmp\"; touch run-test/file'\n"
+        "if mkdir %1 || printf overwritten > %2; then exit 82; fi\n"
+        "test -f run-test/file; cat \"$TEMP/child.tmp\"; echo managed-ok\n")
+        .arg(shellPath(base+"/ExportedFBX_animtest"),shellPath(marker));
+    check(run("parent",script,"completed").contains("managed-ok"),"missing command output");
+    check(run("nonzero","touch /tmp/failed; exit 21","failed").contains("21"),"lost process exit code");
+    run("cancel","touch /tmp/stopped; /bin/sh -c 'sleep 60' & wait","cancelled","Owner",true);
+    run("next","test ! -e run-test && test ! -e /tmp/child.tmp && test ! -e /tmp/failed && test ! -e /tmp/stopped","completed");
+    run("outside","echo invalid","failed","../");
+    qInfo("Verified project scratch, child writes, exit, cancellation, fresh state and scope");
+}
+
+void exportCommand() {
+    TicketWriteFixture f;
+    const auto base = QFileInfo(f.root).absolutePath();
+    const auto out = base + QStringLiteral("/外部 报告");
+    f.command("markdown",out,"@output/report.md","printf '# Result\\n'; printf 'warning\\n' >&2");
+    check(version(out+"/report.md") == hash("# Result\n"),"report did not contain stdout alone");
+
+    const auto marker = base + "/host marker";
+    writeFile(marker,"untouched");
+    const auto script = QStringLiteral(
+        "cat Owner/example.txt || exit 40\n"
+        "if printf overwrite > Owner/example.txt; then exit 41; fi\n"
+        "if printf outside > %1; then exit 42; fi\n"
+        "/bin/sh -c 'if printf child > Owner/new.txt; then exit 43; fi; printf child-ok' || exit 44\n"
+        "printf parent-ok\n").arg(shellPath(marker));
+    f.command("isolation",out,"@output/isolated.txt",script);
+    check(version(out+"/isolated.txt")==hash("oldchild-okparent-ok") && version(f.target)==hash("old") &&
+          version(marker)==hash("untouched") && !QFileInfo::exists(f.root+"/Owner/new.txt"),
+          "project, host or subprocess write escaped isolation");
+
+    f.command("binary",out,"@output/raw.bin","printf '\\000\\377A\\r\\n\\000'; printf noise >&2");
+    check(version(out+"/raw.bin")==hash(QByteArray::fromHex("00ff410d0a00")),"binary stdout changed");
+    f.command("limit",out,"@output/max.bin","head -c 8388608 /dev/zero");
+    check(version(out+"/max.bin")==hash(QByteArray(8*1024*1024,'\0')),"8 MiB boundary was truncated");
+    f.command("oversize",out,"@output/large.bin","head -c 8388609 /dev/zero","OUTPUT_LIMIT");
+    const auto failure = f.command("nonzero",out,"@output/failed.md","printf partial; exit 7","COMMAND_FAILED");
+    check(failure["exit_code"] == 7,"lost shell exit status");
+    qInfo() << "nonzero exit_code" << failure["exit_code"].toInt();
+    f.command("empty",out,"@output/empty.md","printf diagnostic >&2","EMPTY_OUTPUT");
+    f.command("cancel",out,"@output/cancelled.md","printf partial; sleep 2","CANCELLED");
+    f.command("existing",out,"@output/report.md","printf replace","ALREADY_EXISTS");
+    f.command("escape",out,"@output/../escaped.md","printf outside","OUT_OF_SCOPE");
+    f.command("ordinary",out,"Owner/new.txt","printf source","OUT_OF_SCOPE");
+    f.command("unbound",{},"@output/unbound.md","printf unbound","OUT_OF_SCOPE");
+    f.command("nested",out,"@output/other/else.txt","printf nested","OUT_OF_SCOPE");
+    f.command("reserved",out,"@output/@output","printf reserved","OUT_OF_SCOPE");
+    check(!QFileInfo::exists(base+"/escaped.md") && !QFileInfo::exists(f.root+"/@output") &&
+          !QFileInfo::exists(f.root+"/Owner/new.txt") && version(out+"/report.md")==hash("# Result\n"),
+          "unauthorized path or overwrite reached disk");
+    const auto entries = QDir(out).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,QDir::Name);
+    check(entries==QStringList{"isolated.txt","max.bin","raw.bin","report.md"},"unexpected files after failed exports");
+    qInfo("Verified isolated shell and child, host guards, raw stdout, 8 MiB boundary and failed exports");
+}
+
 void failedWriteAndRecovery() {
     TicketWriteFixture f;
     check(f.run(f.patch("first","old","changed"))["status"]=="completed","initial write failed");
@@ -338,6 +483,14 @@ void uncertainPublication() {
 int main(int argc,char** argv) {
     QCoreApplication app(argc,argv);
     try {
+        if (app.arguments().contains("--project-command")) {
+            projectCommand();
+            return 0;
+        }
+        if (app.arguments().contains("--export-command")) {
+            exportCommand();
+            return 0;
+        }
         failedWriteAndRecovery();
         uncertainPublication();
         for (bool create : {false,true}) {

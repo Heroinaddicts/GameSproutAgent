@@ -2,15 +2,82 @@
 #include "AgentStateFile.h"
 #include "../Shared/ProjectFileAccess.h"
 #include "../Shared/SessionDirectories.h"
+#include "../Shared/TicketPaths.h"
 
 #include <QDebug>
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
 #include <QUuid>
 #include <algorithm>
 #include <utility>
+
+namespace {
+QString outputPath(const QString& root, const QString& value, QString& error, bool checkDisk = true) {
+    auto path = QDir::fromNativeSeparators(value.trimmed());
+    const bool useDefault = path.isEmpty();
+    if (useDefault) path = QStringLiteral("Output");
+    if (QDir::isRelativePath(path)) {
+        path = QDir::cleanPath(path);
+        if (!ProjectFileAccess::validRelative(path)) {
+            error = QStringLiteral("输出目录的相对路径无效或超出项目根目录。项目外的目录请填写本机绝对路径。");
+            return {};
+        }
+        path = QDir(root).filePath(path);
+    }
+#ifdef Q_OS_WIN
+    static const QRegularExpression drive(QStringLiteral("^[A-Za-z]:/"));
+    const bool local = path.contains(drive);
+    if (local) path[0] = path.at(0).toUpper();
+    constexpr int volumeLength = 3;
+#else
+    const bool local = path.startsWith('/') && !path.startsWith("//");
+    constexpr int volumeLength = 1;
+#endif
+    path = QDir::cleanPath(path);
+    const auto relative = path.mid(volumeLength);
+    if (!local || !relative.isValidUtf16() || (!relative.isEmpty() && !TicketPaths::safeRelative(relative))) {
+        error = QStringLiteral("输出目录必须是有效的本机目录路径。");
+        return {};
+    }
+    // Restoring a project must not probe or redirect a disconnected output drive.
+    if (!checkDisk) return path;
+    if (relative.isEmpty() || relative == ".") {
+        error = QStringLiteral("不能将磁盘根目录设为输出目录，请选择一个子目录。");
+        return {};
+    }
+    if (!useDefault && !TicketPaths::allowedName(relative)) {
+        error = QStringLiteral("输出路径包含受保护的目录或名称（如 .git、.ssh），请选择其他目录。");
+        return {};
+    }
+    auto current = path.left(volumeLength);
+#ifdef Q_OS_WIN
+    const auto volume = QDir::toNativeSeparators(current);
+    const auto type = GetDriveTypeW(reinterpret_cast<LPCWSTR>(volume.utf16()));
+    if (type == DRIVE_REMOTE || type == DRIVE_UNKNOWN || type == DRIVE_NO_ROOT_DIR) {
+        error = QStringLiteral("请选择本机可用磁盘上的输出目录。");
+        return {};
+    }
+#endif
+    for (const auto& part : relative.split('/', Qt::SkipEmptyParts)) {
+        current = QDir(current).filePath(part);
+        const QFileInfo info(current);
+        if (ProjectFileAccess::isLink(info)) {
+            error = QStringLiteral("输出目录路径不能经过链接或重解析点：%1").arg(current);
+            return {};
+        }
+        if (!info.exists()) break;
+        if (!info.isDir()) {
+            error = QStringLiteral("输出目录路径指向文件而非目录：%1").arg(current);
+            return {};
+        }
+    }
+    return path;
+}
+}
 
 bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
     moduleApi_ = api;
@@ -70,6 +137,13 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
                              row.value("initialMainModelProfileId").toString()};
         if (project.id.isEmpty() || project.name.isEmpty() || !QDir::isAbsolutePath(project.path) || ids.contains(project.id) || IsRemoved(project.id))
             return false;
+        const auto output = row.value("outputDirectory");
+        if (!output.isUndefined() && !output.isString()) return false;
+        project.outputDirectory = outputPath(project.path, output.toString(), error, false);
+        if (project.outputDirectory.isEmpty()) {
+            qCritical().noquote() << error;
+            return false;
+        }
         allParallel &= row.value("collaborationMode") == "parallel";
         const auto initial = row.value("initialChildren");
         if (!initial.isUndefined() && !initial.isArray()) return false;
@@ -126,6 +200,8 @@ bool ProjectModule::CreateProject(const ProjectSetup& setup, QString& error) {
             return false;
         }
     }
+    const auto output = outputPath(root, setup.outputDirectory, error);
+    if (output.isEmpty()) return false;
     AgentModelProfile profile;
     if (!setup.mainModelProfileId.isEmpty() && !ResolveModelProfile(setup.mainModelProfileId, profile, error)) return false;
     QSet<QString> names{QStringLiteral("项目主会话")};
@@ -159,7 +235,7 @@ bool ProjectModule::CreateProject(const ProjectSetup& setup, QString& error) {
     }
     const QString previous = activeId_;
     activeId_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    projects_.append({activeId_, name, root, setup.mainModelProfileId});
+    projects_.append({activeId_, name, root, setup.mainModelProfileId, output});
     if (!seeds.isEmpty()) initialChildren_.insert(activeId_, seeds);
     if (!Save(error)) {
         initialChildren_.remove(activeId_);
@@ -169,6 +245,25 @@ bool ProjectModule::CreateProject(const ProjectSetup& setup, QString& error) {
     }
     Notify();
     return true;
+}
+
+bool ProjectModule::SetOutputDirectory(const QString& projectId, const QString& directory, QString& error) {
+    error.clear();
+    for (auto& project : projects_) {
+        if (project.id != projectId) continue;
+        const auto output = outputPath(project.path, directory, error);
+        if (output.isEmpty()) return false;
+        if (project.outputDirectory == output) return true;
+        const auto previous = std::exchange(project.outputDirectory, output);
+        if (!Save(error)) {
+            project.outputDirectory = previous;
+            return false;
+        }
+        Notify();
+        return true;
+    }
+    error = QStringLiteral("未找到指定项目。");
+    return false;
 }
 
 bool ProjectModule::SelectProject(const QString& id, QString& error) {
@@ -223,7 +318,8 @@ bool ProjectModule::RemoveProject(const QString& id, QString& error) {
 bool ProjectModule::Save(QString& error) const {
     QJsonArray rows;
     for (const auto& project : projects_) {
-        QJsonObject row{{"id", project.id}, {"name", project.name}, {"path", project.path}};
+        QJsonObject row{{"id", project.id}, {"name", project.name}, {"path", project.path},
+                        {"outputDirectory", project.outputDirectory}};
         if (!project.initialMainModelProfileId.isEmpty()) row.insert("initialMainModelProfileId", project.initialMainModelProfileId);
         QJsonArray children;
         for (const auto& seed : initialChildren_.value(project.id)) {

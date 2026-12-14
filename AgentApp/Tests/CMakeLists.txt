@@ -48,6 +48,14 @@ target_include_directories(AgentTaskIntentTests PRIVATE ../Modules/Shared)
 target_compile_options(AgentTaskIntentTests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 set_target_properties(AgentTaskIntentTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 add_test(NAME Agent.Workflow.TaskIntent COMMAND AgentTaskIntentTests)
+add_executable(AgentCommandScratchTests CommandScratchTests.cpp)
+target_link_libraries(AgentCommandScratchTests PRIVATE Qt6::Core)
+target_compile_features(AgentCommandScratchTests PRIVATE cxx_std_20)
+target_include_directories(AgentCommandScratchTests PRIVATE ../Modules/Shared)
+target_compile_options(AgentCommandScratchTests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+set_target_properties(AgentCommandScratchTests PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+add_test(NAME Agent.Tools.CommandScratch COMMAND AgentCommandScratchTests)
+set_tests_properties(Agent.Tools.CommandScratch PROPERTIES TIMEOUT 60)
 foreach(check IN ITEMS WorkflowRules WorkflowProof)
     add_executable(Agent${check}Tests ${check}Test.cpp)
     target_link_libraries(Agent${check}Tests PRIVATE Qt6::Core AgentApp::LauncherApi)
@@ -60,7 +68,9 @@ endforeach()
 find_package(Qt6 REQUIRED COMPONENTS Concurrent)
 add_executable(AgentTicketWriteTests TicketWriteTests.cpp
     ../Modules/ToolRunModule/ToolRunModule.cpp ../Modules/ToolRunModule/ProjectReadTools.cpp
-    ../Modules/ToolRunModule/TicketFileTools.cpp ../Modules/ToolRunModule/IsolatedCommand.cpp)
+    ../Modules/ToolRunModule/TicketFileTools.cpp ../Modules/ToolRunModule/IsolatedCommand.cpp
+    ../Modules/ToolRunModule/isolated.qrc)
+set_target_properties(AgentTicketWriteTests PROPERTIES AUTORCC ON)
 target_include_directories(AgentTicketWriteTests PRIVATE ../Modules/ToolRunModule)
 target_compile_definitions(AgentTicketWriteTests PRIVATE AGENT_TEST_TICKET_WRITES)
 target_link_libraries(AgentTicketWriteTests PRIVATE Qt6::Concurrent)
@@ -83,6 +93,15 @@ foreach(driver IN ITEMS AgentTicketWriteTests AgentHistoryRecoveryTests AgentCod
     set_target_properties(${driver} PROPERTIES FOLDER "Module/Tests" RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 endforeach()
 add_test(NAME Agent.Tools.WriteRecovery COMMAND AgentTicketWriteTests)
+option(AGENTAPP_TEST_LINUX_ISOLATION "Exercise the installed Linux or WSL isolation backend" OFF)
+if(AGENTAPP_TEST_LINUX_ISOLATION)
+    add_test(NAME Agent.Tools.ProjectCommand COMMAND AgentTicketWriteTests --project-command)
+    set_tests_properties(Agent.Tools.ProjectCommand PROPERTIES TIMEOUT 180 LABELS "integration;local-isolation"
+        ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1")
+    add_test(NAME Agent.Tools.ExportCommand COMMAND AgentTicketWriteTests --export-command)
+    set_tests_properties(Agent.Tools.ExportCommand PROPERTIES TIMEOUT 240 LABELS "integration;local-isolation"
+        ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1")
+endif()
 add_test(NAME Agent.Execution.HistoryRecovery COMMAND AgentHistoryRecoveryTests)
 set_tests_properties(Agent.Tools.WriteRecovery Agent.Execution.HistoryRecovery PROPERTIES TIMEOUT 60)
 
@@ -178,6 +197,15 @@ add_test(NAME Agent.Collaboration.AutomaticDispatch COMMAND "${CMAKE_COMMAND}" "
     "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:AgentAutomaticDispatchView>"
     "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/dispatch/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
 set_tests_properties(Agent.Collaboration.AutomaticDispatch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
+add_fixture(AgentReplyDocumentsView ReplyDocumentsView.cpp reply-documents-driver ZReplyDocumentsView)
+target_link_libraries(AgentReplyDocumentsView PRIVATE Qt6::Widgets)
+target_compile_options(AgentReplyDocumentsView PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+set_target_properties(AgentReplyDocumentsView PROPERTIES AUTOMOC ON FOLDER "View/Tests")
+add_test(NAME Agent.Desktop.ReplyDocuments COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:AgentReplyDocumentsView>"
+    "-Dscenario=ReplyDocuments" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/reply-documents/$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
+set_tests_properties(Agent.Desktop.ReplyDocuments PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
 foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode PeerDispatch DispatchTranscript DispatchResults)
     set(driver Agent${scenario}View)
     add_fixture(${driver} ${scenario}View.cpp ${scenario}-driver Z${scenario}View)
@@ -428,8 +456,14 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/LocalAdmissionTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
     set_tests_properties(Agent.Context.LocalAdmission PROPERTIES TIMEOUT 30)
-    option(AGENTAPP_TEST_LINUX_ISOLATION "Exercise the installed Linux or WSL work-order isolation backend" OFF)
     if(AGENTAPP_TEST_LINUX_ISOLATION)
+        add_test(NAME Agent.Execution.ManagedCommand COMMAND ${project_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/managed-command/$<CONFIG>")
+        set_tests_properties(Agent.Execution.ManagedCommand PROPERTIES TIMEOUT 120
+            ENVIRONMENT "AGENT_DIRECT_WORKFLOW=managed-command")
+        add_test(NAME Agent.Execution.OutputRouting COMMAND ${project_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/output-routing/$<CONFIG>")
+        set_tests_properties(Agent.Execution.OutputRouting PROPERTIES TIMEOUT 120)
         add_test(NAME Agent.Workflow.Direct COMMAND ${project_protocol_command}
             "${CMAKE_CURRENT_BINARY_DIR}/workflow-direct/$<CONFIG>")
         set_tests_properties(Agent.Workflow.Direct PROPERTIES TIMEOUT 150
@@ -447,7 +481,8 @@ if(relay_test_python)
         set_tests_properties(Agent.Collaboration.BuiltDeliveryInputs PROPERTIES TIMEOUT 220)
         add_test(NAME Agent.Execution.TicketNamespace COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckTicketNamespace.py" --scratch "${CMAKE_CURRENT_BINARY_DIR}")
-        set_tests_properties(Agent.Execution.TicketNamespace PROPERTIES TIMEOUT 90)
+        set_tests_properties(Agent.Execution.TicketNamespace PROPERTIES TIMEOUT 360)
+        set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 360)
         set_property(TEST Agent.Execution.ProjectProtocol APPEND PROPERTY ENVIRONMENT "AGENT_VERIFY_ISOLATED_EXEC=1")
     endif()
 endif()

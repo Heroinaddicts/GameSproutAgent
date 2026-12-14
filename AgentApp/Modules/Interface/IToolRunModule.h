@@ -20,6 +20,7 @@ struct ProjectToolCall {
     int ticketRevision = 0;
     QString ticketDirectory; // Trusted metadata outside the project, never supplied by the model.
     std::shared_ptr<std::atomic_bool> cancelled; // Live RPC only. Never part of a persisted receipt.
+    QString outputDirectory; // Host-confirmed absolute directory for this turn's @output/ creation only.
 };
 
 struct ProjectToolRecord {

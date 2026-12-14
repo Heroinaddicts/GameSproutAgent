@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ProjectReadTools.h"
+#include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
 
 #include <QCryptographicHash>
@@ -75,22 +76,85 @@ inline bool publish(const QString& staged, const QString& path, bool create) {
 #endif
 }
 
-// Called only after the host has selected the physical root and checked the published argument schema.
-inline Result execute(const QString& root, const QString& name, const QJsonObject& args,
-                      const std::atomic_bool& cancelled, int limit) {
+using Pins = std::vector<std::unique_ptr<ProjectFileAccess::Directory>>;
+
+inline bool singleOutputName(const QString& relative) {
+    return !relative.isEmpty() && !relative.contains('/') && !ProjectOutputPath::isReserved(relative);
+}
+
+inline bool pinChild(QString& directory, const QString& part, bool create, Pins& pins, bool configured = false) {
     using namespace ProjectFileAccess;
-    const bool create = name == "create_file";
-    const auto rel = args["path"].toString();
+    const auto next = QDir(directory).filePath(part);
+    if (isLink(QFileInfo(next))) return false;
+    if (create && !QFileInfo::exists(next)) QDir(directory).mkdir(part);
+    pins.push_back(std::make_unique<Directory>(next));
+    const auto& physical = pins.back()->resolved;
+#ifdef Q_OS_WIN
+    // A user-entered existing directory can differ in case. Keep the spelling from its handle.
+    if (physical.compare(next, configured ? Qt::CaseInsensitive : Qt::CaseSensitive) != 0) return false;
+#else
+    Q_UNUSED(configured);
+    if (physical != next) return false;
+#endif
+    if (!QFileInfo(next).isDir() || isLink(QFileInfo(next))) return false;
+    directory = physical;
+    return true;
+}
+
+// Pin from the local volume down, including ancestors of a not-yet-created output directory.
+// Receipt recovery passes no creation permit and must never recreate missing directories.
+inline QString outputRoot(const QString& configured, Pins& pins, const std::atomic_bool* createUnlessCancelled = nullptr,
+                          const std::atomic_bool* rpcCancelled = nullptr) {
+    const auto path = QDir::fromNativeSeparators(configured);
+#ifdef Q_OS_WIN
+    static const QRegularExpression localDrive(QStringLiteral("^[A-Za-z]:/"));
+    if (!localDrive.match(path).hasMatch()) return {};
+    auto current = path.left(3).toUpper();
+#else
+    if (!path.startsWith('/') || path.startsWith("//")) return {};
+    auto current = QStringLiteral("/");
+#endif
+    const auto parts = path.mid(current.size());
+    if (parts == "." || !parts.isValidUtf16() || !TicketPaths::safeRelative(parts) || !TicketPaths::allowedName(parts)) return {};
+#ifdef Q_OS_WIN
+    const auto volume = QDir::toNativeSeparators(current);
+    const auto type = GetDriveTypeW(reinterpret_cast<LPCWSTR>(volume.utf16()));
+    if (type == DRIVE_REMOTE || type == DRIVE_UNKNOWN || type == DRIVE_NO_ROOT_DIR) return {};
+#endif
+    pins.push_back(std::make_unique<ProjectFileAccess::Directory>(current));
+    if (pins.back()->resolved != current) return {};
+    for (const auto& part : parts.split('/')) {
+        if ((createUnlessCancelled && createUnlessCancelled->load()) || (rpcCancelled && rpcCancelled->load())) return {};
+        if (!pinChild(current, part, createUnlessCancelled != nullptr, pins, true)) return {};
+    }
+    return current;
+}
+
+// Called only after the host has selected the physical root and checked the published argument schema.
+inline Result execute(const QString& projectRoot, const QString& name, const QJsonObject& args,
+                      const std::atomic_bool& cancelled, int limit, const QString& outputDirectory = {},
+                      const QByteArray* commandOutput = nullptr, const std::atomic_bool* rpcCancelled = nullptr) {
+    using namespace ProjectFileAccess;
+    const bool create = name == "create_file" || name == "export_command";
+    const auto cancelledNow = [&] { return cancelled.load() || (rpcCancelled && rpcCancelled->load()); };
+    const auto requested = args["path"].toString();
+    const bool exporting = !outputDirectory.isEmpty();
+    const auto rel = exporting ? ProjectOutputPath::relative(requested) : requested;
     const auto previous = create ? QStringLiteral("absent") : args["expected_version"].toString();
-    const auto reject = [&](const QString& code, const QString& message) { return error(code, message, rel); };
+    const auto reject = [&](const QString& code, const QString& message) { return error(code, message, requested); };
     const auto stopped = [&] { return reject("CANCELLED", "Operation cancelled before publication."); };
     const auto invalid = [&] { return reject("INVALID_PATH", "Use a project-relative file path without links or sensitive names."); };
     const auto changed = [&] { return reject("VERSION_CHANGED", "File changed or disappeared. Read it again before editing."); };
-    const auto exists = [&] { return reject("ALREADY_EXISTS", "Use read_file then edit_file to change an existing file."); };
-    const auto saved = [&](const QString& status, const QString& hash) {
-        return result(true, {{"path", rel}, {"base_version", previous}, {"version", hash}, {"status", status}});
-    };
-    if (rel == "." || !TicketPaths::safeRelative(rel) || !TicketPaths::allowedName(rel)) return invalid();
+    const auto exists = [&] { return reject("ALREADY_EXISTS", exporting ? "Choose another output file name."
+        : "Use read_file then edit_file to change an existing file."); };
+    if (name == "export_command") {
+        if (!exporting || !singleOutputName(rel) || !commandOutput || commandOutput->isEmpty() || commandOutput->size() > limit)
+            return reject("INVALID_OUTPUT", "Expected a complete, non-empty export up to 8 MiB.");
+    } else if (commandOutput) return invalid();
+    if (exporting) {
+        if (!create || args.contains("root") || rel.isEmpty()) return invalid();
+    } else if (ProjectOutputPath::isReserved(rel) || rel == "." || !TicketPaths::safeRelative(rel)
+               || !TicketPaths::allowedName(rel)) return invalid();
     static const QRegularExpression sha(QStringLiteral("\\A[a-f0-9]{64}\\z"));
     auto before = args["old_text"].toString();
     auto after = args[create ? "content" : "new_text"].toString();
@@ -101,26 +165,33 @@ inline Result execute(const QString& root, const QString& name, const QJsonObjec
     // Serialize ordinary writes across the worker pool, including aliases of the same root.
     static std::mutex writes;
     const std::lock_guard lock(writes);
-    if (cancelled.load()) return stopped();
+    if (cancelledNow()) return stopped();
+    Pins pins;
+    const auto root = exporting ? outputRoot(outputDirectory, pins, &cancelled, rpcCancelled) : projectRoot;
+    if (root.isEmpty()) return cancelledNow() ? stopped()
+        : reject("INVALID_WORKSPACE", "Expected a local, non-root output directory without links or sensitive names.");
     const auto path = QDir(root).filePath(rel);
     const auto parent = QFileInfo(path).absolutePath();
-    std::vector<std::unique_ptr<Directory>> pins;
+    const auto saved = [&](const QString& status, const QString& hash) {
+        QJsonObject body{{"path", requested}, {"base_version", previous}, {"version", hash}, {"status", status}};
+        if (exporting) body["output_path"] = path;
+        if (commandOutput) {
+            body["bytes"] = qint64(commandOutput->size());
+            body["exit_code"] = 0;
+        }
+        return result(true, body);
+    };
     auto directory = root;
     const auto parts = rel.split('/');
     for (qsizetype i = 0; i + 1 < parts.size(); ++i) {
-        if (cancelled.load()) return stopped();
-        const auto next = QDir(directory).filePath(parts[i]);
-        if (isLink(QFileInfo(next))) return invalid();
-        if (create && !QFileInfo::exists(next)) QDir(directory).mkdir(parts[i]);
-        pins.push_back(std::make_unique<Directory>(next));
-        if (pins.back()->resolved != next || !QFileInfo(next).isDir() || isLink(QFileInfo(next))) return invalid();
-        directory = next;
+        if (cancelledNow()) return stopped();
+        if (!pinChild(directory, parts[i], create, pins)) return invalid();
     }
     if (directory != parent || isLink(QFileInfo(path))) return invalid();
     QByteArray original, updated;
     if (create) {
         if (QFileInfo::exists(path)) return exists();
-        updated = after.toUtf8();
+        updated = commandOutput ? *commandOutput : after.toUtf8();
     } else {
         if (!QFileInfo::exists(path)) return changed();
         if (!load(root, path, limit, original)) return reject("UNREADABLE", "Expected a writable, unlinked regular file up to 8 MiB.");
@@ -147,7 +218,7 @@ inline Result execute(const QString& root, const QString& name, const QJsonObjec
     }
     if (updated.size() > limit) return reject("SIZE_OR_ENCODING", "Result exceeds 8 MiB.");
     const auto hash = version(updated);
-    if (cancelled.load()) return stopped();
+    if (cancelledNow()) return stopped();
     const auto temporary = QDir(parent).filePath(".agentapp-" + QUuid::createUuid().toString(QUuid::Id128));
     QFile output(temporary);
     if (!output.open(QIODevice::NewOnly | QIODevice::WriteOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner))
@@ -164,7 +235,7 @@ inline Result execute(const QString& root, const QString& name, const QJsonObjec
         || isLink(QFileInfo(path)) || isLink(QFileInfo(temporary))) return invalid();
     QByteArray current;
     if (!create && (!load(root, path, limit, current) || current != original)) return changed();
-    if (cancelled.load()) return stopped();
+    if (cancelledNow()) return stopped();
     if (!publish(temporary, path, create))
         return create && QFileInfo::exists(path) ? exists() : reject("WRITE_FAILED", "Could not publish the staged file.");
 #ifdef Q_OS_WIN

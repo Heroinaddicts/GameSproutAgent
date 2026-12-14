@@ -2,7 +2,10 @@
 #include "IDispatchWorkspace.h"
 #include "CodexAdapterModule.h"
 #include "CodexApprovalPolicy.h"
-#include "../Shared/ProjectFileAccess.h"
+#include "../Shared/OutputIntent.h"
+#include "../Shared/ProjectOutputPath.h"
+#include "../Shared/TaskIntent.h"
+#include "../Shared/TicketPaths.h"
 #include "../Shared/WorkflowRules.h"
 
 #include <QCryptographicHash>
@@ -25,6 +28,22 @@ QString json(const QJsonObject& object) {
 bool allowed(const QJsonObject& args, const QStringList& names) {
     for (auto it = args.cbegin(); it != args.cend(); ++it) if (!names.contains(it.key())) return false;
     return true;
+}
+
+QString ticketOutputDirectory(const QString& project, const QString& output, const QStringList& scope) {
+    if (project.isEmpty() || !output.isValidUtf16() || !ProjectFileAccess::within(project, output)) return {};
+    const auto relative = output == project ? QStringLiteral(".") : QDir(project).relativeFilePath(output);
+    if (!TicketPaths::safeRelative(relative) || !TicketPaths::allowedName(relative) ||
+        !TicketPaths::inScope(scope, relative) || ProjectOutputPath::isReserved(relative)) return {};
+    // The destination may not exist yet. Never suggest a path redirected since project setup.
+    auto current = project;
+    for (const auto& part : relative.split('/')) {
+        current = QDir(current).filePath(part);
+        const QFileInfo info(current);
+        if (ProjectFileAccess::isLink(info) || (info.exists() && !info.isDir())) return {};
+        if (!info.exists()) break;
+    }
+    return relative;
 }
 
 QStringList requestFields(const QString& action) {
@@ -294,12 +313,85 @@ bool CodexAdapterModule::RefreshSessionDirectory(QString& error) {
     return budgets_->SetProjectSessions(registry, error);
 }
 
+std::optional<CodexAdapterModule::Session::OutputBinding> CodexAdapterModule::ResolveOutput(
+        const QString& actor, const Session& session, const QString& text, CodexInputKind kind,
+        int ticketRevision, QString& error) const {
+    const auto owner = ProductSession(ExecutionOwner(actor));
+    const auto child = children_.constFind(actor);
+    if (child != children_.cend()) {
+        const auto parent = sessions_.constFind(owner.id);
+        if (parent == sessions_.cend() || parent->threadId != child->task.parentThreadId ||
+            parent->turnId != child->task.parentTurnId || parent->output.turnId != parent->turnId ||
+            parent->output.projectId != owner.projectId || parent->output.guarded) {
+            error = QStringLiteral("父回合未授权临时子任务。");
+            return std::nullopt;
+        }
+        auto output = parent->output;
+        output.turnId.clear();
+        output.userRequest.clear();
+        return output;
+    }
+    QString request;
+    if (kind == CodexInputKind::User) {
+        request = TaskIntent::continuation(text) && !session.lastUserRequest.isEmpty() ? session.lastUserRequest : text;
+    } else {
+        // Follow authenticated dependencies to the coordinator. Never treat a ticket title,
+        // acceptance criterion, model reply or host event body as a user-selected destination.
+        auto number = session.activeTicket;
+        auto participant = actor;
+        QSet<qint64> visited;
+        while (number > 0 && !visited.contains(number)) {
+            const auto tickets = collaboration_->Requests(owner.projectId, participant);
+            const auto found = std::find_if(tickets.cbegin(), tickets.cend(), [&](const auto& ticket) {
+                return ticket.number == number && ticket.projectId == owner.projectId;
+            });
+            if (found == tickets.cend() || (visited.isEmpty() &&
+                (ticketRevision <= 0 || found->revision != ticketRevision ||
+                 (session.isolatedExecutor ? found->responderId : found->requesterId) != actor)) ||
+                (!visited.isEmpty() && found->responderId != participant)) break;
+            visited.insert(number);
+            if (!found->parentNumber) {
+                const auto& origin = found->origin;
+                if (origin != CollaborationOrigin{}) {
+                    const auto source = ProductSession(found->requesterId);
+                    if (source.projectId != owner.projectId || source.threadId != origin.threadId ||
+                        origin.threadId.isEmpty() || origin.turnId.isEmpty() || origin.userRequest.isEmpty()) break;
+                    request = origin.userRequest;
+                }
+                number = 0;
+                break;
+            }
+            participant = found->requesterId;
+            number = found->parentNumber;
+        }
+        if (number || visited.isEmpty()) {
+            error = QStringLiteral("无法核对本轮工单的原始用户请求。");
+            return std::nullopt;
+        }
+    }
+    for (const auto& project : projects_->Projects()) {
+        if (project.id != owner.projectId) continue;
+        const auto plan = OutputIntent::resolve(request, project.path, project.outputDirectory);
+        if (!plan.error.isEmpty()) { error = plan.error; return std::nullopt; }
+        Session::OutputBinding output{project.id, plan.guarded ? plan.directory : project.outputDirectory, {}};
+        output.guarded = plan.guarded;
+        output.fileName = plan.guarded ? plan.fileName : QString{};
+        output.projectCommands = !plan.guarded && !request.isEmpty() && OutputIntent::allowsProjectCommand(request);
+        output.readOnly = plan.guarded && TaskIntent::detail::detect(request) == TaskIntent::detail::Goal::ReadOnly;
+        if (kind == CodexInputKind::User) output.userRequest = request;
+        return output;
+    }
+    error = QStringLiteral("无法确认本轮请求的项目。");
+    return std::nullopt;
+}
+
 bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread, const QStringList& roots,
-                                    const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error) {
+                                    const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error,
+                                    const QString& resumedTurn) {
     ModelSelection model;
     if (!ResolveModel(actor, model, error)) return false;
     const auto live = sessions_.constFind(actor);
-    if (live == sessions_.cend() || live->model != model) {
+    if (live == sessions_.cend() || live->threadId != thread || live->model != model) {
         error = QStringLiteral("会话模型配置在绑定期间已更改，请重新发送。");
         return false;
     }
@@ -308,14 +400,52 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
     for (const auto& project : projects_->Projects()) {
         if (project.id != owner.projectId) continue;
         const auto child = children_.constFind(actor);
+        Session::OutputBinding output{project.id, project.outputDirectory, {}};
+        if (live->startingTurn) {
+            output = live->output;
+            if (output.projectId != project.id) {
+                error = QStringLiteral("本轮输出目录所属项目已变化，请重新发送。");
+                return false;
+            }
+        } else if (!resumedTurn.isEmpty()) {
+            // An already-running turn must not acquire a newly selected destination.
+            output = live->output;
+            if (output.projectId != project.id || output.turnId != resumedTurn) {
+                error = QStringLiteral("恢复回合缺少对应的输出授权。");
+                return false;
+            }
+        } else if (child != children_.cend()) {
+            const auto parent = sessions_.constFind(owner.id);
+            if (parent == sessions_.cend() || parent->threadId != child->task.parentThreadId ||
+                parent->turnId != child->task.parentTurnId || parent->output.projectId != project.id ||
+                parent->output.turnId != parent->turnId) {
+                error = QStringLiteral("无法确认子任务所属父回合的输出目录。");
+                return false;
+            }
+            output = parent->output;
+            output.turnId.clear();
+            output.userRequest.clear();
+        }
         const auto responsibility = child == children_.cend() ? owner.responsibility : child->task.spec.goal;
         QJsonObject facts{{"project_id",project.id},{"project_name",project.name},{"session_id",owner.id},
+            {"output_directory",output.directory},{"output_only",output.guarded},
+            {"native_commands",false},
+            {"project_commands",output.projectCommands && !output.guarded && CanUseTerminal(actor,*live)},
+            {"output_writable",(live->startingTurn || !resumedTurn.isEmpty()) && CanPublishOutput(actor,*live)},
             {"session_name",owner.name},{"relative_directories",QJsonArray::fromStringList(owner.relativeDirectories)},
             {"host_os",QSysInfo::prettyProductName()},{"host_kernel",QSysInfo::kernelType()},
             {"shell",localShell_},{"cwd",roots.first()},
             {"workspace_roots",QJsonArray::fromStringList(roots)},{"responsibility",responsibility},
             {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
+        if (!output.fileName.isEmpty()) facts["output_filename"] = output.fileName;
+        if (facts["project_commands"].toBool()) {
+            facts["execution_os"] = "Linux";
+            facts["shell"] = "/bin/sh";
+            facts["execution_environment"] = "run_project_command uses a fresh private copy of one assigned root at /workspace. "
+                "All command changes, child processes and /tmp are discarded on exit. Only structured file tools persist edits.";
+        }
         if (child != children_.cend()) facts["session_responsibility"] = owner.responsibility;
+        output.ticketPrefix.clear();
         if (live->isolatedWorkOrder) {
             if (!live->sessionWork.isEmpty()) facts["session_work"] = live->sessionWork;
             else {
@@ -326,9 +456,12 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             const auto* workspaces=dynamic_cast<const IDispatchWorkspace*>(collaboration_);
             if (live->isolatedExecutor && workspaces && workspaces->UsesProjectDirectory(project.id,live->activeTicket)) {
                 facts["execution_environment"] = "Structured file tools read and write the real project, using paths relative to project_root. "
-                    "Command tools use /bin/sh in isolated Linux with read-only project source and writable /tmp.";
+                    "Builds see read-only sources. Shell commands use /bin/sh in isolated Linux. Writable copies "
+                    "of the assigned directories and /tmp are discarded on exit. Use structured tools to persist edits.";
                 facts["project_root"] = project.path;
                 facts["workspace_mode"] = "project";
+                output.ticketPrefix = ticketOutputDirectory(project.path, output.directory, owner.relativeDirectories);
+                if (!output.ticketPrefix.isEmpty()) facts["ticket_output_directory"] = output.ticketPrefix;
             } else {
                 facts["execution_os"] = "Linux";
                 facts["execution_environment"] = live->isolatedExecutor
@@ -345,6 +478,7 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
         if (!budgets_->Bind(actor, role, thread, error, reviewerModel, project.id, facts, model.profileId)) return false;
         auto current = sessions_.find(actor);
         if (current != sessions_.end() && current->threadId == thread) {
+            current->output = output;
             current->reviewerRole = reviewerModel.isEmpty() ? std::nullopt : std::optional(role);
         }
         return true;
@@ -369,6 +503,8 @@ QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, const QSt
     }
     assignment["workspace_roots"] = QJsonArray::fromStringList(roots);
     const auto live = sessions_.constFind(ownerId);
+    if (live != sessions_.cend() && live->output.projectId == owner.projectId)
+        assignment["output_directory"] = live->output.directory;
     const auto* workspaces=dynamic_cast<const IDispatchWorkspace*>(collaboration_);
     if (live != sessions_.cend() && live->isolatedExecutor && workspaces
         && workspaces->UsesProjectDirectory(owner.projectId,live->activeTicket)) {

@@ -9,6 +9,9 @@ from TicketSandboxFixture import filesystem_path
 
 
 SAMPLE = "Service/sample data.bin"
+ROWS_FILE = "Service/rows.txt"
+ROWS = [f"Sample line {i:03d}" for i in range(65)]
+LIMIT_CASES = ((None, 20), (1, 1), (64, 64), (65, 64), (100, 64), (2**33, 64))
 MARKER = "ReaFixture"
 TAIL = "the amber kite"
 LONG_LINE = "We walked beside the river. " * 11 + "Then we saw " + TAIL + " above the trees."
@@ -63,6 +66,7 @@ def prepare(root, env, agent):
     (root / "p" / SAMPLE).write_bytes(sample())
     if dispatch:
         return
+    (root / "p" / ROWS_FILE).write_bytes("\n".join(ROWS).encode("ascii"))
     (root / "q" / SAMPLE.split("/")[-1]).write_bytes(b"OtherProjectSample")
     with (root / "p/large.bin").open("wb") as large:
         large.truncate(32 * 1024 * 1024 + 1)
@@ -77,7 +81,9 @@ def exercise(root, thread, turn, tools, tool_result):
     assert set(fields) == {"path", "view", "query", "limit", "public_note"}, fields
     assert set(fields["view"]["enum"]) == {"overview", "strings", "imports", "exports"}
     assert fields["view"]["default"] == "overview" and fields["query"]["maxLength"] == 128
-    assert [fields["limit"][key] for key in ("minimum", "maximum", "default")] == [1, 64, 20]
+    limit = fields["limit"]
+    assert (limit["type"], limit["minimum"], limit["default"]) == ("integer", 1, 20), limit
+    assert "maximum" not in limit and "64" in limit["description"], limit
     assert not any(row["name"].startswith("rea_") and row != spec for row in tools)
 
     def inspect(label, args, failed=False):
@@ -101,10 +107,19 @@ def exercise(root, thread, turn, tools, tool_result):
     reject("directory", {"path":"Service"}, "UNREADABLE")
     reject("large", {"path":"large.bin"}, "SIZE_LIMIT")
     reject("missing-path", {}, "INVALID_ARGUMENT")
-    for i, fields in enumerate(({"view":"unknown"}, {"query":123}, {"limit":0}, {"limit":65},
-                                {"limit":True}, {"query":"a"*129}, {"unexpected":True})):
+    for i, fields in enumerate(({"view":"unknown"}, {"query":123}, {"query":"a"*129}, {"unexpected":True})):
         reject("invalid-" + str(i), dict(path=SAMPLE, **fields), "INVALID_ARGUMENT")
+    for i, value in enumerate((0, -1, True, "50", 1.5, None)):
+        reject(f"bad-limit-{i}", {"path":SAMPLE, "limit":value}, "INVALID_ARGUMENT")
     if os.environ["AGENT_DIRECT_WORKFLOW"] == "rea-runtime":
+        # One more row than the cap distinguishes a genuinely bounded page from a short file.
+        for requested, effective in LIMIT_CASES:
+            args = {"path":ROWS_FILE, "view":"strings"}
+            if requested is not None:
+                args["limit"] = requested
+            result = inspect(f"page-{requested}", args)
+            assert result["ok"] is True and result["effective_limit"] == effective, result
+            assert result["items"] == ROWS[:effective] and result["truncated"] is True, result
         for view, token in (("overview", hashlib.sha256(sample()).hexdigest()), ("strings", MARKER),
                             ("imports","ExampleImport"), ("exports","ExampleExport")):
             args = {"path":SAMPLE, "public_note":"Inspect the local fixture"}
@@ -141,6 +156,9 @@ def verify(profile, main, work, turns):
     assert receipts and all(r["session"] == main["id"] and r["thread"] == main["threadId"] and
                             r["ticketNumber"] == work["number"] for r in receipts)
     successful = {r["id"] for r in receipts if r["status"] == "completed"}
-    expected = {"rea-overview", "rea-strings", "rea-imports", "rea-exports", "rea-tail"} if os.environ["AGENT_DIRECT_WORKFLOW"] == "rea-runtime" else set()
+    expected = set()
+    if os.environ["AGENT_DIRECT_WORKFLOW"] == "rea-runtime":
+        expected = {"rea-overview", "rea-strings", "rea-imports", "rea-exports", "rea-tail"}
+        expected.update(f"rea-page-{requested}" for requested, _ in LIMIT_CASES)
     assert successful == expected, successful
     print("Verified REA project scope, read-only workflow and MCP receipts", sorted(successful))

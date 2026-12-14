@@ -33,16 +33,16 @@ inline Goal reaIntent(const QString& text) {
     return QString(text).remove(quoted).contains(development) ? Goal::Unknown : Goal::ReadOnly;
 }
 
-inline Goal detect(const QString& input) {
-    const auto text = input.simplified().toLower();
+inline Goal detect(const QString& input, const QString& acceptance = {}) {
+    const auto text = (acceptance.isEmpty() ? input : input + QLatin1Char(' ') + acceptance).simplified().toLower();
     if (text.isEmpty()) return Goal::Unknown;
 
     static const QRegularExpression readOnly(QStringLiteral(
         R"(只读(?:调研|分析|检查|查看|探索|审查|模式|操作|[，。 ,]|$)|(?:只|仅|先)(?:需|做|进行)?(?:分析|调研|调查|查看|看看|排查|检查|研究|探索|审查|定位)|)"
         R"(\b(?:read[ -]only|(?:only|just|first) (?:analy[sz]e|investigate|inspect|review|explore)|(?:analysis|investigation|review) only|analy[sz]e first)\b)"));
     static const QRegularExpression noEdit(QStringLiteral(
-        R"((?:不要|不用|无需|不需要|禁止|请勿|别|暂不|不允许|不)(?:再|做任何|直接)?(?:修改|改动|更改|编辑|写入|动代码|改代码|改文件|改任何|修复|实现|写代码|动手|改(?=[。， ,]|$))(?!其他|其它|其余|无关|别的)|)"
-        R"(\b(?:no (?:code )?(?:changes?|edits?|writes?)|(?:do not|don't|never|without) (?:make changes|chang(?:e|ing)|modif(?:y|ying)|edit(?:ing)?|writ(?:e|ing)|fix(?:ing)?))\b)"));
+        R"((?:不要|不用|无需|不需要|禁止|请勿|别|暂不|不允许|不)(?:再|做任何|直接)?(?:修改|改动|更改|编辑|写入|写(?:任何)?文件|动代码|改代码|改文件|改任何|修复|实现|写代码|动手|改(?=[。， ,]|$))(?!其他|其它|其余|无关|别的)|)"
+        R"(\b(?:no (?:(?:code|file) )?(?:changes?|edits?|writes?)|(?:do not|don't|never|without) (?:make changes|chang(?:e|ing)|modif(?:y|ying)|edit(?:ing)?|writ(?:e|ing)|fix(?:ing)?))\b)"));
     static const QRegularExpression thenEdit(QStringLiteral(
         R"(先(?:进行)?(?:分析|排查|定位|研究|检查|查看).{0,64}(?:再|然后|之后|接着)(?:直接|进行)?(?:修复|修改|解决|实现|开发|重构)|)"
         R"(\bfirst (?:analy[sz]e|investigate|inspect|review).{0,64}then (?:fix|implement|modify)\b)"));
@@ -100,7 +100,20 @@ inline Goal detect(const QString& input) {
         R"(\b(?:complex|multiple (?:features|requirements|modules)|multi[ -](?:step|module|part)|cross[ -]module)\b)"));
     if (changes) return text.contains(complex) ? Goal::Spec : Goal::Change;
     if (checking) return Goal::Verify;
-    if (text.contains(investigate)) return Goal::Explore;
+    if (text.contains(investigate)) {
+        // A separate save/export instruction needs a writable document workflow.
+        // Reporting findings in chat or inspecting an export feature stays read-only.
+        static const QRegularExpression saveDocument(QStringLiteral(
+            R"((?:^|并且?|然后|再|同时|[，。；,;])\s*请?(?:(?:把|将)(?:分析)?(?:结果|结论))?)"
+            R"((?:导出|保存|另存)\s*(?:为|成|到|至)?(?:一份|一个)?(?:分析)?(?:报告|文档|文件)(?=$|[，。；！？,;.!?\s]|到|至|在|并)|)"
+            R"((?:^|[,;.] *|\b(?:and|then) )(?:please )?(?:save|export) (?:(?:the )?(?:analysis|results?|findings) (?:as|to|in) )?)"
+            R"((?:a |an |the )?(?:analysis )?(?:report|document|file)\b)"));
+        // Acceptance criteria can begin with a separate directive after the title.
+        if (!text.contains(question) && (text.contains(saveDocument) ||
+            (!acceptance.isEmpty() && acceptance.simplified().toLower().contains(saveDocument))))
+            return Goal::Ordinary;
+        return Goal::Explore;
+    }
     return Goal::Unknown;
 }
 
@@ -132,7 +145,7 @@ inline QString assignment(const QString& userRequest, const QString& title, cons
     const auto user = detail::detect(userRequest);
     if (user == Goal::ReadOnly || user == Goal::Explore || user == Goal::Verify) return detail::mode(user);
     if (detail::detect(title) == Goal::Verify) return detail::mode(Goal::Verify);
-    const auto task = detail::detect(title + QLatin1Char(' ') + acceptance);
+    const auto task = detail::detect(title, acceptance);
     if (task == Goal::ReadOnly || task == Goal::Verify) return detail::mode(task);
     if (user == Goal::Debug || user == Goal::Spec) return detail::mode(user);
     if (task != Goal::Unknown) return detail::mode(task);

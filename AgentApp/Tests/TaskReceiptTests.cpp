@@ -29,6 +29,8 @@ void checkReceipts() {
     check(label("ticket_build",{{"system","go"},{"cwd","tests"}})==QStringLiteral("编译 Go 包 · tests") &&
           label("run_isolated_command",{{"command","go version"},{"cwd","src"}})==QStringLiteral("运行隔离命令 · go · src"),
           "Build and shell operations lack a concrete target");
+    check(label("run_project_command",{{"command","go test ."},{"root","Engine"},{"cwd","src"}})
+          ==QStringLiteral("在临时副本中运行命令 · go · Engine/src"),"Managed shell lost its temporary scope");
     check(!AgentToolTarget({{"path","src/file.go"},{"new_text","private body"}}).contains("new_text"),
           "File replacement content was copied into a display label");
     read.summary = "proof.txt:1: B3-SXHDDW3JLLNX\n";
@@ -53,6 +55,22 @@ void checkReceipts() {
     check(missing.status == "failed", "A read with no child evidence was accepted");
 
     task.spec.kind = "test";
+    ProjectToolRecord managed;
+    managed.call = {"session","child","turn","managed","root","run_project_command",
+                    {{"cwd","src"},{"command","go test ."}}};
+    managed.status = "completed";
+    managed.summary = "exit_code=0\nPASS";
+    const auto checked = TaskReceipt::Build(task,"child","turn","completed","done",{}, {managed},{},1024);
+    check(checked.status == "completed" && checked.json["evidence"].toArray().size()==1,
+          "Managed command was not recognized as test evidence");
+    const auto result = checked.json["evidence"].toArray().first().toObject();
+    check(result["command"]=="go test ." && result["exit_code"].toInt(-1)==0 && result["excerpt"]=="PASS",
+          "Managed test lost the actual exit status or output");
+    managed.status = "failed";
+    managed.summary = "exit_code=21\nexit_code=0\nPASS";
+    const auto bad = TaskReceipt::Build(task,"child","turn","completed","OK",{}, {managed},{},1024);
+    check(bad.status=="failed" && bad.json["evidence"].toArray().first().toObject()["exit_code"].toInt()==21,
+          "Failed managed command was incorrectly accepted");
     ProjectCommandRecord command;
     command.sessionId = "session";
     command.threadId = "child";

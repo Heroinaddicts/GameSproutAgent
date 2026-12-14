@@ -6,6 +6,7 @@
 class ChildSetupCard;
 class QComboBox;
 class IModelSettings;
+class OutputDirectoryField;
 class QLabel;
 class QLineEdit;
 class QScrollArea;
@@ -23,6 +24,7 @@ private:
     const IModelSettings* models_;
     QComboBox* mainModel_;
     QLineEdit *root_, *name_;
+    OutputDirectoryField* output_;
     QLabel *mainScope_, *error_;
     QScrollArea* scroll_;
     QVBoxLayout* children_;

@@ -29,6 +29,12 @@ turns = {}
 stop = {}
 policies = {}
 trace_prompts = {}
+output_prompts = {
+    "请用命令把项目文件列表导出为 清单.txt。": "outputCommand",
+    "请把报告保存到 Common/报告.md。": "outputExplicit",
+    "请导出摘要。": "outputDefault",
+    "你好": "outputReset",
+} if os.getenv("AGENT_PROTOCOL_CASE") == "output-routing" else {}
 
 
 def send(obj):
@@ -94,6 +100,45 @@ def check_file_permissions(thread, turn, writable):
                 "threadId": thread, "callId": "deny-" + name, "x-codex-turn-metadata": {"turn_id": turn}}},
                 expected_error=True)
             assert denied["code"] == -32602 and "unavailable" in denied["message"], denied
+
+
+def output_turn(thread, turn, label):
+    # The mock app-server bypasses model instructions and talks directly to the real MCP server.
+    send({"id":"ready-" + turn, "method":"fixture/barrier", "params":{}})
+    wait("ready-" + turn)
+    if label == "outputReset":
+        assert policies[thread]["type"] == "workspaceWrite", policies[thread]
+        check_file_permissions(thread, turn, writable=True)
+        tool_result(thread, turn, "ordinary-after-export", "create_file",
+                    {"path":"Service/ordinary.txt", "content":"ordinary project file\n"})
+        return
+    assert policies[thread]["type"] == "readOnly", policies[thread]
+    listed = {row["name"]: row for row in rpc(routes[thread], "tools/list", {})["tools"]}
+    assert not {"edit_file", "delegate_tasks", "collaboration_request", "run_isolated_command", "run_project_command",
+                "ticket_create_file", "ticket_apply_patch"}.intersection(listed), list(listed)
+    assert listed["create_file"]["annotations"]["readOnlyHint"] is False
+    command = listed["export_command"]
+    assert command["annotations"]["readOnlyHint"] is False
+    schema = command["inputSchema"]
+    assert set(schema["required"]) == {"path","command"} and "root" not in schema["properties"], schema
+    directory, name, content = {
+        "outputCommand": ("Output", "清单.txt", "proof.txt\n"),
+        "outputExplicit": ("Common", "报告.md", "# 报告\n"),
+        "outputDefault": ("Output", "摘要.md", "# 摘要\n"),
+    }[label]
+    # Reject both an otherwise writable source path and destinations outside the bound directory.
+    for i, path in enumerate(("Service/" + name, "@output/../Service/" + name, (root / "q" / name).as_posix())):
+        tool_result(thread, turn, f"{label}-escape-{i}", "create_file",
+                    {"path":path, "content":"unexpected"}, expect_error=True)
+    if label != "outputDefault":
+        tool_result(thread, turn, label + "-rename", "create_file",
+                    {"path":"@output/unrequested.md", "content":"unexpected"}, expect_error=True)
+    if label == "outputCommand":
+        # Reject a caller-selected root before starting any command. Isolated execution has its own fixture.
+        tool_result(thread, turn, "output-bad-command", "export_command",
+                    {"path":name, "root":"Service", "command":"printf unexpected"}, expect_error=True)
+    saved = tool_result(thread, turn, label, "create_file", {"path":"@output/" + name, "content":content})
+    assert saved["ok"] and Path(saved["output_path"]) == root / "p" / directory / name, saved
 
 
 def assignment(thread, turn, name, kind="read"):
@@ -362,8 +407,8 @@ def isolated_order(thread, turn):
 P = pathlib.Path
 assert P('/workspace/Service/proof.txt').read_text() == 'proof from fixture p'
 assert 'return 7' in P('/workspace/Service/parcel.go').read_text()
-for path in [P('/workspace/proof.txt'), P('/workspace/Service/proof.txt'), P(sys.argv[1]),
-             P('/workspace/Service/parcel.go'), P(sys.argv[1]).with_name('parcel.go')]:
+assert not P('/tmp/receipt-probe').exists()
+for path in [P('/workspace/proof.txt'), P(sys.argv[1]), P(sys.argv[1]).with_name('parcel.go')]:
     try:
         with path.open('a') as f: f.write('fixture-write')
     except OSError as e:
@@ -371,6 +416,8 @@ for path in [P('/workspace/proof.txt'), P('/workspace/Service/proof.txt'), P(sys
     else:
         raise RuntimeError(f'external marker was writable: {path}')
 P('/tmp/ticket-marker').write_text('private temporary value')
+P('/workspace/Service/proof.txt').write_text('private changes')
+P('/workspace/Service/isolated-receipt.txt').write_text('temporary build output')
 print('{"workspaceChanged":false}')
 print('ISOLATED_WRITE_PROBE_OK')
 """
@@ -415,10 +462,15 @@ print('ISOLATED_WRITE_PROBE_OK')
 def execute(thread, turn, label):
     try:
         mark("started-" + label)
-        if os.getenv("AGENT_DIRECT_WORKFLOW"):
+        if label in output_prompts.values():
+            output_turn(thread, turn, label)
+        elif os.getenv("AGENT_DIRECT_WORKFLOW"):
             send({"id":"ready-" + turn,"method":"fixture/barrier","params":{}})
             wait("ready-" + turn)
-            if label == "directChat":
+            if os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command":
+                from ManagedCommand import exercise
+                exercise(root, thread, turn, label, routes[thread], rpc, tool)
+            elif label == "directChat":
                 check_file_permissions(thread, turn, writable=True)
             else:
                 assert policies[thread]["type"] == "readOnly", policies[thread]
@@ -564,6 +616,22 @@ def execute(thread, turn, label):
             wait("allow-" + label)
             if label == "holdA":
                 check_file_permissions(thread, turn, writable=True)
+                tool_result(thread, turn, "project-source", "create_file",
+                            {"root":"Common", "path":"protocol.md", "content":"project source\n"})
+            if label == "parallelB" and policies[thread]["type"] == "dangerFullAccess":
+                published = tool_result(thread, turn, "external-report", "create_file",
+                                        {"path":"@output/external.md", "content":"# 外部报告\n"})
+                assert published["ok"] and Path(published["output_path"]) == root / "external reports/external.md", published
+            elif label in ("holdA", "parallelB"):
+                # A's two assigned roots exclude p/Output. Q's configured folder is outside the project.
+                assert policies[thread]["type"] == "workspaceWrite", policies[thread]
+                tool_result(thread, turn, "restricted-output", "create_file",
+                            {"path":"@output/restricted.md", "content":"denied"}, expect_error=True)
+            if label == "holdB":
+                # B has the project root as its workspace, including the default output directory.
+                published = tool_result(thread, turn, "publish-report", "create_file",
+                                        {"path":"@output/protocol.md", "content":"# 项目输出\n"})
+                assert published["ok"] and Path(published["output_path"]) == root / "p/Output/protocol.md", published
             if label in ("child1", "child2"):
                 check_file_permissions(thread, turn, writable=False)
                 assert not tool(thread,turn,"read","read_file",{"path":"proof.txt"})["isError"]
@@ -592,7 +660,8 @@ for line in sys.stdin:
     req = json.loads(line)
     if "id" not in req: continue
     if "method" not in req:
-        if (scripted_turns or os.getenv("AGENT_TRACE_PROTOCOL") or os.getenv("AGENT_DIRECT_WORKFLOW")) and str(req["id"]).startswith(("done-", "ready-")):
+        if ((scripted_turns or os.getenv("AGENT_TRACE_PROTOCOL") or os.getenv("AGENT_DIRECT_WORKFLOW") or output_prompts)
+                and str(req["id"]).startswith(("done-", "ready-"))):
             assert req["error"]["code"] == -32601
             mark(req["id"])
         elif req["id"] == "fixture-human-approval":
@@ -656,6 +725,11 @@ for line in sys.stdin:
         if os.name != "nt":
             assert "SBX_NONET_ACTIVE" not in terminal_rules
         metadata = {}
+        if output_prompts and p.get("input") and (output_case := output_prompts.get(p["input"][0]["text"])):
+            registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
+            facts = registry["agents"]["b"]["pinnedContext"]
+            metadata.update(output_case=output_case, sandbox=p["sandboxPolicy"], approval=p["approvalPolicy"],
+                            output_facts={k:v for k,v in facts.items() if k.startswith("output_") or k in ("sandbox","native_commands")})
         if os.getenv("AGENT_DIRECT_WORKFLOW"):
             registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
             owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
@@ -685,7 +759,11 @@ for line in sys.stdin:
                     "collaboration_inbox", "delivery", "sign", "return")), terminal_rules
         else:
             prompt = p["input"][0]["text"]
-            if os.getenv("AGENT_DIRECT_WORKFLOW"):
+            if os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command":
+                label = {"请用终端执行 python 脚本。":"managedCommand","请导出摘要。":"managedExport",
+                         "你好":"managedChat","任务：tester":"managedTester",
+                         "任务：reader":"managedReader"}[prompt.splitlines()[0]]
+            elif os.getenv("AGENT_DIRECT_WORKFLOW"):
                 label = {"只分析 Service 目录，不修改文件。":"directRead",
                          "只读分析 Service/sample data.bin，使用 REA，禁止修改文件。":"directRead",
                          "在 Service/extension 里新增一个 Go 函数并构建":"directChange",
@@ -693,7 +771,7 @@ for line in sys.stdin:
                          "修复 Service/parcel.go 编译失败，先复现再修复并运行单元测试":"directFalseClaim",
                          "继续":"directFix","你好":"directChat"}[prompt]
             else:
-                label = classify(prompt)
+                label = output_prompts.get(prompt) or classify(prompt)
             if os.getenv("AGENT_TRACE_PROTOCOL") and label in ("first", "pair"):
                 user_item = {"type":"userMessage","id":"user-" + turn,"content":[{"type":"text","text":prompt}]}
                 send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":user_item}})

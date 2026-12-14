@@ -20,7 +20,11 @@ parser.add_argument("--rea-preview", choices=("Offline","Runtime"))
 parser.add_argument("--ticket", type=int, default=2)
 args = parser.parse_args()
 args.scratch.mkdir(parents=True, exist_ok=True)
-run = Path(tempfile.mkdtemp(prefix="replay-", dir=args.scratch))
+if args.rea_preview:
+    preview_fixture = tempfile.TemporaryDirectory(prefix="replay-", dir=args.scratch)
+    run = Path(preview_fixture.name)
+else:
+    run = Path(tempfile.mkdtemp(prefix="replay-", dir=args.scratch))
 profile = run / "profile"
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,3 +176,7 @@ for attempt in range(1 if args.rea_preview else 2):
         assert [(e["item"], e["ticket"], e["outcome"]) for e in history["events"] if e["action"] == "deliver"] == [
             ("2", ledger["number"], ""), ("2", ledger["number"], "error"),
             ("3", ledger["number"], ""), ("3", ledger["number"], "delivered")]
+
+if args.rea_preview:
+    preview_fixture.cleanup()
+    assert not run.exists()

@@ -2,9 +2,12 @@
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
 #include "IsolatedCommand.h"
+#include "ProjectEditTools.h"
 #include "ReaInspect.h"
 #include "TicketBuildTool.h"
 #include "TicketFileTools.h"
+#include "../Shared/CommandScratch.h"
+#include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
 
 #include <QCryptographicHash>
@@ -32,15 +35,36 @@ bool ticketEdit(const QString& name) {
 }
 
 bool fileEdit(const QString& name) {
-    return ticketEdit(name) || ProjectReadTools::IsEditTool(name);
+    return ticketEdit(name) || ProjectReadTools::IsEditTool(name) || name == "export_command";
+}
+
+bool requestsOutput(const ProjectToolCall& c) {
+    return c.name == "export_command" || !c.outputDirectory.isEmpty() || ProjectOutputPath::isReserved(c.arguments.value("path").toString())
+        || ProjectOutputPath::isReserved(c.arguments.value("root").toString())
+        || ProjectOutputPath::isReserved(c.arguments.value("cwd").toString());
+}
+
+bool outputCreation(const ProjectToolCall& c) {
+    if (c.outputDirectory.isEmpty() || c.ticketNumber || c.ticketRevision || !c.ticketDirectory.isEmpty()
+        || c.arguments.contains("root")) return false;
+    const auto path = c.arguments.value("path").toString();
+    if (c.name == "create_file") return path.startsWith(ProjectOutputPath::Prefix);
+    return c.name == "export_command" && ProjectEditTools::singleOutputName(ProjectOutputPath::relative(path));
+}
+
+void denyOutput(const ProjectToolCall& call, const IToolRunModule::Completion& done) {
+    if (done) done(false,ProjectEditTools::error("OUT_OF_SCOPE",
+        QStringLiteral("仅允许普通会话用 create_file 或 export_command 在本轮已授权的 @output/ 目录新建文件，不可同时指定 root。"),
+        call.arguments.value("path").toString()).text);
 }
 
 // This proof is produced only by a successful worker. An intent or a matching
 // version from another write to the same path is not proof of this call.
 QString publicationId(const ProjectToolRecord& r, const QString& output) {
     const auto& c = r.call;
-    const QJsonArray binding{c.sessionId,c.threadId,c.turnId,c.callId,c.cwd,c.name,c.arguments,
-                             c.ticketNumber,c.ticketRevision,c.ticketDirectory,r.workspaceId,r.startedMs,output};
+    QJsonArray binding{c.sessionId,c.threadId,c.turnId,c.callId,c.cwd,c.name,c.arguments,
+                       c.ticketNumber,c.ticketRevision,c.ticketDirectory,r.workspaceId,r.startedMs,output};
+    if (!c.outputDirectory.isEmpty()) binding.append(c.outputDirectory);
     return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(binding).toJson(QJsonDocument::Compact),
                                                       QCryptographicHash::Sha256).toHex());
 }
@@ -70,11 +94,22 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
         for (const auto& dir : binding["writableDirectories"].toArray()) writable.append(dir.toString());
         if (!TicketPaths::inScope(writable,rel)) return false;
     }
-    const auto path = ProjectFileAccess::resolve(c.cwd,rel);
+    auto root = c.cwd;
+    auto fileName = rel;
+    ProjectEditTools::Pins pins;
+    if (requestsOutput(c)) {
+        if (!outputCreation(c)) return false;
+        fileName = ProjectOutputPath::relative(rel);
+        if (fileName.isEmpty()) return false;
+        root = ProjectEditTools::outputRoot(c.outputDirectory,pins);
+        if (root.isEmpty()) return false;
+    }
+    const auto path = ProjectFileAccess::resolve(root,fileName);
+    if (!c.outputDirectory.isEmpty() && response["output_path"]!=path) return false;
     QFile file(path);
     constexpr int maxBytes = 8 * 1024 * 1024;
     if (path.isEmpty() || !QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly)
-        || !ProjectFileAccess::openedWithin(c.cwd,file) || file.size()>maxBytes) return false;
+        || !ProjectFileAccess::openedWithin(root,file) || file.size()>maxBytes) return false;
     const auto bytes = file.read(maxBytes+1);
     return file.error()==QFile::NoError && bytes.size()<=maxBytes && bytes.size()==file.size()
         && QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex())==version;
@@ -104,11 +139,16 @@ bool ToolRunModule::Initialize(AgentApp::AgentModuleApi* api) {
 
 bool ToolRunModule::Launch(AgentApp::AgentModuleApi*) {
     root_ = QDir(projects_->DataDirectory()).filePath("project-tool-runs");
-    return QDir().mkpath(root_);
+    if (!QDir().mkpath(root_)) return false;
+    // A crashed process can leave a large copy. Never enumerate it on the UI thread.
+    pool_.start([] { CommandScratch::recover(); });
+    return true;
 }
 
 QJsonArray ToolRunModule::Definitions() const {
     auto defs = ProjectReadTools::Definitions(true);
+    defs.append(IsolatedCommand::ProjectCommandDefinition());
+    defs.append(IsolatedCommand::ExportDefinition());
     defs.append(ReaInspect::Definition());
     defs.append(IsolatedCommand::Definition());
     defs.append(TicketBuildTool::Definition());
@@ -132,6 +172,7 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
          {"startedMs", r.startedMs}, {"summary", r.summary}, {"output", output}};
     if (r.status=="running" && details.contains("publication"))
         row["publication"] = details["publication"];
+    if (!c.outputDirectory.isEmpty()) row["outputDirectory"] = c.outputDirectory;
     if (c.ticketNumber > 0) {
         row["ticketNumber"] = c.ticketNumber;
         row["ticketRevision"] = c.ticketRevision;
@@ -191,6 +232,7 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
             json["id"].toString(), json["cwd"].toString(), json["name"].toString(), json["args"].toObject(),
             json["ticketNumber"].toInteger(), json["ticketRevision"].toInt()};
         call.ticketDirectory = json["ticketDirectory"].toString();
+        call.outputDirectory = json["outputDirectory"].toString();
         if (call.sessionId != sessionId || filename(call) != file) continue;
         ProjectToolRecord record{call, json["status"].toString(), json["summary"].toString(),
                                  json["startedMs"].toInteger(), json["workspaceId"].toString(), json["importsVersion"].toString()};
@@ -274,7 +316,12 @@ void ToolRunModule::InspectLocal(const QString& projectId,const QJsonObject& arg
 }
 
 void ToolRunModule::Execute(const ProjectToolCall& call, Completion completion) {
+    // Check before root is consumed and before an old receipt can be replayed.
+    if (requestsOutput(call) && !outputCreation(call)) return denyOutput(call,completion);
     Schedule(call, std::move(completion), [call](const std::atomic_bool& flag) {
+        if (call.name=="export_command") return IsolatedCommand::Export(call,flag);
+        if (call.name=="run_project_command")
+            return IsolatedCommand::Execute(call, {"."}, {}, flag);
         if (call.name=="rea_inspect") {
             if (call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty())
                 return ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("工单分析必须通过已绑定的工单工作区执行。"));
@@ -282,11 +329,12 @@ void ToolRunModule::Execute(const ProjectToolCall& call, Completion completion) 
         }
         auto args = call.arguments;
         args.remove("root");
-        return ProjectReadTools::Execute(call.cwd, call.name, args, flag);
+        return ProjectReadTools::Execute(call.cwd, call.name, args, flag, false, call.outputDirectory);
     });
 }
 
 void ToolRunModule::ExecuteIsolated(const ProjectToolCall& call, const QStringList& writable, const QString& ticket, Completion completion) {
+    if (requestsOutput(call)) return denyOutput(call,completion);
     QStringList readReceipts;
     if (call.name == "ticket_apply_patch" && (call.arguments.contains("start_line") || call.arguments.contains("draft_id"))) {
         const QDir directory(Directory(call.sessionId));
@@ -327,6 +375,7 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         // session, thread, turn, call ID, command and private directory in that case.
         const bool legacyCommand = !r.call.ticketNumber && call.ticketNumber > 0 && r.call.name == "run_isolated_command";
         if (r.call.name != call.name || r.call.arguments != call.arguments || r.call.cwd != call.cwd ||
+            r.call.outputDirectory != call.outputDirectory ||
             (call.name=="rea_inspect" && r.call.ticketDirectory!=call.ticketDirectory) ||
             (!legacyCommand && (r.call.ticketNumber != call.ticketNumber || r.call.ticketRevision != call.ticketRevision))) {
             completion(false, QStringLiteral("重复调用的参数与原记录不符"));
@@ -341,7 +390,7 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         QJsonObject prior;
         QString error;
         if (!AgentApp::StateFile::Load(QDir(Directory(call.sessionId)).filePath(filename(call)), prior, error)
-            || prior["status"]!=r.status || !prior.contains("output")) {
+            || prior["status"]!=r.status || prior.value("outputDirectory").toString()!=call.outputDirectory || !prior.contains("output")) {
             completion(false, r.status != "completed" && !r.summary.isEmpty() ? r.summary : QStringLiteral("无法恢复已执行的工具结果"));
             return;
         }
@@ -397,9 +446,14 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     // File tools check cancellation immediately before publishing. A later stop
     // (including Release before the next Update) cannot turn a saved edit into a draft.
     const bool inspection = call.name=="rea_inspect";
-    if ((job->cancelled->load() || (inspection && ReaInspect::rpcStopped(call))) && !(edit && result.success)) {
+    const bool rpcCancelled = (inspection || call.name=="export_command" || call.name=="run_project_command" ||
+        call.name=="run_isolated_command" || call.name=="ticket_build") && call.cancelled && call.cancelled->load();
+    if ((job->cancelled->load() || rpcCancelled) && !(edit && result.success)) {
         r.status = "cancelled";
-        output = inspection ? ReaInspect::stopped().text : QStringLiteral("已停止本次项目工具调用");
+        if (call.name=="export_command") {
+            output = ProjectEditTools::error("CANCELLED",QStringLiteral("已停止本次命令导出。"),
+                                             call.arguments.value("path").toString()).text;
+        } else output = inspection ? ReaInspect::stopped().text : QStringLiteral("已停止本次项目工具调用");
     } else {
         success = result.success;
         output = result.text;

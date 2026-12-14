@@ -4,6 +4,7 @@
 #include "ProjectToolPresentation.h"
 #include "SessionErrorText.h"
 #include "WorkflowPresentation.h"
+#include <QHash>
 #include <QJsonDocument>
 
 namespace ToolReceiptPresentation {
@@ -80,6 +81,28 @@ inline QString reaResult(const QJsonObject& target, const QString& body, bool fa
     return html;
 }
 
+// Export diagnostics can echo the command or its streams. Only known codes select UI text.
+inline QString commandExportFailure(const QString& code, int exitCode) {
+    if (code == "COMMAND_FAILED")
+        return exitCode ? QStringLiteral("命令执行失败，退出码 %1。").arg(exitCode) : QStringLiteral("命令执行失败。");
+    static const QHash<QString, QString> reasons{
+        {"ALREADY_EXISTS", QStringLiteral("输出文件已存在，请更换文件名后重试。")},
+        {"OUT_OF_SCOPE", QStringLiteral("本轮未授权在该位置导出，请确认输出目录和文件名。")},
+        {"INVALID_PATH", QStringLiteral("输出文件名无效，请使用本轮指定的文件名，不要包含目录。")},
+        {"INVALID_ARGUMENT", QStringLiteral("导出参数无效，请检查文件名和命令。")},
+        {"INVALID_WORKSPACE", QStringLiteral("无法准备导出工作区，请检查项目、输出目录和临时目录的访问权限。")},
+        {"ISOLATION_UNAVAILABLE", QStringLiteral("命令隔离环境不可用，无法完成导出。")},
+        {"INVALID_OUTPUT", QStringLiteral("命令输出不完整或校验失败，未保存文件。")},
+        {"EMPTY_OUTPUT", QStringLiteral("命令的标准输出为空，未生成文件。")},
+        {"OUTPUT_LIMIT", QStringLiteral("命令输出超过 8 MiB，请缩小导出范围后重试。")},
+        {"SIZE_OR_ENCODING", QStringLiteral("输出文件超过 8 MiB，请缩小导出范围后重试。")},
+        {"WRITE_FAILED", QStringLiteral("写入输出文件失败，请检查目录权限和磁盘空间。")},
+        {"CANCELLED", QStringLiteral("已取消命令行导出。")},
+        {"TIMEOUT", QStringLiteral("命令行导出超时，请缩小导出范围后重试。")}
+    };
+    return reasons.value(code, QStringLiteral("命令行导出失败。"));
+}
+
 inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& result, bool compact = false) {
     QString body = result.text;
     const auto line = body.indexOf('\n');
@@ -90,7 +113,8 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
     if (verb == "rea_inspect")
         return reaResult(start.toolTarget, body, result.outcome=="error", compact,
                          result.toolTarget.value("receiptTruncated").toBool());
-    const bool edit = verb == "edit_file", stage = verb == "ticket_stage_text";
+    const bool create = verb == "create_file", edit = verb == "edit_file", stage = verb == "ticket_stage_text";
+    const bool exportCommand = verb == "export_command";
     if (verb.startsWith("ticket_")) verb.remove(0, 7);
     const bool read = verb == "read_file", directory = verb == "list_directory";
     const bool find = verb == "find_files", search = verb == "search_text";
@@ -109,6 +133,8 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
         document.setArray(tasks);
     }
     auto obj = document.object();
+    const auto outputTarget = (create || exportCommand)
+        ? start.toolTarget.value("path").toString(obj.value("path").toString()) : QString{};
     const bool known = read || directory || find || search;
     const bool incomplete = known && document.isNull() && body.trimmed().startsWith('{');
     const bool clipped = result.toolTarget.value("receiptTruncated").toBool();
@@ -125,10 +151,27 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
     QString heading, sourceRows;
     QStringList rows, notes;
     const bool commandOutput = verb == "commandExecution" || verb == "fileChange" ||
-        (verb == "run_isolated_command" && body.startsWith("exit_code=")) || obj.value("exit_code").isDouble();
+        ((verb == "run_isolated_command" || verb == "run_project_command") && body.startsWith("exit_code=")) ||
+        obj.value("exit_code").isDouble();
     const bool diagnostic = (edit || stage) ? result.outcome == "error" || obj.value("ok") == false
                                             : result.outcome == "error" && !commandOutput;
-    if (verb == "delegate_tasks" && document.isNull() && body.trimmed().startsWith('[')) {
+    if (exportCommand || outputTarget.startsWith(ProjectToolPresentation::outputPrefix)) {
+        // Only the successful receipt knows where this turn actually wrote the file.
+        heading = ProjectToolPresentation::action(start.text, QJsonObject{{"path", outputTarget}});
+        const auto path = obj.value("output_path").toString();
+        const bool failed = result.outcome == "error" || obj.value("ok") == false;
+        const int exitCode = obj.value("exit_code").toInt();
+        if (exportCommand && (failed || exitCode != 0 || obj.contains("code"))) {
+            rows << commandExportFailure(obj.value("code").toString(), exitCode);
+        } else if (failed) {
+            const auto reason = sessionErrorText(obj.value("message").toString());
+            rows << (reason.isEmpty() ? QStringLiteral("输出文件失败。") : reason);
+        } else if (obj.value("ok").toBool(result.outcome == "ok") && !path.isEmpty()) {
+            rows << path;
+        } else if (!clipped) {
+            notes << QStringLiteral("回执未提供完整的输出路径。");
+        }
+    } else if (verb == "delegate_tasks" && document.isNull() && body.trimmed().startsWith('[')) {
         rows << QStringLiteral("子任务回执不完整，无法读取。");
     } else if (diagnostic && obj.value("error").isObject()) {
         rows << sessionErrorText(body);

@@ -24,10 +24,12 @@ public:
     explicit ConversationTranscript(QWidget* parent=nullptr);
     void Display(const QString& session, const QString& thread, const AgentConversation& chat,
                  const QList<SessionDispatchReceipt>& receipts, const QSet<qint64>& ticketNumbers, const IAgentHistory& history,
-                 qint64 blockedTicket = 0, const QList<ConversationDelivery>& deliveries = {});
+                 qint64 blockedTicket = 0, const QList<ConversationDelivery>& deliveries = {},
+                 const QString& projectRoot = {});
     void InvalidateThinking(const AgentTraceRef& actor);
     std::function<void(qint64,QString)> openTicket;
     std::function<void(const ConversationDelivery&, const QString&)> openReport;
+    std::function<void(const QString&,const QString&)> openReplyDocument;
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -50,7 +52,15 @@ private:
         qint64 blockedTicket=0;
         QList<ConversationDelivery> deliveries;
         qint64 reviewTicket=0;
+        QStringList documents;
         bool operator==(const Row&) const = default;
+    };
+    struct ParsedReply {
+        QString text;
+        QStringList paths;
+    };
+    struct DocumentLink {
+        QString path, action;
     };
     struct Card {
         QPointer<QTextTable> table;
@@ -63,13 +73,16 @@ private:
     void WriteThinking(QTextCursor& cursor, qsizetype index);
     bool RefreshThinking(qsizetype index);
     void WriteResults(QTextCursor& cursor, qsizetype index);
+    void WriteReplyDocuments(QTextCursor& cursor, qsizetype index, bool expanded);
     void LinkTicketMentions(int start, int end, qsizetype row);
     void SetMargins();
     void FitCard(const Card& card);
     void BeginCard(QTextCursor& cursor, Qt::Alignment side, int width, const QColor& fill, const QColor& border);
     void DrawRow(QTextCursor& cursor,qsizetype index);
     void Redraw(qsizetype first,bool rebuild,bool follow);
-    QString session_, thread_;
+    QString session_, thread_, projectRoot_;
+    QHash<qsizetype,ParsedReply> parsedReplies_;
+    QHash<QString,DocumentLink> documentLinks_;
     QList<Row> rows_;
     QSet<qint64> ticketNumbers_;
     QList<int> rowStarts_;

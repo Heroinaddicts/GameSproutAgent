@@ -29,6 +29,7 @@ private:
     ProjectCollaborationMode ExecutionMode() const override;
     bool SetExecutionMode(ProjectCollaborationMode mode, QString& error) override;
     bool CreateProject(const ProjectSetup& setup, QString& error) override;
+    bool SetOutputDirectory(const QString& projectId, const QString& directory, QString& error) override;
     QList<InitialChildSession> InitialChildren(const QString& id) const override { return initialChildren_.value(id); }
     QHash<QString, QList<InitialChildSession>> initialChildren_;
     bool Save(QString& error) const;

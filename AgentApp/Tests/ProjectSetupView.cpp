@@ -1,18 +1,27 @@
 #include "IProjectModule.h"
+#include "IProjectSetup.h"
 #include "ISessionModule.h"
 #include "SessionTreeDriver.h"
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
 #include <QDialog>
 #include <QDockWidget>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
+#include <QFileInfo>
 #include <QFileSystemModel>
 #include <QFrame>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QMainWindow>
+#include <QMenu>
 #include <QPointer>
 #include <QRadioButton>
+#include <QToolButton>
 #include <cstdio>
 
 namespace {
@@ -30,6 +39,9 @@ class ProjectSetupView final : public AgentApp::IAgentView {
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     const QDir root_{qEnvironmentVariable("AGENT_SETUP_WORK")};
+    const QString pass_ = qEnvironmentVariable("AGENT_SETUP_PASS");
+    const QString external_ = QDir(root_.canonicalPath()).filePath(QStringLiteral("外部交付 目录/报告 数据"));
+    const QString relative_ = QStringLiteral("reports/本地 汇总");
     QPointer<QDialog> dialog_;
     QFrame *runtime_ = nullptr, *editor_ = nullptr;
     int step_ = 0;
@@ -59,6 +71,9 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         require(dialog_ && dialog_->objectName() == "projectSetupDialog", "new project dialog did not open");
         control<QLineEdit>(dialog_, "setupRoot")->setText(root_.filePath(folder));
         require(control<QLineEdit>(dialog_, "setupName")->text() == folder, "directory name suggestion missing");
+        auto* output = control<QLineEdit>(dialog_, "projectOutputDirectory");
+        require(output->text().isEmpty() && QDir::fromNativeSeparators(output->placeholderText()) == root_.filePath(folder + "/Output"),
+                "new project output default does not follow the root");
     }
     QFrame* add(const QString& name, const QString& duty) {
         control<QPushButton>(dialog_, "addSetupChild")->click();
@@ -88,6 +103,79 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         submit();
         require(dialog_->isVisible() && control<QLabel>(dialog_, "setupError")->text().contains(message) &&
                 projects_->Projects().size() == 1, "invalid input partially applied or wrong feedback");
+    }
+    void checkOutputs(const QString& first, const QString& second) const {
+        QFile file(root_.filePath("profile/projects.json"));
+        require(file.open(QIODevice::ReadOnly), "cannot read saved projects");
+        const auto rows = QJsonDocument::fromJson(file.readAll()).object()["projects"].toArray();
+        const auto projects = projects_->Projects();
+        require(rows.size() == 2 && projects.size() == 2 && projects_->ActiveProjectId() == projects.last().id,
+                "output edit lost or switched projects");
+        for (int i = 0; i < 2; ++i) {
+            const auto& project = projects[i];
+            const auto expected = QDir(project.path).absoluteFilePath(i == 0 ? first : second);
+            require(QDir::isAbsolutePath(project.outputDirectory) &&
+                    QDir::fromNativeSeparators(project.outputDirectory) == expected, "wrong project output directory");
+            const auto row = rows[i].toObject();
+            require(row["id"] == project.id && row["outputDirectory"] == project.outputDirectory,
+                    "projects.json has a different output directory");
+            require(!QFileInfo::exists(expected) || (QFileInfo(expected).isDir() &&
+                    !QDirIterator(expected, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories).hasNext()),
+                    "configuring output created result files");
+        }
+    }
+    void verifyOutputs(QTreeWidget* tree, QTreeWidgetItem* engine) {
+        const auto projects = projects_->Projects();
+        auto* setup = dynamic_cast<IProjectSetup*>(projects_);
+        require(setup, "missing project setup service");
+        if (pass_ == "create") {
+            checkOutputs("Output", external_);
+            QString error;
+            require(setup->SetOutputDirectory(projects.first().id, relative_, error), qPrintable(error));
+            checkOutputs(relative_, external_);
+            for (const auto& invalid : QStringList{root_.filePath("not-a-directory"), "../outside"}) {
+                error.clear();
+                require(!setup->SetOutputDirectory(projects.last().id, invalid, error) && !error.isEmpty(),
+                        "accepted a file or escaping relative path as output directory");
+                checkOutputs(relative_, external_);
+            }
+            QFile blocked(root_.filePath("not-a-directory"));
+            require(blocked.open(QIODevice::ReadOnly) && blocked.readAll() == "Existing file, keep intact.",
+                    "invalid output overwrote an existing file");
+            return;
+        }
+        const bool reset = pass_ == "reset";
+        checkOutputs(relative_, reset ? "Output" : external_);
+        auto* row = reset ? tree->topLevelItem(0) : engine;
+        auto* button = qobject_cast<QToolButton*>(tree->itemWidget(row, 1));
+        require(button && button->menu(), "missing project actions");
+        auto* action = button->menu()->findChild<QAction*>("editProjectOutputDirectory");
+        require(action && button->menu()->actions().contains(action) && action->isEnabled() && action->isVisible(),
+                "missing output directory action");
+        action->trigger();
+        auto* form = control<QDialog>(window_, "outputDirectoryDialog");
+        auto* input = control<QLineEdit>(form, "editOutputDirectory");
+        const auto expected = reset ? QDir(projects.first().path).filePath(relative_) : external_;
+        require(input->isVisible() && QDir::fromNativeSeparators(input->text()) == expected,
+                "project menu did not restore the custom output directory");
+        if (reset) {
+            // Editing the inactive project must neither select it nor persist a cancelled change.
+            input->setText("cancelled");
+            control<QPushButton>(form, "cancelOutputDirectory")->click();
+        } else {
+            auto* save = control<QPushButton>(form, "saveOutputDirectory");
+            input->setText(root_.filePath("not-a-directory/nested"));
+            save->click();
+            auto* error = control<QLabel>(form, "outputDirectoryError");
+            require(form->isVisible() && error->isVisible() && !error->text().isEmpty(), "invalid edit lacked feedback");
+            checkOutputs(relative_, external_);
+            control<QPushButton>(form, "resetOutputDirectory")->click();
+            require(input->text().isEmpty() && !error->isVisible(), "reset did not clear the invalid output");
+            checkOutputs(relative_, external_);
+            save->click();
+        }
+        require(!form->isVisible(), "output edit dialog did not close");
+        checkOutputs(relative_, "Output");
     }
     void verify(bool restore) {
         const auto projects = projects_->Projects();
@@ -131,13 +219,14 @@ class ProjectSetupView final : public AgentApp::IAgentView {
             require(evidence.open(QIODevice::WriteOnly) && evidence.write(ids.join('\n').toUtf8()) > 0, "identity write failed");
             require(window_->grab().save(root_.filePath("project-tree.png")), "tree capture failed");
         }
-        std::puts("Verified project setup");
+        verifyOutputs(tree, main->parent());
+        std::puts("Verified project setup and independent output directories");
         step_ = 99;
         window_->close();
     }
     void Update(AgentApp::AgentViewApi*) override {
         if (step_ == 99) return;
-        if (qEnvironmentVariable("AGENT_SETUP_PASS") == "restore") { verify(true); return; }
+        if (pass_ != "create") { verify(true); return; }
         switch (step_++) {
         case 0:
             open("Empty");
@@ -177,6 +266,9 @@ class ProjectSetupView final : public AgentApp::IAgentView {
             control<QLineEdit>(editor_, "childName")->setText("Editor");
             break;
         case 5:
+            control<QLineEdit>(dialog_, "projectOutputDirectory")->setText(root_.filePath("not-a-directory"));
+            invalid(QStringLiteral("输出目录"));
+            control<QLineEdit>(dialog_, "projectOutputDirectory")->setText(QDir::toNativeSeparators(external_));
             require(dialog_->grab().save(root_.filePath("project-setup.png")), "form capture failed");
             submit();
             require(!dialog_->isVisible(), "complete setup rejected");

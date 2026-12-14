@@ -10,16 +10,16 @@ def budget_request(material, output_limit):
         "input": [
             {"role": "developer", "content": "Keep source identifiers."},
             {"role": "user", "content": "Inspect the previous result."},
-            {"type": "function_call", "name": "lookup_source", "call_id": "previous-lookup",
-             "arguments": json.dumps({"selector": material["arguments"]})},
+            {"type": "function_call", "name": "read_file", "call_id": "previous-lookup",
+             "arguments": json.dumps({"path": material["arguments"]})},
             {"type": "function_call_output", "call_id": "previous-lookup",
              "output": "START " + material["receipt"] + " END"},
             {"role": "user", "content": [{"type": "input_text", "text": "Summarize: " + material["text"]}]},
         ],
-        "tools": [{"type": "function", "name": "lookup_source",
+        "tools": [{"type": "function", "name": "read_file",
                    "description": "Look up a source. " + material["schema"],
-                   "parameters": {"type": "object", "properties": {"selector": {"type": "string"}},
-                                  "required": ["selector"], "additionalProperties": False}}],
+                   "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                                  "required": ["path"], "additionalProperties": False}}],
         "max_output_tokens": output_limit,
     }
 

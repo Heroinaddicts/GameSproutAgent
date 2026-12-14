@@ -1,11 +1,12 @@
-"""Run an AgentApp work order in a private Linux mount/PID/network namespace.
+"""Run a project command, work order or read-only export in a private Linux namespace.
 
-Invoked by the trusted host, including via WSL. Only the handoff module's private
-ticket layout is accepted. Optional public Go module archives can be provisioned
+Invoked by the trusted host, including via WSL. Exports never open ticket state.
+Work orders require the handoff module's private ticket layout. Optional public Go module archives can be provisioned
 in <AgentAppData>/public-go-proxy following the standard GOPROXY file layout.
 """
 
 import argparse
+from contextlib import contextmanager, ExitStack
 import ctypes
 import errno
 import fcntl
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import secrets
 import select
 import shutil
 import signal
@@ -30,6 +32,7 @@ UID = 65534
 SAFE_PATH = "/usr/local/go/bin:/usr/bin:/bin"
 PRIVATE = Path("/var/tmp/gamesprout-agent-isolation-v1")
 TOOL_DIRS = ("bin", "lib", "lib64", "libexec", "include", "share", "local/go")
+EXPORT_LIMIT = 8 * 1024 * 1024
 
 
 def require(ok, message):
@@ -52,10 +55,10 @@ def exact_dir(path):
 def ticket(args):
     workspace = exact_dir(Path(args.workspace))
     parent = workspace.parent
-    live = getattr(args, "live_view", False)
+    live = bool(args.live_view)
     if live:
-        require(parent.name.startswith("verify-"), "expected a host-created verification view")
-        parent = parent.parent
+        require(parent == Path(__file__).resolve().parent, "expected a private verification view")
+        parent = exact_dir(Path(args.live_view))
     require(workspace.name == "workspace" and parent.parent.name == "tickets"
             and parent.parent.parent.parent.name == "workspaces", "private ticket workspace required")
     manifest = parent / "identity.json"
@@ -77,7 +80,7 @@ def ticket(args):
     stamp = manifest.stat()
     generation = identity.get("workspaceId") or (str(stamp.st_ino) + ":" + str(stamp.st_ctime_ns))
     key = [str(parent if live else workspace), project, identity["actorId"], number, generation]
-    return workspace, scopes, hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    return workspace, scopes, hashlib.sha256(json.dumps(key).encode()).hexdigest(), parent.parents[3]
 
 
 def portable(name):
@@ -87,8 +90,8 @@ def portable(name):
             and not re.fullmatch(r"(COM|LPT)[1-9¹²³]", stem))
 
 
-def inventory(root):
-    """Only export ordinary files/directories; reject aliases before touching the host."""
+def inventory(root, *, hash_files=True):
+    """Select ordinary files/directories and reject ambiguous aliases."""
     result = {}
     def visit(directory):
         seen = set()
@@ -104,6 +107,11 @@ def inventory(root):
             else:
                 require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
                         "links and special files cannot be published: " + str(key))
+                if not hash_files:
+                    # A disposable shell mirror needs only the manifest, not a
+                    # second read of every source file before copying it.
+                    result[key] = b""
+                    continue
                 with path.open("rb") as source:
                     digest = hashlib.sha256()
                     for block in iter(lambda: source.read(1024 * 1024), b""):
@@ -126,40 +134,11 @@ def make_owner_tree(source, destination, entries):
         os.chown(target, UID, UID)
 
 
-def publish(workspace, mirrors, originals):
-    # Validate every scope and detect concurrent changes before exporting any of them.
-    after = {s: inventory(m) for s, m in mirrors.items()}
-    for s, original in originals.items():
-        require(inventory(workspace / s) == original, "workspace changed during isolated execution")
-    for s, original in originals.items():
-        root = workspace / s
-        current = after[s]
-        # A file/directory conversion must remove the previous type first.
-        gone = [p for p in original if p not in current or (original[p] is None) != (current[p] is None)]
-        for p in sorted(gone, key=lambda n: len(n.parts), reverse=True):
-            if original[p] is None:
-                (root / p).rmdir()
-            else:
-                (root / p).unlink()
-        for p, digest in current.items():
-            dest = root / p
-            if digest is None:
-                dest.mkdir(exist_ok=True)
-            elif original.get(p) != digest:
-                with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".agentapp-write-", delete=False) as staged:
-                    tmp = Path(staged.name)
-                try:
-                    shutil.copyfile(mirrors[s] / p, tmp)
-                    shutil.copymode(mirrors[s] / p, tmp)
-                    os.replace(tmp, dest)
-                finally:
-                    tmp.unlink(missing_ok=True)
-    return after != originals
-
-
-def public_modules(workspace, output, profile=None):
+def public_modules(workspace, output, profile):
     output.mkdir()
-    proxy = (profile or workspace.parents[4]) / "public-go-proxy"
+    if not profile:
+        return
+    proxy = profile / "public-go-proxy"
     if not proxy.exists():
         return
     exact_dir(proxy)
@@ -292,11 +271,20 @@ def inner(config):
         (jail / "dev" / name).symlink_to(path)
     (jail / "proc").mkdir()
     mount("proc", jail / "proc", "proc", flags=1 | 2 | 4 | 8)
-    bind(data["modules"], jail / "public-go-proxy", True)
-    bind(data["temp"], jail / "tmp", False)
+    if data.get("export"):
+        # This mount disappears with the namespace. No home, mirror or cache is shared.
+        (jail / "tmp").mkdir()
+        mount("tmpfs", jail / "tmp", "tmpfs", flags=2 | 4,
+              data=f"size=128m,nr_inodes=16384,uid={UID},gid={UID},mode=0700")
+    else:
+        bind(data["modules"], jail / "public-go-proxy", True)
+        bind(data["temp"], jail / "tmp", False)
+        for plugin in data.get("plugins", []):
+            bind(plugin, jail / "tmp" / Path(plugin).name, True)
     bind(data["workspace"], jail / "workspace", True)
-    for scope, mirror in data["mirrors"].items():
-        bind(mirror, jail / "workspace" / scope, False)
+    if not data.get("export"):
+        for scope, mirror in data["mirrors"].items():
+            bind(mirror, jail / "workspace" / scope, False)
     cap_end = int(Path("/proc/sys/kernel/cap_last_cap").read_text())
     for cap in range(cap_end + 1):
         checked(libc.prctl(24, cap, 0, 0, 0), "drop capability")
@@ -319,7 +307,8 @@ def inner(config):
     resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
     resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
     os.umask(0o022)
-    env = dict(PATH=SAFE_PATH, HOME="/tmp", TMPDIR="/tmp", LANG="C.UTF-8", SHELL="/bin/sh",
+    env = dict(PATH=SAFE_PATH, HOME="/tmp", TMPDIR="/tmp", TMP="/tmp", TEMP="/tmp",
+               AGENTAPP_SCRATCH="/tmp", XDG_CACHE_HOME="/tmp/.cache", LANG="C.UTF-8", SHELL="/bin/sh",
                GOCACHE="/tmp/go-cache", GOPATH="/tmp/go", GOTOOLCHAIN="local",
                GOPROXY="file:///public-go-proxy", GOSUMDB="off", GOTELEMETRY="off", GOMAXPROCS="4")
     if data["test"]:
@@ -336,6 +325,42 @@ def private_dir(path):
     exact_dir(path)
     st = path.stat()
     require(st.st_uid == 0 and st.st_mode & 0o077 == 0, "unsafe private state directory")
+
+
+@contextmanager
+def directory_lock(path, *, wait):
+    descriptor = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def allocate_stage(locks):
+    """Recover abandoned launches only under our root-owned, non-guest scratch parent."""
+    private_dir(PRIVATE)
+    scratch = PRIVATE / "commands"
+    private_dir(scratch)
+    # Serialize allocation/recovery, not execution. A separate lease lasts until
+    # all child processes have stopped and this command has removed its files.
+    with directory_lock(scratch, wait=True):
+        for directory in scratch.iterdir():
+            if not re.fullmatch("run-[a-f0-9]{32}", directory.name):
+                continue
+            try:
+                info = directory.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+                    continue
+                with directory_lock(directory, wait=False):
+                    shutil.rmtree(directory)
+            except (BlockingIOError, FileNotFoundError):
+                continue
+        stage = scratch / ("run-" + secrets.token_hex(16))
+        stage.mkdir(mode=0o700)
+        locks.enter_context(directory_lock(stage, wait=False))
+        locks.callback(shutil.rmtree, stage)
+        return stage
 
 
 def candidate_version(root, *, input_files=None):
@@ -377,6 +402,101 @@ def emit_build(receipt):
         json.dump(receipt, output)
 
 
+def launch_namespace(descriptor, *, capture=False):
+    runner = ["/usr/bin/unshare", "--mount", "--propagation", "private", "--net", "--uts", "--ipc",
+              "--pid", "--fork", "--kill-child=KILL", "/usr/bin/python3", "-I", str(Path(__file__).resolve()),
+              "--inner", str(descriptor)]
+    owner = os.getpid()
+    def follow_owner():
+        checked(libc.prctl(1, signal.SIGKILL, 0, 0, 0), "parent death signal")
+        if os.getppid() != owner:
+            os._exit(125)
+    return subprocess.Popen(runner, stdin=subprocess.DEVNULL, close_fds=True, preexec_fn=follow_owner,
+                            stdout=subprocess.PIPE if capture else None)
+
+
+class ExportFailure(Exception):
+    def __init__(self, code, status=125):
+        self.code = code
+        self.status = status
+
+
+def run_export(args):
+    require(not (args.ticket is not None or args.live_view or args.writable or args.command_receipt
+                 or args.build_system or args.build_mode or args.build_fresh or args.build_revision is not None
+                 or args.build_call is not None or args.build_owner is not None) and args.cwd == ".",
+            "export cannot use a ticket, writable scope or build")
+    require(len(args.command) == 4 and args.command[:3] == ["--", "/bin/sh", "-c"]
+            and args.command[3].strip() and len(args.command[3]) <= 16000, "expected one bounded shell command")
+    workspace = exact_dir(Path(args.workspace))
+    require(workspace.name == "workspace" and workspace.parent == Path(__file__).resolve().parent,
+            "expected a private export view beside the host supervisor")
+    try:
+        output = capture_export(args, workspace)
+        result = dict(kind="export", exit_code=0, bytes=len(output), sha256=hashlib.sha256(output).hexdigest())
+    except ExportFailure as failure:
+        result = dict(kind="export", exit_code=failure.status, code=failure.code)
+    if args.export_receipt:
+        # Only the outer supervisor can reach this file. Neither stream can supply a status.
+        with Path(__file__).with_name("export-result.json").open("x", encoding="utf-8") as receipt:
+            json.dump(result, receipt)
+    if result["exit_code"]:
+        return result["exit_code"]
+    sys.stdout.buffer.write(output)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def capture_export(args, workspace):
+    owner = select.poll()
+    if args.watch_stdin:
+        owner.register(0, select.POLLIN | select.POLLHUP | select.POLLERR)
+    deadline = time.monotonic() + args.timeout
+    def check_owner():
+        if args.watch_stdin and owner.poll(0):
+            raise ExportFailure("CANCELLED")
+        if time.monotonic() >= deadline:
+            raise ExportFailure("TIMEOUT")
+    output = bytearray()
+    with ExitStack() as locks:
+        stage = allocate_stage(locks)
+        jail = stage / "root"
+        jail.mkdir(mode=0o755)
+        descriptor = stage / "config.json"
+        descriptor.write_text(json.dumps(dict(export=True, jail=str(jail), workspace=str(workspace),
+                                              cwd=".", command=args.command[1:], test=False)))
+        check_owner()
+        process = launch_namespace(descriptor, capture=True)
+        try:
+            readable = select.poll()
+            readable.register(process.stdout, select.POLLIN | select.POLLHUP | select.POLLERR)
+            with process.stdout:
+                while True:
+                    check_owner()
+                    if not readable.poll(40):
+                        continue
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    if len(output) + len(chunk) > EXPORT_LIMIT:
+                        raise ExportFailure("OUTPUT_LIMIT")
+                    output.extend(chunk)
+            while process.poll() is None:
+                check_owner()
+                time.sleep(0.04)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        check_owner()
+        if process.returncode:
+            raise ExportFailure("COMMAND_FAILED", process.returncode if process.returncode >= 0 else 128 - process.returncode)
+    if not output:
+        raise ExportFailure("EMPTY_OUTPUT")
+    check_owner()
+    return output
+
+
 def run(args):
     require(os.geteuid() == 0, "a trusted Linux namespace launcher with mount privileges is required")
     build = args.build_system
@@ -386,29 +506,48 @@ def run(args):
     mode = args.build_mode or "default"
     require(1 <= args.timeout <= 600 and (not args.command if build else args.command[:1] == ["--"] and len(args.command) > 1),
             "expected a bounded timeout and -- followed by a program")
-    workspace, scopes, work_key = ticket(args)
+    if args.export:
+        require(not args.project, "choose one isolated command mode")
+        return run_export(args)
+    require(not args.export_receipt, "unexpected export receipt")
+    if args.project:
+        require(not (args.ticket is not None or args.live_view or args.writable or build or args.build_revision is not None
+                     or args.build_call is not None or args.build_owner is not None), "project command cannot use a ticket")
+        require(len(args.command) == 4 and args.command[:3] == ["--", "/bin/sh", "-c"]
+                and args.command[3].strip() and len(args.command[3]) <= 16000, "expected one bounded shell command")
+        workspace = exact_dir(Path(args.workspace))
+        require(workspace.name == "workspace" and workspace.parent == Path(__file__).resolve().parent,
+                "expected a private project view beside the host supervisor")
+        exact_dir(workspace / relative(args.cwd))
+        scopes, work_key, profile = [Path(".")], None, None
+    else:
+        require(args.writable, "expected ticket write scopes")
+        workspace, scopes, work_key, profile = ticket(args)
     if mode == "test":
         # Missing infrastructure is not a failed test or a reproduced project defect.
         for tool in (("go",) if build == "go" else ("cmake", "ctest")):
             require(shutil.which(tool, path=SAFE_PATH), "test tool unavailable in the isolated environment: " + tool)
-    private_dir(PRIVATE)
-    state = PRIVATE / work_key
-    private_dir(state)
     watch = select.poll()
     if args.watch_stdin:
         watch.register(0, select.POLLIN | select.POLLHUP | select.POLLERR)
-    with (state / "lock").open("a") as lock, tempfile.TemporaryDirectory(prefix="launch-", dir=state) as stage:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        local_tmp = state / "tmp"
-        if not local_tmp.exists():
-            local_tmp.mkdir(mode=0o700)
-            os.chown(local_tmp, UID, UID)
-        stage = Path(stage)
-        mirrors, originals = {}, {}
+    with ExitStack() as locks:
+        stage = allocate_stage(locks)
+        # Only ticket build evidence outlives a command. Neither the guest's home
+        # nor its writable project mirror is ever used as a publication source.
+        state = stage
+        if work_key:
+            state = PRIVATE / work_key
+            private_dir(state)
+            locks.enter_context(directory_lock(state, wait=False))
+        local_tmp = stage / "tmp"
+        local_tmp.mkdir(mode=0o700)
+        os.chown(local_tmp, UID, UID)
+        mirrors = {}
         modules = stage / "modules"
-        live = getattr(args, "live_view", False)
-        public_modules(workspace, modules, workspace.parents[5] if live else None)
+        public_modules(workspace, modules, profile)
         witness = state / "last-success.json"
+        products = state / "plugins"
+        plugins = []
         prepare = None
         if build:
             # Only the supervisor can write the companion receipt beside Qt's temporary script.
@@ -445,31 +584,24 @@ def run(args):
                     command = ["ctest", "--test-dir", artifacts, "-C", "Debug", "--no-tests=error", "--output-on-failure"]
         else:
             command = args.command[1:]
-            for i, s in enumerate(() if live else scopes):
-                originals[s] = inventory(workspace / s)
+            for i, s in enumerate(scopes):
                 mirrors[s] = stage / ("scope-" + str(i))
-                make_owner_tree(workspace / s, mirrors[s], originals[s])
-        # Any executing build or shell can change its private /tmp. Discard the old
-        # witness before launch, including on cancellation, timeout and failure.
+                make_owner_tree(workspace / s, mirrors[s], inventory(workspace / s, hash_files=False))
+            if products.exists():
+                private_dir(products)
+                plugins = [str(exact_dir(p)) for p in products.glob("build-*")]
+        # Do not let an earlier witness stand in for an interrupted execution.
         witness.unlink(missing_ok=True)
         jail = stage / "root"
         jail.mkdir(mode=0o755)
         descriptor = stage / "config.json"
-        descriptor.write_text(json.dumps(dict(jail=str(jail), workspace=str(workspace), modules=str(modules),
+        descriptor.write_text(json.dumps(dict(jail=str(jail), workspace=str(workspace), modules=str(modules), plugins=plugins,
                                               mirrors={str(s):str(p) for s,p in mirrors.items()}, temp=str(local_tmp),
                                               cwd=str(relative(args.cwd)), command=command, test=mode == "test", prepare=prepare)))
         require(not args.watch_stdin or not watch.poll(0), "execution owner disconnected")
-        runner = ["/usr/bin/unshare", "--mount", "--propagation", "private", "--net", "--uts", "--ipc",
-                  "--pid", "--fork", "--kill-child=KILL", "/usr/bin/python3", "-I", str(Path(__file__).resolve()),
-                  "--inner", str(descriptor)]
         # If Windows/Qt disappears, the independent guest timeout and owner
         # pipe stop the namespace init and all descendants (including daemons).
-        owner = os.getpid()
-        def follow_owner():
-            checked(libc.prctl(1, signal.SIGKILL, 0, 0, 0), "parent death signal")
-            if os.getppid() != owner:
-                os._exit(125)
-        process = subprocess.Popen(runner, stdin=subprocess.DEVNULL, close_fds=True, preexec_fn=follow_owner)
+        process = launch_namespace(descriptor)
         deadline = time.monotonic() + args.timeout
         try:
             while process.poll() is None:
@@ -489,6 +621,14 @@ def run(args):
                 info = plugin.lstat()
                 require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0,
                         "no ordinary Go plugin produced in the ticket artifact directory")
+                # This verified artifact is part of the build receipt. Archive
+                # just the plugin, never its sibling files or the build cache.
+                private_dir(products)
+                artifact = stage / "completed-plugin"
+                artifact.mkdir(mode=0o755)
+                shutil.copyfile(plugin, artifact / "plugin.so")
+                (artifact / "plugin.so").chmod(0o444)
+                os.rename(artifact, products / output.name)
                 evidence["artifact_path"] = artifacts + "/plugin.so"
             emit_build(dict(evidence, ok=code == 0, exit_code=code, artifact_dir=artifacts,
                             reused=False, original_call_id=args.build_call, evidence_kind="executed"))
@@ -497,12 +637,10 @@ def run(args):
                 saved = stage / "success.json"
                 saved.write_text(json.dumps(dict(key=key, original_call_id=args.build_call)), encoding="utf-8")
                 os.replace(saved, witness)
-        else:
-            changed = publish(workspace, mirrors, originals)
-            if args.command_receipt:
-                # Only the outer supervisor can reach Qt's per-invocation staging directory.
-                with Path(__file__).with_name("command-result.json").open("x", encoding="utf-8") as receipt:
-                    json.dump(dict(exit_code=code, workspaceChanged=changed), receipt)
+        elif args.command_receipt:
+            # Only the outer supervisor can reach Qt's per-invocation staging directory.
+            with Path(__file__).with_name("command-result.json").open("x", encoding="utf-8") as receipt:
+                json.dump(dict(exit_code=code, workspaceChanged=False), receipt)
         return code
 
 
@@ -513,8 +651,11 @@ if __name__ == "__main__":
         else:
             parser = argparse.ArgumentParser(description=__doc__)
             parser.add_argument("--workspace", required=True)
-            parser.add_argument("--live-view", action="store_true")
-            parser.add_argument("--writable", action="append", required=True)
+            parser.add_argument("--live-view", metavar="TICKET_DIRECTORY")
+            parser.add_argument("--project", action="store_true")
+            parser.add_argument("--export", action="store_true")
+            parser.add_argument("--export-receipt", action="store_true")
+            parser.add_argument("--writable", action="append")
             parser.add_argument("--cwd", default=".")
             parser.add_argument("--ticket")
             parser.add_argument("--watch-stdin", action="store_true")

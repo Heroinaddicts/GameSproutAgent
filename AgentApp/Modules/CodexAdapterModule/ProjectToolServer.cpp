@@ -14,7 +14,7 @@ namespace {
 using Status = QHttpServerResponder::StatusCode;
 constexpr qsizetype MaxCallBytes = 64 * 1024;
 bool projectEdit(const QString& name) {
-    return name == "create_file" || name == "edit_file";
+    return name == "create_file" || name == "edit_file" || name == "export_command";
 }
 
 void reply(QHttpServerResponder& responder, const QJsonValue& id, const QJsonObject& result) {
@@ -28,8 +28,16 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
         const auto spec = definition.toObject();
         auto schema = spec.value("inputSchema").toObject();
         auto properties = schema.value("properties").toObject();
-        properties["public_note"] = QJsonObject{{"type", "string"}, {"maxLength", 240},
-            {"description", "Optional user-visible activity note in the user's language: what action you are taking and its purpose. Keep it short."}};
+        if (spec.value("name") == "export_command") {
+            auto path = properties.value("path").toObject();
+            path["description"] = "Bare filename only. The host selects this turn's output directory.";
+            properties["path"] = path;
+        } else {
+            if (spec.value("name") == "run_project_command")
+                properties["root"] = QJsonObject{{"type","string"},{"description","Optional assigned directory label. Defaults to the first assigned directory."}};
+            properties["public_note"] = QJsonObject{{"type", "string"}, {"maxLength", 240},
+                {"description", "Optional user-visible activity note in the user's language: what action you are taking and its purpose. Keep it short."}};
+        }
         schema["properties"] = properties;
         tools_.append(QJsonObject{{"name", spec.value("name")}, {"description", spec.value("description")},
                                   {"inputSchema", schema},
@@ -37,6 +45,7 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
                                                                              spec.value("name") != "collaboration_request" &&
                                                                              spec.value("name") != "ticket_workflow" &&
                                                                              spec.value("name") != "run_isolated_command" &&
+                                                                             spec.value("name") != "run_project_command" &&
                                                                              !projectEdit(spec.value("name").toString()) &&
                                                                              spec.value("name") != "ticket_stage_text" &&
                                                                              spec.value("name") != "ticket_create_file" &&
@@ -73,6 +82,7 @@ QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString
     Access access{token};
     for (const auto value : tools_) {
         const auto name = value.toObject().value("name").toString();
+        if (name == "run_project_command" && role != "main" && role != "test") continue;
         if (role != "main" && (projectEdit(name) || name == "delegate_tasks" || IIsolatedCommand::IsTool(name) || CollaborationTools::IsTool(name))) continue;
         access.tools.append(value);
     }

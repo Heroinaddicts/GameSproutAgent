@@ -3,6 +3,8 @@
 #include "IToolRunModule.h"
 #include "ProjectReadTools.h"
 #include "ToolArguments.h"
+#include "../Shared/ProjectOutputPath.h"
+#include "../Shared/CommandScratch.h"
 #include "../Shared/TicketPaths.h"
 
 #include <QCoreApplication>
@@ -19,13 +21,16 @@ using Result = ProjectReadTools::Result;
 constexpr int MaxBytes = 32 * 1024 * 1024;
 constexpr int OutputBytes = 64 * 1024;
 constexpr int TimeoutMs = 15000;
+constexpr ToolArguments::PageSize ResultPage{20,64};
 
 inline QJsonObject Definition() {
+    auto limit = ResultPage.schema();
+    limit["default"] = ResultPage.defaultSize;
     const QJsonObject properties{
         {"path",QJsonObject{{"type","string"},{"description","One authorized file relative to the project root. No links. Up to 32 MiB."}}},
         {"view",QJsonObject{{"type","string"},{"enum",QJsonArray{"overview","strings","imports","exports"}},{"default","overview"}}},
         {"query",QJsonObject{{"type","string"},{"maxLength",128},{"description","Case-insensitive literal substring of result items."}}},
-        {"limit",QJsonObject{{"type","integer"},{"minimum",1},{"maximum",64},{"default",20}}}
+        {"limit",limit}
     };
     return {{"name","rea_inspect"},
             {"description","Use REA for read-only, offline inspection of one local project file. "
@@ -124,7 +129,7 @@ inline Result response(const QByteArray& bytes,const QString& path,const QString
     for (const auto& item : items) if (!item.isString() || item.toString().size()>240) return invalid();
     return receipt(true,{{"path",path},{"view",view},{"engine","REA"},
                          {"summary",QStringLiteral("rea-agents 7.1.0 · ")+summary},
-                         {"items",items},{"truncated",body["truncated"]}});
+                         {"effective_limit",limit},{"items",items},{"truncated",body["truncated"]}});
 }
 
 // Worker thread only. No file names, query text or other caller-supplied
@@ -137,13 +142,13 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
     if (!issue.isEmpty()) return failure("INVALID_ARGUMENT",issue.left(512));
     const auto path = args["path"].toString(), view = args["view"].toString("overview");
     const auto query = args["query"].toString();
-    const int limit = args["limit"].toInt(20);
+    const int limit = ResultPage.from(args,"limit");
     if (query.size()>128 || query.contains(QChar::Null) || !query.isValidUtf16())
         return failure("INVALID_ARGUMENT",QStringLiteral("query 只接受最长 128 字符的普通文本。"));
     static const QRegularExpression sensitive(QStringLiteral(
         R"((?:^|/)(?:secrets?|tokens?|passwords?|auth|keystore|wallet)(?:[./]|$)|\.(?:kdbx|keystore|ppk)$)"),
         QRegularExpression::CaseInsensitiveOption);
-    if (path=="." || !TicketPaths::safeRelative(path) || !TicketPaths::allowedName(path)
+    if (path=="." || ProjectOutputPath::isReserved(path) || !TicketPaths::safeRelative(path) || !TicketPaths::allowedName(path)
         || sensitive.match(path).hasMatch() || !path.isValidUtf16())
         return failure("OUT_OF_SCOPE",QStringLiteral("仅允许分析项目内非敏感文件的相对路径。"));
     if (!QDir::isAbsolutePath(cwd) || QDir::fromNativeSeparators(cwd).startsWith("//") || ProjectFileAccess::isLink(QFileInfo(cwd)))
@@ -165,9 +170,12 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
         return failure("REA_UNAVAILABLE",QStringLiteral("找不到配套的 Node 和 rea-agents 7.1.0，请检查 runtime/rea。"));
     const auto runner = QString::fromUtf8(script.readAll());
     if (runner.isEmpty()) return failure("REA_UNAVAILABLE",QStringLiteral("未安装 REA 静态分析入口。"));
+    CommandScratch scratch(cwd);
+    if (!scratch.isValid()) return failure("REA_START_FAILED",QStringLiteral("无法准备分析临时目录。"));
     QProcess child;
     child.setWorkingDirectory(engine.package);
     QProcessEnvironment env;
+    scratch.apply(env);
     env.insert("PATH",QFileInfo(engine.node).absolutePath());
 #ifdef Q_OS_WIN
     env.insert("SystemRoot",qEnvironmentVariable("SystemRoot"));

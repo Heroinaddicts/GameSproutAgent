@@ -57,12 +57,34 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         if (cmd.size() > 160) row["command_truncated"] = true;
         entries << row;
     }
+    // Managed commands are project tool records. Only the first line is a
+    // host-generated status. Command stdout can contain arbitrary exit_code text.
+    for (auto it = tools.crbegin(); it != tools.crend(); ++it) {
+        if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
+            it->call.name != "run_project_command") continue;
+        const auto command = it->call.arguments["command"].toString();
+        const auto newline = it->summary.indexOf('\n');
+        bool valid = false;
+        int code = -1;
+        if (newline > 10 && it->summary.startsWith("exit_code="))
+            code = it->summary.mid(10,newline-10).toInt(&valid);
+        observedCommand = true;
+        unsuccessfulCommand |= it->status != "completed" || !valid || code != 0;
+        auto excerpt = valid ? it->summary.mid(newline+1) : it->summary;
+        if (it->status != "completed") excerpt = modelServiceErrorText(excerpt);
+        QJsonObject row{{"tool",it->call.name},{"call_id",it->call.callId.left(96)},
+                        {"command",commandPreview(command)},{"status",it->status},
+                        {"excerpt",excerpt},{"truncated",it->summary.size() >= 1000}};
+        if (valid) row["exit_code"] = code;
+        if (command.size() > 160) row["command_truncated"] = true;
+        entries << row;
+    }
     // Keep direct file evidence ahead of directory and search context in a bounded receipt.
     for (const bool preferRead : {true,false}) {
         for (auto it = tools.crbegin(); it != tools.crend(); ++it) {
             const bool fileRead = it->call.name == "read_file" || it->call.name == "rea_inspect";
             if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
-                fileRead != preferRead) continue;
+                fileRead != preferRead || it->call.name == "run_project_command") continue;
             observedRead |= it->status == "completed";
             QString path = it->call.arguments["path"].toString(".");
             const auto root = it->call.arguments["root"].toString();

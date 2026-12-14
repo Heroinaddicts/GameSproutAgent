@@ -88,8 +88,38 @@ def inspection_tool():
             "path":{"type":"string"},
             "view":{"type":"string","enum":["overview","strings","imports","exports"],"default":"overview"},
             "query":{"type":"string","maxLength":128},
-            "limit":{"type":"integer","minimum":1,"maximum":64,"default":20},
+            "limit":{"type":"integer","minimum":1,"default":20,
+                     "description":"Requested page size. Defaults to 20. The host returns at most 64 per call."},
             "public_note":{"type":"string","maxLength":240}}}}
+
+
+def inspection_stream(ep, backend, payload, thread, item):
+    # A direct session can already have streamed text when the tool arguments arrive.
+    # The relay must preserve both the argument stream and the final call verbatim.
+    call = dict(item, id="rea-item", status="completed")
+    args = call["arguments"]
+    frames = [
+        {"type":"response.output_text.delta","delta":"Inspecting."},
+        {"type":"response.output_item.added","output_index":0,
+         "item":dict(call, arguments="", status="in_progress")},
+        *[{"type":"response.function_call_arguments.delta","item_id":call["id"],"output_index":0,"delta":part}
+          for part in (args[:-2],args[-2:])],
+        {"type":"response.function_call_arguments.done","item_id":call["id"],"output_index":0,"arguments":args},
+        {"type":"response.output_item.done","output_index":0,"item":call},
+        {"type":"response.completed","response":{"status":"completed","output":[call]}}]
+    backend.stream_body = b"".join(b"data: "+encode(frame)+b"\n\n" for frame in frames) + b"data: [DONE]\n\n"
+    previous = len(backend.forwarded)
+    connection = http.client.HTTPConnection(ep.hostname,ep.port,timeout=5)
+    try:
+        connection.request("POST",ep.path+"/responses",encode(dict(payload,stream=True)),
+                           {"Content-Type":"application/json","thread-id":thread})
+        result = connection.getresponse()
+        body = result.read()
+        assert result.status == 200 and body == backend.stream_body, (result.status,body)
+        assert len(backend.forwarded) == previous+1
+    finally:
+        connection.close()
+        del backend.stream_body
 
 
 def exercise_session_work(script, root, backend):
@@ -159,10 +189,18 @@ def exercise_session_work(script, root, backend):
         status, response = request(ep,rea_request,thread)
         assert status == 200 and response["output"] == backend.output, response
         valid, = backend.output
+        for limit in (100, 64, 0, -1, 1.5, "20", True, None):
+            call = dict(valid,arguments=json.dumps({"path":"fixture.bin","view":"strings","limit":limit}))
+            inspection_stream(ep,backend,rea_request,thread,call)
+            backend.output = [call]
+            before = len(backend.forwarded)
+            status, response = request(ep,rea_request,thread)
+            assert status == 200 and response["output"] == [call], response
+            assert len(backend.forwarded) == before+1
         for invalid in (dict(valid,name="rea_run"), dict(valid,arguments='{"path":"../other/file"}'),
                         dict(valid,arguments='{"path":"file","root":"other"}'),
                         dict(valid,arguments='{"path":"file","view":"unknown"}'),
-                        dict(valid,arguments='{"path":"file","limit":65}')):
+                        dict(valid,arguments='{"path":"../escape","limit":100}')):
             backend.output = [invalid]
             assert request(ep,rea_request,thread)[0] == 502
         backend.output = answer
@@ -188,6 +226,19 @@ def exercise_session_work(script, root, backend):
         assert summary["input"][1:] == following["input"] and summary["instructions"] == compact["instructions"]
         assert set(publish("debug","fix")) == {*writes,"ticket_read_file","ticket_build"}
         assert set(publish("change","build")) == {*writes,"ticket_read_file","ticket_build",shell}
+        for prefix in (".", "docs/final"):
+            bind(output_directory="D:/configured/export",ticket_output_directory=prefix)
+            publish("change","build")
+            sent = backend.forwarded[-1]
+            runtime = read_facts(sent["input"][0])
+            rules = sent["instructions"]
+            assert runtime["ticket_output_directory"] == prefix and runtime["output_directory"] == "D:/configured/export"
+            assert "ticket_output_directory" in rules and "only the filename" in rules
+            assert all(s not in rules for s in ("D:/configured/export","docs/final","@output/","path_base=project"))
+            publish("explore","explore",denied=[*writes,shell,"ticket_build"])
+            rules = backend.forwarded[-1]["instructions"]
+            assert "ticket_output_directory" not in rules and "@output/" not in rules and "Read-only" in rules
+        bind()
         assert set(publish("spec","apply",["apply"],[*writes,"ticket_build"])) == {"ticket_workflow","ticket_read_file"}
         assert shell in publish("spec","implement",["task"])
         assert shell not in publish("spec","verify",["verify"],[shell])
@@ -236,7 +287,7 @@ def exercise(script, root, backend):
     private = root/"workspaces"/digest(b"demo")/"tickets/1"
     actor, thread = "implementation", "component-thread"
     facts = dict(agent_facts(actor,"demo"), agent_role="component_lead", session_id=actor, relative_directories=["src"], sandbox="read-only",
-                 isolated_work_order=True, isolated_executor=True)
+                 isolated_work_order=True, isolated_executor=True, output_directory="F:/external/exports")
     members = [{"id":"lead","name":"Lead","role":"project_main","relative_directories":["."]},
                {"id":actor,"name":"core","role":"component","relative_directories":["src"]},
                {"id":"tests","name":"Quality","role":"component","relative_directories":["spec","fixtures"]}]
@@ -367,6 +418,8 @@ def exercise(script, root, backend):
                     sent_request = backend.forwarded[-1]
                     visible = sent_request["input"]
                     assert not sent_request["tools"] and "tool_choice" not in sent_request
+                    assert "output_directory" in sent_request["instructions"] and "@output/" not in sent_request["instructions"]
+                    assert any("F:/external/exports" in str(item) for item in visible)
                     assert all(item in visible for item in (analysis, *pair, summary, switch("latest-model")))
                     if current_summary in anchor:
                         assert current_summary in visible
@@ -459,11 +512,39 @@ def exercise(script, root, backend):
         assert set(menu).isdisjoint(writes+["ticket_build","ticket_workflow"]) and "ticket_read_file" in menu
         assert "rea_inspect" in menu
         assert menu["ticket_checkpoint"]["parameters"]["properties"]["next"]["enum"] == ["inspect","report"]
+        # Ticket validation normally retries a bad selection. A page size must
+        # never cause a second paid generation before the tool can respond.
+        for limit in (100, "20"):
+            respond("rea_inspect", {"path":"src/fixture.bin","limit":limit})
+            before = len(backend.forwarded)
+            sent(ep,backend.output)
+            assert len(backend.forwarded) == before+1
+            inspection_stream(ep,backend,req,thread,backend.output[0])
+        respond()
         menu = publish(dict(mode="debug",stage="compare",actions=["compare"],denied_tools=writes))
         assert set(menu).isdisjoint(writes) and "ticket_build" in menu
         assert menu["ticket_workflow"]["parameters"]["properties"]["action"]["enum"] == ["compare"]
         menu = publish(dict(mode="debug",stage="fix",actions=[],denied_tools=["run_isolated_command"]))
         assert "ticket_apply_patch" in menu and "ticket_workflow" not in menu
+        output_rules = backend.forwarded[-1]["instructions"]
+        assert "sandbox" in output_rules and "snapshot" in output_rules and "without choosing another directory" in output_rules
+        assert "@output/" not in output_rules and "F:/external/exports" not in output_rules
+        policy_path = root/"budget/policy.json"
+        policy = json.loads(fixture_path(policy_path).read_bytes())
+        pinned = policy["agents"][actor]["pinnedContext"]
+        pinned.update(output_directory="D:/demo/src/report-dir",ticket_output_directory="src/report-dir")
+        save(policy_path,policy)
+        _, visible = sent(ep)
+        output_rules = backend.forwarded[-1]["instructions"]
+        assert "ticket_output_directory" in output_rules and "path_base=project" in output_rules and "@output/" not in output_rules
+        assert "src/report-dir" not in output_rules and "D:/demo/src/report-dir" in str(visible)
+        # A later delivery round need not expose any file creation tool.
+        assert request(ep, dict(req, tools=original_tools), thread)[0] == 200
+        output_rules = backend.forwarded[-1]["instructions"]
+        assert "path_base=project" in output_rules and "ticket_output_directory" not in output_rules
+        pinned.pop("ticket_output_directory")
+        pinned["output_directory"] = facts["output_directory"]
+        save(policy_path,policy)
         save(order_path, {**original_order, "workflowSummary":dict(mode="debug",stage="escalated",
             actions=["resume"],denied_tools=writes+["ticket_build"])})
         before = len(backend.forwarded)

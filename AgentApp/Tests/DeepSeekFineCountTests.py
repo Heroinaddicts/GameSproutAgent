@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from BudgetRelayTests import agent_facts, encode, request
+from BudgetRelayTests import agent_facts, encode, read_facts, request
 
 
 ORIGIN = "https://api.deepseek.com/v1"
@@ -208,6 +208,10 @@ def check_core(guard, root):
     assert projection.output_allowance(8192,10000,True,9000,8000) == 2048
     for kind in ("", "execute", "review"):
         with harness(guard, root / ("first-ticket-" + kind), target=0, window=1048576, assigned=kind) as h:
+            policy = json.loads(h.policy.read_bytes())
+            directory = "/fixture/reports"
+            policy["agents"]["component"]["pinnedContext"]["output_directory"] = directory
+            h.policy.write_bytes(encode(policy))
             def long_reply(req):
                 budget = req["max_output_tokens"]
                 used = min(5200, budget)
@@ -221,6 +225,11 @@ def check_core(guard, root):
                                                     "tools":[{"type":"function","name":"collaboration_request"}]}]})
             assert status == 200 and response["status"] == "completed", (kind, status, response)
             sent, = [r["body"] for r in h.records if r["path"].endswith("/responses")]
+            assert read_facts(sent["input"][0])["output_directory"] == directory
+            assert "output_directory" in sent["instructions"] and directory not in sent["instructions"]
+            assert "@output/" not in sent["instructions"]
+            if kind:
+                assert "snapshot" in sent["instructions"]
             checked, = [e for e in h.events if e.get("kind") == "checked"]
             assert checked["effective"] == 1048576 and checked["reserve"] == sent["max_output_tokens"] == 16384
             receipt, = (h.root / "provider-usage.jsonl").read_bytes().splitlines()
@@ -306,14 +315,14 @@ def check_core(guard, root):
     passages = [
         {"role": "user", "content": "中文首段。\n" + "这一段记录春季气温，保留原文次序。 " * 200 + "\n中文末段。"},
         {"role": "assistant", "content": "I have the temperature record. I will keep its ordering."},
-        {"type": "function_call", "name": "read_observations", "call_id": "spring-samples",
-         "arguments": '{"season":"春季"}'},
+        {"type": "function_call", "name": "read_file", "call_id": "spring-samples",
+         "arguments": '{"path":"春季.csv"}'},
         {"type": "function_call_output", "call_id": "spring-samples", "output": receipt},
         {"role": "user", "content": "English start.\n" + "Read every line of the paired measurements. " * 200 + "\nEnglish end."},
     ]
-    tools = [{"type": "function", "name": "read_observations", "description": "Retrieve a season's measurements.",
-              "parameters": {"type": "object", "properties": {"season": {"type": "string"}},
-                             "required": ["season"], "additionalProperties": False}}]
+    tools = [{"type": "function", "name": "read_file", "description": "Retrieve a season's measurements.",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                             "required": ["path"], "additionalProperties": False}}]
     reasoning_part = {"type": "reasoning_text", "text": "About to read the synthetic measurement."}
     recorded = {"type": "reasoning", "id": "rs-fixture", "summary": [],
                 "content": [reasoning_part, {"type": "text", "text": "Second part."}],

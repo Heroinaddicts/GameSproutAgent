@@ -51,6 +51,8 @@ $env:AGENTAPP_REA_ROOT = (Resolve-Path -LiteralPath '../trusted-runtime/rea').Pa
 
 解析程序接收 `{view, query, limit, length}`，返回 `{ok, summary, items, truncated}` 或 `{ok:false, code}`。主程序负责项目归属和文件授权。
 
+`rea_inspect` 的可选参数 `limit` 表示期望返回的条数，默认 20。AgentApp 在调用解析程序前将超过 64 的正整数限制为 64。成功回执中的 `effective_limit` 表示本次实际采用的上限，`truncated` 表示结果是否有截断。非正数、小数、字符串、布尔值和 `null` 会收到 `INVALID_ARGUMENT` 工具回执。模型可以省略该参数或改用正整数继续，模型中继不会因条数错误中断响应或自动重试。
+
 手动点击「本地分析」不会生成 Agent 工具记录。模型调用 `rea_inspect` 时，工具模块会在本地保存调用参数和返回结果，其中可能包含筛选词、路径及匹配内容。执行回放的目标摘要仅额外提取 `view`，取值限定为 `overview`、`strings`、`imports`、`exports`。请勿将本机工具记录或样本提交到仓库。
 
 ## 与官方 CLI 对照

@@ -38,6 +38,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     QSet<QString> observed_;
     quint64 subscription_ = 0;
     int step_ = 0;
+    qsizetype outputStep_ = 0;
     bool Initialize(AgentApp::AgentViewApi* api) override {
         receipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
         return receipts_ && AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
@@ -161,6 +162,22 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     void directWork() {
         const auto conversation = sessions_->Conversation(main_);
         if (conversation.busy || !execution_->Work("p").isEmpty()) return;
+        if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "managed-command") {
+            static const QStringList requests{
+                QStringLiteral("请用终端执行 python 脚本。"),
+                QStringLiteral("你好"),
+                QStringLiteral("请导出摘要。")
+            };
+            check(conversation.error.isEmpty(),conversation.error);
+            if (step_ < requests.size()) {
+                send(main_,requests.at(step_++));
+                return;
+            }
+            std::puts("Verified project execution protocol");
+            step_ = -1;
+            QApplication::quit();
+            return;
+        }
         auto* workflow = dynamic_cast<ISessionWorkflow*>(collaboration_);
         check(workflow && collaboration_->Requests("p",main_).isEmpty(),"Unexpected self-assignment");
         const auto progress = workflow->SessionProgress(main_);
@@ -333,7 +350,23 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             allow("allow-parallelA");
             allow("allow-parallelB");
             ++step_;
-        } else if (step_ == 20 && execution_->Work("p").isEmpty()) {
+        } else if (step_ == 20 && execution_->Work("p").isEmpty() && execution_->Work("q").isEmpty()) {
+            if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "output-routing") {
+                // Reuse a writable thread so both the destination and the native policy have to change in place.
+                static const QStringList requests{
+                    QStringLiteral("请用命令把项目文件列表导出为 清单.txt。"),
+                    QStringLiteral("请把报告保存到 Common/报告.md。"),
+                    QStringLiteral("请导出摘要。"),
+                    QStringLiteral("你好")
+                };
+                const auto conversation = sessions_->Conversation("b");
+                if (conversation.busy) return;
+                check(conversation.error.isEmpty(), conversation.error);
+                if (outputStep_ < requests.size()) {
+                    send("b", requests.at(outputStep_++));
+                    return;
+                }
+            }
             send(main_,"receiptProbe");
             ++step_;
         } else if (step_ == 21 && file("started-receiptProbe") && !sessions_->Conversation(main_).busy) {

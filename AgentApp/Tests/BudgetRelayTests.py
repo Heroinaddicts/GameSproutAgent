@@ -88,6 +88,9 @@ class Backend(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
+        if getattr(state, "stream_body", None) is not None:
+            self.wfile.write(state.stream_body)
+            return
         self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"first"}\n\n')
         self.wfile.flush()
         ready, _, _ = select.select([self.connection], [], [], 8)
@@ -232,11 +235,68 @@ def check_session_dispatch(endpoint, state, policy_path):
     assert not any(name in str(sent) for name in ("create_file","edit_file"))
     assert request(endpoint,{**write_menu,"tool_choice":{"type":"function","name":"edit_file"}},"reader")[0] == 400
 
+    # A directory is current host data. A previous assistant path or example in
+    # the task must not be copied into a developer instruction on a resumed turn.
+    output = "/exports/示例 <data> `reports`"
+    for row in rows.values():
+        row["pinnedContext"]["output_directory"] = output
+    def publish_output(body, actor="editor"):
+        policy_path.write_bytes(encode({"version":2, "agents":rows, "projectSessions":registry}))
+        status, response = request(endpoint, body, actor)
+        assert status == 200, response
+        actual = state.forwarded[-1]
+        assert all(state.counted[-1][k] == actual[k] for k in ("instructions","input","tools"))
+        rules = actual["instructions"]
+        assert output not in rules and "old/report" not in rules and "example/location" not in rules
+        assert "output_directory" in rules
+        frame = next(i for i in actual["input"] if i.get("role") == "user"
+                     and isinstance(i["content"], list) and i["content"][0]["text"].startswith("<agent_runtime_context>"))
+        assert read_facts(frame)["output_directory"] == rows[actor]["pinnedContext"]["output_directory"]
+        return actual
+    history = [{"role":"assistant","content":"Saved /old/report.md"},
+               {"role":"user","content":"Reference /example/location. Export as name.md."}]
+    ordinary = dict(write_menu, input=history)
+    sent = publish_output(ordinary)
+    assert sent["input"][1:] == history
+    assert all(s in sent["instructions"] for s in ('path="@output/name.md"', "omit root", "output_path",
+                                                   "export_command", "backticks", "filename"))
+    for choice in ("none", {"type":"function","name":"read_file"},
+                   {"type":"allowed_tools","mode":"none","tools":[{"type":"function","name":"create_file"}]}):
+        assert "create_file" not in publish_output(dict(ordinary,tool_choice=choice))["instructions"]
+    assert "create_file" not in publish_output(ordinary, "reader")["instructions"]
+    # The managed menu publishes allowed deferred tools directly. It must not
+    # republish the same cached write capability for a read-only child.
+    deferred = dict(ordinary,tools=[dict(writes[0],defer_loading=True)])
+    promoted = publish_output(deferred)
+    create, = promoted["tools"]
+    assert create["name"] == "create_file" and "defer_loading" not in create
+    assert "create_file" in promoted["instructions"]
+    denied = publish_output(deferred,"reader")
+    assert not denied["tools"] and "create_file" not in denied["instructions"]
+    rows["editor"]["pinnedContext"]["sandbox"] = "read-only"
+    assert "create_file" not in publish_output(ordinary)["instructions"]
+    rows["editor"]["pinnedContext"].pop("sandbox")
+    compact = dict(ordinary,client_metadata={"x-codex-turn-metadata":json.dumps({"request_kind":"compaction"})})
+    summary = publish_output(compact)
+    assert "create_file" not in summary["instructions"] and "summary" in summary["instructions"]
+    rows["editor"]["pinnedContext"]["output_directory"] = "E:/output/new"
+    retained = {"type":"compaction","encrypted_content":"opaque"}
+    switch = {"role":"developer","content":"Switched model"}
+    group = dict(type="namespace",name="mcp__gamesprout_project",tools=writes)
+    saved = {"ok":True,"status":"created","output_path":"E:/output/new/name.md","version":"a"*64}
+    receipt = dict(type="function_call_output",call_id="new",output=json.dumps(dict(saved,details="z"*12000)))
+    continuation = [retained,switch,history[-1],dict(type="function_call",call_id="new",name="create_file",
+                    arguments='{"path":"@output/name.md","content":"ready"}'),receipt]
+    sent = publish_output(dict(ordinary,model="other",input=continuation,tools=[group]))
+    assert sent["input"][:2] == [retained,switch] and "E:/output/new" not in sent["instructions"]
+    assert "@output/" in sent["instructions"] and json.loads(sent["input"][-1]["output"]) == saved
+
 
 def check_project_coordinator(endpoint, state, policy_path):
     lead = {"id": "lead", "role": "project_main", "relative_directories": ["."]}
     component = {"id": "core", "role": "component", "relative_directories": ["Core"]}
-    facts = {**agent_facts("lead", "p"), "session_id": "lead", "agent_role": "project_lead"}
+    facts = {**agent_facts("lead", "p"), "session_id": "lead", "agent_role": "project_lead",
+             "output_directory":"D:/shared/reports"}
     registry = {"p": [lead, component], "another": [{"id": "somebody-else"}]}
     row = {"thread": "lead", "project": "p", "target": 131072, "pinnedContext": facts}
     policy = {"version": 2, "agents": {"lead": row}, "projectSessions": registry}
@@ -263,6 +323,8 @@ def check_project_coordinator(endpoint, state, policy_path):
         assert second["name"] == dispatch["name"] and second["parameters"]["properties"]["peer"]["enum"] == ["core"]
         bound = read_facts(sent["input"][0])
         assert bound["dispatch_only"] and bound["callable_sessions"] == [component]
+        assert "delegat" in sent["instructions"] and "create_file" not in sent["instructions"]
+        assert bound["output_directory"] == facts["output_directory"] and facts["output_directory"] not in sent["instructions"]
         assert state.counted[-1]["tools"] == sent["tools"] and state.counted[-1]["input"] == sent["input"]
         assert (sent.get("tool_choice") == "required") == (history == [prompt])
     # Old turns (and synthetic user-role environment) cannot suppress or manufacture a new routing decision.
@@ -280,7 +342,8 @@ def check_project_coordinator(endpoint, state, policy_path):
     assert "tool_choice" not in state.forwarded[-1]
     assert request(endpoint, {"input": [prompt], "tools": [shell]}, "lead")[0] == 400
     prefixed = dict(inbox, name="mcp__gamesprout_project__collaboration_inbox")
-    payload = {"input": [prompt], "tools": [shell, prefixed, dispatch]}
+    managed = {"type":"function","name":"mcp__gamesprout_project__run_project_command"}
+    payload = {"input": [prompt], "tools": [shell, managed, prefixed, dispatch]}
     status, response = request(endpoint, {**payload, "tool_choice": {"type": "function", "name": prefixed["name"]}}, "lead")
     assert status == 200, response
     assert [t["name"] for t in state.forwarded[-1]["tools"]] == [prefixed["name"]]
@@ -297,7 +360,7 @@ def check_project_coordinator(endpoint, state, policy_path):
     assert [t["name"] for t in sent["tools"]] == [prefixed["name"], dispatch["name"]]
     assert sent["input"][-1]["call_id"] == "old-search" and all(item["tools"] == [] for item in sent["input"][-2:])
     before = len(state.forwarded)
-    for choice in (shell, {"type": "local_shell"}, {"type": "allowed_tools", "tools": [dispatch, shell]},
+    for choice in (shell, managed, {"type": "local_shell"}, {"type": "allowed_tools", "tools": [dispatch, shell]},
                    {"type": "function", "name": dispatch["name"], "namespace": "unrelated"},
                    {"type": "function", "name": dispatch["name"], "function": {"name": "exec_command"}}):
         assert request(endpoint, {**payload, "tool_choice": choice}, "lead")[0] == 400
@@ -321,10 +384,12 @@ def check_project_coordinator(endpoint, state, policy_path):
         other = {**event,"output":json.dumps({**review, **wrong})}
         assert request(endpoint, {**lookup,"input":[other]}, "lead")[0] == 400
     registry["p"] = [lead]
+    facts["project_commands"] = True
     policy_path.write_bytes(encode(policy))
     assert request(endpoint, payload, "lead")[0] == 200
     restored = state.forwarded[-1]
-    assert restored["tools"][0] == shell and "dispatch_only" not in read_facts(restored["input"][0])
+    assert managed in restored["tools"] and shell not in restored["tools"]
+    assert "dispatch_only" not in read_facts(restored["input"][0])
 
 
 def check_local_dispatch_history(module):
@@ -557,8 +622,9 @@ def check_local_counters(module, relay):
         try:
             root = Path(folder)
             policy = root / "policy.json"
+            facts = dict(agent_facts("a", "p"), output_directory="/fixture-local/exports")
             policy.write_bytes(encode({"agents": {"a": {"thread": "small", "project": "p", "target": 8192,
-                                                        "pinnedContext": agent_facts("a", "p")}}}))
+                                                        "pinnedContext": facts}}}))
             profile = root / "strata.json"
             profile.write_bytes(encode({"cwd": "/fixture-strata"}))
             for provider, port in (("basalt", 8082), ("strata", 8081)):
@@ -616,9 +682,11 @@ def check_local_counters(module, relay):
                             assert launch.call_args.args[0][-1] == str(profile)
                             counted = json.loads(child_input.getvalue())
                         assert counted == sent, (provider, counted, sent)
-                        assert all(sent[key] == value for key, value in req.items() if key != "input"), sent
+                        assert all(sent[key] == value for key, value in req.items() if key not in ("input","instructions")), sent
+                        assert sent["instructions"].startswith(req["instructions"]) and "output_directory" in sent["instructions"]
+                        assert facts["output_directory"] not in sent["instructions"]
                         frame = sent["input"][1]
-                        assert read_facts(frame)["agent_id"] == "a"
+                        assert read_facts(frame) == facts
                         assert sent["input"] == [rules, frame, user, call, receipt]
                         check, = checked
                         assert check["capacity"] == backend.capacity and check["input"] == count(sent), check

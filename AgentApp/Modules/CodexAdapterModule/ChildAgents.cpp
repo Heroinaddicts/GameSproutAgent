@@ -96,7 +96,7 @@ void CodexAdapterModule::StartChild(const QString& id) {
     if (child == children_.end() || child->launched || child->stopping) return;
     const auto owner = child->task.sessionId;
     const auto parent = sessions_.value(owner);
-    if (!ready_ || parent.turnId != child->task.parentTurnId || parent.interrupting) {
+    if (!ready_ || parent.turnId != child->task.parentTurnId || parent.interrupting || parent.output.guarded) {
         EndChild(id, "cancelled", QStringLiteral("父回合已结束"));
         return;
     }

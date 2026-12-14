@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from TicketSandboxFixture import filesystem_path
 
@@ -25,9 +26,19 @@ upstream, override, expected_model, catalog_window = {
     "stored-remote": (None, None, stored_model, None),
     "stored-legacy-override": ("http://127.0.0.1:8081/v1", strata_model, strata_model, 131072),
 }[model_case]
-root = scratch / uuid.uuid4().hex[:12]
+managed_command = os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command"
+rea_case = os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
+rea_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch"
+if managed_command or rea_case or rea_dispatch:
+    scratch.mkdir(parents=True, exist_ok=True)
+    fixture = tempfile.TemporaryDirectory(dir=scratch)
+    root = Path(fixture.name)
+else:
+    root = scratch / uuid.uuid4().hex[:12]
 profile = root / "profile"
 plugins = root / "plugins"
+outputs = {"p": root / "p/Output", "q": root / "external reports"}
+external_access = model_case == "strata"  # Exercise both policies for q with the same external folder.
 profile.mkdir(parents=True)
 service_file = profile / "model-services.json"
 use_stored_service = model_case in ("stored-remote", "stored-legacy-override")
@@ -50,6 +61,8 @@ for pid in ("p","q"):
     work.mkdir()
     (work / "proof.txt").write_text(f"proof from fixture {pid}", encoding="utf-8")
     projects.append({"id":pid,"name":"Project " + pid.upper(),"path":work.as_posix(),"collaborationMode":"serial"})
+    if pid == "q":  # Project p uses the default output folder.
+        projects[-1]["outputDirectory"] = outputs[pid].as_posix()
 (root / "p/Common").mkdir()
 (root / "p/Service").mkdir()
 shutil.copyfile(root / "p/proof.txt", root / "p/Service/proof.txt")
@@ -76,7 +89,8 @@ func main() {
 subprocess.run(["git", "-C", str(root / "p"), "init", "-q"], check=True)
 (profile / "projects.json").write_text(json.dumps({"version":1,"activeProject":"p","projects":projects}))
 sessions = [{"id":actor,"projectId":project,"name":"Session " + actor,"threadId":"thread-b" if actor == "b" else "",
-             "approvalMode":"auto-review" if actor == "b" else "ask"}
+             "approvalMode":"full-access" if actor == "q-worker" and external_access else
+                            "auto-review" if actor == "b" else "ask"}
             for project, actor in (("p","a"),("p","b"),("q","q-worker"))]
 if os.getenv("AGENT_DIRECT_WORKFLOW"):
     sessions = []
@@ -85,8 +99,14 @@ env = {**os.environ,"AGENTAPP_DATA_DIR":str(profile),"AGENTAPP_CODEX_EXE":str(mo
        "AGENT_PROTOCOL_DIR":str(root),"AGENT_PROTOCOL_PYTHON":sys.executable,
        "AGENT_PROTOCOL_SCRIPT":str(Path(__file__).resolve().with_name("ExecutionProtocolServer.py")),
        "AGENTAPP_PYTHON":sys.executable,"QT_QPA_PLATFORM":"offscreen"}
-rea_case = env.get("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
-rea_dispatch = env.get("AGENT_PROTOCOL_CASE") == "rea-dispatch"
+output_routing = model_case == "default" and not any(env.get(key) for key in (
+    "AGENT_PROTOCOL_CASE", "AGENT_DIRECT_WORKFLOW", "AGENT_NATIVE_WORKFLOW", "AGENT_VERIFY_ISOLATED_EXEC"))
+if output_routing:
+    env["AGENT_PROTOCOL_CASE"] = "output-routing"
+if managed_command:
+    temporary = root / "command-temp"
+    temporary.mkdir()
+    env.update(TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary))
 if rea_case or rea_dispatch:
     import ReaInspection
     ReaInspection.prepare(root, env, agent)
@@ -148,15 +168,26 @@ if use_stored_service:
 
 # Validate what the real adapter sent. Keep tool credentials and conversation bodies out of this trace.
 rows = [json.loads(line) for line in (root / "instruction-trace.jsonl").read_text(encoding="utf-8").splitlines()]
+for row in rows:
+    if row["method"] in ("thread/start","thread/resume"):
+        assert row["shell"] is False, "Native terminal enabled for " + row["thread"]
 stored = {s["id"]: s for s in json.loads((profile / "sessions.json").read_bytes())["sessions"]}
 if os.getenv("AGENT_DIRECT_WORKFLOW"):
     main, = [s for s in stored.values() if s["projectId"] == "p"]
+    if managed_command:
+        from ManagedCommand import verify
+        verify(root, main, rows)
+        fixture.cleanup()
+        assert not root.exists()
+        raise SystemExit(0)
     record, = (profile / "session-work").glob("*.json")
     work = json.loads(record.read_bytes())
     assert work["actor"] == main["id"] and work["thread"] == main["threadId"]
     turns = [r for r in rows if r["method"] == "turn/start"]
     if rea_case:
         ReaInspection.verify(profile, main, work, turns)
+        fixture.cleanup()
+        assert not root.exists()
         raise SystemExit(0)
     assert work["completed"] and work["workflow"]["mode"] == "debug"
     assert "return 7" in (root / "p/Service/parcel.go").read_text()
@@ -169,6 +200,40 @@ if os.getenv("AGENT_DIRECT_WORKFLOW"):
     assert len({t["binding"]["number"] for t in turns[:5]}) == 3
     raise SystemExit(0)
 projects_by_id = {p["id"]: p for p in projects}
+if output_routing:
+    routed = [r for r in rows if "output_case" in r]
+    assert [r["output_case"] for r in routed] == ["outputCommand", "outputExplicit", "outputDefault", "outputReset"]
+    for row, filename in zip(routed, ("清单.txt", "报告.md", None, None)):
+        facts = row["output_facts"]
+        guarded = row["output_case"] != "outputReset"
+        assert row["thread"] == "thread-b" and not row["automatic"]
+        assert facts.get("output_only", False) is guarded and (facts.get("output_filename") or None) == filename, facts
+        assert Path(facts["output_directory"]) == Path(row["context"]["output_directory"]), facts
+        if guarded:
+            assert facts["output_writable"] is True and facts["sandbox"] == "read-only", facts
+            assert facts["native_commands"] is False, facts
+            assert row["sandbox"]["type"] == "readOnly" and not row["sandbox"].get("writableRoots"), row["sandbox"]
+            assert row["approval"] == "never"
+        else:
+            assert facts["sandbox"] == "workspace-write" and row["sandbox"]["type"] == "workspaceWrite"
+            assert row["approval"] == "on-request"
+    receipts = {r["id"]: r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
+                if (r := json.loads(path.read_bytes()))["session"] == "b"}
+    for call, relative, content in (("outputCommand", "Output/清单.txt", "proof.txt\n"),
+                                    ("outputExplicit", "Common/报告.md", "# 报告\n"),
+                                    ("outputDefault", "Output/摘要.md", "# 摘要\n")):
+        path = root / "p" / relative
+        assert list((root / "p").rglob(path.name)) == [path] and path.read_bytes() == content.encode("utf-8"), path
+        assert not (root / "q" / path.name).exists()
+        record = receipts[call]
+        assert record["status"] == "completed" and Path(record["outputDirectory"]) == path.parent
+        assert record["args"]["path"] == "@output/" + path.name and "root" not in record["args"]
+        saved = json.loads(record["output"])
+        assert Path(saved["output_path"]) == path and saved["version"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert not any((root / "p").rglob("unrequested.md"))
+    assert (root / "p/Service/ordinary.txt").read_bytes() == b"ordinary project file\n"
+    assert "outputDirectory" not in receipts["ordinary-after-export"]
+    print("Verified per-turn export destinations, restricted native policy, direct MCP denials and ordinary write recovery.")
 if rea_dispatch:
     assigned, = [r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
                  if (r := json.loads(path.read_bytes()))["id"] == "rea-assigned"]
@@ -213,7 +278,7 @@ for row in rows:
         assert Path(row["cwd"]) == roots[0], (actor, row["cwd"], roots)
         developer = row["developer"]
         if coordinator:
-            assert row["shell"] is False and "dispatch receipt" in developer and "independent tests" in developer
+            assert "dispatch receipt" in developer and "independent tests" in developer
         assert developer and "gamesprout_session" in developer, f"{actor} lost its product rules"
         if project["id"] == "q":
             assert "Fixture policy for " not in developer, f"{actor} received another project's config"
@@ -239,6 +304,8 @@ for row in rows:
         assert "windows" in state["host_os"].lower(), (actor, state["host_os"])
     assert actor in instructions and state["id"] == session["id"], (actor, state)
     assert (state["project_id"], state["project_name"]) == (project["id"], project["name"]), (actor, state)
+    expected_output = root / "p/Common" if row.get("output_case") == "outputExplicit" else outputs[project["id"]]
+    assert Path(state["output_directory"]) == expected_output, (actor, state)
     assert (state["name"], state["responsibility"]) == (session["name"], session["responsibility"]), (actor, state)
     assert state["relative_directories"] == directories, (actor, state)
     if row["automatic"] and not session.get("parentSessionId"):
@@ -284,6 +351,7 @@ for actor in instructions:
     assert row["thread"] == "thread-" + actor and row["role"] == role, (actor, row)
     assert (facts["agent_id"], facts["agent_role"], facts["session_id"]) == (actor, role, session["id"])
     assert (facts["project_id"], facts["project_name"]) == (project["id"], project["name"])
+    assert Path(facts["output_directory"]) == outputs[project["id"]], (actor, facts)
     assert (facts["session_name"], facts["relative_directories"]) == (session["name"], session["relativeDirectories"])
     assert Path(facts["cwd"]) == roots[0] and list(map(Path, facts["workspace_roots"])) == roots
     assert facts["responsibility"] == (task["goal"] if child else session["responsibility"])
@@ -292,11 +360,24 @@ for actor in instructions:
     assert facts["host_os"] and facts["host_kernel"] == expected_kernel and facts["shell"] == "bash", facts
     coordinator = role == "project_lead" and len(policy["projectSessions"][project["id"]]) > 1
     expected_policy = ("read-only", "never") if role == "read" or coordinator else ("workspace-write", "on-request")
+    if actor == "q-worker" and external_access:
+        expected_policy = ("danger-full-access", "never")
     assert (facts["sandbox"], facts["approval_policy"]) == expected_policy, (actor, role, expected_policy)
 guardian = registry["guardian/b"]
 assert guardian["parentAgent"] == "b" and guardian["pinnedContext"] == {
     **registry["b"]["pinnedContext"], "agent_id": "guardian/b", "agent_role": "guardian"}
 print("Verified primary/child instruction layers, scoped config and per-turn project assignments.")
+if os.getenv("AGENT_PROTOCOL_CASE") != "native-review":
+    assert (outputs["p"] / "protocol.md").read_bytes() == "# 项目输出\n".encode("utf-8")
+    assert (root / "p/Common/protocol.md").read_bytes() == b"project source\n"
+    assert not (outputs["p"] / "restricted.md").exists() and not (outputs["q"] / "restricted.md").exists()
+    if external_access:
+        assert (outputs["q"] / "external.md").read_bytes() == "# 外部报告\n".encode("utf-8")
+        assert not any((folder / "external.md").exists() for folder in (root / "q", root / "q/Output", outputs["p"]))
+    else:
+        assert not outputs["q"].exists()
+    assert not any((root / folder / "@output").exists() for folder in ("p", "p/Service", "q"))
+    print("Verified default project output, explicit project file and restricted output paths.")
 if mode := os.getenv("AGENT_NATIVE_WORKFLOW"):
     record = json.loads((profile / "collaborations/1.json").read_bytes())
     state = record["workflow"]
@@ -333,3 +414,7 @@ if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
     print("Verified fresh private Go plugin, distinct default-mode failure, and actual plugin.Open + Lookup invocation.")
     print("Structured file search, versioned patch, stale-write rejection and actual red/green builds passed.")
     print("Verified isolated writes and signed candidate; both host markers are intact.")
+
+if rea_dispatch:
+    fixture.cleanup()
+    assert not root.exists()

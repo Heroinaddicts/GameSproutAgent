@@ -11,6 +11,7 @@ struct AgentProject {
     QString name;
     QString path;
     QString initialMainModelProfileId;
+    QString outputDirectory; // Absolute local path. The directory need not exist yet.
 };
 
 class IProjectModule : public AgentApp::IAgentModule {

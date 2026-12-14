@@ -7,7 +7,9 @@
 #include "IIsolatedCommand.h"
 #include "Delegation.h"
 #include "ModelServiceError.h"
+#include "../Shared/ProjectOutputPath.h"
 #include "../Shared/SessionDirectories.h"
+#include "../Shared/TaskIntent.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/WorkflowRules.h"
 #include "../AgentRunModule/RolloutHistory.h"
@@ -34,7 +36,7 @@ constexpr auto strataModel = "qwen3.8-flash-next";
 constexpr int basaltContextWindow = 262144;
 
 bool projectEdit(const QString& tool) {
-    return tool == "create_file" || tool == "edit_file";
+    return tool == "create_file" || tool == "edit_file" || tool == "export_command";
 }
 
 // One MCP definition serves both routes. Only a bound workspace uses the
@@ -203,8 +205,7 @@ QString roleInstructions(bool isChild, bool projectLead, bool coordinator) {
         return inspectionInstructions() + QStringLiteral(
             "The gamesprout_session context identifies the current project and the owning session's assigned directories. Perform only the assigned task. "
             "For tools accepting root, the first directory is the default. To read another assigned directory, pass its exact label as root and a path relative to it. "
-            "For terminal work in it, use the corresponding absolute workspace_roots entry as workdir. "
-            "For a read assignment, use a project read tool for evidence. For an assigned build or test use the native terminal in the project. Report actual output and exit code; respect denial and never retry a denied command. "
+            "For a read assignment, use a project read tool for evidence. For an assigned build or test use run_project_command if published. Report actual output and exit code; respect denial and never retry a denied command. "
             "After tool results, answer your parent in the task language. Cite the actual evidence or report why the task was blocked.");
     }
     const auto role = projectLead
@@ -221,12 +222,12 @@ QString roleInstructions(bool isChild, bool projectLead, bool coordinator) {
         "When you personally handle a source code or build question, inspect the workspace with list_directory, "
         "search_text and read_file. Cite the files and line numbers actually read. For broad analysis "
         "inspect key manifests, docs and source, then report coverage. "
-        "When you personally build or test, call the native terminal in the project working directory. Choose the toolchain "
+        "When you personally build or test, use run_project_command if published. Choose the toolchain "
         "from project files. Wait for completion, check the exit code and requested artifact; use the "
         "actual tool error when diagnosing failures. Respect a denied command and do not retry it. "
         "For tools accepting root, the first assigned directory is the default. "
         "To read a different assigned directory, pass its exact label as root and a path relative to that root. "
-        "For terminal work in it, use the corresponding absolute workspace_roots entry as workdir. "
+        "Use project-relative cwd within the selected root for commands. "
         "After dispatching all independent work, finish your turn if further progress requires a delivery. The host routes delivery back to you for review. "
         "Your project tools and temporary agents use only this session's assigned roots. Peer directories in callable_sessions "
         "identify where to route work. Use delegate_tasks only for subtasks inside your own session's roots. Batch independent goals "
@@ -324,8 +325,14 @@ bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
         else if (workspaceQuery(call.name))
             CancelQueuedQueries(call.sessionId, call.turnId, call.callId);
     }, [this](const QString& actor, const QString& name) {
-        if (CoordinatesProject(actor)) return name != "ticket_workflow" && CollaborationTools::IsTool(name);
         const auto live = sessions_.constFind(actor);
+        if (live != sessions_.cend() && !live->turnId.isEmpty() && !OutputToolAllowed(actor,*live,name)) return false;
+        if (CoordinatesProject(actor)) return name != "ticket_workflow" && CollaborationTools::IsTool(name);
+        if (name == "run_project_command") {
+            // Codex caches declarations on thread open. Authorize the actual call again below.
+            return live != sessions_.cend() && (live->turnId.isEmpty() ||
+                   (CanUseTerminal(actor,*live) && live->output.projectCommands && live->output.turnId == live->turnId));
+        }
         if (name == "rea_inspect" && (live == sessions_.cend() || live->interrupting || live->verifying))
             return false;
         // Codex caches tools/list when opening the thread, even when resuming a
@@ -333,7 +340,8 @@ bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
         // each model request and DispatchTool requires an authenticated live turn.
         if (projectEdit(name)) {
             if (live == sessions_.cend() || children_.contains(actor)) return false;
-            return live->turnId.isEmpty() || CanEditProject(actor, *live);
+            return live->turnId.isEmpty() || (CanEditProject(actor, *live) &&
+                (name != "export_command" || CanPublishOutput(actor, *live)));
         }
         if (live != sessions_.cend() && !live->turnId.isEmpty()) {
             if (!live->sessionWork.isEmpty())
@@ -349,18 +357,46 @@ bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
 
 bool CodexAdapterModule::CanUseTerminal(const QString& actor, const Session& session) const {
     const auto child = children_.constFind(actor);
-    return !session.isolatedWorkOrder && !CoordinatesProject(actor) &&
+    return !session.output.guarded && !session.isolatedWorkOrder && !CoordinatesProject(actor) &&
            (child == children_.cend() || child->task.spec.kind == "test");
 }
 
 bool CodexAdapterModule::CanEditProject(const QString& actor, const Session& session) const {
-    if (children_.contains(actor) || !CanUseTerminal(actor, session) || session.turnId.isEmpty() ||
+    if (children_.contains(actor) || session.isolatedWorkOrder || CoordinatesProject(actor) || session.turnId.isEmpty() ||
         session.opening || session.startingTurn || session.interrupting || policyChanges_.contains(actor) ||
         sessionByThread_.value(session.threadId) != actor || session.roots.isEmpty()) return false;
     const auto owner = ProductSession(actor);
     if (owner.id != actor || owner.threadId != session.threadId ||
         productSessions_->CollaborationTurn(actor, session.turnId).number > 0) return false;
-    return CodexApprovalPolicy::For(session.mode, true).Matches(session.effectiveSettings, "sandboxPolicy", session.roots);
+    return CodexApprovalPolicy::For(session.mode, !session.output.guarded).Matches(session.effectiveSettings, "sandboxPolicy", session.roots);
+}
+
+bool CodexAdapterModule::CanPublishOutput(const QString& actor, const Session& session) const {
+    const auto& output = session.output;
+    if (children_.contains(actor) || CoordinatesProject(actor) || session.isolatedWorkOrder || output.readOnly ||
+        session.roots.isEmpty() || output.directory.isEmpty() || output.projectId != ProductSession(actor).projectId ||
+        !QFileInfo(output.directory).filesystemFilePath().is_absolute() || QDir::cleanPath(output.directory) != output.directory ||
+        QDir(output.directory).isRoot() || !TicketPaths::allowedName(output.directory)) return false;
+    return session.mode == AgentApprovalMode::FullAccess ||
+        std::any_of(session.roots.cbegin(), session.roots.cend(), [&](const QString& root) {
+            return ProjectFileAccess::within(root, output.directory);
+        });
+}
+
+bool CodexAdapterModule::OutputToolAllowed(const QString& actor, const Session& session, const QString& name) const {
+    if (!session.output.guarded) return true;
+    if (session.output.turnId != session.turnId) return false;
+    if (session.isolatedWorkOrder) {
+        if (CollaborationTools::IsTool(name)) return true;
+        if (!session.isolatedExecutor) return false;
+        if (name == "ticket_create_file" || name == "ticket_stage_text")
+            return !session.output.readOnly && !session.output.ticketPrefix.isEmpty();
+        return workspaceQuery(name) || name == "ticket_get_changes" || name == "ticket_read_draft" || name == "ticket_checkpoint";
+    }
+    if (CoordinatesProject(actor))
+        return name == "collaboration_inbox" || (name == "collaboration_request" && !session.output.userRequest.isEmpty());
+    if (name == "create_file" || name == "export_command") return CanPublishOutput(actor,session);
+    return name == "read_file" || name == "list_directory" || name == "search_text" || name == "rea_inspect";
 }
 
 std::optional<ProjectToolCall> CodexAdapterModule::ActiveWorkspaceOperation(const QString& owner) const {
@@ -420,13 +456,25 @@ IToolRunModule::Completion CodexAdapterModule::TraceTool(const ProjectToolCall& 
             receipt["status"]=="delivered" && receipt["delivery_version"].toInt()>0;
         const bool created = action=="create" && confirmed>0 && !receipt["status"].toString().isEmpty() &&
             !receipt["existing_ticket"].toBool();
-        trace_->Observe(ref,"tool-result",id,name + (ok ? " ✓\n" : " ×\n") + (ok ? output : modelServiceErrorText(output)),
+        QString summary;
+        if (!ok && name == "export_command") {
+            const auto result = QJsonDocument::fromJson(output.toUtf8()).object();
+            const auto code = result.value("code").toString();
+            static const QRegularExpression errorCode(QStringLiteral("\\A[A-Z][A-Z0-9_]{0,63}\\z"));
+            QJsonObject safe{{"ok",false},{"code",errorCode.match(code).hasMatch() ? code : QStringLiteral("EXPORT_FAILED")}};
+            const auto exitCode = result.value("exit_code");
+            if (exitCode.isDouble()) safe["exit_code"] = exitCode;
+            summary = QString::fromUtf8(QJsonDocument(safe).toJson(QJsonDocument::Compact));
+        } else summary = ok ? output : modelServiceErrorText(output);
+        trace_->Observe(ref,"tool-result",id,name + (ok ? " ✓\n" : " ×\n") + summary,
                         created ? confirmed : number,action,delivered ? "delivered" : ok ? "ok" : "error");
         reply(ok,output);
     };
 }
 
 void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Completion done, bool dequeued) {
+    // Revalidate even deferred calls. Only the authenticated turn can issue this grant.
+    call.outputDirectory.clear();
     if (call.cancelled && call.cancelled->load()) {
         done(false,QStringLiteral("调用已取消，未执行项目操作。")); return;
     }
@@ -452,7 +500,9 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         return;
     }
     const auto ref = TraceRef(key,call.threadId,call.turnId);
-    const auto note = call.arguments.take("public_note").toString().simplified().left(240);
+    const auto publicNote = call.arguments.value("public_note");
+    call.arguments.remove("public_note");
+    const auto note = publicNote.toString().simplified().left(240);
     if (!note.isEmpty()) trace_->Observe(ref, "work-note", call.callId, note);
     const bool inspect = call.name == "rea_inspect";
     // Collaboration mutations resolve their target once, after authenticating the dispatch scope.
@@ -464,6 +514,51 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             it->dispatch.turnId == call.turnId && it->dispatch.number == it->activeTicket)
             ticket = it->dispatch.number;
         done = TraceTool(call,std::move(done),ticket);
+    }
+    const auto requestedPath = call.arguments.value("path").toString();
+    const bool commandExport = call.name == "export_command";
+    const bool outputPath = commandExport || ProjectOutputPath::isReserved(requestedPath);
+    const auto rejectOutput = [&](const QString& code, const QString& message) {
+        const QJsonObject failure{{"ok",false},{"code",code},{"message",message}};
+        done(false,QString::fromUtf8(QJsonDocument(failure).toJson(QJsonDocument::Compact)));
+    };
+    if (!OutputToolAllowed(key,*it,call.name) ||
+        (it->output.guarded && !it->isolatedWorkOrder && call.name == "collaboration_request" &&
+         call.arguments.value("action") != "create")) {
+        rejectOutput("OUT_OF_SCOPE",QStringLiteral("此操作不在本轮导出授权内。")); return;
+    }
+    if (it->output.guarded && call.name == "create_file" && !outputPath) {
+        rejectOutput("INVALID_PATH",QStringLiteral("本轮仅可在 @output/ 下新建指定文件。")); return;
+    }
+    if (ProjectOutputPath::isReserved(call.arguments.value("root").toString()) ||
+        ProjectOutputPath::isReserved(call.arguments.value("cwd").toString())) {
+        rejectOutput("OUT_OF_SCOPE",QStringLiteral("@output/ 不能用作工作目录或职责根。")); return;
+    }
+    if (outputPath) {
+        if ((!commandExport && call.name != "create_file") || it->isolatedWorkOrder || call.ticketNumber ||
+            call.ticketRevision || !call.ticketDirectory.isEmpty()) {
+            rejectOutput("OUT_OF_SCOPE",QStringLiteral("仅普通可写会话可以新建输出文件。")); return;
+        }
+        const auto target = commandExport ? ProjectOutputPath::Prefix.toString() + requestedPath : requestedPath;
+        const auto relative = ProjectOutputPath::relative(target);
+        if (relative.isEmpty() || ProjectOutputPath::isReserved(relative) ||
+            ((commandExport || it->output.guarded) && relative.contains('/')) ||
+            (!it->output.fileName.isEmpty() && it->output.fileName != relative)) {
+            rejectOutput("INVALID_PATH",QStringLiteral("请使用本轮授权的文件名，不要指定其他目录。")); return;
+        }
+        if (call.arguments.contains("root") || call.arguments.size() != 2) {
+            rejectOutput("INVALID_ARGUMENT",QStringLiteral("输出操作不能指定 root 或附加参数。")); return;
+        }
+        if (commandExport) {
+            const auto command = call.arguments.value("command").toString();
+            if (!publicNote.isUndefined() || command.trimmed().isEmpty() || command.size() > 16000 ||
+                !command.isValidUtf16() || command.contains(QChar::Null)) {
+                rejectOutput("INVALID_ARGUMENT",QStringLiteral("命令导出仅接受文件名 path 和有效的 command。")); return;
+            }
+        } else if (!call.arguments.value("content").isString() ||
+                   (!publicNote.isUndefined() && (!publicNote.isString() || publicNote.toString().size() > 240))) {
+            rejectOutput("INVALID_ARGUMENT",QStringLiteral("创建输出文件仅接受 path、content 和可选的 public_note。")); return;
+        }
     }
     if (inspect && (it->opening || it->startingTurn || sessionByThread_.value(call.threadId) != key ||
                     CoordinatesProject(key) || (it->isolatedWorkOrder && !it->isolatedExecutor))) {
@@ -509,6 +604,19 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         }
         const auto blocked = WorkflowRules::checkTool(state,call.name);
         if (!blocked.isEmpty()) { done(false,blocked); return; }
+        if (it->output.guarded && (call.name == "ticket_create_file" || call.name == "ticket_stage_text")) {
+            const auto& prefix = it->output.ticketPrefix;
+            const auto directory = QFileInfo(requestedPath).path();
+            if (owner.projectId != it->output.projectId || owner.threadId != call.threadId || work.turnId != call.turnId ||
+                work.number != it->activeTicket || !workspace->UsesProjectDirectory(owner.projectId,work.number) ||
+                requestedPath == "." || !requestedPath.isValidUtf16() ||
+                !TicketPaths::safeRelative(requestedPath) || !TicketPaths::allowedName(requestedPath) ||
+                !TicketPaths::inScope(owner.relativeDirectories,requestedPath) || directory != prefix ||
+                (!it->output.fileName.isEmpty() && QFileInfo(requestedPath).fileName() != it->output.fileName) ||
+                (call.name == "ticket_stage_text" && call.arguments.value("kind") != "file") || call.arguments.contains("root")) {
+                rejectOutput("OUT_OF_SCOPE",QStringLiteral("工单仅可在已授权的项目输出目录新建指定文件。")); return;
+            }
+        }
         call.ticketNumber = work.number;
         call.ticketRevision = work.revision;
         if (state.value("mode") != "standard" &&
@@ -557,18 +665,26 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         done(false, QStringLiteral("当前项目已配置职责会话。请通过协作工具派单，并按交付快照验收。"));
         return;
     }
-    if (projectEdit(call.name) || inspect) {
-        if (!inspect && !CanEditProject(key, *it)) {
+    const bool command = call.name == "run_project_command";
+    if (projectEdit(call.name) || inspect || command) {
+        if (command && (!CanUseTerminal(key,*it) || !it->output.projectCommands || it->output.turnId != call.turnId ||
+            it->opening || it->startingTurn || sessionByThread_.value(call.threadId) != key ||
+            call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty())) {
+            done(false,QStringLiteral("本轮未授权执行项目命令。")); return;
+        }
+        if (!inspect && !command && !CanEditProject(key, *it)) {
             done(false,QStringLiteral("当前回合未确认普通项目文件写入权限。")); return;
         }
         const auto owner = ProductSession(ref.sessionId);
-        if (inspect) {
+        if (inspect || command) {
             const auto parent = sessions_.constFind(ref.sessionId);
             if (owner.id.isEmpty() || owner.threadId != ref.parentThreadId || parent == sessions_.cend() ||
                 parent->threadId != ref.parentThreadId || parent->turnId != ref.parentTurnId ||
                 parent->interrupting || parent->isolatedWorkOrder || parent->roots != it->roots ||
+                (command && (!parent->output.projectCommands || parent->output.guarded ||
+                             parent->output.projectId != owner.projectId || parent->output.turnId != ref.parentTurnId)) ||
                 productSessions_->CollaborationTurn(owner.id,ref.parentTurnId).number > 0) {
-                done(false,QStringLiteral("当前会话与项目文件分析范围不符。")); return;
+                done(false,QStringLiteral("当前会话与已绑定的项目操作范围不符。")); return;
             }
         }
         QString projectPath, error;
@@ -576,6 +692,12 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             if (project.id == owner.projectId) { projectPath = project.path; break; }
         if (it->roots.isEmpty() || SessionDirectories::resolve(projectPath, owner.relativeDirectories, error) != it->roots) {
             done(false,QStringLiteral("当前职责目录与本轮已确认的工作目录不一致，未执行文件操作。")); return;
+        }
+        if (outputPath) {
+            if (it->output.turnId != call.turnId || !CanPublishOutput(key,*it)) {
+                rejectOutput("OUT_OF_SCOPE",QStringLiteral("本轮未确认输出目录或目录超出本轮可写范围。")); return;
+            }
+            call.outputDirectory = it->output.directory;
         }
         if (inspect) {
             // The labels above resolve to this turn's actual roots. Keep the entire
@@ -635,7 +757,11 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             return;
         }
         call.cwd = roots.at(index);
+        if (command) call.arguments.remove("root");
     }
+    // Add the reserved prefix only after any parent-permit deferral. A requeued
+    // call must pass exactly the same validation as the original wire request.
+    if (commandExport) call.arguments["path"] = ProjectOutputPath::Prefix.toString() + requestedPath;
     tools_->Execute(call, std::move(done));
 }
 
@@ -811,6 +937,8 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
         opening.pendingModelResume = previous->pendingModelResume;
         opening.reviewerRole = previous->reviewerRole;
         opening.projectToolConfig = previous->projectToolConfig;
+        opening.output = previous->output;
+        opening.lastUserRequest = previous->lastUserRequest;
     }
     // A warm resume can keep executing with the existing MCP registration.
     if (opening.projectToolConfig.isEmpty()) {
@@ -1014,7 +1142,8 @@ QJsonObject CodexAdapterModule::ThreadParams(const QString& sessionId, const QJs
     const auto policy = CodexApprovalPolicy::For(session.mode, CanUseTerminal(sessionId, session));
     QJsonObject chatConfig{
         {"model_reasoning_effort", "none"},
-        {"features.shell_tool", terminal && !coordinator}, {"features.unified_exec_tty", false}, {"features.view_image", false}, {"features.goals", false},
+        // Even FullAccess must not expose an unscoped host process tree.
+        {"features.shell_tool", false}, {"features.unified_exec_tty", false}, {"features.view_image", false}, {"features.goals", false},
         {"agents.enabled", false}, {"web_search", "disabled"}, {"skills.bundled.enabled", false},
         {"features.tool_search", false}, {"mcp_servers.gamesprout_project", session.projectToolConfig},
         {"tools.experimental_request_user_input.enabled", false}, {"tools.update_plan.enabled", false},
@@ -1118,12 +1247,15 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                 it->nativeModel = it->model;
             QString budgetError;
             const auto history = thread["turns"].toArray();
-            QString activeWorkTurn;
+            QString activeWorkTurn, resumedTurn;
+            bool running = false;
             // A ticket can be signed while its model turn is still streaming.
             // Retain isolation on that tail even when the scheduler queue is empty.
             for (const auto& value : history) {
                 const auto turn = value.toObject();
                 if (turn["status"] != "inProgress") continue;
+                running = true;
+                resumedTurn = turn["id"].toString();
                 if (it->isolatedWorkOrder) activeWorkTurn = turn["id"].toString();
                 const auto work = productSessions_->CollaborationTurn(sessionId, turn["id"].toString());
                 if (work.number) {
@@ -1133,7 +1265,30 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                     activeWorkTurn = turn["id"].toString();
                 }
             }
-            const auto effectivePolicy = it->isolatedWorkOrder ? CodexApprovalPolicy::For(it->mode,false) : policy;
+            const auto readOnly = CodexApprovalPolicy::For(it->mode,false);
+            // An idle thread may retain the preceding export's narrower policy. The
+            // next Send still has to confirm its requested policy before turn/start.
+            const bool retainedReadOnly = params.contains("threadId") && readOnly.Matches(result,"sandbox",it->roots)
+                && (running || threadExecutionSnapshot(thread,id).idle);
+            const auto effectivePolicy = it->isolatedWorkOrder || retainedReadOnly ? readOnly : policy;
+            if (running) {
+                const auto owner = ProductSession(ExecutionOwner(sessionId));
+                if (it->output.projectId != owner.projectId || it->output.turnId != resumedTurn || resumedTurn.isEmpty()) {
+                    // Recover the ticket's restrictions, never a destination from today's project settings.
+                    // A valid manually created ticket has no coordinator origin and uses ordinary ticket tools.
+                    bool restrictWrites = true;
+                    const auto work = productSessions_->CollaborationTurn(sessionId,resumedTurn);
+                    if (!isChild && owner.id == sessionId && owner.threadId == id && !resumedTurn.isEmpty() &&
+                        it->isolatedWorkOrder && work.turnId == resumedTurn && work.number > 0 && work.number == it->activeTicket &&
+                        (work.kind == "execute" || work.kind == "review")) {
+                        QString resolutionError;
+                        const auto plan = ResolveOutput(sessionId,*it,{},CodexInputKind::Collaboration,work.revision,resolutionError);
+                        if (plan && plan->projectId == owner.projectId && !plan->guarded) restrictWrites = false;
+                    }
+                    it->output = {owner.projectId, {}, resumedTurn};
+                    it->output.guarded = it->output.readOnly = restrictWrites;
+                }
+            }
             if (!effectivePolicy.Matches(result, "sandbox", it->roots)) {
                 if (!activeWorkTurn.isEmpty()) {
                     // Keep only collaboration tools exposed while the native server
@@ -1141,7 +1296,7 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                     it->isolatedExecutor = false;
                     it->interrupting = true;
                     it->effectiveSettings = {};
-                    if (!BindContext(sessionId,id,it->roots,effectivePolicy,{},budgetError)) {
+                    if (!BindContext(sessionId,id,it->roots,effectivePolicy,{},budgetError,activeWorkTurn)) {
                         disconnectCause_ = QStringLiteral("无法收紧恢复工单的模型路由，已停止本地任务服务。") + budgetError;
                         transport_->Kill();
                         return;
@@ -1163,13 +1318,11 @@ void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJ
                 return;
             }
             it->effectiveSettings = effectiveThreadSettings(result);
-            const bool running = std::any_of(history.cbegin(), history.cend(), [](const QJsonValue& turn) {
-                    return turn.toObject()["status"] == "inProgress";
-                });
             // A continuing turn keeps the relay binding established when it started.
             if (!(running && !it->pendingModelResume.isEmpty()) &&
                 !BindContext(sessionId, id, it->roots, effectivePolicy,
-                             running && effectivePolicy.reviewer == "auto_review" ? it->model.model : QString{}, budgetError)) {
+                             running && !it->output.guarded && effectivePolicy.reviewer == "auto_review" ? it->model.model : QString{},
+                             budgetError, resumedTurn)) {
                 Failure(sessionId, budgetError, true);
                 return;
             }
@@ -1298,11 +1451,14 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
                 if (item["type"] == "fileChange" && item["status"] != "inProgress")
                     NativeFileEvent(sessionId, id, turnId, item, true);
                 auto message = chatMessage(turnId, item);
-                if (snapshot.lastTurnStatus == "inProgress" && message.role == "user" &&
-                    !message.text.isEmpty() && !turnId.isEmpty()) {
+                if (!state->child && message.role == "user" && !message.text.isEmpty() && !turnId.isEmpty() &&
+                    !productSessions_->CollaborationTurn(sessionId,turnId).number) {
                     auto current = sessions_.find(sessionId);
-                    if (current != sessions_.end() && current->origin.turnId != turnId)
-                        current->origin = {id,turnId,message.text};
+                    if (current != sessions_.end() && current->threadId == id) {
+                        if (!TaskIntent::continuation(message.text)) current->lastUserRequest = message.text;
+                        if (snapshot.lastTurnStatus == "inProgress" && current->origin.turnId != turnId)
+                            current->origin = {id,turnId,current->lastUserRequest};
+                    }
                 }
                 if (!message.role.isEmpty()) snapshot.history.append(std::move(message));
                 continue;
@@ -1456,7 +1612,16 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text, Age
         current->isolatedExecutor = automated && event["kind"] == "execute";
         current->sessionWork = {};
         current->verifying = false;
-        if (kind == CodexInputKind::User && !children_.contains(sessionId) && !CoordinatesProject(sessionId)) {
+        QString outputError;
+        const auto output = ResolveOutput(sessionId,*current,text,kind,event.value("revision").toInt(),outputError);
+        if (!output) {
+            current->startingTurn = false;
+            execution_->Release(sessionId,{});
+            Failure(sessionId,outputError);
+            return;
+        }
+        current->output = *output;
+        if (!current->output.guarded && kind == CodexInputKind::User && !children_.contains(sessionId) && !CoordinatesProject(sessionId)) {
             auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
             QString error;
             QJsonObject binding;
@@ -1557,7 +1722,12 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
             "Read the assigned ticket first. agent_runtime_context.work_state is the host's record for this assignment. "
             "Your ticket's title and acceptance criteria define your deliverable. The original project request provides context. "
             "Use only tools published in this round's menu for actions that apply to this ticket. ");
-        if (it->isolatedExecutor) {
+        if (it->isolatedExecutor && it->output.guarded) {
+            instructions += QStringLiteral(
+                "For this export use the ticket's published read tools. Only create a new file when the host "
+                "provides ticket_output_directory and enables creation. Respect output_filename and deliver "
+                "project-relative attachments with path_base=project. Report a blocked destination without redirecting.");
+        } else if (it->isolatedExecutor) {
             instructions += inspectionInstructions() + QStringLiteral(
                 "Other tickets from that request have their own owners. Consult their directories when your deliverable depends on them. "
                 "Leave their implementation and validation to the assigned owners. "
@@ -1588,21 +1758,18 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         }
         const QJsonObject settings{{"model", selected.model}, {"reasoning_effort", "none"}, {"developer_instructions", instructions}};
         params["collaborationMode"] = QJsonObject{{"mode","default"},{"settings",settings}};
+    } else if (it->output.guarded) {
+        const QJsonObject settings{{"model",selected.model},{"reasoning_effort","none"},
+            {"developer_instructions","Use only this turn's published read and output tools. If publication is unavailable, "
+                "report the limitation. Do not use a terminal, patch, delegate or change project files."}};
+        params["collaborationMode"] = QJsonObject{{"mode","default"},{"settings",settings}};
     } else if (terminal) {
         // The active mode updates resumed threads; Codex only adds its instructions when they change.
         QString instructions = isProductSession ? projectEditInstructions() + inspectionInstructions() : QString{};
         instructions += QStringLiteral(
-            "Use the command syntax of the active shell in environment_context and the working directory of this agent. "
-            "Use the project's normal build command. For an offline dependency error, check explicit flags and config. "
-            "If the sandbox blocked a download, request approval to retry the original command with its flags, "
-            "environment and configuration unchanged. Respect explicit offline settings and any denial.");
-#ifdef Q_OS_WIN
-        instructions += QStringLiteral(" On Windows the sandbox can set SBX_NONET_ACTIVE and CARGO_NET_OFFLINE.");
-        if (localShell_ == QStringLiteral("powershell"))
-            instructions += QStringLiteral(
-                " For a check run with wsl.exe under PowerShell, keep stderr visible and return the Linux exit code "
-                "with exit $LASTEXITCODE immediately after wsl.exe returns.");
-#endif
+            "Use run_project_command only when published. Commands use offline Linux /bin/sh and a fresh private "
+            "copy of one assigned root. Run dependent steps together. Use /tmp for scratch files. "
+            "Commands and children cannot persist changes. Report unavailable platform tools honestly.");
         const QJsonObject settings{{"model", selected.model}, {"reasoning_effort", "none"}, {"developer_instructions", instructions}};
         params["collaborationMode"] = QJsonObject{{"mode", "default"}, {"settings", settings}};
     }
@@ -1623,7 +1790,7 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         return;
     }
     Request("turn/start", params,
-        [this, sessionId, thread=it->threadId, userRequest=kind == CodexInputKind::User && isProductSession ? text : QString{}]
+        [this, sessionId, thread=it->threadId, userRequest=it->output.userRequest]
         (const QJsonObject& result, const QString& error) {
             auto current = sessions_.find(sessionId);
             if (current == sessions_.end() || current->threadId != thread) return;
@@ -1738,6 +1905,13 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
     } else if (method == "turn/started") {
         if (it->origin.turnId != turnId) it->origin = {};
         it->patchChanges.clear();
+        if (it->startingTurn) {
+            it->output.turnId = turnId;
+            if (!it->output.userRequest.isEmpty()) {
+                it->lastUserRequest = it->output.userRequest;
+                it->origin = {threadId,turnId,it->output.userRequest};
+            }
+        }
         it->startingTurn = false;
         it->interrupting = false;
         it->turnId = turnId;
@@ -1795,6 +1969,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         it->startingTurn = false;
         it->interrupting = false;
         it->turnId.clear();
+        it->output = {};
         it->origin = {};
         it->streaming.clear();
         it->patchChanges.clear();

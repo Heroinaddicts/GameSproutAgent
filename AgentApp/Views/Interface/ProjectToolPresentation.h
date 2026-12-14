@@ -3,8 +3,11 @@
 #include "CollaborationPresentation.h"
 #include "IToolRunModule.h"
 #include "IAgentHistory.h"
+#include <QStringView>
 
 namespace ProjectToolPresentation {
+inline constexpr QStringView outputPrefix = u"@output/";
+
 inline QString reaViewName(const QString& view) {
     if (view=="overview") return QStringLiteral("概览");
     if (view=="strings") return QStringLiteral("字符串");
@@ -41,6 +44,15 @@ inline QString action(QString name, const QJsonObject& args) {
         return label(find ? QStringLiteral("查找文件") : QStringLiteral("搜索文本"),
                      term.isEmpty() ? directory : QStringLiteral("%1 中的「%2」").arg(directory,term));
     }
+    if (name=="export_command") {
+        // The trace carries a bare filename. The host adds the prefix before execution.
+        auto file=args["path"].toString();
+        if (file.startsWith(outputPrefix)) file=file.section('/',-1);
+        if (file.contains('/') || file.contains('\\') || file.contains('\n') || file.contains('\r')) file.clear();
+        return label(QStringLiteral("命令行导出"),file);
+    }
+    if (name=="create_file" && root.isEmpty() && path.startsWith(outputPrefix))
+        return label(QStringLiteral("输出文件"),path.mid(outputPrefix.size()));
     if (verb=="create_file") return label(QStringLiteral("创建文件"),path);
     if (name=="edit_file" || verb=="apply_patch") return label(QStringLiteral("修改文件"),path);
     if (name=="ticket_stage_text") return label(QStringLiteral("暂存草稿"),path);
@@ -51,6 +63,12 @@ inline QString action(QString name, const QJsonObject& args) {
         const int count=args["fileCount"].toInt();
         if (count>1) result+=QStringLiteral(" 等 %1 个文件").arg(count);
         return result;
+    }
+    if (name=="run_project_command") {
+        auto cwd=args["cwd"].toString(".");
+        if (!root.isEmpty() && root!=".") cwd=cwd=="." ? root : root+'/'+cwd;
+        return label(label(QStringLiteral("在临时副本中运行命令"),args["program"].toString()),
+                     cwd=="." ? QStringLiteral("当前目录") : cwd);
     }
     if (verb=="build" || name=="run_isolated_command" || name=="commandExecution") {
         auto cwd=args["cwd"].toString();

@@ -1,15 +1,18 @@
 #pragma once
 
 #include "TicketPaths.h"
+#include "CommandScratch.h"
 #include <QDirIterator>
 #include <QProcess>
+#include <functional>
 
 namespace TicketSource {
 using TicketPaths::allowedName;
 using TicketPaths::safeRelative;
 inline bool fail(QString& error, const QString& message) { error = message; return false; }
-inline bool transfer(QFile& input, QFileDevice& output, QString& error) {
+inline bool transfer(QFile& input, QFileDevice& output, QString& error, const std::function<bool()>& stop = {}) {
     while (!input.atEnd()) {
+        if (stop && stop()) return fail(error,QStringLiteral("已取消复制。"));
         const auto bytes = input.read(128 * 1024);
         if (input.error() != QFileDevice::NoError) return fail(error,input.errorString());
         if (output.write(bytes) != bytes.size()) return fail(error,output.errorString());
@@ -17,7 +20,8 @@ inline bool transfer(QFile& input, QFileDevice& output, QString& error) {
     return true;
 }
 
-inline bool copyFile(const QString& source, const QString& destination, const QString& path, QString& error) {
+inline bool copyFile(const QString& source, const QString& destination, const QString& path, QString& error,
+                     const std::function<bool()>& stop = {}) {
     const auto from = ProjectFileAccess::resolve(source, path);
     if (from.isEmpty()) return fail(error, QStringLiteral("快照文件在读取前已变化：") + path);
     QFile input(from);
@@ -27,7 +31,7 @@ inline bool copyFile(const QString& source, const QString& destination, const QS
     if (!QDir().mkpath(QFileInfo(outputPath).absolutePath())) return fail(error, QStringLiteral("无法建立文件目录：") + path);
     QFile output(outputPath);
     if (!output.open(QIODevice::NewOnly | QIODevice::WriteOnly)) return fail(error, output.errorString());
-    if (!transfer(input,output,error)) return false;
+    if (!transfer(input,output,error,stop)) return false;
     output.close();
     if (output.error() != QFileDevice::NoError) return fail(error, output.errorString());
 #ifndef Q_OS_WIN
@@ -72,7 +76,13 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
     qsizetype length = source.size();
     for (const auto& path : paths) length += path.size() + 3;
     if (length < 30000) args += paths;
+    CommandScratch scratch(source);
+    if (!scratch.isValid()) return fail(error, QStringLiteral("无法创建 Git 枚举临时目录。"));
     QProcess git;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    scratch.apply(environment);
+    git.setProcessEnvironment(environment);
+    git.setWorkingDirectory(scratch.path());
     git.start("git", args);
     if (!git.waitForFinished(paths.isEmpty() ? 30000 : 1500)) {
         const auto reason = git.errorString();

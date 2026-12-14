@@ -15,6 +15,7 @@ struct ProjectSetup {
     QString name;
     QList<ProjectChildSetup> children;
     QString mainModelProfileId;
+    QString outputDirectory; // Empty selects <root>/Output. Relative paths stay under root.
 };
 
 struct InitialChildSession {
@@ -29,4 +30,5 @@ public:
     virtual ~IProjectSetup() = default;
     virtual bool CreateProject(const ProjectSetup& setup, QString& error) = 0;
     virtual QList<InitialChildSession> InitialChildren(const QString& projectId) const = 0;
+    virtual bool SetOutputDirectory(const QString& projectId, const QString& directory, QString& error) = 0;
 };

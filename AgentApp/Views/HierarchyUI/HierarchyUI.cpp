@@ -2,6 +2,8 @@
 #include "SessionErrorText.h"
 #include "IProjectModule.h"
 #include "IProjectRemoval.h"
+#include "IProjectSetup.h"
+#include "OutputDirectoryDialog.h"
 #include "IDispatchWorkspace.h"
 #include "ISessionModule.h"
 #include "ModelProfileChoice.h"
@@ -477,7 +479,22 @@ void HierarchyUI::RefreshProject(const AgentProject& project, const QString& act
         button->setAutoRaise(true);
         button->setPopupMode(QToolButton::InstantPopup);
         auto* menu = new QMenu(button);
-        menu->addAction(QStringLiteral("删除项目…"), panel_, [this, project] { ConfirmRemoval(project); });
+        auto* output = menu->addAction(QStringLiteral("输出目录…"), panel_, [this, id = project.id] {
+            auto* setup = dynamic_cast<IProjectSetup*>(projects_);
+            if (!setup) { SetError(QStringLiteral("当前项目模块不支持设置输出目录。")); return; }
+            for (const auto& current : projects_->Projects()) {
+                if (current.id != id) continue;
+                auto* dialog = new OutputDirectoryDialog(current, *setup, panel_);
+                dialog->setAttribute(Qt::WA_DeleteOnClose);
+                dialog->open();
+                return;
+            }
+            SetError(QStringLiteral("项目已移除。"));
+        });
+        output->setObjectName("editProjectOutputDirectory");
+        menu->addSeparator();
+        auto* remove = menu->addAction(QStringLiteral("删除项目…"), panel_, [this, project] { ConfirmRemoval(project); });
+        remove->setObjectName("removeProject");
         button->setMenu(menu);
         ui_.sessionTree->setItemWidget(root, 1, button);
     }

@@ -1,9 +1,12 @@
 #include "ConversationTranscript.h"
 #include "CollaborationPresentation.h"
+#include "ReplyDocuments.h"
 #include <QAbstractTextDocumentLayout>
 #include <QDateTime>
+#include <QDir>
 #include <QFontDatabase>
 #include <QFontInfo>
+#include <QMap>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPaintEvent>
@@ -15,6 +18,7 @@
 #include <QTextTable>
 #include <QTextTableCellFormat>
 #include <QUrl>
+#include <QUuid>
 #include <algorithm>
 
 namespace {
@@ -25,8 +29,7 @@ QTextCharFormat ink(const QColor& color,bool bold=false) {
     if (bold) style.setFontWeight(QFont::DemiBold);
     return style;
 }
-void link(QTextCursor& cursor,const QString& caption,const QString& href) {
-    auto style=ink(QColor("#23654d"),true);
+void link(QTextCursor& cursor,const QString& caption,const QString& href,QTextCharFormat style=ink(QColor("#23654d"),true)) {
     style.setAnchor(true);
     style.setAnchorHref(href);
     style.setFontUnderline(true);
@@ -45,6 +48,52 @@ QString preview(const QString& text) {
 QString key(const QString& role,const QString& turn,qsizetype index) {
     return role+"/"+turn+"/"+QString::number(index);
 }
+
+void prepareReplyMarkdown(QTextDocument* document,int start,int end) {
+    QList<QPair<int,int>> ranges;
+    for (auto block=document->findBlock(start); block.isValid() && block.position()<end; block=block.next()) {
+        // Qt marks fenced code as unbreakable. Let long lines wrap in narrow bubbles.
+        auto format=block.blockFormat();
+        if (format.hasProperty(QTextFormat::BlockCodeLanguage) && format.nonBreakableLines()) {
+            format.setNonBreakableLines(false);
+            QTextCursor(block).setBlockFormat(format);
+        }
+        // Only the transcript may create replydoc: actions. Keep Markdown captions.
+        for (auto it=block.begin(); !it.atEnd(); ++it) {
+            const auto fragment=it.fragment();
+            const auto href=fragment.charFormat().anchorHref();
+            if (href.isEmpty() || QUrl(href).scheme()!="replydoc") continue;
+            const auto begin=qMax(start,fragment.position());
+            const auto finish=qMin(end,fragment.position()+fragment.length());
+            if (finish>begin) ranges.append({begin,finish});
+        }
+    }
+    if (ranges.isEmpty()) return;
+    QTextCharFormat plain;
+    plain.setAnchor(false);
+    plain.setAnchorHref({});
+    plain.setFontUnderline(false);
+    QTextCursor cursor(document);
+    for (const auto& range : ranges) {
+        cursor.setPosition(range.first);
+        cursor.setPosition(range.second,QTextCursor::KeepAnchor);
+        cursor.mergeCharFormat(plain);
+    }
+}
+
+void alignDocumentLinks(QTextTable* table) {
+    const auto cell=table->cellAt(0,0);
+    const auto end=cell.lastCursorPosition().position();
+    QTextOption::Tab copy;
+    copy.type=QTextOption::RightTab;
+    copy.position=qBound(12.0,table->format().width().rawValue()-32.0,360.0);
+    for (auto block=cell.firstCursorPosition().block(); block.isValid() && block.position()<=end; block=block.next()) {
+        if (!block.text().contains('\t')) continue;
+        auto format=block.blockFormat();
+        format.setTabPositions({copy});
+        QTextCursor(block).setBlockFormat(format);
+    }
+}
 }
 
 ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(parent) {
@@ -53,6 +102,11 @@ ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(p
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     connect(this,&QTextBrowser::anchorClicked,this,[this](const QUrl& url) {
+        if (url.scheme()=="replydoc") {
+            const auto item=documentLinks_.value(url.toString(QUrl::FullyEncoded));
+            if (openReplyDocument && !item.path.isEmpty()) openReplyDocument(item.path,item.action);
+            return;
+        }
         const auto parts=url.path().split('/');
         if (url.scheme()=="report") {
             if (!openReport || parts.size()!=3) return;
@@ -139,6 +193,7 @@ void ConversationTranscript::FitCard(const Card& card) {
     fmt.setWidth(tableWidth);
     fmt.setColumnWidthConstraints(columns);
     card.table->setFormat(fmt);
+    if (card.row<rows_.size() && rows_.at(card.row).role=="replydocs") alignDocumentLinks(card.table);
     if (thinking) {
         auto header=card.table->cellAt(0,0).firstCursorPosition();
         QTextOption::Tab end;
@@ -218,13 +273,16 @@ void ConversationTranscript::InvalidateThinking(const AgentTraceRef& ref) {
 
 void ConversationTranscript::Display(const QString& session,const QString& thread,const AgentConversation& chat,
                                      const QList<SessionDispatchReceipt>& receipts,const QSet<qint64>& ticketNumbers,
-                                     const IAgentHistory& history, qint64 blockedTicket, const QList<ConversationDelivery>& deliveries) {
-    const bool switched=session_!=session || thread_!=thread;
+                                     const IAgentHistory& history, qint64 blockedTicket, const QList<ConversationDelivery>& deliveries,
+                                     const QString& projectRoot) {
+    const bool switched=session_!=session || thread_!=thread || projectRoot_!=projectRoot;
     const bool reuse=!switched && ticketNumbers_==ticketNumbers;
     ticketNumbers_=ticketNumbers;
     if (switched) {
         session_=session;
         thread_=thread;
+        projectRoot_=projectRoot;
+        parsedReplies_.clear();
         toggledFolds_.clear();
         thinking_.clear();
         thinkingOpen_.clear();
@@ -249,6 +307,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     }
     // Keep the result at the end of its human request, after any automatic review messages.
     QString requestTurn;
+    bool hasRequest=false;
     const auto finishRequest=[&] {
         auto results=byRequest.take(requestTurn);
         if (results.isEmpty()) return;
@@ -258,6 +317,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     };
     for (qsizetype i=0;i<chat.messages.size();) {
         const auto& first=chat.messages[i];
+        if (first.role=="user") hasRequest=true;
         if (first.role=="user" && first.turnId!=requestTurn) {
             finishRequest();
             requestTurn=first.turnId;
@@ -298,6 +358,24 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         next.append({final.role, final.turnId, final.text, {},{}, fold,stream});
         if (blockedTicket && final.role == "assistant" && final.turnId == chat.lastTurnId && !stream)
             next.last().blockedTicket = blockedTicket;
+        // A host-dispatched turn has no matching human input. Its reports belong
+        // to the versioned result card, not the live files mentioned in prose.
+        const bool latestReply=chat.lastTurnId.isEmpty() ? last+1==chat.messages.size() : final.turnId==chat.lastTurnId;
+        if (final.role=="assistant" && !stream && hasRequest && final.turnId==requestTurn &&
+            !receipt && !byRequest.contains(requestTurn) && !next.last().blockedTicket &&
+            !(latestReply && (chat.interrupted || !chat.error.isEmpty())) && !session.isEmpty() && !projectRoot.isEmpty()) {
+            // Message indices are stable during streaming. Cache misses as well
+            // as hits; a restored or replaced item must still match its text.
+            auto& parsed=parsedReplies_[last];
+            if (parsed.text!=final.text)
+                parsed={final.text,ReplyDocumentPaths(final.text,projectRoot)};
+            if (!parsed.paths.isEmpty()) {
+                Row documents{"replydocs",final.turnId,{}};
+                documents.documents=parsed.paths;
+                documents.folded=true;
+                next.append(std::move(documents));
+            }
+        }
         if (final.role=="user" && !final.turnId.isEmpty() && !attached.contains(final.turnId)) {
             attached.insert(final.turnId);
             if (!thinking_.contains(final.turnId))
@@ -355,7 +433,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
 
 void ConversationTranscript::Redraw(qsizetype first,bool rebuild,bool follow) {
     const auto previous=verticalScrollBar()->value();
-    if (rebuild) { cards_.clear(); clear(); SetMargins(); rowStarts_.clear(); first=0; }
+    if (rebuild) { documentLinks_.clear(); cards_.clear(); clear(); SetMargins(); rowStarts_.clear(); first=0; }
     QTextCursor cursor(document());
     cursor.movePosition(QTextCursor::End);
     cursor.beginEditBlock();
@@ -527,6 +605,59 @@ void ConversationTranscript::WriteResults(QTextCursor& c,qsizetype index) {
     c.movePosition(QTextCursor::End);
 }
 
+void ConversationTranscript::WriteReplyDocuments(QTextCursor& c,qsizetype index,bool expanded) {
+    const auto& paths=rows_.at(index).documents;
+    const auto accent=ink(QColor("#205940"),true);
+    const auto muted=ink(QColor("#54685d"));
+    const auto action=ink(QColor("#27664e"));
+    auto title=accent;
+    title.setFontPointSize(QFontInfo(document()->defaultFont()).pointSizeF()+2);
+    BeginCard(c,Qt::AlignLeft,890,QColor("#eff7f2"),QColor("#bbd8c9"));
+    c.insertText(QStringLiteral("相关文件 · %1").arg(paths.size()),title);
+    const auto previews=std::count_if(paths.cbegin(),paths.cend(),IsReplyTextDocument);
+    if (expanded && previews)
+        c.insertText(previews==paths.size() ? QStringLiteral("    点击文件名预览") :
+                     QStringLiteral("    点击带下划线的文件名预览"),muted);
+    c.insertText(QStringLiteral("    "),muted);
+    link(c,expanded ? QStringLiteral("收起") : QStringLiteral("展开"),"fold:"+QString::number(index),action);
+    if (expanded) {
+        QMap<QString,QStringList> groups;
+        for (const auto& path : paths) {
+            const auto slash=path.lastIndexOf('/');
+            const bool root=slash==0 || (slash==2 && path.at(1)==':');
+            groups[path.left(root ? slash+1 : slash)].append(path);
+        }
+        const auto href=[this](const QString& path,const QString& operation) {
+            const auto id="replydoc:"+operation+'/'+QUuid::createUuid().toString(QUuid::Id128);
+            documentLinks_.insert(id,DocumentLink{path,operation});
+            return id;
+        };
+        QTextBlockFormat directory;
+        directory.setTopMargin(10);
+        QTextBlockFormat file;
+        file.setTopMargin(5);
+        file.setLineHeight(130,QTextBlockFormat::ProportionalHeight);
+        auto name=accent;
+        name.setFontPointSize(QFontInfo(document()->defaultFont()).pointSizeF()+1);
+        for (auto it=groups.cbegin(); it!=groups.cend(); ++it) {
+            c.insertBlock(directory,muted);
+            c.insertText(QDir::toNativeSeparators(it.key()),muted);
+            c.insertText(QStringLiteral("    "),muted);
+            link(c,QStringLiteral("打开文件夹"),href(it.value().first(),"folder"),action);
+            for (const auto& path : it.value()) {
+                c.insertBlock(file,name);
+                const auto filename=path.section('/',-1);
+                if (IsReplyTextDocument(path)) link(c,filename,href(path,"preview"),name);
+                else c.insertText(filename,name);
+                c.insertText(QStringLiteral("\t"),muted);
+                link(c,QStringLiteral("复制路径"),href(path,"copy"),action);
+            }
+        }
+        alignDocumentLinks(cards_.last().table);
+    }
+    c.movePosition(QTextCursor::End);
+}
+
 void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     const auto& row=rows_[i];
     const bool user=row.role=="user", receipt=row.role=="receipt", progress=row.role=="progress";
@@ -540,6 +671,10 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     c.setBlockFormat(block);
     if (row.role=="results") {
         WriteResults(c,i);
+        return;
+    }
+    if (row.role=="replydocs") {
+        WriteReplyDocuments(c,i,expanded);
         return;
     }
     if (receipt) {
@@ -601,9 +736,10 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     prose.setFontPointSize(bodyFont.pointSizeF());
     c.setCharFormat(prose);
     const int start=c.position();
-    if (row.role=="assistant" && !row.streaming && (!row.folded || expanded))
+    if (row.role=="assistant" && !row.streaming && (!row.folded || expanded)) {
         c.insertMarkdown(shown,QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub)|QTextDocument::MarkdownNoHTML);
-    else c.insertText(shown);
+        prepareReplyMarkdown(document(),start,c.position());
+    } else c.insertText(shown);
     if (!row.streaming) LinkTicketMentions(start,c.position(),i);
     if (row.folded) {
         c.insertBlock();

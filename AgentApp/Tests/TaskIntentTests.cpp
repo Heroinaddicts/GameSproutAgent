@@ -1,5 +1,7 @@
 #include "../Modules/Shared/TaskIntent.h"
+#include "../Modules/Shared/OutputIntent.h"
 
+#include <QTemporaryDir>
 #include <cstdio>
 
 // Keep assertions active in Release builds used by the desktop test runner.
@@ -26,6 +28,30 @@ int main() {
         {"请实际编译当前 Rust 项目。如果编译失败，请报告诊断。", "standard"},
         {"运行已有测试并报告结果。", "standard"},
         {"Only run the existing tests, no code changes.", "standard"},
+        {"分析项目并生成报告", "standard"},
+        {"分析项目并导出报告", "standard"},
+        {"分析代码并保存成文档", "standard"},
+        {"分析项目，将结果保存为一份分析报告。", "standard"},
+        {"分析项目并将分析结果保存到文件", "standard"},
+        {"Analyze and export a report.", "standard"},
+        {"Review the project and save the findings as a document.", "standard"},
+        {"分析项目并报告一下", "explore"},
+        {"分析代码，输出结论", "explore"},
+        {"分析项目的导出报告功能", "explore"},
+        {"分析项目，不要保存报告", "explore"},
+        {"Analyze and report your findings in chat.", "explore"},
+        {"Explain how to analyze and export a report.", "explore"},
+        {"只读分析项目并导出报告", "explore"},
+        {"分析代码并保存成文档，不要修改文件", "explore"},
+        {"分析代码并保存成文档，不要写文件", "explore"},
+        {"Analyze and export a report without editing files.", "explore"},
+        {"Analyze and export a report. No file changes.", "explore"},
+        {"用 REA 分析 bin/app.exe 并导出报告", "explore"},
+        {"分析编译失败并导出报告", "debug"},
+        {"分析和修复崩溃并保存成文档", "debug"},
+        {"分析代码并新增模块，然后导出报告", "change"},
+        {"Debug the app and export a report.", "debug"},
+        {"按规格分析并实现功能，然后导出报告", "spec"},
         {"全量分析当前项目", "explore"},
         {"梳理当前项目的调用链和现有实现", "explore"},
         {"Inspect the project and trace the request.", "explore"},
@@ -99,6 +125,11 @@ int main() {
         {{}, "排查构建失败", "重现失败并复测。", "debug"},
         {"只读调研崩溃原因", "修复崩溃", "复测", "explore"},
         {"全量分析当前项目", "新增功能", "构建通过", "explore"},
+        {"分析项目并导出报告", "分析代码并保存成文档", "交付分析结果", "standard"},
+        {"分析项目并导出报告", "分析项目", "导出报告", "standard"},
+        {"Analyze and export a report.", "Analyze the project", "Export a report.", "standard"},
+        {"不要改文件，分析项目", "分析项目并导出报告", "交付分析结果", "explore"},
+        {"分析项目并报告一下", "导出报告", "生成文档", "explore"},
         {"Do not edit files", "Implement the change", "Build", "explore"},
         {"用 REA 查看 bin/fix crash.exe 的字符串", "修复崩溃", "更新代码并通过构建", "explore"},
         {"List imports of 'build/My App.dll' using REA.", "Implement a fix", "Run the tests", "explore"},
@@ -116,5 +147,103 @@ int main() {
     };
     for (const auto& example : assignments)
         expect(example.title, assignment(example.user, example.title, example.acceptance), example.mode);
+
+    QTemporaryDir temp;
+    if (!temp.isValid()) return 1;
+    const auto project = temp.filePath("project");
+    const auto configured = temp.filePath("Default Output");
+    auto output = [&](const QString& text, bool guarded, const QString& directory, const QString& name = {}) {
+        const auto plan = OutputIntent::resolve(text, project, configured);
+        expect(text, plan.error, {});
+        expect(text, plan.guarded ? "guarded" : "ordinary", guarded ? "guarded" : "ordinary");
+        expect(text, plan.directory, directory);
+        expect(text, plan.fileName, name);
+        if (guarded && OutputIntent::allowsProjectCommand(text)) expect(text, "project command", "restricted");
+    };
+    output("请用命令把项目文件列表导出为 清单.txt。", true, configured, "清单.txt");
+    output("请把报告保存到 Common/报告.md。", true, project + "/Common", "报告.md");
+    output("请导出摘要。", true, configured);
+    output("请用命令行导出项目文件清单", true, configured);
+    output("导出接口文档", true, configured);
+    output("导出表格", true, configured);
+    output("把接口列表导出到 Common/", true, project + "/Common");
+    output("导出接口文档到 Common/接口文档.md", true, project + "/Common", "接口文档.md");
+    output("导出表格为 数据.xlsx", true, configured, "数据.xlsx");
+    output("请用命令行导出项目文件清单到 Common/功能清单.csv", true, project + "/Common", "功能清单.csv");
+    output("导出项目清单", true, configured);
+    for (const auto& text : {
+             "分析项目并生成一份报告", "制作项目文档", "请帮我写一份周报", "用命令行导出图片",
+             "保存结果", "分析代码并保存成文档", "导出为 CSV", "请导出日志到默认输出目录",
+             "导出为中文分析报告", "保存为一份项目文档", "导出为CSV格式", "输出到用户指定的输出目录",
+             "请将数据导出为一份季度统计表", "Export as a Chinese analysis report",
+             "请导出一份报告，输入文件名为 Original/data.csv", "制作文档，模板：保存到 Other/path.md",
+             "请导出数据，不要把结果保存到 Other/old.csv", "导出文件，不要放到 tmp/report.csv",
+             "Generate a report.", "Create a document", "Export the images via the command line",
+             "Save the results", "Analyze and export a report.", "Save as a PDF",
+             "读取 Common/input.txt，导出报告", "Export data from \"input/source.csv\"",
+             "导出报告，示例：保存到 wrong/example.md", "请导出数据，不要保存到 other/old.csv"})
+        output(text, true, configured);
+    output("将分析结果保存为“项目  报告.md”", true, configured, "项目  报告.md");
+    output("请导出到“中文 目录/本次 结果.csv”", true, project + "/中文 目录", "本次 结果.csv");
+    output("保存结果至 ./Records/", true, project + "/Records");
+    output("导出报告到 ./project.md", true, project, "project.md");
+    output("将结果写入 " + temp.filePath("交付/报告.md"), true, temp.filePath("交付"), "报告.md");
+#ifdef Q_OS_WIN
+    output("将结果写入 D:/交付/报告.md", true, "D:/交付", "报告.md");
+#endif
+    output("导出图片到 assets/render", true, project + "/assets/render");
+    output("请生成报告，文件名为 final.md，输出目录为 Common", true, project + "/Common", "final.md");
+    output("导出结果，输出路径：Common/数据.csv", true, project + "/Common", "数据.csv");
+    output("请生成一份名为“年度 总结.pdf”的报告", true, configured, "年度 总结.pdf");
+    output("请在“中文 目录”下创建报告", true, project + "/中文 目录");
+    output("Generate report.csv", true, configured, "report.csv");
+    output("输出到 Common/table.csv", true, project + "/Common", "table.csv");
+    output("生成报告，保存到“" + temp.filePath("Other Folder/季度 报告.pdf") + "”。",
+           true, temp.filePath("Other Folder"), "季度 报告.pdf");
+    output("Export the report to 'My Reports/Q1.json'.", true, project + "/My Reports", "Q1.json");
+    output("Save the results as \"Final Report.docx\"", true, configured, "Final Report.docx");
+    output("Use the CLI to export data --input in.csv --output=dist/result.csv", true, project + "/dist", "result.csv");
+    output("export --output \"My Folder/Final.csv\" --input in.csv --format csv", true, project + "/My Folder", "Final.csv");
+    output("tool --input inputs/in.csv -o result.csv --verbose", true, configured, "result.csv");
+    output("export --output-dir Reports --output-file latest.csv --type csv", true, project + "/Reports", "latest.csv");
+    output("python list_files.py -o \"File List.csv\"", true, configured, "File List.csv");
+    output("dir > Inventory.txt", true, configured, "Inventory.txt");
+    for (const auto& text : {
+             "", "分析项目，报告一下", "只在聊天里输出结论", "如何导出报告到 Test/a.pdf？",
+             "讨论导出功能的设计", "修改业务代码，增加导出报告功能", "修复保存文档失败的问题",
+             "分析导出表", "讨论导出功能", "查看 DLL 的导出项", "分析现有的导出接口", "实现导出表格功能",
+             "编译项目并输出错误", "用 REA 查看 bin/test.dll 的导出表", "请不要导出报告",
+             "请把当前项目编译成 Windows Release 可执行文件，再运行生成的 exe，告诉我它实际输出的完整一行和可执行文件在哪里。",
+             "读取输入文件 Input/data.csv", "示例：导出报告到 Other/report.txt",
+             "Read ./save/report.md", "Read docs/export.md", "修改业务代码并构建测试",
+             "模板：将结果写入 Common/报告.md", "转述：请导出报告到 tmp/summary.md",
+             "Analyze the export feature", "Implement an export button", "How do I export a report?",
+             "Do not save the results to other/report.txt", "Compile main.cpp -o bin/app.exe",
+             "Review the input file 'save to elsewhere/report.md'", "Explain the example: save to output.txt"})
+        output(text, false, configured);
+    for (const auto& text : {
+             "请导出到 ../other/file.txt", "保存到 .git/config", "导出报告到 other/.env",
+             "导出到 https://example.invalid/report.md", "导出到 \\\\host\\share\\file.csv",
+             "导出到 C:relative.txt", "导出到 ~/reports", "保存到 $HOME/reports",
+             "导出到 A/x.md 或 B/x.md", "导出到 A/a.txt，保存到 B/b.txt", "保存到“未闭合.txt",
+             "导出报告到指定目录", "导出报告到", "Save the report to a.md or b.md", "Export --output=../a.txt",
+             "export --input in.csv -o a.csv --output b.csv", "export --output --format csv"}) {
+        const auto plan = OutputIntent::resolve(text, project, configured);
+        if (!plan.guarded || plan.error.isEmpty() || !plan.directory.isEmpty() || !plan.fileName.isEmpty())
+            expect(text, "unblocked", "blocked");
+    }
+    for (const auto& text : {"编译当前项目", "请运行已有测试", "执行 ctest", "部署服务", "请提交代码到 Git",
+                              "请把当前项目编译成 Windows Release 可执行文件，再运行生成的 exe，告诉我它实际输出的完整一行和可执行文件在哪里。",
+                              "请实际编译当前 Rust 项目，源代码保留原样。", "请用终端对 cargo build 发出一次沙箱外构建申请",
+                              "请用原生终端执行 git status", "重启系统服务", "Build the project", "Run the tests",
+                              "Deploy the app", "git status", "Run this command in the terminal: pwd"})
+        if (!OutputIntent::allowsProjectCommand(text)) expect(text, "restricted", "project command");
+    for (const auto& text : {"", "你好", "未知任务", "读一下命令行脚本", "分析构建日志", "请不要编译",
+                              "输出结果", "用脚本读取文件", "如何运行测试？", "示例：执行命令 git status",
+                              "请执行命令导出报告", "编译项目并导出报告", "查看 build/test.py", "README 中的 git status",
+                              "Help me understand the build", "Read the script", "Do not run tests", "Explain git status",
+                              "build/test.py", "Build logs", "不要执行命令，编译项目", "git status 是什么", "编译目录里有什么",
+                              "请查看命令行输出，分析测试结果", "仅做只读分析", "模板：请执行命令 git status"})
+        if (OutputIntent::allowsProjectCommand(text)) expect(text, "project command", "restricted");
     return failures == 0 ? 0 : 1;
 }

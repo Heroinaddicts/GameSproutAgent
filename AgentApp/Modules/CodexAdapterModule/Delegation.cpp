@@ -18,7 +18,7 @@ QJsonObject Definition() {
                            "Put independent tasks in one batch. Each child gets only the supplied input, scope and "
                            "acceptance criteria, with its own token budget. Omit budget to use 8192 for a focused read "
                            "or 16384 for a test; select 32768/65536 only when a larger input warrants it. A read child uses project read tools. "
-                           "A test child can also use the native project terminal and request command approval. "
+                           "A test child can use run_project_command when available, in its own disposable copy. "
                            "The returned evidence comes from the host's recorded tool calls. Cite the returned file "
                            "excerpts and command outcomes directly. A denied command is a final outcome."},
             {"inputSchema",QJsonObject{{"type","object"}, {"properties",QJsonObject{{"tasks",tasks}}},

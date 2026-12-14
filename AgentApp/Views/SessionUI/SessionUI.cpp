@@ -13,6 +13,7 @@
 #include "CollaborationPresentation.h"
 #include "WorkflowPresentation.h"
 #include "DeliveryReportDialog.h"
+#include "ReplyDocumentActions.h"
 #include "ReaAnalysisDialog.h"
 #include "IReaPreview.h"
 #include "IChangeSetModule.h"
@@ -107,6 +108,16 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     detail_ = api->GetAgentView<IAgentTracePage>("AgentInspectorUI");
     tracePage_->chooseRound = [tree](const auto& ref){ if(tree) tree->SelectRound(ref); };
     tracePage_->replay = [this](const auto& ref,qint64 cut){ if(detail_) detail_->Replay(ref,cut); };
+    ui_.messageHistory->openReplyDocument = [this](const QString& path, const QString& action) {
+        if (stack_->currentWidget()!=panel_ || displayedSession_.isEmpty()) return;
+        const auto current = [this, panel=QPointer<QWidget>(panel_), epoch=selectionEpoch_, owner=displayedSession_,
+                              project=projects_->ActiveProjectId(), request=++reportRequest_] {
+            return panel && epoch==selectionEpoch_ && request==reportRequest_ && stack_->currentWidget()==panel.data() &&
+                   owner==displayedSession_ && project==projects_->ActiveProjectId() &&
+                   owner==sessions_->ActiveSessionId(project);
+        };
+        if (current()) HandleReplyDocument(panel_, path, action, summaries_, current);
+    };
     collaboration_ = api->GetAgentModule<ICollaborationModule>("CollaborationModule");
     changes_ = api->GetAgentModule<IChangeSetModule>("ChangeSetModule");
     if (collaboration_) {
@@ -324,7 +335,12 @@ void SessionUI::RefreshSelection() {
         }
     }
     QString projectName;
-    for(const auto& p:projects_->Projects()) if(p.id==projects_->ActiveProjectId()) projectName=p.name;
+    projectRoot_.clear();
+    for (const auto& p : projects_->Projects()) if (p.id==projectId) {
+        projectName=p.name;
+        projectRoot_=p.path;
+        break;
+    }
     conversationCrumb_->setText(projectName.isEmpty()?QStringLiteral("工作台"):projectName+QStringLiteral("    ›    会话工作台"));
     ui_.sessionTitle->setText(title);
     ui_.sessionScope->setText(scope);
@@ -657,7 +673,7 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
             break;
         }
     }
-    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_,blockedTicket,deliveries_);
+    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_,blockedTicket,deliveries_,projectRoot_);
     QString status = sessionErrorText(state.error);
     recoverable_ = selected && dispatchRecovery_ ? dispatchRecovery_->RecoverableDispatch(displayedSession_)
                                                   : AgentCollaborationWork{};

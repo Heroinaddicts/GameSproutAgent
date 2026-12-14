@@ -2,6 +2,7 @@
 #include "ProjectEditTools.h"
 #include "ToolArguments.h"
 #include "../Shared/ProjectFileAccess.h"
+#include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
 
 #include <QDirIterator>
@@ -243,7 +244,8 @@ QJsonArray Definitions(bool includeEdits) {
     if (includeEdits) {
         const auto target = text("File path relative to the selected root. Use / separators. Links and sensitive paths are excluded.");
         definitions.append(tool("create_file", "Create a missing UTF-8 text file. Never overwrites an existing file. "
-            "The entire JSON request including metadata must fit in 65536 bytes. For large files start small, then use versioned edits.",
+            "For an authorized output file use @output/name.md without root. This destination only accepts new files. "
+            "The entire JSON request including metadata must fit in 65536 bytes. For large project files only, start small and use versioned edits.",
             {{"root", root}, {"path", target}, {"content", text("Complete file content.")}}, {"path", "content"}));
         definitions.append(tool("edit_file", "Atomically replace one unique exact substring in an existing UTF-8 file. "
             "If its version changed, read the file again before editing. Keep the whole JSON request within 65536 bytes. "
@@ -256,7 +258,8 @@ QJsonArray Definitions(bool includeEdits) {
     return definitions;
 }
 
-Result Execute(const QString& workingDirectory, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
+Result Execute(const QString& workingDirectory, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel,
+               bool ticketPathsOnly, const QString& outputDirectory) {
     const bool edit = IsEditTool(name);
     const auto reject = [&](const QString& message, const QString& code = "INVALID_ARGUMENT") {
         return edit ? ProjectEditTools::error(code, message, args["path"].toString()) : fail(message);
@@ -277,6 +280,10 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
     if (!invalid.isEmpty()) return reject(invalid);
     // The worker receives one trusted physical root. A textual selector must already have been resolved by the host.
     if (args.contains("root")) return reject(QStringLiteral("工作目录选择尚未解析。"));
+    const auto pathArg = args.value("path");
+    if ((!outputDirectory.isEmpty() || ProjectOutputPath::isReserved(pathArg.toString())) &&
+        (ticketPathsOnly || name != "create_file" || outputDirectory.isEmpty() || !pathArg.toString().startsWith(ProjectOutputPath::Prefix)))
+        return reject(QStringLiteral("仅允许在已授权的输出目录中新建文件。"), "OUT_OF_SCOPE");
     if (workingDirectory.isEmpty() || !QDir::isAbsolutePath(workingDirectory) || !QFileInfo(workingDirectory).isDir())
         return reject(QStringLiteral("会话未绑定有效的工作目录。"), "INVALID_WORKSPACE");
     // The product validated this binding before starting the turn. Check again when opening the directory.
@@ -284,8 +291,7 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
     Directory root(boundRoot);
     if (root.resolved.isEmpty() || isLink(QFileInfo(boundRoot)) || root.resolved != boundRoot)
         return reject(QStringLiteral("会话工作目录无法访问或已改为其他目标，请检查目录配置。"), "INVALID_WORKSPACE");
-    if (edit) return ProjectEditTools::execute(root.resolved, name, args, cancel, MaxFileBytes);
-    const auto pathArg = args.value("path");
+    if (edit) return ProjectEditTools::execute(root.resolved, name, args, cancel, MaxFileBytes, outputDirectory);
     if ((!pathArg.isUndefined() && !pathArg.isString()) || (name == "read_file" && pathArg.isUndefined()))
         return fail(QStringLiteral("path 必须是会话工作目录的相对路径。"));
     const auto path = resolve(root.resolved, pathArg.toString("."));

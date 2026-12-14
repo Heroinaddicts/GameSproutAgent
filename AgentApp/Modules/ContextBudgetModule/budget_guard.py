@@ -219,7 +219,8 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
             continue
         name = item.get("name", "")
         namespace = item.get("namespace") or ""
-        if inspection_only and not inspection_name(name, namespace):
+        if (inspection_only and not inspection_name(name, namespace)
+                and name.removeprefix("mcp__gamesprout_project__") != "export_command"):
             continue
         if kind == "function_call" and (namespace, name) in allowed:
             if required_checkpoint:
@@ -243,6 +244,8 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
                     raise error("协调工具调用参数不完整，未提交给执行器")
                 if name.removeprefix("mcp__gamesprout_project__") == PROJECT_INSPECTION:
                     check_inspection_arguments(args)
+                if name.removeprefix("mcp__gamesprout_project__") == "export_command":
+                    check_export_command(args)
                 if work_args and (args != work_args or not all(type(v) is int for v in args.values())):
                     raise ToolSelectionError("工单首次读取的编号或交付版本与原生事件不符")
                 completed_call = True
@@ -273,6 +276,47 @@ def response_packets(response):
         packet, data = [], []
     if data:
         raise ValueError("模型返回了不完整的协调回合事件")
+
+
+def project_text_prefix(record):
+    """Return only plain assistant text and its framing. Never stream raw side fields."""
+    if not isinstance(record, dict):
+        return None
+    kind = record.get("type")
+    envelope = {"type","sequence_number","item_id","output_index","content_index"}
+    if any(type(record[k]) not in (int,str) for k in envelope & record.keys()):
+        return None
+
+    def text_part(part):
+        return (isinstance(part,dict) and part.get("type") == "output_text"
+                and isinstance(part.get("text"),str) and not part.get("annotations") and not part.get("logprobs")
+                and not part.keys() - {"type","text","annotations","logprobs"})
+
+    if kind in ("response.created","response.queued","response.in_progress"):
+        info = record.get("response",{})
+        if record.keys() - envelope - {"response"} or info.get("output") or info.get("error"):
+            return None
+        # Providers may echo the entire request (including tool schemas) here.
+        header = {k:v for k,v in info.items() if k in ("id","object","status","created_at","model")
+                  and type(v) in (str,int,float)}
+        return {**record,"response":{**header,"output":[]}}
+    if kind in ("response.output_text.delta","response.output_text.done"):
+        key = "delta" if kind.endswith(".delta") else "text"
+        if (not record.keys() - envelope - {key,"logprobs"} and not record.get("logprobs")
+                and isinstance(record.get(key),str)):
+            return record
+    if kind in ("response.content_part.added","response.content_part.done"):
+        if not record.keys() - envelope - {"part"} and text_part(record.get("part")):
+            return record
+    if kind in ("response.output_item.added","response.output_item.done"):
+        item = record.get("item")
+        if (not record.keys() - envelope - {"item"} and isinstance(item,dict)
+                and item.get("type") == "message" and item.get("role") == "assistant"
+                and all(k in ("id","type","role","status","phase") and isinstance(v,str)
+                        for k,v in item.items() if k != "content" and v is not None)
+                and isinstance(item.get("content"),list) and all(text_part(p) for p in item["content"])):
+            return record
+    return None
 
 
 def coordinator_stream(response, allowed, work_args=None, required_checkpoint=False, inspect_record=None,
@@ -345,8 +389,8 @@ MAX_INSPECTION_CALLS = 8
 
 
 def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_fields, allow_text_terminal=False,
-                      check_action=None, parallel_inspection=False):
-    """Validate the final snapshot and any earlier executable SSE items before publishing even one byte."""
+                      check_action=None, parallel_inspection=False, project_calls=False):
+    """Validate the final snapshot and every earlier executable item before publishing any tool bytes."""
     identities, finished_calls, done_ids = {}, {}, set()
     argument_streams = {}
     completed = None
@@ -391,7 +435,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
         ids = [item["call_id"] for item in calls]
         if len(ids) != len(set(ids)) or set(ids) != identities.keys():
             raise ToolSelectionError("工单流中的工具调用与最终结果不一致")
-        if len(calls) > 1:
+        if len(calls) > 1 and not project_calls:
             if not parallel_inspection:
                 raise ToolSelectionError("本轮工单只能提交一个工具调用，请等待回执再进行下一项操作")
             if len(calls) > MAX_INSPECTION_CALLS:
@@ -425,6 +469,10 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
         kind = record.get("type")
         if completed is not None:
             raise ValueError("工单推理流已失败、截断或在终止后继续发送数据")
+        if not isinstance(kind,str):
+            raise ValueError("模型返回了无效的流事件类型")
+        if kind.startswith(("response.custom_tool_call_input.", "response.local_shell_call.", "response.shell_call.")):
+            raise ToolSelectionError("当前会话不允许自定义工具或终端调用")
         if kind == "error":
             if allow_text_terminal and not identities and "item" not in record and "response" not in record:
                 completed = record
@@ -712,6 +760,38 @@ def workflow_menu(req, workflow, control):
     return control
 
 
+def bind_ticket_export(req, context):
+    """Intersect the current workflow with the host's guarded ticket workspace."""
+    ticket = context["work_state"]["ticket"]
+    allowed = TICKET_QUERIES | {"ticket_get_changes", "ticket_workflow", "ticket_checkpoint"}
+    active = ticket.get("phase") in ("starting", "running")
+    if active and context.get("workspace_mode") == "project" and context.get("ticket_output_directory"):
+        allowed |= {"ticket_create_file", "ticket_stage_text"}
+    omit_ticket_tools(req, WORK_TOOLS - allowed)
+    published = available_project_tools(req)
+    if "ticket_create_file" not in published:
+        omit_ticket_tools(req, {"ticket_stage_text"})
+    for _, tool in declared_functions(req.get("tools")):
+        name = tool["name"].removeprefix("mcp__gamesprout_project__")
+        if name == "ticket_stage_text":
+            tool["description"] = "Stage a new output file with kind=file. Commit its draft_id via ticket_create_file."
+            params = tool.setdefault("parameters", {"type":"object"})
+            params.setdefault("properties", {})["kind"] = {"type":"string","enum":["file"]}
+            if "kind" not in params.setdefault("required", []):
+                params["required"].append("kind")
+        if name == "ticket_checkpoint":
+            step = tool.get("parameters", {}).get("properties", {}).get("next", {})
+            if "enum" in step:
+                step["enum"] = [v for v in step["enum"] if (v != "change" or "ticket_create_file" in published)
+                                and (v != "verify" or "ticket_get_changes" in published)]
+        if name == "collaboration_request":
+            params = delivery_parameters(tool.get("parameters", {}), ticket) if active else None
+            if params is None:
+                omit_ticket_tools(req, {"collaboration_request"})
+            else:
+                tool["parameters"] = params
+
+
 def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(), parallel_requested=False):
     """Select only registered capabilities. No checkpoint authorizes applying or delivering a change."""
     menus = {"inspect":TICKET_QUERIES, "change":{"ticket_apply_patch", "ticket_create_file", "ticket_stage_text","ticket_workflow"},
@@ -947,6 +1027,106 @@ def omit_ticket_tools(req, names=TICKET_TOOLS):
 
 
 PROJECT_WRITES = frozenset({"create_file", "edit_file"})
+PROJECT_READS = frozenset({"read_file", "list_directory", "search_text", PROJECT_INSPECTION})
+OUTPUT_TOOLS = frozenset({"create_file", "export_command"})
+
+
+def ordinary_guard(context):
+    # Only the authenticated per-turn binding chooses this mode. Workflow,
+    # dispatch and review sessions keep their existing, narrower menus.
+    if (context.get("isolated_work_order") or context.get("session_work") or context.get("dispatch_only")
+            or context.get("opening_work_inbox") or context.get("work_state", {}).get("workflow")):
+        return None
+    if context.get("output_only") is True:
+        return "output"
+    # Even restored sessions or requests with cached native declarations must
+    # use host-owned tools. No user text or role can grant a raw host shell.
+    if context.get("agent_role") in ("project_lead", "component_lead", "test", "read"):
+        return "project"
+    return None
+
+
+def can_publish(context):
+    return (context.get("output_writable") is True and bool(context.get("output_directory"))
+            and context.get("agent_role") in ("project_lead", "component_lead")
+            and bool(context.get("agent_id")) and context["agent_id"] == context.get("session_id"))
+
+
+def bind_ordinary_guard(req, context):
+    stage = ordinary_guard(context)
+    if not stage:
+        return
+    choice = req.get("tool_choice")
+    disabled = choice == "none" or isinstance(choice, dict) and choice.get("mode") == "none"
+    if disabled or not is_execution_turn(request_turn(req)):
+        tool_declarations(req, drain_cached=True)
+        req["tools"] = []
+        req.pop("tool_choice", None)
+        return
+    allowed = PROJECT_READS
+    if context.get("agent_role") not in ("read", "test", "project_lead", "component_lead"):
+        allowed = set()
+    if stage == "output":
+        if can_publish(context):
+            allowed = allowed | OUTPUT_TOOLS
+        req["parallel_tool_calls"] = False
+    elif context.get("agent_role") in ("project_lead", "component_lead"):
+        allowed = allowed | {"collaboration_request", "collaboration_inbox", "delegate_tasks"}
+        if context.get("sandbox") != "read-only":
+            allowed = allowed | PROJECT_WRITES
+        if can_publish(context):
+            allowed = allowed | {"export_command"}
+    if (stage == "project" and context.get("project_commands") is True
+            and context.get("agent_role") in ("project_lead", "component_lead", "test")):
+        allowed = allowed | {"run_project_command"}
+    restrict_project_tools(req, direct_tools=allowed)
+    for _, tool in declared_functions(req["tools"]):
+        name = tool["name"].removeprefix("mcp__gamesprout_project__")
+        if name == "create_file" and stage == "output":
+            # Cached project schemas may still offer a root or an ordinary path.
+            tool["description"] = "Create a text deliverable at @output/filename. No subdirectories or root."
+            tool["parameters"] = {"type":"object","additionalProperties":False,"required":["path","content"],
+                "properties":{"path":{"type":"string","pattern":r"^@output/[^/\\]+$"},"content":{"type":"string"},
+                              "public_note":{"type":"string","maxLength":240}}}
+
+
+def check_output_name(path, filename=None, bare=True):
+    if (not isinstance(path, str) or path.split("/",1)[0].lower() == "@output"
+            or bare and "/" in path or filename and filename != path
+            or any(not part or part.endswith((".", " ")) for part in path.split("/"))
+            or re.search(r'[\\<>:"|?*\x00-\x1f]', path)):
+        raise ToolSelectionError("输出文件必须匹配本轮授权的目录和文件名")
+
+
+def check_export_command(args):
+    command = args.get("command")
+    if (args.keys() != {"path","command"} or not isinstance(command, str) or not command.strip()
+            or "\x00" in command or len(command.encode("utf-16-le")) > 32000):
+        raise ToolSelectionError("命令导出仅接受不含目录的文件名 path 和有效的 command")
+    check_output_name(args["path"])
+
+
+def check_output_action(item, context):
+    name = item["name"].removeprefix("mcp__gamesprout_project__")
+    if name not in OUTPUT_TOOLS:
+        return
+    args = json.loads(item["arguments"])
+    path = args.get("path")
+    if not isinstance(path, str):
+        raise ToolSelectionError("输出工具缺少文件路径")
+    if name == "create_file":
+        if not path.startswith("@output/"):
+            if not context.get("output_only"):
+                return  # A regular project edit on a non-export turn.
+            raise ToolSelectionError("导出轮只能在 @output/ 下新建文档")
+        path = path[len("@output/"):]
+        if (args.keys() - {"path","content","public_note"} or not isinstance(args.get("content"), str)
+                or not isinstance(args.get("public_note",""), str)
+                or len(args.get("public_note","").encode("utf-16-le")) > 480):
+            raise ToolSelectionError("输出文档仅接受 path、content 和可选的 public_note")
+    if not can_publish(context):
+        raise ToolSelectionError("本轮没有发布文件的权限")
+    check_output_name(path, context.get("output_filename"), name == "export_command" or context.get("output_only"))
 
 
 def inspection_name(name, namespace=""):
@@ -965,8 +1145,8 @@ def check_inspection_arguments(args):
         raise ToolSelectionError("rea_inspect 仅接受 path 和可选的 view、query、limit、public_note")
     if args.get("view", "overview") not in ("overview", "strings", "imports", "exports"):
         raise ToolSelectionError("rea_inspect 的 view 仅支持 overview、strings、imports、exports")
-    if "limit" in args and (type(args["limit"]) is not int or not 1 <= args["limit"] <= 64):
-        raise ToolSelectionError("rea_inspect 的 limit 须为 1–64 的整数")
+    # Like other read tools, the host bounds the requested page before execution.
+    # A malformed limit returns an MCP argument error, never a stream failure.
     for field, limit in (("query", 128), ("public_note", 240)):
         value = args.get(field, "")
         if not isinstance(value, str) or "\x00" in value or len(value.encode("utf-16-le", "surrogatepass")) > 2 * limit:
@@ -1142,6 +1322,10 @@ def bind_session_tools(req, context, directory, direct_flow=None):
             for line in base if not line.startswith(native_advice))
     if not primary or context.get("sandbox") == "read-only" or context.get("isolated_work_order"):
         excluded.update(PROJECT_WRITES)
+    if context.get("output_only") is True and can_publish(context):
+        excluded.discard("create_file")
+    if not can_publish(context):
+        excluded.add("export_command")
     omit_ticket_tools(req, excluded)
     choice = req.get("tool_choice")
     if isinstance(choice, dict):
@@ -1150,6 +1334,7 @@ def bind_session_tools(req, context, directory, direct_flow=None):
                t.get("name", "").removeprefix("mcp__gamesprout_project__") in excluded for t in targets):
             raise ValueError("本轮未开放此文件写入工具")
     if not primary and role not in ("read", "test"):
+        bind_ordinary_guard(req, context)
         return context
     candidates = []
     if primary:
@@ -1192,6 +1377,7 @@ def bind_session_tools(req, context, directory, direct_flow=None):
                     " When concrete feedback concerns a signed delivery, inspect the original ticket and use "
                     "action=reopen with its signed revision, delivery_version and the observed defect."
                 )
+    bind_ordinary_guard(req, context)
     # Codex can send flat functions or a Responses namespace. Unrelated tools keep their original schema.
     for group in tool_declarations(req):
         if group.get("type") == "namespace":
@@ -1203,7 +1389,15 @@ def bind_session_tools(req, context, directory, direct_flow=None):
         for tool in tools:
             name = tool.get("name", "").removeprefix("mcp__gamesprout_project__")
             fields = tool.get("parameters", {}).get("properties", {})
-            if name in ("read_file", "list_directory", "search_text") or name in PROJECT_WRITES:
+            if name == "export_command" and tool.get("type") == "function":
+                # Bind even older deferred declarations to the current two-field ABI.
+                tool["description"] = ("Publish successful stdout from isolated Linux /bin/sh -c. "
+                                       "Use a bare filename and send diagnostics to stderr.")
+                tool["parameters"] = {"type":"object","additionalProperties":False,"required":["path","command"],
+                    "properties":{"path":{"type":"string","pattern":r"^[^/\\]+$"},
+                                  "command":{"type":"string","minLength":1,"maxLength":16000}}}
+                continue
+            if name in ("read_file", "list_directory", "search_text", "run_project_command") or name in PROJECT_WRITES:
                 root = fields.get("root")
                 if isinstance(root, dict) and context.get("relative_directories"):
                     root["enum"] = context["relative_directories"]
@@ -1221,26 +1415,96 @@ def bind_session_tools(req, context, directory, direct_flow=None):
             if isinstance(action.get("enum"), list):
                 action["enum"] = [value for value in action["enum"] if (value != "create" or candidates)
                                   and (value not in ("reopen","sync","archive","resume") or not context.get("isolated_work_order"))]
-    choice = req.get("tool_choice")
-    if primary and is_execution_turn(request_turn(req)) and choice != "none":
-        available = set()
-        for ns, tool in declared_functions(req.get("tools")):
-            if ns not in ("", "functions", "mcp__gamesprout_project") or tool.get("defer_loading"):
-                continue
-            if isinstance(choice, dict):
-                targets = choice.get("tools", []) if choice.get("type") == "allowed_tools" else [choice]
-                if not any(t.get("name") == tool["name"] and t.get("namespace", ns) == ns for t in targets):
-                    continue
-            available.add(tool["name"].removeprefix("mcp__gamesprout_project__"))
+    if primary and is_execution_turn(request_turn(req)) and ordinary_guard(context) != "output":
+        available = available_project_tools(req)
         hints = []
         if "create_file" in available:
             hints.append("Use create_file for a new project file.")
+            if context.get("output_directory") and context.get("output_writable", True):
+                hints.append('For a new text deliverable in the default directory, use create_file with '
+                             'path="@output/name.md" (replace name.md), supply content, omit root and check output_path.')
         if "edit_file" in available:
             hints.append("Use edit_file for existing project files with the current version from read_file."
                          if "read_file" in available else "Use edit_file for existing project files.")
         if hints:
             req["instructions"] = (req.get("instructions") or "") + "\n" + " ".join(hints) + " Do not emulate patches in a shell."
     return context
+
+
+def available_project_tools(req):
+    """Describe only functions callable from this turn's menu without discovery."""
+    choice = req.get("tool_choice")
+    if choice == "none" or isinstance(choice, dict) and choice.get("mode") == "none":
+        return set()
+    available = set()
+    groups = (group for group in req.get("tools") or () if not group.get("defer_loading"))
+    for ns, tool in declared_functions(groups):
+        if ns not in ("", "functions", "mcp__gamesprout_project") or tool.get("defer_loading"):
+            continue
+        if isinstance(choice, dict):
+            targets = choice.get("tools", []) if choice.get("type") == "allowed_tools" else [choice]
+            if not any(t.get("type") == "function" and t.get("name") == tool["name"]
+                       and t.get("namespace", ns) == ns for t in targets):
+                continue
+        available.add(tool["name"].removeprefix("mcp__gamesprout_project__"))
+    return available
+
+
+def output_guidance(req, context):
+    """Use field names only. All paths remain host data at user priority."""
+    if not context.get("output_directory") or context.get("agent_role") == "guardian":
+        return ""
+    turn = request_turn(req)
+    if turn.get("request_kind") == "compaction":
+        return ("In the summary preserve explicit user output destinations and confirmed saved paths separately. "
+                "A filename alone uses the current output_directory. Never infer a destination from examples, "
+                "source material or previous assistant paths.")
+    if not is_execution_turn(turn):
+        return ""
+    stage = ordinary_guard(context)
+    tools = available_project_tools(req)
+    command_rule = (" Command-line exports require export_command(path, command). Pass only a bare filename "
+                    "and the command. Linux /bin/sh -c runs in read-only /workspace with private /tmp. "
+                    "Only successful stdout bytes are published. Send diagnostics to stderr.")
+    if stage == "output":
+        rule = ("This is a protected export. Use only this turn's published tools, one at a time. "
+                "The host has bound output_directory for this request. Follow output_filename exactly if present. "
+                "Never use host paths, native commands, patches or delegation.")
+        if "export_command" in tools:
+            rule += command_rule
+        if "create_file" in tools:
+            rule += (' For new text use create_file with path="@output/name.md" (filename only, no subdirectories), '
+                     'supply content and omit root.')
+        return rule + (" Report the full output_path in backticks only after a successful receipt. "
+                       "If blocked, report the limitation without changing the destination.")
+    rule = ("Report documents and exports must go under the current agent_runtime_context.output_directory, "
+            "even with a filename alone. Only this session's explicit user destination overrides it. "
+            "Pass it on when delegating. Never infer it from prior assistant paths, source material or examples. "
+            "Use structured tools for source edits. Read-only tasks need no file.")
+    if "run_project_command" in tools:
+        rule += (" Build and test with run_project_command in a disposable Linux copy. Use /tmp or the private "
+                 "copy for intermediate files. Combine dependent steps in one invocation. No command file persists.")
+    if context.get("isolated_work_order") or context.get("work_state", {}).get("workflow"):
+        rule += " Respect sandbox and delivery snapshot boundaries. Never use host paths directly."
+        if context.get("output_only"):
+            rule += " Use the bound output_filename if present. Do not run commands, build or patch."
+            if "ticket_stage_text" in tools:
+                rule += " Stage only kind=file."
+        if context.get("ticket_output_directory"):
+            if "ticket_create_file" in tools:
+                rule += (" For default output use ticket_output_directory as the project-relative prefix. "
+                         "For '.' use only the filename.")
+            if context.get("isolated_executor") and "collaboration_request" in tools:
+                rule += " Deliver project-relative attachments with path_base=project."
+        elif "ticket_create_file" in tools:
+            rule += " The default output directory is outside the authorized workspace."
+    elif context.get("dispatch_only") or context.get("sandbox") == "read-only" or context.get("agent_role") in ("read","test"):
+        rule += " This location grants no write access."
+    else:
+        rule += command_rule if "export_command" in tools else (
+            " Command-line exports require export_command. If unavailable, never substitute a shell command.")
+    return rule + (" Report a verified save with its full path in backticks. "
+                   "If unauthorized, report the limitation without choosing another directory.")
 
 
 def runtime_part(context):
@@ -1263,7 +1527,13 @@ def pin_agent_context(req, context, local):
             offset = index + 1
     while offset < len(items) and isinstance(items[offset], dict) and items[offset].get("role") in ("system", "developer"):
         offset += 1
-    part = runtime_part(context)
+    # Only publish location rules alongside the fresh data, never on a
+    # machine-only request with no user task, work state or continuation.
+    def current_part():
+        guidance = output_guidance(req, context)
+        if guidance:
+            req["instructions"] = (req.get("instructions") or "") + "\n" + guidance
+        return runtime_part(context)
     if not context.get("work_state") and not any(isinstance(item, dict) and item.get("role") == "user" or collaboration_event(item)
                for item in items):
         if local:
@@ -1277,14 +1547,14 @@ def pin_agent_context(req, context, local):
                     if isinstance(output, str):
                         output = [{"type": "input_text", "text": output}]
                     if isinstance(output, list):
-                        item["output"] = [*output, part]
+                        item["output"] = [*output, current_part()]
                         return
         # Instructions-only calls may be valid on other providers. Only machine
         # facts belong at instruction priority, never user-authored scope or goals.
         machine = {key: context[key] for key in ("host_os", "host_kernel", "shell", "sandbox", "approval_policy", "agent_role") if key in context}
         req["instructions"] = (req.get("instructions") or "") + "\n\nExecution environment: " + json.dumps(machine, ensure_ascii=False)
         return
-    frame = {"role": "user", "content": [part]}
+    frame = {"role": "user", "content": [current_part()]}
     req["input"] = items[:offset] + [frame] + items[offset:]
     return frame
 
@@ -1297,6 +1567,9 @@ def compact_lookup(text, tool, limit):
         return None
     if not isinstance(body, dict):
         return None
+    if tool in OUTPUT_TOOLS and body.get("ok") is True and isinstance(body.get("output_path"), str):
+        # A cut-off path is not usable evidence of the saved location.
+        return encode({k:body[k] for k in ("ok","status","output_path","version") if k in body}).decode("utf8")
     if tool == "ticket_build" or (tool.startswith("ticket_") or tool == PROJECT_INSPECTION) and body.get("ok") is False:
         from ticket_context import build_diagnostics, failure_evidence
         summary = {k:body[k] for k in ("ok","kind","path","candidate_version","cwd","mode","system",
@@ -1320,7 +1593,7 @@ def compact_lookup(text, tool, limit):
     summary = {k:body[k] for k in ("ok","path","version","next_line","next_offset","truncated","skipped",
                                     "observed_range","truncated_lines") if k in body}
     if tool == PROJECT_INSPECTION:
-        summary.update({k:body[k] for k in ("view","engine") if k in body})
+        summary.update({k:body[k] for k in ("view","engine","effective_limit") if k in body})
     total = body.get("record_count", len(records))
     if field == "lines" and records and "observed_range" not in summary:
         if not all(isinstance(row, dict) and type(row.get("number")) is int for row in records):
@@ -2321,7 +2594,7 @@ class Handler(BaseHTTPRequestHandler):
             trace = dict(self.route_meta)
             deepseek = getattr(getattr(endpoint, "counter", None), "deepseek", False)
             parallel_requested = req.get("parallel_tool_calls") is True
-            self.governed_stage = None
+            self.governed_stage = ordinary_guard(context)
             self.work_args = None
             self.checkpoint_fields = {}
             scoped = direct_flow is not None or context.get("isolated_work_order")
@@ -2370,7 +2643,9 @@ class Handler(BaseHTTPRequestHandler):
                     elif state["ticket"]["kind"] == "execute" and execution_turn and not guardian:
                         if not context.get("opening_work_inbox") and self.governed_stage == "execute":
                             control = workflow_menu(req, state.get("workflow"), state.get("activity", {}).get("lookup_control"))
-                            drafts = state.get("saved_drafts", [])
+                            if context.get("output_only") is True:
+                                bind_ticket_export(req, context)
+                            drafts = [] if context.get("output_only") else state.get("saved_drafts", [])
                             current_tools = registered.intersection((ns, tool["name"]) for ns, tool in declared_functions(req.get("tools")))
                             apply_lookup_control(req, control, drafts, state["ticket"], current_tools, parallel_requested or deepseek)
                             phase = (control or {}).get("stage")
@@ -2423,12 +2698,14 @@ class Handler(BaseHTTPRequestHandler):
                             trace["workContext"]["foldedReads"] += 1
             if context.get("isolated_executor") and context.get("work_state", {}).get("ticket", {}).get("kind") != "execute":
                 omit_ticket_tools(req, {"ticket_checkpoint", PROJECT_INSPECTION})
+                if context.get("output_only"):
+                    omit_ticket_tools(req, WORK_TOOLS | {"collaboration_request"})
             if (context.get("isolated_work_order") and
                     context.get("work_state", {}).get("ticket", {}).get("phase") not in ("running", "starting")):
                 omit_ticket_tools(req, {PROJECT_INSPECTION})
             self.opening_work_inbox = context.get("opening_work_inbox")
             self.coordinator_tools = None
-            if context.get("dispatch_only") or context.get("opening_work_inbox") or scoped:
+            if context.get("dispatch_only") or context.get("opening_work_inbox") or scoped or self.governed_stage:
                 self.coordinator_tools = set()
                 for namespace, tool in declared_functions(req.get("tools")):
                     key = namespace, tool["name"]
@@ -2644,7 +2921,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def check_ticket_action(self, item):
         name = item["name"].removeprefix("mcp__gamesprout_project__")
-        if self.governed_stage in ("read_stall","recovery_review") and name == "collaboration_request":
+        export = self.runtime_context.get("output_only") is True
+        if export and name in ("ticket_create_file","ticket_stage_text"):
+            args = json.loads(item["arguments"])
+            path = args.get("path")
+            prefix = self.runtime_context.get("ticket_output_directory")
+            if (not isinstance(path, str) or (path.rpartition("/")[0] or ".") != prefix
+                    or path.startswith(("/", "./")) or "root" in args
+                    or name == "ticket_stage_text" and args.get("kind") != "file"):
+                raise ToolSelectionError("工单只允许在授权输出目录暂存或创建本轮新文件")
+            check_output_name(path.rpartition("/")[2], self.runtime_context.get("output_filename"))
+        if (export or self.governed_stage in ("read_stall","recovery_review")) and name == "collaboration_request":
             args = json.loads(item["arguments"])
             ticket = self.runtime_context["work_state"]["ticket"]
             if args.get("action") != "deliver" or any(
@@ -2693,6 +2980,22 @@ class Handler(BaseHTTPRequestHandler):
         stage = self.governed_stage
         if not stage:
             return self.forward_once(agent_id,req,counted_input)
+        if stage in ("output","project"):
+            # No hidden second generation for an ordinary turn. Project text
+            # may already be visible, but no tool bytes have been released.
+            try:
+                return self.forward_once(agent_id,req,counted_input)
+            except (OSError,ValueError,KeyError,TypeError,http.client.HTTPException) as exc:
+                if getattr(self,"upstream_started",False):
+                    if isinstance(exc,ToolSelectionError):
+                        self.stream_failure("invalid_tool_call","本轮工具调用未通过校验，未执行。")
+                    else:
+                        self.stream_failure("incomplete_response","模型响应中断或无效，未下发工具调用。")
+                    return False
+                if not isinstance(exc,ToolSelectionError):
+                    raise
+                self.fail(400, f"当前会话的工具调用未执行：{self.diagnostic(exc)}")
+                return False
         self.visible_reads = self.runtime_context.get("work_state", {}).get("reads", [])
         for attempt in range(2):
             if self.disconnected():
@@ -2779,13 +3082,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.upstream_started = True
 
+    def stream_failure(self, code, message):
+        failure = {"type":"response.failed","response":{"status":"failed","output":[],
+                   "error":{"code":code,"message":message}}}
+        self.wfile.write(b"data: " + encode(failure) + b"\n\n")
+        self.wfile.flush()
+
     def ordinary_stream_tail(self, response, content_type, limit):
         # Keep live text streaming. Once a tool starts, withhold the entire remaining
         # sequence until the terminal status is known, including argument deltas.
         pending = bytearray()
         held = False
         terminal = False
+        project = self.governed_stage == "project"
         for packet, record in response_packets(response):
+            if project and not held:
+                if record is None:  # SSE comments carry no application event.
+                    continue
+                text = project_text_prefix(record)
+                if text is None:
+                    held = True
+                else:
+                    packet = [b"data: " + encode(text) + b"\n\n"]
             pending.extend(b"".join(packet))
             if len(pending) > limit:
                 raise ValueError("模型响应超过验证缓冲上限")
@@ -2812,7 +3130,7 @@ class Handler(BaseHTTPRequestHandler):
                 pending.clear()
             else:
                 held = True
-        if held and not terminal:
+        if (held or project) and not terminal:
             raise BudgetServiceUnavailable(502, "模型推理流中断，未下发工具调用")
         return bytes(pending)
 
@@ -2867,7 +3185,7 @@ class Handler(BaseHTTPRequestHandler):
                 length = response.length
                 if length is not None and length > buffer_limit:
                     raise ValueError("模型响应超出验证缓冲上限")
-                if streaming and allowed is None:
+                if streaming and (allowed is None or self.governed_stage == "project"):
                     body = self.ordinary_stream_tail(response, content_type, buffer_limit)
                     if response.length:
                         raise ValueError("模型响应被截断")
@@ -2919,10 +3237,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 body = None if streaming else response.read()
             if governed:
+                ordinary = self.governed_stage in ("output","project")
                 validate_governed(body,streaming,allowed,self.governed_stage == "checkpoint",self.checkpoint_fields,
-                                  allow_text_terminal=self.governed_stage in ("execute", "read_stall"),
-                                  check_action=self.check_ticket_action,
-                                  parallel_inspection=self.allow_file_batch)
+                                  allow_text_terminal=ordinary or self.governed_stage in ("execute", "read_stall"),
+                                  check_action=(lambda item: check_output_action(item,self.runtime_context))
+                                               if ordinary else self.check_ticket_action,
+                                  parallel_inspection=self.allow_file_batch,
+                                  project_calls=self.governed_stage == "project")
                 if self.disconnected():
                     return False
             if key and not streaming and not 200 <= response.status < 300 and self.echoes_key(body, key):
@@ -2932,12 +3253,14 @@ class Handler(BaseHTTPRequestHandler):
                 result = json.loads(body)
                 if isinstance(result, dict) and (result.get("status") == "failed" or result.get("error")):
                     body = encode({"status":"failed", "error":{"code":"upstream_error", "message":"模型服务请求失败"}})
-            # Native sessions keep their other tools and live text streaming. An old
-            # REA call still needs an exact match in this turn's final counted menu.
+            # Native sessions keep their other tools and live text streaming.
+            # Inspection and command export still need an exact current registration.
             inspection_only = buffered and allowed is None
             if inspection_only:
+                guarded = available_project_tools(req) & {PROJECT_INSPECTION, "export_command"}
                 allowed = {(ns, tool["name"]) for ns, tool in declared_functions(req.get("tools"))
-                           if tool.get("name", "").removeprefix("mcp__gamesprout_project__") == PROJECT_INSPECTION}
+                           if ns in ("", "functions", "mcp__gamesprout_project")
+                           and tool.get("name", "").removeprefix("mcp__gamesprout_project__") in guarded}
             if not governed and allowed is not None and not streaming:
                 try:
                     called = check_coordinator_output(json.loads(body).get("output") or [], allowed,
@@ -2984,10 +3307,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(line)
                         self.wfile.flush()
                 except ValueError as exc:
-                    failure = {"type":"response.failed","response":{"status":"failed",
-                               "error":{"code":"invalid_tool_call","message":self.diagnostic(exc)}}}
-                    self.wfile.write(b"data: " + encode(failure) + b"\n\n")
-                    self.wfile.flush()
+                    self.stream_failure("invalid_tool_call",self.diagnostic(exc))
                     return False
             else:
                 self.wfile.write(body)

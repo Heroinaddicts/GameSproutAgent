@@ -57,6 +57,14 @@ private:
         QJsonObject sessionWork;
         bool verifying = false;
         QString turnId;
+        struct OutputBinding {
+            QString projectId, directory, turnId;
+            QString fileName, ticketPrefix, userRequest;
+            bool guarded = false;
+            bool readOnly = false;
+            bool projectCommands = false;
+        } output;
+        QString lastUserRequest;
         QHash<QString, QString> streaming;
         QHash<QString, QJsonArray> patchChanges;
         DispatchToolScope dispatch;
@@ -136,8 +144,13 @@ private:
     bool CoordinatesProject(const QString& actor) const;
     bool CanUseTerminal(const QString& actor, const Session& session) const;
     bool CanEditProject(const QString& actor, const Session& session) const;
+    std::optional<Session::OutputBinding> ResolveOutput(const QString& actor, const Session& session, const QString& text,
+                                                       CodexInputKind kind, int ticketRevision, QString& error) const;
+    bool CanPublishOutput(const QString& actor, const Session& session) const;
+    bool OutputToolAllowed(const QString& actor, const Session& session, const QString& name) const;
     bool BindContext(const QString& actor, const QString& thread, const QStringList& roots,
-                     const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error);
+                     const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error,
+                     const QString& resumedTurn = {});
     QJsonObject SessionContext(const QString& ownerId, const QStringList& roots, bool includeInbox) const;
     bool RefreshSessionDirectory(QString& error);
     void Delegate(const ProjectToolCall& parent, IToolRunModule::Completion done);

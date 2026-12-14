@@ -1,6 +1,7 @@
 #include "ProjectSetupDialog.h"
 #include "DirectoryPicker.h"
 #include "ModelProfileChoice.h"
+#include "OutputDirectoryField.h"
 
 #include <QDir>
 #include <QFileDialog>
@@ -17,6 +18,7 @@
 #include <QVBoxLayout>
 
 namespace {
+constexpr int setupHeight = 548;
 QLabel* label(const QString& title, QWidget* buddy = nullptr) {
     auto* text = new QLabel(title);
     text->setObjectName("setupLabel");
@@ -58,6 +60,7 @@ public:
         grid->addWidget(choose, 3, 2);
         model = new QComboBox;
         model->setObjectName("childModelProfile");
+        model->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         ModelProfileChoice::populate(model, models);
         grid->addWidget(label(QStringLiteral("会话模型"), model), 4, 0);
         grid->addWidget(model, 5, 0, 1, 3);
@@ -79,7 +82,7 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     setObjectName("projectSetupDialog");
     setWindowTitle(QStringLiteral("新建项目"));
     const auto available = screen()->availableGeometry().size();
-    resize(qMin(624, available.width() - 32), qMin(450, available.height() - 80));
+    resize(qMin(624, available.width() - 32), qMin(setupHeight, available.height() - 80));
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
@@ -107,6 +110,8 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     name_->setMaxLength(80);
     form->addWidget(label(QStringLiteral("项目名称"), name_));
     form->addWidget(name_);
+    output_ = new OutputDirectoryField("projectOutputDirectory", "browseProjectOutputDirectory");
+    form->addLayout(output_);
     form->addSpacing(4);
     auto* main = new QFrame;
     main->setObjectName("setupMain");
@@ -115,12 +120,14 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     icon->setPixmap(QIcon(":/workbench/lead.svg").pixmap(18, 18));
     mainRow->addWidget(icon);
     mainRow->addWidget(label(QStringLiteral("项目主会话")));
-    mainRow->addStretch();
     mainScope_ = new QLabel(QStringLiteral("创建时自动生成"));
-    mainRow->addWidget(mainScope_);
+    mainScope_->setWordWrap(true);
+    mainScope_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    mainRow->addWidget(mainScope_, 1);
     form->addWidget(main);
     mainModel_ = new QComboBox;
     mainModel_->setObjectName("mainModelProfile");
+    mainModel_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     ModelProfileChoice::populate(mainModel_, models_);
     form->addWidget(label(QStringLiteral("主会话模型"), mainModel_));
     form->addWidget(mainModel_);
@@ -146,6 +153,7 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     actions->setContentsMargins(24, 10, 24, 14);
     error_ = new QLabel;
     error_->setObjectName("setupError");
+    error_->setTextFormat(Qt::PlainText);
     error_->setWordWrap(true);
     error_->hide();
     actions->addWidget(error_);
@@ -167,7 +175,9 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
         if (!path.isEmpty()) root_->setText(QDir::toNativeSeparators(path));
     });
     connect(name_, &QLineEdit::textChanged, error_, &QWidget::hide);
+    connect(output_->edit, &QLineEdit::textChanged, error_, &QWidget::hide);
     connect(root_, &QLineEdit::textChanged, this, [this](const QString& text) {
+        output_->SetRoot(text);
         const QFileInfo info(QDir::fromNativeSeparators(text.trimmed()));
         const QString canonical = info.canonicalFilePath();
         QString suggestion;
@@ -192,7 +202,7 @@ void ProjectSetupDialog::AddChild() {
     auto* card = new ChildSetupCard(models_, scroll_->widget());
     cards_.append(card);
     children_->addWidget(card);
-    const int desiredHeight = 450 + int(cards_.size()) * (card->sizeHint().height() + children_->spacing());
+    const int desiredHeight = setupHeight + int(cards_.size()) * (card->sizeHint().height() + children_->spacing());
     resize(width(), qMax(height(), qMin(desiredHeight, screen()->availableGeometry().height() - 80)));
     connect(card->name, &QLineEdit::textChanged, error_, &QWidget::hide);
     connect(card->task, &QLineEdit::textChanged, error_, &QWidget::hide);
@@ -224,7 +234,7 @@ void ProjectSetupDialog::ChooseDirectories(ChildSetupCard* card) {
 
 void ProjectSetupDialog::Save() {
     ProjectSetup setup{root_->text().trimmed(), name_->text().trimmed(),
-        {}, mainModel_->currentData().toString()};
+        {}, mainModel_->currentData().toString(), output_->edit->text().trimmed()};
     for (const auto* card : cards_)
         setup.children.append({card->name->text(), card->task->text(), card->directories, card->model->currentData().toString()});
     QString error;
