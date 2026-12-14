@@ -411,7 +411,10 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         return;
     }
     job->callbacks.append(std::move(completion));
-    job->cancelled = std::make_shared<std::atomic_bool>(false);
+    // For a document publication the RPC may disappear while the worker
+    // waits. Stop and RPC cancellation must both reach the pre-commit check.
+    job->cancelled = call.name == "create_file" && !call.outputDirectory.isEmpty() && call.cancelled
+        ? call.cancelled : std::make_shared<std::atomic_bool>(false);
     records.append(job->record);
     jobs_.append(job);
     job->result = QtConcurrent::run(&pool_, [this,operation=std::move(operation),flag=job->cancelled,record=job->record] {

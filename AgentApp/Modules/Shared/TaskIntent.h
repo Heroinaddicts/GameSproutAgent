@@ -20,11 +20,11 @@ inline Goal reaIntent(const QString& text) {
         R"(^(?:how|why|what|explain|describe|can i|can we|(?:can|does) rea)\b)"));
     if (text.contains(question)) return Goal::Ordinary;
     static const QRegularExpression read(QStringLiteral(
-        R"(查|看|读取|解析|分析|列出|显示|提取|搜索|枚举|)"
-        R"(\b(?:rea_inspect|inspect|analy[sz]e|read|list|show|view|get|display|extract|find|search|check|examine|dump)\b)"));
+        R"(查|看|读取|解析|分析|列出|显示|提取|搜索|枚举|对比|比较|)"
+        R"(\b(?:rea_inspect|inspect|compare|diff|analy[sz]e|read|list|show|view|get|display|extract|find|search|check|examine|dump)\b)"));
     static const QRegularExpression binary(QStringLiteral(
-        R"(\.(?:exe|dll|bin|elf|so|dylib|sys|obj|lib|wasm)\b|二进制|可执行文件|动态库|静态分析|导[入出]表|字符串|)"
-        R"(\b(?:binary|binaries|executable|static analysis|pe|elf|mach-o|imports|exports|strings)\b)"));
+        R"(\.(?:exe|dll|bin|elf|so|dylib|sys|obj|lib|wasm|zip|nupkg|vsix)\b|二进制|可执行文件|动态库|静态分析|导[入出]表|字符串|)"
+        R"(程序集|中间语言|官方工具|已接入的分析视图|可用视图|能力目录|官方目录|工具目录|压缩包|\b(?:binary|binaries|executable|static analysis|pe|elf|mach-o|imports|exports|strings|il|cil|msil|catalog|inventory|available views|managed assembly)\b)"));
     if (!text.contains(read) || !text.contains(binary)) return Goal::Unknown;
     static const QRegularExpression quoted(QStringLiteral(R"rx("[^"]*"|“[^”]*”|'[^']*'|\x60[^\x60]*\x60)rx"));
     static const QRegularExpression development(QStringLiteral(
@@ -130,10 +130,22 @@ inline QString mode(Goal goal) {
 }
 
 inline bool continuation(const QString& request) {
-    static const QRegularExpression next(QStringLiteral(
-        R"(^(?:(?:请|麻烦)?(?:开始|继续|接着)(?:吧|做|做完|执行|进行|完成|上次的任务|上次任务|原任务|上一轮|往下做)?|接着来|)"
-        R"((?:please )?(?:continue|resume|go on|keep going|carry on|proceed)(?: please)?)[。.!！…]*$)"));
-    return request.simplified().toLower().contains(next);
+    // This decision can retain an earlier output destination or command grant.
+    // Accept only a standalone request, optionally preceded by a short failure
+    // notice. Never strip arbitrary context, negations, paths or instructions.
+    const auto text = request.simplified().toLower();
+    if (text.isEmpty() || text.size() > 96) return false;
+    static const QRegularExpression chinese(QStringLiteral(
+        R"(^(?:你?(?:刚刚|刚才|刚|上次|上一轮|上轮)?(?:又|还)?(?:出错|报错|失败|中断|断开|超时|卡住|被?截断|)"
+        R"(没(?:有)?(?:写完|做完|完成|输出完))了?[，,。!！；;…~～ ]{0,8})?)"
+        R"((?:请|麻烦)?你? ?(?:(?:开始|继续|接着)(?:做完|做|执行|进行|完成|上次的?任务|原任务|上一轮|往下做|来|写完|写)?|)"
+        R"((?:重试|再试)(?:一下|一次)?)(?:吧|啊|呀)?[。.!！…~～]{0,8}$)"));
+    static const QRegularExpression english(QStringLiteral(
+        R"(^(?:(?:(?:(?:it|that|you|the (?:previous|last) (?:attempt|request|response)) )?(?:just )?)"
+        R"((?:failed|timed out|errored|was interrupted|(?:got|was) (?:cut off|truncated|disconnected)|didn't finish|did not finish)|)"
+        R"(something went wrong|an error occurred|there was an error|error)(?: again)?(?:[.,;:!…]{0,5} |[,;!—]))?)"
+        R"((?:please )?(?:continue(?: writing)?|resume|go on|keep going|carry on|proceed|retry|try again)(?:,? please)?[。.!！…]{0,8}$)"));
+    return text.contains(chinese) || text.contains(english);
 }
 
 inline QString classify(const QString& request) {

@@ -27,6 +27,9 @@ using Result = ProjectReadTools::Result;
 constexpr int timeoutSeconds = 180;
 constexpr qsizetype outputLimit = 48 * 1024;
 constexpr int exportLimit = 8 * 1024 * 1024;
+constexpr qint64 automaticViewBytes = 512LL * 1024 * 1024;
+constexpr int automaticViewEntries = 20000;
+constexpr int maxExportInputs = 64;
 
 QProcessEnvironment supervisorEnvironment(const CommandScratch& scratch) {
     auto environment = QProcessEnvironment::systemEnvironment();
@@ -38,21 +41,43 @@ QProcessEnvironment supervisorEnvironment(const CommandScratch& scratch) {
 }
 
 #ifdef Q_OS_WIN
-Result guestPath(const QString& wsl, const QString& host, const QString& role, const CommandScratch& scratch) {
-    constexpr int timeoutMs = 10000;
+Result guestPath(const QString& wsl, const QString& host, const QString& role, const CommandScratch& scratch,
+                 const std::function<bool()>& stop) {
+    // The first conversion also starts the distribution. Poll against a single
+    // deadline so an interrupt stays responsive even during a cold WSL start.
+    const int timeoutMs = role == "workspace" ? 30000 : 10000;
+    if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     QProcess converter;
     converter.setProcessEnvironment(supervisorEnvironment(scratch));
+    QElapsedTimer elapsed;
+    elapsed.start();
     converter.start(wsl, {"--cd", "/", "--exec", "/usr/bin/wslpath", "-a", "-u", QDir::toNativeSeparators(host)});
     QJsonObject detail{{"ok", false}, {"code", "WSL_PATH_CONVERSION_FAILED"}, {"path_role", role}};
     QString failure;
     QByteArray output;
-    if (!converter.waitForFinished(timeoutMs)) {
-        if (converter.error() == QProcess::Timedout) {
+    bool finished = false;
+    for (;;) {
+        if (stop()) {
+            if (converter.state() != QProcess::NotRunning) {
+                converter.kill();
+                converter.waitForFinished(3000);
+            }
+            return {false,QStringLiteral("隔离命令已取消。")};
+        }
+        const auto remaining = timeoutMs - elapsed.elapsed();
+        if (remaining <= 0) break;
+        finished = converter.waitForFinished(int(qMin<qint64>(100,remaining)));
+        if (finished || converter.error()!=QProcess::Timedout) break;
+    }
+    if (!finished) {
+        if (converter.error() == QProcess::Timedout || elapsed.elapsed() >= timeoutMs) {
+            detail["detail_code"] = "WSL_PATH_TIMEOUT";
             failure = QStringLiteral("wslpath 转换超时（%1 ms）").arg(timeoutMs);
             detail["timeout_ms"] = timeoutMs;
             converter.kill();
             converter.waitForFinished(3000);
         } else {
+            detail["detail_code"] = converter.error() == QProcess::FailedToStart ? "WSL_LAUNCH_FAILED" : "WSL_PROCESS_ERROR";
             failure = converter.error() == QProcess::FailedToStart ? QStringLiteral("无法启动 wsl.exe") : QStringLiteral("wsl.exe 进程出错");
             failure += QStringLiteral("：") + converter.errorString();
         }
@@ -61,6 +86,7 @@ Result guestPath(const QString& wsl, const QString& host, const QString& role, c
         output = converter.readAllStandardOutput();
         detail["wsl_exit_code"] = converter.exitCode();
         if (converter.exitStatus() == QProcess::CrashExit) {
+            detail["detail_code"] = "WSL_PROCESS_CRASHED";
             failure = QStringLiteral("wsl.exe 异常退出（%1）").arg(converter.exitCode());
         } else if (converter.exitCode() != 0) {
             failure = QStringLiteral("wslpath 调用退出码为 %1").arg(converter.exitCode());
@@ -68,6 +94,7 @@ Result guestPath(const QString& wsl, const QString& host, const QString& role, c
             const auto path = QString::fromUtf8(output).trimmed();
             if (path.startsWith('/') && !path.contains('\n') && !path.contains('\r') && !path.contains(QChar::Null))
                 return {true, path};
+            detail["detail_code"] = "WSL_INVALID_PATH";
             failure = QStringLiteral("wslpath 未返回有效的绝对路径");
         }
     }
@@ -88,22 +115,23 @@ Result guestPath(const QString& wsl, const QString& host, const QString& role, c
 #endif
 
 Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QString& program, QStringList& args,
-                  QString ticketDirectory = {}) {
+                  const std::function<bool()>& stop, QString ticketDirectory = {}) {
+    if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     QString workspacePath = sourcePath, scriptPath = scratch.filePath("isolated_exec.py");
     if (!QFile::copy(":/gamesprout/isolation/isolated_exec.py",scriptPath))
-        return {false,QStringLiteral("无法提取隔离执行程序。")};
+        return {false,QStringLiteral("无法提取隔离执行程序。"),{{"code","SCRIPT_COPY_FAILED"}}};
 #ifdef Q_OS_WIN
     const auto systemRoot = qEnvironmentVariable("SystemRoot");
-    if (systemRoot.isEmpty()) return {false,QStringLiteral("无法定位系统的 WSL 程序。")};
+    if (systemRoot.isEmpty()) return {false,QStringLiteral("无法定位系统的 WSL 程序。"),{{"code","WSL_NOT_FOUND"}}};
     program = QDir(systemRoot).filePath("System32/wsl.exe");
-    const auto workspace = guestPath(program, sourcePath, "workspace", scratch);
+    const auto workspace = guestPath(program, sourcePath, "workspace", scratch, stop);
     if (!workspace.success) return workspace;
-    const auto tool = guestPath(program, scriptPath, "tool_script", scratch);
+    const auto tool = guestPath(program, scriptPath, "tool_script", scratch, stop);
     if (!tool.success) return tool;
     workspacePath = workspace.text;
     scriptPath = tool.text;
     if (!ticketDirectory.isEmpty()) {
-        const auto ticket = guestPath(program, ticketDirectory, "ticket", scratch);
+        const auto ticket = guestPath(program, ticketDirectory, "ticket", scratch, stop);
         if (!ticket.success) return ticket;
         ticketDirectory = ticket.text;
     }
@@ -111,16 +139,35 @@ Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QStr
 #elif defined(Q_OS_LINUX)
     program = "/usr/bin/python3";
 #else
-    return {false,QStringLiteral("此平台还没有可用的工单隔离后端。")};
+    return {false,QStringLiteral("此平台还没有可用的工单隔离后端。"),{{"code","UNSUPPORTED_PLATFORM"}}};
 #endif
     args << "-I" << scriptPath << "--workspace" << workspacePath;
     if (!ticketDirectory.isEmpty()) args << "--live-view" << ticketDirectory;
     return {true,{}};
 }
 
+// A requested subset must pass the same Git/name/link filters as a complete view.
+// Reject hard links and Windows short-name aliases as well.
+bool ordinaryInput(const QString& root, const QString& path) {
+    const auto resolved = ProjectFileAccess::resolve(root,path);
+    QFile file(resolved);
+    if (resolved.isEmpty() || !QFileInfo(resolved).isFile() || !file.open(QIODevice::ReadOnly)
+        || !ProjectFileAccess::openedWithin(root,file)) return false;
+#ifdef Q_OS_WIN
+    BY_HANDLE_FILE_INFORMATION info{};
+    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
+    return GetFileInformationByHandle(handle,&info) && info.nNumberOfLinks == 1
+           && ProjectFileAccess::handlePath(handle) == resolved;
+#else
+    struct stat info{};
+    return !::fstat(file.handle(),&info) && S_ISREG(info.st_mode) && info.st_nlink == 1;
+#endif
+}
+
+struct ViewEntry { QString path; bool directory; };
+
 bool sourceView(const QString& root, const QString& view, const QStringList& directories, QString& error,
-                const std::function<bool()>& stop) {
-    if (!QDir().mkdir(view)) return false;
+                const std::function<bool()>& stop, const QList<ViewEntry>* entries = nullptr) {
     QStorageInfo volume(view);
     qint64 available = volume.bytesAvailable();
     const auto copy = [&](const QString& path, bool directory) {
@@ -139,7 +186,10 @@ bool sourceView(const QString& root, const QString& view, const QStringList& dir
         if (available >= 0) available -= size;
         return TicketSource::copyFile(root,view,path,error,stop);
     };
-    if (!TicketSource::visitSource(root,copy,error)) return false;
+    if (entries) {
+        for (const auto& entry : *entries)
+            if (!copy(entry.path,entry.directory)) return false;
+    } else if (!TicketSource::visitSource(root,copy,error)) return false;
     for (const auto& dir : directories)
         if (!TicketPaths::safeRelative(dir) || ProjectOutputPath::isReserved(dir) || !QDir(view).mkpath(dir)) return false;
 #ifndef Q_OS_WIN
@@ -167,13 +217,18 @@ void startSupervisor(QProcess& process, const CommandScratch& scratch, const QSt
 }
 
 QJsonObject IsolatedCommand::ExportDefinition() {
+    const QJsonObject inputs{{"type","array"},{"maxItems",maxExportInputs},{"uniqueItems",true},
+        {"items",QJsonObject{{"type","string"},{"minLength",1}}},
+        {"description","List the exact project-relative files needed, or [] for an empty workspace. "
+                       "Omit for a complete filtered view up to 512 MiB / 20000 entries. "
+                       "Only if the entire project is required, [\".\"] requests the full filtered view regardless of size."}};
     return {{"name","export_command"},
             {"description","Run /bin/sh in isolated Linux with a filtered read-only /workspace and fresh private /tmp. "
              "Supply the requested bare filename only, for example report.pdf. The host selects the output directory "
              "and creates one new file from successful, nonempty stdout (binary allowed, up to 8 MiB). "
              "For generated files, write to /tmp and cat the result to stdout. Send diagnostics to stderr."},
             {"inputSchema",QJsonObject{{"type","object"},{"additionalProperties",false},{"required",QJsonArray{"path","command"}},
-                {"properties",QJsonObject{{"path",QJsonObject{{"type","string"},{"description","Bare filename only. No directories, prefixes or separators."}}},
+                {"properties",QJsonObject{{"inputs",inputs},{"path",QJsonObject{{"type","string"},{"description","Bare filename only. No directories, prefixes or separators."}}},
                                           {"command",QJsonObject{{"type","string"},{"minLength",1},{"maxLength",16000}}}}}}}};
 }
 
@@ -195,6 +250,35 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
     const auto command = call.arguments.value("command").toString();
     if (command.trimmed().isEmpty() || command.size()>16000 || command.contains(QChar::Null) || !command.isValidUtf16())
         return reject("INVALID_ARGUMENT",QStringLiteral("command 需要 1 到 16000 字符的非空命令文本，不能包含 NUL。"));
+    const auto inputValue = call.arguments.value("inputs");
+    const auto inputs = inputValue.toArray();
+    const bool automatic = inputValue.isUndefined();
+    const bool complete = inputs == QJsonArray{"."};
+    if ((!automatic && !inputValue.isArray()) || inputs.size()>maxExportInputs)
+        return reject("INVALID_ARGUMENT",QStringLiteral("inputs 必须是最多 64 个项目相对文件路径组成的数组。"));
+    QStringList paths;
+    if (!complete) {
+        for (const auto& value : inputs) {
+            const auto path = value.toString();
+            if (path.isEmpty() || !path.isValidUtf16() || path=="." || paths.contains(path))
+                return reject("INVALID_ARGUMENT",QStringLiteral("inputs 只接受不重复的文件路径，完整项目请单独指定 [\".\"]。"));
+            if (!TicketPaths::safeRelative(path) || !TicketPaths::allowedName(path) || ProjectOutputPath::isReserved(path))
+                return reject("OUT_OF_SCOPE",QStringLiteral("inputs 包含未授权的项目路径。"));
+            paths.append(path);
+        }
+    }
+
+    // Forward only stable host diagnostics. Never return the WSL command, raw
+    // streams, project/scratch paths or the user-specific distribution name.
+    const auto isolationError = [&](const QString& stage, const QString& detail, const QString& message,
+                                    const QJsonObject& metadata = {}) {
+        QJsonObject body{{"code","ISOLATION_UNAVAILABLE"},{"path",requested},{"stage",stage},
+                         {"detail_code",detail},{"message",message}};
+        if (metadata["path_role"].isString()) body["path_role"] = metadata["path_role"];
+        if (metadata["wsl_exit_code"].isDouble()) body["exit_code"] = metadata["wsl_exit_code"];
+        if (metadata["timeout_ms"].isDouble()) body["timeout_ms"] = metadata["timeout_ms"];
+        return ProjectEditTools::result(false,body);
+    };
 
     // The guest sees only a disposable copy. It never receives the configured destination.
     if (!QDir::isAbsolutePath(call.cwd) || QDir::fromNativeSeparators(call.cwd).startsWith("//")
@@ -205,21 +289,65 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
     CommandScratch staging(call.cwd);
     if (!staging.isValid()) return reject("INVALID_WORKSPACE",QStringLiteral("无法创建项目外的隔离临时目录。"));
     const auto view = staging.filePath("workspace");
-    QString error;
-    if (!sourceView(root.resolved,view,{},error,stop))
-        return stop() ? stopped() : reject("INVALID_WORKSPACE",QStringLiteral("无法创建命令所需的只读项目副本。"));
+    if (!QDir().mkdir(view)) return reject("INVALID_WORKSPACE",QStringLiteral("无法建立命令工作区。"));
     QString program;
     QStringList args;
-    const auto prepared = supervisor(staging,view,program,args);
-    if (!prepared.success) return reject("ISOLATION_UNAVAILABLE",QStringLiteral("无法为命令导出准备 Linux 隔离执行器。"));
+    const auto prepared = supervisor(staging,view,program,args,stop);
     if (stop()) return stopped();
+    if (!prepared.success) {
+        const auto& data = prepared.details;
+        const auto code = data["detail_code"].toString(data["code"].toString());
+        const auto hint = code=="WSL_PATH_TIMEOUT" ? QStringLiteral("WSL 路径转换超时，请检查默认发行版是否可启动。")
+                        : data.contains("path_role") ? QStringLiteral("WSL 无法转换工作区或隔离脚本路径，请检查默认发行版及磁盘挂载。")
+                        : prepared.text;
+        return isolationError("prepare",code,hint,data);
+    }
+
+    // Collect an exact, bounded manifest before copying anything. No partial
+    // workspace is exposed when an automatic export would be too expensive.
+    QString error;
+    QList<ViewEntry> entries;
+    if (automatic) {
+        qint64 remaining = automaticViewBytes;
+        bool exceeded = false;
+        const auto measure = [&](const QString& path, bool directory) {
+            if (stop()) return false;
+            if (path.isEmpty() || ProjectOutputPath::isReserved(path)) return true;
+            if (!directory) remaining -= QFileInfo(QDir(root.resolved).filePath(path)).size();
+            if (entries.size() >= automaticViewEntries || remaining < 0) {
+                exceeded = true;
+                return false;
+            }
+            entries.append(ViewEntry{path,directory});
+            return true;
+        };
+        if (!TicketSource::visitSource(root.resolved,measure,error)) {
+            if (stop()) return stopped();
+            if (exceeded) return reject("WORKSPACE_TOO_LARGE",QStringLiteral(
+                "自动副本超过 512 MiB 或 20000 个条目，尚未复制项目或运行命令。请用 inputs 列出所需文件；"
+                "无需项目文件请传 []。确需完整项目时才传 [\".\"]。"));
+            return reject("INVALID_WORKSPACE",QStringLiteral("无法核对导出命令所需的项目文件。"));
+        }
+    } else if (!complete) {
+        if (!TicketSource::checkIncluded(root.resolved,paths,error))
+            return reject("OUT_OF_SCOPE",QStringLiteral("inputs 中有文件不存在、不可读取或被项目过滤规则排除。"));
+        for (const auto& path : paths) {
+            if (stop()) return stopped();
+            if (!ordinaryInput(root.resolved,path))
+                return reject("OUT_OF_SCOPE",QStringLiteral("inputs 必须指向项目内的普通文件，不允许链接或别名。"));
+            entries.append(ViewEntry{path,false});
+        }
+    }
+    if (!sourceView(root.resolved,view,{},error,stop,complete ? nullptr : &entries))
+        return stop() ? stopped() : reject("INVALID_WORKSPACE",QStringLiteral("无法创建命令所需的只读项目副本。"));
     args << "--export" << "--export-receipt" << "--watch-stdin" << "--timeout" << QString::number(timeoutSeconds)
          << "--" << "/bin/sh" << "-c" << command;
     QProcess process;
     process.setStandardErrorFile(QProcess::nullDevice());
     startSupervisor(process,staging,program,args);
     if (!process.waitForStarted(10000))
-        return reject("ISOLATION_UNAVAILABLE",QStringLiteral("无法启动 Linux 隔离执行器。"));
+        return isolationError("start",process.error()==QProcess::Timedout ? "START_TIMEOUT" : "START_FAILED",
+                              QStringLiteral("无法启动 Linux 隔离执行器。"));
     QElapsedTimer elapsed;
     elapsed.start();
     QByteArray output;
@@ -241,7 +369,9 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
         receipt = QJsonDocument::fromJson(proof.readAll()).object();
     if (process.exitStatus()!=QProcess::NormalExit || receipt["kind"]!="export"
         || receipt["exit_code"].toInt(-1)!=process.exitCode())
-        return reject("ISOLATION_UNAVAILABLE",QStringLiteral("隔离执行器未提供有效的退出回执。"));
+        return isolationError("receipt",process.exitStatus()!=QProcess::NormalExit ? "SUPERVISOR_CRASHED"
+                              : !proof.isOpen() ? "RECEIPT_MISSING" : "RECEIPT_INVALID",
+                              QStringLiteral("隔离执行器未提供有效的退出回执。"),{{"wsl_exit_code",process.exitCode()}});
     if (process.exitCode()!=0) {
         const auto code = receipt.value("code").toString();
         if (code=="CANCELLED") return stopped();
@@ -320,15 +450,18 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     QString sourcePath = call.cwd;
     if (project || live) {
         sourcePath = staging.filePath("workspace");
+        if (!QDir().mkdir(sourcePath)) return {false,QStringLiteral("无法建立命令工作区。")};
+    }
+    QString program;
+    QStringList args;
+    const auto prepared = supervisor(staging,sourcePath,program,args,stop,live ? call.ticketDirectory : QString{});
+    if (!prepared.success) return prepared;
+    if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
+    if (project || live) {
         QString error;
         if (!sourceView(root.resolved,sourcePath,live ? writable : QStringList{},error,stop))
             return {false,stop() ? QStringLiteral("隔离命令已取消。") : QStringLiteral("无法准备本次命令的源码副本：")+error};
     }
-    QString program;
-    QStringList args;
-    const auto prepared = supervisor(staging,sourcePath,program,args,live ? call.ticketDirectory : QString{});
-    if (!prepared.success) return prepared;
-    if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     if (project) args << "--project";
     else {
         args << "--ticket" << ticket;

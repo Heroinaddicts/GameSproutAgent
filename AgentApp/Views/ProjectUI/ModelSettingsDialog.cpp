@@ -1,6 +1,7 @@
 #include "ModelSettingsDialog.h"
 #include "ModelConnectionTest.h"
 
+#include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QHideEvent>
 #include <QLabel>
@@ -40,6 +41,16 @@ QSpinBox* tokenField(const char* id) {
     return result;
 }
 
+QDoubleSpinBox* costField(const char* id) {
+    auto* result = new QDoubleSpinBox;
+    result->setObjectName(id);
+    result->setDecimals(2);
+    result->setRange(0.0, std::numeric_limits<int>::max() / 100.0);
+    result->setSingleStep(0.10);
+    result->setSpecialValueText(QStringLiteral("不限"));
+    return result;
+}
+
 QLabel* message(const char* id) {
     auto* result = new QLabel;
     result->setObjectName(id);
@@ -54,7 +65,7 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     setObjectName("modelSettingsDialog");
     setWindowTitle(QStringLiteral("模型服务"));
     const auto available = screen()->availableGeometry().size();
-    resize(qMin(680, available.width() - 32), qMin(650, available.height() - 64));
+    resize(qMin(680, available.width() - 32), qMin(790, available.height() - 64));
 
     auto* layout = new QVBoxLayout(this);
     auto* scroll = new QScrollArea;
@@ -113,11 +124,24 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     fields->addRow(QStringLiteral("上下文窗口（tokens）"), context_);
     fields->addRow(QStringLiteral("单次最大输出（tokens）"), maxOutput_);
     fields->addRow(QStringLiteral("单次输出预算（tokens）"), outputBudget_);
-    form->addWidget(editor_);
     auto* limits = message("modelOutputHelp");
-    limits->setText(QStringLiteral("填 0 表示自动。最大输出按模型能力填写，预算用于限制每次请求的输出 token 数。"
-                                   "两者取较小值，还受窗口和请求限制。实际费用以服务商账单为准。"));
-    form->addWidget(limits);
+    limits->setText(QStringLiteral("输出填 0 表示自动。每次请求取模型最大输出与输出预算中的较小值，还受窗口和请求限制。"));
+    fields->addRow(limits);
+    taskBudget_ = costField("modelTaskBudget");
+    dailyBudget_ = costField("modelDailyBudget");
+    retryLimit_ = new QSpinBox;
+    retryLimit_->setObjectName("modelRetryLimit");
+    retryLimit_->setRange(-1, std::numeric_limits<int>::max());
+    retryLimit_->setSpecialValueText(QStringLiteral("系统默认"));
+    fields->addRow(QStringLiteral("单任务费用上限（元）"), taskBudget_);
+    fields->addRow(QStringLiteral("每日费用上限（元）"), dailyBudget_);
+    pricingHelp_ = message("modelPricingHelp");
+    fields->addRow(pricingHelp_);
+    fields->addRow(QStringLiteral("单任务自动重试上限（次）"), retryLimit_);
+    auto* retryHelp = message("modelRetryHelp");
+    retryHelp->setText(QStringLiteral("限制中继在整个任务中的自动重试次数。填 0 禁止自动重试，-1 跟随系统默认。"));
+    fields->addRow(retryHelp);
+    form->addWidget(editor_);
     auto* testRow = new QHBoxLayout;
     test_ = button("modelTestConnection", QStringLiteral("测试连接"));
     testStatus_ = message("modelTestStatus");
@@ -146,8 +170,10 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     connect(makeDefault_, &QPushButton::clicked, this, &ModelSettingsDialog::MakeDefault);
     for (auto* edit : {name_, url_, model_, key_})
         connect(edit, &QLineEdit::textChanged, this, &ModelSettingsDialog::FormEdited);
-    for (auto* spin : {context_, maxOutput_, outputBudget_})
+    for (auto* spin : {context_, maxOutput_, outputBudget_, retryLimit_})
         connect(spin, &QSpinBox::valueChanged, this, &ModelSettingsDialog::FormEdited);
+    for (auto* spin : {taskBudget_, dailyBudget_})
+        connect(spin, &QDoubleSpinBox::valueChanged, this, &ModelSettingsDialog::FormEdited);
     connect(test_, &QPushButton::clicked, this, &ModelSettingsDialog::TestConnection);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(save, &QPushButton::clicked, this, &ModelSettingsDialog::Save);
@@ -189,6 +215,10 @@ void ModelSettingsDialog::SelectProfile(int row) {
     context_->setValue(profile.contextWindow);
     maxOutput_->setValue(profile.maxOutputTokens);
     outputBudget_->setValue(profile.outputBudgetTokens);
+    taskBudget_->setValue(profile.taskBudgetFen / 100.0);
+    dailyBudget_->setValue(profile.dailyBudgetFen / 100.0);
+    retryLimit_->setValue(profile.retryLimit);
+    UpdatePricing(profile);
     editor_->setEnabled(selected);
     remove_->setEnabled(selected);
     makeDefault_->setEnabled(selected && profile.id != draft_.defaultId);
@@ -209,9 +239,29 @@ void ModelSettingsDialog::FormEdited() {
     profile.contextWindow = context_->value();
     profile.maxOutputTokens = maxOutput_->value();
     profile.outputBudgetTokens = outputBudget_->value();
+    profile.taskBudgetFen = qRound(taskBudget_->value() * 100);
+    profile.dailyBudgetFen = qRound(dailyBudget_->value() * 100);
+    profile.retryLimit = retryLimit_->value();
+    UpdatePricing(profile);
     UpdateListLabel(selected_);
     error_->hide();
     ResetTest();
+}
+
+void ModelSettingsDialog::UpdatePricing(const AgentModelProfile& profile) {
+    const bool priced = profile.HasDeepSeekPricing();
+    const bool hasLimits = profile.taskBudgetFen || profile.dailyBudgetFen;
+    taskBudget_->setEnabled(priced || hasLimits);
+    dailyBudget_->setEnabled(priced || hasLimits);
+    if (priced) {
+        pricingHelp_->setText(QStringLiteral("填 0 表示不限。请求前按估算预留。每日上限与 AgentApp 当天全部已计价的 DeepSeek 费用比较，"
+                                             "按北京时间零点重置。工作日 09:00–12:00、14:00–18:00 按高峰价估算，"
+                                             "法定节假日可能有差异，以服务商账单为准。"));
+    } else {
+        QString hint = QStringLiteral("仅 DeepSeek 官方 Flash 和 Pro 支持费用估算及上限。");
+        if (hasLimits) hint += QStringLiteral("如需切换到此模型，请先将两项费用上限设为 0。");
+        pricingHelp_->setText(hint);
+    }
 }
 
 void ModelSettingsDialog::UpdateListLabel(int row) {

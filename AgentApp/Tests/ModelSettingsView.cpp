@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDialog>
+#include <QDoubleSpinBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -116,7 +117,8 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         require(cap.EffectiveContextWindow() == 131072, "Explicit model capacity was overridden");
         cap.contextWindow = 0;
         cap.baseUrl = "https://proxy.example/v1";
-        require(cap.EffectiveContextWindow() == 0, "Unverified endpoint inherited DeepSeek capacity");
+        require(cap.EffectiveContextWindow() == 0 && !cap.HasDeepSeekPricing(),
+                "Unverified endpoint inherited DeepSeek capacity or pricing");
         models_ = api->GetAgentModule<IModelSettings>("ProjectModule");
         return models_ != nullptr;
     }
@@ -156,8 +158,23 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         budget->setValue(expected.outputBudgetTokens);
         auto* profiles = control<QListWidget>(dialog, "modelProfileList");
         const auto added = profiles->currentRow();
+        auto* task = control<QDoubleSpinBox>(dialog, "modelTaskBudget");
+        auto* daily = control<QDoubleSpinBox>(dialog, "modelDailyBudget");
+        auto* retry = control<QSpinBox>(dialog, "modelRetryLimit");
+        require(!task->isEnabled() && !daily->isEnabled() && retry->value() == -1 && retry->isEnabled(),
+                "Unpriced service should expose retry controls only");
+        control<QPushButton>(dialog, "modelAdd")->click();
+        control<QLineEdit>(dialog, "modelProfileName")->setText("Price fixture");
+        control<QLineEdit>(dialog, "modelBaseUrl")->setText("https://api.deepseek.com");
+        control<QLineEdit>(dialog, "modelId")->setText("deepseek-flash");
+        require(task->isEnabled() && daily->isEnabled() && task->value() == 0 && daily->value() == 0,
+                "Official DeepSeek profile missing optional spending controls");
+        task->setValue(0.29);
+        daily->setValue(12.34);
+        retry->setValue(0);
         profiles->setCurrentRow(0);
-        require(context->value() == 0 && capacity->value() == 0 && budget->value() == 0,
+        require(context->value() == 0 && capacity->value() == 0 && budget->value() == 0 &&
+                task->value() == 0 && daily->value() == 0 && retry->value() == -1,
                 "Token settings leaked into another service");
         profiles->setCurrentRow(added);
         require(context->value() == expected.contextWindow && capacity->value() == expected.maxOutputTokens &&
@@ -166,8 +183,11 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         control<QPushButton>(dialog, "modelSave")->click();
         require(!dialog->isVisible(), "Save did not accept the valid settings");
         const auto saved = models_->ModelSettings();
-        require(saved.profiles.size() == initial.profiles.size() + 1 && saved.defaultId != initial.defaultId &&
+        require(saved.profiles.size() == initial.profiles.size() + 2 && saved.defaultId != initial.defaultId &&
                 byId(saved, saved.defaultId) == fixtureProfile(saved.defaultId), "UI save lost the new default or a field");
+        const auto priced = saved.profiles.last();
+        require(priced.taskBudgetFen == 29 && priced.dailyBudgetFen == 1234 && priced.retryLimit == 0,
+                "Saving the controls lost integer cents or the explicit retry prohibition");
         QString resolutionError;
         AgentModelProfile resolved;
         require(models_->ResolveModelProfile(saved.defaultId, resolved, resolutionError) &&
@@ -197,11 +217,18 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         invalid.profiles.append(byId(saved, saved.defaultId));
         reject(invalid);
         for (auto limit : {&AgentModelProfile::contextWindow, &AgentModelProfile::maxOutputTokens,
-                           &AgentModelProfile::outputBudgetTokens}) {
+                           &AgentModelProfile::outputBudgetTokens, &AgentModelProfile::taskBudgetFen,
+                           &AgentModelProfile::dailyBudgetFen}) {
             invalid = saved;
             invalid.profiles.last().*limit = -1;
             reject(invalid);
         }
+        invalid = saved;
+        invalid.profiles.last().retryLimit = -2;
+        reject(invalid);
+        invalid = saved;
+        invalid.profiles.last().baseUrl = "https://proxy.example/v1";
+        reject(invalid);
 
         dialog = openSettings(window);
         require(control<QSpinBox>(dialog, "modelMaxOutputTokens")->value() == expected.maxOutputTokens &&
@@ -301,6 +328,10 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         if (pass == "save") {
             saveFromMenu(window);
         } else {
+            const auto priced = settings.profiles.last();
+            require(priced.model == "deepseek-flash" && priced.taskBudgetFen == 29 &&
+                    priced.dailyBudgetFen == 1234 && priced.retryLimit == 0,
+                    "Restart lost per-task spending, daily spending or retry limits");
             const auto expected = fixtureProfile(settings.defaultId, pass == "cleared" ? QString{} : fixtureKey);
             require(byId(settings, settings.defaultId) == expected, "Restart lost stored profile fields");
             if (urlOverride || modelOverride) {

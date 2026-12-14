@@ -186,10 +186,229 @@ def origin_key(url):
     return url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
 
 
+def check_output_parts(guard, root, projection):
+    path = "@output/策划案.html"
+    base = {"path":path, "content":"<!DOCTYPE html><body>", "part":1, "final":False}
+    def call(args):
+        return {"type":"function_call","call_id":"write1","namespace":"mcp__gamesprout_project",
+                "name":"create_file","arguments":json.dumps(args)}
+    def reply(*items):
+        return {"status":"completed","output":list(items),"usage":{"input_tokens":117110,"output_tokens":2100}}
+    tools = [{"type":"namespace","name":"mcp__gamesprout_project","tools":[
+        {"name":"create_file","type":"function","parameters":{"type":"object",
+         "properties":{"path":{"type":"string"},"content":{"type":"string"},"part":{},"final":{}},
+         "required":["path","content","part","final"]}},
+        {"name":"rea_inspect","type":"function","parameters":{"type":"object",
+         "properties":{"path":{"type":"string"}}}}]}]
+    history = [{"role":"user","content":"我要你出完整的策划案，用html格式。"}]
+    for index in range(10):
+        query = {"path":"demo.dll","view":"il","offset":index*10}
+        history += [dict(call(query),name="rea_inspect",call_id=f"read{index}"),
+                    {"type":"function_call_output","call_id":f"read{index}","output":'{"ok":true,"items":[]}'}]
+    payload = {"model":"deepseek-flash","input":history,"tools":tools}
+    with harness(guard, root / "protected-parts",model=payload["model"],target=0,window=1048576) as h:
+        policy = json.loads(h.policy.read_bytes())
+        facts = policy["agents"]["component"]["pinnedContext"]
+        policy["agents"]["component"]["role"] = facts["agent_role"] = "project_lead"
+        facts.update(output_only=True,output_writable=True,output_parts=True,output_directory="D:/exports",
+                     output_filename="策划案.html",sandbox="read-only")
+        h.policy.write_bytes(encode(policy))
+        h.response_body = reply(call(base))
+        status, result = h.request(payload)
+        assert status == 200 and result == h.response_body, (status,result)
+        sent = h.records[-1]["body"]
+        published = {t["name"]:t for t in sent["tools"][0]["tools"]}
+        assert set(published) == {"create_file","rea_inspect"} and sent["parallel_tool_calls"] is False
+        schema = published["create_file"]["parameters"]
+        fields = schema["properties"]
+        assert schema["required"] == ["path","content"] and fields["final"]["type"] == "boolean"
+        assert fields["part"]["minimum"] == 1 and fields["part"]["maximum"] == 64
+        assert not {"part","final"} & published["rea_inspect"]["parameters"]["properties"].keys()
+        assert "next_part" in sent["instructions"] and "HTML" in sent["instructions"]
+        assert "策划案.html" not in sent["instructions"]
+        for args in (dict(path=path,content="short"), dict(base,content="🐈"*2048),
+                     dict(base,part=64,final=True,content="</body>")):
+            projection.check_output_action(call(args), facts)
+        for patch_args in ({"part":0},{"part":True},{"part":2.0},{"part":64},{"part":65,"final":True},
+                           {"final":1},{"content":"🐈"*2048+"x"},{"content":"\ud800"},{"content":"\x00"},
+                           {"content":""},{"content":"x\u0007"},{"content":True},{"path":"project/file"},{"path":"@output/nested/a.html"},
+                           {"path":"@output/b.html"},{"root":"."},{"part":None},{"final":None}):
+            args = dict(base,**patch_args)
+            for key in patch_args:
+                if args[key] is None:
+                    del args[key]
+            try:
+                projection.check_output_action(call(args), facts)
+            except projection.ToolSelectionError:
+                continue
+            raise AssertionError(("part accepted",patch_args.keys()))
+        receipt = {"ok":True,"staged":True,"part":1,"next_part":2,"path":path}
+        record = {"type":"function_call_output","call_id":"write1",
+                  "output":[{"type":"input_text","text":json.dumps(receipt)}]}
+        h.response_body = reply(call(dict(base,part=2,final=True,content="</body>")))
+        status, result = h.request(dict(payload,input=history+[call(base),record]))
+        assert status == 200 and result == h.response_body
+        instructions = h.records[-1]["body"]["instructions"]
+        # The section number belongs to the newest receipt. Inserting it into
+        # the system prompt needlessly invalidates the entire shared prefix.
+        assert instructions == sent["instructions"] and "策划案.html" not in instructions
+        assert projection.staged_next_part(dict(payload,input=history+[call(base),record]), facts) == 2
+        for untrusted in ([call(base),dict(record,call_id="wrong")], [dict(call(base),name="read_file"),record],
+                          [call(base),record,record],[call(base),dict(record,output=json.dumps(dict(receipt,path="other")))],
+                          [call(base),record,*history], [call(base),dict(record,output=json.dumps(dict(receipt,ok=False)))],
+                          [call(base),dict(record,output=json.dumps(dict(receipt,next_part=42)))]):
+            assert projection.staged_next_part(dict(payload,input=history+untrusted), facts) is None
+        h.response_body = {"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+                           "usage":{"input_tokens":117110,"output_tokens":16384,
+                                    "output_tokens_details":{"reasoning_tokens":3854}},
+                           "output":[{"type":"reasoning"}]}
+        before = len(h.records)
+        status, result = h.request(dict(payload,input=history+[call(base),record],stream=True))
+        message = result["error"]["message"]
+        assert status == 400 and result["error"]["code"] == "max_output_tokens" and len(h.records) == before+1
+        assert all(s in message for s in ("16384","3854","推理","工具回执","分段","已暂停","跳过已完成"))
+        assert "残缺调用" not in message and "未执行本次" not in message
+        assert "未发布" in message and "第 1 段" in message
+        before = len(h.records)
+        status, result = h.request(payload)
+        assert status == 400 and len(h.records) == before + 1
+        assert "未发布" not in result["error"]["message"] and "工具回执" in result["error"]["message"]
+        assert "续写正文" not in projection.ordinary_limit_hint(payload,h.response_body,facts)
+        # The permanent MCP server knows only the normal complete-file shape.
+        # A full HTML brief may omit the filename and arrive again via "continue".
+        facts.pop("output_filename")
+        facts["output_parts_required"] = True
+        h.policy.write_bytes(encode(policy))
+        create = {"type":"function","name":"create_file","description":"Create a missing UTF-8 text file.",
+                  "parameters":{"type":"object","additionalProperties":False,"required":["path","content"],
+                                "properties":{"root":{"type":"string"},"path":{"type":"string"},
+                                              "content":{"type":"string","description":"Complete file content."},
+                                              "public_note":{"type":"string","maxLength":240}}}}
+        command = {"type":"function","name":"export_command"}
+        current = history + [{"role":"user","content":"刚出错了，你继续"}]
+        native = dict(payload,input=current,tools=[dict(tools[0],tools=[create,command,tools[0]["tools"][1]])])
+        h.response_body = reply(call(base))
+        status, result = h.request(native)
+        assert status == 200 and result == h.response_body, result
+        sent = h.records[-1]["body"]
+        assert "output_filename" not in read_facts(sent["input"][0])
+        published = {t["name"]:t for _, t in projection.declared_functions(sent["tools"])}
+        assert set(published) == {"create_file","rea_inspect"} and sent["parallel_tool_calls"] is False
+        schema = published["create_file"]["parameters"]
+        assert schema["required"] == ["path","part","final","content"]
+        assert list(schema["properties"])[:4] == schema["required"] and "root" not in schema["properties"]
+        content = schema["properties"]["content"]
+        assert (content["minLength"],content["maxLength"]) == (1,32768)
+        instructions = sent["instructions"]
+        assert "export_command" not in instructions and "name.md" not in instructions and "Omit both" not in instructions
+        assert all(t in instructions for t in ("HTML","part=1","final=false","next_part","output_path"))
+        assert "Complete file content" not in str(published) and "neither" not in str(published)
+        def accepted(batch, items):
+            h.response_body = reply(*items)
+            before = len(h.records)
+            if batch["stream"]:
+                client = http.client.HTTPConnection(h.endpoint.hostname,h.endpoint.port,timeout=5)
+                try:
+                    client.request("POST","/v1/responses",encode(batch),{"thread-id":"small"})
+                    response = client.getresponse()
+                    body = response.read()
+                    assert response.status == 200, body
+                    events = [json.loads(line[6:]) for line in body.splitlines()
+                              if line.startswith(b"data: ") and line != b"data: [DONE]"]
+                    assert [e["item"] for e in events if e["type"] == "response.output_item.done"] == items
+                    assert events[-1]["type"] == "response.completed" and events[-1]["response"] == h.response_body
+                finally:
+                    client.close()
+            else:
+                status, result = h.request(batch)
+                assert status == 200 and result == h.response_body, result
+            assert len(h.records) == before+1 and h.records[-1]["body"]["parallel_tool_calls"] is False
+
+        # The emoji costs two UTF-16 units. At 32769 units this document still has
+        # only 32768 code points, so a code-point-only length check would accept it.
+        def html(units):
+            prefix = ('<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">'
+                      '<style>body{color:#123}p{line-height:1.6}</style></head><body><p>🌱策划案')
+            suffix = '</p></body></html>'
+            padding = units - len((prefix+suffix).encode("utf-16-le"))//2
+            return prefix + "章"*padding + suffix
+
+        reads = history[1::2]
+        for stream in (False,True):
+            for units in (4097,32768):
+                accepted(dict(native,stream=stream), [call(dict(base,content=html(units),final=True))])
+            accepted(dict(native,stream=stream), [call(dict(base,content=html(32768)))])
+            for bad in (html(32769),html(4097)+"\x00",html(4097)+"\x07"):
+                h.response_body = reply(call(dict(base,content=bad,final=True)))
+                before = len(h.records)
+                status, error = h.request(dict(native,stream=stream))
+                assert status == 400 and "error" in error and len(h.records) == before+1, (status,error)
+                assert "DOCTYPE" not in str(error)
+            # Some providers group independent inspections even when parallel calls are disabled.
+            for start, end in ((0,1),(1,4),(4,10)):
+                batch = dict(native,input=history[:1+2*start],stream=stream,parallel_tool_calls=False)
+                accepted(batch, reads[start:end])
+            write = call(base)
+            another = dict(call(dict(base,part=2,final=True)),call_id="write2")
+            duplicate = dict(reads[0],call_id="repeat")
+            invalid = dict(reads[1],arguments=json.dumps({"path":"../outside.dll","view":"il"}))
+            for rejected in ([reads[0],write], [write,another], [reads[0],duplicate], reads[:9], [reads[0],invalid]):
+                h.response_body = reply(*rejected)
+                before = len(h.records)
+                status, error = h.request(dict(native,input=history[:1],stream=stream,parallel_tool_calls=False))
+                assert status == 400 and "error" in error and len(h.records) == before+1, (status,error)
+                assert all(s not in str(error) for s in ("DOCTYPE","demo.dll","outside.dll","call_id"))
+        h.response_body = reply(dict(call(dict(base,part=2,final=True,content="</body>")),call_id="write2"))
+        status, result = h.request(dict(native,input=current+[call(base),record]))
+        assert status == 200 and result == h.response_body and h.records[-1]["body"]["instructions"] == instructions
+        answer = {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Saved."}]}
+        for allowed in (dict(call({"path":"demo.dll","view":"il"}),name="rea_inspect"),
+                        call(dict(base,content="<html></html>",final=True)), answer):
+            h.response_body = reply(allowed)
+            status, result = h.request(native)
+            assert status == 200 and result == h.response_body, result
+        for blocked in (call({"path":path,"content":"one-shot"}),
+                        dict(call({"path":"plan.html","command":"echo demo"}),name="export_command")):
+            h.response_body = reply(blocked)
+            before = len(h.records)
+            status, result = h.request(dict(native,stream=True))
+            assert status == 400 and len(h.records) == before+1 and "one-shot" not in str(result), result
+        hint = projection.ordinary_limit_hint(native,reply(answer),facts)
+        assert "第 1 段" in hint and "续写正文" not in hint
+        hint = projection.ordinary_limit_hint(dict(native,input=current+[call(base),record]),reply(answer),facts)
+        assert "未发布" in hint and "保存在本机" in hint and "从第 1 段" not in hint and "工具回执" in hint
+        for flag in (False,1):
+            menu = json.loads(json.dumps(native))
+            projection.bind_ordinary_guard(menu,dict(facts,output_parts_required=flag))
+            ordinary = {t["name"]:t for _,t in projection.declared_functions(menu["tools"])}
+            assert "export_command" in ordinary and ordinary["create_file"]["parameters"]["required"] == ["path","content"]
+        facts["output_parts_required"] = False
+        h.policy.write_bytes(encode(policy))
+        for stream in (False,True):
+            accepted(dict(native,stream=stream), [call(dict(base,content=html(4096),final=True))])
+            h.response_body = reply(call(dict(base,content=html(4097),final=True)))
+            before = len(h.records)
+            status, error = h.request(dict(native,stream=stream))
+            assert status == 400 and "error" in error and len(h.records) == before+1, (status,error)
+        facts["output_parts_required"] = True
+        for protected, enabled, writable in ((True,False,True),(False,True,True),(True,True,False)):
+            facts.update(output_only=protected,output_parts=enabled,output_writable=writable,sandbox="workspace-write")
+            h.policy.write_bytes(encode(policy))
+            h.response_body = reply(call(dict(base,path=path if protected else "src/test")))
+            status, result = h.request(payload)
+            assert status == 400 and "DOCTYPE" not in str(result), (status,result)
+            sent = h.records[-1]["body"]
+            assert "next_part" not in sent["instructions"]
+            for _, tool in projection.declared_functions(sent["tools"]):
+                params = tool["parameters"]
+                assert not {"part","final"} & (set(params.get("required",[])) | params["properties"].keys())
+
+
 def check_core(guard, root):
     spec = importlib.util.spec_from_file_location("ticket_projection_guard", guard)
     projection = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(projection)
+    check_output_parts(guard, root, projection)
     def fragment(role, kinds, *parts):
         return {"role":role,"content":[{"type":"input_text","text":t} for t in parts],
                 "internal_chat_message_metadata_passthrough":{"content_item_kinds":kinds}}

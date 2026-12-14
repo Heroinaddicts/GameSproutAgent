@@ -2,10 +2,12 @@
 
 #include "IAgentHistory.h"
 #include "ProjectToolPresentation.h"
+#include "ReaViews.h"
 #include "SessionErrorText.h"
 #include "WorkflowPresentation.h"
 #include <QHash>
 #include <QJsonDocument>
+#include <QRegularExpression>
 
 namespace ToolReceiptPresentation {
 // A receipt can end partway through a JSON array. Parse only the complete
@@ -43,19 +45,104 @@ inline QJsonObject completePrefix(const QString& body) {
     return QJsonDocument::fromJson((body.left(end) + closing).toUtf8()).object();
 }
 
-// Manual previews and Agent receipts share rendering only. Binary strings are
-// untrusted text, never markup, links or instructions to the viewer.
+// Only a MethodDef token can become an internal navigation target. The names
+// and operands are untrusted assembly content. History never contains links.
+inline QString ilRows(const QJsonArray& items, qsizetype count, bool instructions, bool interactive) {
+    static const QRegularExpression token(QStringLiteral(R"(\A(0x06[0-9a-fA-F]{6})\s+(.+)\z)"));
+    static const QRegularExpression line(QStringLiteral(R"(\A(IL_[0-9a-fA-F]{4,8}:)\s+(\S+)(?:\s+(.*))?\z)"));
+    if (!count) return {};
+    QString html = "<table width='100%' cellspacing='0' cellpadding='4'><tr bgcolor='#e8efe6'>";
+    html += instructions ? QStringLiteral("<td>偏移</td><td>操作码</td><td>操作数</td>")
+                         : QStringLiteral("<td>方法标识</td><td>") +
+                           (interactive ? QStringLiteral("点击方法查看 IL 指令") : QStringLiteral("方法")) + "</td>";
+    html += "</tr>";
+    for (qsizetype i=0; i<count; ++i) {
+        const auto text = items.at(i).toString();
+        const auto row = (instructions ? line : token).match(text);
+        html += i%2 ? "<tr bgcolor='#f5f8f4'>" : "<tr>";
+        if (!row.hasMatch()) {
+            html += instructions ? "<td colspan='3'>" : "<td colspan='2'>";
+            html += text.toHtmlEscaped()+"</td></tr>";
+            continue;
+        }
+        html += "<td style='color:#58705e'><span style='font-family:Consolas,monospace'>"+row.captured(1)+"</span></td><td>";
+        const auto value = row.captured(2).toHtmlEscaped();
+        if (instructions)
+            html += "<span style='font-family:Consolas,monospace;font-weight:600;color:#196449'>"+value+
+                    "</span></td><td><span style='font-family:Consolas,monospace;white-space:pre-wrap'>"+
+                    row.captured(3).toHtmlEscaped()+"</span>";
+        else if (interactive)
+            html += "<a style='color:#196449' href='rea-method:"+row.captured(1)+"'>"+value+"</a>";
+        else
+            html += value;
+        html += "</td></tr>";
+    }
+    return html+"</table>";
+}
+
+// The local catalog can select a registered view, never an arbitrary tool or URL.
+inline QString reaCatalogRows(const QJsonArray& items) {
+    const auto separator = QStringLiteral(" · ");
+    QString html = QStringLiteral("<table width='100%' cellspacing='0' cellpadding='6'><tr bgcolor='#e8efe6'>"
+                                  "<td>分组</td><td>选择视图</td><td>说明</td></tr>");
+    for (qsizetype i=0; i<items.size(); ++i) {
+        const auto row = items.at(i).toString();
+        const auto id = row.section(separator,0,0);
+        html += i%2 ? "<tr bgcolor='#f5f8f4'>" : "<tr>";
+        if (ReaViews::label(id).isEmpty() || ReaViews::officialEntry(id) || row.count(separator)<3) {
+            html += "<td colspan='3'>"+row.toHtmlEscaped()+"</td></tr>";
+            continue;
+        }
+        auto name = row.section(separator,2,2).toHtmlEscaped();
+        if (id!="catalog") name = "<a style='color:#196449' href='rea-view:"+id+"'>"+name+"</a>";
+        html += "<td style='color:#58705e'>"+row.section(separator,1,1).toHtmlEscaped()+
+                "</td><td>"+name+"</td><td>"+row.section(separator,3).toHtmlEscaped()+"</td></tr>";
+    }
+    return html+"</table>";
+}
+
+// Trust only the exact inventory record format. Link destinations and captions
+// come from the local registration, never from arbitrary receipt text.
+inline QString reaInventoryRows(const QJsonArray& items) {
+    static const QRegularExpression record(QStringLiteral(R"(\A([a-z0-9_-]+) · ([a-z0-9_]+)\z)"));
+    QString html = QStringLiteral("<table width='100%' cellspacing='0' cellpadding='6'><tr bgcolor='#e8efe6'>"
+                                  "<td>官方工具</td><td>用途</td><td>状态</td></tr>");
+    for (qsizetype i=0; i<items.size(); ++i) {
+        const auto text = items.at(i).toString();
+        const auto match = record.match(text);
+        html += i%2 ? "<tr bgcolor='#f5f8f4'>" : "<tr>";
+        if (!match.hasMatch()) {
+            html += "<td colspan='3'>"+text.toHtmlEscaped()+"</td></tr>";
+            continue;
+        }
+        const auto id = match.captured(2);
+        const auto* tool = ReaViews::officialEntry(id);
+        const auto code = "<span style='font-family:Consolas,monospace;color:#58705e'>"+id.toHtmlEscaped()+"</span>";
+        if (tool) {
+            html += "<td><a style='color:#196449;font-weight:600' href='rea-official:"+tool->id+"'>"+
+                    tool->label.toHtmlEscaped()+"</a> · "+tool->group.toHtmlEscaped()+"<br>"+code+"</td><td>"+
+                    tool->description.toHtmlEscaped()+QStringLiteral("</td><td style='color:#196449'>已接入</td>");
+        } else {
+            html += "<td>"+code+"</td><td style='color:#58705e'>"+QStringLiteral("官方分组 · ")+
+                    match.captured(1).toHtmlEscaped()+QStringLiteral("</td><td style='color:#58705e'>仅索引</td>");
+        }
+        html += "</tr>";
+    }
+    return html+"</table>";
+}
+
 inline QString reaResult(const QJsonObject& target, const QString& body, bool failed,
-                         bool compact = false, bool clipped = false) {
+                         bool compact = false, bool clipped = false, bool interactive = false) {
     auto data = QJsonDocument::fromJson(body.toUtf8()).object();
     if (data.isEmpty() && clipped) data = completePrefix(body);
     QJsonObject fields = target;
-    for (const auto key : {"path", "view"})
+    for (const auto key : {"path", "view", "other"})
         if (data.value(key).isString()) fields.insert(key, data.value(key));
     const auto title = ProjectToolPresentation::action("rea_inspect", fields);
     QString html = "<p style='margin:0 0 6px'><b>" + title.toHtmlEscaped() + "</b></p>";
     if (failed || data.value("ok") == false) {
-        const auto cause = sessionErrorText(data.value("message").toString(body));
+        const auto cause = sessionErrorText(data.value("message").toString(
+            data.isEmpty() && !body.trimmed().startsWith('{') ? body : QString{}));
         return html + "<p>" + QStringLiteral("分析失败 · ") +
             (cause.isEmpty() ? QStringLiteral("未收到错误说明。") : cause.toHtmlEscaped()) + "</p>";
     }
@@ -63,18 +150,44 @@ inline QString reaResult(const QJsonObject& target, const QString& body, bool fa
     const auto summary = data.value("summary").toString();
     if (!data.value("items").isArray() || (!clipped && (!data.value("ok").toBool() || summary.isEmpty())))
         return html + QStringLiteral("分析回执不完整，无法显示结果。");
-    if (!summary.isEmpty()) html += "<p style='margin:5px 0'>" + summary.toHtmlEscaped() + "</p>";
-    if (data.value("truncated").toBool())
-        html += QStringLiteral("<p style='color:#58705e'>已达到结果上限，仅显示部分条目。可在本地分析中使用“筛选条目”缩小范围。</p>");
+    if (!summary.isEmpty()) {
+        html += "<p style='margin:5px 0'>" + summary.toHtmlEscaped();
+        if (data.value("cache_hit").toBool()) html += QStringLiteral(" <span style='color:#196449'>· 本地缓存</span>");
+        html += "</p>";
+    }
+    const bool il = fields["view"]=="il";
+    const bool instructions = il && (data.contains("method") || target.contains("method"));
+    const auto offset = qMax(0,data.value("offset").toInt());
+    if (data.value("next_offset").toInt(-1)>offset) {
+        if (!interactive)
+            html += QStringLiteral("<p style='color:#58705e'>还有更多结果，下一页从 offset=%1 继续。</p>")
+                        .arg(data.value("next_offset").toInt());
+    } else if (data.value("truncated").toBool())
+        html += QStringLiteral("<p style='color:#58705e'>部分内容已截断。</p>");
     const auto count = compact ? qMin(qsizetype(4), items.size()) : items.size();
-    for (qsizetype i = 0; i < count; ++i) {
+    if (il && !compact) html += ilRows(items,count,instructions,interactive);
+    else if (interactive && !compact && fields["view"]=="catalog" && count) html += reaCatalogRows(items);
+    else if (interactive && !compact && fields["view"]=="inventory" && count) html += reaInventoryRows(items);
+    else for (qsizetype i = 0; i < count; ++i) {
         if (!items.at(i).isString()) continue;
+        auto value = items.at(i).toString().toHtmlEscaped();
+        if (ReaViews::needsOther(fields["view"].toString())) {
+            if (value.startsWith("+ ")) value = "<span style='color:#196449'>"+value+"</span>";
+            if (value.startsWith("- ")) value = "<span style='color:#9b402b'>"+value+"</span>";
+        }
         html += "<p style='margin:4px 0;font-family:Consolas,monospace;white-space:pre-wrap'>"
-                "<span style='color:#58705e'>" + QString::number(i+1) + "　</span>" +
-                items.at(i).toString().toHtmlEscaped() + "</p>";
+                "<span style='color:#58705e'>" + QString::number(offset+i+1) + "　</span>" +
+                value + "</p>";
     }
     QStringList notes;
-    if (items.isEmpty() && !clipped) notes << QStringLiteral("没有匹配的条目");
+    if (items.isEmpty() && !clipped) {
+        if (interactive && fields["view"]=="inventory") {
+            notes << (target["query"].toString().startsWith("available:",Qt::CaseInsensitive)
+                ? QStringLiteral("未找到匹配的可调用工具。请清除关键词，或取消勾选“只看可调用”以包含仅索引条目。")
+                : QStringLiteral("未找到匹配的官方工具。请清除关键词，或改用工具名称、用途、分组或 ID 搜索。"));
+        } else notes << (il && !instructions ? QStringLiteral("未找到匹配的方法，请修改筛选条件。")
+                                              : QStringLiteral("没有匹配的条目"));
+    }
     if (count < items.size()) notes << QStringLiteral("另有 %1 条，可在执行过程中展开").arg(items.size()-count);
     if (clipped) notes << QStringLiteral("历史记录已截断");
     if (!notes.isEmpty()) html += "<p style='color:#58705e'>" + notes.join(QStringLiteral(" · ")).toHtmlEscaped() + "</p>";
@@ -89,8 +202,9 @@ inline QString commandExportFailure(const QString& code, int exitCode) {
         {"ALREADY_EXISTS", QStringLiteral("输出文件已存在，请更换文件名后重试。")},
         {"OUT_OF_SCOPE", QStringLiteral("本轮未授权在该位置导出，请确认输出目录和文件名。")},
         {"INVALID_PATH", QStringLiteral("输出文件名无效，请使用本轮指定的文件名，不要包含目录。")},
-        {"INVALID_ARGUMENT", QStringLiteral("导出参数无效，请检查文件名和命令。")},
+        {"INVALID_ARGUMENT", QStringLiteral("导出参数无效，请检查文件名、命令和输入文件列表。")},
         {"INVALID_WORKSPACE", QStringLiteral("无法准备导出工作区，请检查项目、输出目录和临时目录的访问权限。")},
+        {"WORKSPACE_TOO_LARGE", QStringLiteral("导出工作区过大，请只选择导出所需的文件。无需项目文件时可使用空的输入列表。")},
         {"ISOLATION_UNAVAILABLE", QStringLiteral("命令隔离环境不可用，无法完成导出。")},
         {"INVALID_OUTPUT", QStringLiteral("命令输出不完整或校验失败，未保存文件。")},
         {"EMPTY_OUTPUT", QStringLiteral("命令的标准输出为空，未生成文件。")},
@@ -157,7 +271,9 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
                                             : result.outcome == "error" && !commandOutput;
     if (exportCommand || outputTarget.startsWith(ProjectToolPresentation::outputPrefix)) {
         // Only the successful receipt knows where this turn actually wrote the file.
-        heading = ProjectToolPresentation::action(start.text, QJsonObject{{"path", outputTarget}});
+        auto target = start.toolTarget;
+        target["path"] = outputTarget;
+        heading = ProjectToolPresentation::action(start.text, target);
         const auto path = obj.value("output_path").toString();
         const bool failed = result.outcome == "error" || obj.value("ok") == false;
         const int exitCode = obj.value("exit_code").toInt();
@@ -166,6 +282,8 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
         } else if (failed) {
             const auto reason = sessionErrorText(obj.value("message").toString());
             rows << (reason.isEmpty() ? QStringLiteral("输出文件失败。") : reason);
+        } else if (create && obj.value("staged").toBool()) {
+            rows << QStringLiteral("本段已暂存，尚未生成文件。最后一段提交后统一保存。");
         } else if (obj.value("ok").toBool(result.outcome == "ok") && !path.isEmpty()) {
             rows << path;
         } else if (!clipped) {

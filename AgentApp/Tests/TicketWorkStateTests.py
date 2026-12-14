@@ -83,10 +83,13 @@ def host_lookup(endpoint, payload, thread, stream, terminal=False):
 
 
 def inspection_tool():
+    from ReaInspection import inspection_views
     return {"type":"function","name":"rea_inspect","parameters":{
-        "type":"object","required":["path"],"additionalProperties":False,"properties":{
-            "path":{"type":"string"},
-            "view":{"type":"string","enum":["overview","strings","imports","exports"],"default":"overview"},
+        "type":"object","required":[],"additionalProperties":False,"properties":{
+            "path":{"type":"string"},"other":{"type":"string"},
+            "view":{"type":"string","enum":sorted(inspection_views()),"default":"overview"},
+            "method":{"type":"string","pattern":"^0x06[0-9a-fA-F]{6}$"},
+            "offset":{"type":"integer","minimum":0,"maximum":33554432},
             "query":{"type":"string","maxLength":128},
             "limit":{"type":"integer","minimum":1,"default":20,
                      "description":"Requested page size. Defaults to 20. The host returns at most 64 per call."},
@@ -174,6 +177,17 @@ def exercise_session_work(script, root, backend):
         assert set(menu) == {"ticket_read_file"}
         assert backend.forwarded[-1]["input"][-1]["tools"] == []
         answer = backend.output
+        # Direct workflow keeps the ticket tool. Repair only the provider's
+        # flattened spelling, never route it through ordinary project reads.
+        read = dict(type="function_call", call_id="read-flattened", status="completed",
+                    name=group["name"]+"::ticket_read_file", arguments='{"path":"src/file.txt"}')
+        backend.output = [read]
+        count = len(backend.forwarded)
+        status, response = request(ep,payload,thread)
+        assert status == 200 and response["output"] == [
+            dict(read,namespace=group["name"],name="ticket_read_file")], response
+        assert len(backend.forwarded) == count + 1
+        backend.output = answer
         # The direct read-only session may inspect local artifacts. Cached declarations
         # must not bring back shell, write, or arbitrary REA commands.
         inspection = dict(inspection_tool(),defer_loading=True)
@@ -189,6 +203,28 @@ def exercise_session_work(script, root, backend):
         status, response = request(ep,rea_request,thread)
         assert status == 200 and response["output"] == backend.output, response
         valid, = backend.output
+        for args in ({"view":"catalog"},{"view":"inventory","query":"managed"},
+                     {"view":"inspect_analysis_settings"},{"view":"inspect_desktop_application","path":"release"},
+                     {"view":"types","path":"demo.dll","offset":1},
+                     {"view":"inspect_managed_artifact","path":"demo.dll"},
+                     {"view":"compare_artifacts","path":"old.dll","other":"new.dll"},
+                     {"view":"compare_managed_members","path":"old.dll","other":"new.dll"},
+                     {"view":"compare","path":"old.dll","other":"new.dll"}):
+            call = dict(valid, arguments=json.dumps(args))
+            inspection_stream(ep,backend,rea_request,thread,call)
+            backend.output = [call]
+            before = len(backend.forwarded)
+            status, response = request(ep,rea_request,thread)
+            assert status == 200 and response["output"] == [call] and len(backend.forwarded) == before+1
+        for page in ({"query":"Demo.Calculator::Answer"}, {"method":"0x06000001","offset":2},
+                     {"method":"bad-token"}, {"offset":-1}):
+            call = dict(valid,arguments=json.dumps({"path":"Calculator.dll","view":"il",**page}))
+            inspection_stream(ep,backend,rea_request,thread,call)
+            backend.output = [call]
+            before = len(backend.forwarded)
+            status, response = request(ep,rea_request,thread)
+            assert status == 200 and response["output"] == [call], response
+            assert len(backend.forwarded) == before+1
         for limit in (100, 64, 0, -1, 1.5, "20", True, None):
             call = dict(valid,arguments=json.dumps({"path":"fixture.bin","view":"strings","limit":limit}))
             inspection_stream(ep,backend,rea_request,thread,call)
@@ -200,6 +236,9 @@ def exercise_session_work(script, root, backend):
         for invalid in (dict(valid,name="rea_run"), dict(valid,arguments='{"path":"../other/file"}'),
                         dict(valid,arguments='{"path":"file","root":"other"}'),
                         dict(valid,arguments='{"path":"file","view":"unknown"}'),
+                        dict(valid,arguments='{"path":"file","view":"inspect_wasm_artifact"}'),
+                        dict(valid,arguments='{"path":"file","view":"compare_artifacts","other":"../outside"}'),
+                        dict(valid,arguments='{"path":"file","view":"compare_managed_members"}'),
                         dict(valid,arguments='{"path":"../escape","limit":100}')):
             backend.output = [invalid]
             assert request(ep,rea_request,thread)[0] == 502
@@ -487,6 +526,10 @@ def exercise(script, root, backend):
             directory(i, ledger if i < 17 else rules, i)
         state,_ = sent(ep)
         assert "lookup_control" not in state["activity"]
+        # Discovering the REA menu is not reading the project's root directory.
+        for i,view in enumerate(("inventory", "catalog", "catalog", "catalog", "catalog")):
+            receipt(f"menu-{i}", "rea_inspect", 22, {"ok":True, "view":view, "items":["index"]}, args={"view":view})
+        assert sent(ep)[0]["activity"] == state["activity"]
         assert (state["ticket"]["kind"],state["ticket"]["phase"]) == ("execute","running")
         ordinary = backend.forwarded[-1]
         names = {f["name"] for f in ordinary["tools"][0]["tools"]}
@@ -512,6 +555,12 @@ def exercise(script, root, backend):
         assert set(menu).isdisjoint(writes+["ticket_build","ticket_workflow"]) and "ticket_read_file" in menu
         assert "rea_inspect" in menu
         assert menu["ticket_checkpoint"]["parameters"]["properties"]["next"]["enum"] == ["inspect","report"]
+        assert "il" in menu["rea_inspect"]["parameters"]["properties"]["view"]["enum"]
+        respond("rea_inspect", {"path":"src/Calculator.dll","view":"il","method":"0x06000003","offset":64})
+        before = len(backend.forwarded)
+        sent(ep,backend.output)
+        assert len(backend.forwarded) == before+1
+        inspection_stream(ep,backend,req,thread,backend.output[0])
         # Ticket validation normally retries a bad selection. A page size must
         # never cause a second paid generation before the tool can respond.
         for limit in (100, "20"):
@@ -567,7 +616,13 @@ def exercise(script, root, backend):
             return state["activity"]["lookup_control"]
         for i,path,offset in [(26,ledger,12),(28,rules,20)]:
             assert checkpoint(i,"inspect")["allow_inspection"]
-            assert sent(ep)[0]["activity"]["lookup_control"]["decision"]["next"] == "inspect"
+            for status in ("failed", "running", "cancelled", "completed"):
+                receipt(f"view-{i}-{status}", "rea_inspect", i, {"ok":status=="completed"},
+                        status=status, args={"view":"inventory"})
+            after_menu = sent(ep)[0]
+            assert after_menu["activity"]["lookup_control"]["decision"]["next"] == "inspect"
+            assert not any(p["call_id"].startswith("view-") for p in after_menu["pending"])
+            assert not (after_menu.get("last_failure") or {}).get("call_id", "").startswith("view-")
             assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"ticket_read_file","ticket_read_draft","ticket_list_directory","ticket_checkpoint","rea_inspect"}
             directory(i+1,path,offset)
         def rejected_checkpoint(*diagnostics):

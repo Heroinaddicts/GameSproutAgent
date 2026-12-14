@@ -21,7 +21,19 @@ QString estimateLabel(const QString& source) {
     return QStringLiteral("估算");
 }
 
+// The host binds an explicit continuation to the same task. The thread and
+// model route alone are not sufficient to identify a task within a session.
+QJsonValue bindingTask(const QJsonObject& row) {
+    const auto context = row.value("pinnedContext").toObject();
+    const auto work = context.value("session_work").toObject().value("id").toString();
+    if (!work.isEmpty()) return work;
+    const auto task = context.value("task_id").toString();
+    if (!task.isEmpty()) return task;
+    return QJsonValue(QJsonValue::Undefined);
+}
+
 void copyRoute(QJsonObject& row, const QJsonObject& parent) {
+    if (row.value("modelRoute") != parent.value("modelRoute")) row.remove("taskUsage");
     for (const auto* key : {"modelProfileId","modelRoute","modelRouteError"}) {
         if (parent.contains(key)) row.insert(key,parent.value(key));
         else row.remove(key);
@@ -69,7 +81,8 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     const auto previous = agents_;
     InvalidatePersistedRoutes();
     if ((dirty || agents_ != previous) && !Save(error)) return false;
-    for (const QString& name : {QStringLiteral("budget_guard.py"),QStringLiteral("strata_count.py"),QStringLiteral("ticket_context.py")}) {
+    for (const QString& name : {QStringLiteral("budget_guard.py"),QStringLiteral("strata_count.py"),QStringLiteral("ticket_context.py"),
+                                QStringLiteral("context_projection.py"),QStringLiteral("task_usage.py")}) {
         QFile resource(":/gamesprout/budget/" + name);
         if (!resource.open(QIODevice::ReadOnly)) return false;
         const auto bytes = resource.readAll();
@@ -160,6 +173,13 @@ void ContextBudgetModule::ConfigureRelay() {
     env.insert("AGENTAPP_RELAY_CONTEXT_WINDOW", QString::number(defaultRoute_.window));
     env.insert("AGENTAPP_RELAY_MAX_OUTPUT_TOKENS", QString::number(model.maxOutputTokens));
     env.insert("AGENTAPP_RELAY_OUTPUT_BUDGET_TOKENS", QString::number(model.outputBudgetTokens));
+    const auto limit = [&env](const QString& name, int value, int unset) {
+        if (value == unset) env.remove(name);
+        else env.insert(name, QString::number(value));
+    };
+    limit("AGENTAPP_RELAY_TASK_BUDGET_FEN", model.taskBudgetFen, 0);
+    limit("AGENTAPP_RELAY_DAILY_BUDGET_FEN", model.dailyBudgetFen, 0);
+    limit("AGENTAPP_RELAY_RETRY_LIMIT", model.retryLimit, -1);
     if (!env.contains("AGENTAPP_STRATA_PROFILE")) {
         QDir path(QCoreApplication::applicationDirPath());
         do {
@@ -179,9 +199,13 @@ ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const AgentModelProfil
     route.deepseek = url.scheme() == "https" && url.host() == "api.deepseek.com" && url.port(443) == 443 &&
                      (url.path().isEmpty() || url.path() == "/" || url.path() == "/v1" || url.path() == "/v1/");
     route.window = profile.EffectiveContextWindow();
+    route.priced = profile.HasDeepSeekPricing();
     route.config = {{"base_url",profile.baseUrl},{"model",profile.model},{"api_key",profile.apiKey},
                     {"context_window",route.window},{"max_output_tokens",profile.maxOutputTokens},
                     {"output_budget_tokens",profile.outputBudgetTokens}};
+    if (profile.taskBudgetFen) route.config.insert("task_budget_fen", profile.taskBudgetFen);
+    if (profile.dailyBudgetFen) route.config.insert("daily_budget_fen", profile.dailyBudgetFen);
+    if (profile.retryLimit >= 0) route.config.insert("retry_limit", profile.retryLimit);
     route.capacity = InitialCapacity(route);
     return route;
 }
@@ -340,6 +364,8 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
     const auto priorRoutes = routes_;
     auto row = agents_.value(id).toObject();
     const auto oldToken = row.value("modelRoute");
+    const auto previousTask = bindingTask(row);
+    const bool threadChanged = row.value("thread") != thread;
     const bool closeReview = row.value("thread") == thread && reviewerModel.isEmpty() && projectId.isEmpty() &&
                              pinnedContext.isEmpty() && modelProfileId.isEmpty();
     QString routeError;
@@ -371,7 +397,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
     if (routeError.isEmpty() && !row.contains("modelProfileId") && modelProfileId.isEmpty()) routeError = startupError_;
     row.insert("role", roleName(role));
     if (routeError.isEmpty()) ApplyDefaultTarget(row,role);
-    if (row["thread"] != thread) row.remove("pinnedContext");
+    if (threadChanged) row.remove("pinnedContext");
     row.insert("thread", thread);
     if (!projectId.isEmpty()) row.insert("project", projectId);
     if (!pinnedContext.isEmpty()) {
@@ -380,22 +406,30 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         facts["agent_role"] = roleName(role);
         row["pinnedContext"] = facts;
     }
+    const bool taskChanged = threadChanged || previousTask != bindingTask(row);
+    const bool usageChanged = taskChanged || oldToken != row.value("modelRoute");
+    if (usageChanged) row.remove("taskUsage");
     const auto reviewer = GuardianContextId(id);
     if (reviewerModel.isEmpty() || !routeError.isEmpty()) {
         row.remove("reviewerModel");
         row.remove("reviewBinding");
         if (agents_.contains(reviewer)) {
             auto reviewerRow = agents_.value(reviewer).toObject();
+            if (taskChanged) {
+                reviewerRow.remove("taskUsage");
+                reviewerRow.remove("pinnedContext");
+            }
             copyRoute(reviewerRow,row);
             if (routeError.isEmpty()) ApplyDefaultTarget(reviewerRow,AgentContextRole::Guardian);
             agents_.insert(reviewer,reviewerRow);
         }
     }
     else {
-        if (row.value("reviewerModel") != reviewerModel || !row.contains("reviewBinding") || oldToken != row.value("modelRoute"))
+        if (row.value("reviewerModel") != reviewerModel || !row.contains("reviewBinding") || usageChanged)
             row.insert("reviewBinding", QUuid::createUuid().toString(QUuid::WithoutBraces));
         row.insert("reviewerModel", reviewerModel);
         auto reviewerRow = agents_.value(reviewer).toObject();
+        if (taskChanged || bindingTask(reviewerRow) != bindingTask(row)) reviewerRow.remove("taskUsage");
         reviewerRow["role"] = roleName(AgentContextRole::Guardian);
         reviewerRow["parentAgent"] = id;
         reviewerRow["project"] = row["project"];
@@ -427,7 +461,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
             process_.kill();
             return false;
         }
-        if (oldToken != row.value("modelRoute")) {
+        if (usageChanged) {
             Notify(id);
             if (agents_.contains(reviewer)) Notify(reviewer);
         }
@@ -459,6 +493,18 @@ ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentCont
         s.previousReportedOutput = previous.value("output").toInt(-1);
     }
     auto route = BoundRoute(row);
+    if (selectedProfile && usage.value("modelRoute") != row.value("modelRoute")) s = {};
+    const auto totals = row.value("taskUsage").toObject();
+    s.taskUsage.requests = totals.value("requests").toInteger(-1);
+    s.taskUsage.input = totals.value("input").toInteger(-1);
+    s.taskUsage.cached = totals.value("cached").toInteger(-1);
+    s.taskUsage.output = totals.value("output").toInteger(-1);
+    s.taskUsage.retries = totals.value("retries").toInteger(-1);
+    s.taskUsage.unknownRequests = totals.value("unknown_requests").toInteger(0);
+    if (route.priced) {
+        s.taskUsage.costNanoCny = totals.value("cost_nano_cny").toInteger(-1);
+        s.taskUsage.dailyCostNanoCny = totals.value("daily_cost_nano_cny").toInteger(-1);
+    }
     if (selectedProfile) {
         AgentModelProfile profile;
         QString error;
@@ -473,7 +519,6 @@ ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentCont
             route = selected;
             s = {};
         }
-        if (row["usage"].toObject()["modelRoute"] != row["modelRoute"]) s = {};
     }
     const QString storedRole = row.value("role").toString(roleName(role));
     const bool sessionLead = storedRole == "project_lead" || storedRole == "component_lead";
@@ -557,6 +602,26 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
     const auto token = row.value("modelRoute").toString();
     if (row.contains("modelRouteError") || ((row.contains("modelProfileId") || row.contains("modelRoute")) && !routes_.contains(token))) return;
     if (event.value("modelRoute").toString() != token) return;
+    if (kind == "task_usage") {
+        if (event.value("bindingTask") != bindingTask(row)) return;
+        // This is an absolute snapshot. It may also follow a failed admission
+        // without a matching "checked" event. Never count it as a new request.
+        const auto source = event.value("task_usage").toObject();
+        QJsonObject totals;
+        for (const auto* key : {"requests", "input", "cached", "output", "retries", "unknown_requests",
+                                "cost_nano_cny", "daily_cost_nano_cny"}) {
+            const qint64 value = source.value(key).toInteger(-1);
+            if (value >= 0) totals.insert(key, value);
+        }
+        if (!totals.contains("requests") || totals.value("cached").toInteger(-1) > totals.value("input").toInteger(-1)
+            || row.value("taskUsage") == totals) return;
+        row.insert("taskUsage", totals);
+        agents_.insert(id, row);
+        QString error;
+        if (!Save(error)) qWarning().noquote() << error;
+        Notify(id);
+        return;
+    }
     const auto mode = event.value("countMode").toString();
     const bool measured = mode == "estimate" || mode == "exact";
     QString estimateSource = event.value("estimateSource").toString();

@@ -16,15 +16,19 @@ struct AgentModelProfile {
     bool legacyKeyPending = false;
     int maxOutputTokens = 0; // Model capacity per response, 0 for automatic.
     int outputBudgetTokens = 0; // User limit per response in tokens, 0 for automatic.
-    int EffectiveContextWindow() const {
-        if (contextWindow != 0) return contextWindow;
+    int taskBudgetFen = 0; // CNY cents. Zero means no monetary limit.
+    int dailyBudgetFen = 0;
+    int retryLimit = -1; // -1 follows the relay policy, 0 disables retries.
+    bool HasDeepSeekPricing() const {
         const QUrl url(baseUrl);
         const auto path = url.adjusted(QUrl::StripTrailingSlash).path();
-        if (url.scheme() == "https" && url.host() == "api.deepseek.com" && url.port(443) == 443 &&
-            (path.isEmpty() || path == "/" || path == "/v1") &&
-            (model == "deepseek-v4-pro" || model == "deepseek-flash"))
-            return 1048576;
-        return 0;
+        return url.scheme() == "https" && url.host() == "api.deepseek.com" && url.port(443) == 443 &&
+               (path.isEmpty() || path == "/" || path == "/v1") &&
+               (model == "deepseek-v4-pro" || model == "deepseek-flash" || model == "deepseek-v4-flash");
+    }
+    int EffectiveContextWindow() const {
+        if (contextWindow != 0) return contextWindow;
+        return HasDeepSeekPricing() ? 1048576 : 0;
     }
     bool HasValidApiKey() const {
         for (const QChar ch : apiKey)

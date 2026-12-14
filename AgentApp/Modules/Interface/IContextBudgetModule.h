@@ -10,6 +10,19 @@ inline AgentContextRole ChildContextRole(const QString& kind) {
 }
 inline QString GuardianContextId(const QString& agentId) { return "guardian/" + agentId; }
 
+// Absolute task totals from the relay. Separate from the latest context measurement
+// and the number of preflight decisions. Missing values must not be reported as zero.
+struct AgentTaskUsage {
+    qint64 requests = -1;
+    qint64 input = -1;
+    qint64 cached = -1;
+    qint64 output = -1;
+    qint64 costNanoCny = -1;
+    qint64 dailyCostNanoCny = -1;
+    qint64 retries = -1;
+    qint64 unknownRequests = 0;
+};
+
 struct ContextBudgetSnapshot {
     int targetTokens = 131072;
     int effectiveTokens = 131072;
@@ -24,6 +37,7 @@ struct ContextBudgetSnapshot {
     bool lastRejected = false;
     bool usesFallbackCapacity = false;
     QString lastDecision;
+    AgentTaskUsage taskUsage;
 };
 
 class IContextBudgetModule : public AgentApp::IAgentModule {

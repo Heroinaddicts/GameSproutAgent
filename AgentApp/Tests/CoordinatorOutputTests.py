@@ -102,7 +102,8 @@ def verify(relay, backend):
         client = http.client.HTTPConnection("127.0.0.1", relay.server_port, timeout=5)
         try:
             client.request("POST", "/private/v1/responses", encode({"model": "local", "input": "Deliver the task",
-                           "tools": [*tools,{"type":"function","name":ns+"__run_project_command"}],
+                           "tools": [*tools,{"type":"function","name":ns+"__run_project_command"},
+                                     {"type":"function","name":ns+"__read_file"}],
                            "stream": stream}), {"Content-Type": "application/json", "thread-id": "thread"})
             response = client.getresponse()
             received = response.read()
@@ -125,6 +126,7 @@ def verify(relay, backend):
         {"type": "custom_tool_call", "name": "apply_patch", "input": ""},
         {"type": "function_call_output", "name": "gamesprout_collaboration_event", "output": "{}"},
         {"type": "function_call", "namespace": ns, "name": "unregistered_function"},
+        {"type":"function_call","name":ns+"::ticket_read_file","call_id":"stale","arguments":'{"path":"x"}'},
         {"type": "function_call", "name": dispatch},  # registered only within the project namespace
         {"type": "function_call", "namespace": "unrelated", "name": dispatch},
     ]
@@ -148,6 +150,29 @@ def main():
     spec = importlib.util.spec_from_file_location("budget_guard", sys.argv[1])
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
+    from ticket_context import digest, receipt_header, lookup_control
+    from ReaInspection import PAIRED_VIEWS, inspection_views
+    with tempfile.TemporaryDirectory() as scratch:
+        repeated = []
+        for i in range(4):
+            identity = ["thread","turn",str(i)]
+            path = Path(scratch, digest("\0".join(identity).encode()) + ".json")
+            args = {"path":"src/Calculator.dll","view":"types"}
+            result = dict(args, ok=True, items=["Calculator"], cache_hit=i>0)
+            path.write_bytes(encode(dict(thread="thread", turn="turn", id=str(i), status="completed",
+                name="rea_inspect", args=args, output=json.dumps(result))))
+            repeated.append(receipt_header(path, i))
+        assert len({r["observation"] for r in repeated}) == 1
+        assert lookup_control(repeated, (), "turn")["stage"] == "checkpoint"
+    views = inspection_views()
+    assert set(guard.INSPECTION_VIEWS) == views, views.symmetric_difference(guard.INSPECTION_VIEWS)
+    for view in views:
+        args = {"view":view}
+        if view not in ("catalog", "inventory", "inspect_analysis_settings"):
+            args["path"] = "src/old.bin"
+        if view in PAIRED_VIEWS:
+            args["other"] = "src/new.bin"
+        guard.check_inspection_arguments(args)
     with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as backend, \
             ThreadingHTTPServer(("127.0.0.1", 0), guard.Handler) as relay:
         lead = {**agent_facts("lead", "project"), "agent_role": "project_lead", "session_id": "lead",
@@ -235,7 +260,11 @@ def verify_exports(relay, backend):
     def call(name, **args):
         return {"type":"function_call","name":name,"namespace":ns,"call_id":"export-marker",
                 "status":"completed","arguments":json.dumps(args)}
-    def send(items, stream=False, *, prefix=b"", fail=False, definitions=tools, **extra):
+    def read_events(item):
+        return [{"type":"response.output_item.added","item":dict(item,status="in_progress",arguments="")},
+                {"type":"response.function_call_arguments.delta","item_id":item["id"],"delta":item["arguments"]},
+                {"type":"response.function_call_arguments.done","item_id":item["id"],"arguments":item["arguments"]}]
+    def send(items, stream=False, *, prefix=b"", fail=False, definitions=tools, corrected=None, **extra):
         relay.policy.write_bytes(encode(registry))
         result = {"status":"completed","output":items}
         if stream:
@@ -258,15 +287,70 @@ def verify_exports(relay, backend):
         assert len(backend.attempts)==1
         if fail:
             assert r.status == 400 and b"export-marker" not in received and b"output_item" not in received, received
+        elif corrected is not None:
+            assert r.status == 200, (r.status, received)
+            expected = dict(result,output=[corrected])
+            if stream:
+                lines = [line[5:].strip() for line in received.splitlines() if line.startswith(b"data:")]
+                assert lines.pop() == b"[DONE]", received
+                assert list(map(json.loads,lines)) == [*read_events(corrected),
+                    {"type":"response.output_item.done","item":corrected},
+                    {"type":"response.completed","response":expected}], received
+            else:
+                assert json.loads(received) == expected, received
         else:
             assert r.status == 200 and received == body, (r.status, received)
         return backend.received
 
     actor["pinnedContext"] = dict(normal, output_only=True, output_writable=True, native_commands=True, project_commands=True,
                                   output_directory="D:/exports",output_filename="清单.txt",sandbox="read-only")
+    # A resumed sole owner's conversation can contain a previous ticket's read spelling.
+    # The only valid target is this turn's single registered read_file in the same root.
+    owner = dict(actor["pinnedContext"],agent_role="project_lead",relative_directories=["."],workspace_roots=["/project"])
+    member = {"id":owner["agent_id"],"role":"project_main","relative_directories":["."]}
+    original = dict(call("ticket_read_file",path="src/demo.txt",start_line=2,line_count=10),id="fc-read")
+    flat = dict(original,name=ns+"::ticket_read_file")
+    del flat["namespace"]
+    corrected = dict(original,name="read_file")
+    with patch.dict(registry["projectSessions"],project=[member]), patch.dict(actor,pinnedContext=owner):
+        for output_only in (False,True):
+            owner.update(output_only=output_only,sandbox="read-only" if output_only else "workspace-write")
+            write_path = "@output/清单.txt" if output_only else "src/demo.txt"
+            for stream in (False,True):
+                for stale in (flat,original):
+                    prefix = b"".join(map(event,read_events(stale)))
+                    sent = send([stale],stream,prefix=prefix,corrected=corrected)
+                    assert [(g["name"],t["name"]) for g in sent["tools"] for t in g["tools"]
+                            if t["name"].endswith("read_file")] == [(ns,"read_file")]
+                for name, args in (("list_directory",{"path":".","offset":0}),
+                                   ("search_text",{"query":ns+"::ticket_read_file","limit":5})):
+                    stale = dict(call("ticket_"+name,**args),id="fc-query")
+                    send([stale],stream,prefix=b"".join(map(event,read_events(stale))),
+                         corrected=dict(stale,name=name))
+                for denied in (dict(original,namespace="other"),call("ticket_read_file",path="demo",root="."),
+                               call("ticket_read_file",path="../elsewhere"),call("ticket_read_file",path="@output/report"),
+                               call("ticket_create_file",path=write_path,content="x")):
+                    send([denied],stream,fail=True)
+                send([original],stream,fail=True,definitions=[group,fn(ns+"__read_file")])
+                send([original],stream,fail=True,tool_choice="none")
+                send([original],stream,fail=True,tool_choice=dict(fn("list_directory"),namespace=ns))
+                with patch.dict(owner,workspace_roots=["/project","/extra"]):
+                    send([original],stream,fail=True)
+                with patch.dict(owner,relative_directories=["src"]):
+                    send([original],stream,fail=True)
+            # Never hide a change in the original tool identity by correcting both names.
+            prefix = b"".join(map(event,read_events(original)))
+            send([flat],True,prefix=prefix,fail=True)
+            send([corrected],True,prefix=prefix,fail=True)
     cli = call("export_command",path="清单.txt",command="printf sample")
     document = call("create_file",path="@output/清单.txt",content="sample")
+    files = [f"src/file-{i}.txt" for i in range(64)]
     for stream in (True, False):
+        for inputs in ([], ["."], ["src/name with spaces.txt"], files):
+            send([call("export_command",path="清单.txt",command="printf sample",inputs=inputs)],stream)
+        for inputs in ("file", [1], [""], ["../outside"], ["/outside"], ["C:/outside"],
+                       ["src/../other"], ["src/file","src/file"], [".","src/file"], [*files,"extra"]):
+            send([call("export_command",path="清单.txt",command="ignored",inputs=inputs)],stream,fail=True)
         for name in forbidden:
             send([call(name)],stream,fail=True)
         for invalid in ({"type":"custom_tool_call","name":"apply_patch","input":"export-marker"},
@@ -286,8 +370,12 @@ def verify_exports(relay, backend):
             sent = send([valid],stream)
             group_sent, = sent["tools"]
             assert {t["name"] for t in group_sent["tools"]} == readers | publishers
-            fields = {t["name"]:t["parameters"]["properties"] for t in group_sent["tools"] if t["name"] in publishers}
-            assert set(fields["export_command"]) == {"path","command"} and "root" not in fields["create_file"]
+            schemas = {t["name"]:t["parameters"] for t in group_sent["tools"] if t["name"] in publishers}
+            command = schemas["export_command"]
+            assert set(command["required"]) == {"path","command"} and "root" not in schemas["create_file"]["properties"]
+            assert set(command["properties"]) == {"path","command","inputs"}
+            inputs = command["properties"]["inputs"]
+            assert inputs["type"] == "array" and inputs["items"]["type"] == "string" and inputs["maxItems"] == 64
             assert not sent["parallel_tool_calls"] and all(item.get("tools",[]) == [] for item in sent["input"])
             assert "output_filename" in sent["instructions"] and "清单.txt" not in sent["instructions"]
             assert "stdout" in sent["instructions"] and "/workspace" in sent["instructions"]
@@ -322,9 +410,22 @@ def verify_exports(relay, backend):
             assert "export_command" in sent["instructions"] and all(not i.get("tools") for i in sent["input"])
         for valid in (call("create_file",path="src/demo",content="example"),call("edit_file",path="src/demo"),
                       call("collaboration_request",action="create"),call("delegate_tasks"),cli,
-                      call("rea_inspect",path="sample.txt",limit=100),call("rea_inspect",path="sample.txt",limit=False)):
+                      call("rea_inspect",path="sample.txt",limit=100),call("rea_inspect",path="sample.txt",limit=False),
+                      call("rea_inspect",view="catalog"),call("rea_inspect",view="inventory",query="managed"),
+                      call("rea_inspect",path="a.dll",view="compare",other="b.dll"),
+                      call("rea_inspect",path="a.dll",view="inspect_managed_artifact"),
+                      call("rea_inspect",path="a.dll",view="compare_managed_members",other="b.dll"),
+                      call("rea_inspect",path="demo.dll",view="il",query="Calculator"),
+                      call("rea_inspect",path="demo.dll",view="il",method="0x06000002",offset=4,limit=20)):
             send([valid],stream)
+        send([call("rea_inspect",path="demo.dll",view="il",command="ignored")],stream,fail=True)
         send([call("rea_inspect",path="../outside",limit=100)],stream,fail=True)
+        send([call("rea_inspect",path="a.dll",view="compare",other="../outside")],stream,fail=True)
+        send([call("rea_inspect",path="a.dll",view="compare",other="D:/other.dll")],stream,fail=True)
+        send([call("rea_inspect",path="a.dll",view="compare_artifacts",other="../outside")],stream,fail=True)
+        send([call("rea_inspect",path="a.dll",view="compare_managed_members")],stream,fail=True)
+        send([call("rea_inspect",path="a.dll",view="inspect_wasm_artifact")],stream,fail=True)
+        send([call("rea_inspect",path="a.dll",view="catalog")],stream,fail=True)
         send([call("read_file",path="a"),dict(call("read_file",path="b"),call_id="second")],stream)
     # Project chat text must arrive while the upstream is paused. Once the first
     # tool starts, neither that tool nor any later event is safe until completion.
@@ -691,6 +792,10 @@ def verify_governed(relay, backend, guard):
             exercise([reply([read,good],stream,usage),reply([read],stream,usage)],200)
             rows = list(map(json.loads,journal.read_bytes().splitlines()[before:]))
             assert len(rows) == 2 and rows[0]["request_id"] == rows[1]["request_id"]
+            assert [row["retry"] for row in rows] == [False, True]
+            with patch.object(relay, "limits", (0, 0, 0), create=True):
+                rejected = exercise([reply([read,good],stream,usage), reply([read],stream,usage)],400,expected_attempts=1)
+                assert "自动重试次数已达上限" in json.loads(rejected)["error"]["message"]
             assert all((r["input"],r["cached"],r["output"]) == (600,256,27) for r in rows)
     for counter in (SimpleNamespace(deepseek=True), SimpleNamespace(deepseek=False,provider="basalt")):
         with patch.object(relay,"counter",counter,create=True):
@@ -722,6 +827,19 @@ def verify_governed(relay, backend, guard):
                 assert rows["lines"] == [[i["number"],i["text"]] for i in raw["lines"]]
                 assert rows["truncated_lines"] == [42] and rows["version"] == "same-hash" and rows["next_line"] == 51
                 assert json.loads(guard.compact_lookup(packed,"ticket_read_file",240))["observed_range"] == [31,50]
+
+    il = {"ok":True,"view":"il","path":"src/demo.dll","offset":64,"method":"0x06000003","truncated":False,
+          "items":[f"IL_{i:04x}: ldc.i4.1" for i in range(64,84)]}
+    compact = json.loads(guard.compact_lookup(json.dumps(il),"rea_inspect",270))
+    assert compact["method"] == il["method"] and compact["offset"] == 64
+    assert compact["truncated"] and 0 < len(compact["items"]) < len(il["items"])
+    assert compact["next_offset"] == 64 + len(compact["items"])
+    diff = dict(il,view="compare",other="src/new.dll",cache_hit=False)
+    del diff["method"]
+    compact = json.loads(guard.compact_lookup(json.dumps(diff),"rea_inspect",320))
+    assert compact["other"] == diff["other"] and compact["cache_hit"] is False
+    assert compact["truncated"] and 0 < len(compact["items"]) < len(diff["items"])
+    assert compact["next_offset"] == 64 + len(compact["items"])
 
     control.update(stage="act",decision={"next":"inspect"},allow_inspection=True,allow_replan=True)
     pages = [call("ticket_read_file", f"page-{i}", {"path":"src/ledger", "start_line":i, "line_count":1})

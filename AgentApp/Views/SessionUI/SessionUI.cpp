@@ -455,8 +455,11 @@ void SessionUI::RefreshBudget() {
     if (s.requests) text += QStringLiteral(" · ") + AgentPresentation::budgetUsage(s);
     const auto decision = s.lastRejected ? sessionErrorText(s.lastDecision) : s.lastDecision;
     if (s.lastRejected && !decision.isEmpty()) text += QStringLiteral(" · ") + decision;
+    const auto task = AgentPresentation::taskUsage(s.taskUsage);
+    if (!task.isEmpty()) text += (text.isEmpty() ? QString{} : QStringLiteral("\n")) + task;
     ui_.contextUsage->setText(text);
-    ui_.contextUsage->setToolTip(decision.toHtmlEscaped());
+    const auto note = AgentPresentation::taskUsageNote(s.taskUsage);
+    ui_.contextUsage->setToolTip((decision + "\n" + note).trimmed().toHtmlEscaped());
 }
 
 void SessionUI::RefreshDeliveries() {

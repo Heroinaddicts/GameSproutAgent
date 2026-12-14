@@ -103,7 +103,14 @@ output_routing = model_case == "default" and not any(env.get(key) for key in (
     "AGENT_PROTOCOL_CASE", "AGENT_DIRECT_WORKFLOW", "AGENT_NATIVE_WORKFLOW", "AGENT_VERIFY_ISOLATED_EXEC"))
 if output_routing:
     env["AGENT_PROTOCOL_CASE"] = "output-routing"
-if managed_command:
+    # Resume a native thread with two failed turns and no in-memory output binding.
+    prompts = ("我要你出完整的策划案，用html格式，方便我能看懂你逆向出来成果，你可以把我当作一个策划", "刚出错了，你继续")
+    history = [{"id":f"prior-{i}", "status":"failed",
+                "error":{"message":"Incomplete response returned, reason: max_output_tokens"},
+                "items":[{"type":"userMessage", "id":f"prior-user-{i}", "content":[{"type":"text","text":prompt}]}]}
+               for i, prompt in enumerate(prompts)]
+    (root / "thread-b.json").write_text(json.dumps(history), encoding="utf-8")
+if managed_command or env.get("AGENT_REA_OFFICIAL") == "1":
     temporary = root / "command-temp"
     temporary.mkdir()
     env.update(TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary))
@@ -150,13 +157,84 @@ if (not rea_case and (sys.platform == "darwin" or sys.platform.startswith("linux
     env.pop("AGENTAPP_CODEX_EXE")
     env.update(HOME=str(home), PATH=str(root / "empty-path"), AGENTAPP_PYTHON=sys.executable)
 print("Execution protocol fixture:", root, flush=True)
+if output_routing:
+    # A separate native host stages the prefix and is explicitly interrupted.
+    # The second process must recover from private data, never from a model echo.
+    seed_log = root / "seed-host.log"
+    with seed_log.open("wb") as output:
+        seed = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
+                              env={**env,"AGENT_OUTPUT_SEED":"1"},stdout=output,stderr=subprocess.STDOUT,timeout=40)
+    report = seed_log.read_text(encoding="utf-8",errors="replace")
+    assert not seed.returncode and "Verified interrupted document checkpoint" in report, report[-4000:]
+    checkpoint, = (profile / "output-drafts").glob("*.json")
+    assert json.loads(checkpoint.read_bytes())["text"] == "<p>恢复"
+    assert not (root / "p/Output/restored.html").exists()
+    trace = (root / "instruction-trace.jsonl").rename(root / "seed-trace.jsonl")
+    seed_turn, = [r for line in trace.read_text(encoding="utf-8").splitlines()
+                  if (r := json.loads(line))["method"] == "turn/start"]
+    history.append({"id":(root / "seed-staged").read_text(encoding="utf-8"), "status":"interrupted",
+                    "items":[{"type":"userMessage","id":"seed-user","content":[{"type":"text","text":"继续"}]}]})
+    def receipt(label, final, result):
+        return {"type":"mcpToolCall", "id":label, "server":"gamesprout_project", "tool":"create_file",
+                "arguments":{"path":"@output/restored.html","part":2 if final else 1,"final":final},
+                "status":"completed","result":{"content":[{"type":"text","text":json.dumps(result)}]}}
+
+    history[-1]["items"].append(receipt("saved-prefix",False,
+                                      {"ok":True,"staged":True,"path":"@output/restored.html","next_part":2}))
+    # A failed final call followed by a native "completed" must not erase the
+    # interrupted prefix or present the document as complete after a restart.
+    rejected = {"id":"rejected-final","status":"completed","items":[
+        {"type":"userMessage","id":"retry-user","content":[{"type":"text","text":"继续"}]},
+        receipt("rejected", True, {"ok":False,"code":"OUTPUT_PART_ORDER"})]}
+    (root / "thread-b.json").write_text(json.dumps([*history,rejected]),encoding="utf-8")
+    saved_draft = checkpoint.read_bytes()
+    saved_settings = {file:file.read_bytes() for file in (profile / "projects.json",profile / "sessions.json")}
+    destination = root / "p/Output/restored.html"
+    for condition in ("destination", "approval", "roots", "occupied"):
+        if condition == "occupied":
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(b"published elsewhere")
+        else:
+            field = "projects" if condition == "destination" else "sessions"
+            settings = profile / (field + ".json")
+            changed = json.loads(saved_settings[settings])
+            actor = "p" if field == "projects" else "b"
+            row, = [entry for entry in changed[field] if entry["id"] == actor]
+            if condition == "destination":
+                row["outputDirectory"] = (root / "p/Another").as_posix()
+            elif condition == "approval":
+                row["approvalMode"] = "ask"
+            else:
+                row.update(relativeDirectory="Service",relativeDirectories=["Service"])
+            settings.write_text(json.dumps(changed),encoding="utf-8")
+        attempt = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
+                                 env={**env,"AGENT_OUTPUT_REFUSAL":condition},
+                                 stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=30)
+        report = attempt.stdout.decode("utf-8",errors="replace")
+        assert not attempt.returncode and "Verified local draft refusal" in report, (condition, report[-4000:])
+        refused = (root / "instruction-trace.jsonl").rename(root / (condition + "-trace.jsonl"))
+        assert not any(json.loads(line)["method"] == "turn/start"
+                       for line in refused.read_text(encoding="utf-8").splitlines()), condition
+        assert checkpoint.read_bytes() == saved_draft and not (root / "p/Another/restored.html").exists()
+        if condition == "occupied":
+            assert destination.read_bytes() == b"published elsewhere"
+            destination.unlink()
+        else:
+            assert not destination.exists()
+        for settings, original in saved_settings.items():
+            settings.write_bytes(original)
+    (root / "thread-b.json").write_text(json.dumps(history),encoding="utf-8")
 log = root / "host.log"
 with log.open("wb") as output:
     result = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, env=env,
-                            stdout=output, stderr=subprocess.STDOUT, timeout=100)
+                            stdout=output, stderr=subprocess.STDOUT,
+                            timeout=270 if env.get("AGENT_REA_OFFICIAL") == "1" else 100)
 text = log.read_text(encoding="utf-8", errors="replace")
 if result.returncode or "Verified project execution protocol" not in text:
     raise SystemExit(f"Host exit {result.returncode:#x} at {root}\n{text[-4000:]}")
+if env.get("AGENT_REA_OFFICIAL") == "1":
+    buckets = list(temporary.glob("GameSprout-AgentApp-command-scratch*"))
+    assert len(buckets) == 1 and not list(buckets[0].iterdir()), "REA snapshots or leases left behind"
 attempts = [json.loads(line) for line in (network_fixture / "relay-sockets.jsonl").read_text().splitlines()]
 if use_stored_service:
     # A one-launch environment override must preserve the user's selection for the next process.
@@ -202,12 +280,21 @@ if os.getenv("AGENT_DIRECT_WORKFLOW"):
 projects_by_id = {p["id"]: p for p in projects}
 if output_routing:
     routed = [r for r in rows if "output_case" in r]
-    assert [r["output_case"] for r in routed] == ["outputCommand", "outputExplicit", "outputDefault", "outputReset"]
-    for row, filename in zip(routed, ("清单.txt", "报告.md", None, None)):
+    assert [r["output_case"] for r in routed] == [
+        "outputRestored", "outputCommand", "outputExplicit", "outputDefault", "outputUnfinished",
+        "outputUnfinished", "outputHtml", "outputReset"]
+    assert seed_turn["task_id"] == routed[0]["task_id"] and routed[-2]["task_id"] == routed[-3]["task_id"]
+    assert len({r["task_id"] for r in routed}) == len(routed)-1
+    assert not list((profile / "output-drafts").glob("*.json"))
+    for row in routed:
+        filename = {"outputCommand":"清单.txt", "outputExplicit":"报告.md"}.get(row["output_case"])
         facts = row["output_facts"]
         guarded = row["output_case"] != "outputReset"
         assert row["thread"] == "thread-b" and not row["automatic"]
         assert facts.get("output_only", False) is guarded and (facts.get("output_filename") or None) == filename, facts
+        assert facts.get("output_parts", False) is guarded, facts
+        long_document = row["output_case"] in ("outputRestored", "outputUnfinished", "outputHtml")
+        assert facts.get("output_parts_required", False) is long_document, facts
         assert Path(facts["output_directory"]) == Path(row["context"]["output_directory"]), facts
         if guarded:
             assert facts["output_writable"] is True and facts["sandbox"] == "read-only", facts
@@ -219,8 +306,18 @@ if output_routing:
             assert row["approval"] == "on-request"
     receipts = {r["id"]: r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
                 if (r := json.loads(path.read_bytes()))["session"] == "b"}
-    for call, relative, content in (("outputCommand", "Output/清单.txt", "proof.txt\n"),
+    css = "".join(f".card-{i}{{padding:{i%8}px;color:#274032}}\n" for i in range(240))
+    opening = '<!doctype html>\r\n<html lang="zh"><head><style>' + css + '</style></head><body>\n'
+    plan = (opening.ljust(32766) + "🌱" +
+            "".join(f"<p>{i}{'玩法' * 16379}🌱</p>" for i in range(6)) +
+            "\n</body></html>".rjust(32768))
+    assert len(plan.encode("utf-16-le")) == 2 * 64 * 4096
+    assert not any(call.startswith("html-stage-") for call in receipts)
+    assert not any((root / "p").rglob("other.html"))
+    for call, relative, content in (("outputRestored", "Output/restored.html", "<p>恢复策划案</p>"),
+                                    ("outputCommand", "Output/清单.txt", "proof.txt\n"),
                                     ("outputExplicit", "Common/报告.md", "# 报告\n"),
+                                    ("outputHtml", "Output/plan.html", plan),
                                     ("outputDefault", "Output/摘要.md", "# 摘要\n")):
         path = root / "p" / relative
         assert list((root / "p").rglob(path.name)) == [path] and path.read_bytes() == content.encode("utf-8"), path
@@ -235,12 +332,18 @@ if output_routing:
     assert "outputDirectory" not in receipts["ordinary-after-export"]
     print("Verified per-turn export destinations, restricted native policy, direct MCP denials and ordinary write recovery.")
 if rea_dispatch:
-    assigned, = [r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
-                 if (r := json.loads(path.read_bytes()))["id"] == "rea-assigned"]
-    assert (assigned["session"], assigned["ticketNumber"], assigned["ticketRevision"], assigned["status"]) == (
-        "a", 1, 2, "completed"), assigned
-    assert json.loads(assigned["output"])["items"] == ["ExampleExport"]
-    print("Verified assigned REA receipt on worker a, ticket 1 revision 2")
+    assigned = {r["id"]:r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
+                if (r := json.loads(path.read_bytes()))["id"] in ("rea-assigned","rea-assigned-il","rea-assigned-official")}
+    for key, expected in (("rea-assigned",["ExampleExport"]), ("rea-assigned-il",["IL_0000: ldc.i4.s 42","IL_0002: ret"])):
+        receipt = assigned[key]
+        assert (receipt["session"],receipt["ticketNumber"],receipt["ticketRevision"],receipt["status"]) == (
+            "a",1,2,"completed"), receipt
+        assert json.loads(receipt["output"])["items"] == expected
+    official = assigned["rea-assigned-official"]
+    assert (official["session"], official["ticketNumber"], official["ticketRevision"], official["status"]) == (
+        "a", 1, 2, "completed"), official
+    assert json.loads(official["output"])["official_tool"] == "inspect_artifact"
+    print("Verified REA export, official artifact and IL receipts on worker a, ticket 1 revision 2")
 assert stored["a"]["relativeDirectories"] == ["Service", "Common"]
 assert stored["a"]["responsibility"] == "Maintain parcel rules"
 instructions = {}
@@ -264,7 +367,7 @@ for row in rows:
             if model_case == "stored-remote":
                 assert row["window"] == stored_window, (model_case, actor, row["window"])
             else:
-                window = catalog_window if model_case == "default" and project["id"] != "q" else None
+                window = catalog_window if project["id"] != "q" else None
                 assert row["window"] == window, (model_case, actor, row["window"])
         else:
             catalog_path = Path(row["catalog"])
@@ -306,7 +409,9 @@ for row in rows:
     assert (state["project_id"], state["project_name"]) == (project["id"], project["name"]), (actor, state)
     expected_output = root / "p/Common" if row.get("output_case") == "outputExplicit" else outputs[project["id"]]
     assert Path(state["output_directory"]) == expected_output, (actor, state)
-    assert (state["name"], state["responsibility"]) == (session["name"], session["responsibility"]), (actor, state)
+    # The restored turn precedes the fixture's mid-flight change to b's assignment.
+    responsibility = session["name"] if row.get("output_case") == "outputRestored" else session["responsibility"]
+    assert (state["name"], state["responsibility"]) == (session["name"], responsibility), (actor, state)
     assert state["relative_directories"] == directories, (actor, state)
     if row["automatic"] and not session.get("parentSessionId"):
         assert state["execution_os"] == "Linux" and state["shell"] == "/bin/sh", (actor, state)

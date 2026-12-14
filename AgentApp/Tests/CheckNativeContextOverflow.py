@@ -16,6 +16,7 @@ from OptionalRemoteCountTests import AGENT, MODEL, encode, relay
 
 
 LARGE, SMALL = 131072, 8192
+FULL = 1048576
 BLOCK = "native-history-block"
 CURRENT = "native-current-question"
 SUMMARY = "native-summary"
@@ -41,6 +42,8 @@ class Responses(BaseHTTPRequestHandler):
         # Synthetic usage keeps the sample small. Three 3300-token replies force
         # native pre-turn compaction when the same thread resumes at 8192.
         size = 9500 if peer.exhausted or SINGLE in text else 300 + text.count(BLOCK) * 3300
+        if peer.synthetic_input is not None:
+            size = peer.synthetic_input
         if self.path == "/v1/responses/input_tokens":
             peer.counted.append((len(items), size))
             if len(peer.counted) > 20:
@@ -49,6 +52,7 @@ class Responses(BaseHTTPRequestHandler):
         if self.path != "/v1/responses":
             return self.send_error(404)
         peer.forwarded.append(text)
+        peer.synthetic_input = None
         peer.responses += 1
         index = peer.responses
         answer = "done" if CURRENT in text else SUMMARY
@@ -80,9 +84,9 @@ def native(exe, root, client, window, thread=None):
                LOCALAPPDATA=str(root), TEMP=str(staging), TMP=str(staging), TMPDIR=str(staging),
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, NO_PROXY="127.0.0.1,localhost",
                HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9")
-    provider = ('model_providers.gamesprout={name="AgentApp",wire_api="responses",supports_websockets=false,'
+    provider = ('model_providers.gamesprout={name="AgentApp",wire_api="responses",supports_websockets=false,request_max_retries=0,stream_max_retries=0,'
                 f'base_url="{client.endpoint.geturl()}"}}')
-    args = [exe, "-c", 'model_provider="gamesprout"', "-c", provider, "-c", "features.plugins=false",
+    args = [exe, "-c", 'model_provider="gamesprout"', "-c", provider, "-c", "features.plugins=false", "-c", "features.unbounded_connection_retries=false",
             "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
             "-c", "skills.bundled.enabled=false", "app-server", "--listen", "stdio://"]
     with (root / "codex.stderr").open("ab") as errors, subprocess.Popen(
@@ -121,17 +125,21 @@ def native(exe, root, client, window, thread=None):
         def turn(prompt, number=3):
             result = request(number, "turn/start", {"threadId": active, "input": [{"type": "text", "text": prompt}]})
             deadline = time.monotonic() + 15
-            compacted, errors = False, []
+            compacted, errors, windows = False, [], []
             while True:
                 message = receive(deadline)
                 method, params = message.get("method"), message.get("params", {})
                 if method == "error":
                     errors.append(params["willRetry"])
+                if method == "thread/tokenUsage/updated" and params["threadId"] == active:
+                    windows.append(params["tokenUsage"].get("modelContextWindow"))
                 if method == "item/completed" and params["item"]["type"] == "contextCompaction":
                     compacted = True
                 if method == "turn/completed":
                     completed = params["turn"]
                     assert completed["id"] == result["turn"]["id"] and params["threadId"] == active
+                    if completed["status"] == "completed" and window == FULL:
+                        assert windows and windows[-1] == FULL * 95 // 100, windows
                     return completed, compacted, errors
 
         try:
@@ -140,7 +148,20 @@ def native(exe, root, client, window, thread=None):
             assert Path(info["codexHome"]).samefile(home)
             send({"method": "initialized"})
             config = {"features.shell_tool": False, "agents.enabled": False, "web_search": "disabled",
-                      "model_context_window": window, "model_reasoning_effort": "none", "features.tool_search": False}
+                      "model_context_window": window, "model_auto_compact_token_limit": window * 9 // 10,
+                      "model_reasoning_effort": "none", "features.tool_search": False}
+            if window == FULL:
+                # Match the desktop's per-thread descriptor. Just setting the window
+                # leaves unknown slugs capped at the native fallback of 272,000.
+                app = Path(__file__).resolve().parents[1]
+                model = json.loads((app / "Modules/CodexAdapterModule/qwen.json").read_bytes())
+                prompt = (app.parent / "codex_source/codex-rs/models-manager/prompt.md").read_bytes().decode()
+                model.update(slug=MODEL, display_name=MODEL, context_window=window, max_context_window=window,
+                             effective_context_window_percent=95, base_instructions=prompt,
+                             model_messages={"instructions_template": prompt})
+                catalog = root / "fixture-catalog.json"
+                catalog.write_bytes(encode({"models": [model]}))
+                config["model_catalog_json"] = str(catalog)
             params = {"model": MODEL, "modelProvider": "gamesprout", "cwd": str(work),
                       "runtimeWorkspaceRoots": [str(work)], "approvalPolicy": "never",
                       "sandbox": "read-only", "config": config}
@@ -165,6 +186,30 @@ def native(exe, root, client, window, thread=None):
                 raise
             reader.join(timeout=2)
             assert proc.returncode == 0 and not reader.is_alive()
+
+
+def check_long_window(exe, guard, root, peer):
+    peer.counted, peer.forwarded = [], []
+    peer.seeding, peer.exhausted = False, False
+    with relay(guard, root, peer, target=FULL, window=FULL) as client:
+        with native(exe, root, client, FULL) as (thread, turn, version):
+            peer.synthetic_input = 310000  # Above the old native fallback, below the configured limit.
+            completed, compacted, errors = turn("long-history")
+            assert completed["status"] == "completed" and not compacted and not errors, completed
+        with native(exe, root, client, FULL, thread) as (_, turn, _):
+            completed, compacted, errors = turn("resume-without-premature-compaction")
+            assert completed["status"] == "completed" and not compacted and not errors, completed
+            assert len(peer.forwarded) == 2, len(peer.forwarded)
+            # Cross 90% of the raw window, but stay below 95% usable. Native
+            # Codex compacts before the next turn or at the previous turn end.
+            peer.synthetic_input = FULL * 9 // 10 + 100
+            completed, early, errors = turn("reach-compact-threshold", 4)
+            assert completed["status"] == "completed" and not errors, completed
+            completed, late, errors = turn(CURRENT, 5)
+            assert completed["status"] == "completed" and not errors and (early or late), completed
+            assert len(peer.forwarded) == 5 and CURRENT in peer.forwarded[-1], len(peer.forwarded)
+    print("PASS", version.split()[0], "start/resume", FULL, "usable", FULL * 95 // 100,
+          "auto-compact", FULL * 9 // 10, "forwarded", len(peer.forwarded))
 
 
 def check(exe, guard, root, peer, case):
@@ -227,6 +272,7 @@ if __name__ == "__main__":
         worker = threading.Thread(target=peer.serve_forever, daemon=True)
         worker.start()
         try:
+            check_long_window(exe, args.relay, Path(tmp).resolve() / "long", peer)
             for case in ("resume", "exhausted", "single"):
                 check(exe, args.relay, Path(tmp).resolve() / case, peer, case)
         finally:

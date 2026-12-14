@@ -9,6 +9,14 @@ set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
 file(WRITE "${root}/profile/budget/sessions.json" [=[{
     "version": 2,
     "agents": {
+        "task-main": {"thread":"task-thread","role":"project_lead","pinnedContext":{"task_id":"first"},
+                      "taskUsage":{"requests":6,"input":12345,"output":800}},
+        "guardian/task-main": {"role":"guardian","parentAgent":"task-main","pinnedContext":{"task_id":"first"},
+                               "taskUsage":{"requests":2,"input":1500,"output":101}},
+        "work-main": {"thread":"work-thread","role":"component_lead",
+                      "pinnedContext":{"session_work":{"number":1,"id":"11111111-1111-1111-1111-111111111111"}},
+                      "taskUsage":{"requests":4}},
+        "unbound-main": {"thread":"plain-thread","role":"component_lead","taskUsage":{"requests":5}},
         "estimated": {"usage": {"requests": 1, "input": 1234, "output": 0, "countMode": "estimate", "estimateSource": "local"}},
         "service-estimate": {"usage": {"requests": 2, "input": 251, "countMode": "estimate", "estimateSource": "service",
                                        "previousReported": {"input": 250, "output": 0}}},

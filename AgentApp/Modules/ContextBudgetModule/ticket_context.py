@@ -105,6 +105,10 @@ def receipt_header(path, file_stamp):
     h["call_id"] = call_id
     h["receipt_path"] = path
     arguments = row.get("args", {})
+    # The installation index does not observe or change any project file.
+    # Keep its receipt in tool history, outside the work-order progress ledger.
+    if h["name"] == "rea_inspect" and arguments.get("view") in ("catalog", "inventory", "inspect_analysis_settings"):
+        return {}
     h["path"] = arguments.get("path", "")
     if not isinstance(h["path"], str):
         return {}
@@ -134,7 +138,9 @@ def receipt_header(path, file_stamp):
                 # into source excerpts, workflow proof or a new instruction.
                 h["result"] = {"ok":payload.get("ok") is True}
                 if h["result"]["ok"] and h["status"] == "completed":
-                    h["observation"] = digest(output.encode())
+                    # Whether the same page was served from memory is not new evidence.
+                    payload.pop("cache_hit", None)
+                    h["observation"] = digest(json.dumps(payload, sort_keys=True).encode())
                 elif h["status"] == "failed":
                     h["failure"] = failure_evidence(payload)
                 return h

@@ -21,9 +21,68 @@ class AgentBudgetView final : public AgentApp::IAgentView {
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void LaunchFinished(AgentApp::AgentViewApi*) override {}
+    void checkTaskBindings() {
+        QString error;
+        const auto lead = AgentContextRole::ProjectLead;
+        const auto component = AgentContextRole::ComponentLead;
+        const auto guardian = GuardianContextId("task-main");
+        const auto totals = [&](const QString& id) { return budgets_->Snapshot(id).taskUsage.requests; };
+        require(budgets_->Bind("task-main", lead, "task-thread", error, "local", "fixture-project",
+                               {{"task_id","first"},{"responsibility","continue"}}) &&
+                budgets_->Bind("task-main", lead, "task-thread", error) &&
+                totals("task-main") == 6 && totals(guardian) == 2,
+                "Continuation or reviewer teardown erased current task totals");
+        bool refreshed = false, reviewRefreshed = false;
+        const auto listener = budgets_->Subscribe([&](const QString& id) {
+            if (id == "task-main") refreshed = totals(id) < 0;
+            if (id == guardian) reviewRefreshed = totals(id) < 0;
+        });
+        const bool switched = budgets_->Bind("task-main", lead, "task-thread", error, "local", "fixture-project",
+                                             {{"task_id","second"}});
+        budgets_->Unsubscribe(listener);
+        require(switched && refreshed && reviewRefreshed, "Changing tasks did not refresh both usage displays");
+        const auto work = [&](const QString& id) {
+            return budgets_->Bind("work-main", component, "work-thread", error, {}, "fixture-project",
+                                  {{"session_work",QJsonObject{{"number",1},{"id",id}}}});
+        };
+        require(work("11111111-1111-1111-1111-111111111111") && totals("work-main") == 4 &&
+                work("22222222-2222-2222-2222-222222222222") && totals("work-main") < 0,
+                "Session workflow usage did not follow the trusted work ID");
+        require(budgets_->Bind("unbound-main", component, "plain-thread", error, {}, "fixture-project",
+                               {{"responsibility","synthetic"}}) && totals("unbound-main") == 5 &&
+                budgets_->Bind("unbound-main", component, "plain-thread", error, {}, "fixture-project",
+                               {{"task_id","new"}}) && totals("unbound-main") < 0,
+                "Missing task IDs must match only other unbound samples");
+    }
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
         done_ = true;
+        AgentTaskUsage task;
+        require(AgentPresentation::taskUsage(task).isEmpty(), "Missing totals displayed as measured totals");
+        task.requests = 6;
+        task.input = 851234;
+        task.output = 3456;
+        const auto unpriced = AgentPresentation::taskUsage(task);
+        require(unpriced.contains(QStringLiteral("6 次请求")) && unpriced.contains(QStringLiteral("输入 851234")) &&
+                unpriced.contains(QStringLiteral("输出 3456")) && !unpriced.contains(QStringLiteral("缓存命中")) &&
+                !unpriced.contains(QStringLiteral("预估")), "Unknown cache usage or price displayed as zero");
+        task.cached = 640000;
+        task.costNanoCny = 250100000;
+        task.dailyCostNanoCny = 12345600000LL;
+        task.retries = 1;
+        const auto priced = AgentPresentation::taskUsage(task);
+        require(priced.contains(QStringLiteral("缓存命中 640000")) && priced.contains(QStringLiteral("重试 1 次")) &&
+                priced.contains(QStringLiteral("预估 ¥0.2501")) &&
+                AgentPresentation::taskUsageNote(task).contains(QStringLiteral("¥12.3456")) &&
+                AgentPresentation::estimatedYuan(2000).contains(QStringLiteral("不足")),
+                "Task and daily amounts, retries or cached input displayed incorrectly");
+        task.unknownRequests = 1;
+        require(AgentPresentation::taskUsage(task).contains(QStringLiteral("已计价部分预估")) &&
+                AgentPresentation::taskUsage(task).contains(QStringLiteral("1 次未回报用量，统计不完整")),
+                "Partial usage was presented as a complete bill");
+        task.unknownRequests = task.requests;
+        require(!AgentPresentation::taskUsage(task).contains(QStringLiteral("预估")),
+                "A task without a single reported usage was shown with a price");
         const auto estimated = budgets_->Snapshot("estimated");
         const auto reported = budgets_->Snapshot("reported");
         const auto uncounted = budgets_->Snapshot("uncounted");
@@ -54,6 +113,7 @@ class AgentBudgetView final : public AgentApp::IAgentView {
         require(!budgets_->Bind("tester", AgentContextRole::Tester, "primary", error),
                 "A child was allowed to use another agent's thread");
         if (!restored) {
+            checkTaskBindings();
             require(budgets_->Snapshot("tester", AgentContextRole::Tester).targetTokens == 16384, "Incorrect test budget");
             require(!budgets_->SetTarget("tester", 131072, error, AgentContextRole::Tester), "Invalid executor window");
             require(budgets_->SetTarget("tester", 32768, error, AgentContextRole::Tester), "Cannot change one child");
@@ -72,6 +132,8 @@ class AgentBudgetView final : public AgentApp::IAgentView {
         require(registry.open(QIODevice::ReadOnly), "Missing persisted agent registry");
         const auto root = QJsonDocument::fromJson(registry.readAll()).object();
         const auto agents = root["agents"].toObject();
+        for (const auto* id : {"task-main", "guardian/task-main", "work-main", "unbound-main"})
+            require(!agents[id].toObject().contains("taskUsage"), "A stale task total survived a rebind or restart");
         require(!agents["rebound"].toObject().contains("pinnedContext") &&
                 !agents["guardian/rebound"].toObject().contains("pinnedContext"),
                 "A replacement thread or its guardian retained another thread's facts");

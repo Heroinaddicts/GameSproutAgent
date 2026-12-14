@@ -251,6 +251,10 @@ void AgentInspectorUI::Refresh() {
                 if(review.requests) usage+=" · "+plain(AgentPresentation::budgetUsage(review));
             }
             html+=block(QStringLiteral("Agent 上下文"),usage);
+            const auto taskUsage = AgentPresentation::taskUsage(budget.taskUsage);
+            if (!taskUsage.isEmpty()) {
+                html+=block(QStringLiteral("任务用量"),plain(taskUsage)+"<br>"+plain(AgentPresentation::taskUsageNote(budget.taskUsage)));
+            }
         }
         if(!goal.isEmpty()) html+=block(QStringLiteral("任务与验收"),plain(goal)+"<br>"+plain(accept));
         if(!awaitingReceipt && !latestResult.text.isEmpty())

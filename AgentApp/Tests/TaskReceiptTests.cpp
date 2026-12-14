@@ -1,3 +1,4 @@
+#include "ReaViews.h"
 #include "TaskReceipt.h"
 #include "ProjectToolPresentation.h"
 #include <QCoreApplication>
@@ -53,6 +54,47 @@ void checkReceipts() {
           "The child receipt and desktop activity must identify the selected directory");
     const auto missing = TaskReceipt::Build(task, "child", "turn", "completed", "I checked it.", {}, {foreign}, {}, 1024);
     check(missing.status == "failed", "A read with no child evidence was accepted");
+
+    auto inspect = read;
+    inspect.call.name = "rea_inspect";
+    inspect.call.callId = "inspect-call";
+    inspect.summary = "INDEX_ONLY";
+    for (const auto view : {"catalog","inventory","inspect_analysis_settings"}) {
+        inspect.call.arguments = {{"view",view}};
+        const auto index = TaskReceipt::Build(task,"child","turn","completed","checked",{}, {inspect},{},1024);
+        check(index.status=="failed" && index.json["evidence"].toArray().isEmpty() && !index.text.contains("INDEX_ONLY"),
+              "A REA index query counted as project file evidence");
+        const auto mixed = TaskReceipt::Build(task,"child","turn","completed","checked",{}, {read,inspect},{},1024);
+        check(mixed.status=="completed" && mixed.json["evidence"].toArray().size()==1 && mixed.text.contains(read.summary),
+              "A REA index query displaced actual project file evidence");
+    }
+    inspect.call.arguments = {{"path","old/Calculator.dll"}};
+    inspect.summary = "sample file details";
+    const auto overview = TaskReceipt::Build(task,"child","turn","completed","checked",{}, {inspect},{},1024);
+    check(overview.status=="completed" && overview.json["evidence"].toArray().first().toObject()["view"]=="overview",
+          "The default REA file view was lost");
+    for (const QString view : {"compare","compare_artifacts","compare_managed_members"}) {
+        inspect.call.arguments = {{"path","old/Calculator.dll"}};
+        inspect.call.arguments["view"] = view;
+        const auto incomplete = TaskReceipt::Build(task,"child","turn","completed","checked",{}, {inspect},{},1024);
+        check(incomplete.status=="failed" && incomplete.json["evidence"].toArray().isEmpty(),
+              "A REA comparison without a second file counted as read evidence");
+        inspect.call.arguments["other"] = "new/Calculator.dll";
+        inspect.call.arguments["query"] = "PRIVATE_FILTER";
+        const auto compared = TaskReceipt::Build(task,"child","turn","completed","checked",{}, {inspect},{},1024);
+        const auto comparison = compared.json["evidence"].toArray().first().toObject();
+        check(compared.status=="completed" && comparison["view"]==view && comparison["path"]=="old/Calculator.dll" &&
+              comparison["other"]=="new/Calculator.dll" && compared.text.contains("old/Calculator.dll") &&
+              compared.text.contains("new/Calculator.dll") && compared.text.contains(ReaViews::label(view)) &&
+              !QJsonDocument(compared.json).toJson().contains("PRIVATE_FILTER"),
+              "A REA comparison lost its view, direction or second file, or exposed the filter");
+        inspect.call.arguments["other"] = QString("long/").repeated(25)+"Calculator.dll";
+        const auto bounded = TaskReceipt::Build(task,"child","turn","completed","checked",{}, {inspect},{},1024);
+        const auto cut = bounded.json["evidence"].toArray().first().toObject();
+        check(cut["truncated"].toBool() && cut["other"].toString().size()==120 &&
+              QJsonDocument(bounded.json).toJson(QJsonDocument::Compact).size()<=1024,
+              "The comparison target bypassed the receipt path or byte limit");
+    }
 
     task.spec.kind = "test";
     ProjectToolRecord managed;

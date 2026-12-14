@@ -41,6 +41,12 @@ QString validate(AgentModelProfile& profile) {
         return QStringLiteral("单次最大输出应为非负整数，0 表示自动。");
     if (profile.outputBudgetTokens < 0)
         return QStringLiteral("单次输出预算应为非负整数，0 表示自动。");
+    if (profile.taskBudgetFen < 0 || profile.dailyBudgetFen < 0)
+        return QStringLiteral("费用上限不能为负数，0 表示不限。");
+    if ((profile.taskBudgetFen || profile.dailyBudgetFen) && !profile.HasDeepSeekPricing())
+        return QStringLiteral("仅 DeepSeek 官方 Flash 和 Pro 模型支持人民币费用上限。");
+    if (profile.retryLimit < -1)
+        return QStringLiteral("重试次数应为非负整数，或选择系统默认。");
     return {};
 }
 
@@ -96,7 +102,9 @@ bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer
                                 row.value("baseUrl").toString(), row.value("model").toString(), {},
                                 tokens("contextWindow"), ref,
                                 !ref.isEmpty() && (version == 1 || row.value("legacyKeyPending").toBool()),
-                                tokens("maxOutputTokens"), tokens("outputBudgetTokens")});
+                                tokens("maxOutputTokens"), tokens("outputBudgetTokens"),
+                                tokens("taskBudgetFen"), tokens("dailyBudgetFen"),
+                                row.contains("retryLimit") ? row.value("retryLimit").toInt(-2) : -1});
     }
     if (!validateSettings(result, error)) return false;
     settings = std::move(result);
@@ -216,6 +224,9 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
         QJsonObject row{{"id", p.id}, {"name", p.name}, {"baseUrl", p.baseUrl}, {"model", p.model},
                         {"contextWindow", p.contextWindow}, {"maxOutputTokens", p.maxOutputTokens},
                         {"outputBudgetTokens", p.outputBudgetTokens}};
+        if (p.taskBudgetFen) row.insert("taskBudgetFen", p.taskBudgetFen);
+        if (p.dailyBudgetFen) row.insert("dailyBudgetFen", p.dailyBudgetFen);
+        if (p.retryLimit >= 0) row.insert("retryLimit", p.retryLimit);
         if (!p.apiKeyEnv.isEmpty()) row.insert("legacyKeyEnv", p.apiKeyEnv);
         if (p.legacyKeyPending && p.apiKey.isEmpty()) row.insert("legacyKeyPending", true);
         if (!p.apiKey.isEmpty())

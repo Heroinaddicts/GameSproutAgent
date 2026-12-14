@@ -2,10 +2,33 @@
 #include "../Modules/Shared/OutputIntent.h"
 
 #include <QTemporaryDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <cstdio>
 
 // Keep assertions active in Release builds used by the desktop test runner.
-int main() {
+int main(int argc, char** argv) {
+    // The offline replay passes only original user requests by pipe. Do not
+    // echo their contents or write an input fixture to disk.
+    if (argc == 2 && QByteArray(argv[1]) == "--document-intent") {
+        QFile input;
+        if (!input.open(stdin, QIODevice::ReadOnly)) return 2;
+        const auto data = QJsonDocument::fromJson(input.readAll()).object();
+        const auto messages = data["messages"].toArray();
+        if (messages.isEmpty()) return 2;
+        const auto original = messages.first().toString();
+        for (qsizetype i = 1; i < messages.size(); ++i)
+            if (!TaskIntent::continuation(messages[i].toString())) return 3;
+        const auto output = QDir::fromNativeSeparators(data["directory"].toString());
+        const auto plan = OutputIntent::resolve(original, QDir::currentPath(), output);
+        if (!plan.error.isEmpty() || !plan.guarded || QDir::cleanPath(plan.directory) != QDir::cleanPath(output) ||
+            (!plan.fileName.isEmpty() && plan.fileName != data["filename"].toString())) return 4;
+        if (!OutputIntent::requiresParts(original,plan.fileName)) return 5;
+        std::puts(OutputIntent::pathOnlyReply(original) ? "path" : "model");
+        return 0;
+    }
     using namespace TaskIntent;
     int failures = 0;
     auto expect = [&](const QString& input, const QString& actual, const QString& expected) {
@@ -65,6 +88,10 @@ int main() {
         {"Investigate the crash without changing any code", "explore"},
         {"READ-ONLY review of the proposed fix.", "explore"},
         {"请用 REA 查看本项目 bin/My App.exe 的概览。", "explore"},
+        {"用 REA 看这个程序集的 IL，按方法名找 Calculate", "explore"},
+        {"Use REA to list CIL methods in this managed assembly", "explore"},
+        {"请用 REA 查看 Demo.dll 的 IL 方法 0x06000001", "explore"},
+        {"给 AgentApp 的 REA 分析增加 IL 视图", "change"},
         {"用REA列出“输出 目录/Crash Fix.dll”的导入表", "explore"},
         {"通过 REA 在 build/debug/foo.bin 里查找字符串 fix 和 crash。", "explore"},
         {"用 REA 读取本项目可执行文件的导出符号", "explore"},
@@ -82,6 +109,12 @@ int main() {
         {"修复崩溃，先用 REA 查看 bin/app.exe 的导入表。", "debug"},
         {"Fix the crash by using REA to inspect the executable.", "debug"},
         {"REA 是什么？", "standard"},
+        {"用 REA 对比 bin/Old.dll 与 bin/New.dll 的公开 API", "explore"},
+        {"请用 REA 查询官方工具目录，只列出可调用的工具（view=inventory，query=available:）。", "explore"},
+        {"请用 REA 官方工具“文件概览”（rea_inspect，view=inspect_artifact）分析当前项目中的文件“debug/app.bin”。仅做只读静态分析，概括结果，不运行文件。", "explore"},
+        {"请调用 rea_inspect 查看可用视图", "explore"},
+        {"Use REA to list the catalog.", "explore"},
+        {"用 REA 列出项目下 sample.zip 的文件", "explore"},
         {"REA 可以查看 DLL 的导入表吗？", "standard"},
         {"REA 能分析 crash.exe 吗？", "standard"},
         {"Can I use REA to inspect an ELF binary?", "standard"},
@@ -113,8 +146,25 @@ int main() {
     const struct { QString input; bool next; } followUps[] = {
         {"开始", true}, {"继续", true}, {" 请继续。 ", true}, {"接着做", true},
         {"KEEP GOING!", true}, {"Please continue.", true},
+        {"刚出错了，你继续", true}, {"出错了你继续", true}, {"刚才失败了，请继续", true},
+        {"刚刚又报错了！！  麻烦你接着做吧。", true}, {"你刚才中断了，\n请继续。", true},
+        {"没写完，接着写", true}, {"还没有写完，你继续写完吧", true}, {"又被截断了，继续写", true},
+        {"重试", true}, {"请重试一次", true}, {"失败了，再试一下", true}, {"你继续", true},
+        {"It failed, please continue.", true}, {"You got cut off. Keep going!", true},
+        {"The previous attempt failed. Please retry.", true}, {"It didn't finish, continue writing.", true},
+        {"Something went wrong. Try again.", true}, {"Retry", true}, {"Resume, please.", true},
         {"", false}, {"继续修复上次的编译错误", false}, {"不要继续", false},
         {"Continue with a different task", false}, {"discontinue", false},
+        {"刚出错了", false}, {"没写完", false}, {"刚出错了，别继续", false},
+        {"刚才失败了，请不要重试", false}, {"请继续？", false}, {"这次只读，继续", false},
+        {"刚出错了，你继续分析原因", false}, {"刚出错了，你继续，但不要写文件", false},
+        {"刚才失败了，请继续。另写一份报告。", false}, {"没写完，接着写另一个任务", false},
+        {"失败了，继续输出到 Other/report.md", false}, {"刚出错了，你继续\nD:/New/result.html", false},
+        {"“刚出错了，你继续”", false}, {"新任务：重试", false}, {"重试.md", false},
+        {"It failed. Do not retry.", false}, {"It failed, please retry with a new path.", false},
+        {"Failed. Retry.\nWrite another file.", false}, {"Retry?", false}, {"error.retry", false},
+        {"Please continue read-only.", false}, {"Retry in D:/Reports", false},
+        {"It failed. Continue but don't save anything.", false},
     };
     for (const auto& example : followUps)
         expect(example.input, continuation(example.input) ? "yes" : "no", example.next ? "yes" : "no");
@@ -160,12 +210,49 @@ int main() {
         expect(text, plan.fileName, name);
         if (guarded && OutputIntent::allowsProjectCommand(text)) expect(text, "project command", "restricted");
     };
+    auto parts = [&](const QString& text, const QString& name, bool required) {
+        const auto plan = OutputIntent::resolve(text, project, configured);
+        expect(text, plan.guarded && OutputIntent::requiresParts(text, name) ? "parts" : "default",
+               required ? "parts" : "default");
+    };
+    parts("我要你出完整的策划案，用html格式，方便我能看懂你逆向出来成果，你可以把我当作一个策划", {}, true);
+    parts("生成一份完整的策划书，输出为 HTML 格式", {}, true);
+    parts("请生成详细的报告", "报告.md", true);
+    for (const auto& text : {QStringLiteral("写一份 HTML 策划案。收到成功路径后只回复路径，勿在聊天中粘贴正文。"),
+                             QStringLiteral("写一份完整报告，完成后仅返回文件路径。")})
+        if (!OutputIntent::pathOnlyReply(text)) expect(text, "model", "path");
+    for (const auto& text : {QStringLiteral("不要只回复路径"), QStringLiteral("回复路径并解释主要结论"),
+                             QStringLiteral("只回复路径。然后继续验证"),QStringLiteral("文档中包含‘只回复路径’")})
+        if (OutputIntent::pathOnlyReply(text)) expect(text, "path", "model");
+    parts("Write a full HTML report", {}, true);
+    parts("请生成简短的 HTML 报告", {}, false);
+    parts("请用命令生成完整的 HTML 报告", {}, false);
+    parts("请生成完整的策划案，保存成 PDF", {}, false);
+    parts("请生成完整的策划案", "成果.docx", false);
+    parts("请生成完整的策划案，只在聊天里显示", {}, false);
     output("请用命令把项目文件列表导出为 清单.txt。", true, configured, "清单.txt");
     output("请把报告保存到 Common/报告.md。", true, project + "/Common", "报告.md");
     output("请导出摘要。", true, configured);
     output("请用命令行导出项目文件清单", true, configured);
     output("导出接口文档", true, configured);
     output("导出表格", true, configured);
+    output("我要你出完整的策划案，用html格式，方便我能看懂你整理出来成果，你可以把我当作一个策划", true, configured);
+    output("请给我一份 HTML 策划案，保存到 Common/玩法.html", true, project + "/Common", "玩法.html");
+    output("生成一份完整的策划书，输出为 HTML 格式", true, configured);
+    output("请生成一份名为“季度 计划.html”的策划案", true, configured, "季度 计划.html");
+    output("准备一份策划案，文件名为 Plan.htm", true, configured, "Plan.htm");
+    output("Write a design document in HTML", true, configured);
+    output("帮我写一份策划案，只在聊天里回答，不要写文件", false, configured);
+    output("不要出完整的策划案，只解释 HTML 格式", false, configured);
+    output("看一下已有的策划案，修复 src/index.html 的布局", false, configured);
+    output("如何生成 HTML 策划案？", false, configured);
+    output("用 HTML 格式回答", false, configured);
+    output("不要给我写策划案，先看看情况", false, configured);
+    output("帮我看看已有的策划案", false, configured);
+    output("出错了，帮我看看策划案", false, configured);
+    output("请解释这份策划案", false, configured);
+    output("创建 index.html", false, configured);
+    output("提取并列出策划案的标题", false, configured);
     output("把接口列表导出到 Common/", true, project + "/Common");
     output("导出接口文档到 Common/接口文档.md", true, project + "/Common", "接口文档.md");
     output("导出表格为 数据.xlsx", true, configured, "数据.xlsx");

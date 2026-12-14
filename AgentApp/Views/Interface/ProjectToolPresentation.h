@@ -3,18 +3,11 @@
 #include "CollaborationPresentation.h"
 #include "IToolRunModule.h"
 #include "IAgentHistory.h"
+#include "ReaViews.h"
 #include <QStringView>
 
 namespace ProjectToolPresentation {
 inline constexpr QStringView outputPrefix = u"@output/";
-
-inline QString reaViewName(const QString& view) {
-    if (view=="overview") return QStringLiteral("概览");
-    if (view=="strings") return QStringLiteral("字符串");
-    if (view=="imports") return QStringLiteral("导入");
-    if (view=="exports") return QStringLiteral("导出");
-    return {};
-}
 
 inline QString action(QString name, const QJsonObject& args) {
     if (name.startsWith("mcp__gamesprout_project__")) name.remove(0,QStringLiteral("mcp__gamesprout_project__").size());
@@ -29,8 +22,15 @@ inline QString action(QString name, const QJsonObject& args) {
         if (!target.isEmpty()) verb+=QStringLiteral(" · ")+target;
         return verb;
     };
-    if (name=="rea_inspect")
-        return label(label(QStringLiteral("REA 分析"),args["path"].toString()),reaViewName(args["view"].toString("overview")));
+    if (name=="rea_inspect") {
+        const auto view = args["view"].toString("overview");
+        auto target = ReaViews::needsFile(view) ? args["path"].toString() : QString{};
+        if (ReaViews::needsOther(view) && !args["other"].toString().isEmpty())
+            target += QStringLiteral(" → ") + args["other"].toString();
+        auto viewTitle = ReaViews::label(view);
+        if (const auto* tool = ReaViews::officialEntry(view)) viewTitle += QStringLiteral("（%1）").arg(tool->id);
+        return label(label(QStringLiteral("REA 分析"),target),viewTitle);
+    }
     if (verb=="list_directory") return label(QStringLiteral("扫描目录"),directory);
     if (verb=="read_file") {
         auto result=label(QStringLiteral("读取文件"),path);
@@ -51,8 +51,14 @@ inline QString action(QString name, const QJsonObject& args) {
         if (file.contains('/') || file.contains('\\') || file.contains('\n') || file.contains('\r')) file.clear();
         return label(QStringLiteral("命令行导出"),file);
     }
-    if (name=="create_file" && root.isEmpty() && path.startsWith(outputPrefix))
-        return label(QStringLiteral("输出文件"),path.mid(outputPrefix.size()));
+    if (name=="create_file" && root.isEmpty() && path.startsWith(outputPrefix)) {
+        auto action = QStringLiteral("输出文件");
+        const auto part = args.value("part").toInt();
+        if (part > 0 && part <= 64 && args.value("final").isBool())
+            action = args.value("final").toBool() ? QStringLiteral("合并 %1 段并保存").arg(part)
+                                                  : QStringLiteral("暂存第 %1 段").arg(part);
+        return label(action,path.mid(outputPrefix.size()));
+    }
     if (verb=="create_file") return label(QStringLiteral("创建文件"),path);
     if (name=="edit_file" || verb=="apply_patch") return label(QStringLiteral("修改文件"),path);
     if (name=="ticket_stage_text") return label(QStringLiteral("暂存草稿"),path);

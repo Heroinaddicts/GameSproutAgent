@@ -1,5 +1,6 @@
 #include "TaskReceipt.h"
 #include "ModelServiceError.h"
+#include "ReaViews.h"
 #include <QJsonDocument>
 #include <algorithm>
 
@@ -82,17 +83,27 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
     // Keep direct file evidence ahead of directory and search context in a bounded receipt.
     for (const bool preferRead : {true,false}) {
         for (auto it = tools.crbegin(); it != tools.crend(); ++it) {
-            const bool fileRead = it->call.name == "read_file" || it->call.name == "rea_inspect";
+            const bool inspect = it->call.name == "rea_inspect";
+            const bool fileRead = it->call.name == "read_file" || inspect;
             if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
                 fileRead != preferRead || it->call.name == "run_project_command") continue;
+            const auto& args = it->call.arguments;
+            const auto view = inspect ? args["view"].toString("overview") : QString{};
+            const auto other = ReaViews::needsOther(view) ? args["other"].toString() : QString{};
+            QString path = args["path"].toString(".");
+            // The catalog and inventory read runtime metadata, never the project root.
+            if (inspect && (!ReaViews::needsFile(view) || ReaViews::label(view).isEmpty() ||
+                            path.isEmpty() || path=="." || (ReaViews::needsOther(view) && (other.isEmpty() || other==".")))) continue;
             observedRead |= it->status == "completed";
-            QString path = it->call.arguments["path"].toString(".");
-            const auto root = it->call.arguments["root"].toString();
+            const auto root = args["root"].toString();
             if (!root.isEmpty() && root != ".") path = path == "." ? root : root + '/' + path;
-            entries << QJsonObject{{"tool",it->call.name}, {"call_id",it->call.callId.left(96)},
+            QJsonObject row{{"tool",it->call.name}, {"call_id",it->call.callId.left(96)},
                 {"status",it->status}, {"path",prefix(path,120)},
                 {"excerpt",it->status == "failed" ? modelServiceErrorText(it->summary) : it->summary},
-                {"truncated",it->summary.size() >= 1000 || path.size() > 120}};
+                {"truncated",it->summary.size() >= 1000 || path.size() > 120 || other.size() > 120}};
+            if (inspect) row["view"] = view;
+            if (ReaViews::needsOther(view)) row["other"] = prefix(other,120);
+            entries << row;
         }
     }
     if (status == "completed") {
@@ -132,8 +143,10 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         row["truncated"] = alreadyCut || excerpt.size() != source.size();
         next.replace(next.size()-1,row);
         evidence = next;
-        auto line = QStringLiteral("%1 · %2 · %3").arg(row["tool"].toString(),row["status"].toString(),
-                row.contains("command") ? row["command"].toString() : row["path"].toString());
+        auto target = row.contains("command") ? row["command"].toString() : row["path"].toString();
+        if (row.contains("other")) target += QStringLiteral(" → ") + row["other"].toString();
+        if (row.contains("view")) target += QStringLiteral(" · ") + ReaViews::label(row["view"].toString());
+        auto line = QStringLiteral("%1 · %2 · %3").arg(row["tool"].toString(),row["status"].toString(),target);
         if (row.contains("exit_code")) line += QStringLiteral(" · 退出码 %1").arg(row["exit_code"].toInt());
         if (!excerpt.isEmpty()) line += '\n' + excerpt;
         if (row["truncated"].toBool()) line += QStringLiteral("\n（摘录已截断）");

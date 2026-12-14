@@ -9,25 +9,37 @@ import { bufferByteSource } from "./dist/domain/byteSource.js";
 const maxBytes = 32 * 1024 * 1024;
 const maxItem = 240;
 
+const clean = value => value.replace(/[\p{C}\u2028\u2029]/gu, " ").trim();
+
 async function inspect() {
     const chunks = [];
     let size = 0;
     for await (const chunk of process.stdin) {
         size += chunk.length;
-        if (size > maxBytes + 2048) throw Error();
+        if (size > 2 * maxBytes + 2048) throw Error();
         chunks.push(chunk);
     }
     const packet = Buffer.concat(chunks);
     const split = packet.indexOf(10);
     if (split < 1 || split > 2048) throw Error();
-    const { view, limit, query, length } = JSON.parse(packet.toString("utf8", 0, split));
-    const data = packet.subarray(split + 1);
-    if (length !== data.length || length > maxBytes || !Number.isInteger(limit) || limit < 1 || limit > 64 ||
+    const request = JSON.parse(packet.toString("utf8", 0, split));
+    chunks.length = 0;
+    const { view, limit, query, length, other_length: otherLength = 0, offset: pageStart = 0 } = request;
+    if (![length, otherLength, pageStart].every(n => Number.isInteger(n) && n >= 0 && n <= maxBytes) ||
+        (view === "compare") !== Object.hasOwn(request, "other_length") ||
+        packet.length !== split + 1 + length + otherLength ||
+        !Number.isInteger(limit) || limit < 1 || limit > 64 ||
         typeof query !== "string" || query.length > 128) throw Error();
+    const data = packet.subarray(split + 1, split + 1 + length);
+    const other = view === "compare" ? packet.subarray(split + 1 + length) : null;
 
     const artifact = { path: "input", bytes: length, sha256: createHash("sha256").update(data).digest("hex") };
     const header = parseExecutableHeader(data, process.arch);
     let format = header.ok ? header.value.format : null;
+    if (!format && data.length >= 4 && data.readUInt32LE() === 0x6d736100) {
+        const { hasWasmPreamble } = await import("./dist/rust/RustWasmImage.js");
+        if (hasWasmPreamble(data)) format = "wasm";
+    }
     if (!format) {
         const { recognizeBoundedArtifactFormat } = await import("./dist/domain/artifactFormatRecognition.js");
         format = recognizeBoundedArtifactFormat({ prefix: data.subarray(0, 65536), fileSize: length }) ??
@@ -37,14 +49,20 @@ async function inspect() {
         .filter(Boolean).join(" · ");
     const needle = query.toLowerCase();
     const items = [];
-    let truncated = false;
+    let truncated = false, matched = 0, next;
+    let summary;
     function add(value) {
         if (!value) return true;
-        const line = value.replace(/[\p{C}\u2028\u2029]/gu, " ").trim();
+        const line = clean(value);
         const folded = needle ? line.toLowerCase() : line;
         const hit = folded.indexOf(needle);
         if (!line || hit < 0) return true;
-        if (items.length === limit) { truncated = true; return false; }
+        if (matched++ < pageStart) return true;
+        if (items.length === limit) {
+            truncated = true;
+            next = pageStart + items.length;
+            return false;
+        }
         if (line.length > maxItem) truncated = true;
         let start = 0;
         if (line.length > maxItem && hit + needle.length > maxItem) {
@@ -66,7 +84,20 @@ async function inspect() {
         items.push(line.slice(start, start + maxItem).toWellFormed());
         return true;
     }
-    if (view === "overview") {
+    if (view === "il") {
+        if (format !== "pe") return { ok: false, code: "UNSUPPORTED_FORMAT" };
+        return inspectIl(data, request);
+    } else if (typeof packageView === "function") {
+        const result = await packageView(data, request, artifact, format, add);
+        if (result.ok === false) return result;
+        summary = result.summary;
+    } else if (typeof managedView === "function" || typeof formatView === "function") {
+        const result = typeof managedView === "function"
+            ? await managedView(data, request, other, add)
+            : await formatView(data, request, artifact, format, add);
+        if (result.ok === false) return result;
+        summary = result.summary;
+    } else if (view === "overview") {
         add(label);
         add("SHA-256 " + artifact.sha256);
         let image;
@@ -119,12 +150,13 @@ async function inspect() {
         } else throw Error();
         if (report.coverage?.status === "partial") truncated = true;
     }
-    return { ok: true, summary: label + " · " + view + " · " + items.length + " shown", items, truncated };
+    return { ok: true, summary: summary ?? (label + " · " + view + " · " + items.length + " shown"), items, truncated, next_offset: next };
 }
 
 try {
     process.stdout.write(JSON.stringify(await inspect()));
 } catch (error) {
     // Never include exceptions, environment details or runtime paths in a receipt.
-    process.stdout.write(JSON.stringify({ ok: false, code: error?.failure?.kind === "limit" ? "PARSE_LIMIT" : "PARSE_FAILED" }));
+    const limit = error?.failure?.kind === "limit" || error?.issue?.code === "resource-limit";
+    process.stdout.write(JSON.stringify({ ok: false, code: limit ? "PARSE_LIMIT" : "PARSE_FAILED" }));
 }

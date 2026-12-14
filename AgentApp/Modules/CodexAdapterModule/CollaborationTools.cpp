@@ -378,7 +378,14 @@ std::optional<CodexAdapterModule::Session::OutputBinding> CodexAdapterModule::Re
         output.fileName = plan.guarded ? plan.fileName : QString{};
         output.projectCommands = !plan.guarded && !request.isEmpty() && OutputIntent::allowsProjectCommand(request);
         output.readOnly = plan.guarded && TaskIntent::detail::detect(request) == TaskIntent::detail::Goal::ReadOnly;
-        if (kind == CodexInputKind::User) output.userRequest = request;
+        if (kind == CodexInputKind::User) {
+            output.userRequest = request;
+            output.continuation = TaskIntent::continuation(text);
+            const bool follow = output.continuation && !session.lastUserTurn.isEmpty();
+            if (follow) output.sourceTurn = session.lastUserTurn;
+            output.taskId = follow ? session.lastTaskId :
+                OutputDraftStore::taskId(actor,session.threadId,session.lastUserTurn,request);
+        }
         return output;
     }
     error = QStringLiteral("无法确认本轮请求的项目。");
@@ -437,6 +444,19 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             {"shell",localShell_},{"cwd",roots.first()},
             {"workspace_roots",QJsonArray::fromStringList(roots)},{"responsibility",responsibility},
             {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
+        // Only the live protected export menu can declare part/final.
+        // Re-evaluate from the original request, including after thread/resume.
+        output.parts = output.guarded && facts.value("output_writable").toBool() &&
+                       !output.userRequest.isEmpty() && live->sessionWork.isEmpty();
+        output.partsRequired = output.parts && OutputIntent::requiresParts(output.userRequest, output.fileName);
+        if (output.parts) facts["output_parts"] = true;
+        if (output.partsRequired) {
+            facts["output_parts_required"] = true;
+            if (OutputIntent::pathOnlyReply(output.userRequest)) facts["output_path_only"] = true;
+        }
+        if (output.parts && !output.draft.path.isEmpty())
+            facts["output_draft"] = OutputDraftStore::progress(output.draft);
+        if (!live->isolatedWorkOrder && !output.taskId.isEmpty()) facts["task_id"] = output.taskId;
         if (!output.fileName.isEmpty()) facts["output_filename"] = output.fileName;
         if (facts["project_commands"].toBool()) {
             facts["execution_os"] = "Linux";

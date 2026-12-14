@@ -172,7 +172,20 @@ def native(root):
         elif method == "config/read":
             result = {"config": {}, "origins": {}}
         elif method in ("thread/start", "thread/resume"):
-            assert "model_catalog_json" not in params["config"]
+            native = params["config"]
+            window = native["model_context_window"]
+            assert native["model_auto_compact_token_limit"] == window * 9 // 10
+            if window == 1048576:
+                path = Path(native["model_catalog_json"])
+                assert path.is_file() and path.parent == root / "profile"
+                model, = json.loads(path.read_bytes())["models"]
+                assert model["slug"] == model["display_name"] == params["model"] == SHARED_MODEL
+                assert model["context_window"] == model["max_context_window"] == window
+                assert model["effective_context_window_percent"] == 95
+                assert model["base_instructions"] == model["model_messages"]["instructions_template"]
+                assert not {"api_key", "base_url", "http_headers"}.intersection(model)
+            else:
+                assert window == 98304 and "model_catalog_json" not in native
             config = params["config"]["mcp_servers.gamesprout_project"]
             actor = config["http_headers"]["X-GameSprout-Session"]
             if method == "thread/start":

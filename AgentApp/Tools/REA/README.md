@@ -2,13 +2,144 @@
 
 ## 在会话中使用
 
-1. 在会话底部点击 **REA 分析**，从当前项目选择已获授权的文件，或输入项目相对路径，如 `bin/app.exe`。
-2. 选择 **概览**、**字符串**、**导入** 或 **导出**。概览显示格式、大小和 SHA-256 等信息，字符串显示可打印的 ASCII 文本。导入和导出仅支持 PE、ELF 文件。
-3. 点击 **本地分析** 即可在窗口内查看结果。此操作不请求模型，不产生模型费用。
+1. 在会话中点击 **REA 分析**。从 **可用视图** 选择内置功能，或进入 **官方目录**，默认已勾选 **只看可调用**，可按中文名、用途、分组或工具 ID 查找。取消勾选可看完整目录。点击绿色名称可切换分析方式。
+2. 从项目文件树选择获授权的文件，或输入项目相对路径。对比时先选基准文件，再选对比文件。程序或镜像分析请选择项目内子目录。查询工具清单和运行参数不需要路径。
+3. 点击 **本地分析** 或 **运行官方工具** 在窗口内查看结果。可以按关键词筛选、切换每页条数或翻页。手动预览不请求模型，不计模型费用。
+
+| 选择视图 | 查看内容 |
+| --- | --- |
+| 概览、字符串 | 文件格式、大小、SHA-256、可打印 ASCII 字符串 |
+| 导入、导出、节表 | PE 与 ELF 的导入导出和节表。节表还支持 Mach-O，多架构文件显示选中的切片 |
+| PE 资源、ELF 注记 | PE 资源目录或 ELF 的 GNU Build ID |
+| 程序集、类型、引用、字段、托管资源 | .NET 元数据与清单声明。资源内容未读取或验证 |
+| .NET IL | 按方法查看指令，不生成中间文件 |
+| 公开 API 对比 | 两个 .NET 程序集公开类型名和方法签名的增删，保留同名重载次数。忽略程序集归属、字段、泛型约束和方法体 |
+| WebAssembly、压缩包目录 | WASM v1 核心模块的节目录或 ZIP 中央目录，不解压项目文件 |
+| 包与编译信息 | NuGet 标识、版本及依赖，VSIX 标识、版本及目标平台，或 Go 编译版本与架构 |
+| 可用视图、官方目录 | 前者列出 19 个内置视图（含两个目录），后者列出 REA 7.1.0 的 285 项工具，标明已接入和仅索引的条目 |
+
+Agent 使用同一个 `rea_inspect` 工具。用 `{"view":"catalog"}` 查可用视图，用 `{"view":"inventory","query":"managed"}` 查官方索引。索引名称不能作为命令或插件入口。升级运行时须同步核对官方目录摘要、解析器接口和样例。
 
 如果想请 Agent 解读，点击 **插入草稿**。这一步只会把文件路径和分析要求追加到输入框，不会自动发送。检查并编辑草稿后，**主动发送可能产生模型费用**。
 
 REA 只对当前项目内可读的普通文件做只读静态分析，不运行目标文件。单文件上限为 32 MiB，不支持链接、受限路径及项目外文件。
+
+## 官方工具
+
+本版通过本地 REA MCP 调用下表的 38 项工具。目录内另有 247 项仅供查阅。可调用的范围包括文件、双文件对比、目录及本地运行参数查询，不提供设备控制、进程操作、任意命令或其他第三方后端入口。需要 WABT 的官方 WebAssembly 操作未启用，内置 WebAssembly 视图仍可查看节表。
+
+| 工作台分组 | 名称 | 官方工具 ID | 结果范围 |
+| --- | --- | --- | --- |
+| 文件 | 文件概览 | `inspect_artifact` | 格式、大小、架构、文件摘要和检查范围 |
+| 文件 | 文件对比 | `compare_artifacts` | 对比基准文件和新版文件的内容与清单变化 |
+| .NET | 程序集原生接口 | `inspect_managed_native_boundaries` | 统计托管程序集中的原生接口声明 |
+| .NET | Protobuf 描述符 | `recover_protobuf_descriptors` | 查看已识别的协议文件和声明统计 |
+| .NET | 程序集概览 | `inspect_managed_artifact` | 查看运行时、程序集标识和元数据统计 |
+| .NET | 程序集成员 | `inspect_managed_members` | 查看声明的类型和成员统计 |
+| .NET | 程序集特性 | `inventory_managed_features` | 查看类型特性与覆盖范围 |
+| .NET | 程序集成员对比 | `compare_managed_members` | 比较两份成员清单，统计声明变化 |
+| 原生文件 | UniFFI 接口 | `inspect_uniffi_library` | 查看公开接口命名空间及声明数量 |
+| 原生文件 | PE 导入表 | `inspect_pe_imports` | 依赖的库和导入名 |
+| 原生文件 | 导出表 | `inspect_native_exports` | 查看已发布的 PE、ELF 导出名 |
+| 原生文件 | PE 资源清单 | `inspect_pe_resources` | 统计资源项，显示类型、语言和大小 |
+| 原生文件 | PE 证书目录 | `inspect_pe_certificates` | 核对证书表条目数量，不判定签名是否可信 |
+| 原生文件 | ELF 注记清单 | `inspect_elf_notes` | 查看注记数量和 GNU Build ID |
+| 原生文件 | ELF 依赖清单 | `inspect_elf_dependencies` | 查看 ELF 架构和动态库依赖 |
+| 原生文件 | DWARF 编译单元 | `inspect_dwarf_units` | 查看编译单元和调试节统计 |
+| 原生文件 | Rust 编译信息 | `inspect_rust_binary` | 检查是否声明 Rust 构建元数据 |
+| 原生文件 | Go 编译信息 | `inspect_go_binary` | Go 编译版本与包信息统计 |
+| 原生文件 | ELF 调试信息关联 | `inspect_elf_debug_link` | 查看调试节声明和关联状态，不跟随链接 |
+| 数据文件 | Apple 崩溃报告 | `inspect_apple_ips` | 查看报告类型、线程和帧数统计 |
+| 数据文件 | 设备树文档 | `inspect_devicetree` | 查看 FDT 文档版本与节点数量 |
+| 数据文件 | V8 缓存格式 | `inspect_v8_code_cache` | 查看缓存头格式和载荷大小，不加载代码 |
+| 数据文件 | 模型结构 | `inspect_model_artifact` | 读取受支持的模型格式、张量数量和形状 |
+| 数据文件 | GPU 编译信息 | `inspect_gpu_code_objects` | 查看编译目标和架构统计 |
+| 数据文件 | API 契约 | `inspect_api_contract` | 查看 OpenAPI 文档版本和声明计数 |
+| 数据文件 | Python 版本 | `inspect_python_pyc` | 查看 PYC 声明的 Python 版本和对象数量 |
+| 数据文件 | BAML 结构 | `inspect_baml` | 查看 BAML 文档的记录、类型和元素统计 |
+| 数据文件 | LabVIEW 文件 | `inspect_labview_artifact` | 查看 RSRC 格式、版本和块数量 |
+| 数据文件 | Unity IL2CPP 元数据 | `inspect_il2cpp_metadata` | 查看版本及声明表计数 |
+| 数据文件 | Erlang BEAM | `inspect_erlang_beam` | 查看模块名、区块和声明数量 |
+| 软件包 | Maven 和 Gradle | `inspect_maven_gradle_metadata` | 查看构建元数据声明 |
+| 软件包 | Debian 软件包 | `inspect_deb_package` | 查看包的控制信息与版本 |
+| 软件包 | NuGet 软件包 | `inspect_nuget_nupkg` | 查看 NuGet 包标识与依赖统计 |
+| 软件包 | VSIX 扩展 | `inspect_vsix_package` | 查看扩展声明和目标平台 |
+| 软件包 | APK 签名概览 | `inspect_apk_signature` | 核对签名方案与签署者数量，不作为信任判断 |
+| 目录与环境 | 桌面程序目录 | `inspect_desktop_application` | 选择项目内的程序子目录，查看运行时类型和组件统计 |
+| 目录与环境 | OCI 镜像目录 | `inspect_oci_image_layout` | 选择包含 oci-layout 的子目录，查看布局版本和镜像统计 |
+| 目录与环境 | 运行参数 | `inspect_analysis_settings` | 查看当前本地 REA 服务的请求、返回和清单限制，无需文件 |
+
+### 分析程序或镜像目录
+
+选择 **官方 · 目录与环境**，再选择 **桌面程序目录** 或 **OCI 镜像目录**。选择项目内专用的构建子目录，点击 **运行官方工具**。桌面程序结果列出候选运行时和依据文件数，不能证明程序能够正常启动。OCI 结果仅列出布局、索引、镜像与数据块统计，不展示配置中的环境变量、命令或镜像内容。
+
+- 宿主逐项核对文件权限、链接和路径，拒绝项目根目录、空目录、越界目标及含受限项的目录。子会话只能使用获授权的目录。
+- 每次生成独立快照，最多 512 项、16 层、合计 32 MiB，准备快照限时 15 秒。超限即停止，不会只扫描前几个文件再返回完整成功。
+- 结果首行的 **目录 SHA-256** 来自相对路径、目录标记和每份文件的内容摘要。每次查询都重新检查，不复用文件缓存。目录可能在构建期间改变，请优先选择构建完成后的目录。
+
+**运行参数** 只查询该次 REA 服务的五项启动值，包含归档成员数、请求与响应大小、工具输出及返回给 Agent 的大小上限。此查询不接收路径，不修改配置，也不能代替项目文件证据。AgentApp 的输入限制仍独立生效。
+
+### 会话调用
+
+主会话、职责会话及授权工单均使用 `rea_inspect`。先查可调用 ID，再用 ID 指定视图。两种官方对比工具都需要 `other` 作为新版文件。以下是独立的参数示例。
+
+```json
+{"view":"inventory","query":"available:","limit":64}
+```
+
+```json
+{"view":"inspect_artifact","path":"bin/Calculator.dll"}
+```
+
+```json
+{"view":"compare_managed_members","path":"bin/old/Calculator.dll","other":"bin/new/Calculator.dll"}
+```
+
+```json
+{"view":"inspect_desktop_application","path":"release/app"}
+```
+
+```json
+{"view":"inspect_oci_image_layout","path":"release/image"}
+```
+
+```json
+{"view":"inspect_analysis_settings"}
+```
+
+未命中缓存的官方查询在工作线程启动一次受限的本地 REA 服务。分析文件或目录前，宿主先检查职责范围和文件，复制已核对的字节到独立的命令临时目录。REA 只能读取配套包和该次临时目录，不能启动子进程或写入用户文件。服务启动后最多运行 25 秒，正常返回、失败或取消都终止服务并回收临时副本。异常退出遗留的租约由应用下次启动时检查和回收。内置 IL 视图仍直接传送字节，不产生程序集副本。
+
+回执中 `provider=rea-mcp` 表示官方调用，`official_tool` 记录具体 ID。宿主核对服务版本和请求类型。文件分析核对 SHA-256，目录分析核对官方摘要与当前临时快照的关联，最终仅提取各项工具允许的字段。对比通过同一进程内的两份文件证据执行，核对证据关联与左右顺序。工具的完整原始对象、绝对临时路径和诊断文本不会传给模型。输出是摘要，文件概览、签名清单和依赖数量不代表已验证程序行为或签名可信性。
+
+## 对比两个 .NET 程序集
+
+在 **公开 API 对比** 中，红色减号表示旧版中移除的声明，绿色加号表示新版中新增的声明。名称筛选只影响列表，摘要统计整个比较结果。示例调用如下。
+
+```json
+{"view":"compare","path":"bin/old/Calculator.dll","other":"bin/new/Calculator.dll","limit":20}
+```
+
+两条路径均须位于本次授权范围。每次查阅都会重新核对文件并对内容计算摘要。相同项目、文件、内容、视图、方法、筛选和页码可复用进程内缓存，命中时回执带有 `cache_hit=true`。缓存按序列化结果大小设置 4 MiB 预算，不保存目标文件副本。文件被替换或移除后，不会用旧结果代替读取。
+
+## 直接查看 .NET 方法指令
+
+选择含有托管元数据的 DLL 或 EXE，切换到 **.NET IL**，输入类型名或方法名后点击 **本地分析**。留空可浏览所有方法。点击方法名即可查看指令偏移、操作码和操作数。长列表每页最多显示 64 条，点击 **返回方法列表** 会回到当前筛选结果和页码。选择方法后插入草稿会带上方法标识，不带筛选词和指令内容。
+
+Agent 可通过同一个 `rea_inspect` 工具查询方法和读取指令。以下两次调用以自制测试程序集为例。
+
+```json
+{"path":"Calculator.dll","view":"il","query":"Calculator::LongAnswer"}
+```
+
+从列表中选择方法，使用返回的 MethodDef 标识。标识仅对当前程序集版本有效，重新构建后应重新查询。
+
+```json
+{"path":"Calculator.dll","view":"il","method":"0x06000003","limit":64}
+```
+
+回执中有 `next_offset` 时，将该值作为下次请求的 `offset`，保留同一筛选条件或方法标识。`offset` 从 0 开始计数，表示结果行序号。指令左侧的 `IL_0040` 表示方法体内的字节偏移。方法列表按名称筛选，已选方法的指令按原顺序显示。
+
+分析器只接收经宿主核对的文件字节，按需解析所选方法，无需写出程序集副本、IL 文本或报告。调用和字段引用尽量附上名称，并保留元数据标识。`ldstr` 只显示标识。此视图不生成 C# 源码。原生程序、没有 IL 方法体的声明和损坏的数据会给出相应的错误说明。
 
 ## 安装与运行时位置
 
@@ -39,6 +170,14 @@ $env:AGENTAPP_REA_ROOT = (Resolve-Path -LiteralPath '../trusted-runtime/rea').Pa
 
 ## 离线验收
 
+构建 AgentApp 和测试目标后，在仓库根目录用 CTest 验证真实官方工具链。以下命令以 Windows ARM64 Release 构建为例，运行前须已部署配套运行时。测试使用自制样例、模拟模型和离屏界面。运行时缺失而跳过的项不能计作通过。
+
+```powershell
+ctest --test-dir AgentApp/build/arm64 -C Release -R '^Agent\.(Tools\.Rea(Official|Runtime|Dispatch)|Desktop\.ReaPreviewRuntime)$' --output-on-failure
+```
+
+`Agent.Tools.ReaOfficial` 通过 AgentApp 的项目工具入口逐项核对官方清单、文件摘要、对比方向、缓存、格式错误、临时目录清理和保存的回执。其余三项覆盖内置解析器、职责会话的工单授权以及工作台选择与手动运行。
+
 先通过 `--verify`，再运行 `check.py`。它调用 CLI 的 `--version`，随后复用 [ReaInspection.py](../../Tests/ReaInspection.py) 的无入口 PE 测试数据，与 [ReaInspect.h](../../Modules/ToolRunModule/ReaInspect.h) 采用相同的 Node 权限和 [rea_inspect.mjs](../../Modules/ToolRunModule/rea_inspect.mjs) 解析程序。只向标准输入传一行 JSON 和紧随其后的字节。子进程可读目录限于 REA 包，样本没有磁盘路径。测试不启动桌面、模型、MCP 服务或目标程序。
 
 | 视图 | 通过条件 |
@@ -47,13 +186,17 @@ $env:AGENTAPP_REA_ROOT = (Resolve-Path -LiteralPath '../trusted-runtime/rea').Pa
 | `strings` | 忽略大小写筛选 `reafixture`，上限 1，仅返回 `ReaFixture one` 且 `truncated` 为真 |
 | `imports` | 包含 `fixture.dll!ExampleImport` |
 | `exports` | 包含 `ExampleExport` |
+| `il` | 找到指定方法，核对常量、调用、分支目标、跨页指令和无方法体时的提示 |
+| .NET 元数据与对比 | 核对可见性、重载次数、资源清单和新增删除的声明 |
+| 文件结构 | 核对节表、资源目录、GNU Build ID、WASM 节和 ZIP 条目 |
+| 包信息 | 核对 NuGet、VSIX、Go 版本，拒绝超限清单 |
 | 格式错误 | 对纯文本请求导入表返回 `ok=false` 和 `UNSUPPORTED_FORMAT` |
 
-解析程序接收 `{view, query, limit, length}`，返回 `{ok, summary, items, truncated}` 或 `{ok:false, code}`。主程序负责项目归属和文件授权。
+解析程序接收 `{view, query, limit, length, offset}`。IL 支持 `method`，对比时添加 `other_length`，按顺序传入两份字节。官方目录在宿主侧校验和读取，无需运行子进程。结果包含 `{ok, summary, items, truncated}` 和可选的 `next_offset`，失败时返回 `{ok:false, code}`。主程序负责项目归属和文件授权。
 
 `rea_inspect` 的可选参数 `limit` 表示期望返回的条数，默认 20。AgentApp 在调用解析程序前将超过 64 的正整数限制为 64。成功回执中的 `effective_limit` 表示本次实际采用的上限，`truncated` 表示结果是否有截断。非正数、小数、字符串、布尔值和 `null` 会收到 `INVALID_ARGUMENT` 工具回执。模型可以省略该参数或改用正整数继续，模型中继不会因条数错误中断响应或自动重试。
 
-手动点击「本地分析」不会生成 Agent 工具记录。模型调用 `rea_inspect` 时，工具模块会在本地保存调用参数和返回结果，其中可能包含筛选词、路径及匹配内容。执行回放的目标摘要仅额外提取 `view`，取值限定为 `overview`、`strings`、`imports`、`exports`。请勿将本机工具记录或样本提交到仓库。
+手动点击「本地分析」不会生成 Agent 工具记录。模型调用 `rea_inspect` 时，工具模块会在本地保存调用参数和返回结果，其中可能包含筛选词、路径及匹配内容。执行回放的 IL 目标摘要只显示路径和视图，展开回执可查看指令。请勿将本机工具记录或样本提交到仓库。
 
 ## 与官方 CLI 对照
 

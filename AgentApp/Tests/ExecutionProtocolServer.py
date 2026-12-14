@@ -33,6 +33,9 @@ output_prompts = {
     "请用命令把项目文件列表导出为 清单.txt。": "outputCommand",
     "请把报告保存到 Common/报告.md。": "outputExplicit",
     "请导出摘要。": "outputDefault",
+    "我要你出完整的策划案，用html格式，方便我能看懂你逆向出来成果，你可以把我当作一个策划": "outputUnfinished",
+    "刚出错了，你继续": "outputHtml",
+    "继续": "outputRestored",
     "你好": "outputReset",
 } if os.getenv("AGENT_PROTOCOL_CASE") == "output-routing" else {}
 
@@ -80,7 +83,7 @@ def tool(thread, turn, call, name, arguments, sent=None):
 
 def tool_result(thread, turn, call, name, arguments, *, expect_error=False):
     reply = tool(thread, turn, call, name, arguments)
-    assert reply["isError"] == expect_error, reply
+    assert reply["isError"] == expect_error, (name, call, reply)
     if expect_error:
         return reply["content"][0]["text"]
     return json.loads(reply["content"][0]["text"])
@@ -102,6 +105,60 @@ def check_file_permissions(thread, turn, writable):
             assert denied["code"] == -32602 and "unavailable" in denied["message"], denied
 
 
+def html_opening():
+    css = "".join(f".card-{i}{{padding:{i%8}px;color:#274032}}\n" for i in range(240))
+    opening = '<!doctype html>\r\n<html lang="zh"><head><style>' + css + '</style></head><body>\n'
+    return opening.ljust(32766) + "🌱"
+
+
+def output_html(thread, turn):
+    target = root / "p/Output/plan.html"
+    path = "@output/plan.html"
+    # The previous turn used this same path and stopped after part 1.
+    error = tool_result(thread, turn, "html-orphan", "create_file",
+                        {"path":path, "content":"stale tail", "part":1, "final":True}, expect_error=True)
+    assert json.loads(error)["code"] == "OUTPUT_PART_ORDER" and not target.exists(), error
+    # Exercise the real MCP path with an oversized CSS opening and astral text.
+    # Seven full sections, then a short tail and its last character fill the
+    # document exactly. JSON escaping and UTF-16 units have different costs.
+    parts = [html_opening()]
+    parts.extend(f"<p>{i}{'玩法' * 16379}🌱</p>" for i in range(6))
+    parts.extend(["\n</body></html".rjust(32767), ">"])
+    assert [len(t.encode("utf-16-le")) // 2 for t in parts] == [32768]*7 + [32767,1]
+    assert 131072 < len(json.dumps(parts[1])) < 262144
+    for i, invalid in enumerate(({"part":1}, {"final":False}, {"part":0,"final":False},
+                                 {"part":65,"final":True}, {"part":1,"final":"false"},
+                                 {"part":1,"final":False,"content":"a"*32767 + "🌱"},
+                                 {"part":1,"final":False,"content":"a\0b"})):
+        error = tool_result(thread, turn, f"html-invalid-{i}", "create_file",
+                            {"path":path, "content":"invalid", **invalid}, expect_error=True)
+        assert json.loads(error)["code"] == "INVALID_ARGUMENT", error
+    assert not target.exists()
+    for number, text in enumerate(parts[1:], 2):
+        final = number == len(parts)
+        args = {"path":path, "content":text, "part":number, "final":final}
+        if number in (8, 9):
+            # Exhausting the document before final=true and going one unit
+            # over on the final call must both leave the staged prefix intact.
+            error = tool_result(thread, turn, f"html-limit-{number}", "create_file",
+                                {**args,"content":text + "x"}, expect_error=True)
+            assert json.loads(error)["code"] == "INVALID_ARGUMENT" and not target.exists(), error
+        if number == 2:
+            for i, bad in enumerate(({**args,"part":1}, {**args,"part":3}, {**args,"path":"@output/other.html"},
+                                     {"path":path,"content":"premature"})):
+                error = tool_result(thread, turn, f"html-conflict-{i}", "create_file", bad, expect_error=True)
+                assert json.loads(error)["code"] == ("OUTPUT_PART_ORDER" if i < 2 else "OUTPUT_DRAFT_PENDING"), error
+        assert not target.exists()
+        saved = tool_result(thread, turn, "outputHtml" if final else f"html-stage-{number}", "create_file", args)
+        assert saved["ok"] is True, saved
+        if not final:
+            assert saved["staged"] is True and (saved["part"], saved["next_part"]) == (number, number+1), saved
+            assert "output_path" not in saved and not target.exists(), saved
+    assert Path(saved["output_path"]) == target and target.read_bytes() == "".join(parts).encode("utf-8")
+    tool_result(thread, turn, "html-overwrite", "create_file",
+                {"path":path, "content":"replacement", "part":1, "final":True}, expect_error=True)
+
+
 def output_turn(thread, turn, label):
     # The mock app-server bypasses model instructions and talks directly to the real MCP server.
     send({"id":"ready-" + turn, "method":"fixture/barrier", "params":{}})
@@ -109,6 +166,12 @@ def output_turn(thread, turn, label):
     if label == "outputReset":
         assert policies[thread]["type"] == "workspaceWrite", policies[thread]
         check_file_permissions(thread, turn, writable=True)
+        error = tool_result(thread, turn, "ordinary-oversize", "create_file",
+                            {"path":"Service/oversize.txt", "content":"a"*65536}, expect_error=True)
+        assert "65536" in error and not (root / "p/Service/oversize.txt").exists(), error
+        error = tool_result(thread, turn, "html-expired", "create_file",
+                            {"path":"@output/expired.html", "content":"expired", "part":1, "final":True}, expect_error=True)
+        assert json.loads(error)["code"] == "OUT_OF_SCOPE" and not (root / "p/Output/expired.html").exists(), error
         tool_result(thread, turn, "ordinary-after-export", "create_file",
                     {"path":"Service/ordinary.txt", "content":"ordinary project file\n"})
         return
@@ -117,10 +180,52 @@ def output_turn(thread, turn, label):
     assert not {"edit_file", "delegate_tasks", "collaboration_request", "run_isolated_command", "run_project_command",
                 "ticket_create_file", "ticket_apply_patch"}.intersection(listed), list(listed)
     assert listed["create_file"]["annotations"]["readOnlyHint"] is False
+    if label in ("outputRestored", "outputUnfinished", "outputHtml"):
+        assert "export_command" not in listed, listed.keys()
+    if label == "outputRestored":
+        if os.getenv("AGENT_OUTPUT_SEED"):
+            staged = tool_result(thread, turn, "html-stage-restored", "create_file",
+                                 {"path":"@output/restored.html", "content":"<p>恢复", "part":1, "final":False})
+            assert staged["staged"] is True and staged["next_part"] == 2 and "output_path" not in staged, staged
+            mark("seed-staged", turn)
+            assert stop[turn].wait(15), "Host did not interrupt after saving"
+            return
+        assert not (root / "p/Output/restored.html").exists()
+        error = tool_result(thread, turn, "html-repeated", "create_file",
+                            {"path":"@output/restored.html", "content":"<p>重复", "part":1, "final":False},
+                            expect_error=True)
+        assert json.loads(error)["code"] == "OUTPUT_PART_ORDER", error
+        saved = tool_result(thread, turn, label, "create_file",
+                            {"path":"@output/restored.html", "content":"策划案</p>", "part":2, "final":True})
+        assert saved["ok"] and Path(saved["output_path"]) == root / "p/Output/restored.html", saved
+        return
+    if label == "outputUnfinished":
+        # An upstream completed turn must not be mistaken for a published file.
+        path = "@output/plan.html"
+        invalid = tool_result(thread, turn, "html-missing-"+turn, "create_file",
+                              {"path":path,"content":"invalid"}, expect_error=True)
+        assert json.loads(invalid)["code"] == "INVALID_ARGUMENT", invalid
+        first = not (root / "prior-draft").exists()
+        staged = tool_result(thread, turn, "html-stage-unfinished-"+turn, "create_file",
+                             {"path":path, "content":"discard this draft" if first else html_opening(),
+                              "part":1, "final":False})
+        mark("prior-draft")
+        assert staged["ok"] is True and staged["staged"] is True and staged["next_part"] == 2, staged
+        assert "output_path" not in staged and not (root / "p/Output/plan.html").exists()
+        return
+    if label == "outputHtml":
+        return output_html(thread, turn)
+    if label == "outputDefault":
+        error = tool_result(thread, turn, "ordinary-part-too-long", "create_file",
+                            {"path":"@output/摘要.md", "part":1, "final":True, "content":"甲"*4095+"🌱"},
+                            expect_error=True)
+        assert json.loads(error)["code"] == "INVALID_ARGUMENT", error
     command = listed["export_command"]
     assert command["annotations"]["readOnlyHint"] is False
     schema = command["inputSchema"]
-    assert set(schema["required"]) == {"path","command"} and "root" not in schema["properties"], schema
+    assert set(schema["required"]) == {"path","command"} and set(schema["properties"]) == {"path","command","inputs"}, schema
+    inputs = schema["properties"]["inputs"]
+    assert inputs["type"] == "array" and inputs["items"]["type"] == "string" and inputs["maxItems"] == 64, inputs
     directory, name, content = {
         "outputCommand": ("Output", "清单.txt", "proof.txt\n"),
         "outputExplicit": ("Common", "报告.md", "# 报告\n"),
@@ -134,9 +239,16 @@ def output_turn(thread, turn, label):
         tool_result(thread, turn, label + "-rename", "create_file",
                     {"path":"@output/unrequested.md", "content":"unexpected"}, expect_error=True)
     if label == "outputCommand":
-        # Reject a caller-selected root before starting any command. Isolated execution has its own fixture.
-        tool_result(thread, turn, "output-bad-command", "export_command",
-                    {"path":name, "root":"Service", "command":"printf unexpected"}, expect_error=True)
+        # No extra fields, scope changes or invalid input lists may reach the export runner.
+        invalid = [{"root":"Service"}, {"extra":True}, {"public_note":"unexpected"},
+                   {"inputs":[], "extra":True}, {"inputs":[], "root":"Service"}]
+        invalid.extend({"inputs":value} for value in (
+            None, "proof.txt", [1], ["../proof.txt"], ["@output/old.txt"], [".", "proof.txt"],
+            [f"file-{i}" for i in range(65)]))
+        for i, extra in enumerate(invalid):
+            error = tool_result(thread, turn, f"output-bad-command-{i}", "export_command",
+                                {"path":name, "command":"printf unexpected", **extra}, expect_error=True)
+            assert json.loads(error)["code"] == "INVALID_ARGUMENT", error
     saved = tool_result(thread, turn, label, "create_file", {"path":"@output/" + name, "content":content})
     assert saved["ok"] and Path(saved["output_path"]) == root / "p" / directory / name, saved
 
@@ -464,12 +576,26 @@ def execute(thread, turn, label):
         mark("started-" + label)
         if label in output_prompts.values():
             output_turn(thread, turn, label)
+            if os.getenv("AGENT_OUTPUT_SEED"):
+                return
         elif os.getenv("AGENT_DIRECT_WORKFLOW"):
             send({"id":"ready-" + turn,"method":"fixture/barrier","params":{}})
             wait("ready-" + turn)
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command":
                 from ManagedCommand import exercise
                 exercise(root, thread, turn, label, routes[thread], rpc, tool)
+                if label == "managedExport":
+                    for case, inputs, command in (
+                        ("empty", [], "test ! -e proof.txt && printf empty"),
+                        ("selected", ["Service/proof.txt"], "test ! -e proof.txt && cat Service/proof.txt"),
+                        ("full", ["."], "cat proof.txt"),
+                    ):
+                        name = case + ".txt"
+                        result = tool_result(thread, turn, "export-" + case, "export_command",
+                                             {"path":name, "inputs":inputs, "command":command})
+                        path = root / "p/Output" / name
+                        assert result["ok"] and Path(result["output_path"]) == path
+                        assert path.read_bytes() == (b"empty" if case == "empty" else b"proof from fixture p")
             elif label == "directChat":
                 check_file_permissions(thread, turn, writable=True)
             else:
@@ -694,7 +820,7 @@ for line in sys.stdin:
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
         result = {"thread":{"id":thread,"turns":[]},"cwd":p["cwd"],"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
-        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns:
+        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns or (output_prompts and method == "thread/resume"):
             snapshot = root / (thread + ".json")
             if snapshot.is_file():
                 result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
@@ -714,6 +840,9 @@ for line in sys.stdin:
         send({"method":"thread/settings/updated","params":{"threadId":thread,"threadSettings":{
             k:p[k] for k in ("cwd","approvalPolicy","approvalsReviewer","sandboxPolicy")}}})
     elif method == "turn/start":
+        if os.getenv("AGENT_OUTPUT_REFUSAL"):
+            mark("protocol-failure","Draft mismatch reached turn/start")
+            continue
         thread = p["threadId"]
         if scripted_turns:
             threading.Thread(target=exercise_turn, args=(root, thread, p, send, tool_result, wait), daemon=True).start()
@@ -728,7 +857,21 @@ for line in sys.stdin:
         if output_prompts and p.get("input") and (output_case := output_prompts.get(p["input"][0]["text"])):
             registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
             facts = registry["agents"]["b"]["pinnedContext"]
+            if output_case in ("outputRestored", "outputUnfinished", "outputHtml"):
+                assert "next_part" in terminal_rules and "export_command" not in terminal_rules
+                if output_case == "outputHtml" or (output_case == "outputRestored" and not os.getenv("AGENT_OUTPUT_SEED")):
+                    assert "output_draft" in terminal_rules and "part=1" not in terminal_rules
+                    progress = facts["output_draft"]
+                    expected = html_opening() if output_case == "outputHtml" else "<p>恢复"
+                    path = "@output/plan.html" if output_case == "outputHtml" else "@output/restored.html"
+                    assert progress == {"path":path,"next_part":2,"utf16_units":len(expected.encode("utf-16-le"))//2,
+                                        "tail":expected.encode("utf-16-le")[-512:].decode("utf-16-le")}, progress
+                else:
+                    assert "part=1" in terminal_rules and "output_draft" not in facts
+            else:
+                assert "next_part" not in terminal_rules and "output_draft" not in facts
             metadata.update(output_case=output_case, sandbox=p["sandboxPolicy"], approval=p["approvalPolicy"],
+                            task_id=facts["task_id"],
                             output_facts={k:v for k,v in facts.items() if k.startswith("output_") or k in ("sandbox","native_commands")})
         if os.getenv("AGENT_DIRECT_WORKFLOW"):
             registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
@@ -736,7 +879,7 @@ for line in sys.stdin:
             metadata["binding"] = owner["pinnedContext"].get("session_work")
         trace_instructions(method, thread=thread, model=p.get("model"), mode_model=settings.get("model"),
                            context=json.loads(context["value"]), automatic="toolOutput" in p, **metadata)
-        turn = "turn-" + str(next(numbers))
+        turn = "seed-turn" if os.getenv("AGENT_OUTPUT_SEED") else "turn-" + str(next(numbers))
         turns[thread] = turn
         stop[turn] = threading.Event()
         send({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress"}}})
@@ -772,6 +915,11 @@ for line in sys.stdin:
                          "继续":"directFix","你好":"directChat"}[prompt]
             else:
                 label = output_prompts.get(prompt) or classify(prompt)
+            if label in output_prompts.values() or label in ("directChat", "managedChat", "managedReader", "managedExport"):
+                assert all(name in terminal_rules for name in ("read_file", "list_directory", "search_text")), terminal_rules
+                assert "ticket_read_file" not in terminal_rules and "work_state.workflow" not in terminal_rules
+            if label == "directRead":
+                assert "ticket_read_file" in terminal_rules and "work_state.workflow" in terminal_rules
             if os.getenv("AGENT_TRACE_PROTOCOL") and label in ("first", "pair"):
                 user_item = {"type":"userMessage","id":"user-" + turn,"content":[{"type":"text","text":prompt}]}
                 send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":user_item}})

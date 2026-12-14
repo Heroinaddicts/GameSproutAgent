@@ -39,6 +39,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     quint64 subscription_ = 0;
     int step_ = 0;
     qsizetype outputStep_ = 0;
+    bool resumedExportSent_ = false;
+    bool interruptSent_ = false;
     bool Initialize(AgentApp::AgentViewApi* api) override {
         receipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
         return receipts_ && AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
@@ -69,6 +71,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                 phaseError_ = "Multiple holders in serial project " + project;
         });
         clock_.start();
+        if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "output-routing")
+            check(sessions_->SelectSession("p","b",error),error);
     }
     bool file(const QString& name) const { return run_.exists(name); }
     void allow(const QString& name) {
@@ -226,11 +230,62 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         check(phaseError_.isEmpty(),phaseError_);
         QFile failed(run_.filePath("protocol-failure"));
         if (failed.open(QIODevice::ReadOnly)) check(false,QString::fromUtf8(failed.readAll()));
-        check(clock_.elapsed() < 65000,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
+        // The official REA suite starts a restricted process for each uncached request.
+        const auto timeoutMs = qEnvironmentVariable("AGENT_REA_OFFICIAL")=="1" ? 240000 : 65000;
+        check(clock_.elapsed() < timeoutMs,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-review") { nativeReview(); return; }
         if (qEnvironmentVariableIsSet("AGENT_DIRECT_WORKFLOW")) { directWork(); return; }
         QString error;
         if (step_ == 0) {
+            if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "output-routing") {
+                const auto conversation = sessions_->Conversation("b");
+                const bool seed = qEnvironmentVariableIsSet("AGENT_OUTPUT_SEED");
+                const auto refusal = qEnvironmentVariable("AGENT_OUTPUT_REFUSAL");
+                if (seed && resumedExportSent_ && !interruptSent_ && conversation.canInterrupt && file("seed-staged")) {
+                    check(sessions_->Interrupt("b",error),error);
+                    interruptSent_ = true;
+                    return;
+                }
+                if (conversation.busy) return;
+                if (!resumedExportSent_) {
+                    if (seed)
+                        check(conversation.lastTurnId == "prior-1" && !conversation.error.isEmpty() &&
+                              conversation.messages.size() == 2 &&
+                              conversation.messages.last().text == QStringLiteral("刚出错了，你继续"),
+                              "Expected both failed turns from the saved thread");
+                    else if (!refusal.isEmpty())
+                        check(conversation.lastTurnId == "rejected-final" &&
+                              conversation.error.contains(QStringLiteral("分段输出未完成")),
+                              "An interrupted prefix and rejected final became a completed document");
+                    else
+                        check(conversation.interrupted && conversation.messages.size() == 3 &&
+                              conversation.messages.last().text == QStringLiteral("继续"),
+                              "Expected the interrupted turn after restarting the host");
+                    resumedExportSent_ = true;
+                    send("b",QStringLiteral("继续"));
+                    return;
+                }
+                if (!refusal.isEmpty()) {
+                    check(conversation.error.contains(QStringLiteral("原稿已保留，未请求模型")) &&
+                          conversation.error.contains(refusal=="occupied" ? QStringLiteral("已存在")
+                                                                         : QStringLiteral("不符")),
+                          QStringLiteral("Expected a local draft refusal: ") + refusal + " " + conversation.error);
+                    std::puts("Verified local draft refusal");
+                    step_ = -1;
+                    QApplication::quit();
+                    return;
+                }
+                if (seed) {
+                    check(interruptSent_ && conversation.interrupted && !file("p/Output/restored.html"),
+                          "Expected an interrupted draft without a published document");
+                    std::puts("Verified interrupted document checkpoint");
+                    step_ = -1;
+                    QApplication::quit();
+                    return;
+                }
+                check(conversation.error.isEmpty(),conversation.error);
+                check(file("p/Output/restored.html"), "Failed to recover output routing from the saved thread");
+            }
             send("a","holdA");
             ++step_;
         } else if (step_ == 1 && file("started-holdA")) {
@@ -353,15 +408,22 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else if (step_ == 20 && execution_->Work("p").isEmpty() && execution_->Work("q").isEmpty()) {
             if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "output-routing") {
                 // Reuse a writable thread so both the destination and the native policy have to change in place.
+                static const auto unfinishedPlan = QStringLiteral("我要你出完整的策划案，用html格式，方便我能看懂你逆向出来成果，你可以把我当作一个策划");
                 static const QStringList requests{
                     QStringLiteral("请用命令把项目文件列表导出为 清单.txt。"),
                     QStringLiteral("请把报告保存到 Common/报告.md。"),
                     QStringLiteral("请导出摘要。"),
+                    unfinishedPlan, unfinishedPlan, // Repeating the whole task starts a new document.
+                    QStringLiteral("刚出错了，你继续"),
                     QStringLiteral("你好")
                 };
                 const auto conversation = sessions_->Conversation("b");
                 if (conversation.busy) return;
-                check(conversation.error.isEmpty(), conversation.error);
+                if (outputStep_ > 0 && requests.at(outputStep_ - 1) == unfinishedPlan) {
+                    check(conversation.error.contains(QStringLiteral("分段输出未完成")) && conversation.error.contains("plan.html"),
+                          QStringLiteral("Missing incomplete draft diagnostic: ") + conversation.error);
+                    check(!file("p/Output/plan.html"), "An unfinished HTML plan was published");
+                } else check(conversation.error.isEmpty(), conversation.error);
                 if (outputStep_ < requests.size()) {
                     send("b", requests.at(outputStep_++));
                     return;

@@ -6,6 +6,40 @@
 
 namespace AgentPresentation {
 
+inline QString estimatedYuan(qint64 nanoCny) {
+    if (nanoCny < 0) return {};
+    if (nanoCny && nanoCny < 100000) return QStringLiteral("不足 ¥0.0001");
+    return QStringLiteral("¥%1").arg(nanoCny / 1.0e9, 0, 'f', 4);
+}
+
+inline QString taskUsage(const AgentTaskUsage& usage) {
+    if (usage.requests < 0) return {};
+    QString text = QStringLiteral("本任务累计 %1 次请求").arg(usage.requests);
+    if (usage.retries > 0) text += QStringLiteral("（重试 %1 次）").arg(usage.retries);
+    const bool partial = usage.unknownRequests > 0;
+    const bool anyReported = !partial || usage.requests > usage.unknownRequests;
+    if (usage.input >= 0 && anyReported) {
+        text += (partial ? QStringLiteral(" · 已知输入 %1") : QStringLiteral(" · 输入 %1")).arg(usage.input);
+        if (usage.cached >= 0) text += QStringLiteral("（缓存命中 %1）").arg(usage.cached);
+    }
+    if (usage.output >= 0 && anyReported) text += QStringLiteral(" · 输出 %1").arg(usage.output);
+    if (usage.costNanoCny >= 0 && anyReported)
+        text += (partial ? QStringLiteral(" · 已计价部分预估 %1") : QStringLiteral(" · 预估 %1")).arg(estimatedYuan(usage.costNanoCny));
+    if (partial) text += QStringLiteral(" · %1 次未回报用量，统计不完整").arg(usage.unknownRequests);
+    return text;
+}
+
+inline QString taskUsageNote(const AgentTaskUsage& usage) {
+    if (usage.requests < 0) return {};
+    QString note = QStringLiteral("累计输入包含重复发送的上下文，缓存命中已计入输入。");
+    if (usage.dailyCostNanoCny >= 0)
+        note += QStringLiteral("\n截至本次统计，AgentApp 当日全部已计价 DeepSeek 请求预估 %1（北京时间）。")
+                    .arg(estimatedYuan(usage.dailyCostNanoCny));
+    if (usage.costNanoCny >= 0 || usage.dailyCostNanoCny >= 0)
+        note += QStringLiteral("\n按 DeepSeek 工作日分时价格估算，节假日可能有差异，以服务商账单为准。");
+    return note;
+}
+
 inline QString budgetUsage(const ContextBudgetSnapshot& budget) {
     if (!budget.requests) return {};
     if (budget.lastOutputTokens >= 0)

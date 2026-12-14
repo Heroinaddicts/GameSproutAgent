@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ReaViews.h"
 #include <QList>
 #include <QHash>
 #include <QJsonObject>
@@ -30,9 +31,18 @@ inline QJsonObject AgentToolTarget(const QJsonObject& args) {
         if (v.isString()) target.insert(key,v.toString().left(1024));
         else if (v.isDouble()) target.insert(key,v);
     }
+    const auto part = args.value("part").toInt();
+    if (part >= 1 && part <= 64 && args.value("final").isBool() && args.value("path").toString().startsWith("@output/")) {
+        target["part"] = part;
+        target["final"] = args.value("final");
+    }
     const auto view=args.value("view").toString();
-    if (view=="overview" || view=="strings" || view=="imports" || view=="exports")
+    if (!view.isEmpty() && !ReaViews::label(view).isEmpty()) {
         target["view"]=view;
+        target.remove("query");
+        if (ReaViews::needsOther(view) && args.value("other").isString())
+            target["other"]=args.value("other").toString().left(1024);
+    }
     if (args.value("command").isString()) {
         const auto first=args["command"].toString().simplified().section(' ',0,0);
         if (!first.isEmpty() && first.size()<=80 && std::all_of(first.begin(),first.end(),[](QChar c){

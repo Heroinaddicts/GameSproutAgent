@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "ProjectToolServer.h"
+#include "OutputDraft.h"
 #include "IContextBudgetModule.h"
 #include "IApprovalModule.h"
 #include "IAgentTaskModule.h"
@@ -63,8 +64,16 @@ private:
             bool guarded = false;
             bool readOnly = false;
             bool projectCommands = false;
+            // Permissions are per turn. Only the acknowledged prefix can resume.
+            bool parts = false;
+            bool partsRequired = false;
+            QString taskId, sourceTurn;
+            bool continuation = false, draftChecked = false, staging = false;
+            OutputDraftStore::Draft draft;
+            QSet<QString> stagedCalls;
+            int publishing = 0;
         } output;
-        QString lastUserRequest;
+        QString lastUserRequest, lastUserTurn, lastTaskId;
         QHash<QString, QString> streaming;
         QHash<QString, QJsonArray> patchChanges;
         DispatchToolScope dispatch;
@@ -148,6 +157,10 @@ private:
                                                        CodexInputKind kind, int ticketRevision, QString& error) const;
     bool CanPublishOutput(const QString& actor, const Session& session) const;
     bool OutputToolAllowed(const QString& actor, const Session& session, const QString& name) const;
+    bool PrepareOutputPublication(ProjectToolCall& call, IToolRunModule::Completion& done);
+    OutputDraftStore::Slot DraftSlot(const QString& actor, const Session& session) const;
+    void DiscardDraft(const QString& actor);
+    void ResumeDraft(const QString& actor, const QString& text);
     bool BindContext(const QString& actor, const QString& thread, const QStringList& roots,
                      const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error,
                      const QString& resumedTurn = {});
@@ -209,6 +222,7 @@ private:
     std::unique_ptr<ProjectToolServer> toolServer_;
     std::unique_ptr<CodexTransport> transport_;
     QThreadPool historyPool_;
+    QThreadPool draftPool_;
     QHash<QString,std::shared_ptr<Resume>> restoring_;
     std::deque<QJsonObject> deferredServerCalls_;
     QHash<QString, Session> sessions_;

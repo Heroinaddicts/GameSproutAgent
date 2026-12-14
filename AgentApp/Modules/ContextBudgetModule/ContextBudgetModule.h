@@ -31,6 +31,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
         int window = 0;
         int capacity = 0;
         bool deepseek = false;
+        bool priced = false;
         QJsonObject config;
     };
     static Route MakeRoute(const AgentModelProfile& profile);

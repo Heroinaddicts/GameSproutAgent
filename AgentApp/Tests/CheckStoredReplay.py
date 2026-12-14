@@ -146,6 +146,14 @@ if args.rea_preview:
         env["QT_QPA_FONTDIR"] = str(Path(env["SYSTEMROOT"]) / "Fonts")
     env["AGENT_REA_PREVIEW"] = args.rea_preview
     (workspace / "sample data.bin").write_bytes(sample())
+    if args.rea_preview == "Runtime":
+        from ReaInspection import managed_sample
+        fixture = workspace / "app-fixture"
+        fixture.mkdir()
+        (fixture / "App.exe").write_bytes(sample())
+        (fixture / "Demo.dll").write_bytes(managed_sample())
+        (workspace / "Calculator.dll").write_bytes(managed_sample())
+        (workspace / "CalculatorV2.dll").write_bytes(managed_sample().replace(b"LongAnswer", b"NextAnswer"))
     (run / "outside.bin").write_bytes(b"outside the fixture project")
 for attempt in range(1 if args.rea_preview else 2):
     result=subprocess.run([str(args.agent),"--plugin-dir="+str(plugins.parent)],env=env,capture_output=True,timeout=65)
@@ -155,10 +163,13 @@ for attempt in range(1 if args.rea_preview else 2):
         raise SystemExit(1)
     if args.rea_preview:
         if args.rea_preview == "Runtime":
-            screenshot = run / "rea-preview.png"
-            with screenshot.open("rb") as image:
-                assert image.read(8) == b"\x89PNG\r\n\x1a\n", screenshot
-            print("REA preview:", screenshot, flush=True)
+            for name in ("preview", "catalog", "inventory", "compare", "compare-narrow", "il-methods",
+                         "il-operands", "il-instructions", "official-tools", "official-index",
+                         "official-filter", "official-artifact", "official-directory", "official-settings"):
+                screenshot = run / f"rea-{name}.png"
+                with screenshot.open("rb") as image:
+                    assert image.read(8) == b"\x89PNG\r\n\x1a\n", screenshot
+                print("REA preview:", screenshot, flush=True)
         # The fake adapter saves every Send. Manual preview must not generate a turn or a tool receipt.
         assert not (profile/"fixture-rollouts.json").exists()
         assert not any((profile/"project-tool-runs").rglob("*.json"))
@@ -167,6 +178,9 @@ for attempt in range(1 if args.rea_preview else 2):
         assert [event["action"] for event in read(profile/"collaborations"/f"{args.ticket}.json")["events"]] == [
             event["action"] for event in order["events"]]
         assert (workspace / "sample data.bin").read_bytes() == sample()
+        if args.rea_preview == "Runtime":
+            assert (workspace / "Calculator.dll").read_bytes() == managed_sample()
+            assert (workspace / "CalculatorV2.dll").read_bytes() == managed_sample().replace(b"LongAnswer", b"NextAnswer")
         continue
     if not args.source and not args.payment:
         history = read(profile/"agent-history"/(key+".json"))

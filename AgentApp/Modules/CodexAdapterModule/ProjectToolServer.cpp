@@ -13,6 +13,8 @@
 namespace {
 using Status = QHttpServerResponder::StatusCode;
 constexpr qsizetype MaxCallBytes = 64 * 1024;
+// A JSON-escaped UTF-16 unit can take six bytes, plus the MCP envelope.
+constexpr qsizetype MaxSectionBytes = 256 * 1024;
 bool projectEdit(const QString& name) {
     return name == "create_file" || name == "edit_file" || name == "export_command";
 }
@@ -58,8 +60,8 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
     toolAvailable_ = std::move(toolAvailable);
     auto config = http_.configuration();
     // Allow one bounded overflow band so a caller gets actionable feedback
-    // instead of a dropped HTTP connection. The dispatch limit remains 64 KiB.
-    config.setMaximumBodySize(2 * MaxCallBytes);
+    // instead of a dropped HTTP connection. Ordinary calls still have a 64 KiB limit.
+    config.setMaximumBodySize(MaxSectionBytes + MaxCallBytes);
     http_.setConfiguration(config);
     http_.route("/mcp", [this](const QHttpServerRequest& request, QHttpServerResponder& responder) {
         Handle(request, responder);
@@ -112,10 +114,15 @@ void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerRes
     }
     const auto id = message.value("id");
     const auto params = message.value("params").toObject();
-    if (request.body().size() > MaxCallBytes) {
+    const auto section = params.value("arguments").toObject();
+    const bool documentSection = method == "tools/call" && params.value("name") == "create_file" &&
+        section.value("part").isDouble() && section.value("final").isBool() &&
+        section.value("path").toString().startsWith("@output/") && section.value("content").isString();
+    const auto byteLimit = documentSection ? MaxSectionBytes : MaxCallBytes;
+    if (request.body().size() > byteLimit) {
         const auto name = params.value("name").toString();
-        QString reason = QStringLiteral("请求正文为 %1 字节，含 JSON 转义和元数据最多 65536 字节。未执行工具，请缩小请求。")
-                             .arg(request.body().size());
+        QString reason = QStringLiteral("请求正文为 %1 字节，含 JSON 转义和元数据最多 %2 字节。未执行工具，请缩小请求。")
+                             .arg(request.body().size()).arg(byteLimit);
         if (method == "tools/call" && !id.isUndefined()) {
             if ((name == "ticket_create_file" || name == "ticket_apply_patch" || name == "ticket_stage_text")
                 && toolAvailable_(session, "ticket_stage_text"))

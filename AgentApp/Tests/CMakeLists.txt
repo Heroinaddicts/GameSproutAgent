@@ -334,6 +334,11 @@ if(relay_test_python)
         "${CMAKE_CURRENT_BINARY_DIR}/rea-runtime/$<CONFIG>")
     set_tests_properties(Agent.Tools.ReaRuntime PROPERTIES TIMEOUT 120 ENVIRONMENT "AGENT_DIRECT_WORKFLOW=rea-runtime"
         SKIP_RETURN_CODE 77 LABELS "integration;local-rea")
+    add_test(NAME Agent.Tools.ReaOfficial COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/rea-official/$<CONFIG>")
+    set_tests_properties(Agent.Tools.ReaOfficial PROPERTIES TIMEOUT 300
+        ENVIRONMENT "AGENT_DIRECT_WORKFLOW=rea-runtime;AGENT_REA_OFFICIAL=1"
+        SKIP_RETURN_CODE 77 LABELS "integration;local-rea")
     add_test(NAME Agent.Tools.ReaDispatch COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/rea-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Tools.ReaDispatch PROPERTIES TIMEOUT 120 ENVIRONMENT "AGENT_PROTOCOL_CASE=rea-dispatch"
@@ -439,6 +444,11 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentApp>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/session-model-relay/$<CONFIG>" --sessions)
     set_tests_properties(Agent.Context.SessionModelRelay PROPERTIES TIMEOUT 90)
+    foreach(case IN ITEMS ContextProjection TaskUsage)
+        add_test(NAME Agent.Context.${case} COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/${case}Tests.py")
+        set_tests_properties(Agent.Context.${case} PROPERTIES TIMEOUT 60)
+    endforeach()
     add_test(NAME Agent.Context.TicketWorkState COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/TicketWorkStateTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")

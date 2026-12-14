@@ -639,6 +639,13 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
             || call.ticketDirectory.isEmpty() || QFileInfo(call.ticketDirectory).canonicalFilePath()!=call.ticketDirectory
             || isLink(QFileInfo(call.ticketDirectory)) || !bind(call,writable,ticket,ws))
             return ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("无法确认本次分析所属的工单、工作区或接单会话。"));
+        for (const auto field : {"path","other"}) {
+            if (!call.arguments.contains(field)) continue;
+            const auto path = call.arguments.value(field);
+            if (!path.isString()) return ReaInspect::failure("INVALID_ARGUMENT",QStringLiteral("文件路径必须为文本。"));
+            if (!TicketPaths::safeRelative(path.toString()) || !TicketPaths::inScope(writable,path.toString()))
+                return ReaInspect::failure("OUT_OF_SCOPE",QStringLiteral("仅允许分析本工单职责目录内的文件。"));
+        }
         return ReaInspect::Execute(call,cancel);
     }
     if (!bind(call,writable,ticket,ws)) return error("INVALID_WORKSPACE","Ticket workspace, owner or scope no longer matches.");

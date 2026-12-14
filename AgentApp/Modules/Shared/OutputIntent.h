@@ -39,7 +39,7 @@ inline bool nonInstruction(const QString& clause) {
     return clause.contains(skip);
 }
 
-inline bool delivery(const QString& clause) {
+inline bool delivery(const QString& clause, bool allowDesign) {
     // Keep destination names out of feature detection. "导出表" and "导出项"
     // are binary metadata, but "导出表格" and "导出项目清单" request files.
     static const auto feature = pattern(QStringLiteral(
@@ -48,6 +48,12 @@ inline bool delivery(const QString& clause) {
         R"(\b(?:implement|develop|add|fix|debug|refactor|modify)\b.{0,32}\b(?:export|save|output)\b|)"
         R"(\b(?:export|save|output) (?:feature|button|logic|functionality|function|api|module|menu|error|bug|code)\b)"));
     if (clause.contains(feature)) return false;
+    static const auto design = pattern(QStringLiteral(
+        R"((?:^|然后|接着|再|并|请|帮我|给我|我要你|我需要你|麻烦你|要求你)\s*(?:出(?!错|现)|写|撰写|做|给我|准备|生成|提供|制作|整理|输出|创建|我(?:想要|需要)一份))"
+        R"((?!示例|例子|现有|已有).{0,36}?(?:策划案|策划书)(?!的|中|里|有|和|模板))"));
+    static const auto noDesign = pattern(QStringLiteral(
+        R"((?:不要|不用|无需|不需要|请勿|别|禁止|暂不|不允许|不必).{0,20}(?:策划案|策划书))"));
+    if (allowDesign && clause.contains(design) && !clause.contains(noDesign)) return true;
     static const auto output = pattern(QStringLiteral(
         R"(导出(?!表(?!格)|符号|函数|项(?!目)|的)|保存(?!的|过的)|另存|存放到|写入(?:文件|输出目录|\s*[/\\.\x{e000}]|\s*[a-z]:)|(?:结果|报告|清单|数据|摘要|文档)写入|)"
         R"((?:生成|制作|创建|撰写|整理|写|给我|提供|出具|编制|做|输出).{0,20}(?:报告|文档|清单|周报|表格|图表|图片|压缩包|幻灯片|演示文稿|[.](?:txt|md|csv|pdf|json|xlsx?|docx?|pptx?)\b|pdf|ppt|excel|csv|json)|)"
@@ -98,7 +104,7 @@ inline Request parse(const QString& text) {
     static const auto nextOption = pattern(QStringLiteral(R"(\s+--?[a-z])"));
     static const auto directFile = pattern(QStringLiteral(
         R"((?:生成|制作|创建|写出|新建|输出|\b(?:create|generate|write)\b)(?:一份|一个)?(?:名为\s*|\s+|(?=\x{e000})))"
-        R"((?<target>\x{e000}+|[^\s\x{e000}]+?\.[a-z0-9]{1,10})(?:的(?:报告|文档|文件))?\.?\s*$)"));
+        R"((?<target>\x{e000}+|[^\s\x{e000}]+?\.[a-z0-9]{1,10})(?:的(?:报告|文档|文件|策划案|策划书))?\.?\s*$)"));
     static const auto deliverable = pattern(QStringLiteral(
         R"(\.(?:txt|md|csv|pdf|docx?|pptx?|xlsx?|json|zip|png|jpe?g|svg)["”’'\x60]?$)"));
     static const auto beforeVerb = pattern(QStringLiteral(
@@ -117,6 +123,10 @@ inline Request parse(const QString& text) {
         R"((?:禁止|不要|请勿|别|无需|不允许).{0,8}(?:命令|终端|执行|运行|编译|构建|部署)|)"
         R"(\b(?:do not|don't|never|without) (?:use|using|run|running|execute|executing|build|compile|deploy)\b)"));
     const auto shadow = masked(text);
+    static const auto chatOnly = pattern(QStringLiteral(
+        R"((?:仅|只)(?:需|要)?(?:在|用)?(?:对话|聊天|消息)(?:框)?(?:里|中)?(?:显示|发|给|提供|回复|输出|回答|展示|说)|)"
+        R"((?:不要|请勿|禁止|不需要|别)(?:生成|创建|写入|保存|写|导出)(?:任何)?文件|\b(?:chat only|in chat only|no files?)\b)"));
+    const bool allowDesign = !shadow.contains(chatOnly);
     auto matches = clauses.globalMatch(shadow);
     Request result;
     while (matches.hasNext()) {
@@ -124,7 +134,8 @@ inline Request parse(const QString& text) {
         const auto part = match.captured().trimmed();
         if (part.isEmpty() || nonInstruction(part) || part.contains(example)) continue;
         result.command |= operation(part);
-        result.guarded |= delivery(part);
+        const auto requested = delivery(part, allowDesign);
+        result.guarded |= requested;
         const auto clause = match.captured();
         // CLI options take precedence over prose. Never mistake "in.csv" or input
         // arguments for an English destination, or include later command options.
@@ -149,7 +160,10 @@ inline Request parse(const QString& text) {
         const auto direct = directFile.match(clause);
         if (direct.hasMatch()) {
             const auto path = text.mid(match.capturedStart() + direct.capturedStart("target"), direct.capturedLength("target"));
-            if (path.contains(deliverable)) {
+            // A named HTML document is a deliverable. Creating a source
+            // page such as "create index.html" remains a project edit.
+            static const auto html = pattern(QStringLiteral(R"(\.html?["”’'\x60]?$)"));
+            if (path.contains(deliverable) || (requested && path.contains(html))) {
                 result.guarded = true;
                 result.locations.append({Kind::File, path});
                 continue;
@@ -189,7 +203,7 @@ inline bool addLocation(Kind kind, QString value, const QString& root, QString& 
     static const auto generic = pattern(QStringLiteral(
         R"(^(?:(?:用户指定的?|项目设置的?|项目的?|配置的?|默认的?)?(?:输出目录|默认目录|文件夹)|(?:一份|一个)?(?:报告|文档|文件)|)"
         R"((?:the |an? )?(?:default (?:output )?(?:directory|folder)|report|document|file)|)"
-        R"((?:an? )?(?:csv|json|markdown|pdf|word|excel|txt|png|xlsx?|docx?|pptx?)(?:格式|文件|文档| format| file)?)$)"));
+        R"((?:an? )?(?:csv|json|markdown|html?|pdf|word|excel|txt|png|xlsx?|docx?|pptx?)\s*(?:格式|文件|文档|format|file)?)$)"));
     if ((kind == Kind::Auto || kind == Kind::As) && value.contains(generic)) return true;
     if (value.isEmpty()) return false;
     // "Export as a Chinese report" specifies content, not a subdirectory.
@@ -257,6 +271,32 @@ inline Plan resolve(const QString& userText, const QString& projectRoot, const Q
     if (!QDir::isAbsolutePath(result.directory))
         return {true, {}, {}, QStringLiteral("项目未设置有效的输出目录。")};
     return result;
+}
+
+// Only an explicit terminal instruction qualifies. A summary or another
+// requested action must still reach the model after the publication.
+inline bool pathOnlyReply(const QString& request) {
+    static const auto pathOnly = detail::pattern(QStringLiteral(
+        R"((?:^|[。！!；;，,\n])\s*(?:(?:收到成功路径|成功保存|保存成功|完成|发布成功)后)?(?:请)?(?:仅|只)(?:回复|返回|输出)(?:完整|最终)?(?:文件|输出)?路径(?:[，,]\s*(?:勿|不要)在聊天中粘贴正文)?[。.!！]?\s*$)"));
+    return request.contains(pathOnly);
+}
+
+// Restrict only an already-authorized long text deliverable. Binary and
+// command-based exports may need a converter and must keep export_command.
+inline bool requiresParts(const QString& userText, const QString& fileName) {
+    static const auto textFile = detail::pattern(QStringLiteral(R"(\.(?:html?|md|markdown|txt)$)"));
+    if (!fileName.isEmpty() && !fileName.contains(textFile)) return false;
+    const auto text = detail::masked(userText);
+    static const auto other = detail::pattern(QStringLiteral(
+        R"(命令|脚本|压缩包|表格|幻灯|演示文稿|电子书|(?:pdf|docx?|xlsx?|pptx?|csv|zip|epub|excel|word|python|powershell|shell|terminal|command|script)(?![a-z]))"));
+    if (text.contains(other)) return false;
+    static const auto document = detail::pattern(QStringLiteral(
+        R"(策划案|策划书|文档|报告|方案|\b(?:design|report|document|plan)s?\b)"));
+    static const auto longForm = detail::pattern(QStringLiteral(
+        R"(完整|详细|长篇|全文|全量|分章|分节|\b(?:complete|detailed|comprehensive|full|long)\b)"));
+    static const auto format = detail::pattern(QStringLiteral(R"(html?|markdown|纯文本|\.md\b|\.txt\b)"));
+    return text.contains(document) && text.contains(longForm) &&
+           (!fileName.isEmpty() || text.contains(format) || text.contains(QStringLiteral("策划")));
 }
 
 inline bool allowsProjectCommand(const QString& userText) {

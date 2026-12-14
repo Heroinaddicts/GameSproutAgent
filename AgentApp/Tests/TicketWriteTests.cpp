@@ -7,11 +7,18 @@
 #include <QDir>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QScopeGuard>
 #include <QSemaphore>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUuid>
+#include <filesystem>
 #include <stdexcept>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <io.h>
+#include <winioctl.h>
+#endif
 
 #ifndef AGENT_TEST_TICKET_WRITES
 #error Build the standalone ticket write test and its tool sources with AGENT_TEST_TICKET_WRITES
@@ -151,8 +158,10 @@ struct TicketWriteFixture {
     }
 
     QJsonObject command(const QString& id, const QString& outputDirectory, const QString& path,
-                        const QString& script, const QString& expectedError = {}) {
+                        const QString& script, const QString& expectedError = {},
+                        const QJsonValue& inputs = QJsonValue(QJsonValue::Undefined)) {
         ProjectToolCall c{"actor","thread","turn",id,root,"export_command",{{"path",path},{"command",script}}};
+        if (!inputs.isUndefined()) c.arguments["inputs"] = inputs;
         c.outputDirectory = outputDirectory;
         const bool cancel = expectedError == "CANCELLED";
         int replies = 0;
@@ -304,7 +313,81 @@ void projectCommand() {
     qInfo("Verified project scratch, child writes, exit, cancellation, fresh state and scope");
 }
 
+void exportInputs() {
+    TicketWriteFixture f;
+    const auto base = QFileInfo(f.root).absolutePath();
+    const auto out = base + "/selected";
+    const auto rejected = [&](QString id, const QJsonValue& inputs, QString reason) {
+        f.command(id,out,"@output/denied.txt","printf must-not-run",reason,inputs);
+        check(!QFileInfo::exists(out+"/denied.txt"),"invalid inputs published a file");
+    };
+    f.command("no-inputs",out,"@output/no-inputs.txt","test ! -e Owner && printf empty",{},QJsonArray{});
+    f.command("all-inputs",out,"@output/all.txt","cat Owner/example.txt",{},QJsonArray{"."});
+    check(version(out+"/all.txt") == hash("old"),"explicit complete view omitted source");
+    rejected("wrong-type","Owner/example.txt","INVALID_ARGUMENT");
+    rejected("wrong-member",QJsonArray{42},"INVALID_ARGUMENT");
+    rejected("mixed",QJsonArray{".",f.rel},"INVALID_ARGUMENT");
+    QJsonArray many;
+    for (int i=0; i<65; ++i) many.append(QString::number(i));
+    rejected("many",many,"INVALID_ARGUMENT");
+    rejected("escape-input",QJsonArray{"../outside"},"OUT_OF_SCOPE");
+    rejected("reserved-input",QJsonArray{"@output/x.txt"},"OUT_OF_SCOPE");
+    rejected("directory-input",QJsonArray{"Owner"},"OUT_OF_SCOPE");
+    writeFile(f.root+"/.env","private");
+    rejected("protected-input",QJsonArray{".env"},"OUT_OF_SCOPE");
+    const auto external = base+"/outside";
+    writeFile(external,"keep");
+    std::error_code err;
+    const auto link = QFile(f.root+"/alias").filesystemFileName();
+    std::filesystem::create_hard_link(QFile(external).filesystemFileName(),link,err);
+    check(!err,"create hard link");
+    rejected("hard-link",QJsonArray{"alias"},"OUT_OF_SCOPE");
+    check(std::filesystem::remove(link),"remove fixture hard link");
+    std::filesystem::create_symlink(QFile(external).filesystemFileName(),link,err);
+    if (!err) { // Windows may disallow creating a symlink for an ordinary process.
+        rejected("symbolic-link",QJsonArray{"alias"},"OUT_OF_SCOPE");
+        check(std::filesystem::remove(link),"remove fixture symlink");
+    }
+    check(version(external)==hash("keep"),"outside marker changed");
+
+    // No workload bytes are needed to exercise the automatic copy limit.
+    QFile large(f.root+"/huge.bin");
+    check(large.open(QIODevice::NewOnly|QIODevice::WriteOnly),"large file fixture");
+#ifdef Q_OS_WIN
+    DWORD returned = 0;
+    check(DeviceIoControl(reinterpret_cast<HANDLE>(_get_osfhandle(large.handle())), FSCTL_SET_SPARSE,
+                          nullptr, 0, nullptr, 0, &returned, nullptr),"enable sparse test file");
+#endif
+    check(large.resize(512LL*1024*1024+1),"resize sparse file");
+    large.close();
+#ifdef Q_OS_WIN
+    {
+        const auto systemRoot = qgetenv("SystemRoot");
+        const auto restore = qScopeGuard([&] { qputenv("SystemRoot",systemRoot); });
+        qputenv("SystemRoot",base.toUtf8());
+        const auto failed = f.command("early-failure",out,"@output/denied.txt","printf PRIVATE_COMMAND",
+                                      "ISOLATION_UNAVAILABLE");
+        const auto json = QJsonDocument(failed).toJson();
+        check(failed["stage"]=="prepare" && !failed["detail_code"].toString().isEmpty() &&
+              !json.contains("PRIVATE_COMMAND") && !json.contains(base.toUtf8()) && !failed.contains("stderr"),
+              "missing supervisor diagnostics or exposed private details");
+    }
+#endif
+    const auto tooLarge = f.command("bounded",out,"@output/denied.txt","printf must-not-run","WORKSPACE_TOO_LARGE");
+    check(tooLarge["message"].toString().contains("inputs") && !QFileInfo::exists(out+"/denied.txt"),
+          "missing actionable large workspace hint");
+    f.command("subset",out,"@output/subset.txt","test ! -e huge.bin && cat Owner/example.txt",{},QJsonArray{f.rel});
+    check(version(out+"/subset.txt")==hash("old") && large.remove(),"subset view missing requested source");
+    writeFile(f.root+"/.gitignore","private.txt\n");
+    writeFile(f.root+"/private.txt","ignored");
+    check(QProcess::execute("git",{"init","--quiet",f.root})==0,"fixture git init");
+    rejected("ignored-input",QJsonArray{"private.txt"},"OUT_OF_SCOPE");
+    f.command("git-input",out,"@output/git.txt","cat Owner/example.txt",{},QJsonArray{f.rel});
+    check(version(out+"/git.txt")==hash("old"),"Git filtered an authorized source file");
+}
+
 void exportCommand() {
+    exportInputs();
     TicketWriteFixture f;
     const auto base = QFileInfo(f.root).absolutePath();
     const auto out = base + QStringLiteral("/外部 报告");
@@ -490,6 +573,16 @@ int main(int argc,char** argv) {
         if (app.arguments().contains("--export-command")) {
             exportCommand();
             return 0;
+        }
+        {
+            TicketWriteFixture f;
+            ProjectToolCall c{"actor","thread","turn","cancel-output",f.root,"create_file",
+                              {{"path","@output/plan.html"},{"content","<html>complete</html>"}}};
+            c.outputDirectory = f.temp.filePath("result");
+            c.cancelled = std::make_shared<std::atomic_bool>(true);
+            const auto row = f.run(c);
+            check(row["status"] == "cancelled" && !QFileInfo::exists(c.outputDirectory + "/plan.html"),
+                  "A cancelled output RPC published a document");
         }
         failedWriteAndRecovery();
         uncertainPublication();
