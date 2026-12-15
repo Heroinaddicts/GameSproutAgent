@@ -42,17 +42,18 @@ inline bool validText(const QString& text) {
 }
 
 // Require a writable regular file with no other directory entries, including hard links.
-inline bool load(const QString& root, const QString& path, int limit, QByteArray& bytes) {
+inline bool load(const QString& root, const QString& path, int limit, QByteArray& bytes,
+                 const ProjectFileAccess::DriveBinding* drive) {
     const QFileInfo info(path);
     QFile file(path);
     if (!info.isFile() || !info.isWritable() || ProjectFileAccess::isLink(info)
-        || !file.open(QIODevice::ReadWrite | QIODevice::ExistingOnly) || !ProjectFileAccess::openedWithin(root, file)
+        || !file.open(QIODevice::ReadWrite | QIODevice::ExistingOnly) || !ProjectFileAccess::openedWithin(root, file, drive)
         || file.size() > limit) return false;
 #ifdef Q_OS_WIN
     BY_HANDLE_FILE_INFORMATION metadata{};
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
     if (!GetFileInformationByHandle(handle, &metadata) || metadata.nNumberOfLinks != 1
-        || ProjectFileAccess::handlePath(handle) != path) return false;
+        || ProjectFileAccess::handlePath(handle, drive) != path) return false;
 #else
     struct stat metadata{};
     if (::fstat(file.handle(), &metadata) || !S_ISREG(metadata.st_mode) || metadata.st_nlink != 1
@@ -62,21 +63,65 @@ inline bool load(const QString& root, const QString& path, int limit, QByteArray
     return file.error() == QFile::NoError && bytes.size() <= limit && bytes.size() == file.size();
 }
 
-inline bool publish(const QString& staged, const QString& path, bool create) {
+#ifdef Q_OS_WIN
+// A share can permit sibling renames without allowing a client to merge
+// security descriptors. Use rename for replacement only when the staged
+// file already has the target's owner, group and discretionary permissions.
+inline QByteArray filePermissions(const std::wstring& path) {
+    constexpr auto flags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    DWORD required = 0;
+    QByteArray security(4096, '\0');
+    if (!GetFileSecurityW(path.c_str(), flags, security.data(), DWORD(security.size()), &required)) {
+        const auto code = GetLastError();
+        if (code != ERROR_INSUFFICIENT_BUFFER || !required || required > 1024 * 1024) return {};
+        security.resize(required, '\0');
+        if (!GetFileSecurityW(path.c_str(), flags, security.data(), DWORD(security.size()), &required)) return {};
+    }
+    if (!IsValidSecurityDescriptor(security.data())) return {};
+    const auto length = GetSecurityDescriptorLength(security.data());
+    if (!length || length > security.size()) return {};
+    security.resize(length);
+    return security;
+}
+#endif
+
+inline bool publish(const QString& staged, const QString& path, bool create, bool mapped) {
 #ifdef Q_OS_WIN
     const auto from = ProjectFileAccess::nativeFileName(staged).toStdWString();
     const auto to = ProjectFileAccess::nativeFileName(path).toStdWString();
-    // No overwrite for creation. ReplaceFile carries the original ACL across an edit.
-    return create ? MoveFileW(from.c_str(), to.c_str())
-                  : ReplaceFileW(to.c_str(), from.c_str(), nullptr, 0, nullptr, nullptr);
+    if (create) return MoveFileW(from.c_str(), to.c_str());
+    if (mapped) {
+        const auto permissions = filePermissions(to);
+        const auto stagedPermissions = filePermissions(from);
+        if (!permissions.isEmpty() && stagedPermissions == permissions)
+            return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    return ReplaceFileW(to.c_str(), from.c_str(), nullptr, 0, nullptr, nullptr);
 #else
+    Q_UNUSED(mapped);
     const auto from = QFile::encodeName(staged), to = QFile::encodeName(path);
     // link atomically fails if a competing creator has published the target.
     return create ? ::link(from.constData(), to.constData()) == 0 : ::rename(from.constData(), to.constData()) == 0;
 #endif
 }
 
-using Pins = std::vector<std::unique_ptr<ProjectFileAccess::Directory>>;
+struct Pins {
+    std::unique_ptr<ProjectFileAccess::DriveBinding> drive;
+    std::vector<std::unique_ptr<ProjectFileAccess::Directory>> directories;
+
+    bool mapped() const { return drive && drive->mapped(); }
+};
+
+inline bool matchesPublication(const QString& root, const QString& path, const QString& hash, int limit, const Pins& pins) {
+    const QFileInfo info(path);
+    QFile file(path);
+    if (path.isEmpty() || !info.isFile() || ProjectFileAccess::isLink(info)
+        || !file.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(root, file, pins.drive.get())
+        || file.size() > limit) return false;
+    const auto bytes = file.read(limit + 1);
+    return file.error() == QFile::NoError && bytes.size() <= limit && bytes.size() == file.size()
+        && version(bytes) == hash;
+}
 
 inline bool singleOutputName(const QString& relative) {
     return !relative.isEmpty() && !relative.contains('/') && !ProjectOutputPath::isReserved(relative);
@@ -87,8 +132,8 @@ inline bool pinChild(QString& directory, const QString& part, bool create, Pins&
     const auto next = QDir(directory).filePath(part);
     if (isLink(QFileInfo(next))) return false;
     if (create && !QFileInfo::exists(next)) QDir(directory).mkdir(part);
-    pins.push_back(std::make_unique<Directory>(next));
-    const auto& physical = pins.back()->resolved;
+    pins.directories.push_back(std::make_unique<Directory>(next, pins.drive.get()));
+    const auto& physical = pins.directories.back()->resolved;
 #ifdef Q_OS_WIN
     // A user-entered existing directory can differ in case. Keep the spelling from its handle.
     if (physical.compare(next, configured ? Qt::CaseInsensitive : Qt::CaseSensitive) != 0) return false;
@@ -101,28 +146,25 @@ inline bool pinChild(QString& directory, const QString& part, bool create, Pins&
     return true;
 }
 
-// Pin from the local volume down, including ancestors of a not-yet-created output directory.
-// Receipt recovery passes no creation permit and must never recreate missing directories.
-inline QString outputRoot(const QString& configured, Pins& pins, const std::atomic_bool* createUnlessCancelled = nullptr,
-                          const std::atomic_bool* rpcCancelled = nullptr) {
+// Pin from the drive root down. Only new output files can authorize creating missing directories.
+inline QString pinConfiguredDirectory(const QString& configured, Pins& pins, const std::atomic_bool* createUnlessCancelled = nullptr,
+                                      const std::atomic_bool* rpcCancelled = nullptr) {
     const auto path = QDir::fromNativeSeparators(configured);
 #ifdef Q_OS_WIN
-    static const QRegularExpression localDrive(QStringLiteral("^[A-Za-z]:/"));
-    if (!localDrive.match(path).hasMatch()) return {};
-    auto current = path.left(3).toUpper();
+    auto current = path.left(3);
 #else
     if (!path.startsWith('/') || path.startsWith("//")) return {};
     auto current = QStringLiteral("/");
 #endif
     const auto parts = path.mid(current.size());
     if (parts == "." || !parts.isValidUtf16() || !TicketPaths::safeRelative(parts) || !TicketPaths::allowedName(parts)) return {};
-#ifdef Q_OS_WIN
-    const auto volume = QDir::toNativeSeparators(current);
-    const auto type = GetDriveTypeW(reinterpret_cast<LPCWSTR>(volume.utf16()));
-    if (type == DRIVE_REMOTE || type == DRIVE_UNKNOWN || type == DRIVE_NO_ROOT_DIR) return {};
-#endif
-    pins.push_back(std::make_unique<ProjectFileAccess::Directory>(current));
-    if (pins.back()->resolved != current) return {};
+    pins.drive = std::make_unique<ProjectFileAccess::DriveBinding>(current);
+    if (!pins.drive->available()) return {};
+    current = current.toUpper();
+    if (!pins.mapped()) {
+        pins.directories.push_back(std::make_unique<ProjectFileAccess::Directory>(current));
+        if (pins.directories.back()->resolved != current) return {};
+    }
     for (const auto& part : parts.split('/')) {
         if ((createUnlessCancelled && createUnlessCancelled->load()) || (rpcCancelled && rpcCancelled->load())) return {};
         if (!pinChild(current, part, createUnlessCancelled != nullptr, pins, true)) return {};
@@ -130,9 +172,22 @@ inline QString outputRoot(const QString& configured, Pins& pins, const std::atom
     return current;
 }
 
+// The host supplies one resolved directory, never a selector from tool arguments.
+// Keep its handle and (for a mapped workspace) the share binding for the whole operation.
+inline bool pinWorkspace(const QString& root, Pins& pins, bool allowMapped) {
+    using namespace ProjectFileAccess;
+    if (root.isEmpty() || !QDir::isAbsolutePath(root) || root.startsWith("//")
+        || !QFileInfo(root).isDir() || isLink(QFileInfo(root))) return false;
+    pins.directories.push_back(std::make_unique<Directory>(root));
+    const auto physical = pins.directories.back()->resolved;
+    if (allowMapped && physical.startsWith("//"))
+        return pinConfiguredDirectory(root, pins) == root && pins.mapped() && pins.drive->drivePath(physical) == root;
+    return physical == root;
+}
+
 // Called only after the host has selected the physical root and checked the published argument schema.
 inline Result execute(const QString& projectRoot, const QString& name, const QJsonObject& args,
-                      const std::atomic_bool& cancelled, int limit, const QString& outputDirectory = {},
+                      const std::atomic_bool& cancelled, int limit, Pins pins, const QString& outputDirectory = {},
                       const QByteArray* commandOutput = nullptr, const std::atomic_bool* rpcCancelled = nullptr) {
     using namespace ProjectFileAccess;
     const bool create = name == "create_file" || name == "export_command";
@@ -166,10 +221,9 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
     static std::mutex writes;
     const std::lock_guard lock(writes);
     if (cancelledNow()) return stopped();
-    Pins pins;
-    const auto root = exporting ? outputRoot(outputDirectory, pins, &cancelled, rpcCancelled) : projectRoot;
+    const auto root = exporting ? pinConfiguredDirectory(outputDirectory, pins, &cancelled, rpcCancelled) : projectRoot;
     if (root.isEmpty()) return cancelledNow() ? stopped()
-        : reject("INVALID_WORKSPACE", "Expected a local, non-root output directory without links or sensitive names.");
+        : reject("INVALID_WORKSPACE", "Expected an available, non-root output directory without links or sensitive names.");
     const auto path = QDir(root).filePath(rel);
     const auto parent = QFileInfo(path).absolutePath();
     const auto saved = [&](const QString& status, const QString& hash) {
@@ -194,7 +248,8 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
         updated = commandOutput ? *commandOutput : after.toUtf8();
     } else {
         if (!QFileInfo::exists(path)) return changed();
-        if (!load(root, path, limit, original)) return reject("UNREADABLE", "Expected a writable, unlinked regular file up to 8 MiB.");
+        if (!load(root, path, limit, original, pins.drive.get()))
+            return reject("UNREADABLE", "Expected a writable, unlinked regular file up to 8 MiB.");
         if (version(original) != previous) return changed();
         QStringDecoder decoder(QStringConverter::Utf8, QStringConverter::Flag::Stateless);
         QString content = decoder(original);
@@ -221,10 +276,14 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
     if (cancelledNow()) return stopped();
     const auto temporary = QDir(parent).filePath(".agentapp-" + QUuid::createUuid().toString(QUuid::Id128));
     QFile output(temporary);
-    if (!output.open(QIODevice::NewOnly | QIODevice::WriteOnly, QFileDevice::ReadOwner | QFileDevice::WriteOwner))
-        return reject("WRITE_FAILED", output.errorString());
+    // A remote server may not recognize this machine's owner SID. Inherit the
+    // destination's ACL for mapped files, keeping exclusive creation everywhere.
+    const auto mode = QIODevice::NewOnly | QIODevice::WriteOnly;
+    const bool opened = pins.mapped() ? output.open(mode)
+                                      : output.open(mode, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    if (!opened) return reject("WRITE_FAILED", output.errorString());
     auto cleanup = qScopeGuard([&] { output.close(); QFile::remove(temporary); });
-    if (!openedWithin(root, output) || output.write(updated) != updated.size() || !output.flush())
+    if (!openedWithin(root, output, pins.drive.get()) || output.write(updated) != updated.size() || !output.flush())
         return reject("WRITE_FAILED", output.errorString());
 #ifndef Q_OS_WIN
     if (!create && !output.setPermissions(QFile::permissions(path))) return reject("WRITE_FAILED", output.errorString());
@@ -234,12 +293,20 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
     if (resolve(root, QFileInfo(rel).path()) != parent
         || isLink(QFileInfo(path)) || isLink(QFileInfo(temporary))) return invalid();
     QByteArray current;
-    if (!create && (!load(root, path, limit, current) || current != original)) return changed();
+    if (!create && (!load(root, path, limit, current, pins.drive.get()) || current != original)) return changed();
     if (cancelledNow()) return stopped();
-    if (!publish(temporary, path, create))
-        return create && QFileInfo::exists(path) ? exists() : reject("WRITE_FAILED", "Could not publish the staged file.");
+    if (!publish(temporary, path, create, pins.mapped())) {
+#ifdef Q_OS_WIN
+        const auto reason = QStringLiteral("Could not publish the staged file (Windows %1).").arg(GetLastError());
+#else
+        const auto reason = QStringLiteral("Could not publish the staged file.");
+#endif
+        return create && QFileInfo::exists(path) ? exists() : reject("WRITE_FAILED", reason);
+    }
 #ifdef Q_OS_WIN
     cleanup.dismiss();
+    if (pins.mapped() && !matchesPublication(root, path, hash, limit, pins))
+        return reject("WRITE_FAILED", "Could not verify the published file on the mapped drive. Check the destination before retrying.");
 #else
     if (!create) cleanup.dismiss();
 #endif

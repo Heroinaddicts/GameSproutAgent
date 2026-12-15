@@ -14,6 +14,8 @@
 #include "WorkflowPresentation.h"
 #include "DeliveryReportDialog.h"
 #include "ReplyDocumentActions.h"
+#include "ReplyDocuments.h"
+#include "../../Modules/Shared/ProjectOutputPath.h"
 #include "ReaAnalysisDialog.h"
 #include "IReaPreview.h"
 #include "IChangeSetModule.h"
@@ -335,15 +337,21 @@ void SessionUI::RefreshSelection() {
         }
     }
     QString projectName;
+    QStringList extraPaths;
     projectRoot_.clear();
     for (const auto& p : projects_->Projects()) if (p.id==projectId) {
         projectName=p.name;
         projectRoot_=p.path;
+        if (!scope.isEmpty() && displayedRole_ == AgentContextRole::ProjectLead) {
+            for (const auto& path : p.additionalDirectories) extraPaths.append(QDir::toNativeSeparators(path));
+            if (!extraPaths.isEmpty()) scope += QStringLiteral("　附加工作目录 %1 个").arg(extraPaths.size());
+        }
         break;
     }
     conversationCrumb_->setText(projectName.isEmpty()?QStringLiteral("工作台"):projectName+QStringLiteral("    ›    会话工作台"));
     ui_.sessionTitle->setText(title);
     ui_.sessionScope->setText(scope);
+    ui_.sessionScope->setToolTip(extraPaths.join('\n').toHtmlEscaped());
     ui_.sessionScope->setVisible(!scope.isEmpty());
     ShowApprovalMode(mode);
     ShowModelProfile(modelId);
@@ -676,7 +684,8 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
             break;
         }
     }
-    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_,blockedTicket,deliveries_,projectRoot_);
+    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_,blockedTicket,
+                                deliveries_,projectRoot_,publishedByThread_.value(thread));
     QString status = sessionErrorText(state.error);
     recoverable_ = selected && dispatchRecovery_ ? dispatchRecovery_->RecoverableDispatch(displayedSession_)
                                                   : AgentCollaborationWork{};
@@ -780,11 +789,23 @@ void SessionUI::RefreshCommandStatus(const QString& turnId) {
 
 void SessionUI::RefreshActiveTools() {
     activeToolActions_.clear();
+    publishedByThread_.clear();
     if (displayedSession_.isEmpty()) return;
     const auto records = tools_->DisplayRecords(displayedSession_);
-    for (const auto& record : records)
+    for (const auto& record : records) {
         if (record.status == "running")
             activeToolActions_.insert(record.call.turnId, ProjectToolPresentation::action(record.call));
+        // Only completed publications have an output binding. Use the original
+        // turn's destination even if the project output directory has changed.
+        const auto& call=record.call;
+        if (record.status!="completed" || call.outputDirectory.isEmpty() || call.sessionId!=displayedSession_ ||
+            call.turnId.isEmpty() || call.threadId.isEmpty() || call.ticketNumber ||
+            (call.name!="create_file" && call.name!="export_command")) continue;
+        const auto name=ProjectOutputPath::relative(call.arguments.value("path").toString());
+        if (name.isEmpty()) continue;
+        const auto path=QDir(call.outputDirectory).filePath(name);
+        if (IsLocalReplyDocument(path)) publishedByThread_[call.threadId][call.turnId].append(path);
+    }
 }
 
 void SessionUI::RememberUnsent(const QString& sessionId, const AgentConversation& state) {

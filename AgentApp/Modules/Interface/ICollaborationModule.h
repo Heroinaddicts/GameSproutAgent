@@ -40,8 +40,11 @@ struct CollaborationRequest {
 class ISessionWorkflow {
 public:
     virtual ~ISessionWorkflow() = default;
+    // The host supplies its turn decision. A standalone continuation may
+    // resume an existing task, but must never recreate a finished one.
     virtual bool BeginSessionWork(const QString& project, const QString& actor, const QString& thread,
-                                  const QString& userRequest, QJsonObject& binding, QString& error) = 0;
+                                  const QString& userRequest, const QString& mode, bool follow,
+                                  QJsonObject& binding, QString& error) = 0;
     virtual QJsonObject SessionProgress(const QString& actor) const = 0;
     virtual bool AdvanceSessionWork(const QString& actor, qint64 key, const QString& action,
                                     const QJsonObject& data, QString& error) = 0;

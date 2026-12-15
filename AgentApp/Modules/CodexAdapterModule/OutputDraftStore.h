@@ -5,6 +5,36 @@
 #include <QSaveFile>
 
 namespace OutputDraftStore {
+// Run on the ordered I/O worker. This is a preflight, not a reservation:
+// publication still uses the file tool's exclusive creation checks.
+inline bool occupied(const QString& destination, const QString& name) {
+    const QFileInfo target(QDir(destination).filePath(name));
+    return target.exists() || ProjectFileAccess::isLink(target);
+}
+
+inline QString availableName(const QString& destination, const QString& suggested,
+                             const QStringList& predecessors) {
+    if (suggested.isEmpty() || ProjectOutputPath::relative("@output/" + suggested) != suggested ||
+        suggested.contains('/')) return {};
+    const QFileInfo info(suggested);
+    QString stem = info.completeBaseName();
+    const auto extension = info.suffix().isEmpty() ? QString{} : "." + info.suffix();
+    // A number can be part of the user's title. Only reuse a shorter stem
+    // if the corresponding original was actually published in this chain.
+    const auto separator = stem.lastIndexOf('-');
+    if (separator > 0 && predecessors.contains(stem.left(separator) + extension)) {
+        const auto number = stem.mid(separator + 1);
+        if (number.toInt() >= 2 && QString::number(number.toInt()) == number)
+            stem.truncate(separator);
+    }
+    for (int i = 1; i <= 10000; ++i) {
+        const auto name = i == 1 ? stem + extension : stem + "-" + QString::number(i) + extension;
+        if (predecessors.contains(name)) continue;
+        if (!occupied(destination,name)) return name;
+    }
+    return {};
+}
+
 struct Slot {
     QString directory, file, binding;
     Slot(const QString& data, const QString& actor, const QString& key = {})
@@ -51,8 +81,7 @@ struct Slot {
         draft = std::move(saved);
         // Another session may have published first, or a shutdown may have
         // interrupted cleanup. Do not pay for another response to discover it.
-        const QFileInfo target(QDir(destination).filePath(name));
-        return target.exists() || ProjectFileAccess::isLink(target) ? Result::Occupied : Result::Ready;
+        return occupied(destination,name) ? Result::Occupied : Result::Ready;
     }
 };
 }

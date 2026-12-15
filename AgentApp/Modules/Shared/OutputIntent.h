@@ -1,7 +1,9 @@
 #pragma once
 
 #include "ProjectOutputPath.h"
+#include "TaskIntent.h"
 #include <QDir>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <utility>
 
@@ -39,7 +41,52 @@ inline bool nonInstruction(const QString& clause) {
     return clause.contains(skip);
 }
 
-inline bool delivery(const QString& clause, bool allowDesign) {
+inline bool chatOnly(const QString& text) {
+    static const auto chat = pattern(QStringLiteral(
+        R"((?:仅|只)(?:需|要)?(?:在|用)?(?:对话|聊天|消息)(?:框)?(?:里|中)?(?:显示|发|给|提供|回复|输出|回答|展示|说)|)"
+        R"((?:不要|请勿|禁止|不需要|别)(?:生成|创建|写入|保存|写|导出)(?:任何)?文件|\b(?:chat only|only in chat|no files?)\b)"));
+    return text.contains(chat);
+}
+
+inline QString instructionText(const QString& shadow) {
+    static const auto paths = pattern(QStringLiteral(
+        R"((?:@output[/\\]|[a-z]:[/\\]|(?:^|[\s=:：])(?:[^，。；,;\s/\\]*[/\\]))[^，。；,;\s]*|「[^」]*」)"));
+    return QString(shadow).replace(paths, " ").simplified();
+}
+
+inline bool documentAllowed(const QString& text, bool rewrite = false) {
+    static const auto excluded = pattern(QStringLiteral(
+        R"(转述|引用|(?:示例|模板|例如|比如)\s*[:：]|)"
+        R"((?:不要|不用|无需|不需要|请勿|禁止|暂不|不允许|(?<!分|区|类|识)别|不能|不可)[^，。；,;]{0,24}(?:导出|保存|生成)|)"
+        R"(命令行|脚本导出|表格文件|幻灯|电子书|压缩包|图片格式|纯文本|)"
+        R"(\b(?:don't|do not|never|command line)\b|)"
+        R"(\b(?:pdf|docx?|xlsx?|pptx?|csv|zip|epub|excel|word|png|jpe?g|svg|mermaid|markdown|md)\b)"));
+    static const auto ambiguous = pattern(QStringLiteral(
+        R"(如何|怎么|为什么|是否|源代码|源码|开发(?:个|一|功能)|)"
+        R"(\b(?:how (?:can|do|could|would|to|should)|why|implement|develop|plugin|feature|source code)\b)"));
+    return !text.contains(excluded) && (rewrite || !text.contains(ambiguous));
+}
+
+// Navigation is a format hint for a requested deliverable, never a grant
+// to implement a feature. Its subject, content and arrangement are user data.
+inline bool interactive(const QString& shadow, TaskIntent::detail::Goal goal) {
+    using TaskIntent::detail::Goal;
+    if (goal != Goal::Unknown && goal != Goal::Ordinary && goal != Goal::Explore) return false;
+    const auto text = instructionText(shadow);
+    static const auto navigation = pattern(QStringLiteral(
+        R"(点进|点开|点击|单击|双击|可点|可交互|交互式|跳转|\b(?:click(?:able|ing)?|interactive|drill[ -]?down)\b)"));
+    static const auto creation = pattern(QStringLiteral(
+        R"((?:给我|想要|需要|画|绘制|做|设计一|生成|制作|创建|整理成|提供|输出|出一[份张个])[^，。；,;！？!?]{0,48}(?:图|表|册|页面|网页|目录|指南|文档|报告|手册|时间线|清单|看板)|)"
+        R"(\b(?:draw|make|create|produce|prepare|generate|give me|show me|i want|i need|i'd like)\b[^,;.!?]{0,72}\b(?:graph|diagram|map|flowchart|guide|document|page|chart|report|catalog|timeline|dashboard|manual)\b)"));
+    static const auto conflict = pattern(QStringLiteral(
+        R"((?:看一下|查看|分析|检查|修改|讨论|讲解|解释)(?:已有的?|现有的?)|)"
+        R"(^(?:示例|例如)|静态|(?:不要|不用|无需|请勿|不需要|禁止|不允许|不可|不能)[^，。；,;]{0,16}(?:给我|画|做|点击|点开|交互|跳转)|控件|插件|功能|按钮|)"
+        R"(\b(?:example|static|non-interactive|button|explain|discuss|widget)\b)"));
+    return text.contains(navigation) && text.contains(creation) && !chatOnly(text) &&
+           !text.contains(conflict) && documentAllowed(text);
+}
+
+inline bool delivery(const QString& clause) {
     // Keep destination names out of feature detection. "导出表" and "导出项"
     // are binary metadata, but "导出表格" and "导出项目清单" request files.
     static const auto feature = pattern(QStringLiteral(
@@ -50,10 +97,10 @@ inline bool delivery(const QString& clause, bool allowDesign) {
     if (clause.contains(feature)) return false;
     static const auto design = pattern(QStringLiteral(
         R"((?:^|然后|接着|再|并|请|帮我|给我|我要你|我需要你|麻烦你|要求你)\s*(?:出(?!错|现)|写|撰写|做|给我|准备|生成|提供|制作|整理|输出|创建|我(?:想要|需要)一份))"
-        R"((?!示例|例子|现有|已有).{0,36}?(?:策划案|策划书)(?!的|中|里|有|和|模板))"));
+        R"((?!示例|例子|现有|已有).{0,36}?(?:策划案|策划书|(?:html?|网页|markdown)\s*方案)(?!的|中|里|有|和|模板))"));
     static const auto noDesign = pattern(QStringLiteral(
         R"((?:不要|不用|无需|不需要|请勿|别|禁止|暂不|不允许|不必).{0,20}(?:策划案|策划书))"));
-    if (allowDesign && clause.contains(design) && !clause.contains(noDesign)) return true;
+    if (clause.contains(design) && !clause.contains(noDesign)) return true;
     static const auto output = pattern(QStringLiteral(
         R"(导出(?!表(?!格)|符号|函数|项(?!目)|的)|保存(?!的|过的)|另存|存放到|写入(?:文件|输出目录|\s*[/\\.\x{e000}]|\s*[a-z]:)|(?:结果|报告|清单|数据|摘要|文档)写入|)"
         R"((?:生成|制作|创建|撰写|整理|写|给我|提供|出具|编制|做|输出).{0,20}(?:报告|文档|清单|周报|表格|图表|图片|压缩包|幻灯片|演示文稿|[.](?:txt|md|csv|pdf|json|xlsx?|docx?|pptx?)\b|pdf|ppt|excel|csv|json)|)"
@@ -96,7 +143,7 @@ inline bool operation(const QString& clause) {
     return clause.contains(action);
 }
 
-inline Request parse(const QString& text) {
+inline Request parse(const QString& text, const QString& shadow, bool document) {
     // These are output labels, never a general path search. Inputs and examples
     // in the same message have no authority to select a destination.
     static const auto flag = pattern(QStringLiteral(
@@ -122,11 +169,7 @@ inline Request parse(const QString& text) {
     static const auto noCommand = pattern(QStringLiteral(
         R"((?:禁止|不要|请勿|别|无需|不允许).{0,8}(?:命令|终端|执行|运行|编译|构建|部署)|)"
         R"(\b(?:do not|don't|never|without) (?:use|using|run|running|execute|executing|build|compile|deploy)\b)"));
-    const auto shadow = masked(text);
-    static const auto chatOnly = pattern(QStringLiteral(
-        R"((?:仅|只)(?:需|要)?(?:在|用)?(?:对话|聊天|消息)(?:框)?(?:里|中)?(?:显示|发|给|提供|回复|输出|回答|展示|说)|)"
-        R"((?:不要|请勿|禁止|不需要|别)(?:生成|创建|写入|保存|写|导出)(?:任何)?文件|\b(?:chat only|in chat only|no files?)\b)"));
-    const bool allowDesign = !shadow.contains(chatOnly);
+    if (chatOnly(shadow)) return {};
     auto matches = clauses.globalMatch(shadow);
     Request result;
     while (matches.hasNext()) {
@@ -134,7 +177,7 @@ inline Request parse(const QString& text) {
         const auto part = match.captured().trimmed();
         if (part.isEmpty() || nonInstruction(part) || part.contains(example)) continue;
         result.command |= operation(part);
-        const auto requested = delivery(part, allowDesign);
+        const auto requested = delivery(part);
         result.guarded |= requested;
         const auto clause = match.captured();
         // CLI options take precedence over prose. Never mistake "in.csv" or input
@@ -177,10 +220,19 @@ inline Request parse(const QString& text) {
                            place.captured().endsWith(" as", Qt::CaseInsensitive)) ? Kind::As : Kind::Auto;
         const auto offset = match.capturedStart() + place.capturedEnd();
         auto value = text.mid(offset, match.capturedEnd() - offset).trimmed();
+        // Ambiguous placement verbs can also express layout or purpose. Require
+        // a path-shaped argument; explicit output labels still go through addLocation.
+        static const auto placement = pattern(QStringLiteral(
+            R"(^(?:放|put\b|(?:create|make|generate|prepare)\b.+ (?:to|in)$))"));
+        static const auto pathArgument = pattern(QStringLiteral(
+            R"rx(^["“‘'\x60]|[/\\:]|\.[a-z0-9]{1,16}[.]?$|(?:目录|文件夹)$)rx"));
+        if (document && kind == Kind::Auto && place.captured().contains(placement) &&
+            !value.contains(pathArgument)) continue;
         if (value.endsWith('.') && !value.endsWith("..")) value.chop(1);
         result.locations.append({kind, value.trimmed()});
     }
     if (shadow.contains(noCommand)) result.command = false;
+    result.guarded |= document && !result.command;
     return result;
 }
 
@@ -258,14 +310,70 @@ inline bool addLocation(Kind kind, QString value, const QString& root, QString& 
 }
 } // namespace detail
 
-inline Plan resolve(const QString& userText, const QString& projectRoot, const QString& projectDefault) {
-    const auto request = detail::parse(userText);
+// Candidate only. The host must independently verify a preceding publication
+// in this thread. No path, quoted instruction or tool syntax supplies a grant.
+inline bool revisionRequest(const QString& userText, const QString& shadow, TaskIntent::detail::Goal goal) {
+    using TaskIntent::detail::Goal;
+    if (goal == Goal::ReadOnly || goal == Goal::Verify || goal == Goal::Debug || goal == Goal::Spec)
+        return false;
+    if (detail::chatOnly(shadow)) return false;
+    const auto text = detail::instructionText(shadow);
+    // Identify the object and the edit independently across clauses. A complete
+    // document, its content and its presentation all use the same route.
+    static const auto subject = detail::pattern(QStringLiteral(
+        R"(文档|报告|策划案|策划书|网页|页面|[这那上前]一?[份版张]|正文|段落|章节|第[一二三四五六七八九十\d]+[章节页段]|)"
+        R"(标题|小节|摘要|插图|表格|页眉|页脚|附录|字号|配色|排版|分栏|(?<!意|地|视|截|企)图(?!标|片|层|像)|)"
+        R"(节点(?=[^，。；,;]{0,12}(?:交互|点击|双击|展开|高亮))|(?:点击|点选|单击|双击|选中).{0,8}节点|)"
+        R"((?<![./\\])\b(?:html|document|report|page|plan|chapter|section|heading|paragraph|appendix|table|diagram|graph|flowchart|layout)s?\b(?![./\\]\w))"));
+    // A quoted example or a path cannot supply the directive. Keep the whole
+    // message for restrictions and destinations, including later clauses.
+    const bool addressedEdit = TaskIntent::detail::documentRewrite(text);
+    if (addressedEdit ? goal != Goal::Rewrite : !text.contains(subject)) return false;
+    static const auto restricted = detail::pattern(QStringLiteral(
+        R"((?:^|[，。；,;！!])\s*(?:示例|样例|例子)|(?:示例|样例|例子)\s*[:：]|模板|例如|比如|原文|他说|她说|讨论|只说|只讲|静态|不必|别做|不做|先不|先别|)"
+        R"((?:不要|不用|无需|不需要|请勿|禁止|暂不|(?<!分|区|类|识)别)[^，。；,;]{0,12}(?:生成|写|保存|导出|文件|文档|网页|图|html)|)"
+        R"((?:生成|新建|创建|另写|写)(?:一份|一个)?(?:新|另)[^，。；,;]{0,12}(?:文档|报告|策划案|网页|页面)|)"
+        R"(\b(?:new (?:document|report|page|plan)|already (?:edited|updated|changed))\b|)"
+        R"((?:只|仅)(?:需|要)?(?:回复|回答|提供|给出)(?:文字|文本|说明|建议)|)"
+        R"((?:只|仅)(?:需|要)?(?:在|用)?(?:会话|聊天|消息|对话)(?:框)?(?:里|中|内)|)"
+        R"(讲讲|说说|的解释|请问|什么|你建议|合适吗|可行性|保持不变|^(?:请)?(?:解释|分析一下|查看|检查)|)"
+        R"(\b(?:quoted|template|static|example:|explain|discuss|should i|can i)\b)"));
+    static const auto projectTerms = detail::pattern(QStringLiteral(
+        R"(开发|代码|程序|应用|首页|登录页|界面|工作台|编辑器|插件|控件|按钮|组件|功能|重构|接入|接口|编译|部署|(?:执行|运行|跑)(?:全量|单元|回归)?测试|)"
+        R"(\b(?:code|app|editor|api|ui|button|refactor|build|deploy)\b)"));
+    static const auto question = detail::pattern(QStringLiteral(R"(吗\s*[?？。！!]*$)"));
+    static const auto polite = detail::pattern(QStringLiteral("帮我|给我|能否|能不能"));
+    if (text.contains(restricted) || (text.contains(question) && !text.contains(polite))) return false;
+    if (!addressedEdit && text.contains(projectTerms)) return false;
+    static const auto edit = detail::pattern(QStringLiteral(
+        R"(调整|修改|改动|改成|改为|改一下|改写|重写|重画|重做|重排|换成|换为|修订|优化|完善|新增|增加|添加|补充|)"
+        R"(删掉|删去|移除|替换|润色|精简|扩写|扩充|细化|深化|丰富|充实|加深|美化|我(?:真正|实际)?(?:想要|要|需要)的是|)"
+        R"(\b(?:i meant|turn it into|change|move|put|expand|revise|rewrite|redesign|rearrange|adjust|update|edit|add|remove|replace|improve|shorten)\b)"));
+    static const auto placement = detail::pattern(QStringLiteral(
+        R"((?:放[在到至]?|移到|挪到|移至|展示在|分成)(?=(?:(?:屏幕|页面)的?)?[左右上下])|)"
+        R"((?:^|[，。；,;])\s*(?:[左右上下](?:侧|边|栏|方)(?:放|显示|展示)|(?:点击|选中|单击|双击).{0,18}(?:显示|展开|切换|打开))|)"
+        R"((?:再|更|写得|做得)(?:详细|细致|精细|具体|系统)(?:一?点|一?些)|写清楚)"));
+    static const auto noEdit = detail::pattern(
+        QStringLiteral(R"((?:(?:不要|不用|无需|不需要|请勿|禁止|暂不|(?<!分|区|类|识)别)[^，。；,;]{0,12}|已(?:经)?)(?:%1|%2))")
+            .arg(edit.pattern(), placement.pattern()));
+    if (text.contains(noEdit) || (!addressedEdit && !text.contains(edit) && !text.contains(placement))) return false;
+    // A named project file can also have a title or layout. Inspect the
+    // original target before masking paths, without vetoing citations elsewhere.
+    static const auto fileEdit = detail::pattern(QStringLiteral(
+        R"rx((?:%1|编辑|改|把|将|在|\b(?:modify|in)\b)\s*(?:一下|下)?\s*)rx"
+        R"rx((?:["“‘'\x60][^"”’'\x60\r\n]+|[^\s，。；,;]+)\.(?!(?:html?|md|markdown|txt|rst)\b)[a-z][a-z0-9]{0,15}\b)rx")
+        .arg(edit.pattern()));
+    if (userText.contains(fileEdit)) return false;
+    return detail::documentAllowed(text, addressedEdit);
+}
+
+inline Plan destination(const detail::Request& request, const QString& projectRoot, const QString& projectDefault) {
     Plan result{request.guarded, projectDefault, {}, {}};
     if (!result.guarded) return result;
     QString directory;
     for (const auto& [kind, value] : request.locations) {
         if (!detail::addLocation(kind, value, projectRoot, directory, result.fileName))
-            return {true, {}, {}, QStringLiteral("无法确认唯一安全的输出位置。请指定一个本机绝对路径或项目相对路径，含空格的路径请加引号。")};
+            return {true, {}, {}, QStringLiteral("无法确认唯一安全的输出位置。请指定一个绝对路径或项目相对路径，含空格的路径请加引号。")};
     }
     if (!directory.isEmpty()) result.directory = directory;
     if (!QDir::isAbsolutePath(result.directory))
@@ -281,17 +389,40 @@ inline bool pathOnlyReply(const QString& request) {
     return request.contains(pathOnly);
 }
 
+// Called after a verified publication. Don't stop a turn that also asks
+// for a reply or another action.
+inline bool receiptOnly(const QString& request, bool document) {
+    if (pathOnlyReply(request)) return true;
+    if (!document) return false;
+    static const auto additional = detail::pattern(QStringLiteral(
+        R"((?:[，。；,;！!\n]|然后|另外|另请|并且?|接着|同时|还要|还请|再|之后|完成后|保存后))"
+        R"((?:再|请|顺便|帮我|给我|向我|你|也|单独|简单|简要|详细|额外|提供|给出|附上|一份|一个|\s)*)"
+        R"((?:在?(?:聊天|对话|消息)|总结|摘要|说明|解释|概括|分析|告诉我|回复|回答|汇报|列出|讲解|讲讲|对比|比较|)"
+        R"(继续|验证|检查|测试|运行|执行|编译|提交|发送|另存|导出|生成|创建|写一)|)"
+        R"(\b(?:in (?:the )?chat|summari[sz]e|explain|describe|tell me|respond|reply|give me a summary|provide a summary)\b|)"
+        R"(\b(?:also|and|then|afterwards)\s+(?:please\s+)?(?:run|check|verify|test|send|list|compare|export|write|create|generate|review|analy[sz]e)\b)"));
+    return !detail::masked(request).contains(additional);
+}
+
 // Restrict only an already-authorized long text deliverable. Binary and
 // command-based exports may need a converter and must keep export_command.
-inline bool requiresParts(const QString& userText, const QString& fileName) {
-    static const auto textFile = detail::pattern(QStringLiteral(R"(\.(?:html?|md|markdown|txt)$)"));
-    if (!fileName.isEmpty() && !fileName.contains(textFile)) return false;
-    const auto text = detail::masked(userText);
+inline bool textDocument(const QString& name);
+inline bool longDocument(const QString& text, const QString& fileName, bool interactive) {
+    if (!fileName.isEmpty() && !textDocument(fileName)) return false;
+    static const auto htmlFile = detail::pattern(QStringLiteral(R"(\.html?$)"));
+    if (interactive) return fileName.isEmpty() || fileName.contains(htmlFile);
     static const auto other = detail::pattern(QStringLiteral(
         R"(命令|脚本|压缩包|表格|幻灯|演示文稿|电子书|(?:pdf|docx?|xlsx?|pptx?|csv|zip|epub|excel|word|python|powershell|shell|terminal|command|script)(?![a-z]))"));
     if (text.contains(other)) return false;
     static const auto document = detail::pattern(QStringLiteral(
         R"(策划案|策划书|文档|报告|方案|\b(?:design|report|document|plan)s?\b)"));
+    // A requested HTML document normally includes markup and styles; users
+    // need not specify "full" or know the tool's chunking protocol.
+    static const auto html = detail::pattern(QStringLiteral(R"(html?|网页)"));
+    static const auto brief = detail::pattern(QStringLiteral(
+        R"(简短|简要|短篇|一句话|一段话|摘要|简版|精简版|简报|\b(?:short|brief|concise|summary|one paragraph)\b)"));
+    if (text.contains(document) && !text.contains(brief) &&
+        (fileName.isEmpty() ? text.contains(html) : fileName.contains(htmlFile))) return true;
     static const auto longForm = detail::pattern(QStringLiteral(
         R"(完整|详细|长篇|全文|全量|分章|分节|\b(?:complete|detailed|comprehensive|full|long)\b)"));
     static const auto format = detail::pattern(QStringLiteral(R"(html?|markdown|纯文本|\.md\b|\.txt\b)"));
@@ -299,8 +430,77 @@ inline bool requiresParts(const QString& userText, const QString& fileName) {
            (!fileName.isEmpty() || text.contains(format) || text.contains(QStringLiteral("策划")));
 }
 
-inline bool allowsProjectCommand(const QString& userText) {
-    const auto request = detail::parse(userText);
-    return !request.guarded && request.command;
+// Store only a verified leaf between turns. The current request must independently
+// authorize publication, and the project selects the directory again each time.
+inline bool textDocument(const QString& name) {
+    static const auto text = detail::pattern(QStringLiteral(R"(\.(?:html?|md|markdown|txt|rst)$)"));
+    return name.contains(text) && !name.contains('/') && !name.contains('\\');
+}
+
+// Live completions and restored tool results use the same proof of publication.
+// A draft receipt or a path mentioned in conversation cannot select a document.
+inline QString publishedDocument(const QString& path, const QJsonObject& receipt) {
+    if (!receipt["ok"].toBool() || receipt["status"] != "added" || receipt["staged"].toBool() ||
+        receipt["path"] != path) return {};
+    const auto file = ProjectOutputPath::relative(path);
+    const auto saved = QDir::fromNativeSeparators(receipt["output_path"].toString());
+    if (!textDocument(file) || !QDir::isAbsolutePath(saved) || saved.section('/', -1) != file) return {};
+    return file;
+}
+
+// The request is interpreted once. Tool registration and execution consume
+// these decisions and independently verify the current workspace permissions.
+struct DocumentPlan {
+    Plan destination;
+    QString suggestedName, workflow;
+    bool revision = false, interactive = false;
+    bool hostBound = false, partsRequired = false, pathOnly = false;
+    bool readOnly = false, projectCommands = false;
+
+    bool usesPriorDocument() const { return revision || interactive; }
+};
+
+inline DocumentPlan planDocument(const QString& request, const QString& root, const QString& directory,
+                                 const QString& previous) {
+    DocumentPlan result;
+    const auto shadow = detail::masked(request);
+    const auto goal = TaskIntent::detail::detect(request);
+    result.readOnly = goal == TaskIntent::detail::Goal::ReadOnly;
+    result.workflow = TaskIntent::detail::mode(goal);
+    const bool revise = textDocument(previous) && revisionRequest(request,shadow,goal);
+    const bool create = !revise && detail::interactive(shadow,goal);
+    const auto parsed = detail::parse(request,shadow,revise || create);
+    const bool revision = revise && !parsed.command;
+    const bool interactive = create && !parsed.command;
+    result.projectCommands = !parsed.guarded && parsed.command;
+    result.destination = destination(parsed,root,directory);
+    const auto& plan = result.destination;
+    if (!plan.guarded || !plan.error.isEmpty() || (!plan.fileName.isEmpty() && !textDocument(plan.fileName)))
+        return result;
+    result.revision = revision;
+    result.interactive = interactive;
+    if (plan.fileName.isEmpty()) {
+        if (revision) result.suggestedName = previous;
+        else if (interactive) result.suggestedName = QStringLiteral("文档.html");
+    }
+    result.partsRequired = revision || longDocument(shadow,plan.fileName,interactive);
+    result.hostBound = result.partsRequired && (!result.suggestedName.isEmpty() || !plan.fileName.isEmpty());
+    result.pathOnly = result.partsRequired && receiptOnly(request,result.usesPriorDocument());
+    return result;
+}
+
+// Only the requested format and intended result belong here. The relay
+// describes the actual wire schema and checkpoint once, from the bound menu.
+inline QString publicationInstructions(const QString& name, bool revision) {
+    QString rules;
+    if (revision)
+        rules += QStringLiteral(
+            "Revise the last successfully published document using the latest user change request. "
+            "On continuation use the unfinished request. Preserve unaffected content. ");
+    if (name.endsWith(".html", Qt::CaseInsensitive) || name.endsWith(".htm", Qt::CaseInsensitive))
+        rules += QStringLiteral(
+            "Produce self-contained offline HTML in the user's language. Check navigation, "
+            "responsive layout and readability before publishing. ");
+    return rules;
 }
 } // namespace OutputIntent

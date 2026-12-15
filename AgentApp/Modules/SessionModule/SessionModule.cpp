@@ -401,7 +401,7 @@ void SessionModule::Open(const AgentSession& session, qint64 dispatchNumber) {
     auto& state = states_[session.id];
     if (state.opened || state.opening || (!dispatchNumber && session.threadId.isEmpty() && state.queuedText.isEmpty())) return;
     QString error;
-    const auto directories = WorkingDirectories(session.projectId, session.relativeDirectories, error);
+    const auto directories = WorkingDirectories(session, dispatchNumber, error);
     if (directories.isEmpty()) {
         PreserveUnconfirmed(state);
         state.chat.error = error;
@@ -465,7 +465,7 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
         error = QStringLiteral("请选择会话并输入消息");
         return false;
     }
-    const auto directories = WorkingDirectories(s.projectId, s.relativeDirectories, error);
+    const auto directories = WorkingDirectories(s, dispatchNumber, error);
     if (directories.isEmpty()) return false;
     auto& state = states_[sessionId];
     if (state.chat.busy) {
@@ -654,7 +654,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             PreserveUnconfirmed(state);
             state.chat.error = QStringLiteral("恢复的会话正在执行上一回合，请在结束后发送");
         } else if (!pending.isEmpty()) {
-            const auto directories = WorkingDirectories(sit->projectId, sit->relativeDirectories, state.chat.error);
+            const auto directories = WorkingDirectories(*sit, dispatchNumber, state.chat.error);
             if (directories.isEmpty()) {
                 PreserveUnconfirmed(state);
                 if (execution_) execution_->Release(event.sessionId,{});

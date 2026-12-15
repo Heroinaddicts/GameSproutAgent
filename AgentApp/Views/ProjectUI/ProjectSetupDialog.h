@@ -3,11 +3,13 @@
 #include "IProjectSetup.h"
 #include <QDialog>
 
+class AdditionalDirectoriesField;
 class ChildSetupCard;
 class QComboBox;
 class IModelSettings;
 class OutputDirectoryField;
 class QLabel;
+class QPushButton;
 class QLineEdit;
 class QScrollArea;
 class QVBoxLayout;
@@ -18,12 +20,13 @@ public:
 private:
     void AddChild();
     void ChooseDirectories(ChildSetupCard* child);
-    void Save();
+    void Save(QPushButton* create, QPushButton* cancel);
 
     IProjectSetup& projects_;
     const IModelSettings* models_;
     QComboBox* mainModel_;
     QLineEdit *root_, *name_;
+    AdditionalDirectoriesField* additional_;
     OutputDirectoryField* output_;
     QLabel *mainScope_, *error_;
     QScrollArea* scroll_;

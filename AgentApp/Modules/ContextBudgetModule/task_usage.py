@@ -31,12 +31,33 @@ def price(model, at, inputs, cached, outputs):
     return (hit * cached + miss * (inputs - cached) + generated * outputs) * (2 if peak else 1)
 
 
+def binding(context):
+    """Resolve only host bindings. The model, turn ID and requesting worker are not billing scopes."""
+    ticket = context.get("billing_ticket")
+    if ticket is not None:
+        if type(ticket) is not int or ticket <= 0:
+            raise BudgetRejected("工单费用绑定无效，未发送推理请求。")
+        return f"ticket:{ticket}", ticket
+    work = context.get("session_work")
+    if work is not None:
+        # SessionWork's id names a stable slot. The host advances its number
+        # on new work, but preserves it across resumptions and corrections.
+        if (not isinstance(work, dict) or not isinstance(work.get("id"), str) or not work["id"]
+                or type(work.get("number")) is not int or work["number"] <= 0):
+            raise BudgetRejected("直接开发任务费用绑定无效，未发送推理请求。")
+        return f"work:{work['id']}:{work['number']}", None
+    task = context.get("task_id")
+    if task is not None and (not isinstance(task, str) or not task):
+        raise BudgetRejected("任务费用绑定无效，未发送推理请求。")
+    return task, None
+
+
 def identity(context):
-    ticket = (context.get("work_state", {}).get("ticket") or {}).get("number")
-    # The desktop assigns one task across explicit continuations. Other host agents
-    # have an independent session or ticket scope, never a client-provided identity.
+    task, ticket = binding(context)
+    # The caller supplies the owning session's frozen facts, including for
+    # reviews, transient workers, compactions and corrections of this task.
     scope = [context.get("project_id"), context.get("session_id"), context.get("agent_id"),
-             ("ticket", ticket) if ticket else ("task", context.get("task_id"))]
+             ("ticket", ticket) if ticket else ("task", task)]
     return hashlib.sha256(json.dumps(scope, ensure_ascii=True).encode()).hexdigest()
 
 
@@ -112,7 +133,7 @@ class Ledger:
         now = int(time.time()) if now is None else now
         bucket = day(now)
         bounded = bool(task_limit or daily_limit)
-        if bounded and (model not in RATES or inputs <= 0 or outputs <= 0):
+        if bounded and (model not in RATES or any(type(n) is not int or n <= 0 for n in (inputs, outputs))):
             raise BudgetRejected("当前服务或请求无法估算费用，已按预算设置停止，未发送推理请求。")
         amount = price(model, now, inputs, 0, outputs) or 0
         with self.lock:
@@ -137,6 +158,12 @@ class Ledger:
             if row is None:
                 return
             cost = price(row["model"], row["time_unix"], row["input"], row["cached"], row["output"])
+            if cost is None:
+                # An incomplete receipt can still establish a larger possible
+                # charge, e.g. a higher input count but no cache breakdown.
+                conservative = price(row["model"], row["time_unix"], row["input"], 0,
+                                     row["output"] if row["output"] is not None else row.get("max_output_tokens"))
+                amount = max(amount, conservative or 0)
             row.update(task=key, retry=retry, cost_nano_cny=cost, held=amount if cost is None else 0)
             self._add(row)
             try:

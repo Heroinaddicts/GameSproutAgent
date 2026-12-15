@@ -78,8 +78,12 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
     const auto version = response["version"].toString();
     if (!response["ok"].toBool() || response["path"]!=rel || version.size()!=64
         || !TicketPaths::safeRelative(rel) || !TicketPaths::allowedName(rel) || rel=="."
-        || c.cwd.isEmpty() || QFileInfo(c.cwd).canonicalFilePath()!=c.cwd
-        || ProjectFileAccess::isLink(QFileInfo(c.cwd))) return false;
+        || c.cwd.isEmpty() || ProjectFileAccess::isLink(QFileInfo(c.cwd))) return false;
+    ProjectEditTools::Pins pins;
+    if (ProjectReadTools::IsEditTool(c.name) && !requestsOutput(c) && !c.ticketNumber && !c.ticketRevision
+        && c.ticketDirectory.isEmpty()) {
+        if (!ProjectEditTools::pinWorkspace(c.cwd, pins, true)) return false;
+    } else if (QFileInfo(c.cwd).canonicalFilePath()!=c.cwd) return false;
     if (ticketEdit(c.name)) {
         const auto order = c.ticketDirectory.isEmpty() ? QFileInfo(c.cwd).absolutePath() : c.ticketDirectory;
         QJsonObject binding;
@@ -96,23 +100,17 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
     }
     auto root = c.cwd;
     auto fileName = rel;
-    ProjectEditTools::Pins pins;
     if (requestsOutput(c)) {
         if (!outputCreation(c)) return false;
         fileName = ProjectOutputPath::relative(rel);
         if (fileName.isEmpty()) return false;
-        root = ProjectEditTools::outputRoot(c.outputDirectory,pins);
+        root = ProjectEditTools::pinConfiguredDirectory(c.outputDirectory,pins);
         if (root.isEmpty()) return false;
     }
     const auto path = ProjectFileAccess::resolve(root,fileName);
     if (!c.outputDirectory.isEmpty() && response["output_path"]!=path) return false;
-    QFile file(path);
     constexpr int maxBytes = 8 * 1024 * 1024;
-    if (path.isEmpty() || !QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly)
-        || !ProjectFileAccess::openedWithin(root,file) || file.size()>maxBytes) return false;
-    const auto bytes = file.read(maxBytes+1);
-    return file.error()==QFile::NoError && bytes.size()<=maxBytes && bytes.size()==file.size()
-        && QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex())==version;
+    return ProjectEditTools::matchesPublication(root,path,version,maxBytes,pins);
 }
 
 void captureWorkspace(ProjectToolRecord& record) {

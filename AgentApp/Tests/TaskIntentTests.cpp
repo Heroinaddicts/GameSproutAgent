@@ -22,11 +22,16 @@ int main(int argc, char** argv) {
         for (qsizetype i = 1; i < messages.size(); ++i)
             if (!TaskIntent::continuation(messages[i].toString())) return 3;
         const auto output = QDir::fromNativeSeparators(data["directory"].toString());
-        const auto plan = OutputIntent::resolve(original, QDir::currentPath(), output);
+        const auto previous = data["previous"].toString();
+        const auto doc = OutputIntent::planDocument(original,QDir::currentPath(),output,previous);
+        const auto& plan = doc.destination;
         if (!plan.error.isEmpty() || !plan.guarded || QDir::cleanPath(plan.directory) != QDir::cleanPath(output) ||
             (!plan.fileName.isEmpty() && plan.fileName != data["filename"].toString())) return 4;
-        if (!OutputIntent::requiresParts(original,plan.fileName)) return 5;
-        std::puts(OutputIntent::pathOnlyReply(original) ? "path" : "model");
+        if (!doc.partsRequired) return 5;
+        if (TaskIntent::detail::detect(original) == TaskIntent::detail::Goal::ReadOnly) return 6;
+        if (!previous.isEmpty() && (!doc.revision || !doc.hostBound || doc.suggestedName != previous ||
+                                    doc.workflow != "standard" || doc.projectCommands)) return 7;
+        std::puts(doc.pathOnly ? "path" : "model");
         return 0;
     }
     using namespace TaskIntent;
@@ -57,6 +62,10 @@ int main(int argc, char** argv) {
         {"分析项目，将结果保存为一份分析报告。", "standard"},
         {"分析项目并将分析结果保存到文件", "standard"},
         {"Analyze and export a report.", "standard"},
+        {"能否给我一个设计图（连连看那种），我能看到各个模块之间的关联，然后点进去就是具体的策划案", "standard"},
+        {"Create a module dependency graph with clickable nodes and detailed plans.", "standard"},
+        {"给项目新增一个支持点击节点查看策划案的模块关系图功能", "change"},
+        {"只读，分析模块关系图并解释点击节点会发生什么。", "explore"},
         {"Review the project and save the findings as a document.", "standard"},
         {"分析项目并报告一下", "explore"},
         {"分析代码，输出结论", "explore"},
@@ -202,19 +211,254 @@ int main(int argc, char** argv) {
     if (!temp.isValid()) return 1;
     const auto project = temp.filePath("project");
     const auto configured = temp.filePath("Default Output");
+    {
+        const QString path = QStringLiteral("@output/Notes.md");
+        const QJsonObject receipt{{"ok",true},{"path",path},{"status","added"},
+                                  {"output_path",configured + "/Notes.md"}};
+        const auto file = OutputIntent::publishedDocument(path,receipt);
+        expect("one-shot publication",file,"Notes.md");
+        if (!OutputIntent::publicationInstructions("report.html",true).contains("HTML") ||
+            OutputIntent::publicationInstructions(file,true).contains("HTML"))
+            expect("document format guidance","wrong","selected format");
+        const auto edit = OutputIntent::planDocument("调整这份报告的标题",project,configured,file);
+        if (!edit.revision || !edit.hostBound || edit.suggestedName != file)
+            expect("one-shot publication","unbound","revision");
+        for (const auto& invalid : {QJsonObject{{"ok",false}}, QJsonObject{{"staged",true}},
+                                    QJsonObject{{"output_path","Notes.md"}}, QJsonObject{{"status","modified"}},
+                                    QJsonObject{{"path","@output/Other.md"}}}) {
+            auto rejected = receipt;
+            rejected.insert(invalid.begin().key(),invalid.begin().value());
+            expect("no publication",OutputIntent::publishedDocument(path,rejected),{});
+        }
+    }
+    auto planFor = [&](const QString& text, bool revision = false) {
+        return OutputIntent::planDocument(text,project,configured,revision ? QStringLiteral("Review.html") : QString{});
+    };
     auto output = [&](const QString& text, bool guarded, const QString& directory, const QString& name = {}) {
-        const auto plan = OutputIntent::resolve(text, project, configured);
+        const auto plan = planFor(text).destination;
         expect(text, plan.error, {});
         expect(text, plan.guarded ? "guarded" : "ordinary", guarded ? "guarded" : "ordinary");
         expect(text, plan.directory, directory);
         expect(text, plan.fileName, name);
-        if (guarded && OutputIntent::allowsProjectCommand(text)) expect(text, "project command", "restricted");
+        if (guarded && planFor(text).projectCommands) expect(text, "project command", "restricted");
     };
     auto parts = [&](const QString& text, const QString& name, bool required) {
-        const auto plan = OutputIntent::resolve(text, project, configured);
-        expect(text, plan.guarded && OutputIntent::requiresParts(text, name) ? "parts" : "default",
+        const auto plan = planFor(text).destination;
+        expect(text, plan.guarded && OutputIntent::longDocument(OutputIntent::detail::masked(text),name,planFor(text).interactive) ? "parts" : "default",
                required ? "parts" : "default");
     };
+    const auto diagram = QStringLiteral("能否给我一个设计图（连连看那种），我能看看到各个模块之间的关联，然后点进去就是具体的策划案");
+    const auto protocol = QStringLiteral(
+        "为节省费用，只调用 create_file，path 始终为 @output/Example.html。计划用三到四段拼成一份自包含中文网页，"
+        "每段含标记约 1800–2800 字符，绝不超过 4096。现在先提交短开头 part=1 final=false，看到 next_part 再写下一段，"
+        "不重复已提交内容。建议第一段含 doctype、UTF-8、内联样式、页内目录、策划摘要与决策流程；"
+        "接着讲调度与评分、关键行为及触发条件、可观察的游戏场景示例；最后写引擎差距、优先级、验证用例、证据索引与局限，"
+        "闭合 body/html 才用 final=true。排版清晰，适配手机和打印，不用外链或 JS。收到成功路径后只回复路径，勿在聊天中粘贴正文。");
+    for (const auto& text : {diagram, diagram + "\n" + protocol,
+             QStringLiteral("能否给我一个设计图（连连看那种），我能看到各个模块之间的关联，然后点进去就是具体的策划案"),
+             QStringLiteral("给我画一张模块依赖图，点开节点能查看详细方案"),
+             QStringLiteral("给我画一份现有项目的模块关系图，分别点击各个节点查看更多信息"),
+             QStringLiteral("请制作可点击的模块关系图，每个节点链接到对应策划案。"),
+             QStringLiteral("创建一张可点击的模块关系图，点开查看详情"),
+             QStringLiteral("Create a module dependency graph with clickable nodes and detailed plans."),
+             QStringLiteral("Create a clickable module graph to open each design."),
+             QStringLiteral("Give me a diagram showing how the modules are connected. Click each node for its design."),
+             QStringLiteral("Can you draw a clickable map of the modules? Click each node to open its design plan."),
+             QStringLiteral("Give me an interactive diagram showing relationships between modules.")}) {
+        if (!planFor(text).interactive) expect(text, "ordinary", "interactive");
+        output(text, true, configured);
+        parts(text, {}, true);
+    }
+    output(diagram + "，保存到 Reports/模块.html", true, project + "/Reports", "模块.html");
+    output("Create a clickable module graph. Save to open/graph.html", true, project + "/open", "graph.html");
+    const auto revision = QStringLiteral("我要的是你这种连连看吗？？ 我要的是关系拓扑图");
+    const auto rewrite = QStringLiteral("继续修改，重写上一版网页的整份策划案，生成一份完整的离线单文件 HTML。");
+    for (const auto& request : {
+            rewrite + "目标是让团队据此实现功能。\n详细说明调试、失败回退和已有 API。完成后仅返回文件路径。",
+            QStringLiteral("请重写这份报告，采用 HTML 格式。正文涵盖接口、代码审计、系统崩溃和修复记录。"),
+            QStringLiteral("重新编写上一版手册，输出为 HTML。介绍插件、部署流程、编译器与调试工具。"),
+            QStringLiteral("Rewrite the previous report in HTML. Cover API design, crash recovery and debug logs.")}) {
+        const auto edit = planFor(request,true);
+        expect(request, classify(request), "standard");
+        if (!edit.revision || !edit.hostBound || !edit.partsRequired || !edit.destination.guarded ||
+            edit.suggestedName != "Review.html" || !edit.destination.error.isEmpty() ||
+            edit.destination.directory != configured || edit.projectCommands || edit.workflow != "standard")
+            expect(request, "project", "document revision");
+        if (planFor(request).revision) expect(request, "revision", "no prior publication");
+    }
+    for (const auto& extra : {"只读检查。", "不要写文件。", "请勿重写。", "仅在聊天里回复。", "请修改源码。",
+                              "然后修复崩溃。", "请实现查询接口。", "并编译项目。", "请运行测试。",
+                              "再修改 src/Main.cpp 的标题。", "另请开发一个插件。", "Then fix the crash.",
+                              "执行命令 git status。", "请把项目重新构建。", "请运行现有测试。"}) {
+        const auto edit = planFor(rewrite + extra,true);
+        if (edit.revision || edit.hostBound) expect(rewrite + extra, "revision", "no document binding");
+    }
+    const auto renamed = planFor(rewrite + "内容包含调试接口。另存到 Manuals/guide.html。",true);
+    if (!renamed.revision || !renamed.hostBound || !renamed.suggestedName.isEmpty() ||
+        renamed.destination.directory != project + "/Manuals" || renamed.destination.fileName != "guide.html")
+        expect(rewrite,"wrong binding","explicit destination");
+    if (planFor(rewrite + "内容包含调试接口。另存到 ../wrong.html。",true).destination.error.isEmpty())
+        expect(rewrite,"unblocked","invalid destination");
+    // The destination follows a confirmed delivery, even if the user describes
+    // the purpose of the rewrite in terms of future engineering work.
+    for (const auto& request : {
+            QStringLiteral("你还是没明白我的意思，我需要你重塑整个策划案，方便我们完整的使用我们的引擎，全部重新开发一遍，你这杨的案子  我们怎么重新开发"),
+            QStringLiteral("我希望你重新组织整份报告，给后面的开发做参考"),
+            QStringLiteral("请你重新梳理这份文档，方便同事理解")}) {
+        const auto edit = OutputIntent::planDocument(request,project,configured,"过往交付.html");
+        if (!edit.revision || !edit.hostBound || !edit.destination.guarded || edit.suggestedName != "过往交付.html")
+            expect(request, "project", "document revision");
+    }
+    for (const auto& request : {"生成一个可点击的产品目录，点开查看详细参数",
+                               "请制作交互式时间线，点击展开各阶段说明",
+                               "Create an interactive guide with clickable entries."}) {
+        const auto doc = OutputIntent::planDocument(request,project,configured,{});
+        if (!doc.hostBound || doc.revision || !doc.suggestedName.endsWith(".html") ||
+            doc.suggestedName.contains("关系图"))
+            expect(request, "project", "new interactive document");
+    }
+    const auto layout = QStringLiteral("调整一下，拓扑图在屏幕左边，点击具体的，在右边显示策划案\n\n"
+                                       "还有你这个策划案逆向的也太简单了吧，不够系统不够精细");
+    // The same words in a new conversation still use normal intent detection.
+    expect(layout, classify(layout), "change");
+    for (const auto& text : {revision, QStringLiteral("改成拓扑图"), QStringLiteral("换成节点有方向的拓扑图"),
+             QStringLiteral("请把上一张图改为模块依赖图。"), QStringLiteral("这个不对，我需要的是模块关系图"),
+             layout, QStringLiteral("把上一张图改成左右分栏。关系图放在左侧，详情放到右边。"),
+             QStringLiteral("请调整关系图布局，把拓扑图放在屏幕左边，右侧展示对应的策划案。"),
+             QStringLiteral("能帮我把拓扑图放在屏幕左边吗？"),
+             QStringLiteral("左边放拓扑图，右边显示选中节点的策划案"),
+             QStringLiteral("拓扑图放在左边，点节点右边看具体的策划案"),
+             QStringLiteral("加深这份策划案，每个节点给个实际例子"),
+             QStringLiteral("调整上一张图的布局并增加策划建议，给每个节点补充示例。"),
+             QStringLiteral("修改上一张图，点击节点后展开对应的内容。"),
+             QStringLiteral("节点改成双击打开详情，单击只高亮连线。"),
+             QStringLiteral("这份策划案太简单了。把每个模块的内容再细化一下，补上触发条件。"),
+             QStringLiteral("再完善一下上张图里的策划案，写得更系统、更精细。"),
+             QStringLiteral("把刚才那份报告改成左右分栏，目录放在左边，正文放在右边。"),
+             QStringLiteral("调整上一版网页的配色，把标题字号调大。"),
+             QStringLiteral("调整这份报告的标题，保留 src/window.cpp 作为依据。"),
+             QStringLiteral("第二章太简略了，请补充实际案例和边界条件。"),
+             QStringLiteral("把这份文档改成点击标题才展开正文的形式。"),
+             QStringLiteral("精简摘要，重写第三段，删掉附录里的重复表格。"),
+             QStringLiteral("Please revise the previous report and add more detail to the second section."),
+             QStringLiteral("Move the table of contents to the left and expand the introduction."),
+             QStringLiteral("Put the diagram in the left pane and show the selected node details on the right."),
+             QStringLiteral("I meant a topology diagram."), QStringLiteral("Change it to a dependency graph.")}) {
+        // A correction is a new request. Only the host can establish that the
+        // last turn actually published a document in this thread.
+        if (!planFor(text,true).revision) expect(text, "ordinary", "revision");
+        if (continuation(text)) expect(text, "continuation", "new request");
+        output(text, false, configured);
+        const auto plan = planFor(text,true).destination;
+        if (!plan.guarded || !plan.error.isEmpty() || !plan.fileName.isEmpty() || plan.directory != configured)
+            expect(text, "unexpected destination", "new guarded output");
+        if (!planFor(text,true).pathOnly) expect(text, "model", "path");
+        const auto previous = QStringLiteral("Review-2.html");
+        const auto edit = OutputIntent::planDocument(text, project, configured, previous);
+        if (!edit.revision || !edit.hostBound || edit.suggestedName != previous || !edit.destination.guarded ||
+            !edit.destination.error.isEmpty() || edit.destination.directory != configured)
+            expect(text, "wrong binding", "prior publication, current output directory");
+        for (const auto& unrelated : {QString{}, QStringLiteral("data.zip"), QStringLiteral("../Review.html")}) {
+            const auto missing = OutputIntent::planDocument(text, project, configured, unrelated);
+            if (missing.revision || missing.hostBound || missing.destination.guarded)
+                expect(text, "unexpected revision", "no document receipt");
+        }
+    }
+    for (const auto& text : {"修改 MainWindow.cpp 的窗口标题", "把 `src/Settings.qml` 的标题配色改成深色",
+                            "调整 \"src/My Panel.swift\" 的标题字号", "Edit the page layout in src/Pane.tsx."}) {
+        const auto plan = OutputIntent::planDocument(text, project, configured, "Review.html");
+        if (plan.revision || plan.hostBound || plan.destination.guarded) expect(text, "revision", "project edit");
+    }
+    const auto named = revision + "，保存到 Reports/拓扑.html，再在聊天里总结";
+    const auto namedPlan = planFor(named,true).destination;
+    if (!planFor(named,true).revision || !namedPlan.guarded || !namedPlan.error.isEmpty() ||
+        namedPlan.directory != project + "/Reports" || namedPlan.fileName != "拓扑.html" ||
+        planFor(named,true).pathOnly) expect(named, "wrong routing", "named output and summary");
+    if (planFor(revision + "，文件名为 ../outside.html",true).destination.error.isEmpty())
+        expect(revision, "unblocked", "invalid destination");
+    const auto moved = layout + "。拓扑图放在左侧，另存到 左侧/新版.html，完成后再总结。";
+    const auto movedPlan = planFor(moved,true).destination;
+    if (!planFor(moved,true).revision || !movedPlan.guarded || !movedPlan.error.isEmpty() ||
+        movedPlan.directory != project + "/左侧" || movedPlan.fileName != "新版.html" ||
+        planFor(moved,true).pathOnly) expect(moved, "wrong routing", "named output and summary");
+    const auto revisedReport = QStringLiteral("细化这份报告的第二章，另存到 Reports/v2.html，再在聊天里总结。");
+    const auto revisedPlan = OutputIntent::planDocument(revisedReport, project, configured, "Review.html");
+    if (!revisedPlan.revision || !revisedPlan.hostBound || !revisedPlan.suggestedName.isEmpty() ||
+        !revisedPlan.destination.error.isEmpty() || revisedPlan.destination.directory != project + "/Reports" ||
+        revisedPlan.destination.fileName != "v2.html" ||
+        planFor(revisedReport,true).pathOnly) expect(revisedReport, "wrong routing", "named output and summary");
+    for (const auto& text : {"拓扑图", "为什么要改成拓扑图？", "我要的是关系拓扑图吗？", "我要的是关系拓扑图的解释",
+             "先讨论，改成拓扑图", "我不要拓扑图", "不要改成拓扑图", "我要的不是拓扑图", "我要的是静态的关系图",
+             "只在聊天里显示，改成拓扑图", "改成拓扑图，只在聊天里画", "改成拓扑图，仅在会话里展示",
+             "改成拓扑图，但不用生成文件", "只读分析，改成拓扑图", "改成拓扑图，先别动手",
+             "示例：改成拓扑图", "他说，改成拓扑图", "看一下 `改成拓扑图`", "改成拓扑图，使用 Mermaid",
+             "开发一个按钮，改成拓扑图", "把首页改成拓扑图", "我要的是关系拓扑图功能", "改成拓扑图，修复代码",
+             "调整一下", "这个拓扑图左侧是什么？", "拓扑图改成左右分栏合适吗？", "目前拓扑图在左边，策划案在右边。",
+             "如何调整拓扑图的布局？", "讲讲把关系图放在左侧的好处", "只讨论把拓扑图放在左侧，不用改。",
+             "先分析一下关系图布局，再决定是否调整。", "把关系图放在左边，不要生成文件", "不要调整拓扑图的布局。",
+             "调整拓扑图布局，只在聊天里回复", "调整一下，拓扑图在左侧，不要文件", "调整关系图布局，改成 PNG",
+             "调整下登录页，左边展示账号，右边是密码", "把编辑器中的关系图放在右边，修改代码",
+             "请修改首页布局，把拓扑图放在左边", "调整布局后运行测试，点击节点后显示详情",
+             "我需要你重新梳理这份报告，然后修改源码", "请你重新分析这份文档", "请你重新阅读这份报告",
+             "请你重新组织这份报告，不要写文件", "我希望你重新组织整份报告，只在聊天里给出文字", "给另一款游戏写一份策划案",
+             "设计一个应用，点击节点右边显示策划案", "调整关系图布局，仅回复文字",
+             "分析一下上一版报告，先别改", "讲讲怎么改这份文档的标题", "把报告改成 PDF。",
+             "先不要重写这份报告", "只在聊天里给出修改后的正文", "查看报告的修改记录", "只读检查标题",
+             "这个报告写得太简单了。", "重写登录页的标题", "修改项目输出目录", "调整一下 @output/report.html",
+             "新增网页导出的功能", "更新报告，运行全量测试", "继续", "Do not edit the report.",
+             "How should I revise the previous report?", "I need a new report.", "Change the title in the editor.",
+             "别润色正文", "不要补充第二章", "报告已经修改好了", "请生成一份新的报告，增加数据表格。",
+             "例子：把拓扑图放在左侧", "看看 `调整这个拓扑图的布局`",
+             "How can I put the diagram in the left pane?", "Move the diagram to the left, no files.",
+             "Explain how to change it to a topology diagram.", "Change it to a topology diagram in chat only.",
+             "I wanted a bar graph."})
+        if (planFor(text,true).revision)
+            expect(text, "revision", "ordinary");
+    const auto withSummary = QStringLiteral("生成可点击的模块关系图，文件保存为 map.html，再在聊天里总结");
+    output(withSummary, true, configured, "map.html");
+    parts(withSummary, "map.html", true);
+    for (const auto& text : {diagram, diagram + "\n" + protocol, QStringLiteral("生成可点击的模块关系图"),
+             QStringLiteral("请画一幅可点击的模块关系图，点开节点查看详细说明。"),
+             QStringLiteral("写一份完整的 HTML 方案，完成后仅返回文件路径。")})
+        if (!planFor(text).pathOnly) expect(text, "model", "path");
+    for (const auto& text : {withSummary, diagram + "。另请给我一份总结。",
+             diagram + "。请说明你的结论。", diagram + "，完成后再验证结果。",
+             QStringLiteral("Draw a clickable module diagram, then summarize the findings in chat."),
+             QStringLiteral("请生成完整的 HTML 策划案"), QStringLiteral("只回复路径，然后继续验证。")})
+        if (planFor(text).pathOnly) expect(text, "path", "model");
+    parts(diagram, "模块.html", true);
+    parts(diagram, "模块.pdf", false);
+    for (const auto& text : {protocol, QStringLiteral("path=@output/graph.html part=1 final=false"),
+             QStringLiteral("如何制作能点击节点的模块关系图？"),
+             QStringLiteral("讨论一下怎么做可点击的模块关系图"),
+             QStringLiteral("不要给我可点击的模块关系图"),
+             QStringLiteral("示例：画一个可点击的模块依赖图"),
+             QStringLiteral("给我看一下已有的模块关系图，点击节点是否能跳转？"),
+             QStringLiteral("请帮我分析这张可点击的模块关系图"),
+             QStringLiteral("只读分析，给我一张可点击的模块关联图"),
+             QStringLiteral("生成一张模块关系图，只在聊天里显示，点开查看详情"),
+             QStringLiteral("开发一个可点击的模块关系图功能"),
+             QStringLiteral("创建一个模块，给模块增加可点击的关系图功能"),
+             QStringLiteral("给项目新增一个支持点击节点查看策划案的模块关系图功能"),
+             QStringLiteral("画一张静态的模块关系图，不要点击交互"),
+             QStringLiteral("给我一份完整的 HTML 策划案"), QStringLiteral("写一份 HTML 报告"),
+             QStringLiteral("请读取 D:/可点击的模块关系图/详情.html"),
+             QStringLiteral("看一下 @output/给我一个可点击的模块关系图.html"),
+             QStringLiteral("Give me a clickable module graph in PDF format."),
+             QStringLiteral("Implement an interactive module graph in the editor."),
+             QStringLiteral("How can I generate an interactive module diagram?"),
+             QStringLiteral("Do not draw a clickable module diagram."),
+             QStringLiteral("Create a clickable module map in chat only."),
+             QStringLiteral("Read-only: draw a clickable module graph."),
+             QStringLiteral("Create a button that opens a module dependency graph on click."),
+             QStringLiteral("Explain this example: 'make an interactive module diagram'.")}) {
+        if (planFor(text).interactive) expect(text, "interactive", "ordinary");
+    }
+    output(protocol, false, configured);
+    output("给项目新增一个支持点击节点查看策划案的模块关系图功能", false, configured);
+    output("示例：画一个可点击的模块关系图", false, configured);
+    output("给我一张模块关系图，点击节点看策划案。只在聊天里显示。", false, configured);
+    parts(diagram + "，请交付 PDF 版本", {}, false);
     parts("我要你出完整的策划案，用html格式，方便我能看懂你逆向出来成果，你可以把我当作一个策划", {}, true);
     parts("生成一份完整的策划书，输出为 HTML 格式", {}, true);
     parts("请生成详细的报告", "报告.md", true);
@@ -224,6 +468,14 @@ int main(int argc, char** argv) {
     for (const auto& text : {QStringLiteral("不要只回复路径"), QStringLiteral("回复路径并解释主要结论"),
                              QStringLiteral("只回复路径。然后继续验证"),QStringLiteral("文档中包含‘只回复路径’")})
         if (OutputIntent::pathOnlyReply(text)) expect(text, "path", "model");
+    parts("请生成一份 HTML 策划案", {}, true);
+    output("生成 HTML 报告，只在聊天里显示，不要写文件", false, configured);
+    output("Create an HTML report in chat only.", false, configured);
+    parts("生成一份 HTML 文档", {}, true);
+    parts("请出一份网页策划书", {}, true);
+    parts("生成一份报告，保存为 weekly.html", "weekly.html", true);
+    parts("Write an HTML report", {}, true);
+    parts("Write a brief HTML report", {}, false);
     parts("Write a full HTML report", {}, true);
     parts("请生成简短的 HTML 报告", {}, false);
     parts("请用命令生成完整的 HTML 报告", {}, false);
@@ -315,7 +567,7 @@ int main(int argc, char** argv) {
              "导出到 A/x.md 或 B/x.md", "导出到 A/a.txt，保存到 B/b.txt", "保存到“未闭合.txt",
              "导出报告到指定目录", "导出报告到", "Save the report to a.md or b.md", "Export --output=../a.txt",
              "export --input in.csv -o a.csv --output b.csv", "export --output --format csv"}) {
-        const auto plan = OutputIntent::resolve(text, project, configured);
+        const auto plan = planFor(text).destination;
         if (!plan.guarded || plan.error.isEmpty() || !plan.directory.isEmpty() || !plan.fileName.isEmpty())
             expect(text, "unblocked", "blocked");
     }
@@ -324,13 +576,13 @@ int main(int argc, char** argv) {
                               "请实际编译当前 Rust 项目，源代码保留原样。", "请用终端对 cargo build 发出一次沙箱外构建申请",
                               "请用原生终端执行 git status", "重启系统服务", "Build the project", "Run the tests",
                               "Deploy the app", "git status", "Run this command in the terminal: pwd"})
-        if (!OutputIntent::allowsProjectCommand(text)) expect(text, "restricted", "project command");
+        if (!planFor(text).projectCommands) expect(text, "restricted", "project command");
     for (const auto& text : {"", "你好", "未知任务", "读一下命令行脚本", "分析构建日志", "请不要编译",
                               "输出结果", "用脚本读取文件", "如何运行测试？", "示例：执行命令 git status",
                               "请执行命令导出报告", "编译项目并导出报告", "查看 build/test.py", "README 中的 git status",
                               "Help me understand the build", "Read the script", "Do not run tests", "Explain git status",
                               "build/test.py", "Build logs", "不要执行命令，编译项目", "git status 是什么", "编译目录里有什么",
                               "请查看命令行输出，分析测试结果", "仅做只读分析", "模板：请执行命令 git status"})
-        if (OutputIntent::allowsProjectCommand(text)) expect(text, "project command", "restricted");
+        if (planFor(text).projectCommands) expect(text, "project command", "restricted");
     return failures == 0 ? 0 : 1;
 }

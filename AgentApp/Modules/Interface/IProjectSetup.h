@@ -2,6 +2,7 @@
 
 #include "IProjectModule.h"
 #include <QStringList>
+class QObject;
 
 struct ProjectChildSetup {
     QString name;
@@ -16,6 +17,7 @@ struct ProjectSetup {
     QList<ProjectChildSetup> children;
     QString mainModelProfileId;
     QString outputDirectory; // Empty selects <root>/Output. Relative paths stay under root.
+    QStringList additionalDirectories;
 };
 
 struct InitialChildSession {
@@ -31,4 +33,9 @@ public:
     virtual bool CreateProject(const ProjectSetup& setup, QString& error) = 0;
     virtual QList<InitialChildSession> InitialChildren(const QString& projectId) const = 0;
     virtual bool SetOutputDirectory(const QString& projectId, const QString& directory, QString& error) = 0;
+    virtual bool UpdateProject(const QString& projectId, const QString& name, const QString& directory, QString& error) = 0;
+    // Empty id creates a project. Edits preserve the primary root and sessions. I/O is
+    // checked off the UI thread. Destroying request before completion cancels the save.
+    virtual void SubmitProject(const QString& projectId, ProjectSetup setup, QObject* request,
+                               std::function<void(QString)> finished) = 0;
 };

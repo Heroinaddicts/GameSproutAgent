@@ -1,7 +1,6 @@
 #include "CollaborationModule.h"
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
-#include "../Shared/TaskIntent.h"
 #include "../Shared/TicketBuildEvidence.h"
 #include "../Shared/WorkflowRules.h"
 #include <QRandomGenerator>
@@ -71,20 +70,19 @@ bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
 }
 
 bool CollaborationModule::BeginSessionWork(const QString& project, const QString& actor, const QString& thread,
-                                            const QString& request, QJsonObject& binding, QString& error) {
+                                            const QString& request, const QString& mode, bool follow,
+                                            QJsonObject& binding, QString& error) {
     binding = {};
     error.clear();
     if (thread.isEmpty() || !InProject(project,actor)) {
         error = QStringLiteral("无法绑定当前会话和项目。");
         return false;
     }
-    const auto mode = TaskIntent::classify(request);
     const auto id = slot(project,actor,thread);
     QJsonObject work;
     // A short follow-up must retain the original task and its actual receipts,
     // including after a process restart. A fresh request gets a new workspace key.
-    const bool follow = TaskIntent::continuation(request);
-    const bool redirect = request.trimmed().startsWith(QStringLiteral("继续")) && !follow;
+    const bool redirect = !follow && request.trimmed().startsWith(QStringLiteral("继续"));
     if (follow || (redirect && mode != "explore")) {
         const auto path = QDir(projects_->DataDirectory()).filePath("session-work/" + id + ".json");
         if (!AgentApp::StateFile::Load(path,work,error)) return false;
@@ -107,9 +105,14 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
         } else if (redirect && mode != "standard" && mode != state["mode"]) work = {};
     }
     if (work.isEmpty()) {
-        if (mode == "standard") {
+        if (follow || mode == "standard") {
             if (sessionWork_.remove(actor)) Notify(project,0);
             return true;
+        }
+        const auto workflow = WorkflowRules::initial(mode);
+        if (workflow.isEmpty()) {
+            error = QStringLiteral("无法识别本轮会话的任务模式。");
+            return false;
         }
         // Keep IDs exactly representable in JSON and separate from the sequential dispatch counter.
         qint64 key;
@@ -117,7 +120,7 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
             key = qint64(QRandomGenerator::system()->generate64() & ((quint64(1)<<51)-1)) + (qint64(1)<<51);
         } while (records_.contains(key) || QFileInfo::exists(TicketDirectory(project,key)));
         work = {{"number",key},{"id",id},{"project",project},{"actor",actor},{"thread",thread},
-                {"workflow",WorkflowRules::initial(mode)},{"completed",false}};
+                {"workflow",workflow},{"completed",false}};
     }
     if (!SaveSessionWork(work,error)) return false;
     binding = {{"number",work["number"]},{"id",id}};

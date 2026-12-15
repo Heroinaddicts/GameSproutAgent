@@ -1,4 +1,5 @@
 #include "IContextBudgetModule.h"
+#include "../Modules/Shared/ContextWindowPolicy.h"
 #include "AgentPresentation.h"
 #include "IProjectModule.h"
 #include <QApplication>
@@ -11,6 +12,24 @@
 
 namespace {
 void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
+
+void checkWindows() {
+    using ContextWindowPolicy::limits;
+    const auto reader = limits(1048576,8192,true);
+    const auto test = limits(1048576,16384,true);
+    const auto medium = limits(131072,0,true);
+    const auto large = limits(1048576,0,true);
+    require(reader.window == 8192 && reader.reserve == 2048 && reader.input() == 6136 && reader.compact() == 5727 &&
+            test.window == 16384 && test.reserve == 4096 && test.input() == 12280 && test.compact() == 11461,
+            "Delegated agents must use their own window before reserving output");
+    require(medium.reserve == 16384 && medium.input() == 114680 && medium.compact() == 110584 &&
+            medium.compact(99999) == 99999 && medium.compact(999999) == medium.compact() &&
+            large.reserve == 16384 && large.input() == 1032184 && large.compact() == 943718,
+            "Native compaction must precede relay admission limits and respect earlier user thresholds");
+    require(limits(98304,0,false).compact() == 88473 && limits(8192,65536,true,4096,1024).reserve == 1024 &&
+            limits(131072,0,true,2048,4096).reserve == 2048 && limits(8,0,false).compact() == 0,
+            "Model capacity or the configured per-response limits were ignored");
+}
 
 class AgentBudgetView final : public AgentApp::IAgentView {
     IContextBudgetModule* budgets_ = nullptr;
@@ -46,22 +65,75 @@ class AgentBudgetView final : public AgentApp::IAgentView {
         const auto rebound = budgets_->Snapshot("task-main");
         require(rebound.recovery.isEmpty() && !rebound.recoveryFormatPassed && rebound.requests == 6 &&
                 budgets_->Snapshot(guardian).recovery.isEmpty(), "Task switch retained prior reminders or lost request counts");
-        const auto work = [&](const QString& id) {
+        const auto work = [&](int number) {
             return budgets_->Bind("work-main", component, "work-thread", error, {}, "fixture-project",
-                                  {{"session_work",QJsonObject{{"number",1},{"id",id}}}});
+                                  {{"session_work",QJsonObject{{"number",number},{"id","11111111-1111-1111-1111-111111111111"}}}});
         };
-        require(work("11111111-1111-1111-1111-111111111111") && totals("work-main") == 4 &&
-                work("22222222-2222-2222-2222-222222222222") && totals("work-main") < 0,
-                "Session workflow usage did not follow the trusted work ID");
+        require(work(1) && totals("work-main") == 4 && work(2) && totals("work-main") < 0,
+                "Different workflow tasks in the same thread reused its previous totals");
         require(budgets_->Bind("unbound-main", component, "plain-thread", error, {}, "fixture-project",
                                {{"responsibility","synthetic"}}) && totals("unbound-main") == 5 &&
                 budgets_->Bind("unbound-main", component, "plain-thread", error, {}, "fixture-project",
                                {{"task_id","new"}}) && totals("unbound-main") < 0,
                 "Missing task IDs must match only other unbound samples");
+        const auto ticket = [&](int number) {
+            return budgets_->Bind("ticket-main",component,"ticket-thread",error,{},"fixture-project",
+                                   {{"billing_ticket",number},{"isolated_work_order",true}});
+        };
+        require(ticket(7) && totals("ticket-main") == 3 && ticket(8) && totals("ticket-main") < 0,
+                "Usage from another work order survived on the same thread");
+    }
+    void checkDelegation() {
+        QString error;
+        const auto reader = AgentContextRole::Reader;
+        const auto guardian = GuardianContextId("owner");
+        const auto bind = [&](const QString& profile, const QJsonObject& facts) {
+            return budgets_->Bind("owner", AgentContextRole::ProjectLead, "parent-thread", error, "deepseek-flash",
+                                  "p", facts, profile) &&
+                   budgets_->Bind("worker", reader, "worker-thread", error, {}, "p",
+                                  {{"session_id","owner"}}, profile);
+        };
+        const auto worker = [&] {
+            QFile file(projects_->DataDirectory() + "/budget/sessions.json");
+            require(file.open(QIODevice::ReadOnly), "Cannot read delegated binding");
+            return QJsonDocument::fromJson(file.readAll()).object()["agents"].toObject()["worker"].toObject();
+        };
+        require(budgets_->SetTarget("worker",8192,error,reader) && bind("large",{{"task_id","task-a"}}),
+                "Could not bind the parent, temporary agent and reviewer to the remote model");
+        const auto main = budgets_->Snapshot("owner");
+        const auto review = budgets_->Snapshot(guardian, AgentContextRole::Guardian);
+        const auto child = budgets_->Snapshot("worker",reader);
+        require(main.effectiveTokens == 1048576 && main.reserveTokens == 16384 &&
+                review.targetTokens == 0 && review.effectiveTokens == main.effectiveTokens &&
+                review.reserveTokens == main.reserveTokens && child.effectiveTokens == 8192 && child.reserveTokens == 2048,
+                "Automatic review or role window diverged from the model");
+        require(worker()["billingTask"] == "task-a" && !worker()["pinnedContext"].toObject().contains("billingTask") &&
+                bind("large",{{"billing_ticket",9}}) && worker()["billingTicket"].toInteger() == 9 &&
+                !worker().contains("billingTask") && !worker()["pinnedContext"].toObject().contains("billing_ticket"),
+                "Delegated billing leaked into model facts or retained an old task");
+        require(budgets_->SetTarget("worker",65536,error,reader) &&
+                bind("small",{{"session_work",QJsonObject{{"id","slot"},{"number",1}}}}) &&
+                worker()["billingTask"] == "work:slot:1" && !worker().contains("billingTicket"),
+                "A session workflow retained another order's billing identity");
+        for (const auto& id : QStringList{"owner","worker",guardian}) {
+            const auto current = budgets_->Snapshot(id);
+            require(current.effectiveTokens == 8192 && current.reserveTokens == 1024,
+                    "Model change did not update all role windows and response caps");
+        }
+        require(bind("small",{{"session_work",QJsonObject{{"id","slot"},{"number",2}}}}) &&
+                worker()["billingTask"] == "work:slot:2" && bind("small",{{"task_id","after-work"}}) &&
+                worker()["billingTask"] == "after-work" && !worker().contains("billingTicket"),
+                "Transition out of direct work retained stale charges");
+        require(!budgets_->Bind("worker", reader, "worker-thread", error, {}, "other",
+                                {{"session_id","owner"}}, "small") &&
+                !worker().contains("billingTask") && !worker().contains("billingTicket"),
+                "Cross-project binding retained the former task's billing identity");
     }
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
         done_ = true;
+        checkWindows();
+        checkDelegation();
         AgentTaskUsage task;
         require(AgentPresentation::taskUsage(task).isEmpty(), "Missing totals displayed as measured totals");
         task.requests = 6;

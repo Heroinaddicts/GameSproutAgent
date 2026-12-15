@@ -333,6 +333,10 @@ if(relay_test_python)
     add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Execution.AdditionalDirectories COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/project-directories/$<CONFIG>")
+    set_tests_properties(Agent.Execution.AdditionalDirectories PROPERTIES TIMEOUT 110
+        ENVIRONMENT "AGENT_DIRECT_WORKFLOW=additional-directories")
     add_test(NAME Agent.Tools.ReaOffline COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/rea-offline/$<CONFIG>")
     set_tests_properties(Agent.Tools.ReaOffline PROPERTIES TIMEOUT 120 ENVIRONMENT "AGENT_DIRECT_WORKFLOW=rea")
@@ -392,6 +396,10 @@ if(relay_test_python)
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
             "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-memory/$<CONFIG>")
         set_tests_properties(Agent.Context.NativeMemoryIsolation PROPERTIES TIMEOUT 120)
+        add_test(NAME Agent.Context.NativeBudgetWindows COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeBudgetWindows.py" "$<TARGET_FILE:AgentApp>"
+            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-windows/$<CONFIG>")
+        set_tests_properties(Agent.Context.NativeBudgetWindows PROPERTIES TIMEOUT 120)
         add_test(NAME Agent.Context.NativeHostRecovery COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
             "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --exercise-tools
@@ -498,6 +506,10 @@ if(relay_test_python)
             "${CMAKE_CURRENT_BINARY_DIR}/workflow-direct/$<CONFIG>")
         set_tests_properties(Agent.Workflow.Direct PROPERTIES TIMEOUT 150
             ENVIRONMENT "AGENT_DIRECT_WORKFLOW=1")
+        add_test(NAME Agent.Workflow.DirectResume COMMAND ${project_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/workflow-resume/$<CONFIG>")
+        set_tests_properties(Agent.Workflow.DirectResume PROPERTIES TIMEOUT 90
+            ENVIRONMENT "AGENT_DIRECT_WORKFLOW=resume")
         foreach(mode IN ITEMS debug spec)
             add_test(NAME Agent.Workflow.${mode} COMMAND ${project_protocol_command}
                 "${CMAKE_CURRENT_BINARY_DIR}/workflow-${mode}/$<CONFIG>")

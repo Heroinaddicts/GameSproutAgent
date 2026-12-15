@@ -1,9 +1,13 @@
 #pragma once
 
+#include "IProjectSetup.h"
+#include <QComboBox>
+#include <QDialog>
 #include <QDir>
 #include <QFileDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -25,14 +29,19 @@ public:
         row->addWidget(edit, 1);
         row->addWidget(browse);
         addLayout(row);
-        auto* hint = new QLabel(QStringLiteral("留空使用根目录下的 Output。相对路径以项目根目录为准。本轮指定位置优先。"));
+        auto* hint = new QLabel(QStringLiteral("留空使用项目下的 Output。相对路径以项目根目录为准，会话中指定的位置优先。")
+#ifdef Q_OS_WIN
+            + QStringLiteral("支持已映射的网络驱动器。")
+#endif
+        );
         hint->setObjectName("setupHint");
         hint->setWordWrap(true);
         addWidget(hint);
         connect(browse, &QPushButton::clicked, this, [this] {
             auto initial = LocalPath();
-            if (initial.isEmpty() || !QDir(initial).exists()) initial = root_;
-            const auto path = QFileDialog::getExistingDirectory(parentWidget(), QStringLiteral("选择输出目录"), initial);
+            if (initial.isEmpty()) initial = root_;
+            const auto path = QFileDialog::getExistingDirectory(parentWidget(), QStringLiteral("选择输出目录"), initial,
+                QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
             if (!path.isEmpty()) edit->setText(QDir::toNativeSeparators(path));
         });
         connect(edit, &QLineEdit::textChanged, this, [this] { UpdateHint(); });
@@ -65,6 +74,37 @@ public:
     }
 
     QLineEdit* const edit = new QLineEdit;
+
+    // The same pending request owns creation, project edits and the output shortcut.
+    // A slow share must not freeze the window or commit after the user cancels.
+    void Submit(QDialog* dialog, IProjectSetup& projects, const QString& id, ProjectSetup setup,
+                QLabel* error, QPushButton* save, QPushButton* cancel) {
+        if (dialog->property("projectSaving").toBool()) return;
+        dialog->setProperty("projectSaving", true);
+        auto* request = new QObject(dialog);
+        connect(dialog, &QDialog::rejected, request, [request] { delete request; });
+        error->hide();
+        const auto caption = save->text();
+        save->setText(QStringLiteral("正在检查目录…"));
+        QList<QPointer<QWidget>> controls;
+        for (auto* widget : dialog->findChildren<QWidget*>()) {
+            if (widget != cancel && widget->isEnabled() && (qobject_cast<QLineEdit*>(widget)
+                    || qobject_cast<QAbstractButton*>(widget) || qobject_cast<QComboBox*>(widget))) {
+                controls.append(widget);
+                widget->setEnabled(false);
+            }
+        }
+        projects.SubmitProject(id, std::move(setup), request,
+            [dialog, error, controls, request, save, caption](QString message) {
+                request->deleteLater();
+                dialog->setProperty("projectSaving", false);
+                for (const auto& widget : controls) if (widget) widget->setEnabled(true);
+                save->setText(caption);
+                if (message.isEmpty()) return dialog->accept();
+                error->setText(message);
+                error->show();
+            });
+    }
 
 private:
     void UpdateHint() {

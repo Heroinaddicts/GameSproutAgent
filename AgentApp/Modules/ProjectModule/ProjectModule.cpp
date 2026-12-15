@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
@@ -23,24 +24,28 @@ QString outputPath(const QString& root, const QString& value, QString& error, bo
     if (QDir::isRelativePath(path)) {
         path = QDir::cleanPath(path);
         if (!ProjectFileAccess::validRelative(path)) {
-            error = QStringLiteral("输出目录的相对路径无效或超出项目根目录。项目外的目录请填写本机绝对路径。");
+            error = QStringLiteral("输出目录的相对路径无效或超出项目根目录。项目外的目录请填写绝对路径。");
             return {};
         }
         path = QDir(root).filePath(path);
     }
 #ifdef Q_OS_WIN
     static const QRegularExpression drive(QStringLiteral("^[A-Za-z]:/"));
-    const bool local = path.contains(drive);
-    if (local) path[0] = path.at(0).toUpper();
+    const bool absolute = path.contains(drive);
+    if (absolute) path[0] = path.at(0).toUpper();
     constexpr int volumeLength = 3;
 #else
-    const bool local = path.startsWith('/') && !path.startsWith("//");
+    const bool absolute = path.startsWith('/') && !path.startsWith("//");
     constexpr int volumeLength = 1;
 #endif
     path = QDir::cleanPath(path);
     const auto relative = path.mid(volumeLength);
-    if (!local || !relative.isValidUtf16() || (!relative.isEmpty() && !TicketPaths::safeRelative(relative))) {
-        error = QStringLiteral("输出目录必须是有效的本机目录路径。");
+    if (!absolute || !relative.isValidUtf16() || (!relative.isEmpty() && !TicketPaths::safeRelative(relative))) {
+#ifdef Q_OS_WIN
+        error = QStringLiteral("请使用有效的目录路径。网络共享请先映射到盘符，再填写盘符下的目录。");
+#else
+        error = QStringLiteral("请使用有效的输出目录路径。");
+#endif
         return {};
     }
     // Restoring a project must not probe or redirect a disconnected output drive.
@@ -54,14 +59,12 @@ QString outputPath(const QString& root, const QString& value, QString& error, bo
         return {};
     }
     auto current = path.left(volumeLength);
-#ifdef Q_OS_WIN
-    const auto volume = QDir::toNativeSeparators(current);
-    const auto type = GetDriveTypeW(reinterpret_cast<LPCWSTR>(volume.utf16()));
-    if (type == DRIVE_REMOTE || type == DRIVE_UNKNOWN || type == DRIVE_NO_ROOT_DIR) {
-        error = QStringLiteral("请选择本机可用磁盘上的输出目录。");
+    const ProjectFileAccess::DriveBinding volume(current);
+    if (!volume.available()) {
+        error = QStringLiteral("无法访问磁盘 %1。请确认磁盘已连接，网络驱动器已映射到当前登录用户。")
+                    .arg(QDir::toNativeSeparators(current));
         return {};
     }
-#endif
     for (const auto& part : relative.split('/', Qt::SkipEmptyParts)) {
         current = QDir(current).filePath(part);
         const QFileInfo info(current);
@@ -74,8 +77,66 @@ QString outputPath(const QString& root, const QString& value, QString& error, bo
             error = QStringLiteral("输出目录路径指向文件而非目录：%1").arg(current);
             return {};
         }
+        if (volume.mapped() && ProjectFileAccess::Directory(current, &volume).resolved.compare(current, Qt::CaseInsensitive) != 0) {
+            error = QStringLiteral("无法核对网络目录 %1，请检查映射和访问权限。").arg(QDir::toNativeSeparators(current));
+            return {};
+        }
     }
     return path;
+}
+
+bool prepareDirectories(const QString& root, QStringList& directories, QString& error,
+                        const QStringList* previous = nullptr) {
+#ifdef Q_OS_WIN
+    constexpr auto sensitivity = Qt::CaseInsensitive;
+#else
+    constexpr auto sensitivity = Qt::CaseSensitive;
+#endif
+    QStringList seen{root};
+    for (auto& path : directories) {
+        if (!SessionDirectories::normalizeAdditional(path, error)) return false;
+        // Recheck newly granted directories off the UI thread. Leave unrelated
+        // edits (including removing a disconnected drive) available offline.
+        if (previous && !previous->contains(path) && !SessionDirectories::checkAdditional(path, error, &path))
+            return false;
+        if (seen.contains(path, sensitivity)) {
+            error = QStringLiteral("此工作目录已添加：%1").arg(QDir::toNativeSeparators(path));
+            return false;
+        }
+        seen.append(path);
+    }
+    return true;
+}
+
+// Resolve a snapshot only. Project identity, session assignments and the active
+// selection belong to the owning thread and never travel through the file system.
+bool prepareProject(ProjectSetup& input, const AgentProject& before, QString& error) {
+    error.clear();
+    input.name = input.name.trimmed();
+    if (input.name.isEmpty() || input.name.contains(QChar::Null) || !input.name.isValidUtf16()) {
+        error = QStringLiteral("请填写有效的项目名称。");
+        return false;
+    }
+    if (before.id.isEmpty()) {
+        const QFileInfo info(input.root.trimmed());
+        input.root = info.canonicalFilePath();
+        if (info.isRelative() || !info.isDir() || input.root.isEmpty()) {
+            error = QStringLiteral("请选择已存在的项目根目录（绝对路径）。");
+            return false;
+        }
+    } else {
+        input.root = before.path;
+    }
+    if (!prepareDirectories(input.root, input.additionalDirectories, error, &before.additionalDirectories)) return false;
+    if (!before.id.isEmpty()) {
+        // Renaming a project must not depend on its existing output drive being online.
+        if (QDir::fromNativeSeparators(input.outputDirectory.trimmed()) == before.outputDirectory) {
+            input.outputDirectory = before.outputDirectory;
+            return true;
+        }
+    }
+    input.outputDirectory = outputPath(input.root, input.outputDirectory, error);
+    return !input.outputDirectory.isEmpty();
 }
 }
 
@@ -144,6 +205,13 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
             qCritical().noquote() << error;
             return false;
         }
+        const auto extra = row.value("additionalDirectories");
+        if (!extra.isUndefined() && !extra.isArray()) return false;
+        for (const auto& path : extra.toArray()) project.additionalDirectories.append(path.toString());
+        if (!prepareDirectories(project.path, project.additionalDirectories, error)) {
+            qCritical().noquote() << error;
+            return false;
+        }
         allParallel &= row.value("collaborationMode") == "parallel";
         const auto initial = row.value("initialChildren");
         if (!initial.isUndefined() && !initial.isArray()) return false;
@@ -186,22 +254,18 @@ bool ProjectModule::OpenProject(const QString& path, QString& error) {
 }
 
 bool ProjectModule::CreateProject(const ProjectSetup& setup, QString& error) {
-    error.clear();
-    const QFileInfo info(setup.root.trimmed());
-    const auto root = info.canonicalFilePath();
-    const auto name = setup.name.trimmed();
-    if (info.isRelative() || !info.isDir() || root.isEmpty() || name.isEmpty()) {
-        error = QStringLiteral("请填写项目名称，并选择已存在的项目根目录（绝对路径）。");
-        return false;
-    }
+    auto checked = setup;
+    return prepareProject(checked, {}, error) && CommitCreation(checked, error);
+}
+
+bool ProjectModule::CommitCreation(const ProjectSetup& setup, QString& error) {
+    const auto& root = setup.root;
     for (const auto& project : projects_) {
         if (QDir(project.path) == QDir(root)) {
             error = QStringLiteral("这个项目目录已经在左侧项目树中。");
             return false;
         }
     }
-    const auto output = outputPath(root, setup.outputDirectory, error);
-    if (output.isEmpty()) return false;
     AgentModelProfile profile;
     if (!setup.mainModelProfileId.isEmpty() && !ResolveModelProfile(setup.mainModelProfileId, profile, error)) return false;
     QSet<QString> names{QStringLiteral("项目主会话")};
@@ -235,7 +299,7 @@ bool ProjectModule::CreateProject(const ProjectSetup& setup, QString& error) {
     }
     const QString previous = activeId_;
     activeId_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    projects_.append({activeId_, name, root, setup.mainModelProfileId, output});
+    projects_.append({activeId_, setup.name, root, setup.mainModelProfileId, setup.outputDirectory, setup.additionalDirectories});
     if (!seeds.isEmpty()) initialChildren_.insert(activeId_, seeds);
     if (!Save(error)) {
         initialChildren_.remove(activeId_);
@@ -247,16 +311,63 @@ bool ProjectModule::CreateProject(const ProjectSetup& setup, QString& error) {
     return true;
 }
 
-bool ProjectModule::SetOutputDirectory(const QString& projectId, const QString& directory, QString& error) {
-    error.clear();
+AgentProject ProjectModule::FindProject(const QString& id) const {
+    for (const auto& project : projects_)
+        if (project.id == id) return project;
+    return {};
+}
+
+bool ProjectModule::SetOutputDirectory(const QString& id, const QString& directory, QString& error) {
+    return UpdateProject(id, FindProject(id).name, directory, error);
+}
+
+bool ProjectModule::UpdateProject(const QString& id, const QString& name, const QString& directory, QString& error) {
+    const auto before = FindProject(id);
+    if (before.id.isEmpty()) {
+        error = QStringLiteral("未找到指定项目。");
+        return false;
+    }
+    ProjectSetup checked{before.path, name, {}, {}, directory, before.additionalDirectories};
+    return prepareProject(checked, before, error) && CommitEdit(before, checked, error);
+}
+
+void ProjectModule::SubmitProject(const QString& id, ProjectSetup setup, QObject* request,
+                                  std::function<void(QString)> finished) {
+    const auto before = FindProject(id);
+    if (!id.isEmpty() && before.id.isEmpty()) {
+        finished(QStringLiteral("项目已移除。"));
+        return;
+    }
+    validation_.Post([before, setup = std::move(setup)]() mutable {
+        QString error;
+        if (!prepareProject(setup, before, error) && error.isEmpty()) error = QStringLiteral("目录检查失败。");
+        return std::make_pair(std::move(setup), error);
+    }, [this, before, owner = QPointer<QObject>(request), finished = std::move(finished)](auto result) {
+        if (!owner) return;
+        auto& [checked, error] = result;
+        if (error.isEmpty()) {
+            const bool saved = before.id.isEmpty() ? CommitCreation(checked, error) : CommitEdit(before, checked, error);
+            if (!saved && error.isEmpty()) error = QStringLiteral("保存项目失败。");
+        }
+        if (owner) finished(error);
+    });
+}
+
+bool ProjectModule::CommitEdit(const AgentProject& before, const ProjectSetup& checked, QString& error) {
     for (auto& project : projects_) {
-        if (project.id != projectId) continue;
-        const auto output = outputPath(project.path, directory, error);
-        if (output.isEmpty()) return false;
-        if (project.outputDirectory == output) return true;
-        const auto previous = std::exchange(project.outputDirectory, output);
+        if (project.id != before.id) continue;
+        if (project.name != before.name || project.outputDirectory != before.outputDirectory || project.path != before.path ||
+            project.additionalDirectories != before.additionalDirectories) {
+            error = QStringLiteral("项目设置已变更，请重新打开后再编辑。");
+            return false;
+        }
+        if (project.name == checked.name && project.outputDirectory == checked.outputDirectory &&
+            project.additionalDirectories == checked.additionalDirectories) return true;
+        project.name = checked.name;
+        project.outputDirectory = checked.outputDirectory;
+        project.additionalDirectories = checked.additionalDirectories;
         if (!Save(error)) {
-            project.outputDirectory = previous;
+            project = before;
             return false;
         }
         Notify();
@@ -319,7 +430,8 @@ bool ProjectModule::Save(QString& error) const {
     QJsonArray rows;
     for (const auto& project : projects_) {
         QJsonObject row{{"id", project.id}, {"name", project.name}, {"path", project.path},
-                        {"outputDirectory", project.outputDirectory}};
+                        {"outputDirectory", project.outputDirectory},
+                        {"additionalDirectories", QJsonArray::fromStringList(project.additionalDirectories)}};
         if (!project.initialMainModelProfileId.isEmpty()) row.insert("initialMainModelProfileId", project.initialMainModelProfileId);
         QJsonArray children;
         for (const auto& seed : initialChildren_.value(project.id)) {
@@ -370,6 +482,7 @@ void ProjectModule::Notify() {
 }
 
 void ProjectModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    validation_.Close();
     modelListeners_.clear();
     listeners_.clear();
     projects_.clear();

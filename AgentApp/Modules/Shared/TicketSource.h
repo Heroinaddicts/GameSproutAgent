@@ -21,11 +21,11 @@ inline bool transfer(QFile& input, QFileDevice& output, QString& error, const st
 }
 
 inline bool copyFile(const QString& source, const QString& destination, const QString& path, QString& error,
-                     const std::function<bool()>& stop = {}) {
+                     const std::function<bool()>& stop = {}, const ProjectFileAccess::DriveBinding* drive = nullptr) {
     const auto from = ProjectFileAccess::resolve(source, path);
     if (from.isEmpty()) return fail(error, QStringLiteral("快照文件在读取前已变化：") + path);
     QFile input(from);
-    if (!input.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(source, input))
+    if (!input.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(source, input, drive))
         return fail(error, QStringLiteral("无法读取快照源文件：") + path);
     const auto outputPath = QDir(destination).filePath(path);
     if (!QDir().mkpath(QFileInfo(outputPath).absolutePath())) return fail(error, QStringLiteral("无法建立文件目录：") + path);
@@ -43,9 +43,10 @@ inline bool copyFile(const QString& source, const QString& destination, const QS
 }
 
 template<class Visitor>
-inline bool visitTree(const QString& source, const QString& relative, const Visitor& visit, QString& error) {
+inline bool visitTree(const QString& source, const QString& relative, const Visitor& visit, QString& error,
+                      const ProjectFileAccess::DriveBinding* drive = nullptr) {
     const auto folder = relative.isEmpty() ? source : ProjectFileAccess::resolve(source, relative);
-    ProjectFileAccess::Directory opened(folder);
+    ProjectFileAccess::Directory opened(folder, drive);
     if (folder.isEmpty() || opened.resolved != folder)
         return fail(error, QStringLiteral("无法读取源码目录：") + relative);
     if (!visit(relative,true)) return false;
@@ -53,7 +54,7 @@ inline bool visitTree(const QString& source, const QString& relative, const Visi
         const auto path = relative.isEmpty() ? info.fileName() : relative + "/" + info.fileName();
         if (!safeRelative(path) || !allowedName(path) || ProjectFileAccess::isLink(info)) continue;
         if (info.isDir()) {
-            if (!visitTree(source, path, visit, error)) return false;
+            if (!visitTree(source, path, visit, error, drive)) return false;
         } else if (info.isFile() && !visit(path,false)) return false;
     }
     return true;
@@ -129,9 +130,10 @@ inline bool checkIncluded(const QString& root, const QStringList& paths, QString
 
 // Keep build staging and delivery revalidation on exactly the same source filters.
 template<class Visitor>
-inline bool visitSource(const QString& source, const Visitor& visit, QString& error) {
+inline bool visitSource(const QString& source, const Visitor& visit, QString& error,
+                        const ProjectFileAccess::DriveBinding* drive = nullptr) {
     const auto repository = repositoryRoot(source);
-    if (repository.isEmpty()) return visitTree(source, {}, visit, error);
+    if (repository.isEmpty()) return visitTree(source, {}, visit, error, drive);
     QByteArray listed;
     if (!listGitFiles(source,{},listed,error)) return false;
     QSet<QString> seen;

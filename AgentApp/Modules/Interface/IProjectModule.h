@@ -3,6 +3,7 @@
 #include "AgentLauncherApi.h"
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 enum class ProjectCollaborationMode { Serial, Parallel };
 
@@ -11,7 +12,8 @@ struct AgentProject {
     QString name;
     QString path;
     QString initialMainModelProfileId;
-    QString outputDirectory; // Absolute local path. The directory need not exist yet.
+    QString outputDirectory; // Absolute path, including Windows mapped drives. Created on first output.
+    QStringList additionalDirectories; // Explicit project lead workspaces. Never implied by outputDirectory.
 };
 
 class IProjectModule : public AgentApp::IAgentModule {

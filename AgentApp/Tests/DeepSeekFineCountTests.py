@@ -224,13 +224,13 @@ def check_output_parts(guard, root, projection):
         assert schema["required"] == ["path","content"] and fields["final"]["type"] == "boolean"
         assert fields["part"]["minimum"] == 1 and fields["part"]["maximum"] == 64
         assert not {"part","final"} & published["rea_inspect"]["parameters"]["properties"].keys()
-        assert "next_part" in sent["instructions"] and "HTML" in sent["instructions"]
+        assert "next_part" in sent["instructions"] and "HTML" not in sent["instructions"]
         assert "策划案.html" not in sent["instructions"]
-        for args in (dict(path=path,content="short"), dict(base,content="🐈"*2048),
+        for args in (dict(path=path,content="short"), dict(base,content="🐈"*16384),
                      dict(base,part=64,final=True,content="</body>")):
             projection.check_output_action(call(args), facts)
         for patch_args in ({"part":0},{"part":True},{"part":2.0},{"part":64},{"part":65,"final":True},
-                           {"final":1},{"content":"🐈"*2048+"x"},{"content":"\ud800"},{"content":"\x00"},
+                           {"final":1},{"content":"🐈"*16384+"x"},{"content":"\ud800"},{"content":"\x00"},
                            {"content":""},{"content":"x\u0007"},{"content":True},{"path":"project/file"},{"path":"@output/nested/a.html"},
                            {"path":"@output/b.html"},{"root":"."},{"part":None},{"final":None}):
             args = dict(base,**patch_args)
@@ -301,7 +301,8 @@ def check_output_parts(guard, root, projection):
         assert (content["minLength"],content["maxLength"]) == (1,32768)
         instructions = sent["instructions"]
         assert "export_command" not in instructions and "name.md" not in instructions and "Omit both" not in instructions
-        assert all(t in instructions for t in ("HTML","part=1","final=false","next_part","output_path"))
+        assert all(t in instructions for t in ("part=1","final=false","next_part","output_path"))
+        assert "HTML" not in instructions  # Presentation rules belong to the document planner.
         assert "Complete file content" not in str(published) and "neither" not in str(published)
         def accepted(batch, items):
             h.response_body = reply(*items)
@@ -382,16 +383,37 @@ def check_output_parts(guard, root, projection):
             projection.bind_ordinary_guard(menu,dict(facts,output_parts_required=flag))
             ordinary = {t["name"]:t for _,t in projection.declared_functions(menu["tools"])}
             assert "export_command" in ordinary and ordinary["create_file"]["parameters"]["required"] == ["path","content"]
-        facts["output_parts_required"] = False
-        h.policy.write_bytes(encode(policy))
-        for stream in (False,True):
-            accepted(dict(native,stream=stream), [call(dict(base,content=html(4096),final=True))])
-            h.response_body = reply(call(dict(base,content=html(4097),final=True)))
-            before = len(h.records)
-            status, error = h.request(dict(native,stream=stream))
-            assert status == 400 and "error" in error and len(h.records) == before+1, (status,error)
-        facts["output_parts_required"] = True
-        for protected, enabled, writable in ((True,False,True),(False,True,True),(True,True,False)):
+        # Optional sections use the same wire protocol on both export and project turns.
+        facts.pop("output_parts_required")
+        for protected, sandbox in ((True,"read-only"),(False,"workspace-write"),(False,"danger-full-access")):
+            facts.update(output_only=protected, sandbox=sandbox)
+            h.policy.write_bytes(encode(policy))
+            for stream in (False, True):
+                request = dict(native, stream=stream, parallel_tool_calls=False)
+                accepted(request, [call(dict(base,content=html(32768),final=True))])
+                forwarded = h.records[-1]["body"]
+                tools_now = {t["name"]:t for _,t in projection.declared_functions(forwarded["tools"])}
+                fields = tools_now["create_file"]["parameters"]
+                assert fields["required"] == ["path","content"]
+                assert {"part","final"} <= fields["properties"].keys()
+                assert ("root" in fields["properties"]) != protected
+                assert "next_part" in forwarded["instructions"]
+                assert "Ignore earlier staging" not in forwarded["instructions"]
+                for invalid in (dict(base,content=html(32769)), dict(base,path="src/Test.txt"),
+                                dict(base,path="@output/nested/x.txt"), dict(base,root=".")):
+                    h.response_body = reply(call(invalid))
+                    before = len(h.records)
+                    status, error = h.request(request)
+                    assert status == 400 and "error" in error and len(h.records) == before+1, (status,error)
+                if not protected:
+                    accepted(request, [call(dict(path="src/notes.txt",content="one ordinary file"))])
+                    accepted(request, [call(dict(path="@output/existing/path.txt",content="single"))])
+                    # A partial file must not race another command or a later part.
+                    h.response_body = reply(call(base), dict(call(dict(base,part=2,final=True)),call_id="write2"))
+                    before = len(h.records)
+                    status, error = h.request(request)
+                    assert status == 400 and "error" in error and len(h.records) == before+1, (status,error)
+        for protected, enabled, writable in ((True,False,True),(False,False,True),(True,True,False),(False,True,False)):
             facts.update(output_only=protected,output_parts=enabled,output_writable=writable,sandbox="workspace-write")
             h.policy.write_bytes(encode(policy))
             h.response_body = reply(call(dict(base,path=path if protected else "src/test")))

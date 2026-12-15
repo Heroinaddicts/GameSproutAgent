@@ -6,6 +6,15 @@ file(GLOB module_files "${bin}/Logic/Module/ProjectModule.*" "${bin}/Logic/Modul
 file(COPY ${module_files} DESTINATION "${root}/plugins/Logic/Module")
 file(COPY "${driver}" DESTINATION "${root}/plugins/Logic/View")
 set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
+# Configuration only. This fixture never starts the relay or calls a model.
+file(WRITE "${root}/profile/model-services.json" [=[{
+    "version": 2, "defaultId": "local", "profiles": [
+        {"id":"local","name":"Local","baseUrl":"http://localhost:8082/v1","model":"local"},
+        {"id":"large","name":"Large","baseUrl":"https://api.deepseek.com/v1","model":"deepseek-flash"},
+        {"id":"small","name":"Small","baseUrl":"https://api.deepseek.com","model":"deepseek-flash",
+         "contextWindow":8192,"maxOutputTokens":4096,"outputBudgetTokens":1024}
+    ]
+}]=])
 file(WRITE "${root}/profile/budget/sessions.json" [=[{
     "version": 2,
     "agents": {
@@ -19,6 +28,8 @@ file(WRITE "${root}/profile/budget/sessions.json" [=[{
                       "pinnedContext":{"session_work":{"number":1,"id":"11111111-1111-1111-1111-111111111111"}},
                       "taskUsage":{"requests":4}},
         "unbound-main": {"thread":"plain-thread","role":"component_lead","taskUsage":{"requests":5}},
+        "ticket-main": {"thread":"ticket-thread","role":"component_lead",
+                        "pinnedContext":{"billing_ticket":7},"taskUsage":{"requests":3}},
         "estimated": {"usage": {"id":"c","recovery":"section_size",
                                 "requests": 1, "input": 1234, "output": 0, "countMode": "estimate", "estimateSource": "local"}},
         "service-estimate": {"usage": {"requests": 2, "input": 251, "countMode": "estimate", "estimateSource": "service",

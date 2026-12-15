@@ -19,7 +19,15 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void LaunchFinished(AgentApp::AgentViewApi*) override {
-        if (qEnvironmentVariableIsSet("AGENT_MEMORY_RESTART")) {
+        if (qEnvironmentVariableIsSet("AGENT_WINDOW_TEST")) {
+            if (qEnvironmentVariableIsSet("AGENT_MEMORY_RESTART")) {
+                turns_ = {{"b", "provider-b", "check-b-resume"}, {"c", "provider-c", "check-c-resume"},
+                          {"c", "provider-c", "check-c-last"}};
+            } else {
+                turns_ = {{"a", "provider-a", "check-a-first"}, {"a", "provider-a", "check-a-next"},
+                          {"b", "provider-b", "check-b-first"}, {"c", "provider-c", "check-c-first"}};
+            }
+        } else if (qEnvironmentVariableIsSet("AGENT_MEMORY_RESTART")) {
             turns_ = {{"b", "provider-b", "check-b-resume"}, {"a", "provider-b", "check-a-resume"}};
         } else {
             turns_ = {{"a", "provider-a", "check-a-first"}, {"b", "provider-b", "check-b-first"},

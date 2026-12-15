@@ -25,7 +25,7 @@ public:
     void Display(const QString& session, const QString& thread, const AgentConversation& chat,
                  const QList<SessionDispatchReceipt>& receipts, const QSet<qint64>& ticketNumbers, const IAgentHistory& history,
                  qint64 blockedTicket = 0, const QList<ConversationDelivery>& deliveries = {},
-                 const QString& projectRoot = {});
+                 const QString& projectRoot = {}, const QHash<QString,QStringList>& publishedFiles = {});
     void InvalidateThinking(const AgentTraceRef& actor);
     std::function<void(qint64,QString)> openTicket;
     std::function<void(const ConversationDelivery&, const QString&)> openReport;
@@ -58,6 +58,7 @@ private:
     struct ParsedReply {
         QString text;
         QStringList paths;
+        bool pathOnly=false;
     };
     struct DocumentLink {
         QString path, action;

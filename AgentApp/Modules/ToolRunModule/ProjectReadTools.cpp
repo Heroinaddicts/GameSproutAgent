@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace ProjectReadTools {
 namespace {
@@ -43,12 +44,12 @@ QJsonObject tool(const QString& name, const QString& description, const QJsonObj
 }
 
 // search and read share text decoding, resource limits and the final opened-file check.
-Result loadText(const QString& root, const QString& path, const std::atomic_bool& cancel, QString& content,
+Result loadText(const QString& root, const DriveBinding* drive, const QString& path, const std::atomic_bool& cancel, QString& content,
                 int& bytesRead, int budget, QString* version = nullptr) {
     if (!QFileInfo(path).isFile()) return fail(QStringLiteral("路径不是普通文件。"));
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return fail(QStringLiteral("无法打开文件：") + file.errorString());
-    if (!openedWithin(root, file)) return fail(QStringLiteral("打开的文件不在当前项目内。"));
+    if (!openedWithin(root, file, drive)) return fail(QStringLiteral("打开的文件不在当前项目内。"));
     const int cap = std::min(MaxFileBytes, budget);
     if (file.size() > cap) return fail(QStringLiteral("超过本次文本读取的大小上限。"));
     QByteArray buffer;
@@ -95,13 +96,13 @@ void eachLine(const QString& content, const std::atomic_bool& cancel, F visit) {
     }
 }
 
-Result read(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel) {
+Result read(const QString& root, const DriveBinding* drive, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel) {
     const int start = args.value("start_line").toInt(1);
     const int count = ReadPage.from(args, "line_count");
     QString content;
     int bytes = 0;
     QString version;
-    const auto loaded = loadText(root, path, cancel, content, bytes, MaxFileBytes, &version);
+    const auto loaded = loadText(root, drive, path, cancel, content, bytes, MaxFileBytes, &version);
     if (!loaded.success) return loaded;
     QString output;
     bool more = false;
@@ -126,11 +127,12 @@ Result read(const QString& root, const QString& path, const QJsonObject& args, c
 
 constexpr auto Entries = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
 
-Result list(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
+Result list(const QString& root, const DriveBinding* drive, const QString& path, const QJsonObject& args,
+            const std::atomic_bool& cancel, bool ticketPathsOnly) {
     const int offset = args.value("offset").toInt(0);
     const int limit = DirectoryPage.from(args, "limit");
     if (!QFileInfo(path).isDir() || !QFileInfo(path).isReadable()) return fail(QStringLiteral("路径不是可读目录。"));
-    Directory dir(path);
+    Directory dir(path, drive);
     if (!within(root, dir.resolved)) return fail(QStringLiteral("项目目录无法访问。"));
     QDirIterator entries(dir.resolved, Entries);
     int skipped = 0, emitted = 0;
@@ -163,7 +165,8 @@ bool omitSubtree(const QString& name) {
     return name == ".git" || name == "node_modules" || name == "__pycache__";
 }
 
-Result search(const QString& root, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel, bool ticketPathsOnly) {
+Result search(const QString& root, const DriveBinding* drive, const QString& path, const QJsonObject& args,
+              const std::atomic_bool& cancel, bool ticketPathsOnly) {
     const QString query = args.value("query").toString();
     const int limit = SearchPage.from(args, "limit");
     if (query.isEmpty() || query.size() > 512 || query.contains('\n') || query.contains('\r'))
@@ -174,7 +177,7 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
     bool truncated = false;
     auto searchFile = [&](const QString& file) -> Result {
         QString content;
-        auto result = loadText(root, file, cancel, content, bytes, MaxSearchBytes - bytes);
+        auto result = loadText(root, drive, file, cancel, content, bytes, MaxSearchBytes - bytes);
         if (!result.success) { ++ignored; return result; }
         const auto relative = QDir(root).relativeFilePath(file);
         eachLine(content, cancel, [&](int n, QStringView line) {
@@ -198,7 +201,7 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
         pending.enqueue(path);
         while (!pending.isEmpty() && !truncated && !cancel.load()) {
             const auto next = pending.dequeue();
-            Directory directory(next);
+            Directory directory(next, drive);
             if (!within(root, directory.resolved) || !QFileInfo(next).isReadable()) {
                 if (next == path) return fail(QStringLiteral("项目目录无法读取。"));
                 ++ignored;
@@ -228,7 +231,7 @@ Result search(const QString& root, const QString& path, const QJsonObject& args,
 }
 
 QJsonArray Definitions(bool includeEdits) {
-    const auto root = text("An exact root of the calling session, from agent_runtime_context.relative_directories. "
+    const auto root = text("An exact label from agent_runtime_context.workspace_labels. "
                            "Defaults to its first entry. For a peer-owned directory, dispatch work to its session with collaboration_request.");
     const auto path = text("Path relative to the selected root. Use . for that directory.");
     QJsonArray definitions{
@@ -284,22 +287,21 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
     if ((!outputDirectory.isEmpty() || ProjectOutputPath::isReserved(pathArg.toString())) &&
         (ticketPathsOnly || name != "create_file" || outputDirectory.isEmpty() || !pathArg.toString().startsWith(ProjectOutputPath::Prefix)))
         return reject(QStringLiteral("仅允许在已授权的输出目录中新建文件。"), "OUT_OF_SCOPE");
-    if (workingDirectory.isEmpty() || !QDir::isAbsolutePath(workingDirectory) || !QFileInfo(workingDirectory).isDir())
-        return reject(QStringLiteral("会话未绑定有效的工作目录。"), "INVALID_WORKSPACE");
     // The product validated this binding before starting the turn. Check again when opening the directory.
-    const auto boundRoot = QDir::cleanPath(QDir::fromNativeSeparators(workingDirectory));
-    Directory root(boundRoot);
-    if (root.resolved.isEmpty() || isLink(QFileInfo(boundRoot)) || root.resolved != boundRoot)
+    const auto root = QDir::cleanPath(QDir::fromNativeSeparators(workingDirectory));
+    ProjectEditTools::Pins pins;
+    if (!ProjectEditTools::pinWorkspace(root, pins, !ticketPathsOnly && outputDirectory.isEmpty()))
         return reject(QStringLiteral("会话工作目录无法访问或已改为其他目标，请检查目录配置。"), "INVALID_WORKSPACE");
-    if (edit) return ProjectEditTools::execute(root.resolved, name, args, cancel, MaxFileBytes, outputDirectory);
+    if (edit) return ProjectEditTools::execute(root, name, args, cancel, MaxFileBytes, std::move(pins), outputDirectory);
     if ((!pathArg.isUndefined() && !pathArg.isString()) || (name == "read_file" && pathArg.isUndefined()))
         return fail(QStringLiteral("path 必须是会话工作目录的相对路径。"));
-    const auto path = resolve(root.resolved, pathArg.toString("."));
+    const auto path = resolve(root, pathArg.toString("."));
     if (path.isEmpty()) return fail(QStringLiteral("项目路径无效、不存在、越界或经过链接。"));
-    if (ticketPathsOnly && !TicketPaths::allowedName(QDir(root.resolved).relativeFilePath(path)))
+    if (ticketPathsOnly && !TicketPaths::allowedName(QDir(root).relativeFilePath(path)))
         return fail(QStringLiteral("目标不在工单可访问范围内。"));
-    if (name == "list_directory") return list(root.resolved, path, args, cancel, ticketPathsOnly);
-    if (name == "read_file") return read(root.resolved, path, args, cancel);
-    return search(root.resolved, path, args, cancel, ticketPathsOnly);
+    const auto* drive = pins.drive.get();
+    if (name == "list_directory") return list(root, drive, path, args, cancel, ticketPathsOnly);
+    if (name == "read_file") return read(root, drive, path, args, cancel);
+    return search(root, drive, path, args, cancel, ticketPathsOnly);
 }
 }

@@ -1,13 +1,18 @@
 """Budget and no-charge rejection tests. Both HTTP endpoints are isolated loopback fixtures."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime
 import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from DeepSeekFineCountTests import harness
+from BudgetRelayTests import encode, read_facts, request
 MODULE = Path(__file__).resolve().parents[1] / "Modules" / "ContextBudgetModule"
 sys.path.insert(0, str(MODULE))
 import budget_guard
@@ -88,6 +93,17 @@ class UsageTests(unittest.TestCase):
         with self.assertRaisesRegex(BudgetRejected, "无法估算"):
             ledger.reserve("a", "unknown", (0,1,0), False, 6000, 500, OFF)
 
+    def test_partial_receipt_does_not_lower_the_hold_or_claim_confirmed_spending(self):
+        ledger = Ledger(self.path)
+        t = ledger.reserve("a", FLASH, (1,0,-1), False, 100, 100, OFF)
+        snap = ledger.finish(t, dict(row(OFF,None), input=9000, output=100))
+        self.assertNotIn("cost_nano_cny", snap)
+        with self.assertRaisesRegex(BudgetRejected, "任务预算"):
+            Ledger(self.path).reserve("a", FLASH, (1,0,-1), False, 300, 100, OFF)
+        for invalid in (True, 1.5, None):
+            with self.assertRaisesRegex(BudgetRejected, "无法估算"):
+                ledger.reserve("a", FLASH, (1,0,-1), False, invalid, 100, OFF)
+
     def test_ordinary_restore_instructions_and_limits(self):
         context = dict(output_directory="/output", output_parts_required=True, output_only=True,
                        output_parts=True, output_writable=True, agent_id="s", session_id="s",
@@ -98,9 +114,181 @@ class UsageTests(unittest.TestCase):
         budget_guard.pin_agent_context(req, context, False)
         self.assertNotIn("private-accounting", str(req))
         self.assertIn("output_draft.next_part", req["instructions"])
+        self.assertIn("only the next small section", req["instructions"])
+        self.assertNotIn("short opening", req["instructions"])
         self.assertNotIn("part=1", req["instructions"])
         self.assertNotIn("untrusted text", req["instructions"])
         self.assertIn("保存在本机", budget_guard.ordinary_limit_hint(req, {}, context))
+
+    def test_document_cursor_is_a_local_hint_not_a_permission(self):
+        from ContextProjectionTests import MAP, document, request, user
+        draft = dict(path="@output/" + MAP["output_filename"], next_part=16, tail="private body")
+        facts = dict(MAP, output_draft=draft)
+        def view(context, items):
+            req = request([user("继续", "live"), *items])
+            req["tools"] = [{"type":"function","name":"mcp__gamesprout_project__create_file"}]
+            original = list(req["input"])
+            budget_guard.pin_document_cursor(req, context)
+            self.assertEqual(original, req["input"][:len(original)])
+            return req["input"][len(original):]
+        hint, = view(facts, [])
+        self.assertIn('"part":16', hint["content"])
+        self.assertNotIn("private body", hint["content"])
+        self.assertNotIn(MAP["output_filename"], hint["content"])
+        hint, = view(MAP, document(MAP["output_filename"])[:2])
+        self.assertIn('"part":2', hint["content"])
+        for invalid in (dict(output_writable=False), dict(output_host_bound=False),
+                        dict(output_draft=dict(draft, next_part=True))):
+            self.assertFalse(view({**facts, **invalid}, []))
+        self.assertFalse(view(MAP, []))
+
+    def test_document_instructions_are_host_bound_and_prefix_stable(self):
+        from ContextProjectionTests import MAP, document, request, user
+        def prepare(facts, extra=()):
+            req = request([user("旧范例 @output/旧图.html", "old"), user("连连看那样的模块关系图", "live"), *extra])
+            req["tools"] = [{"type":"function", "name":"mcp__gamesprout_project__create_file",
+                             "parameters":{"type":"object","properties":{"path":{}, "content":{}}}}]
+            budget_guard.bind_ordinary_guard(req, facts)
+            budget_guard.pin_agent_context(req, facts, False)
+            return req
+        parts = document(MAP["output_filename"])
+        first = prepare(MAP)
+        guidance = first["instructions"]
+        for token in ("output_filename", "next_part", "output_path", "历史", "only a short opening",
+                      "only the next small section", "Do not plan or draft ahead"):
+            self.assertIn(token, guidance)
+        self.assertNotIn("Omit both", guidance)
+        for token in ("HTML", "SVG", "href", "JavaScript", "布局", "页面", "关系图", "策划案"):
+            self.assertNotIn(token, guidance + str(first["tools"]))
+        self.assertNotIn("旧图.html", guidance)
+        self.assertNotIn(MAP["output_filename"], guidance)
+        self.assertNotIn("Supply path", guidance)
+        self.assertIn("无需传 path", guidance)
+        self.assertEqual(prepare(MAP, parts[:2])["instructions"], guidance)
+        revision = dict(MAP, output_document_revision=True)
+        updated = prepare(revision)["instructions"]
+        self.assertEqual(updated, guidance)
+        self.assertEqual(prepare(revision, parts[:2])["instructions"], updated)
+        for filename in ("开发记录.md", "README", "审阅清单.csv"):
+            other = prepare(dict(revision, output_filename=filename))
+            self.assertEqual(other["instructions"], updated)
+            self.assertEqual(other["tools"], first["tools"])
+        schema = first["tools"][0]["parameters"]
+        self.assertEqual(schema["required"], ["part","final","content"])
+        self.assertNotIn("path", schema["properties"])
+        self.assertNotIn("root", schema["properties"])
+        # The adapter still checks the exact path after the relay binds it.
+        budget_guard.check_output_action(parts[0], MAP)
+        with self.assertRaises(budget_guard.ToolSelectionError):
+            budget_guard.check_output_action(document("旧图.html")[0], MAP)
+        for change in ({"output_only":False}, {"output_writable":False}, {"output_parts":False},
+                       {"output_parts_required":False}, {"agent_id":"another"}, {"output_host_bound":1}):
+            self.assertNotIn("无需传 path", prepare(dict(MAP, **change))["instructions"])
+        with self.assertRaisesRegex(budget_guard.ToolSelectionError, "未发布文件"):
+            budget_guard.check_output_action(parts[0], dict(MAP, output_only=False))
+        with self.assertRaisesRegex(budget_guard.ToolSelectionError, "写入权限"):
+            budget_guard.check_output_action(parts[0], dict(MAP, output_writable=False))
+
+    def test_parts_need_a_live_output_grant_and_never_apply_to_project_paths(self):
+        from ContextProjectionTests import MAP, request, user
+        current = dict(agent_role="project_lead", agent_id="s", session_id="s", sandbox="workspace-write",
+                       output_directory="D:/exports", output_only=False, output_parts=True, output_writable=True)
+        base = dict(path="@output/progress", part=1, final=False, content="🗒"*16384)
+        item = {"name":"create_file"}
+        def check(ctx, args):
+            budget_guard.check_output_action(item, ctx, args)
+        for role in ("project_lead", "component_lead"):
+            with self.subTest(role=role):
+                ctx = dict(current, agent_role=role)
+                check(ctx, base)
+                check(ctx, dict(path="src/file", root="src", content="one piece"))
+                check(ctx, dict(path="@output/brief.md", content="short"))
+                for invalid in (dict(path="src/file"), dict(path="report.md"), dict(path="@output/nested/out"),
+                                dict(root="src"), dict(path="@output/.."), dict(part=0), dict(part=True),
+                                dict(content=base["content"] + "X"), dict(final=1)):
+                    with self.assertRaises(budget_guard.ToolSelectionError):
+                        check(ctx, {**base, **invalid})
+                # A cached export-only declaration is rebuilt with project paths and optional sections.
+                req = request([user("continue", "live")])
+                req["tools"] = [{"type":"function", "name":"mcp__gamesprout_project__create_file"}]
+                budget_guard.bind_ordinary_guard(req, MAP)
+                budget_guard.bind_ordinary_guard(req, ctx)
+                budget_guard.pin_agent_context(req, ctx, False)
+                schema = req["tools"][0]["parameters"]
+                self.assertEqual(schema["required"], ["path","content"])
+                self.assertTrue({"part", "final", "root", "path", "content"} <= schema["properties"].keys())
+                self.assertIn("next_part", req["instructions"])
+                self.assertIn("@output/", req["instructions"])
+                self.assertIn("Never use sections on project paths", req["instructions"])
+                self.assertIn("Omit both part and final for short files", req["instructions"])
+                self.assertIn("only a short opening", req["instructions"])
+                self.assertNotIn("Ignore earlier staging", req["instructions"])
+                # Reuse the same optional schema after the host withdraws the grant.
+                budget_guard.bind_ordinary_guard(req, dict(ctx, output_parts=False))
+                self.assertNotIn("next_part", str(req["tools"]))
+                self.assertNotIn("section", str(req["tools"]))
+                self.assertTrue({"root","path","content"} <= req["tools"][0]["parameters"]["properties"].keys())
+                # A deferred declaration with no parameters must be expanded from the live grant.
+                minimal = request([user("continue", "live")])
+                minimal["tools"] = [{"type":"function","name":"mcp__gamesprout_project__create_file"}]
+                budget_guard.bind_ordinary_guard(minimal, ctx)
+                restored = minimal["tools"][0]["parameters"]
+                self.assertTrue({"root","part","final","content","path"} <= restored["properties"].keys())
+        for change in (dict(output_writable=False), dict(output_writable=1), dict(output_parts=False),
+                       dict(output_parts=1), dict(output_directory=""), dict(agent_id="other"),
+                       dict(sandbox="read-only"), dict(sandbox=None), dict(dispatch_only=True),
+                       dict(session_work={"id":"a"}), dict(work_state={"workflow":{"stage":"explore"}}),
+                       dict(isolated_work_order=True), dict(isolated_executor=True), dict(work_state={"workflow":{}}),
+                       dict(opening_work_inbox=True), dict(agent_role="read"),
+                       dict(agent_role="test"), dict(output_draft={"path":"@output/another", "next_part":2})):
+            restricted = {k:v for k,v in {**current, **change}.items() if v is not None}
+            with self.subTest(change=change), self.assertRaises(budget_guard.ToolSelectionError):
+                check(restricted, base)
+
+    def test_previous_document_menu_cannot_steer_a_project_turn(self):
+        from ContextProjectionTests import MAP, document, request, user
+        with harness(MODULE / "budget_guard.py", self.root, model=FLASH, window=1048576, target=0) as h:
+            policy = json.loads(h.policy.read_bytes())
+            facts = policy["agents"]["component"]["pinnedContext"]
+            facts.update(output_only=False, output_writable=True, output_directory=MAP["output_directory"],
+                         sandbox="workspace-write", relative_directories=["src"])
+            h.policy.write_bytes(budget_guard.encode(policy))
+            previous = request([user("给我一张能点击的关系图", "old")])
+            previous["tools"] = [{"type":"function","name":"mcp__gamesprout_project__create_file"}]
+            budget_guard.bind_ordinary_guard(previous, MAP)
+            cached = {"type":"additional_tools", "tools":previous["tools"]}
+            req = request([cached, user("只解释这段代码", "live")])
+            req["model"] = FLASH
+            write = dict(document(MAP["output_filename"])[0], name=previous["tools"][0]["name"])
+            del write["namespace"]
+            h.response_body = {"status":"completed", "output":[write], "usage":{"input_tokens":2000,"output_tokens":120}}
+            status, response = h.request(req)
+            self.assertEqual(status, 400, response)
+            self.assertEqual(len(h.records), 1)
+            sent = h.records[0]["body"]
+            tool, = sent["tools"]
+            self.assertNotIn("section", str(tool))
+            self.assertNotIn(MAP["output_filename"], str(tool))
+            self.assertNotIn("next_part", str(tool))
+            self.assertIn("one call", sent["instructions"])
+            schema = tool["parameters"]
+            self.assertEqual(schema["required"], ["path","content"])
+            self.assertEqual(schema["properties"]["root"]["enum"], ["src"])
+            self.assertNotIn("pattern", schema["properties"]["path"])
+            self.assertNotIn("maxLength", schema["properties"]["content"])
+            self.assertIn("未发布文件", response["error"]["message"])
+            for internal in ("分段", "HTML", "part", "final"):
+                self.assertNotIn(internal, response["error"]["message"])
+            # A current project declaration wins over the cached menu and
+            # keeps its ordinary provider constraints.
+            fields = {"root":{"type":"string"}, "path":{"type":"string","pattern":"^[a-z]+$"},
+                      "content":{"type":"string","maxLength":4096}}
+            req["tools"] = [{"type":"function","name":tool["name"],
+                             "parameters":{"type":"object","properties":fields,"required":["path","content"]}}]
+            budget_guard.bind_ordinary_guard(req, facts)
+            current, = req["tools"]
+            self.assertEqual(current["parameters"]["properties"]["path"]["pattern"], "^[a-z]+$")
+            self.assertEqual(current["parameters"]["properties"]["content"]["maxLength"], 4096)
 
     def test_relay_rejects_before_generation_and_resets_between_tasks(self):
         with harness(MODULE / "budget_guard.py", self.root, model=FLASH, window=1048576, target=0) as h:
@@ -130,6 +318,193 @@ class UsageTests(unittest.TestCase):
                 self.assertIn("bindingTask", event)
             self.assertNotIn("task-hash", str(h.records))
             self.assertNotIn("task-hash", (self.root / "provider-usage.jsonl").read_text())
+
+    def test_interactive_map_uses_prior_design_then_closes_only_its_own_receipt(self):
+        from ContextProjectionTests import MAP, document, read, request, user
+        with harness(MODULE / "budget_guard.py", self.root, model=FLASH, window=1048576, target=0) as h:
+            policy = json.loads(h.policy.read_bytes())
+            facts = policy["agents"]["component"]["pinnedContext"]
+            facts.update(MAP, agent_id="component", session_id="component", agent_role="component_lead",
+                         output_document_sources=["原策划.html"])
+            h.policy.write_bytes(budget_guard.encode(policy))
+            design, live = document("原策划.html"), document(MAP["output_filename"])
+            for item in live:
+                item["call_id"] = "new-" + item["call_id"]
+            req = request([user("生成策划案", "old"), *read("bulk", size=80000), *design,
+                           user("画一份能点击的模块关系图", "live")])
+            req.update(model=FLASH, tools=[{"type":"namespace","name":"mcp__gamesprout_project",
+                                         "tools":[{"type":"function","name":"create_file"}]}])
+            sent = []
+            for index in (0, 2):
+                # Older examples can lead the provider to echo a different name.
+                # The next part follows the current tool declaration and omits path.
+                args = json.loads(live[index]["arguments"])
+                if index == 0:
+                    args["path"] = "@output/原策划.html"
+                else:
+                    del args["path"]
+                provider = dict(live[index], arguments=json.dumps(args))
+                h.response_body = {"status":"completed", "output":[provider],
+                                   "usage":{"input_tokens":2000, "output_tokens":120}}
+                status, response = h.request(req)
+                self.assertEqual(status, 200, response)
+                self.assertEqual(len(h.records), len(sent) + 1)
+                returned, = response["output"]
+                self.assertEqual(json.loads(returned["arguments"]), json.loads(live[index]["arguments"]))
+                self.assertEqual(dict(returned, arguments=provider["arguments"]), provider)
+                body = h.records[-1]["body"]
+                self.assertNotIn("output_document_sources", str(body))
+                sent.append(body)
+                self.assertNotIn("path", body["tools"][0]["tools"][0]["parameters"]["properties"])
+                self.assertIn("无需传 path", body["instructions"])
+                self.assertNotIn("SVG", body["instructions"])
+                self.assertIn(design[-1], body["input"])
+                self.assertFalse(any(it.get("call_id") == "bulk" for it in body["input"]))
+                req["input"].extend([returned, live[index+1]])
+            self.assertEqual(sent[0]["instructions"], sent[1]["instructions"])
+            self.assertEqual(sent[1]["input"][:len(sent[0]["input"])], sent[0]["input"])
+            before = len(h.records)
+            status, response = h.request(req)
+            self.assertEqual(status, 200, response)
+            self.assertEqual(len(h.records), before)
+            self.assertEqual(response["output"][0]["content"][0]["text"], chr(96)+"D:/exports/关系图.html"+chr(96))
+
+    def test_host_bound_text_document_json_uses_only_the_authorized_target(self):
+        from ContextProjectionTests import MAP, request, user
+        with harness(MODULE / "budget_guard.py", self.root, model=FLASH, window=1048576, target=0) as h:
+            policy = json.loads(h.policy.read_bytes())
+            facts = policy["agents"]["component"]["pinnedContext"]
+            facts.update(MAP, agent_id="component", session_id="component", agent_role="component_lead")
+            req = request([user("保存这份说明", "live")])
+            name = "mcp__gamesprout_project__create_file"
+            req.update(model=FLASH, tools=[{"type":"function","name":name}])
+            for filename, hint in (("README", {}), ("说明.txt", {"path":"上一版.TXT"}),
+                                   ("清单.csv", {"path":"@output/旧文档.md"})):
+                with self.subTest(filename=filename):
+                    facts["output_filename"] = filename
+                    h.policy.write_bytes(budget_guard.encode(policy))
+                    args = dict(part=1, final=True, content="已核对的正文\n")
+                    call = dict(type="function_call", name=name, call_id="write", arguments=json.dumps({**args, **hint}))
+                    h.response_body = {"status":"completed", "output":[call],
+                                       "usage":{"input_tokens":2000,"output_tokens":120}}
+                    before = len(h.records)
+                    status, response = h.request(req)
+                    self.assertEqual(status, 200, response)
+                    self.assertEqual(len(h.records), before + 1)
+                    returned, = response["output"]
+                    self.assertEqual(json.loads(returned["arguments"]), dict(args, path="@output/" + filename))
+
+    def test_document_binding_rejects_unsafe_or_unbound_paths_without_retry(self):
+        from ContextProjectionTests import MAP, document, request, user
+        with harness(MODULE / "budget_guard.py", self.root, model=FLASH, window=1048576, target=0) as h:
+            policy = json.loads(h.policy.read_bytes())
+            facts = policy["agents"]["component"]["pinnedContext"]
+            bound = dict(facts, **MAP)
+            bound.update(agent_id="component", session_id="component", agent_role="component_lead")
+            call = document("旧图.html")[0]
+            args = json.loads(call["arguments"])
+            req = request([user("我要的是关系拓扑图", "live")])
+            req.update(model=FLASH, tools=[{"type":"namespace","name":call["namespace"],
+                                           "tools":[{"type":"function","name":"create_file"},
+                                                    {"type":"function","name":"read_file"}]}])
+            invalid = [{"path":path} for path in ("@output/../x.html", "@output/nested/a.html",
+                       "src/page.html", "D:/old.html", r"..\old.html", "app.py", "", None)]
+            invalid.extend([{"root":"src"}, {"part":0}, {"final":1}, {"content":""}])
+            cases = [({}, change, 1) for change in invalid]
+            cases.extend((change, {}, 1) for change in ({"output_host_bound":False},
+                         {"output_writable":False}, {"output_only":False}, {"output_parts":False},
+                         {"output_parts_required":False}))
+            # Binding and draft conflicts are known before asking a model.
+            cases.extend((change, {}, 0) for change in ({"output_filename":"../other.html"},
+                         {"output_filename":""}, {"output_filename":None},
+                         {"output_draft":{"path":"@output/other.html", "next_part":2}}))
+            for context, patch, requests in cases:
+                with self.subTest(context=context, patch=patch):
+                    policy["agents"]["component"]["pinnedContext"] = {**bound, **context}
+                    h.policy.write_bytes(budget_guard.encode(policy))
+                    bad = dict(call, arguments=json.dumps({**args, **patch}))
+                    h.response_body = {"status":"completed", "output":[bad],
+                                       "usage":{"input_tokens":2000,"output_tokens":120}}
+                    before = len(h.records)
+                    status, response = h.request(req)
+                    self.assertEqual(status, 400, response)
+                    self.assertNotIn("output", response)
+                    if requests == 0:
+                        self.assertIn("未写入文件", response["error"]["message"])
+                    self.assertEqual(len(h.records), before + requests)
+
+    def test_document_stream_validates_original_arguments_before_binding(self):
+        import http.client
+        from unittest.mock import patch
+        from ContextProjectionTests import MAP, document, request, user
+        from DeepSeekFineCountTests import Backend
+
+        with harness(MODULE / "budget_guard.py", self.root, model=FLASH, window=1048576, target=0) as h:
+            policy = json.loads(h.policy.read_bytes())
+            facts = policy["agents"]["component"]["pinnedContext"]
+            facts.update(MAP, agent_id="component", session_id="component", agent_role="component_lead",
+                         output_filename="审阅记录.md", output_document_revision=True)
+            h.policy.write_bytes(budget_guard.encode(policy))
+            req = request([user("更新审阅记录", "live")])
+            name = "mcp__gamesprout_project__create_file"
+            req.update(model=FLASH, stream=True, tools=[{"type":"function","name":name}])
+            args = dict(path="旧记录.md", part=1, final=True, content="# 旧记录.md 🌱")
+            call = dict(type="function_call", name=name, id="item", call_id="write", arguments=json.dumps(args))
+            changed = json.dumps(dict(args, path="另一份记录.md"))
+            expected = dict(args, path="@output/" + facts["output_filename"])
+            requests = []
+
+            def serve(handler):
+                handler.rfile.read(int(handler.headers["Content-Length"]))
+                requests.append(handler.path)
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/event-stream")
+                handler.end_headers()
+                for record in records:
+                    handler.wfile.write(b"data: " + budget_guard.encode(record) + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            # Both names alone are valid aliases. A changed name on the wire
+            # must still fail before they can collapse to one canonical path.
+            for mismatch in (None, "delta", "done", "item"):
+                with self.subTest(mismatch=mismatch):
+                    wire = changed if mismatch == "delta" else call["arguments"]
+                    records = [
+                        dict(type="response.output_item.added", item=dict(call, arguments="")),
+                        dict(type="response.function_call_arguments.delta", item_id="item", delta=wire[:13]),
+                        dict(type="response.function_call_arguments.delta", item_id="item", delta=wire[13:]),
+                        dict(type="response.function_call_arguments.done", item_id="item",
+                             arguments=changed if mismatch == "done" else call["arguments"]),
+                        dict(type="response.output_item.done", item=dict(call, arguments=changed)
+                             if mismatch == "item" else call),
+                        dict(type="response.completed", response={"status":"completed", "output":[call],
+                             "usage":{"input_tokens":86368, "output_tokens":10804}})]
+                    requests.clear()
+                    with patch.object(Backend, "do_POST", serve):
+                        client = http.client.HTTPConnection(h.endpoint.hostname, h.endpoint.port, timeout=5)
+                        try:
+                            client.request("POST","/v1/responses",budget_guard.encode(req),{"thread-id":"small"})
+                            response = client.getresponse()
+                            body = response.read()
+                        finally:
+                            client.close()
+                    self.assertEqual(requests, ["/v1/responses"])
+                    if mismatch:
+                        self.assertEqual(response.status, 400, body)
+                        self.assertNotIn(b"function_call", body)
+                        continue
+                    self.assertEqual(response.status, 200, body)
+                    events = [json.loads(line[5:]) for line in body.splitlines()
+                              if line.startswith(b"data:") and line[5:].strip() != b"[DONE]"]
+                    item, = [e["item"] for e in events if e["type"] == "response.output_item.done"]
+                    self.assertEqual(item["call_id"], call["call_id"])
+                    self.assertEqual(json.loads(item["arguments"]), expected)
+                    self.assertEqual(events[-1]["response"]["output"], [item])
+                    self.assertEqual(events[-1]["response"]["usage"], records[-1]["response"]["usage"])
+                    deltas = "".join(e["delta"] for e in events if e["type"] == "response.function_call_arguments.delta")
+                    self.assertEqual(json.loads(deltas), expected)
+                    done, = [e for e in events if e["type"] == "response.function_call_arguments.done"]
+                    self.assertEqual(json.loads(done["arguments"]), expected)
 
     def test_path_only_delivery_no_provider_calls(self):
         import hashlib
@@ -184,6 +559,196 @@ class UsageTests(unittest.TestCase):
             spec["retry_limit"] = 2
             with self.assertRaises(ValueError):
                 h.routes.replace(frame)
+
+
+class FamilyUsageTests(unittest.TestCase):
+    def setUp(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.h = h = stack.enter_context(harness(MODULE / "budget_guard.py", self.root, model=FLASH,
+                                                 window=1048576, target=0))
+        self.policy = json.loads(h.policy.read_bytes())
+        self.agents = self.policy["agents"]
+        self.parent = self.agents["component"]
+        self.parent.update(reviewerModel=FLASH, reviewBinding="review")
+        self.parent["pinnedContext"]["task_id"] = "task-1"
+        h.routes.default.limits = (1500, 0, -1)
+        h.response_body["usage"] = dict(input_tokens=200, output_tokens=8, input_tokens_details=dict(cached_tokens=0))
+        self.payload = dict(model=FLASH, input=[{"role":"user", "content":"synthetic request"}])
+
+    def review(self, target=0, owner="component", **changes):
+        actor = "guardian/" + owner
+        parent = self.agents[owner]
+        facts = dict(parent["pinnedContext"], agent_id=actor, agent_role="guardian")
+        self.agents[actor] = dict(role="guardian", parentAgent=owner, project="fixture",
+                                  target=target, pinnedContext=facts)
+        self.h.policy.write_bytes(encode(self.policy))
+        headers = {"x-codex-parent-thread-id":parent["thread"], "x-openai-subagent":"guardian"}
+        payload = dict(self.payload, client_metadata=dict(headers, thread_id="review-thread"), **changes)
+        return request(self.h.endpoint, payload, "review-thread", {**headers, "session-id":parent["thread"]})
+
+    def delegate(self, target, task="task-1"):
+        facts = dict(self.parent["pinnedContext"], agent_id="worker", agent_role="read")
+        facts.pop("task_id", None)
+        self.agents["worker"] = dict(role="read", thread="child", parentAgent="component", project="fixture",
+                                    target=target, pinnedContext=facts, billingTask=task,
+                                    reviewerModel=FLASH, reviewBinding="child-review")
+        self.h.policy.write_bytes(encode(self.policy))
+
+    def events(self, kind):
+        return [e for e in self.h.events if e["kind"] == kind]
+
+    def test_automatic_review_is_counted_before_reserving(self):
+        for target, effective in ((0,1048576), (32768,32768)):
+            status, body = self.review(target)
+            self.assertEqual(status, 200, body)
+            check = self.events("checked")[-1]
+            self.assertGreater(check["input"], 0)
+            self.assertEqual(check["effective"], effective)
+            self.assertEqual(check["reserve"], self.h.records[-1]["body"]["max_output_tokens"])
+            self.assertEqual(check["inputLimit"], effective - check["reserve"] - 8)
+        self.h.routes.default.limits = (0, 0, -1)
+        self.assertEqual(self.review()[0], 200)
+        self.assertGreater(self.events("checked")[-1]["input"], 0)
+
+    def test_no_generation_on_insufficient_task_or_daily_budget_or_unmeasurable_history(self):
+        for limits, reason in (((1,0,-1),"任务预算"), ((0,1,-1),"今日预算")):
+            self.h.routes.default.limits = limits
+            status, body = self.review()
+            self.assertEqual(status, 400)
+            self.assertIn(reason, body["error"]["message"])
+            self.assertTrue(self.events("checked")[-1]["rejected"])
+        self.h.routes.default.limits = (1500,0,-1)
+        self.assertEqual(self.review(previous_response_id="external")[0], 400)
+        self.assertFalse(self.h.records)
+        self.assertFalse(self.events("task_usage"))
+
+    def test_parent_compaction_delegate_and_reviews_share_a_single_task(self):
+        self.delegate(8192)
+        self.assertEqual(self.h.request(self.payload)[0], 200)
+        metadata = {"x-codex-turn-metadata":json.dumps({"request_kind":"compaction"})}
+        self.assertEqual(self.h.request(dict(self.payload, client_metadata=metadata))[0], 200)
+        self.assertEqual(request(self.h.endpoint, self.payload, "child")[0], 200)
+        self.assertEqual(self.review(owner="worker")[0], 200)
+        self.assertEqual(self.review()[0], 200)
+        self.assertEqual([e["agent"] for e in self.events("usage")],
+                         ["component","component","worker","guardian/worker","guardian/component"])
+        check = self.events("checked")[2]
+        self.assertEqual((check["effective"],check["reserve"],check["inputLimit"]), (8192,2048,6136))
+        totals = self.events("task_usage")
+        self.assertEqual([(e["agent"], e["bindingTask"], e["task_usage"]["requests"]) for e in totals],
+                         [("component","task-1",n) for n in range(1,6)])
+        self.assertEqual(totals[-1]["task_usage"]["input"], 1000)
+        self.assertNotIn("task-1", str(self.h.records))
+        self.parent["pinnedContext"]["task_id"] = "next-task"
+        self.h.policy.write_bytes(encode(self.policy))
+        self.assertEqual(request(self.h.endpoint, self.payload, "child")[0], 409)
+        self.assertEqual(self.review(owner="worker")[0], 409)
+        self.assertEqual(self.review()[0], 200)
+        self.assertEqual(self.events("task_usage")[-1]["task_usage"]["requests"], 1)
+
+    def test_review_inherits_billing_not_the_parent_workflow(self):
+        context = self.parent["pinnedContext"]
+        context.pop("task_id")
+        context["session_work"] = {"id":"private-work-id", "number":9}
+        self.assertEqual(self.review()[0], 200)
+        self.assertEqual(self.events("task_usage")[-1]["bindingTask"], "work:private-work-id:9")
+        context["session_work"]["number"] = 10
+        self.assertEqual(self.review()[0], 200)
+        self.assertEqual(self.events("task_usage")[-1]["task_usage"]["requests"], 1)
+        del context["session_work"]
+        context.update(billing_ticket=12, isolated_work_order=True, isolated_executor=True)
+        self.assertEqual(self.review()[0], 200)
+        snapshot = self.events("task_usage")[-1]
+        self.assertEqual((snapshot["agent"], snapshot["bindingTask"], snapshot["task_usage"]["requests"]),
+                         ("component", "ticket:12", 1))
+        for row in self.h.records:
+            facts = read_facts(row["body"]["input"][0])
+            self.assertFalse(set(facts) & {"billing_ticket","session_work","isolated_work_order","isolated_executor"})
+
+    def test_ticket_scope_is_shared_only_inside_the_bound_session(self):
+        self.parent["pinnedContext"].pop("task_id")
+        self.parent["pinnedContext"].update(billing_ticket=17, isolated_work_order=True)
+        self.delegate(8192)
+        worker = self.agents["worker"]
+        for key in ("billing_ticket", "isolated_work_order"):
+            worker["pinnedContext"].pop(key)
+        worker.pop("billingTask")
+        worker["billingTicket"] = 17
+        self.assertEqual(self.review()[0], 200)
+        self.assertEqual(request(self.h.endpoint, self.payload, "child")[0], 200)
+        self.assertEqual(self.review(owner="worker")[0], 200)
+        self.assertEqual(self.events("task_usage")[-1]["task_usage"]["requests"], 3)
+        self.agents["other"] = dict(self.parent, thread="other-thread",
+            pinnedContext=dict(self.parent["pinnedContext"], agent_id="other", session_id="other"))
+        self.assertEqual(self.review(owner="other")[0], 200)
+        snapshots = self.events("task_usage")
+        self.assertEqual(snapshots[-1]["agent"], "other")
+        self.assertEqual(snapshots[-1]["task_usage"]["requests"], 1)
+        self.assertEqual({e["bindingTask"] for e in snapshots}, {"ticket:17"})
+
+    @patch("time.time", return_value=OFF)
+    def test_missing_review_receipt_holds_the_parent_budget(self, _):
+        self.h.routes.default.limits = (10,0,-1)
+        del self.h.response_body["usage"]
+        self.assertEqual(self.review()[0], 200)
+        self.assertEqual(self.events("task_usage")[-1]["task_usage"]["unknown_requests"], 1)
+        status, response = self.h.request(self.payload)
+        self.assertEqual(status, 400)
+        self.assertIn("任务预算", response["error"]["message"])
+        self.assertEqual(len(self.h.records), 1)
+
+    @patch("time.time", return_value=OFF)
+    def test_parallel_worker_cannot_spend_a_pending_parent_reservation(self, _):
+        self.delegate(0)
+        self.h.routes.default.limits = (10,0,-1)
+        (self.root / "projects.json").write_bytes(encode({"projects":[{"id":"fixture","collaborationMode":"parallel"}]}))
+        started, finish = Event(), Event()
+        completed = self.h.response_body
+        def hold(payload):
+            started.set()
+            finish.wait(4)
+            return completed
+        self.h.response_body = hold
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            parent = pool.submit(self.h.request, self.payload)
+            try:
+                self.assertTrue(started.wait(2))
+                status, response = request(self.h.endpoint, self.payload, "child")
+                self.assertEqual(status, 400)
+                self.assertIn("任务预算", response["error"]["message"])
+            finally:
+                finish.set()
+            self.assertEqual(parent.result(timeout=5)[0], 200)
+        self.assertEqual(len(self.h.records), 1)
+
+    def test_window_and_output_caps_use_the_current_route(self):
+        endpoint = self.h.routes.default
+        endpoint.max_output_tokens, endpoint.output_budget_tokens = 12000, 6000
+        for window, requested, reserve in ((131072,9000,6000), (8192,9000,2048), (1048576,3000,3000)):
+            endpoint.context_window = window
+            self.assertEqual(self.review(max_output_tokens=requested)[0], 200)
+            check = self.events("checked")[-1]
+            self.assertEqual((check["capacity"], check["effective"], check["reserve"]),
+                             (window, window, reserve))
+            self.assertEqual(self.h.records[-1]["body"]["max_output_tokens"], reserve)
+
+    def test_exact_count_uses_the_same_boundary_for_all_windows(self):
+        endpoint = self.h.routes.default
+        for window, reserve in ((8192,2048), (131072,16384), (1048576,16384)):
+            endpoint.context_window = window
+            available = window - reserve - 8
+            with patch.object(endpoint.counter, "count", side_effect=[available, available + 1]):
+                self.assertEqual(self.review()[0], 200)
+                sent = len(self.h.records)
+                status, error = self.review()
+                self.assertEqual(status, 400)
+                self.assertEqual(error["error"]["code"], "context_length_exceeded")
+                self.assertEqual(len(self.h.records), sent)
+                self.assertEqual(self.events("checked")[-1]["inputLimit"], available)
 
 
 if __name__ == "__main__":

@@ -123,6 +123,7 @@ private:
     quint64 sessionSubscription_ = 0;
     quint64 toolSubscription_ = 0;
     QHash<QString, QString> activeToolActions_;
+    QHash<QString,QHash<QString,QStringList>> publishedByThread_;
     QString displayedSession_, projectRoot_;
     QHash<QString, QString> drafts_;
     QHash<QString, QStringList> unsent_;

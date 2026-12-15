@@ -15,6 +15,7 @@
 #include "IModelSettings.h"
 #include "IProjectExecutionModule.h"
 #include "ISessionModule.h"
+#include "../Shared/BackgroundQueue.h"
 
 #include <QHash>
 #include <QJsonObject>
@@ -40,6 +41,8 @@ private:
     struct ModelSelection {
         QString profileId, model, baseUrl;
         int contextWindow = 0;
+        int maxOutputTokens = 0;
+        int outputBudgetTokens = 0;
         bool operator==(const ModelSelection&) const = default;
     };
     struct Session {
@@ -48,6 +51,7 @@ private:
         AgentApprovalMode mode = AgentApprovalMode::Ask;
         ModelSelection model;
         ModelSelection nativeModel;
+        int nativeWindow = 0;
         std::optional<AgentContextRole> reviewerRole;
         QJsonObject projectToolConfig;
         QJsonObject effectiveSettings;
@@ -67,6 +71,12 @@ private:
             // Permissions are per turn. Only the acknowledged prefix can resume.
             bool parts = false;
             bool partsRequired = false;
+            bool hostBound = false;
+            bool revision = false;
+            bool pathOnly = false;
+            bool usesPriorDocument = false;
+            QString workflow;
+            QString suggestedName;
             QString taskId, sourceTurn;
             bool continuation = false, draftChecked = false, staging = false;
             OutputDraftStore::Draft draft;
@@ -74,6 +84,8 @@ private:
             int publishing = 0;
         } output;
         QString lastUserRequest, lastUserTurn, lastTaskId;
+        // Topic continuity only. Never reuse a destination or a write grant.
+        QStringList documentSources;
         QHash<QString, QString> streaming;
         QHash<QString, QJsonArray> patchChanges;
         DispatchToolScope dispatch;
@@ -126,7 +138,10 @@ private:
     void RequestRpc(const QString& method, const QJsonObject& params, RpcReply callback, int timeoutMs);
     void OpenThread(const QString& sessionId);
     void OpenConfiguredThread(const QString& sessionId, const QJsonObject& config);
+    void RequestThread(const QString& sessionId, const QJsonObject& config);
+    void CheckWorkspace(const QString& sessionId, std::function<void()> ready);
     QJsonObject ThreadParams(const QString& sessionId, const QJsonObject& config, QString& error) const;
+    int NativeWindow(const QString& actor, const ModelSelection& model) const;
     bool ResolveModel(const QString& actor, ModelSelection& model, QString& error) const;
     void PrepareTurn(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind);
     QString ExecutionOwner(const QString& actor) const;
@@ -160,7 +175,7 @@ private:
     bool PrepareOutputPublication(ProjectToolCall& call, IToolRunModule::Completion& done);
     OutputDraftStore::Slot DraftSlot(const QString& actor, const Session& session) const;
     void DiscardDraft(const QString& actor);
-    void ResumeDraft(const QString& actor, const QString& text);
+    void PrepareDocument(const QString& actor, const QString& text);
     bool BindContext(const QString& actor, const QString& thread, const QStringList& roots,
                      const CodexApprovalPolicy& policy, const QString& reviewerModel, QString& error,
                      const QString& resumedTurn = {});
@@ -223,6 +238,7 @@ private:
     std::unique_ptr<CodexTransport> transport_;
     QThreadPool historyPool_;
     QThreadPool draftPool_;
+    AgentApp::BackgroundQueue workspaceChecks_;
     QHash<QString,std::shared_ptr<Resume>> restoring_;
     std::deque<QJsonObject> deferredServerCalls_;
     QHash<QString, Session> sessions_;

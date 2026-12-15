@@ -1,6 +1,8 @@
 #include "ToolRunModule.h"
 #include "TicketFileTools.h"
 #include "AgentStateFile.h"
+#include "ProjectEditTools.h"
+#include "../Modules/Shared/TicketSource.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -213,6 +215,7 @@ struct TicketWriteFixture {
         check(process.pool_.waitForDone(10000) && process.jobs_.size()==1,"lost interrupted worker");
         const auto result = process.jobs_.first()->result.result();
         const auto row = load(receipts+"/"+receiptId(c)+".json");
+        if (result.success != published) qWarning().noquote() << c.name << c.callId << result.text;
         check(result.success==published && row["status"]=="running"
               && row.contains("publication")==published,"unexpected durable state at worker barrier");
         if (published) check(row["publication"].toObject()["output"]==result.text,"lost original worker output");
@@ -502,6 +505,71 @@ void ordinaryLateStop(bool create) {
           "late cancellation hid an ordinary edit or created a ticket ledger");
 }
 
+void additionalWorkspace(QString mappedBase = {}) {
+    TicketWriteFixture f;
+    auto base = QFileInfo(f.root).absolutePath();
+    if (!mappedBase.isEmpty()) {
+        mappedBase = QDir::fromNativeSeparators(mappedBase);
+        const ProjectFileAccess::DriveBinding volume(mappedBase.left(3));
+        check(volume.available() && volume.mapped(), "AGENTAPP_TEST_MAPPED_OUTPUT must be a mapped drive");
+        base = ProjectFileAccess::Directory(mappedBase, &volume).resolved;
+        check(!base.isEmpty(), "mapped test base unavailable");
+    }
+    // A network share may not support QTemporaryDir's local owner ACL.
+    const auto leaf = QStringLiteral("附加 工作区-") + QUuid::createUuid().toString(QUuid::Id128);
+    const auto extra = QDir(base).filePath(leaf);
+    check(QDir(base).mkdir(leaf), "could not create additional workspace");
+    const auto primary = f.target;
+    f.target = QDir(extra).filePath(f.rel);
+    const auto cleanup = qScopeGuard([&] {
+        QFile::remove(f.target);
+        QDir(extra).rmdir("Owner");
+        QDir(base).rmdir(leaf);
+    });
+    const auto call = [&](const QString& id, const QString& name, QJsonObject args) {
+        args["root"] = extra;
+        return ProjectToolCall{"actor","thread","turn",id,extra,name,args};
+    };
+    const auto create = call("create","create_file",{{"path",f.rel},{"content","second"}});
+    const auto added = f.run(create);
+    check(added["cwd"]==extra && added["args"].toObject()["root"]==extra && output(added)["version"]==hash("second"),
+          "additional creation lost the selected workspace");
+    const auto read = f.run(call("read","read_file",{{"path",f.rel}}));
+    check(read["output"].toString().startsWith("version=" + hash("second")) &&
+          f.run(call("list","list_directory",{{"path","Owner"}}))["output"].toString().contains(f.rel) &&
+          f.run(call("search","search_text",{{"query","second"}}))["output"].toString().contains(f.rel),
+          "read, list or search did not use the selected workspace");
+    const auto edit = call("edit","edit_file",{{"path",f.rel},{"expected_version",hash("second")},
+                                              {"old_text","second"},{"new_text","changed"}});
+    const auto pending = f.interrupt(edit);
+    f.recover(edit,pending["publication"].toObject()["output"].toString());
+    check(version(primary)==hash("old") && version(f.target)==hash("changed"), "edited the wrong workspace");
+    check(f.run(call("escape","read_file",{{"path","../project/" + f.rel}}))["status"]=="failed",
+          "read crossed workspace boundary");
+    auto reserved = call("output","create_file",{{"path","@output/denied.txt"},{"content","wrong"}});
+    reserved.outputDirectory = f.root;
+    bool denied = false;
+    f.execute(reserved,[&](bool ok,const QString&) { denied = !ok; });
+    check(denied && !QFileInfo::exists(f.root+"/denied.txt"), "workspace selector authorized output");
+
+    // The command worker copies the same filtered tree into a local disposable directory.
+    ProjectEditTools::Pins pins;
+    check(ProjectEditTools::pinWorkspace(extra,pins,true) && pins.mapped()==!mappedBase.isEmpty(),
+          "wrong drive binding for additional workspace");
+    const auto copy = f.temp.filePath("copy");
+    QString error;
+    const auto visit = [&](const QString& path, bool directory) {
+        return directory || TicketSource::copyFile(extra,copy,path,error,{},pins.drive.get());
+    };
+    check(TicketSource::visitTree(extra,{},visit,error,pins.drive.get()) &&
+          version(QDir(copy).filePath(f.rel))==hash("changed"), "command snapshot missed the selected workspace");
+    if (pins.mapped()) {
+        const std::atomic_bool cancel{false};
+        check(!ProjectReadTools::Execute(extra,"read_file",{{"path",f.rel}},cancel,true).success,
+              "ticket read inherited an ordinary mapped workspace");
+    }
+}
+
 void lostBeforeUpdate(bool create, bool ordinary) {
     TicketWriteFixture f(create);
     auto c = create ? f.call("create","ticket_create_file",{{"content","changed"}})
@@ -586,6 +654,11 @@ int main(int argc,char** argv) {
         }
         failedWriteAndRecovery();
         uncertainPublication();
+        additionalWorkspace();
+#ifdef Q_OS_WIN
+        const auto mapped = qEnvironmentVariable("AGENTAPP_TEST_MAPPED_OUTPUT");
+        if (!mapped.isEmpty()) additionalWorkspace(mapped);
+#endif
         for (bool create : {false,true}) {
             ordinaryLateStop(create);
             lostBeforeUpdate(create,false);

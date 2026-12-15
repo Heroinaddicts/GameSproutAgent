@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <memory>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <io.h>
@@ -49,9 +50,12 @@ inline QString handlePath(HANDLE handle) {
 }
 #endif
 
+class DriveBinding;
+
 // Keep the enumerated directory in place on Windows and verify the opened target.
 class Directory {
 public:
+    Directory(const QString& path, const DriveBinding* drive);
     explicit Directory(const QString& path) {
 #ifdef Q_OS_WIN
         const auto name = nativeFileName(path);
@@ -76,6 +80,58 @@ private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 #endif
 };
+
+// Bind a drive letter to the actual root handle for an explicitly selected
+// workspace or output operation. Ticket paths do not opt into drive mappings.
+class DriveBinding {
+public:
+    explicit DriveBinding(const QString& root) {
+#ifdef Q_OS_WIN
+        static const QRegularExpression drive(QStringLiteral("\\A[A-Za-z]:/\\z"));
+        if (!drive.match(root).hasMatch()) return;
+        const auto volume = QDir::toNativeSeparators(root);
+        const auto type = GetDriveTypeW(reinterpret_cast<LPCWSTR>(volume.utf16()));
+        if (type == DRIVE_REMOTE) {
+            if (isLink(QFileInfo(root))) return;
+            anchor_ = std::make_unique<Directory>(root);
+            auto& share = anchor_->resolved;
+            if (share.endsWith('/')) share.chop(1);
+            if (!share.startsWith("//") || share.indexOf('/', 2) < 3 || share.endsWith('/')) return;
+        } else if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_CDROM && type != DRIVE_RAMDISK) {
+            return;
+        }
+        root_ = root.toUpper();
+#else
+        if (root == "/") root_ = root;
+#endif
+    }
+
+    bool available() const { return !root_.isEmpty(); }
+    bool mapped() const { return anchor_ != nullptr; }
+
+    QString drivePath(const QString& physical) const {
+        if (!available()) return {};
+        if (!mapped()) return physical;
+        const auto& share = anchor_->resolved;
+        if (!within(share, physical)) return {};
+        return root_ + physical.mid(share.size() + 1);
+    }
+
+private:
+    QString root_;
+    std::unique_ptr<Directory> anchor_;
+};
+
+inline Directory::Directory(const QString& path, const DriveBinding* drive) : Directory(path) {
+    if (drive) resolved = drive->drivePath(resolved);
+}
+
+#ifdef Q_OS_WIN
+inline QString handlePath(HANDLE handle, const DriveBinding* drive) {
+    const auto physical = handlePath(handle);
+    return drive ? drive->drivePath(physical) : physical;
+}
+#endif
 
 inline bool validRelative(QString path) {
     if (path.isEmpty() || path.size() > 4096) return false;
@@ -105,13 +161,17 @@ inline QString resolve(const QString& root, QString path) {
     return current;
 }
 
-inline bool openedWithin(const QString& root, const QFile& file) {
+inline bool openedWithin(const QString& root, const QFile& file, const DriveBinding* drive = nullptr) {
 #ifdef Q_OS_WIN
-    const auto resolved = handlePath(reinterpret_cast<HANDLE>(_get_osfhandle(file.handle())));
-#elif defined(Q_OS_LINUX)
+    const auto resolved = handlePath(reinterpret_cast<HANDLE>(_get_osfhandle(file.handle())), drive);
+    if (drive && drive->mapped() && resolved != file.fileName()) return false;
+#else
+    Q_UNUSED(drive);
+#ifdef Q_OS_LINUX
     const auto resolved = QFileInfo(QStringLiteral("/proc/self/fd/%1").arg(file.handle())).canonicalFilePath();
 #else
     const auto resolved = QFileInfo(file.fileName()).canonicalFilePath();
+#endif
 #endif
     return within(root, resolved);
 }

@@ -95,8 +95,26 @@ def jobs(home):
         return db.execute("SELECT * FROM jobs ORDER BY rowid").fetchall()
 
 
-def check(agent, driver, exe, root, peer):
+def prepare_driver(agent, driver, exe, root):
     profile, plugins = root / "profile", root / "plugins"
+    (profile / "tmp").mkdir(parents=True, exist_ok=True)
+    shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module", ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
+    (plugins / "Logic/View").mkdir()
+    shutil.copy2(driver, plugins / "Logic/View")
+    env = {k: v for k, v in os.environ.items() if k.upper() in {
+        "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROGRAMW6432", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "OS"}}
+    env.update(AGENTAPP_DATA_DIR=str(profile), AGENTAPP_CODEX_EXE=str(exe), AGENTAPP_PYTHON=sys.executable,
+               USERPROFILE=str(root), HOME=str(root), APPDATA=str(root), LOCALAPPDATA=str(root),
+               TEMP=str(profile / "tmp"), TMP=str(profile / "tmp"), TMPDIR=str(profile / "tmp"),
+               QT_QPA_PLATFORM="offscreen", PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, NO_PROXY="127.0.0.1,localhost", HTTP_PROXY="http://127.0.0.1:9",
+               HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9")
+    return [str(agent), f"--plugin-dir={plugins}"], env
+
+
+def check(agent, driver, exe, root, peer):
+    profile = root / "profile"
     home = profile / "codex"
     summary = home / "memories_v2/memory_summary.md"
     summary.parent.mkdir(parents=True)
@@ -121,18 +139,7 @@ def check(agent, driver, exe, root, peer):
     state, client = seed(exe, profile, peer)
     baseline = jobs(home)
     original = summary.read_bytes()
-    shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module", ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
-    (plugins / "Logic/View").mkdir()
-    shutil.copy2(driver, plugins / "Logic/View")
-    env = {k: v for k, v in os.environ.items() if k.upper() in {
-        "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PROGRAMFILES",
-        "PROGRAMFILES(X86)", "PROGRAMW6432", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "OS"}}
-    env.update(AGENTAPP_DATA_DIR=str(profile), AGENTAPP_CODEX_EXE=str(exe), AGENTAPP_PYTHON=sys.executable,
-               USERPROFILE=str(root), HOME=str(root), APPDATA=str(root), LOCALAPPDATA=str(root),
-               TEMP=str(profile / "tmp"), TMP=str(profile / "tmp"), TMPDIR=str(profile / "tmp"),
-               QT_QPA_PLATFORM="offscreen", PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_NOSYSTEM="1",
-               GIT_CONFIG_GLOBAL=os.devnull, NO_PROXY="127.0.0.1,localhost", HTTP_PROXY="http://127.0.0.1:9",
-               HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9")
+    command, env = prepare_driver(agent, driver, exe, root)
     identity = None
     first = ("aba", "abb")
     if peer.exercise_tools:
@@ -140,7 +147,7 @@ def check(agent, driver, exe, root, peer):
         first = ("aaaaba", "aaaabb")
     for projects, routes in (first, ("ba", "bb")):
         peer.calls = []
-        child = subprocess.run([str(agent), f"--plugin-dir={plugins}"], env=env, cwd=root,
+        child = subprocess.run(command, env=env, cwd=root,
                                timeout=50, capture_output=True)
         log = child.stdout + child.stderr
         assert child.returncode == 0 and b"Memory isolation turns finished" in log, log[-1800:]

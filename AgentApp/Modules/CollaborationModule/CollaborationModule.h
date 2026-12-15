@@ -28,7 +28,8 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                          CollaborationRequest&, QString&) override;
     bool ObserveWorkflow(const QString&, const QString&, qint64, int, const QString&, const QString&, bool,
                          const QJsonObject&, QString&) override;
-    bool BeginSessionWork(const QString&, const QString&, const QString&, const QString&, QJsonObject&, QString&) override;
+    bool BeginSessionWork(const QString&, const QString&, const QString&, const QString&, const QString&, bool,
+                          QJsonObject&, QString&) override;
     bool AdvanceSessionWork(const QString&, qint64, const QString&, const QJsonObject&, QString&) override;
     QJsonObject SessionProgress(const QString&) const override;
     void FinishSessionWork(const QString&, qint64, std::function<bool()>, std::function<void(QString)>) override;

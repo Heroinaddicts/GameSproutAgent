@@ -7,7 +7,30 @@ namespace TaskIntent {
 namespace detail {
 // Keep an explicit restriction distinct from a likely investigation. A delegated
 // title must never weaken the user's read-only instruction.
-enum class Goal { Unknown, Ordinary, ReadOnly, Explore, Verify, Change, Debug, Spec };
+enum class Goal { Unknown, Ordinary, Rewrite, ReadOnly, Explore, Verify, Change, Debug, Spec };
+
+// A directed rewrite has an action and its document object in the same clause.
+// Later subject matter can describe engineering work without requesting it.
+inline bool documentRewrite(const QString& text) {
+    static const QRegularExpression rewrite(QStringLiteral(
+        R"((?:^|[，,。;；！!\n])\s*(?:我(?:希望|需要|想让|要求)你|请你?|请?帮我)?\s*)"
+        R"((?:重写|改写|修订|重(?:新)?(?<action>\p{Han}{1,4})(?=整[个份篇本]|[上前这那]一?[版份篇本张]))[^，,。;；！？!?\n/\\]{0,40})"
+        R"((?:策划案|策划书|报告|文档|网页|手册|方案)(?=[，,。;；！!\s]|$)|)"
+        R"((?:^|[,;.!]\s+)(?:please )?(?:rewrite|revise|redraft) (?:[\w-]+ ){0,6}(?:report|document|manual|plan|guide)\b)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression nonEdit(QStringLiteral(
+        R"(解读|阅读|查看|分析|检查|评估|解释|介绍|讨论|发送|删除|打开|找出|评价|概述|总结|复述|审阅|审核|审查|审计|审视|确认|打印|校验|^[读看查审]$)"));
+    const auto directive = rewrite.match(text);
+    return directive.hasMatch() && !directive.captured("action").contains(nonEdit);
+}
+
+inline bool projectDirective(const QString& text) {
+    static const QRegularExpression action(QStringLiteral(
+        R"((?:^|[，,。;；！!\n]|并且?|然后|接着|同时|另请|还要|再)\s*(?:请你?|帮我|先|再|实际|直接|立即|重新|顺便|\s)*)"
+        R"((?:开发|实现|重构|接入|修复|调试|排查|编译|构建|部署|(?:修改|调整|添加|新增|更新|编写|优化|编辑)[^，,。;；]{0,20}(?:代码|源码|程序|应用|插件|控件|按钮|组件|功能|接口|模块|测试))|)"
+        R"((?:^|[,;.!]\s+|\b(?:then|also) |\band (?=\w+ (?:the|a|an|our|this) ))(?:please )?(?:implement|develop|refactor|debug|fix|repair|build|compile|deploy|run|execute)\b)"));
+    return text.contains(action);
+}
 
 // Recognize the tool, a read operation and a binary target independently. Paths
 // and string queries can contain spaces, "debug", "fix" or "crash".
@@ -61,11 +84,17 @@ inline Goal detect(const QString& input, const QString& acceptance = {}) {
         R"(\.(?:go|cpp|cxx|cc|hpp|h|c)\b|\b(?:go|golang|cmake|ctest|cpp)\b|c\+\+)"));
     static const QRegularExpression writing(QStringLiteral(
         R"((?:写|改|更新|编辑|创建|翻译|整理|润色|生成|补充|新增|添加)[^，。,；;并]{0,20}(?:文档|文案|报告|文章|说明书|资料|邮件|教程|表格|周报|简历|错别字|手册)|)"
-        R"(\b(?:write|edit|update|create|revise|translate|draft) (?:a |the |an )?(?:readme|documentation|docs?|article|email|report|manual)\b)"));
+        R"((?:创建|制作|绘制|生成|画)[^，。,；;并]{0,24}图(?=$|[，。！？,; ]|的?文件)|)"
+        R"(\b(?:write|edit|update|create|revise|translate|draft) (?:a |the |an )?(?:readme|documentation|docs?|article|email|report|manual)\b|)"
+        R"(\b(?:create|draw|produce|generate) (?:[\w-]+ ){0,5}(?:diagram|graph|chart|map|document|report)\b(?! (?:component|plugin|widget|button|feature)))"));
     static const QRegularExpression material(QStringLiteral(
         R"(\.(?:txt|md|rst|docx?|csv|pptx?|xlsx?|py|rs|js|ts|html)\b|\b(?:readme|documentation|docs?|article|email|python|rust|javascript|typescript)\b)"));
     const bool code = text.contains(source);
-    if (text.contains(writing) || (!code && text.contains(material))) return Goal::Ordinary;
+    const bool rewrite = documentRewrite(input);
+    if (rewrite) {
+        if (checking) return Goal::Verify;
+        if (!projectDirective(text)) return Goal::Rewrite;
+    } else if (text.contains(writing) || (!code && text.contains(material))) return Goal::Ordinary;
 
     static const QRegularExpression investigate(QStringLiteral(
         R"(分析|调研|调查|探索|排查|梳理|研究|审查|审计|(?:阅读|查阅|查看)(?:项目|代码|源码)|定位原因|)"

@@ -27,9 +27,11 @@ upstream, override, expected_model, catalog_window = {
     "stored-legacy-override": ("http://127.0.0.1:8081/v1", strata_model, strata_model, 131072),
 }[model_case]
 managed_command = os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command"
+additional_directories = os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories"
+direct_resume = os.getenv("AGENT_DIRECT_WORKFLOW") == "resume"
 rea_case = os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
 rea_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch"
-if managed_command or rea_case or rea_dispatch:
+if managed_command or rea_case or rea_dispatch or direct_resume or additional_directories:
     scratch.mkdir(parents=True, exist_ok=True)
     fixture = tempfile.TemporaryDirectory(dir=scratch)
     root = Path(fixture.name)
@@ -39,6 +41,14 @@ profile = root / "profile"
 plugins = root / "plugins"
 outputs = {"p": root / "p/Output", "q": root / "external reports"}
 external_access = model_case == "strata"  # Exercise both policies for q with the same external folder.
+mapped_parent = os.getenv("AGENTAPP_TEST_MAPPED_OUTPUT") if model_case in ("strata","remote") or additional_directories else None
+if mapped_parent:
+    # Keep the drive letter. resolve() would replace it with the underlying UNC.
+    import ctypes
+    assert os.name == "nt" and Path(mapped_parent).is_absolute() and len(Path(mapped_parent).drive) == 2
+    assert ctypes.windll.kernel32.GetDriveTypeW(Path(mapped_parent).anchor) == 4
+    mapped_fixture = tempfile.TemporaryDirectory(prefix="protocol-", dir=mapped_parent)
+    outputs["q"] = Path(mapped_fixture.name) / "交付 文件" / "报告"
 profile.mkdir(parents=True)
 service_file = profile / "model-services.json"
 use_stored_service = model_case in ("stored-remote", "stored-legacy-override")
@@ -99,6 +109,12 @@ env = {**os.environ,"AGENTAPP_DATA_DIR":str(profile),"AGENTAPP_CODEX_EXE":str(mo
        "AGENT_PROTOCOL_DIR":str(root),"AGENT_PROTOCOL_PYTHON":sys.executable,
        "AGENT_PROTOCOL_SCRIPT":str(Path(__file__).resolve().with_name("ExecutionProtocolServer.py")),
        "AGENTAPP_PYTHON":sys.executable,"QT_QPA_PLATFORM":"offscreen"}
+if additional_directories:
+    second = (Path(mapped_fixture.name) if mapped_parent else root) / "附加 工作目录"
+    for path, proof in ((root / "extra", "first"), (second, "second")):
+        path.mkdir()
+        (path / "proof.txt").write_bytes(proof.encode())
+    env["AGENT_SECOND_ROOT"] = str(second)
 output_routing = model_case == "default" and not any(env.get(key) for key in (
     "AGENT_PROTOCOL_CASE", "AGENT_DIRECT_WORKFLOW", "AGENT_NATIVE_WORKFLOW", "AGENT_VERIFY_ISOLATED_EXEC"))
 if output_routing:
@@ -252,6 +268,25 @@ for row in rows:
 stored = {s["id"]: s for s in json.loads((profile / "sessions.json").read_bytes())["sessions"]}
 if os.getenv("AGENT_DIRECT_WORKFLOW"):
     main, = [s for s in stored.values() if s["projectId"] == "p"]
+    if additional_directories:
+        turns = [r for r in rows if r["method"] == "turn/start"]
+        assert len(turns) == 4 and {r["thread"] for r in turns} == {main["threadId"]}, turns
+        for row, extras in zip(turns, [[], [root / "extra", second], [second], []]):
+            expected = [root / "p", *extras]
+            assert list(map(Path, row["runtime_roots"])) == expected, row
+            assert list(map(Path, row["context"]["workspace_roots"])) == expected, row
+            assert list(map(Path, row["policy"]["writableRoots"])) == extras, row
+            assert row["context"]["relative_directories"] == ["."]
+            assert not row["binding"]
+        assert (second / "新增 文件.txt").read_bytes() == b"from lead"
+        assert not (root / "p/新增 文件.txt").exists()
+        settings = json.loads((profile / "projects.json").read_bytes())["projects"][0]
+        assert not settings.get("additionalDirectories")
+        if mapped_parent:
+            mapped_fixture.cleanup()
+        fixture.cleanup()
+        print("Verified workspace expansion, removal and stable native thread")
+        raise SystemExit(0)
     if managed_command:
         from ManagedCommand import verify
         verify(root, main, rows)
@@ -262,6 +297,14 @@ if os.getenv("AGENT_DIRECT_WORKFLOW"):
     work = json.loads(record.read_bytes())
     assert work["actor"] == main["id"] and work["thread"] == main["threadId"]
     turns = [r for r in rows if r["method"] == "turn/start"]
+    if direct_resume:
+        assert work["completed"] and work["workflow"]["mode"] == "explore"
+        assert len(turns) == 1 and turns[0]["binding"] == {"number":work["number"],"id":work["id"]}
+        assert (root / "ready-direct-resume").exists()
+        assert any(r["method"] == "thread/resume" and r["thread"] == main["threadId"] for r in rows)
+        fixture.cleanup()
+        assert not root.exists()
+        raise SystemExit(0)
     if rea_case:
         ReaInspection.verify(profile, main, work, turns)
         fixture.cleanup()
@@ -280,44 +323,85 @@ if os.getenv("AGENT_DIRECT_WORKFLOW"):
 projects_by_id = {p["id"]: p for p in projects}
 if output_routing:
     routed = [r for r in rows if "output_case" in r]
-    assert [r["output_case"] for r in routed] == [
-        "outputRestored", "outputCommand", "outputExplicit", "outputDefault", "outputUnfinished",
-        "outputUnfinished", "outputHtml", "outputReset"]
+    receipts = {r["id"]: r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
+                if (r := json.loads(path.read_bytes()))["session"] == "b"}
+
+    def document_target(record):
+        saved = json.loads(record["output"])
+        path = Path(saved["output_path"])
+        assert record["status"] == "completed" and Path(record["outputDirectory"]) == path.parent == outputs["p"]
+        assert saved["ok"] and saved["status"] == "added" and path.suffix.lower() == ".html"
+        assert record["args"]["path"] == saved["path"] == "@output/" + path.name
+        assert saved["version"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        return path
+
+    # The receipt, the policy sent at turn start, and the newly created file
+    # must agree even if the host changes its filename or collision policy.
+    initial, fresh, corrected, rewritten = (document_target(receipts[call]) for call in
+                                             ("outputMap", "outputMap2", "outputTopology", "outputRewrite"))
+    assert len({initial, fresh, corrected, rewritten}) == 4
+    destinations = [(r["output_case"], r["output_facts"].get("output_filename") or None) for r in routed]
+    assert destinations == [
+        ("outputRestored", None), ("outputCommand", "清单.txt"), ("outputExplicit", "报告.md"), ("outputDefault", None),
+        ("outputMap", initial.name), ("outputMap", fresh.name), ("outputMap", fresh.name),
+        ("outputTopology", corrected.name), ("outputRewrite", rewritten.name),
+        ("outputUnfinished", None), ("outputUnfinished", None), ("outputHtml", None), ("outputReset", None)], destinations
     assert seed_turn["task_id"] == routed[0]["task_id"] and routed[-2]["task_id"] == routed[-3]["task_id"]
-    assert len({r["task_id"] for r in routed}) == len(routed)-1
+    first_map, second_map, resumed_map = [r["task_id"] for r in routed if r["output_case"] == "outputMap"]
+    assert first_map != second_map == resumed_map
+    assert len({r["task_id"] for r in routed}) == len(routed)-2
     assert not list((profile / "output-drafts").glob("*.json"))
     for row in routed:
-        filename = {"outputCommand":"清单.txt", "outputExplicit":"报告.md"}.get(row["output_case"])
         facts = row["output_facts"]
         guarded = row["output_case"] != "outputReset"
         assert row["thread"] == "thread-b" and not row["automatic"]
-        assert facts.get("output_only", False) is guarded and (facts.get("output_filename") or None) == filename, facts
-        assert facts.get("output_parts", False) is guarded, facts
-        long_document = row["output_case"] in ("outputRestored", "outputUnfinished", "outputHtml")
+        assert facts.get("output_only", False) is guarded, facts
+        assert facts["output_writable"] is True and facts["output_parts"] is True, facts
+        previous = {"outputTopology": fresh, "outputRewrite": corrected}.get(row["output_case"])
+        bound = row["output_case"] == "outputMap" or previous is not None
+        assert facts.get("output_host_bound", False) is bound, facts
+        assert facts.get("output_document_revision", False) is (previous is not None), facts
+        if previous:
+            assert facts["output_document_sources"][-1] == previous.name and "output_draft" not in facts, facts
+        long_document = bound or row["output_case"] in ("outputRestored", "outputUnfinished", "outputHtml")
         assert facts.get("output_parts_required", False) is long_document, facts
         assert Path(facts["output_directory"]) == Path(row["context"]["output_directory"]), facts
         if guarded:
-            assert facts["output_writable"] is True and facts["sandbox"] == "read-only", facts
+            assert facts["sandbox"] == "read-only", facts
             assert facts["native_commands"] is False, facts
             assert row["sandbox"]["type"] == "readOnly" and not row["sandbox"].get("writableRoots"), row["sandbox"]
             assert row["approval"] == "never"
         else:
+            assert "output_draft" not in facts and not facts.get("output_path_only"), facts
             assert facts["sandbox"] == "workspace-write" and row["sandbox"]["type"] == "workspaceWrite"
             assert row["approval"] == "on-request"
-    receipts = {r["id"]: r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
-                if (r := json.loads(path.read_bytes()))["session"] == "b"}
     css = "".join(f".card-{i}{{padding:{i%8}px;color:#274032}}\n" for i in range(240))
     opening = '<!doctype html>\r\n<html lang="zh"><head><style>' + css + '</style></head><body>\n'
     plan = (opening.ljust(32766) + "🌱" +
             "".join(f"<p>{i}{'玩法' * 16379}🌱</p>" for i in range(6)) +
             "\n</body></html>".rjust(32768))
-    assert len(plan.encode("utf-16-le")) == 2 * 64 * 4096
+    assert len(plan.encode("utf-16-le")) == 2 * 262144
+    map_details = ('<section id="quest">完成任务后发放奖励。</section>'
+                   '<section id="reward">获得{}枚金币。</section><a href="#map">返回关系图</a>')
+    module_map = ('<!doctype html><meta charset="utf-8"><title>模块关系图</title>'
+                  '<nav id="map"><a href="#quest">任务</a> → <a href="#reward">奖励</a></nav>') + map_details
+    topology = ('<!doctype html><meta charset="utf-8"><title>关系拓扑图</title>'
+                '<svg id="map"><path d="M25 20H125"/><a href="#quest"><text y="20">任务</text></a>'
+                '<a href="#reward"><text x="125" y="20">奖励</text></a></svg>') + map_details.format(2)
     assert not any(call.startswith("html-stage-") for call in receipts)
+    assert "ordinary-stage" not in receipts
     assert not any((root / "p").rglob("other.html"))
     for call, relative, content in (("outputRestored", "Output/restored.html", "<p>恢复策划案</p>"),
                                     ("outputCommand", "Output/清单.txt", "proof.txt\n"),
                                     ("outputExplicit", "Common/报告.md", "# 报告\n"),
+                                    ("outputMap", initial.relative_to(root / "p"), module_map.format(1)),
+                                    ("outputMap2", fresh.relative_to(root / "p"), module_map.format(2)),
+                                    ("outputTopology", corrected.relative_to(root / "p"), topology),
+                                    ("outputRewrite", rewritten.relative_to(root / "p"),
+                                     receipts["outputRewrite"]["args"]["content"]),
                                     ("outputHtml", "Output/plan.html", plan),
+                                    ("optional-part-limit", "Output/边界.txt", "甲"*32766+"🌱"),
+                                    ("ordinary-document", "Output/交付记录", "阶段一\n"*1500+"完成\n"),
                                     ("outputDefault", "Output/摘要.md", "# 摘要\n")):
         path = root / "p" / relative
         assert list((root / "p").rglob(path.name)) == [path] and path.read_bytes() == content.encode("utf-8"), path
@@ -350,6 +434,8 @@ instructions = {}
 child_prompts = []
 expected_kernel = "winnt" if os.name == "nt" else platform.system().lower()
 prompt_source = Path(__file__).resolve().parents[2] / "codex_source/codex-rs/models-manager/prompt.md"
+policy = json.loads((profile / "budget/sessions.json").read_bytes())
+registry = policy["agents"]
 for row in rows:
     actor = row["thread"].removeprefix("thread-")
     child = actor not in stored
@@ -361,14 +447,17 @@ for row in rows:
         coordinator = not child and not session["parentSessionId"] and any(s["parentSessionId"] == actor for s in stored.values())
         assert row["model"] == expected_model, (model_case, row["method"], actor, row["model"])
         assert not row["has_base"], f"{actor} overrides Codex's selected base instructions"
-        # Project q supplies its own catalog. Delegated agents use the effective Codex configuration.
+        # A custom catalog changes the instructions, not the budget binding.
+        window = stored_window if model_case == "stored-remote" else (catalog_window or 131072)
+        if child:
+            window = {"read": 8192, "test": 16384}[registry[actor]["role"]]
+        assert row["window"] == window, (model_case, actor, row["window"], window)
+        expected_compact = {8192:5727, 16384:11461}.get(window, window * 9 // 10)
+        if project["id"] == "q":
+            expected_compact = min(45678, expected_compact)
+        assert row["scope"] == "total" and row["compact"] == expected_compact, (actor, row["compact"])
         if child or project["id"] == "q" or not prompt_source.is_file() or catalog_window is None:
             assert row["catalog"] is None, (actor, row["catalog"])
-            if model_case == "stored-remote":
-                assert row["window"] == stored_window, (model_case, actor, row["window"])
-            else:
-                window = catalog_window if project["id"] != "q" else None
-                assert row["window"] == window, (model_case, actor, row["window"])
         else:
             catalog_path = Path(row["catalog"])
             assert catalog_path.parent == profile and catalog_path.is_file()
@@ -386,8 +475,8 @@ for row in rows:
         if project["id"] == "q":
             assert "Fixture policy for " not in developer, f"{actor} received another project's config"
         else:
-            policy = f"Fixture policy for {roots[0].name}."
-            assert developer.startswith(policy) and developer.count("Fixture policy for ") == 1, (actor, policy)
+            instructions_prefix = f"Fixture policy for {roots[0].name}."
+            assert developer.startswith(instructions_prefix) and developer.count("Fixture policy for ") == 1, (actor, instructions_prefix)
         assert all(p["name"] not in developer for p in projects), f"{actor} embedded project identity in static rules"
         assert "Maintain parcel rules" not in developer, f"{actor} embedded an assignment in static rules"
         instructions[actor] = developer
@@ -428,8 +517,6 @@ saved_methods = [r["method"] for r in rows if r["thread"] == "thread-b"]
 assert saved_methods and saved_methods[0] == "thread/resume" and "turn/start" in saved_methods[1:], saved_methods
 assert any(r["method"] == "thread/start" and r["thread"] == "thread-a" for r in rows)
 assert child_prompts and all(s != instructions["a"] for s in child_prompts), "Child inherited primary-agent policy"
-policy = json.loads((profile / "budget/sessions.json").read_bytes())
-registry = policy["agents"]
 if model_case in ("default", "strata"):
     for agent_row in registry.values():
         expected_target = {"project_lead": 0, "component_lead": 0, "read": 8192,
@@ -481,8 +568,89 @@ if os.getenv("AGENT_PROTOCOL_CASE") != "native-review":
         assert not any((folder / "external.md").exists() for folder in (root / "q", root / "q/Output", outputs["p"]))
     else:
         assert not outputs["q"].exists()
+    if mapped_parent:
+        mapped_fixture.cleanup()
+        assert not Path(mapped_fixture.name).exists()
+        print("Verified mapped-drive output and cleanup, external access =", external_access)
     assert not any((root / folder / "@output").exists() for folder in ("p", "p/Service", "q"))
     print("Verified default project output, explicit project file and restricted output paths.")
+if output_routing:
+    # Replay the two distinct export errors and the intervening interruption after a real publication.
+    # The only new input is "继续". All existing maps must remain byte-for-byte intact.
+    published = json.loads((root / "published-map.json").read_bytes())
+    last_result = json.loads(published["items"][-2]["result"]["content"][0]["text"])
+    assert last_result["ok"] and last_result["status"] == "added" and Path(last_result["output_path"]) == initial
+    correction = "我要的是你这种连连看吗？？ 我要的是关系拓扑图"
+    def correction_turn(turn_id, text, message=None):
+        turn = {"id": turn_id, "status": "failed" if message else "interrupted",
+                "items": [{"type": "userMessage", "id": turn_id + "-correction",
+                           "content": [{"type": "text", "text": text}]}]}
+        if message:
+            turn["error"] = {"message": message}
+        return turn
+
+    history = [
+        published,
+        correction_turn("unauthorized-topology", correction, "本轮未获分段导出授权，未发布文件。"),
+        correction_turn("interrupted-topology", "你\n" + correction + "\n"),
+        correction_turn("old-topology", correction, "当前会话的工具调用未执行：输出文件必须匹配本轮授权的目录和文件名"),
+    ]
+
+    def replay_revision(name, flags, turns, source, content, marker):
+        (root / "thread-b.json").write_text(json.dumps(turns), encoding="utf-8")
+        before = {path:path.read_bytes() for path in outputs["p"].iterdir() if path.is_file()}
+        trace = root / "instruction-trace.jsonl"
+        offset = trace.stat().st_size
+        # No in-memory binding, previous draft or unrelated background work orders.
+        replay_profile = root / (name + "-profile")
+        replay_profile.mkdir()
+        for filename, data in saved_settings.items():
+            (replay_profile / filename.name).write_bytes(data)
+        replay_log = root / (name + "-host.log")
+        with replay_log.open("wb") as output:
+            replay = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
+                                    env={**env, **flags, "AGENTAPP_DATA_DIR":str(replay_profile)},
+                                    stdout=output, stderr=subprocess.STDOUT, timeout=30)
+        report = replay_log.read_text(encoding="utf-8",errors="replace")
+        assert not replay.returncode and marker in report, report[-4000:]
+        new_turn, = [row for line in trace.read_bytes()[offset:].splitlines() if (row := json.loads(line))["method"] == "turn/start"]
+        restored = new_turn["output_facts"]
+        assert restored["output_host_bound"] and restored["output_parts_required"] and "output_draft" not in restored
+        assert restored["output_document_revision"] and restored["output_path_only"]
+        assert restored["output_document_sources"][-1] == source.name
+        assert restored["output_only"] and restored["output_writable"] and not restored["native_commands"]
+        assert new_turn["sandbox"]["type"] == "readOnly" and not new_turn["sandbox"].get("writableRoots")
+        publication, = [row for path in filesystem_path(replay_profile / "project-tool-runs").glob("*/*.json")
+                        if (row := json.loads(path.read_bytes()))["status"] == "completed" and row["session"] == "b"]
+        target = document_target(publication)
+        assert target not in before and {p for p in outputs["p"].iterdir() if p.is_file()} == set(before) | {target}
+        assert restored["output_filename"] == target.name and Path(restored["output_directory"]) == target.parent
+        assert target.read_bytes() == content.encode("utf-8")
+        assert all(path.read_bytes() == data for path, data in before.items())
+        assert not list((replay_profile / "output-drafts").glob("*.json"))
+        return target
+
+    recovered = replay_revision("topology", {"AGENT_OUTPUT_TOPOLOGY_RECOVERY":"1"}, history, initial, topology,
+                                "Verified topology correction after restart")
+    print("Verified published HTML correction from a failed turn on a fresh host.")
+    # This thread now contains two genuine deliveries. The second was completed via a bare
+    # continuation. A layout refinement must bind to that map even after two rejected calls.
+    published_topology = json.loads((root / "published-topology.json").read_bytes())
+    assert published_topology["items"][0]["content"][0]["text"] == "继续"
+    topology_result = json.loads(published_topology["items"][-2]["result"]["content"][0]["text"])
+    assert topology_result["ok"] and Path(topology_result["output_path"]) == recovered
+    history.append(published_topology)
+    request = ("调整一下，拓扑图在屏幕左边，点击具体的，在右边显示策划案 \n"
+               "还有你这个策划案逆向的也太简单了吧，不够系统不够精细")
+    denied = "stream disconnected before completion: 该会话本轮未开放工具 mcp__gamesprout_project::create_file"
+    failed = [correction_turn("old-layout-1", request + "\n", denied), correction_turn("old-layout-2", request, denied)]
+    layout = (topology.replace("<svg", '<style>main{display:grid;grid-template-columns:1fr 1fr}'
+                               'section:not(:target){display:none}</style><main><svg')
+              .replace("</svg>", "</svg><aside>") + "</aside></main>")
+    for case, turns in (("retry", history + failed), ("direct", history)):
+        replay_revision("layout-" + case, {"AGENT_OUTPUT_LAYOUT_CASE":case}, turns, recovered, layout,
+                        "Verified topology layout revision after restart")
+    print("Verified direct layout revision and bare continuation after two rejected create_file calls.")
 if mode := os.getenv("AGENT_NATIVE_WORKFLOW"):
     record = json.loads((profile / "collaborations/1.json").read_bytes())
     state = record["workflow"]

@@ -4,6 +4,7 @@
 #include <QAbstractTextDocumentLayout>
 #include <QDateTime>
 #include <QDir>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontInfo>
 #include <QMap>
@@ -81,19 +82,6 @@ void prepareReplyMarkdown(QTextDocument* document,int start,int end) {
     }
 }
 
-void alignDocumentLinks(QTextTable* table) {
-    const auto cell=table->cellAt(0,0);
-    const auto end=cell.lastCursorPosition().position();
-    QTextOption::Tab copy;
-    copy.type=QTextOption::RightTab;
-    copy.position=qBound(12.0,table->format().width().rawValue()-32.0,360.0);
-    for (auto block=cell.firstCursorPosition().block(); block.isValid() && block.position()<=end; block=block.next()) {
-        if (!block.text().contains('\t')) continue;
-        auto format=block.blockFormat();
-        format.setTabPositions({copy});
-        QTextCursor(block).setBlockFormat(format);
-    }
-}
 }
 
 ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(parent) {
@@ -193,7 +181,6 @@ void ConversationTranscript::FitCard(const Card& card) {
     fmt.setWidth(tableWidth);
     fmt.setColumnWidthConstraints(columns);
     card.table->setFormat(fmt);
-    if (card.row<rows_.size() && rows_.at(card.row).role=="replydocs") alignDocumentLinks(card.table);
     if (thinking) {
         auto header=card.table->cellAt(0,0).firstCursorPosition();
         QTextOption::Tab end;
@@ -274,7 +261,7 @@ void ConversationTranscript::InvalidateThinking(const AgentTraceRef& ref) {
 void ConversationTranscript::Display(const QString& session,const QString& thread,const AgentConversation& chat,
                                      const QList<SessionDispatchReceipt>& receipts,const QSet<qint64>& ticketNumbers,
                                      const IAgentHistory& history, qint64 blockedTicket, const QList<ConversationDelivery>& deliveries,
-                                     const QString& projectRoot) {
+                                     const QString& projectRoot, const QHash<QString,QStringList>& publishedFiles) {
     const bool switched=session_!=session || thread_!=thread || projectRoot_!=projectRoot;
     const bool reuse=!switched && ticketNumbers_==ticketNumbers;
     ticketNumbers_=ticketNumbers;
@@ -307,8 +294,30 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     }
     // Keep the result at the end of its human request, after any automatic review messages.
     QString requestTurn;
+    QStringList mentionedFiles;
     bool hasRequest=false;
     const auto finishRequest=[&] {
+        // A published file remains available even if the model only says
+        // "done". Combine the receipt with any other files in the final reply.
+        auto files=publishedFiles.value(requestTurn);
+        if (files.isEmpty()) files=mentionedFiles;
+        else {
+            for (const auto& path : std::as_const(mentionedFiles)) {
+#ifdef Q_OS_WIN
+                if (files.contains(path,Qt::CaseInsensitive)) continue;
+#else
+                if (files.contains(path)) continue;
+#endif
+                files.append(path);
+            }
+        }
+        mentionedFiles.clear();
+        if (!files.isEmpty() && !(chat.busy && chat.lastTurnId==requestTurn)) {
+            Row documents{"replydocs",requestTurn};
+            documents.folded=files.size()>1;
+            documents.documents=std::move(files);
+            next.append(std::move(documents));
+        }
         auto results=byRequest.take(requestTurn);
         if (results.isEmpty()) return;
         Row card{"results",requestTurn};
@@ -367,13 +376,15 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
             // Message indices are stable during streaming. Cache misses as well
             // as hits; a restored or replaced item must still match its text.
             auto& parsed=parsedReplies_[last];
-            if (parsed.text!=final.text)
+            if (parsed.text!=final.text) {
                 parsed={final.text,ReplyDocumentPaths(final.text,projectRoot)};
+                parsed.pathOnly=parsed.paths.size()==1 && IsReplyDocumentOnly(final.text,parsed.paths.first());
+            }
             if (!parsed.paths.isEmpty()) {
-                Row documents{"replydocs",final.turnId,{}};
-                documents.documents=parsed.paths;
-                documents.folded=true;
-                next.append(std::move(documents));
+                // A path-only receipt is the attachment. Keep the original message
+                // in the session, but don't draw a second, non-interactive bubble.
+                if (parsed.pathOnly) next.removeLast();
+                mentionedFiles=parsed.paths;
             }
         }
         if (final.role=="user" && !final.turnId.isEmpty() && !attached.contains(final.turnId)) {
@@ -612,12 +623,49 @@ void ConversationTranscript::WriteReplyDocuments(QTextCursor& c,qsizetype index,
     const auto action=ink(QColor("#27664e"));
     auto title=accent;
     title.setFontPointSize(QFontInfo(document()->defaultFont()).pointSizeF()+2);
+    const auto href=[this](const QString& path,const QString& operation) {
+        const auto id="replydoc:"+operation+'/'+QUuid::createUuid().toString(QUuid::Id128);
+        documentLinks_.insert(id,DocumentLink{path,operation});
+        return id;
+    };
+    const auto buttons=[&](const QString& path,const QString& open,bool includeFolder) {
+        const auto gap=[&]{ c.insertText(QStringLiteral("     "),muted); };
+        link(c,QStringLiteral("打开文件"),open,accent);
+        if (includeFolder) {
+            gap();
+            link(c,QStringLiteral("打开文件夹"),href(path,"folder"),action);
+        }
+        gap();
+        link(c,QStringLiteral("复制路径"),href(path,"copy"),action);
+        if (IsReplyTextDocument(path)) {
+            gap();
+            link(c,QStringLiteral("预览"),href(path,"preview"),action);
+        }
+    };
+    if (paths.size()==1) {
+        const auto& path=paths.first();
+        const auto filename=path.section('/',-1);
+        const auto directory=QDir::toNativeSeparators(QFileInfo(path).path());
+        const auto open=href(path,"open");
+        const auto font=document()->defaultFont();
+        const QFontMetrics metrics(font,viewport());
+        const int preferred=qBound(360,qMax(metrics.horizontalAdvance(filename)+84,
+                                            metrics.horizontalAdvance(directory)+40),660);
+        BeginCard(c,Qt::AlignLeft,preferred,QColor("#eff7f2"),QColor("#bbd8c9"));
+        title.setToolTip(QDir::toNativeSeparators(path));
+        link(c,filename,open,title);
+        QTextBlockFormat line;
+        line.setTopMargin(5);
+        c.insertBlock(line,muted);
+        c.insertText(directory,muted);
+        line.setTopMargin(10);
+        c.insertBlock(line,action);
+        buttons(path,open,true);
+        c.movePosition(QTextCursor::End);
+        return;
+    }
     BeginCard(c,Qt::AlignLeft,890,QColor("#eff7f2"),QColor("#bbd8c9"));
     c.insertText(QStringLiteral("相关文件 · %1").arg(paths.size()),title);
-    const auto previews=std::count_if(paths.cbegin(),paths.cend(),IsReplyTextDocument);
-    if (expanded && previews)
-        c.insertText(previews==paths.size() ? QStringLiteral("    点击文件名预览") :
-                     QStringLiteral("    点击带下划线的文件名预览"),muted);
     c.insertText(QStringLiteral("    "),muted);
     link(c,expanded ? QStringLiteral("收起") : QStringLiteral("展开"),"fold:"+QString::number(index),action);
     if (expanded) {
@@ -627,33 +675,31 @@ void ConversationTranscript::WriteReplyDocuments(QTextCursor& c,qsizetype index,
             const bool root=slash==0 || (slash==2 && path.at(1)==':');
             groups[path.left(root ? slash+1 : slash)].append(path);
         }
-        const auto href=[this](const QString& path,const QString& operation) {
-            const auto id="replydoc:"+operation+'/'+QUuid::createUuid().toString(QUuid::Id128);
-            documentLinks_.insert(id,DocumentLink{path,operation});
-            return id;
-        };
         QTextBlockFormat directory;
         directory.setTopMargin(10);
         QTextBlockFormat file;
         file.setTopMargin(5);
         file.setLineHeight(130,QTextBlockFormat::ProportionalHeight);
+        QTextOption::Tab actions;
+        actions.type=QTextOption::LeftTab;
+        actions.position=220;
+        file.setTabPositions({actions});
         auto name=accent;
         name.setFontPointSize(QFontInfo(document()->defaultFont()).pointSizeF()+1);
         for (auto it=groups.cbegin(); it!=groups.cend(); ++it) {
             c.insertBlock(directory,muted);
-            c.insertText(QDir::toNativeSeparators(it.key()),muted);
-            c.insertText(QStringLiteral("    "),muted);
             link(c,QStringLiteral("打开文件夹"),href(it.value().first(),"folder"),action);
+            c.insertText(QStringLiteral("    ")+QDir::toNativeSeparators(it.key()),muted);
             for (const auto& path : it.value()) {
                 c.insertBlock(file,name);
                 const auto filename=path.section('/',-1);
-                if (IsReplyTextDocument(path)) link(c,filename,href(path,"preview"),name);
-                else c.insertText(filename,name);
+                const auto open=href(path,"open");
+                name.setToolTip(QDir::toNativeSeparators(path));
+                link(c,filename,open,name);
                 c.insertText(QStringLiteral("\t"),muted);
-                link(c,QStringLiteral("复制路径"),href(path,"copy"),action);
+                buttons(path,open,false);
             }
         }
-        alignDocumentLinks(cards_.last().table);
     }
     c.movePosition(QTextCursor::End);
 }

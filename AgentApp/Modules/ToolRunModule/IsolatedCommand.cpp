@@ -167,7 +167,8 @@ bool ordinaryInput(const QString& root, const QString& path) {
 struct ViewEntry { QString path; bool directory; };
 
 bool sourceView(const QString& root, const QString& view, const QStringList& directories, QString& error,
-                const std::function<bool()>& stop, const QList<ViewEntry>* entries = nullptr) {
+                const std::function<bool()>& stop, const QList<ViewEntry>* entries = nullptr,
+                const ProjectFileAccess::DriveBinding* drive = nullptr) {
     QStorageInfo volume(view);
     qint64 available = volume.bytesAvailable();
     const auto copy = [&](const QString& path, bool directory) {
@@ -184,12 +185,12 @@ bool sourceView(const QString& root, const QString& view, const QStringList& dir
             }
         }
         if (available >= 0) available -= size;
-        return TicketSource::copyFile(root,view,path,error,stop);
+        return TicketSource::copyFile(root,view,path,error,stop,drive);
     };
     if (entries) {
         for (const auto& entry : *entries)
             if (!copy(entry.path,entry.directory)) return false;
-    } else if (!TicketSource::visitSource(root,copy,error)) return false;
+    } else if (!TicketSource::visitSource(root,copy,error,drive)) return false;
     for (const auto& dir : directories)
         if (!TicketPaths::safeRelative(dir) || ProjectOutputPath::isReserved(dir) || !QDir(view).mkpath(dir)) return false;
 #ifndef Q_OS_WIN
@@ -384,7 +385,7 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
     if (output.isEmpty() || receipt.contains("code")
         || receipt["bytes"].toInteger()!=output.size() || receipt["sha256"]!=ProjectEditTools::version(output))
         return reject("INVALID_OUTPUT",QStringLiteral("无法核实命令输出的完整性，未生成输出文件。"));
-    return ProjectEditTools::execute(root.resolved,call.name,call.arguments,cancelled,exportLimit,call.outputDirectory,
+    return ProjectEditTools::execute(root.resolved,call.name,call.arguments,cancelled,exportLimit,{},call.outputDirectory,
                                      &output,call.cancelled.get());
 }
 
@@ -400,7 +401,7 @@ QJsonObject IsolatedCommand::ProjectCommandDefinition() {
     auto tool = Definition();
     tool["name"] = "run_project_command";
     tool["description"] = "Run a build, test or development command with /bin/sh in isolated Linux. "
-                          "cwd is project-relative and defaults to the project root. "
+                          "cwd is relative to the selected root and defaults to that directory. "
                           "The filtered /workspace copy and /tmp are fresh and writable only for this invocation. "
                           "Combine dependent steps in one command. Use structured tools for permanent edits and exports.";
     return tool;
@@ -442,8 +443,8 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     if (!QDir::isAbsolutePath(call.cwd) || QDir::fromNativeSeparators(call.cwd).startsWith("//")
         || QDir(call.cwd).isRoot() || ProjectFileAccess::isLink(QFileInfo(call.cwd)))
         return {false,QStringLiteral("隔离命令需要已绑定的本地工作区。")};
-    ProjectFileAccess::Directory root(call.cwd);
-    if (root.resolved != call.cwd) return {false,QStringLiteral("工作区已变化。")};
+    ProjectEditTools::Pins pins;
+    if (!ProjectEditTools::pinWorkspace(call.cwd, pins, project)) return {false,QStringLiteral("工作区已变化。")};
     CommandScratch staging(call.cwd);
     if (!staging.isValid()) return {false,QStringLiteral("无法创建受信工具临时目录。")};
     const bool live = !call.ticketDirectory.isEmpty() && QFileInfo(call.cwd).absolutePath()!=call.ticketDirectory;
@@ -459,7 +460,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     if (project || live) {
         QString error;
-        if (!sourceView(root.resolved,sourcePath,live ? writable : QStringList{},error,stop))
+        if (!sourceView(call.cwd,sourcePath,live ? writable : QStringList{},error,stop,nullptr,pins.drive.get()))
             return {false,stop() ? QStringLiteral("隔离命令已取消。") : QStringLiteral("无法准备本次命令的源码副本：")+error};
     }
     if (project) args << "--project";

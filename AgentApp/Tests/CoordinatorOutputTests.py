@@ -186,6 +186,9 @@ def main():
             "projectSessions": {"project": [{"id": "lead"}, {"id": "component"}]},
         }))
         relay.admission = guard.LocalAdmission()
+        # The isolated fixture also exercises opaque tool history. Supply a
+        # deterministic input counter just as a counted Responses endpoint does.
+        relay.counter = SimpleNamespace(local=False, deepseek=False, count=lambda body, auth: len(encode(body)))
         # The in-process relay has no desktop reader draining its event pipe.
         # Avoid blocking a request thread on CTest's stdout while keeping
         # the targeted event assertions in verify_governed.
@@ -335,8 +338,13 @@ def verify_exports(relay, backend):
                 send([original],stream,fail=True,definitions=[group,fn(ns+"__read_file")])
                 send([original],stream,fail=True,tool_choice="none")
                 send([original],stream,fail=True,tool_choice=dict(fn("list_directory"),namespace=ns))
-                with patch.dict(owner,workspace_roots=["/project","/extra"]):
+                with patch.dict(owner, workspace_roots=["/project","/extra"], workspace_labels=[".","/extra"]):
                     send([original],stream,fail=True)
+                    reader = dict(fn("read_file"), parameters={"properties":{"root":{"type":"string"}}})
+                    explicit = call("read_file", root="/extra", path="src/demo.txt")
+                    forwarded = send([explicit], stream, definitions=[dict(group, tools=[reader])])
+                    schema = forwarded["tools"][0]["tools"][0]["parameters"]["properties"]["root"]
+                    assert schema["enum"] == [".","/extra"], schema
                 with patch.dict(owner,relative_directories=["src"]):
                     send([original],stream,fail=True)
             # Never hide a change in the original tool identity by correcting both names.
@@ -778,7 +786,7 @@ def verify_governed(relay, backend, guard):
 
     # DeepSeek ignores parallel_tool_calls. A batch of safe reads must reach the native
     # runner even when the client executes them serially. A write never rides with a read.
-    with patch.object(relay,"counter",SimpleNamespace(deepseek=True),create=True):
+    with patch.object(relay.counter, "deepseek", True):
         # SSE framing for a long generation can exceed the short-response buffer.
         mime, wire = reply([read], True)
         with patch.dict(req, max_output_tokens=16384):
@@ -804,8 +812,8 @@ def verify_governed(relay, backend, guard):
                 rejected = exercise([reply([read,good],stream,usage), reply([read],stream,usage)],400,expected_attempts=1)
                 assert "自动重试次数已达上限" in json.loads(rejected)["error"]["message"]
             assert all((r["input"],r["cached"],r["output"]) == (600,256,27) for r in rows)
-    for counter in (SimpleNamespace(deepseek=True), SimpleNamespace(deepseek=False,provider="basalt")):
-        with patch.object(relay,"counter",counter,create=True):
+    for provider in ("deepseek", "basalt"):
+        with patch.multiple(relay.counter, deepseek=provider == "deepseek", provider=provider, create=True):
             # Host activity changes every round. The history before the latest receipt
             # must stay reusable without inserting a new user turn into a tool sequence.
             history = [read, {"type":"function_call_output","call_id":read["call_id"],"output":"first evidence"},

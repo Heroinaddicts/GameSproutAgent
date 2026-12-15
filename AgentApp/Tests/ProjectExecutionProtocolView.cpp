@@ -5,6 +5,7 @@
 #include "ICollaborationModule.h"
 #include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
+#include "IProjectSetup.h"
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
 #include <QApplication>
@@ -40,7 +41,9 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     int step_ = 0;
     qsizetype outputStep_ = 0;
     bool resumedExportSent_ = false;
+    bool reopenedDirect_ = false;
     bool interruptSent_ = false;
+    bool updatingRoots_ = false;
     bool Initialize(AgentApp::AgentViewApi* api) override {
         receipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
         return receipts_ && AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
@@ -75,6 +78,20 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(sessions_->SelectSession("p","b",error),error);
     }
     bool file(const QString& name) const { return run_.exists(name); }
+    QString outputFile(const QString& path) const {
+        const auto prefix = QStringLiteral("@output/");
+        check(path.startsWith(prefix), "Missing output prefix on tool receipt");
+        return "p/Output/" + path.sliced(prefix.size());
+    }
+    bool published(const QString& callId) const {
+        for (const auto& record : tools_->Records("b")) {
+            const auto& call = record.call;
+            if (call.callId != callId || call.name != "create_file" || record.status != "completed") continue;
+            return call.outputDirectory == run_.filePath("p/Output") &&
+                   file(outputFile(call.arguments.value("path").toString()));
+        }
+        return false;
+    }
     void allow(const QString& name) {
         QFile f(run_.filePath(name)); check(f.open(QIODevice::WriteOnly), "Cannot signal "+ name);
     }
@@ -165,7 +182,42 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     }
     void directWork() {
         const auto conversation = sessions_->Conversation(main_);
+        const bool resume = qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "resume";
+        if (resume && !reopenedDirect_ && conversation.busy && file("resume-direct-turn")) {
+            const auto session = sessions_->Sessions("p").first();
+            check(!session.threadId.isEmpty(), "Missing direct thread");
+            reopenedDirect_ = true;
+            adapter_->Open(main_, run_.absoluteFilePath("p"), session.threadId, session.approvalMode);
+            return;
+        }
         if (conversation.busy || !execution_->Work("p").isEmpty()) return;
+        if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "additional-directories") {
+            check(conversation.error.isEmpty(), conversation.error);
+            if (updatingRoots_) return;
+            if (step_ % 2 == 0 && step_ < 8) {
+                ++step_;
+                send(main_, QStringLiteral("你好"));
+            } else if (step_ < 7) {
+                auto* setup = dynamic_cast<IProjectSetup*>(projects_);
+                check(setup, "Missing project setup");
+                const auto project = projects_->Projects().first();
+                ProjectSetup edit{project.path, project.name, {}, {}, project.outputDirectory};
+                if (step_ == 1) edit.additionalDirectories.append(run_.filePath("extra"));
+                if (step_ <= 3) edit.additionalDirectories.append(QDir::fromNativeSeparators(qEnvironmentVariable("AGENT_SECOND_ROOT")));
+                updatingRoots_ = true;
+                setup->SubmitProject(project.id, edit, qApp, [this](const QString& error) {
+                    updatingRoots_ = false;
+                    phaseError_ = error;
+                    if (error.isEmpty()) ++step_;
+                });
+                return;
+            } else {
+                std::puts("Verified project execution protocol");
+                step_ = -1;
+                QApplication::quit();
+            }
+            return;
+        }
         if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "managed-command") {
             static const QStringList requests{
                 QStringLiteral("请用终端执行 python 脚本。"),
@@ -192,7 +244,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else if (step_ == 1 && file("started-directRead")) {
             check(conversation.error.isEmpty(),conversation.error);
             check(progress["mode"] == "explore" && progress["completed"].toBool(),"Read-only task not complete");
-            if (rea) {
+            if (rea || resume) {
+                check(!resume || reopenedDirect_, "Direct turn was not reopened");
                 std::puts("Verified project execution protocol");
                 step_ = -1;
                 QApplication::quit();
@@ -240,6 +293,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "output-routing") {
                 const auto conversation = sessions_->Conversation("b");
                 const bool seed = qEnvironmentVariableIsSet("AGENT_OUTPUT_SEED");
+                const bool replayTopology = qEnvironmentVariableIsSet("AGENT_OUTPUT_TOPOLOGY_RECOVERY");
+                const auto layoutCase = qEnvironmentVariable("AGENT_OUTPUT_LAYOUT_CASE");
                 const auto refusal = qEnvironmentVariable("AGENT_OUTPUT_REFUSAL");
                 if (seed && resumedExportSent_ && !interruptSent_ && conversation.canInterrupt && file("seed-staged")) {
                     check(sessions_->Interrupt("b",error),error);
@@ -248,7 +303,21 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                 }
                 if (conversation.busy) return;
                 if (!resumedExportSent_) {
-                    if (seed)
+                    const auto layout = QStringLiteral("调整一下，拓扑图在屏幕左边，点击具体的，在右边显示策划案 \n"
+                                                       "还有你这个策划案逆向的也太简单了吧，不够系统不够精细\n");
+                    if (layoutCase == "retry")
+                        check(conversation.lastTurnId == "old-layout-2" && !conversation.error.isEmpty() &&
+                              !conversation.messages.isEmpty() && conversation.messages.last().text.trimmed() == layout.trimmed(),
+                              "Expected both failed layout requests after the topology publication");
+                    else if (layoutCase == "direct")
+                        check(conversation.lastTurnId == "recovered-topology-turn" && conversation.error.isEmpty(),
+                              "Expected the published topology before the direct layout request");
+                    else if (replayTopology)
+                        check(conversation.lastTurnId == "old-topology" && !conversation.error.isEmpty() &&
+                              !conversation.messages.isEmpty() &&
+                              conversation.messages.last().text.contains(QStringLiteral("关系拓扑图")),
+                              "Expected the failed topology correction after the published map");
+                    else if (seed)
                         check(conversation.lastTurnId == "prior-1" && !conversation.error.isEmpty() &&
                               conversation.messages.size() == 2 &&
                               conversation.messages.last().text == QStringLiteral("刚出错了，你继续"),
@@ -262,7 +331,24 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                               conversation.messages.last().text == QStringLiteral("继续"),
                               "Expected the interrupted turn after restarting the host");
                     resumedExportSent_ = true;
-                    send("b",QStringLiteral("继续"));
+                    send("b", layoutCase == "direct" ? layout : QStringLiteral("继续"));
+                    return;
+                }
+                if (!layoutCase.isEmpty()) {
+                    check(conversation.error.isEmpty(), conversation.error);
+                    check(published("layout-" + layoutCase),
+                          "Missing layout revision after a published topology");
+                    std::puts("Verified topology layout revision after restart");
+                    step_ = -1;
+                    QApplication::quit();
+                    return;
+                }
+                if (replayTopology) {
+                    check(conversation.error.isEmpty(), conversation.error);
+                    check(published("topologyRecovered"), "Missing corrected map after restart");
+                    std::puts("Verified topology correction after restart");
+                    step_ = -1;
+                    QApplication::quit();
                     return;
                 }
                 if (!refusal.isEmpty()) {
@@ -405,21 +491,37 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             allow("allow-parallelA");
             allow("allow-parallelB");
             ++step_;
+        } else if (step_ == 20 && !interruptSent_ && file("map-staged") && sessions_->Conversation("b").canInterrupt) {
+            check(sessions_->Interrupt("b",error),error);
+            interruptSent_ = true;
         } else if (step_ == 20 && execution_->Work("p").isEmpty() && execution_->Work("q").isEmpty()) {
             if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "output-routing") {
                 // Reuse a writable thread so both the destination and the native policy have to change in place.
                 static const auto unfinishedPlan = QStringLiteral("我要你出完整的策划案，用html格式，方便我能看懂你逆向出来成果，你可以把我当作一个策划");
+                static const auto moduleMap = QStringLiteral("能否给我一个设计图（连连看那种），我能看到各个模块之间的关联，然后点进去就是具体的策划案");
                 static const QStringList requests{
                     QStringLiteral("请用命令把项目文件列表导出为 清单.txt。"),
                     QStringLiteral("请把报告保存到 Common/报告.md。"),
                     QStringLiteral("请导出摘要。"),
+                    moduleMap, moduleMap, // A fresh request must leave the first published map intact.
+                    QStringLiteral("继续"),
+                    // Correct the completed map without repeating the HTML format, destination or part protocol.
+                    QStringLiteral("我要的是你这种连连看吗？？ 我要的是关系拓扑图"),
+                    QStringLiteral("你还是没明白我的意思，我需要你重塑整个策划案，方便我们完整的使用我们的引擎，全部重新开发一遍，你这杨的案子  我们怎么重新开发"),
                     unfinishedPlan, unfinishedPlan, // Repeating the whole task starts a new document.
                     QStringLiteral("刚出错了，你继续"),
-                    QStringLiteral("你好")
+                    QStringLiteral("帮我整理一下这次的工作成果。")
                 };
                 const auto conversation = sessions_->Conversation("b");
                 if (conversation.busy) return;
-                if (outputStep_ > 0 && requests.at(outputStep_ - 1) == unfinishedPlan) {
+                if (requests.value(outputStep_) == QStringLiteral("继续")) {
+                    QFile staged(run_.filePath("map-staged"));
+                    check(staged.open(QIODevice::ReadOnly), "Missing staged document receipt");
+                    const auto path = QString::fromUtf8(staged.readAll());
+                    check(interruptSent_ && conversation.interrupted && published("outputMap") &&
+                          !file(outputFile(path)),
+                          "Expected only the first map before resuming");
+                } else if (outputStep_ > 0 && requests.at(outputStep_ - 1) == unfinishedPlan) {
                     check(conversation.error.contains(QStringLiteral("分段输出未完成")) && conversation.error.contains("plan.html"),
                           QStringLiteral("Missing incomplete draft diagnostic: ") + conversation.error);
                     check(!file("p/Output/plan.html"), "An unfinished HTML plan was published");
@@ -428,6 +530,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                     send("b", requests.at(outputStep_++));
                     return;
                 }
+                check(published("ordinary-document") && file("p/Service/ordinary.txt"),
+                      "An ordinary writable turn could not publish a document and write a project file");
             }
             send(main_,"receiptProbe");
             ++step_;

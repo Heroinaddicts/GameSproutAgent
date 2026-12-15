@@ -238,8 +238,9 @@ def check_session_dispatch(endpoint, state, policy_path):
     # A directory is current host data. A previous assistant path or example in
     # the task must not be copied into a developer instruction on a resumed turn.
     output = "/exports/示例 <data> `reports`"
-    for row in rows.values():
+    for actor, row in rows.items():
         row["pinnedContext"]["output_directory"] = output
+        row["pinnedContext"]["output_writable"] = actor == "editor"
     def publish_output(body, actor="editor"):
         policy_path.write_bytes(encode({"version":2, "agents":rows, "projectSessions":registry}))
         status, response = request(endpoint, body, actor)
@@ -797,11 +798,12 @@ def exercise(endpoint, state, policy_path):
     assert request(endpoint, {**base, "input": "continue"})[0] == 200
     frame, last = state.forwarded[-1]["input"]
     assert read_facts(frame) == agent_facts("a", "p") and last["content"] == "continue"
-    assert request(endpoint, {**base, "previous_response_id": "previous", "input": [result]})[0] == 200
-    receipt, = state.forwarded[-1]["input"]
-    original, facts = receipt["output"]
-    assert receipt["call_id"] == result["call_id"] and original["text"] == result["output"]
-    assert read_facts({"role":"user","content":[facts]}) == agent_facts("a", "p")
+    # An automatic window must still account for all input before forwarding.
+    before = len(state.forwarded)
+    for external in ("previous_response_id", "conversation"):
+        code, error = request(endpoint, {**base, external: "previous", "input": [result]})
+        assert code == 400 and "外置历史" in error["error"]["message"]
+        assert len(state.forwarded) == before
     assert request(endpoint, {**base, "input": []})[0] == 200
     instruction_only = state.forwarded[-1]
     assert instruction_only["input"] == [] and "powershell" in instruction_only["instructions"]

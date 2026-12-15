@@ -36,7 +36,7 @@ bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel 
             properties["path"] = path;
         } else {
             if (spec.value("name") == "run_project_command")
-                properties["root"] = QJsonObject{{"type","string"},{"description","Optional assigned directory label. Defaults to the first assigned directory."}};
+                properties["root"] = QJsonObject{{"type","string"},{"description","Exact workspace_labels entry. Defaults to the first assigned directory."}};
             properties["public_note"] = QJsonObject{{"type", "string"}, {"maxLength", 240},
                 {"description", "Optional user-visible activity note in the user's language: what action you are taking and its purpose. Keep it short."}};
         }

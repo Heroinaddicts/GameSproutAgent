@@ -97,6 +97,8 @@ def guardian_and_waiter(relay, local, parallel):
         backend.finish = {label: threading.Event() for label in labels}
         server.route, server.admission = "/private/v1", gate
         server.upstream = urlsplit(f"http://127.0.0.1:{backend.server_port}/v1")
+        # Count in memory so only actual generations occupy the held backend.
+        server.counter = SimpleNamespace(local=False, deepseek=False, count=lambda body, auth: len(encode(body)))
         server.policy = Path(folder) / "policy.json"
         agents = {"a":{"thread":"parent", "project":"p", "target":0, "reviewerModel":"local", "reviewBinding":"first-turn"},
                   "guardian/a":{"target":0}, "b":{"thread":"sibling", "project":"p", "target":0},

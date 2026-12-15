@@ -8,7 +8,15 @@ void CodexAdapterModule::ApplyTurnPolicy(const QString& sessionId, const QString
     policyChanges_.insert(sessionId, {serial, mode, text, kind});
     const auto session = sessions_.value(sessionId);
     const auto policy = CodexApprovalPolicy::For(mode, CanUseTerminal(sessionId, session));
-    Request("thread/settings/update", policy.TurnSettings(session.threadId, session.roots),
+    auto settings = policy.TurnSettings(session.threadId, session.roots);
+    // thread/settings/update takes roots on the environment. With cwd alone
+    // Codex reuses the previous roots when checking the requested sandbox.
+    if (session.roots.size() > 1 ||
+        !session.effectiveSettings.value("sandboxPolicy").toObject().value("writableRoots").toArray().isEmpty()) {
+        settings["environments"] = QJsonArray{QJsonObject{{"environmentId", "local"}, {"cwd", session.roots.first()},
+            {"runtimeWorkspaceRoots", QJsonArray::fromStringList(session.roots)}}};
+    }
+    Request("thread/settings/update", settings,
         [this, sessionId, serial](const QJsonObject&, const QString& error) {
             auto change = policyChanges_.find(sessionId);
             if (change == policyChanges_.end() || change->serial != serial) return;

@@ -6,6 +6,7 @@
 #include "ISessionModule.h"
 #include "ui_HierarchyUI.h"
 #include "ui_SessionAssignment.h"
+#include "../../Modules/Shared/BackgroundQueue.h"
 #include <QHash>
 
 class IProjectModule;
@@ -58,6 +59,7 @@ private:
     QDialog* assignmentDialog_ = nullptr;
     QString assignmentId_, projectPath_;
     QHash<QString, QTreeWidgetItem*> projectRows_, sessionRows_;
+    AgentApp::BackgroundQueue directoryChecks_;
     QHash<QString, QString> sessionProjects_;
     QHash<QString, QList<AgentCollaborationWork>> workBySession_;
     IProjectModule* projects_ = nullptr;

@@ -76,7 +76,7 @@ private:
     bool NameInUse(const QString& projectId, const QString& name, const QString& exceptId = {}) const;
     bool SetAssignment(AgentSession& session, const QString& name, const QString& responsibility,
                        const QStringList& relativeDirectories, QString& error) const;
-    QStringList WorkingDirectories(const QString& projectId, const QStringList& relativeDirectories, QString& error) const;
+    QStringList WorkingDirectories(const AgentSession& session, qint64 dispatchNumber, QString& error) const;
     void Open(const AgentSession& session, qint64 dispatchNumber = 0);
     void RestoreSelection();
     void Handle(const CodexChatEvent& event);

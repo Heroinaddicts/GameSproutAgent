@@ -7,6 +7,7 @@
 #include <QHash>
 #include <QSet>
 #include <QLockFile>
+#include "../Shared/BackgroundQueue.h"
 #include <memory>
 
 class ProjectModule final : public IProjectModule, public IProjectSetup, public IModelSettings, public IProjectRemoval {
@@ -30,6 +31,13 @@ private:
     bool SetExecutionMode(ProjectCollaborationMode mode, QString& error) override;
     bool CreateProject(const ProjectSetup& setup, QString& error) override;
     bool SetOutputDirectory(const QString& projectId, const QString& directory, QString& error) override;
+    bool UpdateProject(const QString& projectId, const QString& name, const QString& directory, QString& error) override;
+    void SubmitProject(const QString& projectId, ProjectSetup setup, QObject* request,
+                       std::function<void(QString)> finished) override;
+    AgentProject FindProject(const QString& id) const;
+    bool CommitCreation(const ProjectSetup& checked, QString& error);
+    bool CommitEdit(const AgentProject& before, const ProjectSetup& checked, QString& error);
+    AgentApp::BackgroundQueue validation_;
     QList<InitialChildSession> InitialChildren(const QString& id) const override { return initialChildren_.value(id); }
     QHash<QString, QList<InitialChildSession>> initialChildren_;
     bool Save(QString& error) const;

@@ -4,6 +4,7 @@
 #include "CodexApprovalPolicy.h"
 #include "../Shared/OutputIntent.h"
 #include "../Shared/ProjectOutputPath.h"
+#include "../Shared/SessionDirectories.h"
 #include "../Shared/TaskIntent.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/WorkflowRules.h"
@@ -332,8 +333,9 @@ std::optional<CodexAdapterModule::Session::OutputBinding> CodexAdapterModule::Re
         return output;
     }
     QString request;
+    const bool continuation = kind == CodexInputKind::User && TaskIntent::continuation(text);
     if (kind == CodexInputKind::User) {
-        request = TaskIntent::continuation(text) && !session.lastUserRequest.isEmpty() ? session.lastUserRequest : text;
+        request = continuation && !session.lastUserRequest.isEmpty() ? session.lastUserRequest : text;
     } else {
         // Follow authenticated dependencies to the coordinator. Never treat a ticket title,
         // acceptance criterion, model reply or host event body as a user-selected destination.
@@ -371,16 +373,27 @@ std::optional<CodexAdapterModule::Session::OutputBinding> CodexAdapterModule::Re
     }
     for (const auto& project : projects_->Projects()) {
         if (project.id != owner.projectId) continue;
-        const auto plan = OutputIntent::resolve(request, project.path, project.outputDirectory);
+        // A correction is a new deliverable. Only an explicit "continue" may
+        // resume an existing draft and task id. Rebind all permissions here.
+        const auto document = OutputIntent::planDocument(request, project.path, project.outputDirectory,
+            kind == CodexInputKind::User && !session.documentSources.isEmpty() ? session.documentSources.last() : QString{});
+        const auto& plan = document.destination;
         if (!plan.error.isEmpty()) { error = plan.error; return std::nullopt; }
         Session::OutputBinding output{project.id, plan.guarded ? plan.directory : project.outputDirectory, {}};
         output.guarded = plan.guarded;
         output.fileName = plan.guarded ? plan.fileName : QString{};
-        output.projectCommands = !plan.guarded && !request.isEmpty() && OutputIntent::allowsProjectCommand(request);
-        output.readOnly = plan.guarded && TaskIntent::detail::detect(request) == TaskIntent::detail::Goal::ReadOnly;
+        output.projectCommands = document.projectCommands;
+        output.readOnly = document.readOnly;
+        output.workflow = continuation ? QStringLiteral("standard") : document.workflow;
         if (kind == CodexInputKind::User) {
             output.userRequest = request;
-            output.continuation = TaskIntent::continuation(text);
+            output.hostBound = document.hostBound;
+            output.revision = document.revision;
+            output.suggestedName = document.suggestedName;
+            output.continuation = continuation;
+            output.partsRequired = document.partsRequired;
+            output.pathOnly = document.pathOnly;
+            output.usesPriorDocument = document.usesPriorDocument();
             const bool follow = output.continuation && !session.lastUserTurn.isEmpty();
             if (follow) output.sourceTurn = session.lastUserTurn;
             output.taskId = follow ? session.lastTaskId :
@@ -409,6 +422,13 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
         const auto child = children_.constFind(actor);
         Session::OutputBinding output{project.id, project.outputDirectory, {}};
         if (live->startingTurn) {
+            // Policy confirmation and document preparation can outlive the
+            // project settings that were checked before the native request.
+            if (!live->isolatedWorkOrder && owner.parentSessionId.isEmpty() &&
+                roots.mid(1) != project.additionalDirectories) {
+                error = QStringLiteral("项目工作目录已更改，请重新发送。");
+                return false;
+            }
             output = live->output;
             if (output.projectId != project.id) {
                 error = QStringLiteral("本轮输出目录所属项目已变化，请重新发送。");
@@ -440,19 +460,25 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             {"project_commands",output.projectCommands && !output.guarded && CanUseTerminal(actor,*live)},
             {"output_writable",(live->startingTurn || !resumedTurn.isEmpty()) && CanPublishOutput(actor,*live)},
             {"session_name",owner.name},{"relative_directories",QJsonArray::fromStringList(owner.relativeDirectories)},
+            {"workspace_labels",QJsonArray::fromStringList(SessionDirectories::labels(owner, roots))},
             {"host_os",QSysInfo::prettyProductName()},{"host_kernel",QSysInfo::kernelType()},
             {"shell",localShell_},{"cwd",roots.first()},
             {"workspace_roots",QJsonArray::fromStringList(roots)},{"responsibility",responsibility},
             {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
-        // Only the live protected export menu can declare part/final.
-        // Re-evaluate from the original request, including after thread/resume.
-        output.parts = output.guarded && facts.value("output_writable").toBool() &&
-                       !output.userRequest.isEmpty() && live->sessionWork.isEmpty();
-        output.partsRequired = output.parts && OutputIntent::requiresParts(output.userRequest, output.fileName);
+        // A section is an alternative transport for an already writable output.
+        // It never grants project access or changes the active workflow.
+        output.parts = facts.value("output_writable").toBool() &&
+                       !output.userRequest.isEmpty() && live->sessionWork.isEmpty() &&
+                       (output.guarded || policy.sandbox == "workspace-write" || policy.sandbox == "danger-full-access");
+        output.partsRequired = output.parts && output.partsRequired;
         if (output.parts) facts["output_parts"] = true;
         if (output.partsRequired) {
             facts["output_parts_required"] = true;
-            if (OutputIntent::pathOnlyReply(output.userRequest)) facts["output_path_only"] = true;
+            if (output.hostBound && !output.fileName.isEmpty()) facts["output_host_bound"] = true;
+            if (output.revision) facts["output_document_revision"] = true;
+            if (output.pathOnly) facts["output_path_only"] = true;
+            if (output.usesPriorDocument && !live->documentSources.isEmpty())
+                facts["output_document_sources"] = QJsonArray::fromStringList(live->documentSources);
         }
         if (output.parts && !output.draft.path.isEmpty())
             facts["output_draft"] = OutputDraftStore::progress(output.draft);
@@ -470,6 +496,11 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             if (!live->sessionWork.isEmpty()) facts["session_work"] = live->sessionWork;
             else {
                 facts["isolated_work_order"] = true;
+                // A queued ticket narrows the restored sandbox but cannot
+                // own a charge until the turn journal confirms its identity.
+                if (live->activeTicket > 0 && (live->startingTurn || (!resumedTurn.isEmpty() &&
+                    productSessions_->CollaborationTurn(actor,resumedTurn).number == live->activeTicket)))
+                    facts["billing_ticket"] = live->activeTicket;
                 facts["isolated_executor"] = live->isolatedExecutor && !owner.parentSessionId.isEmpty();
             }
             facts["desktop_shell"] = localShell_;
@@ -522,6 +553,7 @@ QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, const QSt
         }
     }
     assignment["workspace_roots"] = QJsonArray::fromStringList(roots);
+    assignment["workspace_labels"] = QJsonArray::fromStringList(SessionDirectories::labels(owner, roots));
     const auto live = sessions_.constFind(ownerId);
     if (live != sessions_.cend() && live->output.projectId == owner.projectId)
         assignment["output_directory"] = live->output.directory;

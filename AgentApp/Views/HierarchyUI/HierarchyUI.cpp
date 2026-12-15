@@ -466,7 +466,7 @@ void HierarchyUI::ConfirmRemoval(const AgentProject& project) {
 void HierarchyUI::RefreshProject(const AgentProject& project, const QString& active) {
     auto* root = projectRows_.value(project.id);
     if (!root) {
-        root = new QTreeWidgetItem(ui_.sessionTree, {project.name});
+        root = new QTreeWidgetItem(ui_.sessionTree);
         projectRows_.insert(project.id, root);
         root->setData(0, ProjectRole, project.id);
         root->setToolTip(0, project.path);
@@ -474,29 +474,38 @@ void HierarchyUI::RefreshProject(const AgentProject& project, const QString& act
         root->setExpanded(project.id == displayedProject_);
         auto* button = new QToolButton;
         button->setText(QStringLiteral("⋯"));
-        button->setToolTip(QStringLiteral("项目操作 · %1").arg(project.name));
-        button->setAccessibleName(button->toolTip());
         button->setAutoRaise(true);
         button->setPopupMode(QToolButton::InstantPopup);
         auto* menu = new QMenu(button);
-        auto* output = menu->addAction(QStringLiteral("输出目录…"), panel_, [this, id = project.id] {
-            auto* setup = dynamic_cast<IProjectSetup*>(projects_);
-            if (!setup) { SetError(QStringLiteral("当前项目模块不支持设置输出目录。")); return; }
+        menu->addAction(QStringLiteral("编辑项目…"))->setObjectName("editProject");
+        auto* output = menu->addAction(QStringLiteral("输出目录…"));
+        output->setObjectName("editProjectOutputDirectory");
+        menu->addSeparator();
+        auto* remove = menu->addAction(QStringLiteral("删除项目…"));
+        remove->setObjectName("removeProject");
+        // Menu actions outlive edits, so resolve the latest project by its stable ID.
+        QObject::connect(menu, &QMenu::triggered, panel_, [this, id = project.id, output, remove](QAction* action) {
             for (const auto& current : projects_->Projects()) {
                 if (current.id != id) continue;
-                auto* dialog = new OutputDirectoryDialog(current, *setup, panel_);
+                if (action == remove) { ConfirmRemoval(current); return; }
+                auto* setup = dynamic_cast<IProjectSetup*>(projects_);
+                if (!setup) { SetError(QStringLiteral("当前项目模块不支持编辑项目。")); return; }
+                using Mode = OutputDirectoryDialog::Mode;
+                const auto mode = action == output ? Mode::OutputOnly : Mode::Project;
+                auto* dialog = new OutputDirectoryDialog(current, mode, *setup, directoryChecks_, panel_);
                 dialog->setAttribute(Qt::WA_DeleteOnClose);
                 dialog->open();
                 return;
             }
             SetError(QStringLiteral("项目已移除。"));
         });
-        output->setObjectName("editProjectOutputDirectory");
-        menu->addSeparator();
-        auto* remove = menu->addAction(QStringLiteral("删除项目…"), panel_, [this, project] { ConfirmRemoval(project); });
-        remove->setObjectName("removeProject");
         button->setMenu(menu);
         ui_.sessionTree->setItemWidget(root, 1, button);
+    }
+    root->setText(0, project.name);
+    if (auto* button = ui_.sessionTree->itemWidget(root, 1)) {
+        button->setToolTip(QStringLiteral("项目操作 · %1").arg(project.name));
+        button->setAccessibleName(button->toolTip());
     }
     root->setText(1, {});
     root->setBackground(0,QColor("#e8eee4"));
@@ -903,6 +912,7 @@ void HierarchyUI::Hide() {
 }
 
 void HierarchyUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    directoryChecks_.Close();
     if (traceSubscription_) history_->UnsubscribeTrace(traceSubscription_);
     if (collaborationSubscription_) collaboration_->Unsubscribe(collaborationSubscription_);
     if (runSubscription_) runs_->Unsubscribe(runSubscription_);

@@ -22,27 +22,28 @@ struct DocumentResult {
     QString error;
     std::shared_ptr<ProjectFileAccess::Directory> folder;
     ChangeSetFile file;
+#ifdef Q_OS_WIN
+    // Keep the verified file in place until the desktop receives the URL.
+    std::shared_ptr<void> fileHandle;
+#endif
 };
 
-DocumentResult inspectDocument(const QString& absolutePath, bool preview) {
+DocumentResult inspectDocument(const QString& absolutePath, const QString& action) {
     const auto path = QDir::fromNativeSeparators(absolutePath);
     const auto root = path.left(path.indexOf('/') + 1);
     if (root.isEmpty() || !QDir::isAbsolutePath(path))
-        return {QStringLiteral("仅支持本机文档的完整路径。")};
-#ifdef Q_OS_WIN
-    const auto drive = QDir::toNativeSeparators(root);
-    const auto type = GetDriveTypeW(reinterpret_cast<LPCWSTR>(drive.utf16()));
-    if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_CDROM && type != DRIVE_RAMDISK)
-        return {QStringLiteral("此磁盘不可用或不是本地磁盘。")};
-#endif
+        return {QStringLiteral("请使用文件的完整路径。")};
+    const ProjectFileAccess::DriveBinding drive(root);
+    if (!drive.available())
+        return {QStringLiteral("驱动器不可用，请检查盘符或网络驱动器的连接。")};
     const auto relative = path.mid(root.size());
-    if (!preview) {
+    if (action == "folder") {
         // A folder can represent several documents. Keep it in place until the UI opens it.
         const auto separator = relative.lastIndexOf('/');
         const auto directory = separator < 0 ? root : ProjectFileAccess::resolve(root, relative.left(separator));
         if (directory.isEmpty() || !QFileInfo(directory).isDir() || ProjectFileAccess::isLink(QFileInfo(directory)))
             return {QStringLiteral("文件夹不存在、路径含链接或无法访问。请确认目录位置。")};
-        auto folder = std::make_shared<ProjectFileAccess::Directory>(directory);
+        auto folder = std::make_shared<ProjectFileAccess::Directory>(directory, &drive);
         if (folder->resolved.compare(directory, Qt::CaseInsensitive) != 0)
             return {QStringLiteral("无法打开所在文件夹，请检查目录位置和权限。")};
         return {{}, std::move(folder)};
@@ -51,19 +52,35 @@ DocumentResult inspectDocument(const QString& absolutePath, bool preview) {
     const auto resolved = ProjectFileAccess::resolve(root, relative);
     if (resolved.isEmpty() || !QFileInfo(resolved).isFile())
         return {QStringLiteral("文件不存在、路径含链接或无法访问。请确认文件位置。")};
-    if (!IsReplyTextDocument(path))
+    if (action == "preview" && !IsReplyTextDocument(path))
         return {QStringLiteral("暂不支持预览此格式。可以打开所在文件夹。")};
 
+#ifdef Q_OS_WIN
+    if (action == "open") {
+        const auto name = ProjectFileAccess::nativeFileName(resolved);
+        const auto handle = CreateFileW(reinterpret_cast<LPCWSTR>(name.utf16()), FILE_READ_ATTRIBUTES,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+            return {QStringLiteral("无法访问文件，请检查文件是否被占用或没有访问权限。")};
+        std::shared_ptr<void> keep(handle, CloseHandle);
+        if (ProjectFileAccess::handlePath(handle, &drive).compare(path, Qt::CaseInsensitive) != 0 ||
+            ProjectFileAccess::isLink(QFileInfo(resolved)))
+            return {QStringLiteral("文件路径已变化，请重新确认位置。")};
+        return {{}, {}, {}, std::move(keep)};
+    }
+#endif
     QFile input(resolved);
     if (!input.open(QIODevice::ReadOnly))
         return {QStringLiteral("无法读取文件，请检查访问权限。")};
 #ifdef Q_OS_WIN
-    const auto opened = ProjectFileAccess::handlePath(reinterpret_cast<HANDLE>(_get_osfhandle(input.handle())));
+    const auto opened = ProjectFileAccess::handlePath(reinterpret_cast<HANDLE>(_get_osfhandle(input.handle())), &drive);
     if (opened.compare(path, Qt::CaseInsensitive) != 0)
 #else
     if (!ProjectFileAccess::openedWithin(path, input))
 #endif
         return {QStringLiteral("文件路径已变化，请重新确认位置。")};
+    if (action == "open") return {};
 
     constexpr qint64 limit = 512 * 1024;
     auto bytes = input.read(limit + 1);
@@ -76,7 +93,7 @@ DocumentResult inspectDocument(const QString& absolutePath, bool preview) {
 }
 
 void showError(QWidget* parent, const QString& message, const QString& path) {
-    auto* box = new QMessageBox(QMessageBox::Warning, QStringLiteral("本地文档"), {}, QMessageBox::Ok, parent);
+    auto* box = new QMessageBox(QMessageBox::Warning, QStringLiteral("文件访问"), {}, QMessageBox::Ok, parent);
     box->setOption(QMessageBox::Option::DontUseNativeDialog);
     box->setObjectName("replyDocumentWarning");
     box->setAttribute(Qt::WA_DeleteOnClose);
@@ -97,15 +114,18 @@ void HandleReplyDocument(QWidget* parent, const QString& absolutePath, const QSt
         QToolTip::showText(QCursor::pos(), QStringLiteral("已复制完整路径"), parent);
         return;
     }
-    if (action != "preview" && action != "folder") return;
-    queue.Post([nativePath, preview = action == "preview"] { return inspectDocument(nativePath, preview); },
-        [panel = QPointer<QWidget>(parent), current = std::move(current), nativePath](const DocumentResult& result) {
+    if (action != "preview" && action != "folder" && action != "open") return;
+    queue.Post([nativePath, action] { return inspectDocument(nativePath, action); },
+        [panel = QPointer<QWidget>(parent), current = std::move(current), nativePath, action](const DocumentResult& result) {
             if (!panel || !current()) return;
             if (!result.error.isEmpty()) {
                 showError(panel, result.error, nativePath);
             } else if (result.folder) {
                 if (!QDesktopServices::openUrl(QUrl::fromLocalFile(result.folder->resolved)))
                     showError(panel, QStringLiteral("无法打开所在文件夹，请检查目录权限。"), nativePath);
+            } else if (action == "open") {
+                if (!QDesktopServices::openUrl(QUrl::fromLocalFile(nativePath)))
+                    showError(panel, QStringLiteral("系统无法打开此文件。可以打开所在文件夹，手动选择打开方式。"), nativePath);
             } else {
                 ShowDeliveryReport(panel, QStringLiteral("文档预览"), result.file);
             }

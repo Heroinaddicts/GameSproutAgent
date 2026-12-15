@@ -1,4 +1,5 @@
 #include "ProjectSetupDialog.h"
+#include "AdditionalDirectoriesField.h"
 #include "DirectoryPicker.h"
 #include "ModelProfileChoice.h"
 #include "OutputDirectoryField.h"
@@ -18,7 +19,7 @@
 #include <QVBoxLayout>
 
 namespace {
-constexpr int setupHeight = 548;
+constexpr int setupHeight = 648;
 QLabel* label(const QString& title, QWidget* buddy = nullptr) {
     auto* text = new QLabel(title);
     text->setObjectName("setupLabel");
@@ -110,6 +111,8 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     name_->setMaxLength(80);
     form->addWidget(label(QStringLiteral("项目名称"), name_));
     form->addWidget(name_);
+    additional_ = new AdditionalDirectoriesField(root_);
+    form->addLayout(additional_);
     output_ = new OutputDirectoryField("projectOutputDirectory", "browseProjectOutputDirectory");
     form->addLayout(output_);
     form->addSpacing(4);
@@ -154,6 +157,7 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     error_ = new QLabel;
     error_->setObjectName("setupError");
     error_->setTextFormat(Qt::PlainText);
+    error_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     error_->setWordWrap(true);
     error_->hide();
     actions->addWidget(error_);
@@ -168,13 +172,14 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     actions->addLayout(buttons);
     layout->addWidget(footer);
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
-    connect(create, &QPushButton::clicked, this, [this]{ Save(); });
+    connect(create, &QPushButton::clicked, this, [this, create, cancel]{ Save(create, cancel); });
     connect(add, &QPushButton::clicked, this, [this]{ AddChild(); });
     connect(browse, &QPushButton::clicked, this, [this] {
         const auto path = QFileDialog::getExistingDirectory(this, QStringLiteral("选择项目根目录"), root_->text());
         if (!path.isEmpty()) root_->setText(QDir::toNativeSeparators(path));
     });
     connect(name_, &QLineEdit::textChanged, error_, &QWidget::hide);
+    additional_->ClearErrorOnChange(error_);
     connect(output_->edit, &QLineEdit::textChanged, error_, &QWidget::hide);
     connect(root_, &QLineEdit::textChanged, this, [this](const QString& text) {
         output_->SetRoot(text);
@@ -187,7 +192,7 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
         }
         if (name_->text().isEmpty() || name_->text() == suggestedName_) name_->setText(suggestion);
         suggestedName_ = suggestion;
-        mainScope_->setText(info.isAbsolute() && info.isDir() ? QStringLiteral("项目根目录 · 创建时自动生成") : QStringLiteral("创建时自动生成"));
+        mainScope_->setText(info.isAbsolute() && info.isDir() ? QStringLiteral("默认在项目根目录工作 · 创建时自动生成") : QStringLiteral("创建时自动生成"));
         mainScope_->setToolTip(canonical);
         error_->hide();
         if (canonical != scopeRoot_) {
@@ -232,15 +237,10 @@ void ProjectSetupDialog::ChooseDirectories(ChildSetupCard* card) {
     picker->open();
 }
 
-void ProjectSetupDialog::Save() {
+void ProjectSetupDialog::Save(QPushButton* create, QPushButton* cancel) {
     ProjectSetup setup{root_->text().trimmed(), name_->text().trimmed(),
-        {}, mainModel_->currentData().toString(), output_->edit->text().trimmed()};
+        {}, mainModel_->currentData().toString(), output_->edit->text().trimmed(), additional_->Directories()};
     for (const auto* card : cards_)
         setup.children.append({card->name->text(), card->task->text(), card->directories, card->model->currentData().toString()});
-    QString error;
-    if (projects_.CreateProject(setup, error)) accept();
-    else {
-        error_->setText(error);
-        error_->show();
-    }
+    output_->Submit(this, projects_, {}, std::move(setup), error_, create, cancel);
 }

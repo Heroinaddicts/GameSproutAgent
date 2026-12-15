@@ -1,6 +1,7 @@
 #include "ContextBudgetModule.h"
 #include "IModelSettings.h"
 #include "IProjectModule.h"
+#include "../Shared/ContextWindowPolicy.h"
 #include "AgentStateFile.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -25,8 +26,17 @@ QString estimateLabel(const QString& source) {
 // model route alone are not sufficient to identify a task within a session.
 QJsonValue bindingTask(const QJsonObject& row) {
     const auto context = row.value("pinnedContext").toObject();
-    const auto work = context.value("session_work").toObject().value("id").toString();
-    if (!work.isEmpty()) return work;
+    const auto ticket = context.value("billing_ticket").toInteger();
+    if (ticket > 0) return QStringLiteral("ticket:") + QString::number(ticket);
+    const auto work = context.value("session_work").toObject();
+    if (context.contains("session_work")) {
+        // The workflow's id is the persistent slot for a thread. Only the
+        // number identifies a particular task (including its continuations).
+        const auto id = work.value("id").toString();
+        const auto number = work.value("number").toInteger();
+        if (id.isEmpty() || number <= 0) return QJsonValue(QJsonValue::Undefined);
+        return QStringLiteral("work:") + id + ':' + QString::number(number);
+    }
     const auto task = context.value("task_id").toString();
     if (!task.isEmpty()) return task;
     return QJsonValue(QJsonValue::Undefined);
@@ -207,9 +217,7 @@ ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const AgentModelProfil
     Route route;
     const auto match = localEndpoint.match(profile.baseUrl);
     if (match.hasMatch()) route.provider = match.captured(1) == "8082" ? Provider::Basalt : Provider::Strata;
-    const QUrl url(profile.baseUrl);
-    route.deepseek = url.scheme() == "https" && url.host() == "api.deepseek.com" && url.port(443) == 443 &&
-                     (url.path().isEmpty() || url.path() == "/" || url.path() == "/v1" || url.path() == "/v1/");
+    route.deepseek = ContextWindowPolicy::deepSeekEndpoint(profile.baseUrl);
     route.window = profile.EffectiveContextWindow();
     route.priced = profile.HasDeepSeekPricing();
     route.config = {{"base_url",profile.baseUrl},{"model",profile.model},{"api_key",profile.apiKey},
@@ -385,7 +393,11 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         QString parentToken;
         const auto owner = pinnedContext.value("session_id").toString();
         const bool delegated = role == AgentContextRole::Reader || role == AgentContextRole::Tester;
-        if (delegated) row.remove("parentAgent");
+        // A delegated thread can only charge the task that launched it. These
+        // claims are relay-only and never go into the child's prompt.
+        row.remove("parentAgent");
+        row.remove("billingTask");
+        row.remove("billingTicket");
         if (delegated && !owner.isEmpty() && owner != id) {
             row["parentAgent"] = owner;
             const auto parent = agents_.value(owner).toObject();
@@ -396,6 +408,9 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
                 routeError = QStringLiteral("子任务与父会话的项目或模型绑定不一致，请重新启动该任务。");
             } else {
                 parentToken = token;
+                const auto ticket = parent.value("pinnedContext").toObject().value("billing_ticket").toInteger();
+                if (ticket > 0) row["billingTicket"] = ticket;
+                else row.insert("billingTask", bindingTask(parent));
             }
         }
         if (routeError.isEmpty()) {
@@ -409,7 +424,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
     if (routeError.isEmpty() && !row.contains("modelProfileId") && modelProfileId.isEmpty()) routeError = startupError_;
     row.insert("role", roleName(role));
     if (routeError.isEmpty()) ApplyDefaultTarget(row,role);
-    if (threadChanged) row.remove("pinnedContext");
+    if (!closeReview && pinnedContext.isEmpty()) row.remove("pinnedContext");
     row.insert("thread", thread);
     if (!projectId.isEmpty()) row.insert("project", projectId);
     if (!pinnedContext.isEmpty()) {
@@ -540,13 +555,11 @@ ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentCont
     const QString storedRole = row.value("role").toString(roleName(role));
     const bool sessionLead = storedRole == "project_lead" || storedRole == "component_lead";
     s.targetTokens = sessionLead ? 0 : row.value("target").toInt(DefaultTarget(role,route));
-    s.effectiveTokens = s.targetTokens ? std::min(route.capacity, s.targetTokens) : route.capacity;
-    if (route.window > 0) s.effectiveTokens = std::min(s.effectiveTokens, route.window);
-    const int capability = route.config["max_output_tokens"].toInt();
-    const int budget = route.config["output_budget_tokens"].toInt();
-    const int automatic = route.deepseek && s.effectiveTokens >= 65536 ? 16384 : 4096;
-    s.reserveTokens = std::min(s.effectiveTokens / 4, capability > 0 ? capability : automatic);
-    if (budget > 0) s.reserveTokens = std::min(s.reserveTokens, budget);
+    const int capacity = route.window > 0 ? std::min(route.capacity, route.window) : route.capacity;
+    const auto limits = ContextWindowPolicy::limits(capacity, s.targetTokens, route.deepseek,
+        route.config["max_output_tokens"].toInt(), route.config["output_budget_tokens"].toInt());
+    s.effectiveTokens = limits.window;
+    s.reserveTokens = limits.reserve;
     s.usesFallbackCapacity = route.provider == Provider::Remote && route.window == 0 && route.capacity > 0;
     if (s.requests && usage["modelRoute"].toString() == row["modelRoute"].toString()
         && usage["effectiveWindow"].toInt() == s.effectiveTokens && usage["outputReserve"].toInt() > 0)
@@ -630,7 +643,9 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
             const qint64 value = source.value(key).toInteger(-1);
             if (value >= 0) totals.insert(key, value);
         }
-        if (!totals.contains("requests") || totals.value("cached").toInteger(-1) > totals.value("input").toInteger(-1)
+        const auto previous = row.value("taskUsage").toObject();
+        if (!totals.contains("requests") || totals.value("requests").toInteger() < previous.value("requests").toInteger()
+            || totals.value("cached").toInteger(-1) > totals.value("input").toInteger(-1)
             || row.value("taskUsage") == totals) return;
         row.insert("taskUsage", totals);
         agents_.insert(id, row);

@@ -55,8 +55,15 @@ void SessionModule::EnsureMainSessions() {
     }
 }
 
-QStringList SessionModule::WorkingDirectories(const QString& projectId, const QStringList& relativeDirectories, QString& error) const {
-    return SessionDirectories::resolve(ProjectPath(projectId), relativeDirectories, error);
+QStringList SessionModule::WorkingDirectories(const AgentSession& session, qint64 dispatchNumber, QString& error) const {
+    // Project settings can change while a native thread stays open.
+    for (const auto& project : projects_->Projects()) {
+        if (project.id != session.projectId) continue;
+        if (dispatchNumber) return SessionDirectories::resolve(project.path, session.relativeDirectories, error);
+        return SessionDirectories::workspace(project, session, error);
+    }
+    error = QStringLiteral("未找到该会话的项目");
+    return {};
 }
 
 bool SessionModule::SetAssignment(AgentSession& session, const QString& name, const QString& responsibility,
@@ -73,7 +80,7 @@ bool SessionModule::SetAssignment(AgentSession& session, const QString& name, co
     }
     QStringList input;
     for (const auto& relative : relativeDirectories) input.append(relative.trimmed());
-    const auto directories = WorkingDirectories(session.projectId, input, error);
+    const auto directories = SessionDirectories::resolve(ProjectPath(session.projectId), input, error);
     if (directories.isEmpty()) return false;
     const QDir root(ProjectPath(session.projectId));
     QStringList normalized;
