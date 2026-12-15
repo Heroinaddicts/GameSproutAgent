@@ -279,8 +279,8 @@ def exercise(agent, driver, host, root, servers):
     shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module", ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
     (plugins / "Logic/View").mkdir()
     shutil.copy2(driver, plugins / "Logic/View")
-    save(profile / "projects.json", {"version": 1, "activeProject": "p", "projects": [
-        {"id": "p", "name": "Session route fixture", "path": project.as_posix(), "collaborationMode": "serial"}]})
+    save(profile / "projects.json", {"version": 1, "activeProject": "p", "executionMode": "serial", "projects": [
+        {"id": "p", "name": "Session route fixture", "path": project.as_posix()}]})
     env = dict(os.environ)
     for key in ("AGENTAPP_QWEN_BASE_URL", "AGENTAPP_QWEN_MODEL", "AGENTAPP_RELAY_API_KEY", "AGENT_PROTOCOL_PROVIDER",
                 "AGENTAPP_RELAY_AUTH_MODE", "AGENTAPP_RELAY_CONTEXT_WINDOW"):

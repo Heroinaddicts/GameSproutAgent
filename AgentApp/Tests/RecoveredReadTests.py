@@ -77,9 +77,9 @@ class RecoveredReadFixture:
                        "events": [{"action": "create"}, {"action": "accept"}]}
         facts = dict(agent_facts(self.actor, self.project), agent_role="component_lead", session_id=self.actor,
                      relative_directories=["src"], isolated_executor=True, isolated_work_order=True)
-        save(root / "budget/policy.json", {"agents": {self.actor: {"thread": self.thread, "project": self.project,
+        save(root / "budget/policy.json", {"version": 2, "executionPolicy": {"version": 1, "mode": "serial"},
+             "agents": {self.actor: {"thread": self.thread, "project": self.project,
              "target": 65536, "pinnedContext": facts}}, "projectSessions": {self.project: [{"id": self.actor}]}})
-        save(root / "projects.json", {"projects": [{"id": self.project}]})
         save(private / "identity.json", {"projectId": self.project, "actorId": self.actor,
                                         "number": 1, "workspaceId": "inventory-workspace"})
         self.dispatch("morning")

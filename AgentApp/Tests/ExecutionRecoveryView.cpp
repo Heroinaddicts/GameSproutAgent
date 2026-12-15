@@ -1,9 +1,11 @@
 #include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
+#include "IContextBudgetModule.h"
 #include "AgentStateFile.h"
 #include <QApplication>
 #include <QDir>
 #include <QEventLoop>
+#include <QFile>
 #include <QJsonArray>
 #include <QTimer>
 #include <cstdio>
@@ -15,11 +17,83 @@ void require(bool condition, const char* why) { if (!condition) throw std::runti
 class ExecutionRecoveryView final : public AgentApp::IAgentView {
     IProjectExecutionModule* gate_ = nullptr;
     IProjectModule* projects_ = nullptr;
+    IContextBudgetModule* budget_ = nullptr;
     bool done_ = false;
     bool Initialize(AgentApp::AgentViewApi* api) override {
-        return AgentGetModule(api,gate_,ProjectExecutionModule) && AgentGetModule(api,projects_,ProjectModule);
+        return AgentGetModule(api,gate_,ProjectExecutionModule) && AgentGetModule(api,projects_,ProjectModule)
+            && AgentGetModule(api,budget_,ContextBudgetModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
+    void CheckPolicy(const QString& mode, bool snapshot = false) {
+        const QDir profile(projects_->DataDirectory());
+        const auto path = profile.filePath("budget/sessions.json");
+        QJsonObject registry;
+        QString error;
+        require(AgentApp::StateFile::Load(path,registry,error,2) && registry["version"] == 2 &&
+                registry["executionPolicy"].toObject() == QJsonObject{{"version",1},{"mode",mode}},
+                "Budget registry did not publish the current execution mode");
+        if (!snapshot) return;
+        QJsonObject projectState;
+        require(AgentApp::StateFile::Load(profile.filePath("projects.json"),projectState,error) &&
+                projectState["executionMode"] == mode, "Host did not persist the selected mode");
+        const auto agents = registry["agents"].toObject();
+        require(agents["a"].toObject()["thread"] == "parent" && agents["a"].toObject()["reviewerModel"] == "local"
+                && agents.contains("guardian/a") && agents["b"].toObject()["thread"] == "sibling"
+                && agents["isolated"].toObject()["thread"] == "cross", "Mode change lost a live binding");
+        require(QFile::copy(path,profile.filePath(mode+".json")), "Cannot preserve published relay policy");
+    }
+    bool Bind(const QString& id, const QString& project, const QString& thread, QString& error,
+              const QString& reviewer = {}) {
+        const auto cwd = QDir::cleanPath(QDir(projects_->DataDirectory()).absoluteFilePath("../"+project));
+        const QJsonObject context{{"session_id",id},{"project_id",project},{"host_os","fixture"},
+            {"shell","fixture"},{"cwd",cwd},{"workspace_roots",QJsonArray{cwd}}};
+        return budget_->Bind(id,AgentContextRole::ComponentLead,thread,error,reviewer,project,context);
+    }
+    QString StartRelay() {
+        // Start the loopback listener only. No model requests are sent.
+        QString endpoint, failure;
+        QEventLoop loop;
+        budget_->EnsureEndpoint([&](const QString& url,const QString& error) {
+            endpoint = url;
+            failure = error;
+            loop.quit();
+        });
+        QTimer::singleShot(8000,&loop,&QEventLoop::quit);
+        if (endpoint.isEmpty() && failure.isEmpty()) loop.exec();
+        require(endpoint.startsWith("http://127.0.0.1:") && failure.isEmpty(), "Cannot start isolated policy relay");
+        return endpoint;
+    }
+    void CheckFailedPublication() {
+        const bool hasPython = !qEnvironmentVariableIsEmpty("AGENTAPP_PYTHON");
+        const auto previous = hasPython ? StartRelay() : QString{};
+        QEventLoop loop;
+        QString disconnected, error;
+        budget_->SetDisconnectHandler([&](const QString& reason) { disconnected = reason; loop.quit(); });
+        const auto path = QDir(projects_->DataDirectory()).filePath("budget/sessions.json");
+        const auto backup = path + ".saved";
+        require(QFile::rename(path,backup) && QDir().mkdir(path),"Cannot obstruct the test policy");
+        require(projects_->SetExecutionMode(ProjectCollaborationMode::Serial,error),"Cannot persist serial project mode");
+        if (hasPython && disconnected.isEmpty()) {
+            QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+            loop.exec();
+        }
+        budget_->SetDisconnectHandler({});
+        require(!hasPython || disconnected.contains(QStringLiteral("执行策略")), "Previous parallel relay survived a failed policy update");
+        error.clear();
+        require(!Bind("b","p","sibling",error) && !error.isEmpty(), "Unchanged binding bypassed failed publication");
+        bool rejected = false;
+        budget_->EnsureEndpoint([&](const QString& endpoint,const QString& reason) {
+            rejected = endpoint.isEmpty() && reason.contains(QStringLiteral("执行策略"));
+        });
+        require(rejected, "Endpoint handed out with stale execution policy");
+        require(QDir().rmdir(path) && QFile::rename(backup,path),"Cannot restore the test policy");
+        error.clear();
+        require(Bind("b","p","sibling",error),"Unchanged binding did not retry publishing serial policy");
+        CheckPolicy("serial");
+        if (hasPython) require(StartRelay() != previous,"Reused stale relay after retry");
+        require(projects_->SetExecutionMode(ProjectCollaborationMode::Parallel,error),"Cannot resume parallel mode");
+        CheckPolicy("parallel");
+    }
     void CheckBulkAdmission() {
         // Exercise the asynchronous gate, invalidating the plan between
         // snapshot and commit. In serial mode only the next FIFO actor may run.
@@ -90,8 +164,19 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         QString error;
         const bool before = qEnvironmentVariable("AGENT_EXECUTION_RECOVERY") == "before";
         auto pump = [] { QCoreApplication::processEvents(); };
+        CheckPolicy("serial");
         if (before) {
+            const auto member = [](const QString& id) {
+                return QJsonObject{{"id",id},{"name",id},{"role","component"},{"relative_directories",QJsonArray{"."}}};
+            };
+            require(budget_->SetProjectSessions({{"p",QJsonArray{member("a"),member("b")}},
+                                                  {"q",QJsonArray{member("isolated")}}},error),
+                    "Cannot publish session directory");
+            require(Bind("a","p","parent",error,"local") && Bind("b","p","sibling",error) &&
+                    Bind("isolated","q","cross",error),"Cannot publish agent bindings");
             require(projects_->SetExecutionMode(ProjectCollaborationMode::Parallel,error),"Cannot set parallel");
+            CheckPolicy("parallel",true);
+            CheckFailedPublication();
             require(gate_->Acquire("p","parent","parent","thread-p",[&]{
                 require(gate_->Submitting("parent","thread-p"),"Cannot write first submission");
                 gate_->Started("p","parent","parent","thread-p","turn-p");
@@ -102,6 +187,7 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
             },{}),"Cannot enqueue second");
             pump();
             require(projects_->SetExecutionMode(ProjectCollaborationMode::Serial,error),"Cannot set serial");
+            CheckPolicy("serial",true);
             bool admitted = false;
             require(gate_->Acquire("p","waiting","waiting","thread-w",[&]{ admitted = true; },{}),"Cannot enqueue third");
             pump();

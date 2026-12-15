@@ -1,5 +1,6 @@
 set(plugin_test_dir "${CMAKE_CURRENT_BINARY_DIR}/plugins/$<CONFIG>")
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
 
 function(add_fixture target source plugin_dir output_name)
     add_library(${target} MODULE ${source})
@@ -19,7 +20,7 @@ source_group("" FILES TraceModule.cpp ITraceModule.h TraceView.cpp TracePanel.ui
 target_link_libraries(AgentTestView PRIVATE Qt6::Widgets)
 set_target_properties(AgentTestView PROPERTIES AUTOUIC ON FOLDER View)
 
-foreach(scenario IN ITEMS Lifecycle Rollback ApiMismatch)
+foreach(scenario IN ITEMS Lifecycle Rollback ApiMismatch AbiMismatch)
     add_test(NAME Agent.Plugins.${scenario}
         COMMAND "${CMAKE_COMMAND}"
             "-Dagent=$<TARGET_FILE:AgentApp>"
@@ -174,6 +175,7 @@ function(add_collaboration_fixture target source test_name script)
         target_compile_options(${target} PRIVATE /utf-8)
     endif()
     add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+        "-Dpython=${Python3_EXECUTABLE}"
         "-Ddriver=$<TARGET_FILE:${target}>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/${target}/$<CONFIG>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/${script}")
     set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
@@ -182,6 +184,7 @@ endfunction()
 add_collaboration_fixture(AgentChangeSetView ChangeSetView.cpp Agent.Changes.Snapshots CheckChangeSets.cmake)
 add_collaboration_fixture(AgentExecutionRecoveryView ExecutionRecoveryView.cpp Agent.Execution.ProjectRecovery CheckExecutionRecovery.cmake)
 add_collaboration_fixture(AgentCollaborationStateView CollaborationStateView.cpp Agent.Collaboration.State CheckCollaborationState.cmake)
+add_collaboration_fixture(AgentIntegrationAcceptanceView IntegrationAcceptanceView.cpp Agent.Collaboration.IntegrationAcceptance CheckIntegrationAcceptance.cmake)
 add_collaboration_fixture(AgentCollaborationViewTest CollaborationViewTest.cpp Agent.Desktop.Collaboration CheckCollaborationUI.cmake)
 set_tests_properties(Agent.Desktop.Collaboration PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}")
 add_fixture(AgentDispatchAdapter DispatchAdapter.cpp dispatch-adapter CodexAdapterModule)
@@ -261,7 +264,6 @@ if(MSVC)
     target_compile_options(AgentTraceRoundsView PRIVATE /utf-8)
 endif()
 set_property(TARGET AgentTraceRoundsView PROPERTY FOLDER "View/Tests")
-find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     set(relay_test_python "${Python3_EXECUTABLE}")
 elseif(WIN32)
@@ -278,6 +280,10 @@ if(relay_test_python)
         "${CMAKE_COMMAND}")
     set_tests_properties(Agent.Desktop.ModelSettingsConnection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
     add_executable(AgentExecutionProtocolHost ExecutionProtocolHost.cpp)
+    add_test(NAME Agent.Collaboration.CorruptRecovery COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckCorruptCollaboration.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
+    set_tests_properties(Agent.Collaboration.CorruptRecovery PROPERTIES TIMEOUT 120 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_fixture(AgentUiReplayView UiReplayView.cpp ui-replay ZUiReplayView)
     target_link_libraries(AgentUiReplayView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentUiReplayView PROPERTY FOLDER "View/Tests")

@@ -1,11 +1,12 @@
 #include "CollaborationModule.h"
+#include "../Shared/IntegrationAcceptance.h"
 #include "../Shared/WorkflowRules.h"
 #include "../Shared/TaskIntent.h"
 #include "AgentStateFile.h"
 #include "IAgentTaskModule.h"
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
-#include "ISessionModule.h"
+#include "ISessionRoster.h"
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
@@ -74,7 +75,13 @@ QJsonObject encode(const CollaborationRequest& request) {
     return data;
 }
 
-bool decode(const QJsonObject& object, CollaborationRequest& request) {
+bool reject(QString& error, const QString& message) {
+    error = message;
+    return false;
+}
+}
+
+bool CollaborationModule::DecodeRecord(const QJsonObject& object, CollaborationRequest& request) {
     request.workflow = object.contains("workflow") ? object.value("workflow").toObject()
                                                    : WorkflowRules::initial("standard");
     if (WorkflowRules::initial(request.workflow.value("mode").toString()).isEmpty() ||
@@ -130,80 +137,14 @@ bool decode(const QJsonObject& object, CollaborationRequest& request) {
     return request.revision > 0;
 }
 
-bool reject(QString& error, const QString& message) {
-    error = message;
-    return false;
-}
-}
-
 bool CollaborationModule::Initialize(AgentApp::AgentModuleApi* api) {
-    return AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
+    roster_ = api->GetAgentModule<ISessionRoster>("SessionModule");
+    return roster_ && AgentGetModule(api,projects_,ProjectModule) &&
         AgentGetModule(api,tasks_,AgentTaskModule) && AgentGetModule(api,changes_,ChangeSetModule);
 }
 
-bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
-    const QDir dir(QDir(projects_->DataDirectory()).filePath("collaborations"));
-    if (!dir.mkpath(".")) return false;
-    directory_ = dir.absolutePath();
-    for (const auto& file : dir.entryList({"*.json"},QDir::Files)) {
-        QJsonObject object;
-        QString error;
-        CollaborationRequest request;
-        if (!AgentApp::StateFile::Load(dir.filePath(file),object,error) || !decode(object,request) ||
-            file != QString::number(request.number) + ".json") {
-            qCritical().noquote() << "Invalid collaboration record" << file << error;
-            return false;
-        }
-        for (const auto& event : request.history) {
-            auto& actor = operations_[event.actorId];
-            if (actor.contains(event.operationId)) {
-                qCritical().noquote() << "Duplicate collaboration operation in" << file;
-                return false;
-            }
-            actor.insert(event.operationId,request.number);
-        }
-        if (object.contains("repairTurns")) {
-            if (!object["repairTurns"].isArray()) return false;
-            repairTurns_.insert(request.number,object["repairTurns"].toArray());
-        }
-        records_.insert(request.number,std::move(request));
-    }
-    for (auto it = repairTurns_.cbegin(); it != repairTurns_.cend(); ++it) {
-        auto& source = records_.find(it.key()).value();
-        for (const auto& entry : it.value()) {
-            const auto row = entry.toObject();
-            const int revision = row["revision"].toInt();
-            if (source.origin.turnId.isEmpty() || row["thread"].toString().isEmpty() || row["turn"].toString().isEmpty() ||
-                row["userRequest"].toString().trimmed().isEmpty() || !row["owners"].isObject() ||
-                revision < 1 || revision > source.revision || source.history.at(revision-1).action != "reopen") return false;
-            auto& event = source.history[revision-1];
-            event.sourceThread = row["thread"].toString();
-            event.sourceTurn = row["turn"].toString();
-            const auto owners = row["owners"].toObject();
-            for (auto peer = owners.begin(); peer != owners.end(); ++peer) {
-                const auto ticket = records_.constFind(peer.value().toInteger());
-                if (ticket == records_.cend() || ticket->origin != source.origin || ticket->parentNumber ||
-                    ticket->requesterId != source.requesterId || ticket->projectId != source.projectId ||
-                    ticket->responderId != peer.key()) return false;
-            }
-        }
-    }
-    for (const auto& request : std::as_const(records_)) {
-        if (!request.parentNumber) continue;
-        const auto parent = records_.constFind(request.parentNumber);
-        if (parent == records_.cend() || parent->projectId != request.projectId || parent->responderId != request.requesterId
-            || parent->revision < request.parentRevision) {
-            qCritical() << "Invalid parent for collaboration" << request.number;
-            return false;
-        }
-    }
-    return true;
-}
-
 bool CollaborationModule::InProject(const QString& projectId, const QString& sessionId) const {
-    for (const auto& session : sessions_->Sessions(projectId))
-        if (session.id == sessionId && session.projectId == projectId) return true;
-    return false;
+    return roster_->FindSession(projectId,sessionId).has_value();
 }
 
 QList<CollaborationRequest> CollaborationModule::Requests(const QString& projectId, const QString& sessionId) const {
@@ -218,14 +159,14 @@ QList<CollaborationRequest> CollaborationModule::Requests(const QString& project
 bool CollaborationModule::CoordinatorOwnsTurn(const QString& projectId, const QString& requesterId,
                                              const CollaborationOrigin& origin) const {
     if (origin.threadId.isEmpty() || origin.turnId.isEmpty() || origin.userRequest.trimmed().isEmpty()) return false;
-    const auto members = sessions_->Sessions(projectId);
-    return std::any_of(members.cbegin(), members.cend(), [&](const AgentSession& session) {
-        return session.id == requesterId && session.parentSessionId.isEmpty() && session.threadId == origin.threadId;
-    });
+    const auto session = roster_->FindSession(projectId,requesterId);
+    return session && session->parentSessionId.isEmpty() && session->threadId == origin.threadId;
 }
 
 bool CollaborationModule::Save(const CollaborationRequest& request, QString& error, const QJsonObject& repairTurn) {
     const auto path = QDir(directory_).filePath(QString::number(request.number) + ".json");
+    if (!records_.contains(request.number) && QFileInfo::exists(path))
+        return reject(error,QStringLiteral("工单 #%1 已有本地文件，请重启核对工单记录。").arg(request.number));
     auto data = encode(request);
     auto turns = repairTurns_.value(request.number);
     if (!repairTurn.isEmpty()) turns.append(repairTurn);
@@ -233,6 +174,7 @@ bool CollaborationModule::Save(const CollaborationRequest& request, QString& err
     if (!AgentApp::StateFile::Save(path,data,error)) return false;
     if (!repairTurn.isEmpty()) repairTurns_.insert(request.number,turns);
     records_.insert(request.number,request);
+    lastNumber_ = std::max(lastNumber_,request.number);
     const auto& event = request.history.last();
     operations_[event.actorId].insert(event.operationId,request.number);
     return true;
@@ -243,9 +185,10 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                                 const QString& operationId, CollaborationRequest& result, QString& error,
                                 qint64 parentNumber, int parentRevision, const CollaborationOrigin& origin) {
     error.clear();
-    const auto workflowMode = TaskIntent::assignment(origin.userRequest,title,acceptance);
-    const auto workflow = WorkflowRules::initial(workflowMode);
+    const auto [workflowMode,verificationOnly] = TaskIntent::assignment(origin.userRequest,title,acceptance);
+    auto workflow = WorkflowRules::initial(workflowMode);
     if (workflow.isEmpty()) return reject(error,QStringLiteral("无法识别本次任务的执行规则。"));
+    if (verificationOnly) workflow["verificationOnly"] = true;
     if (requesterId == responderId || !InProject(projectId,requesterId) || !InProject(projectId,responderId))
         return reject(error,QStringLiteral("请在同一项目中选择两个不同的会话。"));
     if (operationId.trimmed().isEmpty() || title.trimmed().isEmpty() || acceptance.trimmed().isEmpty())
@@ -258,6 +201,8 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
         return reject(error,QStringLiteral("用户需求来源不属于当前项目主会话的线程。"));
     const qint64 prior = operations_.value(requesterId).value(operationId);
     if (prior) {
+        if (IsQuarantined(prior))
+            return reject(error,QStringLiteral("此操作涉及已隔离的工单 #%1，请先恢复工单记录。").arg(prior));
         const auto& request = records_.constFind(prior).value();
         if (request.history.first().operationId != operationId || request.requesterId != requesterId ||
             request.projectId != projectId || request.responderId != responderId || request.title != title.trimmed() ||
@@ -269,6 +214,8 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
         return true;
     }
     if (fromCoordinator) {
+        if (isolatedAssignments_.contains({projectId,requesterId,origin.threadId,origin.turnId,responderId}))
+            return reject(error,QStringLiteral("本回合给该会话的工单已隔离，请先恢复工单记录。"));
         qint64 original = 0;
         for (auto it = repairTurns_.cbegin(); it != repairTurns_.cend(); ++it) {
             auto& source = records_.find(it.key()).value();
@@ -324,11 +271,11 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
         if (std::none_of(tasks.cbegin(),tasks.cend(),[&](const AgentTaskRecord& task){ return task.id == taskId; }))
             return reject(error,QStringLiteral("关联任务不属于发起会话。"));
     }
-    if (!records_.isEmpty() && records_.lastKey() == std::numeric_limits<qint64>::max())
+    if (lastNumber_ == std::numeric_limits<qint64>::max())
         return reject(error,QStringLiteral("协作编号已用尽。"));
     CollaborationRequest request;
     request.workflow = workflow;
-    request.number = records_.isEmpty() ? 1 : records_.lastKey() + 1;
+    request.number = lastNumber_ + 1;
     request.projectId = projectId;
     request.requesterId = requesterId;
     request.responderId = responderId;
@@ -392,6 +339,49 @@ void CollaborationModule::DeliverAsync(const QString& project, const QString& ac
     });
 }
 
+void CollaborationModule::SignAsync(const QString& project, const QString& actor, qint64 number, int revision,
+                                    const QString& note, const QString& operation,
+                                    std::function<bool()> stillCurrent, DeliveryReply reply) {
+    if (!stillCurrent()) { reply(false,{},QStringLiteral("回合已结束，未签收。")); return; }
+    Verification verify;
+    CollaborationRequest result;
+    QString error;
+    const bool ok = ApplyAction(project,actor,number,revision,"sign",note,{},operation,result,error,
+                                false,0,{},nullptr,{},&verify);
+    if (!ok || !verify) { reply(ok,result,error); return; }
+
+    // Compare the relevant deliveries and proofs again after I/O. Reading a
+    // notification or advancing a different project does not invalidate them.
+    auto snapshot = [this,project,number] {
+        QString root;
+        for (const auto& item : projects_->Projects())
+            if (item.id == project) root = item.path;
+        QMap<qint64, QPair<int, QJsonObject>> proofs;
+        const auto tickets = IntegrationAcceptance::group(records_,records_.value(number));
+        for (const auto& ticket : tickets)
+            proofs.insert(ticket.number,{ticket.revision,ticket.workflow});
+        return std::make_pair(root,proofs);
+    };
+    archives_.Post([verify=std::move(verify)] {
+        QString reason;
+        const bool passed = verify(reason);
+        return std::make_pair(passed,reason);
+    }, [this,project,actor,number,revision,note,operation,snapshot,before=snapshot(),
+        stillCurrent=std::move(stillCurrent),reply=std::move(reply)](const auto& checked) {
+        if (!stillCurrent()) { reply(false,{},QStringLiteral("验收时回合已停止，未签收。")); return; }
+        if (!checked.first) { reply(false,{},checked.second); return; }
+        if (before != snapshot()) {
+            reply(false,{},QStringLiteral("验收期间项目或相关交付已变化，请核对最新版本后重新签收。"));
+            return;
+        }
+        CollaborationRequest saved;
+        QString reason;
+        const bool committed = ApplyAction(project,actor,number,revision,"sign",note,{},operation,
+                                            saved,reason,false,0,{},nullptr,{},nullptr,true);
+        reply(committed,saved,reason);
+    });
+}
+
 bool CollaborationModule::Reopen(const QString& projectId, const QString& requesterId, qint64 number, int signedRevision,
                                  int deliveryVersion, const QString& evidence, const QString& operationId,
                                  CollaborationRequest& result, QString& error) {
@@ -410,7 +400,7 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
                                       const QString& action, const QString& note, const QStringList& paths,
                                       const QString& operationId, CollaborationRequest& result, QString& error,
                                       bool fromWorkOrder, int signedVersion, const CollaborationOrigin& feedback,
-                                      Capture* prepare, const QString& captured) {
+                                      Capture* prepare, const QString& captured, Verification* pending, bool verified) {
     error.clear();
     auto found = records_.constFind(number);
     if (found == records_.cend() || found->projectId != projectId || !InProject(projectId,actorId) ||
@@ -440,6 +430,12 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
     if (status.isEmpty()) return reject(error,QStringLiteral("当前会话或请求状态不允许这项操作。"));
     if (action == "sign" && found->workflow.value("mode") != "standard" && note.trimmed().isEmpty())
         return reject(error,QStringLiteral("请说明核对了哪些验收条件和证据，再签收本次交付。"));
+    if (action == "sign" && !verified) {
+        Verification verify;
+        if (!PrepareIntegration(*found,verify,error)) return false;
+        if (verify && pending) { *pending=std::move(verify); return true; }
+        if (verify && !verify(error)) return false;
+    }
     if (action == "deliver") {
         const auto missing = WorkflowRules::canDeliver(found->workflow,paths);
         if (!missing.isEmpty()) return reject(error,missing);
@@ -537,9 +533,15 @@ void CollaborationModule::Notify(const QString& projectId, qint64 number) {
 
 void CollaborationModule::Release(AgentApp::AgentModuleApi*) {
     archives_.Close();
+    roster_ = nullptr;
     sessionWork_.clear();
     repairTurns_.clear();
     listeners_.clear();
     records_.clear();
     operations_.clear();
+    isolatedAssignments_.clear();
+    quarantined_.clear();
+    recoveryWarnings_.clear();
+    lastNumber_ = 0;
+    unreadableTickets_ = false;
 }

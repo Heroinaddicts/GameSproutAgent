@@ -16,6 +16,7 @@
 #include "ReplyDocumentActions.h"
 #include "ReplyDocuments.h"
 #include "../../Modules/Shared/ProjectOutputPath.h"
+#include "../../Modules/Shared/SessionActivity.h"
 #include "ReaAnalysisDialog.h"
 #include "IReaPreview.h"
 #include "IChangeSetModule.h"
@@ -703,26 +704,33 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
                                                  QStringLiteral("工单 #%1 上次未交付。%2"))
                      .arg(recoverable_.number).arg(failureSummary(status));
     } else if (status.isEmpty()) {
-        int delegated = 0;
-        const auto tasks = tasks_->Records(displayedSession_);
-        for (const auto& task : tasks)
-            if (task.parentTurnId == state.lastTurnId) ++delegated;
         if (state.busy) {
-            status = state.canInterrupt ? QStringLiteral("正在等待助手回复…") : QStringLiteral("正在处理会话…");
-            if (delegated) status = AgentPresentation::mainState(state, tasks, runs_->Records(displayedSession_));
-            const auto action = activeToolActions_.value(state.lastTurnId);
-            if (!action.isEmpty()) status = QStringLiteral("正在%1").arg(action);
-            if (!commandActivity_.isEmpty()) status = commandActivity_;
             const auto wait = AgentPresentation::executionWait(state.executionPhase);
+            const auto action = activeToolActions_.value(state.lastTurnId);
             if (!wait.isEmpty()) status = state.waitingGoal.isEmpty() ? wait : wait + " · " + state.waitingGoal;
+            else if (!commandActivity_.isEmpty()) status = commandActivity_;
+            else if (!action.isEmpty()) status = QStringLiteral("正在%1").arg(action);
         } else if (state.queueCancelled) {
             status = QStringLiteral("已取消排队，本次请求尚未送达模型");
-        } else if (!state.lastTurnId.isEmpty()) {
-            if (state.interrupted) status = QStringLiteral("本轮已停止");
-            else if (delegated) status = QStringLiteral("本轮已结束 · %1 个子任务，详情见会话树").arg(delegated);
-            else if (!commandSummary_.isEmpty()) status = QStringLiteral("本轮已结束");
-            else status.clear();
-            if (!commandSummary_.isEmpty()) status += QStringLiteral(" · ") + commandSummary_;
+        }
+        if (status.isEmpty() && (state.busy || !state.lastTurnId.isEmpty())) {
+            const auto snapshot = SessionActivity::capture(*tasks_, *runs_, {displayedSession_, thread, state.lastTurnId, {}});
+            if (state.busy) {
+                if (snapshot.tasks.isEmpty()) {
+                    status = state.canInterrupt ? QStringLiteral("正在等待助手回复…") : QStringLiteral("正在处理会话…");
+                } else {
+                    int activeChildren = 0;
+                    for (const auto& task : snapshot.tasks)
+                        if (AgentPresentation::active(snapshot.runFor(task.id).status)) ++activeChildren;
+                    status = AgentPresentation::mainState(state, activeChildren);
+                }
+            } else {
+                if (state.interrupted) status = QStringLiteral("本轮已停止");
+                else if (!snapshot.tasks.isEmpty())
+                    status = QStringLiteral("本轮已结束 · %1 个子任务，详情见会话树").arg(snapshot.tasks.size());
+                else if (!commandSummary_.isEmpty()) status = QStringLiteral("本轮已结束");
+                if (!commandSummary_.isEmpty()) status += QStringLiteral(" · ") + commandSummary_;
+            }
         }
     }
     ui_.sessionStatus->setText(status);

@@ -190,7 +190,6 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
     }
     activeId_ = state.value("activeProject").toString();
     if (!state.value("projects").isArray()) return false;
-    bool allParallel = !state.value("projects").toArray().isEmpty();
     QSet<QString> ids, childIds;
     for (const auto value : state.value("projects").toArray()) {
         const auto row = value.toObject();
@@ -212,7 +211,6 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
             qCritical().noquote() << error;
             return false;
         }
-        allParallel &= row.value("collaborationMode") == "parallel";
         const auto initial = row.value("initialChildren");
         if (!initial.isUndefined() && !initial.isArray()) return false;
         for (const auto& value : initial.toArray()) {
@@ -232,8 +230,7 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
         ids.insert(project.id);
         projects_.append(project);
     }
-    const auto mode = state.value("executionMode");
-    mode_ = (mode == "parallel" || (mode.isUndefined() && allParallel))
+    mode_ = state.value("executionMode") == "parallel"
         ? ProjectCollaborationMode::Parallel : ProjectCollaborationMode::Serial;
     return activeId_.isEmpty() || ids.contains(activeId_);
 }

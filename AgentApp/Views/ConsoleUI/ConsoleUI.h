@@ -34,6 +34,7 @@ private:
     IAgentTaskModule* tasks_ = nullptr;
     QString sessionId_;
     QTimer* refreshTimer_ = nullptr;
+    bool refreshPending_ = false;
     QString outputId_, outputText_;
     QList<ProjectCommandRecord> records_;
     quint64 projectSubscription_ = 0;

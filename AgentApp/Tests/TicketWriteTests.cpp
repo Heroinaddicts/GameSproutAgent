@@ -434,6 +434,37 @@ void exportCommand() {
     qInfo("Verified isolated shell and child, host guards, raw stdout, 8 MiB boundary and failed exports");
 }
 
+void wrongWorkspaceBinding() {
+    TicketWriteFixture f;
+    const auto path = f.ticket+"/identity.json";
+    const auto original = load(path);
+    const auto reject = [&](const QString& id) {
+        const auto row = f.run(f.patch(id,"old","unauthorized"));
+        const auto body = output(row);
+        check(row["status"]=="failed" && body["code"]=="INVALID_WORKSPACE" &&
+              row["workspaceId"].toString().isEmpty() && !body.contains("draft_id"),
+              "Wrong binding produced a trusted workspace receipt or draft");
+        check(version(f.target)==hash("old") && !QFileInfo::exists(f.ledger),
+              "Rejected workspace edit changed the project or the edit ledger");
+    };
+    const QJsonObject wrong{{"projectId","other"},{"actorId","other"},{"number",2},{"projectRoot",f.root+"/Owner"},
+                            {"workspaceId",original["workspaceId"].toString()+"extra"},{"writableDirectories",QJsonArray{".."}}};
+    for (auto it=wrong.begin(); it!=wrong.end(); ++it) {
+        auto changed = original;
+        changed.insert(it.key(),it.value());
+        save(path,changed);
+        reject("wrong-"+it.key());
+    }
+    save(path,original);
+    const auto alias = QFile(f.temp.filePath("other-identity.json")).filesystemFileName();
+    std::filesystem::create_hard_link(QFile(path).filesystemFileName(),alias);
+    reject("linked-identity");
+    check(std::filesystem::remove(alias),"Cannot restore single-link identity");
+    const auto row = f.run(f.patch("restored","old","authorized"));
+    check(row["status"]=="completed" && row["workspaceId"]==original["workspaceId"] &&
+          version(f.target)==hash("authorized"),"Valid binding did not recover after rejection");
+}
+
 void failedWriteAndRecovery() {
     TicketWriteFixture f;
     check(f.run(f.patch("first","old","changed"))["status"]=="completed","initial write failed");
@@ -652,6 +683,7 @@ int main(int argc,char** argv) {
             check(row["status"] == "cancelled" && !QFileInfo::exists(c.outputDirectory + "/plan.html"),
                   "A cancelled output RPC published a document");
         }
+        wrongWorkspaceBinding();
         failedWriteAndRecovery();
         uncertainPublication();
         additionalWorkspace();

@@ -15,7 +15,23 @@ class QDockWidget;
 
 namespace AgentApp {
 
-inline constexpr unsigned int PluginApiVersion = 25;
+inline constexpr unsigned int PluginApiVersion = 26;
+#define AGENT_ABI_TEXT_IMPL(value) #value
+#define AGENT_ABI_TEXT(value) AGENT_ABI_TEXT_IMPL(value)
+inline constexpr char PluginAbi[] = AGENT_PLUGIN_ABI
+#if defined(_MSC_FULL_VER)
+    "/msvc-" AGENT_ABI_TEXT(_MSC_FULL_VER)
+#endif
+#if defined(__VERSION__)
+    "/" __VERSION__
+#endif
+#if defined(_ITERATOR_DEBUG_LEVEL)
+    "/iter-" AGENT_ABI_TEXT(_ITERATOR_DEBUG_LEVEL)
+#endif
+    ;
+#undef AGENT_ABI_TEXT
+#undef AGENT_ABI_TEXT_IMPL
+
 class IAgentModule;
 class IAgentView;
 class PluginHost;
@@ -169,9 +185,11 @@ V* AgentRegistryApi::GetAgentView(const std::string& name) const {
 #define AgentViewEntryName "GetAgentView"
 #define AgentModuleEntryName "GetAgentModule"
 #define AgentPluginVersionEntryName "GetAgentPluginApiVersion"
+#define AgentPluginAbiEntryName "GetAgentPluginAbi"
 // 每个插件在一个 .cpp 中导出对应入口。实例由插件持有，Launcher 不 delete。
 #define AGENT_APP_PLUGIN_INSTANCE(Type, Interface, Entry) \
     AgentExport unsigned int GetAgentPluginApiVersion() noexcept { return AgentApp::PluginApiVersion; } \
+    AgentExport const char* GetAgentPluginAbi() noexcept { return AgentApp::PluginAbi; } \
     AgentExport AgentApp::Interface* Entry() noexcept { \
         try { static Type instance; return &instance; } catch (...) { return nullptr; } \
     }

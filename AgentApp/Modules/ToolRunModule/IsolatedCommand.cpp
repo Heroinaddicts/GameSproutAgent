@@ -5,6 +5,7 @@
 #include "../Shared/TicketBuildEvidence.h"
 #include "../Shared/TicketSource.h"
 #include "TicketBuildTool.h"
+#include "TicketFileTools.h"
 #include "ToolArguments.h"
 #include "WslDiagnostics.h"
 #include <functional>
@@ -445,9 +446,13 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         return {false,QStringLiteral("隔离命令需要已绑定的本地工作区。")};
     ProjectEditTools::Pins pins;
     if (!ProjectEditTools::pinWorkspace(call.cwd, pins, project)) return {false,QStringLiteral("工作区已变化。")};
+    TicketFileTools::Binding binding;
+    if (!project && (call.ticketNumber <= 0 || call.ticketRevision <= 0
+        || !binding.load(call,ticket,&writable)))
+        return {false,QStringLiteral("无法确认本次命令所属的工单、职责或工作区。")};
+    const bool live = binding.identity.contains("projectRoot");
     CommandScratch staging(call.cwd);
     if (!staging.isValid()) return {false,QStringLiteral("无法创建受信工具临时目录。")};
-    const bool live = !call.ticketDirectory.isEmpty() && QFileInfo(call.cwd).absolutePath()!=call.ticketDirectory;
     QString sourcePath = call.cwd;
     if (project || live) {
         sourcePath = staging.filePath("workspace");
@@ -535,7 +540,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
             return {false,QStringLiteral("隔离构建未产生可验证的退出回执。\n") + text};
         if (ok) {
             QString error;
-            if (!TicketBuildEvidence::record(call,receipt,manifest,error))
+            if (!TicketBuildEvidence::record(call,receipt,manifest,error,binding.identity))
                 return {false,QStringLiteral("无法保存本次构建的输入证据：") + error};
         }
         receipt["output"] = text;

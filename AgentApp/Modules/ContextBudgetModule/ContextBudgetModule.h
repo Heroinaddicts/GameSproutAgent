@@ -21,7 +21,9 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
     bool SetProjectSessions(const QJsonObject& projects, QString& error) override;
     void Receive(const QJsonObject&);
-    bool Save(QString& error) const;
+    QJsonObject ExecutionPolicy() const;
+    bool EnsureExecutionPolicy(QString& error);
+    bool Save(QString& error);
     void Notify(const QString&);
     void CompleteStartup(const QString& error);
     void ConfigureRelay();
@@ -47,6 +49,9 @@ class ContextBudgetModule final : public IContextBudgetModule {
     Route defaultRoute_;
     QHash<QString,Route> routes_;
     IProjectModule* projects_ = nullptr;
+    quint64 projectSubscription_ = 0;
+    QJsonObject publishedExecutionPolicy_;
+    QString policyStopError_;
     QJsonObject agents_;
     QJsonObject projectSessions_;
     QHash<quint64,std::function<void(const QString&)>> listeners_;

@@ -38,6 +38,7 @@ private:
     void QueueRefresh();
     void Refresh();
     QTimer* refreshTimer_ = nullptr;
+    bool refreshPending_ = false;
 
     Ui::AgentInspectorUIPanel ui_;
     IProjectModule* projects_ = nullptr;

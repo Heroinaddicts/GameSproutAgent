@@ -23,10 +23,10 @@
 |---|---|---|
 | AgentApp主程 | `AGENTS.md`、`Documents/`、`openspec/`，统筹工程装配和跨域改动 | 共享文件先指定唯一写入人，主程负责审查调用方和集成结果 |
 | Qt 工作台 | `AgentApp/Views/` 的业务视图和展示接口，`AgentApp/Launcher/` 下的 `AgentMainWindow.cpp`、`AgentMainWindow.h`、`AgentMainWindow.ui`、`Workbench/`、`Workbench.qrc` | 业务数据通过模块公开接口获取。缺字段或事件时提依赖 |
-| 项目、会话与工单 | `ProjectModule/`、`SessionModule/`、`CollaborationModule/` | `IProjectModule.h`、`IProjectSetup.h`、`ISessionModule.h`、`ICollaborationModule.h`、`SessionDirectories.h` |
-| Agent 执行与调度 | `AgentTaskModule/`、`AgentRunModule/`、`ProjectExecutionModule/` | `IAgentTaskModule.h`、`IAgentRunModule.h`、`IAgentHistory.h`、`IProjectExecutionModule.h` |
+| 项目、会话与工单 | `ProjectModule/`、`SessionModule/`、`CollaborationModule/` | `IProjectModule.h`、`IProjectSetup.h`、`ISessionModule.h`、`ISessionRoster.h`、`ICollaborationModule.h`、`SessionDirectories.h` |
+| Agent 执行与调度 | `AgentTaskModule/`、`AgentRunModule/`、`ProjectExecutionModule/` | `IAgentTaskModule.h`、`IAgentRunModule.h`、`IAgentHistory.h`、`IProjectExecutionModule.h`、`SessionActivity.h` |
 | Codex 协议适配 | `CodexAdapterModule/` | `ICodexAdapterModule.h`。优先核对 `codex_source/` 现有协议和原生能力 |
-| 工具、权限与工作区 | `ToolRunModule/`、`ApprovalModule/`、`ChangeSetModule/` | `IToolRunModule.h`、`IApprovalModule.h`、`AgentApprovalMode.h`、`IChangeSetModule.h`、`IDispatchWorkspace.h`、`IIsolatedCommand.h`、`ProjectFileAccess.h`、`TicketPaths.h`、`TicketSource.h` |
+| 工具、权限与工作区 | `ToolRunModule/`、`ApprovalModule/`、`ChangeSetModule/` | `IToolRunModule.h`、`IApprovalModule.h`、`AgentApprovalMode.h`、`IChangeSetModule.h`、`IDispatchWorkspace.h`、`IIsolatedCommand.h`、`ProjectFileAccess.h`、`WorkspaceBinding.h`、`TicketPaths.h`、`TicketSource.h` |
 | 上下文与模型服务 | `ContextBudgetModule/`，以及 `deps/` 中的模型清单、服务配置、部署脚本和部署日志 | `IContextBudgetModule.h`。模型服务下载、启停和负载实测按具体任务安排 |
 | 独立验证与回归 | `AgentApp/Tests/` 下的测试、夹具和测试注册文件 | 发现产品缺陷交给实现负责人修复。测试数据使用独立目录 |
 

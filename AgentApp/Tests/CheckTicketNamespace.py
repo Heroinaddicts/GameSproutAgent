@@ -59,6 +59,21 @@ def run(args, root):
         spec.loader.exec_module(backend)
         with tempfile.TemporaryDirectory(prefix="agentapp-ns-check-") as base:
             backend.PRIVATE = Path(base)
+            # Exercise both generators even on hosts with just one toolchain.
+            # A missing builder must not be resolved from the caller's PATH.
+            tools = Path(base) / "tools"
+            tools.mkdir()
+            backend.SAFE_PATH = str(tools)
+            try:
+                backend.cmake_builder()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("missing isolated builder accepted")
+            for tool, generator in (("ninja", "Ninja"), ("make", "Unix Makefiles")):
+                program = tools / tool
+                program.touch(mode=0o755)
+                assert backend.cmake_builder() == (generator, str(program))
             with ExitStack() as active:
                 live = backend.allocate_stage(active)
                 unknown = live.parent / "unrelated"
@@ -211,13 +226,26 @@ test -d ../ExportedFBX_model_test
     repeated = build(first, "repeat-test", mode="test")
     assert repeated["evidence_kind"] == "executed" and repeated["original_call_id"] == "repeat-test"
     assert repeated["candidate_version"] == receipt["candidate_version"] and not repeated["reused"]
-    if check(command(first, "import shutil; print(bool(shutil.which('cmake') and shutil.which('ctest')))")).strip() == "True":
+    available = json.loads(check(command(first, """
+        import json, shutil
+        print(json.dumps([p for p in ("cmake","ctest","make","gmake","smake","ninja","ninja-build","samu")
+                          if shutil.which(p)]))
+    """)))
+    if "cmake" in available and "ctest" in available and len(available) > 2:
         project = first / "Owner/CMakeLists.txt"
         setup = "cmake_minimum_required(VERSION 3.20)\nproject(fixture NONE)\nenable_testing()\n"
+        generator = "Unix Makefiles" if {"make","gmake","smake"}.intersection(available) else "Ninja"
+        setup += f'if(NOT CMAKE_GENERATOR STREQUAL "{generator}")\nmessage(FATAL_ERROR "wrong builder")\nendif()\n'
         project.write_text(setup)
         assert not build(first, "no-ctest", system="cmake", mode="test", expected=8)["ok"]
         project.write_text(setup + 'add_test(NAME probe COMMAND "${CMAKE_COMMAND}" -E true)\n')
-        assert build(first, "ctest", system="cmake", mode="test")["ok"]
+        compiled = build(first, "cmake-build", system="cmake")
+        assert compiled["ok"] and not compiled["reused"]
+        again = build(first, "cmake-cached", system="cmake")
+        assert again["reused"] and again["original_call_id"] == "cmake-build"
+        tested = build(first, "ctest", system="cmake", mode="test")
+        assert tested["ok"] and not tested["reused"] and tested["evidence_kind"] == "executed"
+        assert tested["candidate_version"] == compiled["candidate_version"]
     else:
         assert build(first, "missing-ctest", system="cmake", mode="test", expected=125) is None
     print("PASS: disposable project and ticket writes, private child temp, read-only peers, inaccessible source,"

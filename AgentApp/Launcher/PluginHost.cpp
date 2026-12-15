@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -135,6 +136,9 @@ void PluginHost::Load(Plugin& plugin) {
             throw std::runtime_error("API version " + std::to_string(version) +
                                      ", expected " + std::to_string(PluginApiVersion));
         }
+        const auto* abi = library.Resolve<const char*(*)() noexcept>(AgentPluginAbiEntryName)();
+        if (!abi || std::string_view(abi) != PluginAbi)
+            throw std::runtime_error("ABI mismatch: rebuild the host and all plugins with matching interfaces and configuration");
         if (plugin.kind == Kind::Module) {
             plugin.module = library.Resolve<IAgentModule*(*)() noexcept>(AgentModuleEntryName)();
         } else {

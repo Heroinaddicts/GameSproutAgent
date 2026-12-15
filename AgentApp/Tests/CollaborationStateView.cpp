@@ -280,6 +280,17 @@ class CollaborationStateView final : public AgentApp::IAgentView {
               && independentRoot == realRoot && dirs == QStringList{"Checks"} && read(independentRoot) == "baseline"
               && !QFileInfo::exists(workspace_->TicketDirectory("p",independent) + "/workspace"),
               "New tickets must use the configured project directory and assigned scope");
+        const auto manifest = workspace_->TicketDirectory("p",independent) + "/identity.json";
+        QJsonObject identity;
+        check(AgentApp::StateFile::Load(manifest,identity,error_) && identity["actorId"] == "test-sandbox",error_);
+        auto reassigned = identity;
+        reassigned["actorId"] = "impl-sandbox";
+        check(AgentApp::StateFile::Save(manifest,reassigned,error_),error_);
+        check(!workspace_->PrepareWorkspace("p","test-sandbox",independent,forbidden,dirs,error_) && !error_.isEmpty(),
+              "A live ticket silently adopted another responder's workspace");
+        check(AgentApp::StateFile::Save(manifest,identity,error_) &&
+              workspace_->PrepareWorkspace("p","test-sandbox",independent,independentRoot,dirs,error_) &&
+              independentRoot == realRoot && dirs == QStringList{"Checks"},"Restored workspace lost its original scope");
         QFile draft(QDir(independentRoot).filePath("Checks/direct.txt"));
         check(draft.open(QIODevice::NewOnly | QIODevice::WriteOnly) && draft.write("direct draft") == 12,draft.errorString());
         draft.close();

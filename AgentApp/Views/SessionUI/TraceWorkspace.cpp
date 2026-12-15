@@ -335,8 +335,14 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
     // replaces at most PageSize entries, never the whole turn.
     const bool append=!shown_.isEmpty() && shown_.size()<rows.size() &&
         std::equal(shown_.cbegin(),shown_.cend(),rows.cbegin());
-    if (!append) timeline_->clear();
-    QTextCursor cursor(timeline_->document());
+    // Keep the previous viewport width while replacing a page. Laying out the
+    // empty document first can hide the scrollbar and wrap the page twice.
+    auto* document = timeline_->document();
+    if (!append) {
+        document->setLayoutEnabled(false);
+        timeline_->clear();
+    }
+    QTextCursor cursor(document);
     cursor.movePosition(QTextCursor::End);
     cursor.beginEditBlock();
     QTextCharFormat title, time, tag, text;
@@ -386,6 +392,7 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
         cursor.movePosition(QTextCursor::End);
     }
     cursor.endEditBlock();
+    if (!append) document->setLayoutEnabled(true);
     shown_=std::move(rows);
     scroll->setValue(bottom ? scroll->maximum() : pos);
 }

@@ -32,6 +32,27 @@ target_include_directories(AgentAppLauncherApi INTERFACE
     "${agentapp_root}/Views/Interface")
 target_link_libraries(AgentAppLauncherApi INTERFACE Foundation::FoundationApi)
 
+# Both the full build and a stand-alone component must derive the same identity.
+# Track edits as well as added/removed files, independent of checkout path and EOL.
+find_package(Qt6 REQUIRED COMPONENTS Core)
+file(GLOB_RECURSE agent_public_headers CONFIGURE_DEPENDS RELATIVE "${agentapp_root}"
+    "${agentapp_root}/Modules/Interface/*.h" "${agentapp_root}/Modules/Interface/*.hpp"
+    "${agentapp_root}/Views/Interface/*.h" "${agentapp_root}/Views/Interface/*.hpp")
+list(APPEND agent_public_headers Launcher/AgentLauncherApi.h)
+list(SORT agent_public_headers)
+# An existing VS build tree can cache the old compiler patch level after
+# an in-place upgrade. AgentLauncherApi.h uses the actual compiling frontend.
+set(agent_abi_manifest "${CMAKE_CXX_COMPILER_ID}/${CMAKE_SIZEOF_VOID_P}/Qt${Qt6Core_VERSION}\n")
+foreach(header IN LISTS agent_public_headers)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${agentapp_root}/${header}")
+    file(READ "${agentapp_root}/${header}" source)
+    string(REPLACE "\r\n" "\n" source "${source}")
+    string(SHA256 digest "${source}")
+    string(APPEND agent_abi_manifest "${header}=${digest}\n")
+endforeach()
+string(SHA256 agent_abi "${agent_abi_manifest}")
+target_compile_definitions(AgentAppLauncherApi INTERFACE "AGENT_PLUGIN_ABI=\"${agent_abi}-$<CONFIG>\"")
+
 set(AGENTAPP_BIN_DIR "" CACHE PATH "Exact host executable directory for this configuration")
 if(AGENTAPP_BIN_DIR)
     # Contain a generator expression so multi-config generators do not add a suffix.

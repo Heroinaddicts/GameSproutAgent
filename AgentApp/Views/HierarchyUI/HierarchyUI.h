@@ -31,8 +31,9 @@ private:
     bool Initialize(AgentApp::AgentViewApi* api) override;
     bool Launch(AgentApp::AgentViewApi* api) override;
     void Release(AgentApp::AgentViewApi* api) noexcept override;
-    void Navigate(QTreeWidgetItem* item,int column);
-    AgentTraceRef ShownTurn(const QString& sessionId) const;
+    void Navigate(QTreeWidgetItem* item, int column, const AgentTraceRef& shown = {});
+    AgentTraceRef CurrentTurn(const QString& sessionId, const AgentConversation& chat) const;
+    AgentTraceRef ShownTurn(const AgentTraceRef& current) const;
     IAgentHistory* history_ = nullptr;
     IAgentTracePage *centralTrace_=nullptr, *detailTrace_=nullptr;
     AgentTraceRef pinnedTurn_, openTrace_;
@@ -40,11 +41,10 @@ private:
     void RefreshTree();
     void RefreshProject(const AgentProject&, const QString& activeSession);
     void ConfirmRemoval(const AgentProject& project);
-    void RefreshActivity(const QString& id);
+    void RefreshActivity(const QString& id, bool sessionUpdate = false);
     void RefreshCollaborations();
-    void RefreshAgents(QTreeWidgetItem* session, const QString& id);
-    void RefreshToolActivity(QTreeWidgetItem* item, const QString& id, const AgentConversation& chat);
-    void ActivityChanged(const QString& id);
+    void RefreshAgents(QTreeWidgetItem* session, const AgentTraceRef& ref, const AgentConversation& chat);
+    void RefreshToolActivity(QTreeWidgetItem* item, const AgentTraceRef& current, const AgentConversation& chat);
     void QueueActivity(const QString& id);
     QSet<QString> pendingActivity_;
     void EditAssignment(const QString& sessionId);

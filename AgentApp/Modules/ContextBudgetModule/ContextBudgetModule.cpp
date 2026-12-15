@@ -86,21 +86,20 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     if (!state.isEmpty() && (state["version"].toInt() != 2 || !state["agents"].isObject())) return false;
     agents_ = state.value("agents").toObject();
     projectSessions_ = state.value("projectSessions").toObject();
-    bool dirty = false;
     for (auto it = agents_.begin(); it != agents_.end(); ++it) {
         auto row = it.value().toObject();
         if (row.contains("reviewerModel")) {
             row.remove("reviewerModel");
             row.remove("reviewBinding");
             it.value() = row;
-            dirty = true;
         }
     }
     settings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
     ConfigureRelay();
-    const auto previous = agents_;
     InvalidatePersistedRoutes();
-    if ((dirty || agents_ != previous) && !Save(error)) return false;
+    // All modules have finished Initialize by Launch. Publish the mode loaded
+    // by ProjectModule even when no agent binding changed across a restart.
+    if (!Save(error)) { qCritical().noquote() << error; return false; }
     const QDir scripts(QStringLiteral(":/gamesprout/budget"));
     const auto bundles = scripts.entryList({QStringLiteral("*.py")}, QDir::Files);
     if (!bundles.contains(QStringLiteral("budget_guard.py"))) return false;
@@ -113,6 +112,7 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     }
     process_.setWorkingDirectory(directory_);
     QObject::connect(&process_, &QProcess::started, &process_, [this] {
+        if (!policyStopError_.isEmpty()) { process_.kill(); return; }
         QString error;
         if (process_.write(relayStartup_) != relayStartup_.size() || !PublishRoutes(error)) {
             diagnostics_ = QStringLiteral("无法写入模型中继的启动参数。");
@@ -137,14 +137,25 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
         if (defaultRoute_.provider == Provider::Basalt) defaultRoute_.capacity = 0;
         for (auto& route : routes_)
             if (route.provider == Provider::Basalt) route.capacity = 0;
-        const auto error = QStringLiteral("上下文预算服务已退出，请重新打开会话。") + diagnostics_.trimmed();
+        const auto error = policyStopError_.isEmpty()
+            ? QStringLiteral("上下文预算服务已退出，请重新打开会话。") + diagnostics_.trimmed()
+            : std::exchange(policyStopError_, {});
         CompleteStartup(error);
         if (wasReady && disconnected_) disconnected_(error);
     });
     QObject::connect(&process_, &QProcess::errorOccurred, &process_, [this](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) CompleteStartup(QStringLiteral("无法启动 Python 预算服务：") + process_.errorString());
+        if (e == QProcess::FailedToStart) {
+            const auto error = policyStopError_.isEmpty()
+                ? QStringLiteral("无法启动 Python 预算服务：") + process_.errorString()
+                : std::exchange(policyStopError_, {});
+            CompleteStartup(error);
+        }
     });
-    return true;
+    projectSubscription_ = projects_->Subscribe([this] {
+        QString error;
+        if (!EnsureExecutionPolicy(error)) qCritical().noquote() << error;
+    });
+    return projectSubscription_ != 0;
 }
 
 void ContextBudgetModule::ConfigureRelay() {
@@ -313,6 +324,8 @@ void ContextBudgetModule::PruneRoutes() {
 }
 
 void ContextBudgetModule::EnsureEndpoint(Ready ready) {
+    QString error;
+    if (!EnsureExecutionPolicy(error)) { ready({}, error); return; }
     if (!endpoint_.isEmpty()) { ready(endpoint_, {}); return; }
     waiting_.append(std::move(ready));
     if (process_.state() != QProcess::NotRunning) return;
@@ -338,12 +351,39 @@ void ContextBudgetModule::CompleteStartup(const QString& error) {
     for (const auto& cb : callbacks) cb(endpoint_, error);
 }
 
-bool ContextBudgetModule::Save(QString& error) const {
-    return AgentApp::StateFile::Save(policy_, {{"agents",agents_},{"projectSessions",projectSessions_}}, error, 2);
+QJsonObject ContextBudgetModule::ExecutionPolicy() const {
+    const bool parallel = projects_->ExecutionMode() == ProjectCollaborationMode::Parallel;
+    return {{"version",1},{"mode",parallel ? "parallel" : "serial"}};
+}
+
+bool ContextBudgetModule::EnsureExecutionPolicy(QString& error) {
+    if (policy_.isEmpty()) { error = QStringLiteral("上下文预算服务尚未初始化。"); return false; }
+    if (!policyStopError_.isEmpty()) { error = policyStopError_; return false; }
+    return publishedExecutionPolicy_ == ExecutionPolicy() || Save(error);
+}
+
+bool ContextBudgetModule::Save(QString& error) {
+    const auto execution = ExecutionPolicy();
+    if (AgentApp::StateFile::Save(policy_, {{"agents",agents_},{"projectSessions",projectSessions_},
+                                           {"executionPolicy",execution}}, error, 2)) {
+        publishedExecutionPolicy_ = execution;
+        return true;
+    }
+    if (publishedExecutionPolicy_ != execution) {
+        // A failed atomic replace leaves the previous (possibly parallel) mode
+        // readable. Revoke the running listener, including tool continuations.
+        publishedExecutionPolicy_ = {};
+        error = QStringLiteral("无法发布模型执行策略，已暂停模型请求。") + error;
+        if (process_.state() != QProcess::NotRunning) {
+            policyStopError_ = error;
+            process_.kill();
+        }
+    }
+    return false;
 }
 
 bool ContextBudgetModule::SetProjectSessions(const QJsonObject& projects, QString& error) {
-    if (projects == projectSessions_) return true;
+    if (projects == projectSessions_) return EnsureExecutionPolicy(error);
     auto previous = std::exchange(projectSessions_, projects);
     if (Save(error)) return true;
     projectSessions_ = std::move(previous);
@@ -374,6 +414,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
                                const QString& reviewerModel, const QString& projectId, const QJsonObject& pinnedContext,
                                const QString& modelProfileId) {
     if (id.isEmpty() || thread.isEmpty()) { error = QStringLiteral("缺少 Agent 或线程标识"); return false; }
+    if (!EnsureExecutionPolicy(error)) return false;
     for (auto it = agents_.constBegin(); it != agents_.constEnd(); ++it) {
         if (it.key() != id && it.value().toObject().value("thread") == thread) {
             error = QStringLiteral("该线程已绑定其他 Agent");
@@ -609,6 +650,7 @@ void ContextBudgetModule::Notify(const QString& id) {
 void ContextBudgetModule::Receive(const QJsonObject& event) {
     const auto kind = event.value("kind").toString();
     if (kind == "ready") {
+        if (!policyStopError_.isEmpty()) return;
         defaultRoute_.capacity = startupError_.isEmpty() ? std::max(0,event.value("capacity").toInt(InitialCapacity(defaultRoute_))) : 0;
         endpoint_ = event.value("endpoint").toString();
         CompleteStartup({});
@@ -748,6 +790,7 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
 }
 
 void ContextBudgetModule::Release(AgentApp::AgentModuleApi*) {
+    if (projects_ && projectSubscription_) projects_->Unsubscribe(std::exchange(projectSubscription_, 0));
     waiting_.clear();
     disconnected_ = {};
     listeners_.clear();
@@ -757,6 +800,9 @@ void ContextBudgetModule::Release(AgentApp::AgentModuleApi*) {
         if (!process_.waitForFinished(2500)) { process_.kill(); process_.waitForFinished(1000); }
     }
     endpoint_.clear();
+    policy_.clear();
+    publishedExecutionPolicy_ = {};
+    policyStopError_.clear();
     routes_.clear();
     relayStartup_.clear();
 }

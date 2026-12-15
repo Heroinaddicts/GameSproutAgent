@@ -887,8 +887,7 @@ def main():
         threading.Thread(target=backend.serve_forever, daemon=True).start()
         policy_path = Path(tmp) / "budget" / "policy.json"
         policy_path.parent.mkdir()
-        policy_path.write_bytes(encode({"version":2,"agents":{}}))
-        (Path(tmp) / "projects.json").write_bytes(encode({"projects":[]}))
+        policy_path.write_bytes(encode({"version":2,"agents":{},"executionPolicy":{"version":1,"mode":"serial"}}))
         proc = subprocess.Popen([sys.executable, "-u", str(relay), str(policy_path)], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, env={**os.environ, "AGENTAPP_QWEN_BASE_URL": f"http://127.0.0.1:{backend.server_port}/v1"})
         try:

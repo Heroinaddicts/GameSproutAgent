@@ -64,7 +64,7 @@ class LocalAdmission:
         self.deadline = self.hold_until = 0
         self.max_requests, self.max_seconds, self.tool_grace = max_requests, max_seconds, tool_grace
 
-    def enter(self, thread, disconnected, reviewer=False, family=None, project=None, serial=False):
+    def enter(self, thread, disconnected, reviewer=False, family=None, project=None, allow_parallel=None):
         ticket = (thread, reviewer, object())
         with self.condition:
             self.waiters.append(ticket)
@@ -112,6 +112,13 @@ class LocalAdmission:
             self.condition.notify_all()
 
 
+def parallel_execution(registry):
+    """Only an explicit supported host policy can open a second project slot."""
+    policy = registry.get("executionPolicy")
+    return (isinstance(policy, dict) and type(policy.get("version")) is int
+            and policy == {"version":1, "mode":"parallel"})
+
+
 class RemoteAdmission:
     """Keep a review family exclusive, and share one slot across a serial project."""
     def __init__(self):
@@ -119,17 +126,17 @@ class RemoteAdmission:
         self.waiters = []
         self.active = set()
 
-    def enter(self, thread, disconnected, reviewer=False, family=None, project=None, serial=False):
-        ticket = (thread, family, project, serial, object())
-        def conflicts(other):
-            return family == other[1] or (project and project == other[2] and (serial or other[3]))
+    def enter(self, thread, disconnected, reviewer=False, family=None, project=None, allow_parallel=None):
+        ticket = (thread, family, project, object())
         with self.condition:
             self.waiters.append(ticket)
             self.condition.notify_all()
             try:
                 while not disconnected():
-                    earlier = self.waiters[:self.waiters.index(ticket)]
-                    if not any(map(conflicts, self.active)) and not any(map(conflicts, earlier)):
+                    ahead = [*self.active, *self.waiters[:self.waiters.index(ticket)]]
+                    same_family = any(family == other[1] for other in ahead)
+                    same_project = project and any(project == other[2] for other in ahead)
+                    if not same_family and (not same_project or allow_parallel and allow_parallel()):
                         self.active.add(ticket)
                         return ticket
                     self.condition.wait(.1)
@@ -3267,20 +3274,32 @@ class Handler(BaseHTTPRequestHandler):
             target = row["target"]
             if type(target) is not int or target not in (0,8192,16384,32768,65536,131072,262144,524288,1048576):
                 return self.fail(400, "Agent 目标窗口无效")
-            serial = False
-            if project and (routes or isinstance(endpoint.admission, RemoteAdmission)):
-                # ProjectModule writes this file atomically, including mode changes between turns.
-                projects = json.loads(s.projects.read_text(encoding="utf-8-sig"))["projects"] if s.projects.exists() else []
-                serial = not any(p["id"] == project and p.get("collaborationMode") == "parallel" for p in projects)
-            ticket = endpoint.admission.enter(thread, self.disconnected, guardian, owner, project, serial)
+            current_registry = None
+            serial_stamp = None
+            def allow_parallel():
+                # A waiter can outlive a mode change or spend time in the local
+                # queue. Only cache a denial. A grant and the binding recheck below
+                # must use the same atomic sessions snapshot.
+                nonlocal current_registry, serial_stamp
+                stat = s.policy.stat()
+                stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                if stamp != serial_stamp:
+                    snapshot = json.loads(s.policy.read_text(encoding="utf-8-sig"))
+                    if parallel_execution(snapshot):
+                        current_registry = snapshot
+                        return True
+                    serial_stamp = stamp
+                return False
+            ticket = endpoint.admission.enter(thread, self.disconnected, guardian, owner, project, allow_parallel)
             if ticket is None:
                 return
             if routes and endpoint.counter.local:
                 # Local slots and remote routes must still agree on serial project / review family exclusion.
-                project_ticket = routes.project_gate.enter(thread, self.disconnected, guardian, owner, project, serial)
+                project_ticket = routes.project_gate.enter(thread, self.disconnected, guardian, owner, project, allow_parallel)
                 if project_ticket is None:
                     return
-            current_registry = json.loads(s.policy.read_text(encoding="utf-8-sig"))
+            if current_registry is None:
+                current_registry = json.loads(s.policy.read_text(encoding="utf-8-sig"))
             current_policy = current_registry["agents"]
             current = current_policy.get(parent_id, {})
             context = row.get("pinnedContext")
@@ -4380,7 +4399,6 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.route = "/" + secrets.token_hex(24) + "/v1"
         server.policy = policy
-        server.projects = policy.parent.parent / "projects.json"
         server.ticket_context = work_context
         model = os.environ.get("AGENTAPP_RELAY_MODEL", "") if managed else ""
         limits = task_usage.policy({k: int(os.environ["AGENTAPP_RELAY_" + k.upper()])

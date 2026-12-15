@@ -158,8 +158,8 @@ def seed(root):
     orders = profile / "collaborations"
     orders.mkdir(parents=True)
     main = str(uuid.uuid5(uuid.UUID("e427b384-2a44-49bb-8104-cea7f0559698"), "p"))
-    write(profile / "projects.json", {"version": 1, "activeProject": "p", "projects": [
-        {"id": "p", "name": "Queue recovery fixture", "path": project.as_posix(), "collaborationMode": "serial"}]})
+    write(profile / "projects.json", {"version": 1, "activeProject": "p", "executionMode": "serial", "projects": [
+        {"id": "p", "name": "Queue recovery fixture", "path": project.as_posix()}]})
     write(profile / "sessions.json", {"version": 1, "selected": {"p": main}, "sessions": [
         {"id": actor, "name": actor, "projectId": "p", "parentSessionId": "" if actor == main else main,
          "responsibility": actor, "relativeDirectories": ["."]} for actor in (main, "worker1", "worker2")]})

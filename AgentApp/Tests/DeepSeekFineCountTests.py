@@ -151,13 +151,13 @@ def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=13107
         stack.enter_context(patch.object(module, "connection", side_effect=mapped))
         relay.route = "/v1"
         relay.policy = state.root / "budget.json"
-        relay.projects = state.root / "projects.json"
         facts = {**agent_facts("component", "fixture"), "agent_role": "component_lead", "session_id": "component"}
         if assigned:
             facts.update(isolated_work_order=True, isolated_executor=assigned == "execute")
             relay.ticket_context = lambda *args: ({"ticket":{"number":6,"revision":2,"kind":assigned}}, {})
         relay.policy.write_bytes(encode({"version": 2, "agents": {"component": {"thread": "small", "project": "fixture",
                                         "target": target, "role": "component_lead", "pinnedContext": facts}},
+                                        "executionPolicy": {"version": 1, "mode": "serial"},
                                         "projectSessions": {"fixture": [{"id": "component"}]}}))
         relay.model_routes = module.ModelRoutes(logical, model, window, "Bearer " + state.api_key, None)
         state.routes, state.policy = relay.model_routes, relay.policy

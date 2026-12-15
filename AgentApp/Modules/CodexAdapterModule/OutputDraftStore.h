@@ -58,7 +58,7 @@ struct Slot {
         QSaveFile stream(file);
         return stream.open(QIODevice::WriteOnly) && stream.write(bytes) == bytes.size() && stream.commit();
     }
-    enum class Result { Missing, Ready, Mismatch, Occupied, Invalid };
+    using Result = LoadResult;
     Result load(const QString& destination, Draft& draft) const {
         if (!safe()) return Result::Invalid;
         if (!QFileInfo::exists(file)) return Result::Missing;

@@ -4,6 +4,7 @@
  <widget class="QWidget" name="HierarchyUIPanel">
   <property name="windowTitle"><string>会话树</string></property>
   <layout class="QVBoxLayout" name="hierarchyLayout">
+   <item><widget class="QPushButton" name="recoveryDetails"><property name="visible"><bool>false</bool></property></widget></item>
    <item><widget class="SessionTreeWidget" name="sessionTree">
     <property name="accessibleName"><string>项目会话树</string></property>
     <property name="headerHidden"><bool>true</bool></property>

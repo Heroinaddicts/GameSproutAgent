@@ -1,0 +1,169 @@
+#pragma once
+
+#include "TicketBuildEvidence.h"
+#include "WorkflowRules.h"
+#include <algorithm>
+#include <utility>
+
+namespace IntegrationAcceptance {
+inline bool developer(const CollaborationRequest& ticket) {
+    const auto mode = ticket.workflow.value("mode");
+    return mode == "change" || mode == "debug" || mode == "spec";
+}
+
+// Only the last signature can close a development group. A manually created
+// root has no user turn: it shares work with its own descendants only.
+inline QList<CollaborationRequest> group(const QMap<qint64,CollaborationRequest>& records,
+                                        const CollaborationRequest& request) {
+    auto root = records.constFind(request.number);
+    while (root != records.cend() && root->parentNumber > 0) {
+        if (root->parentNumber >= root->number) return {};
+        root = records.constFind(root->parentNumber);
+    }
+    if (root == records.cend()) return {};
+    QSet<qint64> members;
+    QList<CollaborationRequest> tickets;
+    bool development = false;
+    // The ledger assigns strictly increasing numbers, so parents precede children.
+    for (const auto& entry : records) {
+        if (entry.projectId != root->projectId || entry.status == "withdrawn") continue;
+        const bool sibling = !entry.parentNumber && !root->origin.turnId.isEmpty()
+            && entry.requesterId == root->requesterId && entry.origin == root->origin;
+        if (entry.number != root->number && !sibling && !members.contains(entry.parentNumber)) continue;
+        if (entry.number != request.number && entry.status != "signed") return {};
+        members.insert(entry.number);
+        tickets.append(entry);
+        development |= developer(entry);
+    }
+    if (!development || tickets.size() < 2 || !members.contains(request.number)) return {};
+    return tickets;
+}
+
+// Keep the most recent result per actual target, including verification-only
+// tickets. Retain test obligations on return, but never count the old revision.
+inline void observe(QJsonObject& workflow, int revision, const QString& id, bool ok, const QJsonObject& receipt) {
+    auto checks = workflow.value("integrationChecks").toArray();
+    const bool fresh = WorkflowRules::detail::fresh(receipt,id,ok);
+    for (qsizetype i = checks.size(); i > 0; --i) {
+        auto check = checks.at(i-1).toObject();
+        if (fresh && !WorkflowRules::detail::sameTarget(check,receipt)) continue;
+        if (fresh && ok) {
+            checks.removeAt(i-1);
+        } else {
+            check.remove("callId");
+            check.remove("candidate_version");
+            checks.replace(i-1,check);
+        }
+    }
+    if (fresh && ok) {
+        checks.append(QJsonObject{{"system",receipt["system"]},{"mode",receipt["mode"]},{"cwd",receipt["cwd"]},
+            {"revision",revision},{"callId",id},{"candidate_version",receipt["candidate_version"]}});
+    }
+    workflow["integrationChecks"] = checks;
+}
+
+namespace detail {
+struct Requirement {
+    qint64 number;
+    QJsonObject target;
+    bool independent = false;
+};
+
+inline bool covers(const QJsonObject& actual, const QJsonObject& target) {
+    // An explicitly assigned verification with no prior run has no known cwd.
+    if (!target.contains("cwd")) return target["mode"] == "test" && actual["mode"] == "test";
+    return actual["system"] == target["system"] && actual["cwd"] == target["cwd"]
+        && (actual["mode"] == target["mode"] || (actual["mode"] == "test" && target["mode"] == "default"));
+}
+
+inline void collect(const CollaborationRequest& ticket, const QString& directory, const QString& root,
+                    const QJsonObject& inputs, QList<Requirement>& required,
+                    QMap<QString,QList<QJsonObject>>& witnessed) {
+    const auto& workflow = ticket.workflow;
+    const auto build = workflow.value("build").toObject();
+    if (developer(ticket)) required.append({ticket.number,build});
+    const auto checks = workflow.value("integrationChecks").toArray();
+    const bool independent = workflow.value("verificationOnly").toBool();
+    bool hasTestTarget = false;
+    for (const auto& value : checks) {
+        const auto check = value.toObject();
+        if (check["mode"] == "test") {
+            required.append({ticket.number,check,independent});
+            hasTestTarget = true;
+        }
+    }
+    // The assigning host records this obligation once. A developer's own
+    // test cannot stand in for an independent verification delivery.
+    if (!hasTestTarget && independent)
+        required.append({ticket.number,QJsonObject{{"mode","test"}},true});
+    for (const auto& value : workflow.value("items").toArray()) {
+        const auto item = value.toObject();
+        if (item["check"] == "test") {
+            auto target = item["verification"].toObject();
+            target["mode"] = "test";
+            required.append({ticket.number,target});
+        }
+    }
+
+    // One input manifest per execution revision. Earlier calls on that exact
+    // candidate may prove other targets, never another revision or workspace.
+    if (checks.isEmpty()) return;
+    auto execution = ticket;
+    execution.revision -= ticket.status == "signed" ? 2 : 1;
+    const auto last = checks.last().toObject();
+    const auto candidate = last["candidate_version"].toString(), call = last["callId"].toString();
+    if (last["revision"].toInt() != execution.revision || call.isEmpty() || !TicketBuildEvidence::digest(candidate)) return;
+    if (developer(ticket) && (build["callId"] != call || build["candidate_version"] != candidate)) return;
+    QJsonObject proof;
+    QString reason;
+    bool live = false;
+    if (inputs.isEmpty() || !TicketBuildEvidence::load(directory,root,execution,call,candidate,proof,live,reason) || !live ||
+        !WorkflowRules::detail::sameTarget(last,proof) || proof["files"].toObject() != inputs) return;
+    auto& current = witnessed[candidate];
+    for (const auto& value : checks) {
+        auto check = value.toObject();
+        if (check["revision"].toInt() == execution.revision && !check["callId"].toString().isEmpty() &&
+            check["candidate_version"] == candidate) {
+            check["ticket"] = ticket.number;
+            current.append(check);
+        }
+    }
+}
+} // namespace detail
+
+inline bool verify(const QList<CollaborationRequest>& tickets, const QString& root,
+                   const QMap<qint64,QString>& directories, QString& error) {
+    if (tickets.isEmpty()) return true;
+    QJsonObject inputs;
+    const auto record = [&](const QString& path, const QString& digest) {
+        inputs.insert(path,digest);
+        return true;
+    };
+    if (!TicketBuildEvidence::scanInputs(root,true,record,error)) return false;
+    QList<detail::Requirement> required;
+    QMap<QString,QList<QJsonObject>> witnessed;
+    for (const auto& ticket : tickets)
+        detail::collect(ticket,directories.value(ticket.number),root,inputs,required,witnessed);
+    // Do not combine evidence from distinct candidate versions.
+    if (witnessed.isEmpty()) witnessed.insert(QString{},QList<QJsonObject>{});
+    for (const auto& checks : std::as_const(witnessed)) {
+        const auto missing = std::find_if(required.cbegin(),required.cend(),[&](const auto& obligation) {
+            return std::none_of(checks.cbegin(),checks.cend(),[&](const auto& check) {
+                return (!obligation.independent || check["ticket"].toInteger() == obligation.number)
+                    && detail::covers(check,obligation.target);
+            });
+        });
+        if (missing == required.cend()) {
+            error.clear();
+            return true;
+        }
+        const auto& target = missing->target;
+        const auto location = target.contains("cwd")
+            ? QStringLiteral("system=%1, cwd=%2, ").arg(target["system"].toString(),target["cwd"].toString()) : QString{};
+        error = QStringLiteral("当前集成版本缺少工单 #%1 对应的有效回执。请退回重验，按当前源码执行 "
+                               "ticket_build(%2mode=%3, fresh=true)，成功后重新交付。")
+            .arg(missing->number).arg(location,target["mode"].toString("test"));
+    }
+    return false;
+}
+} // namespace IntegrationAcceptance

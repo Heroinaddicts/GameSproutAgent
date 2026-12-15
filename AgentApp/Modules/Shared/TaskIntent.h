@@ -181,15 +181,20 @@ inline QString classify(const QString& request) {
     return detail::mode(detail::detect(request));
 }
 
-inline QString assignment(const QString& userRequest, const QString& title, const QString& acceptance) {
+struct Assignment {
+    QString mode;
+    bool verificationOnly;
+};
+
+inline Assignment assignment(const QString& userRequest, const QString& title, const QString& acceptance) {
     using detail::Goal;
+    const auto decision = [](Goal goal) { return Assignment{detail::mode(goal),goal == Goal::Verify}; };
     const auto user = detail::detect(userRequest);
-    if (user == Goal::ReadOnly || user == Goal::Explore || user == Goal::Verify) return detail::mode(user);
-    if (detail::detect(title) == Goal::Verify) return detail::mode(Goal::Verify);
+    if (user == Goal::ReadOnly || user == Goal::Explore || user == Goal::Verify) return decision(user);
+    if (detail::detect(title) == Goal::Verify) return decision(Goal::Verify);
     const auto task = detail::detect(title, acceptance);
-    if (task == Goal::ReadOnly || task == Goal::Verify) return detail::mode(task);
-    if (user == Goal::Debug || user == Goal::Spec) return detail::mode(user);
-    if (task != Goal::Unknown) return detail::mode(task);
-    return detail::mode(user);
+    if (task == Goal::ReadOnly || task == Goal::Verify) return decision(task);
+    if (user == Goal::Debug || user == Goal::Spec) return decision(user);
+    return decision(task != Goal::Unknown ? task : user);
 }
 }

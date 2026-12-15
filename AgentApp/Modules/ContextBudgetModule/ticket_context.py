@@ -826,7 +826,7 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
     return result, folded
 
 
-def sibling_assignments(profile, ticket, context, jobs):
+def sibling_assignments(profile, ticket, context, jobs, excluded):
     origin = ticket.get("origin", {})
     if not origin.get("thread") or not origin.get("turn") or ticket.get("parentNumber"):
         return []
@@ -835,12 +835,23 @@ def sibling_assignments(profile, ticket, context, jobs):
     status = {"create":"open","accept":"accepted","deliver":"delivered","sign":"signed","return":"returned","reopen":"returned","withdraw":"withdrawn"}
     siblings = []
     for path in (profile / "collaborations").glob("*.json"):
-        if path.stem == str(ticket["number"]):
+        if path.stem == str(ticket["number"]) or path.name in excluded:
             continue
-        other = state_file(path)
-        member = sessions.get(other.get("responder"))
-        if (not member or not other.get("events") or other.get("parentNumber") or other.get("origin") != origin
-                or other.get("project") != ticket["project"] or other.get("requester") != ticket["requester"]):
+        # Optional sibling metadata can disappear or become unreadable after
+        # startup. Never weaken the checks on the current dispatch itself.
+        try:
+            other = state_file(path)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if (not isinstance(other, dict) or other.get("parentNumber") or other.get("origin") != origin
+                or other.get("project") != ticket["project"] or other.get("requester") != ticket["requester"]
+                or type(other.get("number")) is not int or other["number"] < 1 or path.name != f'{other["number"]}.json'
+                or not isinstance(other.get("responder"),str) or not isinstance(other.get("title"),str)):
+            continue
+        member = sessions.get(other["responder"])
+        events = other.get("events")
+        if (not member or not isinstance(events,list) or not events or not isinstance(events[-1],dict)
+                or not isinstance(events[-1].get("action"),str) or events[-1]["action"] not in status):
             continue
         entry = {"number":other["number"], "title":other["title"], "owner":member["id"], "owner_name":member["name"],
                  "directories":member.get("relative_directories",[]), "status":status[other["events"][-1]["action"]]}
@@ -851,7 +862,7 @@ def sibling_assignments(profile, ticket, context, jobs):
     return sorted(siblings,key=lambda item:item["number"])
 
 
-def terminal_receipt(index, profile, actor, project, thread, turn, boundary, items):
+def terminal_receipt(index, profile, actor, project, thread, turn, boundary, items, excluded):
     # A deliver/sign/return changes the scheduler job before Codex consumes its reply.
     # Authenticate the retired turn and the exact call against the immutable collaboration event.
     # Pair only a completed native tool response in this turn. A provisional
@@ -865,7 +876,7 @@ def terminal_receipt(index, profile, actor, project, thread, turn, boundary, ite
         prior_turn = previous.get("turn")
         if (previous.get("owner") != actor or prior_turn != turn
                 or kind not in ("execute","review") or not isinstance(number,int) or not isinstance(revision,int)
-                or number < 1 or revision < 1):
+                or number < 1 or revision < 1 or f"{number}.json" in excluded):
             continue
         if boundary and previous.get("eventId") and boundary.get("event_id") != previous["eventId"]:
             continue
@@ -918,7 +929,10 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
     if actor != context["session_id"] or not context.get("isolated_work_order"):
         return None, {}
     index = state_file(profile / "collaboration-dispatch.json")
-    acknowledgement = terminal_receipt(index,profile,actor,project,thread,turn,boundary,items)
+    quarantine = state_file(profile / "collaboration-quarantine.json")
+    excluded = set(quarantine.get("files", ()))
+    excluded.update(f"{n}.json" for n in quarantine.get("numbers", ()))
+    acknowledgement = terminal_receipt(index,profile,actor,project,thread,turn,boundary,items,excluded)
     if acknowledgement:
         return acknowledgement, {}
     jobs = index.get("jobs", [])
@@ -926,7 +940,8 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
         if job.get("owner") != actor or not job.get("hostEvent"):
             continue
         number, rev, kind = job["number"], job["revision"], job["kind"]
-        if type(number) is not int or number <= 0 or type(rev) is not int or rev <= 0 or kind not in ("execute","review"):
+        if (type(number) is not int or number <= 0 or type(rev) is not int or rev <= 0
+                or kind not in ("execute","review") or f"{number}.json" in excluded):
             continue
         if boundary:
             if (boundary.get("event_id"),boundary.get("project"),boundary.get("number"),boundary.get("revision"),
@@ -981,7 +996,7 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
                                  "submitted_by":delivery.get("actor"), "note":delivery.get("note"),
                                  "version":sum(e["action"]=="deliver" for e in exact)}
         if kind == "execute" and len(events) == rev:
-            siblings = sibling_assignments(profile,ticket,context,jobs)
+            siblings = sibling_assignments(profile,ticket,context,jobs,excluded)
             if siblings:
                 state["sibling_assignments"] = siblings[:16]
                 state["sibling_count"] = len(siblings)

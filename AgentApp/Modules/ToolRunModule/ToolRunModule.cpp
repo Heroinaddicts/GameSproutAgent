@@ -85,17 +85,12 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
         if (!ProjectEditTools::pinWorkspace(c.cwd, pins, true)) return false;
     } else if (QFileInfo(c.cwd).canonicalFilePath()!=c.cwd) return false;
     if (ticketEdit(c.name)) {
-        const auto order = c.ticketDirectory.isEmpty() ? QFileInfo(c.cwd).absolutePath() : c.ticketDirectory;
-        QJsonObject binding;
-        QString error;
-        const auto file = ProjectFileAccess::resolve(order,"identity.json");
-        if (r.workspaceId.isEmpty() || c.ticketNumber<=0 || c.ticketRevision<=0 || file.isEmpty()
-            || QFileInfo(order).canonicalFilePath()!=order || !AgentApp::StateFile::Load(file,binding,error)
-            || binding["workspaceId"]!=r.workspaceId || binding["number"].toInteger()!=c.ticketNumber
-            || binding["actorId"]!=c.sessionId
-            || binding["projectRoot"].toString(QDir(order).filePath("workspace"))!=c.cwd) return false;
+        TicketFileTools::Binding binding;
+        if (r.workspaceId.isEmpty() || c.ticketNumber<=0 || c.ticketRevision<=0
+            || !binding.load(c,QString::number(c.ticketNumber))
+            || binding.identity["workspaceId"]!=r.workspaceId) return false;
         QStringList writable;
-        for (const auto& dir : binding["writableDirectories"].toArray()) writable.append(dir.toString());
+        for (const auto& dir : binding.identity["writableDirectories"].toArray()) writable.append(dir.toString());
         if (!TicketPaths::inScope(writable,rel)) return false;
     }
     auto root = c.cwd;
@@ -116,15 +111,15 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
 void captureWorkspace(ProjectToolRecord& record) {
     const auto& call = record.call;
     if (call.ticketNumber <= 0) return;
-    QDir ticket(call.ticketDirectory.isEmpty() ? QFileInfo(call.cwd).absolutePath() : call.ticketDirectory);
-    QJsonObject identity;
-    QString error;
-    if (AgentApp::StateFile::Load(ticket.filePath("identity.json"), identity, error))
-        record.workspaceId = identity.value("workspaceId").toString();
+    TicketFileTools::Binding binding;
+    if (!binding.load(call,QString::number(call.ticketNumber))) return;
+    record.workspaceId = binding.identity.value("workspaceId").toString();
     // The relay also compares discovery receipts with sibling imports when restoring a ticket.
+    const QDir ticket(binding.directory);
     QFile imports(ticket.filePath("imports.json"));
+    if (ProjectFileAccess::isLink(QFileInfo(imports))) return;
     if (!imports.exists()) record.importsVersion = digest(QString{});
-    else if (imports.open(QIODevice::ReadOnly))
+    else if (imports.open(QIODevice::ReadOnly) && ProjectFileAccess::openedWithin(ticket.path(),imports))
         record.importsVersion = QString::fromLatin1(QCryptographicHash::hash(imports.readAll(), QCryptographicHash::Sha256).toHex());
 }
 }
@@ -369,15 +364,18 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
     auto& records = History(call.sessionId);
     for (const auto& r : records) {
         if (!sameCall(r.call, call)) continue;
-        // Older command receipts predate ticket metadata. Replay only the original
-        // session, thread, turn, call ID, command and private directory in that case.
-        const bool legacyCommand = !r.call.ticketNumber && call.ticketNumber > 0 && r.call.name == "run_isolated_command";
         if (r.call.name != call.name || r.call.arguments != call.arguments || r.call.cwd != call.cwd ||
-            r.call.outputDirectory != call.outputDirectory ||
-            (call.name=="rea_inspect" && r.call.ticketDirectory!=call.ticketDirectory) ||
-            (!legacyCommand && (r.call.ticketNumber != call.ticketNumber || r.call.ticketRevision != call.ticketRevision))) {
+            r.call.outputDirectory != call.outputDirectory || r.call.ticketDirectory != call.ticketDirectory ||
+            r.call.ticketNumber != call.ticketNumber || r.call.ticketRevision != call.ticketRevision) {
             completion(false, QStringLiteral("重复调用的参数与原记录不符"));
             return;
+        }
+        if (call.ticketNumber > 0 && (r.status == "running" || r.status == "completed")) {
+            TicketFileTools::Binding binding;
+            if (!binding.load(call,QString::number(call.ticketNumber)) || binding.identity["workspaceId"] != r.workspaceId) {
+                completion(false, QStringLiteral("工单工作区已变化，不能复用原工具回执。"));
+                return;
+            }
         }
         for (const auto& job : jobs_) {
             if (sameCall(job->record.call, call)) {

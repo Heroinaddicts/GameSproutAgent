@@ -70,7 +70,7 @@ for pid in ("p","q"):
     work = root / pid
     work.mkdir()
     (work / "proof.txt").write_text(f"proof from fixture {pid}", encoding="utf-8")
-    projects.append({"id":pid,"name":"Project " + pid.upper(),"path":work.as_posix(),"collaborationMode":"serial"})
+    projects.append({"id":pid,"name":"Project " + pid.upper(),"path":work.as_posix()})
     if pid == "q":  # Project p uses the default output folder.
         projects[-1]["outputDirectory"] = outputs[pid].as_posix()
 (root / "p/Common").mkdir()
@@ -97,7 +97,7 @@ func main() {
     package.mkdir()
     (package / "main.go").write_text(source, encoding="utf-8")
 subprocess.run(["git", "-C", str(root / "p"), "init", "-q"], check=True)
-(profile / "projects.json").write_text(json.dumps({"version":1,"activeProject":"p","projects":projects}))
+(profile / "projects.json").write_text(json.dumps({"version":1,"activeProject":"p","executionMode":"serial","projects":projects}))
 sessions = [{"id":actor,"projectId":project,"name":"Session " + actor,"threadId":"thread-b" if actor == "b" else "",
              "approvalMode":"full-access" if actor == "q-worker" and external_access else
                             "auto-review" if actor == "b" else "ask"}

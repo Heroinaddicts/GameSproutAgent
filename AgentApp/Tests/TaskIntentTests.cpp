@@ -205,7 +205,10 @@ int main(int argc, char** argv) {
         {{}, "Core", "Details", "standard"},
     };
     for (const auto& example : assignments)
-        expect(example.title, assignment(example.user, example.title, example.acceptance), example.mode);
+        expect(example.title, assignment(example.user, example.title, example.acceptance).mode, example.mode);
+    if (!assignment("实现搜索并测试","独立验证","运行已有测试并报告退出码").verificationOnly ||
+        assignment("实现查询接口","编写单元测试","运行测试").verificationOnly ||
+        assignment({},"Core","Details").verificationOnly) return 1;
 
     QTemporaryDir temp;
     if (!temp.isValid()) return 1;

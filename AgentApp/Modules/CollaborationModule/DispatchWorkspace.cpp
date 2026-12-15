@@ -2,9 +2,11 @@
 #include "AgentStateFile.h"
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
-#include "ISessionModule.h"
+#include "ISessionRoster.h"
+#include "../Shared/IntegrationAcceptance.h"
 #include "../Shared/TicketBuildEvidence.h"
 #include "../Shared/TicketSource.h"
+#include "../Shared/WorkspaceBinding.h"
 
 #include <QCryptographicHash>
 #include <QJsonArray>
@@ -186,12 +188,23 @@ bool copyDeliveryFiles(const QString& baseline, const QString& root, const QStri
 }
 }
 
-QString CollaborationModule::WorkspaceStore(const QString& projectId) const {
-    return QDir(projects_->DataDirectory()).filePath("workspaces/" + hash(projectId.toUtf8()));
+QString CollaborationModule::TicketDirectory(const QString& project, qint64 number) const {
+    return WorkspaceBinding::ticket(projects_->DataDirectory(),project,number);
 }
 
-QString CollaborationModule::TicketDirectory(const QString& project, qint64 number) const {
-    return QDir(WorkspaceStore(project)).filePath("tickets/" + QString::number(number));
+bool CollaborationModule::PrepareIntegration(const CollaborationRequest& request, Verification& verify, QString& error) const {
+    verify = {};
+    const auto tickets = IntegrationAcceptance::group(records_,request);
+    if (tickets.isEmpty()) return true;
+    const auto root = projectDirectory(*projects_,request.projectId);
+    if (root.isEmpty()) return fail(error,QStringLiteral("无法核对当前集成版本的项目目录。"));
+    QMap<qint64,QString> directories;
+    for (const auto& ticket : tickets)
+        directories.insert(ticket.number,TicketDirectory(ticket.projectId,ticket.number));
+    verify = [tickets,root,directories](QString& reason) {
+        return IntegrationAcceptance::verify(tickets,root,directories,reason);
+    };
+    return true;
 }
 
 bool CollaborationModule::UsesProjectDirectory(const QString& project, qint64 number) const {
@@ -200,8 +213,8 @@ bool CollaborationModule::UsesProjectDirectory(const QString& project, qint64 nu
     if (QFileInfo::exists(ticket)) {
         QJsonObject binding;
         QString error;
-        return AgentApp::StateFile::Load(QDir(ticket).filePath("identity.json"),binding,error)
-            && binding.contains("projectRoot");
+        return WorkspaceBinding::load(ticket,binding,error) && binding["projectId"] == project
+            && binding["number"].toInteger() == number && binding.contains("projectRoot");
     }
     const auto request = records_.constFind(number);
     return request != records_.cend() && request->projectId == project;
@@ -220,9 +233,11 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
         || (request->status != "accepted" && request->status != "returned")))
         return fail(error, QStringLiteral("当前会话没有可执行的这张工单。"));
     const auto projectRoot = projectDirectory(*projects_, projectId);
-    QStringList directories;
-    for (const auto& session : sessions_->Sessions(projectId)) if (session.id == sessionId) directories = session.relativeDirectories;
-    const QString store = WorkspaceStore(projectId);
+    const auto session = roster_->FindSession(projectId,sessionId);
+    if (!session) return fail(error, QStringLiteral("工单执行会话不属于当前项目。"));
+    const auto& directories = session->relativeDirectories;
+    const auto data = projects_->DataDirectory();
+    const auto store = WorkspaceBinding::store(data,projectId);
     // Conserve the boundary on case-insensitive filesystems even when a profile uses a different spelling.
     if (projectRoot.isEmpty() || directories.isEmpty() || QFileInfo(projectRoot).canonicalFilePath() != projectRoot
         || ProjectFileAccess::within(projectRoot.toCaseFolded(), store.toCaseFolded())
@@ -232,21 +247,22 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
         if (!safeRelative(dir) || !allowedName(dir) || !QFileInfo(ProjectFileAccess::resolve(projectRoot, dir)).isDir())
             return fail(error, QStringLiteral("职责目录不是项目内的普通目录：") + dir);
 
-    if (direct || UsesProjectDirectory(projectId, number)) {
-        const auto ticket = TicketDirectory(projectId, number);
-        if (!ensureStore(projects_->DataDirectory(), QFileInfo(ticket).absolutePath(), error)) return false;
-        const QJsonObject identity{{"projectId",projectId},{"actorId",sessionId},{"number",number},{"projectRoot",projectRoot},
-                                   {"writableDirectories",QJsonArray::fromStringList(directories)}};
-        if (!makeDirectory(ticket, [&](const QString& stage) {
-            auto saved = identity;
-            saved["workspaceId"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
-            if (!QDir(stage).mkdir("originals")) return fail(error,QStringLiteral("无法建立工单原始文件存储。"));
-            return AgentApp::StateFile::Save(QDir(stage).filePath("identity.json"),saved,error);
-        },error)) return false;
-        QJsonObject saved;
-        if (!AgentApp::StateFile::Load(QDir(ticket).filePath("identity.json"),saved,error)) return false;
-        saved.remove("version");
-        if (QUuid(saved.take("workspaceId").toString()).isNull() || saved != identity)
+    const auto ticket = TicketDirectory(projectId,number);
+    if (!ensureStore(data,QFileInfo(ticket).absolutePath(),error)) return false;
+    const auto live = WorkspaceBinding::live(projectId,sessionId,number,projectRoot,directories);
+    // Only a missing directory is populated. Classify and verify the same persisted binding.
+    if (!makeDirectory(ticket, [&](const QString& stage) {
+        auto identity = live;
+        identity["workspaceId"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        if (!QDir(stage).mkdir("originals")) return fail(error,QStringLiteral("无法建立工单原始文件存储。"));
+        return AgentApp::StateFile::Save(QDir(stage).filePath("identity.json"),identity,error);
+    },error)) return false;
+    QJsonObject saved;
+    if (!WorkspaceBinding::load(ticket,saved,error)) return false;
+    saved.remove("version");
+    saved.remove("workspaceId");
+    if (direct || saved.contains("projectRoot")) {
+        if (saved != live)
             return fail(error,QStringLiteral("真实项目或工单职责已变化，请核对工作区绑定。"));
         root = projectRoot;
         writableDirectories = directories;
@@ -256,22 +272,15 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     // Only older versions allocated a private workspace. Restore its existing files as-is.
     const auto group = groupId(*request, records_);
     const auto baseline = ProjectFileAccess::resolve(store, "baselines/" + group);
-    const auto data = projects_->DataDirectory();
-    if (!ensureStore(data,QDir(store).filePath("baselines"),error) || !ensureStore(data,QDir(store).filePath("tickets"),error))
-        return false;
+    if (!ensureStore(data,QDir(store).filePath("baselines"),error)) return false;
     if (group.isEmpty() || !QFileInfo(baseline).isDir())
         return fail(error, QStringLiteral("原工单基线不存在，无法恢复该工单的工作区。"));
-    const auto ticket = TicketDirectory(projectId, number);
     if (!QFileInfo(ticket).isDir() || ProjectFileAccess::isLink(QFileInfo(ticket)))
         return fail(error, QStringLiteral("原工单工作区不存在或已经变化。"));
     const auto work = QDir(ticket).filePath("workspace");
     const QJsonObject identity{{"projectId",projectId},{"actorId",sessionId},{"number",number},{"group",group},
                                {"writableDirectories",QJsonArray::fromStringList(directories)}};
-    QJsonObject saved;
-    if (!AgentApp::StateFile::Load(QDir(ticket).filePath("identity.json"), saved, error)) return false;
-    saved.remove("version");
-    const auto workspaceId = QUuid(saved.take("workspaceId").toString());
-    if (workspaceId.isNull() || saved != identity || QFileInfo(work).canonicalFilePath() != work || ProjectFileAccess::isLink(QFileInfo(work)))
+    if (saved != identity || QFileInfo(work).canonicalFilePath() != work || ProjectFileAccess::isLink(QFileInfo(work)))
         return fail(error, QStringLiteral("已分配工作区的身份或职责已变化。"));
 
     QMap<QString,ChangeSetFile> imports;

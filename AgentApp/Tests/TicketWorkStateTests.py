@@ -135,11 +135,11 @@ def exercise_session_work(script, root, backend):
     def bind(peers=False, owner_role="project_main", **changes):
         owner = {"id":actor,"role":owner_role,"relative_directories":["."]}
         members = [owner] + ([{"id":"other","role":"component","relative_directories":["src"]}] if peers else [])
-        save(root/"budget/policy.json", {"projectSessions":{"demo":members},
+        save(root/"budget/policy.json", {"version":2,"executionPolicy":{"version":1,"mode":"serial"},
+             "projectSessions":{"demo":members},
              "agents":{actor:dict(thread=thread,project="demo",target=0,role=changes.get("agent_role",facts["agent_role"]),
                                   pinnedContext={**facts,**changes})}})
     bind()
-    save(root/"projects.json",{"projects":[{"id":"demo"}]})
     prompt = {"role":"user","content":"Inspect the implementation. Keep this request and its context."}
     previous = [{"role":"user","content":"Earlier request"},{"role":"assistant","content":"Earlier answer"}]
     names = ["ticket_read_file","ticket_build","ticket_create_file","ticket_apply_patch","ticket_stage_text",
@@ -356,8 +356,8 @@ def exercise(script, root, backend):
                {"id":actor,"name":"core","role":"component","relative_directories":["src"]},
                {"id":"tests","name":"Quality","role":"component","relative_directories":["spec","fixtures"]}]
     save(root/"budget/policy.json",{"agents":{actor:{"project":"demo","role":"component_lead","target":0,"thread":thread,"pinnedContext":facts}},
+                                    "version":2,"executionPolicy":{"version":1,"mode":"serial"},
                                     "projectSessions":{"demo":members}})
-    save(root/"projects.json",{"projects":[{"id":"demo"}]})
     boundary = {"kind":"execute","event_id":"evt","project":"demo","number":1,"revision":2,"requester":"lead","responder":actor}
     job = {"kind":"execute","hostEvent":True,"eventId":"evt","owner":actor,"turn":"resume","number":1,
            "revision":2,"phase":"running","resumedFrom":"old"}
@@ -443,6 +443,23 @@ def exercise(script, root, backend):
         assert state["sibling_assignments"]==[{"number":2,"title":"Independent score tests","owner":"tests",
             "owner_name":"Quality","directories":["spec","fixtures"],"status":"accepted","phase":"queued"}]
         assert all(marker not in str(inputs) for marker in ("PRIVATE-SIBLING","UNRELATED","OTHER-PROJECT"))
+        # Isolation is authoritative even for valid-looking files. An unrelated
+        # damaged record appearing while the relay is live must not block #1.
+        quarantine = root/"collaboration-quarantine.json"
+        save(quarantine,dict(version=1,files=["5.json"],numbers=[6]))
+        save(root/"collaborations/5.json",dict(sibling,number=5,title="EXCLUDED-FILE"))
+        save(root/"collaborations/6.json",dict(sibling,number=6,title="EXCLUDED-NUMBER"))
+        fixture_path(root/"collaborations/7.json").write_bytes(b"{")
+        save(root/"collaborations/8.json",dict(sibling,number=8,events=[{"action":[]}]))
+        save(root/"collaborations/9.json",[])
+        isolated, _ = sent(ep)
+        assert isolated["sibling_assignments"] == state["sibling_assignments"], isolated
+        save(quarantine,dict(version=1,files=[],numbers=[1]))
+        before = len(backend.forwarded)
+        assert request(ep,req,thread)[0] >= 400 and len(backend.forwarded)==before
+        for n in range(5,10):
+            fixture_path(root/f"collaborations/{n}.json").unlink()
+        save(quarantine,dict(version=1,files=[],numbers=[]))
         observed = state["activity"]
         assert observed["scope_counts"]=={"assigned":1,"sibling":3,"other":1}
         assert observed["same_query_and_result_repeats"]==1 and observed["completed_edits"]==1

@@ -114,27 +114,17 @@ inline QString executionWait(const QString& phase) {
     return {};
 }
 
-inline QString mainState(const AgentConversation& chat, const QList<AgentTaskRecord>& tasks, const QList<AgentRunRecord>& runs) {
+inline QString mainState(const AgentConversation& chat, int activeChildren) {
     if (!chat.error.isEmpty()) return QStringLiteral("有错误");
     const auto waiting = executionWait(chat.executionPhase);
     if (!waiting.isEmpty()) return waiting;
     if (chat.busy) {
-        int count = 0;
-        for (const auto& run : runs) if (active(run.status)) {
-            for (const auto& task : tasks)
-                if (task.id == run.taskId && task.parentTurnId == chat.lastTurnId) { ++count; break; }
-        }
-        if (count) return QStringLiteral("等待 %1 个子任务").arg(count);
+        if (activeChildren) return QStringLiteral("等待 %1 个子任务").arg(activeChildren);
         return chat.canInterrupt ? QStringLiteral("处理本轮请求") : QStringLiteral("正在连接");
     }
     if (chat.queueCancelled) return QStringLiteral("已取消排队");
     if (chat.interrupted) return QStringLiteral("已停止");
     return chat.lastTurnId.isEmpty() ? QStringLiteral("待命") : QStringLiteral("本轮已结束");
-}
-
-inline AgentRunRecord taskRun(const QList<AgentRunRecord>& runs, const QString& taskId) {
-    for (auto it = runs.crbegin(); it != runs.crend(); ++it) if (it->taskId == taskId) return *it;
-    return {};
 }
 
 inline QString owner(const QString& thread, const QList<AgentRunRecord>& runs,

@@ -1,0 +1,91 @@
+# AgentApp 当前架构
+
+这份文档按可运行的工程说明状态归属、调用路径和验证方式。[第一版架构设计](GameSproutAgent-第一版架构设计.md)保留原规划及当时的部署记录。产品操作见[原生开发流程](AgentApp原生开发流程.md)，维护本仓库的分工见[开发组分工与验收](AgentApp开发组分工.md)。
+
+## 从用户发出请求到收到结果
+
+```mermaid
+flowchart TD
+    UI["Qt 工作台"] --> Session["会话和职责目录"]
+    Session --> Gate["项目执行位"]
+    Session --> Direct["直接开发任务"]
+    Session --> Ticket["协作工单和依赖"]
+    Gate --> Adapter["Codex 协议适配"]
+    Adapter <--> Native["GameSproutCodex app-server"]
+    Native --> Relay["模型中继"]
+    Config["项目与模型设置"] --> Gate
+    Config --> Budget["宿主发布绑定与策略"]
+    Budget --> Relay
+    Relay --> Provider["本地服务或远端 API"]
+    Adapter --> Tools["宿主授权和工具执行"]
+    Tools --> Proof["构建回执和文件快照"]
+    Proof --> Direct
+    Proof --> Ticket
+    Ticket --> Sign["独立验收和最终版本核对"]
+    Sign --> UI
+    Direct --> UI
+```
+
+图中的箭头表示业务数据的流向。Launcher 通过注册表装载 **11 个业务 Module 和 7 个业务 View**。共享查询、策略和识别逻辑在现有工程内复用。宿主先检查插件 API 版本和公共接口指纹，再取得实例。独立部署条件见[插件开发规范](AgentApp插件开发规范.md)。
+
+## 谁保存什么
+
+| 业务模块 | 决策和记录 | 调用方不能据此推断的事项 |
+|---|---|---|
+| [ProjectModule](../AgentApp/Modules/ProjectModule) | 项目根、附加目录、输出目录、模型配置和全局执行方式 | 并行不保证模型服务有空余容量 |
+| [SessionModule](../AgentApp/Modules/SessionModule) | 常驻会话名册、职责、模型选择、原生线程绑定和自动派单进度 | 会话空闲不代表工单已签收 |
+| [ProjectExecutionModule](../AgentApp/Modules/ProjectExecutionModule) | 执行位、排队、提交与中断恢复 | 进入执行位不代表模型已经收到请求 |
+| [AgentTaskModule](../AgentApp/Modules/AgentTaskModule) | 父回合创建的临时子任务及目标、输入、范围和验收条件 | 子任务声明不能证明执行已经开始 |
+| [AgentRunModule](../AgentApp/Modules/AgentRunModule) | 任务运行、子线程回合、事件和结果 | 单次执行结束不能证明项目集成成功 |
+| [CollaborationModule](../AgentApp/Modules/CollaborationModule) | 工单、依赖、修订、直接任务流程及签收历史 | 交付不能代替发单方验收 |
+| [CodexAdapterModule](../AgentApp/Modules/CodexAdapterModule) | 原生请求与事件、角色绑定、工具路由、文档交付编排 | 模型输出文字不能充当真实工具回执 |
+| [ContextBudgetModule](../AgentApp/Modules/ContextBudgetModule) | 模型路由、上下文预算、使用量、请求排队与投影 | 本地估算不能当作提供方账单 |
+| [ApprovalModule](../AgentApp/Modules/ApprovalModule) | 审批请求和决定 | 一次许可不扩大职责目录 |
+| [ToolRunModule](../AgentApp/Modules/ToolRunModule) | 工具参数和授权复核、文件与隔离命令执行、回执 | 缓存结果不能证明已重新执行 |
+| [ChangeSetModule](../AgentApp/Modules/ChangeSetModule) | 交付文件快照 | 快照通过验收后，磁盘上的源码仍可能继续变化 |
+
+工作台由 ProjectUI、HierarchyUI、SessionUI、AgentInspectorUI、CollaborationUI、ApprovalUI、ConsoleUI 组成。主会话和职责会话可使用不同配置，窗口跟随各自选定的模型。临时子任务还有单独的预算限制。GameSproutCodex 负责原生线程、推理循环、历史和工具事件。AgentApp 负责业务授权和交付。参见[内核复用审计](GameSproutCodex能力审计-2026-12-15.md)。
+
+## 五个跨模块约定
+
+### 执行方式与模型请求
+
+项目模块保存全局 `executionMode`。预算模块启动时取得有效值，订阅设置变化，将版本 1 的 `executionPolicy` 与会话绑定写到同一份 `budget/sessions.json`。中继按 `mode` 选择串行或并行，缺失或不识别时保守串行。中继调度无需解析 `projects.json`。用户切换模式不会取消已经开始的回合。同线程互斥、本地服务容量和审批归属仍分别检查。
+
+排队的请求会在准入前复核当前策略。如果宿主无法发布变更，预算模块暂停旧中继，后续绑定时重试发布。策略发布和模型服务可用性是两个独立的检查点。
+
+### 会话、工单与回合
+
+直接开发可以在单个会话中完成，不需要先派单。跨会话协作由工单标识关联发单方、接单方、修订和交付版本。调度器通过宿主工单记录判断执行资格，模型只看所属会话允许访问的收件信息。启动时隔离可识别的异常工单及受影响的依赖，保留原始文件和调度信息。修复原件后重新启动可重新判定。
+
+工单模块通过[只读会话名册](../AgentApp/Modules/Interface/ISessionRoster.h)查找同一项目的成员，只取得上级会话、线程和职责目录。会话调度从工单台账快照按编号查找请求，再核对参与者身份。工单模块与会话调度仍需交换信息，双方各自维护自己的状态。
+
+### 工作台查询
+
+会话树、会话页状态和 Agent 详情都通过 [SessionActivity](../AgentApp/Modules/Shared/SessionActivity.h) 按会话、父线程、父回合选取任务，通过任务 ID 关联运行记录。子 Agent 的回合 ID 与父回合不同。某个任务尚无执行记录时，视图仍能展示任务。快照只使用内存台账，界面刷新后重新获取，不保存另一份任务状态。
+
+时间线保留完整事件序列，按页显示合并后的工具回执。新事件到达时，跟随最新记录的页面随之更新，正在回看的旧页保持原位置。时间线只追加内容时复用已有文本块，整页替换和详情更新时先写完文档再排版。
+
+### 工作区与证据
+
+[WorkspaceBinding](../AgentApp/Modules/Shared/WorkspaceBinding.h) 统一工作区元数据路径和身份读取。准备工作区时确定项目根、接单会话和可写目录。工具执行时将调用身份与绑定重新核对，构建证明再核对工作区 ID、工单修订、实际调用和输入清单。用户指定位置优先于项目输出目录，临时命令目录另行管理。
+
+对于同源多单开发，最后签收前在后台核对当前输入和验证目标。如果验证后改动源码，须针对当前候选重新验证。已单独派出的验证任务必须提供自己的测试回执。签收时重新检查回合是否有效、相关工单和项目路径有无变化。详见[集成验收](../AgentApp/Modules/Shared/IntegrationAcceptance.h)。
+
+### 文档交付
+
+[输出策略](../AgentApp/Modules/CodexAdapterModule/OutputPolicy.cpp)确定本回合可用的发布方式和目标。[历史恢复](../AgentApp/Modules/CodexAdapterModule/DocumentHistory.cpp)从过往事件重建文档记录。[文档交付](../AgentApp/Modules/CodexAdapterModule/DocumentDelivery.cpp)管理分段进度、草稿读写顺序和发布回执。协议适配器负责收发请求、核对回合与权限、转交工具。正式发布仍需工具执行成功。用户看见的文件卡片指向实际交付结果。模型文字、部分草稿和失败回执都不能使工单自动签收。
+
+## 离线验证入口
+
+| 要核对的行为 | 测试或夹具 |
+|---|---|
+| 同项目切换串并行、重启恢复和中继排队 | [宿主恢复](../AgentApp/Tests/CheckExecutionRecovery.cmake)、[请求准入](../AgentApp/Tests/LocalAdmissionTests.py) |
+| 任务与运行记录、选择历史回合 | `Agent.Tasks.Lifecycle`、`Agent.Desktop.TraceRoundsProtocol` |
+| 持续追加、展开回执、翻页和刷新延迟 | [历史回放](../AgentApp/Tests/StoredTraceView.cpp)、[离屏负载回放](../AgentApp/Tests/UiReplayView.cpp) |
+| 工作区文件、真实构建和输入变化 | [文件工具](../AgentApp/Tests/CheckTicketNamespace.py)、[交付输入](../AgentApp/Tests/CheckDeliveryInputs.py) |
+| 文档发布、跨回合恢复和失败回执 | `Agent.Execution.OutputRouting`、`Agent.Collaboration.OutputLimitRecovery` |
+| 异常工单和最终签收 | [损坏恢复](../AgentApp/Tests/CheckCorruptCollaboration.py)、[集成验收](../AgentApp/Tests/CheckIntegrationAcceptance.cmake) |
+| 插件加载和旧接口拒载 | [插件测试](../AgentApp/Tests/CheckPlugins.cmake) |
+
+以上测试使用隔离数据，模型交互由离线夹具提供。真实服务的费用、吞吐和模型生成质量需单独验证。当前实现还没有覆盖从需求立项到所有后续变更的统一生命周期。工作区身份校验也不提供多人并发编辑的自动合并。

@@ -54,8 +54,10 @@ bool loadDirectories(const QJsonObject& row, AgentSession& session, bool& migrat
 
 bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
     execution_ = api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
-    return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, adapter_, CodexAdapterModule) &&
-           AgentGetModule(api, collaboration_, CollaborationModule) && dynamic_cast<IDispatchLedger*>(collaboration_);
+    if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, adapter_, CodexAdapterModule) ||
+        !AgentGetModule(api, collaboration_, CollaborationModule)) return false;
+    dispatchLedger_ = dynamic_cast<const IDispatchLedger*>(collaboration_);
+    return dispatchLedger_ != nullptr;
 }
 
 bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
@@ -99,7 +101,7 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
         // The signed receipt may be followed immediately by process loss. The
         // persisted queue must stop advertising this job before acknowledging it.
         if (dispatches_.contains(number) && dispatchStorageError_.isEmpty()) {
-            const auto ledger = dynamic_cast<IDispatchLedger*>(collaboration_)->DispatchSnapshot();
+            const auto ledger = dispatchLedger_->DispatchSnapshot();
             const auto ticket = ledger.constFind(number);
             if (ticket != ledger.cend() && ticket->status == "signed") SaveDispatches();
         }
@@ -208,6 +210,12 @@ QString SessionModule::ProjectPath(const QString& projectId) const {
     return {};
 }
 
+std::optional<SessionRosterEntry> SessionModule::FindSession(const QString& projectId, const QString& sessionId) const {
+    const auto session = sessions_.constFind(sessionId);
+    if (session == sessions_.cend() || session->projectId != projectId) return std::nullopt;
+    return SessionRosterEntry{session->parentSessionId, session->threadId, session->relativeDirectories};
+}
+
 QList<AgentSession> SessionModule::Sessions(const QString& projectId) const {
     QList<AgentSession> result;
     for (const auto& id : order_) {
@@ -310,7 +318,8 @@ bool SessionModule::HasPendingModelWork(const AgentSession& session, bool includ
     const auto state = states_.constFind(session.id);
     if (state != states_.cend() && (state->opening || state->chat.busy || !state->turnId.isEmpty() ||
                                     !state->queuedText.isEmpty())) return true;
-    if (unfinishedOwners_.contains(session.id) || reconnectPending_.contains(session.id)) return true;
+    if (unfinishedOwners_.contains(session.id) || reconnectPending_.contains(session.id) ||
+        isolatedActiveOwners_.contains(session.id)) return true;
     if (execution_) {
         for (const auto& work : execution_->Work(session.projectId))
             if (work.owner == session.id || work.actor == session.id) return true;
@@ -463,6 +472,10 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     const auto s = sessions_.value(sessionId);
     if (s.id.isEmpty() || text.trimmed().isEmpty()) {
         error = QStringLiteral("请选择会话并输入消息");
+        return false;
+    }
+    if (isolatedActiveOwners_.contains(sessionId)) {
+        error = QStringLiteral("该会话有尚未核实的在途工单，请修复隔离记录后重启。");
         return false;
     }
     const auto directories = WorkingDirectories(s, dispatchNumber, error);
@@ -794,9 +807,13 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     dispatchContext_ = nullptr;
     if (collaborationSubscription_) collaboration_->Unsubscribe(collaborationSubscription_);
     collaborationSubscription_ = 0;
+    dispatchLedger_ = nullptr;
     collaboration_ = nullptr;
     dispatchScheduled_ = false;
     dispatches_.clear();
+    isolatedJobs_ = {};
+    isolatedTurns_ = {};
+    isolatedActiveOwners_.clear();
     lastDispatchTurn_.clear();
     lastDispatchEventId_.clear();
     unfinishedOwners_.clear();

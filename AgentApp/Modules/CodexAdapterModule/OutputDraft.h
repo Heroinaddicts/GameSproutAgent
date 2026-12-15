@@ -32,5 +32,6 @@ inline QJsonObject progress(const Draft& draft) {
     return {{"path",draft.path},{"next_part",draft.nextPart},{"utf16_units",qint64(draft.text.size())},{"tail",tail}};
 }
 
+enum class LoadResult { Missing, Ready, Mismatch, Occupied, Invalid };
 struct Slot;
 }

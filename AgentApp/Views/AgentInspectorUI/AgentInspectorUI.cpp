@@ -6,6 +6,7 @@
 #include "CommandPresentation.h"
 #include "IContextBudgetModule.h"
 #include "ProjectToolPresentation.h"
+#include "../../Modules/Shared/SessionActivity.h"
 #include <QDockWidget>
 #include <QScrollBar>
 #include <QDateTime>
@@ -23,9 +24,13 @@ bool AgentInspectorUI::Initialize(AgentApp::AgentViewApi* api) {
     panel_ = new QWidget;
     refreshTimer_ = new QTimer(panel_);
     refreshTimer_->setSingleShot(true);
+    // The timeline timer is armed by the same trace notification. Return to
+    // Qt before laying out the inspector, folding in changes until delivery.
     QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] {
+        if (!refreshPending_ || refreshTimer_->isActive()) return;
+        refreshPending_ = false;
         if (dock_->isVisible() && cutoff_ < 0) Refresh();
-    });
+    }, Qt::QueuedConnection);
     ui_.setupUi(panel_);
     ui_.inspectorLayout->setContentsMargins(16,15,16,12);
     ui_.inspectorLayout->setSpacing(10);
@@ -110,45 +115,59 @@ void AgentInspectorUI::Inspect(const QString& sessionId, const QString& taskId, 
 void AgentInspectorUI::QueueRefresh() {
     // Live changes can arrive from several subscriptions in the same batch.
     // A pinned replay stays immutable until the cursor or selected actor changes.
-    if (dock_->isVisible() && cutoff_<0 && !refreshTimer_->isActive()) refreshTimer_->start(120);
+    if (refreshPending_ || cutoff_ >= 0 || !dock_->isVisible()) return;
+    refreshPending_ = true;
+    refreshTimer_->start(120);
 }
 
 void AgentInspectorUI::Refresh() {
     refreshTimer_->stop();
-    QString title, text;
+    refreshPending_ = false;
+    QString title, text, sessionName, goal, accept;
     ContextBudgetSnapshot budget, review;
     bool autoReview = false, historicalMain = false;
     if (!sessionId_.isEmpty()) {
-        const auto tasks = tasks_->Records(sessionId_);
-        const auto runs = runs_->Records(sessionId_);
-        if (taskId_.isEmpty()) {
-            const auto chat = sessions_->Conversation(sessionId_);
-            title = QStringLiteral("主 Agent");
-            text = QStringLiteral("状态  ") + AgentPresentation::mainState(chat, tasks, runs);
-            if (!chat.error.isEmpty()) text += "\n" + sessionErrorText(chat.error);
-            const QString goal = AgentPresentation::currentGoal(chat);
-            if (!goal.isEmpty()) text += QStringLiteral("\n\n本轮目标\n") + goal;
-            const auto turnId = inspecting_.parentTurnId.isEmpty() ? chat.lastTurnId : inspecting_.parentTurnId;
-            QString threadId;
-            if (!inspecting_.parentTurnId.isEmpty()) {
-                text=QStringLiteral("轮次 %1").arg(turnId);
-            }
-            for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId())) {
-                if (session.id != sessionId_) continue;
-                threadId = inspecting_.parentThreadId.isEmpty() ? session.threadId : inspecting_.parentThreadId;
-                historicalMain = !inspecting_.parentTurnId.isEmpty() && (threadId != session.threadId || turnId != chat.lastTurnId);
+        const bool main = taskId_.isEmpty();
+        const bool selectedTurn = !inspecting_.parentTurnId.isEmpty();
+        const auto chat = main || !selectedTurn ? sessions_->Conversation(sessionId_) : AgentConversation{};
+        AgentTraceRef ref{sessionId_, inspecting_.parentThreadId,
+                          selectedTurn ? inspecting_.parentTurnId : chat.lastTurnId, taskId_};
+        for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId())) {
+            if (session.id != sessionId_) continue;
+            sessionName = session.name;
+            if (ref.parentThreadId.isEmpty()) ref.parentThreadId = session.threadId;
+            if (main) {
+                historicalMain = selectedTurn && (ref.parentThreadId != session.threadId || ref.parentTurnId != chat.lastTurnId);
                 inspectedRole_ = session.parentSessionId.isEmpty() ? AgentContextRole::ProjectLead : AgentContextRole::ComponentLead;
                 autoReview = session.approvalMode == AgentApprovalMode::AutoReview;
-                break;
             }
-            for (const auto& task : tasks) if (task.parentTurnId == turnId && task.parentThreadId == threadId) {
-                const auto run = AgentPresentation::taskRun(runs, task.id);
-                text += QStringLiteral("\n\n子任务  %1\n%2").arg(task.spec.title, AgentPresentation::state(run.status));
+            break;
+        }
+        const auto snapshot = SessionActivity::capture(*tasks_, *runs_, ref);
+        if (main) {
+            title = QStringLiteral("主 Agent");
+            int activeChildren = 0;
+            QString children;
+            for (const auto& task : snapshot.tasks) {
+                const auto run = snapshot.runFor(task.id);
+                if (AgentPresentation::active(run.status)) ++activeChildren;
+                children += QStringLiteral("\n\n子任务  %1\n%2").arg(task.spec.title, AgentPresentation::state(run.status));
             }
+            if (selectedTurn) {
+                text = QStringLiteral("轮次 %1").arg(ref.parentTurnId);
+            } else {
+                text = QStringLiteral("状态  ") + AgentPresentation::mainState(chat, activeChildren);
+                if (!chat.error.isEmpty()) text += "\n" + sessionErrorText(chat.error);
+                const auto currentGoal = AgentPresentation::currentGoal(chat);
+                if (!currentGoal.isEmpty()) text += QStringLiteral("\n\n本轮目标\n") + currentGoal;
+            }
+            text += children;
         } else {
-            for (const auto& task : tasks) if (task.id == taskId_) {
-                const auto run = AgentPresentation::taskRun(runs, taskId_);
+            for (const auto& task : snapshot.tasks) if (task.id == taskId_) {
+                const auto run = snapshot.runFor(task.id);
                 title = task.spec.title;
+                goal = task.spec.goal;
+                accept = task.spec.acceptance;
                 inspectedRole_ = ChildContextRole(task.spec.kind);
 
                 text = QStringLiteral("状态  %1\n工具权限  %2\n\n目标\n%3\n\n派单范围\n%4")
@@ -187,11 +206,9 @@ void AgentInspectorUI::Refresh() {
         return "<p style='margin:4px 0'><span style='color:#65756a'>"+key+"　</span>"+plain(val)+"</p>";
     };
     if(!sessionId_.isEmpty()){
-        QString projectName,sessionName,goal,accept,status,activity,latestCall;
+        QString projectName,status,activity,latestCall;
         AgentTraceEvent latestResult;
         for(const auto& p:projects_->Projects()) if(p.id==projects_->ActiveProjectId()) projectName=p.name;
-        for(const auto& s:sessions_->Sessions(projects_->ActiveProjectId())) if(s.id==sessionId_) sessionName=s.name;
-        for(const auto& t:tasks_->Records(sessionId_)) if(t.id==taskId_) {goal=t.spec.goal;accept=t.spec.acceptance;}
         const auto events=history_->DisplayTimeline(inspecting_,cutoff_);
         QString failure;
         bool awaitingReceipt=false;
@@ -267,7 +284,13 @@ void AgentInspectorUI::Refresh() {
     }
     if(html!=previousHtml_) {
         auto* scroll=ui_.agentDetails->verticalScrollBar();const auto pos=scroll->value();
-        previousHtml_=html;ui_.agentDetails->setHtml(html);scroll->setValue(pos);
+        // Reflow the finished document once, without a transient empty panel.
+        auto* document=ui_.agentDetails->document();
+        document->setLayoutEnabled(false);
+        ui_.agentDetails->setHtml(html);
+        document->setLayoutEnabled(true);
+        previousHtml_=html;
+        scroll->setValue(pos);
     }
 }
 

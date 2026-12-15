@@ -373,7 +373,19 @@ def candidate_version(root, *, input_files=None):
     return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
 
 
-def build_key(args, work_key, workspace, modules, version):
+def cmake_builder():
+    # Keep Unix Makefiles where available. Only consider programs in the
+    # guest's fixed toolchain path, never Windows or the launching shell's PATH.
+    for generator, programs in (("Unix Makefiles", ("gmake", "make", "smake")),
+                                ("Ninja", ("ninja-build", "ninja", "samu"))):
+        for program in programs:
+            path = shutil.which(program, path=SAFE_PATH)
+            if path:
+                return generator, path
+    raise ValueError("CMake requires make or Ninja in the isolated environment")
+
+
+def build_key(args, work_key, workspace, modules, version, builder):
     """A success witness concerns one specific supervisor, runtime and ticket revision."""
     if not args.build_revision or args.build_revision < 1 or not args.build_call or not args.build_owner:
         return None
@@ -384,7 +396,8 @@ def build_key(args, work_key, workspace, modules, version):
         files = subprocess.run(["/usr/bin/find", "-H", *roots, "-xdev", "-printf", r"%p\0%D:%i:%m:%s:%C@\0"],
                                capture_output=True, check=True, timeout=10)
         imports = workspace.parent / "imports.json"
-        ingredients = [work_key, args.build_revision, args.build_system, args.build_mode or "default", str(relative(args.cwd)), version,
+        ingredients = [work_key, args.build_revision, args.build_system, args.build_mode or "default", builder,
+                       str(relative(args.cwd)), version,
                        candidate_version(modules), hashlib.sha256(imports.read_bytes()).hexdigest() if imports.exists() else None,
                        hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                        hashlib.sha256(files.stdout).hexdigest(), Path("/proc/sys/kernel/random/boot_id").read_text().strip()]
@@ -527,6 +540,7 @@ def run(args):
         # Missing infrastructure is not a failed test or a reproduced project defect.
         for tool in (("go",) if build == "go" else ("cmake", "ctest")):
             require(shutil.which(tool, path=SAFE_PATH), "test tool unavailable in the isolated environment: " + tool)
+    builder = cmake_builder() if build == "cmake" else None
     watch = select.poll()
     if args.watch_stdin:
         watch.register(0, select.POLLIN | select.POLLHUP | select.POLLERR)
@@ -554,7 +568,7 @@ def run(args):
             # Build output and project-controlled stdout are deliberately kept separate from it.
             inputs = {}
             version = candidate_version(workspace, input_files=inputs)
-            key = None if mode == "test" else build_key(args, work_key, workspace, modules, version)
+            key = None if mode == "test" else build_key(args, work_key, workspace, modules, version, builder)
             evidence = dict(kind="build", system=build, mode=mode, cwd=args.cwd, candidate_version=version,
                             input_files=inputs)
             if key and not args.build_fresh and witness.is_file():
@@ -577,8 +591,9 @@ def run(args):
                 filename = "plugin.so" if mode == "plugin" else "output"
                 command = ["go", "build", "-mod=readonly", *flags, "-o", artifacts + "/" + filename, "."]
             else:
-                command = ["/bin/sh", "-ec", 'cmake -S . -B "$1" -DCMAKE_BUILD_TYPE=Debug && cmake --build "$1" --config Debug',
-                           "cmake-build", artifacts]
+                command = ["/bin/sh", "-ec",
+                           'cmake -S . -B "$1" -G "$2" "-DCMAKE_MAKE_PROGRAM:FILEPATH=$3" -DCMAKE_BUILD_TYPE=Debug'
+                           ' && cmake --build "$1" --config Debug', "cmake-build", artifacts, *builder]
                 if mode == "test":
                     prepare = command
                     command = ["ctest", "--test-dir", artifacts, "-C", "Debug", "--no-tests=error", "--output-on-failure"]
@@ -632,7 +647,7 @@ def run(args):
                 evidence["artifact_path"] = artifacts + "/plugin.so"
             emit_build(dict(evidence, ok=code == 0, exit_code=code, artifact_dir=artifacts,
                             reused=False, original_call_id=args.build_call, evidence_kind="executed"))
-            if code == 0 and key and key == build_key(args, work_key, workspace, modules, version):
+            if code == 0 and key and key == build_key(args, work_key, workspace, modules, version, builder):
                 # stage and state share a filesystem and only root can write either.
                 saved = stage / "success.json"
                 saved.write_text(json.dumps(dict(key=key, original_call_id=args.build_call)), encoding="utf-8")

@@ -74,6 +74,10 @@ AgentExport unsigned int GetAgentPluginApiVersion() noexcept {
     return std::getenv("AGENT_TEST_OLD_API") ? 0u : PluginApiVersion;
 }
 
+AgentExport const char* GetAgentPluginAbi() noexcept {
+    return std::getenv("AGENT_TEST_WRONG_ABI") ? "different-interface" : PluginAbi;
+}
+
 AgentExport IAgentModule* GetAgentModule() noexcept {
     std::puts("probe.module.entry");
     static TraceModule module;

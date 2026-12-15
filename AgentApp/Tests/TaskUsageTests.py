@@ -703,9 +703,9 @@ class FamilyUsageTests(unittest.TestCase):
 
     @patch("time.time", return_value=OFF)
     def test_parallel_worker_cannot_spend_a_pending_parent_reservation(self, _):
+        self.policy["executionPolicy"] = {"version":1, "mode":"parallel"}
         self.delegate(0)
         self.h.routes.default.limits = (10,0,-1)
-        (self.root / "projects.json").write_bytes(encode({"projects":[{"id":"fixture","collaborationMode":"parallel"}]}))
         started, finish = Event(), Event()
         completed = self.h.response_body
         def hold(payload):
@@ -718,6 +718,7 @@ class FamilyUsageTests(unittest.TestCase):
             try:
                 self.assertTrue(started.wait(2))
                 status, response = request(self.h.endpoint, self.payload, "child")
+                self.assertFalse(parent.done(), "Worker was checked only after the parent reservation ended")
                 self.assertEqual(status, 400)
                 self.assertIn("任务预算", response["error"]["message"])
             finally:

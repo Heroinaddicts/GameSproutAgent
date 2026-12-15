@@ -9,10 +9,7 @@
 #include "Delegation.h"
 #include "ModelServiceError.h"
 #include "../Shared/ContextWindowPolicy.h"
-#include "../Shared/OutputIntent.h"
-#include "../Shared/ProjectOutputPath.h"
 #include "../Shared/SessionDirectories.h"
-#include "../Shared/TaskIntent.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/WorkflowRules.h"
 #include "../AgentRunModule/RolloutHistory.h"
@@ -77,21 +74,6 @@ QString projectReadInstructions() {
         "Keep namespace and tool name separate. ");
 }
 
-bool validExportInputs(const QJsonValue& value) {
-    if (!value.isArray()) return false;
-    const auto inputs = value.toArray();
-    if (inputs.size() > 64) return false;
-    QSet<QString> seen;
-    for (const auto& entry : inputs) {
-        const auto path = entry.toString();
-        if (!path.isValidUtf16() || !TicketPaths::safeRelative(path) || !TicketPaths::allowedName(path) ||
-            ProjectOutputPath::isReserved(path) || (path == "." && inputs.size() != 1) || seen.contains(path))
-            return false;
-        seen.insert(path);
-    }
-    return true;
-}
-
 QString projectEditInstructions() {
     return QStringLiteral(
         "For ordinary project edits, use only the file tools published in this turn's menu. "
@@ -115,44 +97,6 @@ QJsonObject effectiveThreadSettings(const QJsonObject& result) {
 
 bool terminalTurnStatus(const QString& status) {
     return status == "completed" || status == "failed" || status == "interrupted";
-}
-
-QString unfinishedOutput(const QString& path, bool pending) {
-    return pending
-        ? QStringLiteral("分段输出未完成。未收到 %1 的最终写入回执，请先核对输出目录。").arg(path)
-        : QStringLiteral("分段输出未完成。%1 尚未发布，在原会话发送“继续”可核对已保存的分段并续写。").arg(path);
-}
-
-// Reproject the publication check from receipts only. A completed MCP item
-// can still be a rejected operation. Never restore the text or a write grant.
-void notePublished(QStringList& sources, const QString& file) {
-    if (file.isEmpty()) return;
-    sources.append(file);
-    while (sources.size() > 8) sources.removeFirst();
-}
-
-void observeOutputReceipt(const QJsonObject& item, QString& pending, QString& publishedDocument) {
-    if (item["type"] != "mcpToolCall" || item["server"] != "gamesprout_project" ||
-        item["tool"] != "create_file" || item["status"] != "completed") return;
-    const auto args = item["arguments"].toObject();
-    const bool segmented = args.contains("part") || args.contains("final");
-    if (segmented && (!args["final"].isBool() || args["part"].toInt() < 1)) return;
-    const auto path = args["path"].toString();
-    if (ProjectOutputPath::relative(path).isEmpty()) return;
-    const auto receipt = item["result"].toObject();
-    if (receipt["isError"].toBool()) return;
-    const auto content = receipt["content"].toArray();
-    if (content.size() != 1) return;
-    const auto result = QJsonDocument::fromJson(content.first().toObject()["text"].toString().toUtf8()).object();
-    if (!result["ok"].toBool() || result["path"] != path) return;
-    if (segmented && !args["final"].toBool()) {
-        if (result["staged"].toBool()) pending = path;
-        return;
-    }
-    if (segmented && pending == path && !result["staged"].toBool() &&
-        !result["output_path"].toString().isEmpty()) pending.clear();
-    const auto file = OutputIntent::publishedDocument(path,result);
-    if (!file.isEmpty()) publishedDocument = file;
 }
 
 void observeTerminal(IAgentTraceWriter& trace, const AgentTraceRef& ref, const QJsonObject& turn) {
@@ -265,7 +209,9 @@ QString coordinatorInstructions() {
         "in this turn, each with its own acceptance criteria. A successful create tool response with a number is the dispatch receipt. "
         "Correct rejected calls and obtain receipts for every assignment before yielding the turn. Report the issued numbers. "
         "A host review event identifies a delivery. Read its archived files and verification evidence with collaboration_inbox; "
-        "call collaboration_request to sign or return that version. Track the remaining tickets and report completion only after all required deliveries. "
+        "call collaboration_request to sign or return that version. Require independent tests on the combined source when assigned. "
+        "If integration evidence is stale, return the delivery for a fresh check of the indicated target or reopen the signed verification ticket. "
+        "Report completion only after all required deliveries are signed. "
         "For questions you can answer from the conversation or the session directory, answer directly in the user's language.");
 }
 
@@ -349,7 +295,6 @@ bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi* api) {
 
 bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
     historyPool_.setMaxThreadCount(2);
-    draftPool_.setMaxThreadCount(1);
     modelSettings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
     if (modelSettings_) {
         for (const auto& profile : modelSettings_->ModelSettings().profiles)
@@ -442,212 +387,95 @@ bool CodexAdapterModule::CanEditProject(const QString& actor, const Session& ses
 }
 
 bool CodexAdapterModule::CanPublishOutput(const QString& actor, const Session& session) const {
-    const auto& output = session.output;
-    if (children_.contains(actor) || CoordinatesProject(actor) || session.isolatedWorkOrder || output.readOnly ||
-        session.roots.isEmpty() || output.directory.isEmpty() || output.projectId != ProductSession(actor).projectId ||
-        !QFileInfo(output.directory).filesystemFilePath().is_absolute() || QDir::cleanPath(output.directory) != output.directory ||
-        QDir(output.directory).isRoot() || !TicketPaths::allowedName(output.directory)) return false;
-    return session.mode == AgentApprovalMode::FullAccess ||
-        std::any_of(session.roots.cbegin(), session.roots.cend(), [&](const QString& root) {
-            return ProjectFileAccess::within(root, output.directory);
-        });
+    return !children_.contains(actor) && !CoordinatesProject(actor) && !session.isolatedWorkOrder &&
+           session.output.writable(ProductSession(actor).projectId,session.roots,session.mode);
 }
 
 bool CodexAdapterModule::OutputToolAllowed(const QString& actor, const Session& session, const QString& name) const {
     if (!session.output.guarded) return true;
     if (session.output.turnId != session.turnId) return false;
-    if (session.isolatedWorkOrder) {
-        if (CollaborationTools::IsTool(name)) return true;
-        if (!session.isolatedExecutor) return false;
-        if (name == "ticket_create_file" || name == "ticket_stage_text")
-            return !session.output.readOnly && !session.output.ticketPrefix.isEmpty();
-        return workspaceQuery(name) || name == "ticket_get_changes" || name == "ticket_read_draft" || name == "ticket_checkpoint";
-    }
-    if (CoordinatesProject(actor))
-        return name == "collaboration_inbox" || (name == "collaboration_request" && !session.output.userRequest.isEmpty());
-    if (name == "export_command" && session.output.partsRequired) return false;
-    if (name == "create_file" || name == "export_command") return CanPublishOutput(actor,session);
-    return name == "read_file" || name == "list_directory" || name == "search_text" || name == "rea_inspect";
+    using Role = DocumentOutput::Role;
+    const auto role = session.isolatedWorkOrder ? (session.isolatedExecutor ? Role::Executor : Role::Reviewer)
+                                               : (CoordinatesProject(actor) ? Role::Coordinator : Role::Ordinary);
+    const bool publish = role == Role::Ordinary && (name == "create_file" || name == "export_command") &&
+                         CanPublishOutput(actor,session);
+    return session.output.allowsTool(role,name,publish);
 }
 
 OutputDraftStore::Slot CodexAdapterModule::DraftSlot(const QString& actor, const Session& session) const {
-    const auto& output = session.output;
-    const auto key = OutputDraftStore::digest({output.projectId,actor,session.threadId,output.sourceTurn,
-        // The exact auto-selected path is already bound by the saved draft checksum.
-        output.userRequest,output.directory,output.suggestedName.isEmpty() ? output.fileName : QString{},
-        QJsonArray::fromStringList(session.roots),int(session.mode)});
-    return {projects_->DataDirectory(),actor,key};
+    return {projects_->DataDirectory(),actor,session.output.draftKey(actor,session.threadId,session.roots,session.mode)};
 }
 
 void CodexAdapterModule::DiscardDraft(const QString& actor) {
-    draftPool_.start([slot=OutputDraftStore::Slot(projects_->DataDirectory(),actor)] { slot.discard(); });
+    drafts_.discard({projects_->DataDirectory(),actor});
 }
 
 void CodexAdapterModule::PrepareDocument(const QString& actor, const QString& text) {
     auto& session = sessions_[actor];
-    session.output.draftChecked = true;
     const auto destination = session.sessionWork.isEmpty() && !session.output.userRequest.isEmpty() &&
                              CanPublishOutput(actor,session)
         ? session.output.directory : QString{};
-    draftPool_.start([this,context=transport_.get(),generation=connectionGeneration_,actor,text,
-                      thread=session.threadId,slot=DraftSlot(actor,session),destination,task=session.output.taskId,
-                      resume=session.output.continuation,bound=session.output.hostBound,
-                      suggested=session.output.suggestedName,
-                      predecessors=session.output.revision ? session.documentSources : QStringList{},
-                      name=session.output.fileName]() mutable {
-        using Result = OutputDraftStore::Slot::Result;
-        OutputDraftStore::Draft draft;
-        const auto result = resume ? slot.load(destination,draft) : Result::Missing;
-        QString error;
-        if (bound && result == Result::Missing) {
-            if (destination.isEmpty())
-                error = QStringLiteral("无法写入文档，请检查项目输出目录和本轮写入权限。");
-            else if (name.isEmpty()) {
-                name = OutputDraftStore::availableName(destination,suggested,predecessors);
-                if (name.isEmpty()) error = QStringLiteral("无法分配文档文件名，请指定新的文件名。");
-            } else if (OutputDraftStore::occupied(destination,name))
-                error = QStringLiteral("目标文件 %1 已存在，未覆盖。请换一个文件名。").arg(QDir(destination).filePath(name));
-        } else if (bound && result == Result::Ready && name.isEmpty())
-            name = ProjectOutputPath::relative(draft.path);
-        QMetaObject::invokeMethod(context,[this,generation,actor,text,thread,result,draft=std::move(draft),
-                                           key=slot.binding,task,name,error]() mutable {
+    drafts_.prepare(transport_.get(),DraftSlot(actor,session),destination,session.output,session.documents.sources,
+        [this,generation=connectionGeneration_,actor,text,thread=session.threadId,task=session.output.taskId]
+        (DocumentOutput::Prepared prepared) {
             auto it = sessions_.find(actor);
             if (generation != connectionGeneration_ || it == sessions_.end() ||
                 it->threadId != thread || !it->startingTurn || it->output.taskId != task) return;
-            if (result == Result::Invalid)
-                error = QStringLiteral("无法核对原文档的暂存记录。请检查本地数据目录。");
-            else if (result == Result::Missing && it->output.hostBound &&
-                     (DraftSlot(actor,*it).binding != key || !CanPublishOutput(actor,*it)))
-                error = QStringLiteral("无法写入文档，请检查项目输出目录和本轮写入权限。");
-            else if (result != Result::Missing &&
-                     (result == Result::Mismatch || DraftSlot(actor,*it).binding != key ||
-                      !it->sessionWork.isEmpty() || it->output.userRequest.isEmpty() || !CanPublishOutput(actor,*it) ||
-                      (!it->output.fileName.isEmpty() && it->output.fileName != ProjectOutputPath::relative(draft.path))))
-                error = QStringLiteral("暂存文档与当前任务、输出目录或写入权限不符。请恢复原项目设置和工作目录后再继续。");
-            else if (result == Result::Occupied)
-                error = QStringLiteral("目标文件 %1 已存在，未覆盖。请先核对文件，确认移走同名文件后再继续。")
-                            .arg(QDir(it->output.directory).filePath(ProjectOutputPath::relative(draft.path)));
+            const auto error = it->publication.prepared(it->output,std::move(prepared),DraftSlot(actor,*it).binding,
+                                                        CanPublishOutput(actor,*it),!it->sessionWork.isEmpty());
             if (!error.isEmpty()) {
                 it->startingTurn = false;
                 execution_->Release(actor,{});
-                Failure(actor,error + (result == Result::Missing ? QStringLiteral("未请求模型。")
-                                                               : QStringLiteral("原稿已保留，未请求模型。")));
+                Failure(actor,error);
                 return;
             }
-            if (!it->output.suggestedName.isEmpty()) it->output.fileName = name;
-            it->output.draft = std::move(draft);
             StartTurn(actor,text,CodexInputKind::User);
-        },Qt::QueuedConnection);
-    });
+        });
 }
 
 // Called on the adapter thread, after all normal destination and turn checks,
 // including any deferral. Only a complete document may reach the file worker.
-bool CodexAdapterModule::PrepareOutputPublication(ProjectToolCall& call, IToolRunModule::Completion& done) {
-    const auto reject = [&](const QString& code, const QString& message) {
-        const QJsonObject body{{"ok",false},{"code",code},{"message",message}};
-        done(false,QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact)));
-        return false;
-    };
+bool CodexAdapterModule::PrepareOutputPublication(ProjectToolCall& call, const DocumentOutput::Target& target,
+                                                  IToolRunModule::Completion& done) {
     auto live = sessions_.find(call.sessionId);
     if (live == sessions_.end() || live->threadId != call.threadId || live->turnId != call.turnId ||
         live->output.turnId != call.turnId || !live->output.parts || live->interrupting ||
-        (call.cancelled && call.cancelled->load()))
-        return reject("CANCELLED",QStringLiteral("本次分段授权已结束，未写入文件。"));
-    auto& output = live->output;
-    auto& draft = output.draft;
-    if (output.staging)
-        return reject("OUTPUT_PENDING",QStringLiteral("请等待当前分段的保存回执。"));
-    const bool segmented = call.name == "create_file" && call.arguments.contains("part");
-    const auto path = call.arguments.value("path").toString();
-    if (!draft.path.isEmpty() && (!segmented || path != draft.path))
-        return reject("OUTPUT_DRAFT_PENDING",QStringLiteral("请先完成当前文件 %1 的第 %2 段。").arg(draft.path).arg(draft.nextPart));
-    if (output.partsRequired && !segmented)
-        return reject("INVALID_ARGUMENT",QStringLiteral("本轮文档须分段提交，请从 part=1 开始，每段填写 final 和 content。"));
-    if (segmented) {
-        if (output.publishing)
-            return reject("OUTPUT_PENDING",QStringLiteral("请等待上一次文件发布的回执后再提交分段。"));
-        const int part = call.arguments.value("part").toInt();
-        const auto last = call.arguments.value("final");
-        const auto text = call.arguments.value("content").toString();
-        // A complete, validated long-document section may exceed the suggested
-        // writing size. Keep the original per-document ceiling and leave room
-        // for a non-empty final section when staging.
-        constexpr qsizetype documentLimit = OutputDraftStore::documentLimit;
-        constexpr qsizetype sectionLimit = 32768;
-        if (part < 1 || part > 64 || !last.isBool() || (part == 64 && !last.toBool()) ||
-            text.isEmpty() || text.size() > sectionLimit || !text.isValidUtf16() ||
-            std::any_of(text.cbegin(),text.cend(),[](QChar c) {
-                return c.unicode() < 32 && c != '\n' && c != '\r' && c != '\t' && c != '\f';
-            }))
-            return reject("INVALID_ARGUMENT",QStringLiteral("part 须为 1–64 的整数，final 须为布尔值。每段正文须为 1–%1 个有效 UTF-16 单元，第 64 段必须结束。").arg(sectionLimit));
-        if (part != draft.nextPart)
-            return reject("OUTPUT_PART_ORDER",QStringLiteral("分段序号不符，请提交第 %1 段。").arg(draft.nextPart));
-        const auto remaining = documentLimit - draft.text.size();
-        if (text.size() > remaining || (text.size() == remaining && !last.toBool()))
-            return reject("INVALID_ARGUMENT",QStringLiteral("文档最多 %1 个 UTF-16 单元，还可提交 %2 个。用尽额度时必须以 final=true 结束。")
-                          .arg(documentLimit).arg(remaining));
-        // Non-final parts are deliberately absent from the durable tool log.
-        // Do not admit an ID that already identifies a real worker operation.
-        const auto records = tools_->Records(call.sessionId);
-        if (std::any_of(records.cbegin(),records.cend(),[&](const ProjectToolRecord& record) {
-            return record.call.threadId == call.threadId && record.call.turnId == call.turnId && record.call.callId == call.callId;
-        })) return reject("DUPLICATE_CALL",QStringLiteral("工具调用标识已使用，未重复提交。"));
-        if (!last.toBool()) {
-            // Serialize saves, erases and subsequent loads off the UI thread.
-            // The model receives next_part only after the snapshot is durable.
-            output.staging = true;
-            draftPool_.start([this,context=transport_.get(),generation=connectionGeneration_,slot=DraftSlot(call.sessionId,*live),
-                              actor=call.sessionId,thread=call.threadId,turn=call.turnId,id=call.callId,
-                              cancelled=call.cancelled,next=draft,path,text,reply=std::move(done)]() mutable {
-                next.path = path;
-                next.text += text;
-                ++next.nextPart;
-                const bool saved = !(cancelled && cancelled->load()) && slot.save(next);
-                QMetaObject::invokeMethod(context,[this,generation,actor,thread,turn,id,saved,
-                                                  next=std::move(next),reply=std::move(reply)]() mutable {
-                    auto current = sessions_.find(actor);
-                    if (generation != connectionGeneration_ || current == sessions_.end() ||
-                        current->threadId != thread || current->turnId != turn || current->output.turnId != turn) {
-                        reply(false,QStringLiteral("暂存回合已结束。"));
-                        return;
-                    }
-                    auto& binding = current->output;
-                    binding.staging = false;
-                    if (!saved) {
-                        reply(false,QStringLiteral("文档分段未保存，原进度未改变。"));
-                        return;
-                    }
-                    binding.draft = std::move(next);
-                    binding.stagedCalls.insert(id);
-                    const auto& accepted = binding.draft;
-                    const QJsonObject receipt{{"ok",true},{"staged",true},{"path",accepted.path},
-                                              {"part",accepted.nextPart-1},{"next_part",accepted.nextPart}};
-                    reply(true,QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact)));
-                },Qt::QueuedConnection);
-            });
-            return false;
-        }
-        call.arguments = {{"path",path},{"content",draft.text + text}};
+        (call.cancelled && call.cancelled->load())) {
+        done(false,DocumentOutput::failure("CANCELLED",QStringLiteral("本次分段授权已结束，未写入文件。")));
+        return false;
     }
-    // A simultaneous ordinary write or command export must not race a draft.
-    // Keep the accepted prefix until publication succeeds, never append it twice.
-    ++output.publishing;
+    using DocumentOutput::Decision;
+    const auto recorded = [&] {
+        const auto records = tools_->Records(call.sessionId);
+        return std::any_of(records.cbegin(),records.cend(),[&](const ProjectToolRecord& record) {
+            return record.call.threadId == call.threadId && record.call.turnId == call.turnId && record.call.callId == call.callId;
+        });
+    };
+    auto decision = live->publication.decide(target,call.arguments,live->output.partsRequired,recorded);
+    if (decision.kind == Decision::Reject) {
+        done(false,decision.error);
+        return false;
+    }
+    if (decision.kind == Decision::Save) {
+        drafts_.save(transport_.get(),DraftSlot(call.sessionId,*live),std::move(decision.stage),call.cancelled,
+            [this,generation=connectionGeneration_,actor=call.sessionId,thread=call.threadId,turn=call.turnId,
+             id=call.callId,reply=std::move(done)](bool saved,OutputDraftStore::Draft next) {
+                auto current = sessions_.find(actor);
+                if (generation != connectionGeneration_ || current == sessions_.end() ||
+                    current->threadId != thread || current->turnId != turn || current->output.turnId != turn) {
+                    reply(false,QStringLiteral("暂存回合已结束。"));
+                    return;
+                }
+                reply(saved,current->publication.acknowledge(id,saved,std::move(next)));
+            });
+        return false;
+    }
     done = [this,key=call.sessionId,thread=call.threadId,turn=call.turnId,
-            segmented,path,create=call.name == "create_file",reply=std::move(done)](bool ok, const QString& result) {
+            target,create=call.name == "create_file",reply=std::move(done)](bool ok, const QString& result) {
         const auto current = sessions_.find(key);
-        if (current != sessions_.end() && current->threadId == thread && current->output.turnId == turn) {
-            auto& binding = current->output;
-            --binding.publishing;
-            if (create && ok) {
-                const auto file = OutputIntent::publishedDocument(path,QJsonDocument::fromJson(result.toUtf8()).object());
-                notePublished(current->documentSources,file);
-            }
-            if (segmented && ok) {
-                binding.draft = {};
-                DiscardDraft(key);
-            }
-        }
+        if (current != sessions_.end() && current->threadId == thread && current->output.turnId == turn &&
+            current->publication.complete(target,create,ok,result,current->documents))
+            DiscardDraft(key);
         reply(ok,result);
     };
     return true;
@@ -740,10 +568,10 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         return;
     }
     if (it->deliveryPending && call.name != "collaboration_inbox") {
-        done(false, QStringLiteral("交付文件正在归档，请等待本次交付回执。"));
+        done(false, QStringLiteral("正在处理交付或验收，请等待本次操作回执。"));
         return;
     }
-    if (it->output.stagedCalls.contains(call.callId)) {
+    if (it->publication.hasStagedCall(call.callId)) {
         done(false,QStringLiteral(R"({"ok":false,"code":"DUPLICATE_CALL","message":"此分段调用已暂存，请按回执提交下一段。"})"));
         return;
     }
@@ -773,61 +601,10 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             ticket = it->dispatch.number;
         done = TraceTool(call,std::move(done),ticket);
     }
-    const auto requestedPath = call.arguments.value("path").toString();
-    const bool commandExport = call.name == "export_command";
-    const bool outputPath = commandExport || ProjectOutputPath::isReserved(requestedPath);
-    const auto rejectOutput = [&](const QString& code, const QString& message) {
-        const QJsonObject failure{{"ok",false},{"code",code},{"message",message}};
-        done(false,QString::fromUtf8(QJsonDocument(failure).toJson(QJsonDocument::Compact)));
-    };
-    if (!OutputToolAllowed(key,*it,call.name) ||
-        (it->output.guarded && !it->isolatedWorkOrder && call.name == "collaboration_request" &&
-         call.arguments.value("action") != "create")) {
-        rejectOutput("OUT_OF_SCOPE",QStringLiteral("此操作不在本轮导出授权内。")); return;
-    }
-    if (it->output.guarded && call.name == "create_file" && !outputPath) {
-        rejectOutput("INVALID_PATH",QStringLiteral("本轮仅可在 @output/ 下新建指定文件。")); return;
-    }
-    const bool segmented = call.name == "create_file" && (call.arguments.contains("part") || call.arguments.contains("final"));
-    if (segmented && (!it->output.parts || !outputPath)) {
-        rejectOutput("OUT_OF_SCOPE",QStringLiteral("本轮未授权分段创建输出文件。")); return;
-    }
-    if (ProjectOutputPath::isReserved(call.arguments.value("root").toString()) ||
-        ProjectOutputPath::isReserved(call.arguments.value("cwd").toString())) {
-        rejectOutput("OUT_OF_SCOPE",QStringLiteral("@output/ 不能用作工作目录或职责根。")); return;
-    }
-    if (outputPath) {
-        if ((!commandExport && call.name != "create_file") || it->isolatedWorkOrder || call.ticketNumber ||
-            call.ticketRevision || !call.ticketDirectory.isEmpty()) {
-            rejectOutput("OUT_OF_SCOPE",QStringLiteral("仅普通可写会话可以新建输出文件。")); return;
-        }
-        const auto target = commandExport ? ProjectOutputPath::Prefix.toString() + requestedPath : requestedPath;
-        const auto relative = ProjectOutputPath::relative(target);
-        if (relative.isEmpty() || ProjectOutputPath::isReserved(relative) ||
-            ((commandExport || segmented || it->output.guarded) && relative.contains('/')) ||
-            (!it->output.fileName.isEmpty() && it->output.fileName != relative)) {
-            rejectOutput("INVALID_PATH",QStringLiteral("请使用本轮授权的文件名，不要指定其他目录。")); return;
-        }
-        const bool hasInputs = commandExport && call.arguments.contains("inputs");
-        if (segmented && (!call.arguments.contains("part") || !call.arguments.contains("final"))) {
-            rejectOutput("INVALID_ARGUMENT",QStringLiteral("分段提交必须同时填写 part 和 final。")); return;
-        }
-        if (call.arguments.contains("root") || call.arguments.size() != (segmented ? 4 : hasInputs ? 3 : 2)) {
-            rejectOutput("INVALID_ARGUMENT",QStringLiteral("输出操作不能指定 root 或附加参数。")); return;
-        }
-        if (commandExport) {
-            if (hasInputs && !validExportInputs(call.arguments.value("inputs"))) {
-                rejectOutput("INVALID_ARGUMENT",QStringLiteral("inputs 最多接受 64 个不重复的项目相对文件路径。无需文件时传 []，完整项目请单独传 [\".\"]。")); return;
-            }
-            const auto command = call.arguments.value("command").toString();
-            if (!publicNote.isUndefined() || command.trimmed().isEmpty() || command.size() > 16000 ||
-                !command.isValidUtf16() || command.contains(QChar::Null)) {
-                rejectOutput("INVALID_ARGUMENT",QStringLiteral("命令导出仅接受文件名 path、有效的 command 和可选的 inputs。")); return;
-            }
-        } else if (!call.arguments.value("content").isString() ||
-                   (!publicNote.isUndefined() && (!publicNote.isString() || publicNote.toString().size() > 240))) {
-            rejectOutput("INVALID_ARGUMENT",QStringLiteral("创建输出文件仅接受 path、content 和可选的 public_note。")); return;
-        }
+    const auto target = it->output.check(call,publicNote,it->isolatedWorkOrder,OutputToolAllowed(key,*it,call.name));
+    if (!target.error.isEmpty()) {
+        done(false,target.error);
+        return;
     }
     if (inspect && (it->opening || it->startingTurn || sessionByThread_.value(call.threadId) != key ||
                     CoordinatesProject(key) || (it->isolatedWorkOrder && !it->isolatedExecutor))) {
@@ -874,25 +651,21 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         const auto blocked = WorkflowRules::checkTool(state,call.name);
         if (!blocked.isEmpty()) { done(false,blocked); return; }
         if (it->output.guarded && (call.name == "ticket_create_file" || call.name == "ticket_stage_text")) {
-            const auto& prefix = it->output.ticketPrefix;
-            const auto directory = QFileInfo(requestedPath).path();
             if (owner.projectId != it->output.projectId || owner.threadId != call.threadId || work.turnId != call.turnId ||
                 work.number != it->activeTicket || !workspace->UsesProjectDirectory(owner.projectId,work.number) ||
-                requestedPath == "." || !requestedPath.isValidUtf16() ||
-                !TicketPaths::safeRelative(requestedPath) || !TicketPaths::allowedName(requestedPath) ||
-                !TicketPaths::inScope(owner.relativeDirectories,requestedPath) || directory != prefix ||
-                (!it->output.fileName.isEmpty() && QFileInfo(requestedPath).fileName() != it->output.fileName) ||
-                (call.name == "ticket_stage_text" && call.arguments.value("kind") != "file") || call.arguments.contains("root")) {
-                rejectOutput("OUT_OF_SCOPE",QStringLiteral("工单仅可在已授权的项目输出目录新建指定文件。")); return;
+                !it->output.acceptsTicketFile(call,owner.relativeDirectories)) {
+                done(false,DocumentOutput::failure("OUT_OF_SCOPE",QStringLiteral("工单仅可在已授权的项目输出目录新建指定文件。")));
+                return;
             }
         }
         call.ticketNumber = work.number;
         call.ticketRevision = work.revision;
-        if (state.value("mode") != "standard" &&
+        if ((state.value("mode") != "standard" || (!direct && call.name == "ticket_build")) &&
             (call.name == "ticket_build" || call.name == "ticket_apply_patch" || call.name == "ticket_create_file" ||
              call.name == "run_isolated_command")) {
             // Only the tool runner can supply the proof. Never parse a shell's stdout as an authenticated receipt.
-            if (call.name == "ticket_build" && (!call.arguments.contains("fresh") || call.arguments.value("fresh").isBool()))
+            if (state.value("mode") != "standard" && call.name == "ticket_build" &&
+                (!call.arguments.contains("fresh") || call.arguments.value("fresh").isBool()))
                 call.arguments["fresh"] = true;
             done = [this,project=owner.projectId,key,number=work.number,revision=work.revision,
                     tool=call.name,id=call.callId,reply=std::move(done)](bool ok,const QString& output) {
@@ -966,9 +739,10 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             done(false,QStringLiteral("当前职责目录与本轮已确认的工作目录不一致，未执行文件操作。")); return;
         }
         if (selectRoot) labels = SessionDirectories::labels(owner, it->roots);
-        if (outputPath) {
+        if (!target.path.isEmpty()) {
             if (it->output.turnId != call.turnId || !CanPublishOutput(key,*it)) {
-                rejectOutput("OUT_OF_SCOPE",QStringLiteral("本轮未确认输出目录或目录超出本轮可写范围。")); return;
+                done(false,DocumentOutput::failure("OUT_OF_SCOPE",QStringLiteral("本轮未确认输出目录或目录超出本轮可写范围。")));
+                return;
             }
             call.outputDirectory = it->output.directory;
         }
@@ -1035,8 +809,10 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
     }
     // Add the reserved prefix only after any parent-permit deferral. A requeued
     // call must pass exactly the same validation as the original wire request.
-    if (commandExport) call.arguments["path"] = ProjectOutputPath::Prefix.toString() + requestedPath;
-    if (outputPath && it->output.parts && !PrepareOutputPublication(call,done)) return;
+    if (!target.path.isEmpty()) {
+        call.arguments["path"] = target.path;
+        if (it->output.parts && !PrepareOutputPublication(call,target,done)) return;
+    }
     tools_->Execute(call, std::move(done));
 }
 
@@ -1222,6 +998,7 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
         opening.reviewerRole = previous->reviewerRole;
         opening.projectToolConfig = previous->projectToolConfig;
         opening.output = previous->output;
+        opening.publication = previous->publication;
         // This is only a candidate. A warm resume must confirm the same
         // live turn and sandbox before it may reuse a direct workflow.
         if (!previous->turnId.isEmpty() && previous->turnId == previous->output.turnId &&
@@ -1231,10 +1008,7 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
             (previous->roots == roots || (ProductSession(sessionId).parentSessionId.isEmpty() &&
                                          previous->roots == roots.first(1))))
             opening.sessionWork = previous->sessionWork;
-        opening.lastUserRequest = previous->lastUserRequest;
-        opening.lastUserTurn = previous->lastUserTurn;
-        opening.lastTaskId = previous->lastTaskId;
-        opening.documentSources = previous->documentSources;
+        opening.documents = previous->documents;
     }
     // A warm resume can keep executing with the existing MCP registration.
     if (opening.projectToolConfig.isEmpty()) {
@@ -1674,6 +1448,7 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
                         if (plan && plan->projectId == owner.projectId && !plan->guarded) restrictWrites = false;
                     }
                     it->output = {owner.projectId, {}, resumedTurn};
+                    it->publication = {};
                     it->output.guarded = it->output.readOnly = restrictWrites;
                 }
             }
@@ -1733,10 +1508,7 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
 // plugin state. Only this thread's notifications wait for its snapshot.
 struct CodexAdapterModule::Resume {
     QString session, id;
-    QString pendingOutput, priorOutput, precedingUserTurn;
-    bool userTurn = false;
-    QString turnDocument, projectRoot, outputDirectory;
-    QStringList documentSources;
+    DocumentOutput::Replay documents;
     QJsonObject thread;
     QJsonArray turns, items;
     CodexChatEvent snapshot{CodexChatEvent::Snapshot};
@@ -1779,8 +1551,8 @@ void CodexAdapterModule::Restore(const QString& sessionId, const QJsonObject& th
     const auto projectId = ProductSession(sessionId).projectId;
     for (const auto& project : projects_->Projects()) {
         if (project.id != projectId) continue;
-        state->projectRoot = project.path;
-        state->outputDirectory = project.outputDirectory;
+        state->documents.projectRoot = project.path;
+        state->documents.outputDirectory = project.outputDirectory;
         break;
     }
     const auto id = thread["id"].toString();
@@ -1837,9 +1609,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             const auto turn = state->turns.at(state->turnIndex).toObject();
             const auto turnId = turn["id"].toString();
             if (state->itemIndex < 0) {
-                state->pendingOutput.clear();
-                state->userTurn = false;
-                state->turnDocument.clear();
+                state->documents.begin();
                 snapshot.lastTurnId = turnId;
                 snapshot.lastTurnStatus = turn["status"].toString();
                 snapshot.lastTurnError = turn["error"].toObject()["message"].toString();
@@ -1856,8 +1626,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             const bool terminal = terminalTurnStatus(snapshot.lastTurnStatus);
             if (state->itemIndex < state->items.size()) {
                 const auto item = state->items.at(state->itemIndex++).toObject();
-                if (!state->child && state->userTurn)
-                    observeOutputReceipt(item,state->pendingOutput,state->turnDocument);
+                if (!state->child) state->documents.observe(item);
                 if (!state->recovered.contains(turnId))
                     TraceItem(TraceRef(sessionId,id,turnId), item, terminal, item["completedAtMs"].toInteger());
                 if (item["type"] == "commandExecution" && item["status"] != "inProgress")
@@ -1869,25 +1638,9 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
                     !productSessions_->CollaborationTurn(sessionId,turnId).number) {
                     auto current = sessions_.find(sessionId);
                     if (current != sessions_.end() && current->threadId == id) {
-                        state->userTurn = true;
-                        if (TaskIntent::continuation(message.text)) {
-                            // An interrupted/failed turn can still leave a durable
-                            // staged prefix. Only a successful publication closes it.
-                            state->pendingOutput = state->priorOutput;
-                        } else {
-                            // Keep the topic through a failed correction so a
-                            // later "continue" can recover it after a restart.
-                            if (!state->documentSources.isEmpty() &&
-                                !OutputIntent::planDocument(message.text, state->projectRoot, state->outputDirectory,
-                                                            state->documentSources.last()).usesPriorDocument())
-                                state->documentSources.clear();
-                            current->lastUserRequest = message.text;
-                            current->lastUserTurn = turnId;
-                            current->lastTaskId = OutputDraftStore::taskId(sessionId,id,state->precedingUserTurn,message.text);
-                            state->precedingUserTurn = turnId;
-                        }
+                        state->documents.user(current->documents,sessionId,id,turnId,message.text);
                         if (snapshot.lastTurnStatus == "inProgress" && current->origin.turnId != turnId)
-                            current->origin = {id,turnId,current->lastUserRequest};
+                            current->origin = {id,turnId,current->documents.lastUserRequest};
                     }
                 }
                 if (!message.role.isEmpty()) snapshot.history.append(std::move(message));
@@ -1895,14 +1648,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             }
             // A rollout can restore events without the authoritative native outcome.
             if (terminal && !state->child && !turnId.isEmpty()) {
-                if (state->userTurn) {
-                    state->priorOutput = state->pendingOutput;
-                    notePublished(state->documentSources,state->turnDocument);
-                }
-                if (snapshot.lastTurnStatus == "completed" &&
-                    !state->pendingOutput.isEmpty() && snapshot.lastTurnError.isEmpty()) {
-                    snapshot.lastTurnStatus = QStringLiteral("failed");
-                    snapshot.lastTurnError = unfinishedOutput(state->pendingOutput,false);
+                if (state->documents.finish(snapshot.lastTurnStatus,snapshot.lastTurnError)) {
                     trace_->Observe(TraceRef(sessionId,id,turnId),"state","failed",snapshot.lastTurnError,
                                     0,{},{},turn["completedAtMs"].toInteger(-1));
                 } else observeTerminal(*trace_, TraceRef(sessionId,id,turnId), turn);
@@ -1923,7 +1669,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             }
             current->opening = false;
             current->turnId = active;
-            current->documentSources = state->documentSources;
+            current->documents.sources = state->documents.sources;
             const auto owner = ExecutionOwner(sessionId);
             if (!active.isEmpty() || execution.idle)
                 execution_->Reconcile(ProductSession(owner).projectId,owner,sessionId,id,active,execution.ended);
@@ -2068,6 +1814,7 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text, Age
             return;
         }
         current->output = *output;
+        current->publication = {};
         if (!current->output.guarded && kind == CodexInputKind::User && !children_.contains(sessionId) && !CoordinatesProject(sessionId)) {
             auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
             QString error;
@@ -2118,9 +1865,8 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         PrepareTurn(sessionId, text, it->mode, kind);
         return;
     }
-    if (kind == CodexInputKind::User && !it->output.draftChecked &&
-        (it->output.continuation || (it->output.hostBound && !CoordinatesProject(sessionId) &&
-                                    !it->isolatedWorkOrder && !children_.contains(sessionId)))) {
+    if (kind == CodexInputKind::User && it->publication.beginPreparation(it->output,
+            !CoordinatesProject(sessionId) && !it->isolatedWorkOrder && !children_.contains(sessionId))) {
         PrepareDocument(sessionId,text);
         return;
     }
@@ -2215,13 +1961,8 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
     } else {
         // Replace the previous turn's workflow instructions even on a read-only turn.
         QString instructions = projectReadInstructions();
-        if (it->output.partsRequired) {
-            instructions += OutputIntent::publicationInstructions(it->output.fileName, it->output.revision);
-        } else if (it->output.guarded) {
-            instructions += QStringLiteral(
-                "Use only published read and output tools. For export_command list only necessary files in inputs "
-                "relative to the first assigned root, or pass [] when no files are needed. If publication is unavailable, "
-                "report the limitation. Do not use a terminal, patch, delegate or change project files.");
+        if (it->output.partsRequired || it->output.guarded) {
+            instructions += it->output.instructions();
         } else if (terminal) {
             if (isProductSession) instructions += projectEditInstructions() + inspectionInstructions();
             instructions += QStringLiteral(
@@ -2365,17 +2106,9 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         if (it->origin.turnId != turnId) it->origin = {};
         it->patchChanges.clear();
         if (it->startingTurn) {
-            it->output.turnId = turnId;
-            if (!it->output.userRequest.isEmpty()) {
-                // Never invalidate a checkpoint for an unsubmitted message.
-                if (!it->output.continuation) DiscardDraft(sessionId);
-                if (it->output.sourceTurn.isEmpty()) it->output.sourceTurn = turnId;
-                it->lastUserRequest = it->output.userRequest;
-                if (!it->output.usesPriorDocument && !it->output.continuation) it->documentSources.clear();
-                it->lastUserTurn = it->output.sourceTurn;
-                it->lastTaskId = it->output.taskId;
+            if (it->documents.start(it->output,turnId)) DiscardDraft(sessionId);
+            if (!it->output.userRequest.isEmpty())
                 it->origin = {threadId,turnId,it->output.userRequest};
-            }
         }
         it->startingTurn = false;
         it->interrupting = false;
@@ -2431,12 +2164,13 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         }
         execution_->Release(sessionId,turnId);
         CloseReviewerRoute(sessionId, it.value());
-        const auto unfinished = it->output.draft.path;
-        const bool pending = it->output.publishing > 0;
+        const auto error = it->publication.turnError(turn.value("status").toString(),
+                                                     turn.value("error").toObject().value("message").toString());
         it->startingTurn = false;
         it->interrupting = false;
         it->turnId.clear();
         it->output = {};
+        it->publication = {};
         it->origin = {};
         it->streaming.clear();
         it->patchChanges.clear();
@@ -2447,11 +2181,6 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         tools_->Cancel(owner, turnId);
         approvals_->EndNativeTurn(owner, threadId, turnId);
         ForgetNativeTurn(threadId, turnId);
-        QString error = turn.value("error").toObject().value("message").toString();
-        // A staged receipt is not proof of publication. Preserve native failure
-        // diagnostics unchanged, including their typed output-limit information.
-        if (turn.value("status") == "completed" && error.isEmpty() && !unfinished.isEmpty())
-            error = unfinishedOutput(unfinished,pending);
         if (turn.value("status") == "failed" || (!error.isEmpty() && turn.value("status") != "interrupted")) {
             CodexChatEvent failure{CodexChatEvent::Failure, sessionId, threadId, turnId, {},
                                    error.isEmpty() ? QStringLiteral("Codex 回合失败。") : error};
@@ -2532,7 +2261,7 @@ void CodexAdapterModule::Release(AgentApp::AgentModuleApi*) noexcept {
     pending_.clear();
     CancelRestore();
     historyPool_.waitForDone();
-    draftPool_.waitForDone();
+    drafts_.waitForDone();
     workspaceChecks_.Close();
     transport_.reset();
     fileQueries_.clear();

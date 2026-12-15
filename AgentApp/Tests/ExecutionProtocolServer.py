@@ -14,8 +14,11 @@ import urllib.parse
 from TicketSandboxFixture import filesystem_path
 
 integrity_fixture = os.getenv("AGENT_TICKET_INTEGRITY")
-scripted_turns = integrity_fixture or os.getenv("AGENT_OUTPUT_LIMIT_CASE")
-if integrity_fixture:
+corrupt_fixture = os.getenv("AGENT_CORRUPT_COLLABORATION")
+scripted_turns = corrupt_fixture or integrity_fixture or os.getenv("AGENT_OUTPUT_LIMIT_CASE")
+if corrupt_fixture:
+    from CheckCorruptCollaboration import exercise_turn
+elif integrity_fixture:
     from CheckTicketIntegrity import exercise_turn
 elif scripted_turns:
     from CheckOutputLimitRecovery import exercise_turn

@@ -130,11 +130,11 @@ def check(agent, driver, exe, root, peer):
         local = f'developer_instructions="local-override-{name}"\n' + MEMORY
         (folder / ".codex/config.toml").write_text(local, encoding="utf-8")
         config += f'[projects.{json.dumps(str(folder), ensure_ascii=False)}]\ntrust_level="trusted"\n'
-        projects.append({"id": name, "name": name, "path": folder.as_posix(), "collaborationMode": "serial"})
+        projects.append({"id": name, "name": name, "path": folder.as_posix()})
         profiles.append({"id": "provider-" + name, "name": name, "model": "fixture-" + name,
                          "contextWindow": LARGE, "baseUrl": f"{peer.url}/{name}/v1"})
     (home / "config.toml").write_text(config + MEMORY, encoding="utf-8")
-    (profile / "projects.json").write_bytes(encode({"version": 1, "activeProject": "a", "projects": projects}))
+    (profile / "projects.json").write_bytes(encode({"version": 1, "activeProject": "a", "executionMode": "serial", "projects": projects}))
     (profile / "model-services.json").write_bytes(encode({"version": 2, "defaultId": "provider-a", "profiles": profiles}))
     state, client = seed(exe, profile, peer)
     baseline = jobs(home)

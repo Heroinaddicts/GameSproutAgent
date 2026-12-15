@@ -1,4 +1,5 @@
 #include "CollaborationModule.h"
+#include "../Shared/IntegrationAcceptance.h"
 #include "../Shared/WorkflowRules.h"
 #include <QDateTime>
 
@@ -84,11 +85,14 @@ bool CollaborationModule::ObserveWorkflow(const QString& project, const QString&
         return reject(error,QStringLiteral("工具结果不属于当前执行修订，未更新验证状态。"));
     const auto prior = direct ? local["workflow"].toObject() : found->workflow;
     auto state = prior;
-    if (state.value("mode") == "standard" || state.value("mode") == "explore") return true;
+    if (state.value("mode") == "explore" ||
+        (state.value("mode") == "standard" && (direct || tool != "ticket_build"))) return true;
     // A cancelled call, a restored response and a joined RPC must not count as a second attempt.
     auto calls = state.value("observedCalls").toArray();
     if (calls.contains(callId)) return true;
     WorkflowRules::observe(state,tool,callId,ok,receipt);
+    if (!direct && tool == "ticket_build")
+        IntegrationAcceptance::observe(state,revision,callId,ok,receipt);
     if (state == prior && tool != "ticket_build") return true;
     calls.append(callId);
     state["observedCalls"] = calls;

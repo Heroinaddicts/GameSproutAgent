@@ -6,14 +6,17 @@
 #include "IProjectModule.h"
 #include "IProjectRemoval.h"
 #include "IProjectExecutionModule.h"
+#include "ISessionRoster.h"
 #include "../Shared/BackgroundQueue.h"
 
 #include <QHash>
+#include <QJsonArray>
 #include <QMap>
 #include <QObject>
 #include <QSet>
 
-class SessionModule final : public ISessionModule, public ISessionDispatchReceipts, public ISessionDispatchRecovery, public IProjectRemovalRoster {
+class SessionModule final : public ISessionModule, public ISessionDispatchReceipts, public ISessionDispatchRecovery,
+                            public IProjectRemovalRoster, public ISessionRoster {
 private:
     struct State {
         struct RestoredTurn { QString status, error; };
@@ -37,6 +40,7 @@ private:
     void Release(AgentApp::AgentModuleApi*) noexcept override;
 
     QList<AgentSession> Sessions(const QString& projectId) const override;
+    std::optional<SessionRosterEntry> FindSession(const QString& projectId, const QString& sessionId) const override;
     QString ActiveSessionId(const QString& projectId) const override { return selected_.value(projectId); }
     bool CreateSession(const QString& projectId, const QString& name, QString& error) override;
     bool CreateChildSession(const QString& projectId, const QString& name, const QString& responsibility,
@@ -93,6 +97,8 @@ private:
         int deliveryVersion = 0;
         qint64 readyMs = 0;
         qint64 resumedThroughDependency = 0;
+        QJsonArray waitingFor;
+        bool unresolvedDependencies = false;
         bool receiptOnly = false;
         bool awaitingAdmission = false;
         bool guardianApplied = false;
@@ -157,8 +163,11 @@ private:
     quint64 executionSubscription_ = 0;
     ICodexAdapterModule* adapter_ = nullptr;
     ICollaborationModule* collaboration_ = nullptr;
+    const IDispatchLedger* dispatchLedger_ = nullptr;
     quint64 collaborationSubscription_ = 0;
     QString dispatchPath_;
+    QJsonArray isolatedJobs_, isolatedTurns_;
+    QSet<QString> isolatedActiveOwners_;
     QMap<qint64, Dispatch> dispatches_;
     QHash<QString, AgentCollaborationWork> lastDispatchTurn_;
     QHash<QString, QString> lastDispatchEventId_;

@@ -19,6 +19,10 @@ public:
                                   const QString& note, const QStringList& paths, const QString& operationId,
                                   CollaborationRequest& result, QString& error) = 0;
     using DeliveryReply = std::function<void(bool,const CollaborationRequest&,const QString&)>;
+    // The final sign-off may require a full read of the integrated source tree.
+    virtual void SignAsync(const QString& project, const QString& actor, qint64 number, int revision,
+                           const QString& note, const QString& operation,
+                           std::function<bool()> stillCurrent, DeliveryReply reply) = 0;
     virtual void DeliverAsync(const QString& project, const QString& actor, qint64 number, int revision,
                               const QString& note, const QStringList& paths, const QString& operation,
                               std::function<bool()> stillCurrent, DeliveryReply reply) = 0;

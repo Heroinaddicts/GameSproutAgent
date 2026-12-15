@@ -1,4 +1,5 @@
 #include "IAgentRunModule.h"
+#include "../Modules/Shared/SessionActivity.h"
 #include <QCoreApplication>
 #include <stdexcept>
 
@@ -17,6 +18,41 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void Release(AgentApp::AgentViewApi*) override {}
+
+    void CheckActivity(const AgentTaskSpec& spec, bool first) {
+        // Reuse the queued call ID across two other turns and the same parent thread across sessions.
+        const auto other = [&](const QString& thread, const QString& turn) {
+            ProjectToolCall owner{"queue-owner",thread,turn,"queued","/project","delegate_tasks",{}};
+            AgentTaskRecord task;
+            AgentRunRecord run;
+            QString error;
+            bool created = false;
+            check(tasks_->Create(owner,spec,task,created,error) && created == first && runs_->Begin(task,run,error),
+                  "Could not persist separate parent turn");
+            return task.id;
+        };
+        const auto later = other("editor-thread","turn-2");
+        const auto elsewhere = other("other-thread","turn-1");
+        const auto capture = [&](const AgentTraceRef& ref) { return SessionActivity::capture(*tasks_,*runs_,ref); };
+        const auto queue = capture({"queue-owner","editor-thread","turn-1",{}});
+        check(queue.tasks.size() == 3 && queue.runs.size() == 3 &&
+              queue.runFor(later).id.isEmpty() && queue.runFor(elsewhere).id.isEmpty(),
+              "Sibling activity leaked across parent threads or turns");
+        for (const auto& task : queue.tasks)
+            check(queue.runFor(task.id).taskId == task.id, "Lost the run belonging to a sibling");
+        const auto next = capture({"queue-owner","editor-thread","turn-2",{}});
+        check(next.tasks.size() == 1 && next.tasks.first().id == later && next.runs.size() == 1 &&
+              next.runFor(later).id == next.runs.first().id, "Next turn selected the wrong child");
+        const auto editor = capture({"editor","editor-thread","turn-1",{}});
+        check(editor.tasks.size() == 2 && editor.runs.size() == 2 &&
+              editor.runFor(queue.tasks.first().id).id.isEmpty(), "Mixed activity between sessions");
+        const auto selected = capture({"editor","editor-thread","turn-1",editor.tasks.first().id});
+        check(selected.tasks.size() == 2 && selected.runs.size() == 2, "Selecting a child hid its siblings");
+        for (const auto& run : editor.runs)
+            check(selected.runFor(run.taskId).id == run.id, "Child turn displaced its parent turn");
+        const auto incomplete = capture({"editor","editor-thread",{},{}});
+        check(incomplete.tasks.isEmpty() && incomplete.runs.isEmpty(), "Missing parent turn exposed activity");
+    }
 
     void Update(AgentApp::AgentViewApi*) override {
         if (finished_) return;
@@ -110,6 +146,7 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
                   "Lost task interrupted before thread creation");
             check(tasks_->Records("").isEmpty() && runs_->Records("another-session").isEmpty(), "Exposed another session");
         }
+        CheckActivity(spec,first);
         std::puts("Verified task lifecycle");
         QCoreApplication::quit();
     }

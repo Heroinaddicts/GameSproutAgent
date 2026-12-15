@@ -4,6 +4,7 @@
 #include "AgentStateFile.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
+#include "../Shared/WorkspaceBinding.h"
 
 #include <QCryptographicHash>
 #include <QDebug>
@@ -14,13 +15,35 @@
 #include <QSaveFile>
 #include <QTemporaryFile>
 #include <QStringConverter>
-#include <QUuid>
 #include <algorithm>
 
 namespace TicketFileTools {
 #ifdef AGENT_TEST_TICKET_WRITES
 void beforePublish(QFileDevice& staged);
 #endif
+
+bool Binding::load(const ProjectToolCall& call, const QString& ticket, const QStringList* writable) {
+    directory = call.ticketDirectory.isEmpty() ? QFileInfo(call.cwd).absolutePath() : call.ticketDirectory;
+    QString error;
+    if (!WorkspaceBinding::load(directory,identity,error)) return false;
+    const auto project = identity.value("projectId").toString();
+    const auto number = identity.value("number").toInteger();
+    // The host passes a trusted ticket directory. Verify its entire project-relative suffix.
+    const auto suffix = QDir::cleanPath(WorkspaceBinding::ticket(".",project,number));
+    if (!directory.endsWith("/" + suffix) || QString::number(number) != ticket
+        || (call.ticketNumber && call.ticketNumber != number) || identity.value("actorId") != call.sessionId)
+        return false;
+    store = WorkspaceBinding::store(directory.chopped(suffix.size()),project);
+    const auto scope = identity.value("writableDirectories").toArray();
+    if (scope.isEmpty() || (writable && scope != QJsonArray::fromStringList(*writable))) return false;
+    for (const auto& dir : scope)
+        if (!TicketPaths::safeRelative(dir.toString()) || !TicketPaths::allowedName(dir.toString())) return false;
+    if (identity.contains("projectRoot"))
+        return !call.ticketDirectory.isEmpty() && identity.value("projectRoot") == call.cwd;
+    static const QRegularExpression validGroup("^(?:[1-9][0-9]*|[a-f0-9]{64})$");
+    return call.cwd == QDir(directory).filePath("workspace") && validGroup.match(identity.value("group").toString()).hasMatch();
+}
+
 namespace {
 using Result = ProjectReadTools::Result;
 using namespace ProjectFileAccess;
@@ -44,34 +67,22 @@ QJsonObject definition(const QString& name, const QString& description, QJsonObj
 }
 
 struct Workspace {
-    QString root, baseline, imports, id, liveLedger;
+    QString root, baseline, imports, id, liveLedger, writeLock;
     QStringList writable;
 };
 bool bind(const ProjectToolCall& call, const QStringList& writable, const QString& ticket, Workspace& ws) {
     const QFileInfo root(call.cwd);
-    const QDir order = call.ticketDirectory.isEmpty() ? root.dir() : QDir(call.ticketDirectory);
-    const QDir tickets(QFileInfo(order.path()).absolutePath());
-    const QDir store(QFileInfo(tickets.path()).absolutePath());
-    QJsonObject id;
-    QString failure;
-    const auto identity = resolve(order.path(),"identity.json");
-    if (writable.isEmpty() || !QDir::isAbsolutePath(call.cwd) || root.canonicalFilePath() != call.cwd
-        || isLink(root) || !root.isDir() || order.dirName() != ticket
-        || tickets.dirName() != "tickets" || QFileInfo(store.absolutePath()).dir().dirName() != "workspaces"
-        || identity.isEmpty() || !AgentApp::StateFile::Load(identity,id,failure)) return false;
-    const auto group = id.value("group").toString();
-    static const QRegularExpression validGroup("^(?:[1-9][0-9]*|[a-f0-9]{64})$");
-    if (id["projectId"].toString().isEmpty()
-        || store.dirName() != sha(id["projectId"].toString().toUtf8()) || QUuid(id["workspaceId"].toString()).isNull()
-        || id["actorId"].toString() != call.sessionId || id["number"].toInteger() <= 0
-        || QString::number(id["number"].toInteger()) != ticket || id["writableDirectories"].toArray() != QJsonArray::fromStringList(writable)) return false;
+    Binding binding;
+    if (!QDir::isAbsolutePath(call.cwd) || root.canonicalFilePath() != call.cwd || isLink(root) || !root.isDir()
+        || !binding.load(call,ticket,&writable)) return false;
+    const QDir order(binding.directory);
+    const auto& id = binding.identity;
     if (id.contains("projectRoot")) {
-        if (call.ticketDirectory.isEmpty() || id["projectRoot"].toString()!=call.cwd) return false;
-        ws = {call.cwd,resolve(order.path(),"originals"),{},id["workspaceId"].toString(),order.filePath("edits.json"),writable};
+        ws = {call.cwd,resolve(order.path(),"originals"),{},id["workspaceId"].toString(),order.filePath("edits.json"),
+              QDir(binding.store).filePath("source-write.lock"),writable};
         return !ws.baseline.isEmpty() && !isLink(QFileInfo(ws.liveLedger));
     }
-    if (root.fileName()!="workspace" || root.dir()!=order || !validGroup.match(group).hasMatch()) return false;
-    ws = {call.cwd, resolve(store.path(),"baselines/"+group),order.filePath("imports.json"),id["workspaceId"].toString()};
+    ws = {call.cwd, resolve(binding.store,"baselines/"+id.value("group").toString()),order.filePath("imports.json"),id["workspaceId"].toString()};
     return !ws.baseline.isEmpty() && QFileInfo(ws.baseline).isDir() && !isLink(QFileInfo(ws.imports));
 }
 
@@ -428,7 +439,7 @@ Result changes(const Workspace& ws, const QStringList& writable, const QJsonObje
     if (!AgentApp::StateFile::Load(ws.liveLedger.isEmpty()?ws.imports:ws.liveLedger,ledger,failure)) return error("READ_FAILED",failure);
     if (!ledger.value("pending").toObject().isEmpty()) {
         if (ws.liveLedger.isEmpty()) return error("WORKSPACE_BUSY","An import must finish before inspecting the candidate.");
-        QLockFile lock(QFileInfo(ws.liveLedger).dir().absoluteFilePath("../../source-write.lock"));
+        QLockFile lock(ws.writeLock);
         if (!lock.tryLock(5000)) return error("WORKSPACE_BUSY","Another ticket is writing to the project.");
         ledger = {};
         if (!loadEdits(ws,ledger,failure)) return error("READ_FAILED",failure);
@@ -635,9 +646,7 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
         return error("OUT_OF_SCOPE","Ticket tools cannot use @output/.",call.arguments.value("path").toString());
     Workspace ws;
     if (call.name=="rea_inspect") {
-        if (call.ticketNumber<=0 || call.ticketRevision<=0 || QString::number(call.ticketNumber)!=ticket
-            || call.ticketDirectory.isEmpty() || QFileInfo(call.ticketDirectory).canonicalFilePath()!=call.ticketDirectory
-            || isLink(QFileInfo(call.ticketDirectory)) || !bind(call,writable,ticket,ws))
+        if (call.ticketNumber<=0 || call.ticketRevision<=0 || call.ticketDirectory.isEmpty() || !bind(call,writable,ticket,ws))
             return ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("无法确认本次分析所属的工单、工作区或接单会话。"));
         for (const auto field : {"path","other"}) {
             if (!call.arguments.contains(field)) continue;
@@ -707,7 +716,7 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
     std::optional<QLockFile> writeLock;
     if (!ws.liveLedger.isEmpty() && (name=="ticket_create_file" || name=="ticket_apply_patch")) {
         // Shared by every live ticket in this project; short held across the version check and commit.
-        writeLock.emplace(QDir(call.ticketDirectory).absoluteFilePath("../../source-write.lock"));
+        writeLock.emplace(ws.writeLock);
         if (!writeLock->tryLock(5000)) return error("WORKSPACE_BUSY","Another ticket is writing to the project.",rel);
     }
     if (name == "ticket_checkpoint") {

@@ -1,10 +1,13 @@
 set(root "${fixtures}/valid")
 unset(ENV{AGENT_TEST_FAIL_VIEW})
 unset(ENV{AGENT_TEST_OLD_API})
+unset(ENV{AGENT_TEST_WRONG_ABI})
 if(scenario STREQUAL "Rollback")
     set(ENV{AGENT_TEST_FAIL_VIEW} 1)
 elseif(scenario STREQUAL "ApiMismatch")
     set(ENV{AGENT_TEST_OLD_API} 1)
+elseif(scenario STREQUAL "AbiMismatch")
+    set(ENV{AGENT_TEST_WRONG_ABI} 1)
 endif()
 
 execute_process(
@@ -17,6 +20,13 @@ if(scenario STREQUAL "Lifecycle" AND NOT status EQUAL 0)
     message(FATAL_ERROR "Agent exited with ${status}: ${output}\n${errors}")
 elseif(NOT scenario STREQUAL "Lifecycle" AND status EQUAL 0)
     message(FATAL_ERROR "Agent accepted an invalid plugin or a failed launch: ${output}")
+endif()
+
+if(scenario STREQUAL "AbiMismatch")
+    if(output MATCHES "probe[.]" OR NOT errors MATCHES "TraceModule" OR NOT errors MATCHES "ABI mismatch")
+        message(FATAL_ERROR "Expected rejection before plugin entry: ${output}\n${errors}")
+    endif()
+    return()
 endif()
 
 if(scenario STREQUAL "ApiMismatch")

@@ -67,7 +67,9 @@ ctest --test-dir AgentApp/build/arm64 -C Debug --output-on-failure
 
 ## 注册与生命周期
 
-每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主先检查 `GetAgentPluginApiVersion`，再查找 `GetAgentModule` 或 `GetAgentView`。当前插件 ABI 为 **25**。IProjectModule 提供全局串行与并行模式，IContextBudgetModule 按 Agent 身份绑定线程、窗口及每次模型请求需要的执行环境。SessionModule 提供按会话查询自动协作工作的接口，供会话树显示排队、执行和验收。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
+每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主依次检查 `GetAgentPluginApiVersion` 和 `GetAgentPluginAbi`，两者均匹配后才调用 `GetAgentModule` 或 `GetAgentView`。当前插件 ABI 为 **26**。IProjectModule 提供全局串行与并行模式，IContextBudgetModule 按 Agent 身份绑定线程、窗口及每次模型请求需要的执行环境。SessionModule 提供按会话查询自动协作工作的接口，供会话树显示排队、执行和验收。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
+
+版本 26 新增工单恢复查询与异步签收接口。[构建入口](../AgentApp/Launcher/Launcher.cmake) 自动汇总启动器 API、Module 和 View 公共接口头文件的相对路径及内容，结合编译器、指针宽度、Qt 版本生成指纹，并区分 Debug 和 Release。换行符差异不会改变指纹，修改注释也可能要求配套重编。独立构建插件时应使用同一套公共头文件与工具链。版本或指纹不符时，查看诊断中的插件路径，重新构建部署宿主和插件。
 
 版本 25 在 `CollaborationRequest` 增加任务状态和已同步规格版本。`ICollaborationModule::Create` 根据原始需求和分工内容自动匹配规则，`AdvanceWorkflow` 推进经身份与修订核对的步骤。直接处理用户请求时使用 `ISessionWorkflow`，界面通过 `SessionProgress` 读取摘要。通知编号为 0 表示会话任务状态更新，不触发派单与工单列表刷新。`IWorkflowJournal` 只由宿主记录真实工具结果，不能向模型开放自填构建回执的入口。具体约束见[原生开发流程](AgentApp原生开发流程.md)。
 

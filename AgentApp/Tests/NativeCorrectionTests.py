@@ -60,7 +60,6 @@ class NativeCorrectionTests(unittest.TestCase):
         self.assertNotIn(self.peer.server_port, (8081, 8082))
         self.relay = self.listen(guard.Handler)
         self.relay.route = "/guard"
-        self.relay.projects = root / "projects.json"
         self.relay.policy = root / "budget/sessions.json"
         self.relay.policy.parent.mkdir()
         self.relay.model_routes = guard.ModelRoutes(None, MODEL, LARGE, "", None)
@@ -81,7 +80,8 @@ class NativeCorrectionTests(unittest.TestCase):
     def publish(self, route="first", **changes):
         row = dict(thread=THREAD, project="p", role="component_lead", target=LARGE,
                    modelRoute=route, modelProfileId="same", pinnedContext={**self.context, **changes})
-        policy = dict(version=2, agents={AGENT: row}, projectSessions={"p": [{"id": AGENT}]})
+        policy = dict(version=2, agents={AGENT: row}, projectSessions={"p": [{"id": AGENT}]},
+                      executionPolicy={"version": 1, "mode": "serial"})
         self.relay.policy.write_bytes(encode(policy))
 
     def send(self, body):

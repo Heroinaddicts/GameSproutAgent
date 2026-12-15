@@ -1,5 +1,6 @@
 #include "AgentLauncherApi.h"
 #include "IAgentHistory.h"
+#include "ISessionModule.h"
 #include "IWorkbenchNavigation.h"
 #include "ReaViews.h"
 #include "SessionTreeDriver.h"
@@ -13,6 +14,7 @@
 #include <QDialog>
 #include <QDockWidget>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QHash>
 #include <QLabel>
 #include <QLineEdit>
@@ -30,7 +32,9 @@
 #include <QTextDocumentFragment>
 #include <QTextLayout>
 #include <QTextTable>
+#include <QTimer>
 #include <QTreeView>
+#include <QUuid>
 #include <cstdio>
 
 namespace {
@@ -790,6 +794,82 @@ class StoredTraceView final : public AgentApp::IAgentView {
         }
         ++previewStep_;
     }
+    void checkLivePages(IAgentTraceWriter& writer, const QString& project, const QString& parent,
+                        const AgentTraceRef& original, int pageSize) {
+        check(pageSize>6 && pageSize<65 && !parent.isEmpty() && parent!=original.sessionId &&
+              nav_->OpenSession(project,parent),"Cannot open independent parent timeline");
+        const AgentTraceRef live{parent,"page-thread",QUuid::createUuid().toString(QUuid::WithoutBraces),{}};
+        auto* browser=widget<QTextBrowser>("agentTimeline");
+        auto* slider=widget<QSlider>("traceReplay");
+        auto* older=widget<QPushButton>("traceOlder");
+        auto* latest=widget<QPushButton>("traceLatest");
+        QStringList rows;
+        auto append=[&](int count) {
+            for (int i=0;i<count;++i) {
+                const auto id=QString::number(rows.size());
+                rows.append("live-row-"+id+".");
+                writer.Observe(live,"progress",id,rows.last());
+            }
+        };
+        auto expect=[&](const QStringList& wanted) {
+            const auto text=browser->toPlainText();
+            QStringList shown;
+            auto matches=QRegularExpression(QStringLiteral(R"(live-row-(?:\d+|proof)\.)")).globalMatch(text);
+            while (matches.hasNext()) shown.append(matches.next().captured());
+            if (shown!=wanted)
+                std::fprintf(stderr,"Expected %s, saw %s\n",qPrintable(wanted.join(' ')),qPrintable(shown.join(' ')));
+            check(shown==wanted && !text.contains("page-marker-"),"Missing, repeated, stale or foreign timeline rows");
+            if (wanted.contains("live-row-proof."))
+                check(text.count(QStringLiteral("收起"))==1,"Expanded receipt duplicated or folded during refresh");
+        };
+        auto advance=[&](int count) {
+            append(count);
+            // Wait for the normal trace subscription, without selecting the turn again.
+            // The tool start and its receipt occupy two slider positions but one visible row.
+            QEventLoop loop;
+            QTimer poll;
+            QObject::connect(&poll,&QTimer::timeout,&loop,[&] {
+                if (slider->maximum()==rows.size()) loop.quit();
+            });
+            poll.start(10);
+            QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+            if (slider->maximum()!=rows.size()) loop.exec();
+            check(slider->maximum()==rows.size() && slider->value()==slider->maximum(),"Live trace did not advance");
+        };
+        append(pageSize-2);
+        writer.Observe(live,"tool-start","proof","read_file",0,{},{},-1,{{"path","sample.txt"}});
+        writer.Observe(live,"tool-result","proof",
+                       R"({"ok":true,"path":"sample.txt","lines":[{"number":1,"text":"live-row-proof."}]})",0,{},"ok");
+        nav_->SelectRound(live);
+        expect(rows);
+        const auto link=browser->document()->find(QStringLiteral("展开"));
+        check(!link.isNull() && link.charFormat().anchorHref().startsWith("event:"),"Missing live receipt link");
+        browser->anchorClicked(QUrl(link.charFormat().anchorHref()));
+        rows.append("live-row-proof.");
+        expect(rows);
+        advance(1);
+        expect(rows);
+        advance(3);
+        expect(rows.mid(3));
+        older->click();
+        const auto pinned=rows.mid(0,3);
+        expect(pinned);
+        advance(2);
+        expect(pinned);
+        check(latest->isEnabled() && !browser->toPlainText().contains("sample.txt"),
+              "Pinned page followed a new receipt without a click");
+        latest->click();
+        expect(rows.mid(rows.size()-pageSize));
+        advance(1);
+        expect(rows.mid(rows.size()-pageSize));
+        older->click();
+        expect(rows.mid(0,6));
+        check(nav_->OpenSession(project,original.sessionId),"Cannot return to the replayed session");
+        nav_->SelectRound(original);
+        check(browser->toPlainText().contains("page-marker-64.") && !browser->toPlainText().contains("live-row-") &&
+              !widget<QTextBrowser>("agentDetails")->toPlainText().contains("live-row-"),
+              "Backtracking leaked the other session's page or receipt");
+    }
     bool Initialize(AgentApp::AgentViewApi* api) override {
         nav_=api->GetAgentView<IWorkspaceTree>("HierarchyUI");
         history_=api->GetAgentModule<IAgentHistory>("AgentRunModule");
@@ -802,7 +882,7 @@ class StoredTraceView final : public AgentApp::IAgentView {
             break;
         }
     }
-    void Update(AgentApp::AgentViewApi*) override {
+    void Update(AgentApp::AgentViewApi* api) override {
         if (done_) return;
         AgentTraceRef ref{qEnvironmentVariable("REPLAY_SESSION"),qEnvironmentVariable("REPLAY_THREAD"),qEnvironmentVariable("REPLAY_TURN"),{}};
         const auto mode = qEnvironmentVariable("AGENT_REA_PREVIEW");
@@ -971,9 +1051,16 @@ class StoredTraceView final : public AgentApp::IAgentView {
             check(browser->toPlainText().contains("page-marker-0."),"Oldest evidence inaccessible");
             latest->click();
             check(browser->toPlainText().contains("page-marker-64."),"Follow latest did not resume");
+            const int pageSize=int(browser->toPlainText().count("page-marker-"));
             slider->setValue(1);
             check(browser->toPlainText().contains("page-marker-1.") && !browser->toPlainText().contains("page-marker-2.")
                 && !details->toPlainText().contains("page-marker-64."),"Page navigation leaked events beyond replay cursor");
+            auto* sessions=api->GetAgentModule<ISessionModule>("SessionModule");
+            check(sessions,"Missing session directory");
+            QString parent;
+            for (const auto& session:sessions->Sessions(pid))
+                if (session.id==ref.sessionId) parent=session.parentSessionId;
+            checkLivePages(*writer,pid,parent,longTurn,pageSize);
             nav_->SelectRound(ref);
             check(!browser->toPlainText().contains("page-marker-"),"Long trace leaked into previous turn");
         }

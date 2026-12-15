@@ -24,7 +24,11 @@ bool ConsoleUI::Initialize(AgentApp::AgentViewApi* api) {
     panel_ = new QWidget;
     refreshTimer_ = new QTimer(panel_);
     refreshTimer_->setSingleShot(true);
-    QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] { Refresh(true); });
+    // The tree consumes the same command burst on its timer. Queue the
+    // console work separately; a session switch can supersede this timeout.
+    QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] {
+        if (refreshPending_ && !refreshTimer_->isActive()) Refresh(true);
+    }, Qt::QueuedConnection);
     ui_.setupUi(panel_);
     ui_.commandList->setUniformItemSizes(true);
     ui_.commandList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -40,10 +44,12 @@ bool ConsoleUI::Launch(AgentApp::AgentViewApi*) {
     projectSubscription_ = projects_->Subscribe([this] { SelectSession(); });
     sessionSubscription_ = sessions_->Subscribe([this](const QString& id) {
         if (id.isEmpty()) SelectSession();
-        else if (id==sessionId_ && refreshTimer_->isActive() && !sessions_->Conversation(id).busy) Refresh(true);
+        else if (id==sessionId_ && refreshPending_ && !sessions_->Conversation(id).busy) Refresh(true);
     });
     approvalSubscription_ = approvals_->Subscribe([this](const QString& id) {
-        if (id == sessionId_ && !refreshTimer_->isActive()) refreshTimer_->start(45);
+        if (id != sessionId_ || refreshPending_) return;
+        refreshPending_ = true;
+        refreshTimer_->start(45);
     });
     SelectSession();
     return projectSubscription_ && sessionSubscription_ && approvalSubscription_;
@@ -62,6 +68,7 @@ void ConsoleUI::SelectSession() {
 
 void ConsoleUI::Refresh(bool revealRunning) {
     refreshTimer_->stop();
+    refreshPending_ = false;
     auto* list = ui_.commandList;
     const int oldRow = list->currentRow();
     const bool follow = oldRow < 0 || oldRow == records_.size() - 1;

@@ -68,6 +68,16 @@ public:
     virtual QMap<qint64,CollaborationRequest> DispatchSnapshot() const = 0;
 };
 
+// Startup diagnostics for the host. Isolated files remain untouched and are
+// verified again on restart. Never advertise their tickets as dispatchable.
+class ICollaborationRecovery {
+public:
+    virtual ~ICollaborationRecovery() = default;
+    virtual QStringList RecoveryWarnings() const = 0;
+    virtual bool IsQuarantined(qint64 number) const = 0;
+    virtual bool HasUnreadableTickets() const = 0;
+};
+
 class ICollaborationModule : public AgentApp::IAgentModule {
 public:
     // Includes incoming and outgoing requests. Other sessions in the same project cannot inspect them.

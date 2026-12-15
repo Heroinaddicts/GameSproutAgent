@@ -2,7 +2,7 @@
 
 #include "Header.h"
 #include "ProjectToolServer.h"
-#include "OutputDraft.h"
+#include "DocumentDelivery.h"
 #include "IContextBudgetModule.h"
 #include "IApprovalModule.h"
 #include "IAgentTaskModule.h"
@@ -62,30 +62,9 @@ private:
         QJsonObject sessionWork;
         bool verifying = false;
         QString turnId;
-        struct OutputBinding {
-            QString projectId, directory, turnId;
-            QString fileName, ticketPrefix, userRequest;
-            bool guarded = false;
-            bool readOnly = false;
-            bool projectCommands = false;
-            // Permissions are per turn. Only the acknowledged prefix can resume.
-            bool parts = false;
-            bool partsRequired = false;
-            bool hostBound = false;
-            bool revision = false;
-            bool pathOnly = false;
-            bool usesPriorDocument = false;
-            QString workflow;
-            QString suggestedName;
-            QString taskId, sourceTurn;
-            bool continuation = false, draftChecked = false, staging = false;
-            OutputDraftStore::Draft draft;
-            QSet<QString> stagedCalls;
-            int publishing = 0;
-        } output;
-        QString lastUserRequest, lastUserTurn, lastTaskId;
-        // Topic continuity only. Never reuse a destination or a write grant.
-        QStringList documentSources;
+        DocumentOutput::Policy output;
+        DocumentOutput::Publication publication;
+        DocumentOutput::History documents;
         QHash<QString, QString> streaming;
         QHash<QString, QJsonArray> patchChanges;
         DispatchToolScope dispatch;
@@ -168,11 +147,12 @@ private:
     bool CoordinatesProject(const QString& actor) const;
     bool CanUseTerminal(const QString& actor, const Session& session) const;
     bool CanEditProject(const QString& actor, const Session& session) const;
-    std::optional<Session::OutputBinding> ResolveOutput(const QString& actor, const Session& session, const QString& text,
-                                                       CodexInputKind kind, int ticketRevision, QString& error) const;
+    std::optional<DocumentOutput::Policy> ResolveOutput(const QString& actor, const Session& session, const QString& text,
+                                                         CodexInputKind kind, int ticketRevision, QString& error) const;
     bool CanPublishOutput(const QString& actor, const Session& session) const;
     bool OutputToolAllowed(const QString& actor, const Session& session, const QString& name) const;
-    bool PrepareOutputPublication(ProjectToolCall& call, IToolRunModule::Completion& done);
+    bool PrepareOutputPublication(ProjectToolCall& call, const DocumentOutput::Target& target,
+                                  IToolRunModule::Completion& done);
     OutputDraftStore::Slot DraftSlot(const QString& actor, const Session& session) const;
     void DiscardDraft(const QString& actor);
     void PrepareDocument(const QString& actor, const QString& text);
@@ -237,7 +217,7 @@ private:
     std::unique_ptr<ProjectToolServer> toolServer_;
     std::unique_ptr<CodexTransport> transport_;
     QThreadPool historyPool_;
-    QThreadPool draftPool_;
+    DocumentOutput::DraftQueue drafts_;
     AgentApp::BackgroundQueue workspaceChecks_;
     QHash<QString,std::shared_ptr<Resume>> restoring_;
     std::deque<QJsonObject> deferredServerCalls_;
