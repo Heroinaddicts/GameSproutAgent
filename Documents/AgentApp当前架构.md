@@ -57,11 +57,15 @@ flowchart TD
 
 排队的请求会在准入前复核当前策略。如果宿主无法发布变更，预算模块暂停旧中继，后续绑定时重试发布。策略发布和模型服务可用性是两个独立的检查点。
 
+[费用台账](../AgentApp/Modules/ContextBudgetModule/task_usage.py)在付费请求或设有限额的请求发出前，为每次尝试独立登记任务、日期、预留金额和重试标记。同一数据目录的中继通过 SQLite 事务串行核对准入，网络请求在事务外进行。可确认未发出的请求释放预留。收到回执后先同步写入 `provider-usage.jsonl`，再提交预留变更。若进程中断，下次准入从流水尾部按尝试标识核对，未确认用量继续占额。界面分列已计价金额和未确认预留，二者不可混作服务商账单。备份或恢复费用记录时需一起保存流水与对应的 `.holds.sqlite3` 数据库。
+
 ### 会话、工单与回合
 
 直接开发可以在单个会话中完成，不需要先派单。跨会话协作由工单标识关联发单方、接单方、修订和交付版本。调度器通过宿主工单记录判断执行资格，模型只看所属会话允许访问的收件信息。启动时隔离可识别的异常工单及受影响的依赖，保留原始文件和调度信息。修复原件后重新启动可重新判定。
 
 工单模块通过[只读会话名册](../AgentApp/Modules/Interface/ISessionRoster.h)查找同一项目的成员，只取得上级会话、线程和职责目录。会话调度从工单台账快照按编号查找请求，再核对参与者身份。工单模块与会话调度仍需交换信息，双方各自维护自己的状态。
+
+任务、运行记录和执行回放分别按记录核对身份与状态。损坏记录留在原位置，阻止同名补写。回放快照与待合并事件按回合共同隔离，正文按需读取。工作台从恢复接口汇总受影响的类别、数量和定位信息。修复原件后重启重新核对。基础目录无法可靠访问时仍停止加载。
 
 ### 工作台查询
 
@@ -74,6 +78,8 @@ flowchart TD
 [WorkspaceBinding](../AgentApp/Modules/Shared/WorkspaceBinding.h) 统一工作区元数据路径和身份读取。准备工作区时确定项目根、接单会话和可写目录。工具执行时将调用身份与绑定重新核对，构建证明再核对工作区 ID、工单修订、实际调用和输入清单。用户指定位置优先于项目输出目录，临时命令目录另行管理。
 
 对于同源多单开发，最后签收前在后台核对当前输入和验证目标。如果验证后改动源码，须针对当前候选重新验证。已单独派出的验证任务必须提供自己的测试回执。签收时重新检查回合是否有效、相关工单和项目路径有无变化。详见[集成验收](../AgentApp/Modules/Shared/IntegrationAcceptance.h)。
+
+独立验证把必须通过的目标与成功证据分开保存。真实测试即使首次失败，也按构建系统、模式和目录登记目标。交付和验收时检查同一候选上的全部目标，其他目录的成功不能抵消失败。协议适配器用会话、线程、回合和调用标识区分原生执行，保留原调用标识核对构建清单。同一执行的相同回执只计一次，冲突回执不能证明通过。
 
 ### 文档交付
 
@@ -99,6 +105,9 @@ flowchart TD
 |---|---|
 | 同项目切换串并行、重启恢复和中继排队 | [宿主恢复](../AgentApp/Tests/CheckExecutionRecovery.cmake)、[请求准入](../AgentApp/Tests/LocalAdmissionTests.py) |
 | 任务与运行记录、选择历史回合 | `Agent.Tasks.Lifecycle`、`Agent.Desktop.TraceRoundsProtocol` |
+| 费用中断、重启与重试额度 | `Agent.Context.UsageRecovery`、`Agent.Context.TaskUsage` |
+| 异常任务、运行记录与回放隔离 | `Agent.Tasks.CorruptRecovery`、`Agent.Execution.HistoryRecovery` |
+| 独立测试首次失败、跨目标与复验 | `Agent.Collaboration.WorkflowProof`、`Agent.Collaboration.IntegrationAcceptance` |
 | 项目规格、需求分组、显式继续和修订隔离 | `Agent.Desktop.ProjectRequirements`、`Agent.Workflow.RequirementContext` |
 | 持续追加、展开回执、翻页和刷新延迟 | [历史回放](../AgentApp/Tests/StoredTraceView.cpp)、[离屏负载回放](../AgentApp/Tests/UiReplayView.cpp) |
 | 工作区文件、真实构建和输入变化 | [文件工具](../AgentApp/Tests/CheckTicketNamespace.py)、[交付输入](../AgentApp/Tests/CheckDeliveryInputs.py) |
