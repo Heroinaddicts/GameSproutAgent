@@ -49,7 +49,7 @@ flowchart TD
 
 工作台由 ProjectUI、HierarchyUI、SessionUI、AgentInspectorUI、CollaborationUI、ApprovalUI、ConsoleUI 组成。主会话和职责会话可使用不同配置，窗口跟随各自选定的模型。临时子任务还有单独的预算限制。GameSproutCodex 负责原生线程、推理循环、历史和工具事件。AgentApp 负责业务授权和交付。参见[内核复用审计](GameSproutCodex能力审计-2026-12-15.md)。
 
-## 五个跨模块约定
+## 跨模块约定
 
 ### 执行方式与模型请求
 
@@ -84,6 +84,12 @@ flowchart TD
 ### 文档交付
 
 [输出策略](../AgentApp/Modules/CodexAdapterModule/OutputPolicy.cpp)确定本回合可用的发布方式和目标。[历史恢复](../AgentApp/Modules/CodexAdapterModule/DocumentHistory.cpp)从过往事件重建文档记录。[文档交付](../AgentApp/Modules/CodexAdapterModule/DocumentDelivery.cpp)管理分段进度、草稿读写顺序和发布回执。协议适配器负责收发请求、核对回合与权限、转交工具。正式发布仍需工具执行成功。用户看见的文件卡片指向实际交付结果。模型文字、部分草稿和失败回执都不能使工单自动签收。
+
+### 报告任务怎样使用多个工具
+
+受保护的输出任务在收集资料时可以一次提交最多八个不同的只读查询。可用范围取自当轮已授权的工具，输出文件是否分段不改变这个范围。中继先检查完整回复，再将原始调用交给 GameSproutCodex。原生执行器可以根据 MCP 的 `readOnlyHint` 并发读取，宿主按调用编号逐条返回结果。文件发布和命令导出仍须各自单独提交。
+
+如果各项单独可用、组合方式不合规，而且中继能够证明整批尚未执行，可以通过[原生拒绝回执](../AgentApp/Modules/ContextBudgetModule/tool_rejection.py)让同一线程重新选择一次。纠正请求仍消费任务额度，必须通过回合身份、菜单和预算检查。已执行的操作不因这份回执而重放。流不完整、授权无效或无法核对调用身份时停止。验收以宿主保存的实际工具结果和发布文件为准。
 
 ## 项目需求如何跨会话追踪
 
