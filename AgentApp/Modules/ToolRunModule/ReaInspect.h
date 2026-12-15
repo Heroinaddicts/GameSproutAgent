@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../Shared/PlatformCapabilities.h"
+
 #include "IToolRunModule.h"
 #include "ReaViews.h"
 #include "ReaOfficial.h"
@@ -310,6 +312,8 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
         if (engine.node.isEmpty()) return unavailable();
         return catalog(engine,view,query,offset,limit);
     }
+    const auto processCapability = PlatformCapabilities::process();
+    if (!processCapability.available) return failure("PROCESS_UNAVAILABLE",processCapability.reason);
     QJsonObject request{{"view",view},{"query",method.isEmpty() ? query : QString{}},{"limit",limit},{"offset",offset}};
     if (!method.isEmpty()) request["method"]=method;
     const auto* official=ReaViews::officialEntry(view);

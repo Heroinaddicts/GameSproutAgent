@@ -77,6 +77,13 @@ void checkJournal(const QDir& dir) {
     check(QFile::rename(saved+".hold",saved),"restore snapshot");
     const auto rows=indexed.Timeline(liveRef,-1);
     check(rows.size()==1003 && rows.at(1001).text=="final" && rows.last().text=="failure","recover snapshot");
+    // Cutoffs are journal sequence numbers, even when summaries collapse several rows.
+    const auto draft=indexed.Timeline(liveRef,1002);
+    const auto final=indexed.Timeline(liveRef,1003);
+    check(indexed.Timeline(liveRef,0).isEmpty() && draft.size()==1002 && draft.last().text=="draft" &&
+          draft.last().sequence==1002 && final.size()==1002 && final.last().text=="final" &&
+          final.last().sequence==1003 && indexed.Timeline(liveRef,1001)==rows.mid(0,1001),
+          "recovery cursor crossed a future summary or terminal event");
     check(indexed.CloseHistory(),"close index");
 
     // A cold UI lookup returns before any completion can run, even on a
@@ -135,6 +142,34 @@ void checkJournal(const QDir& dir) {
     check(!store.OpenHistory(dir.path()),"accepted malformed committed row");
 }
 
+void checkTurnIndex(const QString& directory) {
+    AgentHistoryStore store;
+    check(store.OpenHistory(directory),"open history for paging");
+    const auto add = [&](const QString& session,int number) {
+        const AgentTraceRef ref{session,"shared-thread",QString("round-%1").arg(number,3,10,QChar('0')),{}};
+        store.Observe(ref,"state","completed",session,0,{},{},1000+number/2);
+    };
+    for (int i=104;i>=0;--i) add("alpha",i);
+    add("other",42);
+    const auto verify = [&](int count) {
+        const auto turns=store.Turns("alpha");
+        check(turns.size()==count && store.Turns("other").size()==1,"foreign or missing cached turn");
+        for (int i=0;i<count;++i)
+            check(turns[i].root.sessionId=="alpha" &&
+                  turns[i].root.parentTurnId==QString("round-%1").arg(i,3,10,QChar('0')),
+                  "unstable order for equal timestamps");
+        const auto other=store.Turns("other").first().root;
+        check(store.Timeline(other,1).value(0).text=="other" &&
+              store.Timeline(turns[42].root,1).value(0).text=="alpha","cross-session timeline");
+    };
+    verify(105);
+    add("alpha",105);
+    verify(106);
+    check(store.CloseHistory() && store.OpenHistory(directory),"reopen turn index");
+    verify(106);
+    check(store.CloseHistory(),"close turn index");
+}
+
 void checkWriteFailure(const QDir& dir) {
     AgentHistoryStore store;
     check(store.OpenHistory(dir.path()),"open failure test");
@@ -159,6 +194,7 @@ int main(int argc, char** argv) {
     const auto dir = temp.filePath("agent-history");
     check(temp.isValid() && QDir().mkpath(temp.filePath("codex/sessions")), "temporary storage");
     checkJournal(QDir(temp.filePath("stream")));
+    checkTurnIndex(temp.filePath("turn-index"));
     checkWriteFailure(QDir(temp.filePath("write-failure")));
     QFile journal(temp.filePath("codex/sessions/rollout-test-" + thread + ".jsonl"));
     check(journal.open(QIODevice::WriteOnly), "open journal");

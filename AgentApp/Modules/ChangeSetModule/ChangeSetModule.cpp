@@ -1,5 +1,6 @@
 #include "ChangeSetModule.h"
 #include "../Shared/ProjectFileAccess.h"
+#include "../Shared/WorkspaceAccess.h"
 #include "IProjectModule.h"
 
 #include <QCryptographicHash>
@@ -58,12 +59,17 @@ bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& 
     ProjectFileAccess::Directory root(rootPath);
     if (root.resolved != rootPath || ProjectFileAccess::isLink(QFileInfo(rootPath)))
         return fail(error, QStringLiteral("工作区路径已变化或无法访问。"));
+    // Keep all attachment paths reserved until the verified archive is durable.
+    // Other attachments and unrelated edits remain independent.
+    WorkspaceAccess snapshot;
     QMap<QString,QByteArray> contents;
     qint64 remaining = MaxBytes;
     for (const auto& relative : paths) {
         const auto path = ProjectFileAccess::resolve(rootPath, relative);
         if (path.isEmpty() || !QFileInfo(path).isFile())
             return fail(error, QStringLiteral("交付路径必须是项目内可读的普通文件：") + relative);
+        if (!snapshot.acquire(path,WorkspaceAccess::Read))
+            return fail(error,relative + " " + snapshot.reason());
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(rootPath, file))
             return fail(error, QStringLiteral("无法读取项目文件：") + relative);
@@ -84,8 +90,17 @@ bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& 
         if (!validate(files, error)) return false;
     }
     QJsonArray entries;
-    for (auto it = contents.cbegin(); it != contents.cend(); ++it)
+    for (auto it = contents.cbegin(); it != contents.cend(); ++it) {
+        // External editors do not take host locks. Recheck the bytes after the
+        // potentially long validator, even when an identical archive exists.
+        const auto path = ProjectFileAccess::resolve(rootPath,it.key());
+        QFile current(path);
+        if (path.isEmpty() || !QFileInfo(path).isFile() || !current.open(QIODevice::ReadOnly)
+            || !ProjectFileAccess::openedWithin(rootPath,current) || current.read(it.value().size()+1) != it.value()
+            || current.error() != QFileDevice::NoError || !current.atEnd())
+            return fail(error,QStringLiteral("交付校验期间文件已变化或无法读取，请重新验证：") + it.key());
         entries.append(QJsonObject{{"path", it.key()}, {"data", QString::fromLatin1(it.value().toBase64())}});
+    }
     const auto bytes = QJsonDocument(QJsonObject{{"version", 1}, {"files", entries}}).toJson(QJsonDocument::Compact);
     const auto id = digest(bytes);
     const QDir directory(Directory(projectId));

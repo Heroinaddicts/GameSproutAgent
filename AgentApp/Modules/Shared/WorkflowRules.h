@@ -11,12 +11,19 @@
 // arguments can describe a finding or cite a call, never mint a successful build.
 namespace WorkflowRules {
 inline QJsonObject initial(const QString& mode) {
-    if (mode == "standard") return {{"mode",mode},{"stage","work"}};
-    if (mode == "explore") return {{"mode",mode},{"stage","explore"}};
-    if (mode == "change") return {{"mode",mode},{"stage","build"}};
-    if (mode == "debug") return {{"mode",mode},{"stage","reproduce"},{"attempts",0}};
-    if (mode == "spec") return {{"mode",mode},{"stage","propose"},{"version",0},{"items",QJsonArray{}}};
-    return {};
+    QJsonObject state{{"mode",mode},{"specRevision",0}};
+    if (mode == "standard") state["stage"] = "work";
+    else if (mode == "explore") state["stage"] = "explore";
+    else if (mode == "change") state["stage"] = "build";
+    else if (mode == "debug") {
+        state["stage"] = "reproduce";
+        state["attempts"] = 0;
+    } else if (mode == "spec") {
+        state["stage"] = "propose";
+        state["version"] = 0;
+        state["items"] = QJsonArray{};
+    } else return {};
+    return state;
 }
 
 namespace detail {
@@ -298,6 +305,22 @@ inline void returned(QJsonObject& state) {
     detail::invalidate(state);
 }
 
+// IntegrationAcceptance records only fresh, host-observed runs. A later failed
+// or invalidated run leaves the target in place without a usable call id.
+inline bool independentTests(const QJsonObject& state, int executionRevision, const QString& candidate) {
+    if (!state["verificationOnly"].toBool() || candidate.isEmpty()) return false;
+    const auto calls = state["observedCalls"].toArray();
+    bool tested = false;
+    for (const auto& value : state["integrationChecks"].toArray()) {
+        const auto check = value.toObject();
+        if (check["mode"] != "test") continue;
+        if (check["revision"].toInt() != executionRevision || check["callId"].toString().isEmpty()
+            || !calls.contains(check["callId"]) || check["candidate_version"] != candidate) return false;
+        tested = true;
+    }
+    return tested;
+}
+
 inline QString canDeliver(const QJsonObject& state, const QStringList& paths) {
     const auto mode = state["mode"];
     if (mode == "standard" || (mode == "explore" && paths.isEmpty())) return {};
@@ -338,6 +361,14 @@ inline QJsonObject summary(const QJsonObject& state) {
     const auto build = state["build"].toObject();
     if (!build.isEmpty()) out["build"] = build;
     if (mode == "standard") next = QStringLiteral("按工单验收条件交付，说明实际完成的验证。");
+    if (state["verificationOnly"].toBool()) {
+        next = QStringLiteral("针对当前集成版本独立运行 ticket_build(mode=test, fresh=true)，通过后再交付。");
+        const auto retry = state["revalidation"].toObject();
+        if (!retry.isEmpty()) {
+            out["revalidation"] = retry;
+            if (retry["state"] == "blocked") next = QStringLiteral("自动复验已暂停，请发起方核对候选版本后手动复验。");
+        }
+    }
     if (mode == "explore") next = QStringLiteral("只读查阅项目，交付分析、依据及待确认问题，不附文件。");
     if (mode == "change" && build.isEmpty()) {
         missing.append("修改后的构建回执");

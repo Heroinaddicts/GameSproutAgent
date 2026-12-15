@@ -1,5 +1,5 @@
 """Project the host's durable work order and tool receipts into one agent's next inference."""
-from collections import deque
+from collections import OrderedDict, deque
 from functools import lru_cache
 import hashlib
 import json
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import threading
 
 
 DISCOVERY_TOOLS = {"ticket_find_files", "ticket_list_directory", "ticket_search_text", "ticket_read_file", "rea_inspect"}
@@ -86,7 +87,61 @@ def failure_evidence(body):
     return detail
 
 
-@lru_cache(maxsize=1024)
+class HeaderIndex:
+    """Keep compact projections across requests, never raw output or file text."""
+    def __init__(self, limit):
+        self.entries = OrderedDict()
+        self.limit = limit
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def stamp(path):
+        try:
+            info = path.lstat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            return None
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+    def scan(self, directory, load, excluded=()):
+        # The host replaces running receipts atomically. Re-enumerate metadata
+        # so deleted, replaced and newly completed rows are visible on this turn.
+        # Check all hits before inserting misses: a sequential scan larger than
+        # the cache must not evict the entire next scan's working set.
+        missing = []
+        for path in directory.glob("*.json"):
+            if path.name in excluded:
+                continue
+            stamp = self.stamp(path)
+            if stamp is None:
+                continue
+            with self.lock:
+                entry = self.entries.get(path)
+                if entry and entry[0] == stamp:
+                    self.entries.move_to_end(path)
+                else:
+                    missing.append((path,stamp))
+                    continue
+            if entry[1]:
+                yield entry[1]
+        for path,stamp in missing:
+            row = load(path,stamp)
+            if self.stamp(path) != stamp:
+                continue  # Replaced during the read. Never cache it as its predecessor.
+            with self.lock:
+                self.entries[path] = stamp,row
+                self.entries.move_to_end(path)
+                if len(self.entries) > self.limit:
+                    self.entries.popitem(last=False)
+            if row:
+                yield row
+
+
+_receipts = HeaderIndex(16384)
+_siblings = HeaderIndex(4096)
+
+
 def receipt_header(path, file_stamp):
     # QSaveFile atomically replaces running receipts. Cache only their headers.
     try:
@@ -171,7 +226,7 @@ def receipt_header(path, file_stamp):
                                                                     if not line["truncated"])
             if h["name"] == "ticket_checkpoint" and payload.get("ok") is True:
                 h["decision"] = {k: payload[k] for k in ("next", "reason") if isinstance(payload.get(k), str)}
-            h["result"] = {k:payload[k] for k in ("ok", "kind", "error", "code", "status", "version", "exit_code",
+            h["result"] = {k:payload[k] for k in ("ok", "kind", "status", "version", "exit_code",
                                                    "candidate_version", "system", "cwd", "mode", "artifact_path",
                                                    "reused", "original_call_id") if k in payload}
             if row.get("status") == "failed":
@@ -244,6 +299,11 @@ def retained_source(pages, byte_budget, locations=(), requested=None, max_lines=
         if not span or delivery in restored_deliveries:
             continue
         targeted = requested and span[0] <= hi and lo <= span[1]
+        if targeted and (len(selected) >= max_lines or byte_budget <= 0):
+            break
+        if targeted and "verified_read_ranges" in row:
+            targeted = any(n not in selected for a,b in row["verified_read_ranges"]
+                           for n in range(max(lo,a),min(hi,b)+1))
         if not targeted and (span in recent or len(recent) >= 4):
             continue
         try:
@@ -533,9 +593,7 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             or (identity.get("actorId"), identity.get("projectId"), identity.get("number")) != (actor, project, number)):
         return result, {}
     rows = []
-    for path in (profile / "project-tool-runs" / digest(actor.encode())).glob("*.json"):
-        stat = path.stat()
-        row = receipt_header(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
+    for row in _receipts.scan(profile / "project-tool-runs" / digest(actor.encode()), receipt_header):
         if ((row.get("session"), row.get("thread"), row.get("ticketNumber"), row.get("ticketRevision"), row.get("workspaceId")) ==
                 (actor, thread, number, revision, identity["workspaceId"])
                 and isinstance(row.get("cwd"),str) and Path(row["cwd"]).is_absolute() and io_path(row["cwd"]) == workspace):
@@ -696,15 +754,10 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             continue
         if not summarize:
             continue
-        confirmed = []
-        for row in pages:
-            try:
-                if digest(row["receipt_path"].read_bytes()) == row["read_digest"]:
-                    confirmed.append(row)
-            except OSError:
-                pass
-        if not confirmed:
-            continue
+        # Headers are bound to the enumerated receipt generation. Only the few
+        # pages selected by retained_source need their original bytes reopened
+        # and checked against read_digest. The live file hash is checked above.
+        confirmed = pages
         source["call_id"] = confirmed[-1]["call_id"]
         ranges = merge_ranges(row["read_range"] for row in confirmed if "read_range" in row)
         source["observed_ranges"] = ranges[-8:]
@@ -826,6 +879,25 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
     return result, folded
 
 
+def sibling_header(path, stamp):
+    # Optional sibling records can be large and can disappear independently.
+    # Keep only the join key and the summary, never notes or event histories.
+    try:
+        other = state_file(path)
+        if (not isinstance(other, dict) or other.get("parentNumber")
+                or type(other.get("number")) is not int or other["number"] < 1 or path.name != f'{other["number"]}.json'
+                or not isinstance(other.get("responder"),str) or not isinstance(other.get("title"),str)):
+            return None
+        events = other.get("events")
+        if not isinstance(events,list) or not events or not isinstance(events[-1],dict):
+            return None
+        return {"project":other.get("project"), "requester":other.get("requester"), "number":other["number"],
+                "responder":other["responder"], "title":other["title"], "revision":len(events),
+                "origin":digest(json.dumps(other.get("origin"),sort_keys=True).encode()), "action":events[-1].get("action")}
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def sibling_assignments(profile, ticket, context, jobs, excluded):
     origin = ticket.get("origin", {})
     if not origin.get("thread") or not origin.get("turn") or ticket.get("parentNumber"):
@@ -834,29 +906,19 @@ def sibling_assignments(profile, ticket, context, jobs, excluded):
     latest = {job["number"]:job for job in jobs}
     status = {"create":"open","accept":"accepted","deliver":"delivered","sign":"signed","return":"returned","reopen":"returned","withdraw":"withdrawn"}
     siblings = []
-    for path in (profile / "collaborations").glob("*.json"):
-        if path.stem == str(ticket["number"]) or path.name in excluded:
-            continue
-        # Optional sibling metadata can disappear or become unreadable after
-        # startup. Never weaken the checks on the current dispatch itself.
-        try:
-            other = state_file(path)
-        except (OSError, ValueError, RecursionError):
-            continue
-        if (not isinstance(other, dict) or other.get("parentNumber") or other.get("origin") != origin
-                or other.get("project") != ticket["project"] or other.get("requester") != ticket["requester"]
-                or type(other.get("number")) is not int or other["number"] < 1 or path.name != f'{other["number"]}.json'
-                or not isinstance(other.get("responder"),str) or not isinstance(other.get("title"),str)):
+    origin_key = digest(json.dumps(origin,sort_keys=True).encode())
+    skip = {*excluded, f'{ticket["number"]}.json'}
+    for other in _siblings.scan(profile / "collaborations", sibling_header, skip):
+        if (other["origin"] != origin_key or other["project"] != ticket["project"]
+                or other["requester"] != ticket["requester"]):
             continue
         member = sessions.get(other["responder"])
-        events = other.get("events")
-        if (not member or not isinstance(events,list) or not events or not isinstance(events[-1],dict)
-                or not isinstance(events[-1].get("action"),str) or events[-1]["action"] not in status):
+        if not member or not isinstance(other["action"],str) or other["action"] not in status:
             continue
         entry = {"number":other["number"], "title":other["title"], "owner":member["id"], "owner_name":member["name"],
-                 "directories":member.get("relative_directories",[]), "status":status[other["events"][-1]["action"]]}
+                 "directories":member.get("relative_directories",[]), "status":status[other["action"]]}
         scheduled = latest.get(other["number"],{})
-        if scheduled.get("revision") == len(other["events"]):
+        if scheduled.get("revision") == other["revision"]:
             entry["phase"] = scheduled.get("phase")
         siblings.append(entry)
     return sorted(siblings,key=lambda item:item["number"])

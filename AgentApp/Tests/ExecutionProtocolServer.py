@@ -794,7 +794,9 @@ def execute(thread, turn, label):
                 names = {t["name"] for t in listed}
                 assert "ticket_read_file" in names and not names.intersection(
                     {"edit_file","create_file","delegate_tasks","collaboration_request"}), names
-                if os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime"):
+                if os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements":
+                    tool_result(thread,turn,"inspect-"+turn,"ticket_read_file",{"path":"Service/parcel.go"})
+                elif os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime"):
                     from ReaInspection import exercise
                     assert label == "directRead"
                     exercise(root, thread, turn, listed, tool_result)
@@ -1083,6 +1085,11 @@ for line in sys.stdin:
             registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
             owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
             metadata["binding"] = owner["pinnedContext"].get("session_work")
+            if os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements":
+                facts = owner["pinnedContext"]
+                assert not any(marker in terminal_rules for marker in ("QA_FIRST","QA_SECOND","QA_FOREIGN"))
+                metadata.update(spec=facts.get("project_spec"), resume=facts.get("requirement_resume"),
+                                prompt=p["input"][0]["text"])
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories":
                 metadata.update(runtime_roots=p["runtimeWorkspaceRoots"], policy=p["sandboxPolicy"])
         trace_instructions(method, thread=thread, model=p.get("model"), mode_model=settings.get("model"),
@@ -1118,6 +1125,8 @@ for line in sys.stdin:
                 label = {"请用终端执行 python 脚本。":"managedCommand","请导出摘要。":"managedExport",
                          "你好":"managedChat","任务：tester":"managedTester",
                          "任务：reader":"managedReader"}[prompt.splitlines()[0]]
+            elif os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements" and metadata.get("resume"):
+                label = "directResumeSelected"
             elif os.getenv("AGENT_DIRECT_WORKFLOW"):
                 label = {"只分析 Service 目录，不修改文件。":"directRead",
                          "只读分析 Service/sample data.bin，使用 REA，禁止修改文件。":"directRead",

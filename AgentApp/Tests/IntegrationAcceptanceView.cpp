@@ -1,5 +1,7 @@
 #include "ICollaborationModule.h"
 #include "IDispatchWorkspace.h"
+#include "ISessionModule.h"
+#include "RequirementChecks.h"
 #include "../Modules/Shared/TicketBuildEvidence.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -31,6 +33,8 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
     IDispatchWorkspace* workspace_ = nullptr;
     IWorkflowJournal* journal_ = nullptr;
     ISignedDeliveryRepair* repair_ = nullptr;
+    IProjectRequirements* requirements_ = nullptr;
+    ISessionModule* sessions_ = nullptr;
     const QString lead_ = "0147f4ef-98a1-547f-9bcb-a0d497a31c73";
     const QString source_ = "Implementation/version.go", test_ = "Checks/version_test.go";
     const QByteArray versionTwo_ = "package implementation\nconst Version = 2\n";
@@ -148,6 +152,55 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         check(sign(delivery),error_);
     }
 
+    void requirement(const QString& turn, bool complete) const {
+        const auto impl = current(turn,"impl"), tests = current(turn,"tests");
+        int matches = 0;
+        const auto items = RequirementChecks::page(*requirements_,"p")["items"].toArray();
+        for (const auto& value : items) {
+            const auto row = value.toObject();
+            if (row["turnId"] != turn) continue;
+            ++matches;
+            const auto tickets = row["tickets"].toArray();
+            check(row["sessionId"] == lead_ && row["threadId"] == "lead-thread" &&
+                  tickets.size() == 2 && tickets.contains(impl.number) && tickets.contains(tests.number) &&
+                  row["canResume"] == false && row["needsConfirmation"] == false,
+                  "Incorrect requirement membership for " + turn);
+            check((row["status"] == "completed") == complete,
+                  "Unexpected integration state for " + turn + ": " + row["reason"].toString());
+            if (!complete) {
+                QString error;
+                check(!requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),error)
+                      && !error.isEmpty(),"Manual confirmation bypassed independent verification");
+            }
+        }
+        check(matches == 1,"Missing or split requirement for " + turn);
+    }
+
+    void checkProof(const CollaborationRequest& impl, const CollaborationRequest& tests) const {
+        const auto proof = impl.workflow["integrationProof"].toObject();
+        const auto version = impl.workflow["build"].toObject()["candidate_version"].toString();
+        const auto checks = proof["checks"].toArray(), members = proof["members"].toArray();
+        check(!version.isEmpty() && proof["candidate_version"] == version && members.size() == 2 &&
+              !checks.isEmpty(),"Missing final candidate proof for " + impl.origin.turnId);
+        for (const auto* ticket : {&impl,&tests}) {
+            bool found = false;
+            for (const auto& entry : members) {
+                const auto member = entry.toObject();
+                if (member["number"].toInteger() != ticket->number) continue;
+                found = member["revision"] == ticket->revision && member["deliveryVersion"] == ticket->deliveryVersion;
+            }
+            check(found,"Integration proof bound to an obsolete group member");
+        }
+        bool tested = false;
+        for (const auto& entry : checks) {
+            const auto receipt = entry.toObject();
+            check(receipt["candidate_version"] == version,"Mixed integration candidates");
+            if (receipt["ticket"].toInteger() == tests.number && receipt["mode"] == "test" &&
+                receipt["revision"] == tests.revision-2) tested = true;
+        }
+        check(tested,"Integration proof lost the current verification receipt");
+    }
+
     void rejectStale(const CollaborationRequest& impl) {
         check(!sign(impl) && error_.contains("ticket_build") && error_.contains("mode=test"),
               "The final review must request a fresh test of the current inputs");
@@ -184,6 +237,14 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         if (turn == "spec") advance(tests,"task",{{"id","positive"},{"result","Added TestVersion"}});
         verifyAndSign(tests);
 
+        if (turn == "standard") {
+            const QDir profile(qEnvironmentVariable("AGENTAPP_DATA_DIR"));
+            const auto name = QString::number(tests.number)+".json";
+            check(profile.mkpath("../first-signature") &&
+                  QFile::copy(profile.filePath("collaborations/"+name),profile.filePath("../first-signature/"+name)),
+                  "Cannot capture pre-revalidation ticket");
+        }
+
         write(source_,versionTwo_);
         build(impl,"default");
         const auto delivery = deliver(impl,{source_});
@@ -192,16 +253,56 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
                               operation(delivery,"sign"),result,error_) && error_.contains("mode=test"),
               "Synchronous sign-off bypassed integration acceptance");
         rejectStale(delivery);
+        requirement(turn,false);
+    }
+
+    void recoveredVerification() const {
+        const auto ticket = current("standard","tests"), impl = current("standard","impl");
+        const auto retry = ticket.workflow["revalidation"].toObject();
+        check(ticket.status == "returned" && ticket.revision == 5 && ticket.deliveryVersion == 1 &&
+              ticket.history.size() == 5 && ticket.history.at(3).action == "sign" &&
+              ticket.history.last().action == "reopen" && retry["attempt"] == 1 && retry["state"] == "pending" &&
+              retry["sourceNumber"].toInteger() == impl.number && retry["sourceRevision"] == impl.revision &&
+              retry["candidate_version"] == impl.workflow["build"].toObject()["candidate_version"],
+              "Interrupted independent verification was lost or duplicated");
+        int count = 0;
+        for (const auto& work : sessions_->CollaborationWork("tests")) {
+            if (work.number != ticket.number) continue;
+            ++count;
+            check(work.kind == "execute" && work.phase == "blocked" && work.turnId.isEmpty() &&
+                  work.revision == ticket.revision && !work.detail.isEmpty(),"Restored verification started automatically");
+        }
+        check(count == 1,"Missing or duplicate held verification");
+        requirement("standard",false);
+        for (const auto& turn : QStringList{"debug","spec"})
+            check(current(turn,"tests").revision == 4,"Recovery touched an unrelated signed delivery");
     }
 
     void retest(const QString& turn) {
         const auto impl = current(turn,"impl"), signedTests = current(turn,"tests");
-        check(signedTests.status == "signed" && signedTests.revision == 4 && signedTests.deliveryVersion == 1,
+        check(signedTests.deliveryVersion == 1 && signedTests.history.size() >= 4 &&
+              signedTests.history.at(3).action == "sign" && signedTests.history.at(3).revision == 4,
               "Restart lost the independent first delivery");
+        requirement(turn,false);
         rejectStale(impl);
         CollaborationRequest tests;
-        check(repair_->Reopen("p",lead_,signedTests.number,4,1,"Implementation changed after tests",
-                              operation(signedTests,"reopen"),tests,error_),error_);
+        if (turn == "standard") {
+            tests = current(turn,"tests");
+            const auto retry = tests.workflow["revalidation"].toObject();
+            const auto history = tests.workflow["verificationHistory"].toArray();
+            check(signedTests.status == "returned" && signedTests.revision == 5 &&
+                  tests.number == signedTests.number && tests.history.size() == 5 &&
+                  tests.history.last().action == "reopen" && retry["attempt"] == 1 && retry["state"] == "pending" &&
+                  retry["sourceNumber"].toInteger() == impl.number && retry["sourceRevision"] == impl.revision &&
+                  retry["candidate_version"] == impl.workflow["build"].toObject()["candidate_version"] &&
+                  history.size() == 1 && history.first().toObject()["revision"] == 4 &&
+                  !history.first().toObject()["checks"].toArray().isEmpty(),
+                  "Independent verification was not reopened exactly once with its earlier proof intact");
+        } else {
+            check(signedTests.status == "signed" && signedTests.revision == 4,"Unexpected automatic repair");
+            check(repair_->Reopen("p",lead_,signedTests.number,4,1,"Implementation changed after tests",
+                                  operation(signedTests,"reopen"),tests,error_),error_);
+        }
         check(tests.revision == 5 && !journal_->ObserveWorkflow("p","tests",tests.number,2,"ticket_build",
               "stale-reply",true,{},error_),"Reopened ticket accepted a receipt from the previous run");
         verifyAndSign(tests);
@@ -209,10 +310,12 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         write(source_,"package implementation\nconst Version = 3\n");
         check(!sign(impl) && error_.contains("ticket_build") && current(turn,"impl").revision == 3,
               "Matching receipts bypassed the live project check");
+        requirement(turn,false);
         write(source_,versionTwo_);
         check(!sign(impl,true) && !error_.isEmpty() && current(turn,"impl").revision == 3,
               "Cancelled review consumed a revision");
         check(sign(impl) && sign(impl),error_); // Retry, then replay the very same operation.
+        restored(turn);
     }
 
     void restored(const QString& turn) const {
@@ -221,13 +324,17 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
               tests.status == "signed" && tests.revision == 7 && tests.deliveryVersion == 2 &&
               tests.history.at(3).action == "sign" && tests.history.at(4).action == "reopen" &&
               tests.history.at(5).action == "deliver","Lost independent deliveries or duplicated a sign-off");
+        checkProof(impl,tests);
+        requirement(turn,true);
     }
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         workspace_ = api->GetAgentModule<IDispatchWorkspace>("CollaborationModule");
         journal_ = api->GetAgentModule<IWorkflowJournal>("CollaborationModule");
         repair_ = api->GetAgentModule<ISignedDeliveryRepair>("CollaborationModule");
-        return workspace_ && journal_ && repair_ && AgentGetModule(api,collab_,CollaborationModule);
+        requirements_ = api->GetAgentModule<IProjectRequirements>("AgentTaskModule");
+        return requirements_ && workspace_ && journal_ && repair_ && AgentGetModule(api,sessions_,SessionModule)
+               && AgentGetModule(api,collab_,CollaborationModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void Release(AgentApp::AgentViewApi*) override {}
@@ -240,6 +347,13 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             const auto a = open("reports","impl","Share the version number","standard");
             const auto b = open("reports","tests","Share the contract name","standard");
             check(sign(deliver(a,{})) && sign(deliver(b,{})),error_);
+        }
+        requirement("reports",true);
+        if (pass == "recover" || pass == "recovered") {
+            recoveredVerification();
+            std::puts("Verified integration acceptance");
+            QCoreApplication::quit();
+            return;
         }
         for (const auto& turn : QStringList{"standard","spec","debug"}) {
             if (pass == "deliver") firstDelivery(turn);

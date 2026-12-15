@@ -35,6 +35,17 @@ struct CollaborationRequest {
     QList<QJsonObject> publishedSpecs; // Immutable, signed versions in this project's specification ledger.
 };
 
+// Host-only project facts. Session work keys are not dispatch ticket numbers.
+class ICollaborationFacts {
+public:
+    virtual ~ICollaborationFacts() = default;
+    virtual bool RequirementFacts(const QString& projectId, QList<CollaborationRequest>& tickets,
+                                  QList<QJsonObject>& sessionWork, QString& error) const = 0;
+    // Bind the first native turn. A continuation retains that original identity.
+    virtual bool BindSessionTurn(const QString& projectId, const QString& actor, const QString& thread,
+                                 qint64 number, const QString& turnId, QString& error) = 0;
+};
+
 // A user turn can own a development task without sending a collaboration
 // request. Its private workspace key is never a ticket in the dispatch ledger.
 class ISessionWorkflow {

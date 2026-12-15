@@ -15,16 +15,22 @@ class IAgentTaskModule;
 class IChangeSetModule;
 
 class CollaborationModule final : public ICollaborationModule, public IDispatchWorkspace, public ICoordinatorDeliveryRepair,
-                                  public IDispatchLedger, public IWorkflowJournal, public ISessionWorkflow, public ICollaborationRecovery {
+                                  public IDispatchLedger, public IWorkflowJournal, public ISessionWorkflow, public ICollaborationRecovery,
+                                  public ICollaborationFacts {
     QMap<qint64,CollaborationRequest> DispatchSnapshot() const override { return records_; }
     QStringList RecoveryWarnings() const override { return recoveryWarnings_; }
     bool IsQuarantined(qint64 number) const override { return quarantined_.contains(number); }
     bool HasUnreadableTickets() const override { return unreadableTickets_; }
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
+    void LaunchFinished(AgentApp::AgentModuleApi*) override;
     static bool DecodeRecord(const QJsonObject& object, CollaborationRequest& request);
     void Release(AgentApp::AgentModuleApi*) override;
     QList<CollaborationRequest> Requests(const QString& projectId, const QString& sessionId) const override;
+    bool RequirementFacts(const QString&, QList<CollaborationRequest>&, QList<QJsonObject>&, QString&) const override;
+    bool BindSessionTurn(const QString&, const QString&, const QString&, qint64, const QString&, QString&) override;
+    void IndexTicket(const CollaborationRequest& request);
+    void LoadSessionWorkFacts();
     bool Create(const QString& projectId, const QString& requesterId, const QString& responderId, const QString& title,
                 const QString& acceptance, const QString& taskId, const QString& operationId,
                 CollaborationRequest& result, QString& error, qint64 parentNumber, int parentRevision,
@@ -40,6 +46,8 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     void FinishSessionWork(const QString&, qint64, std::function<bool()>, std::function<void(QString)>) override;
     bool SaveSessionWork(QJsonObject work, QString& error);
     QHash<QString,QJsonObject> sessionWork_;
+    QHash<QString,QMap<qint64,QJsonObject>> workByProject_;
+    QHash<QString,qint64> currentWork_;
     bool Apply(const QString& projectId, const QString& actorId, qint64 number, int expectedRevision,
                const QString& action, const QString& note, const QStringList& paths, const QString& operationId,
                CollaborationRequest& result, QString& error) override;
@@ -67,7 +75,7 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                       const QString&, std::function<bool()>, DeliveryReply) override;
     void SignAsync(const QString&, const QString&, qint64, int, const QString&, const QString&,
                    std::function<bool()>, DeliveryReply) override;
-    using Verification = std::function<bool(QString&)>;
+    using Verification = std::function<bool(QJsonObject&,QString&)>;
     struct Archive { QString id, error; };
     using Capture = std::function<Archive()>;
     AgentApp::BackgroundQueue archives_;
@@ -75,7 +83,11 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                      const QString& note, const QStringList& paths, const QString& operationId, CollaborationRequest& result,
                      QString& error, bool fromWorkOrder, int signedVersion = 0, const CollaborationOrigin& feedback = {},
                      Capture* prepare = nullptr, const QString& captured = {},
-                     Verification* pending = nullptr, bool verified = false);
+                     Verification* pending = nullptr, QJsonObject proof = {}, const QJsonObject& revalidation = {});
+    void PrepareCandidate(CollaborationRequest& delivery) const;
+    const CollaborationRequest* LatestDelivery(const QList<qint64>& members) const;
+    void ScheduleRevalidation(const CollaborationRequest& delivery);
+    bool VerificationReady(const CollaborationRequest& ticket, QString& error) const;
     bool CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, bool fromWorkOrder,
                          Capture& capture, QString& error);
     bool Save(const CollaborationRequest& request, QString& error, const QJsonObject& repairTurn = {});
@@ -92,6 +104,11 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     bool unreadableTickets_ = false;
     qint64 lastNumber_ = 0;
     QMap<qint64, CollaborationRequest> records_;
+    QHash<QString,QList<qint64>> byProject_;
+    QHash<QString,QHash<QString,QList<qint64>>> inboxes_;
+    QHash<QStringList,qint64> originRoots_;
+    QHash<qint64,qint64> roots_;
+    QHash<qint64,QList<qint64>> groups_;
     QHash<qint64,QJsonArray> repairTurns_; // Persisted with the reopened ticket, indexed by its number.
     QHash<QString, QHash<QString, qint64>> operations_; // actor -> operation -> request
     QHash<quint64, std::function<void(const QString&, qint64)>> listeners_;

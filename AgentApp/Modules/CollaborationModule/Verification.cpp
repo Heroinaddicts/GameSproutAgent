@@ -1,0 +1,130 @@
+#include "CollaborationModule.h"
+#include "../Shared/IntegrationAcceptance.h"
+
+#include <QDebug>
+#include <algorithm>
+#include <utility>
+
+namespace {
+constexpr int MaxRevalidations = 3;
+
+QString candidate(const CollaborationRequest& ticket) {
+    const auto build = ticket.workflow.value("build").toObject();
+    return WorkflowRules::detail::fresh(build,build["callId"].toString(),true)
+        ? build["candidate_version"].toString() : QString{};
+}
+
+bool tested(const CollaborationRequest& verifier, const QString& version) {
+    // Deliver and sign each advanced the journal once after the actual run.
+    const auto execution = verifier.revision - (verifier.status == "signed" ? 2 : verifier.status == "delivered" ? 1 : 0);
+    return WorkflowRules::independentTests(verifier.workflow,execution,version);
+}
+}
+
+// Group order is local to the authenticated request. Two deliveries can have
+// the same timestamp, and a lower numbered ticket may be the last to deliver.
+void CollaborationModule::PrepareCandidate(CollaborationRequest& delivery) const {
+    int sequence = 0;
+    QJsonArray checks;
+    for (const auto number : groups_.value(roots_.value(delivery.number))) {
+        const auto& peer = records_.constFind(number).value();
+        sequence = std::max(sequence,peer.workflow.value("candidateSequence").toInt());
+        if (peer.status != "withdrawn" && peer.workflow.value("verificationOnly").toBool())
+            checks.append(number);
+    }
+    delivery.workflow["candidateSequence"] = sequence + 1;
+    delivery.workflow["verificationTickets"] = checks;
+}
+
+const CollaborationRequest* CollaborationModule::LatestDelivery(const QList<qint64>& members) const {
+    const CollaborationRequest* latest = nullptr;
+    for (const auto number : members) {
+        const auto& peer = records_.constFind(number).value();
+        if ((peer.status == "delivered" || peer.status == "signed") && IntegrationAcceptance::developer(peer)
+            && (!latest || peer.workflow.value("candidateSequence").toInt() > latest->workflow.value("candidateSequence").toInt()))
+            latest = &peer;
+    }
+    return latest;
+}
+
+void CollaborationModule::LaunchFinished(AgentApp::AgentModuleApi*) {
+    // The roster and recovered ticket groups are complete. Reconcile the gap
+    // between the two saves before SessionModule holds unsubmitted retries.
+    for (const auto& members : std::as_const(groups_)) {
+        if (members.size() < 2) continue;
+        const auto* latest = LatestDelivery(members);
+        if (!latest || latest->status != "delivered" || latest->workflow.value("candidateSequence").toInt() <= 0 ||
+            latest->workflow.value("verificationTickets").toArray().isEmpty() ||
+            !InProject(latest->projectId,latest->requesterId) || !InProject(latest->projectId,latest->responderId)) continue;
+        // A later return or withdrawal must not revive a superseded candidate.
+        const auto sequence = latest->workflow.value("candidateSequence").toInt();
+        if (std::any_of(members.cbegin(),members.cend(),[&](qint64 number) {
+            return records_.constFind(number)->workflow.value("candidateSequence").toInt() > sequence;
+        })) continue;
+        // Saving a peer may detach the ledger from a reader's snapshot.
+        const auto delivery = *latest;
+        ScheduleRevalidation(delivery);
+    }
+}
+
+bool CollaborationModule::VerificationReady(const CollaborationRequest& ticket, QString& error) const {
+    const bool independent = ticket.workflow.value("verificationOnly").toBool();
+    if (!independent && !IntegrationAcceptance::developer(ticket)) return true;
+    const auto members = groups_.value(roots_.value(ticket.number));
+    const auto* latest = LatestDelivery(members);
+    if (!latest) return true; // An early verification will be checked again on implementation delivery.
+    const auto version = candidate(*latest);
+    for (const auto number : members) {
+        const auto& peer = records_.constFind(number).value();
+        if (!peer.workflow.value("verificationOnly").toBool() || (independent && number != ticket.number)) continue;
+        if (peer.status == "withdrawn" && !latest->workflow.value("verificationTickets").toArray().contains(number)) continue;
+        if (peer.responderId != latest->responderId && (independent || peer.status == "signed") && tested(peer,version))
+            continue;
+        error = QStringLiteral("当前集成版本仍需工单 #%1 独立复验。请用 ticket_build(mode=test, fresh=true) 通过后交付并签收验证单。")
+                    .arg(number);
+        return false;
+    }
+    return true;
+}
+
+void CollaborationModule::ScheduleRevalidation(const CollaborationRequest& delivery) {
+    const auto version = candidate(delivery);
+    const auto root = roots_.value(delivery.number);
+    if (!root || version.isEmpty()) return;
+    for (const auto& value : delivery.workflow.value("verificationTickets").toArray()) {
+        auto peer = records_.value(value.toInteger());
+        if (peer.projectId != delivery.projectId || roots_.value(peer.number) != root ||
+            !peer.workflow.value("verificationOnly").toBool() || peer.responderId == delivery.responderId ||
+            !InProject(peer.projectId,peer.requesterId) || !InProject(peer.projectId,peer.responderId)) continue;
+        const bool signedOff = peer.status == "signed";
+        const auto prior = peer.workflow.value("revalidation").toObject();
+        // Pending, exhausted and already completed attempts on this candidate
+        // are durable. Recovery must not spend another attempt or rewrite them.
+        if (prior["candidate_version"] == version || tested(peer,version)) continue;
+        // Several implementations can finish before a pending verifier runs.
+        // Retarget that same execution, without another event or retry.
+        const bool pending = peer.status == "returned" && prior["state"] == "pending";
+        if (!pending && !signedOff && peer.status != "delivered") continue;
+        const auto attempts = prior["attempt"].toInt();
+        const bool exhausted = !pending && attempts >= MaxRevalidations;
+        QJsonObject next{{"sourceNumber",delivery.number},{"sourceRevision",delivery.revision},
+            {"deliveryVersion",delivery.deliveryVersion},{"candidate_version",version},
+            {"attempt",pending || exhausted ? attempts : attempts+1},{"state",exhausted ? "blocked" : "pending"}};
+        QString error;
+        if (pending || exhausted) {
+            peer.workflow["revalidation"] = next;
+            if (Save(peer,error)) Notify(peer.projectId,peer.number);
+        } else {
+            const auto operation = QStringLiteral("integration:%1:%2:%3:%4")
+                .arg(delivery.number).arg(delivery.revision).arg(peer.number).arg(peer.revision);
+            const auto note = QStringLiteral("工单 #%1 的交付 R%2 需要独立复验。请对当前源码执行 ticket_build(mode=test, fresh=true)，通过后重新交付。")
+                .arg(delivery.number).arg(delivery.deliveryVersion);
+            CollaborationRequest result;
+            ApplyAction(peer.projectId,peer.requesterId,peer.number,peer.revision,signedOff ? "reopen" : "return",
+                        note,{},operation,result,error,false,signedOff ? peer.deliveryVersion : 0,{},nullptr,{},nullptr,{},next);
+        }
+        // The implementation delivery is already durable. Its sign gate also
+        // checks the actual receipts if publishing the second record failed.
+        if (!error.isEmpty()) qWarning().noquote() << "Cannot schedule independent verification:" << error;
+    }
+}

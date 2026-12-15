@@ -57,6 +57,8 @@ bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, adapter_, CodexAdapterModule) ||
         !AgentGetModule(api, collaboration_, CollaborationModule)) return false;
     dispatchLedger_ = dynamic_cast<const IDispatchLedger*>(collaboration_);
+    requirements_ = api->GetAgentModule<IProjectRequirements>("AgentTaskModule");
+    resumeAdapter_ = dynamic_cast<ICodexRequirementResume*>(adapter_);
     return dispatchLedger_ != nullptr;
 }
 
@@ -94,6 +96,7 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
     if (execution_) executionSubscription_ = execution_->Subscribe([this](const QString& project) {
         for (const auto& session : Sessions(project)) Notify(session.id);
     });
+    HoldRestoredVerifications();
     ReadGuardianGrant();
     ReadContinuation();
     collaborationSubscription_ = collaboration_->Subscribe([this](const QString& project, qint64 number) {
@@ -449,6 +452,52 @@ bool SessionModule::Send(const QString& sessionId, const QString& text, QString&
     return SendText(sessionId, text, error, 0);
 }
 
+bool SessionModule::ResumeRequirement(const QString& projectId, const QString& requirementId, QString& error) {
+    error.clear();
+    const auto* facts = dynamic_cast<const ICollaborationFacts*>(collaboration_);
+    if (!requirements_ || !facts || !resumeAdapter_) {
+        error = QStringLiteral("当前服务不支持按需求继续会话。");
+        return false;
+    }
+    QJsonObject item;
+    if (!requirements_->Requirement(projectId,requirementId,item,error)) return false;
+    const auto actor = item.value("sessionId").toString();
+    const auto session = sessions_.value(actor);
+    const auto number = item.value("number").toInteger();
+    if (requirementId.isEmpty() || item.value("id") != requirementId || !item.value("canResume").toBool()
+        || (item.value("status") != "active" && item.value("status") != "verifying")
+        || !item.value("tickets").toArray().isEmpty() || item.value("needsConfirmation").toBool()
+        || number <= 0 || session.id.isEmpty() || session.projectId != projectId
+        || session.threadId.isEmpty() || item.value("threadId") != session.threadId) {
+        error = QStringLiteral("该需求已变化、已完成或不属于当前会话，请刷新后核对。");
+        return false;
+    }
+    QList<CollaborationRequest> tickets;
+    QList<QJsonObject> work;
+    if (!facts->RequirementFacts(projectId,tickets,work,error)) return false;
+    const bool current = std::any_of(work.cbegin(),work.cend(),[&](const QJsonObject& row) {
+        return row["current"].toBool() && row["completed"] == false && row["number"].toInteger() == number
+            && row["project"] == projectId && row["actor"] == actor && row["thread"] == session.threadId
+            && row["workflow"].toObject()["specRevision"] == item.value("specRevision")
+            && row["turnId"].toString() == item.value("turnId").toString();
+    });
+    if (!current || HasPendingModelWork(session)) {
+        error = QStringLiteral("原任务已不再是当前任务，或会话仍有待处理工作。");
+        return false;
+    }
+    return SendText(actor,QStringLiteral("继续"),error,0,requirementId);
+}
+
+void SessionModule::Submit(const AgentSession& session, const QString& text, const QStringList& directories,
+                           qint64 dispatchNumber, const QString& requirementId) {
+    if (!requirementId.isEmpty()) {
+        resumeAdapter_->ResumeRequirement(session.id,requirementId,text,session.approvalMode,directories);
+        return;
+    }
+    adapter_->Send(session.id,text,DispatchMode(session,dispatchNumber),directories,
+                   dispatchNumber ? CodexInputKind::Collaboration : CodexInputKind::User);
+}
+
 void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) {
     if (!execution_ || !adapter_->UsesProjectExecution()) return;
     // An existing turn (including an unconfirmed recovery) retains its original priority.
@@ -456,6 +505,7 @@ void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) 
         preparedDispatch_.remove(owner);
         auto& state = states_[owner];
         state.queuedText.clear();
+        state.queuedRequirementId.clear();
         state.queuedDispatchNumber = 0;
         const auto job = dispatches_.find(number);
         if (job != dispatches_.end() && job->owner == owner && job->work.phase == "queued") {
@@ -468,7 +518,8 @@ void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) 
     if (prepared && number) preparedDispatch_[session.id] = number;
 }
 
-bool SessionModule::SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber) {
+bool SessionModule::SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber,
+                             const QString& requirementId) {
     const auto s = sessions_.value(sessionId);
     if (s.id.isEmpty() || text.trimmed().isEmpty()) {
         error = QStringLiteral("请选择会话并输入消息");
@@ -489,7 +540,8 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     state.chat.queueCancelled = false;
     // A failed scheduler envelope belongs to the dispatch journal. Never put it
     // into the user's composer or erase their own previously unsent message.
-    if (!dispatchNumber) {
+    // A selected requirement must never become an unbound "continue" in the composer.
+    if (!dispatchNumber && requirementId.isEmpty()) {
         const auto previous = state.chat.unsentText;
         state.unconfirmedText = text;
         state.chat.unsentText.clear();
@@ -502,13 +554,20 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     if (!state.opened) {
         PrepareExecution(s,dispatchNumber);
         state.queuedText = text;
+        state.queuedRequirementId = requirementId;
         state.queuedDispatchNumber = dispatchNumber;
         Open(s, dispatchNumber);
     } else {
         state.chat.busy = true;
         Notify(sessionId);
-        adapter_->Send(sessionId, text, DispatchMode(s, dispatchNumber), directories,
-                       dispatchNumber ? CodexInputKind::Collaboration : CodexInputKind::User);
+        Submit(s,text,directories,dispatchNumber,requirementId);
+    }
+    if (!requirementId.isEmpty()) {
+        const auto current = states_.constFind(sessionId);
+        if (current != states_.cend() && !current->chat.busy && !current->chat.error.isEmpty()) {
+            error = current->chat.error;
+            return false;
+        }
     }
     return true;
 }
@@ -603,6 +662,7 @@ void SessionModule::PutMessage(State& state, const QString& itemId, const QStrin
 
 void SessionModule::PreserveUnconfirmed(State& state) {
     state.queuedText.clear();
+    state.queuedRequirementId.clear();
     state.queuedDispatchNumber = 0;
     if (state.unconfirmedText.isEmpty()) return;
     state.chat.unsentText = std::move(state.unconfirmedText);
@@ -662,6 +722,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         }
         QString pending;
         pending.swap(state.queuedText);
+        const auto requirementId = std::exchange(state.queuedRequirementId, QString{});
         const auto dispatchNumber = std::exchange(state.queuedDispatchNumber, qint64{0});
         if (!pending.isEmpty() && state.chat.busy) {
             PreserveUnconfirmed(state);
@@ -674,8 +735,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             }
             else {
                 state.chat.busy = true;
-                adapter_->Send(event.sessionId, pending, DispatchMode(*sit, dispatchNumber), directories,
-                               dispatchNumber ? CodexInputKind::Collaboration : CodexInputKind::User);
+                Submit(*sit,pending,directories,dispatchNumber,requirementId);
             }
         }
         break;
@@ -842,4 +902,6 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     order_.clear();
     projects_ = nullptr;
     adapter_ = nullptr;
+    resumeAdapter_ = nullptr;
+    requirements_ = nullptr;
 }

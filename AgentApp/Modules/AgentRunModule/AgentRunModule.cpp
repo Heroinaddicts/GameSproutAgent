@@ -102,6 +102,8 @@ bool AgentRunModule::Load() {
             // A saved queue record predates the durable starting marker and thread/start.
             if (terminal(r.status) || (!obj.isEmpty() && r.AwaitingLaunch())) {
                 records_.insert(r.id, r);
+                sessionRuns_[session].append(r.id);
+                orderedRuns_.remove(session);
                 RecordHistory(r, task);
                 continue;
             }
@@ -122,7 +124,9 @@ bool AgentRunModule::Store(AgentRunRecord r, QString& error) {
                           {"status", r.status}, {"activity", r.activity}, {"result", r.result},
                           {"startedMs", r.startedMs}, {"updatedMs", r.updatedMs}, {"receipt", r.receipt}};
     if (!AgentApp::StateFile::Save(QDir(directory_).filePath(r.id + ".json"), obj, error)) return false;
+    if (!records_.contains(r.id)) sessionRuns_[r.sessionId].append(r.id);
     records_.insert(r.id, r);
+    orderedRuns_.remove(r.sessionId);
     for (const auto& task : tasks_->Records(r.sessionId)) if (task.id == r.taskId) {
         RecordHistory(r, task);
         break;
@@ -221,11 +225,17 @@ bool AgentRunModule::Finish(const QString& id, const QString& status, const QStr
 }
 
 QList<AgentRunRecord> AgentRunModule::Records(const QString& sessionId) const {
+    const auto cached = orderedRuns_.constFind(sessionId);
+    if (cached != orderedRuns_.cend()) return *cached;
+    const auto ids = sessionRuns_.constFind(sessionId);
+    if (ids == sessionRuns_.cend()) return {};
     QList<AgentRunRecord> rows;
-    for (const auto& r : records_) if (r.sessionId == sessionId) rows << r;
+    rows.reserve(ids->size());
+    for (const auto& id : *ids) rows.append(records_.value(id));
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
         return a.startedMs < b.startedMs || (a.startedMs == b.startedMs && a.id < b.id);
     });
+    orderedRuns_.insert(sessionId, rows);
     return rows;
 }
 
@@ -239,6 +249,8 @@ void AgentRunModule::Release(AgentApp::AgentModuleApi*) noexcept {
     // Join before unloading the plugin, including partial initialization.
     if (!CloseHistory()) qCritical("Not all execution history could be saved");
     listeners_.clear();
+    sessionRuns_.clear();
+    orderedRuns_.clear();
     records_.clear();
     tasks_ = nullptr;
     tools_ = nullptr;

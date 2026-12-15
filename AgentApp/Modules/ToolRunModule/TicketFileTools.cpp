@@ -5,13 +5,12 @@
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/WorkspaceBinding.h"
+#include "../Shared/WorkspaceAccess.h"
 
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QDirIterator>
 #include <QQueue>
-#include <QLockFile>
-#include <optional>
 #include <QSaveFile>
 #include <QTemporaryFile>
 #include <QStringConverter>
@@ -67,8 +66,10 @@ QJsonObject definition(const QString& name, const QString& description, QJsonObj
 }
 
 struct Workspace {
-    QString root, baseline, imports, id, liveLedger, writeLock;
+    QString root, baseline, imports, id, liveLedger;
     QStringList writable;
+    const std::atomic_bool* rpcCancelled = nullptr;
+    bool stopped(const std::atomic_bool& job) const { return job.load() || (rpcCancelled && rpcCancelled->load()); }
 };
 bool bind(const ProjectToolCall& call, const QStringList& writable, const QString& ticket, Workspace& ws) {
     const QFileInfo root(call.cwd);
@@ -78,8 +79,7 @@ bool bind(const ProjectToolCall& call, const QStringList& writable, const QStrin
     const QDir order(binding.directory);
     const auto& id = binding.identity;
     if (id.contains("projectRoot")) {
-        ws = {call.cwd,resolve(order.path(),"originals"),{},id["workspaceId"].toString(),order.filePath("edits.json"),
-              QDir(binding.store).filePath("source-write.lock"),writable};
+        ws = {call.cwd,resolve(order.path(),"originals"),{},id["workspaceId"].toString(),order.filePath("edits.json"),writable};
         return !ws.baseline.isEmpty() && !isLink(QFileInfo(ws.liveLedger));
     }
     ws = {call.cwd, resolve(binding.store,"baselines/"+id.value("group").toString()),order.filePath("imports.json"),id["workspaceId"].toString()};
@@ -110,7 +110,7 @@ QString targetPath(const QString& root, const QString& rel, bool createParents) 
     return current;
 }
 
-// One writer holds source-write.lock. Keep the last confirmed versions intact until
+// One writer owns the ticket ledger. Keep the last confirmed versions intact until
 // the atomic rename/commit succeeds. A crash can leave at most one intent per ticket.
 bool settleIntent(const Workspace& ws, QJsonObject& ledger, bool published, QString& failure) {
     const auto pending = ledger.take("pending").toObject();
@@ -122,8 +122,9 @@ bool settleIntent(const Workspace& ws, QJsonObject& ledger, bool published, QStr
     return AgentApp::StateFile::Save(ws.liveLedger,ledger,failure);
 }
 
-// Called under the same project lock as publication, including when recovering on a read.
-bool loadEdits(const Workspace& ws, QJsonObject& ledger, QString& failure) {
+// Hold the ticket ledger during recovery. A different path from an earlier
+// interrupted write also needs a read reservation until its intent is settled.
+bool loadEdits(const Workspace& ws, QJsonObject& ledger, QString& failure, const QString& writing = {}) {
     if (!AgentApp::StateFile::Load(ws.liveLedger,ledger,failure)) return false;
     const auto pending = ledger.value("pending").toObject();
     if (pending.isEmpty()) return true;
@@ -132,6 +133,11 @@ bool loadEdits(const Workspace& ws, QJsonObject& ledger, QString& failure) {
     if (rel=="." || !TicketPaths::safeRelative(rel) || !TicketPaths::allowedName(rel)
             || !TicketPaths::inScope(ws.writable,rel) || pending["version"].toString().size()!=64) {
         failure = "Cannot resolve the interrupted ticket write.";
+        return false;
+    }
+    WorkspaceAccess recovered;
+    if (rel != writing && !recovered.acquire(QDir(ws.root).filePath(rel),WorkspaceAccess::Read)) {
+        failure = rel + " " + recovered.reason();
         return false;
     }
     if (QFileInfo::exists(QDir(ws.root).filePath(rel))) {
@@ -150,7 +156,7 @@ bool loadEdits(const Workspace& ws, QJsonObject& ledger, QString& failure) {
 
 bool recordIntent(const Workspace& ws, const QString& rel, const QString& previous, const QByteArray& original,
                   const QString& candidate, QJsonObject& ledger, QString& failure) {
-    if (!loadEdits(ws,ledger,failure)) return false;
+    if (!loadEdits(ws,ledger,failure,rel)) return false;
     const auto entry = ledger.value("files").toObject().value(rel).toObject();
     if (entry.isEmpty() && previous != "absent") {
         const auto path = targetPath(ws.baseline,rel,true);
@@ -175,7 +181,7 @@ Result publish(const Workspace& ws, const QString& rel, const QString& previous,
 #ifdef AGENT_TEST_TICKET_WRITES
     beforePublish(staged);
 #endif
-    auto outcome = cancelled.load() ? error("CANCELLED","Operation cancelled.",rel) : commit(staged,version);
+    auto outcome = ws.stopped(cancelled) ? error("CANCELLED","Operation cancelled.",rel) : commit(staged,version);
     // Publication cannot be undone by a failure to update the ledger. The durable
     // pending record will be resolved against actual bytes on the next access.
     if (!ws.liveLedger.isEmpty() && !settleIntent(ws,ledger,outcome.success,failure))
@@ -197,7 +203,7 @@ Result createFile(const Workspace& ws, const QStringList& writable, const QStrin
     if (path.isEmpty()) return error("INVALID_PATH","Invalid path or link in target ancestry.",rel);
     const auto exists = [&] { return error(existsCode,"File already exists. Use ticket_read_file then ticket_apply_patch to edit it.",rel); };
     if (QFileInfo::exists(path)) return exists();
-    if (cancelled.load()) return error("CANCELLED","Operation cancelled.",rel);
+    if (ws.stopped(cancelled)) return error("CANCELLED","Operation cancelled.",rel);
     QTemporaryFile staged(QFileInfo(path).dir().filePath(".agentapp-create-XXXXXX"));
     if (!staged.open() || staged.write(bytes)!=bytes.size() || !staged.flush())
         return error("WRITE_FAILED",staged.errorString(),rel);
@@ -205,7 +211,7 @@ Result createFile(const Workspace& ws, const QStringList& writable, const QStrin
     if (!staged.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther))
         return error("WRITE_FAILED",staged.errorString(),rel);
 #endif
-    if (cancelled.load()) return error("CANCELLED","Operation cancelled.",rel);
+    if (ws.stopped(cancelled)) return error("CANCELLED","Operation cancelled.",rel);
     // Publish complete bytes without replacing an entry created after the existence check.
     return publish(ws,rel,"absent",{},bytes,cancelled,staged,[&](QTemporaryFile& file,const QString& version) {
         if (!file.rename(path)) return QFileInfo::exists(path) ? exists() : error("WRITE_FAILED",file.errorString(),rel);
@@ -218,7 +224,7 @@ bool readCovered(const QStringList& receipts, const Workspace& ws, const QString
                  const QString& version, int first, int last, const std::atomic_bool& cancelled, int& missing) {
     QSet<int> covered;
     for (const auto& receipt : receipts) {
-        if (cancelled.load()) return false;
+        if (ws.stopped(cancelled)) return false;
         QJsonObject row;
         QString failure;
         if (!AgentApp::StateFile::Load(receipt,row,failure) || row["workspaceId"] != ws.id) continue;
@@ -319,7 +325,7 @@ Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject
     } else if (range) {
         int missing = first;
         if (!readCovered(readReceipts,ws,rel,expected,first,last,cancelled,missing))
-            return result(false,{{"code",cancelled.load()?"CANCELLED":"RANGE_NOT_READ"},{"path",rel},
+            return result(false,{{"code",ws.stopped(cancelled)?"CANCELLED":"RANGE_NOT_READ"},{"path",rel},
                 {"message","Read the missing working-file lines, then retry with the same draft_id and version."},
                 {"start_line",missing},{"line_count",std::min(200,last-missing+1)}});
         if (wholeDraft) content=asFileText(newText);
@@ -337,7 +343,7 @@ Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject
     updated.prepend(bytes.first(bomBytes));
     if (encoder.hasError() || updated.size()>MaxFileBytes) return error("SIZE_OR_ENCODING","Result exceeds the text limit or cannot be encoded.",rel);
     const bool changed = updated!=bytes;
-    if (cancelled.load()) return error("CANCELLED","Operation cancelled.",rel);
+    if (ws.stopped(cancelled)) return error("CANCELLED","Operation cancelled.",rel);
     if (changed) {
         QSaveFile out(path);
         if (!out.open(QIODevice::WriteOnly) || out.write(updated)!=updated.size())
@@ -347,7 +353,7 @@ Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject
             if (!current.open(QIODevice::ReadOnly) || !openedWithin(ws.root,current) || current.read(MaxFileBytes+1)!=bytes)
                 return error("VERSION_CHANGED","The working file changed during the edit.",rel);
             current.close();
-            if (cancelled.load()) return error("CANCELLED","Operation cancelled.",rel);
+            if (ws.stopped(cancelled)) return error("CANCELLED","Operation cancelled.",rel);
             if (!file.commit()) return error("WRITE_FAILED",file.errorString(),rel);
             return result(true,{{"path",rel},{"base_version",expected},{"version",version},{"status","modified"}});
         });
@@ -439,8 +445,9 @@ Result changes(const Workspace& ws, const QStringList& writable, const QJsonObje
     if (!AgentApp::StateFile::Load(ws.liveLedger.isEmpty()?ws.imports:ws.liveLedger,ledger,failure)) return error("READ_FAILED",failure);
     if (!ledger.value("pending").toObject().isEmpty()) {
         if (ws.liveLedger.isEmpty()) return error("WORKSPACE_BUSY","An import must finish before inspecting the candidate.");
-        QLockFile lock(ws.writeLock);
-        if (!lock.tryLock(5000)) return error("WORKSPACE_BUSY","Another ticket is writing to the project.");
+        WorkspaceAccess lock;
+        if (!lock.acquire(ws.liveLedger,WorkspaceAccess::Write))
+            return error(lock.busy() ? "WORKSPACE_BUSY" : "LOCK_UNAVAILABLE",lock.reason(),ledger["pending"].toObject()["path"].toString());
         ledger = {};
         if (!loadEdits(ws,ledger,failure)) return error("READ_FAILED",failure);
     }
@@ -713,11 +720,21 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
         edit.remove("draft_id");
         edit[field]=text;
     }
-    std::optional<QLockFile> writeLock;
-    if (!ws.liveLedger.isEmpty() && (name=="ticket_create_file" || name=="ticket_apply_patch")) {
-        // Shared by every live ticket in this project; short held across the version check and commit.
-        writeLock.emplace(ws.writeLock);
-        if (!writeLock->tryLock(5000)) return error("WORKSPACE_BUSY","Another ticket is writing to the project.",rel);
+    WorkspaceAccess ledger, target;
+    if (name=="ticket_create_file" || name=="ticket_apply_patch") {
+        if (rel=="." || !TicketPaths::inScope(writable,rel))
+            return error("OUT_OF_SCOPE","Path is outside this ticket's writable directories.",rel);
+        ws.rpcCancelled = call.cancelled.get();
+        const auto stopped = [&] { return ws.stopped(cancel); };
+        const auto blocked = [&](const WorkspaceAccess& lock) {
+            return stopped() ? error("CANCELLED","Operation cancelled.",rel)
+                             : error(lock.busy() ? "WORKSPACE_BUSY" : "LOCK_UNAVAILABLE",lock.reason(),rel);
+        };
+        if (!ws.liveLedger.isEmpty() && !ledger.acquire(ws.liveLedger,WorkspaceAccess::Write,stopped,WorkspaceAccess::WriteWaitMs))
+            return blocked(ledger);
+        if (!target.acquire(QDir(ws.root).filePath(rel),WorkspaceAccess::Write,stopped,WorkspaceAccess::WriteWaitMs))
+            return blocked(target);
+        if (stopped()) return error("CANCELLED","Operation cancelled.",rel);
     }
     if (name == "ticket_checkpoint") {
         const QString action = args.value("next").toString(), reason = args.value("reason").toString().trimmed();

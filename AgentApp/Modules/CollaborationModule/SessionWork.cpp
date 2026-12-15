@@ -1,15 +1,32 @@
 #include "CollaborationModule.h"
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
+#include "ISessionRoster.h"
+#include "../Shared/ProjectSpecification.h"
 #include "../Shared/TicketBuildEvidence.h"
 #include "../Shared/WorkflowRules.h"
+#include <QDateTime>
 #include <QRandomGenerator>
 #include <QUuid>
+#include <algorithm>
 
 namespace {
 QString slot(const QString& project, const QString& actor, const QString& thread) {
     const auto name = QJsonDocument(QJsonArray{project,actor,thread}).toJson(QJsonDocument::Compact);
     return QUuid::createUuidV5(QUuid{},name).toString(QUuid::WithoutBraces);
+}
+
+QString archiveName(const QJsonObject& work) {
+    return work["id"].toString() + "-" + QString::number(work["number"].toInteger()) + ".json";
+}
+
+bool validWork(const QJsonObject& work) {
+    const auto project = work["project"].toString(), actor = work["actor"].toString(), thread = work["thread"].toString();
+    const auto workflow = work["workflow"].toObject();
+    return !project.isEmpty() && !actor.isEmpty() && !thread.isEmpty() && work["id"] == slot(project,actor,thread)
+        && work["number"].toInteger() > 0 && !work["userRequest"].toString().trimmed().isEmpty()
+        && work["completed"].isBool() && workflow["specRevision"].toInt(-1) >= 0
+        && !WorkflowRules::initial(workflow["mode"].toString()).isEmpty();
 }
 
 QString verifySession(const QJsonObject& work, const QString& ticket, const QString& root) {
@@ -44,8 +61,74 @@ QString verifySession(const QJsonObject& work, const QString& ticket, const QStr
 }
 }
 
+void CollaborationModule::LoadSessionWorkFacts() {
+    const QDir dir(QDir(projects_->DataDirectory()).filePath("session-work"));
+    if (!dir.exists() || ProjectFileAccess::isLink(QFileInfo(dir.path()))) return;
+    // Load archived slots first. If a crash interrupted replacement, the current slot wins.
+    for (const bool current : {false,true}) {
+        const QDir source(current ? dir.path() : dir.filePath("history"));
+        if (!source.exists() || ProjectFileAccess::isLink(QFileInfo(source.path()))) continue;
+        for (const auto& file : source.entryList({"*.json"},QDir::Files | QDir::NoSymLinks)) {
+            QJsonObject work;
+            QString error;
+            if (!AgentApp::StateFile::Load(source.filePath(file),work,error) || !validWork(work)
+                || file != (current ? work["id"].toString()+".json" : archiveName(work))) {
+                recoveryWarnings_.append(QStringLiteral("无法核对会话任务记录：%1").arg(file));
+                continue;
+            }
+            const auto number = work["number"].toInteger();
+            workByProject_[work["project"].toString()].insert(number,work);
+            if (current) currentWork_.insert(work["id"].toString(),number);
+        }
+    }
+}
+
+bool CollaborationModule::RequirementFacts(const QString& project, QList<CollaborationRequest>& tickets,
+                                           QList<QJsonObject>& sessionWork, QString& error) const {
+    error.clear();
+    tickets.clear();
+    sessionWork.clear();
+    const auto projects = projects_->Projects();
+    if (project.isEmpty() || std::none_of(projects.cbegin(),projects.cend(),[&](const auto& p){ return p.id == project; })) {
+        error = QStringLiteral("无法读取该项目的需求记录。");
+        return false;
+    }
+    const auto ids = byProject_.value(project);
+    tickets.reserve(ids.size());
+    for (const auto id : ids) tickets.append(records_.constFind(id).value());
+    const auto work = workByProject_.value(project);
+    sessionWork.reserve(work.size());
+    for (auto row : work) {
+        const auto member = roster_->FindSession(project,row["actor"].toString());
+        row["current"] = member && member->threadId == row["thread"].toString() && !row["completed"].toBool()
+            && currentWork_.value(row["id"].toString()) == row["number"].toInteger();
+        sessionWork.append(row);
+    }
+    return true;
+}
+
+bool CollaborationModule::BindSessionTurn(const QString& project, const QString& actor, const QString& thread,
+                                          qint64 number, const QString& turnId, QString& error) {
+    error.clear();
+    auto work = sessionWork_.value(actor);
+    const auto member = roster_->FindSession(project,actor);
+    if (!member || member->threadId != thread || thread.isEmpty() || turnId.trimmed().isEmpty() || number <= 0 ||
+        currentWork_.value(slot(project,actor,thread)) != number ||
+        work["project"] != project || work["actor"] != actor || work["thread"] != thread ||
+        work["number"].toInteger() != number || work["completed"].toBool()) {
+        error = QStringLiteral("当前回合与会话任务的项目、会话、线程或工作编号不匹配。");
+        return false;
+    }
+    if (!work.value("turnId").toString().isEmpty()) return true;
+    work["turnId"] = turnId;
+    return SaveSessionWork(work,error);
+}
+
 QJsonObject CollaborationModule::SessionProgress(const QString& actor) const {
-    return sessionWork_.value(actor).value("workflowSummary").toObject();
+    const auto work = sessionWork_.value(actor);
+    auto progress = work.value("workflowSummary").toObject();
+    if (!progress.isEmpty()) progress["specRevision"] = work.value("workflow").toObject().value("specRevision");
+    return progress;
 }
 
 bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
@@ -63,7 +146,27 @@ bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
         error = QStringLiteral("无法建立会话任务记录目录。");
         return false;
     }
-    if (!AgentApp::StateFile::Save(dir.filePath(work["id"].toString()+".json"),work,error)) return false;
+    const auto key = work["id"].toString(), project = work["project"].toString();
+    const auto number = work["number"].toInteger();
+    const auto previous = currentWork_.value(key);
+    const auto path = dir.filePath(key+".json");
+    if (ProjectFileAccess::isLink(QFileInfo(path)) || (!previous && QFileInfo::exists(path))) {
+        error = QStringLiteral("原会话任务记录无法核对，未覆盖现有文件。");
+        return false;
+    }
+    if (previous && previous != number) {
+        const auto prior = workByProject_.value(project).value(previous);
+        const QDir history(dir.filePath("history"));
+        if (prior.isEmpty() || !history.mkpath(".") || ProjectFileAccess::isLink(QFileInfo(history.path()))) {
+            error = QStringLiteral("无法归档上一份会话任务。");
+            return false;
+        }
+        if (!AgentApp::StateFile::Save(history.filePath(archiveName(prior)),prior,error)) return false;
+    }
+    work["updatedMs"] = QDateTime::currentMSecsSinceEpoch();
+    if (!AgentApp::StateFile::Save(path,work,error)) return false;
+    currentWork_.insert(key,number);
+    workByProject_[project].insert(number,work);
     sessionWork_[actor] = work;
     Notify(work["project"].toString(),0);
     return true;
@@ -86,9 +189,8 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
     if (follow || (redirect && mode != "explore")) {
         const auto path = QDir(projects_->DataDirectory()).filePath("session-work/" + id + ".json");
         if (!AgentApp::StateFile::Load(path,work,error)) return false;
-        if (!work.isEmpty() && (work["id"] != id || work["actor"] != actor || work["project"] != project
-            || work["thread"] != thread || work["number"].toInteger() < 1 ||
-            WorkflowRules::initial(work["workflow"].toObject().value("mode").toString()).isEmpty())) {
+        if (!work.isEmpty() && (!validWork(work) || work["id"] != id || work["actor"] != actor ||
+            work["project"] != project || work["thread"] != thread || work["number"].toInteger() != currentWork_.value(id))) {
             error = QStringLiteral("原任务与当前项目或会话不匹配，未复用记录。");
             return false;
         }
@@ -109,17 +211,21 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
             if (sessionWork_.remove(actor)) Notify(project,0);
             return true;
         }
-        const auto workflow = WorkflowRules::initial(mode);
+        auto workflow = WorkflowRules::initial(mode);
         if (workflow.isEmpty()) {
             error = QStringLiteral("无法识别本轮会话的任务模式。");
             return false;
         }
+        QJsonObject spec;
+        if (!AgentApp::ProjectSpecification::Load(*projects_,project,spec,error)) return false;
+        workflow["specRevision"] = spec.value("revision");
         // Keep IDs exactly representable in JSON and separate from the sequential dispatch counter.
         qint64 key;
         do {
             key = qint64(QRandomGenerator::system()->generate64() & ((quint64(1)<<51)-1)) + (qint64(1)<<51);
-        } while (records_.contains(key) || QFileInfo::exists(TicketDirectory(project,key)));
+        } while (records_.contains(key) || workByProject_.value(project).contains(key) || QFileInfo::exists(TicketDirectory(project,key)));
         work = {{"number",key},{"id",id},{"project",project},{"actor",actor},{"thread",thread},
+                {"userRequest",request},{"createdMs",QDateTime::currentMSecsSinceEpoch()},
                 {"workflow",workflow},{"completed",false}};
     }
     if (!SaveSessionWork(work,error)) return false;

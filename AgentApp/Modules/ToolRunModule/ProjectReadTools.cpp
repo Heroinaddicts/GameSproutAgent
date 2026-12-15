@@ -262,7 +262,7 @@ QJsonArray Definitions(bool includeEdits) {
 }
 
 Result Execute(const QString& workingDirectory, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel,
-               bool ticketPathsOnly, const QString& outputDirectory) {
+               bool ticketPathsOnly, const QString& outputDirectory, const std::atomic_bool* rpcCancelled) {
     const bool edit = IsEditTool(name);
     const auto reject = [&](const QString& message, const QString& code = "INVALID_ARGUMENT") {
         return edit ? ProjectEditTools::error(code, message, args["path"].toString()) : fail(message);
@@ -292,7 +292,8 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
     ProjectEditTools::Pins pins;
     if (!ProjectEditTools::pinWorkspace(root, pins, !ticketPathsOnly && outputDirectory.isEmpty()))
         return reject(QStringLiteral("会话工作目录无法访问或已改为其他目标，请检查目录配置。"), "INVALID_WORKSPACE");
-    if (edit) return ProjectEditTools::execute(root, name, args, cancel, MaxFileBytes, std::move(pins), outputDirectory);
+    if (edit) return ProjectEditTools::execute(root, name, args, cancel, MaxFileBytes, std::move(pins), outputDirectory,
+                                               nullptr, rpcCancelled);
     if ((!pathArg.isUndefined() && !pathArg.isString()) || (name == "read_file" && pathArg.isUndefined()))
         return fail(QStringLiteral("path 必须是会话工作目录的相对路径。"));
     const auto path = resolve(root, pathArg.toString("."));

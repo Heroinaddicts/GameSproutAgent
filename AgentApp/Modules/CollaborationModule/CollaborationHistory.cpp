@@ -162,6 +162,9 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         repairTurns_.remove(number);
     }
     if (!records_.isEmpty()) lastNumber_ = std::max(lastNumber_,records_.lastKey());
+    // Only publish indexes after the entire dependency graph has passed recovery.
+    for (const auto& ticket : std::as_const(records_)) IndexTicket(ticket);
+    LoadSessionWorkFacts();
     for (auto it = failures.cbegin(); it != failures.cend(); ++it) {
         const auto message = QStringLiteral("已隔离 collaborations/%1，%2。").arg(it.key(),it.value());
         recoveryWarnings_.append(message);

@@ -12,6 +12,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QToolButton>
 #include <QStatusBar>
 #include <QShortcut>
@@ -22,6 +23,22 @@
 
 namespace AgentApp {
 namespace {
+
+// Keep project actions reachable when the workbench shares a small screen.
+class WorkbenchBar final : public QWidget {
+public:
+    using QWidget::QWidget;
+    QLabel* brand = nullptr;
+    QPushButton* search = nullptr;
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QWidget::resizeEvent(event);
+        if (!brand || !search) return;
+        brand->setVisible(width() >= 1280);
+        search->setText(width() < 1120 ? QStringLiteral("搜索") : QStringLiteral("搜索工作区    Ctrl K"));
+    }
+};
 
 Qt::DockWidgetArea NativeArea(AgentDockArea area) {
     switch (area) {
@@ -64,7 +81,8 @@ void AgentMainWindow::MountWorkbench(AgentViewApi& api) {
     auto* pages = api.GetAgentView<IWorkbenchNavigation>("SessionUI");
     auto* tree = api.GetAgentView<IWorkspaceTree>("HierarchyUI");
     if (!pages || !tree) return;
-    auto* bar = new QWidget(this);
+    auto* bar = new WorkbenchBar(this);
+    bar->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     bar->setObjectName("workbar");
     bar->setFixedHeight(56);
     auto* row = new QHBoxLayout(bar);
@@ -74,6 +92,7 @@ void AgentMainWindow::MountWorkbench(AgentViewApi& api) {
     logo->setPixmap(QIcon(":/workbench/sprout.svg").pixmap(30, 30));
     row->addWidget(logo);
     auto* brand = new QLabel(QStringLiteral("GameSprout <span style='font-weight:400;color:#c3d2c8'>Agent</span>"));
+    bar->brand = brand;
     brand->setObjectName("brandName");
     row->addWidget(brand);
     row->addSpacing(14);
@@ -96,6 +115,8 @@ void AgentMainWindow::MountWorkbench(AgentViewApi& api) {
     row->addStretch();
     if (auto* settings = api.GetAgentView<IExecutionBar>("ProjectUI")) row->addWidget(settings->ExecutionControl(bar));
     auto* search = new QPushButton(QStringLiteral("搜索工作区    Ctrl K"));
+    bar->search = search;
+    search->setToolTip(QStringLiteral("搜索工作区 (Ctrl+K)"));
     search->setObjectName("workspaceSearch");
     row->addWidget(search);
     connect(search, &QPushButton::clicked, bar, [tree] { tree->SearchWorkspace(); });

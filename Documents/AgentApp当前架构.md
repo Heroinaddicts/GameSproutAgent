@@ -22,8 +22,11 @@ flowchart TD
     Proof --> Direct
     Proof --> Ticket
     Ticket --> Sign["独立验收和最终版本核对"]
-    Sign --> UI
-    Direct --> UI
+    Sign --> Requirement["需求状态和候选验收"]
+    Direct --> Requirement
+    Spec["立项规格修订"] --> Requirement
+    Spec --> Adapter
+    Requirement --> UI
 ```
 
 图中的箭头表示业务数据的流向。Launcher 通过注册表装载 **11 个业务 Module 和 7 个业务 View**。共享查询、策略和识别逻辑在现有工程内复用。宿主先检查插件 API 版本和公共接口指纹，再取得实例。独立部署条件见[插件开发规范](AgentApp插件开发规范.md)。
@@ -35,7 +38,7 @@ flowchart TD
 | [ProjectModule](../AgentApp/Modules/ProjectModule) | 项目根、附加目录、输出目录、模型配置和全局执行方式 | 并行不保证模型服务有空余容量 |
 | [SessionModule](../AgentApp/Modules/SessionModule) | 常驻会话名册、职责、模型选择、原生线程绑定和自动派单进度 | 会话空闲不代表工单已签收 |
 | [ProjectExecutionModule](../AgentApp/Modules/ProjectExecutionModule) | 执行位、排队、提交与中断恢复 | 进入执行位不代表模型已经收到请求 |
-| [AgentTaskModule](../AgentApp/Modules/AgentTaskModule) | 父回合创建的临时子任务及目标、输入、范围和验收条件 | 子任务声明不能证明执行已经开始 |
+| [AgentTaskModule](../AgentApp/Modules/AgentTaskModule) | 临时子任务、需求索引、冻结的项目规格和用户对候选的确认 | 子任务声明不能证明执行已经开始，单张签收也不能证明整项完成 |
 | [AgentRunModule](../AgentApp/Modules/AgentRunModule) | 任务运行、子线程回合、事件和结果 | 单次执行结束不能证明项目集成成功 |
 | [CollaborationModule](../AgentApp/Modules/CollaborationModule) | 工单、依赖、修订、直接任务流程及签收历史 | 交付不能代替发单方验收 |
 | [CodexAdapterModule](../AgentApp/Modules/CodexAdapterModule) | 原生请求与事件、角色绑定、工具路由、文档交付编排 | 模型输出文字不能充当真实工具回执 |
@@ -76,16 +79,31 @@ flowchart TD
 
 [输出策略](../AgentApp/Modules/CodexAdapterModule/OutputPolicy.cpp)确定本回合可用的发布方式和目标。[历史恢复](../AgentApp/Modules/CodexAdapterModule/DocumentHistory.cpp)从过往事件重建文档记录。[文档交付](../AgentApp/Modules/CodexAdapterModule/DocumentDelivery.cpp)管理分段进度、草稿读写顺序和发布回执。协议适配器负责收发请求、核对回合与权限、转交工具。正式发布仍需工具执行成功。用户看见的文件卡片指向实际交付结果。模型文字、部分草稿和失败回执都不能使工单自动签收。
 
+## 项目需求如何跨会话追踪
+
+1. [项目规格](../AgentApp/Modules/Shared/ProjectSpecification.h)按项目保存正文、验收条件和计划。保存时检查预期修订，先归档旧修订，再原子替换当前版。修订 0 表示立项时未设置规格。任务引用的历史版本不可用时报告错误。
+2. [会话任务记录](../AgentApp/Modules/CollaborationModule/SessionWork.cpp)使用工作键区分同一线程的多次开发。原生首回合绑定后保留其身份。后续工作替换活动位置时归档前一项。工单按可信来源和父子链分组，手动工单缺少来源时只关联其自身和后代。
+3. [需求接口](../AgentApp/Modules/Interface/IProjectRequirements.h)是任务模块提供的宿主能力。项目变更通知使对应索引失效。分页时按立项修订读取条件，分别核对任务进展、签收、独立验证和当前候选。确认记录绑定项目、需求和候选摘要。
+4. [继续原任务](../AgentApp/Modules/CodexAdapterModule/RequirementContext.cpp)沿用原会话和原生回合协议。界面只提交需求标识。会话模块核对活动工作，协议模块在执行前重新校验，模型收到有界的原请求、证据和立项规格。规格正文仅作为用户数据。
+5. [独立复验](../AgentApp/Modules/CollaborationModule/Verification.cpp)根据同源实现交付检查已有验证工单，保留上一版交付和签收历史。最终集成校验在后台检查同一候选能否覆盖全部目标。独立测试必须由相应的验证工单出具。
+
+## 工作区与平台
+
+[工作区访问协调](../AgentApp/Modules/Shared/WorkspaceAccess.h)按规范化路径持有系统范围锁。协作账本、写入目标和交付快照各自保护所需范围，同目录的无关文件可并行处理。同一账户下使用该机制的宿主进程彼此协调。外部编辑器和其他机器仍需靠文件版本复核发现变化，发生冲突时重新读取和处理，宿主不自动合并内容。
+
+[平台能力](../AgentApp/Modules/Shared/PlatformCapabilities.h)区分不启动进程的查询和实际隔离探测。启动程序存在仅说明具备探测入口。查询不会访问模型服务，隔离命令仍须在运行时校验工作目录、权限和工具链。
+
 ## 离线验证入口
 
 | 要核对的行为 | 测试或夹具 |
 |---|---|
 | 同项目切换串并行、重启恢复和中继排队 | [宿主恢复](../AgentApp/Tests/CheckExecutionRecovery.cmake)、[请求准入](../AgentApp/Tests/LocalAdmissionTests.py) |
 | 任务与运行记录、选择历史回合 | `Agent.Tasks.Lifecycle`、`Agent.Desktop.TraceRoundsProtocol` |
+| 项目规格、需求分组、显式继续和修订隔离 | `Agent.Desktop.ProjectRequirements`、`Agent.Workflow.RequirementContext` |
 | 持续追加、展开回执、翻页和刷新延迟 | [历史回放](../AgentApp/Tests/StoredTraceView.cpp)、[离屏负载回放](../AgentApp/Tests/UiReplayView.cpp) |
 | 工作区文件、真实构建和输入变化 | [文件工具](../AgentApp/Tests/CheckTicketNamespace.py)、[交付输入](../AgentApp/Tests/CheckDeliveryInputs.py) |
 | 文档发布、跨回合恢复和失败回执 | `Agent.Execution.OutputRouting`、`Agent.Collaboration.OutputLimitRecovery` |
 | 异常工单和最终签收 | [损坏恢复](../AgentApp/Tests/CheckCorruptCollaboration.py)、[集成验收](../AgentApp/Tests/CheckIntegrationAcceptance.cmake) |
 | 插件加载和旧接口拒载 | [插件测试](../AgentApp/Tests/CheckPlugins.cmake) |
 
-以上测试使用隔离数据，模型交互由离线夹具提供。真实服务的费用、吞吐和模型生成质量需单独验证。当前实现还没有覆盖从需求立项到所有后续变更的统一生命周期。工作区身份校验也不提供多人并发编辑的自动合并。
+以上测试使用隔离数据，模型交互由离线夹具提供。真实服务的费用、吞吐和模型生成质量需单独验证。需求跟踪覆盖宿主建档的直接任务和工单。普通聊天、未经过宿主的外部操作不自动形成验收记录。

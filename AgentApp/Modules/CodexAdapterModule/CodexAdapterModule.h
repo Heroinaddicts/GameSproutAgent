@@ -27,12 +27,14 @@
 #include <optional>
 
 struct CodexApprovalPolicy;
-class CodexAdapterModule final : public ICodexAdapterModule {
+class CodexAdapterModule final : public ICodexAdapterModule, public ICodexRequirementResume {
 public:
     void SetListener(Listener listener) override;
     void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) override;
     void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
               CodexInputKind kind = CodexInputKind::User) override;
+    void ResumeRequirement(const QString& sessionId, const QString& requirementId,
+                           const QString& text, AgentApprovalMode mode, const QStringList& roots) override;
     void Interrupt(const QString& sessionId) override;
     void InterruptTask(const QString& sessionId, const QString& taskId) override;
     bool UsesProjectExecution() const override { return true; }
@@ -44,6 +46,13 @@ private:
         int maxOutputTokens = 0;
         int outputBudgetTokens = 0;
         bool operator==(const ModelSelection&) const = default;
+    };
+    struct DirectResume {
+        QString project, actor, thread, id;
+        qint64 number = 0;
+        QString firstTurn, request;
+        int specRevision = 0;
+        QJsonObject context;
     };
     struct Session {
         QStringList roots;
@@ -60,6 +69,8 @@ private:
         bool isolatedExecutor = false;
         qint64 activeTicket = 0;
         QJsonObject sessionWork;
+        std::optional<DirectResume> resume;
+        QString bindingError;
         bool verifying = false;
         QString turnId;
         DocumentOutput::Policy output;
@@ -76,6 +87,11 @@ private:
         bool deliveryPending = false;
     };
     using Reply = std::function<void(const QJsonObject&, const QString&)>;
+    void SendInput(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
+                   CodexInputKind kind, const QString& requirementId);
+    bool CheckRequirement(DirectResume& resume, QString& error) const;
+    bool BindRequirementContext(const QString& project, const Session& session, QJsonObject& facts, QString& error) const;
+    void BindDirectTurn(const QString& actor, const QString& thread, const QString& turn);
     using RpcReply = std::function<void(const QJsonObject&)>;
     struct Child {
         AgentTaskRecord task;

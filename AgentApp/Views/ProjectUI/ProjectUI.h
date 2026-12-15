@@ -12,6 +12,9 @@ class QPushButton;
 class IProjectModule;
 class IModelSettings;
 class IProjectExecutionModule;
+class IProjectRequirements;
+class ISessionModule;
+class ProjectRequirementsDialog;
 class QDockWidget;
 
 class ProjectUI final : public IProjectUI, public IProjectCreation, public IExecutionBar, public IModelSettingsPage {
@@ -28,6 +31,7 @@ private:
     void Release(AgentApp::AgentViewApi* api) noexcept override;
     void Refresh();
     void RefreshExecution();
+    void OpenRequirements();
     void OpenProject();
     void SetError(const QString& error);
 
@@ -35,6 +39,10 @@ private:
     IProjectModule* projects_ = nullptr;
     IModelSettings* models_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;
+    IProjectRequirements* requirements_ = nullptr;
+    ISessionModule* sessions_ = nullptr;
+    QPushButton* requirementsButton_ = nullptr;
+    QPointer<ProjectRequirementsDialog> requirementsDialog_;
     QPointer<QDialog> setupDialog_;
     QPointer<QDialog> modelDialog_;
     QComboBox* mode_ = nullptr;

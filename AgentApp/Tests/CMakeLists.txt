@@ -309,6 +309,15 @@ if(relay_test_python)
         target_compile_options(AgentNativeMemoryIsolationView PRIVATE /utf-8)
     endif()
     set_property(TARGET AgentNativeMemoryIsolationView PROPERTY FOLDER "View/Tests")
+    add_fixture(AgentProjectRequirementsView ProjectRequirementsView.cpp requirements-driver ZProjectRequirementsView)
+    target_link_libraries(AgentProjectRequirementsView PRIVATE Qt6::Widgets)
+    target_compile_options(AgentProjectRequirementsView PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    set_property(TARGET AgentProjectRequirementsView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Desktop.ProjectRequirements COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectRequirements.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentProjectRequirementsView>" "$<TARGET_FILE:AgentDispatchAdapter>"
+        "${CMAKE_CURRENT_BINARY_DIR}/requirements/$<CONFIG>")
+    set_tests_properties(Agent.Desktop.ProjectRequirements PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 210)
     add_test(NAME Agent.Desktop.StoredReplay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
         "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>")
@@ -339,6 +348,10 @@ if(relay_test_python)
     add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Workflow.RequirementContext COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/requirement-context/$<CONFIG>")
+    set_tests_properties(Agent.Workflow.RequirementContext PROPERTIES TIMEOUT 120
+        ENVIRONMENT "AGENT_DIRECT_WORKFLOW=requirements")
     add_test(NAME Agent.Execution.AdditionalDirectories COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-directories/$<CONFIG>")
     set_tests_properties(Agent.Execution.AdditionalDirectories PROPERTIES TIMEOUT 110
@@ -478,7 +491,7 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentApp>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/session-model-relay/$<CONFIG>" --sessions)
     set_tests_properties(Agent.Context.SessionModelRelay PROPERTIES TIMEOUT 90)
-    foreach(case IN ITEMS ContextProjection TaskUsage RecoveryMemory RecoveryPolicy RecoveryRelay ToolEvidence VerifiedLessons UnknownRecoveryRelay NativeCorrection)
+    foreach(case IN ITEMS ContextProjection TaskUsage RecoveryMemory RecoveryPolicy RecoveryRelay ToolEvidence VerifiedLessons UnknownRecoveryRelay NativeCorrection ReceiptHistory)
         add_test(NAME Agent.Context.${case} COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/${case}Tests.py")
         set_tests_properties(Agent.Context.${case} PROPERTIES TIMEOUT 60)

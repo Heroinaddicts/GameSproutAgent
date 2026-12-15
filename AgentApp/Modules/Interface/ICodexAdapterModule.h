@@ -52,3 +52,12 @@ public:
     virtual void InterruptTask(const QString& sessionId, const QString& taskId) = 0;
     virtual bool UsesProjectExecution() const { return false; }
 };
+
+// Explicit user action only. Keep the selected requirement separate from the
+// visible input even when the owner must open a thread or wait for admission.
+class ICodexRequirementResume {
+public:
+    virtual ~ICodexRequirementResume() = default;
+    virtual void ResumeRequirement(const QString& sessionId, const QString& requirementId,
+                                   const QString& text, AgentApprovalMode mode, const QStringList& roots) = 0;
+};

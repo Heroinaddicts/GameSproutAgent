@@ -132,7 +132,8 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
 } // namespace detail
 
 inline bool verify(const QList<CollaborationRequest>& tickets, const QString& root,
-                   const QMap<qint64,QString>& directories, QString& error) {
+                   const QMap<qint64,QString>& directories, QString& error, QJsonObject* proof = nullptr) {
+    if (proof) *proof = {};
     if (tickets.isEmpty()) return true;
     QJsonObject inputs;
     const auto record = [&](const QString& path, const QString& digest) {
@@ -146,7 +147,8 @@ inline bool verify(const QList<CollaborationRequest>& tickets, const QString& ro
         detail::collect(ticket,directories.value(ticket.number),root,inputs,required,witnessed);
     // Do not combine evidence from distinct candidate versions.
     if (witnessed.isEmpty()) witnessed.insert(QString{},QList<QJsonObject>{});
-    for (const auto& checks : std::as_const(witnessed)) {
+    for (auto it = witnessed.cbegin(); it != witnessed.cend(); ++it) {
+        const auto& checks = it.value();
         const auto missing = std::find_if(required.cbegin(),required.cend(),[&](const auto& obligation) {
             return std::none_of(checks.cbegin(),checks.cend(),[&](const auto& check) {
                 return (!obligation.independent || check["ticket"].toInteger() == obligation.number)
@@ -154,6 +156,11 @@ inline bool verify(const QList<CollaborationRequest>& tickets, const QString& ro
             });
         });
         if (missing == required.cend()) {
+            if (proof) {
+                QJsonArray evidence;
+                for (const auto& check : checks) evidence.append(check);
+                *proof = {{"candidate_version",it.key()},{"checks",evidence}};
+            }
             error.clear();
             return true;
         }

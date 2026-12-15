@@ -322,7 +322,7 @@ void ToolRunModule::Execute(const ProjectToolCall& call, Completion completion) 
         }
         auto args = call.arguments;
         args.remove("root");
-        return ProjectReadTools::Execute(call.cwd, call.name, args, flag, false, call.outputDirectory);
+        return ProjectReadTools::Execute(call.cwd, call.name, args, flag, false, call.outputDirectory, call.cancelled.get());
     });
 }
 
@@ -445,7 +445,7 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     // File tools check cancellation immediately before publishing. A later stop
     // (including Release before the next Update) cannot turn a saved edit into a draft.
     const bool inspection = call.name=="rea_inspect";
-    const bool rpcCancelled = (inspection || call.name=="export_command" || call.name=="run_project_command" ||
+    const bool rpcCancelled = (inspection || edit || call.name=="run_project_command" ||
         call.name=="run_isolated_command" || call.name=="ticket_build") && call.cancelled && call.cancelled->load();
     if ((job->cancelled->load() || rpcCancelled) && !(edit && result.success)) {
         r.status = "cancelled";

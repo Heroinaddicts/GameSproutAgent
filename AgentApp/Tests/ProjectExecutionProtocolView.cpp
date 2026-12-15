@@ -8,6 +8,7 @@
 #include "IProjectSetup.h"
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
+#include "RequirementChecks.h"
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -180,6 +181,60 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else return;
         ++step_;
     }
+    void requirementContext() {
+        auto* requirements = dynamic_cast<IProjectRequirements*>(tasks_);
+        auto* resume = dynamic_cast<IRequirementResume*>(sessions_);
+        check(requirements && resume, "Missing requirements interfaces");
+        QString error;
+        const auto save = [&](const QString& project,int revision,const QString& marker) {
+            const QJsonObject values{{"text",marker + QString(3000,QChar('x'))},
+                {"criteria",QJsonArray{marker + " acceptance"}},{"plan",QJsonArray{marker + " plan"}}};
+            QJsonObject saved;
+            check(requirements->SaveProjectSpec(project,revision,values,saved,error),error);
+            check(saved["text"] == values["text"], "Saved specification was clipped");
+        };
+        switch (step_++) {
+        case 0:
+            save("q",0,"QA_FOREIGN");
+            send(main_,QStringLiteral("修复 Service/parcel.go 编译失败，先复现再修复并运行单元测试"));
+            break;
+        case 1:
+            save("p",0,"QA_FIRST");
+            send(main_,QStringLiteral("接着做"));
+            break;
+        case 2:
+            send(main_,QStringLiteral("在 Service/extension 里新增一个 Go 函数并构建"));
+            break;
+        case 3:
+            save("p",1,"QA_SECOND");
+            send(main_,QStringLiteral("接着做"));
+            break;
+        case 4: {
+            const auto rows = RequirementChecks::page(*requirements,"p")["items"].toArray();
+            check(rows.size()==2, "Continuation split or replaced previous work");
+            QString selected;
+            for (const auto& value : rows) {
+                const auto row = value.toObject();
+                check(row["status"] != "completed" && !row["needsConfirmation"].toBool(),
+                      "Read receipt was accepted as a successful build");
+                if (row["canResume"].toBool()) {
+                    check(selected.isEmpty() && row["specRevision"]==1, "Non-current work can resume");
+                    selected = row["id"].toString();
+                }
+            }
+            check(!selected.isEmpty() && resume->ResumeRequirement("p",selected,error),error);
+            break;
+        }
+        case 5:
+            send(main_,QStringLiteral("只分析 Service 目录，不修改文件。"));
+            break;
+        default:
+            check(RequirementChecks::page(*requirements,"p")["total"]==3,"Manual resume created unrelated work");
+            std::puts("Verified project execution protocol");
+            step_ = -1;
+            QApplication::quit();
+        }
+    }
     void directWork() {
         const auto conversation = sessions_->Conversation(main_);
         const bool resume = qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "resume";
@@ -191,6 +246,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             return;
         }
         if (conversation.busy || !execution_->Work("p").isEmpty()) return;
+        if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "requirements") return requirementContext();
         if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "additional-directories") {
             check(conversation.error.isEmpty(), conversation.error);
             if (updatingRoots_) return;

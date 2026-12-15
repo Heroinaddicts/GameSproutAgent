@@ -1,11 +1,17 @@
 #pragma once
 
 #include "Header.h"
+#include "IProjectRequirements.h"
 #include <QHash>
+#include <memory>
 
+class ICollaborationModule;
+class IProjectExecutionModule;
 class IProjectModule;
+class ISessionRoster;
+struct RequirementIndex;
 
-class AgentTaskModule final : public IAgentTaskModule {
+class AgentTaskModule final : public IAgentTaskModule, public IProjectRequirements {
 private:
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi* api) override;
@@ -17,9 +23,22 @@ private:
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
 
+    bool RequirementPage(const QString&, int, int, QJsonObject&, QString&) const override;
+    bool Requirement(const QString&, const QString&, QJsonObject&, QString&) const override;
+    bool ConfirmCriteria(const QString&, const QString&, const QString&, QString&) override;
+    bool ProjectSpec(const QString&, QJsonObject&, QString&) const override;
+    bool SaveProjectSpec(const QString&, int, const QJsonObject&, QJsonObject&, QString&) override;
+    std::shared_ptr<const RequirementIndex> Requirements(const QString&, QString&) const;
+    ICollaborationModule* collaboration_ = nullptr;
+    ISessionRoster* roster_ = nullptr;
+    IProjectExecutionModule* execution_ = nullptr;
+    quint64 factsSubscription_ = 0;
+    mutable QHash<QString, std::shared_ptr<const RequirementIndex>> requirements_;
+
     IProjectModule* projects_ = nullptr;
     QString directory_;
     QHash<QString, AgentTaskRecord> records_;
+    QHash<QString, QList<AgentTaskRecord>> bySession_;
     QHash<quint64, std::function<void(const QString&)>> listeners_;
     quint64 nextToken_ = 0;
 };

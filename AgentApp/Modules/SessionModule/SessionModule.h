@@ -6,6 +6,7 @@
 #include "IProjectModule.h"
 #include "IProjectRemoval.h"
 #include "IProjectExecutionModule.h"
+#include "IProjectRequirements.h"
 #include "ISessionRoster.h"
 #include "../Shared/BackgroundQueue.h"
 
@@ -16,7 +17,7 @@
 #include <QSet>
 
 class SessionModule final : public ISessionModule, public ISessionDispatchReceipts, public ISessionDispatchRecovery,
-                            public IProjectRemovalRoster, public ISessionRoster {
+                            public IProjectRemovalRoster, public ISessionRoster, public IRequirementResume {
 private:
     struct State {
         struct RestoredTurn { QString status, error; };
@@ -25,6 +26,7 @@ private:
         QHash<QString, qsizetype> humanTurnEnds;
         QHash<QString, QStringList> attemptedRecipients;
         QString queuedText;
+        QString queuedRequirementId;
         qint64 queuedDispatchNumber = 0;
         QString unconfirmedText;
         QString turnId;
@@ -66,7 +68,11 @@ private:
     QList<AgentOutgoingDispatch> OutgoingDispatches(const QString& requester) const override;
     bool ContinueDispatch(const QString& sessionId, const AgentCollaborationWork& expected, QString& error) override;
     bool Send(const QString& sessionId, const QString& text, QString& error) override;
-    bool SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber);
+    bool ResumeRequirement(const QString& projectId, const QString& requirementId, QString& error) override;
+    bool SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber,
+                  const QString& requirementId = {});
+    void Submit(const AgentSession& session, const QString& text, const QStringList& directories,
+                qint64 dispatchNumber, const QString& requirementId);
     bool Interrupt(const QString& sessionId, QString& error) override;
     bool InterruptTurn(const QString& sessionId, QString& error, bool userRequested);
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
@@ -139,11 +145,14 @@ private:
     AgentApprovalMode DispatchMode(const AgentSession& session, qint64 number) const;
     bool LoadDispatches(QString& error);
     bool SaveDispatches();
+    static Dispatch NewDispatch(const CollaborationRequest& request);
+    void HoldRestoredVerifications();
     void ScheduleDispatch();
     struct DispatchPlan {
         QList<CollaborationRequest> tickets;
         QSet<qint64> withdrawnParents;
         QHash<qint64,QList<CollaborationRequest>> dependencies;
+        QHash<qint64,qint64> pendingVerification;
     };
     void PumpDispatch(const DispatchPlan& plan);
     bool AdvanceQueue(const QString& owner, qint64 number);
@@ -162,6 +171,8 @@ private:
     IProjectExecutionModule* execution_ = nullptr;
     quint64 executionSubscription_ = 0;
     ICodexAdapterModule* adapter_ = nullptr;
+    ICodexRequirementResume* resumeAdapter_ = nullptr;
+    const IProjectRequirements* requirements_ = nullptr;
     ICollaborationModule* collaboration_ = nullptr;
     const IDispatchLedger* dispatchLedger_ = nullptr;
     quint64 collaborationSubscription_ = 0;

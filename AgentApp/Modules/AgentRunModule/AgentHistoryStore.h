@@ -29,6 +29,8 @@ private:
     void Notify(const AgentTraceRef&) const;
     void Commit(const QString& id, Turn& turn, const AgentTraceRef& changed, bool snapshot);
     mutable QHash<QString, Turn> turns_;
+    QHash<QString, QSet<QString>> sessionTurns_;
+    mutable QHash<QString, QList<AgentTraceTurn>> orderedTurns_;
     mutable QHash<QString, QSet<QString>> displayWaiters_;
     mutable QThreadPool readers_;
     std::unique_ptr<QObject> displayContext_;

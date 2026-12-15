@@ -1,6 +1,7 @@
 #include "IsolatedCommand.h"
 #include "ProjectEditTools.h"
 #include "../Shared/CommandScratch.h"
+#include "../Shared/PlatformCapabilities.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketBuildEvidence.h"
 #include "../Shared/TicketSource.h"
@@ -118,13 +119,13 @@ Result guestPath(const QString& wsl, const QString& host, const QString& role, c
 Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QString& program, QStringList& args,
                   const std::function<bool()>& stop, QString ticketDirectory = {}) {
     if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
+    const auto launcher = PlatformCapabilities::launcher(program);
+    if (!launcher.available)
+        return {false,launcher.reason,{{"code",launcher.backend=="wsl" ? "WSL_NOT_FOUND" : "ISOLATION_UNAVAILABLE"}}};
     QString workspacePath = sourcePath, scriptPath = scratch.filePath("isolated_exec.py");
     if (!QFile::copy(":/gamesprout/isolation/isolated_exec.py",scriptPath))
         return {false,QStringLiteral("无法提取隔离执行程序。"),{{"code","SCRIPT_COPY_FAILED"}}};
 #ifdef Q_OS_WIN
-    const auto systemRoot = qEnvironmentVariable("SystemRoot");
-    if (systemRoot.isEmpty()) return {false,QStringLiteral("无法定位系统的 WSL 程序。"),{{"code","WSL_NOT_FOUND"}}};
-    program = QDir(systemRoot).filePath("System32/wsl.exe");
     const auto workspace = guestPath(program, sourcePath, "workspace", scratch, stop);
     if (!workspace.success) return workspace;
     const auto tool = guestPath(program, scriptPath, "tool_script", scratch, stop);
@@ -137,10 +138,6 @@ Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QStr
         ticketDirectory = ticket.text;
     }
     args << "--cd" << "/" << "--exec" << "/usr/bin/python3";
-#elif defined(Q_OS_LINUX)
-    program = "/usr/bin/python3";
-#else
-    return {false,QStringLiteral("此平台还没有可用的工单隔离后端。"),{{"code","UNSUPPORTED_PLATFORM"}}};
 #endif
     args << "-I" << scriptPath << "--workspace" << workspacePath;
     if (!ticketDirectory.isEmpty()) args << "--live-view" << ticketDirectory;

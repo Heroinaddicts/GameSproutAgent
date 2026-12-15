@@ -1,14 +1,20 @@
 #include "AgentTaskModule.h"
 #include "AgentStateFile.h"
+#include "ICollaborationModule.h"
+#include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
+#include "ISessionRoster.h"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
-#include <QSet>
 #include <algorithm>
 
 namespace {
+bool earlier(const AgentTaskRecord& a, const AgentTaskRecord& b) {
+    return a.createdMs < b.createdMs || (a.createdMs == b.createdMs && a.id < b.id);
+}
+
 QString taskId(const QString& session, const QString& thread, const QString& turn, const QString& call) {
     const QJsonDocument identity(QJsonArray{session, thread, turn, call});
     return QString::fromLatin1(QCryptographicHash::hash(identity.toJson(QJsonDocument::Compact),
@@ -31,6 +37,9 @@ QJsonObject encode(const AgentTaskRecord& r) {
 }
 
 bool AgentTaskModule::Initialize(AgentApp::AgentModuleApi* api) {
+    collaboration_ = api->GetAgentModule<ICollaborationModule>("CollaborationModule");
+    roster_ = api->GetAgentModule<ISessionRoster>("SessionModule");
+    execution_ = api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
     return AgentGetModule(api, projects_, ProjectModule);
 }
 
@@ -60,6 +69,13 @@ bool AgentTaskModule::Launch(AgentApp::AgentModuleApi*) {
             return false;
         }
         records_.insert(r.id, r);
+        bySession_[r.sessionId].append(r);
+    }
+    for (auto& rows : bySession_) std::sort(rows.begin(), rows.end(), earlier);
+    if (collaboration_) {
+        factsSubscription_ = collaboration_->Subscribe([this](const QString& project, qint64) {
+            requirements_.remove(project);
+        });
     }
     return true;
 }
@@ -88,6 +104,8 @@ bool AgentTaskModule::Create(const ProjectToolCall& owner, const AgentTaskSpec& 
                       QDateTime::currentMSecsSinceEpoch()};
     if (!AgentApp::StateFile::Save(QDir(directory_).filePath(id + ".json"), encode(r), error)) return false;
     records_.insert(id, r);
+    auto& rows = bySession_[r.sessionId];
+    rows.insert(std::lower_bound(rows.cbegin(), rows.cend(), r, earlier) - rows.cbegin(), r);
     task = r;
     created = true;
     for (const auto token : listeners_.keys()) {
@@ -98,18 +116,11 @@ bool AgentTaskModule::Create(const ProjectToolCall& owner, const AgentTaskSpec& 
 }
 
 QList<AgentTaskRecord> AgentTaskModule::Records(const QString& sessionId) const {
-    QList<AgentTaskRecord> rows;
-    for (const auto& r : records_) if (r.sessionId == sessionId) rows << r;
-    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
-        return a.createdMs < b.createdMs || (a.createdMs == b.createdMs && a.id < b.id);
-    });
-    return rows;
+    return bySession_.value(sessionId);
 }
 
 QStringList AgentTaskModule::SessionIds() const {
-    QSet<QString> ids;
-    for (const auto& r : records_) ids.insert(r.sessionId);
-    return ids.values();
+    return bySession_.keys();
 }
 
 quint64 AgentTaskModule::Subscribe(std::function<void(const QString&)> listener) {
@@ -119,7 +130,14 @@ quint64 AgentTaskModule::Subscribe(std::function<void(const QString&)> listener)
 }
 
 void AgentTaskModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    if (factsSubscription_) collaboration_->Unsubscribe(factsSubscription_);
+    factsSubscription_ = 0;
+    requirements_.clear();
+    collaboration_ = nullptr;
+    roster_ = nullptr;
+    execution_ = nullptr;
     listeners_.clear();
+    bySession_.clear();
     records_.clear();
     projects_ = nullptr;
 }

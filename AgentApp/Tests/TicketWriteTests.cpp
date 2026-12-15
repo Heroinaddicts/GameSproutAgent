@@ -3,6 +3,7 @@
 #include "AgentStateFile.h"
 #include "ProjectEditTools.h"
 #include "../Modules/Shared/TicketSource.h"
+#include "../Modules/Shared/PlatformCapabilities.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -153,6 +154,11 @@ struct TicketWriteFixture {
     }
 
     void restart() { tools.Release(nullptr); } // Clear memory and reopen receipts from the same data directory.
+
+    void unblockPublication(const ProjectToolCall& call, bool cancel) {
+        if (cancel) tools.Cancel(call.sessionId,call.turnId);
+        resumeWrite.release();
+    }
 
     void collectCommand() {
         check(tools.pool_.waitForDone(30000),"command did not finish or stop");
@@ -536,6 +542,78 @@ void ordinaryLateStop(bool create) {
           "late cancellation hid an ordinary edit or created a ticket ledger");
 }
 
+void concurrentEdits(bool cancel) {
+    TicketWriteFixture ticket, editor;
+    const auto sibling = ticket.root + "/Owner/other.txt";
+    writeFile(sibling,"old");
+    const auto edit = [&](const QString& id, const QString& path, const QByteArray& expected) {
+        auto request = ticket.patch(id,expected,"ordinary");
+        request.name = "edit_file";
+        request.ticketNumber = request.ticketRevision = 0;
+        request.ticketDirectory.clear();
+        request.arguments["path"] = path;
+        return editor.run(request);
+    };
+    const auto pending = ticket.patch("publishing","old","ticket");
+    int replies = 0;
+    bool success = false;
+    action = Stop::Before;
+    ticket.execute(pending,[&](bool ok,const QString&) { ++replies; success=ok; });
+    check(ready.tryAcquire(1,10000),"ticket did not reach publication");
+    auto unblock = qScopeGuard([&]{ ticket.unblockPublication(pending,true); });
+    // The first worker holds the target while a separate tool pool edits the same project.
+    const auto busy = edit("busy",ticket.rel,"old");
+    check(busy["status"]=="failed" && output(busy)["code"]=="WORKSPACE_BUSY" &&
+          version(ticket.target)==hash("old"),"ordinary edit overlapped ticket publication");
+    check(edit("other","Owner/other.txt","old")["status"]=="completed" &&
+          version(sibling)==hash("ordinary"),"unrelated path was blocked by the ticket");
+    unblock.dismiss();
+    ticket.unblockPublication(pending,cancel);
+    ticket.collectCommand();
+    check(replies==1 && success==!cancel && version(ticket.target)==hash(cancel ? "old" : "ticket"),
+          "publication receipt disagrees with target");
+    if (!cancel) {
+        const auto stale = edit("stale",ticket.rel,"old");
+        check(stale["status"]=="failed" && output(stale)["code"]=="VERSION_CHANGED" &&
+              version(ticket.target)==hash("ticket"),"stale ordinary edit replaced committed ticket");
+    }
+    check(edit("retry",ticket.rel,cancel ? "old" : "ticket")["status"]=="completed" &&
+          version(ticket.target)==hash("ordinary"),"publication or cancellation stranded a lock");
+    if (!cancel) ticket.checkChange("changed_outside_ticket","ordinary");
+}
+
+void unavailablePlatform() {
+    TicketWriteFixture fixture;
+#ifdef Q_OS_WIN
+    const auto system = qgetenv("SystemRoot");
+    const auto restore = qScopeGuard([&] {
+        if (system.isNull()) qunsetenv("SystemRoot");
+        else qputenv("SystemRoot",system);
+    });
+    check(qputenv("SystemRoot",fixture.temp.path().toLocal8Bit()),"cannot isolate system launcher");
+#endif
+    const auto capabilities = PlatformCapabilities::query();
+    for (const auto key : {"files","commandIsolation","process","toolchain","credentials","modelDeployment"}) {
+        const auto entry = capabilities[key].toObject();
+        check(entry["available"].isBool() && entry["backend"].isString() && !entry["reason"].toString().isEmpty(),
+              "missing platform capability or explanation");
+    }
+    for (const auto key : {"commandIsolation","toolchain","modelDeployment"})
+        check(capabilities[key].toObject()["available"]==false,"unverified platform capability advertised");
+    const auto isolation = capabilities["commandIsolation"].toObject();
+#ifdef Q_OS_WIN
+    check(isolation["requiresProbe"]==false,"missing WSL launcher was considered executable");
+#else
+    if (isolation["requiresProbe"]==true) return; // Never start an actual supervisor in this test.
+#endif
+    check(PlatformCapabilities::probe()==capabilities,"probe lost the unavailable launcher");
+    const ProjectToolCall command{"actor","thread","turn","no-launcher",fixture.root,"run_project_command",
+                                  {{"cwd","Owner"},{"command","echo unavailable"}}};
+    const auto row = fixture.run(command);
+    check(row["status"]=="failed" && row["output"]==isolation["reason"] &&
+          version(fixture.target)==hash("old"),"missing isolation did not produce a clear refusal");
+}
+
 void additionalWorkspace(QString mappedBase = {}) {
     TicketWriteFixture f;
     auto base = QFileInfo(f.root).absolutePath();
@@ -684,6 +762,9 @@ int main(int argc,char** argv) {
                   "A cancelled output RPC published a document");
         }
         wrongWorkspaceBinding();
+        unavailablePlatform();
+        concurrentEdits(false);
+        concurrentEdits(true);
         failedWriteAndRecovery();
         uncertainPublication();
         additionalWorkspace();

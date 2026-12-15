@@ -307,6 +307,18 @@ def inner(config):
     resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
     resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
     os.umask(0o022)
+    if data.get("probe"):
+        # Check the fixed guest PATH after mounts, privilege drop and kernel
+        # restrictions. No user program or project file participates.
+        require(os.access("/bin/sh", os.X_OK), "missing isolated shell")
+        try:
+            cmake_builder()
+            cmake = bool(shutil.which("cmake", path=SAFE_PATH))
+        except ValueError:
+            cmake = False
+        print(json.dumps(dict(isolation=True, go=bool(shutil.which("go", path=SAFE_PATH)),
+                              cmake=cmake, ctest=bool(shutil.which("ctest", path=SAFE_PATH)))), flush=True)
+        return
     env = dict(PATH=SAFE_PATH, HOME="/tmp", TMPDIR="/tmp", TMP="/tmp", TEMP="/tmp",
                AGENTAPP_SCRATCH="/tmp", XDG_CACHE_HOME="/tmp/.cache", LANG="C.UTF-8", SHELL="/bin/sh",
                GOCACHE="/tmp/go-cache", GOPATH="/tmp/go", GOTOOLCHAIN="local",
@@ -460,7 +472,7 @@ def run_export(args):
     return 0
 
 
-def capture_export(args, workspace):
+def capture_export(args, workspace, *, probe=False):
     owner = select.poll()
     if args.watch_stdin:
         owner.register(0, select.POLLIN | select.POLLHUP | select.POLLERR)
@@ -472,11 +484,11 @@ def capture_export(args, workspace):
             raise ExportFailure("TIMEOUT")
     output = bytearray()
     with ExitStack() as locks:
-        stage = allocate_stage(locks)
+        stage = Path(locks.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp"))) if probe else allocate_stage(locks)
         jail = stage / "root"
         jail.mkdir(mode=0o755)
         descriptor = stage / "config.json"
-        descriptor.write_text(json.dumps(dict(export=True, jail=str(jail), workspace=str(workspace),
+        descriptor.write_text(json.dumps(dict(export=True, probe=probe, jail=str(jail), workspace=str(workspace),
                                               cwd=".", command=args.command[1:], test=False)))
         check_owner()
         process = launch_namespace(descriptor, capture=True)
@@ -536,10 +548,11 @@ def run(args):
     else:
         require(args.writable, "expected ticket write scopes")
         workspace, scopes, work_key, profile = ticket(args)
-    if mode == "test":
-        # Missing infrastructure is not a failed test or a reproduced project defect.
-        for tool in (("go",) if build == "go" else ("cmake", "ctest")):
-            require(shutil.which(tool, path=SAFE_PATH), "test tool unavailable in the isolated environment: " + tool)
+    if build:
+        # An absent toolchain cannot produce a build or test result, even on a cache hit.
+        tools = ("go",) if build == "go" else (("cmake", "ctest") if mode == "test" else ("cmake",))
+        for tool in tools:
+            require(shutil.which(tool, path=SAFE_PATH), "tool unavailable in the isolated environment: " + tool)
     builder = cmake_builder() if build == "cmake" else None
     watch = select.poll()
     if args.watch_stdin:
@@ -661,7 +674,13 @@ def run(args):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:2] == ["--inner"]:
+        if sys.argv[1:] == ["--probe"]:
+            require(os.geteuid() == 0, "missing namespace launcher privileges")
+            with tempfile.TemporaryDirectory(dir="/var/tmp") as empty:
+                os.chmod(empty, 0o755)
+                args = argparse.Namespace(watch_stdin=False, timeout=10, command=[])
+                sys.stdout.buffer.write(capture_export(args, Path(empty), probe=True))
+        elif sys.argv[1:2] == ["--inner"]:
             inner(Path(sys.argv[2]))
         else:
             parser = argparse.ArgumentParser(description=__doc__)

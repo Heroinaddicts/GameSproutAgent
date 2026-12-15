@@ -3,6 +3,7 @@
 #include "ProjectReadTools.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
+#include "../Shared/WorkspaceAccess.h"
 
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -11,7 +12,6 @@
 #include <QUuid>
 #include <cstdio>
 #include <memory>
-#include <mutex>
 #include <vector>
 #ifdef Q_OS_UNIX
 #include <sys/stat.h>
@@ -217,14 +217,21 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
         || !validText(before) || !validText(after))
         return reject("INVALID_ARGUMENT", "Supply bounded UTF-8 text and, when editing, the SHA-256 from read_file.");
 
-    // Serialize ordinary writes across the worker pool, including aliases of the same root.
-    static std::mutex writes;
-    const std::lock_guard lock(writes);
     if (cancelledNow()) return stopped();
     const auto root = exporting ? pinConfiguredDirectory(outputDirectory, pins, &cancelled, rpcCancelled) : projectRoot;
     if (root.isEmpty()) return cancelledNow() ? stopped()
         : reject("INVALID_WORKSPACE", "Expected an available, non-root output directory without links or sensitive names.");
     const auto path = QDir(root).filePath(rel);
+    auto physical = path;
+    if (pins.mapped()) {
+        const Directory mapped(root);
+        if (pins.drive->drivePath(mapped.resolved) != root) return invalid();
+        physical = QDir(mapped.resolved).filePath(rel);
+    }
+    WorkspaceAccess access;
+    if (!access.acquire(physical,WorkspaceAccess::Write,cancelledNow,WorkspaceAccess::WriteWaitMs))
+        return cancelledNow() ? stopped() : reject(access.busy() ? "WORKSPACE_BUSY" : "LOCK_UNAVAILABLE",access.reason());
+    if (cancelledNow()) return stopped();
     const auto parent = QFileInfo(path).absolutePath();
     const auto saved = [&](const QString& status, const QString& hash) {
         QJsonObject body{{"path", requested}, {"base_version", previous}, {"version", hash}, {"status", status}};

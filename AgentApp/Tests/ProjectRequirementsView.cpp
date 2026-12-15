@@ -1,0 +1,367 @@
+#include "DispatchFixtureAdapter.h"
+#include "ICollaborationModule.h"
+#include "IProjectModule.h"
+#include "ISessionModule.h"
+#include "RequirementChecks.h"
+#include <QApplication>
+#include <QDialog>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFileInfo>
+#include <QLabel>
+#include <QListWidget>
+#include <QMainWindow>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QProcess>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QSet>
+#include <QTabWidget>
+#include <QTextBrowser>
+#include <QTimer>
+#include <cstdio>
+
+namespace {
+using namespace RequirementChecks;
+const QString direct="direct", orders="orders";
+constexpr int HistorySize=107;
+
+QJsonObject values(const QString& label,bool manual=true) {
+    return {{"text",label},{"criteria",manual ? QJsonArray{label+" acceptance", "Keep line breaks"} : QJsonArray{}},
+            {"plan",QJsonArray{label+" inventory", "Review the result"}}};
+}
+
+template<class T> T* control(QWidget* root,const char* name) {
+    auto* widget=root->findChild<T*>(name);
+    require(widget,QString("Missing control ")+name);
+    return widget;
+}
+
+class ProjectRequirementsView final : public AgentApp::IAgentView {
+    IProjectRequirements* requirements_=nullptr;
+    IProjectModule* projects_=nullptr;
+    ICollaborationModule* collaboration_=nullptr;
+    ICollaborationFacts* facts_=nullptr;
+    ISessionWorkflow* workflow_=nullptr;
+    IRequirementResume* resume_=nullptr;
+    ISessionModule* sessions_=nullptr;
+    DispatchFixtureAdapter* adapter_=nullptr;
+    QString lead_,owner_,thread_,error_;
+    bool done_=false;
+
+    bool Initialize(AgentApp::AgentViewApi* api) override {
+        requirements_=api->GetAgentModule<IProjectRequirements>("AgentTaskModule");
+        facts_=api->GetAgentModule<ICollaborationFacts>("CollaborationModule");
+        workflow_=api->GetAgentModule<ISessionWorkflow>("CollaborationModule");
+        resume_=api->GetAgentModule<IRequirementResume>("SessionModule");
+        adapter_=api->GetAgentModule<DispatchFixtureAdapter>("CodexAdapterModule");
+        return requirements_ && facts_ && workflow_ && resume_ && adapter_ && AgentGetModule(api,projects_,ProjectModule) &&
+               AgentGetModule(api,sessions_,SessionModule) && AgentGetModule(api,collaboration_,CollaborationModule);
+    }
+    bool Launch(AgentApp::AgentViewApi*) override { return true; }
+    void Release(AgentApp::AgentViewApi*) override {}
+
+    QJsonObject spec(const QString& project) {
+        QJsonObject result;
+        require(requirements_->ProjectSpec(project,result,error_),error_);
+        return result;
+    }
+    void save(const QString& project,int revision,const QString& label) {
+        QJsonObject saved;
+        const auto input=values(label,project==direct);
+        require(requirements_->SaveProjectSpec(project,revision,input,saved,error_),error_);
+        require(saved==spec(project) && saved.take("revision").toInt()==revision+1 && saved==input,
+                "Specification did not round-trip");
+    }
+    QDialog* openRequirements() {
+        for (auto* window:QApplication::topLevelWidgets()) {
+            if (!qobject_cast<QMainWindow*>(window)) continue;
+            auto* button=control<QPushButton>(window,"workbenchRequirements");
+            require(button->isVisible() && button->isEnabled(),"Requirements entry unavailable");
+            button->click();
+            auto* dialog=control<QDialog>(window,"projectRequirementsDialog");
+            require(dialog->isVisible(),"Cannot open requirements");
+            return dialog;
+        }
+        throw std::runtime_error("Missing desktop window");
+    }
+    void close(QDialog* dialog) {
+        dialog->close();
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+    }
+    void editSpec() {
+        auto* dialog=openRequirements();
+        auto* tabs=control<QTabWidget>(dialog,"requirementTabs");
+        tabs->setCurrentIndex(1);
+        auto* text=control<QPlainTextEdit>(dialog,"projectSpecText");
+        auto* criteria=control<QPlainTextEdit>(dialog,"projectSpecCriteria");
+        auto* plan=control<QPlainTextEdit>(dialog,"projectSpecPlan");
+        auto* button=control<QPushButton>(dialog,"saveProjectSpec");
+        text->setPlainText("First revision");
+        criteria->setPlainText("First revision acceptance\nKeep line breaks");
+        plan->setPlainText("First revision inventory\nReview the result");
+        button->click();
+        auto first=spec(direct);
+        require(first.take("revision")==1 && first==values("First revision"),"Editor dropped criteria or plan");
+        finish(begin("explore","first"),true);
+        text->setPlainText("Unsaved local draft");
+        save(direct,1,"Second revision");
+        require(button->isEnabled(),"Dirty specification could not be submitted");
+        button->click();
+        auto* notice=control<QLabel>(dialog,"projectSpecNotice");
+        require(text->toPlainText()=="Unsaved local draft" && notice->isVisible() && !notice->text().isEmpty() &&
+                spec(direct)["text"]=="Second revision","Conflicting draft was lost or became current");
+        control<QPushButton>(dialog,"reloadProjectSpec")->click();
+        require(text->toPlainText()=="Second revision" && !button->isEnabled(),"Explicit reload lost the new revision");
+        tabs->setCurrentIndex(2);
+        auto* platform=control<QTextBrowser>(dialog,"platformCapabilities");
+        require(platform->isReadOnly() && !platform->toPlainText().isEmpty(),"Platform availability is hidden");
+        dialog->resize(720,520);
+        QCoreApplication::processEvents();
+        auto* probe=control<QPushButton>(dialog,"probePlatformCapabilities");
+        auto* refresh=control<QPushButton>(dialog,"refreshPlatformCapabilities");
+        auto* dismiss=control<QPushButton>(dialog,"closeRequirements");
+        auto* progress=control<QProgressBar>(dialog,"platformProbeProgress");
+        for (auto* button:{probe,refresh,dismiss}) {
+            const QRect area(button->mapTo(dialog,QPoint{}),button->size());
+            require(button->isVisible() && button->isEnabled() && dialog->rect().contains(area) &&
+                    dialog->width()<=720 && dialog->height()<=520,"Clipped platform control on a narrow screen");
+        }
+        QElapsedTimer timer;
+        timer.start();
+        probe->click();
+        QPointer<QProcess> job;
+        for (auto* child:qApp->findChildren<QProcess*>())
+            if (QFileInfo(child->program()).completeBaseName()=="AgentPlatformProbe") job=child;
+        require(job && job->state()!=QProcess::NotRunning && timer.elapsed()<5000 && progress->isVisible() &&
+                !probe->isEnabled() && !refresh->isEnabled() && dismiss->isEnabled(),"Blocking or missing probe");
+        dismiss->click();
+        require(!dialog->isVisible() && !progress->isVisible() && probe->isEnabled(),"Probe not cancelled on close");
+        if (job && job->state()!=QProcess::NotRunning) {
+            QEventLoop loop;
+            QObject::connect(job.data(),&QProcess::finished,&loop,&QEventLoop::quit);
+            QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+            loop.exec();
+        }
+        require(!job || job->state()==QProcess::NotRunning,"Detached platform probe survived close");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+    }
+    void select(QDialog* dialog,const QJsonObject& row) {
+        auto* list=control<QListWidget>(dialog,"requirementList");
+        const auto id=row["id"].toString();
+        for (int i=0;i<list->count();++i) {
+            if (list->item(i)->data(Qt::UserRole)!=id) continue;
+            list->setCurrentRow(i);
+            auto* details=control<QTextBrowser>(dialog,"requirementDetails");
+            const auto text=details->toPlainText();
+            require(details->isReadOnly() && text.contains(id) && !text.contains("Separate project"),
+                    "Selected row exposed another project or stale detail");
+            for (const auto& item:row["criteria"].toArray())
+                require(text.contains(item.toString()),"Hidden acceptance criterion");
+            return;
+        }
+        throw std::runtime_error("Missing requirement in the current project");
+    }
+    void confirmFirst() {
+        const auto item=directWork("first");
+        const auto id=item["id"].toString(), candidate=item["candidateId"].toString();
+        require(item["status"]=="verifying" && item["needsConfirmation"]==true && !candidate.isEmpty() &&
+                item["criteria"].toArray().contains("First revision acceptance") &&
+                !item["criteria"].toArray().contains("Second revision acceptance"),
+                "Machine completion skipped the frozen acceptance criteria");
+        require(!requirements_->ConfirmCriteria(direct,id,candidate+"-changed",error_) && !error_.isEmpty() &&
+                !requirements_->ConfirmCriteria(orders,id,candidate,error_) && !error_.isEmpty() &&
+                directWork("first")["needsConfirmation"]==true,"Wrong candidate or project confirmed");
+        auto* dialog=openRequirements();
+        select(dialog,item);
+        auto* button=control<QPushButton>(dialog,"confirmRequirementCriteria");
+        auto* checks=control<QListWidget>(dialog,"requirementCriteriaChecks");
+        const auto criteria=item["specCriteria"].toArray();
+        require(criteria==values("First revision")["criteria"].toArray() &&
+                checks->count()==criteria.size() && checks->count()>=2 && button->isVisible(),
+                "Confirmation did not present every acceptance criterion");
+        for (int i=0;i<checks->count();++i) {
+            auto* box=checks->item(i);
+            require(!button->isEnabled() && box->checkState()==Qt::Unchecked && box->text()==criteria.at(i).toString(),
+                    "Partial acceptance or substituted criterion");
+            box->setCheckState(Qt::Checked);
+        }
+        require(button->isEnabled(),"Full acceptance did not enable confirmation");
+        button->click();
+        close(dialog);
+        require(directWork("first")["status"]=="completed","Explicit confirmation did not persist");
+    }
+    qint64 begin(const QString& mode,const QString& turn) {
+        QJsonObject binding;
+        require(workflow_->BeginSessionWork(direct,lead_,thread_,"Inventory the public data "+turn,mode,false,binding,error_),error_);
+        const auto number=binding["number"].toInteger();
+        require(number>0 && facts_->BindSessionTurn(direct,lead_,thread_,number,turn,error_),error_);
+        require(!facts_->BindSessionTurn(orders,lead_,thread_,number,turn,error_),"Foreign project rebound direct work");
+        return number;
+    }
+    void finish(qint64 key,bool expected) {
+        QEventLoop loop;
+        bool done=false;
+        QString failure;
+        workflow_->FinishSessionWork(lead_,key,[]{ return true; },[&](const QString& reason) {
+            failure=reason;
+            done=true;
+            loop.quit();
+        });
+        QTimer::singleShot(10000,&loop,&QEventLoop::quit);
+        if (!done) loop.exec();
+        require(done && failure.isEmpty()==expected,"Unexpected direct verification outcome "+failure);
+    }
+    void history() {
+        for (int i=0;i<HistorySize;++i) {
+            // The same title and request are distinct when they originate in different native turns.
+            const auto turn="inventory-"+QString::number(i);
+            CollaborationOrigin origin{"thread-"+owner_,turn,"Report the inventory"};
+            CollaborationRequest ticket;
+            require(collaboration_->Create(orders,owner_,"reviewer","Inventory","Return the count",{},
+                    turn+"-create",ticket,error_,0,0,origin),error_);
+            for (const auto& action:QStringList{"accept","deliver","sign"}) {
+                const auto actor=action=="sign" ? owner_ : QStringLiteral("reviewer");
+                require(collaboration_->Apply(orders,actor,ticket.number,ticket.revision,action,"Inventory confirmed",{},
+                        turn+"-"+action,ticket,error_),error_);
+            }
+        }
+    }
+    void checkHistory() {
+        const auto records=collaboration_->Requests(orders,owner_);
+        QSet<qint64> expected;
+        for (const auto& ticket:records) {
+            require(ticket.status=="signed" && ticket.workflow["specRevision"]==1,"Order changed specification or status");
+            expected.insert(ticket.number);
+        }
+        require(expected.size()==HistorySize,"History input count changed");
+        QSet<QString> ids;
+        QStringList ordered;
+        for (int offset=0;offset<HistorySize;offset+=13) {
+            const auto result=page(*requirements_,orders,offset,13);
+            require(result["total"]==HistorySize,"Project page omitted or borrowed requirements");
+            for (const auto& value:result["items"].toArray()) {
+                const auto row=value.toObject();
+                const auto tickets=row["tickets"].toArray();
+                const auto id=row["id"].toString();
+                require(!ids.contains(id) && row["sessionId"]==owner_ && row["specRevision"]==1 &&
+                        row["status"]=="completed" && row["canResume"]==false &&
+                        tickets.size()==1 && expected.remove(tickets.first().toInteger()),"Duplicate or foreign ticket");
+                ids.insert(id);
+                ordered.append(id);
+            }
+        }
+        require(expected.isEmpty() && page(*requirements_,orders,HistorySize,1)["items"].toArray().isEmpty(),
+                "History page had a gap or wrapped at the end");
+        const auto overlap=page(*requirements_,orders,12,2)["items"].toArray();
+        require(overlap.at(0).toObject()["id"]==ordered[12] && overlap.at(1).toObject()["id"]==ordered[13],
+                "History ordering changed across page sizes");
+        QJsonObject rejected;
+        require(!requirements_->RequirementPage(orders,-1,1,rejected,error_) &&
+                !requirements_->RequirementPage(orders,0,0,rejected,error_) &&
+                !requirements_->RequirementPage(orders,0,101,rejected,error_),"Invalid page bounds accepted");
+        require(!resume_->ResumeRequirement(orders,ordered.first(),error_) && !error_.isEmpty(),
+                "Direct resume started a signed order");
+        if (qEnvironmentVariable("AGENT_REQUIREMENTS_PASS")=="restore") {
+            require(projects_->SelectProject(orders,error_),error_);
+            auto* dialog=openRequirements();
+            auto* list=control<QListWidget>(dialog,"requirementList");
+            auto* next=control<QPushButton>(dialog,"nextRequirements");
+            auto* previous=control<QPushButton>(dialog,"previousRequirements");
+            require(!previous->isEnabled() && next->isEnabled(),"Missing first page boundary");
+            QStringList visible;
+            while (true) {
+                require(list->count()>0 && visible.size()<HistorySize,"Empty or looping requirement page");
+                for (int i=0;i<list->count();++i) visible.append(list->item(i)->data(Qt::UserRole).toString());
+                if (!next->isEnabled()) break;
+                next->click();
+            }
+            require(visible==ordered && previous->isEnabled(),"UI skipped, repeated or borrowed requirements");
+            previous->click();
+            require(next->isEnabled(),"Cannot navigate back from last page");
+            close(dialog);
+            require(projects_->SelectProject(direct,error_),error_);
+        }
+    }
+    QJsonObject directWork(const QString& turn) {
+        const auto result=page(*requirements_,direct);
+        for (const auto& value:result["items"].toArray()) {
+            const auto row=value.toObject();
+            if (row["turnId"]!=turn) continue;
+            QJsonObject lookup;
+            const auto id=row["id"].toString();
+            require(row["sessionId"]==lead_ && row["threadId"]==thread_ && row["number"].toInteger()>0 &&
+                    row["tickets"].toArray().isEmpty() && requirements_->Requirement(direct,id,lookup,error_) &&
+                    lookup["number"]==row["number"] && lookup["id"]==id,"Direct work lost its identity");
+            require(!requirements_->Requirement(orders,id,lookup,error_) && !error_.isEmpty(),
+                    "Another project could resolve the same work");
+            return row;
+        }
+        throw std::runtime_error(("Missing direct work "+turn).toStdString());
+    }
+    void create() {
+        require(spec(direct)["revision"]==0 && spec(orders)["revision"]==0,"Non-empty initial specification");
+        save(orders,0,"Separate project");
+        editSpec();
+        finish(begin("change","pending"),false);
+        confirmFirst();
+        history();
+    }
+    void Update(AgentApp::AgentViewApi*) override {
+        if (done_) return;
+        done_=true;
+        lead_=sessions_->ActiveSessionId(direct);
+        owner_=sessions_->ActiveSessionId(orders);
+        thread_="thread-"+lead_;
+        const auto stage=qEnvironmentVariable("AGENT_REQUIREMENTS_PASS");
+        if (stage=="create") create();
+        const auto saved=spec(direct);
+        QJsonObject rejected;
+        require(saved["revision"]==2 && saved["text"]=="Second revision" && spec(orders)["text"]=="Separate project" &&
+                !requirements_->SaveProjectSpec(direct,1,values("Overwritten"),rejected,error_) &&
+                !error_.isEmpty() && spec(direct)==saved,"Stale revision overwrote saved work");
+        checkHistory();
+        const auto first=directWork("first"), pending=directWork("pending");
+        require(first["number"]!=pending["number"] && first["specRevision"]==1 && first["status"]=="completed" &&
+                first["canResume"]==false && pending["specRevision"]==2 && pending["status"]!="completed",
+                "Same-thread work lost a frozen revision or claimed unsupported completion");
+        const auto id=pending["id"].toString();
+        require(first["needsConfirmation"]==false && pending["needsConfirmation"]==false &&
+                !requirements_->ConfirmCriteria(direct,id,pending["candidateId"].toString(),error_) && !error_.isEmpty(),
+                "Manual confirmation bypassed missing build evidence");
+        require(!resume_->ResumeRequirement(direct,first["id"].toString(),error_) &&
+                !resume_->ResumeRequirement(orders,id,error_),"Completed or foreign requirement resumed");
+        if (stage=="resume") {
+            require(pending["canResume"]==true && adapter_->Turns(lead_).isEmpty(),"Restart lost or restarted current work");
+            auto* dialog=openRequirements();
+            select(dialog,pending);
+            auto* resume=control<QPushButton>(dialog,"resumeRequirement");
+            require(resume->isEnabled(),"Current work lost its resume control");
+            resume->click();
+            close(dialog);
+            require(!resume_->ResumeRequirement(direct,id,error_),"Overlapping resume accepted");
+            QEventLoop loop;
+            QTimer poll;
+            QObject::connect(&poll,&QTimer::timeout,&loop,[&]{ if (!adapter_->Turns(lead_).isEmpty()) loop.quit(); });
+            poll.start(10);
+            QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+            if (adapter_->Turns(lead_).isEmpty()) loop.exec();
+            const auto turns=adapter_->Turns(lead_);
+            require(turns.size()==1 && turns.first().toObject()["requirementId"]==id &&
+                    turns.first().toObject()["number"]==pending["number"],"Resume lost its selected ID or work key");
+            adapter_->Complete(lead_,"More work needed");
+            require(directWork("pending")["id"]==id,"Continuation changed the first native turn");
+            begin("change","replacement");
+        }
+        if (stage!="create") {
+            require(!resume_->ResumeRequirement(direct,id,error_) && !error_.isEmpty() &&
+                    directWork("pending")["canResume"]==false && directWork("replacement")["canResume"]==true,
+                    "Stale selection could resume a different task on the same thread");
+        }
+        std::puts("Verified project requirements");
+        QApplication::quit();
+    }
+};
+}
+AgentViewInstance(ProjectRequirementsView)

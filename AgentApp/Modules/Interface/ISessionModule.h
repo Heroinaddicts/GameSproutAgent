@@ -84,6 +84,13 @@ struct AgentConversation {
     bool queueCancelled = false;
 };
 
+// Explicit user action on a current direct task. Dispatch recovery stays ticket-scoped.
+class IRequirementResume {
+public:
+    virtual ~IRequirementResume() = default;
+    virtual bool ResumeRequirement(const QString& projectId, const QString& requirementId, QString& error) = 0;
+};
+
 class ISessionModule : public AgentApp::IAgentModule {
 public:
     virtual QList<AgentSession> Sessions(const QString& projectId) const = 0;

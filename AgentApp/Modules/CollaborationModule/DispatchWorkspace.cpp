@@ -201,8 +201,15 @@ bool CollaborationModule::PrepareIntegration(const CollaborationRequest& request
     QMap<qint64,QString> directories;
     for (const auto& ticket : tickets)
         directories.insert(ticket.number,TicketDirectory(ticket.projectId,ticket.number));
-    verify = [tickets,root,directories](QString& reason) {
-        return IntegrationAcceptance::verify(tickets,root,directories,reason);
+    verify = [tickets,root,directories,signing=request.number](QJsonObject& proof, QString& reason) {
+        if (!IntegrationAcceptance::verify(tickets,root,directories,reason,&proof)) return false;
+        QJsonArray members;
+        for (const auto& ticket : tickets) {
+            members.append(QJsonObject{{"number",ticket.number},{"revision",ticket.revision + (ticket.number == signing)},
+                                       {"deliveryVersion",ticket.deliveryVersion}});
+        }
+        proof["members"] = members;
+        return true;
     };
     return true;
 }

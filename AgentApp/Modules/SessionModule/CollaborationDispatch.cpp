@@ -539,6 +539,37 @@ QString SessionModule::PendingCollaborationReceipt(const QString& owner) const {
     return {};
 }
 
+SessionModule::Dispatch SessionModule::NewDispatch(const CollaborationRequest& request) {
+    const bool review = request.status == "delivered";
+    Dispatch job;
+    job.owner = review ? request.requesterId : request.responderId;
+    job.title = request.title;
+    job.work = {request.number,request.revision,review ? "review" : "execute","queued",{},request.title};
+    job.readyMs = request.history.last().createdMs;
+    job.deliveryVersion = request.deliveryVersion;
+    return job;
+}
+
+void SessionModule::HoldRestoredVerifications() {
+    // Publishing a return and writing its dispatch are separate durable steps.
+    // Startup can recover either side without initiating a new verification turn.
+    if (!dispatchStorageError_.isEmpty()) return;
+    const auto ledger = dispatchLedger_->DispatchSnapshot();
+    bool changed = false;
+    for (const auto& request : ledger) {
+        if ((request.status != "returned" && request.status != "delivered") ||
+            !request.workflow.value("verificationOnly").toBool() ||
+            request.workflow.value("revalidation").toObject().isEmpty() || !hasParticipants(request,sessions_)) continue;
+        auto& job = dispatches_[request.number];
+        if (job.work.revision != request.revision) job = NewDispatch(request);
+        if (job.work.phase != "queued" || !job.work.turnId.isEmpty()) continue;
+        job.awaitingAdmission = true;
+        Block(job,QStringLiteral("独立复验已暂停，请确认后继续原单。"));
+        changed = true;
+    }
+    if (changed) SaveDispatches();
+}
+
 void SessionModule::ScheduleDispatch() {
     if (!dispatchContext_ || !dispatchStorageError_.isEmpty()) return;
     if (dispatchScheduled_) { dispatchDirty_ = true; return; }
@@ -561,6 +592,16 @@ void SessionModule::ScheduleDispatch() {
                 if (request.status=="withdrawn" && !jobs.contains(request.number) &&
                     request.number!=grant)
                     continue;
+                if (request.status == "delivered") {
+                    for (const auto& value : request.workflow.value("verificationTickets").toArray()) {
+                        const auto peer = ledger.constFind(value.toInteger());
+                        if (peer == ledger.cend() || peer->projectId != request.projectId ||
+                            peer->status != "signed" || peer->workflow.value("revalidation").toObject()["state"] == "blocked") {
+                            plan.pendingVerification.insert(request.number,value.toInteger());
+                            break;
+                        }
+                    }
+                }
                 plan.tickets.append(request);
             }
             return plan;
@@ -643,13 +684,7 @@ void SessionModule::PumpDispatch(const DispatchPlan& plan) {
             if (collaboration_->Apply(request.projectId, request.responderId, request.number, request.revision, "accept",
                                       {}, {}, operation, accepted, error)) request = accepted;
         }
-        const bool review = request.status == "delivered";
-        Dispatch job;
-        job.owner = review ? request.requesterId : request.responderId;
-        job.title = request.title;
-        job.work = {request.number, request.revision, review ? "review" : "execute", "queued", {}, request.title};
-        job.readyMs = request.history.last().createdMs;
-        job.deliveryVersion = request.deliveryVersion;
+        auto job = NewDispatch(request);
         if (request.workflow.value("stage") == "escalated")
             Block(job, QStringLiteral("三次修复验证失败，等待发起方复核方案并解锁调试。"));
         if (!error.isEmpty()) Block(job, error);
@@ -673,6 +708,14 @@ void SessionModule::PumpDispatch(const DispatchPlan& plan) {
         if (!InterruptTurn(it.key(), error, false)) qWarning().noquote() << error;
     }
     for (auto& job : dispatches_) {
+        if (job.work.phase == "queued" && job.work.kind == "review" && job.resumedFrom.isEmpty()) {
+            const auto number = plan.pendingVerification.value(job.work.number);
+            const auto detail = number ? QStringLiteral("等待独立复验工单 #%1 签收").arg(number) : job.title;
+            if (detail != job.work.detail) {
+                job.work.detail = detail;
+                changed.insert(job.owner);
+            }
+        }
         if (job.work.phase != "waiting") continue;
         if (job.unresolvedDependencies) {
             job.work.detail = QStringLiteral("依赖工单记录不完整，请修复隔离记录后重启。");
@@ -710,6 +753,7 @@ void SessionModule::PumpDispatch(const DispatchPlan& plan) {
     QMap<QString, qint64> heads;
     for (const auto& job : dispatches_) {
         if (job.work.phase == "blocked" || job.work.phase == "waiting" || isolatedActiveOwners_.contains(job.owner)) continue;
+        if (job.work.phase == "queued" && plan.pendingVerification.contains(job.work.number)) continue;
         const auto prior = dispatches_.constFind(heads.value(job.owner));
         const bool active = job.work.phase != "queued";
         if (prior == dispatches_.cend() || (active && prior->work.phase == "queued") ||

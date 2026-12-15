@@ -3,6 +3,9 @@
 #include "ModelSettingsDialog.h"
 #include "IProjectModule.h"
 #include "IProjectExecutionModule.h"
+#include "IProjectRequirements.h"
+#include "ISessionModule.h"
+#include "ProjectRequirementsDialog.h"
 #include "ProjectSetupDialog.h"
 
 #include <QDir>
@@ -20,6 +23,8 @@ bool ProjectUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!AgentGetModule(api, projects_, ProjectModule)) return false;
     models_ = api->GetAgentModule<IModelSettings>("ProjectModule");
     execution_ = api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
+    requirements_ = api->GetAgentModule<IProjectRequirements>("AgentTaskModule");
+    sessions_ = api->GetAgentModule<ISessionModule>("SessionModule");
     panel_ = new QWidget;
     ui_.setupUi(panel_);
     dock_ = api->AddDock("ProjectUI", panel_, AgentApp::AgentDockArea::Left);
@@ -41,8 +46,10 @@ bool ProjectUI::Initialize(AgentApp::AgentViewApi* api) {
 
 bool ProjectUI::Launch(AgentApp::AgentViewApi*) {
     subscription_ = projects_->Subscribe([this] { Refresh(); });
-    if (execution_) executionSubscription_ = execution_->Subscribe([this](const QString&) {
+    if (execution_) executionSubscription_ = execution_->Subscribe([this](const QString& projectId) {
         RefreshExecution();
+        if (requirementsDialog_ && (projectId.isEmpty() || projectId == displayedProject_))
+            requirementsDialog_->QueueRefresh();
     });
     Refresh();
     return subscription_ != 0;
@@ -55,6 +62,7 @@ void ProjectUI::Refresh() {
         if (project.id == active) activePath = QDir::toNativeSeparators(project.path);
     }
     if (displayedProject_ != active) {
+        if (requirementsDialog_) requirementsDialog_->reject();
         displayedProject_ = active;
         ui_.projectPathEdit->setText(activePath);
     }
@@ -65,6 +73,11 @@ QWidget* ProjectUI::ExecutionControl(QWidget* parent) {
     auto* bar = new QWidget(parent);
     auto* layout = new QHBoxLayout(bar);
     layout->setContentsMargins(0, 0, 0, 0);
+    requirementsButton_ = new QPushButton(QStringLiteral("项目需求"), bar);
+    requirementsButton_->setObjectName("workbenchRequirements");
+    requirementsButton_->setFixedHeight(56);
+    layout->addWidget(requirementsButton_);
+    QObject::connect(requirementsButton_, &QPushButton::clicked, bar, [this] { OpenRequirements(); });
     auto* caption = new QVBoxLayout;
     caption->setSpacing(1);
     caption->addWidget(new QLabel(QStringLiteral("执行方式"), bar), 0, Qt::AlignCenter);
@@ -97,6 +110,10 @@ QWidget* ProjectUI::ExecutionControl(QWidget* parent) {
 
 void ProjectUI::RefreshExecution() {
     if (!mode_) return;
+    requirementsButton_->setEnabled(requirements_ && !displayedProject_.isEmpty());
+    requirementsButton_->setToolTip(!requirements_ ? QStringLiteral("当前宿主未提供项目需求")
+        : displayedProject_.isEmpty() ? QStringLiteral("请先选择项目")
+        : QStringLiteral("查看需求、验收条件和执行证据，修订项目规格"));
     mode_->setCurrentIndex(projects_->ExecutionMode() == ProjectCollaborationMode::Parallel ? 1 : 0);
     int active = 0, queued = 0;
     QList<ProjectExecutionWork> recovering;
@@ -128,6 +145,24 @@ void ProjectUI::RefreshExecution() {
     recheck_->setAccessibleDescription(description);
     recheck_->setToolTip(description.toHtmlEscaped().replace('\n', "<br>"));
     recheck_->setVisible(!recovering.isEmpty());
+}
+
+void ProjectUI::OpenRequirements() {
+    if (!requirements_ || displayedProject_.isEmpty() || projects_->ActiveProjectId() != displayedProject_) return;
+    if (!requirementsDialog_ || !requirementsDialog_->isVisible()) {
+        for (const auto& project : projects_->Projects()) {
+            if (project.id != displayedProject_) continue;
+            requirementsDialog_ = new ProjectRequirementsDialog(*requirements_, sessions_, project.id,
+                                                                project.name, panel_->window());
+            requirementsDialog_->setAttribute(Qt::WA_DeleteOnClose);
+            requirementsDialog_->open();
+            break;
+        }
+    }
+    if (requirementsDialog_) {
+        requirementsDialog_->raise();
+        requirementsDialog_->activateWindow();
+    }
 }
 
 void ProjectUI::CreateProject() {
@@ -177,6 +212,10 @@ void ProjectUI::Hide() {
 }
 
 void ProjectUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    delete requirementsDialog_.data();
+    requirements_ = nullptr;
+    sessions_ = nullptr;
+    requirementsButton_ = nullptr;
     delete modelDialog_.data();
     models_ = nullptr;
     delete setupDialog_.data();

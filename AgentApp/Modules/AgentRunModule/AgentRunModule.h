@@ -31,6 +31,8 @@ private:
     IAgentTaskModule* tasks_ = nullptr;
     QString directory_;
     QHash<QString, AgentRunRecord> records_;
+    QHash<QString, QList<QString>> sessionRuns_;
+    mutable QHash<QString, QList<AgentRunRecord>> orderedRuns_;
     QHash<quint64, std::function<void(const QString&)>> listeners_;
     quint64 nextToken_ = 0;
 };

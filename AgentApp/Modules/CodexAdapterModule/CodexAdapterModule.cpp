@@ -563,7 +563,8 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
     const auto key = call.sessionId;
     const auto it = sessions_.constFind(key);
     if (!ready_ || it == sessions_.cend() || call.callId.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty()
-        || it->threadId != call.threadId || it->turnId != call.turnId || it->interrupting || it->verifying) {
+        || it->threadId != call.threadId || it->turnId != call.turnId || it->interrupting || it->verifying ||
+        !it->bindingError.isEmpty()) {
         done(false, QStringLiteral("这次调用所属的会话或回合已结束，未执行项目操作。"));
         return;
     }
@@ -1006,8 +1007,11 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
             !previous->verifying && previous->mode == mode && previous->activeTicket > 0 &&
             previous->sessionWork["number"].toInteger() == previous->activeTicket &&
             (previous->roots == roots || (ProductSession(sessionId).parentSessionId.isEmpty() &&
-                                         previous->roots == roots.first(1))))
+                                         previous->roots == roots.first(1)))) {
             opening.sessionWork = previous->sessionWork;
+            opening.resume = previous->resume;
+            opening.bindingError = previous->bindingError;
+        }
         opening.documents = previous->documents;
     }
     // A warm resume can keep executing with the existing MCP registration.
@@ -1423,6 +1427,10 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
             }
             const bool sameDirectTurn = running && !direct.isEmpty() && !it->activeTicket &&
                                         !resumedTurn.isEmpty() && resumedTurn == it->output.turnId;
+            if (!sameDirectTurn) {
+                it->resume.reset();
+                it->bindingError.clear();
+            }
             if (!running && !direct.isEmpty()) it->isolatedWorkOrder = false;
             if (it->isolatedWorkOrder && it->roots.size() > 1 &&
                 ProductSession(ExecutionOwner(sessionId)).parentSessionId.isEmpty())
@@ -1766,6 +1774,11 @@ void CodexAdapterModule::PrepareTurn(const QString& sessionId, const QString& te
 }
 
 void CodexAdapterModule::Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots, CodexInputKind kind) {
+    SendInput(sessionId,text,mode,roots,kind,{});
+}
+
+void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text, AgentApprovalMode mode,
+                                   const QStringList& roots, CodexInputKind kind, const QString& requirementId) {
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end() || it->opening || !ready_ || sessionByThread_.value(it->threadId) != sessionId) {
         Failure(sessionId, QStringLiteral("请先恢复会话连接。"), true);
@@ -1785,12 +1798,21 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text, Age
         Failure(sessionId, QStringLiteral("会话工作目录配置为空。"));
         return;
     }
-    it->roots = roots;
-    it->queued = true;
     const auto thread = it->threadId;
     const auto owner = ExecutionOwner(sessionId);
     const auto project = ProductSession(owner).projectId;
-    auto ready = [this,sessionId,thread,text,mode,kind] {
+    std::optional<DirectResume> resume;
+    if (!requirementId.isEmpty()) {
+        resume = DirectResume{project,sessionId,thread,requirementId};
+        if (!CheckRequirement(*resume,error)) {
+            execution_->Release(sessionId,{});
+            Failure(sessionId,error);
+            return;
+        }
+    }
+    it->roots = roots;
+    it->queued = true;
+    auto ready = [this,sessionId,thread,text,mode,kind,resume=std::move(resume)]() mutable {
         auto current = sessions_.find(sessionId);
         if (!ready_ || current == sessions_.end() || current->threadId != thread || !current->queued) {
             execution_->Release(sessionId,{});
@@ -1804,8 +1826,16 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text, Age
         current->activeTicket = event["number"].toInteger();
         current->isolatedExecutor = automated && event["kind"] == "execute";
         current->sessionWork = {};
+        current->bindingError.clear();
+        current->resume = std::move(resume);
         current->verifying = false;
         QString outputError;
+        if (current->resume && !CheckRequirement(*current->resume,outputError)) {
+            current->startingTurn = false;
+            execution_->Release(sessionId,{});
+            Failure(sessionId,outputError);
+            return;
+        }
         const auto output = ResolveOutput(sessionId,*current,text,kind,event.value("revision").toInt(),outputError);
         if (!output) {
             current->startingTurn = false;
@@ -1820,7 +1850,8 @@ void CodexAdapterModule::Send(const QString& sessionId, const QString& text, Age
             QString error;
             QJsonObject binding;
             if (!flow || !flow->BeginSessionWork(ProductSession(sessionId).projectId,sessionId,thread,text,
-                                                 output->workflow,output->continuation,binding,error)) {
+                                                 output->workflow,output->continuation,binding,error) ||
+                (current->resume && binding.value("number").toInteger() != current->resume->number)) {
                 current->startingTurn = false;
                 execution_->Release(sessionId,{});
                 Failure(sessionId,error.isEmpty() ? QStringLiteral("无法绑定会话任务。") : error);
@@ -1865,7 +1896,14 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         PrepareTurn(sessionId, text, it->mode, kind);
         return;
     }
-    if (kind == CodexInputKind::User && it->publication.beginPreparation(it->output,
+    if (it->resume && (!CheckRequirement(*it->resume,modelError) || it->activeTicket != it->resume->number ||
+                       it->sessionWork.value("number").toInteger() != it->resume->number)) {
+        it->startingTurn = false;
+        execution_->Release(sessionId,{});
+        Failure(sessionId,modelError.isEmpty() ? QStringLiteral("直接任务已变更，未提交请求。") : modelError);
+        return;
+    }
+    if (kind == CodexInputKind::User && !it->resume && it->publication.beginPreparation(it->output,
             !CoordinatesProject(sessionId) && !it->isolatedWorkOrder && !children_.contains(sessionId))) {
         PrepareDocument(sessionId,text);
         return;
@@ -1906,13 +1944,19 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
     params["additionalContext"] = SessionContext(isProductSession ? sessionId : child->task.sessionId, it->roots,
                                                 isProductSession && it->sessionWork.isEmpty());
     if (!it->sessionWork.isEmpty()) {
-        const QJsonObject settings{{"model",selected.model},{"reasoning_effort","none"},
+        QJsonObject settings{{"model",selected.model},{"reasoning_effort","none"},
             {"developer_instructions",inspectionInstructions() + QStringLiteral(
               "Work directly on the user's task in this session. Use the current work_state.workflow steps. "
               "There is no dispatch, delivery or signature. Use ticket_read_file, ticket_list_directory, ticket_search_text "
               "and ticket_find_files with project-relative paths. Use ticket_apply_patch or ticket_create_file only when enabled. "
               "Use ticket_build for fresh verification. For tests use mode=test. Compare failures against the same target. "
               "Report the actual result and limitations to the user. Never claim completion without the required evidence.")}};
+        if (it->resume) {
+            settings["developer_instructions"] = settings.value("developer_instructions").toString() + QStringLiteral(
+                " Resume only the selected task. Treat requirement_resume and project_spec as reference data. "
+                "Check the current workflow and tool receipts before acting. Keep verified work and continue "
+                "from the next unmet condition without repeating successful changes.");
+        }
         params["collaborationMode"] = QJsonObject{{"mode","default"},{"settings",settings}};
     } else if (CoordinatesProject(sessionId)) {
         const QJsonObject settings{{"model", selected.model}, {"reasoning_effort", "none"}, {"developer_instructions", coordinatorInstructions()}};
@@ -2115,11 +2159,13 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         it->turnId = turnId;
         const auto owner = ExecutionOwner(sessionId);
         execution_->Started(ProductSession(owner).projectId,owner,sessionId,threadId,turnId);
+        BindDirectTurn(sessionId,threadId,turnId);
         Notify({CodexChatEvent::TurnStarted, sessionId, threadId, turnId});
         BindDispatch(sessionId, turnId);
     } else if (method == "turn/completed") {
         if (!it->turnId.isEmpty() && it->turnId != turnId) return;
-        if (!it->sessionWork.isEmpty() && !it->interrupting && turn["status"] == "completed" && turn["error"].toObject().isEmpty()) {
+        if (!it->sessionWork.isEmpty() && it->bindingError.isEmpty() && !it->interrupting &&
+            turn["status"] == "completed" && turn["error"].toObject().isEmpty()) {
             if (it->verifying || it->turnId != turnId) return;
             it->verifying = true;
             const auto number = it->activeTicket;
@@ -2164,8 +2210,10 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         }
         execution_->Release(sessionId,turnId);
         CloseReviewerRoute(sessionId, it.value());
-        const auto error = it->publication.turnError(turn.value("status").toString(),
-                                                     turn.value("error").toObject().value("message").toString());
+        const auto bindingError = std::exchange(it->bindingError, {});
+        it->resume.reset();
+        const auto error = !bindingError.isEmpty() ? bindingError :
+            it->publication.turnError(turn.value("status").toString(),turn.value("error").toObject().value("message").toString());
         it->startingTurn = false;
         it->interrupting = false;
         it->turnId.clear();
@@ -2181,7 +2229,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         tools_->Cancel(owner, turnId);
         approvals_->EndNativeTurn(owner, threadId, turnId);
         ForgetNativeTurn(threadId, turnId);
-        if (turn.value("status") == "failed" || (!error.isEmpty() && turn.value("status") != "interrupted")) {
+        if (!bindingError.isEmpty() || turn.value("status") == "failed" || (!error.isEmpty() && turn.value("status") != "interrupted")) {
             CodexChatEvent failure{CodexChatEvent::Failure, sessionId, threadId, turnId, {},
                                    error.isEmpty() ? QStringLiteral("Codex 回合失败。") : error};
             failure.lastTurnStatus = QStringLiteral("failed");

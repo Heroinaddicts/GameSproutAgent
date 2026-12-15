@@ -1,4 +1,6 @@
 #include "DispatchFixtureAdapter.h"
+#include "ICollaborationModule.h"
+#include "IProjectModule.h"
 #include <QFile>
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -8,10 +10,13 @@
 #include <stdexcept>
 
 namespace {
-class DispatchAdapter final : public DispatchFixtureAdapter {
+class DispatchAdapter final : public DispatchFixtureAdapter, public ICodexRequirementResume {
     QJsonObject threads_;
     QSet<QString> failResume_;
     QHash<QString,int> resumes_;
+    IProjectModule* projects_ = nullptr;
+    ISessionWorkflow* workflow_ = nullptr;
+    ICollaborationFacts* facts_ = nullptr;
     Listener listener_;
     const QString path_ = qEnvironmentVariable("AGENTAPP_DATA_DIR") + "/fixture-rollouts.json";
 
@@ -23,7 +28,12 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
         threads_ = data.object();
         return data.isObject();
     }
-    bool Launch(AgentApp::AgentModuleApi*) override { return true; }
+    bool Launch(AgentApp::AgentModuleApi* api) override {
+        if (!qEnvironmentVariableIsSet("AGENT_REQUIREMENTS_PASS")) return true;
+        workflow_ = api->GetAgentModule<ISessionWorkflow>("CollaborationModule");
+        facts_ = api->GetAgentModule<ICollaborationFacts>("CollaborationModule");
+        return workflow_ && facts_ && AgentGetModule(api,projects_,ProjectModule);
+    }
     void Release(AgentApp::AgentModuleApi*) override { listener_ = {}; }
     void SetListener(Listener listener) override { listener_ = std::move(listener); }
     QJsonArray Turns(const QString& session) const override { return threads_.value(session).toArray(); }
@@ -101,11 +111,30 @@ class DispatchAdapter final : public DispatchFixtureAdapter {
         listener_(event);
     }
     void Send(const QString& session, const QString& text, AgentApprovalMode mode, const QStringList& roots, CodexInputKind kind) override {
+        RecordTurn(session,text,mode,roots,kind,{});
+    }
+    void ResumeRequirement(const QString& session, const QString& id, const QString& text,
+                           AgentApprovalMode mode, const QStringList& roots) override {
+        if (id.isEmpty() || text.trimmed().isEmpty()) throw std::runtime_error("Missing explicit resume identity");
+        RecordTurn(session,text,mode,roots,CodexInputKind::User,id);
+    }
+    void RecordTurn(const QString& session, const QString& text, AgentApprovalMode mode, const QStringList& roots,
+                    CodexInputKind kind, const QString& requirement) {
         auto turns = Turns(session);
         if (!turns.isEmpty() && !turns.last().toObject().contains("answer"))
             throw std::runtime_error("Overlapping starts on the same session");
         const auto id = session + "-" + QString::number(turns.size() + 1);
         QJsonObject turn{{"id",id},{"roots",QJsonArray::fromStringList(roots)},{"approval",static_cast<int>(mode)}};
+        if (!requirement.isEmpty()) {
+            QString error;
+            QJsonObject binding;
+            const auto project = projects_->ActiveProjectId(), thread = "thread-" + session;
+            if (!workflow_->BeginSessionWork(project,session,thread,text,"standard",true,binding,error) ||
+                !facts_->BindSessionTurn(project,session,thread,binding["number"].toInteger(),id,error))
+                throw std::runtime_error(("Cannot bind resumed fixture turn: "+error).toStdString());
+            turn["requirementId"] = requirement;
+            turn["number"] = binding["number"];
+        }
         if (kind == CodexInputKind::Collaboration) turn.insert("event",QJsonDocument::fromJson(text.toUtf8()).object());
         else turn.insert("prompt",text);
         turns.append(turn);

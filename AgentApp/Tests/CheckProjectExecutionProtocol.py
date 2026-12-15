@@ -29,9 +29,10 @@ upstream, override, expected_model, catalog_window = {
 managed_command = os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command"
 additional_directories = os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories"
 direct_resume = os.getenv("AGENT_DIRECT_WORKFLOW") == "resume"
+requirement_context = os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements"
 rea_case = os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
 rea_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch"
-if managed_command or rea_case or rea_dispatch or direct_resume or additional_directories:
+if managed_command or rea_case or rea_dispatch or direct_resume or additional_directories or requirement_context:
     scratch.mkdir(parents=True, exist_ok=True)
     fixture = tempfile.TemporaryDirectory(dir=scratch)
     root = Path(fixture.name)
@@ -268,6 +269,27 @@ for row in rows:
 stored = {s["id"]: s for s in json.loads((profile / "sessions.json").read_bytes())["sessions"]}
 if os.getenv("AGENT_DIRECT_WORKFLOW"):
     main, = [s for s in stored.values() if s["projectId"] == "p"]
+    if requirement_context:
+        turns = [r for r in rows if r["method"] == "turn/start"]
+        assert len(turns) == 6 and {r["thread"] for r in turns} == {main["threadId"]}, turns
+        assert "QA_FOREIGN" not in json.dumps(rows)
+        keys = [r["binding"]["number"] for r in turns]
+        assert keys[:2] == [keys[0]] * 2 and keys[2:5] == [keys[2]] * 3 and len(set(keys)) == 3, keys
+        assert turns[0]["spec"] is None and turns[1]["spec"] is None, "Retroactive spec on revision zero"
+        assert turns[2]["spec"] == turns[3]["spec"] == turns[4]["spec"], "Continuation used current head"
+        for index, revision, marker in ((2, 1, "QA_FIRST"), (5, 2, "QA_SECOND")):
+            spec = turns[index]["spec"]
+            assert spec["revision"] == revision and spec["text"].startswith(marker)
+            assert spec["truncated"] and len(spec["text"].encode()) <= 1536
+            assert spec["criteria"] == [marker + " acceptance"] and spec["plan"] == [marker + " plan"]
+        assert [i for i, r in enumerate(turns) if r["resume"] is not None] == [4]
+        selected = turns[4]["resume"]
+        assert selected["original_request"] == turns[2]["prompt"] != turns[4]["prompt"]
+        assert selected["spec_revision"] == 1 and isinstance(selected["evidence"], list)
+        assert all(not r["automatic"] for r in turns)
+        fixture.cleanup()
+        print("Verified frozen specification and explicit native requirement resume")
+        raise SystemExit(0)
     if additional_directories:
         turns = [r for r in rows if r["method"] == "turn/start"]
         assert len(turns) == 4 and {r["thread"] for r in turns} == {main["threadId"]}, turns

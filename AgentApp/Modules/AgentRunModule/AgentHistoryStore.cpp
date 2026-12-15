@@ -55,6 +55,8 @@ bool AgentHistoryStore::CloseHistory() {
     historyDirectory_.clear();
     observers_.clear();
     positions_.clear();
+    sessionTurns_.clear();
+    orderedTurns_.clear();
     turns_.clear();
     return ok;
 }
@@ -109,6 +111,7 @@ bool AgentHistoryStore::OpenHistory(const QString& path) {
     displayContext_=std::make_unique<QObject>();
     QHash<QString,QString> incomplete;
     for (auto it=turns_.begin(); it!=turns_.end(); ++it) {
+        sessionTurns_[it->info.root.sessionId].insert(it.key());
         if (it->dirty) {
             writer_->Publish(it.key(),it.value());
             it->dirty=false;
@@ -258,6 +261,13 @@ void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, con
 }
 
 void AgentHistoryStore::Commit(const QString& id, Turn& t, const AgentTraceRef& changed, bool snapshot) {
+    // Imported snapshots may correct the first event time. Appending an ordinary
+    // event leaves the session's turn ordering intact.
+    auto& ids = sessionTurns_[t.info.root.sessionId];
+    if (snapshot || !ids.contains(id)) {
+        ids.insert(id);
+        orderedTurns_.remove(t.info.root.sessionId);
+    }
     ++t.revision;
     t.dirty=!snapshot;
     if (snapshot) {
@@ -285,29 +295,44 @@ void AgentHistoryStore::Notify(const AgentTraceRef& changed) const {
 }
 
 QList<AgentTraceTurn> AgentHistoryStore::Turns(const QString& session) const {
+    const auto cached = orderedTurns_.constFind(session);
+    if (cached != orderedTurns_.cend()) return *cached;
+    const auto ids = sessionTurns_.constFind(session);
+    if (ids == sessionTurns_.cend()) return {};
     QList<AgentTraceTurn> result;
-    for (const auto& t : turns_)
-        if (t.info.root.sessionId == session) result << t.info;
+    result.reserve(ids->size());
+    for (const auto& id : *ids) result.append(turns_.constFind(id)->info);
     std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
-        return a.startedMs != b.startedMs ? a.startedMs < b.startedMs : a.root.parentTurnId < b.root.parentTurnId;
+        if (a.startedMs != b.startedMs) return a.startedMs < b.startedMs;
+        if (a.root.parentTurnId != b.root.parentTurnId) return a.root.parentTurnId < b.root.parentTurnId;
+        return a.root.parentThreadId < b.root.parentThreadId;
     });
+    orderedTurns_.insert(session, result);
     return result;
 }
 
 QList<AgentTraceEvent> AgentHistoryStore::Timeline(const AgentTraceRef& a, qint64 through) const {
     QList<AgentTraceEvent> result;
-    if (const auto* it=Find(AgentHistoryJournal::Key(a)))
-        for (const auto& e : it->events) {
-            if (through >= 0 && e.sequence > through) break;
-            if (e.taskId != a.taskId) continue;
-            auto visible = e;
-            if (e.kind == "summary" || e.kind == "summary-delta") {
-                visible.kind = "summary";
-                result.removeIf(
-                    [&](const AgentTraceEvent& old) { return old.kind == "summary" && old.itemId == e.itemId; });
-            }
-            result << visible;
+    const auto* turn = Find(AgentHistoryJournal::Key(a));
+    if (!turn) return result;
+    // The journal guarantees contiguous one-based sequences. Only the last
+    // update of each summary at the requested cutoff belongs in the projection.
+    QSet<QString> summaries;
+    const auto& events = turn->events;
+    auto end = through < 0 ? events.size() : std::min<qint64>(events.size(), through);
+    while (end > 0) {
+        const auto& e = events.at(--end);
+        if (e.taskId != a.taskId) continue;
+        if (e.kind == "summary" || e.kind == "summary-delta") {
+            if (summaries.contains(e.itemId)) continue;
+            summaries.insert(e.itemId);
+            result.append(e);
+            result.last().kind = "summary";
+        } else {
+            result.append(e);
         }
+    }
+    std::reverse(result.begin(), result.end());
     return result;
 }
 
@@ -316,16 +341,21 @@ QList<AgentTraceNode> AgentHistoryStore::Agents(const AgentTraceRef& a, qint64 t
     const auto* it=Find(AgentHistoryJournal::Key(a));
     if (!it) return nodes;
     nodes << AgentTraceNode{{}, QStringLiteral("主 Agent"), {}, {}};
+    QHash<QString, qsizetype> actorIndex{{QString{}, 0}};
     for (const auto& e : it->events) {
         if (through >= 0 && e.sequence > through) break;
-        if (e.kind == "created") nodes << AgentTraceNode{e.taskId, e.text, "queued", {}};
-        auto n = std::find_if(nodes.begin(), nodes.end(), [&](const auto& node) { return node.taskId == e.taskId; });
-        if (n == nodes.end()) continue;
+        if (e.kind == "created" && !actorIndex.contains(e.taskId)) {
+            actorIndex.insert(e.taskId, nodes.size());
+            nodes << AgentTraceNode{e.taskId, e.text, "queued", {}};
+        }
+        const auto index = actorIndex.value(e.taskId, -1);
+        if (index < 0) continue;
+        auto& node = nodes[index];
         if (e.kind == "state") {
-            n->status = e.itemId;
+            node.status = e.itemId;
             if (e.text == e.itemId) continue;
         }
-        n->activity = e.text;
+        node.activity = e.text;
     }
     return nodes;
 }

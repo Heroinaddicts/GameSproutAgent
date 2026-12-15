@@ -351,6 +351,21 @@ std::optional<DocumentOutput::Policy> CodexAdapterModule::ResolveOutput(
     }
     for (const auto& project : projects_->Projects()) {
         if (project.id != owner.projectId) continue;
+        if (session.resume) {
+            // A different user message may have followed the interrupted work.
+            // Never let that message supply a destination or a workflow on resume.
+            const auto& selected = *session.resume;
+            auto output = DocumentOutput::History{}.plan(actor,session.threadId,project,selected.request,true,error);
+            if (!output) return std::nullopt;
+            if (selected.project != project.id || output->guarded) {
+                error = QStringLiteral("原任务不属于当前项目的直接开发流程，未执行。");
+                return std::nullopt;
+            }
+            output->sourceTurn = selected.firstTurn;
+            output->continuation = true;
+            output->workflow = QStringLiteral("standard");
+            return output;
+        }
         return session.documents.plan(actor,session.threadId,project,request,kind == CodexInputKind::User,error);
     }
     error = QStringLiteral("无法确认本轮请求的项目。");
@@ -429,7 +444,9 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
         if (child != children_.cend()) facts["session_responsibility"] = owner.responsibility;
         output.ticketPrefix.clear();
         if (live->isolatedWorkOrder) {
-            if (!live->sessionWork.isEmpty()) facts["session_work"] = live->sessionWork;
+            if (!live->sessionWork.isEmpty())
+                facts["session_work"] = QJsonObject{{"id",live->sessionWork.value("id")},
+                                                   {"number",live->sessionWork.value("number")}};
             else {
                 facts["isolated_work_order"] = true;
                 // A queued ticket narrows the restored sandbox but cannot
@@ -461,6 +478,7 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                 facts["shell"] = "/bin/sh";
             }
         }
+        if (boundTurn && !BindRequirementContext(project.id,*live,facts,error)) return false;
         const auto role = ContextRole(actor);
         if (!budgets_->Bind(actor, role, thread, error, reviewerModel, project.id, facts, model.profileId)) return false;
         auto current = sessions_.find(actor);
