@@ -361,15 +361,20 @@ inline bool independentTests(const QJsonObject& state, int executionRevision, co
     return passed.size() == required.size();
 }
 
-inline QString canDeliver(const QJsonObject& state, const QStringList& paths) {
+namespace detail {
+// Only the historical projection omits the attachment list. An actual
+// delivery always supplies it, including when the list is empty.
+inline QString deliveryCheck(const QJsonObject& state, const QStringList* paths) {
     const auto mode = state["mode"];
-    if (mode == "standard" || (mode == "explore" && paths.isEmpty())) return {};
+    if (mode == "standard" || (mode == "explore" && (!paths || paths->isEmpty()))) return {};
     if (mode == "explore") return QStringLiteral("探索只交付分析，不附带文件。");
     if (mode != "change" && mode != "debug" && mode != "spec") return QStringLiteral("工作流无效。");
     if (state["stage"] == "escalated") return QStringLiteral("请主程先复核三次修复失败的原因。");
-    if (paths.isEmpty()) return QStringLiteral("请附上本次修改的文件。");
-    for (const auto& path : paths)
-        if (path.trimmed().isEmpty()) return QStringLiteral("附件路径不能为空。");
+    if (paths) {
+        if (paths->isEmpty()) return QStringLiteral("请附上本次修改的文件。");
+        for (const auto& path : *paths)
+            if (path.trimmed().isEmpty()) return QStringLiteral("附件路径不能为空。");
+    }
     const auto build = state["build"].toObject();
     if (!detail::fresh(build,build["callId"].toString(),true))
         return QStringLiteral("需要最近一次修改后实际执行且成功的 ticket_build。");
@@ -390,6 +395,15 @@ inline QString canDeliver(const QJsonObject& state, const QStringList& paths) {
     }
     if (state["stage"] != "ready") return QStringLiteral("请先完成当前工作流。");
     return {};
+}
+} // namespace detail
+
+inline QString canDeliverWorkflow(const QJsonObject& state) {
+    return detail::deliveryCheck(state,nullptr);
+}
+
+inline QString canDeliver(const QJsonObject& state, const QStringList& paths) {
+    return detail::deliveryCheck(state,&paths);
 }
 
 // Keep the projection independent of the host's replay log and of compiler output.

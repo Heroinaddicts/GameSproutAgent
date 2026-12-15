@@ -1,7 +1,12 @@
 #pragma once
 #include "IProjectRequirements.h"
+#include <QCoreApplication>
+#include <QEventLoop>
 #include <QJsonArray>
 #include <QStringList>
+#include <QThread>
+#include <QTimer>
+#include <memory>
 #include <stdexcept>
 
 namespace RequirementChecks {
@@ -22,6 +27,7 @@ inline QJsonObject page(const IProjectRequirements& api,const QString& project,i
         for (const auto* key:{"id","title","sessionId"})
             require(!row[key].toString().trimmed().isEmpty(),QString("Missing requirement field ")+key);
         require(row["specRevision"].toInt(-1)>=0 && row["reason"].isString() && row["canResume"].isBool() &&
+                row["workspaceRequired"].isBool() &&
                 QStringList{"active","blocked","verifying","completed"}.contains(row["status"].toString()),
                 "Invalid lifecycle state");
         for (const auto* key:{"criteria","plan","evidence","tickets"}) {
@@ -32,5 +38,37 @@ inline QJsonObject page(const IProjectRequirements& api,const QString& project,i
         }
     }
     return result;
+}
+
+inline void workspace(IProjectRequirements& api,const QString& project,const QJsonObject& row,
+                      const QString& expected,bool confirm=false) {
+    struct Reply {
+        QEventLoop loop;
+        QJsonObject value;
+        int calls=0;
+        bool mainThread=false;
+    };
+    const auto reply=std::make_shared<Reply>();
+    const auto candidate=row["candidateId"].toString();
+    require(!candidate.isEmpty() && row["workspaceRequired"].toBool()==(expected!="not_applicable"),
+            "Missing candidate or wrong workspace requirement");
+    api.CheckWorkspace(project,row["id"].toString(),candidate,confirm,[reply](const QJsonObject& result) {
+        ++reply->calls;
+        reply->mainThread=QThread::currentThread()==QCoreApplication::instance()->thread();
+        reply->value=result;
+        reply->loop.quit();
+    });
+    if (expected=="current" || expected=="changed")
+        require(reply->calls==0,"Source verification completed inline on the UI thread");
+    if (!reply->calls) {
+        QTimer::singleShot(10000,&reply->loop,&QEventLoop::quit);
+        reply->loop.exec();
+    }
+    const auto result=reply->value;
+    require(reply->calls==1 && reply->mainThread && result["workspaceStatus"]==expected &&
+            result["candidateId"]==candidate && result["confirmed"]==(confirm && expected=="current") &&
+            !result["workspaceReason"].toString().trimmed().isEmpty(),
+            QString("Expected workspace %1, got %2: %3").arg(expected,result["workspaceStatus"].toString(),
+                                                          result["workspaceReason"].toString()));
 }
 }

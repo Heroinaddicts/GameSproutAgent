@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "IProjectRequirements.h"
+#include "../Shared/BackgroundQueue.h"
 #include <QHash>
 #include <QSet>
 #include <memory>
@@ -27,10 +28,13 @@ private:
 
     bool RequirementPage(const QString&, int, int, QJsonObject&, QString&) const override;
     bool Requirement(const QString&, const QString&, QJsonObject&, QString&) const override;
+    void CheckWorkspace(const QString&, const QString&, const QString&, bool, WorkspaceCallback) override;
     bool ConfirmCriteria(const QString&, const QString&, const QString&, QString&) override;
     bool ProjectSpec(const QString&, QJsonObject&, QString&) const override;
     bool SaveProjectSpec(const QString&, int, const QJsonObject&, QJsonObject&, QString&) override;
     std::shared_ptr<const RequirementIndex> Requirements(const QString&, QString&) const;
+    AgentApp::BackgroundQueue workspaceChecks_;
+    QHash<QStringList,QList<WorkspaceCallback>> workspacePreviews_;
     ICollaborationModule* collaboration_ = nullptr;
     ISessionRoster* roster_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;

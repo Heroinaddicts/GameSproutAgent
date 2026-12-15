@@ -162,6 +162,8 @@ quint64 AgentTaskModule::Subscribe(std::function<void(const QString&)> listener)
 }
 
 void AgentTaskModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    workspaceChecks_.Close();
+    workspacePreviews_.clear();
     if (factsSubscription_) collaboration_->Unsubscribe(factsSubscription_);
     factsSubscription_ = 0;
     requirements_.clear();

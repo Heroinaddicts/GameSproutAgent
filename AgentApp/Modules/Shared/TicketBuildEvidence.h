@@ -4,6 +4,7 @@
 #include "IChangeSetModule.h"
 #include "ICollaborationModule.h"
 #include "IToolRunModule.h"
+#include "ProjectOutputPath.h"
 #include "TicketSource.h"
 #include "WorkspaceBinding.h"
 #include <QCryptographicHash>
@@ -54,11 +55,17 @@ inline bool record(const ProjectToolCall& call, const QJsonObject& receipt, cons
 // Stream files in place on the archive worker, including dependencies outside
 // the writable scope. A group of deliveries shares one scan of the live project.
 template<class Visitor>
-inline bool scanInputs(const QString& root, bool live, const Visitor& visit, QString& error) {
-    if (root.isEmpty() || QFileInfo(root).canonicalFilePath() != root || ProjectFileAccess::isLink(QFileInfo(root)))
+inline bool scanInputs(const QString& root, bool live, const Visitor& visit, QString& error,
+                       TicketSource::Enumeration enumeration = TicketSource::Enumeration::Default) {
+    const QFileInfo project(root);
+    if (root.isEmpty() || project.canonicalFilePath() != root || ProjectFileAccess::isLink(project)
+        || (enumeration == TicketSource::Enumeration::RequireComplete && !project.isDir()))
         return TicketSource::fail(error, QStringLiteral("构建源码根目录无效。"));
     const auto check = [&](const QString& path, bool directory) {
         if (directory) return true;
+        // IsolatedCommand::sourceView excludes the reserved output namespace.
+        if (live && enumeration == TicketSource::Enumeration::RequireComplete && ProjectOutputPath::isReserved(path))
+            return true;
         const auto source = ProjectFileAccess::resolve(root,path);
         QFile input(source);
         QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -67,24 +74,48 @@ inline bool scanInputs(const QString& root, bool live, const Visitor& visit, QSt
             return TicketSource::fail(error, QStringLiteral("无法核对构建输入：") + path);
         return visit(path,QString::fromLatin1(hash.result().toHex()));
     };
-    return live ? TicketSource::visitSource(root,check,error) : TicketSource::visitTree(root,{},check,error);
+    return live ? TicketSource::visitSource(root,check,error,nullptr,enumeration)
+                : TicketSource::visitTree(root,{},check,error,nullptr,enumeration);
+}
+
+enum class InputStatus { Current, Changed, Unknown };
+
+inline InputStatus compareInputs(const QString& root, bool live, const QJsonObject& inputs, QString& error,
+                                 TicketSource::Enumeration enumeration = TicketSource::Enumeration::Default) {
+    error.clear();
+    if (inputs.isEmpty()) {
+        error = QStringLiteral("构建输入清单无效。");
+        return InputStatus::Unknown;
+    }
+    for (auto it = inputs.constBegin(); it != inputs.constEnd(); ++it) {
+        const auto path = it.key();
+        if (path == "." || !path.isValidUtf16() || !TicketPaths::safeRelative(path) || !TicketPaths::allowedName(path)
+            || (live && ProjectOutputPath::isReserved(path)) || !digest(it.value().toString())) {
+            error = QStringLiteral("构建输入清单中的路径或摘要无效。");
+            return InputStatus::Unknown;
+        }
+    }
+    qsizetype matched = 0;
+    QString difference;
+    const auto match = [&](const QString& path, const QString& actual) {
+        const auto expected = inputs.value(path).toString();
+        if (difference.isEmpty() && expected.isEmpty())
+            difference = QStringLiteral("源码文件未包含在验证清单中，请重新验证：") + path;
+        else if (difference.isEmpty() && actual != expected)
+            difference = QStringLiteral("验证后源码已变化，请重新验证：") + path;
+        if (!expected.isEmpty()) ++matched;
+        return true;
+    };
+    // Do not report a partial scan as a conclusive comparison.
+    if (!scanInputs(root,live,match,error,enumeration)) return InputStatus::Unknown;
+    if (difference.isEmpty() && matched != inputs.size())
+        difference = QStringLiteral("验证后源码文件已删除或被排除，请重新验证。");
+    error = difference;
+    return difference.isEmpty() ? InputStatus::Current : InputStatus::Changed;
 }
 
 inline bool verifyInputs(const QString& root, bool live, const QJsonObject& inputs, QString& error) {
-    if (inputs.isEmpty()) return TicketSource::fail(error, QStringLiteral("构建输入清单无效。"));
-    qsizetype matched = 0;
-    const auto match = [&](const QString& path, const QString& actual) {
-        const auto expected = inputs.value(path).toString();
-        if (!digest(expected))
-            return TicketSource::fail(error, QStringLiteral("源码文件未包含在验证清单中，请重新验证：") + path);
-        if (actual != expected)
-            return TicketSource::fail(error, QStringLiteral("验证后源码已变化，请重新验证：") + path);
-        ++matched;
-        return true;
-    };
-    // Older private workspaces are already filtered and may be in a Git-ignored store.
-    if (!scanInputs(root,live,match,error)) return false;
-    return matched == inputs.size() || TicketSource::fail(error, QStringLiteral("验证后源码文件已删除或被排除，请重新验证。"));
+    return compareInputs(root,live,inputs,error) == InputStatus::Current;
 }
 
 inline bool load(const QString& ticket, const QString& root, const CollaborationRequest& request,
@@ -98,6 +129,7 @@ inline bool load(const QString& ticket, const QString& root, const Collaboration
     if (ProjectFileAccess::isLink(proof))
         return TicketSource::fail(error, QStringLiteral("工单构建清单路径无效。"));
     if (!proof.exists()) return !required || TicketSource::fail(error, QStringLiteral("缺少本次验证清单，请重新验证。"));
+    if (!proof.isFile()) return TicketSource::fail(error,QStringLiteral("工单构建清单不是普通文件。"));
     QJsonObject binding;
     if (!identity(ticket, root, request.responderId, request.number, binding, error)
         || !AgentApp::StateFile::Load(proof.filePath(), evidence, error)) return false;

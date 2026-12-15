@@ -9,6 +9,7 @@
 namespace TicketSource {
 using TicketPaths::allowedName;
 using TicketPaths::safeRelative;
+enum class Enumeration { Default, RequireComplete };
 inline bool fail(QString& error, const QString& message) { error = message; return false; }
 inline bool transfer(QFile& input, QFileDevice& output, QString& error, const std::function<bool()>& stop = {}) {
     while (!input.atEnd()) {
@@ -44,17 +45,27 @@ inline bool copyFile(const QString& source, const QString& destination, const QS
 
 template<class Visitor>
 inline bool visitTree(const QString& source, const QString& relative, const Visitor& visit, QString& error,
-                      const ProjectFileAccess::DriveBinding* drive = nullptr) {
+                      const ProjectFileAccess::DriveBinding* drive = nullptr,
+                      Enumeration enumeration = Enumeration::Default) {
     const auto folder = relative.isEmpty() ? source : ProjectFileAccess::resolve(source, relative);
     ProjectFileAccess::Directory opened(folder, drive);
     if (folder.isEmpty() || opened.resolved != folder)
         return fail(error, QStringLiteral("无法读取源码目录：") + relative);
+#ifdef Q_OS_UNIX
+    // On Windows the directory handle already requires FILE_LIST_DIRECTORY.
+    // A canonical Unix path alone does not guarantee listing and traversal.
+    if (enumeration == Enumeration::RequireComplete) {
+        const QFileInfo directory(folder);
+        if (!directory.isReadable() || !directory.isExecutable())
+            return fail(error,QStringLiteral("无法完整枚举源码目录。"));
+    }
+#endif
     if (!visit(relative,true)) return false;
     for (const auto& info : QDir(folder).entryInfoList(QDir::Dirs | QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot)) {
         const auto path = relative.isEmpty() ? info.fileName() : relative + "/" + info.fileName();
         if (!safeRelative(path) || !allowedName(path) || ProjectFileAccess::isLink(info)) continue;
         if (info.isDir()) {
-            if (!visitTree(source, path, visit, error, drive)) return false;
+            if (!visitTree(source, path, visit, error, drive, enumeration)) return false;
         } else if (info.isFile() && !visit(path,false)) return false;
     }
     return true;
@@ -68,7 +79,8 @@ inline QString repositoryRoot(const QString& source) {
     return probe.absolutePath();
 }
 
-inline bool listGitFiles(const QString& source, const QStringList& paths, QByteArray& listed, QString& error) {
+inline bool listGitFiles(const QString& source, const QStringList& paths, QByteArray& listed, QString& error,
+                         Enumeration enumeration = Enumeration::Default) {
     // Read the working bytes, including untracked, non-ignored files. No checkout, hooks or source writes.
     QStringList args{"--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs", "-C", source,
                      "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"};
@@ -93,8 +105,14 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
         }
         return fail(error, QStringLiteral("Git 枚举工作树失败或超时：") + reason);
     }
-    if (git.exitStatus() != QProcess::NormalExit || git.exitCode() != 0)
-        return fail(error, QStringLiteral("Git 无法枚举工作树：") + QString::fromUtf8(git.readAllStandardError()).left(512));
+    const auto diagnostics = git.readAllStandardError();
+    const bool failed = git.exitStatus() != QProcess::NormalExit || git.exitCode() != 0;
+    // ls-files may exit successfully with an incomplete listing. Do not
+    // interpret or expose diagnostics when evidence requires a complete view.
+    if (enumeration == Enumeration::RequireComplete && (failed || !diagnostics.isEmpty()))
+        return fail(error,QStringLiteral("无法确认 Git 工作树枚举完整。"));
+    if (failed)
+        return fail(error, QStringLiteral("Git 无法枚举工作树：") + QString::fromUtf8(diagnostics).left(512));
     listed = git.readAllStandardOutput();
     return true;
 }
@@ -131,11 +149,12 @@ inline bool checkIncluded(const QString& root, const QStringList& paths, QString
 // Keep build staging and delivery revalidation on exactly the same source filters.
 template<class Visitor>
 inline bool visitSource(const QString& source, const Visitor& visit, QString& error,
-                        const ProjectFileAccess::DriveBinding* drive = nullptr) {
+                        const ProjectFileAccess::DriveBinding* drive = nullptr,
+                        Enumeration enumeration = Enumeration::Default) {
     const auto repository = repositoryRoot(source);
-    if (repository.isEmpty()) return visitTree(source, {}, visit, error, drive);
+    if (repository.isEmpty()) return visitTree(source, {}, visit, error, drive, enumeration);
     QByteArray listed;
-    if (!listGitFiles(source,{},listed,error)) return false;
+    if (!listGitFiles(source,{},listed,error,enumeration)) return false;
     QSet<QString> seen;
     if (listed.isEmpty() && repository != source
         && !QDir(source).isEmpty(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden))

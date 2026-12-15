@@ -1,6 +1,5 @@
 #include "RequirementProjection.h"
 #include "RequirementIndex.h"
-#include "IDispatchWorkspace.h"
 #include "../Shared/IntegrationAcceptance.h"
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -14,8 +13,13 @@ struct Review {
     const CollaborationRequest* latest = nullptr;
     QSet<qint64> independent;
     QHash<qint64,const CollaborationRequest*> members;
+    QMap<qint64,QJsonObject> accepted;
+    bool workspaceRequired = false;
 
     void workflow(const QJsonObject& state, const QString& owner) {
+        const auto mode = state["mode"];
+        if (mode == "change" || mode == "debug" || mode == "spec" || state["verificationOnly"].toBool())
+            workspaceRequired = true;
         if (state["stage"] == "escalated") blocked = QStringLiteral("任务已暂停，等待复核和新的排查方向。");
         const auto calls = state["observedCalls"].toArray();
         if (!calls.isEmpty()) evidence.append(QStringLiteral("%1 · 已登记 %2 次工具调用，最近一次 %3")
@@ -50,12 +54,17 @@ struct Review {
             blocked = QStringLiteral("无法核对直接任务的原始回合或结束记录。");
             return;
         }
-        if (state["mode"] == "explore" && state["stage"] == "explore") {
+        if (state["mode"] == "explore" && state["stage"] == "explore" && !state.contains("build")) {
             evidence.append(QStringLiteral("宿主已核对并结束只读任务。"));
             return;
         }
         const auto proof = state["build"].toObject();
-        if (state["stage"] != "ready" || !WorkflowRules::detail::fresh(proof, proof["callId"].toString(), true)) {
+        // The persisted finish and its summary attest the historical acceptance.
+        // The live manifest belongs to the separate selected-workspace check.
+        if (!workspaceRequired || state["stage"] != "ready" || !WorkflowRules::canDeliverWorkflow(state).isEmpty() ||
+            work["workflowSummary"].toObject().value("build").toObject() != proof ||
+            !state["observedCalls"].toArray().contains(proof["callId"]) ||
+            !WorkflowRules::detail::fresh(proof, proof["callId"].toString(), true)) {
             verifying = QStringLiteral("直接任务缺少有效的实际构建回执。");
             return;
         }
@@ -146,6 +155,7 @@ struct Review {
         if (!TicketBuildEvidence::digest(candidate) || checks.isEmpty()) return false;
         QSet<qint64> tested;
         QSet<QPair<qint64,QString>> calls;
+        QMap<qint64,QJsonObject> adopted;
         QStringList results;
         for (const auto& value : checks) {
             auto check = value.toObject();
@@ -158,6 +168,9 @@ struct Review {
                 !ticket->workflow.value("observedCalls").toArray().contains(call) ||
                 !ticket->workflow.value("integrationChecks").toArray().contains(check)) return false;
             calls.insert(key);
+            // The sign gate emits checks in execution order per ticket. Only
+            // the final adopted call owns that revision's input manifest.
+            adopted.insert(number,check);
             if (independent.contains(number) && check["mode"] == "test") tested.insert(number);
             results.append(QStringLiteral("#%1 · %2 · %3/%4 · 调用 %5").arg(number)
                 .arg(independent.contains(number) ? QStringLiteral("独立验证") : QStringLiteral("执行验证"),
@@ -170,39 +183,18 @@ struct Review {
         }
         for (const auto& number : latest->workflow.value("verificationTickets").toArray())
             if (!tested.contains(number.toInteger())) return false;
+        accepted = std::move(adopted);
         evidence.append(QStringLiteral("集成验收候选 · ") + candidate);
         for (const auto& result : std::as_const(results)) evidence.append(result);
         return true;
     }
 
-    void verify(const RequirementGroup& group, const QString& project, const QString& root,
-                const IDispatchWorkspace* workspace) {
+    void verify(const RequirementGroup& group) {
         if (!blocked.isEmpty() || !pending.isEmpty() || !verifying.isEmpty()) return;
         if (!group.tickets.isEmpty() && members.isEmpty()) {
             blocked = QStringLiteral("相关工单已撤回，未形成有效签收。");
             return;
         }
-        const auto direct = group.work.value("workflow").toObject();
-        const auto build = direct.value("build").toObject();
-        if (!build.isEmpty()) {
-            CollaborationRequest execution;
-            execution.number = group.work.value("number").toInteger();
-            execution.projectId = project;
-            execution.responderId = group.sessionId;
-            execution.revision = 1;
-            QJsonObject record;
-            bool live = false;
-            QString error;
-            if (!workspace || root.isEmpty() ||
-                !TicketBuildEvidence::load(workspace->TicketDirectory(project,execution.number),root,execution,
-                    build["callId"].toString(),build["candidate_version"].toString(),record,live,error) ||
-                !live || !WorkflowRules::detail::sameTarget(build,record) ||
-                !WorkflowRules::canDeliver(direct,record.value("files").toObject().keys()).isEmpty()) {
-                verifying = QStringLiteral("直接任务的候选与实际执行证据不一致。");
-                return;
-            }
-        }
-
         if (latest && members.size() > 1) {
             // The sign gate has already checked the live inputs and every target.
             // An earlier implementation can legitimately have a different build.
@@ -226,6 +218,7 @@ struct Review {
                 blocked = QStringLiteral("缺少当前交付要求的独立验证工单。");
                 return;
             }
+            accepted.insert(latest->number,receipt);
             evidence.append(QStringLiteral("#%1 · 构建调用 %2 · 候选 %3").arg(latest->number)
                 .arg(receipt["callId"].toString(),receipt["candidate_version"].toString()));
         }
@@ -238,6 +231,7 @@ struct Review {
                 verifying = QStringLiteral("工单 #%1 缺少有效的独立测试回执。").arg(number);
                 return;
             }
+            accepted.insert(number,checks.last().toObject());
             evidence.append(QStringLiteral("#%1 · 独立验证候选 %2").arg(number).arg(candidate));
         }
     }
@@ -245,7 +239,8 @@ struct Review {
 }
 
 QJsonObject ProjectRequirement(const RequirementGroup& group, const QString& project, const QJsonObject& spec,
-                               bool current, bool busy, const ICollaborationModule* collaboration, const QString& root) {
+                               bool current, bool busy, const ICollaborationModule* collaboration,
+                               QMap<qint64,QJsonObject>* acceptedChecks) {
     const auto& work = group.work;
     const auto state = work.isEmpty() ? group.tickets.first().workflow : work["workflow"].toObject();
     const int revision = state["specRevision"].toInt(-1);
@@ -259,7 +254,8 @@ QJsonObject ProjectRequirement(const RequirementGroup& group, const QString& pro
     const auto* recovery = dynamic_cast<const ICollaborationRecovery*>(collaboration);
     if (!group.tickets.isEmpty() && recovery && recovery->HasUnreadableTickets())
         review.blocked = QStringLiteral("存在无法辨认来源的工单，尚不能确认所有依赖。");
-    review.verify(group, project, root, dynamic_cast<const IDispatchWorkspace*>(collaboration));
+    review.verify(group);
+    if (acceptedChecks) *acceptedChecks = std::move(review.accepted);
     QString status, reason, candidateId;
     bool confirm = false;
     if (!review.blocked.isEmpty()) {
@@ -287,5 +283,5 @@ QJsonObject ProjectRequirement(const RequirementGroup& group, const QString& pro
             {"tickets",review.tickets},{"criteria",criteria},{"specCriteria",spec["criteria"].toArray()},
             {"plan",plan},{"evidence",review.evidence},{"status",status},{"reason",reason},
             {"canResume",current && !busy && review.blocked.isEmpty()},
-            {"needsConfirmation",confirm},{"candidateId",candidateId}};
+            {"workspaceRequired",review.workspaceRequired},{"needsConfirmation",confirm},{"candidateId",candidateId}};
 }

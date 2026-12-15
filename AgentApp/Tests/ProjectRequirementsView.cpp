@@ -1,4 +1,5 @@
 #include "DispatchFixtureAdapter.h"
+#include "DirectRequirementFixture.h"
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
@@ -165,6 +166,7 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
     }
     void confirmFirst() {
         const auto item=directWork("first");
+        workspace(*requirements_,direct,item,"not_applicable");
         const auto id=item["id"].toString(), candidate=item["candidateId"].toString();
         require(item["status"]=="verifying" && item["needsConfirmation"]==true && !candidate.isEmpty() &&
                 item["criteria"].toArray().contains("First revision acceptance") &&
@@ -212,6 +214,67 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
         QTimer::singleShot(10000,&loop,&QEventLoop::quit);
         if (!done) loop.exec();
         require(done && failure.isEmpty()==expected,"Unexpected direct verification outcome "+failure);
+    }
+    void verifySourceDialog() {
+        const auto row=directWork("source");
+        require(row["needsConfirmation"]==true && row["workspaceRequired"]==true,"Missing source acceptance");
+        const auto path=QDir(projects_->DataDirectory()).filePath("../direct/main.go");
+        QFile file(path);
+        require(file.open(QIODevice::ReadOnly),"Cannot read source");
+        const auto original=file.readAll();
+        file.close();
+        auto* dialog=openRequirements();
+        auto* status=control<QLabel>(dialog,"requirementWorkspaceStatus");
+        auto* refresh=control<QPushButton>(dialog,"recheckRequirementWorkspace");
+        auto* confirm=control<QPushButton>(dialog,"confirmRequirementCriteria");
+        auto* checks=control<QListWidget>(dialog,"requirementCriteriaChecks");
+        const auto wait=[&](const QString& expected) {
+            require(refresh->isVisible() && !refresh->isEnabled() && !confirm->isEnabled() &&
+                    status->text().contains(QStringLiteral("核对中")),"Workspace scan blocked or allowed early confirmation");
+            QEventLoop loop;
+            QTimer poll;
+            QObject::connect(&poll,&QTimer::timeout,&loop,[&]{ if (refresh->isEnabled()) loop.quit(); });
+            poll.start(5);
+            QTimer::singleShot(10000,&loop,&QEventLoop::quit);
+            loop.exec();
+            require(refresh->isEnabled() && status->text().contains(expected),"Unexpected workspace label "+status->text());
+        };
+        const auto accept=[&] {
+            require(checks->isEnabled() && checks->count()==2,"Current source did not expose both criteria");
+            for (int i=0;i<checks->count();++i) checks->item(i)->setCheckState(Qt::Checked);
+            require(confirm->isEnabled(),"Cannot confirm current source");
+        };
+        select(dialog,row);
+        wait(QStringLiteral("一致"));
+        accept();
+        writeSource(path,original+"// edit after initial scan\n");
+        confirm->click();
+        wait(QStringLiteral("已变化"));
+        require(!confirm->isEnabled() && directWork("source")["needsConfirmation"]==true,
+                "Stale green result bypassed confirmation recheck");
+        writeSource(path,original);
+        refresh->click();
+        select(dialog,directWork("first"));
+        workspace(*requirements_,direct,row,"current");
+        require(!refresh->isVisible() && status->text().contains(QStringLiteral("不适用")),
+                "Late workspace callback replaced another selection");
+        select(dialog,row);
+        wait(QStringLiteral("一致"));
+        accept();
+        confirm->click();
+        // Re-select the same row before the confirmation callback can run. A stale
+        // scan must not resurrect the checkboxes after acceptance was persisted.
+        select(dialog,directWork("first"));
+        select(dialog,row);
+        wait(QStringLiteral("一致"));
+        const auto confirmed=directWork("source");
+        const auto detail=control<QTextBrowser>(dialog,"requirementDetails")->toPlainText();
+        require(confirmed["status"]=="completed" && confirmed["needsConfirmation"]==false &&
+                detail.contains(row["id"].toString()) && detail.contains(QStringLiteral("用户已确认")) &&
+                !checks->isVisible() && !confirm->isVisible(),"Returning to a confirmed row allowed repeat acceptance");
+        refresh->click();
+        close(dialog);
+        workspace(*requirements_,direct,row,"current");
     }
     void history() {
         for (int i=0;i<HistorySize;++i) {
@@ -304,8 +367,16 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
         require(spec(direct)["revision"]==0 && spec(orders)["revision"]==0,"Non-empty initial specification");
         save(orders,0,"Separate project");
         editSpec();
+        for (const auto& mode:QStringList{"debug","spec","change"}) {
+            const auto turn=mode=="change" ? QStringLiteral("source") : mode;
+            const auto number=begin(mode,turn);
+            buildDirect(*collaboration_,*workflow_,lead_,number,mode);
+            finish(number,true);
+            require(directWork(turn)["needsConfirmation"]==true,"Valid direct proof not eligible for review");
+        }
         finish(begin("change","pending"),false);
         confirmFirst();
+        verifySourceDialog();
         history();
     }
     void Update(AgentApp::AgentViewApi*) override {
@@ -322,6 +393,17 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
                 !requirements_->SaveProjectSpec(direct,1,values("Overwritten"),rejected,error_) &&
                 !error_.isEmpty() && spec(direct)==saved,"Stale revision overwrote saved work");
         checkHistory();
+        const auto source=directWork("source");
+        require(source["status"]=="completed" && source["needsConfirmation"]==false,
+                "Lost historical source confirmation");
+        workspace(*requirements_,direct,source,stage=="restore" ? "unknown" : "current");
+        if (stage!="create") {
+            for (const auto& turn:QStringList{"debug","spec"}) {
+                const auto damaged=directWork(turn);
+                require(damaged["status"]!="completed" && damaged["needsConfirmation"]==false &&
+                        damaged["candidateId"].toString().isEmpty(),"Incomplete workflow proof eligible for acceptance: "+turn);
+            }
+        }
         const auto first=directWork("first"), pending=directWork("pending");
         require(first["number"]!=pending["number"] && first["specRevision"]==1 && first["status"]=="completed" &&
                 first["canResume"]==false && pending["specRevision"]==2 && pending["status"]!="completed",

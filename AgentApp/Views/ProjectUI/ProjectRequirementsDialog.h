@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QSet>
 
 class IProjectRequirements;
 class IRequirementResume;
@@ -35,7 +36,12 @@ private:
     void StopProbe();
     void resizeEvent(QResizeEvent* event) override;
     void LoadPage(int offset, bool automatic = false);
-    void ShowRequirement();
+    void ShowRequirement(const QJsonObject& confirmed = {});
+    void CheckWorkspace(const QJsonObject& item, bool confirm);
+    void SyncConfirmation(const QString& id, const QJsonObject& result);
+    void DisplayWorkspace(const QJsonObject& item, const QJsonObject& result, bool confirmationFailed = false);
+    bool HasCriteria(const QJsonObject& item) const;
+    void UpdateConfirmation();
     void Resume();
     void Confirm();
     QJsonObject SpecValues() const;
@@ -55,6 +61,10 @@ private:
     QPushButton* confirm_ = nullptr;
     QTextBrowser* details_ = nullptr;
     QLabel *pageLabel_ = nullptr, *notice_ = nullptr;
+    QLabel* workspace_ = nullptr;
+    QPushButton* recheck_ = nullptr;
+    quint64 workspaceGeneration_ = 0;
+    QSet<QPair<QString, QString>> pendingConfirmations_;
     QPushButton *previous_ = nullptr, *next_ = nullptr, *resume_ = nullptr;
     QJsonArray items_;
     int offset_ = 0;

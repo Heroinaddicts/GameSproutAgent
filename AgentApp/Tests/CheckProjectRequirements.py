@@ -28,6 +28,8 @@ def main(agent, driver, adapter, scratch):
     for pid in ("direct", "orders"):
         workspace = root / pid
         workspace.mkdir()
+        if pid == "direct":
+            subprocess.run(["git", "-C", workspace, "init", "-q"], check=True)
         projects.append(dict(id=pid, name=pid, path=workspace.as_posix()))
         lead = str(uuid.uuid5(uuid.UUID("e427b384-2a44-49bb-8104-cea7f0559698"), pid))
         selected[pid] = lead
@@ -43,8 +45,17 @@ def main(agent, driver, adapter, scratch):
     write(profile / "sessions.json", dict(version=1, selected=selected, sessions=sessions))
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", AGENTAPP_DATA_DIR=str(profile),
                AGENTAPP_CODEX_EXE=str(root / "no-native-process"))
+    env.pop("GIT_TRACE", None)
     ledger = profile / "fixture-rollouts.json"
     for stage in ("create", "resume", "restore"):
+        if stage == "restore":
+            # Real Git, complete stdout and exit zero, but diagnostic output on stderr.
+            env["GIT_TRACE"] = "1"
+            probe = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+                                    "--literal-pathspecs", "-C", root / "direct", "ls-files", "-z",
+                                    "--cached", "--others", "--exclude-standard", "--"],
+                                   env=env, check=True, capture_output=True)
+            assert probe.stderr and probe.stdout == b"main.go\0"
         result = subprocess.run([str(agent), "--plugin-dir=" + str(plugins)],
                                 env=dict(env, AGENT_REQUIREMENTS_PASS=stage), capture_output=True, timeout=65)
         print(stage, result.returncode, (result.stdout + result.stderr).decode("utf-8", "replace")[-3000:], flush=True)
@@ -53,6 +64,16 @@ def main(agent, driver, adapter, scratch):
         sent = json.loads(ledger.read_bytes()) if ledger.exists() else {}
         if stage == "create":
             assert not sent, "Creating or browsing requirements started a turn"
+            missing = {"debug": "hypothesis", "spec": "items"}
+            for path in (profile / "session-work/history").glob("*.json"):
+                record = json.loads(path.read_bytes())
+                turn = record.get("turnId")
+                if turn not in missing:
+                    continue
+                assert record["completed"] and record["workflow"]["mode"] == turn
+                assert record["workflow"].pop(missing.pop(turn))
+                write(path, record)
+            assert not missing, missing
         elif stage == "resume":
             assert set(sent) == {selected["direct"]} and len(sent[selected["direct"]]) == 1, sent
             confirmed = sent

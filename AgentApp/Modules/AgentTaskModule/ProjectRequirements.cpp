@@ -1,20 +1,47 @@
 #include "AgentTaskModule.h"
 #include "RequirementIndex.h"
 #include "RequirementProjection.h"
+#include "IDispatchWorkspace.h"
 #include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
 #include "ISessionRoster.h"
 #include "../Shared/ProjectSpecification.h"
+#include "../Shared/RequirementWorkspace.h"
 #include <QDateTime>
 #include <QJsonArray>
 #include <QSet>
 #include <algorithm>
+#include <utility>
 
 namespace {
 bool fail(QString& error, const QString& reason) {
     error = reason;
     return false;
 }
+
+QJsonObject unknown(const QString& reason) {
+    return {{"workspaceStatus","unknown"},{"workspaceReason",reason}};
+}
+
+// Detached values only. No project, session or collaboration object can be
+// called from the worker. A candidate digest does not include local paths.
+struct WorkspacePlan {
+    QString root;
+    bool required = false;
+    QList<RequirementWorkspace::Input> inputs;
+
+    bool matches(const WorkspacePlan& other) const {
+        if (root != other.root || required != other.required || inputs.size() != other.inputs.size()) return false;
+        for (qsizetype i = 0; i < inputs.size(); ++i) {
+            const auto& a = inputs.at(i);
+            const auto& b = other.inputs.at(i);
+            if (a.directory != b.directory || a.check != b.check || a.ticket.projectId != b.ticket.projectId ||
+                a.ticket.number != b.ticket.number || a.ticket.responderId != b.ticket.responderId ||
+                a.ticket.revision != b.ticket.revision || a.ticket.workflow != b.ticket.workflow) return false;
+        }
+        return true;
+    }
+};
 
 // Filenames are derived only from host-computed digests. A confirmation can
 // never be carried across projects, work slots, or accepted delivery versions.
@@ -59,7 +86,7 @@ public:
         }
     }
 
-    QJsonObject item(const RequirementGroup& group) {
+    QJsonObject item(const RequirementGroup& group, WorkspacePlan* plan = nullptr) {
         const auto& work = group.work;
         const auto state = work.isEmpty() ? group.tickets.first().workflow : work["workflow"].toObject();
         const auto revision = state["specRevision"].toInt(-1);
@@ -74,8 +101,32 @@ public:
             const auto member = roster_->FindSession(project_, group.sessionId);
             current = member && member->threadId == group.threadId;
         }
+        QMap<qint64,QJsonObject> accepted;
         auto row = ProjectRequirement(group, project_, specs_.value(revision), current,
-                                      busy_.contains(group.sessionId), collaboration_, root_);
+                                      busy_.contains(group.sessionId), collaboration_, plan ? &accepted : nullptr);
+        if (plan) {
+            plan->root = root_;
+            plan->required = row.value("workspaceRequired").toBool();
+            const auto* workspace = dynamic_cast<const IDispatchWorkspace*>(collaboration_);
+            const auto add = [&](qint64 number, const QString& actor, int executionRevision,
+                                 const QJsonObject& check, const QJsonObject& direct = {}) {
+                CollaborationRequest execution;
+                execution.projectId = project_;
+                execution.number = number;
+                execution.responderId = actor;
+                execution.revision = executionRevision;
+                execution.workflow = direct;
+                const auto directory = workspace ? workspace->TicketDirectory(project_,number) : QString{};
+                plan->inputs.append(RequirementWorkspace::Input{execution,directory,check});
+            };
+            const auto direct = work["workflow"].toObject();
+            const auto build = direct.value("build").toObject();
+            if (!build.isEmpty()) add(work["number"].toInteger(),group.sessionId,1,build,direct);
+            for (const auto& ticket : group.tickets) {
+                const auto check = accepted.constFind(ticket.number);
+                if (check != accepted.cend()) add(ticket.number,ticket.responderId,ticket.revision - 2,*check);
+            }
+        }
         if (error.isEmpty() && row.value("needsConfirmation").toBool()) {
             bool confirmed = false;
             if (confirmation(projects_, project_, group.id, row.value("candidateId").toString(), false, confirmed, error)
@@ -174,6 +225,67 @@ bool AgentTaskModule::ConfirmCriteria(const QString& project, const QString& id,
     if (!Requirement(project, id, row, error)) return false;
     if (expected.isEmpty() || row["candidateId"] != expected || !row["needsConfirmation"].toBool())
         return fail(error, QStringLiteral("需求尚未通过验证、候选已变化或无需确认，请刷新后核对。"));
+    if (row["workspaceRequired"].toBool(true))
+        return fail(error, QStringLiteral("此需求须重新核对工作区源码后才能确认。"));
     bool confirmed = false;
     return confirmation(*projects_, project, id, row.value("candidateId").toString(), true, confirmed, error);
+}
+
+void AgentTaskModule::CheckWorkspace(const QString& project, const QString& id, const QString& expected,
+                                     bool confirm, WorkspaceCallback done) {
+    if (!done) return;
+    // Share only pending previews. A refresh after completion or any explicit
+    // confirmation must sample the source again, even for the same candidate.
+    if (!confirm) {
+        const QStringList key{project,id,expected};
+        auto& waiting = workspacePreviews_[key];
+        waiting.append(std::move(done));
+        if (waiting.size() > 1) return;
+        done = [this,key](const QJsonObject& result) {
+            const auto callbacks = workspacePreviews_.take(key);
+            for (const auto& callback : callbacks) callback(result);
+        };
+    }
+    const auto freeze = [this,project,id,expected,confirm](WorkspacePlan& plan) -> QString {
+        QString error;
+        const auto index = Requirements(project,error);
+        if (!index) return error.isEmpty() ? QStringLiteral("无法读取当前项目的需求记录。") : error;
+        const auto position = index->positions.value(id,-1);
+        if (position < 0) return QStringLiteral("未找到原项目中的需求，请刷新后核对。");
+        Page view(*projects_,project,roster_,execution_,collaboration_);
+        const auto row = view.item(index->groups.at(position),&plan);
+        if (expected.isEmpty() || row["candidateId"] != expected || (confirm && !row["needsConfirmation"].toBool()))
+            return QStringLiteral("需求尚未通过验证、候选已变化或无需确认，请刷新后核对。");
+        if (plan.required != !plan.inputs.isEmpty())
+            return QStringLiteral("无法确定此需求的构建输入，请核对原始验收记录。");
+        return {};
+    };
+
+    WorkspacePlan plan;
+    const auto error = freeze(plan);
+    workspaceChecks_.Post([plan,error] {
+        if (!error.isEmpty()) return unknown(error);
+        return RequirementWorkspace::verify(plan.root,plan.inputs);
+    }, [this,project,id,expected,confirm,done=std::move(done),freeze,plan](QJsonObject result) {
+        bool confirmed = false;
+        if (result.value("workspaceStatus") != "unknown") {
+            // A source scan can outlive a sign-off, a project relocation or
+            // another confirmation. Reconstruct the target on the owner thread.
+            // Previews reuse the subscription-invalidated project index.
+            // Confirmation always reads fresh facts before persisting.
+            if (confirm) requirements_.remove(project);
+            WorkspacePlan current;
+            auto reason = freeze(current);
+            if (!reason.isEmpty() || !current.matches(plan)) {
+                result = unknown(reason.isEmpty() ? QStringLiteral("项目路径或验收依据已变更，请重新核对。") : reason);
+            } else if (confirm && result.value("workspaceStatus") == (plan.required ? "current" : "not_applicable")) {
+                bool previous = false;
+                confirmed = confirmation(*projects_,project,id,expected,true,previous,reason);
+                if (!confirmed) result = unknown(reason);
+            }
+        }
+        result["candidateId"] = expected;
+        result["confirmed"] = confirmed;
+        done(result);
+    });
 }

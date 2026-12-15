@@ -388,6 +388,61 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         requirement(turn,true);
     }
 
+    QJsonObject rowFor(const QString& turn) const {
+        const auto items = RequirementChecks::page(*requirements_,"p")["items"].toArray();
+        for (const auto& value : items) if (value.toObject()["turnId"] == turn) return value.toObject();
+        throw std::runtime_error("Missing requirement for workspace verification");
+    }
+
+    void workspaceCycle(const QString& turn, const CollaborationRequest& owner, bool confirm) {
+        const auto row = rowFor(turn);
+        check(row["needsConfirmation"] == confirm && row["status"] == (confirm ? "verifying" : "completed"),
+              "Wrong historical acceptance state for " + turn);
+        const auto verify = [&](const QString& expected, bool accept = false) {
+            RequirementChecks::workspace(*requirements_,"p",row,expected,accept);
+        };
+        verify("current");
+        if (confirm) {
+            check(!requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),error_)
+                  && !error_.isEmpty(),"Synchronous confirmation bypassed source verification");
+            auto stale = row;
+            stale["candidateId"] = row["candidateId"].toString()+"-old";
+            RequirementChecks::workspace(*requirements_,"p",stale,"unknown",true);
+        }
+        // Change a dependency outside the attached implementation, without another journal event.
+        QFile dependency(root_+"/go.mod");
+        check(dependency.open(QIODevice::ReadOnly),"Missing dependency");
+        const auto original = dependency.readAll();
+        dependency.close();
+        write("go.mod",original+"\n// changed\n");
+        verify("changed",confirm);
+        write("go.mod",original);
+        const auto manifest = TicketBuildEvidence::path(workspace_->TicketDirectory("p",owner.number),owner.revision-2);
+        check(QFile::rename(manifest,manifest+".held"),"Could not withhold the adopted evidence");
+        verify("unknown",confirm);
+        check(QFile::rename(manifest+".held",manifest),"Could not restore the adopted evidence");
+        const auto after = rowFor(turn);
+        check(after["candidateId"] == row["candidateId"] && after["status"] == row["status"] &&
+              after["needsConfirmation"] == row["needsConfirmation"],"Checking the workspace rewrote history");
+        verify("current",confirm);
+        check(rowFor(turn)["status"] == "completed","Current candidate was not accepted");
+    }
+
+    void singleDelivery() {
+        QJsonObject saved;
+        const QJsonObject values{{"text","Review the public version"},{"criteria",QJsonArray{"Check readability"}},
+                                 {"plan",QJsonArray{"Build and review"}}};
+        check(requirements_->SaveProjectSpec("p",0,values,saved,error_),error_);
+        const CollaborationOrigin unbound{"lead-thread","unbound","Review the public version"};
+        CollaborationRequest ignored;
+        check(!collab_->Create("p",lead_,"impl","Implement version","Build",{},"unbound",ignored,error_,0,0,unbound)
+              && !error_.isEmpty(),"A new native origin silently adopted the latest revision");
+        const auto single = open("single","impl","Implement the public version","change",1);
+        build(single,"default");
+        check(sign(deliver(single,{source_})),error_);
+        workspaceCycle("single",current("single","impl"),true);
+    }
+
     bool Initialize(AgentApp::AgentViewApi* api) override {
         workspace_ = api->GetAgentModule<IDispatchWorkspace>("CollaborationModule");
         journal_ = api->GetAgentModule<IWorkflowJournal>("CollaborationModule");
@@ -411,7 +466,20 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         requirement("reports",true);
         if (pass == "recover" || pass == "recovered" || pass == "missing-verifier") {
             if (pass == "missing-verifier") missingVerifier();
-            else recoveredVerification();
+            else {
+                recoveredVerification();
+                if (pass == "recover") {
+                    const auto before = sessions_->Conversation("tests");
+                    // Let posted dispatch work run after the restore barrier, without submitting a turn.
+                    RequirementChecks::workspace(*requirements_,"p",rowFor("reports"),"not_applicable");
+                    QCoreApplication::processEvents(QEventLoop::AllEvents);
+                    recoveredVerification();
+                    const auto after = sessions_->Conversation("tests");
+                    check(!after.busy && after.lastTurnId == before.lastTurnId &&
+                          after.messages.size() == before.messages.size(),
+                          "Processing restored work started a verifier turn");
+                }
+            }
             std::puts("Verified integration acceptance");
             QCoreApplication::quit();
             return;
@@ -421,6 +489,16 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             else if (pass == "retest") retest(turn);
             else if (pass == "restore") restored(turn);
             else check(false,"Unknown integration pass");
+        }
+        // Run event-loop-driven scans only after the interrupted verification
+        // has been recovered and all outstanding work has been signed.
+        if (pass == "retest" || pass == "restore") {
+            if (pass == "retest") singleDelivery();
+            else workspaceCycle("single",current("single","impl"),false);
+            RequirementChecks::workspace(*requirements_,"p",rowFor("reports"),"not_applicable");
+            workspaceCycle("standard",current("standard","tests"),false);
+            for (const auto& turn : QStringList{"spec","debug"})
+                RequirementChecks::workspace(*requirements_,"p",rowFor(turn),"current");
         }
         std::puts("Verified integration acceptance");
         QCoreApplication::quit();

@@ -22,6 +22,7 @@ file(WRITE "${profile}/sessions.json" [=[
 ]=])
 
 set(ENV{AGENTAPP_DATA_DIR} "${profile}")
+set(ENV{AGENTAPP_CODEX_EXE} "${root}/no-native-process")
 foreach(pass IN ITEMS deliver recover recovered missing-verifier retest restore)
     set(ENV{AGENT_TEST_ACCEPTANCE_PASS} "${pass}")
     execute_process(COMMAND "${agent}" "--plugin-dir=${plugins}" RESULT_VARIABLE code

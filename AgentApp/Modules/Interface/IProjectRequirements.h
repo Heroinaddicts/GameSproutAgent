@@ -2,17 +2,20 @@
 
 #include <QJsonObject>
 #include <QString>
+#include <functional>
 
 // Host-only capability of AgentTaskModule. Never expose the project ledger as a model tool.
 class IProjectRequirements {
 public:
     virtual ~IProjectRequirements() = default;
+    using WorkspaceCallback = std::function<void(const QJsonObject&)>;
 
     // Zero-based offset, limit 1..100. Returns {items, total}, newest first.
     // Each item includes id, title, sessionId, threadId, turnId, number (direct work
     // key or zero), specRevision, tickets, criteria, plan, evidence, status and reason.
-    // needsConfirmation is true only after machine acceptance, for the full list
-    // in the frozen specification. Pass the displayed candidateId back unchanged.
+    // status, needsConfirmation and candidateId describe historical acceptance.
+    // workspaceRequired indicates that current source inputs must be checked
+    // separately. Pass the displayed candidateId back unchanged.
     // Status is active, blocked, verifying or completed. The human-readable reason
     // describes the next unmet condition or verified result, never a control token.
     virtual bool RequirementPage(const QString& projectId, int offset, int limit,
@@ -22,6 +25,12 @@ public:
     // Ticket dispatches have their own recovery path.
     virtual bool Requirement(const QString& projectId, const QString& requirementId,
                              QJsonObject& item, QString& error) const = 0;
+    // Host thread only. The callback receives workspaceStatus (current, changed,
+    // unknown or not_applicable), workspaceReason, candidateId and confirmed.
+    // confirm requests a fresh check and confirmation of all frozen criteria.
+    virtual void CheckWorkspace(const QString& projectId, const QString& requirementId,
+                                const QString& expectedCandidate, bool confirm, WorkspaceCallback done) = 0;
+    // Synchronous confirmation is only available without source requirements.
     virtual bool ConfirmCriteria(const QString& projectId, const QString& requirementId,
                                  const QString& expectedCandidate, QString& error) = 0;
     // A project without a saved specification has revision zero.
