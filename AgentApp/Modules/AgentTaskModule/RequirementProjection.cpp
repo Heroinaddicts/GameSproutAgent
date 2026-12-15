@@ -152,8 +152,8 @@ struct Review {
             const auto number = check.take("ticket").toInteger();
             const auto* ticket = members.value(number);
             const auto call = check.value("callId").toString();
-            const QPair<qint64,QString> key{number,call};
-            if (!ticket || check["candidate_version"] != candidate || call.isEmpty() || calls.contains(key) ||
+            const QPair<qint64,QString> key{number,WorkflowRules::detail::executionKey(check,call)};
+            if (!ticket || check["candidate_version"] != candidate || key.second.isEmpty() || calls.contains(key) ||
                 check["revision"] != ticket->revision - 2 ||
                 !ticket->workflow.value("observedCalls").toArray().contains(call) ||
                 !ticket->workflow.value("integrationChecks").toArray().contains(check)) return false;

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QCryptographicHash>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
 #include <QRegularExpression>
@@ -39,8 +41,12 @@ inline bool fields(const QJsonObject& obj, const QStringList& names) {
     return true;
 }
 
-inline bool fresh(const QJsonObject& receipt, const QString& callId, bool ok) {
+inline bool validCandidate(const QString& candidate) {
     static const QRegularExpression digest(QStringLiteral("^[0-9a-f]{64}\\z"));
+    return digest.match(candidate).hasMatch();
+}
+
+inline bool fresh(const QJsonObject& receipt, const QString& callId, bool ok) {
     const auto code = receipt["exit_code"].toInt(-1);
     const auto system = receipt["system"], mode = receipt["mode"];
     return !callId.trimmed().isEmpty() && receipt["kind"] == "build"
@@ -49,7 +55,29 @@ inline bool fresh(const QJsonObject& receipt, const QString& callId, bool ok) {
         && code >= 0 && (code == 0) == ok && !receipt["cwd"].toString().trimmed().isEmpty()
         && (system == "go" || system == "cmake")
         && (mode == "default" || mode == "test" || (system == "go" && mode == "plugin"))
-        && digest.match(receipt["candidate_version"].toString()).hasMatch();
+        && validCandidate(receipt["candidate_version"].toString());
+}
+
+inline QJsonObject target(const QJsonObject& receipt) {
+    return {{"system",receipt["system"]},{"mode",receipt["mode"]},{"cwd",receipt["cwd"]}};
+}
+
+// Native IDs are scoped to a turn. A host identity already binds session,
+// thread, turn and call; internal callers may only know the raw call ID.
+inline QString executionKey(const QJsonObject& receipt, const QString& callId) {
+    if (callId.trimmed().isEmpty()) return {};
+    const auto stamp = receipt.value("_host_execution");
+    if (stamp.isUndefined()) return "call:" + callId;
+    const auto identity = stamp.toString();
+    return identity.trimmed().isEmpty() ? QString{} : "host:" + identity;
+}
+
+// Save only a fingerprint of the authenticated result, never the tool output.
+inline QString testObservation(const QJsonObject& receipt, int revision, const QString& callId, int exitCode) {
+    const QJsonArray fields{revision,callId,receipt["system"],receipt["mode"],receipt["cwd"],
+                            receipt["candidate_version"],exitCode};
+    return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(fields).toJson(QJsonDocument::Compact),
+                                                       QCryptographicHash::Sha256).toHex());
 }
 
 inline bool sameTarget(const QJsonObject& a, const QJsonObject& b) {
@@ -305,20 +333,32 @@ inline void returned(QJsonObject& state) {
     detail::invalidate(state);
 }
 
-// IntegrationAcceptance records only fresh, host-observed runs. A later failed
-// or invalidated run leaves the target in place without a usable call id.
+// The assignment's targets survive failed runs and revision changes. Each
+// needs its own current host-observed test, on one and the same candidate.
 inline bool independentTests(const QJsonObject& state, int executionRevision, const QString& candidate) {
-    if (!state["verificationOnly"].toBool() || candidate.isEmpty()) return false;
+    if (!state["verificationOnly"].toBool() || executionRevision < 1 || !detail::validCandidate(candidate)) return false;
+    const auto required = state["verificationTargets"].toArray();
+    if (required.isEmpty()) return false;
     const auto calls = state["observedCalls"].toArray();
-    bool tested = false;
+    const auto receipts = state["verificationReceipts"].toObject();
+    QSet<QString> used;
+    QJsonArray passed;
     for (const auto& value : state["integrationChecks"].toArray()) {
         const auto check = value.toObject();
+        const auto call = check["callId"].toString();
+        const auto key = detail::executionKey(check,call);
+        if (key.isEmpty() || used.contains(key)) return false;
+        used.insert(key);
         if (check["mode"] != "test") continue;
-        if (check["revision"].toInt() != executionRevision || check["callId"].toString().isEmpty()
-            || !calls.contains(check["callId"]) || check["candidate_version"] != candidate) return false;
-        tested = true;
+        const auto target = detail::target(check);
+        const auto observations = receipts[key].toArray();
+        if ((check["system"] != "go" && check["system"] != "cmake") || check["cwd"].toString().trimmed().isEmpty()
+            || check["revision"].toInt() != executionRevision || call.trimmed().isEmpty() || !calls.contains(call)
+            || observations.size() != 1 || observations.first() != detail::testObservation(check,executionRevision,call,0)
+            || check["candidate_version"] != candidate || !required.contains(target) || passed.contains(target)) return false;
+        passed.append(target);
     }
-    return tested;
+    return passed.size() == required.size();
 }
 
 inline QString canDeliver(const QJsonObject& state, const QStringList& paths) {

@@ -89,20 +89,27 @@ bool CollaborationModule::ObserveWorkflow(const QString& project, const QString&
         (state.value("mode") == "standard" && (direct || tool != "ticket_build"))) return true;
     // A cancelled call, a restored response and a joined RPC must not count as a second attempt.
     auto calls = state.value("observedCalls").toArray();
-    if (calls.contains(callId)) return true;
+    const bool ticketBuild = !direct && tool == "ticket_build";
+    if (calls.contains(callId) && !(ticketBuild && state.value("verificationOnly").toBool())) return true;
     WorkflowRules::observe(state,tool,callId,ok,receipt);
-    if (!direct && tool == "ticket_build")
-        IntegrationAcceptance::observe(state,revision,callId,ok,receipt);
-    if (state == prior && tool != "ticket_build") return true;
-    calls.append(callId);
-    state["observedCalls"] = calls;
+    bool consistent = true;
+    if (ticketBuild) {
+        consistent = IntegrationAcceptance::observe(state,revision,callId,ok,receipt);
+    } else {
+        if (state == prior && tool != "ticket_build") return true;
+        calls.append(callId);
+        state["observedCalls"] = calls;
+    }
     if (direct) {
         local["workflow"] = state;
         return SaveSessionWork(local,error);
     }
-    auto request = *found;
-    request.workflow = state;
-    if (!Save(request,error)) return false;
-    Notify(project,number);
-    return true;
+    // Commit the failed obligation before reporting an identity conflict.
+    if (state != prior) {
+        auto request = *found;
+        request.workflow = state;
+        if (!Save(request,error)) return false;
+        Notify(project,number);
+    }
+    return consistent || reject(error,QStringLiteral("独立验证回执的执行身份冲突，请使用新调用重新验证。"));
 }

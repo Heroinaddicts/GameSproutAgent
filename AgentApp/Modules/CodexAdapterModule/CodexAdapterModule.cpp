@@ -669,9 +669,15 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
                 (!call.arguments.contains("fresh") || call.arguments.value("fresh").isBool()))
                 call.arguments["fresh"] = true;
             done = [this,project=owner.projectId,key,number=work.number,revision=work.revision,
-                    tool=call.name,id=call.callId,reply=std::move(done)](bool ok,const QString& output) {
-                const auto proof = tool == "run_isolated_command" ? QJsonObject{} :
+                    thread=call.threadId,turn=call.turnId,tool=call.name,id=call.callId,
+                    reply=std::move(done)](bool ok,const QString& output) {
+                auto proof = tool == "run_isolated_command" ? QJsonObject{} :
                     QJsonDocument::fromJson(output.toUtf8()).object();
+                if (tool == "ticket_build") {
+                    // A native call ID can recur in another turn. Only the journal needs this execution identity.
+                    const auto identity = QJsonDocument(QJsonArray{key,thread,turn,id}).toJson(QJsonDocument::Compact);
+                    proof["_host_execution"] = QString::fromLatin1(QCryptographicHash::hash(identity,QCryptographicHash::Sha256).toHex());
+                }
                 auto* journal = dynamic_cast<IWorkflowJournal*>(collaboration_);
                 QString error;
                 if (!journal || !journal->ObserveWorkflow(project,key,number,revision,tool,id,ok,proof,error)) {

@@ -71,14 +71,15 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
 
     // Offline supervisor boundary. Hash the fixture files independently of the
     // application's scan, then persist the host proof and journal its receipt.
-    QString build(const CollaborationRequest& ticket, const QString& mode, bool ok = true) {
+    QString build(const CollaborationRequest& ticket, const QString& mode, bool ok = true,
+                  const QString& cwd = ".", const QString& id = {}, const QString& turn = {}) {
         ProjectToolCall call;
         call.name = "ticket_build";
         call.sessionId = ticket.responderId;
         call.ticketNumber = ticket.number;
         call.ticketRevision = ticket.revision;
         call.ticketDirectory = workspace_->TicketDirectory("p",ticket.number);
-        call.callId = operation(ticket,ok ? "pass" : "fail");
+        call.callId = id.isEmpty() ? operation(ticket,ok ? "pass" : "fail") : id;
         QStringList dirs;
         check(workspace_->PrepareWorkspace("p",call.sessionId,ticket.number,call.cwd,dirs,error_),error_);
         const QString scope = call.sessionId == "impl" ? "Implementation" : "Checks";
@@ -98,10 +99,14 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             manifest.append(QJsonArray{path,digest});
         }
         const auto version = sha(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
-        const QJsonObject receipt{{"kind","build"},{"system","go"},{"mode",mode},{"cwd","."},{"ok",ok},
+        QJsonObject receipt{{"kind","build"},{"system","go"},{"mode",mode},{"cwd",cwd},{"ok",ok},
             {"exit_code",ok ? 0 : 1},{"candidate_version",version},{"original_call_id",call.callId},
             {"reused",false},{"evidence_kind","executed"}};
         if (ok) check(TicketBuildEvidence::record(call,receipt,files,error_),error_);
+        if (!turn.isEmpty()) {
+            const QJsonArray identity{call.sessionId,"verification-thread",turn,call.callId};
+            receipt["_host_execution"] = sha(QJsonDocument(identity).toJson(QJsonDocument::Compact));
+        }
         check(journal_->ObserveWorkflow("p",call.sessionId,ticket.number,ticket.revision,call.name,
                                          call.callId,ok,receipt,error_),error_);
         return call.callId;
@@ -145,11 +150,38 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
     }
 
     void verifyAndSign(const CollaborationRequest& tests) {
-        const auto call = build(tests,"test");
+        const bool revalidate = tests.workflow["verificationOnly"].toBool() && tests.deliveryVersion == 1;
+        if (revalidate) build(tests,"test",true,"Checks","repeat","checks-turn");
+        const auto call = revalidate ? build(tests,"test",true,".","repeat","root-turn") : build(tests,"test");
         if (tests.workflow["mode"] == "spec")
             advance(tests,"verify",{{"id","positive"},{"callId",call},{"evidence","TestVersion passed"}});
         const auto delivery = deliver(tests,tests.workflow["mode"] == "standard" ? QStringList{} : QStringList{test_});
         check(sign(delivery),error_);
+    }
+
+    void earlyVerification(const CollaborationRequest& tests) {
+        check(tests.workflow["verificationOnly"].toBool(),"Expected an independent verifier");
+        const auto reject = [&](const QString& reason) {
+            CollaborationRequest result;
+            QString error;
+            check(!workspace_->DeliverWorkspace("p","tests",tests.number,tests.revision,"Checked version contract",
+                  {},operation(tests,"deliver"),result,error) && !error.isEmpty(),reason);
+            const auto saved = current(tests.origin.turnId,"tests");
+            check(saved.status == "accepted" && saved.revision == tests.revision &&
+                  saved.history.size() == tests.history.size() && saved.deliveryVersion == 0,
+                  "Rejected early verification consumed a delivery");
+        };
+        // No implementation has delivered yet. A failure establishes a target even at this point.
+        build(tests,"test",false,".","x","turn-1");
+        build(tests,"test",true,"Checks","checks-pass");
+        reject("Passing Checks hid the first failed root test before implementation delivery");
+        build(tests,"test",true,".","y","turn-1");
+        const auto passed = current(tests.origin.turnId,"tests").workflow;
+        build(tests,"test",false,".","x","turn-1");
+        check(current(tests.origin.turnId,"tests").workflow == passed,
+              "Exact replay of a historical failure invalidated a newer passing test");
+        build(tests,"test",false,".","x","turn-2");
+        reject("New failure with the same native call ID was mistaken for a replay");
     }
 
     void requirement(const QString& turn, bool complete) const {
@@ -192,13 +224,39 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             check(found,"Integration proof bound to an obsolete group member");
         }
         bool tested = false;
+        QJsonObject executions;
         for (const auto& entry : checks) {
             const auto receipt = entry.toObject();
             check(receipt["candidate_version"] == version,"Mixed integration candidates");
             if (receipt["ticket"].toInteger() == tests.number && receipt["mode"] == "test" &&
-                receipt["revision"] == tests.revision-2) tested = true;
+                receipt["revision"] == tests.revision-2) {
+                tested = true;
+                if (receipt["callId"] == "repeat")
+                    executions.insert(receipt["cwd"].toString(),receipt["_host_execution"]);
+            }
         }
         check(tested,"Integration proof lost the current verification receipt");
+        if (tests.origin.turnId == "standard")
+            check(!executions["."].toString().isEmpty() && !executions["Checks"].toString().isEmpty() &&
+                  executions["."].toString() != executions["Checks"].toString(),
+                  "Distinct turns sharing a native call ID lost a verification target");
+    }
+
+    void missingVerifier() {
+        const auto impl = current("standard","impl");
+        const auto required = impl.workflow["verificationTickets"].toArray();
+        check(required.size() == 1 && impl.status == "delivered","Missing registered verification dependency");
+        for (const auto& ticket : collab_->Requests("p",lead_))
+            check(!required.contains(ticket.number),"Expected the registered verification record to be absent");
+        CollaborationRequest result;
+        QString reason;
+        check(!collab_->Apply("p",lead_,impl.number,impl.revision,"sign","Checked version contract",{},
+                              operation(impl,"sign"),result,reason) && !reason.isEmpty(),
+              "Synchronous sign-off ignored missing verification");
+        check(!sign(impl) && !error_.isEmpty(),"Asynchronous sign-off ignored missing verification");
+        const auto saved = current("standard","impl");
+        check(saved.status == "delivered" && saved.revision == impl.revision &&
+              saved.history.size() == impl.history.size(),"Missing verifier consumed a signature");
     }
 
     void rejectStale(const CollaborationRequest& impl) {
@@ -235,6 +293,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             check(journal_->ObserveWorkflow("p","tests",tests.number,tests.revision,"ticket_apply_patch",
                                             "edit-"+turn,true,{},error_),error_);
         if (turn == "spec") advance(tests,"task",{{"id","positive"},{"result","Added TestVersion"}});
+        if (turn == "standard") earlyVerification(tests);
         verifyAndSign(tests);
 
         if (turn == "standard") {
@@ -349,8 +408,9 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             check(sign(deliver(a,{})) && sign(deliver(b,{})),error_);
         }
         requirement("reports",true);
-        if (pass == "recover" || pass == "recovered") {
-            recoveredVerification();
+        if (pass == "recover" || pass == "recovered" || pass == "missing-verifier") {
+            if (pass == "missing-verifier") missingVerifier();
+            else recoveredVerification();
             std::puts("Verified integration acceptance");
             QCoreApplication::quit();
             return;

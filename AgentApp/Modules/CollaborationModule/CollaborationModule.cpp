@@ -504,6 +504,7 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
             request.workflow["verificationHistory"] = history;
             // Keep the test targets but retire the proof of the earlier execution.
             IntegrationAcceptance::observe(request.workflow,request.revision,{},false,{});
+            request.workflow.remove("verificationReceipts");
             if (!revalidation.isEmpty()) request.workflow["revalidation"] = revalidation;
             else request.workflow.remove("revalidation");
         }

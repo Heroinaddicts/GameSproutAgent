@@ -26,6 +26,9 @@ bool tested(const CollaborationRequest& verifier, const QString& version) {
 void CollaborationModule::PrepareCandidate(CollaborationRequest& delivery) const {
     int sequence = 0;
     QJsonArray checks;
+    // A redelivery cannot silently drop a verifier lost during recovery.
+    for (const auto& prior : delivery.workflow.value("verificationTickets").toArray())
+        if (!records_.contains(prior.toInteger())) checks.append(prior);
     for (const auto number : groups_.value(roots_.value(delivery.number))) {
         const auto& peer = records_.constFind(number).value();
         sequence = std::max(sequence,peer.workflow.value("candidateSequence").toInt());
@@ -69,10 +72,43 @@ void CollaborationModule::LaunchFinished(AgentApp::AgentModuleApi*) {
 
 bool CollaborationModule::VerificationReady(const CollaborationRequest& ticket, QString& error) const {
     const bool independent = ticket.workflow.value("verificationOnly").toBool();
+    const auto root = roots_.value(ticket.number);
+    const auto members = groups_.value(root);
+    // On sign-off, follow the durable references before enumerating surviving
+    // peers. Missing and quarantined records are absent from the group index.
+    if (ticket.status == "delivered") {
+        for (const auto owner : members) {
+            const auto& delivery = records_.constFind(owner).value();
+            if ((delivery.status != "delivered" && delivery.status != "signed") ||
+                !IntegrationAcceptance::developer(delivery)) continue;
+            const auto required = delivery.workflow.value("verificationTickets");
+            if (!required.isUndefined() && !required.isArray()) {
+                error = QStringLiteral("工单 #%1 的独立验证清单损坏，无法签收。").arg(owner);
+                return false;
+            }
+            for (const auto& id : required.toArray()) {
+                const auto number = id.toInteger();
+                const auto peer = records_.constFind(number);
+                if (peer != records_.cend() && peer->projectId == ticket.projectId && roots_.value(number) == root &&
+                    peer->workflow.value("verificationOnly").toBool() && peer->status != "withdrawn") continue;
+                error = QStringLiteral("工单 #%1 登记的独立验证单 #%2 缺失、已撤回或归属不符，无法签收。")
+                            .arg(owner).arg(number);
+                return false;
+            }
+        }
+    }
     if (!independent && !IntegrationAcceptance::developer(ticket)) return true;
-    const auto members = groups_.value(roots_.value(ticket.number));
     const auto* latest = LatestDelivery(members);
-    if (!latest) return true; // An early verification will be checked again on implementation delivery.
+    if (!latest) {
+        // An early report can precede the implementation. Once a real test
+        // ran, every known target must pass together, even on a standalone order.
+        if (!independent || !ticket.workflow.contains("verificationTargets")) return true;
+        const auto checks = ticket.workflow.value("integrationChecks").toArray();
+        if (!checks.isEmpty() && tested(ticket,checks.last().toObject()["candidate_version"].toString())) return true;
+        error = QStringLiteral("工单 #%1 的独立测试尚未全部通过。请在同一候选版本上逐项执行 ticket_build(mode=test, fresh=true)。")
+                    .arg(ticket.number);
+        return false;
+    }
     const auto version = candidate(*latest);
     for (const auto number : members) {
         const auto& peer = records_.constFind(number).value();

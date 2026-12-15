@@ -184,7 +184,7 @@ void testIntegration() {
             {"reused",reused},{"evidence_kind",reused ? "prior_success" : "executed"}};
         if (ok) check(TicketBuildEvidence::record(call,receipt,{{"main.go",sha(source)}},error),"integration manifest");
         WorkflowRules::observe(ticket.workflow,"ticket_build",id,ok,receipt);
-        IntegrationAcceptance::observe(ticket.workflow,call.ticketRevision,id,ok,receipt);
+        return IntegrationAcceptance::observe(ticket.workflow,call.ticketRevision,id,ok,receipt);
     };
 
     run(1,"compile1","default");
@@ -214,6 +214,62 @@ void testIntegration() {
     check(QFile::remove(root+"/Other/new.go") && verify(),"exact source inputs restored");
     records[2].revision += 3;
     check(!verify(),"reopened delivery cannot borrow an earlier execution revision");
+
+    // Start with no successful verifier receipt. The developer can cover "." for
+    // its own build, but must never discharge the verifier's first failed test.
+    auto& peer = records[2];
+    peer.workflow = WorkflowRules::initial("standard");
+    peer.workflow["verificationOnly"] = true;
+    const auto bothGates = [&](bool expected, const char* why) {
+        const bool independent = WorkflowRules::independentTests(peer.workflow,peer.revision-2,sha(source));
+        const bool integrated = verify();
+        check(independent == expected && integrated == expected,why);
+    };
+    run(1,"dev-current","test");
+    run(2,"first-failure","test",".",false);
+    run(2,"other-success","test","Other");
+    bothGates(false,"B passed while the first real independent test A still failed");
+    run(2,"root-success","test");
+    bothGates(true,"A and B passed on the same candidate");
+    check(!run(2,"root-success","test",".",false),"conflicting result on the same call ID accepted");
+    bothGates(false,"conflicting failure left its previous success valid");
+    run(2,"root-retest","test");
+    bothGates(true,"fresh retest after conflicting results");
+
+    IntegrationAcceptance::observe(peer.workflow,peer.revision,{},false,{});
+    WorkflowRules::returned(peer.workflow);
+    peer.workflow.remove("observedCalls");
+    peer.workflow.remove("verificationReceipts");
+    peer.revision += 3;
+    run(2,"returned-other","test","Other");
+    bothGates(false,"return erased the outstanding A target");
+    source = "third";
+    writeFile(root+"/main.go",source);
+    run(1,"dev-third","test");
+    run(2,"third-root","test");
+    bothGates(false,"merged successful tests from two candidates");
+    run(2,"third-other","test","Other");
+    bothGates(true,"same-candidate recovery after return");
+
+    // A debug reproduction is a baseline for a fix, not an independent verification assignment.
+    auto& debug = records[1].workflow;
+    debug = WorkflowRules::initial("debug");
+    run(1,"debug-red","test",".",false);
+    check(debug["stage"] == "compare" && debug["verificationTargets"].toArray().isEmpty(),
+          "debug reproduction became a verifier obligation");
+    check(WorkflowRules::advance(debug,"compare",{{"reference","expected"},{"difference","actual"}}).isEmpty() &&
+          WorkflowRules::advance(debug,"hypothesize",{{"cause","bound"},{"experiment","adjust"}}).isEmpty(),
+          "debug baseline was lost");
+    WorkflowRules::observe(debug,"ticket_apply_patch","edit",true,{});
+    run(1,"debug-same","test");
+    check(!WorkflowRules::canDeliver(debug,{"main.go"}).isEmpty(),"same baseline passed as a fix");
+    source = "fixed";
+    writeFile(root+"/main.go",source);
+    run(1,"debug-fixed","test");
+    check(WorkflowRules::canDeliver(debug,{"main.go"}).isEmpty(),"valid debug retest was blocked");
+    run(2,"fixed-root","test");
+    run(2,"fixed-other","test","Other");
+    bothGates(true,"debug baseline blocked independently verified fix");
 }
 }
 
