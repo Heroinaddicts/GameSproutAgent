@@ -549,7 +549,8 @@ def check_local_dispatch_history(module):
                 upstream.output = [{**call("compaction-decision", '{"next":"report","reason":"Summary"}', "ticket_checkpoint"),
                                     "namespace": CHECKPOINT_TOOL["name"]}]
                 status, body = request(endpoint, compact, "native")
-                assert status == 502 and "output" not in body, (control, status, body)
+                assert status == 400 and "output" not in body, (control, status, body)
+                assert body["error"]["code"] == "tool_unavailable" and body["error"]["message"], body
         finally:
             guard.shutdown()
             upstream.shutdown()

@@ -1,0 +1,68 @@
+#include "ISessionModule.h"
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <cstdio>
+
+namespace {
+// Use the deployed project, session, adapter and relay modules without a window.
+// Keep the same thread when changing providers and after restarting the process.
+class NativeMemoryIsolationView final : public AgentApp::IAgentView {
+    ISessionModule* sessions_ = nullptr;
+    QElapsedTimer timer_;
+    struct Turn { QString project, profile, prompt; };
+    QList<Turn> turns_;
+    QString actor_;
+    bool finished_ = false;
+
+    bool Initialize(AgentApp::AgentViewApi* api) override {
+        return AgentGetModule(api, sessions_, SessionModule);
+    }
+    bool Launch(AgentApp::AgentViewApi*) override { return true; }
+    void LaunchFinished(AgentApp::AgentViewApi*) override {
+        if (qEnvironmentVariableIsSet("AGENT_MEMORY_RESTART")) {
+            turns_ = {{"b", "provider-b", "check-b-resume"}, {"a", "provider-b", "check-a-resume"}};
+        } else {
+            turns_ = {{"a", "provider-a", "check-a-first"}, {"b", "provider-b", "check-b-first"},
+                      {"a", "provider-b", "check-a-switch"}};
+        }
+        timer_.start();
+    }
+    void stop(const QString& message, int code) {
+        std::fprintf(stderr, "%s\n", message.toUtf8().constData());
+        finished_ = true;
+        QCoreApplication::exit(code);
+    }
+    void Update(AgentApp::AgentViewApi*) override {
+        if (finished_) return;
+        const auto& turn = turns_.first();
+        if (timer_.elapsed() > 20000) return stop("Timed out on " + turn.prompt, 2);
+        if (actor_.isEmpty()) {
+            const auto actors = sessions_->Sessions(turn.project);
+            if (actors.size() != 1) return stop("Expected one main session per project", 2);
+            const auto id = actors.first().id;
+            const auto chat = sessions_->Conversation(id);
+            if (!chat.error.isEmpty()) return stop(chat.error, 2);
+            if (chat.busy) return;
+            QString error;
+            if (!sessions_->SetModelProfile(id, turn.profile, error) ||
+                !sessions_->Send(id, turn.prompt, error)) return stop(error, 2);
+            actor_ = id;
+            return;
+        }
+        const auto chat = sessions_->Conversation(actor_);
+        if (!chat.error.isEmpty()) return stop(chat.error, 2);
+        if (chat.busy || chat.lastTurnId.isEmpty()) return;
+        for (const auto& item : chat.messages) {
+            if (item.turnId == chat.lastTurnId && item.role == "assistant" && item.text == "ack-" + turn.prompt) {
+                actor_.clear();
+                turns_.removeFirst();
+                timer_.restart();
+                if (turns_.isEmpty()) stop("Memory isolation turns finished", 0);
+                return;
+            }
+        }
+    }
+    void Release(AgentApp::AgentViewApi*) override {}
+};
+}
+AgentViewInstance(NativeMemoryIsolationView)

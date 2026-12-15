@@ -1,1 +1,15 @@
-<RCC><qresource prefix="/gamesprout/budget"><file>budget_guard.py</file><file>strata_count.py</file><file>ticket_context.py</file><file>context_projection.py</file><file>task_usage.py</file></qresource></RCC>
+<RCC>
+    <qresource prefix="/gamesprout/budget">
+        <file>budget_guard.py</file>
+        <file>strata_count.py</file>
+        <file>ticket_context.py</file>
+        <file>context_projection.py</file>
+        <file>task_usage.py</file>
+        <file>recovery_memory.py</file>
+        <file>recovery_policy.py</file>
+        <file>tool_rejection.py</file>
+        <file>tool_evidence.py</file>
+        <file>verified_lessons.py</file>
+        <file>lesson_engine.py</file>
+    </qresource>
+</RCC>

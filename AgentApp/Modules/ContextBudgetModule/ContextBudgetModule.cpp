@@ -32,8 +32,18 @@ QJsonValue bindingTask(const QJsonObject& row) {
     return QJsonValue(QJsonValue::Undefined);
 }
 
+void clearTaskUsage(QJsonObject& row) {
+    row.remove("taskUsage");
+    auto usage = row.value("usage").toObject();
+    if (usage.contains("recovery") || usage.contains("recoveryFormatPassed")) {
+        usage.remove("recovery");
+        usage.remove("recoveryFormatPassed");
+        row.insert("usage", usage);
+    }
+}
+
 void copyRoute(QJsonObject& row, const QJsonObject& parent) {
-    if (row.value("modelRoute") != parent.value("modelRoute")) row.remove("taskUsage");
+    if (row.value("modelRoute") != parent.value("modelRoute")) clearTaskUsage(row);
     for (const auto* key : {"modelProfileId","modelRoute","modelRouteError"}) {
         if (parent.contains(key)) row.insert(key,parent.value(key));
         else row.remove(key);
@@ -81,9 +91,11 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     const auto previous = agents_;
     InvalidatePersistedRoutes();
     if ((dirty || agents_ != previous) && !Save(error)) return false;
-    for (const QString& name : {QStringLiteral("budget_guard.py"),QStringLiteral("strata_count.py"),QStringLiteral("ticket_context.py"),
-                                QStringLiteral("context_projection.py"),QStringLiteral("task_usage.py")}) {
-        QFile resource(":/gamesprout/budget/" + name);
+    const QDir scripts(QStringLiteral(":/gamesprout/budget"));
+    const auto bundles = scripts.entryList({QStringLiteral("*.py")}, QDir::Files);
+    if (!bundles.contains(QStringLiteral("budget_guard.py"))) return false;
+    for (const QString& name : bundles) {
+        QFile resource(scripts.filePath(name));
         if (!resource.open(QIODevice::ReadOnly)) return false;
         const auto bytes = resource.readAll();
         QSaveFile file(QDir(directory_).filePath(name));
@@ -408,7 +420,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
     }
     const bool taskChanged = threadChanged || previousTask != bindingTask(row);
     const bool usageChanged = taskChanged || oldToken != row.value("modelRoute");
-    if (usageChanged) row.remove("taskUsage");
+    if (usageChanged) clearTaskUsage(row);
     const auto reviewer = GuardianContextId(id);
     if (reviewerModel.isEmpty() || !routeError.isEmpty()) {
         row.remove("reviewerModel");
@@ -416,7 +428,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         if (agents_.contains(reviewer)) {
             auto reviewerRow = agents_.value(reviewer).toObject();
             if (taskChanged) {
-                reviewerRow.remove("taskUsage");
+                clearTaskUsage(reviewerRow);
                 reviewerRow.remove("pinnedContext");
             }
             copyRoute(reviewerRow,row);
@@ -429,7 +441,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
             row.insert("reviewBinding", QUuid::createUuid().toString(QUuid::WithoutBraces));
         row.insert("reviewerModel", reviewerModel);
         auto reviewerRow = agents_.value(reviewer).toObject();
-        if (taskChanged || bindingTask(reviewerRow) != bindingTask(row)) reviewerRow.remove("taskUsage");
+        if (taskChanged || bindingTask(reviewerRow) != bindingTask(row)) clearTaskUsage(reviewerRow);
         reviewerRow["role"] = roleName(AgentContextRole::Guardian);
         reviewerRow["parentAgent"] = id;
         reviewerRow["project"] = row["project"];
@@ -477,6 +489,11 @@ ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentCont
     s.requests = usage.value("requests").toInt();
     s.lastRejected = usage.value("rejected").toBool();
     s.lastDecision = usage.value("decision").toString();
+    if (!s.lastRejected && !usage.value("id").toString().isEmpty() && !row.contains("modelRouteError")
+        && usage.value("modelRoute") == row.value("modelRoute")) {
+        s.recovery = usage.value("recovery").toString();
+        s.recoveryFormatPassed = !s.recovery.isEmpty() && usage.value("recoveryFormatPassed").toBool();
+    }
     const auto mode = usage.value("countMode").toString();
     const int input = usage.value("input").toInt(-1);
     if (mode == "actual" && input >= 0 && usage.value("output").toInt(-1) >= 0) {
@@ -649,6 +666,14 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
         usage["rejected"] = kind == "error" || event.value("rejected").toBool();
         usage["checkedDecision"] = event.value("decision").toString();
         usage.remove("checkedDecisionSuperseded");
+        // Only the new request can supply a reminder. Usage and recount events retain it.
+        if (!usage.value("rejected").toBool() && !requestId.isEmpty() && event.value("recovery").isString()) {
+            usage.insert("recovery", event.value("recovery"));
+            usage.insert("recoveryFormatPassed", event.value("recoveryFormatPassed").toBool());
+        } else {
+            usage.remove("recovery");
+            usage.remove("recoveryFormatPassed");
+        }
         usage.insert("id", requestId);
         usage.insert("outputReserve",event.value("reserve").toInt());
         usage.insert("effectiveWindow",event.value("effective").toInt());

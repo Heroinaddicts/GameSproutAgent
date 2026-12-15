@@ -241,14 +241,39 @@ def exercise_session_work(script, root, backend):
                         dict(valid,arguments='{"path":"file","view":"compare_managed_members"}'),
                         dict(valid,arguments='{"path":"../escape","limit":100}')):
             backend.output = [invalid]
-            assert request(ep,rea_request,thread)[0] == 502
+            assert request(ep,rea_request,thread)[0] == 400
         backend.output = answer
         denied = [*writes,shell,"ticket_build","rea_inspect"]
         assert set(publish("explore","explore",denied=denied,request_body=rea_request)) == {"ticket_read_file"}
         for forbidden in ("ticket_build", "ticket_apply_patch", "exec_command", "collaboration_request", "delegate_tasks"):
             backend.output = [{"type":"function_call","namespace":group["name"],"name":forbidden,
                                "call_id":"forged","arguments":"{}"}]
-            assert request(ep,payload,thread)[0] == 502
+            assert request(ep,payload,thread)[0] == 400
+        # Direct development has no document publisher. A valid first read must
+        # not escape before a later write is rejected, even on the SSE path.
+        ns = group["name"]
+        read = dict(type="function_call",namespace=ns,name="ticket_read_file",call_id="earlier-read",
+                    arguments='{"path":"src/demo.txt"}')
+        for namespace, name in ((ns,"create_file"), ("",ns+"::create_file"),
+                                ("",ns+"__create_file"), (ns,"ticket_create_file"), (ns,"unlisted_tool")):
+            denied = dict(type="function_call",name=name,call_id="forged-write",arguments='{"content":"private-marker"}')
+            if namespace:
+                denied["namespace"] = namespace
+            backend.output = [read,denied]
+            frames = [{"type":"response.output_item.done","item":item} for item in backend.output]
+            frames.append({"type":"response.completed","response":{"status":"completed","output":backend.output}})
+            backend.stream_body = b"".join(b"data: "+encode(f)+b"\n\n" for f in frames) + b"data: [DONE]\n\n"
+            try:
+                for stream in (False,True):
+                    before = len(backend.forwarded)
+                    status, response = request(ep,dict(payload,stream=stream),thread)
+                    assert status == 400 and len(backend.forwarded) == before+1, response
+                    message = response["error"]["message"]
+                    assert response["error"]["code"] == "tool_unavailable", response
+                    assert message == "当前任务未开放此操作，未执行工具调用。", message
+                    assert not any(marker in str(response) for marker in ("earlier-read","forged-write","private-marker"))
+            finally:
+                del backend.stream_body
         backend.output = answer
         following = dict(payload,input=[*payload["input"],
             {"type":"function_call","call_id":"r","name":"ticket_read_file","arguments":"{}"},

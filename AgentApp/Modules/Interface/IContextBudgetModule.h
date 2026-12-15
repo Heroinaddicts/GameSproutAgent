@@ -38,6 +38,8 @@ struct ContextBudgetSnapshot {
     bool usesFallbackCapacity = false;
     QString lastDecision;
     AgentTaskUsage taskUsage;
+    QString recovery;
+    bool recoveryFormatPassed = false; // Prior response validation only, never proof of tool execution.
 };
 
 class IContextBudgetModule : public AgentApp::IAgentModule {

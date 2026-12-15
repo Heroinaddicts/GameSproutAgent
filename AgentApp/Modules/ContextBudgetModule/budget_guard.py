@@ -27,6 +27,10 @@ def sibling(name):
 
 
 task_usage = sibling("task_usage")
+recovery_memory = sibling("recovery_memory")
+recovery_policy = sibling("recovery_policy")
+tool_rejection = sibling("tool_rejection")
+lesson_engine = sibling("lesson_engine")
 projection = sibling("context_projection")
 project_request = projection.project_request
 
@@ -146,13 +150,45 @@ def client_tool(item):
 
 class ToolSelectionError(ValueError):
     """The model selected an operation or arguments outside this round's published tools."""
+    reason = None
 
 
-class CheckpointArgumentError(ToolSelectionError):
-    """An invalid decision from a registered checkpoint, terminal for this request."""
+class CorrectableSelection(ToolSelectionError):
+    """Selection/shape only. Grants, paths and ambiguous execution remain terminal."""
+
+
+class SectionFieldsError(CorrectableSelection):
+    reason = "section_fields"
+
+
+class SectionSizeError(CorrectableSelection):
+    reason = "section_size"
+
+
+class WriteModeError(CorrectableSelection):
+    reason = "write_mode"
+
+
+class BatchError(ToolSelectionError):
+    reason = "batch"
+
+
+class UnregisteredToolError(CorrectableSelection):
+    code = "tool_unavailable"
+    reason = "tool_unavailable"
+
+    def __init__(self):
+        super().__init__("当前任务未开放此操作，未执行工具调用。")
+
+
+class CheckpointArgumentError(CorrectableSelection):
+    """A rejected decision, never an executed checkpoint."""
+    reason = "checkpoint"
 
 
 class ReplayedReadError(ToolSelectionError):
+    reason = "repeat_read"
+
     def __init__(self, reads, source):
         super().__init__("请求行段已在当前文件版本回读。请查看本轮核验原文与缺口，读取新行或给出阶段报告。")
         self.reads = reads
@@ -264,7 +300,7 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
                     raise ToolSelectionError("工单首次读取的编号或交付版本与原生事件不符")
                 completed_call = True
             continue
-        raise ToolSelectionError(f"该会话本轮未开放工具 {(namespace + '.' if namespace else '')}{name or kind}")
+        raise UnregisteredToolError()
     return completed_call
 
 
@@ -290,6 +326,20 @@ def response_packets(response):
         packet, data = [], []
     if data:
         raise ValueError("模型返回了不完整的协调回合事件")
+
+
+def buffered_calls(body, streaming):
+    """Check both native item events and the final snapshot for unchanged operations."""
+    if not streaming:
+        yield from json.loads(body).get("output") or []
+        return
+    for _, record in response_packets(io.BytesIO(body)):
+        if not isinstance(record, dict):
+            continue
+        if record.get("type") == "response.output_item.done":
+            yield record.get("item")
+        elif record.get("type") == "response.completed":
+            yield from record.get("response", {}).get("output") or []
 
 
 def project_text_prefix(record):
@@ -446,7 +496,7 @@ MAX_INSPECTION_CALLS = 8
 
 
 def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_fields, allow_text_terminal=False,
-                      check_action=None, batch_queries=(), project_calls=False):
+                      check_action=None, batch_queries=(), project_calls=False, output_context=None, expected_part=None):
     """Validate the final snapshot and every earlier executable item before publishing any tool bytes."""
     identities, finished_calls, done_ids = {}, {}, set()
     argument_streams = {}
@@ -492,16 +542,21 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
         ids = [item["call_id"] for item in calls]
         if len(ids) != len(set(ids)) or set(ids) != identities.keys():
             raise ToolSelectionError("工单流中的工具调用与最终结果不一致")
+        if len(calls) > 1 and any(
+                item["name"].removeprefix(PROJECT_NAMESPACE + "__") == "create_file"
+                and ("part" in finished_calls[item["call_id"]] or "final" in finished_calls[item["call_id"]])
+                for item in calls):
+            raise BatchError("分段写入须单独提交，请等待当前段的回执。")
         if len(calls) > 1 and not project_calls:
             if not batch_queries:
-                raise ToolSelectionError("本轮工单只能提交一个工具调用，请等待回执再进行下一项操作")
+                raise BatchError("本轮工单只能提交一个工具调用，请等待回执再进行下一项操作")
             if len(calls) > MAX_INSPECTION_CALLS:
-                raise ToolSelectionError(f"每次最多提交 {MAX_INSPECTION_CALLS} 个独立的只读取证调用")
+                raise BatchError(f"每次最多提交 {MAX_INSPECTION_CALLS} 个独立的只读取证调用")
             queries = set()
             for item in calls:
                 name = item["name"].removeprefix("mcp__gamesprout_project__")
                 if name not in batch_queries:
-                    raise ToolSelectionError(f"批量取证仅允许独立的只读查询，已注册工具 {name} 须单独调用")
+                    raise BatchError(f"批量取证仅允许独立的只读查询，已注册工具 {name} 须单独调用")
                 args = finished_calls[item["call_id"]]
                 if name == PROJECT_INSPECTION:
                     args = {k:v for k,v in args.items() if k != "public_note"}
@@ -512,7 +567,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                         args = {**args, "start_line":page[0], "line_count":page[1]}
                 query = name, json.dumps(args, sort_keys=True)
                 if query in queries:
-                    raise ToolSelectionError("同一批取证包含重复查询")
+                    raise BatchError("同一批取证包含重复查询")
                 queries.add(query)
         for key,parts in argument_streams.values():
             if parts is not None:
@@ -595,15 +650,64 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             raise ValueError("工单推理未返回 Responses 对象")
         if result.get("status") != "completed":
             snapshot(result)
-            return
+            return body
         called = check_coordinator_output(result.get("output") or [],allowed,required_checkpoint=required_checkpoint)
         if required_checkpoint and not called:
             raise ToolSelectionError("模型缺少宿主要求的工单工具调用")
         snapshot(result)
-    if check_action and completed and completed.get("status") == "completed":
+    # Compare every original event before supplying any host-owned argument.
+    # A changed filename between the deltas and final snapshot is still an error.
+    bound = {}
+    if completed and completed.get("status") == "completed":
         for item in completed.get("output", []):
-            if client_tool(item):
+            if not client_tool(item):
+                continue
+            if output_context is not None:
+                if bind_document_path(item, output_context):
+                    if expected_part is not None and finished_calls[item["call_id"]].get("part") != expected_part:
+                        raise SectionFieldsError(f"分段序号与已确认进度不符，下一段应为 {expected_part}，本次未写入。")
+                    bound[item["call_id"]] = item["arguments"]
+                else:
+                    check_output_action(item, output_context)
+            if check_action:
                 check_action(item)
+    if not bound:
+        return body
+    return bound_argument_stream(body, bound, argument_streams) if streaming else encode(completed)
+
+
+def bound_argument_stream(body, bound, streams):
+    """Keep the native tool call, its streamed arguments and saved history identical."""
+    def replace(item, final):
+        if not client_tool(item) or item.get("call_id") not in bound:
+            return False
+        item["arguments"] = bound[item["call_id"]] if final or item.get("status") == "completed" else ""
+        return True
+
+    output = bytearray()
+    emitted = set()
+    for packet, record in response_packets(io.BytesIO(body)):
+        changed = False
+        if isinstance(record, dict):
+            kind = record["type"]
+            changed = replace(record.get("item"), kind == "response.output_item.done")
+            for item in record.get("response", {}).get("output") or []:
+                changed |= replace(item, kind == "response.completed")
+            if kind in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
+                key, _ = streams[record["item_id"]]
+                if key in bound:
+                    changed = True
+                    if kind.endswith(".delta"):
+                        record["delta"] = "" if key in emitted else bound[key]
+                        emitted.add(key)
+                    else:
+                        record["arguments"] = bound[key]
+        if changed:
+            output.extend(b"".join(line for line in packet if not line.startswith(b"data:") and line.strip()))
+            output.extend(b"data: " + encode(record) + b"\n\n")
+        else:
+            output.extend(b"".join(packet))
+    return bytes(output)
 
 
 def collaboration_event(item):
@@ -620,6 +724,91 @@ def request_turn(req):
 
 def is_execution_turn(turn):
     return turn.get("request_kind") in (None, "turn") and turn.get("thread_source") != "thread_title"
+
+
+class NativeStream:
+    """Codex requires an active matching output item before any streaming delta."""
+    def __init__(self):
+        self.item = None
+        self.invalid = False
+
+    def observe(self, record):
+        if not isinstance(record, dict):
+            return
+        kind = record.get("type")
+        if kind == "response.output_item.added":
+            self.item = record.get("item")
+        elif kind == "response.output_item.done":
+            self.item = None
+        elif kind in ("response.output_text.delta", "response.reasoning_summary_text.delta",
+                      "response.reasoning_summary_part.added", "response.reasoning_text.delta"):
+            expected = "message" if kind == "response.output_text.delta" else "reasoning"
+            if (not isinstance(self.item, dict) or self.item.get("type") != expected
+                    or record.get("item_id") and record["item_id"] != self.item.get("id")):
+                self.invalid = True
+
+
+class NativeCorrections:
+    """One non-executable rejection per native turn. Never trust a marker from history alone."""
+    TTL = 1800
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = {}
+
+    @staticmethod
+    def has_receipt(items):
+        if not isinstance(items, list) or not items:
+            return False
+        last = items[-1]
+        if not isinstance(last, dict):
+            return False
+        if last.get("name") == tool_rejection.NAME:
+            return True
+        return (last.get("type") == "function_call_output" and
+                (last.get("output") == "unsupported call: " + tool_rejection.NAME
+                 or len(items) > 1 and isinstance(items[-2], dict) and items[-2].get("name") == tool_rejection.NAME))
+
+    def _expire(self):
+        cutoff = time.monotonic() - self.TTL
+        while self.entries:
+            oldest = next(iter(self.entries))
+            if self.entries[oldest][0] > cutoff:
+                break
+            del self.entries[oldest]
+
+    def issue(self, key, binding, call_id):
+        with self.lock:
+            self._expire()
+            if key in self.entries or len(self.entries) >= 512:
+                return False
+            self.entries[key] = (time.monotonic(), (binding, call_id))
+            return True
+
+    def consume(self, key, binding, items):
+        with self.lock:
+            self._expire()
+            issued, pending = self.entries.get(key, (None, None))
+            if not pending and not self.has_receipt(items):
+                return False
+            if not pending or binding is None or pending[0] != binding or not tool_rejection.matching_output(items, pending[1]):
+                raise ValueError("无法核对本轮拒绝回执或任务授权已变化，未追加推理请求。")
+            self.entries[key] = (issued, None)
+            return True
+
+
+def provider_history(items):
+    """The native no-op pair has no provider call or reasoning to echo."""
+    if not isinstance(items, list):
+        return items
+    result = []
+    for item in items:
+        if (result and isinstance(result[-1], dict) and result[-1].get("name") == tool_rejection.NAME
+                and tool_rejection.matching_output([result[-1], item], result[-1].get("call_id"))):
+            result.pop()
+        else:
+            result.append(item)
+    return result
 
 
 def starts_user_turn(req):
@@ -1102,9 +1291,15 @@ def omit_ticket_tools(req, names=TICKET_TOOLS):
 PROJECT_WRITES = frozenset({"create_file", "edit_file"})
 PROJECT_READS = frozenset({"read_file", "list_directory", "search_text", PROJECT_INSPECTION})
 OUTPUT_TOOLS = frozenset({"create_file", "export_command"})
+OUTPUT_PATH_PATTERN = r"^@output/[^/\\]+$"
+BOUND_DOCUMENT_DESCRIPTION = ("Write one section to the host-bound document. Omit path and root. "
+                              "Supply part, final, content in that order.")
+COMPLETE_FILE_HINT = (" Supply complete content in one call using only the current schema. "
+                      "Ignore earlier staging instructions and receipts.")
 OUTPUT_PARTS_MAX = 64
 OUTPUT_PART_UNITS = 4096
 DOCUMENT_PART_UNITS = 32768
+DOCUMENT_CALL_BYTES = 256 * 1024
 PROJECT_NAMESPACE = "mcp__gamesprout_project"
 SHARED_READS = {
     "read_file": {"path","start_line","line_count","public_note"},
@@ -1227,7 +1422,46 @@ def output_parts_enabled(context):
 
 
 def output_parts_required(context):
-    return context.get("output_parts_required") is True and output_parts_enabled(context)
+    return (context.get("output_only") is True and context.get("output_parts_required") is True
+            and output_parts_enabled(context))
+
+
+def document_target(context):
+    if context.get("output_host_bound") is not True or not output_parts_required(context):
+        return None
+    filename = context.get("output_filename")
+    if not valid_project_path(filename) or "/" in filename:
+        raise ToolSelectionError("本轮文档缺少有效的文件名，未写入文件")
+    target = "@output/" + filename
+    draft = context.get("output_draft")
+    if draft is not None and (not isinstance(draft, dict) or draft.get("path") != target):
+        raise ToolSelectionError("当前文档与已保存的草稿不一致，未写入文件")
+    return target
+
+
+def bind_document_path(item, context):
+    """Only a new, validated model response can receive the host target. Never repair history."""
+    if item["name"].removeprefix(PROJECT_NAMESPACE + "__") != "create_file":
+        return False
+    target = document_target(context)
+    if not target:
+        return False
+    args = json.loads(item["arguments"])
+    if "path" in args:
+        # A model may copy a previous filename from the conversation. Ignore
+        # only filename suggestions, never a directory or project path.
+        path = args["path"]
+        if not isinstance(path, str):
+            raise ToolSelectionError("文档文件名无效，未写入文件")
+        leaf = path.removeprefix("@output/")
+        if (not valid_project_path(leaf) or "/" in leaf
+                or (path == leaf and Path(leaf).suffix.casefold() != Path(target).suffix.casefold())):
+            raise ToolSelectionError("文档只能交付到已选的输出目录，未写入文件")
+    args["path"] = target
+    # Check all other fields before serializing, including invalid UTF-16.
+    check_output_action(item, context, args)
+    item["arguments"] = encode(args).decode()
+    return True
 
 
 def bind_ordinary_guard(req, context):
@@ -1260,37 +1494,65 @@ def bind_ordinary_guard(req, context):
     restrict_project_tools(req, direct_tools=allowed)
     for _, tool in declared_functions(req["tools"]):
         name = tool["name"].removeprefix("mcp__gamesprout_project__")
-        if name == "create_file" and stage == "output":
-            # Cached project schemas may still offer a root or an ordinary path.
+        if name == "create_file":
+            bind_create_file(tool, context, stage)
+
+
+def bind_create_file(tool, context, stage):
+    """Build the current path contract first, then add the shared section fields."""
+    dedicated = stage == "output"
+    params = tool.get("parameters", {})
+    fields = params.get("properties", {})
+    cached_export = "root" not in fields and fields.get("path", {}).get("pattern") == OUTPUT_PATH_PATTERN
+    project_description = ("Create a missing UTF-8 text file without overwriting. "
+                           "The whole JSON request must fit in 65536 bytes.")
+    if dedicated or cached_export or not {"path","content"} <= fields.keys():
+        # Replace a prior turn's declaration as a unit. bind_session_tools
+        # constrains a restored project root to the current session.
+        fields = {"path":{"type":"string"}, "content":{"type":"string"},
+                  "public_note":{"type":"string","maxLength":240}}
+        if dedicated:
             tool["description"] = "Create a text deliverable at @output/filename. No subdirectories or root."
-            tool["parameters"] = {"type":"object","additionalProperties":False,"required":["path","content"],
-                "properties":{"path":{"type":"string","pattern":r"^@output/[^/\\]+$"},"content":{"type":"string"},
-                              "public_note":{"type":"string","maxLength":240}}}
-            if output_parts_enabled(context):
-                required = output_parts_required(context)
-                tool["description"] += (" Write one section per call. Always supply path, part, final, content in that order."
-                                        if required else " For long documents send successive sections to the same path, "
-                                        "one per call. Supply both part and final, or neither for a short file.")
-                section_limit = DOCUMENT_PART_UNITS if required else OUTPUT_PART_UNITS
-                fields = tool["parameters"]["properties"]
-                fields["part"] = {"type":"integer","minimum":1,"maximum":OUTPUT_PARTS_MAX,
-                                  "description":"Start with output_draft.next_part if restored, else 1. Then follow next_part receipts."}
-                fields["final"] = {"type":"boolean","description":"Only true on the last section to publish."}
-                fields["content"]["description"] = (
-                    f"With part, send only this section, aim for 1500–2800 characters. Hard limit {section_limit} UTF-16 units. No NUL.")
-                if required:
-                    # Declare the control fields before the potentially long text.
-                    order = ["path","part","final","content"]
-                    fields["content"].update(minLength=1,maxLength=section_limit)
-                    tool["parameters"]["required"] = order
-                    tool["parameters"]["properties"] = {k:fields[k] for k in (*order,"public_note")}
-        elif name == "create_file":
-            # A project turn may inherit a deferred declaration from an earlier protected export.
-            params = tool.get("parameters", {})
-            for field in ("part", "final"):
-                params.get("properties", {}).pop(field, None)
-                if field in params.get("required", []):
-                    params["required"].remove(field)
+            fields["path"]["pattern"] = OUTPUT_PATH_PATTERN
+        else:
+            tool["description"] = project_description
+            fields["root"] = {"type":"string"}
+        params = tool["parameters"] = {"type":"object","additionalProperties":False,
+                                        "required":["path","content"],"properties":fields}
+    else:
+        # Preserve the native project's other schema constraints.
+        if "part" in fields or "final" in fields:
+            tool["description"] = project_description
+            fields["content"]["description"] = "Complete file content."
+        for field in ("part", "final"):
+            fields.pop(field, None)
+            if field in params.get("required", []):
+                params["required"].remove(field)
+    if not output_parts_enabled(context):
+        return
+
+    required = output_parts_required(context)
+    section_limit = DOCUMENT_PART_UNITS if required else OUTPUT_PART_UNITS
+    if not dedicated:
+        tool["description"] = ("Create a missing UTF-8 text file without overwriting. Use complete content for "
+                               "project files (65536 bytes per JSON request). Only @output/filename accepts "
+                               f"sections, with no root or subdirectories ({DOCUMENT_CALL_BYTES} bytes per JSON request).")
+    tool["description"] += (" Write one section per call. Always supply path, part, final, content in that order."
+                            if required else " For long deliverables send successive sections to the same path, "
+                            "one per call. Supply both part and final, or neither for a single write.")
+    fields["part"] = {"type":"integer","minimum":1,"maximum":OUTPUT_PARTS_MAX,
+                      "description":"Start with output_draft.next_part if restored, else 1. Then follow next_part receipts."}
+    fields["final"] = {"type":"boolean","description":"Only true on the last section to publish."}
+    fields.setdefault("content", {"type":"string"})["description"] = (
+        f"With part, send only this section, aim for 1500–2800 characters. Hard limit {section_limit} UTF-16 units. No NUL.")
+    if required:
+        order = ["path","part","final","content"]
+        if document_target(context):
+            tool["description"] = BOUND_DOCUMENT_DESCRIPTION
+            order.remove("path")
+        fields["content"].update(minLength=1,maxLength=DOCUMENT_PART_UNITS)
+        params["required"] = order
+        params["properties"] = {k:fields[k] for k in (*order,"public_note")}
 
 
 def valid_project_path(path):
@@ -1317,45 +1579,55 @@ def check_export_command(args):
         raise ToolSelectionError("inputs 只能是最多 64 个不重复的项目相对文件路径或单独的 [\".\"]")
 
 
-def check_output_action(item, context):
+def check_output_action(item, context, args=None):
     name = item["name"].removeprefix("mcp__gamesprout_project__")
     if name not in OUTPUT_TOOLS:
         return
-    args = json.loads(item["arguments"])
+    if args is None:
+        args = json.loads(item["arguments"])
     path = args.get("path")
     if not isinstance(path, str):
         raise ToolSelectionError("输出工具缺少文件路径")
     if output_parts_required(context) and (name != "create_file" or not {"part","final"} <= args.keys()):
-        raise ToolSelectionError("本轮文档须使用 create_file 分段写入，按顺序提供 path、part、final 和 content")
+        raise SectionFieldsError("本轮文档须使用 create_file 分段写入，并提供 part、final 和 content")
+    segmented = name == "create_file" and ("part" in args or "final" in args)
     if name == "create_file":
         fields = {"path","content","public_note"}
-        if "part" in args or "final" in args:
+        if segmented:
             if not output_parts_enabled(context):
-                raise ToolSelectionError("本轮未开放分段文档输出")
+                if not can_publish(context):
+                    raise ToolSelectionError("当前会话没有输出目录写入权限，请检查项目输出目录和会话权限。未发布文件")
+                raise WriteModeError("本次写入方式与当前任务不匹配，未发布文件，未自动重试。")
             part, final, content = args.get("part"), args.get("final"), args.get("content")
             if (type(part) is not int or not 1 <= part <= OUTPUT_PARTS_MAX
                     or type(final) is not bool or part == OUTPUT_PARTS_MAX and not final):
-                raise ToolSelectionError(f"分段输出须同时提供整数 part（1–{OUTPUT_PARTS_MAX}）和布尔值 final，最后一段须发布")
+                raise SectionFieldsError(f"分段输出须同时提供整数 part（1–{OUTPUT_PARTS_MAX}）和布尔值 final，最后一段须发布")
             if (not isinstance(content,str) or not content
                     or re.search(r"[\x00-\x08\x0b\x0e-\x1f\ud800-\udfff]", content)):
                 raise ToolSelectionError("单段 content 须为非空有效文本，不能包含 NUL 等非法控制字符")
             section_limit = DOCUMENT_PART_UNITS if output_parts_required(context) else OUTPUT_PART_UNITS
             units = len(content.encode("utf-16-le")) // 2
             if units > section_limit:
-                raise ToolSelectionError(f"单段 content 有 {units} 个 UTF-16 单元，超过本轮上限 {section_limit}，请分段提交")
+                raise SectionSizeError(f"单段 content 有 {units} 个 UTF-16 单元，超过本轮上限 {section_limit}，请分段提交")
+            if document_target(context) and len(encode(args)) > DOCUMENT_CALL_BYTES:
+                raise SectionSizeError(f"分段工具请求超过 {DOCUMENT_CALL_BYTES} 字节。")
             fields.update(("part","final"))
         if not path.startswith("@output/"):
-            if not context.get("output_only"):
+            if not segmented and not context.get("output_only"):
                 return  # A regular project edit on a non-export turn.
-            raise ToolSelectionError("导出轮只能在 @output/ 下新建文档")
+            raise ToolSelectionError("导出只能在 @output/ 下新建文档")
+        draft = context.get("output_draft")
+        if draft is not None and (not segmented or not isinstance(draft,dict) or draft.get("path") != path):
+            raise ToolSelectionError("当前文件与已保存的草稿不一致，未写入文件")
         path = path[len("@output/"):]
         if (args.keys() - fields or not isinstance(args.get("content"), str)
                 or not isinstance(args.get("public_note",""), str)
                 or len(args.get("public_note","").encode("utf-16-le")) > 480):
-            raise ToolSelectionError("输出文档含未声明字段或无效的 content、public_note")
+            raise SectionFieldsError("输出文档含未声明字段或无效的 content、public_note")
     if not can_publish(context):
         raise ToolSelectionError("本轮没有发布文件的权限")
-    check_output_name(path, context.get("output_filename"), name == "export_command" or context.get("output_only"))
+    check_output_name(path, context.get("output_filename"),
+                      segmented or name == "export_command" or context.get("output_only"))
 
 
 def inspection_name(name, namespace=""):
@@ -1708,11 +1980,17 @@ def staged_next_part(req, context):
             continue
         if item.get("type") == "function_call_output":
             outputs[key] = item.get("output") if key not in outputs else None
-        if (item.get("type") != "function_call" or item.get("status","completed") != "completed"
-                or item.get("namespace") not in (None, "", "functions", PROJECT_NAMESPACE)
-                or item.get("name") not in ("create_file", PROJECT_NAMESPACE + "__create_file")):
+        if item.get("type") != "function_call":
             continue
-        output = outputs.get(key)
+        if item.get("name") not in ("create_file", PROJECT_NAMESPACE + "__create_file"):
+            outputs.pop(key, None)
+            continue
+        # An unpaired later receipt could belong to another write. Do not
+        # constrain the model's next section based on an older receipt.
+        if (outputs.keys() != {key} or item.get("status","completed") != "completed"
+                or item.get("namespace") not in (None, "", "functions", PROJECT_NAMESPACE)):
+            return None
+        output = outputs[key]
         # Codex may prepend an elapsed-time part to the structured JSON receipt.
         if isinstance(output, list) and output and isinstance(output[-1], dict):
             output = output[-1].get("text") if output[-1].get("type") in ("text","input_text","output_text") else None
@@ -1730,6 +2008,33 @@ def staged_next_part(req, context):
             return receipt["next_part"]
         return None
     return None
+
+
+def pin_document_cursor(req, context):
+    """Repeat only the verified section number near the generation point.
+
+    A restored checkpoint is current only until the first call in this turn.
+    Keep filenames, document text and other model-controlled strings out of the
+    instruction. Never repair an invalid model response or modify the rollout.
+    """
+    items = req.get("input")
+    if (not isinstance(items, list) or not items or not document_target(context)
+            or "create_file" not in available_project_tools(req)
+            or not is_execution_turn(request_turn(req))):
+        return
+    number = staged_next_part(req, context)
+    if number is None and items[-1].get("role") == "user" and starts_user_turn(req):
+        if not context.get("output_draft"):
+            return 1
+        number = context["output_draft"].get("next_part")
+    if type(number) is not int or not 2 <= number <= OUTPUT_PARTS_MAX:
+        return
+    ending = "true" if number == OUTPUT_PARTS_MAX else "true only if this section finishes the file, otherwise false"
+    note = (f'Next create_file section: "part":{number} (integer). '
+            f'Use a JSON boolean for "final": {ending}. '
+            'Use "content" for the new text only. Send exactly these three fields, one section now.')
+    req["input"] = [*items, {"type":"message", "role":"developer", "content":note}]
+    return number
 
 
 def output_guidance(req, context):
@@ -2818,9 +3123,66 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def reject_unavailable_tool(self, exc):
+        if getattr(self, "upstream_started", False):
+            self.stream_failure(exc.code, str(exc))
+        else:
+            self.fail(400, str(exc), code=exc.code)
+        return False
+
+    def bind_correction(self, req, items, agent, thread, turn, binding):
+        meta = req.get("client_metadata") or {}
+        turn_id = turn.get("turn_id")
+        key = (agent, thread, turn_id if isinstance(turn_id, str) else None)
+        if (binding is None or req.get("stream") is not True or not isinstance(turn_id, str) or not turn_id
+                or turn.get("request_kind") != "turn" or turn.get("thread_id") != thread
+                or meta.get("thread_id", thread) != thread or meta.get("turn_id", turn_id) != turn_id
+                or not isinstance(items, list) or self.opening_work_inbox):
+            if NativeCorrections.has_receipt(items):
+                raise ValueError("拒绝回执缺少原生回合绑定，未追加推理请求。")
+            if hasattr(self.server, "corrections"):
+                self.server.corrections.consume(key, None, items)
+            return
+        with write_lock:
+            if not hasattr(self.server, "corrections"):
+                self.server.corrections = NativeCorrections()
+        # A name alone does not bind the tool's argument contract. Include the
+        # effective menu after host filtering, even if the profile is unchanged.
+        digest = hashlib.sha256(json.dumps([binding, req.get("tools", [])], sort_keys=True,
+                                           separators=(",", ":")).encode()).digest()
+        self.correction_key = key, digest
+        self.native_retry = self.server.corrections.consume(key, digest, items)
+        if self.native_retry:
+            req["input"] = [*req["input"], {"type":"message", "role":"developer", "content":(
+                "The host rejected the last proposed tool before execution. The unsupported call is only a receipt. "
+                "Nothing ran. Check the current tools, arguments and task scope. Choose a valid next step, "
+                "or report the blocker. Do not retry the rejected operation or call the receipt.")}]
+
+    def return_rejection(self, exc, req, body):
+        if (not self.correction_key or not isinstance(exc, CorrectableSelection)
+                or self.native_retry or self.attempts > 1 or self.disconnected()
+                or getattr(self.endpoint, "limits", (0,0,-1))[2] == 0):
+            return False
+        result = tool_rejection.build(body, req, started=getattr(self,"upstream_started",False))
+        if not result:
+            return False
+        packet, call_id = result
+        if not self.server.corrections.issue(*self.correction_key, call_id):
+            return False
+        event(kind="tool_validation", agent=self.correction_key[0][0], requestId=self.receipt,
+              stage=self.governed_stage, decision="调用未执行，交由原生线程核对本轮工具和参数", released=False)
+        self.begin_response(200, "text/event-stream")
+        self.wfile.write(packet)
+        self.wfile.flush()
+        return True
+
     def do_POST(self):
         s = self.server
         self.endpoint = None
+        self.recovery = None
+        self.correction_key = None
+        self.native_retry = False
+        self.failed_invocation = None
         self.route_meta = {}
         ticket, project_ticket, keep_warm = None, None, False
         if self.path != s.route + "/responses":
@@ -2836,6 +3198,12 @@ class Handler(BaseHTTPRequestHandler):
             thread = self.headers.get("thread-id") or self.headers.get("session-id")
             owner = thread
             meta = req.get("client_metadata")
+            native_turn = request_turn(req)
+            self.native_stream = native_turn.get("request_kind") == "turn"
+            if (native_turn.get("request_kind") == "memory" or
+                    native_turn.get("thread_source") == "memory_consolidation"):
+                # Extraction can reuse a foreground thread ID. That does not bind its source or budget.
+                return self.fail(409, "后台记忆任务未绑定独立的项目、路由和费用额度，未发送请求。")
             guardian = (self.headers.get("x-openai-subagent") == "guardian"
                         or isinstance(meta, dict) and meta.get("x-openai-subagent") == "guardian")
             if guardian:
@@ -2919,6 +3287,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(409, "子任务所属父会话的项目或模型绑定已失效，请重新派发。")
             if getattr(endpoint, "model", ""):
                 req["model"] = endpoint.model
+            # Ticket folding replaces receipt fields. Keep the original envelopes for evidence checks.
+            raw_items = ([dict(i) if isinstance(i,dict) else i for i in req["input"]]
+                         if isinstance(req.get("input"), list) else [])
+            marker_declared = tool_rejection.NAME in json.dumps(req.get("tools", []))
             # A previous assignment's deferred declarations cannot open a transition out of a stalled read.
             registered = {(ns, tool["name"]) for ns, tool in declared_functions(req.get("tools"))} if context.get("isolated_executor") else set()
             direct_flow = (session_workflow(s.policy.parent.parent, context, project, agent_id, thread)
@@ -2932,7 +3304,7 @@ class Handler(BaseHTTPRequestHandler):
             self.work_args = None
             self.checkpoint_fields = {}
             scoped = direct_flow is not None or context.get("isolated_work_order")
-            turn = request_turn(req) if scoped else {}
+            turn = native_turn if scoped else {}
             execution_turn = is_execution_turn(turn)
             if scoped and not execution_turn:
                 # Session binding already drained cached tool declarations from the native history.
@@ -3122,12 +3494,17 @@ class Handler(BaseHTTPRequestHandler):
                     "through collaboration_request. State any limits of coverage and do not claim to have checked unseen code.")
             self.runtime_frame = pin_agent_context(req, context, isinstance(endpoint.admission, LocalAdmission))
             self.work_part = None
+            if "input" in req:
+                req["input"] = provider_history(req["input"])
             if deepseek and "input" in req:
                 req["input"] = deepseek_history(req["input"], project, agent_id, thread)
+            part = None
             if self.governed_stage in ("project", "output"):
                 metrics = project_request(req, context)
                 if metrics:
                     event(kind="context_projection", agent=agent_id, requestId=self.receipt, **metrics, **self.route_meta)
+                if self.governed_stage == "output":
+                    part = pin_document_cursor(req, context)
             if ((deepseek or getattr(getattr(endpoint,"counter",None),"provider",None) == "basalt")
                     and context.get("work_state",{}).get("ticket") and isinstance(req.get("input"),list)):
                 pack_file_receipts(req["input"])
@@ -3147,6 +3524,54 @@ class Handler(BaseHTTPRequestHandler):
             elif self.governed_stage == "execute":
                 req["instructions"] = (req.get("instructions") or "") + (
                     "\nUse only tools published for this round. Return at most one tool call and wait for its receipt.")
+            # Never learn from a title, compaction, reviewer, host shortcut or a
+            # cached tool declaration. The final binding is authoritative.
+            stage = self.governed_stage
+            if direct_flow:
+                stage = ("direct", direct_flow["mode"], direct_flow["stage"])
+            elif scoped and not stage:
+                stage = ("ticket", context.get("work_state",{}).get("ticket",{}).get("kind"))
+            if stage and project and not guardian and is_execution_turn(native_turn):
+                with write_lock:
+                    if not hasattr(s, "recovery_memory"):
+                        s.recovery_memory = recovery_memory.Memory(
+                            s.policy.parent / "recovery-memory.json", recovery_policy.PROTOCOL_HINTS)
+                    if not hasattr(s, "lesson_engine"):
+                        s.lesson_engine = lesson_engine.Engine(s.policy.parent)
+                url = endpoint.upstream
+                menu = set(available_project_functions(req))
+                functions = [(ns,t) for ns,t in declared_functions(req.get("tools")) if (ns,t["name"]) in menu]
+                def notify(**details):
+                    event(kind="recovery", agent=agent_id, requestId=self.receipt, **self.route_meta, **details)
+                origin = (url.scheme,url.hostname,url.port,url.path)
+                self.recovery = recovery_policy.Plan(s.recovery_memory, project, profile_id,
+                    origin, stage, context, req, functions, notify, part)
+                ticket_info = context.get("work_state",{}).get("ticket") or {}
+                self.bind_correction(req, raw_items, agent_id, thread, native_turn, None if marker_declared else
+                                     [self.recovery.scope, self.binding_task, token, ticket_info.get("number"),
+                                      ticket_info.get("revision"), row.get("pinnedContext")])
+                # Observe the host ledger against the original call pairs. Only the current
+                # authorized menu may contribute advice, before the request is counted.
+                evidence_context = {**context, "_lesson_read_tools":PROJECT_READS | TICKET_QUERIES}
+                if direct_flow is not None:
+                    evidence_context["session_work"] = row["pinnedContext"]["session_work"]
+                def remember_failure(digest):
+                    self.failed_invocation = digest
+                observations = s.lesson_engine.apply(req, raw_items, project, agent_id, thread,
+                    native_turn.get("turn_id"), profile_id, origin, stage, evidence_context, functions, notify,
+                    on_failure=remember_failure)
+                trace.update(self.recovery.apply(req))
+                trace.update(observations)
+                for flag, status in (("lessonRevoked","execution_withdrawn"), ("lessonDiagnosis","execution_diagnosis"),
+                                     ("lessonVerified","execution_learned"), ("lessonCandidate","execution_candidate"),
+                                     ("lessonApplied","execution_reuse")):
+                    if observations.get(flag):
+                        trace.update(recovery=status, recoveryFormatPassed=False)
+                        break
+                if self.native_retry:
+                    trace.update(recovery="native_correction", recoveryFormatPassed=False)
+            else:
+                self.bind_correction(req, raw_items, agent_id, thread, native_turn, None)
             capability = getattr(endpoint, "max_output_tokens", 0)
             budget = getattr(endpoint, "output_budget_tokens", 0)
             if target == 0 and not follows_model:
@@ -3313,15 +3738,21 @@ class Handler(BaseHTTPRequestHandler):
     def recovered_input(self, items, reads):
         state = self.runtime_context["work_state"]
         if self.work_part is not None:
-            tail = items[-1]
-            changed = {k:v for k,v in state.items() if k not in STABLE_WORK_FIELDS}
-            part = runtime_part({"work_state":{**changed, "reads":reads}})
-            return [*items[:-1], {**tail, "output":[*tail["output"][:-1], part]}]
+            # Locate the exact host-owned part. A prevention instruction may
+            # follow the receipt and must not be mistaken for the receipt.
+            for i in reversed(range(len(items))):
+                output = items[i].get("output")
+                if isinstance(output, list) and output and output[-1] is self.work_part:
+                    changed = {k:v for k,v in state.items() if k not in STABLE_WORK_FIELDS}
+                    part = runtime_part({"work_state":{**changed, "reads":reads}})
+                    return [*items[:i], {**items[i], "output":[*output[:-1], part]}, *items[i+1:]]
+            raise ValueError("找不到本轮工单状态，已停止纠错。")
         part = runtime_part({**self.runtime_context, "work_state":{**state, "reads":reads}})
         return [{**item, "content":[part]} if item is self.runtime_frame else item for item in items]
 
     def forward(self, agent_id, req, counted_input):
         stage = self.governed_stage
+        recovery = getattr(self, "recovery", None)
         self.attempts = 0
         if not stage:
             return self.forward_once(agent_id,req,counted_input)
@@ -3330,7 +3761,13 @@ class Handler(BaseHTTPRequestHandler):
             # may already be visible, but no tool bytes have been released.
             try:
                 return self.forward_once(agent_id,req,counted_input)
+            except UnregisteredToolError as exc:
+                if recovery:
+                    recovery.reject(exc.reason)
+                return self.reject_unavailable_tool(exc)
             except (OSError,ValueError,KeyError,TypeError,http.client.HTTPException) as exc:
+                if recovery and isinstance(exc, ToolSelectionError):
+                    recovery.reject(exc.reason)
                 if getattr(self,"upstream_started",False):
                     if isinstance(exc,ToolSelectionError):
                         self.stream_failure("invalid_tool_call","本轮工具调用未通过校验，未执行。")
@@ -3339,7 +3776,11 @@ class Handler(BaseHTTPRequestHandler):
                     return False
                 if not isinstance(exc,ToolSelectionError):
                     raise
-                self.fail(400, f"当前会话的工具调用未执行：{self.diagnostic(exc)}")
+                detail = self.diagnostic(exc)
+                if recovery and recovery.sections and exc.reason in ("section_fields","section_size"):
+                    detail = ("文档段落过长" if exc.reason == "section_size" else "文档段落未通过格式或顺序校验")
+                    detail += "，未发布文件。" + ordinary_limit_hint(req, {}, self.runtime_context)
+                self.fail(400, f"当前会话的工具调用未执行：{detail}")
                 return False
         self.visible_reads = self.runtime_context.get("work_state", {}).get("reads", [])
         for attempt in range(2):
@@ -3348,12 +3789,24 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return self.forward_once(agent_id,req,counted_input)
             except ToolSelectionError as exc:
+                repeated = recovery and recovery.reject(exc.reason)
                 event(kind="tool_validation",agent=agent_id,requestId=self.receipt,stage=stage,
                       attempt=attempt+1,decision=self.diagnostic(exc),released=False)
                 if self.disconnected():
                     return False
+                # A native hand-off owns the entire correction budget. In particular, a
+                # rejected mixed batch must never fall back to the inline retry below.
+                if self.correction_key or getattr(self, "native_stream", False) and req.get("stream") is True:
+                    self.fail(400, f"本轮工单调用未执行，已停止追加请求。{self.diagnostic(exc)}",
+                              code=getattr(exc,"code","budget_guard"))
+                    return False
                 if stage == "checkpoint" or isinstance(exc, CheckpointArgumentError):
                     self.fail(400, f"工单检查点未执行（ticket_checkpoint）：{self.diagnostic(exc)}")
+                    return False
+                if repeated and not attempt:
+                    recovery.notify(action="stopped", reason=exc.reason)
+                    self.fail(400, f"已应用纠错措施，模型仍返回同类错误。本次调用未执行，已停止追加请求。{self.diagnostic(exc)}",
+                              code=getattr(exc,"code","budget_guard"))
                     return False
                 if attempt:
                     # Native Codex treats HTTP 400 as terminal. Replaying this request
@@ -3362,6 +3815,10 @@ class Handler(BaseHTTPRequestHandler):
                     return False
                 names = ", ".join(".".join(filter(None,pair)) for pair in sorted(self.coordinator_tools))
                 correction = "The host rejected your previous tool selection before execution. "
+                if exc.reason in recovery_policy.PROTOCOL_HINTS:
+                    if recovery:
+                        recovery.correcting(exc.reason)
+                    correction += recovery_policy.PROTOCOL_HINTS[exc.reason] + " "
                 if not names:
                     correction += "Respond without tools."
                 elif self.allow_file_batch:
@@ -3443,7 +3900,20 @@ class Handler(BaseHTTPRequestHandler):
         held = False
         terminal = False
         project = self.governed_stage == "project"
+        # Projection intentionally drops fields in response.created. Only the
+        # original SSE bytes can prove that a rejected call was unambiguous.
+        self.rejection_wire = bytearray() if project and getattr(self, "correction_key", None) else None
         for packet, record in response_packets(response):
+            if self.rejection_wire is not None:
+                self.rejection_wire.extend(b"".join(packet))
+                if len(self.rejection_wire) > limit:
+                    raise ValueError("模型响应超过验证缓冲上限")
+            if getattr(self, "stream_state", None):
+                self.stream_state.observe(record)
+                if self.stream_state.invalid:
+                    # Keep reading to capture provider usage. Do not send a malformed
+                    # delta to Codex, even when the rest of the reply looks valid.
+                    held = True
             if project and not held:
                 if record is None:  # SSE comments carry no application event.
                     continue
@@ -3476,6 +3946,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(pending)
                 self.wfile.flush()
                 pending.clear()
+                self.rejection_wire = None
             else:
                 held = True
         if (held or project) and not terminal:
@@ -3500,7 +3971,7 @@ class Handler(BaseHTTPRequestHandler):
         self.meter_agent = agent_id
         self.attempt_time = int(time.time())
         key = task_usage.identity({**self.runtime_context, "task_id": self.binding_task})
-        self.reservation = ledger.reserve(key, self.meter_model, limits, self.attempts > 0,
+        self.reservation = ledger.reserve(key, self.meter_model, limits, self.native_retry or self.attempts > 0,
                                           counted_input, req.get("max_output_tokens") or 0, self.attempt_time)
         self.attempts += 1
         try:
@@ -3561,7 +4032,9 @@ class Handler(BaseHTTPRequestHandler):
                 length = response.length
                 if length is not None and length > buffer_limit:
                     raise ValueError("模型响应超出验证缓冲上限")
-                if streaming and (allowed is None or self.governed_stage == "project"):
+                self.stream_state = NativeStream() if streaming and getattr(self, "native_stream", False) else None
+                live = streaming and (allowed is None or self.governed_stage == "project")
+                if live:
                     body = self.ordinary_stream_tail(response, content_type, buffer_limit)
                     if response.length:
                         raise ValueError("模型响应被截断")
@@ -3569,6 +4042,9 @@ class Handler(BaseHTTPRequestHandler):
                     body = response.read(buffer_limit+1)
                     if len(body) > buffer_limit or length is not None and length != len(body):
                         raise ValueError("模型响应被截断或超出验证缓冲上限")
+                    if self.stream_state:
+                        for _, record in response_packets(io.BytesIO(body)):
+                            self.stream_state.observe(record)
                 if body:
                     if streaming:
                         results = ((packet["type"], packet["response"]) for _, packet in response_packets(io.BytesIO(body))
@@ -3584,6 +4060,8 @@ class Handler(BaseHTTPRequestHandler):
                         details = result.get("incomplete_details") if isinstance(result, dict) else None
                         if (isinstance(details, dict) and details.get("reason") == "max_output_tokens"
                                 and result.get("status") == "incomplete"):
+                            if getattr(self, "recovery", None):
+                                self.recovery.reject("output_limit")
                             # Check the provider's terminal status before parsing any partial tool arguments.
                             # HTTP 502 causes the native client to replay the same paid request.
                             self.usage(agent_id, result)
@@ -3614,8 +4092,18 @@ class Handler(BaseHTTPRequestHandler):
                             else:
                                 self.fail(400, message, code="max_output_tokens")
                             return False
+                if self.stream_state and self.stream_state.invalid:
+                    message = "模型返回的流式增量缺少对应的输出项，已停止本轮，未下发工具调用。"
+                    if getattr(self, "upstream_started", False):
+                        self.stream_failure("invalid_response", message)
+                    else:
+                        self.fail(400, message, code="invalid_response")
+                    return False
             else:
                 body = None if streaming else response.read()
+            if streaming and buffered and allowed is not None:
+                # Only the unchanged, fully buffered upstream bytes can prove a single terminal selection.
+                rejected_body = bytes(self.rejection_wire) if live and self.rejection_wire is not None else body
             if body and allowed:
                 body = bind_read_names(body, streaming, allowed, self.runtime_context, self.governed_stage, req)
             if governed:
@@ -3625,12 +4113,13 @@ class Handler(BaseHTTPRequestHandler):
                 batch = FILE_QUERIES if self.allow_file_batch else ()
                 if self.governed_stage == "output" and output_parts_required(self.runtime_context):
                     batch = (PROJECT_INSPECTION,)
-                validate_governed(body,streaming,allowed,self.governed_stage == "checkpoint",self.checkpoint_fields,
-                                  allow_text_terminal=ordinary or self.governed_stage in ("execute", "read_stall"),
-                                  check_action=(lambda item: check_output_action(item,self.runtime_context))
-                                               if ordinary else self.check_ticket_action,
-                                  batch_queries=batch,
-                                  project_calls=self.governed_stage == "project")
+                body = validate_governed(body,streaming,allowed,self.governed_stage == "checkpoint",self.checkpoint_fields,
+                                         allow_text_terminal=ordinary or self.governed_stage in ("execute", "read_stall"),
+                                         output_context=self.runtime_context if ordinary else None,
+                                         expected_part=getattr(getattr(self,"recovery",None),"part",None),
+                                         check_action=None if ordinary else self.check_ticket_action,
+                                         batch_queries=batch,
+                                         project_calls=self.governed_stage == "project")
                 if self.disconnected():
                     return False
             if key and not streaming and not 200 <= response.status < 300 and self.echoes_key(body, key):
@@ -3648,21 +4137,49 @@ class Handler(BaseHTTPRequestHandler):
                 allowed = {(ns, tool["name"]) for ns, tool in declared_functions(req.get("tools"))
                            if ns in ("", "functions", "mcp__gamesprout_project")
                            and tool.get("name", "").removeprefix("mcp__gamesprout_project__") in guarded}
-            if not governed and allowed is not None and not streaming:
+            isolated = self.runtime_context.get("isolated_work_order")
+            direct = not isolated and "workflow" in self.runtime_context.get("work_state", {})
+            scoped = buffered and not governed and not inspection_only and (direct or isolated)
+            if streaming:
+                source = io.BytesIO(body) if buffered else response
+            if not governed and allowed is not None and (not streaming or scoped):
                 try:
-                    called = check_coordinator_output(json.loads(body).get("output") or [], allowed,
-                                                      work_args=self.opening_work_inbox, inspection_only=inspection_only)
-                    if self.opening_work_inbox and not called:
-                        raise ValueError("模型缺少宿主要求的工单工具调用")
+                    if streaming:
+                        # Scoped turns are already buffered. Validate the entire batch before
+                        # releasing headers or a valid prefix, then replay the same bytes.
+                        for _ in coordinator_stream(source, allowed, self.opening_work_inbox):
+                            pass
+                        source.seek(0)
+                    else:
+                        called = check_coordinator_output(json.loads(body).get("output") or [], allowed,
+                                                          work_args=self.opening_work_inbox, inspection_only=inspection_only)
+                        if self.opening_work_inbox and not called:
+                            raise ValueError("模型缺少宿主要求的工单工具调用")
                 except ValueError as exc:
-                    self.fail(400 if inspection_only else 502, str(exc))
+                    if scoped and streaming and self.return_rejection(exc, req, rejected_body):
+                        return False
+                    if scoped and self.recovery and isinstance(exc, ToolSelectionError):
+                        self.recovery.reject(exc.reason)
+                    if scoped and isinstance(exc, UnregisteredToolError):
+                        return self.reject_unavailable_tool(exc)
+                    self.fail(400 if scoped or inspection_only else 502, str(exc))
+                    return False
+            if buffered and getattr(self, "failed_invocation", None):
+                # Diagnosis must not replay an already executed failure as a fresh proposal.
+                # Inspect the same buffered bytes, including calls in a batch, before release.
+                if any(lesson_engine.tool_evidence.invocation(item) == self.failed_invocation
+                       for item in buffered_calls(body, streaming)):
+                    message = "上次操作已失败，本次请求的工具和参数没有变化，未重复执行。"
+                    if getattr(self, "upstream_started", False):
+                        self.stream_failure("invalid_tool_call", message)
+                    else:
+                        self.fail(400, message, code="invalid_tool_call")
                     return False
             if not getattr(self, "upstream_started", False):
                 self.begin_response(response.status, content_type)
             finished, tool = {}, False
             if streaming:
-                source = io.BytesIO(body) if buffered else response
-                lines = (source if governed or allowed is None else
+                lines = (source if governed or scoped or allowed is None else
                          coordinator_stream(source, allowed, self.opening_work_inbox, inspection_only=inspection_only))
                 try:
                     for line in lines:
@@ -3707,9 +4224,15 @@ class Handler(BaseHTTPRequestHandler):
                         finished = result
             if response.status != 200 or not finished:
                 return False
+            if (governed or scoped) and getattr(self, "recovery", None):
+                self.recovery.confirm_format(finished)
             used = (finished.get("usage") or {}).get("input_tokens", counted_input)
             return (isinstance(used, int) and used >= 16384
                     and (tool or any(client_tool(item) for item in (finished.get("output") or []))))
+        except CorrectableSelection as exc:
+            if "rejected_body" in locals() and self.return_rejection(exc, req, rejected_body):
+                return False
+            raise
         finally:
             done.set()
             if "cancel_socket" in locals():

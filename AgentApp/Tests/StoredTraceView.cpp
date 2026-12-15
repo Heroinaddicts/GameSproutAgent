@@ -321,6 +321,11 @@ void clickPreviewLink(QTextBrowser* result, const QString& label, const QString&
 }
 
 void checkErrorPresentation() {
+    const auto blocked = QStringLiteral(R"(stream disconnected before completion: {"error":{"code":"tool_unavailable","message":"not available"}})");
+    const auto network = QStringLiteral("stream disconnected before completion: request timed out");
+    check(sessionErrorText(blocked) == QStringLiteral("当前任务未开放此操作，未执行工具调用。") &&
+          sessionErrorText(network) == network,
+          "Distinguish a structured tool rejection from transport problems");
     const auto native = QStringLiteral("Incomplete response returned, reason: max_output_tokens");
     check(sessionErrorText(native).contains(QStringLiteral("单次回复")) &&
           sessionErrorText("stream disconnected before completion: " + native).contains(QStringLiteral("工具回执")) &&

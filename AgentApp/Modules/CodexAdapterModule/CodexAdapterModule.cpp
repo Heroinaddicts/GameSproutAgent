@@ -1145,6 +1145,12 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
     };
     // Only the relay can account for a retry against the active task.
     args << "-c" << "features.unbounded_connection_retries=false";
+    // This app-server shares CODEX_HOME across projects and model routes. Native
+    // startup jobs scan the entire home without a project-bound budget. Pin the
+    // worker and prompt off at launch, and exclude new threads from future scans.
+    args << "-c" << "features.memories=false"
+         << "-c" << "memories.generate_memories=false"
+         << "-c" << "memories.use_memories=false";
     args << "app-server" << "--listen" << "stdio://";
     transport_->Start(exe, args, home, environment);
 }

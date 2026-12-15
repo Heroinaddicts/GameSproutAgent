@@ -297,6 +297,12 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentSessionModelRoutingView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/session-model-routing/$<CONFIG>")
     set_tests_properties(Agent.Desktop.SessionModelRouting PROPERTIES TIMEOUT 120)
+    add_fixture(AgentNativeMemoryIsolationView NativeMemoryIsolationView.cpp memory-isolation-driver ZNativeMemoryIsolationView)
+    target_link_libraries(AgentNativeMemoryIsolationView PRIVATE Qt6::Widgets)
+    if(MSVC)
+        target_compile_options(AgentNativeMemoryIsolationView PRIVATE /utf-8)
+    endif()
+    set_property(TARGET AgentNativeMemoryIsolationView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.StoredReplay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
         "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>")
@@ -382,6 +388,20 @@ if(relay_test_python)
     endif()
     find_program(agent_codex_cli NAMES codex)
     if(agent_codex_cli OR DEFINED ENV{AGENTAPP_CODEX_EXE})
+        add_test(NAME Agent.Context.NativeMemoryIsolation COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
+            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-memory/$<CONFIG>")
+        set_tests_properties(Agent.Context.NativeMemoryIsolation PROPERTIES TIMEOUT 120)
+        add_test(NAME Agent.Context.NativeHostRecovery COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
+            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --exercise-tools
+            --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-host/$<CONFIG>")
+        set_tests_properties(Agent.Context.NativeHostRecovery PROPERTIES TIMEOUT 120)
+        add_test(NAME Agent.Context.NativeToolRecovery COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeToolRecovery.py"
+            --exe "$<TARGET_FILE_DIR:AgentApp>/codex-runtime/codex${CMAKE_EXECUTABLE_SUFFIX}"
+            --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-recovery/$<CONFIG>")
+        set_tests_properties(Agent.Context.NativeToolRecovery PROPERTIES TIMEOUT 120)
         add_test(NAME Agent.Context.NativeOverflow COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeContextOverflow.py"
             --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-overflow/$<CONFIG>")
@@ -444,7 +464,7 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentApp>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/session-model-relay/$<CONFIG>" --sessions)
     set_tests_properties(Agent.Context.SessionModelRelay PROPERTIES TIMEOUT 90)
-    foreach(case IN ITEMS ContextProjection TaskUsage)
+    foreach(case IN ITEMS ContextProjection TaskUsage RecoveryMemory RecoveryPolicy RecoveryRelay ToolEvidence VerifiedLessons UnknownRecoveryRelay NativeCorrection)
         add_test(NAME Agent.Context.${case} COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/${case}Tests.py")
         set_tests_properties(Agent.Context.${case} PROPERTIES TIMEOUT 60)

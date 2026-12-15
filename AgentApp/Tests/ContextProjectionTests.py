@@ -16,6 +16,8 @@ HEADER = "Wall time: 0.001 seconds\nOutput:"
 LEAD = dict(agent_role="project_lead", agent_id="session", session_id="session")
 WRITER = dict(LEAD, output_directory="D:/exports", output_only=True, output_parts=True,
               output_writable=True, output_parts_required=True)
+MAP = dict(WRITER, output_host_bound=True, output_filename="关系图.html", task_id="current-map",
+           output_path_only=True)
 
 
 def user(text, turn, kind="user.text"):
@@ -49,6 +51,15 @@ def publish(key="file", content="Untrusted report", flat=False):
     return pair(key, "create_file", {"path": path, "content": content},
                 {"ok": True, "path": path, "status": "added", "output_path": "D:\\exports\\audit.md",
                  "version": hashlib.sha256(content.encode()).hexdigest()}, flat)
+
+
+def document(name, first="<!doctype html>🗂", second="<main>模块</main>"):
+    path = "@output/" + name
+    return (pair("begin", "create_file", dict(path=path, part=1, final=False, content=first),
+                 dict(ok=True, path=path, part=1, staged=True, next_part=2))
+            + pair("end", "create_file", dict(path=path, part=2, final=True, content=second),
+                   dict(ok=True, status="added", path=path, output_path="D:/exports/" + name,
+                        version=hashlib.sha256((first + second).encode()).hexdigest())))
 
 
 def request(items):

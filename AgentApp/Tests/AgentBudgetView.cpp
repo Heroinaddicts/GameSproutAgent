@@ -32,6 +32,8 @@ class AgentBudgetView final : public AgentApp::IAgentView {
                 budgets_->Bind("task-main", lead, "task-thread", error) &&
                 totals("task-main") == 6 && totals(guardian) == 2,
                 "Continuation or reviewer teardown erased current task totals");
+        require(budgets_->Snapshot("task-main").recovery == "batch" &&
+                budgets_->Snapshot(guardian).recovery == "checkpoint", "Continuation lost current reminders");
         bool refreshed = false, reviewRefreshed = false;
         const auto listener = budgets_->Subscribe([&](const QString& id) {
             if (id == "task-main") refreshed = totals(id) < 0;
@@ -41,6 +43,9 @@ class AgentBudgetView final : public AgentApp::IAgentView {
                                              {{"task_id","second"}});
         budgets_->Unsubscribe(listener);
         require(switched && refreshed && reviewRefreshed, "Changing tasks did not refresh both usage displays");
+        const auto rebound = budgets_->Snapshot("task-main");
+        require(rebound.recovery.isEmpty() && !rebound.recoveryFormatPassed && rebound.requests == 6 &&
+                budgets_->Snapshot(guardian).recovery.isEmpty(), "Task switch retained prior reminders or lost request counts");
         const auto work = [&](const QString& id) {
             return budgets_->Bind("work-main", component, "work-thread", error, {}, "fixture-project",
                                   {{"session_work",QJsonObject{{"number",1},{"id",id}}}});
@@ -93,6 +98,29 @@ class AgentBudgetView final : public AgentApp::IAgentView {
         require(reported.lastInputTokens == 250 && reported.lastOutputTokens == 0 &&
                 AgentPresentation::budgetUsage(reported).contains(QStringLiteral("服务回报用量：输入 250 / 输出 0")),
                 "Lost the zero output actually reported by the service");
+        require(estimateText.contains(QStringLiteral("已提醒模型缩短分段")) && !estimateText.contains(QStringLiteral("校验通过")) &&
+                AgentPresentation::budgetUsage(reported).endsWith(QStringLiteral("已提醒模型避免重复读取（此前格式校验通过）")),
+                "A model reminder lost its category or misreported prior format validation");
+        const auto checkExecution = [&](const QString& id, const QString& message) {
+            auto snapshot = budgets_->Snapshot(id);
+            const auto expected = QStringLiteral("本次未收到服务用量 · ") + message;
+            require(AgentPresentation::budgetUsage(snapshot) == expected,
+                    "Tool recovery lost the distinction between prior evidence and current success");
+            snapshot.recoveryFormatPassed = true;
+            require(AgentPresentation::budgetUsage(snapshot) == expected,
+                    "A tool outcome was presented as format validation");
+        };
+        checkExecution("correction", QStringLiteral("上次工具调用未执行，正在核对本轮可用操作"));
+        checkExecution("diagnosis", QStringLiteral("工具执行失败，正在排查原因并验证修正方案"));
+        checkExecution("candidate", QStringLiteral("修正首次奏效，等待独立复验"));
+        checkExecution("learned", QStringLiteral("修正已通过独立复验，已记录经验"));
+        checkExecution("reuse", QStringLiteral("已向模型提供此前验证有效的做法"));
+        checkExecution("withdrawn", QStringLiteral("原做法失效，已撤回经验并重新排查"));
+        auto unknown = reported;
+        unknown.recovery = "unknown";
+        require(AgentPresentation::budgetUsage(unknown) == QStringLiteral("服务回报用量：输入 250 / 输出 0 tokens") &&
+                budgets_->Snapshot("stale").recovery.isEmpty() && budgets_->Snapshot("rejected").recovery.isEmpty(),
+                "Displayed an unsupported reminder, a rejected request or another model's reminder");
         require(uncounted.lastInputTokens < 0 && uncounted.lastOutputTokens < 0 &&
                 AgentPresentation::budgetUsage(uncounted) == QStringLiteral("本次未收到服务用量"),
                 "Legacy unmeasured request displayed known token counts");

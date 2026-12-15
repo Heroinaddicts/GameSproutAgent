@@ -1,6 +1,7 @@
 """Verify which upstream Responses items actually reach a project coordinator's HTTP client."""
 import http.client
 import importlib.util
+import itertools
 import json
 import select
 import sys
@@ -472,7 +473,7 @@ def verify_exports(relay, backend):
                 line, = body.strip().splitlines()
                 failed = json.loads(line[5:])
                 assert failed["type"] == "response.failed" and failed["response"]["status"] == "failed"
-                assert failed["response"]["error"]["code"] == ("invalid_tool_call" if outcome == "denied" else "incomplete_response")
+                assert failed["response"]["error"]["code"] == ("tool_unavailable" if outcome == "denied" else "incomplete_response")
                 assert not any(marker in body for marker in (b"export-marker",b"held until",b"forged-call",b"exec_command"))
         finally:
             send_tail.set()
@@ -563,7 +564,13 @@ def verify_governed(relay, backend, guard):
             for phase in ("added","done"):
                 body += event({"type":"response.output_item."+phase,"item":item})
         return "text/event-stream",body+event({"type":"response.completed","response":result})+b"data: [DONE]\n\n"
+    # Each planned sequence below specifies the first exposure to an independent
+    # fault, including its original correction allowance. RecoveryRelayTests
+    # covers the different behaviour when a later request shares that memory.
+    first_exposure = itertools.count()
     def send(planned):
+        relay.recovery_memory = guard.recovery_memory.Memory(
+            relay.policy.with_name(f"scenario-{next(first_exposure)}.json"), guard.recovery_policy.PROTOCOL_HINTS)
         backend.planned, backend.attempts = list(planned), []
         c = http.client.HTTPConnection("127.0.0.1",relay.server_port,timeout=5)
         c.request("POST",relay.route+"/responses",encode({**req,"stream":planned[0][0]=="text/event-stream"}),

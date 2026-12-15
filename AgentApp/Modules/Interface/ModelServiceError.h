@@ -51,6 +51,8 @@ inline QString modelServiceErrorText(const QString& error) {
         }
         const auto object = document.object();
         const auto diagnostic = object.contains("error") ? object.value("error").toObject() : object;
+        if (diagnostic.value("code") == "tool_unavailable")
+            return QStringLiteral("当前任务未开放此操作，未执行工具调用。");
         body = diagnostic.value("message").toString().trimmed();
         if (body.isEmpty() && diagnostic.value("code") == "max_output_tokens")
             body = QStringLiteral("模型达到本次回复的输出上限。");

@@ -42,15 +42,42 @@ inline QString taskUsageNote(const AgentTaskUsage& usage) {
 
 inline QString budgetUsage(const ContextBudgetSnapshot& budget) {
     if (!budget.requests) return {};
-    if (budget.lastOutputTokens >= 0)
-        return QStringLiteral("服务回报用量：输入 %1 / 输出 %2 tokens").arg(budget.lastInputTokens).arg(budget.lastOutputTokens);
     QString text;
-    if (!budget.preflightCountLabel.isEmpty())
-        text = QStringLiteral("%1输入 %2 tokens · ").arg(budget.preflightCountLabel).arg(budget.lastInputTokens);
-    text += QStringLiteral("本次未收到服务用量");
-    if (budget.previousReportedInput >= 0 && budget.previousReportedOutput >= 0)
-        text += QStringLiteral(" · 上次服务回报：输入 %1 / 输出 %2 tokens")
-                    .arg(budget.previousReportedInput).arg(budget.previousReportedOutput);
+    if (budget.lastOutputTokens >= 0) {
+        text = QStringLiteral("服务回报用量：输入 %1 / 输出 %2 tokens").arg(budget.lastInputTokens).arg(budget.lastOutputTokens);
+    } else {
+        if (!budget.preflightCountLabel.isEmpty())
+            text = QStringLiteral("%1输入 %2 tokens · ").arg(budget.preflightCountLabel).arg(budget.lastInputTokens);
+        text += QStringLiteral("本次未收到服务用量");
+        if (budget.previousReportedInput >= 0 && budget.previousReportedOutput >= 0)
+            text += QStringLiteral(" · 上次服务回报：输入 %1 / 输出 %2 tokens")
+                        .arg(budget.previousReportedInput).arg(budget.previousReportedOutput);
+    }
+    if (budget.recovery == "native_correction")
+        return text + QStringLiteral(" · 上次工具调用未执行，正在核对本轮可用操作");
+    if (budget.recovery == "execution_diagnosis")
+        return text + QStringLiteral(" · 工具执行失败，正在排查原因并验证修正方案");
+    if (budget.recovery == "execution_candidate")
+        return text + QStringLiteral(" · 修正首次奏效，等待独立复验");
+    if (budget.recovery == "execution_learned")
+        return text + QStringLiteral(" · 修正已通过独立复验，已记录经验");
+    if (budget.recovery == "execution_reuse")
+        return text + QStringLiteral(" · 已向模型提供此前验证有效的做法");
+    if (budget.recovery == "execution_withdrawn")
+        return text + QStringLiteral(" · 原做法失效，已撤回经验并重新排查");
+    QString action;
+    if (budget.recovery == "output_limit") action = QStringLiteral("缩短回复");
+    else if (budget.recovery == "section_fields") action = QStringLiteral("核对分段字段");
+    else if (budget.recovery == "write_mode") action = QStringLiteral("核对写入方式");
+    else if (budget.recovery == "section_size") action = QStringLiteral("缩短分段");
+    else if (budget.recovery == "tool_unavailable") action = QStringLiteral("只用已开放工具");
+    else if (budget.recovery == "batch") action = QStringLiteral("按规则分批调用");
+    else if (budget.recovery == "checkpoint") action = QStringLiteral("核对检查点参数");
+    else if (budget.recovery == "repeat_read") action = QStringLiteral("避免重复读取");
+    if (!action.isEmpty()) {
+        text += QStringLiteral(" · 已提醒模型") + action;
+        if (budget.recoveryFormatPassed) text += QStringLiteral("（此前格式校验通过）");
+    }
     return text;
 }
 
