@@ -1,6 +1,9 @@
 #include "IAgentRunModule.h"
 #include "../Modules/Shared/SessionActivity.h"
 #include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
 #include <stdexcept>
 
 namespace {
@@ -54,13 +57,99 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
         check(incomplete.tasks.isEmpty() && incomplete.runs.isEmpty(), "Missing parent turn exposed activity");
     }
 
+    void CheckDamaged(const QString& pass, ProjectToolCall owner, const AgentTaskSpec& spec) {
+        const bool seed = pass == "damage-seed";
+        const auto* taskRecovery = dynamic_cast<IAgentTaskRecovery*>(tasks_);
+        const auto* runRecovery = dynamic_cast<IAgentTaskRecovery*>(runs_);
+        check(taskRecovery && runRecovery,"Missing task/run recovery interfaces");
+        const auto taskWarnings = taskRecovery->TaskRecoveryWarnings();
+        const auto runWarnings = runRecovery->TaskRecoveryWarnings();
+        const auto warnings = (taskWarnings + runWarnings).join(' ');
+        check(taskWarnings.isEmpty() == seed && runWarnings.isEmpty() == seed &&
+              !warnings.contains("private-canary") && (seed || !warnings.trimmed().isEmpty()),
+              "Missing recovery warning or disclosed private task content");
+        const QDir profile(qEnvironmentVariable("AGENTAPP_DATA_DIR"));
+        const auto damage = [&](const QString& relative, bool torn, const QString& field) {
+            QFile file(profile.filePath(relative + ".json"));
+            check(file.open(QIODevice::ReadOnly),"Missing genuine task/run seed");
+            auto row = QJsonDocument::fromJson(file.readAll()).object();
+            file.close();
+            check(row["session"] == owner.sessionId,"Wrong seed identity");
+            if (field == "status") {
+                check(row["status"] == "completed" && !row["result"].toString().isEmpty() &&
+                      !row["receipt"].toObject().isEmpty(),"Incomplete terminal seed");
+                row["status"] = "running";
+            } else {
+                row["session"] = "foreign";
+                row[field] = "private-canary";
+            }
+            auto bytes = QJsonDocument(row).toJson(QJsonDocument::Compact);
+            if (torn) bytes.chop(1);
+            check(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size()
+                  && file.flush(),"Cannot inject damaged history");
+        };
+        for (const auto& slot : QStringList{"healthy","task-torn","task-mismatch","run-torn","run-mismatch",
+                                            "run-running","later"}) {
+            if (seed && slot == "later") continue;
+            owner.callId = slot;
+            QString error;
+            AgentTaskRecord task;
+            AgentRunRecord run;
+            bool created = false;
+            if (!seed && slot.startsWith("task-")) {
+                check(!tasks_->Create(owner,spec,task,created,error) && !created && !error.isEmpty(),
+                      "Damaged task was returned or overwritten");
+                if (slot == "task-mismatch") {
+                    auto alias = owner;
+                    alias.sessionId = "foreign";
+                    error.clear();
+                    check(!tasks_->Create(alias,spec,task,created,error) && !created && !error.isEmpty(),
+                          "Mismatched task was recreated under its forged identity");
+                }
+                continue;
+            }
+            const bool fresh = seed || (slot == "later" && pass == "damage-isolate");
+            check(tasks_->Create(owner,spec,task,created,error) && created == fresh,
+                  "Healthy task was lost or duplicated during recovery");
+            if (!seed && slot.startsWith("run-")) {
+                check(!runs_->Begin(task,run,error) && !error.isEmpty(),
+                      "Damaged run was returned or made runnable");
+                continue;
+            }
+            check(runs_->Begin(task,run,error),"Cannot access healthy run");
+            if (fresh) {
+                check(runs_->Update(run.id,"child-"+slot,"turn-"+slot,"running","Checking",error) &&
+                      runs_->Finish(run.id,"completed",slot,error,{{"tool","read_file"},{"ok",true}}),
+                      "Cannot persist healthy run");
+                if (slot.startsWith("task-")) damage("agent-tasks/" + task.id,slot.endsWith("torn"),"goal");
+                if (slot.startsWith("run-")) damage("agent-runs/" + run.id,slot.endsWith("torn"),
+                                                    slot == "run-running" ? "status" : "result");
+            } else {
+                check(run.status == "completed" && run.result == slot && !run.AwaitingLaunch(),
+                      "Healthy completed run was lost or replayed");
+            }
+        }
+        if (!seed) {
+            check(tasks_->Records("foreign").isEmpty() && runs_->Records("foreign").isEmpty() &&
+                  tasks_->Records(owner.sessionId).size() == 5 && runs_->Records(owner.sessionId).size() == 2,
+                  "Quarantined task or run leaked into active history");
+        }
+    }
+
     void Update(AgentApp::AgentViewApi*) override {
         if (finished_) return;
         finished_ = true;
-        const bool first = qEnvironmentVariable("AGENT_TEST_TASK_PASS") == "first";
+        const auto pass = qEnvironmentVariable("AGENT_TEST_TASK_PASS");
+        const bool first = pass == "first";
         QString error;
         AgentTaskSpec spec{"", "Find the declaration", "src/", "File A", "Return file and line", "read", 8192};
         ProjectToolCall owner{"editor", "editor-thread", "turn-1", "call-1:0", "/project", "delegate_tasks", {}};
+        if (pass.startsWith("damage-")) {
+            CheckDamaged(pass,owner,spec);
+            std::puts("Verified task lifecycle");
+            QCoreApplication::quit();
+            return;
+        }
         AgentTaskRecord task;
         bool created = false;
         check(tasks_->Create(owner, spec, task, created, error) && created == first, "Idempotent task create failed");

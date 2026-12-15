@@ -1,5 +1,6 @@
 #include "AgentRunModule.h"
 #include "AgentStateFile.h"
+#include "HistoryFiles.h"
 #include "IProjectModule.h"
 #include "IToolRunModule.h"
 #include <QDateTime>
@@ -67,63 +68,113 @@ QList<AgentTraceEvent> AgentRunModule::Timeline(const AgentTraceRef& actor, qint
 bool AgentRunModule::Load() {
     const QDir dir(QDir(projects_->DataDirectory()).filePath("agent-runs"));
     directory_ = dir.absolutePath();
-    if (!dir.mkpath(".")) return false;
-    if (!OpenHistory(QDir(projects_->DataDirectory()).filePath("agent-history"))) return false;
-    QSet<QString> threads;
-    for (const auto& session : tasks_->SessionIds()) {
-        for (const auto& task : tasks_->Records(session)) {
-            AgentRunRecord r = newRun(task);
-            QJsonObject obj;
-            QString error;
-            if (!AgentApp::StateFile::Load(dir.filePath(r.id + ".json"), obj, error)) {
-                qCritical().noquote() << error;
-                return false;
-            }
-            // A crash between saving the task and creating the first run leaves only the task file.
-            if (!obj.isEmpty()) {
-                r.threadId = obj["thread"].toString();
-                r.turnId = obj["turn"].toString();
-                r.status = obj["status"].toString();
-                r.activity = obj["activity"].toString();
-                r.result = obj["result"].toString();
-                r.receipt = obj["receipt"].toObject();
-                r.startedMs = obj["startedMs"].toInteger();
-                r.updatedMs = obj["updatedMs"].toInteger();
-                if (obj["id"] != r.id || obj["task"] != r.taskId || obj["session"] != session ||
-                    obj["parentThread"] != r.parentThreadId || (!active(r.status) && !terminal(r.status)) ||
-                    (obj.contains("receipt") && !obj["receipt"].isObject()) ||
-                    (!r.threadId.isEmpty() && (threads.contains(r.threadId) || r.threadId == r.parentThreadId)) ||
-                    (!r.turnId.isEmpty() && r.threadId.isEmpty())) {
-                    qCritical() << "Invalid agent run record" << r.id;
-                    return false;
-                }
-                if (!r.threadId.isEmpty()) threads.insert(r.threadId);
-            }
-            // A saved queue record predates the durable starting marker and thread/start.
-            if (terminal(r.status) || (!obj.isEmpty() && r.AwaitingLaunch())) {
-                records_.insert(r.id, r);
-                sessionRuns_[session].append(r.id);
-                orderedRuns_.remove(session);
-                RecordHistory(r, task);
-                continue;
-            }
-            r.status = "interrupted";
-            r.result = obj.isEmpty() ? QStringLiteral("客户端在任务登记后关闭，子 Agent 尚未启动。")
-                                     : QStringLiteral("客户端连接已关闭，无法确认子 Agent 的最终结果。");
-            r.activity.clear();
-            if (!Store(r, error)) { qCritical().noquote() << error; return false; }
+    if (!HistoryFiles::prepare(dir) ||
+        !OpenHistory(QDir(projects_->DataDirectory()).filePath("agent-history"), true)) return false;
+
+    // Inspect every filename and claimed owner before restoring any missing
+    // run. A renamed or orphaned record is not evidence of an unstarted task.
+    QHash<QString, AgentTaskRecord> tasks;
+    for (const auto& session : tasks_->SessionIds())
+        for (const auto& task : tasks_->Records(session)) tasks.insert("run-" + task.id, task);
+    QHash<QString, AgentRunRecord> restored;
+    QHash<QString, int> threads;
+    for (const auto& file : dir.entryInfoList({"*.json"}, HistoryFiles::entries)) {
+        const auto id = file.completeBaseName();
+        const auto task = tasks.constFind(id);
+        QFile input(file.filePath());
+        QJsonObject obj;
+        if (HistoryFiles::regular(file) && input.open(QIODevice::ReadOnly))
+            obj = QJsonDocument::fromJson(input.readAll()).object();
+        AgentRunRecord r;
+        r.id = obj["id"].toString();
+        r.taskId = obj["task"].toString();
+        r.sessionId = obj["session"].toString();
+        r.parentThreadId = obj["parentThread"].toString();
+        r.threadId = obj["thread"].toString();
+        r.turnId = obj["turn"].toString();
+        r.status = obj["status"].toString();
+        r.activity = obj["activity"].toString();
+        r.result = obj["result"].toString();
+        r.receipt = obj["receipt"].toObject();
+        r.startedMs = obj["startedMs"].toInteger();
+        r.updatedMs = obj["updatedMs"].toInteger();
+        if (input.error() != QFileDevice::NoError || obj["version"] != 1 || task == tasks.cend() ||
+            file.fileName() != r.id + ".json" || r.taskId != task->id || r.sessionId != task->sessionId ||
+            r.parentThreadId != task->parentThreadId || (!active(r.status) && !terminal(r.status)) ||
+            !obj["thread"].isString() || !obj["turn"].isString() || !obj["activity"].isString() ||
+            !obj["result"].isString() || !obj["receipt"].isObject() || r.startedMs <= 0 || r.updatedMs <= 0 ||
+            r.threadId == r.parentThreadId || (!r.turnId.isEmpty() && r.threadId.isEmpty()) ||
+            // Finish is the only transition that attaches a result or receipt.
+            // A contradictory active record must never be rewritten as interrupted.
+            (active(r.status) && (!r.result.isEmpty() || !r.receipt.isEmpty())) ||
+            (terminal(r.status) && !r.activity.isEmpty()) ||
+            (r.status == "queued" && !r.AwaitingLaunch())) {
+            runIssues_.add(id, "run-");
+            runIssues_.blocked.insert(r.id.toLower());
+            runIssues_.blocked.insert("run-" + r.taskId.toLower());
+            continue;
+        }
+        if (!r.threadId.isEmpty()) ++threads[r.threadId];
+        restored.insert(id, r);
+    }
+
+    for (auto task = tasks.cbegin(); task != tasks.cend(); ++task) {
+        const auto id = task.key();
+        const bool found = restored.contains(id);
+        if (!found && runIssues_.blocked.contains(id)) continue;
+        auto r = found ? restored.value(id) : newRun(*task);
+        if (threads.value(r.threadId) > 1) {
+            runIssues_.add(id, "run-");
+            continue;
+        }
+        // An invalid alias cannot suppress a valid, independently matched record.
+        runIssues_.blocked.remove(id);
+        if (found && (terminal(r.status) || r.AwaitingLaunch())) {
+            records_.insert(id, r);
+            sessionRuns_[r.sessionId].append(id);
+            orderedRuns_.remove(r.sessionId);
+            RecordHistory(r, *task);
+            continue;
+        }
+        r.status = "interrupted";
+        r.result = found ? QStringLiteral("客户端连接已关闭，无法确认子 Agent 的最终结果。")
+                         : QStringLiteral("客户端在任务登记后关闭，子 Agent 尚未启动。");
+        r.activity.clear();
+        QString error;
+        if (!Store(r, error, found)) {
+            if (!HistoryFiles::prepare(dir)) return false;
+            runIssues_.add(id, "run-");
         }
     }
     return true;
 }
 
-bool AgentRunModule::Store(AgentRunRecord r, QString& error) {
+QStringList AgentRunModule::TaskRecoveryWarnings() const {
+    QStringList result;
+    if (runIssues_.count)
+        result << QStringLiteral("已隔离 %1 条异常的子 Agent 运行记录（%2），请检查原文件并在修复后重启。")
+                      .arg(runIssues_.count).arg(runIssues_.location("agent-runs"));
+    const auto& history = HistoryIssues();
+    if (history.count)
+        result << QStringLiteral("已隔离 %1 组异常的执行回放（%2），原文件已保留。请修复后重启。")
+                      .arg(history.count).arg(history.location("agent-history"));
+    return result;
+}
+
+bool AgentRunModule::Store(AgentRunRecord r, QString& error, bool restoring) {
+    const QFileInfo target(QDir(directory_), r.id + ".json");
+    if (runIssues_.blocked.contains(r.id) || ProjectFileAccess::isLink(target) ||
+        ProjectFileAccess::isLink(QFileInfo(directory_)) ||
+        (!restoring && !records_.contains(r.id) && target.exists())) {
+        error = QStringLiteral("子 Agent 运行记录异常，已保留原文件。请修复历史记录后重启。");
+        return false;
+    }
     r.updatedMs = QDateTime::currentMSecsSinceEpoch();
     const QJsonObject obj{{"id", r.id}, {"task", r.taskId}, {"session", r.sessionId},
                           {"parentThread", r.parentThreadId}, {"thread", r.threadId}, {"turn", r.turnId},
                           {"status", r.status}, {"activity", r.activity}, {"result", r.result},
                           {"startedMs", r.startedMs}, {"updatedMs", r.updatedMs}, {"receipt", r.receipt}};
-    if (!AgentApp::StateFile::Save(QDir(directory_).filePath(r.id + ".json"), obj, error)) return false;
+    if (!AgentApp::StateFile::Save(target.filePath(), obj, error)) return false;
     if (!records_.contains(r.id)) sessionRuns_[r.sessionId].append(r.id);
     records_.insert(r.id, r);
     orderedRuns_.remove(r.sessionId);
@@ -252,6 +303,7 @@ void AgentRunModule::Release(AgentApp::AgentModuleApi*) noexcept {
     sessionRuns_.clear();
     orderedRuns_.clear();
     records_.clear();
+    runIssues_ = {};
     tasks_ = nullptr;
     tools_ = nullptr;
     projects_ = nullptr;

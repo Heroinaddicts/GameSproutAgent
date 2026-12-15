@@ -5,6 +5,7 @@
 #include "IProjectSetup.h"
 #include "OutputDirectoryDialog.h"
 #include "IDispatchWorkspace.h"
+#include "IAgentTaskModule.h"
 #include "ISessionModule.h"
 #include "ModelProfileChoice.h"
 #include "ProjectToolPresentation.h"
@@ -372,21 +373,39 @@ void HierarchyUI::SearchWorkspace() {
 }
 
 bool HierarchyUI::Launch(AgentApp::AgentViewApi*) {
-    if (const auto* recovery = dynamic_cast<const ICollaborationRecovery*>(collaboration_)) {
-        const auto warnings = recovery->RecoveryWarnings();
-        if (!warnings.isEmpty()) {
-            ui_.recoveryDetails->setText(QStringLiteral("工单恢复异常 (%1) · 查看详情").arg(warnings.size()));
-            ui_.recoveryDetails->show();
-            QObject::connect(ui_.recoveryDetails, &QPushButton::clicked, panel_, [this,warnings] {
-                auto* box = new QMessageBox(QMessageBox::Warning,QStringLiteral("工单恢复异常"),
-                    QStringLiteral("异常记录已保留，相关工单已暂停。其他工单可继续使用。\n"
-                                   "请核对详情中的记录，恢复原文件后重启应用。"),QMessageBox::Ok,panel_);
-                box->setAttribute(Qt::WA_DeleteOnClose);
-                box->setTextFormat(Qt::PlainText);
-                box->setDetailedText(warnings.join('\n'));
-                box->open();
-            });
+    const auto* ticketRecovery = dynamic_cast<const ICollaborationRecovery*>(collaboration_);
+    const auto* taskRecovery = dynamic_cast<const IAgentTaskRecovery*>(tasks_);
+    const auto* runRecovery = dynamic_cast<const IAgentTaskRecovery*>(history_);
+    const auto tickets = ticketRecovery ? ticketRecovery->RecoveryWarnings() : QStringList{};
+    const auto tasks = taskRecovery ? taskRecovery->TaskRecoveryWarnings() : QStringList{};
+    const auto runs = runRecovery ? runRecovery->TaskRecoveryWarnings() : QStringList{};
+    const bool hasHistory = !tasks.isEmpty() || !runs.isEmpty();
+    if (hasHistory || !tickets.isEmpty()) {
+        const auto title = !hasHistory ? QStringLiteral("工单恢复异常")
+            : tickets.isEmpty() ? QStringLiteral("历史任务恢复异常") : QStringLiteral("工单与任务恢复异常");
+        QStringList groups, summary;
+        if (!tickets.isEmpty()) {
+            groups << (hasHistory ? QStringLiteral("【工单】\n") : QString{}) + tickets.join('\n');
+            summary << QStringLiteral("异常记录已保留，相关工单已暂停。其他工单可继续使用。");
         }
+        if (!tasks.isEmpty())
+            groups << QStringLiteral("【历史任务】\n应用数据目录下的 agent-tasks/\n") + tasks.join('\n');
+        if (!runs.isEmpty())
+            groups << QStringLiteral("【任务运行历史】\n应用数据目录下的 agent-runs/（运行记录）、"
+                                     "agent-history/（执行回放）\n") + runs.join('\n');
+        if (hasHistory) summary << QStringLiteral("异常的历史任务或运行记录已隔离，相关历史可能不完整。");
+        summary << (hasHistory ? QStringLiteral("请核对详情，关闭应用后修复原始记录，再重新启动。")
+                               : QStringLiteral("请核对详情中的记录，恢复原文件后重启应用。"));
+        ui_.recoveryDetails->setText(hasHistory ? QStringLiteral("%1 · 查看详情").arg(title)
+            : QStringLiteral("工单恢复异常 (%1) · 查看详情").arg(tickets.size()));
+        ui_.recoveryDetails->show();
+        QObject::connect(ui_.recoveryDetails, &QPushButton::clicked, panel_, [this, title, summary, groups] {
+            auto* box = new QMessageBox(QMessageBox::Warning, title, summary.join('\n'), QMessageBox::Ok, panel_);
+            box->setAttribute(Qt::WA_DeleteOnClose);
+            box->setTextFormat(Qt::PlainText);
+            box->setDetailedText(groups.join("\n\n"));
+            box->open();
+        });
     }
     traceSubscription_=history_->SubscribeTrace([this](const AgentTraceRef& ref) {
         if (pinnedTurn_.parentTurnId==ref.parentTurnId && pinnedTurn_.sessionId==ref.sessionId)

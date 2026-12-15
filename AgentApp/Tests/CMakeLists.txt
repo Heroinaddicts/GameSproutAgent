@@ -166,6 +166,10 @@ add_test(NAME Agent.Tasks.Lifecycle COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET
     "-Ddriver=$<TARGET_FILE:AgentTaskStateView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/task-state/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAgentTaskState.cmake")
 set_tests_properties(Agent.Tasks.Lifecycle PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
+add_test(NAME Agent.Tasks.CorruptRecovery COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    "-Ddriver=$<TARGET_FILE:AgentTaskStateView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/task-recovery/$<CONFIG>"
+    -Ddamaged=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAgentTaskState.cmake")
+set_tests_properties(Agent.Tasks.CorruptRecovery PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
 
 function(add_collaboration_fixture target source test_name script)
     add_fixture(${target} ${source} ${target} Z${target})

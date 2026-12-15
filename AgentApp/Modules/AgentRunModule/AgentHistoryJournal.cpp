@@ -1,9 +1,9 @@
 #include "AgentHistoryJournal.h"
-#include "AgentStateFile.h"
 
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QDir>
+#include <QJsonDocument>
 #include <QSaveFile>
 #include <algorithm>
 
@@ -30,7 +30,16 @@ QJsonObject pack(const AgentTraceEvent& e) {
     return row;
 }
 
-bool unpack(const QJsonObject& r, QList<AgentTraceEvent>& events) {
+bool unpack(const QJsonObject& r, QList<AgentTraceEvent>& events, bool packed) {
+    // Only an actual empty string denotes the main agent. Unindexed imports
+    // may omit ticket metadata, but a journal row always contains it.
+    const auto integer=[](const QJsonValue& v) { return v.isDouble() && v==QJsonValue(v.toInteger()); };
+    if (!integer(r["seq"]) || !integer(r["ms"]) || !r["actor"].isString() ||
+        !r["kind"].isString() || !r["item"].isString() || !r["text"].isString() ||
+        ((packed || r.contains("ticket")) && !integer(r["ticket"])) ||
+        ((packed || r.contains("action")) && !r["action"].isString()) ||
+        ((packed || r.contains("outcome")) && !r["outcome"].isString()) ||
+        (r.contains("toolTarget") && !r["toolTarget"].isObject())) return false;
     AgentTraceEvent e{r["seq"].toInteger(), r["ms"].toInteger(), r["actor"].toString(),
                       r["kind"].toString(), r["item"].toString(), r["text"].toString(),
                       r["ticket"].toInteger(),r["action"].toString(),r["outcome"].toString(),r["toolTarget"].toObject()};
@@ -52,11 +61,10 @@ bool needsRollout(const QList<AgentTraceEvent>& events) {
 
 // The first line is an index in the same atomic file as the body. Ordinary
 // JSON readers see a single object. An unindexed import is validated in full.
-bool snapshot(const QString& directory, const QString& id, bool indexOnly, AgentHistoryJournal::Turn& t) {
-    const auto path=QDir(directory).filePath(id+".json");
+bool snapshot(const QFileInfo& entry, const QString& id, bool indexOnly, AgentHistoryJournal::Turn& t) {
+    QFile file(entry.filePath());
+    if (!HistoryFiles::regular(entry) || !file.open(QIODevice::ReadOnly)) return false;
     if (indexOnly) {
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly)) return false;
         auto line=file.readLine(8192);
         if (line.endsWith(",\n")) {
             line.chop(2);
@@ -66,46 +74,48 @@ bool snapshot(const QString& directory, const QString& id, bool indexOnly, Agent
                 t.revision=o["revision"].toInteger();
                 t.info.startedMs=o["startedMs"].toInteger();
                 t.incomplete=o["incomplete"].toBool();
-                return t.revision>0;
+                // Keep the body lazy but detect a truncated atomic snapshot.
+                return t.revision>0 && file.size()>=3 && file.seek(file.size()-3) && file.read(3)=="]}\n";
             }
         }
+        if (!file.seek(0)) return false;
     }
-    QString error;
-    QJsonObject o;
-    if (!AgentApp::StateFile::Load(path,o,error) || !identify(o,id,t.info.root)) return false;
+    const auto o=QJsonDocument::fromJson(file.readAll()).object();
+    if (!identify(o,id,t.info.root) || file.error()!=QFileDevice::NoError) return false;
     t.revision=o["revision"].toInteger();
+    const bool packed=o.contains("revision");
     for (const auto value : o["events"].toArray())
-        if (!unpack(value.toObject(),t.events)) return false;
+        if (!unpack(value.toObject(),t.events,packed)) return false;
     if (t.events.isEmpty()) return false;
     t.info.startedMs=t.events.first().observedMs;
     t.incomplete=needsRollout(t.events);
     return true;
 }
 
-bool replay(const QDir& dir, const QString& id, QHash<QString,AgentHistoryJournal::Turn>& turns) {
-    QFile file(dir.filePath(id+".pending"));
-    if (!file.open(QIODevice::ReadOnly)) return false;
+bool replay(const QFileInfo& entry, const QString& id, QHash<QString,AgentHistoryJournal::Turn>& turns,
+            AgentTraceRef& ref) {
+    QFile file(entry.filePath());
+    if (!HistoryFiles::regular(entry) || !file.open(QIODevice::ReadOnly)) return false;
     auto t=turns.value(id);
-    if (turns.contains(id) && !AgentHistoryJournal::Read(dir.path(),id,t)) return false;
+    if (turns.contains(id) && !AgentHistoryJournal::Read(entry.absolutePath(),id,t)) return false;
     const auto checkpoint=t.revision;
     while (!file.atEnd()) {
         const auto line=file.readLine();
         // A crash can tear the last append, never skip a damaged committed row.
         if (!line.endsWith('\n')) break;
         const auto record=QJsonDocument::fromJson(line).object();
-        AgentTraceRef ref;
         if (!identify(record,id,ref)) return false;
         const auto revision=record["revision"].toInteger();
         if (revision<1) return false;
         // The process can die after publishing the snapshot but before unlinking the log.
         if (revision<=checkpoint) continue;
-        if (revision!=t.revision+1 || !unpack(record["event"].toObject(),t.events)) return false;
+        if (revision!=t.revision+1 || !unpack(record["event"].toObject(),t.events,true)) return false;
         t.revision=revision;
         t.info.root=ref;
     }
     if (file.error()!=QFileDevice::NoError) return false;
     file.close();
-    if (t.events.isEmpty()) return file.remove(); // Only an unfinished first write.
+    if (t.events.isEmpty()) return false;
     t.info.startedMs=t.events.first().observedMs;
     t.incomplete=needsRollout(t.events);
     t.dirty=true; // queue a fresh atomic snapshot before allowing further appends
@@ -119,27 +129,48 @@ QString AgentHistoryJournal::Key(const AgentTraceRef& a) {
     return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
 }
 
-bool AgentHistoryJournal::Scan(const QString& directory, QHash<QString,Turn>& turns) {
+bool AgentHistoryJournal::Scan(const QString& directory, QHash<QString,Turn>& turns, HistoryFiles::Isolation* issues) {
     const QDir dir(directory);
-    if (!dir.mkpath(".")) return false;
+    if (!HistoryFiles::prepare(dir)) return false;
     turns.clear();
-    for (const auto& file : dir.entryList({"*.json"},QDir::Files)) {
-        const auto id=file.chopped(5);
+    QSet<QString> damagedSnapshots;
+    const auto quarantine=[&](const QString& id, const AgentTraceRef& claimed) {
+        issues->add(id);
+        if (!claimed.sessionId.isEmpty() && !claimed.parentThreadId.isEmpty() && !claimed.parentTurnId.isEmpty())
+            issues->blocked.insert(Key(claimed));
+    };
+    for (const auto& file : dir.entryInfoList({"*.json"},HistoryFiles::entries)) {
+        const auto id=file.completeBaseName();
         Turn t;
-        if (!snapshot(directory,id,true,t)) return false;
+        if (!snapshot(file,id,true,t) || file.fileName()!=id+".json") {
+            if (!issues) return false;
+            quarantine(id,t.info.root);
+            damagedSnapshots.insert(id.toLower());
+            continue;
+        }
         turns.insert(id,std::move(t));
     }
-    for (const auto& file : dir.entryList({"*.pending"},QDir::Files)) {
-        const auto id=file.chopped(8);
-        if (id.size()!=64 || !replay(dir,id,turns)) return false;
+    for (const auto& file : dir.entryInfoList({"*.pending"},HistoryFiles::entries)) {
+        const auto id=file.completeBaseName();
+        // The snapshot and its pending rows are one unit. Never publish a
+        // partial replay over a damaged counterpart.
+        if (damagedSnapshots.contains(id.toLower()) && !turns.contains(id)) continue;
+        AgentTraceRef claimed;
+        if (!replay(file,id,turns,claimed) || file.fileName()!=id+".pending") {
+            if (!issues) return false;
+            turns.remove(id);
+            quarantine(id,claimed);
+        }
     }
+    if (issues)
+        for (auto it=turns.cbegin(); it!=turns.cend(); ++it) issues->blocked.remove(it.key());
     return true;
 }
 
 bool AgentHistoryJournal::Read(const QString& directory, const QString& id, Turn& indexed) {
     if (!indexed.events.isEmpty()) return true;
     Turn loaded;
-    if (!snapshot(directory,id,false,loaded) || loaded.revision!=indexed.revision ||
+    if (!snapshot(QFileInfo(QDir(directory),id+".json"),id,false,loaded) || loaded.revision!=indexed.revision ||
         loaded.info.startedMs!=indexed.info.startedMs || loaded.incomplete!=indexed.incomplete) {
         qCritical() << "Invalid execution history" << id;
         return false;
@@ -206,9 +237,11 @@ void AgentHistoryJournal::Run() {
 bool AgentHistoryJournal::Save(const Write& job) {
     const auto base=QDir(directory_).filePath(job.id);
     const auto pending=base+".pending";
+    if (ProjectFileAccess::isLink(QFileInfo(directory_)) || ProjectFileAccess::isLink(QFileInfo(base+".json")) ||
+        ProjectFileAccess::isLink(QFileInfo(pending))) return false;
     if (!job.snapshot) {
         QFile file(pending);
-        if (QFileInfo(pending).isSymLink() || !file.open(QIODevice::WriteOnly | QIODevice::Append)) return false;
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Append)) return false;
         auto rev=job.revision-job.events.size();
         for (const auto& e : job.events) {
             auto record=identity(job.root,++rev);

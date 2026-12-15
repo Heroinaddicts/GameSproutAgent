@@ -4,10 +4,11 @@
 #include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
 #include "ISessionRoster.h"
+#include "../Shared/ProjectFileAccess.h"
 #include <QCryptographicHash>
 #include <QDateTime>
-#include <QDebug>
 #include <QDir>
+#include <QTemporaryFile>
 #include <algorithm>
 
 namespace {
@@ -46,11 +47,17 @@ bool AgentTaskModule::Initialize(AgentApp::AgentModuleApi* api) {
 bool AgentTaskModule::Launch(AgentApp::AgentModuleApi*) {
     const QDir dir(QDir(projects_->DataDirectory()).filePath("agent-tasks"));
     directory_ = dir.absolutePath();
-    if (!dir.mkpath(".")) return false;
-    for (const auto& file : dir.entryList({"*.json"}, QDir::Files)) {
+    if (!dir.mkpath(".") || !dir.isReadable() || ProjectFileAccess::isLink(QFileInfo(directory_))) return false;
+    const ProjectFileAccess::Directory root(directory_);
+    QTemporaryFile probe(dir.filePath(".write-XXXXXX"));
+    if (root.resolved.isEmpty() || !probe.open() || probe.write("1", 1) != 1 || !probe.flush() || !probe.remove())
+        return false;
+    for (const auto& file : dir.entryInfoList({"*.json"}, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot)) {
+        QFile input(file.filePath());
         QJsonObject obj;
-        QString error;
-        if (!AgentApp::StateFile::Load(dir.filePath(file), obj, error)) { qCritical().noquote() << error; return false; }
+        if (!ProjectFileAccess::isLink(file) && file.isFile() && input.open(QIODevice::ReadOnly) &&
+            ProjectFileAccess::openedWithin(root.resolved, input))
+            obj = QJsonDocument::fromJson(input.readAll()).object();
         AgentTaskRecord r;
         r.id = obj["id"].toString();
         r.sessionId = obj["session"].toString();
@@ -62,11 +69,22 @@ bool AgentTaskModule::Launch(AgentApp::AgentModuleApi*) {
         r.spec = {obj["title"].toString(), obj["goal"].toString(), obj["scope"].toString(),
                   obj["input"].toString(), obj["acceptance"].toString(), obj["kind"].toString(),
                   obj["budgetTokens"].toInt()};
-        if (file != r.id + ".json" || r.id != taskId(r.sessionId, r.parentThreadId, r.parentTurnId, r.callId) ||
-            r.sessionId.isEmpty() || r.parentThreadId.isEmpty() || r.parentTurnId.isEmpty() ||
-            r.callId.isEmpty() || r.cwd.isEmpty() || !valid(r.spec)) {
-            qCritical() << "Invalid agent task record" << dir.filePath(file);
-            return false;
+        const auto derived = taskId(r.sessionId, r.parentThreadId, r.parentTurnId, r.callId);
+        auto expected = encode(r);
+        expected.insert("version", 1);
+        if (input.error() != QFileDevice::NoError || obj != expected || file.fileName() != r.id + ".json" ||
+            r.id != derived || r.sessionId.isEmpty() || r.parentThreadId.isEmpty() || r.parentTurnId.isEmpty() ||
+            r.callId.isEmpty() || r.cwd.isEmpty() || r.createdMs <= 0 || !valid(r.spec)) {
+            // A damaged record can name three different slots. Never create a
+            // replacement at any of them, even if the damaged file is renamed.
+            ++damagedTasks_;
+            static const QRegularExpression safeName(QStringLiteral(R"(\A[0-9a-f]{64}\.json\z)"));
+            if (taskExamples_.size() < 3 && safeName.match(file.fileName()).hasMatch())
+                taskExamples_ << file.fileName().left(12);
+            reservedIds_.insert(file.completeBaseName().toLower());
+            reservedIds_.insert(r.id.toLower());
+            reservedIds_.insert(derived);
+            continue;
         }
         records_.insert(r.id, r);
         bySession_[r.sessionId].append(r);
@@ -100,9 +118,15 @@ bool AgentTaskModule::Create(const ProjectToolCall& owner, const AgentTaskSpec& 
         task = *previous;
         return true;
     }
+    const QFileInfo target(QDir(directory_), id + ".json");
+    if (reservedIds_.contains(id) || target.exists() || ProjectFileAccess::isLink(target) ||
+        ProjectFileAccess::isLink(QFileInfo(directory_))) {
+        error = QStringLiteral("子 Agent 任务记录异常，已保留原文件。请修复历史记录后重启。");
+        return false;
+    }
     AgentTaskRecord r{id, owner.sessionId, owner.threadId, owner.turnId, owner.callId, spec, owner.cwd,
                       QDateTime::currentMSecsSinceEpoch()};
-    if (!AgentApp::StateFile::Save(QDir(directory_).filePath(id + ".json"), encode(r), error)) return false;
+    if (!AgentApp::StateFile::Save(target.filePath(), encode(r), error)) return false;
     records_.insert(id, r);
     auto& rows = bySession_[r.sessionId];
     rows.insert(std::lower_bound(rows.cbegin(), rows.cend(), r, earlier) - rows.cbegin(), r);
@@ -123,6 +147,14 @@ QStringList AgentTaskModule::SessionIds() const {
     return bySession_.keys();
 }
 
+QStringList AgentTaskModule::TaskRecoveryWarnings() const {
+    if (!damagedTasks_) return {};
+    const auto location = QStringLiteral("agent-tasks") +
+        (taskExamples_.isEmpty() ? QString{} : " / " + taskExamples_.join(QStringLiteral("、")));
+    return {QStringLiteral("已隔离 %1 条异常的子 Agent 任务记录（%2），原文件已保留。请修复后重启。")
+                .arg(damagedTasks_).arg(location)};
+}
+
 quint64 AgentTaskModule::Subscribe(std::function<void(const QString&)> listener) {
     if (!listener) return 0;
     listeners_.insert(++nextToken_, std::move(listener));
@@ -139,5 +171,8 @@ void AgentTaskModule::Release(AgentApp::AgentModuleApi*) noexcept {
     listeners_.clear();
     bySession_.clear();
     records_.clear();
+    reservedIds_.clear();
+    damagedTasks_ = 0;
+    taskExamples_.clear();
     projects_ = nullptr;
 }

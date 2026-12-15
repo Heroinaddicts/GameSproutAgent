@@ -1,6 +1,15 @@
 #pragma once
 
 #include "IToolRunModule.h"
+#include <QStringList>
+
+// Optional host diagnostics on AgentTaskModule and AgentRunModule. Never expose
+// filenames, task input, receipts, or model output through these messages.
+class IAgentTaskRecovery {
+public:
+    virtual ~IAgentTaskRecovery() = default;
+    virtual QStringList TaskRecoveryWarnings() const = 0;
+};
 
 struct AgentTaskSpec {
     QString title, goal, scope, input, acceptance, kind;

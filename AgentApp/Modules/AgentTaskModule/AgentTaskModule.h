@@ -3,6 +3,7 @@
 #include "Header.h"
 #include "IProjectRequirements.h"
 #include <QHash>
+#include <QSet>
 #include <memory>
 
 class ICollaborationModule;
@@ -11,7 +12,7 @@ class IProjectModule;
 class ISessionRoster;
 struct RequirementIndex;
 
-class AgentTaskModule final : public IAgentTaskModule, public IProjectRequirements {
+class AgentTaskModule final : public IAgentTaskModule, public IProjectRequirements, public IAgentTaskRecovery {
 private:
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi* api) override;
@@ -20,6 +21,7 @@ private:
                 bool& created, QString& error) override;
     QList<AgentTaskRecord> Records(const QString& sessionId) const override;
     QStringList SessionIds() const override;
+    QStringList TaskRecoveryWarnings() const override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
 
@@ -38,6 +40,9 @@ private:
     IProjectModule* projects_ = nullptr;
     QString directory_;
     QHash<QString, AgentTaskRecord> records_;
+    QSet<QString> reservedIds_;
+    qsizetype damagedTasks_ = 0;
+    QStringList taskExamples_;
     QHash<QString, QList<AgentTaskRecord>> bySession_;
     QHash<quint64, std::function<void(const QString&)>> listeners_;
     quint64 nextToken_ = 0;

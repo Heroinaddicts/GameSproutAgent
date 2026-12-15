@@ -9,7 +9,7 @@
 class AgentHistoryStore : public IAgentHistory, public IAgentTraceWriter {
 public:
     ~AgentHistoryStore() override;
-    bool OpenHistory(const QString& directory);
+    bool OpenHistory(const QString& directory, bool isolateDamaged = false);
     bool FlushHistory();
     bool CloseHistory();
     QSet<QString> RestoreRollout(const QString& session, const QString& thread, const QString& path) override;
@@ -22,12 +22,18 @@ public:
     quint64 SubscribeTrace(std::function<void(const AgentTraceRef&)> callback) override;
     void UnsubscribeTrace(quint64 id) override { observers_.remove(id); }
 
+protected:
+    const HistoryFiles::Isolation& HistoryIssues() const { return historyIssues_; }
+
 private:
     using Turn = AgentHistoryJournal::Turn;
     Turn* Find(const QString& id) const;
+    void Quarantine(const QString& id) const;
     bool ReadyForDisplay(const AgentTraceRef&) const override;
     void Notify(const AgentTraceRef&) const;
     void Commit(const QString& id, Turn& turn, const AgentTraceRef& changed, bool snapshot);
+    mutable HistoryFiles::Isolation historyIssues_;
+    bool isolateDamaged_ = false;
     mutable QHash<QString, Turn> turns_;
     QHash<QString, QSet<QString>> sessionTurns_;
     mutable QHash<QString, QList<AgentTraceTurn>> orderedTurns_;

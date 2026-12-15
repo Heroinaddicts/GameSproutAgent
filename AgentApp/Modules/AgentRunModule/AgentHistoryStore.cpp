@@ -58,17 +58,32 @@ bool AgentHistoryStore::CloseHistory() {
     sessionTurns_.clear();
     orderedTurns_.clear();
     turns_.clear();
+    historyIssues_ = {};
     return ok;
 }
 
 AgentHistoryStore::Turn* AgentHistoryStore::Find(const QString& id) const {
+    if (historyIssues_.blocked.contains(id)) return nullptr;
     auto it=turns_.find(id);
-    if (it==turns_.end() || !AgentHistoryJournal::Read(historyDirectory_,id,it.value())) return nullptr;
+    if (it==turns_.end()) return nullptr;
+    if (!AgentHistoryJournal::Read(historyDirectory_,id,it.value())) {
+        if (isolateDamaged_) Quarantine(id);
+        return nullptr;
+    }
     return &it.value();
+}
+
+void AgentHistoryStore::Quarantine(const QString& id) const {
+    // Index-only snapshots can expose body damage on their first lookup.
+    const auto it=turns_.constFind(id);
+    if (it==turns_.cend() || !it->events.isEmpty() || historyIssues_.blocked.contains(id)) return;
+    historyIssues_.add(id);
+    orderedTurns_.remove(it->info.root.sessionId);
 }
 
 bool AgentHistoryStore::ReadyForDisplay(const AgentTraceRef& actor) const {
     const auto id=AgentHistoryJournal::Key(actor);
+    if (historyIssues_.blocked.contains(id)) return false;
     const auto indexed=turns_.constFind(id);
     if (indexed==turns_.cend() || !displayContext_) return false;
     if (!indexed->events.isEmpty()) return true;
@@ -88,7 +103,11 @@ bool AgentHistoryStore::ReadyForDisplay(const AgentTraceRef& actor) const {
             // An authoritative lookup or a live event may already have won
             // the race. Never replace its state with a late disk snapshot.
             if (current->events.isEmpty()) {
-                if (!ok || current->revision!=turn.revision) return;
+                if (!ok) {
+                    if (isolateDamaged_) Quarantine(id);
+                    return;
+                }
+                if (current->revision!=turn.revision || historyIssues_.blocked.contains(id)) return;
                 current.value()=std::move(turn);
             }
             auto ref=current->info.root;
@@ -103,8 +122,10 @@ bool AgentHistoryStore::ReadyForDisplay(const AgentTraceRef& actor) const {
     return false;
 }
 
-bool AgentHistoryStore::OpenHistory(const QString& path) {
-    if (!CloseHistory() || !AgentHistoryJournal::Scan(path,turns_)) return false;
+bool AgentHistoryStore::OpenHistory(const QString& path, bool isolateDamaged) {
+    if (!CloseHistory()) return false;
+    isolateDamaged_=isolateDamaged;
+    if (!AgentHistoryJournal::Scan(path,turns_,isolateDamaged ? &historyIssues_ : nullptr)) return false;
     historyDirectory_=path;
     writer_=std::make_unique<AgentHistoryJournal>(path);
     readers_.setMaxThreadCount(2);
@@ -152,7 +173,7 @@ QSet<QString> AgentHistoryStore::ImportRollout(const QString& session,const QStr
         const AgentTraceRef ref{session,thread,it.key(),{}};
         if (!writer_ || it->isEmpty() || it.key().isEmpty()) continue;
         const auto id=AgentHistoryJournal::Key(ref);
-        if (turns_.contains(id) && !Find(id)) continue;
+        if (historyIssues_.blocked.contains(id) || (turns_.contains(id) && !Find(id))) continue;
         const auto previous=turns_.value(id);
         Turn t{{ref,it->first().observedMs},*it,previous.revision};
         // A fully observed turn already has the timestamps and tool receipts shown live.
@@ -212,7 +233,7 @@ void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, con
         a.parentTurnId.isEmpty() || kind.isEmpty() || item.isEmpty())
         return;
     const auto id=AgentHistoryJournal::Key(a);
-    if (turns_.contains(id) && !Find(id)) return;
+    if (historyIssues_.blocked.contains(id) || (turns_.contains(id) && !Find(id))) return;
     auto& t=turns_[id];
     // Position lookups are local to an actor. Index once after replay or a
     // corrected snapshot instead of rescanning every prior tool per append.
@@ -301,7 +322,8 @@ QList<AgentTraceTurn> AgentHistoryStore::Turns(const QString& session) const {
     if (ids == sessionTurns_.cend()) return {};
     QList<AgentTraceTurn> result;
     result.reserve(ids->size());
-    for (const auto& id : *ids) result.append(turns_.constFind(id)->info);
+    for (const auto& id : *ids)
+        if (!historyIssues_.blocked.contains(id)) result.append(turns_.constFind(id)->info);
     std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
         if (a.startedMs != b.startedMs) return a.startedMs < b.startedMs;
         if (a.root.parentTurnId != b.root.parentTurnId) return a.root.parentTurnId < b.root.parentTurnId;

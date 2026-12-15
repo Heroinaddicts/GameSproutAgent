@@ -1,5 +1,6 @@
 #pragma once
 #include "IAgentHistory.h"
+#include "HistoryFiles.h"
 
 #include <condition_variable>
 #include <deque>
@@ -18,7 +19,7 @@ public:
         bool dirty = false;
     };
     static QString Key(const AgentTraceRef& ref);
-    static bool Scan(const QString& directory, QHash<QString,Turn>& turns);
+    static bool Scan(const QString& directory, QHash<QString,Turn>& turns, HistoryFiles::Isolation* issues);
     static bool Read(const QString& directory, const QString& id, Turn& indexed);
 
     explicit AgentHistoryJournal(QString directory);
