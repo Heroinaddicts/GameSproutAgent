@@ -1,10 +1,19 @@
 """Relay-local accounting. Never include prompts, paths, keys or provider response bodies."""
 from collections import defaultdict
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
+import secrets
+import tempfile
 import threading
 import time
+
+try:
+    import sqlite3
+except ImportError:
+    sqlite3 = None
 
 LOCAL = timezone(timedelta(hours=8))
 # https://api-docs.deepseek.com/zh-cn/quick_start/pricing/ (2026-12-14)
@@ -70,33 +79,152 @@ def policy(fields):
 
 
 class BudgetRejected(ValueError):
-    pass
+    def __init__(self, message, totals=None):
+        super().__init__(message)
+        self.totals = totals
 
 
 class Ledger:
-    """One per desktop relay. Serialize reservations, append and snapshots across agent threads."""
+    """The JSONL journal contains one final record per upstream attempt.
+
+    A small SQLite sidecar holds only unresolved attempts. BEGIN IMMEDIATE
+    serializes admission and settlement across threads and overlapping relays.
+    Never keep that transaction open while contacting the provider.
+    """
     def __init__(self, path):
         self.path = path
+        self.holds = path.with_name(path.name + ".holds.sqlite3")
         self.lock = threading.Lock()
+        self.active = set()
+        self.opened = False
+        self._reset()
+
+    def _reset(self):
         self.tasks = defaultdict(lambda: defaultdict(int))
         self.daily = defaultdict(int)
-        self.pending = {}
-        self.unreadable = False
+        self.offset = 0
+        self.stamp = None
+
+    def _publish_empty_database(self):
+        """Only a complete, closed database may become visible to competing relays."""
+        fd, temp = tempfile.mkstemp(dir=self.holds.parent, prefix=self.holds.name + ".", suffix=".tmp")
         try:
-            with path.open("rb") as journal:
-                for line in journal:
-                    try:
-                        row = json.loads(line)
-                        if "task" in row:
-                            self._add(row)
-                    except (ValueError, KeyError, OverflowError, TypeError):
-                        self.unreadable = True
+            os.close(fd)
+            with closing(sqlite3.connect(temp)) as db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("""CREATE TABLE holds (
+                    attempt TEXT PRIMARY KEY, task TEXT NOT NULL, at INTEGER NOT NULL,
+                    retry INTEGER NOT NULL CHECK(retry IN (0,1)), amount INTEGER NOT NULL CHECK(amount>=0),
+                    model TEXT NOT NULL)""")
+                db.execute("CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), size INTEGER NOT NULL CHECK(size>=0))")
+                db.execute("INSERT INTO journal VALUES (1,0)")
+                db.execute("PRAGMA user_version=1")
+                db.commit()
+            try:
+                # Windows rename refuses an existing target. POSIX rename
+                # would replace it, so publish with a no-clobber hard link.
+                if os.name == "nt":
+                    os.rename(temp, self.holds)
+                else:
+                    os.link(temp, self.holds)
+            except FileExistsError:
+                pass  # The winning database is validated below like any other.
+        finally:
+            try:
+                os.unlink(temp)
+            except FileNotFoundError:
+                pass
+
+    @contextmanager
+    def _transaction(self, *, starting=None, finishing=None):
+        """Refresh only the new journal tail under the same lock as the holds."""
+        with self.lock:
+            if finishing is not None:
+                self.active.discard(finishing)
+            if sqlite3 is None:
+                raise BudgetRejected("当前 Python 缺少 sqlite3，无法持久化预算预留，已停止追加请求。")
+            reconciled = False
+            try:
+                if not self.opened and not self.holds.exists():
+                    self._publish_empty_database()
+                # Never let connect() create or initialize the live file.
+                uri = self.holds.absolute().as_uri() + "?mode=rw"
+                with closing(sqlite3.connect(uri, timeout=5, uri=True)) as db:
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute("BEGIN IMMEDIATE")
+                    if (db.execute("PRAGMA user_version").fetchone()[0] != 1
+                            or db.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"):
+                        raise ValueError("预算预留库无效")
+                    self.opened = True
+                    self._refresh(db)
+                    reconciled = bool(db.total_changes)
+                    yield db
+                    db.commit()
+                    if starting is not None:
+                        self.active.add(starting)
+            except BudgetRejected:
+                # A rejected admission also rolls back any reconciliation
+                # of the uncheckpointed tail. Re-read it on the next attempt.
+                if reconciled:
+                    self._reset()
+                raise
+            except (sqlite3.Error, OSError, ValueError, LookupError, TypeError, OverflowError) as exc:
+                self._reset()
+                raise BudgetRejected("预算日志无法核对或持久化，未核实的费用仍占用额度，已停止追加请求。") from exc
+
+    def _refresh(self, db):
+        checkpoint = db.execute("SELECT size FROM journal WHERE id=1").fetchone()["size"]
+        minimum = max(self.offset, checkpoint)
+        try:
+            journal = self.path.open("rb")
         except FileNotFoundError:
-            pass
-        except OSError:
-            self.unreadable = True
+            if minimum:
+                raise
+            return
+        with journal:
+            info = os.fstat(journal.fileno())
+            size = info.st_size
+            if size < minimum:
+                raise ValueError("预算日志不完整")
+            stamp = (info.st_ino,info.st_mtime_ns)
+            if self.stamp and (self.stamp[0] != stamp[0] or size == self.offset and self.stamp != stamp):
+                self._reset()
+            if size > checkpoint:
+                # The process may have exited between write() and fsync().
+                # Never drop a hold on the strength of unsynced bytes.
+                with self.path.open("ab") as recovered:
+                    os.fsync(recovered.fileno())
+            journal.seek(self.offset)
+            for line in journal:
+                if not line.endswith(b"\n"):
+                    raise ValueError("预算日志末行不完整")
+                row = json.loads(line)
+                self._add(row)
+                # A crash after the append but before the SQLite commit
+                # leaves both records. The completed attempt takes precedence.
+                if journal.tell() > checkpoint and "attempt_id" in row:
+                    deleted = db.execute("""DELETE FROM holds WHERE attempt=? AND task=? AND at=?
+                                            AND retry=? AND model=?""",
+                                         (row["attempt_id"],row["task"],row["time_unix"],row["retry"],row["model"]))
+                    if deleted.rowcount != 1:
+                        raise ValueError("费用回执与预留不一致")
+            self.offset = journal.tell()
+            self.stamp = stamp
+        if self.offset != checkpoint:
+            self._checkpoint(db)
+
+    def _checkpoint(self, db):
+        db.execute("UPDATE journal SET size=? WHERE id=1", (self.offset,))
 
     def _add(self, row):
+        if (not isinstance(row,dict) or type(row.get("retry")) is not bool
+                or not isinstance(row.get("task"), str) or type(row.get("time_unix")) is not int
+                or any(value is not None and (type(value) is not int or value < 0)
+                       for value in (row.get("input"),row.get("cached"),row.get("output"),row["cost_nano_cny"]))
+                or type(row.get("held")) is not int or row["held"] < 0):
+            raise ValueError("费用回执无效")
         bucket = day(row["time_unix"])
         totals = self.tasks[row["task"]]
         totals["requests"] += 1
@@ -117,11 +245,27 @@ class Ledger:
         self.daily[bucket, "held"] += row["held"]
         totals["held"] += row["held"]
 
-    def _snapshot(self, key, bucket):
+    def _snapshot(self, key, bucket, pending):
         t = self.tasks[key]
         result = {k: t[k] for k in ("requests", "input", "cached", "output", "retries", "unknown_requests")}
+        result["held_nano_cny"] = t["held"]
+        result["daily_held_nano_cny"] = self.daily[bucket, "held"]
+        # Live concurrent calls are included in admission, not reported as
+        # lost usage. A prior relay's unresolved calls have no token receipt.
+        lost = False
+        for token, task, at, retry, amount, _ in pending:
+            if token in self.active:
+                continue
+            if day(at) == bucket:
+                result["daily_held_nano_cny"] += amount
+            if task == key:
+                lost = True
+                result["requests"] += 1
+                result["unknown_requests"] += 1
+                result["retries"] += retry
+                result["held_nano_cny"] += amount
         for k in ("input", "cached", "output"):
-            if t["missing_" + k]:
+            if lost or t["missing_" + k]:
                 result[k] = None
         if t["requests"] > t["unknown_requests"]:
             result["cost_nano_cny"] = t["cost_nano_cny"]
@@ -136,39 +280,59 @@ class Ledger:
         if bounded and (model not in RATES or any(type(n) is not int or n <= 0 for n in (inputs, outputs))):
             raise BudgetRejected("当前服务或请求无法估算费用，已按预算设置停止，未发送推理请求。")
         amount = price(model, now, inputs, 0, outputs) or 0
-        with self.lock:
-            if self.unreadable and (bounded or retry and retries >= 0):
-                raise BudgetRejected("预算日志不完整，无法确认剩余额度，未发送推理请求。")
+        token = secrets.token_hex(16)
+        with self._transaction(starting=token) as db:
             t = self.tasks[key]
-            own = [entry for entry in self.pending.values() if entry[0] == key]
-            if retry and retries >= 0 and t["retries"] + sum(e[2] for e in own) >= retries:
-                raise BudgetRejected("本任务自动重试次数已达上限，已停止重试。")
-            if task_limit and t["cost_nano_cny"] + t["held"] + sum(e[1] for e in own) + amount > task_limit * FEN:
-                raise BudgetRejected("按输入未命中缓存和最大输出预留后将超过任务预算，未发送推理请求。")
+            pending = db.execute("SELECT * FROM holds").fetchall()
+            own = [entry for entry in pending if entry["task"] == key]
+            def reject(message):
+                totals = self._snapshot(key, bucket, pending)
+                if totals["unknown_requests"] or totals["daily_held_nano_cny"]:
+                    message += " 存在用量未知的请求，预留额度或重试次数尚未释放。"
+                    raise BudgetRejected(message, totals)
+                raise BudgetRejected(message)
+            if retry and retries >= 0 and t["retries"] + sum(e["retry"] for e in own) >= retries:
+                reject("本任务自动重试次数已达上限，已停止重试。")
+            if task_limit and t["cost_nano_cny"] + t["held"] + sum(e["amount"] for e in own) + amount > task_limit * FEN:
+                reject("按输入未命中缓存和最大输出预留后将超过任务预算，未发送推理请求。")
             if daily_limit and (self.daily[bucket] + self.daily[bucket, "held"]
-                                + sum(e[1] for e in self.pending.values()) + amount > daily_limit * FEN):
-                raise BudgetRejected("按输入未命中缓存和最大输出预留后将超过今日预算，未发送推理请求。")
-            token = object()
-            self.pending[token] = (key, amount, retry)
+                                + sum(e["amount"] for e in pending if day(e["at"]) == bucket) + amount > daily_limit * FEN):
+                reject("按输入未命中缓存和最大输出预留后将超过今日预算，未发送推理请求。")
+            db.execute("INSERT INTO holds VALUES (?,?,?,?,?,?)", (token,key,now,int(retry),amount,model))
             return token
 
     def finish(self, token, row):
-        with self.lock:
-            key, amount, retry = self.pending.pop(token)
+        with self._transaction(finishing=token) as db:
+            hold = db.execute("SELECT task,at,retry,amount,model FROM holds WHERE attempt=?", (token,)).fetchone()
+            if not hold:
+                return  # Already released or settled.
+            key, at, retry, amount, model = hold
+            db.execute("DELETE FROM holds WHERE attempt=?", (token,))
             if row is None:
                 return
-            cost = price(row["model"], row["time_unix"], row["input"], row["cached"], row["output"])
+            row = dict(row, attempt_id=token, model=model, time_unix=at, task=key, retry=bool(retry))
+            if row["input"] is None or row["cached"] is not None and row["cached"] > row["input"]:
+                row["cached"] = None
+            cost = price(model, at, row["input"], row["cached"], row["output"])
             if cost is None:
                 # An incomplete receipt can still establish a larger possible
                 # charge, e.g. a higher input count but no cache breakdown.
                 conservative = price(row["model"], row["time_unix"], row["input"], 0,
                                      row["output"] if row["output"] is not None else row.get("max_output_tokens"))
                 amount = max(amount, conservative or 0)
-            row.update(task=key, retry=retry, cost_nano_cny=cost, held=amount if cost is None else 0)
+            row.update(cost_nano_cny=cost, held=amount if cost is None else 0)
+            # The hold deletion is uncommitted until the complete receipt is
+            # durable. SQLite rolls it back on any append error or process exit.
+            with self.path.open("ab") as journal:
+                data = json.dumps(row, separators=(",", ":")).encode() + b"\n"
+                if journal.write(data) != len(data):
+                    raise OSError("预算日志未完整写入")
+                journal.flush()
+                os.fsync(journal.fileno())
+                self.offset = journal.tell()
+            info = self.path.stat()
+            self.stamp = (info.st_ino,info.st_mtime_ns)
+            self._checkpoint(db)
             self._add(row)
-            try:
-                with self.path.open("ab") as journal:
-                    journal.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
-            except OSError:
-                self.unreadable = True
-            return self._snapshot(key, day(row["time_unix"]))
+            pending = db.execute("SELECT * FROM holds")
+            return self._snapshot(key, day(at), pending)

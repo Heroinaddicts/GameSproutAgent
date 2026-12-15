@@ -51,6 +51,10 @@ class AgentBudgetView final : public AgentApp::IAgentView {
                 budgets_->Bind("task-main", lead, "task-thread", error) &&
                 totals("task-main") == 6 && totals(guardian) == 2,
                 "Continuation or reviewer teardown erased current task totals");
+        const auto prior = budgets_->Snapshot("task-main").taskUsage;
+        require(prior.heldNanoCny == 8000000 && prior.dailyHeldNanoCny == 13000000 &&
+                prior.unknownRequests == 1 && budgets_->Snapshot(guardian).taskUsage.heldNanoCny == 0,
+                "Persisted reservations disappeared or leaked into reviewer totals");
         require(budgets_->Snapshot("task-main").recovery == "batch" &&
                 budgets_->Snapshot(guardian).recovery == "checkpoint", "Continuation lost current reminders");
         bool refreshed = false, reviewRefreshed = false;
@@ -63,6 +67,8 @@ class AgentBudgetView final : public AgentApp::IAgentView {
         budgets_->Unsubscribe(listener);
         require(switched && refreshed && reviewRefreshed, "Changing tasks did not refresh both usage displays");
         const auto rebound = budgets_->Snapshot("task-main");
+        require(rebound.taskUsage.heldNanoCny == 0 && rebound.taskUsage.dailyHeldNanoCny == 0,
+                "A different task inherited the old usage snapshot");
         require(rebound.recovery.isEmpty() && !rebound.recoveryFormatPassed && rebound.requests == 6 &&
                 budgets_->Snapshot(guardian).recovery.isEmpty(), "Task switch retained prior reminders or lost request counts");
         const auto work = [&](int number) {
@@ -148,17 +154,29 @@ class AgentBudgetView final : public AgentApp::IAgentView {
         task.dailyCostNanoCny = 12345600000LL;
         task.retries = 1;
         const auto priced = AgentPresentation::taskUsage(task);
+        require(!priced.contains(QStringLiteral("占额")) &&
+                !AgentPresentation::taskUsageNote(task).contains(QStringLiteral("占额")),
+                "Zero reservations cluttered a settled receipt");
         require(priced.contains(QStringLiteral("缓存命中 640000")) && priced.contains(QStringLiteral("重试 1 次")) &&
                 priced.contains(QStringLiteral("预估 ¥0.2501")) &&
                 AgentPresentation::taskUsageNote(task).contains(QStringLiteral("¥12.3456")) &&
                 AgentPresentation::estimatedYuan(2000).contains(QStringLiteral("不足")),
                 "Task and daily amounts, retries or cached input displayed incorrectly");
         task.unknownRequests = 1;
+        task.heldNanoCny = 8000000;
+        task.dailyHeldNanoCny = 13000000;
+        const auto held = AgentPresentation::taskUsage(task);
+        require(held.contains(QStringLiteral("本任务未知占额 ¥0.0080")) &&
+                held.contains(QStringLiteral("当日未知占额 ¥0.0130")) &&
+                held.contains(QStringLiteral("已计价部分预估 ¥0.2501")) &&
+                AgentPresentation::taskUsageNote(task).contains(QStringLiteral("¥12.3456")),
+                "Unknown reservations were merged into estimated task or daily spend");
         require(AgentPresentation::taskUsage(task).contains(QStringLiteral("已计价部分预估")) &&
                 AgentPresentation::taskUsage(task).contains(QStringLiteral("1 次未回报用量，统计不完整")),
                 "Partial usage was presented as a complete bill");
         task.unknownRequests = task.requests;
-        require(!AgentPresentation::taskUsage(task).contains(QStringLiteral("预估")),
+        require(!AgentPresentation::taskUsage(task).contains(QStringLiteral("预估")) &&
+                AgentPresentation::taskUsage(task).contains(QStringLiteral("¥0.0080")),
                 "A task without a single reported usage was shown with a price");
         const auto estimated = budgets_->Snapshot("estimated");
         const auto reported = budgets_->Snapshot("reported");

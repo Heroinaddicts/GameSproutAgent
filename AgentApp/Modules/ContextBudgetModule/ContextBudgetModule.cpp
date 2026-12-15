@@ -574,6 +574,8 @@ ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentCont
     s.taskUsage.output = totals.value("output").toInteger(-1);
     s.taskUsage.retries = totals.value("retries").toInteger(-1);
     s.taskUsage.unknownRequests = totals.value("unknown_requests").toInteger(0);
+    s.taskUsage.heldNanoCny = totals.value("held_nano_cny").toInteger(0);
+    s.taskUsage.dailyHeldNanoCny = totals.value("daily_held_nano_cny").toInteger(0);
     if (route.priced) {
         s.taskUsage.costNanoCny = totals.value("cost_nano_cny").toInteger(-1);
         s.taskUsage.dailyCostNanoCny = totals.value("daily_cost_nano_cny").toInteger(-1);
@@ -681,7 +683,7 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
         const auto source = event.value("task_usage").toObject();
         QJsonObject totals;
         for (const auto* key : {"requests", "input", "cached", "output", "retries", "unknown_requests",
-                                "cost_nano_cny", "daily_cost_nano_cny"}) {
+                                "cost_nano_cny", "daily_cost_nano_cny", "held_nano_cny", "daily_held_nano_cny"}) {
             const qint64 value = source.value(key).toInteger(-1);
             if (value >= 0) totals.insert(key, value);
         }

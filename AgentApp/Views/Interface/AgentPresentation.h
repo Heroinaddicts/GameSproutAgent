@@ -3,6 +3,7 @@
 #include "IAgentRunModule.h"
 #include "IContextBudgetModule.h"
 #include "ISessionModule.h"
+#include <QStringList>
 
 namespace AgentPresentation {
 
@@ -13,7 +14,13 @@ inline QString estimatedYuan(qint64 nanoCny) {
 }
 
 inline QString taskUsage(const AgentTaskUsage& usage) {
-    if (usage.requests < 0) return {};
+    // Task and daily reservations can overlap. Neither is a reported charge.
+    QStringList held;
+    if (usage.heldNanoCny > 0)
+        held << QStringLiteral("本任务未知占额 %1").arg(estimatedYuan(usage.heldNanoCny));
+    if (usage.dailyHeldNanoCny > 0)
+        held << QStringLiteral("当日未知占额 %1").arg(estimatedYuan(usage.dailyHeldNanoCny));
+    if (usage.requests < 0) return held.join(QStringLiteral(" · "));
     QString text = QStringLiteral("本任务累计 %1 次请求").arg(usage.requests);
     if (usage.retries > 0) text += QStringLiteral("（重试 %1 次）").arg(usage.retries);
     const bool partial = usage.unknownRequests > 0;
@@ -24,20 +31,26 @@ inline QString taskUsage(const AgentTaskUsage& usage) {
     }
     if (usage.output >= 0 && anyReported) text += QStringLiteral(" · 输出 %1").arg(usage.output);
     if (usage.costNanoCny >= 0 && anyReported)
-        text += (partial ? QStringLiteral(" · 已计价部分预估 %1") : QStringLiteral(" · 预估 %1")).arg(estimatedYuan(usage.costNanoCny));
+        text += (partial || usage.heldNanoCny > 0 ? QStringLiteral(" · 已计价部分预估 %1") : QStringLiteral(" · 预估 %1"))
+                    .arg(estimatedYuan(usage.costNanoCny));
     if (partial) text += QStringLiteral(" · %1 次未回报用量，统计不完整").arg(usage.unknownRequests);
+    if (!held.isEmpty()) text += '\n' + held.join(QStringLiteral(" · "));
     return text;
 }
 
 inline QString taskUsageNote(const AgentTaskUsage& usage) {
-    if (usage.requests < 0) return {};
-    QString note = QStringLiteral("累计输入包含重复发送的上下文，缓存命中已计入输入。");
+    QStringList notes;
+    if (usage.requests >= 0)
+        notes << QStringLiteral("累计输入包含重复发送的上下文，缓存命中已计入输入。");
+    if (usage.heldNanoCny > 0 || usage.dailyHeldNanoCny > 0)
+        notes << QStringLiteral("未知占额用于预留预算，费用尚未确认，未计入已计价金额。任务与当日占额可能重叠。");
+    if (usage.requests < 0) return notes.join('\n');
     if (usage.dailyCostNanoCny >= 0)
-        note += QStringLiteral("\n截至本次统计，AgentApp 当日全部已计价 DeepSeek 请求预估 %1（北京时间）。")
+        notes << QStringLiteral("截至本次统计，AgentApp 当日全部已计价 DeepSeek 请求预估 %1（北京时间）。")
                     .arg(estimatedYuan(usage.dailyCostNanoCny));
     if (usage.costNanoCny >= 0 || usage.dailyCostNanoCny >= 0)
-        note += QStringLiteral("\n按 DeepSeek 工作日分时价格估算，节假日可能有差异，以服务商账单为准。");
-    return note;
+        notes << QStringLiteral("按 DeepSeek 工作日分时价格估算，节假日可能有差异，以服务商账单为准。");
+    return notes.join('\n');
 }
 
 inline QString budgetUsage(const ContextBudgetSnapshot& budget) {

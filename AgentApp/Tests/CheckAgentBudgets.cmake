@@ -20,7 +20,8 @@ file(WRITE "${root}/profile/budget/sessions.json" [=[{
     "agents": {
         "task-main": {"thread":"task-thread","role":"project_lead","pinnedContext":{"task_id":"first"},
                       "usage":{"id":"a","requests":6,"recovery":"batch","recoveryFormatPassed":true},
-                      "taskUsage":{"requests":6,"input":12345,"output":800}},
+                      "taskUsage":{"requests":6,"input":12345,"output":800,"unknown_requests":1,
+                                   "held_nano_cny":8000000,"daily_held_nano_cny":13000000}},
         "guardian/task-main": {"role":"guardian","parentAgent":"task-main","pinnedContext":{"task_id":"first"},
                                "usage":{"id":"b","requests":2,"recovery":"checkpoint"},
                                "taskUsage":{"requests":2,"input":1500,"output":101}},

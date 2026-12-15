@@ -4033,6 +4033,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reservation = ledger.reserve(key, self.meter_model, limits, self.native_retry or self.attempts > 0,
                                                   counted_input, req["max_output_tokens"], self.attempt_time)
             except task_usage.BudgetRejected as exc:
+                if exc.totals is not None:
+                    self.report_task_usage(exc.totals)
                 if not self.attempts:
                     event(**dict(self.preflight, rejected=True, decision=str(exc)))
                 raise
@@ -4070,8 +4072,16 @@ class Handler(BaseHTTPRequestHandler):
                     headers[name] = self.headers[name]
             if self.upstream_authorization:
                 headers["Authorization"] = self.upstream_authorization
-            upstream.request("POST", s.upstream.path.rstrip("/") + "/responses", encode(req), headers)
+            payload = encode(req)
+            if paid:
+                # A connection failure before the HTTP request is provably
+                # unsent. Once request() starts, even an exception can follow
+                # a partial send or a provider that already accepted the body.
+                upstream.connect()
+                if self.disconnected():
+                    return False
             self.sent = True
+            upstream.request("POST", s.upstream.path.rstrip("/") + "/responses", payload, headers)
             # HTTPResponse may retain the only live fd after getresponse() handles
             # "Connection: close". Hold a duplicated descriptor until the request ends.
             sock = upstream.sock
@@ -4089,7 +4099,6 @@ class Handler(BaseHTTPRequestHandler):
             governed = self.governed_stage is not None and allowed is not None
             ticket = allowed is not None and bool(self.runtime_context.get("work_state", {}).get("ticket"))
             buffered = 200 <= response.status < 300
-            self.sent = buffered or response.status >= 500
             if buffered:
                 limit = req.get("max_output_tokens")
                 buffer_limit = MAX_GOVERNED_RESPONSE
@@ -4333,6 +4342,10 @@ class Handler(BaseHTTPRequestHandler):
                "reasoning_tokens": count(usage.get("output_tokens_details"),"reasoning_tokens")}
         token, self.reservation = self.reservation, None
         totals = self.server.ledger.finish(token, row)
+        if totals is not None:
+            self.report_task_usage(totals)
+
+    def report_task_usage(self, totals):
         binding = {"bindingTask": self.binding_task} if self.binding_task else {}
         event(kind="task_usage", agent=self.meter_agent, requestId=self.receipt, task_usage=totals,
               **binding, **self.route_meta)

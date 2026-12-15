@@ -21,6 +21,9 @@ struct AgentTaskUsage {
     qint64 dailyCostNanoCny = -1;
     qint64 retries = -1;
     qint64 unknownRequests = 0;
+    // Reservations without a confirmed price, separate from reported spending.
+    qint64 heldNanoCny = 0;
+    qint64 dailyHeldNanoCny = 0;
 };
 
 struct ContextBudgetSnapshot {
