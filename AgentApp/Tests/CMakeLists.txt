@@ -356,6 +356,14 @@ if(relay_test_python)
         "${CMAKE_CURRENT_BINARY_DIR}/requirement-context/$<CONFIG>")
     set_tests_properties(Agent.Workflow.RequirementContext PROPERTIES TIMEOUT 120
         ENVIRONMENT "AGENT_DIRECT_WORKFLOW=requirements")
+    add_test(NAME Agent.Workflow.RequirementDispatch COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/requirement-dispatch/$<CONFIG>")
+    set_tests_properties(Agent.Workflow.RequirementDispatch PROPERTIES TIMEOUT 120
+        ENVIRONMENT "AGENT_PROTOCOL_CASE=requirement-dispatch")
+    add_test(NAME Agent.Workflow.RequirementRecovery COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/requirement-recovery/$<CONFIG>")
+    set_tests_properties(Agent.Workflow.RequirementRecovery PROPERTIES TIMEOUT 180
+        ENVIRONMENT "AGENT_PROTOCOL_CASE=requirement-recovery")
     add_test(NAME Agent.Execution.AdditionalDirectories COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-directories/$<CONFIG>")
     set_tests_properties(Agent.Execution.AdditionalDirectories PROPERTIES TIMEOUT 110

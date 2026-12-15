@@ -30,9 +30,12 @@ managed_command = os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command"
 additional_directories = os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories"
 direct_resume = os.getenv("AGENT_DIRECT_WORKFLOW") == "resume"
 requirement_context = os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements"
+requirement_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-dispatch"
+requirement_recovery = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-recovery"
 rea_case = os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
 rea_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch"
-if managed_command or rea_case or rea_dispatch or direct_resume or additional_directories or requirement_context:
+if (managed_command or rea_case or rea_dispatch or direct_resume or additional_directories
+        or requirement_context or requirement_dispatch or requirement_recovery):
     scratch.mkdir(parents=True, exist_ok=True)
     fixture = tempfile.TemporaryDirectory(dir=scratch)
     root = Path(fixture.name)
@@ -174,6 +177,36 @@ if (not rea_case and (sys.platform == "darwin" or sys.platform.startswith("linux
     env.pop("AGENTAPP_CODEX_EXE")
     env.update(HOME=str(home), PATH=str(root / "empty-path"), AGENTAPP_PYTHON=sys.executable)
 print("Execution protocol fixture:", root, flush=True)
+if requirement_recovery:
+    missing = root / "missing"
+    for phase, data in (("seed", profile), ("missing", missing), ("restore", profile)):
+        if phase == "missing":
+            shutil.copytree(profile, missing)
+            (proof,) = [path for path in (missing / "native-spec-bindings").glob("*.json")
+                        if json.loads(path.read_bytes()).get("turn") == "frozen-turn"]
+            binding = json.loads(proof.read_bytes())
+            assert binding["revision"] == 1 and binding["project"] == "p"
+            native = json.loads((root / (binding["thread"] + ".json")).read_bytes())
+            assert len(native) == 1 and native[0]["status"] == "inProgress"
+            proof.unlink()
+        result = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, capture_output=True,
+                                env=dict(env, AGENTAPP_DATA_DIR=str(data), AGENT_SPEC_PHASE=phase), timeout=50)
+        text = (result.stdout + result.stderr).decode("utf-8", "replace")
+        if result.returncode or "Verified project execution protocol" not in text:
+            raise SystemExit(f"{phase}: host exit {result.returncode:#x}\n{text[-3200:]}")
+        assert (root / "spec-starts").read_text().splitlines() == ["seed"], "Recovery restarted inference"
+        tickets = list((data / "collaborations").glob("*.json"))
+        if phase == "restore":
+            (ticket,) = tickets
+            order = json.loads(ticket.read_bytes())
+            assert order["origin"]["thread"] == binding["thread"] and order["origin"]["turn"] == binding["turn"]
+            assert order["requester"] == binding["actor"] and order["workflow"]["specRevision"] == 1
+            assert [e["action"] for e in order["events"]].count("create") == 1
+        else:
+            assert not tickets, phase
+    fixture.cleanup()
+    print("Verified in-progress first dispatch across host restart with and without frozen source proof")
+    raise SystemExit(0)
 if output_routing:
     # A separate native host stages the prefix and is explicitly interrupted.
     # The second process must recover from private data, never from a model echo.
@@ -267,6 +300,27 @@ for row in rows:
     if row["method"] in ("thread/start","thread/resume"):
         assert row["shell"] is False, "Native terminal enabled for " + row["thread"]
 stored = {s["id"]: s for s in json.loads((profile / "sessions.json").read_bytes())["sessions"]}
+if requirement_dispatch:
+    turns = [row for row in rows if row["method"] == "turn/start"]
+    expected = [f"{stage}-{i}" for i in (0, 1) for stage in ("spec-holder", "spec-request", "execute", "review")]
+    assert [t["stage"] for t in turns] == expected, turns
+    for i in (0, 1):
+        holder, submitted, executed, reviewed = turns[i*4:i*4+4]
+        assert holder["spec"] is None and not submitted["automatic"]
+        assert executed["automatic"] and reviewed["automatic"]
+        assert submitted["spec"] == executed["spec"] == reviewed["spec"]
+        assert submitted["thread"] == reviewed["thread"] != executed["thread"]
+        if i == 0:
+            assert submitted["spec"] is None
+        else:
+            assert submitted["spec"]["revision"] == 1 and submitted["spec"]["text"] == "spec-rev-1"
+        ticket = json.loads((profile / "collaborations" / f"{i+1}.json").read_bytes())
+        assert [event["action"] for event in ticket["events"]] == ["create", "accept", "deliver", "sign"]
+        assert ticket["events"][-1]["actor"] == ticket["requester"] and ticket["responder"] == "a"
+        assert ticket["workflow"]["specRevision"] == i and ticket["origin"]["thread"] == submitted["thread"]
+    fixture.cleanup()
+    print("Verified queued specification binding through first dispatch, execution and review")
+    raise SystemExit(0)
 if os.getenv("AGENT_DIRECT_WORKFLOW"):
     main, = [s for s in stored.values() if s["projectId"] == "p"]
     if requirement_context:

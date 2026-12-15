@@ -388,6 +388,10 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
         if (project.id != owner.projectId) continue;
         const auto child = children_.constFind(actor);
         const bool boundTurn = live->startingTurn || !resumedTurn.isEmpty();
+        if (boundTurn && (live->spec.actor != actor || (child == children_.cend() && owner.threadId != thread))) {
+            error = QStringLiteral("原生回合与当前会话所属线程不一致，未绑定项目规格。");
+            return false;
+        }
         DocumentOutput::Policy output{project.id, project.outputDirectory, {}};
         if (live->startingTurn) {
             // Policy confirmation and document preparation can outlive the
@@ -689,10 +693,12 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
                 done(false,QStringLiteral("当前协调回合缺少可核对的原始用户需求，未建立工单。")); return;
             }
         }
+        int frozenSpecRevision = -1;
+        if (!DispatchSpec(owner,*live,origin,frozenSpecRevision,error)) { done(false,error); return; }
         const auto before = collaboration_->Requests(owner.projectId,owner.id);
         ok = collaboration_->Create(owner.projectId,owner.id,peerId,a["title"].toString(),a["acceptance"].toString(),
                                     a["task_id"].toString(),operation,result,error,
-                                    live->dispatch.number,live->dispatch.revision,origin);
+                                    live->dispatch.number,live->dispatch.revision,origin,frozenSpecRevision);
         if (ok) {
             auto receipt = inboxSummary(result, *productSessions_);
             receipt["acceptance"] = result.acceptance;

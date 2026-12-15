@@ -2,6 +2,7 @@
 #include "AgentStateFile.h"
 #include "IModelSettings.h"
 #include "../Shared/ProjectFileAccess.h"
+#include "../Shared/ProjectSpecification.h"
 
 #include <QDebug>
 #include <QDir>
@@ -489,13 +490,13 @@ bool SessionModule::ResumeRequirement(const QString& projectId, const QString& r
 }
 
 void SessionModule::Submit(const AgentSession& session, const QString& text, const QStringList& directories,
-                           qint64 dispatchNumber, const QString& requirementId) {
+                           qint64 dispatchNumber, const QString& requirementId, int frozenSpecRevision) {
     if (!requirementId.isEmpty()) {
         resumeAdapter_->ResumeRequirement(session.id,requirementId,text,session.approvalMode,directories);
         return;
     }
     adapter_->Send(session.id,text,DispatchMode(session,dispatchNumber),directories,
-                   dispatchNumber ? CodexInputKind::Collaboration : CodexInputKind::User);
+                   dispatchNumber ? CodexInputKind::Collaboration : CodexInputKind::User,frozenSpecRevision);
 }
 
 void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) {
@@ -506,6 +507,7 @@ void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) 
         auto& state = states_[owner];
         state.queuedText.clear();
         state.queuedRequirementId.clear();
+        state.queuedSpecRevision = -1;
         state.queuedDispatchNumber = 0;
         const auto job = dispatches_.find(number);
         if (job != dispatches_.end() && job->owner == owner && job->work.phase == "queued") {
@@ -536,6 +538,14 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
         error = QStringLiteral("该会话正在处理请求");
         return false;
     }
+    // Capture before Open, admission or a notification can yield to an edit.
+    // An existing dispatch or selected requirement has its own durable binding.
+    int frozenSpecRevision = -1;
+    if (!dispatchNumber && requirementId.isEmpty()) {
+        QJsonObject spec;
+        if (!AgentApp::ProjectSpecification::Load(*projects_,s.projectId,spec,error)) return false;
+        frozenSpecRevision = spec.value("revision").toInt();
+    }
     state.chat.error.clear();
     state.chat.queueCancelled = false;
     // A failed scheduler envelope belongs to the dispatch journal. Never put it
@@ -555,12 +565,13 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
         PrepareExecution(s,dispatchNumber);
         state.queuedText = text;
         state.queuedRequirementId = requirementId;
+        state.queuedSpecRevision = frozenSpecRevision;
         state.queuedDispatchNumber = dispatchNumber;
         Open(s, dispatchNumber);
     } else {
         state.chat.busy = true;
         Notify(sessionId);
-        Submit(s,text,directories,dispatchNumber,requirementId);
+        Submit(s,text,directories,dispatchNumber,requirementId,frozenSpecRevision);
     }
     if (!requirementId.isEmpty()) {
         const auto current = states_.constFind(sessionId);
@@ -663,6 +674,7 @@ void SessionModule::PutMessage(State& state, const QString& itemId, const QStrin
 void SessionModule::PreserveUnconfirmed(State& state) {
     state.queuedText.clear();
     state.queuedRequirementId.clear();
+    state.queuedSpecRevision = -1;
     state.queuedDispatchNumber = 0;
     if (state.unconfirmedText.isEmpty()) return;
     state.chat.unsentText = std::move(state.unconfirmedText);
@@ -723,6 +735,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         QString pending;
         pending.swap(state.queuedText);
         const auto requirementId = std::exchange(state.queuedRequirementId, QString{});
+        const auto frozenSpecRevision = std::exchange(state.queuedSpecRevision,-1);
         const auto dispatchNumber = std::exchange(state.queuedDispatchNumber, qint64{0});
         if (!pending.isEmpty() && state.chat.busy) {
             PreserveUnconfirmed(state);
@@ -735,7 +748,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             }
             else {
                 state.chat.busy = true;
-                Submit(*sit,pending,directories,dispatchNumber,requirementId);
+                Submit(*sit,pending,directories,dispatchNumber,requirementId,frozenSpecRevision);
             }
         }
         break;

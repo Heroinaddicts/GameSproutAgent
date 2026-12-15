@@ -31,22 +31,24 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     bool BindSessionTurn(const QString&, const QString&, const QString&, qint64, const QString&, QString&) override;
     void IndexTicket(const CollaborationRequest& request);
     void LoadSessionWorkFacts();
+    void IndexSessionWork(const QJsonObject& work, bool current);
     bool Create(const QString& projectId, const QString& requesterId, const QString& responderId, const QString& title,
                 const QString& acceptance, const QString& taskId, const QString& operationId,
                 CollaborationRequest& result, QString& error, qint64 parentNumber, int parentRevision,
-                const CollaborationOrigin& origin) override;
+                const CollaborationOrigin& origin, int frozenSpecRevision) override;
     bool AdvanceWorkflow(const QString&, const QString&, qint64, int, const QString&, const QJsonObject&,
                          CollaborationRequest&, QString&) override;
     bool ObserveWorkflow(const QString&, const QString&, qint64, int, const QString&, const QString&, bool,
                          const QJsonObject&, QString&) override;
     bool BeginSessionWork(const QString&, const QString&, const QString&, const QString&, const QString&, bool,
-                          QJsonObject&, QString&) override;
+                          QJsonObject&, QString&, int frozenSpecRevision) override;
     bool AdvanceSessionWork(const QString&, qint64, const QString&, const QJsonObject&, QString&) override;
     QJsonObject SessionProgress(const QString&) const override;
     void FinishSessionWork(const QString&, qint64, std::function<bool()>, std::function<void(QString)>) override;
     bool SaveSessionWork(QJsonObject work, QString& error);
     QHash<QString,QJsonObject> sessionWork_;
     QHash<QString,QMap<qint64,QJsonObject>> workByProject_;
+    QHash<QStringList,qint64> directByTurn_;
     QHash<QString,qint64> currentWork_;
     bool Apply(const QString& projectId, const QString& actorId, qint64 number, int expectedRevision,
                const QString& action, const QString& note, const QStringList& paths, const QString& operationId,

@@ -56,7 +56,7 @@ class LiveGoEditorView final : public AgentApp::IAgentView {
         const CollaborationOrigin origin{thread, "fixture-lookup-contract", contract};
         CollaborationRequest ticket;
         require(tickets_->Create(project_, main_, tests ? checks_ : core_, tests ? "Lookup tests" : "Implement Lookup",
-                                 contract + task, {}, tests ? "lab-checks" : "lab-core", ticket, error, 0, 0, origin), error);
+                                 contract + task, {}, tests ? "lab-checks" : "lab-core", ticket, error, 0, 0, origin, 0), error);
     }
 
     void open() {

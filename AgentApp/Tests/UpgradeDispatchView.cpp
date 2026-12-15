@@ -156,7 +156,7 @@ class UpgradeDispatchView final : public AgentApp::IAgentView {
                 const auto turn = adapter_->Turns(main_).last().toObject()["id"].toString();
                 CollaborationRequest ticket;
                 check(collaboration_->Create("p", main_, foundation_, "Code audit", "Report outcome", {}, "1", ticket,
-                                             error, 0, 0, {"thread-" + main_, turn, goal_}), error);
+                                             error, 0, 0, {"thread-" + main_, turn, goal_}, 0), error);
                 adapter_->Complete(main_, QStringLiteral("工单 #1 已接单，仍在分析中。"));
                 ++step_;
             } else if (pass_ == "ui-fail" && step_ == 1 && impl.size() == 1) {

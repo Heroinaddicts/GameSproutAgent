@@ -19,6 +19,30 @@ QJsonObject resumeContext(const QString& request, int specRevision, const QJsonA
     }
     return {{"original_request",bounded(request,1536)},{"spec_revision",specRevision},{"evidence",receipts}};
 }
+
+bool invalidSource(QString& error) {
+    error = QStringLiteral("无法确认原任务提交时的项目规格修订，请核对原始会话与回合。");
+    return false;
+}
+
+// An existing root order can independently attest to its own source, even
+// if the session went away after dispatch. Never use the latest order.
+bool lookupSource(const IProjectModule& projects, const ICollaborationModule& collaboration,
+                  NativeSpecBinding& binding, const QString& turn, const QString& request, QString& error) {
+    if (turn.isEmpty() || !binding.read(projects.DataDirectory(),turn,error)) return invalidSource(error);
+    if (binding.revision >= 0 && !request.isEmpty() && !binding.matches(request)) return invalidSource(error);
+    for (const auto& order : collaboration.Requests(binding.project,binding.actor)) {
+        if (order.parentNumber || order.projectId != binding.project || order.requesterId != binding.actor ||
+            order.origin.threadId != binding.thread || order.origin.turnId != turn) continue;
+        const auto revision = order.workflow.value("specRevision").toInt(-1);
+        if (revision < 0 || (binding.revision >= 0 && revision != binding.revision) ||
+            (!request.isEmpty() && request != order.origin.userRequest) ||
+            (!binding.submission.isEmpty() && !binding.matches(order.origin.userRequest))) return invalidSource(error);
+        binding.revision = revision;
+        binding.turn = turn;
+    }
+    return true;
+}
 } // namespace
 
 void CodexAdapterModule::ResumeRequirement(const QString& sessionId, const QString& requirementId,
@@ -88,22 +112,115 @@ bool CodexAdapterModule::CheckRequirement(DirectResume& resume, QString& error) 
     return reject();
 }
 
+bool CodexAdapterModule::CaptureSpec(const QString& project, int& revision, QString& error) const {
+    if (revision < -1) return invalidSource(error);
+    if (revision >= 0) return true;
+    QJsonObject spec;
+    if (!AgentApp::ProjectSpecification::Load(*projects_,project,spec,error)) return false;
+    revision = spec.value("revision").toInt(-1);
+    return revision >= 0 || invalidSource(error);
+}
+
+bool CodexAdapterModule::InheritSpec(const QString& actor, Session& session, QString& error) const {
+    auto& spec = session.spec;
+    const auto child = children_.constFind(actor);
+    if (child != children_.cend()) {
+        const auto parent = sessions_.constFind(child->task.sessionId);
+        if (parent == sessions_.cend() || parent->threadId != child->task.parentThreadId ||
+            parent->turnId != child->task.parentTurnId || parent->spec.project != spec.project ||
+            !parent->bindingError.isEmpty() || parent->spec.revision < 0) return invalidSource(error);
+        spec.revision = parent->spec.revision;
+    } else if (!session.sessionWork.isEmpty()) {
+        // BeginSessionWork may have redirected the input to an existing work
+        // key. Its revision wins over the new submission, including zero.
+        const auto* flow = dynamic_cast<const ISessionWorkflow*>(collaboration_);
+        spec.revision = flow ? flow->SessionProgress(actor).value("specRevision").toInt(-1) : -1;
+        if (spec.revision < 0 || (session.resume && session.resume->specRevision != spec.revision))
+            return invalidSource(error);
+    } else if (!session.isolatedWorkOrder && session.output.continuation) {
+        NativeSpecBinding source{spec.project,actor,session.threadId};
+        if (!lookupSource(*projects_,*collaboration_,source,session.output.sourceTurn,session.output.userRequest,error))
+            return false;
+        spec.revision = source.revision;
+        // A restored document can be viewed or completed without a project
+        // specification. An unbound original never grants dispatch authority.
+        if (spec.revision < 0 && !session.output.guarded) return invalidSource(error);
+    }
+    return true;
+}
+
+bool CodexAdapterModule::RestoreSpec(const QString& actor, Session& session, const QJsonArray& history,
+                                     const QString& turn, QString& error) const {
+    const auto owner = ProductSession(ExecutionOwner(actor));
+    session.spec = {owner.projectId,actor,session.threadId};
+    if (children_.contains(actor) || (session.isolatedWorkOrder && session.activeTicket > 0)) return true;
+    if (owner.id != actor || owner.threadId != session.threadId) return invalidSource(error);
+    if (!turn.isEmpty()) {
+        if (history.isEmpty() || history.last().toObject().value("id") != turn) return invalidSource(error);
+        for (qsizetype i = 0; i + 1 < history.size(); ++i) {
+            const auto previous = history.at(i).toObject();
+            if (previous.value("id") == turn || previous.value("status") == "inProgress")
+                return invalidSource(error);
+        }
+    }
+    for (const auto& work : execution_->Work(owner.projectId)) {
+        if (work.projectId != owner.projectId || work.owner != actor || work.actor != actor ||
+            work.threadId != session.threadId || work.phase != "recovering" || !work.turnId.isEmpty()) continue;
+        NativeSpecBinding pending = session.spec;
+        if (!pending.reconcile(projects_->DataDirectory(),history,error)) return false;
+    }
+    if (turn.isEmpty()) return true;
+    return lookupSource(*projects_,*collaboration_,session.spec,turn,{},error);
+}
+
+bool CodexAdapterModule::ConfirmSpec(const QString& actor, Session& session, const QString& turn) {
+    auto& spec = session.spec;
+    if (spec.submission.isEmpty()) {
+        if (session.startingTurn && spec.revision >= 0 && !children_.contains(actor))
+            return invalidSource(session.bindingError);
+        return true;
+    }
+    const auto owner = ProductSession(actor);
+    QString error;
+    if (owner.id == actor && owner.projectId == spec.project && owner.threadId == spec.thread &&
+        session.threadId == spec.thread && spec.actor == actor &&
+        spec.confirm(projects_->DataDirectory(),turn,error)) return true;
+    session.bindingError = error.isEmpty() ? QStringLiteral("项目规格与原生回合身份不符。") : error;
+    session.origin = {};
+    return false;
+}
+
+bool CodexAdapterModule::DispatchSpec(const AgentSession& owner, const Session& session,
+                                      const CollaborationOrigin& origin, int& revision, QString& error) const {
+    if (session.dispatch.number) return true; // The authenticated parent owns its revision.
+    const auto& spec = session.spec;
+    if (owner.projectId != spec.project || owner.id != spec.actor || owner.threadId != spec.thread ||
+        spec.turn.isEmpty() || spec.turn != session.turnId || spec.revision < 0) return invalidSource(error);
+    NativeSpecBinding saved{owner.projectId,owner.id,owner.threadId};
+    if (!lookupSource(*projects_,*collaboration_,saved,spec.turn,origin.userRequest,error) || saved != spec)
+        return invalidSource(error);
+    revision = spec.revision;
+    return true;
+}
+
 bool CodexAdapterModule::BindRequirementContext(const QString& project, const Session& session,
                                                 QJsonObject& facts, QString& error) const {
-    const auto* requirements = dynamic_cast<const IProjectRequirements*>(tasks_);
-    // The current head is only for unbound work. Zero is a frozen decision
-    // too: a task created without a specification must stay that way.
-    int revision = -1;
+    if (session.spec.project != project || session.spec.thread != session.threadId) return invalidSource(error);
+    int revision = session.spec.revision;
     if (!session.sessionWork.isEmpty()) {
         const auto* flow = dynamic_cast<const ISessionWorkflow*>(collaboration_);
         const auto actor = facts.value("session_id").toString();
-        if (flow && session.activeTicket > 0 && session.activeTicket == session.sessionWork.value("number").toInteger())
-            revision = flow->SessionProgress(actor).value("specRevision").toInt(-1);
+        if (!flow || session.activeTicket <= 0 || session.activeTicket != session.sessionWork.value("number").toInteger())
+            return invalidSource(error);
+        const auto workRevision = flow->SessionProgress(actor).value("specRevision").toInt(-1);
+        if (revision >= 0 && revision != workRevision) return invalidSource(error);
+        revision = workRevision;
     } else if (session.isolatedWorkOrder) {
         const auto number = facts.value("billing_ticket").toInteger();
         // An unconfirmed tail may be fenced by a queued ticket. It must not
         // inherit that ticket's project data before its identity is confirmed.
         if (!number && !session.startingTurn) return true;
+        revision = -1;
         const auto actor = facts.value("session_id").toString();
         for (const auto& ticket : collaboration_->Requests(project,actor)) {
             if (ticket.projectId == project && ticket.number == number &&
@@ -120,7 +237,7 @@ bool CodexAdapterModule::BindRequirementContext(const QString& project, const Se
     QJsonObject spec;
     if (revision >= 0) {
         if (!AgentApp::ProjectSpecification::Load(*projects_,project,spec,error,revision)) return false;
-    } else if (requirements && !requirements->ProjectSpec(project,spec,error)) return false;
+    }
     const auto projection = AgentApp::ProjectSpecification::Projection(spec);
     // The relay renders these as user data. Never merge arbitrary specification
     // fields into the tool policy or append the text to developer instructions.

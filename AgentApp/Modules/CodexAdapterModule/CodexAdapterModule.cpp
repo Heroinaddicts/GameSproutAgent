@@ -1019,6 +1019,7 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
             opening.bindingError = previous->bindingError;
         }
         opening.documents = previous->documents;
+        opening.endedTurns = previous->endedTurns;
     }
     // A warm resume can keep executing with the existing MCP registration.
     if (opening.projectToolConfig.isEmpty()) {
@@ -1184,6 +1185,17 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work, bool
             const auto snapshot = threadExecutionSnapshot(thread, work.threadId);
             // thread/read does not subscribe to terminal notifications. Keep polling detached live turns.
             if (!snapshot.idle || (!work.turnId.isEmpty() && !snapshot.ended.contains(work.turnId))) return;
+            if (work.actor == work.owner && work.turnId.isEmpty()) {
+                const auto owner = ProductSession(work.actor);
+                if (owner.projectId == work.projectId && owner.threadId == work.threadId) {
+                    NativeSpecBinding pending{work.projectId,work.actor,work.threadId};
+                    QString error;
+                    // Reconcile the submission before releasing its execution slot.
+                    // An unprovable source must not block subsequent unrelated work.
+                    if (!pending.reconcile(projects_->DataDirectory(),thread["turns"].toArray(),error))
+                        qWarning().noquote() << error;
+                }
+            }
             if (work.actor == work.owner && !work.turnId.isEmpty()) {
                 for (const auto value : thread["turns"].toArray()) {
                     const auto turn = value.toObject();
@@ -1447,6 +1459,12 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
             const bool retainedReadOnly = params.contains("threadId") && readOnly.Matches(result,"sandbox",it->roots)
                 && (running || threadExecutionSnapshot(thread,id).idle);
             const auto effectivePolicy = it->isolatedWorkOrder || retainedReadOnly ? readOnly : policy;
+            it->spec = {ProductSession(ExecutionOwner(sessionId)).projectId,sessionId,id};
+            if (params.contains("threadId") && !history.isEmpty() &&
+                !RestoreSpec(sessionId,*it,history,resumedTurn,budgetError)) {
+                Failure(sessionId,budgetError,true);
+                return;
+            }
             if (running) {
                 const auto owner = ProductSession(ExecutionOwner(sessionId));
                 if (it->output.projectId != owner.projectId || it->output.turnId != resumedTurn || resumedTurn.isEmpty()) {
@@ -1683,7 +1701,24 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             }
             current->opening = false;
             current->turnId = active;
+            current->lastNativeTurn = snapshot.lastTurnId;
+            current->endedTurns.unite(execution.ended);
             current->documents.sources = state->documents.sources;
+            // A cold coordinator keeps the read-only fence. Restore only the
+            // source needed for create, after checking both the native input
+            // and the original request (which can differ for a continuation).
+            if (!active.isEmpty() && !state->child && !current->isolatedWorkOrder && current->output.guarded &&
+                current->output.readOnly && CoordinatesProject(sessionId) && current->output.turnId == active &&
+                current->origin.threadId == id && current->origin.turnId == active && !state->turns.isEmpty()) {
+                const auto& spec = current->spec;
+                const auto member = ProductSession(sessionId);
+                const auto native = state->turns.last().toObject();
+                if (member.id == sessionId && member.projectId == spec.project && member.threadId == id &&
+                    spec.actor == sessionId && spec.thread == id && spec.turn == active &&
+                    native.value("id") == active && native.value("status") == "inProgress" &&
+                    spec.matchesInput(native) && spec.matches(current->origin.userRequest))
+                    current->output.userRequest = current->origin.userRequest;
+            }
             const auto owner = ExecutionOwner(sessionId);
             if (!active.isEmpty() || execution.idle)
                 execution_->Reconcile(ProductSession(owner).projectId,owner,sessionId,id,active,execution.ended);
@@ -1779,12 +1814,13 @@ void CodexAdapterModule::PrepareTurn(const QString& sessionId, const QString& te
     }, 10000);
 }
 
-void CodexAdapterModule::Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots, CodexInputKind kind) {
-    SendInput(sessionId,text,mode,roots,kind,{});
+void CodexAdapterModule::Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
+                              CodexInputKind kind, int frozenSpecRevision) {
+    SendInput(sessionId,text,mode,roots,kind,{},frozenSpecRevision);
 }
 
 void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text, AgentApprovalMode mode,
-                                   const QStringList& roots, CodexInputKind kind, const QString& requirementId) {
+                                   const QStringList& roots, CodexInputKind kind, const QString& requirementId, int frozenSpecRevision) {
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end() || it->opening || !ready_ || sessionByThread_.value(it->threadId) != sessionId) {
         Failure(sessionId, QStringLiteral("请先恢复会话连接。"), true);
@@ -1815,16 +1851,29 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
             Failure(sessionId,error);
             return;
         }
+        frozenSpecRevision = resume->specRevision;
+    } else if (kind == CodexInputKind::User && owner == sessionId &&
+               !CaptureSpec(project,frozenSpecRevision,error)) {
+        execution_->Release(sessionId,{});
+        Failure(sessionId,error);
+        return;
     }
     it->roots = roots;
     it->queued = true;
-    auto ready = [this,sessionId,thread,text,mode,kind,resume=std::move(resume)]() mutable {
+    auto ready = [this,sessionId,thread,owner,project,text,mode,kind,frozenSpecRevision,resume=std::move(resume)]() mutable {
         auto current = sessions_.find(sessionId);
         if (!ready_ || current == sessions_.end() || current->threadId != thread || !current->queued) {
             execution_->Release(sessionId,{});
             return;
         }
         current->queued = false;
+        const auto member = ProductSession(owner);
+        if (owner != ExecutionOwner(sessionId) || member.id != owner || member.projectId != project ||
+            (owner == sessionId && member.threadId != thread)) {
+            execution_->Release(sessionId,{});
+            Failure(sessionId,QStringLiteral("排队期间所属项目或会话线程已变更，未提交本轮请求。"));
+            return;
+        }
         current->startingTurn = true;
         const bool automated = kind == CodexInputKind::Collaboration;
         const auto event = automated ? QJsonDocument::fromJson(text.toUtf8()).object() : QJsonObject{};
@@ -1833,6 +1882,7 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
         current->isolatedExecutor = automated && event["kind"] == "execute";
         current->sessionWork = {};
         current->bindingError.clear();
+        current->spec = {project,sessionId,thread,automated ? -1 : frozenSpecRevision};
         current->resume = std::move(resume);
         current->verifying = false;
         QString outputError;
@@ -1855,8 +1905,8 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
             auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
             QString error;
             QJsonObject binding;
-            if (!flow || !flow->BeginSessionWork(ProductSession(sessionId).projectId,sessionId,thread,text,
-                                                 output->workflow,output->continuation,binding,error) ||
+            if (!flow || !flow->BeginSessionWork(project,sessionId,thread,text,
+                                                 output->workflow,output->continuation,binding,error,frozenSpecRevision) ||
                 (current->resume && binding.value("number").toInteger() != current->resume->number)) {
                 current->startingTurn = false;
                 execution_->Release(sessionId,{});
@@ -1868,6 +1918,12 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
                 current->activeTicket = binding["number"].toInteger();
                 current->isolatedWorkOrder = current->isolatedExecutor = true;
             }
+        }
+        if (!InheritSpec(sessionId,*current,outputError)) {
+            current->startingTurn = false;
+            execution_->Release(sessionId,{});
+            Failure(sessionId,outputError);
+            return;
         }
         CheckWorkspace(sessionId, [this,sessionId,text,mode,kind] { PrepareTurn(sessionId,text,mode,kind); });
     };
@@ -2031,30 +2087,43 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
     } else {
         params["input"] = QJsonArray{QJsonObject{{"type", "text"}, {"text", text}}};
     }
+    const bool bindUser = isProductSession && kind == CodexInputKind::User && it->spec.revision >= 0;
     if (!execution_->Submitting(sessionId,it->threadId) ||
-        (isProductSession && !productSessions_->RecordProjectTurnSubmission(sessionId,text))) {
+        (isProductSession && !productSessions_->RecordProjectTurnSubmission(sessionId,text)) ||
+        (bindUser && !it->spec.stage(projects_->DataDirectory(),it->lastNativeTurn,text,it->output.userRequest,budgetError))) {
         CloseReviewerRoute(sessionId, *it);
         it->startingTurn = false;
         execution_->Release(sessionId,{});
-        Failure(sessionId,QStringLiteral("无法保存项目执行位置，回合尚未提交。"));
+        Failure(sessionId,QStringLiteral("无法保存项目执行位置或规格绑定，回合尚未提交。") + budgetError);
         return;
     }
+    it->startRequest = ++nextStartRequest_;
     Request("turn/start", params,
-        [this, sessionId, thread=it->threadId, userRequest=it->output.userRequest]
+        [this, sessionId, thread=it->threadId, request=it->startRequest]
         (const QJsonObject& result, const QString& error) {
             auto current = sessions_.find(sessionId);
-            if (current == sessions_.end() || current->threadId != thread) return;
+            if (current == sessions_.end() || current->threadId != thread || current->startRequest != request) return;
+            current->startRequest = 0;
             if (!error.isEmpty()) {
+                if (!current->startingTurn) return;
+                current->spec.cancel(projects_->DataDirectory());
+                current->spec = {};
                 CloseReviewerRoute(sessionId, current.value());
                 current->startingTurn = false;
                 execution_->Release(sessionId,{});
                 Failure(sessionId, error);
-            } else {
+            } else if (!current->spec.submission.isEmpty()) {
                 const auto turn = result["turn"].toObject()["id"].toString();
-                if (!userRequest.isEmpty() && !turn.isEmpty() && (current->startingTurn || current->turnId == turn))
-                    current->origin = {thread,turn,userRequest};
+                if (current->startingTurn && current->endedTurns.contains(turn)) {
+                    current->spec.cancel(projects_->DataDirectory());
+                    current->spec = {};
+                    current->startingTurn = false;
+                    CloseReviewerRoute(sessionId,*current);
+                    execution_->Release(sessionId,{});
+                    Failure(sessionId,QStringLiteral("原生启动响应复用了已结束的回合号，无法绑定本次提交。"),true);
+                } else if (!turn.isEmpty()) NativeTurnStarted(sessionId,thread,turn);
             }
-            // turn/started carries the authoritative turn id and is delivered for every accepted turn.
+            // An empty acknowledgement has no identity. Wait for turn/started.
         });
 }
 
@@ -2099,6 +2168,38 @@ void CodexAdapterModule::Interrupt(const QString& sessionId) {
     tools_->Cancel(owner, turn);
     approvals_->Cancel(owner, turn, false, {}, thread);
     if (!commands.isEmpty()) StopNativeCommands(thread, turn, std::move(commands));
+}
+
+void CodexAdapterModule::NativeTurnStarted(const QString& sessionId, const QString& threadId, const QString& turnId) {
+    auto it = sessions_.find(sessionId);
+    if (it == sessions_.end() || it->threadId != threadId || sessionByThread_.value(threadId) != sessionId ||
+        turnId.trimmed().isEmpty()) return;
+    if (!it->startingTurn) {
+        // RPC and notification can arrive in either order, even after completion.
+        if (it->turnId == turnId || (it->turnId.isEmpty() && it->lastNativeTurn == turnId)) return;
+        if (!it->spec.submission.isEmpty() && !ConfirmSpec(sessionId,*it,turnId)) {
+            if (!it->turnId.isEmpty()) Interrupt(sessionId);
+            return;
+        }
+        if (!it->turnId.isEmpty()) return;
+    }
+    it->origin = {};
+    it->patchChanges.clear();
+    if (it->startingTurn && ConfirmSpec(sessionId,*it,turnId)) {
+        if (it->documents.start(it->output,turnId)) DiscardDraft(sessionId);
+        if (!it->output.userRequest.isEmpty())
+            it->origin = {threadId,turnId,it->output.userRequest};
+    }
+    it->startingTurn = false;
+    it->interrupting = false;
+    it->turnId = it->lastNativeTurn = turnId;
+    const auto owner = ExecutionOwner(sessionId);
+    const bool bound = it->bindingError.isEmpty();
+    execution_->Started(ProductSession(owner).projectId,owner,sessionId,threadId,turnId);
+    if (bound) BindDirectTurn(sessionId,threadId,turnId);
+    else Interrupt(sessionId);
+    Notify({CodexChatEvent::TurnStarted, sessionId, threadId, turnId});
+    BindDispatch(sessionId, turnId);
 }
 
 void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
@@ -2153,23 +2254,12 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
     if (method == "item/autoApprovalReview/started" || method == "item/autoApprovalReview/completed") {
         NativeReviewEvent(sessionId, params, method == "item/autoApprovalReview/completed");
     } else if (method == "turn/started") {
-        if (it->origin.turnId != turnId) it->origin = {};
-        it->patchChanges.clear();
-        if (it->startingTurn) {
-            if (it->documents.start(it->output,turnId)) DiscardDraft(sessionId);
-            if (!it->output.userRequest.isEmpty())
-                it->origin = {threadId,turnId,it->output.userRequest};
-        }
-        it->startingTurn = false;
-        it->interrupting = false;
-        it->turnId = turnId;
-        const auto owner = ExecutionOwner(sessionId);
-        execution_->Started(ProductSession(owner).projectId,owner,sessionId,threadId,turnId);
-        BindDirectTurn(sessionId,threadId,turnId);
-        Notify({CodexChatEvent::TurnStarted, sessionId, threadId, turnId});
-        BindDispatch(sessionId, turnId);
+        // Unlike an RPC reply, this notification has no request id. It can be
+        // a delayed duplicate from a previous turn on this same thread.
+        if (it->endedTurns.contains(turnId)) return;
+        NativeTurnStarted(sessionId,threadId,turnId);
     } else if (method == "turn/completed") {
-        if (!it->turnId.isEmpty() && it->turnId != turnId) return;
+        if (turnId.isEmpty() || it->endedTurns.contains(turnId) || (!it->turnId.isEmpty() && it->turnId != turnId)) return;
         if (!it->sessionWork.isEmpty() && it->bindingError.isEmpty() && !it->interrupting &&
             turn["status"] == "completed" && turn["error"].toObject().isEmpty()) {
             if (it->verifying || it->turnId != turnId) return;
@@ -2214,6 +2304,9 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         for (const auto& key : it->streaming.keys()) if (key.startsWith(prefix)) {
             trace_->Observe(TraceRef(sessionId,threadId,turnId),"summary-delta",key.mid(prefix.size()),it->streaming.take(key));
         }
+        it->endedTurns.insert(turnId);
+        it->spec = {};
+        it->startRequest = 0;
         execution_->Release(sessionId,turnId);
         CloseReviewerRoute(sessionId, it.value());
         const auto bindingError = std::exchange(it->bindingError, {});

@@ -27,6 +27,7 @@ private:
         QHash<QString, QStringList> attemptedRecipients;
         QString queuedText;
         QString queuedRequirementId;
+        int queuedSpecRevision = -1;
         qint64 queuedDispatchNumber = 0;
         QString unconfirmedText;
         QString turnId;
@@ -72,7 +73,7 @@ private:
     bool SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber,
                   const QString& requirementId = {});
     void Submit(const AgentSession& session, const QString& text, const QStringList& directories,
-                qint64 dispatchNumber, const QString& requirementId);
+                qint64 dispatchNumber, const QString& requirementId, int frozenSpecRevision);
     bool Interrupt(const QString& sessionId, QString& error) override;
     bool InterruptTurn(const QString& sessionId, QString& error, bool userRequested);
     quint64 Subscribe(std::function<void(const QString&)> listener) override;

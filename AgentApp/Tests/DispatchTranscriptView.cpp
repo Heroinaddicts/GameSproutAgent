@@ -85,11 +85,11 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
         for (const QString operation : {"create-original","create-retry"}) {
             adapter_->RecordDispatchAttempt(main_,implementation_);
             check(collaboration_->Create("p",main_,implementation_,"Implement Log","Check implementation",{},operation,
-                                         result,error,0,0,origin),error);
+                                         result,error,0,0,origin,0),error);
             check(result.number == 1,"Retry created another work order");
         }
         adapter_->RecordDispatchAttempt(main_,tests_);
-        check(!collaboration_->Create("p",main_,tests_,"Test Log",{},{},"invalid",result,error,0,0,origin),
+        check(!collaboration_->Create("p",main_,tests_,"Test Log",{},{},"invalid",result,error,0,0,origin,0),
               "Invalid test work order was accepted");
         check(collaboration_->Apply("p",main_,1,result.revision,"withdraw","Cancel fixture job",{},"close",result,error),error);
         adapter_->AddAssistantReply(main_,"Looking up the receipt.");
@@ -102,7 +102,7 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
         const CollaborationOrigin origin{"thread-"+main_,turn,reopen ? longRequest_ : goal_};
         CollaborationRequest result;
         if (!reopen) {
-            check(collaboration_->Create("p",main_,implementation_,"提供日志编译记录","保留公开接口",{},"second",result,error,0,0,origin),error);
+            check(collaboration_->Create("p",main_,implementation_,"提供日志编译记录","保留公开接口",{},"second",result,error,0,0,origin,0),error);
             for (const auto& action : {QString("accept"),QString("deliver"),QString("sign")}) {
                 result=collaboration_->Requests("p",main_).last();
                 if (action=="accept" && result.status=="accepted") continue;

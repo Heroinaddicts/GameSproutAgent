@@ -3,6 +3,7 @@
 #include "Header.h"
 #include "ProjectToolServer.h"
 #include "DocumentDelivery.h"
+#include "NativeSpecBinding.h"
 #include "IContextBudgetModule.h"
 #include "IApprovalModule.h"
 #include "IAgentTaskModule.h"
@@ -32,7 +33,7 @@ public:
     void SetListener(Listener listener) override;
     void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) override;
     void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
-              CodexInputKind kind = CodexInputKind::User) override;
+              CodexInputKind kind = CodexInputKind::User, int frozenSpecRevision = -1) override;
     void ResumeRequirement(const QString& sessionId, const QString& requirementId,
                            const QString& text, AgentApprovalMode mode, const QStringList& roots) override;
     void Interrupt(const QString& sessionId) override;
@@ -70,6 +71,10 @@ private:
         qint64 activeTicket = 0;
         QJsonObject sessionWork;
         std::optional<DirectResume> resume;
+        NativeSpecBinding spec;
+        QString lastNativeTurn;
+        QSet<QString> endedTurns;
+        quint64 startRequest = 0;
         QString bindingError;
         bool verifying = false;
         QString turnId;
@@ -88,8 +93,15 @@ private:
     };
     using Reply = std::function<void(const QJsonObject&, const QString&)>;
     void SendInput(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
-                   CodexInputKind kind, const QString& requirementId);
+                   CodexInputKind kind, const QString& requirementId, int frozenSpecRevision = -1);
     bool CheckRequirement(DirectResume& resume, QString& error) const;
+    bool CaptureSpec(const QString& project, int& revision, QString& error) const;
+    bool RestoreSpec(const QString& actor, Session& session, const QJsonArray& history, const QString& turn, QString& error) const;
+    bool InheritSpec(const QString& actor, Session& session, QString& error) const;
+    bool ConfirmSpec(const QString& actor, Session& session, const QString& turn);
+    void NativeTurnStarted(const QString& actor, const QString& thread, const QString& turn);
+    bool DispatchSpec(const AgentSession& owner, const Session& session, const CollaborationOrigin& origin,
+                      int& revision, QString& error) const;
     bool BindRequirementContext(const QString& project, const Session& session, QJsonObject& facts, QString& error) const;
     void BindDirectTurn(const QString& actor, const QString& thread, const QString& turn);
     using RpcReply = std::function<void(const QJsonObject&)>;
@@ -256,5 +268,6 @@ private:
     QString localShell_;
     QString disconnectCause_;
     int nextRequest_ = 0;
+    quint64 nextStartRequest_ = 0;
     bool ready_ = false;
 };

@@ -47,11 +47,12 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         throw std::runtime_error(("Missing ticket for " + turn + "/" + actor).toStdString());
     }
 
-    CollaborationRequest open(const QString& turn, const QString& actor, const QString& title, const QString& mode) {
+    CollaborationRequest open(const QString& turn, const QString& actor, const QString& title, const QString& mode,
+                              int frozenRevision = 0) {
         const CollaborationOrigin origin{"lead-thread",turn,"Coordinate the version contract."};
         CollaborationRequest ticket;
         check(collab_->Create("p",lead_,actor,title,"Report the result",{},turn+"-create-"+actor,
-                              ticket,error_,0,0,origin),error_);
+                              ticket,error_,0,0,origin,frozenRevision),error_);
         check(ticket.workflow["mode"] == mode,"Unexpected workflow for " + title);
         check(collab_->Apply("p",actor,ticket.number,1,"accept",{}, {},operation(ticket,"accept"),ticket,error_),error_);
         return ticket;

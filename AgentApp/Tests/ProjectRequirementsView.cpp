@@ -220,7 +220,7 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
             CollaborationOrigin origin{"thread-"+owner_,turn,"Report the inventory"};
             CollaborationRequest ticket;
             require(collaboration_->Create(orders,owner_,"reviewer","Inventory","Return the count",{},
-                    turn+"-create",ticket,error_,0,0,origin),error_);
+                    turn+"-create",ticket,error_,0,0,origin,1),error_);
             for (const auto& action:QStringList{"accept","deliver","sign"}) {
                 const auto actor=action=="sign" ? owner_ : QStringLiteral("reviewer");
                 require(collaboration_->Apply(orders,actor,ticket.number,ticket.revision,action,"Inventory confirmed",{},

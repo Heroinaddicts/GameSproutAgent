@@ -85,7 +85,7 @@ class DispatchResultsView final : public AgentApp::IAgentView {
         CollaborationRequest result;
         QString error;
         check(orders_->Create("p", main_, recipient, title, QStringLiteral("附上可复核的报告"), {},
-                              "create-" + QString::number(number), result, error, 0, 0, origin), error);
+                              "create-" + QString::number(number), result, error, 0, 0, origin, 0), error);
         check(result.number == number, "Unexpected ticket number");
     }
     void apply(int number, const QString& action, const QString& note = {}, const QStringList& paths = {}) const {

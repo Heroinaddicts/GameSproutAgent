@@ -40,8 +40,9 @@ public:
     virtual void SetListener(Listener listener) = 0;
     // The product validates all configured roots before opening and before each turn. The first is the shell cwd.
     virtual void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) = 0;
+    // A user submission freezes its revision before admission. Zero means no specification, -1 means unbound.
     virtual void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
-                      CodexInputKind kind = CodexInputKind::User) = 0;
+                      CodexInputKind kind = CodexInputKind::User, int frozenSpecRevision = -1) = 0;
     void Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) {
         Open(sessionId, QStringList{cwd}, threadId, mode);
     }

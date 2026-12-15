@@ -201,8 +201,10 @@ bool CollaborationModule::Save(const CollaborationRequest& request, QString& err
 bool CollaborationModule::Create(const QString& projectId, const QString& requesterId, const QString& responderId,
                                 const QString& title, const QString& acceptance, const QString& taskId,
                                 const QString& operationId, CollaborationRequest& result, QString& error,
-                                qint64 parentNumber, int parentRevision, const CollaborationOrigin& origin) {
+                                qint64 parentNumber, int parentRevision, const CollaborationOrigin& origin,
+                                int frozenSpecRevision) {
     error.clear();
+    if (frozenSpecRevision < -1) return reject(error,QStringLiteral("提交时绑定的项目规格修订无效。"));
     const auto [workflowMode,verificationOnly] = TaskIntent::assignment(origin.userRequest,title,acceptance);
     auto workflow = WorkflowRules::initial(workflowMode);
     if (workflow.isEmpty()) return reject(error,QStringLiteral("无法识别本次任务的执行规则。"));
@@ -263,6 +265,8 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                 priorRequest.origin.threadId != origin.threadId || priorRequest.origin.turnId != origin.turnId) continue;
             if (priorRequest.origin.userRequest != origin.userRequest)
                 return reject(error,QStringLiteral("当前回合与已登记的用户需求原文不符。"));
+            if (priorRequest.workflow.value("specRevision") != records_.constFind(root)->workflow.value("specRevision"))
+                return reject(error,QStringLiteral("同一用户回合的工单规格修订不一致。"));
             if (priorRequest.responderId == responderId) {
                 result = priorRequest;
                 return true;
@@ -293,21 +297,28 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     }
     if (lastNumber_ == std::numeric_limits<qint64>::max())
         return reject(error,QStringLiteral("协作编号已用尽。"));
-    const auto source = parentNumber ? parentNumber :
-        originRoots_.value({projectId,requesterId,origin.threadId,origin.turnId});
-    const auto direct = sessionWork_.value(requesterId);
+    const QStringList turn{projectId,requesterId,origin.threadId,origin.turnId};
+    const auto source = parentNumber ? parentNumber : originRoots_.value(turn);
+    int revision = frozenSpecRevision;
     if (source) {
-        const auto revision = records_.constFind(source)->workflow.value("specRevision").toInt(-1);
+        revision = records_.constFind(source)->workflow.value("specRevision").toInt(-1);
         if (revision < 0) return reject(error,QStringLiteral("来源工单的项目规格修订无效。"));
-        workflow["specRevision"] = revision;
-    } else if (fromCoordinator && direct["project"] == projectId && direct["thread"] == origin.threadId &&
-               direct["turnId"] == origin.turnId) {
-        workflow["specRevision"] = direct["workflow"].toObject()["specRevision"];
-    } else {
-        QJsonObject spec;
-        if (!AgentApp::ProjectSpecification::Load(*projects_,projectId,spec,error)) return false;
-        workflow["specRevision"] = spec.value("revision");
     }
+    const auto direct = directByTurn_.value(turn);
+    if (direct) {
+        const auto work = workByProject_.value(projectId).value(direct);
+        const int original = work["workflow"].toObject()["specRevision"].toInt(-1);
+        if (original < 0 || work["project"] != projectId || work["actor"] != requesterId ||
+            work["thread"] != origin.threadId || work["turnId"] != origin.turnId ||
+            work["userRequest"] != origin.userRequest || (source && revision != original))
+            return reject(error,QStringLiteral("原会话任务与派单来源或规格修订不一致。"));
+        revision = original;
+    }
+    if (fromCoordinator && revision < 0)
+        return reject(error,QStringLiteral("无法确认原始用户回合提交时的项目规格修订，未创建工单。"));
+    QJsonObject spec;
+    if (!AgentApp::ProjectSpecification::Load(*projects_,projectId,spec,error,revision)) return false;
+    workflow["specRevision"] = spec.value("revision");
     CollaborationRequest request;
     request.workflow = workflow;
     request.number = lastNumber_ + 1;
@@ -602,6 +613,7 @@ void CollaborationModule::Release(AgentApp::AgentModuleApi*) {
     roster_ = nullptr;
     sessionWork_.clear();
     workByProject_.clear();
+    directByTurn_.clear();
     currentWork_.clear();
     byProject_.clear();
     inboxes_.clear();

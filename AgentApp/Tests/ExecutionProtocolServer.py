@@ -15,6 +15,8 @@ from TicketSandboxFixture import filesystem_path
 
 integrity_fixture = os.getenv("AGENT_TICKET_INTEGRITY")
 corrupt_fixture = os.getenv("AGENT_CORRUPT_COLLABORATION")
+requirement_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-dispatch"
+spec_phase = os.getenv("AGENT_SPEC_PHASE")
 scripted_turns = corrupt_fixture or integrity_fixture or os.getenv("AGENT_OUTPUT_LIMIT_CASE")
 if corrupt_fixture:
     from CheckCorruptCollaboration import exercise_turn
@@ -750,10 +752,68 @@ def check_directories(thread, turn):
                         {"root":label, "path":"新增 文件.txt", "content":"from lead"})
 
 
+def resumed_dispatch(thread, turn):
+    try:
+        wait("owner-ready-" + spec_phase)
+        args = dict(action="create", peer="a", title="Inspect the public version", acceptance="Report the result")
+        route = routes[thread]
+        names = {t["name"] for t in rpc(route, "tools/list", {})["tools"]}
+        if spec_phase == "missing":
+            assert "collaboration_request" not in names, names
+            meta = {"threadId": thread, "callId": "first-dispatch", "x-codex-turn-metadata": {"turn_id": turn}}
+            error = rpc(route, "tools/call", {"name":"collaboration_request","arguments":args,"_meta":meta},
+                        expected_error=True)
+            assert error == {"code":-32602,"message":"Tool unavailable for this agent"}, error
+        else:
+            assert "collaboration_request" in names, names
+            reply = tool_result(thread, turn, "first-dispatch", "collaboration_request", args)
+            assert reply["number"] == 1 and reply["responder"] == "a", reply
+        mark("resumed-" + spec_phase)
+    except Exception as exc:
+        mark("protocol-failure", f"resumed {spec_phase}: {exc!r}")
+
+
+def dispatch_specification(thread, turn, label):
+    if label.startswith("spec-holder-"):
+        wait("allow-" + label)
+        return
+    kind, index = label.rsplit("-", 1)
+    number = int(index) + 1
+    if kind == "spec-request":
+        send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":{
+            "type":"userMessage","id":"user-"+turn,"content":[{"type":"text","text":label}]}}})
+    send({"id":"ready-" + turn,"method":"fixture/barrier","params":{}})
+    wait("ready-" + turn)
+    if kind == "spec-request":
+        args = dict(action="create", peer="a", title="Inspect the proof", acceptance="Report the first line")
+        created = tool_result(thread, turn, "create-"+index, "collaboration_request", args)
+        assert created["number"] == number, created
+    elif kind == "execute":
+        order = tool_result(thread, turn, "order-"+index, "collaboration_inbox", {"number":number})
+        assert order["status"] == "accepted" and order["revision"] == 2, order
+        read = tool_result(thread, turn, "read-"+index, "ticket_read_file", {"path":"Service/proof.txt"})
+        line, = read["lines"]
+        assert "proof from fixture p" in line["text"], line
+        args = dict(action="deliver", number=number, revision=2, note=line["text"])
+        delivered = tool_result(thread, turn, "deliver-"+index, "collaboration_request", args)
+        assert delivered["status"] == "delivered", delivered
+    else:
+        assert kind == "review", kind
+        report = tool_result(thread, turn, "report-"+index, "collaboration_inbox",
+                             {"number":number,"delivery_version":1})
+        assert "proof from fixture p" in report["note"], report
+        args = dict(action="sign", number=number, revision=3, note="Checked the first line")
+        signed = tool_result(thread, turn, "sign-"+index, "collaboration_request", args)
+        assert signed["status"] == "signed", signed
+        mark("signed-spec-"+index)
+
+
 def execute(thread, turn, label):
     try:
         mark("started-" + label)
-        if label in output_prompts.values():
+        if requirement_dispatch:
+            dispatch_specification(thread, turn, label)
+        elif label in output_prompts.values():
             output_turn(thread, turn, label)
             if os.getenv("AGENT_OUTPUT_SEED"):
                 return
@@ -980,7 +1040,10 @@ for line in sys.stdin:
     req = json.loads(line)
     if "id" not in req: continue
     if "method" not in req:
-        if ((scripted_turns or os.getenv("AGENT_TRACE_PROTOCOL") or os.getenv("AGENT_DIRECT_WORKFLOW") or output_prompts)
+        if spec_phase == "seed" and req["id"] == "seed-barrier":
+            assert req["error"]["code"] == -32601
+            mark("seed-in-progress")
+        elif ((scripted_turns or requirement_dispatch or os.getenv("AGENT_TRACE_PROTOCOL") or os.getenv("AGENT_DIRECT_WORKFLOW") or output_prompts)
                 and str(req["id"]).startswith(("done-", "ready-"))):
             assert req["error"]["code"] == -32601
             mark(req["id"])
@@ -993,6 +1056,28 @@ for line in sys.stdin:
         print(method, file=trace)
     p = req.get("params", {})
     result = {}
+    if spec_phase and method == "turn/start":
+        thread = p["threadId"]
+        with (root / "spec-starts").open("a", encoding="utf-8") as starts:
+            print(spec_phase, file=starts)
+        if spec_phase != "seed":
+            mark("protocol-failure", "Unexpected turn/start during recovery")
+            continue
+        item = {"type":"userMessage","id":"native-user","content":p["input"]}
+        active_turn = {"id":"frozen-turn","status":"inProgress","items":[item]}
+        (root / (thread + ".json")).write_text(json.dumps([active_turn]), encoding="utf-8")
+        started = {"method":"turn/started","params":{"threadId":thread,"turn":dict(active_turn,items=[])}}
+        send(started)
+        send({"id":req["id"],"result":{"turn":started["params"]["turn"]}})
+        send(started)
+        send({"method":"item/completed","params":{"threadId":thread,"turnId":"frozen-turn","item":item}})
+        send({"id":"seed-barrier","method":"fixture/barrier","params":{}})
+        continue
+    if spec_phase and method == "thread/read":
+        snapshot = root / (p["threadId"] + ".json")
+        if snapshot.exists():
+            result = {"thread":{"id":p["threadId"],"turns":json.loads(snapshot.read_bytes()),
+                                "status":{"type":"active","activeFlags":[]}}}
     if method == "environment/info":
         assert p == {"environmentId": "local"}
         result = {"shell": {"name": "bash", "path": "/fixture/bin/bash"}, "cwd": root.as_uri()}
@@ -1017,7 +1102,7 @@ for line in sys.stdin:
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
         result = {"thread":{"id":thread,"turns":[]},"cwd":p["cwd"],"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
-        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns or (output_prompts and method == "thread/resume"):
+        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns or ((output_prompts or spec_phase) and method == "thread/resume"):
             snapshot = root / (thread + ".json")
             if snapshot.is_file():
                 result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
@@ -1032,6 +1117,8 @@ for line in sys.stdin:
             result["sandbox"]["writableRoots"] = p["runtimeWorkspaceRoots"][1:]
         policies[thread] = result["sandbox"]
     send({"id":req["id"],"result":result})
+    if spec_phase and method == "thread/resume" and active:
+        threading.Thread(target=resumed_dispatch,args=(thread,"frozen-turn"),daemon=True).start()
     if method == "thread/resume" and os.getenv("AGENT_DIRECT_WORKFLOW") == "resume" and thread in turns:
         send({"id":"ready-direct-resume","method":"fixture/barrier","params":{}})
     if integrity_fixture and method == "thread/resume" and thread == "thread-worker1":
@@ -1056,6 +1143,16 @@ for line in sys.stdin:
         if os.name != "nt":
             assert "SBX_NONET_ACTIVE" not in terminal_rules
         metadata = {}
+        if requirement_dispatch:
+            registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
+            owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
+            assert "spec-rev-" not in terminal_rules
+            metadata["spec"] = owner["pinnedContext"].get("project_spec")
+            if "toolOutput" in p:
+                event = json.loads(p["toolOutput"]["output"])
+                metadata["stage"] = event["kind"] + "-" + str(event["number"]-1)
+            else:
+                metadata["stage"] = p["input"][0]["text"]
         if output_prompts and p.get("input") and (output_case := output_prompts.get(p["input"][0]["text"])):
             facts = output_facts(thread)
             # The same bare "继续" also resumes the unrelated interrupted document at startup.
@@ -1145,6 +1242,8 @@ for line in sys.stdin:
                 user_item = {"type":"userMessage","id":"user-" + turn,"content":[{"type":"text","text":prompt}]}
                 send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":user_item}})
                 trace_prompts[turn] = user_item
+        if requirement_dispatch:
+            label = metadata["stage"]
         threading.Thread(target=execute,args=(thread,turn,label),daemon=True).start()
     elif method == "turn/interrupt":
         thread = p["threadId"]

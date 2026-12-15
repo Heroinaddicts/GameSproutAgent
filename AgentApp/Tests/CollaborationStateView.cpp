@@ -31,7 +31,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
 
     bool dispatch(const QString& actor, const QString& peer, const CollaborationOrigin& origin, const QString& op) {
         // These fixtures exercise archival and recovery with manually prepared snapshots.
-        return collab_->Create("p",actor,peer,"Public query "+op,"Acceptance "+op,{},op,result_,error_,0,0,origin);
+        return collab_->Create("p",actor,peer,"Public query "+op,"Acceptance "+op,{},op,result_,error_,0,0,origin,0);
     }
 
     bool apply(QString actor, int revision, QString action, QString key, QString note = {}, QStringList files = {}) {
@@ -354,7 +354,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         const CollaborationOrigin origin{"lead-thread","workflow-spec","Handle an empty query."};
         const auto open = [&](const QString& title) {
             return collab_->Create("p",lead_,"impl-sandbox",title,"Reject empty queries",{},
-                                   "spec-create",result_,error_,0,0,origin);
+                                   "spec-create",result_,error_,0,0,origin,0);
         };
         check(open("Implement the specification for the query contract"),error_);
         const auto number = result_.number;

@@ -57,6 +57,10 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     void LaunchFinished(AgentApp::AgentViewApi*) override {
         for (const auto& s : sessions_->Sessions("p")) if (s.parentSessionId.isEmpty()) main_ = s.id;
         check(!main_.isEmpty(), "No project coordinator");
+        if (qEnvironmentVariableIsSet("AGENT_SPEC_PHASE")) {
+            clock_.start();
+            return;
+        }
         if (qEnvironmentVariableIsSet("AGENT_DIRECT_WORKFLOW")) {
             check(sessions_->Sessions("p").size() == 1,"Unexpected peer");
             clock_.start();
@@ -181,6 +185,91 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else return;
         ++step_;
     }
+    void requirementRecovery() {
+        const auto stage = qEnvironmentVariable("AGENT_SPEC_PHASE");
+        QString error;
+        auto* requirements = dynamic_cast<IProjectRequirements*>(tasks_);
+        check(requirements,"Missing project requirements");
+        if (!step_) {
+            ++step_;
+            check(sessions_->SelectSession("p",main_,error),error);
+            if (stage == "seed") {
+                QJsonObject saved;
+                check(requirements->SaveProjectSpec("p",0,{{"text","original-spec"},{"criteria",QJsonArray{}},
+                      {"plan",QJsonArray{}}},saved,error),error);
+                send(main_,"Inspect the public version before dispatch");
+            }
+            return;
+        }
+        if (stage == "seed") {
+            if (!file("seed-in-progress") || phase(main_)!="running") return;
+            QJsonObject saved;
+            check(requirements->SaveProjectSpec("p",1,{{"text","replacement-spec"},{"criteria",QJsonArray{}},
+                  {"plan",QJsonArray{}}},saved,error),error);
+            check(collaboration_->Requests("p",main_).isEmpty(),"Seed dispatched before process restart");
+        } else {
+            if (phase(main_)=="running" && !file("owner-ready-"+stage)) allow("owner-ready-"+stage);
+            if (!file("resumed-"+stage)) return;
+            const auto tickets = collaboration_->Requests("p",main_);
+            if (stage=="missing") check(tickets.isEmpty(),"Missing turn proof granted first dispatch");
+            else check(tickets.size()==1 && tickets.first().workflow["specRevision"]==1 &&
+                       tickets.first().origin.turnId=="frozen-turn" &&
+                       tickets.first().origin.userRequest=="Inspect the public version before dispatch",
+                       "Resumed first dispatch lost its original turn or revision");
+        }
+        std::puts("Verified project execution protocol");
+        step_ = -1;
+        QApplication::quit();
+    }
+    void requirementDispatch() {
+        auto* requirements = dynamic_cast<IProjectRequirements*>(tasks_);
+        check(requirements,"Missing project requirements");
+        const int revision = step_ / 4;
+        const auto suffix = QString::number(revision);
+        const auto holder = "spec-holder-" + suffix;
+        const auto prompt = "spec-request-" + suffix;
+        if (step_ == 8) {
+            const auto rows = RequirementChecks::page(*requirements,"p")["items"].toArray();
+            check(rows.size() == 2,"Two coordinator submissions did not yield two requirements");
+            QSet<int> revisions;
+            for (const auto& value : rows) {
+                const auto row = value.toObject();
+                check(row["status"] == "completed" && row["tickets"].toArray().size() == 1,
+                      "Signed report lost its original requirement");
+                revisions.insert(row["specRevision"].toInt(-1));
+            }
+            check(revisions == QSet<int>{0,1},"First dispatch adopted the new specification");
+            std::puts("Verified project execution protocol");
+            step_ = -1;
+            QApplication::quit();
+            return;
+        }
+        switch (step_ % 4) {
+        case 0:
+            send("q-worker",holder);
+            break;
+        case 1:
+            if (!file("started-"+holder)) return;
+            send(main_,prompt);
+            break;
+        case 2: {
+            if (phase(main_) != "queued") return;
+            check(!file("started-"+prompt),"Coordinator bypassed the active serial holder");
+            QJsonObject saved;
+            QString error;
+            const QJsonObject input{{"text","spec-rev-"+QString::number(revision+1)},
+                                    {"criteria",QJsonArray{}},{"plan",QJsonArray{}}};
+            check(requirements->SaveProjectSpec("p",revision,input,saved,error),error);
+            allow("allow-"+holder);
+            break;
+        }
+        case 3:
+            if (!file("signed-spec-"+suffix) || !execution_->Work({}).isEmpty() ||
+                sessions_->Conversation(main_).busy) return;
+            break;
+        }
+        ++step_;
+    }
     void requirementContext() {
         auto* requirements = dynamic_cast<IProjectRequirements*>(tasks_);
         auto* resume = dynamic_cast<IRequirementResume*>(sessions_);
@@ -197,16 +286,16 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         case 0:
             save("q",0,"QA_FOREIGN");
             send(main_,QStringLiteral("修复 Service/parcel.go 编译失败，先复现再修复并运行单元测试"));
+            save("p",0,"QA_FIRST"); // The cold thread is still opening.
             break;
         case 1:
-            save("p",0,"QA_FIRST");
             send(main_,QStringLiteral("接着做"));
             break;
         case 2:
             send(main_,QStringLiteral("在 Service/extension 里新增一个 Go 函数并构建"));
+            save("p",1,"QA_SECOND");
             break;
         case 3:
-            save("p",1,"QA_SECOND");
             send(main_,QStringLiteral("接着做"));
             break;
         case 4: {
@@ -343,6 +432,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         const auto timeoutMs = qEnvironmentVariable("AGENT_REA_OFFICIAL")=="1" ? 240000 : 65000;
         check(clock_.elapsed() < timeoutMs,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-review") { nativeReview(); return; }
+        if (qEnvironmentVariableIsSet("AGENT_SPEC_PHASE")) { requirementRecovery(); return; }
+        if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "requirement-dispatch") { requirementDispatch(); return; }
         if (qEnvironmentVariableIsSet("AGENT_DIRECT_WORKFLOW")) { directWork(); return; }
         QString error;
         if (step_ == 0) {
@@ -605,12 +696,12 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             const CollaborationOrigin original{thread,"prior-human-turn","Share the interface contract and its independent results."};
             CollaborationRequest row;
             // Seed a historic text-only handoff for the repair protocol.
-            check(collaboration_->Create("p",main_,"a","Provide interface","Verify the contract",{},"seed-impl",row,error,0,0,original),error);
+            check(collaboration_->Create("p",main_,"a","Provide interface","Verify the contract",{},"seed-impl",row,error,0,0,original,0),error);
             const auto impl = row.number;
             check(collaboration_->Apply("p","a",impl,1,"accept",{},{},"seed-accept",row,error),error);
             check(collaboration_->Apply("p","a",impl,2,"deliver","R1",{},"seed-deliver",row,error),error);
             check(collaboration_->Apply("p",main_,impl,3,"sign","Reviewed R1",{},"seed-sign",row,error),error);
-            check(collaboration_->Create("p",main_,"b","Verify","Run the independent suite",{},"seed-tests",row,error,0,0,original),error);
+            check(collaboration_->Create("p",main_,"b","Verify","Run the independent suite",{},"seed-tests",row,error,0,0,original,0),error);
             QSaveFile ids(run_.filePath("seeded-repair-ids"));
             check(ids.open(QIODevice::WriteOnly),ids.errorString());
             ids.write(QJsonDocument(QJsonArray{impl,row.number}).toJson());

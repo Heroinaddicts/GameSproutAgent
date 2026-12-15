@@ -76,11 +76,20 @@ void CollaborationModule::LoadSessionWorkFacts() {
                 recoveryWarnings_.append(QStringLiteral("无法核对会话任务记录：%1").arg(file));
                 continue;
             }
-            const auto number = work["number"].toInteger();
-            workByProject_[work["project"].toString()].insert(number,work);
-            if (current) currentWork_.insert(work["id"].toString(),number);
+            IndexSessionWork(work,current);
         }
     }
+}
+
+void CollaborationModule::IndexSessionWork(const QJsonObject& work, bool current) {
+    const auto project = work["project"].toString(), turn = work["turnId"].toString();
+    const auto number = work["number"].toInteger();
+    workByProject_[project].insert(number,work);
+    if (current) currentWork_.insert(work["id"].toString(),number);
+    if (turn.isEmpty()) return;
+    // Archived work can still be the source of a first assignment after a restart.
+    auto& owner = directByTurn_[{project,work["actor"].toString(),work["thread"].toString(),turn}];
+    owner = !owner || owner == number ? number : -1;
 }
 
 bool CollaborationModule::RequirementFacts(const QString& project, QList<CollaborationRequest>& tickets,
@@ -120,6 +129,18 @@ bool CollaborationModule::BindSessionTurn(const QString& project, const QString&
         return false;
     }
     if (!work.value("turnId").toString().isEmpty()) return true;
+    const QStringList origin{project,actor,thread,turnId};
+    const auto existing = directByTurn_.value(origin);
+    if (existing && existing != number) {
+        error = QStringLiteral("当前回合已关联其他会话任务。");
+        return false;
+    }
+    const auto assigned = records_.constFind(originRoots_.value(origin));
+    if (assigned != records_.cend() && (assigned->origin.userRequest != work.value("userRequest").toString() ||
+        assigned->workflow.value("specRevision") != work.value("workflow").toObject().value("specRevision"))) {
+        error = QStringLiteral("当前回合已派出的工单与会话任务来源或规格修订不一致。");
+        return false;
+    }
     work["turnId"] = turnId;
     return SaveSessionWork(work,error);
 }
@@ -165,8 +186,7 @@ bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
     }
     work["updatedMs"] = QDateTime::currentMSecsSinceEpoch();
     if (!AgentApp::StateFile::Save(path,work,error)) return false;
-    currentWork_.insert(key,number);
-    workByProject_[project].insert(number,work);
+    IndexSessionWork(work,true);
     sessionWork_[actor] = work;
     Notify(work["project"].toString(),0);
     return true;
@@ -174,9 +194,13 @@ bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
 
 bool CollaborationModule::BeginSessionWork(const QString& project, const QString& actor, const QString& thread,
                                             const QString& request, const QString& mode, bool follow,
-                                            QJsonObject& binding, QString& error) {
+                                            QJsonObject& binding, QString& error, int frozenSpecRevision) {
     binding = {};
     error.clear();
+    if (frozenSpecRevision < -1) {
+        error = QStringLiteral("提交时绑定的项目规格修订无效。");
+        return false;
+    }
     if (thread.isEmpty() || !InProject(project,actor)) {
         error = QStringLiteral("无法绑定当前会话和项目。");
         return false;
@@ -189,6 +213,10 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
     if (follow || (redirect && mode != "explore")) {
         const auto path = QDir(projects_->DataDirectory()).filePath("session-work/" + id + ".json");
         if (!AgentApp::StateFile::Load(path,work,error)) return false;
+        if (work.isEmpty() && currentWork_.contains(id)) {
+            error = QStringLiteral("原任务记录缺失，无法确认提交时的项目规格修订。");
+            return false;
+        }
         if (!work.isEmpty() && (!validWork(work) || work["id"] != id || work["actor"] != actor ||
             work["project"] != project || work["thread"] != thread || work["number"].toInteger() != currentWork_.value(id))) {
             error = QStringLiteral("原任务与当前项目或会话不匹配，未复用记录。");
@@ -206,18 +234,21 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
             work["workflow"] = state;
         } else if (redirect && mode != "standard" && mode != state["mode"]) work = {};
     }
+    if (work.isEmpty() && (follow || mode == "standard")) {
+        if (sessionWork_.remove(actor)) Notify(project,0);
+        return true;
+    }
+    // A continuation keeps the original work's revision, including zero.
+    // Resolve it before changing either the current slot or its archive.
+    const int revision = work.isEmpty() ? frozenSpecRevision : work["workflow"].toObject()["specRevision"].toInt();
+    QJsonObject spec;
+    if (!AgentApp::ProjectSpecification::Load(*projects_,project,spec,error,revision)) return false;
     if (work.isEmpty()) {
-        if (follow || mode == "standard") {
-            if (sessionWork_.remove(actor)) Notify(project,0);
-            return true;
-        }
         auto workflow = WorkflowRules::initial(mode);
         if (workflow.isEmpty()) {
             error = QStringLiteral("无法识别本轮会话的任务模式。");
             return false;
         }
-        QJsonObject spec;
-        if (!AgentApp::ProjectSpecification::Load(*projects_,project,spec,error)) return false;
         workflow["specRevision"] = spec.value("revision");
         // Keep IDs exactly representable in JSON and separate from the sequential dispatch counter.
         qint64 key;

@@ -53,9 +53,10 @@ public:
     virtual ~ISessionWorkflow() = default;
     // The host supplies its turn decision. A standalone continuation may
     // resume an existing task, but must never recreate a finished one.
+    // Revision zero freezes an empty specification. -1 has no submission binding.
     virtual bool BeginSessionWork(const QString& project, const QString& actor, const QString& thread,
                                   const QString& userRequest, const QString& mode, bool follow,
-                                  QJsonObject& binding, QString& error) = 0;
+                                  QJsonObject& binding, QString& error, int frozenSpecRevision = -1) = 0;
     virtual QJsonObject SessionProgress(const QString& actor) const = 0;
     virtual bool AdvanceSessionWork(const QString& actor, qint64 key, const QString& action,
                                     const QJsonObject& data, QString& error) = 0;
@@ -97,7 +98,7 @@ public:
                         const QString& title, const QString& acceptance, const QString& taskId,
                         const QString& operationId, CollaborationRequest& result, QString& error,
                         qint64 parentNumber = 0, int parentRevision = 0,
-                        const CollaborationOrigin& origin = {}) = 0;
+                        const CollaborationOrigin& origin = {}, int frozenSpecRevision = -1) = 0;
     // A workflow transition never consumes a dispatch revision or moves a ticket between actors.
     virtual bool AdvanceWorkflow(const QString& projectId, const QString& actorId, qint64 number, int revision,
                                  const QString& action, const QJsonObject& data, CollaborationRequest& result,
