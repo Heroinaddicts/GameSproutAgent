@@ -93,11 +93,30 @@ flowchart TD
 
 ## 项目需求如何跨会话追踪
 
-1. [项目规格](../AgentApp/Modules/Shared/ProjectSpecification.h)按项目保存正文、验收条件和计划。保存时检查预期修订，先归档旧修订，再原子替换当前版。修订 0 表示立项时未设置规格。任务引用的历史版本不可用时报告错误。
+1. [项目规格](../AgentApp/Modules/Shared/ProjectSpecification.h)按项目保存正文、验收条件和计划。保存时检查预期修订，先归档旧修订，再原子替换当前版。[会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)在用户提交新需求时读取修订，早于会话启动和调度排队。修订 0 表示立项时未设置规格，后续新增规格不改变该任务。任务引用的历史版本不可用时报告错误。
 2. [会话任务记录](../AgentApp/Modules/CollaborationModule/SessionWork.cpp)使用工作键区分同一线程的多次开发。原生首回合绑定后保留其身份。后续工作替换活动位置时归档前一项。工单按可信来源和父子链分组，手动工单缺少来源时只关联其自身和后代。
-3. [需求接口](../AgentApp/Modules/Interface/IProjectRequirements.h)是任务模块提供的宿主能力。项目变更通知使对应索引失效。分页时按立项修订读取条件，分别核对任务进展、签收、独立验证和当前候选。确认记录绑定项目、需求和候选摘要。
+3. [需求接口](../AgentApp/Modules/Interface/IProjectRequirements.h)是任务模块提供的宿主能力。项目变更通知使对应索引失效。分页和单条查询按立项修订展示历史进展、签收、独立验证和候选。确认记录绑定项目、需求和候选摘要。历史完成状态只描述当时的交付。
 4. [继续原任务](../AgentApp/Modules/CodexAdapterModule/RequirementContext.cpp)沿用原会话和原生回合协议。界面只提交需求标识。会话模块核对活动工作，协议模块在执行前重新校验，模型收到有界的原请求、证据和立项规格。规格正文仅作为用户数据。
 5. [独立复验](../AgentApp/Modules/CollaborationModule/Verification.cpp)根据同源实现交付检查已有验证工单，保留上一版交付和签收历史。最终集成校验在后台检查同一候选能否覆盖全部目标。独立测试必须由相应的验证工单出具。
+
+### 规格如何贯穿首派、续作和恢复
+
+[协议适配器](../AgentApp/Modules/CodexAdapterModule/RequirementContext.cpp)在准入后复核项目、会话和线程，按冻结修订读取归档。已有直接任务、同源工单、依赖工单和原任务续作优先使用各自可信来源。模型不能指定宿主的修订参数。无原生来源的手工新建工单在创建时读取规格。
+
+[原生回合绑定](../AgentApp/Modules/CodexAdapterModule/NativeSpecBinding.cpp)只保存身份、修订、前序回合和输入摘要。宿主在提交前暂存，按启动通知或请求响应中的回合号确认，重复事件幂等。恢复时，若本地只有待确认记录，需同时核对恢复中的执行位、上一个回合、唯一新增的原生回合和用户输入。还原协调者的首派来源不授予额外的文件写入权限。缺少可信来源时禁止首派，不能靠相似文本或新规格推测。
+
+### 查看交付后工作区有无变化
+
+[项目需求窗口](../AgentApp/Views/ProjectUI/ProjectRequirementsDialog.cpp)对选中需求自动核对，用户也能点击“重新核对”。[任务模块](../AgentApp/Modules/AgentTaskModule/ProjectRequirements.cpp)先记录项目根目录、候选及采信的构建回执，再将这些值交给后台核验。切换选择后，旧回调不能更新当前需求。
+
+| 本次工作区核对 | 含义及确认行为 |
+|---|---|
+| 一致 | 可见源码文件的相对路径和 SHA-256 与已采信的构建输入清单一致。用户确认前会重新扫描并校验需求、根目录和候选。 |
+| 已变化 | 文件有新增、删除或内容变化。历史验收保留，需重新验证或恢复已验收文件后重新核对。 |
+| 无法核实 | 缺少可核对的候选、证明不匹配或无法完整读取输入。不能据此确认。 |
+| 不适用 | 纯调研、报告等无需源码验证的交付沿用原来的确认流程。 |
+
+[构建输入核验](../AgentApp/Modules/Shared/RequirementWorkspace.h)按执行修订和调用查验清单。同一工单可以有多个目标，但每个执行修订只保存一份输入清单，多工单按最终集成证明采信的各工单末次回执核对。每次核对共享一次源码扫描。核对只说明采样时可见文件的状态，排除的文件及空目录不在比较范围内。它不会启动构建、调用模型或持续监控外部编辑。
 
 ## 工作区与平台
 
@@ -115,6 +134,8 @@ flowchart TD
 | 异常任务、运行记录与回放隔离 | `Agent.Tasks.CorruptRecovery`、`Agent.Execution.HistoryRecovery` |
 | 独立测试首次失败、跨目标与复验 | `Agent.Collaboration.WorkflowProof`、`Agent.Collaboration.IntegrationAcceptance` |
 | 项目规格、需求分组、显式继续和修订隔离 | `Agent.Desktop.ProjectRequirements`、`Agent.Workflow.RequirementContext` |
+| 排队期间修改规格、原生回合重启及首派 | `Agent.Workflow.RequirementDispatch`、`Agent.Workflow.RequirementRecovery` |
+| 源码变化、缺少证明、确认前复核与切换需求 | `Agent.Desktop.ProjectRequirements`、`Agent.Collaboration.IntegrationAcceptance` |
 | 持续追加、展开回执、翻页和刷新延迟 | [历史回放](../AgentApp/Tests/StoredTraceView.cpp)、[离屏负载回放](../AgentApp/Tests/UiReplayView.cpp) |
 | 工作区文件、真实构建和输入变化 | [文件工具](../AgentApp/Tests/CheckTicketNamespace.py)、[交付输入](../AgentApp/Tests/CheckDeliveryInputs.py) |
 | 文档发布、跨回合恢复和失败回执 | `Agent.Execution.OutputRouting`、`Agent.Collaboration.OutputLimitRecovery` |
