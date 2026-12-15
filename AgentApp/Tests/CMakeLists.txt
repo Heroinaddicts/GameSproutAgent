@@ -428,6 +428,10 @@ if(relay_test_python)
             "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --exercise-tools
             --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-host/$<CONFIG>")
         set_tests_properties(Agent.Context.NativeHostRecovery PROPERTIES TIMEOUT 120)
+        add_test(NAME Agent.Context.NativeOutputBatch COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeOutputBatch.py" "$<TARGET_FILE:AgentApp>"
+            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-output-batch/$<CONFIG>")
+        set_tests_properties(Agent.Context.NativeOutputBatch PROPERTIES TIMEOUT 150)
         add_test(NAME Agent.Context.NativeToolRecovery COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeToolRecovery.py"
             --exe "$<TARGET_FILE_DIR:AgentApp>/codex-runtime/codex${CMAKE_EXECUTABLE_SUFFIX}"
@@ -495,7 +499,7 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentApp>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/session-model-relay/$<CONFIG>" --sessions)
     set_tests_properties(Agent.Context.SessionModelRelay PROPERTIES TIMEOUT 90)
-    foreach(case IN ITEMS ContextProjection TaskUsage UsageRecovery RecoveryMemory RecoveryPolicy RecoveryRelay ToolEvidence VerifiedLessons UnknownRecoveryRelay NativeCorrection ReceiptHistory)
+    foreach(case IN ITEMS ContextProjection TaskUsage UsageRecovery RecoveryMemory RecoveryPolicy RecoveryRelay ToolEvidence VerifiedLessons UnknownRecoveryRelay NativeCorrection OutputBatch ReceiptHistory)
         add_test(NAME Agent.Context.${case} COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/${case}Tests.py")
         set_tests_properties(Agent.Context.${case} PROPERTIES TIMEOUT 60)

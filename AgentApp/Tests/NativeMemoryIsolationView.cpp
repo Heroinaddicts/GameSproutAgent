@@ -19,7 +19,9 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void LaunchFinished(AgentApp::AgentViewApi*) override {
-        if (qEnvironmentVariableIsSet("AGENT_WINDOW_TEST")) {
+        if (qEnvironmentVariableIsSet("AGENT_BATCH_PROMPT")) {
+            turns_ = {{"a", "provider-a", qEnvironmentVariable("AGENT_BATCH_PROMPT")}};
+        } else if (qEnvironmentVariableIsSet("AGENT_WINDOW_TEST")) {
             if (qEnvironmentVariableIsSet("AGENT_MEMORY_RESTART")) {
                 turns_ = {{"b", "provider-b", "check-b-resume"}, {"c", "provider-c", "check-c-resume"},
                           {"c", "provider-c", "check-c-last"}};
@@ -58,6 +60,10 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
             return;
         }
         const auto chat = sessions_->Conversation(actor_);
+        if (qEnvironmentVariableIsSet("AGENT_BATCH_EXPECT_FAILURE") && !chat.busy) {
+            if (!chat.error.isEmpty()) return stop("Verified terminal refusal", 0);
+            if (!chat.lastTurnId.isEmpty()) return stop("Repeated invalid batch did not fail", 2);
+        }
         if (!chat.error.isEmpty()) return stop(chat.error, 2);
         if (chat.busy || chat.lastTurnId.isEmpty()) return;
         for (const auto& item : chat.messages) {

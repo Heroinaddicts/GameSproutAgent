@@ -35,10 +35,10 @@ class Peer(Responses):
             return self.reply(encode({"input_tokens": 300}))
         if self.path != "/v1/responses":
             return self.send_error(404)
-        self.reply(self.server.wire or packets(*frames(self.server.item)), "text/event-stream")
+        self.reply(self.server.wire or packets(*frames(self.server.item)), self.server.media)
 
 
-class NativeCorrectionTests(unittest.TestCase):
+class RelayFixture(unittest.TestCase):
     def listen(self, handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         worker = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
@@ -56,6 +56,7 @@ class NativeCorrectionTests(unittest.TestCase):
         self.peer.paths = []
         self.peer.requests = []
         self.peer.wire = None
+        self.peer.media = "text/event-stream"
         self.peer.item = CALL
         self.assertNotIn(self.peer.server_port, (8081, 8082))
         self.relay = self.listen(guard.Handler)
@@ -78,7 +79,7 @@ class NativeCorrectionTests(unittest.TestCase):
         self.addCleanup(capture.stop)
 
     def publish(self, route="first", **changes):
-        row = dict(thread=THREAD, project="p", role="component_lead", target=LARGE,
+        row = dict(thread=THREAD, project="p", role=self.context["agent_role"], target=LARGE,
                    modelRoute=route, modelProfileId="same", pinnedContext={**self.context, **changes})
         policy = dict(version=2, agents={AGENT: row}, projectSessions={"p": [{"id": AGENT}]},
                       executionPolicy={"version": 1, "mode": "serial"})
@@ -93,6 +94,14 @@ class NativeCorrectionTests(unittest.TestCase):
         finally:
             client.close()
 
+    def denied(self, payload, code=400):
+        before = list(self.peer.paths)
+        status, wire = self.send(payload)
+        self.assertEqual(status, code, wire)
+        self.assertEqual(self.peer.paths, before, "An ineligible request reached counting or inference")
+
+
+class NativeCorrectionTests(RelayFixture):
     def rejected(self, turn="turn-1"):
         self.peer.item = CALL
         status, wire = self.send(request(turn))
@@ -106,12 +115,6 @@ class NativeCorrectionTests(unittest.TestCase):
         self.peer.item = ANSWER
         receipt = dict(type="function_call_output", call_id=call["call_id"], output="unsupported call: " + MARKER)
         return [USER, call, receipt]
-
-    def denied(self, payload, code=400):
-        before = list(self.peer.paths)
-        status, wire = self.send(payload)
-        self.assertEqual(status, code, wire)
-        self.assertEqual(self.peer.paths, before, "An ineligible request reached counting or inference")
 
     def test_concurrent_one_use_and_normal_new_turn(self):
         history = self.rejected()

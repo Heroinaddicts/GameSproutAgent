@@ -11,7 +11,7 @@ PROTOCOL_HINTS = {
     "output_limit": "Spend the response on the next small, complete step. Do not draft later steps or restate prior work.",
     "checkpoint": "Select exactly one next value from the current checkpoint enum and give a short concrete reason.",
     "repeat_read": "Use the verified read excerpts. Only request a missing range or a new page, or report remaining gaps.",
-    "batch": "Submit one operation only and wait for its receipt. Never repeat a query in a batch.",
+    "batch": "Group only distinct independent reads permitted this round. Submit other operations alone.",
     "tool_unavailable": "Check the exact namespace and name in this request's tool list. Ignore names from history.",
 }
 
@@ -22,8 +22,9 @@ def local_name(name):
 
 class Plan:
     """A single request's view of prior failures, captured after the host binds its tools."""
-    def __init__(self, memory, project, profile, origin, stage, context, req, functions, notify, part=None):
+    def __init__(self, memory, project, profile, origin, stage, context, req, functions, notify, part=None, batch=None):
         self.memory, self.notify, self.part = memory, notify, part
+        self.batch = batch
         self.functions = functions
         self.names = {local_name(t["name"]) for _, t in functions}
         self.sections = (stage == "output" and context.get("output_host_bound") is True
@@ -33,7 +34,7 @@ class Plan:
         key = [project, profile, origin, req.get("model"), stage, context.get("sandbox"),
                context.get("output_writable"), context.get("output_parts"), self.sections,
                context.get("output_parts_required"), bool(context.get("isolated_work_order")),
-               sorted((ns, t["name"]) for ns,t in functions)]
+               sorted((ns, t["name"]) for ns,t in functions), sorted(batch.queries) if batch else []]
         self.scope = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
         self.applied = {}
 
@@ -55,7 +56,7 @@ class Plan:
             self.applied[code] = history[code]
         if not self.applied:
             return {}
-        if "batch" in self.applied:
+        if "batch" in self.applied and not (self.batch and self.batch.queries):
             req["parallel_tool_calls"] = False
         # Temporarily narrow the schema after an error. After format validation, the
         # changing cursor belongs at the end of the request, not in the tools
@@ -106,7 +107,7 @@ class Plan:
                    for p in i["content"] if isinstance(p, dict))
         matched = {
             "tool_unavailable": False,  # A different valid tool proves nothing about the rejected one.
-            "batch": len(calls) == 1,
+            "batch": len(calls) == 1 or bool(calls and self.batch and set(calls) <= self.batch.queries),
             "repeat_read": "ticket_read_file" in calls,
             "checkpoint": "ticket_checkpoint" in calls,
             # Without a trusted cursor the validator could only check types, not order.
