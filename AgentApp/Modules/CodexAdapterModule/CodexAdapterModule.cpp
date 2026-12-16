@@ -82,6 +82,14 @@ bool terminalTurnStatus(const QString& status) {
     return status == "completed" || status == "failed" || status == "interrupted";
 }
 
+bool nativeThreadAbsent(const QJsonObject& reply, const QString& id) {
+    const auto error = reply.value("error").toObject();
+    const auto message = error.value("message").toString();
+    return !reply.contains("method") && !reply.contains("result") && error.value("code").toInt() == -32600 &&
+        (message == QStringLiteral("no rollout found for thread id ") + id ||
+         message == QStringLiteral("thread not loaded: ") + id);
+}
+
 void observeTerminal(IAgentTraceWriter& trace, const AgentTraceRef& ref, const QJsonObject& turn) {
     const auto status = turn["status"].toString();
     const auto error = turn["error"].toObject()["message"].toString();
@@ -907,7 +915,7 @@ void CodexAdapterModule::Notify(CodexChatEvent event) {
     else if (listener_) listener_(event);
 }
 
-void CodexAdapterModule::Failure(const QString& sessionId, const QString& message, bool needsReopen) {
+void CodexAdapterModule::Failure(const QString& sessionId, const QString& message, bool needsReopen, bool threadMissing) {
     CancelNativeQueue(sessionId);
     if (auto live = sessions_.find(sessionId); live != sessions_.end() && !live->queued) live->skillInputs = {};
     if (needsReopen) execution_->Release(sessionId,{});
@@ -919,6 +927,7 @@ void CodexAdapterModule::Failure(const QString& sessionId, const QString& messag
     }
     event.text = message;
     event.needsReopen = needsReopen;
+    event.threadMissing = threadMissing;
     Notify(std::move(event));
 }
 
@@ -1243,22 +1252,15 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
         if (probe->resume) probe->resume();
         if (probe->earlier) probe->earlier(bool(probe->resume));
     };
-    auto absent = [id=work.threadId](const QJsonObject& reply) {
-        const auto error = reply.value("error").toObject();
-        const auto message = error.value("message").toString();
-        return !reply.contains("method") && !reply.contains("result") && error.value("code").toInt() == -32600 &&
-            (message == QStringLiteral("no rollout found for thread id ") + id ||
-             message == QStringLiteral("thread not loaded: ") + id);
-    };
-    auto confirm = [this,work,current,finish,absent](QJsonArray turns,bool missing) {
+    auto confirm = [this,work,current,finish](QJsonArray turns,bool missing) {
         if (!current()) return finish();
         // A missing rollout can still belong to a live, unmaterialized thread.
         RequestRpc("thread/read",{{"threadId",work.threadId},{"includeTurns",false}},
-            [this,work,current,finish,absent,turns=std::move(turns),missing](const QJsonObject& reply) {
+            [this,work,current,finish,turns=std::move(turns),missing](const QJsonObject& reply) {
                 const auto release = qScopeGuard(finish);
                 if (!current() || reply.contains("method")) return;
                 if (missing) {
-                    if (work.turnId.isEmpty() && absent(reply))
+                    if (work.turnId.isEmpty() && nativeThreadAbsent(reply,work.threadId))
                         execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},{});
                     return;
                 }
@@ -1290,12 +1292,12 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
     };
     // Detached reconciliation uses native turn claims and terminal headers
     // only. Message bodies cannot establish a session's submission identity.
-    NativeHistory::Probe([this,current,finish,work,absent,confirm](const QString& method,const QJsonObject& params,Reply reply) {
+    NativeHistory::Probe([this,current,finish,work,confirm](const QString& method,const QJsonObject& params,Reply reply) {
         if (!current()) return finish();
         const bool first = method == "thread/turns/list" && !params.contains("cursor");
-        RequestRpc(method,params,[first,current,finish,work,absent,confirm,reply=std::move(reply)](const QJsonObject& response) {
+        RequestRpc(method,params,[first,current,finish,work,confirm,reply=std::move(reply)](const QJsonObject& response) {
             if (!current()) return finish();
-            if (first && work.turnId.isEmpty() && absent(response)) return confirm({},true);
+            if (first && work.turnId.isEmpty() && nativeThreadAbsent(response,work.threadId)) return confirm({},true);
             if (response.contains("method") || response.contains("error") || !response.value("result").isObject())
                 return reply({},QStringLiteral("暂不能核对原生执行记录。"));
             reply(response.value("result").toObject(),{});
@@ -1530,7 +1532,8 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
         (!opening.nativeModel.model.isEmpty() && (opening.nativeModel != model || opening.nativeWindow != window)));
     const auto policy = CodexApprovalPolicy::For(opening.mode, CanUseTerminal(sessionId, opening));
     const auto apply =
-        [this, sessionId, policy, isChild, params, needsReload, window, direct](const QJsonObject& result, const QString& error) {
+        [this, sessionId, policy, isChild, params, needsReload, window, direct](const QJsonObject& result, const QString& error,
+                                                                             bool threadMissing = false) {
             auto it = sessions_.find(sessionId);
             const QJsonObject thread = result.value("thread").toObject();
             const QString id = thread.value("id").toString();
@@ -1541,7 +1544,7 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
             it->opening = false;
             if (!error.isEmpty() || id.isEmpty() || (!it->threadId.isEmpty() && id != it->threadId)
                 || (sessionByThread_.contains(id) && sessionByThread_.value(id) != sessionId)) {
-                Failure(sessionId, error.isEmpty() ? QStringLiteral("Codex 返回的线程标识无效或重复。") : error, true);
+                Failure(sessionId, error.isEmpty() ? QStringLiteral("Codex 返回的线程标识无效或重复。") : error, true, threadMissing);
                 return;
             }
             QString childError;
@@ -1716,29 +1719,78 @@ struct CodexAdapterModule::Resume {
     bool cancelled = false;
 };
 
-void CodexAdapterModule::ResumeNativeThread(const QString& actor, const QJsonObject& params, Reply reply) {
+void CodexAdapterModule::ResumeNativeThread(const QString& actor, const QJsonObject& params, ResumeReply reply,
+                                            const std::shared_ptr<Resume>& restore) {
     const auto thread = params.value("threadId").toString();
     if (thread.trimmed().isEmpty() || IsNativeReview(actor)) {
-        reply({},QStringLiteral("无法确认可恢复的持久化线程。"));
+        reply({},QStringLiteral("无法确认可恢复的持久化线程。"),false);
         return;
     }
+    // A model switch can start after Snapshot while its old notifications are
+    // still draining. Only the foreground page request owns that restore state.
+    const auto current = [this,actor,thread,generation=connectionGeneration_,restore] {
+        const auto live = sessions_.constFind(actor);
+        return ready_ && generation == connectionGeneration_ && live != sessions_.cend() &&
+               live->opening && live->threadId == thread &&
+               (restore ? restoring_.value(thread) == restore : live->startingTurn);
+    };
+    const auto canConfirm = [this,actor,thread,reserved=nativeQueue_.contains(actor)] {
+        const auto live = sessions_.constFind(actor);
+        return !reserved && !nativeQueue_.contains(actor) && sessionByThread_.value(thread,actor) == actor &&
+               live != sessions_.cend() && !live->queued && !live->startingTurn && live->turnId.isEmpty();
+    };
+    const auto fail = [this,actor,thread,current,canConfirm,reply](const QString& error,bool missing = false) {
+        if (!current()) return;
+        const bool confirmed = missing && canConfirm();
+        // Drop only an unstarted local reservation. Failure must neither cancel
+        // the server row nor take ownership away from an outstanding claim.
+        if (!QueueStarting(actor) && nativeQueue_.value(actor).thread == thread) nativeQueue_.remove(actor);
+        reply({},error,confirmed);
+    };
+    // Local queue lookup wraps store failures as internal errors. That code
+    // alone proves nothing. Require both the paginated store and the live
+    // thread manager to deny this ID, within the failed RPC's original budget.
+    const auto verify = [this,thread,current,canConfirm,fail](const QJsonObject& response,QDeadlineTimer deadline,
+                                                           bool queue,bool sawInput) {
+        if (!current()) return;
+        const auto error = response["error"].toObject();
+        const auto text = error["message"].toString();
+        if (text.isEmpty()) return fail(QStringLiteral("无法确认原生线程的恢复状态。"));
+        const bool storeError = queue && !response.contains("result") && !response.contains("method") &&
+                                error["code"].toInt() == -32603;
+        const int remaining = int(deadline.remainingTime());
+        if (sawInput || !canConfirm() || remaining <= 0 || (!storeError && !nativeThreadAbsent(response,thread)))
+            return fail(text);
+        RequestRpc("thread/turns/list",{{"threadId",thread},{"limit",1},{"sortDirection","desc"},{"itemsView","notLoaded"}},
+            [this,thread,current,fail,text,deadline](const QJsonObject& page) {
+                if (!current()) return;
+                const int left = int(deadline.remainingTime());
+                if (left <= 0 || !nativeThreadAbsent(page,thread)) return fail(text);
+                RequestRpc("thread/read",{{"threadId",thread},{"includeTurns",false}},
+                    [thread,fail,text,deadline](const QJsonObject& meta) {
+                        fail(text,!deadline.hasExpired() && nativeThreadAbsent(meta,thread));
+                    },left);
+            },remaining);
+    };
     // A different CLI can drain its queue as soon as resume loads the thread.
     // Check this process before every resume, including a model switch with an
     // already admitted input. Never reconcile or delete that input here.
-    ReadNativeQueue(thread,[this,actor,thread,params,reply=std::move(reply),generation=connectionGeneration_]
-                    (const QJsonObject&,const QString& error) {
-        const auto live = sessions_.constFind(actor);
-        if (generation != connectionGeneration_ || live == sessions_.cend() ||
-            live->threadId != thread || !live->opening) return;
-        if (!ready_ || !error.isEmpty()) {
-            // Failure closes the local reservation. A server that did not prove
-            // manual queue ownership must not receive a cleanup command.
-            if (nativeQueue_.value(actor).thread == thread) nativeQueue_.remove(actor);
-            reply({},error.isEmpty() ? QStringLiteral("未确认原生队列为手动启动模式，无法恢复线程。") : error);
-            return;
-        }
-        Request("thread/resume",params,std::move(reply),30000);
-    });
+    ReadNativeQueue(actor,thread,[this,actor,thread,params,current,verify,fail,reply](const QJsonObject& row,const QString& error) {
+        if (!current()) return;
+        if (!error.isEmpty()) return fail(error);
+        const auto local = nativeQueue_.constFind(actor);
+        if (local != nativeQueue_.cend() && (local->thread != thread || local->request || local->id.isEmpty() ||
+            row["id"] != local->id || row["clientUserMessageId"] != local->client))
+            return fail(QStringLiteral("原生队列与本次获准的输入不一致。"));
+        // A listed submission is positive evidence even if the store vanishes
+        // between these two RPCs. A later absence cannot revoke that evidence.
+        RequestRpc("thread/resume",params,[current,verify,reply,sawInput=!row.isEmpty(),deadline=QDeadlineTimer(30000)]
+                   (const QJsonObject& response) {
+            if (!current()) return;
+            if (response.contains("error")) return verify(response,deadline,false,sawInput);
+            reply(response["result"].toObject(),{},false);
+        },30000);
+    },[verify,deadline=QDeadlineTimer(30000)](const QJsonObject& response) { verify(response,deadline,true,false); });
 }
 
 // Check ownership before the reader can follow a cursor, not just after its
@@ -1755,21 +1807,21 @@ NativeHistory::Request CodexAdapterModule::HistoryRequest(std::function<bool()> 
     };
 }
 
-void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObject& params, Reply apply) {
+void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObject& params, ResumeReply apply) {
     const auto thread = params.value("threadId").toString();
     if (restoring_.contains(thread)) {
-        apply({},QStringLiteral("原生线程正在恢复，不能同时打开两次。"));
+        apply({},QStringLiteral("原生线程正在恢复，不能同时打开两次。"),false);
         return;
     }
     const auto state = std::make_shared<Resume>();
     state->id = thread;
     restoring_.insert(thread,state);
-    ResumeNativeThread(actor,params,[this,actor,thread,state,apply](const QJsonObject& result,const QString& error) {
+    ResumeNativeThread(actor,params,[this,actor,thread,state,apply](const QJsonObject& result,const QString& error,bool missing) {
         if (restoring_.value(thread) != state) return;
         const auto metadata = result.value("thread").toObject();
         if (!error.isEmpty() || metadata.value("id") != thread) {
             FinishRestore(state);
-            apply({},error.isEmpty() ? QStringLiteral("恢复的原生线程与当前会话不符。") : error);
+            apply({},error.isEmpty() ? QStringLiteral("恢复的原生线程与当前会话不符。") : error,missing);
             return;
         }
         state->receipt = productSessions_->PendingCollaborationReceipt(actor);
@@ -1796,7 +1848,7 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
                 failure = QStringLiteral("原生线程状态与最近回合不一致，尚未确认空闲，已保留输入。");
             if (!failure.isEmpty()) {
                 FinishRestore(state);
-                apply({},failure);
+                apply({},failure,false);
                 return;
             }
             live->earlier = page.earlier;
@@ -1809,7 +1861,7 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
             response["thread"] = hydrated;
             auto publish = [this,thread,state,response,apply] {
                 if (restoring_.value(thread) != state) return;
-                apply(response,{});
+                apply(response,{},false);
                 if (restoring_.value(thread) == state && state->session.isEmpty()) FinishRestore(state);
             };
             const auto activeTurn = active ? page.turns.last().toObject().value("id").toString() : QString{};
@@ -1817,7 +1869,7 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
                 if (restoring_.value(thread) != state) return;
                 if (!error.isEmpty()) {
                     FinishRestore(state);
-                    apply({},error);
+                    apply({},error,false);
                     return;
                 }
                 state->admittedTurn = activeTurn;
@@ -1826,7 +1878,7 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
             };
             ReconcileNativeQueue(actor,thread,std::move(reconciled));
         },QSet<QString>(pending.cbegin(),pending.cend()));
-    });
+    },state);
 }
 
 bool CodexAdapterModule::HasEarlierTurns(const QString& actor, const QString& thread) const {
@@ -2203,7 +2255,8 @@ void CodexAdapterModule::PrepareTurn(const QString& sessionId, const QString& te
     params["approvalsReviewer"] = policy.reviewer;
     const auto id = session.threadId;
     const int window = params["config"].toObject()["model_context_window"].toInt();
-    const auto resumed = [this, sessionId, id, text, mode, kind, window](const QJsonObject& result, const QString& error) {
+    const auto resumed = [this, sessionId, id, text, mode, kind, window](const QJsonObject& result, const QString& error,
+                                                                      bool threadMissing = false) {
         auto it = sessions_.find(sessionId);
         if (it == sessions_.end() || it->threadId != id || !it->opening) return;
         it->opening = false;
@@ -2211,7 +2264,8 @@ void CodexAdapterModule::PrepareTurn(const QString& sessionId, const QString& te
         if (!error.isEmpty() || thread["id"] != id || result["model"] != it->model.model ||
             (result.contains("modelProvider") && result["modelProvider"] != "gamesprout") || thread["status"].toObject()["type"] != "idle") {
             it->startingTurn = false;
-            Failure(sessionId, error.isEmpty() ? QStringLiteral("Codex 尚未以请求的模型恢复空闲会话，未发送本轮输入。") : error, true);
+            Failure(sessionId, error.isEmpty() ? QStringLiteral("Codex 尚未以请求的模型恢复空闲会话，未发送本轮输入。") : error,
+                    true,threadMissing);
             return;
         }
         it->effectiveSettings = effectiveThreadSettings(result);

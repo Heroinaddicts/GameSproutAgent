@@ -168,21 +168,14 @@ void SessionModule::ReadContinuation(qint64 number) {
             // Reconcile its native result before admitting a new turn, regardless of the error text.
             if (review && (job->work.phase != "blocked" ||
                            (job->work.turnId.isEmpty() && !job->awaitingAdmission))) break;
-            const auto missing = QStringLiteral("no rollout found for thread id ");
-            if (job->work.phase == "blocked" && !job->awaitingAdmission && job->work.turnId.isEmpty() && job->resumedFrom.isEmpty() &&
-                provisionalThreads_.contains(session.id) && !lastDispatchTurn_.contains(session.id) &&
-                !unfinishedOwners_.contains(session.id) && job->work.detail.startsWith(missing)) {
-                const auto previous = job->work.detail.mid(missing.size());
-                if (QUuid(previous).isNull() || QUuid(session.threadId).isNull() ||
-                    QUuid(previous) == QUuid(session.threadId)) break;
-                // An old journal records a missing thread A, but the unconfirmed composer
-                // belongs to a newer thread B. Verify B itself before considering a retry.
-                const auto positions = execution_ ? execution_->Work(session.projectId) : QList<ProjectExecutionWork>{};
-                if (std::any_of(positions.cbegin(),positions.cend(),[&](const auto& slot){ return slot.actor == session.id; })) break;
-                replacementChecks_.insert(number,session.threadId);
-                job->work.phase = "starting";
-            } else if (job->work.phase == "blocked" && job->awaitingAdmission && job->work.turnId.isEmpty() &&
-                       job->userStoppedTurn.isEmpty()) {
+            if (job->work.phase == "blocked" && job->work.turnId.isEmpty()) {
+                if (!job->awaitingAdmission || !job->userStoppedTurn.isEmpty()) break;
+                if (!job->missingThreadId.isEmpty() && !session.threadId.isEmpty()) {
+                    // Keep the durable job blocked until this replacement's own probe completes.
+                    if (!CanContinue(*job)) break;
+                    job->replacementCheck = session.threadId;
+                    return;
+                }
                 // The durable admission marker proves turn/start has not been sent.
                 job->awaitingAdmission = false;
                 job->work.phase = "queued";
@@ -220,7 +213,15 @@ bool SessionModule::CanContinue(const Dispatch& job) const {
         || AwaitingWorkflowReview(job)) return false;
     if ((review || work.turnId.isEmpty()) && !MatchesRequest(job,dispatchLedger_->DispatchSnapshot().value(work.number)))
         return false;
-    if (work.turnId.isEmpty()) return job.awaitingAdmission && job.userStoppedTurn.isEmpty();
+    if (work.turnId.isEmpty()) {
+        if (!job.awaitingAdmission || !job.userStoppedTurn.isEmpty()) return false;
+        if (job.missingThreadId.isEmpty() || owner.threadId.isEmpty()) return true;
+        const auto state = states_.constFind(job.owner);
+        const QUuid previous(job.missingThreadId), replacement(owner.threadId);
+        return job.resumedFrom.isEmpty() && provisionalThreads_.contains(job.owner) &&
+               !lastDispatchTurn_.contains(job.owner) && !previous.isNull() && !replacement.isNull() && previous != replacement &&
+               (state == states_.cend() || (!state->opened && state->queuedSubmissionId.isEmpty()));
+    }
     if (owner.threadId.isEmpty() || job.userStoppedTurn == work.turnId || job.continuedTurns.contains(work.turnId)) return false;
     const auto state = states_.constFind(job.owner);
     // A cold worker is opened for reconciliation only. Its snapshot must confirm
@@ -285,12 +286,11 @@ bool SessionModule::ContinueDispatch(const QString& actor, const AgentCollaborat
     // Both entry points use the same revision checks and one-shot receipt.
     ReadContinuation(expected.number);
     auto& job = dispatches_[expected.number];
-    if (expected.turnId.isEmpty() && job.work.phase == "queued") {
+    if (expected.turnId.isEmpty() && (job.work.phase == "queued" || !job.replacementCheck.isEmpty())) {
         if (!dispatchStorageError_.isEmpty()) {
             error = dispatchStorageError_;
             return false;
         }
-        if (states_[owner].chat.error == expected.detail) states_[owner].chat.error.clear();
         Notify(owner);
         ScheduleDispatch();
         return true;
@@ -426,6 +426,7 @@ bool SessionModule::LoadDispatches(QString& error) {
         job.title = row["title"].toString();
         job.promptHash = row["promptHash"].toString();
         job.eventId = row["eventId"].toString();
+        job.missingThreadId = row["missingThreadId"].toString();
         job.deliveryVersion = row["deliveryVersion"].toInt();
         job.readyMs = row["readyMs"].toInteger();
         job.resumedThroughDependency = row["resumedThroughDependency"].toInteger();
@@ -445,6 +446,8 @@ bool SessionModule::LoadDispatches(QString& error) {
             job.work.detail = job.title;
         }
         job.awaitingAdmission = row["awaitingAdmission"].toBool() && job.work.phase == "blocked" && job.work.turnId.isEmpty();
+        job.admissionCancelled = row["admissionCancelled"] == true && row["awaitingAdmission"] == false &&
+                                 job.work.phase == "blocked" && job.work.turnId.isEmpty();
         job.guardianApplied = row["guardianApplied"].toBool();
         job.guardianRecoveryUsed = row["guardianRecoveryUsed"].toBool();
         job.outputLimitRecoveryTurn = row["outputLimitRecoveryTurn"].toString();
@@ -455,6 +458,7 @@ bool SessionModule::LoadDispatches(QString& error) {
         job.userStoppedTurn = row["userStoppedTurn"].toString();
         job.closingTurn = row["closingTurn"].toString();
         if (job.work.number <= 0 || job.work.revision < 1 || !sessions_.contains(job.owner) || job.resumedThroughDependency < 0 ||
+            (row.contains("missingThreadId") && job.missingThreadId.trimmed().isEmpty()) ||
             (job.work.phase == "waiting" && (job.work.kind != "execute" || !job.work.turnId.isEmpty())) ||
             dispatches_.contains(job.work.number) || (job.work.kind != "execute" && job.work.kind != "review") ||
             !QStringList{"starting","running","blocked","queued","waiting"}.contains(job.work.phase)) {
@@ -489,6 +493,8 @@ bool SessionModule::SaveDispatches() {
             {"outputLimitRecoveryTurn",job.outputLimitRecoveryTurn},
             {"continuedTurns",QJsonArray::fromStringList(job.continuedTurns)},{"userStoppedTurn",job.userStoppedTurn},
             {"closingTurn", job.closingTurn},{"awaitingAdmission",job.awaitingAdmission}};
+        if (!job.missingThreadId.isEmpty()) row["missingThreadId"] = job.missingThreadId;
+        if (job.admissionCancelled) row["admissionCancelled"] = true;
         if (w.phase == "waiting" && !job.waitingFor.isEmpty()) row["waitingFor"] = job.waitingFor;
         jobs.append(row);
     }
@@ -631,8 +637,18 @@ void SessionModule::ScheduleDispatch() {
 }
 
 void SessionModule::Block(Dispatch& job, const QString& reason) {
+    job.replacementCheck.clear();
     job.work.phase = "blocked";
     job.work.detail = reason;
+}
+
+void SessionModule::CancelAdmission(Dispatch& job) {
+    // A queued reservation can be cancelled either before Open replies or after
+    // an envelope was staged. Neither an empty turn nor a diagnostic proves it.
+    job.admissionCancelled = job.awaitingAdmission && job.work.turnId.isEmpty();
+    job.awaitingAdmission = false;
+    if (job.admissionCancelled) job.missingThreadId.clear();
+    Block(job, QStringLiteral("工单排队已取消，未启动回合"));
 }
 
 QString SessionModule::ActiveDispatchDetail(const Dispatch& job) {
@@ -770,7 +786,8 @@ void SessionModule::PumpDispatch(const DispatchPlan& plan) {
     // the time its current revision became eligible, including a returned delivery.
     QMap<QString, qint64> heads;
     for (const auto& job : dispatches_) {
-        if (job.work.phase == "blocked" || job.work.phase == "waiting" || isolatedActiveOwners_.contains(job.owner)) continue;
+        if ((job.work.phase == "blocked" && job.replacementCheck.isEmpty()) ||
+            job.work.phase == "waiting" || isolatedActiveOwners_.contains(job.owner)) continue;
         if (job.work.phase == "queued" && plan.pendingVerification.contains(job.work.number)) continue;
         const auto prior = dispatches_.constFind(heads.value(job.owner));
         const bool active = job.work.phase != "queued";
@@ -878,6 +895,7 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
         return false;
     }
     job.work.phase = "starting";
+    job.missingThreadId.clear();
     job.awaitingAdmission = adapter_->UsesProjectExecution();
     job.work.turnId.clear();
     job.guardianApplied = IsGuardianDispatch(job);
@@ -1108,6 +1126,24 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event, bool clearedProvi
         auto& w = job.work;
         if (job.owner != owner) continue;
         if (w.phase == "blocked") {
+            if (!job.replacementCheck.isEmpty() &&
+                (event.kind == CodexChatEvent::Failure || event.kind == CodexChatEvent::Snapshot)) {
+                const auto replacement = std::exchange(job.replacementCheck, QString{});
+                if (clearedProvisionalThread && replacement == event.threadId && job.awaitingAdmission &&
+                    w.turnId.isEmpty() && MatchesRequest(job,dispatchLedger_->DispatchSnapshot().value(w.number))) {
+                    w.phase = "queued";
+                    w.detail = job.title;
+                    job.receiptOnly = true;
+                    job.resumedFrom = "queued";
+                    job.missingThreadId.clear();
+                    states_[owner].chat.error.clear();
+                } else {
+                    Block(job, event.kind == CodexChatEvent::Snapshot
+                                   ? QStringLiteral("替代线程已有原生历史，保留原单等待核对") : event.text);
+                }
+                changed = true;
+                continue;
+            }
             if (event.kind == CodexChatEvent::Snapshot && !w.turnId.isEmpty()) {
                 const auto status = w.turnId == event.lastTurnId ? event.lastTurnStatus
                     : states_[owner].restoredTurnResults.value(w.turnId).status;
@@ -1117,11 +1153,6 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event, bool clearedProvi
         }
         if (event.kind == CodexChatEvent::Snapshot && (w.phase == "starting" || w.phase == "running")) {
             // If turn/started was lost, reconcile the exact submitted input with native history.
-            if (replacementChecks_.remove(w.number)) {
-                Block(job, QStringLiteral("替代线程已有原生历史，保留原单等待核对"));
-                changed = true;
-                continue;
-            }
             if (w.turnId.isEmpty()) {
                 if (!job.eventId.isEmpty() && !job.promptHash.isEmpty() && !job.awaitingAdmission)
                     w.turnId = event.collaborationReceipts.value(job.promptHash);
@@ -1150,8 +1181,7 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event, bool clearedProvi
             }
             changed = true;
         } else if (event.kind == CodexChatEvent::QueueCancelled && pending == w.number && w.phase == "starting") {
-            job.awaitingAdmission = false;
-            Block(job, QStringLiteral("工单排队已取消，未启动回合"));
+            CancelAdmission(job);
             changed = true;
         } else if (event.kind == CodexChatEvent::TurnStarted && pending == w.number && w.phase == "starting") {
             w.turnId = event.turnId;
@@ -1169,17 +1199,12 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event, bool clearedProvi
             FinishDispatch(job, event.text, {});
             changed = true;
         } else if (event.kind == CodexChatEvent::Failure &&
-                   (opening == w.number || pending == w.number || replacementChecks_.contains(w.number) ||
+                   (opening == w.number || pending == w.number ||
                     (!w.turnId.isEmpty() && w.turnId == event.turnId))) {
-            if (replacementChecks_.remove(w.number) && clearedProvisionalThread) {
-                w.phase = "queued";
-                w.detail = job.title;
-                job.receiptOnly = true;
-                job.resumedFrom = "queued";
-                states_[owner].chat.error.clear();
-            } else if (clearedProvisionalThread && opening == w.number && w.phase == "queued" && w.turnId.isEmpty()) {
+            if (clearedProvisionalThread && opening == w.number && w.phase == "queued" && w.turnId.isEmpty()) {
                 // Only a never-submitted dispatch may open a fresh thread for the same ticket.
                 // LoadDispatches already reconciled the durable pre-admission marker on restart.
+                job.missingThreadId = event.threadId;
                 states_[owner].chat.error.clear();
             } else if (event.needsReopen && (event.lastTurnStatus == "disconnected" || nextReconnectDelay_.contains(owner))) {
                 // Only unsubmitted work may return to the queue. Otherwise resume the same thread

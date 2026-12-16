@@ -113,6 +113,9 @@ private:
         bool unresolvedDependencies = false;
         bool receiptOnly = false;
         bool awaitingAdmission = false;
+        bool admissionCancelled = false; // The execution queue confirmed cancellation before submission.
+        QString missingThreadId;     // Confirmed absent on this dispatch, never inferred from detail.
+        QString replacementCheck;   // Transient, scoped to this revision and this exact provisional thread.
         bool guardianApplied = false;
         bool guardianRecoveryUsed = false;
         QString outputLimitRecoveryTurn;
@@ -174,6 +177,7 @@ private:
     QStringList PendingCollaborationTurns(const QString& sessionId, const QString& threadId) const override;
     static QString ActiveDispatchDetail(const Dispatch& job);
     static void Block(Dispatch& job, const QString& reason);
+    static void CancelAdmission(Dispatch& job);
 
     IProjectModule* projects_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;
@@ -196,7 +200,6 @@ private:
     QHash<QString, int> nextReconnectDelay_;
     QSet<QString> reconnectPending_;
     QHash<QString, qint64> submitting_, openingDispatch_;
-    QHash<qint64,QString> replacementChecks_; // Explicit legacy retry awaiting verification of the replacement thread.
     QHash<QString, qint64> preparedDispatch_;
     QSet<QString> waitingForExecution_;
     QSet<QString> stopPendingTurns_;

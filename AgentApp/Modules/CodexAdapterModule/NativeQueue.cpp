@@ -31,16 +31,21 @@ QString verifiedText(const QString& actor, const QString& thread, const QJsonObj
 }
 }
 
-void CodexAdapterModule::ReadNativeQueue(const QString& thread, Reply reply) {
+void CodexAdapterModule::ReadNativeQueue(const QString& actor, const QString& thread, Reply reply, RpcReply unavailable) {
     // The managed add operation admits one pending input per thread. Reject a
     // second page or a foreign queue before adding anything to an auto-draining server.
-    Request("thread/queue/list",{{"threadId",thread},{"limit",2}},
-        [reply=std::move(reply)](const QJsonObject& result, const QString& error) {
-            if (!error.isEmpty()) { reply({},error); return; }
+    RequestRpc("thread/queue/list",{{"threadId",thread},{"limit",2}},
+        [actor,thread,reply=std::move(reply),unavailable=std::move(unavailable)](const QJsonObject& response) {
+            if (response.contains("error")) {
+                if (unavailable) return unavailable(response);
+                const auto error = response["error"].toObject()["message"].toString();
+                return reply({},error.isEmpty() ? QStringLiteral("无法读取原生待发队列。") : error);
+            }
+            const auto result = response["result"].toObject();
             const auto data = result["data"].toArray();
             if (result["manualStart"] != true || !result["data"].isArray() || data.size() > 1 ||
                 (!result["nextCursor"].isUndefined() && !result["nextCursor"].isNull()) ||
-                (!data.isEmpty() && data.first().toObject().isEmpty())) {
+                (!data.isEmpty() && verifiedText(actor,thread,data.first().toObject()).isEmpty())) {
                 reply({},QStringLiteral("原生队列未确认显式启动或存在多条待核输入，已停止提交。"));
                 return;
             }
@@ -60,10 +65,10 @@ void CodexAdapterModule::DeleteNativeInput(const QString& thread, const QString&
 
 void CodexAdapterModule::ReconcileNativeQueue(const QString& actor, const QString& thread,
                                               std::function<void(QString)> done) {
-    ReadNativeQueue(thread,[this,actor,thread,done=std::move(done)](const QJsonObject& row, const QString& error) {
+    ReadNativeQueue(actor,thread,[this,actor,thread,done=std::move(done)](const QJsonObject& row, const QString& error) {
         if (!error.isEmpty() || row.isEmpty()) { done(error); return; }
         const auto id = row["id"].toString();
-        if (verifiedText(actor,thread,row).isEmpty() || nativeQueue_.value(actor).client == row["clientUserMessageId"]) {
+        if (nativeQueue_.value(actor).client == row["clientUserMessageId"]) {
             done(QStringLiteral("原生待发输入的归属或授权尚未确认，未删除或提交。"));
             return;
         }
@@ -116,7 +121,7 @@ void CodexAdapterModule::QueueInput(const QString& project, const QString& owner
     // Reload the authoritative input after admission, before resolving policy.
     auto permit = [this,actor,thread,client,current,fail,admitted=std::move(admitted)] {
         if (!current()) return;
-        ReadNativeQueue(thread,[this,actor,thread,client,current,fail,admitted](const QJsonObject& row,const QString& error) {
+        ReadNativeQueue(actor,thread,[this,actor,thread,client,current,fail,admitted](const QJsonObject& row,const QString& error) {
             if (!current()) return;
             if (!error.isEmpty()) return fail(error);
             const auto text = verifiedText(actor,thread,row);

@@ -159,8 +159,10 @@ private:
     struct Resume;
     struct TopicSearch;
     void FindEarlierTopic(const std::shared_ptr<TopicSearch>& search);
-    void ResumeNativeThread(const QString& actor, const QJsonObject& params, Reply reply);
-    void ResumeThreadPage(const QString& sessionId, const QJsonObject& params, Reply apply);
+    using ResumeReply = std::function<void(const QJsonObject&, const QString&, bool threadMissing)>;
+    void ResumeNativeThread(const QString& actor, const QJsonObject& params, ResumeReply reply,
+                            const std::shared_ptr<Resume>& restore = {});
+    void ResumeThreadPage(const QString& sessionId, const QJsonObject& params, ResumeReply apply);
     DispatchToolScope HistoryScope(const QString& actor, const QJsonObject& turn) const;
     DispatchToolScope BeginHistoryTurn(const QString& actor, const QString& thread, const QJsonObject& turn);
     CodexChatMessage TraceNativeItem(const QString& actor, const QString& thread, const QString& turn,
@@ -250,7 +252,7 @@ private:
     void StopNativeCommands(const QString& thread, const QString& turn, QSet<QString> items, const QString& cursor = {});
     void FinishNativeStop(const QByteArray& key, bool terminated);
     void Notify(CodexChatEvent event);
-    void Failure(const QString& sessionId, const QString& message, bool needsReopen = false);
+    void Failure(const QString& sessionId, const QString& message, bool needsReopen = false, bool threadMissing = false);
 
     Listener listener_;
     IContextBudgetModule* budgets_ = nullptr;

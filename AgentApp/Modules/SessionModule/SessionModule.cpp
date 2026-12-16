@@ -345,7 +345,7 @@ bool SessionModule::HasPendingModelWork(const AgentSession& session, bool includ
     }
     // A dispatch may be waiting for a dependency or a slot before the adapter sees it.
     for (const auto& job : dispatches_)
-        if (job.owner == session.id && job.work.phase != "blocked" &&
+        if (job.owner == session.id && (job.work.phase != "blocked" || !job.replacementCheck.isEmpty()) &&
             (includeWaiting || job.work.phase != "waiting")) return true;
     return false;
 }
@@ -537,9 +537,8 @@ void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) 
         state.queuedSpecRevision = -1;
         state.queuedDispatchNumber = 0;
         const auto job = dispatches_.find(number);
-        if (job != dispatches_.end() && job->owner == owner && job->work.phase == "queued") {
-            job->awaitingAdmission = false;
-            Block(*job,QStringLiteral("工单排队已取消，未启动回合"));
+        if (job != dispatches_.end() && job->owner == owner && job->work.phase == "queued" && job->awaitingAdmission) {
+            CancelAdmission(*job);
             SaveDispatches();
         }
         Handle({CodexChatEvent::QueueCancelled,owner});
@@ -727,7 +726,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
     auto sit = sessions_.find(event.sessionId);
     if (sit == sessions_.end()) return;
     auto& state = states_[event.sessionId];
-    if (!event.threadId.isEmpty() && !sit->threadId.isEmpty() && event.threadId != sit->threadId) return;
+    if (!event.threadId.isEmpty() && (!sit->threadId.isEmpty() || event.threadMissing) && event.threadId != sit->threadId) return;
 
     bool clearedProvisionalThread = false;
     const auto confirmInput = [&] {
@@ -888,18 +887,19 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.chat.error = event.text;
         state.chat.busy = false;
         state.chat.canInterrupt = false;
-        state.turnId.clear();
-        if (state.opening && event.needsReopen && provisionalThreads_.contains(event.sessionId) &&
-            event.text.contains(QStringLiteral("no rollout found"), Qt::CaseInsensitive)) {
+        if (state.opening && event.needsReopen && event.threadMissing && state.turnId.isEmpty() && event.turnId.isEmpty() &&
+            !event.threadId.trimmed().isEmpty() && event.threadId == sit->threadId &&
+            provisionalThreads_.contains(event.sessionId)) {
             // If submission could have reached Codex, keep its thread for reconciliation,
             // including the interval before turn/started supplied an ID.
             const bool possiblySubmitted = !state.queuedSubmissionId.isEmpty() || unfinishedOwners_.contains(event.sessionId) ||
+                isolatedActiveOwners_.contains(event.sessionId) ||
                 std::any_of(dispatches_.cbegin(), dispatches_.cend(), [&](const Dispatch& job) {
-                    const auto replacement = replacementChecks_.value(job.work.number);
-                    if (!replacement.isEmpty() && replacement == sit->threadId &&
-                        event.text == QStringLiteral("no rollout found for thread id ") + replacement) return false;
-                    return job.owner == event.sessionId && job.work.phase != "queued" &&
-                           !job.awaitingAdmission && (!job.promptHash.isEmpty() || job.work.phase != "blocked");
+                    if (job.owner != event.sessionId || job.admissionCancelled) return false;
+                    if (!job.work.turnId.isEmpty() || (job.work.phase != "queued" && !job.awaitingAdmission)) return true;
+                    // A background selection cannot stand in for an explicit replacement check.
+                    return job.work.phase == "blocked" && !job.missingThreadId.isEmpty() &&
+                           job.replacementCheck != event.threadId;
                 });
             if (!possiblySubmitted) {
                 const auto previousThread = sit->threadId;
@@ -914,6 +914,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
                 }
             }
         }
+        state.turnId.clear();
         PreserveUnconfirmed(state);
         if (event.needsReopen) {
             state.opening = false;
@@ -986,7 +987,6 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     guardianGrant_ = {};
     recoveringAskTurn_.clear();
     continuations_.clear();
-    replacementChecks_.clear();
     if (projectSubscription_ != 0) projects_->Unsubscribe(projectSubscription_);
     if (adapter_) adapter_->SetListener({});
     projectSubscription_ = 0;

@@ -37,6 +37,7 @@ struct CodexChatEvent {
     QHash<QString, QString> collaborationReceipts; // Snapshot: exact host payload SHA-256 to native turn ID.
     QString clientTurnId; // Native queued submission for TurnStarted or the snapshot's lastTurnId.
     QHash<QString,QString> confirmedTurns; // Snapshot only. Unique submission -> turn claims on this page.
+    bool threadMissing = false; // Failure only. Both native history and live metadata confirmed absence for threadId.
 };
 
 class ICodexAdapterModule : public AgentApp::IAgentModule {
