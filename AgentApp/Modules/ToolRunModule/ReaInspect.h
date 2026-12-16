@@ -14,10 +14,10 @@
 #include "ReaInput.h"
 
 #include <QCoreApplication>
-#include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <memory>
 
 namespace ReaInspect {
 using Result = ProjectReadTools::Result;
@@ -61,6 +61,9 @@ inline Result failure(const QString& code,const QString& message) {
 }
 inline Result stopped() {
     return failure("CANCELLED",QStringLiteral("本次 REA 静态分析已取消。"));
+}
+inline Result timedOut(bool official=false) {
+    return failure("REA_TIMEOUT",official ? ReaOfficial::message("REA_TIMEOUT") : QStringLiteral("REA 分析超过 15 秒，已停止。"));
 }
 inline bool rpcStopped(const ProjectToolCall& call) {
     return call.cancelled && call.cancelled->load();
@@ -107,10 +110,9 @@ inline Runtime runtime(const QString& project) {
     return {node,package};
 }
 
-inline Result response(const QByteArray& bytes,const QString& path,const QJsonObject& request) {
+inline Result response(const QJsonObject& body,const QString& path,const QJsonObject& request) {
     const auto view = request["view"].toString();
     const int limit = request["limit"].toInt();
-    const auto body = QJsonDocument::fromJson(bytes).object();
     const auto invalid = [] { return failure("REA_INVALID_RESULT",QStringLiteral("REA 未返回有效的静态分析结果。")); };
     if (!body["ok"].isBool()) return invalid();
     if (!body["ok"].toBool()) {
@@ -247,28 +249,42 @@ public:
         const auto* page=pages.object(key);
         return page ? *page : QJsonObject{};
     }
-    void put(const QByteArray& key,const QJsonObject& result) {
-        const auto cost=512+QJsonDocument(result).toJson(QJsonDocument::Compact).size();
-        QMutexLocker lock(&mutex);
-        pages.insert(key,new QJsonObject(result),cost);
+    template<class Stop>
+    Result publish(const QByteArray& key,QJsonObject page,ToolProcess::Phase& phase,Stop& stop,bool official=false) {
+        const auto cost=key.isEmpty() ? 0 : 512+QJsonDocument(page).toJson(QJsonDocument::Compact).size();
+        auto copy=key.isEmpty() ? nullptr : std::make_unique<QJsonObject>(page);
+        page["cache_hit"]=false;
+        auto result=receipt(true,page);
+        // The final check must include parsing, serialization and lock contention.
+        // Sample under the lock but never write the diagnostic while holding it.
+        ToolProcess::Phase::Sample decision;
+        {
+            QMutexLocker lock(copy ? &mutex : nullptr);
+            decision=phase.sample(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::End);
+            if (copy && decision.outcome==ToolProcess::Outcome::End) pages.insert(key,copy.release(),cost);
+        }
+        phase.finish(decision);
+        if (decision.outcome==ToolProcess::Outcome::Cancelled) return stopped();
+        if (decision.outcome==ToolProcess::Outcome::Timeout) return timedOut(official);
+        return result;
     }
 };
 
+template<class Stop>
 inline Result officialReceipt(const ReaOfficial::Result& result,const QString& path,const QJsonObject& request,
-                              const QJsonObject& args,const QByteArray& key,bool cancelled) {
+                              const QJsonObject& args,const QByteArray& key,Stop& stop,const ToolProcess::Trace& trace) {
     const auto view=request["view"].toString();
-    if (cancelled || result.code=="CANCELLED") return stopped();
+    if (stop() || result.code=="CANCELLED") return stopped();
     if (!result.code.isEmpty()) return failure(result.code,ReaOfficial::message(result.code));
-    auto analysis=response(QJsonDocument(result.page).toJson(QJsonDocument::Compact),path,request);
+    ToolProcess::Phase phase(trace,"receipt",result.budget);
+    auto analysis=response(result.page,path,request);
     if (!analysis.success) return analysis;
     auto page=analysis.details;
     page["official_tool"]=view;
     if (!ReaViews::needsFile(view)) page.remove("path");
     page["provider"]="rea-mcp";
     if (ReaViews::needsOther(view)) page["other"]=args["other"];
-    if (!key.isEmpty()) PageCache::instance().put(key,page);
-    page["cache_hit"]=false;
-    return receipt(true,page);
+    return PageCache::instance().publish(key,page,phase,stop,true);
 }
 
 // Worker thread only. No file names, query text or other caller-supplied
@@ -317,16 +333,19 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
     QJsonObject request{{"view",view},{"query",method.isEmpty() ? query : QString{}},{"limit",limit},{"offset",offset}};
     if (!method.isEmpty()) request["method"]=method;
     const auto* official=ReaViews::officialEntry(view);
+    const ToolProcess::Trace trace(official ? "rea_official" : "rea");
+    ToolProcess::Phase prepare(trace,"prepare");
     const bool directory=ReaViews::needsDirectory(view);
     const bool settings=view=="inspect_analysis_settings";
     if (directory || settings) {
         if (engine.node.isEmpty()) return unavailable();
         if (!official || !verifiedCatalog(engine)["toolFamilies"].toObject().contains(view))
             return failure("REA_CATALOG_INVALID",QStringLiteral("官方工具目录与配套版本不一致，请核对安装。"));
-        CommandScratch scratch(cwd);
+        ToolProcess::Scratch storage(trace,cwd);
+        const auto& scratch=storage.get();
         if (!scratch.isValid()) return failure("REA_START_FAILED",QStringLiteral("无法准备分析临时目录。"));
-        const auto result=ReaOfficial::runSpecial(engine.node,engine.package,*official,request,scratch,cwd,path,stop);
-        return officialReceipt(result,path,request,args,{},stop());
+        const auto result=ReaOfficial::runSpecial(engine.node,engine.package,*official,request,scratch,cwd,path,stop,prepare);
+        return officialReceipt(result,path,request,args,{},stop,trace);
     }
     QCryptographicHash hash(QCryptographicHash::Sha256);
     hash.addData(QJsonDocument(QJsonArray{cwd,engine.package,path,args["other"].toString()}).toJson(QJsonDocument::Compact));
@@ -344,7 +363,7 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
         request[QLatin1String(field)=="path" ? "length" : "other_length"]=size;
         input.reserve(input.size()+size);
         for (qint64 left=size; left>0;) {
-            if (stop()) return stopped();
+            if (stop()) { prepare.finish(ToolProcess::Outcome::Cancelled); return stopped(); }
             const auto chunk=file.read(qMin<qint64>(left,128*1024));
             if (chunk.isEmpty() || file.error()!=QFile::NoError)
                 return failure("REA_INPUT_FAILED",QStringLiteral("无法完整读取文件。"));
@@ -358,7 +377,7 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
     const auto header = QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';
     hash.addData(header);
     const auto key=hash.result();
-    if (stop()) return stopped();
+    if (stop()) { prepare.finish(ToolProcess::Outcome::Cancelled); return stopped(); }
     if (official) {
         const auto names=verifiedCatalog(engine)["toolFamilies"].toObject();
         const auto target=ReaOfficial::inputTool(official->id);
@@ -366,14 +385,17 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
             return failure("REA_CATALOG_INVALID",QStringLiteral("官方工具目录与配套版本不一致，请核对安装。"));
     }
     if (auto page=PageCache::instance().get(key); !page.isEmpty()) {
+        if (stop()) { prepare.finish(ToolProcess::Outcome::Cancelled); return stopped(); }
+        prepare.finish();
         page["cache_hit"]=true;
         return receipt(true,page);
     }
-    CommandScratch scratch(cwd);
+    ToolProcess::Scratch storage(trace,cwd);
+    const auto& scratch=storage.get();
     if (!scratch.isValid()) return failure("REA_START_FAILED",QStringLiteral("无法准备分析临时目录。"));
     if (official) {
-        const auto result=ReaOfficial::run(engine.node,engine.package,*official,input,request,scratch,stop);
-        return officialReceipt(result,path,request,args,key,stop());
+        const auto result=ReaOfficial::run(engine.node,engine.package,*official,input,request,scratch,stop,prepare);
+        return officialReceipt(result,path,request,args,key,stop,trace);
     }
     const auto runner = workerScript(view);
     if (runner.isEmpty()) return failure("REA_UNAVAILABLE",QStringLiteral("未安装 REA 静态分析入口。"));
@@ -386,26 +408,32 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
     env.insert("SystemRoot",qEnvironmentVariable("SystemRoot"));
 #endif
     child.setProcessEnvironment(env);
-    QElapsedTimer timer;
-    timer.start();
-    if (stop()) return stopped();
-    child.start(engine.node,{"--permission","--allow-fs-read="+QDir::toNativeSeparators(engine.package),
+    prepare.finish();
+    const ToolProcess::Budget budget(TimeoutMs);
+    const auto started=ToolProcess::start(child,engine.node,{"--permission","--allow-fs-read="+QDir::toNativeSeparators(engine.package),
         "--no-addons","--no-global-search-paths","--disallow-code-generation-from-strings",
-        "--max-old-space-size=192","--input-type=module","--eval",runner});
-    const auto abort = [&](Result reason) {
-        if (child.state()!=QProcess::NotRunning) { child.kill(); child.waitForFinished(1500); }
+        "--max-old-space-size=192","--input-type=module","--eval",runner},stop,trace,"rea_start",2000);
+    if (started!=ToolProcess::Outcome::End) {
+        ToolProcess::stop(child,trace,1500);
+        return started==ToolProcess::Outcome::Cancelled ? stopped() :
+            failure("REA_START_FAILED",QStringLiteral("无法启动配套的 REA 运行时。"));
+    }
+    ToolProcess::Phase sending(trace,"rea_input",budget);
+    std::optional<ToolProcess::Phase> running;
+    const auto abort = [&](Result reason,ToolProcess::Outcome outcome=ToolProcess::Outcome::Failed) {
+        if (running) running->finish(outcome);
+        else sending.finish(outcome);
+        ToolProcess::stop(child,trace,1500);
         return reason;
     };
-    if (!child.waitForStarted(2000))
-        return abort(failure("REA_START_FAILED",QStringLiteral("无法启动配套的 REA 运行时。")));
     if (child.write(header)!=header.size()) return abort(failure("REA_INPUT_FAILED",QStringLiteral("无法发送分析参数。")));
     qsizetype remaining=input.size();
     bool closed = false;
     QByteArray output;
     qsizetype diagnostics = 0;
     for (;;) {
-        if (stop()) return abort(stopped());
-        if (timer.elapsed()>=TimeoutMs) return abort(failure("REA_TIMEOUT",QStringLiteral("REA 分析超过 15 秒，已停止。")));
+        if (stop()) return abort(stopped(),ToolProcess::Outcome::Cancelled);
+        if (budget.deadline.hasExpired()) return abort(timedOut(),ToolProcess::Outcome::Timeout);
         output += child.readAllStandardOutput();
         diagnostics += child.readAllStandardError().size();
         if (output.size()+diagnostics>OutputBytes)
@@ -416,27 +444,32 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
             if (child.write(input.constData()+input.size()-remaining,count)!=count)
                 return abort(failure("REA_INPUT_FAILED",QStringLiteral("无法完整传送文件。")));
             remaining-=count;
-        } else if (remaining) {
-            child.waitForBytesWritten(40);
+        } else if (remaining || child.bytesToWrite()>0) {
+            if (!child.waitForBytesWritten(budget.slice(40)) && child.error()==QProcess::WriteError)
+                return abort(failure("REA_INPUT_FAILED",QStringLiteral("无法完整传送文件。")));
         } else {
             if (!closed) {
                 input.clear();
                 child.closeWriteChannel();
                 closed = true;
+                if (sending.finish()==ToolProcess::Outcome::Timeout)
+                    return abort(timedOut(),ToolProcess::Outcome::Timeout);
+                running.emplace(trace,"rea_call",budget);
             }
-            child.waitForReadyRead(40);
+            child.waitForReadyRead(budget.slice(40));
         }
     }
     if (!closed || child.exitStatus()!=QProcess::NormalExit || child.exitCode()!=0)
         return failure("REA_PROCESS_FAILED",QStringLiteral("REA 静态分析进程异常结束，请核对运行时和文件规模。"));
-    if (stop()) return stopped();
-    const auto analysis=response(output,path,request);
+    if (stop()) return abort(stopped(),ToolProcess::Outcome::Cancelled);
+    if (budget.deadline.hasExpired()) return abort(timedOut(),ToolProcess::Outcome::Timeout);
+    const auto analysis=response(QJsonDocument::fromJson(output).object(),path,request);
+    if (stop()) return abort(stopped(),ToolProcess::Outcome::Cancelled);
+    if (budget.deadline.hasExpired()) return abort(timedOut(),ToolProcess::Outcome::Timeout);
     if (!analysis.success) return analysis;
     auto page=analysis.details;
     if (ReaViews::needsOther(view)) page["other"]=args["other"];
-    PageCache::instance().put(key,page);
-    page["cache_hit"]=false;
-    return receipt(true,page);
+    return PageCache::instance().publish(key,page,*running,stop);
 }
 
 inline Result Execute(const ProjectToolCall& call,const std::atomic_bool& cancelled) {

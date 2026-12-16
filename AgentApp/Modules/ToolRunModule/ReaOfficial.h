@@ -7,17 +7,18 @@
 #include "ReaDeclarationProjection.h"
 #include "ReaFormatProjection.h"
 #include "ReaInput.h"
+#include "ToolProcess.h"
 #include <QMap>
 #include <QSet>
 
 #include <QCryptographicHash>
-#include <QElapsedTimer>
+#include <QScopeGuard>
 #include <QJsonDocument>
 #include <QProcess>
 #include <functional>
 
 namespace ReaOfficial {
-struct Result { QString code; QJsonObject page; };
+struct Result { QString code; QJsonObject page; ToolProcess::Budget budget{}; };
 
 inline QString message(const QString& code) {
     if (code=="INVALID_DIRECTORY") return QStringLiteral("请选择项目内包含文件的程序或镜像子目录。");
@@ -102,19 +103,48 @@ inline QJsonObject fileArguments(const QString& id,const QString& path) {
 // the bundled package and this call's fixed-name copies, never the live tree.
 class Session final {
     QProcess child;
-    QElapsedTimer timer;
+    const ToolProcess::Trace& trace;
+    ToolProcess::Budget budget;
+    ToolProcess::Outcome fault = ToolProcess::Outcome::Failed;
     const std::function<bool()> stopped;
     QByteArray buffer;
     qsizetype received=0,diagnostics=0;
     int sequence=0;
     QString error;
 
+    // Include result validation in the RPC outcome. A well-formed envelope
+    // alone does not prove the subject or a comparison's input identities.
+    struct RequestPhase {
+        Session& session;
+        ToolProcess::Phase phase;
+        explicit RequestPhase(Session& owner,const char* name="rea_call")
+            : session(owner),phase(owner.trace,name,owner.budget) {}
+        ~RequestPhase() { phase.finish(session.fault); }
+        bool complete() {
+            if (!session.active()) return false;
+            if (phase.finish()==ToolProcess::Outcome::End) return true;
+            session.fail("REA_TIMEOUT");
+            return false;
+        }
+    };
+
     QJsonObject fail(const QString& code) {
         if (error.isEmpty()) error=code;
         return {};
     }
+    bool active() {
+        if (!error.isEmpty()) return false;
+        if (stopped()) {
+            fault=ToolProcess::Outcome::Cancelled;
+            fail("CANCELLED");
+        } else if (budget.deadline.hasExpired()) {
+            fault=ToolProcess::Outcome::Timeout;
+            fail("REA_TIMEOUT");
+        }
+        return error.isEmpty();
+    }
     QJsonObject rpc(const QString& method,const QJsonObject& params,bool notify=false) {
-        if (!error.isEmpty()) return {};
+        if (!active()) return {};
         QJsonObject request{{"jsonrpc","2.0"},{"method",method},{"params",params}};
         if (!notify) request["id"]=++sequence;
         const auto bytes=QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';
@@ -122,8 +152,7 @@ class Session final {
         if (notify) return {};
         qsizetype scanned=0;
         for (;;) {
-            if (stopped()) return fail("CANCELLED");
-            if (timer.elapsed()>=25000) return fail("REA_TIMEOUT");
+            if (!active()) return {};
             const auto chunk=child.readAllStandardOutput();
             received+=chunk.size();
             diagnostics+=child.readAllStandardError().size();
@@ -133,10 +162,11 @@ class Session final {
             if (end<0) {
                 if (child.state()==QProcess::NotRunning) return fail("REA_PROCESS_FAILED");
                 scanned=buffer.size();
-                child.waitForReadyRead(40);
+                child.waitForReadyRead(budget.slice(40));
                 continue;
             }
-            const auto reply=QJsonDocument::fromJson(buffer.left(end)).object();
+            const auto reply=QJsonDocument::fromJson(QByteArray::fromRawData(buffer.constData(),end)).object();
+            if (!active()) return {};
             buffer.remove(0,end+1);
             scanned=0;
             if (reply["jsonrpc"]!="2.0") return fail("REA_INVALID_RESULT");
@@ -170,14 +200,10 @@ class Session final {
     }
 
 public:
-    explicit Session(std::function<bool()> stop): stopped(std::move(stop)) {}
-    ~Session() {
-        if (child.state()!=QProcess::NotRunning) {
-            child.kill();
-            child.waitForFinished(1500);
-        }
-    }
+    Session(std::function<bool()> stop,const ToolProcess::Trace& operation): trace(operation), stopped(std::move(stop)) {}
+    ~Session() { ToolProcess::stop(child,trace,1500); }
     QString status() const { return error; }
+    const ToolProcess::Budget& window() const { return budget; }
     bool start(const QString& node,const QString& package,const CommandScratch& scratch) {
         const auto temp=QDir::toNativeSeparators(scratch.path());
         QProcessEnvironment env;
@@ -189,15 +215,18 @@ public:
 #endif
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(scratch.path());
-        timer.start();
-        child.start(node,{"--permission","--allow-fs-read="+QDir::toNativeSeparators(package),
+        // One absolute budget for startup, handshake and all tool calls,
+        // including both input inspections and the final comparison.
+        budget=ToolProcess::Budget(25000);
+        const auto started=ToolProcess::start(child,node,{"--permission","--allow-fs-read="+QDir::toNativeSeparators(package),
             "--allow-fs-read="+temp,"--no-addons","--no-global-search-paths",
             "--disallow-code-generation-from-strings","--max-old-space-size=192",
-            QDir(package).filePath("scripts/rea.mjs"),"mcp"});
-        if (!child.waitForStarted(2000)) {
-            fail("REA_START_FAILED");
+            QDir(package).filePath("scripts/rea.mjs"),"mcp"},stopped,trace,"rea_start",2000);
+        if (started!=ToolProcess::Outcome::End) {
+            fail(started==ToolProcess::Outcome::Cancelled ? "CANCELLED" : "REA_START_FAILED");
             return false;
         }
+        RequestPhase phase(*this,"rea_initialize");
         const auto hello=rpc("initialize",{{"protocolVersion","2025-06-18"},{"capabilities",QJsonObject{}},
             {"clientInfo",QJsonObject{{"name","AgentApp"},{"version","1.0"}}}});
         const auto server=hello["serverInfo"].toObject();
@@ -206,16 +235,18 @@ public:
             return false;
         }
         rpc("notifications/initialized",{},true);
-        return error.isEmpty();
+        return phase.complete();
     }
     QJsonObject inspect(const QString& id,const QString& path,const QString& sha) {
+        RequestPhase phase(*this);
         const auto evidence=invoke(id,fileArguments(id,path));
         const auto identity=evidence["subject"].toObject()["identity"].toObject();
         if (identity["kind"]!="file" || identity["sha256"]!=sha) return fail("REA_INVALID_RESULT");
-        return evidence;
+        return phase.complete() ? evidence : QJsonObject{};
     }
 
     QStringList settings() {
+        RequestPhase phase(*this);
         // A new server reports its own launch parameters. Do not describe
         // these as permissions, live worker telemetry or AgentApp settings.
         static const QMap<QString,QString> keys{
@@ -241,10 +272,11 @@ public:
             rows << keys.value(key)+QStringLiteral("上限 ")+QString::number(value)+
                 (count ? QStringLiteral(" 项") : QStringLiteral(" 字节"));
         }
-        return rows;
+        return phase.complete() ? rows : QStringList{};
     }
 
     QJsonObject inspectDirectory(const QString& id,const QString& path) {
+        RequestPhase phase(*this);
         if (!ReaViews::needsDirectory(id)) return fail("REA_INVALID_RESULT");
         const bool desktop=id=="inspect_desktop_application";
         QJsonObject options{{"path",path},{"detail","summary"},{"max_entries",ReaInput::MaxEntries}};
@@ -267,10 +299,11 @@ public:
             !digest.match(sha).hasMatch() || !digest.match(parent).hasMatch() ||
             data.value("parent_evidence_id")!="ev_"+parent || report.value("snapshot_sha256")!=sha ||
             artifact.value("path")!=path || report.value("path")!=path) return fail("REA_INVALID_RESULT");
-        return data;
+        return phase.complete() ? data : QJsonObject{};
     }
 
     QJsonObject compare(const QString& id,const QJsonObject& left,const QJsonObject& right) {
+        RequestPhase phase(*this);
         const bool members=id=="compare_managed_members";
         if (!members && id!="compare_artifacts") return fail("REA_INVALID_RESULT");
         const auto ref=[&](const QJsonObject& evidence) {
@@ -298,11 +331,12 @@ public:
                 && data[side+"_manifest_id"]==manifest;
         };
         if (!matches("left",left,lhs) || !matches("right",right,rhs)) return fail("REA_INVALID_RESULT");
-        return evidence;
+        return phase.complete() ? evidence : QJsonObject{};
     }
 };
 
-inline Result projectPage(const ReaViews::Entry& entry,const QJsonObject& request,QStringList rows,bool partial) {
+inline Result projectPage(const ReaViews::Entry& entry,const QJsonObject& request,QStringList rows,bool partial,
+                          const ToolProcess::Budget& budget) {
     const auto& id=entry.id;
     const auto query=request["query"].toString();
     if (!query.isEmpty()) rows=rows.filter(query,Qt::CaseInsensitive);
@@ -317,12 +351,13 @@ inline Result projectPage(const ReaViews::Entry& entry,const QJsonObject& reques
     if (partial) summary+=QStringLiteral(" · 仅部分结果");
     QJsonObject page{{"ok",true},{"summary",summary},{"items",items},{"truncated",partial || next<rows.size()}};
     if (next<rows.size()) page["next_offset"]=next;
-    return {{},page};
+    return {{},page,budget};
 }
 
 inline Result runSpecial(const QString& node,const QString& package,const ReaViews::Entry& entry,
                          const QJsonObject& request,const CommandScratch& scratch,const QString& root,
-                         const QString& target,const std::function<bool()>& stop) {
+                         const QString& target,const std::function<bool()>& stop,ToolProcess::Phase& prepare) {
+    const auto onExit=qScopeGuard([&] { prepare.finish(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::Failed); });
     const auto& id=entry.id;
     const bool directory=ReaViews::needsDirectory(id);
     ReaInput::Snapshot snapshot;
@@ -332,12 +367,13 @@ inline Result runSpecial(const QString& node,const QString& package,const ReaVie
     } else if (id!="inspect_analysis_settings") return {"REA_INVALID_RESULT",{}};
 
     if (stop()) return {"CANCELLED",{}};
-    Session server(stop);
+    prepare.finish();
+    Session server(stop,prepare.operation());
     if (!server.start(node,package,scratch)) return {server.status(),{}};
     if (!directory) {
         const auto rows=server.settings();
         if (rows.isEmpty()) return {server.status(),{}};
-        return projectPage(entry,request,rows,false);
+        return projectPage(entry,request,rows,false,server.window());
     }
     const auto data=server.inspectDirectory(id,snapshot.path);
     if (data.isEmpty()) return {server.status(),{}};
@@ -380,12 +416,13 @@ inline Result runSpecial(const QString& node,const QString& package,const ReaVie
         rows << QStringLiteral("OCI %1 · 索引 %2 个 · 镜像 %3 个 · 数据块 %4 个").arg(layout).arg(indexes).arg(images).arg(blobs)
              << QStringLiteral("布局检查记录 %1 条").arg(findings);
     }
-    return projectPage(entry,request,rows,partial);
+    return projectPage(entry,request,rows,partial,server.window());
 }
 
 inline Result run(const QString& node,const QString& package,const ReaViews::Entry& entry,
                   const QByteArray& input,const QJsonObject& request,const CommandScratch& scratch,
-                  const std::function<bool()>& stop) {
+                  const std::function<bool()>& stop,ToolProcess::Phase& prepare) {
+    const auto onExit=qScopeGuard([&] { prepare.finish(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::Failed); });
     const auto& id=entry.id;
     const bool pair=ReaViews::needsOther(id);
     const auto size=request["length"].toInt();
@@ -410,7 +447,8 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         digests.append(QString::fromLatin1(hash.result().toHex()));
     }
     if (stop()) return {"CANCELLED",{}};
-    Session server(stop);
+    prepare.finish();
+    Session server(stop,prepare.operation());
     if (!server.start(node,package,scratch)) return {server.status(),{}};
     auto evidence=server.inspect(fileTool,paths.first(),digests.first());
     if (evidence.isEmpty()) return {server.status(),{}};
@@ -450,6 +488,6 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     }
     const bool partial=data["coverage"].toObject()["status"]=="partial" ||
         (id=="inspect_model_artifact" && data["model"].toObject()["counts"].toObject()["tensors"].toInt()>128);
-    return projectPage(entry,request,rows,partial);
+    return projectPage(entry,request,rows,partial,server.window());
 }
 } // namespace ReaOfficial

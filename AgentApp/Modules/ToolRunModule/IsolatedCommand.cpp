@@ -1,6 +1,6 @@
 #include "IsolatedCommand.h"
 #include "ProjectEditTools.h"
-#include "../Shared/CommandScratch.h"
+#include "ToolProcess.h"
 #include "../Shared/DocumentLimits.h"
 #include "../Shared/PlatformCapabilities.h"
 #include "../Shared/ProjectOutputPath.h"
@@ -13,7 +13,6 @@
 #include <functional>
 
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -27,6 +26,10 @@
 
 namespace {
 using Result = ProjectReadTools::Result;
+using ToolProcess::Budget;
+using ToolProcess::Outcome;
+using ToolProcess::Phase;
+using ToolProcess::Trace;
 constexpr int timeoutSeconds = 180;
 constexpr qsizetype outputLimit = 48 * 1024;
 constexpr int exportLimit = 8 * 1024 * 1024;
@@ -35,6 +38,7 @@ constexpr int automaticViewEntries = 20000;
 
 QProcessEnvironment supervisorEnvironment(const CommandScratch& scratch) {
     auto environment = QProcessEnvironment::systemEnvironment();
+    environment.remove("AGENTAPP_TOOL_TRACE");
     scratch.apply(environment);
 #ifdef Q_OS_WIN
     environment.insert("WSL_UTF8","1");
@@ -44,45 +48,47 @@ QProcessEnvironment supervisorEnvironment(const CommandScratch& scratch) {
 
 #ifdef Q_OS_WIN
 Result guestPath(const QString& wsl, const QString& host, const QString& role, const CommandScratch& scratch,
-                 const std::function<bool()>& stop) {
+                 const std::function<bool()>& stop, const Trace& trace) {
     // The first conversion also starts the distribution. Poll against a single
     // deadline so an interrupt stays responsive even during a cold WSL start.
     const int timeoutMs = role == "workspace" ? 30000 : 10000;
     if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     QProcess converter;
+    converter.setWorkingDirectory(QFileInfo(wsl).absolutePath());
     converter.setProcessEnvironment(supervisorEnvironment(scratch));
-    QElapsedTimer elapsed;
-    elapsed.start();
+    const Budget budget(timeoutMs);
+    Phase phase(trace,role=="workspace" ? "wsl_workspace" : role=="ticket" ? "wsl_ticket" : "wsl_script",budget);
     converter.start(wsl, {"--cd", "/", "--exec", "/usr/bin/wslpath", "-a", "-u", QDir::toNativeSeparators(host)});
     QJsonObject detail{{"ok", false}, {"code", "WSL_PATH_CONVERSION_FAILED"}, {"path_role", role}};
     QString failure;
     QByteArray output;
+    const auto timedOut = [&] {
+        phase.finish(Outcome::Timeout);
+        detail["detail_code"] = "WSL_PATH_TIMEOUT";
+        failure = QStringLiteral("wslpath 转换超时（%1 ms）").arg(timeoutMs);
+        detail["timeout_ms"] = timeoutMs;
+    };
     bool finished = false;
     for (;;) {
         if (stop()) {
-            if (converter.state() != QProcess::NotRunning) {
-                converter.kill();
-                converter.waitForFinished(3000);
-            }
+            phase.finish(Outcome::Cancelled);
+            ToolProcess::stop(converter,trace,3000);
             return {false,QStringLiteral("隔离命令已取消。")};
         }
-        const auto remaining = timeoutMs - elapsed.elapsed();
-        if (remaining <= 0) break;
-        finished = converter.waitForFinished(int(qMin<qint64>(100,remaining)));
-        if (finished || converter.error()!=QProcess::Timedout) break;
+        if (budget.deadline.hasExpired()) { finished=false; break; }
+        if (finished || converter.state()==QProcess::NotRunning) break;
+        finished = converter.waitForFinished(budget.slice(100));
+        if (!finished && converter.error()!=QProcess::Timedout) break;
     }
     if (!finished) {
-        if (converter.error() == QProcess::Timedout || elapsed.elapsed() >= timeoutMs) {
-            detail["detail_code"] = "WSL_PATH_TIMEOUT";
-            failure = QStringLiteral("wslpath 转换超时（%1 ms）").arg(timeoutMs);
-            detail["timeout_ms"] = timeoutMs;
-            converter.kill();
-            converter.waitForFinished(3000);
+        if (budget.deadline.hasExpired()) {
+            timedOut();
         } else {
             detail["detail_code"] = converter.error() == QProcess::FailedToStart ? "WSL_LAUNCH_FAILED" : "WSL_PROCESS_ERROR";
             failure = converter.error() == QProcess::FailedToStart ? QStringLiteral("无法启动 wsl.exe") : QStringLiteral("wsl.exe 进程出错");
             failure += QStringLiteral("：") + converter.errorString();
         }
+        ToolProcess::stop(converter,trace,3000);
         if (converter.isOpen()) output = converter.readAllStandardOutput();
     } else {
         output = converter.readAllStandardOutput();
@@ -94,10 +100,13 @@ Result guestPath(const QString& wsl, const QString& host, const QString& role, c
             failure = QStringLiteral("wslpath 调用退出码为 %1").arg(converter.exitCode());
         } else {
             const auto path = QString::fromUtf8(output).trimmed();
-            if (path.startsWith('/') && !path.contains('\n') && !path.contains('\r') && !path.contains(QChar::Null))
-                return {true, path};
-            detail["detail_code"] = "WSL_INVALID_PATH";
-            failure = QStringLiteral("wslpath 未返回有效的绝对路径");
+            if (path.startsWith('/') && !path.contains('\n') && !path.contains('\r') && !path.contains(QChar::Null)) {
+                if (phase.finish()==Outcome::End) return {true,path};
+                timedOut();
+            } else {
+                detail["detail_code"] = "WSL_INVALID_PATH";
+                failure = QStringLiteral("wslpath 未返回有效的绝对路径");
+            }
         }
     }
     const QSettings registry(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss"),
@@ -117,7 +126,7 @@ Result guestPath(const QString& wsl, const QString& host, const QString& role, c
 #endif
 
 Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QString& program, QStringList& args,
-                  const std::function<bool()>& stop, QString ticketDirectory = {}) {
+                  const std::function<bool()>& stop, const Trace& trace, QString ticketDirectory = {}) {
     if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     const auto launcher = PlatformCapabilities::launcher(program);
     if (!launcher.available)
@@ -127,18 +136,28 @@ Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QStr
         !QFile::copy(":/gamesprout/isolation/DocumentLimits.def",scratch.filePath("DocumentLimits.def")))
         return {false,QStringLiteral("无法提取隔离执行程序。"),{{"code","SCRIPT_COPY_FAILED"}}};
 #ifdef Q_OS_WIN
-    const auto workspace = guestPath(program, sourcePath, "workspace", scratch, stop);
+    // These two fixed children of a fresh host-owned directory share one
+    // translation. Never derive a path for an independent ticket or project.
+    const bool siblings = sourcePath == scratch.filePath("workspace");
+    const auto workspace = guestPath(program, siblings ? scratch.path() : sourcePath, "workspace", scratch, stop, trace);
     if (!workspace.success) return workspace;
-    const auto tool = guestPath(program, scriptPath, "tool_script", scratch, stop);
-    if (!tool.success) return tool;
-    workspacePath = workspace.text;
-    scriptPath = tool.text;
+    if (siblings) {
+        workspacePath = workspace.text + "/workspace";
+        scriptPath = workspace.text + "/isolated_exec.py";
+    } else {
+        const auto tool = guestPath(program, scriptPath, "tool_script", scratch, stop, trace);
+        if (!tool.success) return tool;
+        workspacePath = workspace.text;
+        scriptPath = tool.text;
+    }
     if (!ticketDirectory.isEmpty()) {
-        const auto ticket = guestPath(program, ticketDirectory, "ticket", scratch, stop);
+        const auto ticket = guestPath(program, ticketDirectory, "ticket", scratch, stop, trace);
         if (!ticket.success) return ticket;
         ticketDirectory = ticket.text;
     }
     args << "--cd" << "/" << "--exec" << "/usr/bin/python3";
+#else
+    Q_UNUSED(trace);
 #endif
     args << "-I" << scriptPath << "--workspace" << workspacePath;
     if (!ticketDirectory.isEmpty()) args << "--live-view" << ticketDirectory;
@@ -210,7 +229,11 @@ QJsonObject commandSchema() {
     return {{"type","string"},{"minLength",1},{"maxLength",DocumentLimits::CommandUnits}};
 }
 
-void startSupervisor(QProcess& process, const CommandScratch& scratch, const QString& program, const QStringList& args) {
+enum class Run { Exited, StartFailed, StartTimeout, Cancelled, Timeout, OutputLimit };
+
+template<class Collect>
+Run runSupervisor(QProcess& process, const CommandScratch& scratch, const QString& program, const QStringList& args,
+                  const std::function<bool()>& stop, const Trace& trace, int pollMs, Collect collect) {
 #ifdef Q_OS_WIN
     // WSL can hold its Windows cwd open briefly after the launcher exits.
     process.setWorkingDirectory(QFileInfo(program).absolutePath());
@@ -218,7 +241,31 @@ void startSupervisor(QProcess& process, const CommandScratch& scratch, const QSt
     process.setWorkingDirectory(scratch.path());
 #endif
     process.setProcessEnvironment(supervisorEnvironment(scratch));
-    process.start(program,args);
+    const auto started = ToolProcess::start(process,program,args,stop,trace,"command_start",10000);
+    if (started!=Outcome::End) {
+        ToolProcess::stop(process,trace,3000,process.state()==QProcess::Running ? 8000 : 0);
+        if (started==Outcome::Cancelled) return Run::Cancelled;
+        return started==Outcome::Timeout ? Run::StartTimeout : Run::StartFailed;
+    }
+    const Budget budget((timeoutSeconds+30)*1000);
+    Phase phase(trace,"command_run",budget);
+    for (;;) {
+        if (!stop() && process.state()!=QProcess::NotRunning)
+            process.waitForReadyRead(budget.slice(pollMs));
+        const bool bounded = collect(phase);
+        const bool cancelled = stop();
+        if (cancelled || !bounded || budget.deadline.hasExpired()) {
+            phase.finish(cancelled ? Outcome::Cancelled : !bounded ? Outcome::Failed : Outcome::Timeout);
+            // Closing the supervisor's stdin revokes its lease on the whole
+            // guest process namespace, including descendants left by a shell.
+            ToolProcess::stop(process,trace,3000,8000);
+            return cancelled ? Run::Cancelled : !bounded ? Run::OutputLimit : Run::Timeout;
+        }
+        if (process.state()==QProcess::NotRunning) {
+            const bool ok=process.exitStatus()==QProcess::NormalExit && process.exitCode()==0;
+            return phase.finish(ok ? Outcome::End : Outcome::Failed)==Outcome::Timeout ? Run::Timeout : Run::Exited;
+        }
+    }
 }
 }
 
@@ -292,13 +339,17 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
         return reject("INVALID_WORKSPACE",QStringLiteral("命令导出需要已绑定的本地项目目录。"));
     ProjectFileAccess::Directory root(call.cwd);
     if (root.resolved!=call.cwd) return reject("INVALID_WORKSPACE",QStringLiteral("项目目录已变化。"));
-    CommandScratch staging(call.cwd);
+    const Trace trace("export");
+    Phase prepare(trace,"prepare");
+    ToolProcess::Scratch storage(trace,call.cwd);
+    const auto& staging=storage.get();
+    const auto preparedOnExit=qScopeGuard([&] { prepare.finish(stop() ? Outcome::Cancelled : Outcome::Failed); });
     if (!staging.isValid()) return reject("INVALID_WORKSPACE",QStringLiteral("无法创建项目外的隔离临时目录。"));
     const auto view = staging.filePath("workspace");
     if (!QDir().mkdir(view)) return reject("INVALID_WORKSPACE",QStringLiteral("无法建立命令工作区。"));
     QString program;
     QStringList args;
-    const auto prepared = supervisor(staging,view,program,args,stop);
+    const auto prepared = supervisor(staging,view,program,args,stop,trace);
     if (stop()) return stopped();
     if (!prepared.success) {
         const auto& data = prepared.details;
@@ -350,25 +401,19 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
          << "--" << "/bin/sh" << "-c" << command;
     QProcess process;
     process.setStandardErrorFile(QProcess::nullDevice());
-    startSupervisor(process,staging,program,args);
-    if (!process.waitForStarted(10000))
-        return isolationError("start",process.error()==QProcess::Timedout ? "START_TIMEOUT" : "START_FAILED",
-                              QStringLiteral("无法启动 Linux 隔离执行器。"));
-    QElapsedTimer elapsed;
-    elapsed.start();
+    prepare.finish();
     QByteArray output;
-    for (;;) {
-        if (process.state()!=QProcess::NotRunning) process.waitForReadyRead(50);
+    const auto run = runSupervisor(process,staging,program,args,stop,trace,50,[&](Phase&) {
         output += process.readAllStandardOutput();
-        if (stop() || elapsed.elapsed() >= (timeoutSeconds + 30) * 1000 || output.size()>exportLimit) {
-            process.closeWriteChannel();
-            if (!process.waitForFinished(8000)) { process.kill(); process.waitForFinished(3000); }
-            if (stop()) return stopped();
-            return output.size()>exportLimit ? reject("OUTPUT_LIMIT",QStringLiteral("命令输出超过 8 MiB。"))
-                                             : reject("TIMEOUT",QStringLiteral("命令导出超时。"));
-        }
-        if (process.state()==QProcess::NotRunning) break;
-    }
+        return output.size()<=exportLimit;
+    });
+    if (run==Run::Cancelled) return stopped();
+    if (run==Run::OutputLimit) return reject("OUTPUT_LIMIT",QStringLiteral("命令输出超过 8 MiB。"));
+    if (run==Run::Timeout) return reject("TIMEOUT",QStringLiteral("命令导出超时。"));
+    if (run!=Run::Exited)
+        return isolationError("start",run==Run::StartTimeout ? "START_TIMEOUT" : "START_FAILED",
+                              QStringLiteral("无法启动 Linux 隔离执行器。"));
+    Phase proofCheck(trace,"receipt");
     QFile proof(staging.filePath("export-result.json"));
     QJsonObject receipt;
     if (proof.open(QIODevice::ReadOnly) && proof.size()<=1024)
@@ -379,6 +424,7 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
                               : !proof.isOpen() ? "RECEIPT_MISSING" : "RECEIPT_INVALID",
                               QStringLiteral("隔离执行器未提供有效的退出回执。"),{{"wsl_exit_code",process.exitCode()}});
     if (process.exitCode()!=0) {
+        proofCheck.finish();
         const auto code = receipt.value("code").toString();
         if (code=="CANCELLED") return stopped();
         if (code=="TIMEOUT") return reject(code,QStringLiteral("命令导出超时。"));
@@ -390,6 +436,7 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
     if (output.isEmpty() || receipt.contains("code")
         || receipt["bytes"].toInteger()!=output.size() || receipt["sha256"]!=ProjectEditTools::version(output))
         return reject("INVALID_OUTPUT",QStringLiteral("无法核实命令输出的完整性，未生成输出文件。"));
+    proofCheck.finish();
     return ProjectEditTools::execute(root.resolved,call.name,call.arguments,cancelled,exportLimit,{},call.outputDirectory,
                                      &output,call.cancelled.get());
 }
@@ -468,7 +515,11 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     const bool live = binding.identity.contains("projectRoot");
     if (call.verificationOnly && !live && !child)
         return {false,QStringLiteral("无法为本次验证确认独立的项目源码副本。")};
-    CommandScratch staging(call.cwd);
+    const Trace trace(build ? "build" : "command");
+    Phase prepare(trace,"prepare");
+    ToolProcess::Scratch storage(trace,call.cwd);
+    const auto& staging=storage.get();
+    const auto preparedOnExit=qScopeGuard([&] { prepare.finish(stop() ? Outcome::Cancelled : Outcome::Failed); });
     if (!staging.isValid()) return {false,QStringLiteral("无法创建受信工具临时目录。")};
     QString sourcePath = call.cwd;
     const bool privateCopy = project || live || child;
@@ -478,7 +529,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     }
     QString program;
     QStringList args;
-    const auto prepared = supervisor(staging,sourcePath,program,args,stop,live ? call.ticketDirectory : QString{});
+    const auto prepared = supervisor(staging,sourcePath,program,args,stop,trace,live ? call.ticketDirectory : QString{});
     if (!prepared.success) return prepared;
     if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     if (privateCopy) {
@@ -516,32 +567,24 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
             return {false,error};
     }
     QProcess process;
-    startSupervisor(process,staging,program,args);
-    if (!process.waitForStarted(10000)) return {false,QStringLiteral("无法启动隔离执行程序：") + process.errorString()};
-    QElapsedTimer elapsed;
-    elapsed.start();
+    prepare.finish();
     QByteArray output, errors;
     bool truncated = false;
     auto append = [&](QByteArray& buffer, const QByteArray& chunk) {
         buffer += chunk;
         if (buffer.size() > outputLimit) { buffer.remove(0,buffer.size()-outputLimit); truncated = true; }
     };
-    auto collect = [&] {
-        append(output,process.readAllStandardOutput());
+    const auto run = runSupervisor(process,staging,program,args,stop,trace,100,[&](Phase& phase) {
+        const auto chunk=process.readAllStandardOutput();
+        if (!build && output.isEmpty() && !chunk.isEmpty()) phase.output();
+        append(output,chunk);
         append(errors,process.readAllStandardError());
-    };
-    // The trusted guest supervisor holds a lease on stdin. Its EOF cancels the
-    // entire process namespace, including children that the shell left running.
-    while (process.state() != QProcess::NotRunning) {
-        if (stop() || elapsed.elapsed() >= (timeoutSeconds + 30) * 1000) {
-            process.closeWriteChannel();
-            if (!process.waitForFinished(8000)) { process.kill(); process.waitForFinished(3000); }
-            return {false,QStringLiteral("隔离命令已取消或超时。")};
-        }
-        process.waitForReadyRead(100);
-        collect();
-    }
-    collect();
+        return true;
+    });
+    if (run==Run::StartFailed || run==Run::StartTimeout)
+        return {false,QStringLiteral("无法启动隔离执行程序：") + process.errorString()};
+    if (run!=Run::Exited) return {false,QStringLiteral("隔离命令已取消或超时。")};
+    Phase proofCheck(trace,"receipt");
     const bool ok = process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
     auto diagnostic =
 #ifdef Q_OS_WIN
@@ -577,7 +620,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
                                 : receipt.contains("artifact_path"))
                 || !TicketBuildEvidence::digest(receipt.value("candidate_version").toString()))
             return {false,QStringLiteral("隔离构建未产生可验证的退出回执。\n") + text};
-        if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
+        if (stop()) { proofCheck.finish(Outcome::Cancelled); return {false,QStringLiteral("隔离命令已取消。")}; }
         QJsonObject details;
         if (child) {
             if (manifest.isEmpty()) return {false,QStringLiteral("临时测试缺少可核验的输入。")};
@@ -594,6 +637,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         }
         receipt["output"] = text;
         receipt["truncated"] = truncated;
+        proofCheck.finish();
         return {ok,QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact)),details};
     }
     QJsonObject details;
@@ -605,6 +649,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     }
     if (ok && details.isEmpty())
         return {false,QStringLiteral("隔离命令未产生可验证的退出回执。")};
+    if (!details.isEmpty()) proofCheck.finish();
     return {ok,QStringLiteral("exit_code=%1\n").arg(process.exitCode())
             + (truncated ? QStringLiteral("[早期输出已截断]\n") : QString{}) + text, details};
 }
