@@ -13,7 +13,6 @@
 #include "../Shared/TaskIntent.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/WorkflowRules.h"
-#include "NativeHistory.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -23,6 +22,7 @@
 #include <QJsonDocument>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTimer>
 #include <algorithm>
@@ -923,12 +923,11 @@ void CodexAdapterModule::Failure(const QString& sessionId, const QString& messag
 }
 
 void CodexAdapterModule::ProcessLost(const QString& cause) {
+    ready_ = false;
     nativeQueue_.clear();
     CancelRestore();
-    ready_ = false;
     localShell_.clear();
     execution_->Disconnected();
-    recoveringThreads_.clear();
     for (const auto& key : nativeStops_.keys()) FinishNativeStop(key,false);
     pending_.clear();
     expiredThreadStarts_.clear();
@@ -1210,19 +1209,40 @@ bool CodexAdapterModule::ResolveModel(const QString& actor, ModelSelection& mode
 void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
     if (RecoverNativeChild(work)) return;
     if (work.threadId.trimmed().isEmpty() || recoveringThreads_.contains(work.threadId)) return;
-    // Resume already owns the page and will reconcile its bound execution.
+    // A page already on the wire goes first. Once admitted, this probe owns
+    // the thread until it finishes, including when a page is requested later.
+    const auto session = sessions_.constFind(work.actor);
+    if (session != sessions_.cend() && session->threadId == work.threadId && session->pageRequest) return;
+    // A foreground open owns its thread from config/read through publication.
+    // Keep detached probes for other threads independent, even for the same owner.
     auto detached = [this,work] {
         if (!ready_ || restoring_.contains(work.threadId)) return false;
+        const auto bound = sessionByThread_.value(work.threadId);
+        if (!bound.isEmpty() && bound != work.actor) return false;
         const auto current = sessions_.constFind(work.actor);
-        if (current != sessions_.cend() && (current->opening || (current->threadId == work.threadId &&
-            (current->startingTurn || !current->turnId.isEmpty())))) return false;
+        if (current != sessions_.cend() && current->threadId == work.threadId &&
+            (current->opening || current->startingTurn || current->queued ||
+             !current->turnId.isEmpty() || QueueStarting(work.actor))) return false;
         for (const auto& live : execution_->Work(work.projectId))
-            if (live.actor == work.actor && live.owner == work.owner && live.threadId == work.threadId &&
-                live.turnId == work.turnId && live.phase == "recovering" && !live.ephemeral) return true;
+            if (live.projectId == work.projectId && live.actor == work.actor && live.owner == work.owner &&
+                live.threadId == work.threadId && live.turnId == work.turnId &&
+                live.phase == "recovering" && !live.ephemeral) return true;
         return false;
     };
     if (!detached()) return;
-    recoveringThreads_.insert(work.threadId);
+    const auto probe = std::make_shared<DetachedRecovery>();
+    recoveringThreads_.insert(work.threadId,probe);
+    // The RPC already on the wire drains once. A waiting open supersedes its
+    // result, including a missing rollout, and must perform its own queue check.
+    auto current = [this,thread=work.threadId,probe,detached] {
+        return recoveringThreads_.value(thread) == probe && !probe->resume && detached();
+    };
+    auto finish = [this,thread=work.threadId,probe] {
+        if (recoveringThreads_.value(thread) != probe) return;
+        recoveringThreads_.remove(thread);
+        if (probe->resume) probe->resume();
+        if (probe->earlier) probe->earlier(bool(probe->resume));
+    };
     auto absent = [id=work.threadId](const QJsonObject& reply) {
         const auto error = reply.value("error").toObject();
         const auto message = error.value("message").toString();
@@ -1230,13 +1250,13 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
             (message == QStringLiteral("no rollout found for thread id ") + id ||
              message == QStringLiteral("thread not loaded: ") + id);
     };
-    auto confirm = [this,work,detached,absent](QJsonArray turns,bool missing) {
-        if (!detached()) { recoveringThreads_.remove(work.threadId); return; }
+    auto confirm = [this,work,current,finish,absent](QJsonArray turns,bool missing) {
+        if (!current()) return finish();
         // A missing rollout can still belong to a live, unmaterialized thread.
         RequestRpc("thread/read",{{"threadId",work.threadId},{"includeTurns",false}},
-            [this,work,detached,absent,turns=std::move(turns),missing](const QJsonObject& reply) {
-                recoveringThreads_.remove(work.threadId);
-                if (!detached() || reply.contains("method")) return;
+            [this,work,current,finish,absent,turns=std::move(turns),missing](const QJsonObject& reply) {
+                const auto release = qScopeGuard(finish);
+                if (!current() || reply.contains("method")) return;
                 if (missing) {
                     if (work.turnId.isEmpty() && absent(reply))
                         execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},{});
@@ -1265,28 +1285,43 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
                         break;
                     }
                 }
-                execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},snapshot.ended);
+                if (current()) execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},snapshot.ended);
             },10000);
     };
     // Detached reconciliation uses native turn claims and terminal headers
     // only. Message bodies cannot establish a session's submission identity.
-    NativeHistory::Probe([this,detached,work,absent,confirm](const QString& method,const QJsonObject& params,Reply reply) {
-        if (!detached()) { recoveringThreads_.remove(work.threadId); return; }
+    NativeHistory::Probe([this,current,finish,work,absent,confirm](const QString& method,const QJsonObject& params,Reply reply) {
+        if (!current()) return finish();
         const bool first = method == "thread/turns/list" && !params.contains("cursor");
-        RequestRpc(method,params,[first,work,absent,confirm,reply=std::move(reply)](const QJsonObject& response) {
+        RequestRpc(method,params,[first,current,finish,work,absent,confirm,reply=std::move(reply)](const QJsonObject& response) {
+            if (!current()) return finish();
             if (first && work.turnId.isEmpty() && absent(response)) return confirm({},true);
             if (response.contains("method") || response.contains("error") || !response.value("result").isObject())
                 return reply({},QStringLiteral("暂不能核对原生执行记录。"));
             reply(response.value("result").toObject(),{});
         },10000);
-    },work.threadId,work.turnId,{},[this,work,confirm](NativeHistory::Page page,const QString& failure) {
-        if (!failure.isEmpty()) { recoveringThreads_.remove(work.threadId); return; }
+    },work.threadId,work.turnId,{},[finish,confirm](NativeHistory::Page page,const QString& failure) {
+        if (!failure.isEmpty()) return finish();
         for (const auto entry : page.reconciled) page.turns.append(entry);
         confirm(std::move(page.turns),false);
     });
 }
 
 void CodexAdapterModule::OpenThread(const QString& sessionId) {
+    const auto thread = sessions_.value(sessionId).threadId;
+    if (const auto probe = recoveringThreads_.value(thread)) {
+        if (probe->resume) {
+            sessions_[sessionId].opening = false;
+            Failure(sessionId,QStringLiteral("原生线程已有待恢复的会话。"),true);
+            return;
+        }
+        probe->resume = [this,sessionId,thread,generation=connectionGeneration_] {
+            const auto live = sessions_.constFind(sessionId);
+            if (ready_ && generation == connectionGeneration_ && live != sessions_.cend() &&
+                live->opening && live->threadId == thread) OpenThread(sessionId);
+        };
+        return;
+    }
     // An explicit developerInstructions replaces the same setting in Codex's effective config.
     // Resolve it for this working directory, including the project's trusted config layers.
     const auto cwd = sessions_.value(sessionId).roots.first();
@@ -1706,6 +1741,20 @@ void CodexAdapterModule::ResumeNativeThread(const QString& actor, const QJsonObj
     });
 }
 
+// Check ownership before the reader can follow a cursor, not just after its
+// final page. Disconnect already completes outstanding UI requests in CancelRestore.
+NativeHistory::Request CodexAdapterModule::HistoryRequest(std::function<bool()> current, int timeoutMs) {
+    return [this,current=std::move(current),timeoutMs,generation=connectionGeneration_]
+           (const QString& method,const QJsonObject& params,Reply reply) {
+        if (!ready_ || generation != connectionGeneration_) return;
+        Request(method,params,[this,current,generation,reply=std::move(reply)](const QJsonObject& result,const QString& error) {
+            if (!ready_ || generation != connectionGeneration_) return;
+            if (!current()) return reply({},QStringLiteral("原生历史读取已过期。"));
+            reply(result,error);
+        },timeoutMs);
+    };
+}
+
 void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObject& params, Reply apply) {
     const auto thread = params.value("threadId").toString();
     if (restoring_.contains(thread)) {
@@ -1713,12 +1762,13 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
         return;
     }
     const auto state = std::make_shared<Resume>();
+    state->id = thread;
     restoring_.insert(thread,state);
     ResumeNativeThread(actor,params,[this,actor,thread,state,apply](const QJsonObject& result,const QString& error) {
         if (restoring_.value(thread) != state) return;
         const auto metadata = result.value("thread").toObject();
         if (!error.isEmpty() || metadata.value("id") != thread) {
-            FinishRestore(thread);
+            FinishRestore(state);
             apply({},error.isEmpty() ? QStringLiteral("恢复的原生线程与当前会话不符。") : error);
             return;
         }
@@ -1729,13 +1779,15 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
             if (work.actor == actor && work.owner == actor && work.threadId == thread &&
                 work.phase == "recovering" && !work.turnId.isEmpty() && !work.ephemeral)
                 pending.append(work.turnId);
-        NativeHistory::Read([this](const auto& method,const auto& args,Reply reply) {
-            Request(method,args,std::move(reply),30000);
-        },thread,{},state->receipt,[this,actor,thread,state,result,metadata,apply](NativeHistory::Page page,QString failure) mutable {
+        NativeHistory::Read(HistoryRequest([this,actor,thread,state] {
+            const auto live = sessions_.constFind(actor);
+            return restoring_.value(thread) == state && live != sessions_.cend() &&
+                   live->opening && live->threadId == thread;
+        }),thread,{},state->receipt,[this,actor,thread,state,result,metadata,apply](NativeHistory::Page page,QString failure) mutable {
             if (restoring_.value(thread) != state) return;
             auto live = sessions_.find(actor);
             if (live == sessions_.end() || live->threadId != thread || !live->opening) {
-                FinishRestore(thread);
+                FinishRestore(state);
                 return;
             }
             const auto type = metadata.value("status").toObject().value("type").toString();
@@ -1743,7 +1795,7 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
             if (failure.isEmpty() && type != (active ? "active" : "idle"))
                 failure = QStringLiteral("原生线程状态与最近回合不一致，尚未确认空闲，已保留输入。");
             if (!failure.isEmpty()) {
-                FinishRestore(thread);
+                FinishRestore(state);
                 apply({},failure);
                 return;
             }
@@ -1758,13 +1810,13 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
             auto publish = [this,thread,state,response,apply] {
                 if (restoring_.value(thread) != state) return;
                 apply(response,{});
-                if (restoring_.value(thread) == state && state->session.isEmpty()) FinishRestore(thread);
+                if (restoring_.value(thread) == state && state->session.isEmpty()) FinishRestore(state);
             };
             const auto activeTurn = active ? page.turns.last().toObject().value("id").toString() : QString{};
             auto reconciled = [this,actor,thread,state,apply,activeTurn,publish=std::move(publish)](QString error) mutable {
                 if (restoring_.value(thread) != state) return;
                 if (!error.isEmpty()) {
-                    FinishRestore(thread);
+                    FinishRestore(state);
                     apply({},error);
                     return;
                 }
@@ -1785,24 +1837,26 @@ bool CodexAdapterModule::HasEarlierTurns(const QString& actor, const QString& th
 
 void CodexAdapterModule::LoadEarlierTurns(const QString& actor, const QString& thread, Completion done) {
     auto live = sessions_.find(actor);
-    if (!HasEarlierTurns(actor,thread) || live->pageRequest) {
+    const auto probe = recoveringThreads_.value(thread);
+    if (!HasEarlierTurns(actor,thread) || live->pageRequest || (probe && (probe->earlier || probe->resume))) {
         if (done) done(QStringLiteral("会话已切换、正在读取或没有更早的回合。"));
         return;
     }
     const auto token = ++nextPageRequest_;
     live->pageRequest = token;
     historyRequests_.insert(token,std::move(done));
-    NativeHistory::Read([this](const auto& method,const auto& params,Reply reply) {
-        Request(method,params,std::move(reply),30000);
-    },thread,live->earlier,{},[this,actor,thread,token](NativeHistory::Page page,QString error) {
+    auto ownsPage = [this,actor,thread,token,cursor=live->earlier] {
+        const auto current = sessions_.constFind(actor);
+        return current != sessions_.cend() && current->pageRequest == token && current->earlier == cursor &&
+               HasEarlierTurns(actor,thread);
+    };
+    auto complete = [this,actor,thread,token,ownsPage](NativeHistory::Page page,QString error) {
+        if (!historyRequests_.contains(token)) return;
         const auto finish = historyRequests_.take(token);
         auto current = sessions_.find(actor);
-        if (current == sessions_.end() || current->threadId != thread || current->pageRequest != token ||
-            sessionByThread_.value(thread) != actor) {
-            if (finish) finish(QStringLiteral("会话已切换，已取消历史读取。"));
-            return;
-        }
-        if (current->historyCursors.contains(page.earlier))
+        if (!ownsPage())
+            error = QStringLiteral("会话已切换，已取消历史读取。");
+        else if (current->historyCursors.contains(page.earlier))
             error = QStringLiteral("原生历史游标重复，未导入旧页。");
         if (error.isEmpty()) {
             current->historyCursors.insert(current->earlier);
@@ -1827,10 +1881,17 @@ void CodexAdapterModule::LoadEarlierTurns(const QString& actor, const QString& t
         current = sessions_.find(actor);
         if (current != sessions_.end() && current->pageRequest == token) current->pageRequest = 0;
         if (finish) finish(error);
-    });
+    };
+    auto start = [this,thread,cursor=live->earlier,ownsPage,complete=std::move(complete)](bool reopening) mutable {
+        if (reopening || !ownsPage()) return complete({},QStringLiteral("会话已切换，已取消历史读取。"));
+        NativeHistory::Read(HistoryRequest(ownsPage),thread,cursor,{},std::move(complete));
+    };
+    if (probe) probe->earlier = std::move(start);
+    else start(false);
 }
 
 void CodexAdapterModule::CancelRestore() {
+    recoveringThreads_.clear();
     for (const auto& state : std::as_const(restoring_)) state->cancelled = true;
     restoring_.clear();
     deferredServerCalls_.clear();
@@ -1842,7 +1903,7 @@ void CodexAdapterModule::CancelRestore() {
 // Consult older native items only when the original user topic is needed.
 // Keep only verified publication names and the topic; never copy tool grants.
 struct CodexAdapterModule::TopicSearch {
-    QString actor, thread, project, cursor;
+    QString actor, thread, project, cursor, client;
     QSet<QString> visited;
     DocumentOutput::History topic;
     std::function<void(const DocumentOutput::History&, const QString&)> done;
@@ -1854,9 +1915,13 @@ void CodexAdapterModule::FindEarlierTopic(const std::shared_ptr<TopicSearch>& se
         return;
     }
     search->visited.insert(search->cursor);
-    NativeHistory::Read([this](const auto& method,const auto& args,Reply reply) {
-        Request(method,args,std::move(reply),30000);
-    },search->thread,search->cursor,{},[this,search](NativeHistory::Page page,const QString& error) {
+    auto current = [this,search] {
+        const auto entry = nativeQueue_.constFind(search->actor);
+        return entry != nativeQueue_.cend() && entry->thread == search->thread && entry->client == search->client;
+    };
+    NativeHistory::Read(HistoryRequest(current),search->thread,search->cursor,{},
+                        [this,search,current](NativeHistory::Page page,const QString& error) {
+        if (!current()) return;
         if (!error.isEmpty()) return search->done({},error);
         const auto owner = ProductSession(search->actor);
         const auto live = sessions_.constFind(search->actor);
@@ -1900,8 +1965,9 @@ void CodexAdapterModule::FindEarlierTopic(const std::shared_ptr<TopicSearch>& se
     });
 }
 
-void CodexAdapterModule::FinishRestore(const QString& id) {
-    restoring_.remove(id);
+void CodexAdapterModule::FinishRestore(const std::shared_ptr<Resume>& state) {
+    if (restoring_.value(state->id) != state) return;
+    restoring_.remove(state->id);
     if (restoring_.isEmpty() && !deferredServerCalls_.empty()) DrainServerCalls();
 }
 
@@ -1956,7 +2022,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
     if (state->cancelled || restoring_.value(id) != state) return;
     const auto session = sessions_.constFind(sessionId);
     if (session == sessions_.cend() || session->threadId != id) {
-        FinishRestore(id);
+        FinishRestore(state);
         return;
     }
     auto& snapshot = state->snapshot;
@@ -2031,7 +2097,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             snapshot.turnId = active;
             auto current = sessions_.find(sessionId);
             if (current == sessions_.end() || current->threadId != id) {
-                FinishRestore(id);
+                FinishRestore(state);
                 return;
             }
             current->opening = false;
@@ -2077,7 +2143,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             }
         }
         if (state->deferred.empty()) {
-            FinishRestore(id);
+            FinishRestore(state);
             return;
         }
         auto message = std::move(state->deferred.front());
@@ -2323,6 +2389,7 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
         }
         auto search = std::make_shared<TopicSearch>();
         search->actor = sessionId;
+        search->client = nativeQueue_.value(sessionId).client;
         search->thread = thread;
         search->project = project;
         search->cursor = live->documents.topicCursor;

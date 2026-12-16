@@ -101,7 +101,13 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
         }
     }
     if (execution_) executionSubscription_ = execution_->Subscribe([this](const QString& project) {
-        for (const auto& session : Sessions(project)) Notify(session.id);
+        for (const auto& session : Sessions(project)) {
+            if (waitingForExecution_.contains(session.id) && !RecoveringExecution(session)) {
+                waitingForExecution_.remove(session.id);
+                ScheduleDispatch(); // Rebuild from the live ledger, never replay a captured grant.
+            }
+            Notify(session.id);
+        }
     });
     HoldRestoredVerifications();
     ReadGuardianGrant();
@@ -425,7 +431,11 @@ bool SessionModule::AssignModel(AgentSession& session, const QString& id, QStrin
 
 void SessionModule::Open(const AgentSession& session, qint64 dispatchNumber) {
     auto& state = states_[session.id];
-    if (state.opened || state.opening || (!dispatchNumber && session.threadId.isEmpty() && state.queuedText.isEmpty())) return;
+    if (state.opened || state.opening) return;
+    // A missing provisional thread may have been cleared before the old slot
+    // was reconciled. Its detached probe needs a connection, not a new input.
+    if (!dispatchNumber && session.threadId.isEmpty() && state.queuedText.isEmpty() &&
+        !RecoveringExecution(session)) return;
     QString error;
     const auto directories = WorkingDirectories(session, dispatchNumber, error);
     if (directories.isEmpty()) {
@@ -553,6 +563,12 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     auto& state = states_[sessionId];
     if (state.chat.busy) {
         error = QStringLiteral("该会话正在处理请求");
+        return false;
+    }
+    if (!dispatchNumber && RecoveringExecution(s)) {
+        // A new input must not replace the pending native submission identity.
+        Open(s);
+        error = QStringLiteral("正在核对该会话上次提交的回合，请在核对完成后发送");
         return false;
     }
     // Capture before Open, admission or a notification can yield to an edit.
@@ -964,6 +980,7 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     submitting_.clear();
     openingDispatch_.clear();
     preparedDispatch_.clear();
+    waitingForExecution_.clear();
     stopPendingTurns_.clear();
     dispatchStorageError_.clear();
     guardianGrant_ = {};

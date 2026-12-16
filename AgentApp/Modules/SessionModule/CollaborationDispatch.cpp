@@ -644,6 +644,7 @@ QString SessionModule::ActiveDispatchDetail(const Dispatch& job) {
 }
 
 void SessionModule::PumpDispatch(const DispatchPlan& plan) {
+    waitingForExecution_.clear(); // Recomputed from current heads, excluding withdrawn and superseded jobs.
     QSet<qint64> live;
     QSet<QString> changed;
     QHash<QString, QString> withdrawnTurns;
@@ -831,20 +832,34 @@ void SessionModule::PumpDispatch(const DispatchPlan& plan) {
     }
 }
 
+bool SessionModule::RecoveringExecution(const AgentSession& session) const {
+    if (!execution_ || !adapter_->UsesProjectExecution()) return false;
+    // A provisional thread can disappear after Submitting and before the dispatch
+    // journal advances. The reservation belongs to the actor, even on its old thread.
+    for (const auto& work : execution_->Work(session.projectId))
+        if (work.actor == session.id && work.owner == session.id && work.projectId == session.projectId &&
+            work.phase == "recovering" && !work.ephemeral) return true;
+    return false;
+}
+
 bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
     auto& state = states_[owner];
     auto& job = dispatches_[number];
     if (state.opening || state.chat.busy || reconnectPending_.contains(owner)) return false;
+    const auto session = sessions_.value(owner);
+    const bool recovering = job.work.phase == "queued" && RecoveringExecution(session);
     if (!state.opened) {
         if (tailRetryForTurn_.contains(owner)) return false;
         if (job.work.phase == "queued") {
             // A cold open can fail before a thread even exists. Only queued work is
             // provably unsent; a starting job with a lost reply still needs its receipt.
             job.awaitingAdmission = job.work.turnId.isEmpty();
-            PrepareExecution(sessions_.value(owner),number);
+            if (!recovering) PrepareExecution(session,number);
         }
         openingDispatch_[owner] = number;
-        Open(sessions_.value(owner), number);
+        // Keep the foreground open available for reconciliation. Opening alone
+        // grants neither a new execution slot nor permission to submit a turn.
+        Open(session, number);
         // Directory validation can fail before the adapter receives an open request.
         if (openingDispatch_.contains(owner) && !state.opening && !state.opened) {
             openingDispatch_.remove(owner);
@@ -858,6 +873,10 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
         return true;
     }
     if (job.work.phase != "queued") return false;
+    if (recovering) {
+        waitingForExecution_.insert(owner);
+        return false;
+    }
     job.work.phase = "starting";
     job.awaitingAdmission = adapter_->UsesProjectExecution();
     job.work.turnId.clear();

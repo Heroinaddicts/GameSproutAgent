@@ -4,6 +4,7 @@
 #include "ProjectToolServer.h"
 #include "DocumentDelivery.h"
 #include "NativeSpecBinding.h"
+#include "NativeHistory.h"
 #include "IContextBudgetModule.h"
 #include "IApprovalModule.h"
 #include "IAgentTaskModule.h"
@@ -166,7 +167,8 @@ private:
                                      const QJsonObject& item, bool terminal, const DispatchToolScope& scope);
     void Restore(const QString& sessionId, const QJsonObject& thread);
     void RestoreBatch(const std::shared_ptr<Resume>& state);
-    void FinishRestore(const QString& id);
+    NativeHistory::Request HistoryRequest(std::function<bool()> current, int timeoutMs = 30000);
+    void FinishRestore(const std::shared_ptr<Resume>& state);
     void DrainServerCalls();
     void CancelRestore();
     void Write(const QJsonObject& object);
@@ -260,7 +262,11 @@ private:
     IChangeSetModule* changes_ = nullptr;
     IProjectModule* projects_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;
-    QSet<QString> recoveringThreads_;
+    struct DetachedRecovery {
+        std::function<void()> resume;
+        std::function<void(bool reopening)> earlier;
+    };
+    QHash<QString, std::shared_ptr<DetachedRecovery>> recoveringThreads_;
     ISessionModule* productSessions_ = nullptr;
     quint64 sessionDirectorySubscription_ = 0;
     QHash<QString, Child> children_;

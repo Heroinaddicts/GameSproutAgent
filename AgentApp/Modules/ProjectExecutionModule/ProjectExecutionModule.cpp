@@ -297,7 +297,10 @@ void ProjectExecutionModule::SetRecoveryHandler(std::function<void(const Project
 void ProjectExecutionModule::Remember(const QString& project,const QString& owner,const QString& actor,
                                       const QString& thread,const QString& turn) {
     if (project.isEmpty() || owner.isEmpty() || actor.isEmpty() || thread.isEmpty() || entries_.contains(actor)) return;
-    // Upgrade an older dispatch journal before any new user or automatic turn can enter.
+    // Submitting journals a real start before the native RPC. Launch already
+    // restored those entries, including starts still awaiting a turn ID.
+    // A dispatch hint alone belongs to foreground receipt reconciliation.
+    if (turn.trimmed().isEmpty()) return;
     entries_.insert(actor,{{project,owner,actor,thread,turn,"recovering"},{},{},++sequence_,true});
     Save();
     Changed(project);

@@ -161,6 +161,7 @@ private:
         QHash<qint64,qint64> pendingVerification;
     };
     void PumpDispatch(const DispatchPlan& plan);
+    bool RecoveringExecution(const AgentSession& session) const;
     bool AdvanceQueue(const QString& owner, qint64 number);
     void RetryTailRestore(const QString& owner);
     void RetryDispatchConnection(const QString& owner);
@@ -197,6 +198,7 @@ private:
     QHash<QString, qint64> submitting_, openingDispatch_;
     QHash<qint64,QString> replacementChecks_; // Explicit legacy retry awaiting verification of the replacement thread.
     QHash<QString, qint64> preparedDispatch_;
+    QSet<QString> waitingForExecution_;
     QSet<QString> stopPendingTurns_;
     QObject* dispatchContext_ = nullptr;
     bool dispatchScheduled_ = false;

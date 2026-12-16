@@ -116,6 +116,16 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         require(gate_->Work({}).isEmpty(), "Bulk gate did not drain");
     }
     void CheckUnboundRecovery() {
+        // A session may need its native receipt checked without ever having
+        // crossed Submitting. Remember must not manufacture an execution slot.
+        gate_->Remember("p","owner","owner","hint-only",{});
+        require(gate_->Work("p").isEmpty(),"Empty turn hint became a submitted execution");
+        const auto path = QDir(projects_->DataDirectory()).filePath("project-execution.json");
+        QJsonObject current;
+        QString error;
+        require(AgentApp::StateFile::Load(path,current,error)
+                && current["submitted"].isArray() && current["submitted"].toArray().isEmpty(),
+                "Empty turn hint persisted a phantom execution");
         require(gate_->Acquire("p","owner","child","thread-c",[]{},{}),"Cannot reserve child");
         QCoreApplication::processEvents();
         require(gate_->Submitting("child","thread-c"),"Cannot persist unbound submission");
@@ -137,7 +147,6 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         require(starts == 0 && gate_->Work("p").size() == 1,"Unrelated receipt released recovery");
 
         // A directory at the journal path makes QSaveFile fail even under a privileged test account.
-        const auto path = QDir(projects_->DataDirectory()).filePath("project-execution.json");
         const auto backup = path + ".saved";
         require(QFile::rename(path,backup) && QDir().mkdir(path),"Cannot obstruct the test journal");
         gate_->Reconcile("p","owner","child","thread-c",{},{});
@@ -153,7 +162,6 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         QCoreApplication::processEvents();
         require(starts == 1,"Duplicate recovery receipt admitted the waiting project twice");
         QJsonObject saved;
-        QString error;
         require(AgentApp::StateFile::Load(path,saved,error) && saved["submitted"].isArray() &&
                 saved["submitted"].toArray().isEmpty(),"Released actor remained in the journal");
         gate_->Release("next",{});

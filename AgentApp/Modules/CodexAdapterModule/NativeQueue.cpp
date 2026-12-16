@@ -237,14 +237,17 @@ void CodexAdapterModule::CheckQueueStart(const QString& actor,quint64 request,in
     const auto submission = pending->id;
     ++pending->probes;
     execution_->AwaitingConfirmation(actor,thread);
-    NativeHistory::Probe([this](const QString& method,const QJsonObject& params,Reply done) {
-        Request(method,params,std::move(done),10000);
-    },thread,{},submission,[this,actor,thread,request,attempt](NativeHistory::Page page,const QString& error) {
+    auto ownsProbe = [this,actor,thread,request,attempt] {
         const auto current = nativeQueue_.constFind(actor);
-        const auto live = sessions_.constFind(actor);
-        if (current == nativeQueue_.cend() || current->request != request || live == sessions_.cend() ||
-            live->threadId != thread || live->startRequest != request) return;
-        const auto target = page.confirmedTurns.value(current->id);
+        const auto session = sessions_.constFind(actor);
+        return current != nativeQueue_.cend() && current->request == request && current->probes == attempt + 1 &&
+               session != sessions_.cend() && session->threadId == thread && session->startRequest == request;
+    };
+    if (!ownsProbe()) return;
+    NativeHistory::Probe(HistoryRequest(ownsProbe,10000),thread,{},submission,
+                         [this,actor,thread,request,attempt,submission,ownsProbe](NativeHistory::Page page,const QString& error) {
+        if (!ownsProbe()) return;
+        const auto target = page.confirmedTurns.value(submission);
         QJsonObject turn;
         if (!target.isEmpty()) {
             for (const auto& value : std::as_const(page.turns)) {
