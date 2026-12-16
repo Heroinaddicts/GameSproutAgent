@@ -23,12 +23,13 @@ def fixture_path(path):
     return path
 
 
-def save(path, value):
+def save(path, value, *, create_parent=True):
     if (path.parent.name == "collaborations" and isinstance(value,dict) and value.get("events")
             and "workflowSummary" not in value):
         value = dict(value,workflowSummary=workflow_summary(len(value["events"])))
     path = fixture_path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(encode(value))
 
 
@@ -47,8 +48,13 @@ class ReceiptManifest:
     def publish(self):
         save(self.path, dict(self.header, items=[dict(id=k, sha256=v) for k, v in self.entries.items()]))
 
+    @staticmethod
+    def entry(path):
+        return path.stem, digest(fixture_path(path).read_bytes())
+
     def add(self, path, publish=True):
-        self.entries[path.stem] = digest(fixture_path(path).read_bytes())
+        stem, checksum = self.entry(path)
+        self.entries[stem] = checksum
         if publish:
             self.publish()
 

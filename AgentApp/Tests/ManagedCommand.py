@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 import time
 
+import ExecutionStages
 from TicketSandboxFixture import filesystem_path
 
 
@@ -22,23 +23,40 @@ def receipts(root):
 
 def cancel_running(root, thread, turn, tool):
     call = "managed-cancelled"
-    command = "touch /tmp/cancelled; /bin/sh -c 'sleep 45' & wait"
+    # Spawn the descendant before the first stdout byte. A host-side lease
+    # alone is also present during workspace preparation, before the shell runs.
+    command = "touch /tmp/cancelled; /bin/sh -c 'sleep 45 & printf ready; wait' & wait"
+    log = root / "host.log"
+    offset = log.stat().st_size
+
     def cancel(resolve):
+        events = []
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            row = receipts(root).get(call)
-            if row and row["status"] == "running" and any(scratch_root(root).glob("*.lease")):
+            events = list(ExecutionStages.read(log, offset))
+            if any(r.op == "command" and r.phase == "command_run" and r.event == "output" for r in events):
                 break
             time.sleep(.05)
         else:
-            raise AssertionError("Managed command never acquired a private scratch lease")
+            raise AssertionError(("No output from the running command", events))
+        # These RPCs are sequential. Exclude every earlier call using the
+        # pre-send file position, then bind the remaining events to one key.
+        key, = {r.key for r in events if r.op == "command" and r.phase == "command_run"}
+        row = receipts(root)[call]
+        assert row["thread"] == thread and row["turn"] == turn and row["status"] == "running"
+        lease, = scratch_root(root).glob("*.lease")
+        assert lease.with_suffix("").is_dir()
         resolve()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if receipts(root)[call]["status"] == "cancelled" and not list(scratch_root(root).glob("*")):
-                return
+            events = [r for r in ExecutionStages.read(log, offset) if r.key == key]
+            if any(r.phase == "cleanup" and r.event == "end" for r in events):
+                if receipts(root)[call]["status"] == "cancelled" and not list(scratch_root(root).iterdir()):
+                    assert [r.event for r in events if r.phase == "command_run"] == ["begin", "output", "cancelled"], events
+                    assert [r.event for r in events if r.phase == "process_stop"] == ["begin", "end"], events
+                    return
             time.sleep(.05)
-        raise AssertionError("Cancelled command did not release its scratch lease")
+        raise AssertionError(("Cancelled command did not release its scratch lease", events))
     tool(thread,turn,call,"run_project_command",{"command":command},cancel=cancel)
 
 

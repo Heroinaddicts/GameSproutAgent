@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from time import monotonic_ns
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -88,7 +89,7 @@ def check_frames():
         assert not eligible(bad,req), bad
     assert not eligible(raw,dict(req,input=[dict(call_id=KEY)]))
     assert not eligible(raw,dict(req,stream=False))
-    print("PASS strict rejection envelope, no replay or parameter disclosure")
+    print("PASS strict rejection envelope, no replay or parameter disclosure", flush=True)
 
 
 class Peer(Responses):
@@ -178,7 +179,17 @@ class Peer(Responses):
         self.reply(invalid_start(packets(*events), peer.case), "text/event-stream")
 
 
-def check_case(exe, guard, root, peer, case):
+def check_case(exe, guard, root, peer, case, run_start):
+    started = previous = monotonic_ns()
+
+    def progress(phase):
+        nonlocal previous
+        now = monotonic_ns()
+        print(f"NativeToolRecovery case={case} phase={phase} step_ms={(now-previous)//1_000_000} "
+              f"case_ms={(now-started)//1_000_000} run_ms={(now-run_start)//1_000_000}", flush=True)
+        previous = now
+
+    progress("start")
     peer.ticket = case.startswith("ticket")
     peer.case, peer.native, peer.inferences = case.removeprefix("ticket_"), [], []
     peer.downstream, peer.receipts, peer.request_headers, peer.codes = [], [], [], []
@@ -205,11 +216,14 @@ def check_case(exe, guard, root, peer, case):
             proc.stdin.flush()
             peer.endpoint = urlsplit(relay.wait_event("ready")["endpoint"])
             assert peer.endpoint.hostname == "127.0.0.1"
+            progress("relay_ready")
             peer.observer = peer.endpoint.path if case != "unmanaged" else "/observer"
             client = SimpleNamespace(policy=policy, endpoint=urlsplit(f"http://127.0.0.1:{peer.server_port}{peer.observer}"))
             with native(exe, root, client, LARGE) as (thread, turn, version):
+                progress("native_bound")
                 # native.turn bounds the wait for turn/completed to 15 seconds.
                 result, compacted, errors = turn("Handle a rejected fixture selection")
+                progress("turn_completed")
         finally:
             proc.stdin.close()
             try:
@@ -220,6 +234,7 @@ def check_case(exe, guard, root, peer, case):
                 raise
             reader.join(timeout=2)
             assert not reader.is_alive() and proc.returncode == 0
+            progress("exit")
     success = case in ("main", "component", "ticket")
     expected = 2 if success or peer.case == "repeat" else 1
     assert len(peer.inferences) == len(peer.native) == expected, (case, result, len(peer.native), len(peer.inferences))
@@ -268,10 +283,11 @@ def check_case(exe, guard, root, peer, case):
     else:
         assert result["status"] == "failed", result
     print("PASS", version.split()[0], case, result["status"], "native requests", len(peer.native),
-          "upstream requests", len(peer.inferences))
+          "upstream requests", len(peer.inferences), flush=True)
 
 
 if __name__ == "__main__":
+    run_start = monotonic_ns()
     cases = ("main", "component", "ticket", "repeat", "zero", "truncated", "mixed", "identity",
              "released", "orphan_delta", "conflicting_event", "duplicate_field",
              "capped", "permission", "spoof", "unmanaged", "cancelled", "ticket_mixed",
@@ -295,7 +311,7 @@ if __name__ == "__main__":
         worker.start()
         try:
             for case in ((args.case,) if args.case else cases):
-                check_case(args.exe.resolve(), args.relay.resolve(), Path(tmp).resolve() / case, server, case)
+                check_case(args.exe.resolve(), args.relay.resolve(), Path(tmp).resolve() / case, server, case, run_start)
         finally:
             server.shutdown()
             worker.join()

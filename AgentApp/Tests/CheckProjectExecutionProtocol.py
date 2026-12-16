@@ -9,7 +9,8 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from TicketSandboxFixture import filesystem_path
+from TestPluginFixture import temporary_plugins
+from TicketSandboxFixture import filesystem_path, native_path
 
 agent, driver, mock, scratch = (Path(value).resolve() for value in sys.argv[1:5])
 model_case = sys.argv[5] if len(sys.argv) > 5 else "default"
@@ -38,15 +39,20 @@ requirement_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-dispatch
 requirement_recovery = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-recovery"
 rea_case = os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
 rea_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch"
+trace_tools = managed_command or os.getenv("AGENT_DIRECT_WORKFLOW") == "rea-runtime"
 if (native_skills or managed_command or verification_direct or verification_ticket or history_pages or rea_case or rea_dispatch or direct_resume or additional_directories
         or requirement_context or requirement_dispatch or requirement_recovery):
     scratch.mkdir(parents=True, exist_ok=True)
-    fixture = tempfile.TemporaryDirectory(dir=scratch)
-    root = Path(fixture.name)
+    # Python must also delete deeply nested tool receipts on Windows. Keep
+    # ordinary native paths for the host, Qt and WSL.
+    tool_fixture = managed_command or rea_case or rea_dispatch
+    fixture = tempfile.TemporaryDirectory(dir=filesystem_path(scratch) if tool_fixture else scratch)
+    root = native_path(fixture.name) if tool_fixture else Path(fixture.name)
+    plugins = root / "plugins"
 else:
     root = scratch / uuid.uuid4().hex[:12]
+    plugins = temporary_plugins(root)
 profile = root / "profile"
-plugins = root / "plugins"
 outputs = {"p": root / "p/Output", "q": root / "external reports"}
 external_access = model_case == "strata"  # Exercise both policies for q with the same external folder.
 mapped_parent = os.getenv("AGENTAPP_TEST_MAPPED_OUTPUT") if model_case in ("strata","remote") or additional_directories else None
@@ -142,10 +148,14 @@ if output_routing:
                 "items":[{"type":"userMessage", "id":f"prior-user-{i}", "content":[{"type":"text","text":prompt}]}]}
                for i, prompt in enumerate(prompts)]
     (root / "thread-b.json").write_text(json.dumps(history), encoding="utf-8")
-if managed_command or env.get("AGENT_REA_OFFICIAL") == "1":
+elif not history_pages and any(s["threadId"] == "thread-b" for s in sessions):
+    # A session reference alone does not create a persisted native thread.
+    (root / "thread-b.json").write_text("[]", encoding="utf-8")
+if trace_tools:
+    import ExecutionStages
     temporary = root / "command-temp"
     temporary.mkdir()
-    env.update(TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary))
+    env.update(TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary), AGENTAPP_TOOL_TRACE="1")
 if rea_case or rea_dispatch:
     import ReaInspection
     ReaInspection.prepare(root, env, agent)
@@ -337,16 +347,22 @@ if verification_direct:
     assert original["workflow"]["verificationOnly"] is True and not original["completed"]
     env["AGENT_VERIFY_RESUME"] = "1"
 log = root / "host.log"
-with log.open("wb") as output:
-    result = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, env=env,
-                            stdout=output, stderr=subprocess.STDOUT,
-                            timeout=270 if env.get("AGENT_REA_OFFICIAL") == "1" else 100)
+try:
+    with log.open("wb") as output:
+        result = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, env=env,
+                                stdout=output, stderr=subprocess.STDOUT,
+                                timeout=270 if env.get("AGENT_REA_OFFICIAL") == "1" else 100)
+finally:
+    if trace_tools:
+        stages = ExecutionStages.preserve(log)
 text = log.read_text(encoding="utf-8", errors="replace")
 if result.returncode or "Verified project execution protocol" not in text:
     raise SystemExit(f"Host exit {result.returncode:#x} at {root}\n{text[-4000:]}\n{diagnostic()}")
-if env.get("AGENT_REA_OFFICIAL") == "1":
+if trace_tools:
     buckets = list(temporary.glob("GameSprout-AgentApp-command-scratch*"))
-    assert len(buckets) == 1 and not list(buckets[0].iterdir()), "REA snapshots or leases left behind"
+    assert len(buckets) == 1 and not list(buckets[0].iterdir()), "Tool snapshots or leases left behind"
+    operation = "command" if managed_command else "rea_official" if env.get("AGENT_REA_OFFICIAL") == "1" else "rea"
+    ExecutionStages.verify(stages, operation)
 attempts = [json.loads(line) for line in (network_fixture / "relay-sockets.jsonl").read_text().splitlines()]
 if use_stored_service:
     # A one-launch environment override must preserve the user's selection for the next process.

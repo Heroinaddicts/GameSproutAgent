@@ -690,7 +690,20 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         if (failed.open(QIODevice::ReadOnly)) check(false,QString::fromUtf8(failed.readAll()));
         // The official REA suite starts a restricted process for each uncached request.
         const auto timeoutMs = qEnvironmentVariable("AGENT_REA_OFFICIAL")=="1" ? 240000 : 65000;
-        check(clock_.elapsed() < timeoutMs,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
+        const auto elapsed = clock_.elapsed();
+        if (elapsed >= timeoutMs) {
+            const auto workflow = qEnvironmentVariable("AGENT_DIRECT_WORKFLOW");
+            if (workflow == "managed-command" || workflow == "rea-runtime" || workflow == "rea") {
+                const auto state = phase(main_);
+                const auto stage = workflow != "managed-command" ? "rea" :
+                    step_ == 1 ? "command" : step_ == 2 ? "chat" : step_ == 3 ? "export" : "setup";
+                check(false,QStringLiteral("Execution protocol timed out at step %1 stage=%2 elapsed_ms=%3 "
+                                           "budget_ms=%4 execution=%5 busy=%6")
+                    .arg(step_).arg(QString::fromLatin1(stage)).arg(elapsed).arg(timeoutMs)
+                    .arg(state.isEmpty() ? QStringLiteral("idle") : state).arg(sessions_->Conversation(main_).busy));
+            }
+            check(false,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
+        }
         if (qEnvironmentVariableIsSet("AGENT_TICKET_INTEGRITY")) { captureDelivery(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-review") { nativeReview(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-skills") { nativeSkills(); return; }

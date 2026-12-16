@@ -146,9 +146,13 @@ flowchart TD
 2. [会话模块](../AgentApp/Modules/SessionModule/CollaborationDispatch.cpp)依据派发记录判断是否尚未发送。若在保存执行位后、更新提交标记前中断，允许打开原线程核对。即使临时线程已消失，旧执行位释放前也不能占用新位置。收到释放通知后重新读取工单状态，撤销或换版的工单不会沿用先前的准入决定。
 3. [协议适配器](../AgentApp/Modules/CodexAdapterModule/CodexAdapterModule.cpp)按原生线程协调后台核对与前台恢复。前台打开时，已经发出的后台查询收尾后交接，前台重新读取快照、核对队列。断线使旧请求失效。历史查询未命中时还要区分内存中的活动线程与真正缺失的记录，已知回合须有对应终态才能据此释放。
 
-## 离线验证入口
-
 会话丢失临时线程 ID 后，若执行记录仍待核对，打开会话会建立连接，保留草稿并核对旧线程。若同一提交号对应多个原生回合，保留待核对的需求绑定并告警。原生线程已确认空闲且回合均已结束时，释放执行位，让其他项目继续。
+
+恢复持久线程前，[协议适配器](../AgentApp/Modules/CodexAdapterModule/CodexAdapterModule.cpp)先读取原生手动队列。缺失的线程可能在这一步就被拒绝。只有同一连接、同一次打开、同一线程的 `thread/turns/list` 和 `thread/read` 都确认缺失，才会发出带 `threadMissing` 的失败事件。两次只读核对共用原请求的剩余时间。历史缺失但线程仍在内存、服务断线、回包无效或身份不符时，都保留原绑定。
+
+会话模块单独检查提交进度。已派发或无法确认是否提交的任务继续等待核对，原始错误文案不能授权重派。若未提交的工单受阻后已换临时线程，显式继续时还要检查替代线程本身。核对期间保持受阻，有历史时保留原会话和草稿。仅当替代线程也确认缺失且工单仍匹配时，才可为该工单重新打开线程。
+
+原生队列已经返回待发输入时，即使恢复随后报错，也保留原输入，不再尝试按缺失线程替换。若执行队列已在提交前确认取消，派发记录保存 `admissionCancelled`。该工单仍然暂停，同会话的新工单可以正常核对迟到的临时线程。
 
 用户在后台核对期间点击“更早”时，同一线程的翻页等核对结束后再发出。重开会话优先于等待中的翻页，断线、换线程或游标失效会取消旧请求。不同线程可以并行查询。
 
@@ -156,8 +160,59 @@ flowchart TD
 
 [重启测试驱动](../AgentApp/Tests/CheckQueuedDispatchRecovery.py)在隔离用例目录保存每次启动的 `*.startup.json` 和阶段日志。先查看 `outcome`、`missing`、`first_failed` 和 `last_stage`。若 `driver_killed` 为真，`returncode` 是测试终止进程后的回收结果，判断进程是否自行退出要看终止前的 `exit_code`。没有阶段记录时无法据此断定具体模块卡死。
 
+当 `outcome` 为 `fixture_error` 时，先检查模拟服务返回的异常类型、函数和行号。定制某一线程的历史回包时，只接管该线程的查询，其他线程继续读取各自的原生历史夹具。
+
+## 并行离线验收
+
+每轮测试保留回执、项目数据和日志，运行时插件单独清理。[CMake 宿主测试](../AgentApp/Tests/FixturePlugins.cmake)只部署所需动态库，同卷优先使用硬链接，无法链接时临时复制。宿主成功、失败或超时返回后，先移除本次部署的文件，再检查结果。[Python 宿主测试](../AgentApp/Tests/TestPluginFixture.py)在独立的临时目录中准备插件，多次启动宿主可复用这份目录，测试进程正常退出或抛出未捕获异常时清理。强制终止测试进程可能跳过清理。验收时检查运行目录是否残留动态库和调试符号，同时保留构建目录中的原始插件和测试驱动。
+
+[CTest 资源配置](../AgentApp/Tests/TestResources.cmake)在同一次 CTest 运行中生效。真实隔离执行、REA 运行时、密集重启各有独立的资源锁，同组互斥，不同组仍能并行。大型编译、常规与官方 REA 分析、两万条回执读写各占用两个并行槽。资源锁不跨 CTest 进程，也不限制应用中的用户会话。
+
+[临时线程恢复测试](../AgentApp/Tests/CheckProvisionalRecovery.py)在一个离屏宿主中打开十个独立项目，逐一核对原生请求、工单、会话草稿和提交记录。需要验证跨进程持久化的用例仍实际重启宿主。恢复夹具使用请求与回执作为同步点，不能用固定休眠判断派发完成。
+
+输出上限、审查恢复和原生工具恢复都要密集启动进程，与其他重启矩阵共用 `agent_restart`。[原生工具恢复](../AgentApp/Tests/CheckNativeToolRecovery.py)保留每例独立的中继、app-server 和数据目录。案例开始、中继就绪、原生线程绑定、回合结束和进程退出时立即输出阶段、案例与全程耗时。超时后先核对最后一个阶段，再对照同一时段其他测试与整机负载，区分某一步停滞和多次冷启动累计变慢。
+
+调度审计只核对 CTest 内部资源和实际并行度。若 Git、编译、协议回放等互相独立的操作同时变慢，保留原始失败，按时间对齐整机 CPU、CTest 和外部构建进程树的用量。短进程或脱离进程树的服务可能漏采。外部负载只作诊断依据，不能据此跳过用例或把失败改判为通过。
+
+[界面负载回放](../AgentApp/Tests/UiReplayView.cpp)独占这一轮 CTest 的执行槽。切到 Agent 页并确认时间线、详情栏均可见后开始统计 10 毫秒心跳。报告中的 `p95_ms` 和 `max_ms` 包含事件涌入、核对、切会话和中断。宿主的 `update_us` 还包含此前的启动更新，不能直接据它判定回放心跳延迟。
+
+[命令控制台](../AgentApp/Views/ConsoleUI/ConsoleUI.cpp)对滚动时反复绘制的单行标签最多缓存 64 条显示文本。行号相同时仍核对原文、字体和可用宽度，窄列交给 Qt 原生布局。列表数据保留原标签，详情显示完整命令与输出。离屏回放会核对当前选中记录、标签和详情是否一致。
+
+从主仓根目录对已构建的 Debug 版本执行以下命令。启用 `AGENTAPP_TEST_LINUX_ISOLATION` 才会注册完整隔离测试。每次验收使用新目录，测试清单和实际运行使用相同过滤条件。若任一用例失败，先保留原始输出和现场。
+
+```powershell
+$dir = "AgentApp/build/arm64"
+$run = Join-Path $dir ("parallel-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $run | Out-Null
+$jobs = 5
+$env:QT_QPA_PLATFORM = "offscreen"
+$env:AGENT_ASSIGN_LIVE = "0"
+$offline = @("--test-dir", $dir, "-C", "Debug", "-LE", "live-qwen|local-qwen", "-E", "^Agent\.Desktop\.Live")
+ctest @offline --show-only=json-v1 > "$run/plan.json"
+if ($LASTEXITCODE) { throw "获取离线清单失败" }
+ctest @offline --no-tests=error -j $jobs --output-on-failure --output-junit "$run/result.xml" *> "$run/run.log"
+$lastLog = Join-Path $dir "Testing/Temporary/LastTest.log"
+# JUnit 可能截断输出。下次执行前单独保留阶段记录。
+if (Test-Path -LiteralPath $lastLog) {
+    Select-String -LiteralPath $lastLog -Pattern '^NativeToolRecovery case=' |
+        ForEach-Object { $_.Line } | Set-Content "$run/native-stages.log" -Encoding utf8
+}
+if ($LASTEXITCODE) { throw "请检查 $run/run.log 和 $run/result.xml" }
+python -B AgentApp/Tests/CheckTestResources.py --plan "$run/plan.json" --log "$run/run.log" --jobs $jobs
+if ($LASTEXITCODE) { throw "资源调度核对失败" }
+```
+
+排查工具超时时可为被测应用单独设置 `AGENTAPP_TOOL_TRACE=1`。标准错误里用 `(pid, call)` 关联同一次调用，查看 `phase`、`event`、阶段时长 `elapsed_ms` 和剩余预算 `remaining_ms`。多个阶段可以共用同一个截止时间，不能把各阶段预算相加。工具追踪默认关闭，记录中不含命令、文件名或工具输出正文。
+
+受管命令的 `command_run` 记录宿主等待监督进程的结果。若隔离环境内部先触发超时，宿主可能只收到非零退出码。还要核对工具回执和监督器诊断。取消测试等待本次子进程的标准输出，再核对同一次调用的取消、进程退出、租约释放及回执。
+
+## 离线验证入口
+
 | 要核对的行为 | 测试或夹具 |
 |---|---|
+| 资源分配与实际并行时间线 | `Agent.Tests.ResourcePolicy`、[执行日志校验](../AgentApp/Tests/CheckTestResources.py) |
+| 随应用部署的 GameSproutCodex 与历史、队列夹具的行为对照 | `Agent.Execution.NativeHistoryContract` |
+| 临时线程确实缺失、仍在运行或无法确认时的提交与草稿保留 | `Agent.Execution.ProvisionalRecovery`、`Agent.Collaboration.QueuedDispatchRecovery` |
 | 未加载线程、空页、进程早退和超时 | `Agent.Execution.RecoveryFixture` |
 | 提交号冲突、跨项目执行位释放、单会话断线后保留草稿 | `Agent.Execution.DetachedSpecConflict` |
 | 后台核对时请求更早页、断线取消与回调次数 | `Agent.Execution.RecoveryPaging` |

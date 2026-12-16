@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from NativeHistoryFixture import NativeHistory, PAGES
 
 from CheckModelSettingsRelay import Backend, SHARED_MODEL, request
+from TestPluginFixture import temporary_plugins
 
 
 def save(path, value):
@@ -145,8 +146,8 @@ def native(root):
     phase = os.environ["AGENT_SESSION_ROUTE_PHASE"]
     routes = {}
     catalogs = {}
-    from NativeQueueFixture import NativeQueue
-    queue = NativeQueue(root)
+    from NativeQueueFixture import NativeQueue, UnavailableQueue
+    queue = NativeQueue(root, routes)
     native_history = NativeHistory(root)
     awaiting_reconciliation = set()
 
@@ -166,7 +167,11 @@ def native(root):
         assert method != "turn/start", "Ordinary user submission bypassed native admission"
         if method.startswith("thread/queue/"):
             actor = routes.get(params["threadId"])
-            result = queue.request(method, params, actor)
+            try:
+                result = queue.request(method, params, actor)
+            except UnavailableQueue as exc:
+                print(json.dumps({"id": req["id"], "error": exc.error}), flush=True)
+                continue
             if method == "thread/queue/start":
                 method, params = "turn/start", params["turn"]
         if method == "environment/info":
@@ -183,12 +188,12 @@ def native(root):
             actor = actor_for(root/"profile",params)
             if method == "thread/start":
                 thread = uuid.uuid4().hex
-                save(root / (thread + ".json"), [])
+                turns = []
                 save(root / (thread + ".tools"),catalog(params))
             else:
                 thread = params["threadId"]
                 assert "dynamicTools" not in params
-            turns = json.loads((root / (thread + ".json")).read_bytes())
+                turns = json.loads((root / (thread + ".json")).read_bytes())
             routes[thread] = actor
             catalogs[thread] = json.loads((root / (thread + ".tools")).read_bytes())
             trace(method, actor=actor, thread=thread, model=params["model"], window=params["config"].get("model_context_window"))
@@ -275,9 +280,10 @@ def native(root):
 
 
 def exercise(agent, driver, host, root, servers):
-    profile, project, plugins = root / "profile", root / "project", root / "plugins"
+    profile, project = root / "profile", root / "project"
     profile.mkdir()
     project.mkdir()
+    plugins = temporary_plugins(root)
     shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module", ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
     (plugins / "Logic/View").mkdir()
     shutil.copy2(driver, plugins / "Logic/View")

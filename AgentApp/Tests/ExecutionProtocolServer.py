@@ -34,8 +34,7 @@ elif scripted_turns:
     from CheckOutputLimitRecovery import exercise_turn
 
 root = Path(os.environ["AGENT_PROTOCOL_DIR"])
-from NativeQueueFixture import NativeQueue
-queue = NativeQueue(root)
+from NativeQueueFixture import NativeQueue, UnavailableQueue
 history = NativeHistory(root)
 sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
@@ -45,6 +44,7 @@ actors = {}
 cache = root / "native-functions.json"
 definitions = json.loads(cache.read_bytes()) if cache.exists() else {}
 dynamic = {}
+queue = NativeQueue(root, actors, dynamic)
 replies = {}
 turns = {}
 stop = {}
@@ -1159,7 +1159,11 @@ for line in sys.stdin:
     queued = method == "thread/queue/start"
     if method.startswith("thread/queue/"):
         actor = actors.get(p["threadId"])
-        result = queue.request(method,p,actor)
+        try:
+            result = queue.request(method,p,actor)
+        except UnavailableQueue as exc:
+            send({"id":req["id"],"error":exc.error})
+            continue
         if not queued:
             send({"id":req["id"],"result":result})
             continue

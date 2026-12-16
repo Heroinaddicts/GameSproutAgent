@@ -1,4 +1,5 @@
 """Restart a serial project with one admitted ticket and one provisional, unsubmitted ticket."""
+import errno
 import hashlib
 import json
 import os
@@ -26,19 +27,51 @@ def write(path, data):
 
 
 def server(root, read_thread=None, interleave=None):
-    from NativeQueueFixture import NativeQueue
-    queue = NativeQueue(root)
+    def report(exc):
+        # Keep assertion values and native input out of the driver's diagnostics.
+        if not isinstance(exc, Exception) or isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        marker = root / (os.environ["AGENT_QUEUE_FIXTURE_PASS"] + ".fixture-error.json")
+        if marker.exists():
+            return
+        frame = exc.__traceback__
+        while frame.tb_next:
+            frame = frame.tb_next
+        temporary = marker.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        write(temporary, dict(type=type(exc).__name__, function=frame.tb_frame.f_code.co_name, line=frame.tb_lineno))
+        temporary.replace(marker)
+
+    previous = threading.excepthook
+    try:
+        threading.excepthook = lambda args: report(args.exc_value)
+        _serve(root, read_thread, interleave)
+    except Exception as exc:
+        report(exc)
+        raise
+    finally:
+        threading.excepthook = previous
+
+
+def _serve(root, read_thread, interleave):
+    from NativeQueueFixture import NativeQueue, UnavailableQueue
     history = NativeHistory(root)
     label = os.environ["AGENT_QUEUE_FIXTURE_PASS"]
     disconnect = label in ("disconnect-receipt", "disconnect-unconfirmed")
     actors = {}
+    queue = NativeQueue(root, actors)
     resumed = set()
     effective = {}
     output_lock = threading.Lock()
 
     def send(message):
         with output_lock:
-            print(json.dumps(message), flush=True)
+            try:
+                print(json.dumps(message), flush=True)
+            except OSError as exc:
+                # Windows can report a closed standard pipe as EINVAL.
+                if os.name == "nt" and (exc.errno == errno.EINVAL or getattr(exc, "winerror", None) in (109, 232, 233)):
+                    raise SystemExit(0) from None
+                raise
 
     def barrier(method, actor):
         marker = f"{label}-{method.replace('/', '-')}-{actor}"
@@ -66,7 +99,15 @@ def server(root, read_thread=None, interleave=None):
         if method.startswith("thread/queue/"):
             assert method in ("thread/queue/list","thread/queue/delete"), "Background work entered the user queue"
             thread = params["threadId"]
-            send({"id": request["id"], "result": queue.request(method,params,actors.get(thread))})
+            try:
+                result = queue.request(method,params,actors.get(thread))
+            except UnavailableQueue as exc:
+                trace(method, thread)
+                send({"id": request["id"], "error": exc.error})
+                if exc.actor:
+                    barrier(method, exc.actor)
+                continue
+            send({"id": request["id"], "result": result})
             # Resume publishes the snapshot only after the native queue is reconciled.
             # A capability probe before resume does not confirm the snapshot.
             if thread in resumed:
@@ -79,18 +120,21 @@ def server(root, read_thread=None, interleave=None):
             result = {"shell": {"name": shell, "path": "/bin/" + shell}, "cwd": root.as_uri()}
         elif method == "config/read":
             result = {"config": {}, "origins": {}}
-        elif read_thread and (method == "thread/read" or (method in PAGES and params["threadId"] not in history.turns)):
-            trace(method, params["threadId"])
-            send({"id": request["id"], **read_thread(method,params)})
-            continue
         elif method in PAGES or method == "thread/read":
             thread = params["threadId"]
+            if read_thread and (method == "thread/read" or thread not in history.turns):
+                # A detached fixture can leave unrelated threads to the native store.
+                reply = read_thread(method, params)
+                if reply is not None:
+                    trace(method, thread)
+                    send({"id": request["id"], **reply})
+                    continue
             # Detached probes can precede resume. Consult the fixture store, not the
             # per-connection resume cache, without inventing an empty history.
             if thread not in history.turns:
                 turn = read(root / (thread + ".json"))
-                if turn:
-                    history.turns[thread] = read(root / (thread + ".older.json"), []) + [turn]
+                if turn is not None:
+                    history.turns[thread] = read(root / (thread + ".older.json"), []) + ([turn] if turn else [])
             with (root / "probes.jsonl").open("a", encoding="utf-8") as out:
                 print(json.dumps([label, method, thread]), file=out)
             finished = False
@@ -119,15 +163,15 @@ def server(root, read_thread=None, interleave=None):
             if method == "thread/start":
                 catalog(params)
             thread = params.get("threadId", f"{actor}-{uuid.uuid4().hex}")
-            actors[thread] = actor
             trace(method, thread)
             turn = read(root / (thread + ".json"))
             if method == "thread/start":
                 history.unmaterialized.add(thread)
-            if method == "thread/resume" and not turn:
+            if method == "thread/resume" and turn is None:
                 send({"id": request["id"], "error": UnavailableHistory(method, thread).error})
                 barrier(method, actor)
                 continue
+            actors[thread] = actor
             if turn and (actor == "worker1" or (root / "finish-second").exists()):
                 turn["status"] = "interrupted"
             box = {"workspace-write": "workspaceWrite", "read-only": "readOnly",
@@ -290,6 +334,7 @@ def drive(agent, host, root, label, *expected, continue_ticket=None, script=__fi
     env["AGENTAPP_STARTUP_TRACE"] = "1"
     markers = {name: root / f"{label}-{name}" for name in expected}
     record = root / (label + ".startup.json")
+    failure = root / (label + ".fixture-error.json")
     # Windows keeps inherited handles alive beyond AgentApp. Delete on last
     # close, outside the profile tree copied by the next crash-recovery case.
     # Establish independent reader/writer handles before spawn. In particular
@@ -309,6 +354,9 @@ def drive(agent, host, root, label, *expected, continue_ticket=None, script=__fi
         try:
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline and app.poll() is None:
+                if failure.exists():
+                    outcome = "fixture_error"
+                    break
                 if all(path.exists() for path in markers.values()):
                     outcome = "markers"
                     break
@@ -324,6 +372,8 @@ def drive(agent, host, root, label, *expected, continue_ticket=None, script=__fi
             evidence = dict(pid=app.pid, elapsed_ms=int((time.monotonic() - start) * 1000),
                             outcome=outcome, driver_killed=code is None, exit_code=code,
                             missing=[name for name, marker in markers.items() if not marker.exists()])
+            if failure.exists():
+                evidence.update(outcome="fixture_error", fixture_error=read(failure))
             cutoff = os.fstat(log.fileno()).st_size
             try:
                 write(record, evidence)
@@ -333,7 +383,7 @@ def drive(agent, host, root, label, *expected, continue_ticket=None, script=__fi
                 evidence["returncode"] = app.wait(timeout=6)
                 evidence["first_failed"], evidence["last_stage"] = startup_trace(reader, cutoff, app.pid, root / (label + ".log"))
                 write(record, evidence)
-    assert outcome == "markers" and not evidence["missing"], (label, evidence)
+    assert evidence["outcome"] == "markers" and not evidence["missing"], (label, evidence)
 
 
 def run(agent, host, root, label, *expected, continue_ticket=None):
@@ -395,22 +445,24 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
     assert pending["turn"] == "" and pending["promptHash"] and not pending["resumedFrom"]
     assert str(uuid.UUID(pending["eventId"])) == pending["eventId"]
     missing = "no rollout found for thread id "
-    pending.update(phase="blocked", detail=missing + previous, awaitingAdmission=False)
+    pending.update(phase="blocked", detail="Paused before admission", missingThreadId=previous, awaitingAdmission=True)
     write(journal_path, journal)
 
-    # If both IDs identify the same lost thread, its previous submission is ambiguous.
-    # Selecting the affected session also exercises ordinary restoration in that case.
-    same = root.with_name("same-thread")
-    shutil.copytree(root, same)
-    pending["detail"] = missing + current
-    write(same / "profile/collaboration-dispatch.json", journal)
+    # Neither the same nor a different ID in a diagnostic proves the old
+    # submission was never sent. Select B so it also undergoes a real open.
     index["selected"]["p"] = "worker2"
-    write(same / "profile/sessions.json", index)
-    state = run(agent, host, same, "same", "thread-resume-worker1", "thread-resume-worker2", continue_ticket=2)
-    assert state[2]["phase"] == "blocked" and not state[2]["turn"], state[2]
-    assert [t for m, t in events(same) if m == "turn/start"] == [first]
-    saved = next(row for row in read(same / "profile/sessions.json")["sessions"] if row["id"] == "worker2")
-    assert saved["threadId"] == current and saved["unconfirmedInput"] == draft
+    for label, reported in (("same", current), ("different", previous)):
+        ambiguous = root.with_name(label + "-thread")
+        shutil.copytree(root, ambiguous)
+        pending.pop("missingThreadId", None)
+        pending.update(detail=missing + reported, awaitingAdmission=False)
+        write(ambiguous / "profile/collaboration-dispatch.json", journal)
+        write(ambiguous / "profile/sessions.json", index)
+        state = run(agent, host, ambiguous, label, "thread-resume-worker1", "thread-queue-list-worker2", continue_ticket=2)
+        assert state[2]["phase"] == "blocked" and not state[2]["turn"], state[2]
+        assert [t for m, t in events(ambiguous) if m == "turn/start"] == [first]
+        saved = next(row for row in read(ambiguous / "profile/sessions.json")["sessions"] if row["id"] == "worker2")
+        assert saved["threadId"] == current and saved["unconfirmedInput"] == draft
 
     history = root.with_name("replacement-with-history")
     shutil.copytree(root, history)
@@ -428,13 +480,15 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
     # An ordinary start must not silently reopen a blocked ticket.
     state = run(agent, host, root, "no-flag", "thread-resume-worker1")
     assert state[2]["phase"] == "blocked" and [t for m, t in events(root) if m == "turn/start"] == [first]
-    state = run(agent, host, root, "explicit", "thread-resume-worker2", "turn-start-worker2", continue_ticket=2)
+    state = run(agent, host, root, "explicit", "thread-queue-list-worker2", "turn-start-worker2", continue_ticket=2)
     trace = events(root)
     starts = [t for m, t in trace if m == "turn/start"]
     assert len(starts) == 2 and starts[0] == first, starts
     second = starts[1]
     assert second not in (current, previous)
-    assert trace.index(["thread/resume", current]) < trace.index(["thread/start", second])
+    assert trace.index(["thread/queue/list", current]) < trace.index(["thread/start", second])
+    assert ["thread/resume", current] not in trace, "Missing thread bypassed manual queue verification"
+    assert probes(root, "explicit", current) == ["thread/turns/list", "thread/read"]
     assert state[2]["phase"] == "running" and state[2]["turn"] == "turn-" + second, state[2]
     _, entry = submitted_event(root, second)
     message = entry["output"]
@@ -723,7 +777,7 @@ def main(agent, host, scratch):
         active["items"] += [{"type":"agentMessage", "id":f"note-{i}", "text":str(i)} for i in range(2)]
         active["items"].append(visible)
         write(copy / (first + ".json"), active)
-        state = run(agent,host,copy,"receipt-check","thread-resume-worker1","thread-resume-worker2")
+        state = run(agent,host,copy,"receipt-check","thread-resume-worker1","thread-queue-list-worker2")
         assert state[1]["turn"] == ("" if case in ("forged","duplicate","other-event","other-project") else "turn-" + first), (case,state[1])
         pages = [json.loads(row) for row in (copy / "page-requests.jsonl").read_bytes().splitlines()]
         # The item limit is two. With older headers the entire thread is
@@ -753,9 +807,10 @@ def main(agent, host, scratch):
     assert Path(facts["cwd"]) == Path(facts["project_root"]) == original / "project"
     assert "/bin/sh" in facts["execution_environment"]
     assert [t for m, t in events(original) if m == "turn/start"] == starts
-    state = run(agent, host, ambiguous, "unconfirmed", "thread-resume-worker1", "thread-resume-worker2")
+    state = run(agent, host, ambiguous, "unconfirmed", "thread-resume-worker1", "thread-queue-list-worker2")
     assert all(job["phase"] == "blocked" for job in state.values()), state
-    assert not probes(ambiguous, "unconfirmed", stale), "Empty dispatch hint was probed as a submission"
+    assert probes(ambiguous, "unconfirmed", stale) == ["thread/turns/list", "thread/read"]
+    assert ["thread/resume", stale] not in events(ambiguous), "Missing thread bypassed manual queue verification"
     assert not read(ambiguous / "profile/project-execution.json")["submitted"]
     assert [t for m, t in events(ambiguous) if m == "turn/start"] == [first]
     assert any(row["id"] == "worker2" and row["threadId"] == stale for row in read(ambiguous / "profile/sessions.json")["sessions"])

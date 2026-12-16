@@ -28,7 +28,7 @@ class RecoveryFixtureTests(unittest.TestCase):
         stream.seek(0)
         output = io.StringIO()
         with patch("sys.stdin", buffer=stream), redirect_stdout(output), \
-                patch.dict(os.environ, AGENT_QUEUE_FIXTURE_PASS="fixture"):
+                patch.dict(os.environ, AGENT_QUEUE_FIXTURE_PASS="fixture", GAMESPROUT_CODEX_QUEUE_MODE="manual"):
             fixture.server(self.root)
         replies = [json.loads(row) for row in output.getvalue().splitlines()]
         return [next(r for r in replies if r.get("id") == i) for i in range(len(requests))]
@@ -57,6 +57,28 @@ class RecoveryFixtureTests(unittest.TestCase):
         self.assertEqual(result["data"], [])
         self.assertTrue(finished)
 
+    def test_queue_requires_a_live_or_persisted_thread_even_with_a_saved_entry(self):
+        key = "00000000-0000-4000-8000-000000000123"
+        path = self.root / "profile/sessions.json"
+        data = fixture.read(path)
+        next(s for s in data["sessions"] if s["id"] == "worker2").update(threadId=key, provisional=True)
+        fixture.write(path, data)
+        request = ("thread/queue/list", dict(threadId=key, limit=2))
+        missing = dict(code=-32603, message="failed to read thread: invalid thread-store request: "
+                       f"no rollout found for thread id {key}")
+        self.assertEqual(self.rpc(request), [dict(id=0, error=missing)])
+        queue = self.root / "peer-queue.json"
+        row = dict(id="queued", input=[dict(type="text", text="saved")])
+        fixture.write(queue, {key:row})
+        original = queue.read_bytes()
+        delete = ("thread/queue/delete", dict(threadId=key, queuedSubmissionId=row["id"]))
+        self.assertEqual(self.rpc(request, delete), [dict(id=i, error=missing) for i in range(2)])
+        self.assertEqual(queue.read_bytes(), original)
+        self.assertFalse((self.root / "peer-queue.jsonl").exists())
+        fixture.write(self.root / (key + ".json"), {})
+        self.assertEqual(self.rpc(request), [dict(id=0, result=dict(data=[row], nextCursor=None, manualStart=True))])
+        self.assertEqual(queue.read_bytes(), original)
+
     def test_start_materializes_the_thread_in_the_same_connection(self):
         project = self.root / "project"
         tools = ["read_file", "create_file", "ticket_build", "delegate_tasks", "collaboration_request"]
@@ -70,6 +92,7 @@ class RecoveryFixtureTests(unittest.TestCase):
             header = ("thread/turns/list", dict(threadId=thread, limit=50, sortDirection="desc", itemsView="notLoaded"))
             metadata = ("thread/read", dict(threadId=thread, includeTurns=False))
             replies = self.rpc(("thread/start", params), header, metadata,
+                               ("thread/queue/list", dict(threadId=thread, limit=2)),
                                ("turn/start", dict(threadId=thread, input=[], turnTrigger=name,
                                                    toolOutput=dict(name=name, output="{}"))),
                                header, metadata,
@@ -77,10 +100,11 @@ class RecoveryFixtureTests(unittest.TestCase):
         self.assertEqual(replies[1]["error"], dict(code=-32600, message=(
             f"thread {thread} is not materialized yet; thread/turns/list is unavailable before first user message")))
         self.assertEqual(replies[2]["result"]["thread"]["status"]["type"], "idle")
-        turn, = replies[4]["result"]["data"]
+        self.assertEqual(replies[3]["result"], dict(data=[], nextCursor=None, manualStart=True))
+        turn, = replies[5]["result"]["data"]
         self.assertEqual((turn["id"], turn["status"]), ("turn-" + thread, "inProgress"))
-        self.assertEqual(replies[5]["result"]["thread"]["status"]["type"], "active")
-        item, = replies[6]["result"]["data"]
+        self.assertEqual(replies[6]["result"]["thread"]["status"]["type"], "active")
+        item, = replies[7]["result"]["data"]
         self.assertEqual((item["turnId"], item["item"]["name"]), (turn["id"], name))
 
     def test_real_process_markers_and_early_exit(self):

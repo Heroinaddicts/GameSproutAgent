@@ -8,7 +8,7 @@ import tempfile
 import time
 import traceback
 
-from CheckQueuedDispatchRecovery import drive, events, jobs, read, seed, server, write
+from CheckQueuedDispatchRecovery import drive, events, jobs, probes, read, seed, server, write
 
 
 def exercise_turn(root, thread, params, send, tool_result, wait):
@@ -121,9 +121,13 @@ def check_graph(agent, host, root):
 def detached_server(root):
     # A damaged ticket is not evidence that its native execution stopped.
     # The serial slot can only be released by reading the exact terminal turn.
+    detached, = [t for m, t in events(root) if m == "turn/start"]
+    assert detached.startswith("worker1-"), detached
+
     def read_thread(method, params):
         thread = params["threadId"]
-        assert thread.startswith("worker1-"), params
+        if thread != detached:
+            return None
         if method == "thread/turns/list":
             assert params["itemsView"] == "notLoaded" and params["sortDirection"] == "desc"
             terminal = dict(read(root / (thread + ".json")), status="interrupted", items=[], itemsView="notLoaded")
@@ -160,6 +164,7 @@ def check_restart(agent, host, root):
     journal = profile / "collaboration-dispatch.json"
     first = profile / "collaborations/1.json"
     drive(agent, host, root, "before", "turn-start-worker1", "thread-start-worker2")
+    provisional, = [t for m, t in events(root) if m == "thread/start" and t.startswith("worker2-")]
     running = jobs(root)[1]
     tail, = [row for row in read(journal)["turns"] if row["number"] == 1]
     assert running["phase"] == "running" and tail["unfinished"], (running, tail)
@@ -169,6 +174,11 @@ def check_restart(agent, host, root):
     assert first.read_bytes() == b"{" and read(profile / "collaboration-quarantine.json")["numbers"] == [1]
     assert jobs(root)[1] == running and tail in read(journal)["turns"]
     assert jobs(root)[2]["phase"] == "running"
+    assert probes(root, "damaged", provisional) == ["thread/turns/list", "thread/read"]
+    trace = events(root)
+    assert trace.count(["thread/queue/list", provisional]) == 1 and ["thread/resume", provisional] not in trace, trace
+    replacement, = [t for m, t in trace if m == "turn/start" and t.startswith("worker2-")]
+    assert replacement != provisional and jobs(root)[2]["turn"] == "turn-" + replacement, trace
     calls = [(method, thread.split("-")[0]) for method, thread in events(root)
              if method in ("turn/start", "thread/turns/list", "thread/read", "thread/resume") and thread.split("-")[0] == "worker1"]
     assert calls == [("turn/start", "worker1"), ("thread/turns/list","worker1"), ("thread/read", "worker1")], events(root)

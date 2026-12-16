@@ -1,15 +1,17 @@
 """Measure real file reads and enumerations through the relay's public projections."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from time import perf_counter
 import unittest
 from unittest.mock import patch
 
 from RecoveredReadTests import RecoveredReadFixture, digest
-from TicketWorkStateTests import publish_origin, save
+from TicketWorkStateTests import ReceiptManifest, fixture_path, publish_origin, save
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Modules" / "ContextBudgetModule"))
 import ticket_context
@@ -41,20 +43,40 @@ def progress(f):
 
 
 def build(f, index):
-    f.record(str(index), "morning", "ticket_build", {"system": "go", "cwd": "."},
-             {"kind": "build", "ok": True, "candidate_version": digest(str(index).encode()),
-              "exit_code": 0, "mode": "default"}, publish=False)
+    return f.receipt(str(index), "morning", "ticket_build", {"system": "go", "cwd": "."},
+                     {"kind": "build", "ok": True, "candidate_version": digest(str(index).encode()),
+                      "exit_code": 0, "mode": "default"})
+
+
+def store_build(receipt):
+    path, row = receipt
+    save(path, row, create_parent=False)
+    return ReceiptManifest.entry(path)
+
+
+def seed_builds(f, count):
+    start = perf_counter()
+    # Keep the fixture clock and manifest on this thread. Only independent
+    # file writes and read-backs overlap. map yields in original call order.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for first in range(f.clock, count, 128):
+            batch = [build(f, i) for i in range(first, min(first + 128, count))]
+            if first == 0:
+                path, _ = batch[0]
+                fixture_path(path).parent.mkdir(parents=True, exist_ok=True)
+            f.manifest.entries.update(pool.map(store_build, batch))
+    print(f"history={count} seed_batch_s={perf_counter()-start:.3f}", flush=True)
 
 
 class ReceiptHistory(unittest.TestCase):
     def test_history_size_and_one_long_revision(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="receipt-history-") as directory:
             f = RecoveredReadFixture(Path(directory), None)
             manifest = f.manifest
-            for index in range(20000):
-                build(f,index)
-                if index+1 not in (1000,16384,20000):
-                    continue
+            for size in (1000,16384,20000):
+                seed_builds(f, size)
+                self.assertEqual(len(manifest.entries), size)
+                index = size - 1
                 all_refs = manifest.entries
                 latest = next(reversed(all_refs))
                 manifest.entries = {latest:all_refs[latest]}
@@ -66,16 +88,22 @@ class ReceiptHistory(unittest.TestCase):
                 self.assertEqual(scans, [])
                 self.assertEqual([p.stem for p in files], [latest])
                 self.assertEqual(state["last_build"]["call_id"],str(index))
-                print(f"history={index+1} active=1 reads={len(reads)} receipts={len(files)} scans={len(scans)}")
+                print(f"history={index+1} active=1 reads={len(reads)} receipts={len(files)} scans={len(scans)}", flush=True)
+            start = perf_counter()
             manifest.publish()
+            print(f"history=20000 publish_s={perf_counter()-start:.3f}", flush=True)
             for expected in (19997,0):  # three headers are already warm
+                start = perf_counter()
                 with measured() as (reads, scans):
                     state = progress(f)
                 count = sum("project-tool-runs" in p.parts for p in reads)
                 self.assertEqual(scans, [])
                 self.assertEqual(count,expected)
                 self.assertEqual(state["last_build"]["call_id"],"19999")
-                print(f"history=20000 active=20000 reads={len(reads)} receipts={count} scans={len(scans)}")
+                print(f"history=20000 active=20000 reads={len(reads)} receipts={count} scans={len(scans)} "
+                      f"projection_s={perf_counter()-start:.3f}", flush=True)
+            start = perf_counter()
+        print(f"history=20000 cleanup_s={perf_counter()-start:.3f}", flush=True)
 
     def test_signed_origin_without_enumeration(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -108,13 +136,13 @@ class ReceiptHistory(unittest.TestCase):
             siblings([])
 
     def test_warm_scan_atomic_replacement_and_deletion(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="receipt-replacement-") as directory:
             f = RecoveredReadFixture(Path(directory), None)
             profile = ticket_context.io_path(f.root)
             receipts = profile / "project-tool-runs" / digest(f.actor.encode())
             count = 1100
-            for index in range(count):
-                build(f,index)
+            seed_builds(f, count)
+            self.assertEqual(len(f.manifest.entries), count)
             f.manifest.publish()
             reads = []
             original = Path.read_bytes

@@ -102,7 +102,7 @@ class RecoveredReadFixture:
                 tool_call("inbox-" + turn, "collaboration_inbox", {"number": 1}),
                 {"type": "function_call_output", "call_id": "inbox-" + turn, "output": "Received ticket 1."}]
 
-    def record(self, key, turn, name, args, result, *, publish=True, **overrides):
+    def receipt(self, key, turn, name, args, result, **overrides):
         self.clock += 1
         row = {"session": self.actor, "thread": self.thread, "turn": turn, "id": key, "name": name, "args": args,
                "ticketNumber": 1, "ticketRevision": self.revision, "workspaceId": "inventory-workspace",
@@ -110,6 +110,10 @@ class RecoveredReadFixture:
                "status": "completed", "output": json.dumps(result), **overrides}
         filename = digest("\0".join(row[k] for k in ("thread", "turn", "id")).encode()) + ".json"
         path = self.root / "project-tool-runs" / digest(row["session"].encode()) / filename
+        return path, row
+
+    def record(self, key, turn, name, args, result, *, publish=True, **overrides):
+        path, row = self.receipt(key, turn, name, args, result, **overrides)
         save(path, row)
         self.manifest.add(path, publish)
         return [tool_call(key, name, args), {"type": "function_call_output", "call_id": key, "output": [

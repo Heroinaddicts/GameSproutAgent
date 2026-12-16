@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from TestPluginFixture import temporary_plugins
 
 parser = argparse.ArgumentParser()
 for arg in ("agent", "driver", "adapter", "scratch"):
@@ -113,7 +114,7 @@ write(profile/"sessions.json", dict(version=1,selected={},sessions=[dict(id=sid,
       parentSessionId=order["requester"],responsibility="开发 GFoundation",relativeDirectory=".",relativeDirectories=["."])]))
 write(profile/"collaborations"/f"{args.ticket}.json",order)
 write(run/"trace-input.json", dict(old, source="offline"))
-plugins=run/"plugins"/"Logic"
+plugins = (run / "plugins" if args.rea_preview else temporary_plugins(run)) / "Logic"
 shutil.copytree(args.agent.parent/"Logic",plugins,ignore=shutil.ignore_patterns("*.pdb","CodexAdapterModule.*"))
 shutil.copy2(args.adapter,plugins/"Module")
 shutil.copy2(args.driver,plugins/"View")
@@ -128,6 +129,7 @@ if args.rea_preview:
     if args.rea_preview == "Runtime" and os.name == "nt" and not env.get("QT_QPA_FONTDIR") and env.get("SYSTEMROOT"):
         env["QT_QPA_FONTDIR"] = str(Path(env["SYSTEMROOT"]) / "Fonts")
     env["AGENT_REA_PREVIEW"] = args.rea_preview
+    env["AGENTAPP_TOOL_TRACE"] = "1"
     (workspace / "sample data.bin").write_bytes(sample())
     if args.rea_preview == "Runtime":
         from ReaInspection import managed_sample
@@ -139,8 +141,10 @@ if args.rea_preview:
         (workspace / "CalculatorV2.dll").write_bytes(managed_sample().replace(b"LongAnswer", b"NextAnswer"))
     (run / "outside.bin").write_bytes(b"outside the fixture project")
 for attempt in range(1 if args.rea_preview else 2):
-    result=subprocess.run([str(args.agent),"--plugin-dir="+str(plugins.parent)],env=env,capture_output=True,timeout=65)
-    print((result.stdout+result.stderr).decode("utf-8",errors="replace"),flush=True)
+    # Stream the preview and worker stages to CTest even if the host times out.
+    result=subprocess.run([str(args.agent),"--plugin-dir="+str(plugins.parent)],env=env,stdout=subprocess.PIPE,
+                          stderr=None if args.rea_preview else subprocess.PIPE,timeout=65)
+    print((result.stdout+(result.stderr or b"")).decode("utf-8",errors="replace"),flush=True)
     marker = b"Verified local REA preview" if args.rea_preview else b"Verified native replay"
     if result.returncode or marker not in result.stdout:
         raise SystemExit(1)

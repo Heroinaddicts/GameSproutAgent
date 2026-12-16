@@ -283,6 +283,11 @@ if(relay_test_python)
         "${CMAKE_COMMAND}")
     set_tests_properties(Agent.Desktop.ModelSettingsConnection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
     add_executable(AgentExecutionProtocolHost ExecutionProtocolHost.cpp)
+    add_test(NAME Agent.Execution.NativeHistoryContract COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeHistoryContract.py" --exe
+        "$<TARGET_FILE_DIR:AgentApp>/codex-runtime/codex${CMAKE_EXECUTABLE_SUFFIX}"
+        --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-history-contract/$<CONFIG>")
+    set_tests_properties(Agent.Execution.NativeHistoryContract PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Collaboration.CorruptRecovery COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckCorruptCollaboration.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
@@ -418,6 +423,11 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/queued-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.QueuedDispatchRecovery PROPERTIES TIMEOUT 90)
+    add_test(NAME Agent.Execution.ProvisionalRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckProvisionalRecovery.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/provisional-recovery/$<CONFIG>")
+    set_tests_properties(Agent.Execution.ProvisionalRecovery PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.AdmissionCrash COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --admission-crash
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
@@ -765,3 +775,11 @@ if(AGENTAPP_TEST_LIVE_QWEN)
         endif()
     endif()
 endif()
+
+if(relay_test_python)
+    add_test(NAME Agent.Tests.ResourcePolicy COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckTestResources.py"
+        --ctest "${CMAKE_CTEST_COMMAND}" --config=$<CONFIG>
+        --registration "${CMAKE_CURRENT_BINARY_DIR}/CTestTestfile.cmake")
+endif()
+include(TestResources.cmake)
