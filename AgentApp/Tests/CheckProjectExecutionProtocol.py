@@ -10,6 +10,7 @@ import sys
 import tempfile
 import uuid
 from TestPluginFixture import temporary_plugins
+from TestModelFixture import write_model
 from TicketSandboxFixture import filesystem_path, native_path
 
 agent, driver, mock, scratch = (Path(value).resolve() for value in sys.argv[1:5])
@@ -18,14 +19,14 @@ basalt_model = "qwen3.8-flash-next-basalt"
 strata_model = "qwen3.8-flash-next"
 stored_model = "fixture-stored-remote-model"
 stored_window = 98304
-# Leave the default environment empty. The remote case uses a known local alias to catch catalog leaks.
-upstream, override, expected_model, expected_window = {
-    "default": (None, None, basalt_model, None),
-    "strata": ("http://127.0.0.1:8081/v1", None, strata_model, None),
-    "remote": ("https://models.example.invalid:8082/v1", basalt_model, basalt_model, 131072),
-    "override": ("http://127.0.0.1:8082/v1", "fixture-custom-model", "fixture-custom-model", None),
-    "stored-remote": (None, None, stored_model, stored_window),
-    "stored-legacy-override": ("http://127.0.0.1:8081/v1", strata_model, strata_model, None),
+# The remote case deliberately uses a known local alias to catch catalog leaks.
+upstream, expected_model, expected_window = {
+    "default": (None, basalt_model, None),
+    "strata": ("http://127.0.0.1:8081/v1", strata_model, None),
+    "remote": ("https://models.example.invalid:8082/v1", basalt_model, 131072),
+    "override": ("http://127.0.0.1:8082/v1", "fixture-custom-model", None),
+    "stored-remote": ("https://models.example.invalid/v1", stored_model, stored_window),
+    "stored-env-interference": ("https://models.example.invalid/v1", stored_model, stored_window),
 }[model_case]
 managed_command = os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command"
 verification_direct = os.getenv("AGENT_DIRECT_WORKFLOW") == "verify"
@@ -65,17 +66,10 @@ if mapped_parent:
     outputs["q"] = Path(mapped_fixture.name) / "交付 文件" / "报告"
 profile.mkdir(parents=True)
 service_file = profile / "model-services.json"
-use_stored_service = model_case in ("stored-remote", "stored-legacy-override")
-if use_stored_service:
-    services = {"version":1, "defaultId":"fixture-remote", "profiles":[
-        {"id":"basalt", "name":"Basalt", "baseUrl":"http://127.0.0.1:8082/v1", "model":basalt_model,
-         "apiKeyEnv":"", "contextWindow":0},
-        {"id":"strata", "name":"Strata", "baseUrl":"http://127.0.0.1:8081/v1", "model":strata_model,
-         "apiKeyEnv":"", "contextWindow":0},
-        {"id":"fixture-remote", "name":"Fixture Remote", "baseUrl":"https://models.example.invalid/v1",
-         "model":stored_model, "apiKeyEnv":"", "contextWindow":stored_window},
-    ]}
-    service_file.write_text(json.dumps(services), encoding="utf-8")
+use_stored_service = model_case.startswith("stored-")
+if upstream:
+    write_model(profile, upstream, expected_model, context_window=expected_window or 0,
+                profile_id="fixture-remote" if use_stored_service else model_case)
 shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module", ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
 if history_pages or native_skills:
     shutil.copytree(agent.parent / "Logic/View", plugins / "Logic/View", ignore=shutil.ignore_patterns("*.pdb","*.lib"))
@@ -163,10 +157,13 @@ if rea_case or rea_dispatch:
 network_fixture = root / "offline-network"
 network_fixture.mkdir()
 (network_fixture / "sitecustomize.py").write_text('''import json
+import os
 from pathlib import Path
 import sys
 
 if Path(sys.argv[0]).name == "budget_guard.py":
+    assert sys.flags.isolated and sys.flags.no_site
+    assert not any(k.startswith("AGENTAPP_") or k == "PYTHONPATH" for k in os.environ)
     log = Path(__file__).resolve().parent / "relay-sockets.jsonl"
     log.touch()
     def offline(event, args):
@@ -182,22 +179,17 @@ if Path(sys.argv[0]).name == "budget_guard.py":
             raise ConnectionRefusedError("Offline native protocol fixture")
     sys.addaudithook(offline)
 ''', encoding="utf-8")
-env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(network_fixture), env.get("PYTHONPATH"))))
-for key, value in (("AGENTAPP_QWEN_BASE_URL", upstream), ("AGENTAPP_QWEN_MODEL", override)):
-    if value is None:
-        env.pop(key, None)
-    else:
-        env[key] = value
-if (not rea_case and (sys.platform == "darwin" or sys.platform.startswith("linux"))
-        and env.get("AGENT_PROTOCOL_CASE") != "native-review" and not os.path.lexists(agent.parent / "codex-runtime")):
-    # Launch as a desktop client with the CLI installed by Codex's Unix installer, outside PATH.
-    # A packaged app must keep the explicit mock above so the offline test never starts its real CLI.
-    home = root / "home"
-    user_bin = home / ".local/bin"
-    user_bin.mkdir(parents=True)
-    (user_bin / "codex").symlink_to(mock)
-    env.pop("AGENTAPP_CODEX_EXE")
-    env.update(HOME=str(home), PATH=str(root / "empty-path"), AGENTAPP_PYTHON=sys.executable)
+env.pop("PYTHONPATH", None)
+env.pop("AGENT_PROTOCOL_PROFILE", None)
+env["AGENT_TEST_RELAY_HOOK"] = str(network_fixture / "sitecustomize.py")
+if model_case == "stored-env-interference":
+    env.update(AGENTAPP_QWEN_BASE_URL="http://127.0.0.1:8081/v1", AGENTAPP_QWEN_MODEL=strata_model,
+               CODEX_HOME=str(root / "untrusted-codex"), CODEX_SQLITE_HOME=str(root / "untrusted-db"),
+               CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID="invalid", GAMESPROUT_CODEX_QUEUE_MODE="auto")
+else:
+    env.pop("AGENTAPP_QWEN_BASE_URL", None)
+    env.pop("AGENTAPP_QWEN_MODEL", None)
+assert mock.is_file() and mock.stem == "AgentExecutionProtocolHost", mock
 print("Execution protocol fixture:", root, flush=True)
 if history_pages:
     report = root / "p/early-report.md"
@@ -253,7 +245,7 @@ if requirement_recovery:
             assert len(native) == 1 and native[0]["status"] == "inProgress"
             proof.unlink()
         result = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, capture_output=True,
-                                env=dict(env, AGENTAPP_DATA_DIR=str(data), AGENT_SPEC_PHASE=phase), timeout=50)
+                                env=dict(env, AGENTAPP_DATA_DIR=str(data), AGENT_PROTOCOL_PROFILE=str(data), AGENT_SPEC_PHASE=phase), timeout=50)
         text = (result.stdout + result.stderr).decode("utf-8", "replace")
         if result.returncode or "Verified project execution protocol" not in text:
             raise SystemExit(f"{phase}: host exit {result.returncode:#x}\n{text[-3200:]}")
@@ -365,7 +357,8 @@ if trace_tools:
     ExecutionStages.verify(stages, operation)
 attempts = [json.loads(line) for line in (network_fixture / "relay-sockets.jsonl").read_text().splitlines()]
 if use_stored_service:
-    # A one-launch environment override must preserve the user's selection for the next process.
+    # A conflicting process environment must affect neither this run nor the saved selection.
+    assert not any(a["port"] in (8081, 8082) for a in attempts), attempts
     saved = json.loads(service_file.read_bytes())
     assert saved["defaultId"] == "fixture-remote", saved["defaultId"]
     selected, = [row for row in saved["profiles"] if row["id"] == saved["defaultId"]]
@@ -845,7 +838,8 @@ if output_routing:
         replay_log = root / (name + "-host.log")
         with replay_log.open("wb") as output:
             replay = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
-                                    env={**env, **flags, "AGENTAPP_DATA_DIR":str(replay_profile)},
+                                    env={**env, **flags, "AGENTAPP_DATA_DIR":str(replay_profile),
+                                         "AGENT_PROTOCOL_PROFILE":str(replay_profile)},
                                     stdout=output, stderr=subprocess.STDOUT, timeout=30)
         report = replay_log.read_text(encoding="utf-8",errors="replace")
         assert not replay.returncode and marker in report, report[-4000:]

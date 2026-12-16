@@ -2,6 +2,7 @@
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
 
+#include <QVariant>
 #include <QApplication>
 #include <QDesktopServices>
 #include <QDialog>
@@ -76,7 +77,7 @@ class ReplyDocumentsView final : public AgentApp::IAgentView {
         chat_ = window_->findChild<QTextBrowser*>("messageHistory");
         check(chat_ && !chat_->openExternalLinks() && !chat_->openLinks(), "Unsafe or missing transcript");
         QDesktopServices::setUrlHandler("file", &urls_, "capture");
-        const auto profile = qEnvironmentVariable("AGENTAPP_DATA_DIR");
+        const auto profile = QCoreApplication::instance()->property("agentapp.dataDirectory").toString();
         check(QDir::isAbsolutePath(profile) && sessions_->Sessions("p").size() == 1, "Expected isolated main session");
         main_ = sessions_->Sessions("p").first().id;
         directory_ = QDir::cleanPath(profile + "/../report files");

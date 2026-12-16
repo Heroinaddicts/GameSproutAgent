@@ -14,8 +14,6 @@ file(WRITE "${run}/profile/model-services.json" [=[
   {"id":"long","name":"Long fixture","baseUrl":"http://127.0.0.1:1","model":"long","contextWindow":1048576}
 ]}
 ]=])
-unset(ENV{AGENTAPP_QWEN_BASE_URL})
-unset(ENV{AGENTAPP_QWEN_MODEL})
 set(ENV{AGENTAPP_CODEX_EXE} "${run}/unused-codex")
 set(ENV{AGENTAPP_PYTHON} "${run}/unused-python")
 foreach(pass IN ITEMS create restore reset)

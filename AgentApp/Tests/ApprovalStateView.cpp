@@ -1,6 +1,7 @@
 #include "IApprovalModule.h"
 #include "CodexApprovalPolicy.h"
 #include "NativeApproval.h"
+#include <QVariant>
 #include <QCoreApplication>
 #include <QDir>
 #include <algorithm>
@@ -27,7 +28,7 @@ class ApprovalStateView final : public IAgentView {
         throw std::runtime_error("Missing native item");
     }
     void permissionDecisions(bool restore) {
-        const QDir fixture(qEnvironmentVariable("AGENTAPP_DATA_DIR"));
+        const QDir fixture(QCoreApplication::instance()->property("agentapp.dataDirectory").toString());
         const QStringList roots{fixture.absoluteFilePath("Impl"), fixture.absoluteFilePath("Api"), fixture.absoluteFilePath("Tests")};
         for (const auto& root : roots) verify(fixture.mkpath(root), "Cannot create approval fixture directory");
         const auto policy = CodexApprovalPolicy::For(AgentApprovalMode::Ask, true);
@@ -189,7 +190,7 @@ class ApprovalStateView final : public IAgentView {
     }
     void lifecycle(bool restore) {
         const auto command = [](const QString& id) {
-            return NativeCommandItem{"s","thread","turn",id,"cmake --version",qEnvironmentVariable("AGENTAPP_DATA_DIR")};
+            return NativeCommandItem{"s","thread","turn",id,"cmake --version",QCoreApplication::instance()->property("agentapp.dataDirectory").toString()};
         };
         const auto once=command("once"), deny=command("deny"), waiting=command("waiting"), orphan=command("orphan");
         QString error;

@@ -2,6 +2,7 @@
 #include "ICollaborationModule.h"
 #include "ISessionModule.h"
 
+#include <QVariant>
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QFile>
@@ -93,7 +94,7 @@ class GuardianDispatchView final : public AgentApp::IAgentView {
         window_->close();
     }
     QJsonObject storedGrant() const {
-        QFile file(qEnvironmentVariable("AGENTAPP_DATA_DIR") + "/sessions.json");
+        QFile file(QCoreApplication::instance()->property("agentapp.dataDirectory").toString() + "/sessions.json");
         check(file.open(QIODevice::ReadOnly), "Cannot read fixture session index");
         return QJsonDocument::fromJson(file.readAll()).object()["guardianGrant"].toObject();
     }

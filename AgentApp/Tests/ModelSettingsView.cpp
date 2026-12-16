@@ -38,8 +38,14 @@ template<class T> T* control(QWidget* host, const char* name) {
     return found;
 }
 
+QDir profileDirectory() {
+    const auto path = qApp->property("agentapp.dataDirectory").toString();
+    require(QDir::isAbsolutePath(path), "Missing isolated model fixture directory");
+    return QDir(path);
+}
+
 QByteArray savedFile() {
-    QFile file(QDir(qEnvironmentVariable("AGENTAPP_DATA_DIR")).filePath("model-services.json"));
+    QFile file(profileDirectory().filePath("model-services.json"));
     require(file.open(QIODevice::ReadOnly), "Missing model-services.json");
     return file.readAll();
 }
@@ -56,7 +62,7 @@ const QString fixtureKey = QStringLiteral("fixture-pasted-key-for-model-settings
 void verifyProtectedKey(const QJsonObject& settings, const QString& profileId) {
     const auto name = settings.value("credentialFile").toString();
     require(!name.isEmpty() && QFileInfo(name).fileName() == name, "Expected a credential file in the fixture profile");
-    QFile file(QDir(qEnvironmentVariable("AGENTAPP_DATA_DIR")).filePath(name));
+    QFile file(profileDirectory().filePath(name));
     require(file.open(QIODevice::ReadOnly), "Cannot open the saved credential file");
     auto ciphertext = file.readAll();
     require(!ciphertext.isEmpty() && !ciphertext.contains(fixtureKey.toUtf8()), "Credential file empty or plaintext");
@@ -198,7 +204,8 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         const auto json = QJsonDocument::fromJson(bytes).object();
         require(json.value("version").toInt() == 2 && json.value("defaultId").toString() == saved.defaultId &&
                 json.value("profiles").toArray().size() == saved.profiles.size() &&
-                !bytes.contains(fixtureKey.toUtf8()), "Unexpected stored settings or plaintext credential");
+                !bytes.contains("apiKey") && !bytes.contains("legacyKey") && !bytes.contains(fixtureKey.toUtf8()),
+                "Unexpected stored settings or plaintext credential");
 #ifdef Q_OS_WIN
         verifyProtectedKey(json, saved.defaultId);
 #endif
@@ -259,72 +266,37 @@ class ModelSettingsView final : public AgentApp::IAgentView {
 
     void verify(QMainWindow* window, const QString& pass) {
         const auto active = models_->ActiveModel();
+        QString error;
+        AgentModelProfile resolved;
         if (pass == "damaged" || pass.startsWith("invalid_")) {
-            require(!models_->ModelSettingsLoadError().isEmpty() && active.baseUrl.isEmpty() && active.model.isEmpty(),
-                    "Damaged settings silently selected a service");
+            require(!models_->ModelSettingsLoadError().isEmpty() && active == AgentModelProfile{} &&
+                    !models_->ResolveModelProfile({}, resolved, error) && !error.isEmpty() &&
+                    !models_->ResolveModelProfile("basalt", resolved, error) && !error.isEmpty(),
+                    "Invalid model settings silently selected a service");
             const auto before = savedFile();
             auto* dialog = openSettings(window);
-            require(control<QLabel>(dialog, "modelSettingsNotice")->text().contains(models_->ModelSettingsLoadError()),
-                    "Settings did not show the load error");
+            const auto notice = control<QLabel>(dialog, "modelSettingsNotice")->text();
+            require(notice.contains(models_->ModelSettingsLoadError()) && !notice.contains("fixture-environment-key") &&
+                    !notice.contains("AGENT_MODEL_FIXTURE_KEY") && !notice.contains(fixtureKey),
+                    "Settings did not show a safe load error");
             control<QPushButton>(dialog, "modelCancel")->click();
             require(savedFile() == before, "Opening damaged settings rewrote the original");
             return;
         }
         const auto settings = models_->ModelSettings();
         require(models_->ModelSettingsLoadError().isEmpty(), "Valid model profiles did not load");
-        if (pass == "legacy" || pass == "migrated" || pass == "clear_migrated" || pass == "cleared_migrated") {
-            const QString oldKey = QStringLiteral("fixture-legacy-env-value");
-            const auto expectedKey = pass == "cleared_migrated" ? QString{} : (pass == "legacy" ? oldKey : fixtureKey);
-            auto expected = fixtureProfile("legacy", expectedKey);
-            expected.maxOutputTokens = 0;
-            expected.outputBudgetTokens = 0;
-            expected.apiKeyEnv = QStringLiteral("AGENT_MODEL_FIXTURE_KEY");
-            require(settings.defaultId == "legacy" && active == expected,
-                    "Legacy migration selected the wrong model or credential");
-            auto* dialog = openSettings(window);
-            auto* field = passwordField(dialog);
-            require(field->text() == expectedKey && (expectedKey.isEmpty() || field->displayText() != expectedKey),
-                    "The migrated key was lost or displayed in clear");
-            if (pass == "legacy") {
-                pasteKey(field, fixtureKey);
-                control<QPushButton>(dialog, "modelSave")->click();
-                expected.apiKey = fixtureKey;
-                require(!dialog->isVisible() && byId(models_->ModelSettings(), "legacy") == expected,
-                        "Replacing a legacy key did not save the new credential");
-                const auto bytes = savedFile();
-                require(QJsonDocument::fromJson(bytes).object().value("version").toInt() == 2 &&
-                        !bytes.contains(fixtureKey.toUtf8()) && !bytes.contains(oldKey.toUtf8()),
-                        "Migration saved a wrong version or plaintext credential");
-            } else if (pass == "clear_migrated") {
-                field->clear();
-                control<QPushButton>(dialog, "modelSave")->click();
-                expected.apiKey.clear();
-                require(!dialog->isVisible() && byId(models_->ModelSettings(), "legacy") == expected,
-                        "Clearing a migrated credential kept the old environment binding active");
-            } else {
-                control<QPushButton>(dialog, "modelCancel")->click();
-            }
-            return;
-        }
         const auto basalt = byId(settings, "basalt");
         const auto strata = byId(settings, "strata");
         require(basalt.baseUrl == "http://127.0.0.1:8082/v1" && basalt.model == "qwen3.8-flash-next-basalt" &&
                 strata.baseUrl == "http://127.0.0.1:8081/v1" && strata.model == "qwen3.8-flash-next",
                 "Local provider presets lost their endpoint or model");
-        const bool urlOverride = pass == "url_only" || pass == "override";
-        const bool modelOverride = pass == "model_only" || pass == "override";
-        require(models_->ModelEnvironmentOverride() == (urlOverride || modelOverride), "Incorrect environment precedence status");
-        if (pass == "restart" || pass == "url_only") {
-            QString error;
-            AgentModelProfile resolved;
-            require(models_->ResolveModelProfile({}, resolved, error) && resolved == active,
-                    "An unassigned session did not resolve to the startup default");
-            const auto chosen = urlOverride ? byId(settings, settings.defaultId) : strata;
+        require(models_->ResolveModelProfile({}, resolved, error) && resolved == active,
+                "An unassigned session did not resolve to the startup default");
+        for (const auto& chosen : settings.profiles)
             require(models_->ResolveModelProfile(chosen.id, resolved, error) && resolved == chosen,
                     "An explicit session model did not resolve to the named profile");
-            require(!models_->ResolveModelProfile("unknown-fixture-model", resolved, error) && !error.isEmpty(),
-                    "Resolving a missing session model silently accepted another service");
-        }
+        require(!models_->ResolveModelProfile("unknown-fixture-model", resolved, error) && !error.isEmpty(),
+                "Resolving a missing session model silently accepted another service");
         if (pass == "save") {
             saveFromMenu(window);
         } else {
@@ -334,33 +306,32 @@ class ModelSettingsView final : public AgentApp::IAgentView {
                     "Restart lost per-task spending, daily spending or retry limits");
             const auto expected = fixtureProfile(settings.defaultId, pass == "cleared" ? QString{} : fixtureKey);
             require(byId(settings, settings.defaultId) == expected, "Restart lost stored profile fields");
-            if (urlOverride || modelOverride) {
-                const auto slug = modelOverride ? QStringLiteral("fixture-environment-model") : strata.model;
-                require(active.baseUrl == (urlOverride ? strata.baseUrl : expected.baseUrl) && active.model == slug &&
-                        active.apiKey == (urlOverride ? QString{} : expected.apiKey) && active.contextWindow == 0 &&
-                        active.maxOutputTokens == 0 && active.outputBudgetTokens == (urlOverride ? 0 : expected.outputBudgetTokens),
-                        "Environment overrides selected the wrong endpoint, model, key reference or token limits");
+            require(active == expected, "Startup ignored the saved profile or credential");
+            auto* dialog = openSettings(window);
+            const auto notice = control<QLabel>(dialog, "modelSettingsNotice")->text();
+            require(notice.contains(active.model) && notice.contains(QStringLiteral("重启")) &&
+                    !notice.contains(QStringLiteral("环境变量")) && !notice.contains(fixtureKey),
+                    "Incorrect startup model or restart notice");
+            auto* field = passwordField(dialog);
+            require(field->text() == expected.apiKey && (expected.apiKey.isEmpty() || field->displayText() != expected.apiKey),
+                    "Restart did not restore the saved credential state in the editor");
+            if (pass == "clear") {
+                field->clear();
+                control<QPushButton>(dialog, "modelSave")->click();
+                require(!dialog->isVisible() && byId(models_->ModelSettings(), settings.defaultId) == fixtureProfile(settings.defaultId, {}) &&
+                        !QJsonDocument::fromJson(savedFile()).object().contains("credentialFile"),
+                        "Clearing the credential did not save an unauthenticated profile");
+                require(models_->ActiveModel() == active, "Clearing the saved key changed the running session credential");
             } else {
-                require(active == expected, "Restart did not activate the saved default");
-            }
-            if (pass == "restart" || pass == "clear" || pass == "cleared") {
-                auto* dialog = openSettings(window);
-                auto* field = passwordField(dialog);
-                require(field->text() == expected.apiKey && (expected.apiKey.isEmpty() || field->displayText() != expected.apiKey),
-                        "Restart did not restore the saved credential state in the editor");
-                if (pass == "clear") {
-                    field->clear();
-                    control<QPushButton>(dialog, "modelSave")->click();
-                    require(!dialog->isVisible() && byId(models_->ModelSettings(), settings.defaultId) == fixtureProfile(settings.defaultId, {}),
-                            "Clearing the credential did not save an unauthenticated profile");
-                    require(models_->ActiveModel() == active, "Clearing the saved key changed the running session credential");
-                } else {
-                    control<QPushButton>(dialog, "modelCancel")->click();
-                }
+                control<QPushButton>(dialog, "modelCancel")->click();
             }
         }
-        require(control<QLabel>(window, "activeModelLabel")->accessibleDescription().contains(active.model),
-                "Workbench model label does not describe the active service");
+        auto* label = control<QLabel>(window, "activeModelLabel");
+        const auto description = label->accessibleDescription();
+        const auto visible = label->text() + description + label->toolTip();
+        require(description.contains(active.model) && description.contains(active.name) &&
+                !visible.contains(QStringLiteral("环境变量")) && !visible.contains(fixtureKey),
+                "Workbench label lost the active service or exposed credential information");
     }
 
     bool testConnection(QMainWindow* window) {

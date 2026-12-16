@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 from collections import deque
-from NativeToolsFixture import actor_for, catalog, projected_menu
+from NativeToolsFixture import actor_for, catalog, host_state, projected_menu
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import re
@@ -244,7 +244,7 @@ def native(root):
             turn = result["turn"]["id"]
             trace(method, thread=thread, prompt=prompt, model=model,
                   mode_model=params.get("collaborationMode", {}).get("settings", {}).get("model"))
-            live = json.loads((root / "profile/budget/sessions.json").read_bytes())["agents"]
+            live = host_state(root / "profile", "budget/sessions.json")["agents"]
             bound, = [r for r in live.values() if r.get("thread") == thread]
             window = 1048576 if prompt in ("child-first", "child-resumed") else 98304
             assert not bound.get("modelRouteError") and bound["budgetPolicy"] == dict(
@@ -289,8 +289,8 @@ def exercise(agent, driver, host, root, servers):
     shutil.copy2(driver, plugins / "Logic/View")
     save(profile / "projects.json", {"version": 1, "activeProject": "p", "executionMode": "serial", "projects": [
         {"id": "p", "name": "Session route fixture", "path": project.as_posix()}]})
-    env = dict(os.environ)
-    for key in ("AGENTAPP_QWEN_BASE_URL", "AGENTAPP_QWEN_MODEL", "AGENTAPP_RELAY_API_KEY", "AGENT_PROTOCOL_PROVIDER",
+    env = dict(os.environ, AGENTAPP_QWEN_BASE_URL="http://127.0.0.1:1/v1", AGENTAPP_QWEN_MODEL="untrusted-override")
+    for key in ("PYTHONPATH", "AGENTAPP_RELAY_API_KEY", "AGENT_PROTOCOL_PROVIDER",
                 "AGENTAPP_RELAY_AUTH_MODE", "AGENTAPP_RELAY_CONTEXT_WINDOW"):
         env.pop(key, None)
     profiles = []
@@ -338,7 +338,7 @@ if Path(sys.argv[0]).name == "budget_guard.py":
     env.update(AGENTAPP_DATA_DIR=str(profile), AGENTAPP_CODEX_EXE=str(host), AGENTAPP_PYTHON=sys.executable,
                AGENT_PROTOCOL_PYTHON=sys.executable, AGENT_PROTOCOL_SCRIPT=str(Path(__file__).resolve()),
                AGENT_PROTOCOL_DIR=str(root), AGENT_ROUTE_UPSTREAM_PORTS=json.dumps(ports),
-               QT_QPA_PLATFORM="offscreen", PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1")
+               QT_QPA_PLATFORM="offscreen", AGENT_TEST_RELAY_HOOK=str(root / "sitecustomize.py"), PYTHONDONTWRITEBYTECODE="1")
     exits = {}
     for phase in ("first", "resume"):
         child = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,

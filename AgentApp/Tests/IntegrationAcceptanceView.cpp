@@ -3,6 +3,7 @@
 #include "ISessionModule.h"
 #include "RequirementChecks.h"
 #include "../Modules/Shared/TicketBuildEvidence.h"
+#include <QVariant>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -334,7 +335,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         verifyAndSign(tests);
 
         if (turn == "standard") {
-            const QDir profile(qEnvironmentVariable("AGENTAPP_DATA_DIR"));
+            const QDir profile(QCoreApplication::instance()->property("agentapp.dataDirectory").toString());
             const auto name = QString::number(tests.number)+".json";
             check(profile.mkpath("../first-signature") &&
                   QFile::copy(profile.filePath("collaborations/"+name),profile.filePath("../first-signature/"+name)),
@@ -504,7 +505,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
         done_ = true;
-        root_ = QFileInfo(QDir(qEnvironmentVariable("AGENTAPP_DATA_DIR")).filePath("../project")).canonicalFilePath();
+        root_ = QFileInfo(QDir(QCoreApplication::instance()->property("agentapp.dataDirectory").toString()).filePath("../project")).canonicalFilePath();
         const auto pass = qEnvironmentVariable("AGENT_TEST_ACCEPTANCE_PASS");
         if (pass=="pending-seed" || pass=="pending-restart") {
             interruptedRetest(pass=="pending-seed");

@@ -3,6 +3,7 @@ import json
 import re
 import os
 from pathlib import Path
+from TestModelFixture import offline_profile
 import subprocess
 import sys
 import time
@@ -135,8 +136,8 @@ def starts(root):
 
 
 def run(agent, host, root, case, phase, *, timeout=20):
-    env = {**os.environ, "AGENTAPP_DATA_DIR": str(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
-           "AGENTAPP_PYTHON": sys.executable, "AGENTAPP_QWEN_BASE_URL": "http://127.0.0.1:1/v1",
+    env = {**os.environ, "AGENTAPP_DATA_DIR": offline_profile(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
+           "AGENTAPP_PYTHON": sys.executable,
            "AGENT_PROTOCOL_DIR": str(root), "AGENT_PROTOCOL_PYTHON": sys.executable,
            "AGENT_PROTOCOL_SCRIPT": str(Path(__file__).with_name("ExecutionProtocolServer.py").resolve()),
            "AGENT_OUTPUT_LIMIT_CASE": case, "AGENT_OUTPUT_LIMIT_PHASE": phase, "QT_QPA_PLATFORM": "offscreen"}

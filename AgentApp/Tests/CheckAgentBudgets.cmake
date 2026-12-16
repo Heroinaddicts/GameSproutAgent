@@ -7,6 +7,7 @@ set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
 file(WRITE "${root}/profile/model-services.json" [=[{
     "version": 2, "defaultId": "local", "profiles": [
         {"id":"local","name":"Local","baseUrl":"http://localhost:8082/v1","model":"local"},
+        {"id":"strata","name":"Strata","baseUrl":"http://127.0.0.1:8081/v1","model":"qwen3.8-flash-next"},
         {"id":"large","name":"Large","baseUrl":"https://api.deepseek.com/v1","model":"deepseek-flash"},
         {"id":"small","name":"Small","baseUrl":"https://api.deepseek.com","model":"deepseek-flash",
          "contextWindow":8192,"maxOutputTokens":4096,"outputBudgetTokens":1024}
@@ -46,14 +47,16 @@ file(WRITE "${root}/profile/budget/sessions.json" [=[{
         "rejected": {"usage":{"id":"denied","requests":1,"rejected":true,"recovery":"tool_unavailable"}}
     }
 }]=])
-unset(ENV{AGENTAPP_QWEN_BASE_URL})
 unset(ENV{AGENT_BUDGET_RESTORE})
+set(ENV{AGENT_BUDGET_PROFILE} "local")
 foreach(pass IN ITEMS create restore_basalt restore_strata)
     if(pass STREQUAL "restore_basalt")
         set(ENV{AGENT_BUDGET_RESTORE} "1")
-        set(ENV{AGENTAPP_QWEN_BASE_URL} "http://localhost:8082/v1")
     elseif(pass STREQUAL "restore_strata")
-        set(ENV{AGENTAPP_QWEN_BASE_URL} "http://127.0.0.1:8081/v1")
+        set(ENV{AGENT_BUDGET_PROFILE} "strata")
+        file(READ "${root}/profile/model-services.json" settings)
+        string(JSON settings SET "${settings}" defaultId "\"strata\"")
+        file(WRITE "${root}/profile/model-services.json" "${settings}")
     endif()
     agent_run_fixture("${root}/plugins" rc 30 MODULES ProjectModule ContextBudgetModule)
     if(NOT "${rc}" STREQUAL "0" OR NOT out MATCHES "Verified agent budgets")

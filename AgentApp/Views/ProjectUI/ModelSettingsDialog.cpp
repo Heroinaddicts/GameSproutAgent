@@ -77,8 +77,6 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     const auto active = settings_.ActiveModel();
     QString noticeText = QStringLiteral("保存后即可在会话中选择配置。应用默认模型重启后更新，当前为 %1。")
         .arg(active.model.isEmpty() ? QStringLiteral("未启用") : active.model);
-    if (settings_.ModelEnvironmentOverride())
-        noticeText += QStringLiteral("\n启动环境变量已覆盖模型设置。重启时仍会优先使用已设置的覆盖项。");
     const auto loadError = settings_.ModelSettingsLoadError();
     if (!loadError.isEmpty())
         noticeText += QStringLiteral("\n模型配置加载失败：%1").arg(loadError);
@@ -232,10 +230,7 @@ void ModelSettingsDialog::FormEdited() {
     profile.name = name_->text();
     profile.baseUrl = url_->text();
     profile.model = model_->text();
-    if (profile.apiKey != key_->text()) {
-        profile.apiKey = key_->text();
-        profile.legacyKeyPending = false;
-    }
+    profile.apiKey = key_->text();
     profile.contextWindow = context_->value();
     profile.maxOutputTokens = maxOutput_->value();
     profile.outputBudgetTokens = outputBudget_->value();

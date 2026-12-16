@@ -4,8 +4,11 @@ file(MAKE_DIRECTORY "${root}/profile" "${root}/plugins/Logic/View" "${root}/plug
 include("${CMAKE_CURRENT_LIST_DIR}/FixturePlugins.cmake")
 file(WRITE "${root}/profile/projects.json" "{\"version\":1,\"activeProject\":\"p\",\"projects\":[{\"id\":\"p\",\"name\":\"p\",\"path\":\"${root}/p\"},{\"id\":\"q\",\"name\":\"q\",\"path\":\"${root}/q\"}]}")
 set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
-set(ENV{AGENTAPP_QWEN_BASE_URL} "https://primary.invalid/v1")
-set(ENV{AGENTAPP_QWEN_MODEL} "local")
+file(WRITE "${root}/profile/model-services.json" [=[
+{"version":2,"defaultId":"primary","profiles":[
+    {"id":"primary","name":"Primary","baseUrl":"https://primary.invalid/v1","model":"local"}
+]}
+]=])
 unset(ENV{AGENTAPP_PYTHON})
 if(python)
     set(ENV{AGENTAPP_PYTHON} "${python}")

@@ -52,7 +52,6 @@ private:
     void LoadModelSettings();
     AgentModelSettings ModelSettings() const override { return modelSettings_; }
     AgentModelProfile ActiveModel() const override { return activeModel_; }
-    bool ModelEnvironmentOverride() const override { return modelEnvironmentOverride_; }
     QString ModelSettingsLoadError() const override { return modelSettingsError_; }
     bool SaveModelSettings(const AgentModelSettings& settings, QString& error) override;
     bool ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const override;
@@ -62,7 +61,6 @@ private:
     AgentModelSettings modelSettings_;
     AgentModelProfile activeModel_;
     QString modelCredentialFile_;
-    bool modelEnvironmentOverride_ = false;
     bool modelSettingsNewer_ = false;
     QString modelSettingsError_;
     QString modelCatalogError_;

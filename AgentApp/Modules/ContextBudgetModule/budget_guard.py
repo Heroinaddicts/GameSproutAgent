@@ -37,13 +37,10 @@ projection = sibling("context_projection")
 DOC = projection.DOC
 project_request = projection.project_request
 
-try:
-    from ticket_context import effective_read_page, read_state_bytes, verification_only
-except ModuleNotFoundError:  # Embedded runners may load the relay by filename.
-    ticket_module = sibling("ticket_context")
-    effective_read_page = ticket_module.effective_read_page
-    read_state_bytes = ticket_module.read_state_bytes
-    verification_only = ticket_module.verification_only
+ticket_module = sibling("ticket_context")
+effective_read_page = ticket_module.effective_read_page
+read_state_bytes = ticket_module.read_state_bytes
+verification_only = ticket_module.verification_only
 
 
 def read_host_json(path):
@@ -2828,7 +2825,7 @@ class Counter:
 
     def start_strata(self):
         if self.profile is None:
-            raise ValueError("未找到本机 Strata 配置，可设置 AGENTAPP_STRATA_PROFILE")
+            raise ValueError("未找到本机 Strata 部署配置 runtime/strata/qwen-local.json")
         cfg = json.loads(self.profile.read_text(encoding="utf-8-sig"))
         directory = Path(__file__).resolve().parent
         if os.name == "nt":
@@ -2836,9 +2833,9 @@ class Counter:
                 "wslpath", "-a", str(self.profile)], text=True, encoding="utf-8", timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW).strip()
             args = ["wsl", "-d", "Strata-Ubuntu", "-u", "root", "--cd", str(directory),
-                    "--exec", cfg["cwd"] + "/python/bin/python3", "-u", "strata_count.py", linux_profile]
+                    "--exec", cfg["cwd"] + "/python/bin/python3", "-I", "-B", "-u", "strata_count.py", linux_profile]
         else:
-            args = [cfg["cwd"] + "/python/bin/python3", "-u", str(directory / "strata_count.py"), str(self.profile)]
+            args = [cfg["cwd"] + "/python/bin/python3", "-I", "-B", "-u", str(directory / "strata_count.py"), str(self.profile)]
         return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
 
@@ -2997,32 +2994,37 @@ class ModelRoutes:
         endpoint.limits = limits
         return endpoint
 
+    @staticmethod
+    def profile(spec):
+        if not isinstance(spec, dict) or spec.keys() - {"task_budget_fen", "daily_budget_fen", "retry_limit"} != {
+                "base_url", "model", "context_window", "api_key", "max_output_tokens", "output_budget_tokens"}:
+            raise ValueError("模型中继路由配置无效")
+        base, model, window, key = (spec[k] for k in ("base_url", "model", "context_window", "api_key"))
+        capability, budget = spec["max_output_tokens"], spec["output_budget_tokens"]
+        if (not isinstance(base, str) or not isinstance(model, str) or not model.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in base + model)
+                or any(type(n) is not int or not 0 <= n <= 2147483647 for n in (window, capability, budget))
+                or not isinstance(key, str) or any(not "!" <= ch <= "~" for ch in key)):
+            raise ValueError("模型中继路由字段无效")
+        url = urlsplit(base)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0 or url.username is not None
+                or url.password is not None or "?" in base or "#" in base):
+            raise ValueError("模型中继路由地址无效")
+        return url, model, window, "Bearer " + key if key else "", capability, budget, task_usage.policy(spec)
+
     def replace(self, frame):
         if not isinstance(frame, dict) or frame.keys() != {"op","routes"} or frame["op"] != "routes" or not isinstance(frame["routes"],dict):
             raise ValueError("模型中继路由更新格式无效")
         next_routes = {}
         for token, spec in frame["routes"].items():
-            if (not token or not isinstance(spec,dict) or spec.keys() - {"task_budget_fen", "daily_budget_fen", "retry_limit"} != {
-                    "base_url","model","context_window","api_key","max_output_tokens","output_budget_tokens"}):
-                raise ValueError("模型中继路由配置无效")
-            base, model, window, key = (spec[k] for k in ("base_url","model","context_window","api_key"))
-            capability, budget = spec["max_output_tokens"], spec["output_budget_tokens"]
-            if (not isinstance(base,str) or not isinstance(model,str) or not model.strip()
-                    or any(ord(c) < 32 or ord(c) == 127 for c in base + model)
-                    or any(type(n) is not int or not 0 <= n <= 2147483647 for n in (window, capability, budget))
-                    or not isinstance(key,str) or any(not "!" <= ch <= "~" for ch in key)):
-                raise ValueError("模型中继路由字段无效")
-            url = urlsplit(base)
-            if (url.scheme not in ("http","https") or not url.hostname or url.port == 0 or url.username is not None
-                    or url.password is not None or "?" in base or "#" in base):
-                raise ValueError("模型中继路由地址无效")
-            auth = "Bearer " + key if key else ""
-            limits = task_usage.policy(spec)
+            if not token:
+                raise ValueError("模型中继路由标识无效")
+            profile = self.profile(spec)
             existing = self.routes.get(token)
             if existing and (existing.upstream, existing.model, existing.context_window, existing.profile_authorization,
-                             existing.max_output_tokens, existing.output_budget_tokens, existing.limits) != (url,model,window,auth,capability,budget,limits):
+                             existing.max_output_tokens, existing.output_budget_tokens, existing.limits) != profile:
                 raise ValueError("已绑定的模型路由不能原地替换")
-            next_routes[token] = existing or self.endpoint(url, model, window, auth, capability, budget, limits)
+            next_routes[token] = existing or self.endpoint(*profile)
         with self.condition:
             self.routes = next_routes
             self.condition.notify_all()
@@ -4140,82 +4142,84 @@ class Handler(BaseHTTPRequestHandler):
                   capped=details.get("reason") == "max_output_tokens", **self.route_meta)
 
 
-def startup_authorization(options, stream):
-    # Standalone callers use the existing client authorization and do not send a startup frame.
-    if not options:
-        return None
-    if options != ["--parent-stdin"]:
-        raise SystemExit("模型中继的启动方式无效")
+def startup_frame(stream):
     limit = 128 * 1024
     line = stream.readline(limit + 1)
     if not line.endswith(b"\n") or len(line) > limit:
         raise SystemExit("缺少完整的模型中继启动帧或启动帧过长")
     try:
-        frame = json.loads(line.decode("utf-8"))
+        frame = json.loads(line.decode("utf-8"), object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         raise SystemExit("模型中继启动帧不是有效的 UTF-8 JSON") from None
-    if not isinstance(frame, dict) or frame.keys() != {"auth_mode", "api_key"}:
+    if not isinstance(frame, dict):
         raise SystemExit("模型中继启动帧字段无效")
-    mode, key = frame["auth_mode"], frame["api_key"]
-    if mode == "legacy" and key == "":
-        return None
-    if mode != "profile" or not isinstance(key, str) or any(not "!" <= ch <= "~" for ch in key):
-        raise SystemExit("模型中继启动帧的认证模式或 API 密钥无效")
-    return "Bearer " + key if key else ""
+    return frame
+
+
+def host_routes(stream):
+    # The installed host supplies both the default and subsequent selections through its private pipe.
+    frame = startup_frame(stream)
+    if frame.keys() != {"default", "strata_profile"}:
+        raise SystemExit("模型中继启动帧字段无效")
+    path = frame["strata_profile"]
+    if not isinstance(path, str) or (path and not Path(path).is_absolute()):
+        raise SystemExit("本机 Strata 配置路径无效")
+    routes = ModelRoutes(None, "", 0, "", Path(path) if path else None)
+    if frame["default"] is not None:
+        try:
+            routes.default = routes.endpoint(*routes.profile(frame["default"]))
+        except ValueError:
+            raise SystemExit("默认模型路由配置无效") from None
+    return routes
+
+
+def standalone_routes(options, stream):
+    """Direct Python fixtures only. AgentApp never launches this mode."""
+    if options not in ([], ["--parent-stdin"]):
+        raise SystemExit("模型中继的启动方式无效")
+    path = os.environ.get("AGENTAPP_STRATA_PROFILE")
+    profile = Path(path) if path else None
+    if not options:
+        base = os.environ.get("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8082/v1")
+        url = urlsplit(base)
+        if url.scheme not in ("http", "https") or not url.hostname or "?" in base or "#" in base:
+            raise ValueError("模型中继地址无效")
+        return ModelRoutes(url, "", 0, None, profile), False
+    frame = startup_frame(stream)
+    if frame.keys() != {"auth_mode", "api_key"} or frame["auth_mode"] != "profile":
+        raise SystemExit("模型中继启动帧字段无效")
+    spec = {"base_url": os.environ.get("AGENTAPP_QWEN_BASE_URL"),
+            "model": os.environ.get("AGENTAPP_RELAY_MODEL"), "api_key": frame["api_key"]}
+    for field, default in (("context_window", 0), ("max_output_tokens", 0), ("output_budget_tokens", 0),
+                           ("task_budget_fen", 0), ("daily_budget_fen", 0), ("retry_limit", -1)):
+        spec[field] = int(os.environ.get("AGENTAPP_RELAY_" + field.upper(), default))
+    routes = ModelRoutes(None, "", 0, "", profile)
+    routes.default = routes.endpoint(*routes.profile(spec))
+    return routes, os.environ.get("AGENTAPP_RELAY_NATIVE_MEMORY") == "1"
 
 
 def main():
-    from ticket_context import io_path, work_context
-    os.environ["WSL_UTF8"] = "1"
-    policy = io_path(sys.argv[1])
-    os.environ.pop("AGENTAPP_RELAY_API_KEY", None)
-    os.environ.pop("AGENTAPP_RELAY_AUTH_MODE", None)
-    managed = sys.argv[2:] == ["--parent-stdin"]
-    unavailable = managed and os.environ.get("AGENTAPP_RELAY_DEFAULT_UNAVAILABLE") == "1"
-    authorization = startup_authorization(sys.argv[2:], sys.stdin.buffer)
-    if not unavailable and authorization is not None and not os.environ.get("AGENTAPP_QWEN_BASE_URL"):
-        raise ValueError("所选模型配置缺少服务地址")
-    context_window = capability = budget = 0
-    if not unavailable and authorization is not None:
-        try:
-            context_window = int(os.environ.get("AGENTAPP_RELAY_CONTEXT_WINDOW", "0"))
-            capability = int(os.environ.get("AGENTAPP_RELAY_MAX_OUTPUT_TOKENS", "0"))
-            budget = int(os.environ.get("AGENTAPP_RELAY_OUTPUT_BUDGET_TOKENS", "0"))
-            if any(not 0 <= n <= 2147483647 for n in (context_window, capability, budget)):
-                raise ValueError
-        except ValueError:
-            raise ValueError("模型服务上下文窗口、输出能力和费用上限须为非负整数") from None
-    upstream = os.environ.get("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8082/v1")
-    url = None if unavailable else urlsplit(upstream)
-    if url is not None:
-        if url.scheme not in ("http","https") or not url.hostname or "?" in upstream or "#" in upstream:
-            raise ValueError("AGENTAPP_QWEN_BASE_URL 格式无效")
-        if authorization is not None and (url.username is not None or url.password is not None):
-            raise ValueError("所选模型的服务地址不能含凭据")
-    profile = os.environ.get("AGENTAPP_STRATA_PROFILE")
-    if not profile:
-        profile = next((p / "runtime/strata/qwen-local.json" for p in Path(__file__).resolve().parents
-                        if (p / "runtime/strata/qwen-local.json").is_file()), None)
+    policy = ticket_module.io_path(sys.argv[1])
+    options = sys.argv[2:]
+    if options == ["--host-stdin"]:
+        routes, native_memory = host_routes(sys.stdin.buffer), True
+    else:
+        routes, native_memory = standalone_routes(options, sys.stdin.buffer)
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.route = "/" + secrets.token_hex(24) + "/v1"
         server.policy = policy
-        if managed and os.environ.get("AGENTAPP_RELAY_NATIVE_MEMORY") == "1":
+        if native_memory:
             server.native_memory = lesson_engine.NativeMemory(event)
-        server.ticket_context = work_context
-        model = os.environ.get("AGENTAPP_RELAY_MODEL", "") if managed else ""
-        limits = task_usage.policy({k: int(os.environ["AGENTAPP_RELAY_" + k.upper()])
-                                    for k in ("task_budget_fen", "daily_budget_fen", "retry_limit")
-                                    if managed and "AGENTAPP_RELAY_" + k.upper() in os.environ})
-        routes = server.model_routes = ModelRoutes(url, model, context_window, authorization,
-                                                  Path(profile) if profile else None, capability, budget, limits)
+        server.ticket_context = ticket_module.work_context
+        server.model_routes = routes
         ready = {"kind":"ready", "endpoint":f"http://127.0.0.1:{server.server_port}{server.route}"}
         def initial_capacity():
             try:
                 return budget_capacity(routes.default)
             except (OSError, ValueError, http.client.HTTPException):
                 return None
-        probe = routes.default and (routes.default.counter.provider == "basalt" or context_window)
-        async_probe = probe and managed and routes.default.counter.local
+        probe = routes.default and (routes.default.counter.provider == "basalt" or routes.default.context_window)
+        async_probe = probe and options and routes.default.counter.local
         if probe and not async_probe:
             capacity = initial_capacity()
             if capacity is not None:
@@ -4231,12 +4235,12 @@ def main():
         # Parent exits or its pipe closes (including crashes): stop this private relay.
         def lifetime():
             try:
-                if managed:
+                if options:
                     limit = 1024 * 1024
                     while line := sys.stdin.buffer.readline(limit + 1):
                         if len(line) > limit or not line.endswith(b"\n"):
                             raise ValueError
-                        frame = json.loads(line.decode("utf-8"))
+                        frame = json.loads(line.decode("utf-8"), object_pairs_hook=unique_object)
                         if hasattr(server, "native_memory") and isinstance(frame, dict) and frame.get("op") == "memory":
                             server.native_memory.accept(frame)
                         else:

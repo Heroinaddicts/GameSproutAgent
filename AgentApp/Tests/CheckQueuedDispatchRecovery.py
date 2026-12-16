@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from TestModelFixture import offline_profile
 import shutil
 import subprocess
 import sys
@@ -327,9 +328,9 @@ def startup_trace(log, size, pid, path):
 
 
 def drive(agent, host, root, label, *expected, continue_ticket=None, script=__file__, plugins=None):
-    env = {**os.environ, "AGENTAPP_DATA_DIR": str(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
-           "AGENT_PROTOCOL_PYTHON": sys.executable, "AGENT_PROTOCOL_SCRIPT": str(Path(script).resolve()),
-           "AGENT_QUEUE_FIXTURE_SERVER": str(root), "AGENTAPP_QWEN_BASE_URL": "http://127.0.0.1:1/v1",
+    env = {**os.environ, "AGENTAPP_DATA_DIR": offline_profile(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
+           "AGENTAPP_PYTHON": sys.executable, "AGENT_PROTOCOL_PYTHON": sys.executable, "AGENT_PROTOCOL_SCRIPT": str(Path(script).resolve()),
+           "AGENT_QUEUE_FIXTURE_SERVER": str(root),
            "QT_QPA_PLATFORM": "offscreen", "QT_FORCE_STDERR_LOGGING": "1", "AGENT_QUEUE_FIXTURE_PASS": label}
     env["AGENTAPP_STARTUP_TRACE"] = "1"
     markers = {name: root / f"{label}-{name}" for name in expected}

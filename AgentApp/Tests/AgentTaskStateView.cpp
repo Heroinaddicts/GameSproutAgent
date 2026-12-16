@@ -1,5 +1,6 @@
 #include "IAgentRunModule.h"
 #include "../Modules/Shared/SessionActivity.h"
+#include <QVariant>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -68,7 +69,7 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
         check(taskWarnings.isEmpty() == seed && runWarnings.isEmpty() == seed &&
               !warnings.contains("private-canary") && (seed || !warnings.trimmed().isEmpty()),
               "Missing recovery warning or disclosed private task content");
-        const QDir profile(qEnvironmentVariable("AGENTAPP_DATA_DIR"));
+        const QDir profile(QCoreApplication::instance()->property("agentapp.dataDirectory").toString());
         const auto damage = [&](const QString& relative, bool torn, const QString& field) {
             QFile file(profile.filePath(relative + ".json"));
             check(file.open(QIODevice::ReadOnly),"Missing genuine task/run seed");

@@ -2,6 +2,8 @@
 #include "INativeSkills.h"
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
+#include <QCoreApplication>
+#include <QVariant>
 #include <QFile>
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -19,7 +21,7 @@ class DispatchAdapter final : public DispatchFixtureAdapter, public ICodexRequir
     ISessionWorkflow* workflow_ = nullptr;
     ICollaborationFacts* facts_ = nullptr;
     Listener listener_;
-    const QString path_ = qEnvironmentVariable("AGENTAPP_DATA_DIR") + "/fixture-rollouts.json";
+    const QString path_ = QCoreApplication::instance()->property("agentapp.dataDirectory").toString() + "/fixture-rollouts.json";
 
     bool Initialize(AgentApp::AgentModuleApi*) override {
         QFile file(path_);

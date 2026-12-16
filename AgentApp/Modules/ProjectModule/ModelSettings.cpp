@@ -1,6 +1,7 @@
 #include "ProjectModule.h"
 #include "AgentStateFile.h"
 #include "ModelCredentials.h"
+#include "../Shared/ProjectFileAccess.h"
 
 #include <QDir>
 #include <QJsonArray>
@@ -73,25 +74,46 @@ bool validateSettings(AgentModelSettings& settings, QString& error) {
     return true;
 }
 
+bool supportedFields(const QJsonObject& object, const QSet<QString>& fields) {
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it)
+        if (!fields.contains(it.key())) return false;
+    return true;
+}
+
 bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer, QString& credentialFile, QString& error) {
+    const QFileInfo metadata(path);
+    if (ProjectFileAccess::isLink(metadata) || (metadata.exists() && !metadata.isFile())) {
+        error = QStringLiteral("模型配置必须是数据目录中的普通文件。");
+        return false;
+    }
+    // Only a missing configuration gets the first-run presets. A file that
+    // disappears after this check must not change the selected service.
+    if (!metadata.exists()) {
+        settings = builtins();
+        return true;
+    }
     QJsonObject state;
     if (!AgentApp::StateFile::Load(path, state, error, std::numeric_limits<int>::max())) return false;
-    if (state.isEmpty()) return true;
     const int version = state.value("version").toInt();
     newer = version > 2;
-    if (newer) {
-        error = QStringLiteral("模型配置来自更高版本，请升级 AgentApp 后编辑。");
+    if (version != 2) {
+        error = newer ? QStringLiteral("模型配置来自更高版本，请升级 AgentApp 后编辑。")
+                      : QStringLiteral("不支持旧版模型配置，请在模型设置中重新填写服务和凭据。");
+        return false;
+    }
+    if (!supportedFields(state, {"version", "defaultId", "profiles", "credentialFile"}) ||
+        !state.value("profiles").isArray()) {
+        error = QStringLiteral("模型配置格式无效，请检查第 2 版服务配置。");
         return false;
     }
     AgentModelSettings result;
     result.defaultId = state.value("defaultId").toString();
+    static const QSet<QString> fields{"id", "name", "baseUrl", "model", "contextWindow", "maxOutputTokens",
+                                      "outputBudgetTokens", "taskBudgetFen", "dailyBudgetFen", "retryLimit"};
     for (const QJsonValue value : state.value("profiles").toArray()) {
         const auto row = value.toObject();
-        const auto legacyName = row.value(version == 1 ? "apiKeyEnv" : "legacyKeyEnv");
-        static const QRegularExpression envName(QStringLiteral(R"(\A[A-Za-z_][A-Za-z0-9_]*\z)"));
-        const auto ref = legacyName.toString().trimmed();
-        if ((!legacyName.isUndefined() && !legacyName.isString()) || (!ref.isEmpty() && !envName.match(ref).hasMatch())) {
-            error = QStringLiteral("旧模型凭据配置无法识别。");
+        if (!value.isObject() || !supportedFields(row, fields)) {
+            error = QStringLiteral("模型服务配置包含不支持的字段，请在模型设置中重新填写服务和凭据。");
             return false;
         }
         const auto tokens = [&row](const QString& key) {
@@ -100,86 +122,51 @@ bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer
         };
         result.profiles.append({row.value("id").toString(), row.value("name").toString(),
                                 row.value("baseUrl").toString(), row.value("model").toString(), {},
-                                tokens("contextWindow"), ref,
-                                !ref.isEmpty() && (version == 1 || row.value("legacyKeyPending").toBool()),
-                                tokens("maxOutputTokens"), tokens("outputBudgetTokens"),
+                                tokens("contextWindow"), tokens("maxOutputTokens"), tokens("outputBudgetTokens"),
                                 tokens("taskBudgetFen"), tokens("dailyBudgetFen"),
                                 row.contains("retryLimit") ? row.value("retryLimit").toInt(-2) : -1});
     }
     if (!validateSettings(result, error)) return false;
-    settings = std::move(result);
     const auto store = state.value("credentialFile");
-    if (!store.isUndefined() && !store.isString()) {
-        error = QStringLiteral("模型凭据索引无效。");
-        return false;
-    }
-    QJsonObject keys;
-    if (!ModelCredentials::Read(QFileInfo(path).absolutePath(), store.toString(), keys, error)) return false;
-    credentialFile = store.toString();
-    for (auto& profile : settings.profiles) {
-        if (keys.contains(profile.id)) {
-            const auto entry = keys.value(profile.id).toObject();
-            if (entry.value("baseUrl") != profile.baseUrl || !entry.value("key").isString()) {
-                error = QStringLiteral("保存的 API Key 与服务地址不匹配，请重新填写。");
+    if (!store.isUndefined()) {
+        QJsonObject keys;
+        if (!ModelCredentials::Read(metadata.absolutePath(), store.toString(), keys, error)) return false;
+        // Anonymous services have no entry. Every stored credential must bind to
+        // exactly one current profile and its validated endpoint.
+        for (auto& profile : result.profiles) {
+            if (!keys.contains(profile.id)) continue;
+            const auto entry = keys.take(profile.id).toObject();
+            profile.apiKey = entry.value("key").toString();
+            if (entry.size() != 2 || entry.value("baseUrl") != profile.baseUrl ||
+                profile.apiKey.isEmpty() || !profile.HasValidApiKey()) {
+                error = QStringLiteral("保存的 API Key 无效或与服务地址不匹配，请在模型设置中重新填写。");
                 return false;
             }
-            profile.apiKey = entry.value("key").toString();
-        } else if (profile.legacyKeyPending) {
-            profile.apiKey = qEnvironmentVariable(profile.apiKeyEnv.toLatin1().constData());
         }
-        if (!profile.apiKey.isEmpty()) profile.legacyKeyPending = false;
-    }
-    return validateSettings(settings, error);
-}
-
-// An endpoint override uses the preset model name only, never a saved route or its key.
-AgentModelProfile environmentEndpoint(const QString& endpoint) {
-    AgentModelProfile result{QStringLiteral("environment"), QStringLiteral("启动环境"), endpoint};
-    auto url = QUrl(endpoint).adjusted(QUrl::StripTrailingSlash);
-    if (url.host() == "localhost" || url.host() == "::1") url.setHost("127.0.0.1");
-    const auto defaults = builtins();
-    for (const auto& preset : defaults.profiles) {
-        if (preset.id == "strata") result.model = preset.model; // URL-only service default.
-        if (url == QUrl(preset.baseUrl)) {
-            result.model = preset.model;
-            break;
+        if (!keys.isEmpty()) {
+            error = QStringLiteral("模型凭据与当前服务标识不匹配，请在模型设置中重新填写。");
+            return false;
         }
+        credentialFile = store.toString();
     }
-    return result;
+    settings = std::move(result);
+    return true;
 }
 }
 
 void ProjectModule::LoadModelSettings() {
-    modelSettings_ = builtins();
+    modelSettings_ = {};
     activeModel_ = {};
+    modelCredentialFile_.clear();
     modelSettingsError_.clear();
     modelSettingsNewer_ = false;
-    modelEnvironmentOverride_ = qEnvironmentVariableIsSet("AGENTAPP_QWEN_BASE_URL") ||
-                                qEnvironmentVariableIsSet("AGENTAPP_QWEN_MODEL");
     modelCatalogError_.clear();
     if (!readSettings(QDir(dataDirectory_).filePath("model-services.json"), modelSettings_, modelSettingsNewer_,
                       modelCredentialFile_, modelCatalogError_)) {
         modelSettingsError_ = modelCatalogError_;
         return;
     }
-    AgentModelProfile selected;
-    for (const auto& profile : std::as_const(modelSettings_.profiles)) {
-        if (profile.id == modelSettings_.defaultId) selected = profile;
-    }
-    if (qEnvironmentVariableIsSet("AGENTAPP_QWEN_BASE_URL"))
-        selected = environmentEndpoint(qEnvironmentVariable("AGENTAPP_QWEN_BASE_URL"));
-    if (qEnvironmentVariableIsSet("AGENTAPP_QWEN_MODEL")) {
-        const auto overrideModel = qEnvironmentVariable("AGENTAPP_QWEN_MODEL");
-        if (selected.model != overrideModel) {
-            selected.contextWindow = 0;
-            selected.maxOutputTokens = 0;
-        }
-        selected.model = overrideModel;
-    }
-    modelSettingsError_ = validate(selected);
-    if (modelSettingsError_.isEmpty() && selected.legacyKeyPending)
-        modelSettingsError_ = QStringLiteral("旧配置中的密钥未设置，请在模型设置中直接填写 API Key。");
-    if (modelSettingsError_.isEmpty()) activeModel_ = std::move(selected);
+    ResolveModelProfile(modelSettings_.defaultId, activeModel_, modelSettingsError_);
 }
 
 bool ProjectModule::ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const {
@@ -197,10 +184,6 @@ bool ProjectModule::ResolveModelProfile(const QString& id, AgentModelProfile& pr
     }
     for (const auto& saved : modelSettings_.profiles) {
         if (saved.id != id) continue;
-        if (saved.legacyKeyPending) {
-            error = QStringLiteral("请在模型设置中为「%1」填写 API Key。").arg(saved.name);
-            return false;
-        }
         profile = saved;
         return true;
     }
@@ -229,8 +212,6 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
         if (p.taskBudgetFen) row.insert("taskBudgetFen", p.taskBudgetFen);
         if (p.dailyBudgetFen) row.insert("dailyBudgetFen", p.dailyBudgetFen);
         if (p.retryLimit >= 0) row.insert("retryLimit", p.retryLimit);
-        if (!p.apiKeyEnv.isEmpty()) row.insert("legacyKeyEnv", p.apiKeyEnv);
-        if (p.legacyKeyPending && p.apiKey.isEmpty()) row.insert("legacyKeyPending", true);
         if (!p.apiKey.isEmpty())
             keys.insert(p.id, QJsonObject{{"baseUrl", p.baseUrl}, {"key", p.apiKey}});
         profiles.append(row);

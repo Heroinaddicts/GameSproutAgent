@@ -134,8 +134,7 @@ void AgentMainWindow::MountWorkbench(AgentViewApi& api) {
         if (models) currentModel->setToolTip(models->ModelSettingsLoadError().toHtmlEscaped());
     } else {
         currentModel->setText(currentModel->fontMetrics().elidedText(QStringLiteral("默认 · %1").arg(active.model), Qt::ElideMiddle, 190));
-        auto description = QStringLiteral("应用默认模型：%1\n服务：%2").arg(active.model, active.name);
-        if (models->ModelEnvironmentOverride()) description += QStringLiteral("\n本次启动使用环境变量覆盖");
+        const auto description = QStringLiteral("应用默认模型：%1\n服务：%2").arg(active.model, active.name);
         currentModel->setAccessibleDescription(description);
         currentModel->setToolTip(QStringLiteral("<qt>%1</qt>").arg(description.toHtmlEscaped().replace('\n', "<br>")));
     }

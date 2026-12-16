@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from TestModelFixture import offline_profile
 import subprocess
 import sys
 import tempfile
@@ -86,8 +87,8 @@ def check_graph(agent, host, root):
                   turn="", awaitingAdmission=True, eventId="preserve", detail="awaiting slot")
     finished = dict(owner="worker1", number=7, revision=2, kind="execute", turn="old-turn", unfinished=False)
     write(profile / "collaboration-dispatch.json", dict(version=1, jobs=[queued], turns=[finished]))
-    env = dict(os.environ, AGENTAPP_DATA_DIR=str(profile), AGENTAPP_CODEX_EXE=str(host),
-               AGENTAPP_QWEN_BASE_URL="http://127.0.0.1:1/v1", AGENTAPP_PYTHON=sys.executable,
+    env = dict(os.environ, AGENTAPP_DATA_DIR=offline_profile(profile), AGENTAPP_CODEX_EXE=str(host),
+               AGENTAPP_PYTHON=sys.executable,
                AGENT_PROTOCOL_DIR=str(root), AGENT_PROTOCOL_PYTHON=sys.executable,
                AGENT_PROTOCOL_SCRIPT=str(Path(__file__).with_name("ExecutionProtocolServer.py").resolve()),
                AGENT_CORRUPT_COLLABORATION="1", QT_QPA_PLATFORM="offscreen", QT_FORCE_STDERR_LOGGING="1")

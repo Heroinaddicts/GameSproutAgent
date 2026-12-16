@@ -1,5 +1,6 @@
 """Run the real desktop offscreen with two independent local protocol streams."""
 from pathlib import Path
+from TestModelFixture import offline_profile
 import os
 import shutil
 import subprocess
@@ -14,10 +15,10 @@ with tempfile.TemporaryDirectory(prefix="ui-replay-") as work:
         (root / folder).mkdir()
     shutil.copytree(agent.parent / "Logic", root / "Logic", ignore=shutil.ignore_patterns("*.pdb"))
     shutil.copy2(driver, root / "Logic" / "View")
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", AGENTAPP_DATA_DIR=str(root / "profile"),
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", AGENTAPP_DATA_DIR=offline_profile(root / "profile"),
                AGENTAPP_CODEX_EXE=str(host.resolve()), AGENT_PROTOCOL_DIR=str(root),
                AGENT_PROTOCOL_SCRIPT=str(Path(__file__).with_name("ExecutionProtocolServer.py").resolve()),
-               AGENT_PROTOCOL_PYTHON=sys.executable, AGENT_UI_REPLAY=str(count), AGENTAPP_UI_TIMING="1")
+               AGENTAPP_PYTHON=sys.executable, AGENT_PROTOCOL_PYTHON=sys.executable, AGENT_UI_REPLAY=str(count), AGENTAPP_UI_TIMING="1")
     result = subprocess.run([str(agent.resolve()), "--plugin-dir=" + work], env=env, timeout=150,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out = result.stdout.decode("utf8", errors="replace")

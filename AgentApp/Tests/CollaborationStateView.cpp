@@ -2,6 +2,7 @@
 #include "IChangeSetModule.h"
 #include "IDispatchWorkspace.h"
 #include "AgentStateFile.h"
+#include <QVariant>
 #include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QDir>
@@ -46,7 +47,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         return list.first();
     }
     void writeSignature(const QByteArray& content) {
-        const auto path = QDir(qEnvironmentVariable("AGENTAPP_DATA_DIR")).filePath("../project/interface.h");
+        const auto path = QDir(QCoreApplication::instance()->property("agentapp.dataDirectory").toString()).filePath("../project/interface.h");
         QFile source(path);
         check(source.open(QIODevice::WriteOnly | QIODevice::Truncate) && source.write(content) == content.size(),
               "Cannot write signature fixture");
@@ -73,7 +74,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
               !apply("runtime",0,"accept","take"),"Wrong actor or revision admitted");
 
         // Block only our fixture's metadata destination. A failed transition must not notify or consume its operation id.
-        const auto file = QDir(qEnvironmentVariable("AGENTAPP_DATA_DIR")).filePath("collaborations/1.json");
+        const auto file = QDir(QCoreApplication::instance()->property("agentapp.dataDirectory").toString()).filePath("collaborations/1.json");
         check(QFile::rename(file,file+".tmp") && QDir().mkdir(file),"Cannot inject write failure");
         check(!apply("runtime",1,"accept","take") && current().status == "open" && updates == 2,
               "Failed write changed the request");
@@ -192,7 +193,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
             return number;
         };
         const auto impl = open("impl-sandbox"), tests = open("test-sandbox");
-        const auto realRoot = QFileInfo(QDir(qEnvironmentVariable("AGENTAPP_DATA_DIR")).filePath("../project")).canonicalFilePath();
+        const auto realRoot = QFileInfo(QDir(QCoreApplication::instance()->property("agentapp.dataDirectory").toString()).filePath("../project")).canonicalFilePath();
         const QString file = "Implementation/contract.go";
         // A previous release left these two tickets in private workspaces. Seed the persisted format.
         const auto group = QString::fromLatin1(QCryptographicHash::hash(
@@ -328,7 +329,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         QString root;
         QStringList dirs;
         check(direct != original.cend() && workspace_->PrepareWorkspace("p","test-sandbox",direct->number,root,dirs,error_),error_);
-        const auto realRoot = QFileInfo(QDir(qEnvironmentVariable("AGENTAPP_DATA_DIR")).filePath("../project")).canonicalFilePath();
+        const auto realRoot = QFileInfo(QDir(QCoreApplication::instance()->property("agentapp.dataDirectory").toString()).filePath("../project")).canonicalFilePath();
         QFile draft(QDir(root).filePath("Checks/direct.txt"));
         check(root == realRoot && dirs == QStringList{"Checks"} && draft.open(QIODevice::ReadOnly)
               && draft.readAll() == "direct draft","Restart lost the live project binding or draft");

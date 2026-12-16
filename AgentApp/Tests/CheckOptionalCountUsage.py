@@ -9,7 +9,7 @@ import tempfile
 # The Qt driver invokes the request client with -I. Load its helpers from the test directory.
 if sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from CheckModelSettingsRelay import desktop_fixture, request
+from CheckModelSettingsRelay import desktop_fixture, request, write_model_settings
 from OptionalRemoteCountTests import upstream
 
 
@@ -100,13 +100,11 @@ if Path(sys.argv[0]).name == "budget_guard.py":
     http.client.HTTPSConnection = FixtureHTTPSConnection
     Path(__file__).with_name("fine-transport-ready").touch()
 ''')
-        key_name = "AGENT_TEST_FINE_COUNT_KEY"
-        env[key_name] = peer.api_key
         env["AGENT_TEST_MODEL_RELAY_DRIVER"] = str(Path(__file__).resolve())
-        settings = {"version": 1, "defaultId": "selected", "profiles": [
+        settings = {"version": 2, "defaultId": "selected", "profiles": [
             {"id": "selected", "name": "Fine count fixture", "baseUrl": ORIGIN, "model": MODEL,
-             "contextWindow": 131072, "apiKeyEnv": key_name, "outputBudgetTokens": 4096}]}
-        (profile / "model-services.json").write_text(json.dumps(settings), encoding="utf-8")
+             "contextWindow": 131072, "outputBudgetTokens": 4096}]}
+        write_model_settings(profile, settings, {"selected": peer.api_key})
         actual = {"input_tokens": 613, "output_tokens": 17}
         peer.response_body = {"id": "settings-response", "status": "completed", "output": [], "usage": actual}
         desktop_turn(root, command, env)

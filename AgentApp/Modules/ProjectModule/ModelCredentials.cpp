@@ -1,4 +1,5 @@
 #include "ModelCredentials.h"
+#include "../Shared/ProjectFileAccess.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -29,10 +30,14 @@ bool protect(QByteArray& bytes, bool encrypt) {
 }
 
 bool ModelCredentials::Read(const QString& directory, const QString& filename, QJsonObject& keys, QString& error) {
-    if (filename.isEmpty()) return true;
     static const QRegularExpression valid(QStringLiteral(R"(\Amodel-credentials-[A-Za-z0-9]{6}\z)"));
+    if (!valid.match(filename).hasMatch()) {
+        error = QStringLiteral("模型凭据文件名无效，请在模型设置中重新填写 API Key。");
+        return false;
+    }
     QFile file(QDir(directory).filePath(filename));
-    if (valid.match(filename).hasMatch() && !QFileInfo(file).isSymLink() && file.open(QIODevice::ReadOnly)) {
+    const QFileInfo info(file);
+    if (!ProjectFileAccess::isLink(info) && info.isFile() && file.open(QIODevice::ReadOnly)) {
         auto bytes = file.readAll();
         bool ok = file.error() == QFileDevice::NoError;
 #ifdef Q_OS_WIN
@@ -40,7 +45,7 @@ bool ModelCredentials::Read(const QString& directory, const QString& filename, Q
 #endif
         if (ok) {
             const auto document = QJsonDocument::fromJson(bytes);
-            if (document.isObject()) {
+            if (document.isObject() && !document.object().isEmpty()) {
                 keys = document.object();
                 return true;
             }

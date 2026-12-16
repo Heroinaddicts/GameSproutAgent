@@ -67,10 +67,6 @@ void ModelConnectionTest::Start(const AgentModelProfile& profile, std::function<
     request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
     request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
     request.setRawHeader("Accept", "application/json");
-    if (profile.legacyKeyPending && profile.apiKey.isEmpty()) {
-        Finish(QStringLiteral("请直接填写该服务的 API Key。"));
-        return;
-    }
     if (!profile.HasValidApiKey()) {
         Finish(QStringLiteral("API Key 含空白或无效字符，请重新粘贴。"));
         return;

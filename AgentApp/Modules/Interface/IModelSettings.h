@@ -12,8 +12,6 @@ struct AgentModelProfile {
     QString model;
     QString apiKey;
     int contextWindow = 0;
-    QString apiKeyEnv; // Legacy name to strip from child-process environments.
-    bool legacyKeyPending = false;
     int maxOutputTokens = 0; // Model capacity per response, 0 for automatic.
     int outputBudgetTokens = 0; // User limit per response in tokens, 0 for automatic.
     int taskBudgetFen = 0; // CNY cents. Zero means no monetary limit.
@@ -43,14 +41,13 @@ struct AgentModelSettings {
     QString defaultId;
 };
 
-// ActiveModel is pinned at application startup, including any explicit environment overrides.
+// ActiveModel is pinned at application startup.
 // A failed load leaves it empty so an existing conversation cannot go to a fallback provider.
 class IModelSettings {
 public:
     virtual ~IModelSettings() = default;
     virtual AgentModelSettings ModelSettings() const = 0;
     virtual AgentModelProfile ActiveModel() const = 0;
-    virtual bool ModelEnvironmentOverride() const = 0;
     virtual QString ModelSettingsLoadError() const = 0;
     virtual bool SaveModelSettings(const AgentModelSettings& settings, QString& error) = 0;
     // An empty ID follows the running application default. Named profiles use the latest saved configuration.

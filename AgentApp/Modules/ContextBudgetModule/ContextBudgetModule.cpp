@@ -12,7 +12,11 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
-#include <QStandardPaths>
+#include <QProcessEnvironment>
+#include <QVariant>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 #include <QUuid>
 #include <QDebug>
 
@@ -98,6 +102,7 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
         it.value() = row;
     }
     settings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
+    if (!settings_) { qCritical() << "ProjectModule must provide IModelSettings"; return false; }
     ConfigureRelay();
     InvalidatePersistedRoutes();
     // All modules have finished Initialize by Launch. Publish the mode loaded
@@ -165,69 +170,53 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
 }
 
 void ContextBudgetModule::ConfigureRelay() {
-    auto env = QProcessEnvironment::systemEnvironment();
-    AgentModelProfile model;
-    startupError_.clear();
-    if (settings_) {
-        model = settings_->ActiveModel();
-        startupError_ = settings_->ModelSettingsLoadError();
-        if (startupError_.isEmpty() && (model.baseUrl.isEmpty() || model.model.isEmpty()))
-            startupError_ = QStringLiteral("活动模型服务缺少基础地址或模型 ID");
-    } else {
-        model.baseUrl = env.value("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8082/v1");
-    }
-
-    defaultRoute_ = MakeRoute(model);
-    defaultRoute_.config.remove("api_key"); // Only the startup pipe carries default credentials.
-    const bool legacyUrl = !settings_ || (settings_->ModelEnvironmentOverride() && env.contains("AGENTAPP_QWEN_BASE_URL"));
-    // Strip old credential sources even on a URL override and for unselected profiles.
-    if (settings_) {
-        const auto stored = settings_->ModelSettings();
-        for (const auto& profile : stored.profiles)
-            if (!profile.apiKeyEnv.isEmpty()) env.remove(profile.apiKeyEnv);
-    }
-    if (!model.apiKeyEnv.isEmpty()) env.remove(model.apiKeyEnv);
-    env.remove("AGENTAPP_RELAY_AUTH_MODE");
-    env.remove("AGENTAPP_RELAY_API_KEY");
-    env.remove("AGENTAPP_RELAY_CONTEXT_WINDOW");
-    env.remove("AGENTAPP_RELAY_MODEL");
-    env.remove("AGENTAPP_RELAY_DEFAULT_UNAVAILABLE");
-    const QString key = legacyUrl ? QString{} : model.apiKey;
-    if (startupError_.isEmpty() && !legacyUrl && !model.HasValidApiKey())
-        startupError_ = QStringLiteral("模型服务的 API 密钥无法用于 HTTP Bearer 认证。");
-    const QJsonObject startup{{"auth_mode", legacyUrl ? QStringLiteral("legacy") : QStringLiteral("profile")}, {"api_key", key}};
-    relayStartup_ = QJsonDocument(startup).toJson(QJsonDocument::Compact) + '\n';
-    if (startupError_.isEmpty() && relayStartup_.size() > 128 * 1024)
-        startupError_ = QStringLiteral("模型中继的认证启动参数过长。");
-    if (!startupError_.isEmpty()) {
-        // The shared relay can still serve an explicitly selected, valid profile.
-        defaultRoute_ = {};
-        env.remove("AGENTAPP_QWEN_BASE_URL");
-        env.insert("AGENTAPP_RELAY_DEFAULT_UNAVAILABLE","1");
-        relayStartup_ = QByteArrayLiteral("{\"auth_mode\":\"legacy\",\"api_key\":\"\"}\n");
-    } else {
-        env.insert("AGENTAPP_QWEN_BASE_URL", model.baseUrl);
-        if (settings_) env.insert("AGENTAPP_RELAY_MODEL", model.model);
-    }
-    env.insert("AGENTAPP_RELAY_CONTEXT_WINDOW", QString::number(defaultRoute_.window));
-    env.insert("AGENTAPP_RELAY_NATIVE_MEMORY", "1");
-    env.insert("AGENTAPP_RELAY_MAX_OUTPUT_TOKENS", QString::number(model.maxOutputTokens));
-    env.insert("AGENTAPP_RELAY_OUTPUT_BUDGET_TOKENS", QString::number(model.outputBudgetTokens));
-    const auto limit = [&env](const QString& name, int value, int unset) {
-        if (value == unset) env.remove(name);
-        else env.insert(name, QString::number(value));
-    };
-    limit("AGENTAPP_RELAY_TASK_BUDGET_FEN", model.taskBudgetFen, 0);
-    limit("AGENTAPP_RELAY_DAILY_BUDGET_FEN", model.dailyBudgetFen, 0);
-    limit("AGENTAPP_RELAY_RETRY_LIMIT", model.retryLimit, -1);
-    if (!env.contains("AGENTAPP_STRATA_PROFILE")) {
-        QDir path(QCoreApplication::applicationDirPath());
-        do {
-            const auto profile = path.filePath("runtime/strata/qwen-local.json");
-            if (QFileInfo::exists(profile)) { env.insert("AGENTAPP_STRATA_PROFILE", profile); break; }
-        } while (path.cdUp());
-    }
+    // Do not inherit the desktop's search paths, provider settings or credentials.
+    QProcessEnvironment env;
+#ifdef Q_OS_WIN
+    // QProcess otherwise fills in PATH and SystemRoot from the parent on Windows.
+    wchar_t directory[MAX_PATH + 1];
+    const auto size = GetSystemWindowsDirectoryW(directory, MAX_PATH + 1);
+    const auto root = size && size <= MAX_PATH ? QString::fromWCharArray(directory, size) : QString{};
+    env.insert("SystemRoot", root);
+    env.insert("PATH", root.isEmpty() ? QString{} : root + QStringLiteral("\\System32"));
+    env.insert("WSL_UTF8", "1");
+#else
+    env.insert("PATH", QStringLiteral(""));
+#endif
     process_.setProcessEnvironment(env);
+
+    // Resolve the installed Strata profile relative to the host, never to session data.
+    QString strata;
+    QDir path(QCoreApplication::applicationDirPath());
+    do {
+        const auto candidate = path.filePath("runtime/strata/qwen-local.json");
+        if (QFileInfo(candidate).isFile()) { strata = candidate; break; }
+    } while (path.cdUp());
+
+    const auto model = settings_->ActiveModel();
+    startupError_ = settings_->ModelSettingsLoadError();
+    if (startupError_.isEmpty() && (model.baseUrl.isEmpty() || model.model.isEmpty()))
+        startupError_ = QStringLiteral("活动模型服务缺少基础地址或模型 ID");
+    if (startupError_.isEmpty() && !model.HasValidApiKey())
+        startupError_ = QStringLiteral("模型服务的 API 密钥无法用于 HTTP Bearer 认证。");
+
+    // The default uses the same private pipe and route schema as explicit selections.
+    const auto startup = [&strata](const QJsonValue& route) {
+        return QJsonDocument(QJsonObject{{"default", route}, {"strata_profile", strata}})
+            .toJson(QJsonDocument::Compact) + '\n';
+    };
+    if (startupError_.isEmpty()) {
+        defaultRoute_ = MakeRoute(model);
+        relayStartup_ = startup(defaultRoute_.config);
+        defaultRoute_.config.remove("api_key");
+        if (relayStartup_.size() > 128 * 1024)
+            startupError_ = QStringLiteral("模型中继的启动参数过长。");
+    }
+    if (!startupError_.isEmpty()) {
+        // Keep valid named routes available without publishing a fallback.
+        defaultRoute_ = {};
+        relayStartup_ = startup(QJsonValue::Null);
+    }
 }
 
 ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const AgentModelProfile& profile) {
@@ -337,20 +326,17 @@ void ContextBudgetModule::EnsureEndpoint(Ready ready) {
     if (!endpoint_.isEmpty()) { ready(endpoint_, {}); return; }
     waiting_.append(std::move(ready));
     if (process_.state() != QProcess::NotRunning) return;
-    QString exe = qEnvironmentVariable("AGENTAPP_PYTHON");
-    QStringList args;
-#ifdef Q_OS_WIN
-    if (exe.isEmpty()) {
-        exe = QStandardPaths::findExecutable("py");
-        if (!exe.isEmpty()) args << "-3";
+    const auto interpreter = QCoreApplication::instance()->property("agentapp.pythonProgram");
+    const auto exe = interpreter.isValid() ? interpreter.toString() : QString::fromUtf8(BUDGET_PYTHON_EXECUTABLE);
+    if (!QDir::isAbsolutePath(exe) || !QFileInfo(exe).isFile()) {
+        CompleteStartup(QStringLiteral("找不到已配置的 Python 3 解释器，无法启动上下文预算服务。"));
+        return;
     }
-#endif
-    if (exe.isEmpty()) exe = QStandardPaths::findExecutable("python3");
-    if (exe.isEmpty()) exe = QStandardPaths::findExecutable("python");
-    if (exe.isEmpty()) { CompleteStartup(QStringLiteral("未找到 Python 3，请配置 AGENTAPP_PYTHON")); return; }
     diagnostics_.clear();
     buffer_.clear();
-    args << "-B" << "-u" << QDir(directory_).filePath("budget_guard.py") << policy_ << "--parent-stdin";
+    QStringList args{"-I", "-S", "-B", "-u"};
+    args << QCoreApplication::instance()->property("agentapp.pythonPrefix").toStringList();
+    args << QDir(directory_).filePath("budget_guard.py") << policy_ << "--host-stdin";
     process_.start(exe, args);
 }
 

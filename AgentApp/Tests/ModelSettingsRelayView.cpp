@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QProcess>
+#include <QVariant>
 #include <cstdio>
 
 namespace {
@@ -45,15 +46,18 @@ class ModelSettingsRelayView final : public AgentApp::IAgentView {
         const auto phase = qEnvironmentVariable("AGENT_TEST_MODEL_RELAY_PHASE");
         const bool optionalCount = phase == "optional-count";
         const auto profile = settings_->ActiveModel();
-        const bool overrideUrl = phase == "override-url";
-        if (profile.model.isEmpty() || settings_->ModelEnvironmentOverride() != overrideUrl ||
-            (!overrideUrl && (profile.id != settings_->ModelSettings().defaultId ||
-                              profile.contextWindow != (optionalCount ? 131072 : 8192)))) {
+        const auto python = QCoreApplication::instance()->property("agentapp.pythonProgram").toString();
+        QString error;
+        AgentModelProfile resolved;
+        if (!QDir::isAbsolutePath(python) || !settings_->ModelSettingsLoadError().isEmpty() ||
+            profile.model.isEmpty() || profile.id != settings_->ModelSettings().defaultId ||
+            profile.contextWindow != (optionalCount ? 131072 : 8192) ||
+            !settings_->ResolveModelProfile({}, resolved, error) || resolved != profile ||
+            !settings_->ResolveModelProfile(profile.id, resolved, error) || resolved != profile) {
             std::fputs("Unexpected active model profile\n", stderr);
             QCoreApplication::exit(1);
             return;
         }
-        QString error;
         const auto cwd = QDir::currentPath();
         const QJsonObject context{{"host_os", "fixture"}, {"shell", "fixture"}, {"cwd", cwd},
                                   {"workspace_roots", QJsonArray{cwd}}};
@@ -91,32 +95,34 @@ class ModelSettingsRelayView final : public AgentApp::IAgentView {
             QCoreApplication::exit(1);
             return;
         }
-        budgets_->EnsureEndpoint([this, phase, model = profile.model](const QString& endpoint, const QString& error) {
+        budgets_->EnsureEndpoint([this, phase, profile, python](const QString& endpoint, const QString& error) {
             if (!error.isEmpty() || endpoint.isEmpty()) {
                 qCritical().noquote() << "Cannot start the private budget relay." << error;
                 QCoreApplication::exit(1);
                 return;
             }
-            const int rc = QProcess::execute(qEnvironmentVariable("AGENTAPP_PYTHON"),
+            const int rc = QProcess::execute(python,
                 {"-I", "-B", qEnvironmentVariable("AGENT_TEST_MODEL_RELAY_DRIVER"),
-                 phase == "sessions" ? "--session-requests" : "--request", endpoint, model});
+                 phase == "sessions" ? "--session-requests" : "--request", endpoint, profile.model});
             if (rc == 0 && phase == "optional-count") {
                 waitingForUsage_.start();
                 return;
             }
-            if (rc == 0 && phase == "legacy") {
+            if (rc == 0 && phase == "save-direct") {
                 // Save through the same project-module API used by the settings dialog.
                 auto next = settings_->ModelSettings();
                 for (auto& entry : next.profiles) {
                     if (entry.id == next.defaultId) {
                         entry.apiKey = QStringLiteral("fixture-direct-settings-key");
-                        entry.apiKeyEnv.clear();
                         entry.model = QStringLiteral("settings-saved-direct-model");
                     }
                 }
                 QString saveError;
-                if (!settings_->SaveModelSettings(next, saveError)) {
-                    std::fputs("Could not save the updated fixture profile\n", stderr);
+                AgentModelProfile edited;
+                if (!settings_->SaveModelSettings(next, saveError) || settings_->ActiveModel() != profile ||
+                    !settings_->ResolveModelProfile(next.defaultId, edited, saveError) ||
+                    edited.apiKey != "fixture-direct-settings-key" || edited.model != "settings-saved-direct-model") {
+                    std::fputs("Saving the edited profile failed or changed the startup selection\n", stderr);
                     QCoreApplication::exit(1);
                     return;
                 }

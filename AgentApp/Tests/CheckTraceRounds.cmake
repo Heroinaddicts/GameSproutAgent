@@ -15,6 +15,13 @@ if(DEFINED protocol)
     set(ENV{AGENT_PROTOCOL_SCRIPT} "${CMAKE_CURRENT_LIST_DIR}/ExecutionProtocolServer.py")
     set(ENV{AGENT_PROTOCOL_PYTHON} "${python}")
     set(ENV{AGENTAPP_CODEX_EXE} "${protocol}")
+    file(WRITE "$ENV{AGENTAPP_DATA_DIR}/model-services.json" [=[
+{"version":2,"defaultId":"offline","profiles":[
+    {"id":"offline","name":"Offline","baseUrl":"http://127.0.0.1:1/v1","model":"offline-fixture"}
+]}
+]=])
+else()
+    agent_live_model()
 endif()
 foreach(pass fresh restored)
     if(pass STREQUAL restored)

@@ -4,6 +4,7 @@
 #include "../Shared/SessionDirectories.h"
 #include "../Shared/TicketPaths.h"
 
+#include <QCoreApplication>
 #include <QDebug>
 #include <QDir>
 #include <QFileInfo>
@@ -13,6 +14,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QUuid>
+#include <QVariant>
 #include <algorithm>
 #include <utility>
 
@@ -163,9 +165,17 @@ bool ProjectModule::AcquireProfileLock(const QString& path) {
 }
 
 bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
-    auto location = qEnvironmentVariable("AGENTAPP_DATA_DIR");
-    if (location.isEmpty()) location = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (location.isEmpty() || !QDir().mkpath(location)) {
+    const auto configured = QCoreApplication::instance()->property("agentapp.dataDirectory");
+    const auto location = configured.isValid() ? configured.toString()
+        : QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    // An invalid host path must never redirect an isolated run into the user's profile.
+    if ((configured.isValid() && configured.typeId() != QMetaType::QString) ||
+        location.contains(QChar::Null) || !location.isValidUtf16() ||
+        !QFileInfo(location).filesystemFilePath().is_absolute()) {
+        qCritical() << "AgentApp requires an absolute data directory";
+        return false;
+    }
+    if (!QDir().mkpath(location)) {
         qCritical() << "Cannot create AgentApp data directory" << location;
         return false;
     }

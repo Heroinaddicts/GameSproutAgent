@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import traceback
-from NativeToolsFixture import actor_for, catalog, native_item, projected_menu
+from NativeToolsFixture import actor_for, catalog, host_state, native_item, projected_menu
 from TicketSandboxFixture import filesystem_path
 from NativeHistoryFixture import NativeHistory, PAGES
 
@@ -53,7 +53,11 @@ trace_prompts = {}
 replay_topology = bool(os.getenv("AGENT_OUTPUT_TOPOLOGY_RECOVERY"))
 replay_title = os.getenv("AGENT_OUTPUT_TOPOLOGY_RECOVERY") == "title"
 layout_case = os.getenv("AGENT_OUTPUT_LAYOUT_CASE")
-output_budget = Path(os.getenv("AGENTAPP_DATA_DIR", root / "profile")) / "budget"
+output_budget = Path(os.getenv("AGENT_PROTOCOL_PROFILE") or root / "profile") / "budget"
+assert Path(os.environ["CODEX_HOME"]).samefile(output_budget.parent / "codex")
+assert os.environ["GAMESPROUT_CODEX_QUEUE_MODE"] == "manual"
+assert not {"CODEX_SQLITE_HOME", "CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID"}.intersection(os.environ)
+assert not any(k.startswith("AGENTAPP_") for k in os.environ)
 layout_prompt = ("调整一下，拓扑图在屏幕左边，点击具体的，在右边显示策划案 \n"
                  "还有你这个策划案逆向的也太简单了吧，不够系统不够精细")
 output_prompts = {
@@ -236,7 +240,7 @@ map_opening = ('<!doctype html><meta charset="utf-8"><title>模块关系图</tit
 
 
 def output_facts(thread):
-    owner = json.loads((output_budget / "sessions.json").read_bytes())["agents"]["b"]
+    owner = host_state(output_budget.parent, "budget/sessions.json")["agents"]["b"]
     assert owner["thread"] == thread
     return owner["pinnedContext"]
 
@@ -781,7 +785,7 @@ print('ISOLATED_WRITE_PROBE_OK')
     assert checkpoint["ok"] is True and checkpoint["next"] == "report" and checkpoint["reason"] == reason, checkpoint
 
     profile = filesystem_path(root / "profile")
-    jobs = json.loads((profile / "collaboration-dispatch.json").read_bytes())["jobs"]
+    jobs = host_state(profile, "collaboration-dispatch.json")["jobs"]
     job, = [row for row in jobs if row["number"] == order["number"]]
     assert (job["kind"], job["owner"], job["phase"], job["turn"], job["revision"]) == ("execute", "a", "running", turn, 2), job
     note = "Service/proof.txt:1 reads " + line["text"]
@@ -796,7 +800,7 @@ print('ISOLATED_WRITE_PROBE_OK')
 
 
 def check_directories(thread, turn):
-    registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
+    registry = host_state(root / "profile", "budget/sessions.json")
     owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
     context = owner["pinnedContext"]
     roots = context["workspace_roots"]
@@ -901,7 +905,7 @@ def execute(thread, turn, label):
             wait("ready-" + turn)
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "resume":
                 def direct_binding():
-                    registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
+                    registry = host_state(root / "profile", "budget/sessions.json")
                     owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
                     return owner["pinnedContext"].get("session_work")
                 binding = direct_binding()
@@ -1082,7 +1086,7 @@ def execute(thread, turn, label):
             if label == "parallelB" and policies[thread]["type"] == "dangerFullAccess":
                 published = tool_result(thread, turn, "external-report", "create_file",
                                         {"path":"@output/external.md", "content":"# 外部报告\n"})
-                projects = json.loads((root / "profile/projects.json").read_bytes())["projects"]
+                projects = host_state(root / "profile", "projects.json")["projects"]
                 configured, = [Path(row["outputDirectory"]) for row in projects if row["id"] == "q"]
                 assert published["ok"] and Path(published["output_path"]) == configured / "external.md", published
             elif label in ("holdA", "parallelB"):
@@ -1323,7 +1327,7 @@ for line in sys.stdin:
     if native_skills and queued:
         assert skill_reads==1
         thread, message, grant = p["threadId"], p["input"][0], result["turn"]
-        facts = json.loads((output_budget/"sessions.json").read_bytes())["agents"][actors[thread]]["pinnedContext"]
+        facts = host_state(output_budget.parent, "budget/sessions.json")["agents"][actors[thread]]["pinnedContext"]
         assert facts["allow_plan"] is True and not facts.get("verificationOnly") and not facts.get("isolated_work_order")
         if first_grant is None:
             assert message["text"]=="Explain $guide ", message
@@ -1405,7 +1409,7 @@ for line in sys.stdin:
             assert "SBX_NONET_ACTIVE" not in terminal_rules
         metadata = {}
         if requirement_dispatch:
-            registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
+            registry = host_state(root / "profile", "budget/sessions.json")
             owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
             assert "spec-rev-" not in terminal_rules
             metadata["spec"] = owner["pinnedContext"].get("project_spec")
@@ -1440,7 +1444,7 @@ for line in sys.stdin:
                             task_id=facts["task_id"],
                             output_facts={k:v for k,v in facts.items() if k.startswith("output_") or k in ("sandbox","native_commands")})
         if os.getenv("AGENT_DIRECT_WORKFLOW"):
-            registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
+            registry = host_state(root / "profile", "budget/sessions.json")
             owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
             metadata["binding"] = owner["pinnedContext"].get("session_work")
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements":

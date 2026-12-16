@@ -2,6 +2,7 @@
 #include "IProjectModule.h"
 #include "IContextBudgetModule.h"
 #include "AgentStateFile.h"
+#include <QVariant>
 #include <QApplication>
 #include <QDir>
 #include <QEventLoop>
@@ -64,7 +65,7 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         return endpoint;
     }
     void CheckFailedPublication() {
-        const bool hasPython = !qEnvironmentVariableIsEmpty("AGENTAPP_PYTHON");
+        const bool hasPython = !QCoreApplication::instance()->property("agentapp.pythonProgram").toString().isEmpty();
         const auto previous = hasPython ? StartRelay() : QString{};
         QEventLoop loop;
         QString disconnected, error;

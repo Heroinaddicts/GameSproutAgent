@@ -2,6 +2,7 @@
 #include "../Modules/Shared/ContextWindowPolicy.h"
 #include "AgentPresentation.h"
 #include "IProjectModule.h"
+#include "IModelSettings.h"
 #include <QApplication>
 #include <QFile>
 #include <QJsonDocument>
@@ -36,7 +37,11 @@ class AgentBudgetView final : public AgentApp::IAgentView {
     IProjectModule* projects_ = nullptr;
     bool done_ = false;
     bool Initialize(AgentApp::AgentViewApi* api) override {
-        return AgentGetModule(api, budgets_, ContextBudgetModule) && AgentGetModule(api, projects_, ProjectModule);
+        if (!AgentGetModule(api, budgets_, ContextBudgetModule) || !AgentGetModule(api, projects_, ProjectModule))
+            return false;
+        const auto* settings = api->GetAgentModule<IModelSettings>("ProjectModule");
+        return settings && settings->ModelSettingsLoadError().isEmpty() &&
+               settings->ActiveModel().id == qEnvironmentVariable("AGENT_BUDGET_PROFILE");
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void LaunchFinished(AgentApp::AgentViewApi*) override {}

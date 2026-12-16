@@ -11,9 +11,10 @@ import tempfile
 import threading
 from urllib.parse import urlsplit
 
-LEGACY_KEY = "fixture-settings-key"
 DIRECT_KEY = "fixture-direct-settings-key"
 PAIRED_KEY = "fixture-paired-settings-key"
+POLLUTED_KEY = "fixture-environment-key"
+FIXTURE_KEYS = (DIRECT_KEY, PAIRED_KEY, POLLUTED_KEY)
 SHARED_MODEL = "settings-saved-direct-model"
 PROMPT = "Check the selected model service."
 SESSION_REPLIES = {"chosen": "Answer from the selected service.", "paired": "Answer from the paired service."}
@@ -27,7 +28,11 @@ class Backend(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         authorization = self.headers.get_all("Authorization", [])
-        authenticated = authorization == self.server.expected_authorization
+        authenticated = authorization == self.server.expected_authorization and not self.headers.get_all("api-key")
+        payload = json.dumps(body)
+        if any(key in payload for key in FIXTURE_KEYS):
+            self.send_error(400, "Credential in request body")
+            return
         self.server.receipts.append({
             "path": self.path, "model": body.get("model"),
             "input": body.get("input"), "max_output_tokens": body.get("max_output_tokens"),
@@ -95,6 +100,43 @@ def check_pair(receipts, prefix, model, prompt, authorization_count):
     assert all(r["auth_matches"] and r["authorization_count"] == authorization_count for r in receipts), receipts
 
 
+def _protect_fixture(data):
+    if os.name != "nt":
+        return data
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
+
+    buffer = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.addressof(buffer))
+    result = Blob()
+    # Match the desktop's current-user DPAPI storage with UI forbidden.
+    if not ctypes.windll.crypt32.CryptProtectData(ctypes.byref(source), None, None, None, None, 1,
+                                                 ctypes.byref(result)):
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
+
+
+def write_model_settings(profile, settings, credentials):
+    """Seed a fresh desktop fixture with v2 metadata and synthetic keys by profile ID."""
+    assert settings["version"] == 2 and "credentialFile" not in settings
+    assert not (profile / "model-services.json").exists()
+    endpoints = {row["id"]: row["baseUrl"] for row in settings["profiles"]}
+    if credentials:
+        keys = {key: {"baseUrl": endpoints[key], "key": value} for key, value in credentials.items()}
+        data = _protect_fixture(json.dumps(keys).encode())
+        store = profile / "model-credentials-Sample"
+        with os.fdopen(os.open(store, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as output:
+            output.write(data)
+        settings = dict(settings, credentialFile=store.name)
+    (profile / "model-services.json").write_text(json.dumps(settings), encoding="utf-8")
+
+
 def desktop_fixture(agent, driver, root, ports):
     # The same script runs as a standalone request client under python -I.
     from TestPluginFixture import temporary_plugins
@@ -113,7 +155,8 @@ def desktop_fixture(agent, driver, root, ports):
     shutil.copy2(driver, views)
 
     # If startup falls back to a built-in provider, catch it before DNS lookup or connect.
-    (root / "sitecustomize.py").write_text(f'''import sys
+    hook = (root / "sitecustomize.py").resolve()
+    hook.write_text(f'''import sys
 from pathlib import Path
 
 def only_fixture(event, args):
@@ -133,8 +176,8 @@ if Path(sys.argv[0]).name == "budget_guard.py":
 ''', encoding="utf-8")
     env = {**os.environ, "AGENTAPP_DATA_DIR": str(profile), "AGENTAPP_PYTHON": sys.executable,
            "AGENT_TEST_MODEL_RELAY_DRIVER": str(Path(__file__).resolve()), "QT_QPA_PLATFORM": "offscreen",
-           "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
-    for name in ("AGENTAPP_QWEN_BASE_URL", "AGENTAPP_QWEN_MODEL", "AGENTAPP_RELAY_API_KEY", "AGENT_TEST_MODEL_SETTINGS_KEY",
+           "AGENT_TEST_RELAY_HOOK": str(hook), "PYTHONDONTWRITEBYTECODE": "1"}
+    for name in ("PYTHONPATH", "AGENTAPP_QWEN_BASE_URL", "AGENTAPP_QWEN_MODEL", "AGENTAPP_RELAY_API_KEY", "AGENT_TEST_MODEL_SETTINGS_KEY",
                  "AGENTAPP_RELAY_AUTH_MODE", "AGENTAPP_RELAY_CONTEXT_WINDOW", "AGENT_TEST_PAIRED_MODEL_KEY"):
         env.pop(name, None)
     return profile, [str(agent), f"--plugin-dir={plugins}"], env
@@ -144,42 +187,31 @@ def run(agent, driver, root, backend, alternate, sessions=False):
     profile, command, env = desktop_fixture(agent, driver, root, (backend.server_port, alternate.server_port))
     base = f"http://127.0.0.1:{backend.server_port}"
     model = "settings-relay-fixture"
-    settings = {"version": 1, "defaultId": "chosen", "profiles": [
+    settings = {"version": 2, "defaultId": "chosen", "profiles": [
         {"id": "unused", "name": "Unused", "baseUrl": base + "/unused/v1", "model": "unused-model"},
         {"id": "chosen", "name": "Selected", "baseUrl": base + "/selected/v1", "model": model,
-         "apiKeyEnv": "AGENT_TEST_MODEL_SETTINGS_KEY", "contextWindow": 8192},
+         "contextWindow": 8192},
     ]}
     if sessions:
         settings["profiles"].append({"id": "paired", "name": "Paired",
                                      "baseUrl": f"http://127.0.0.1:{alternate.server_port}{alternate.prefix}",
-                                     "model": SHARED_MODEL, "apiKeyEnv": "AGENT_TEST_PAIRED_MODEL_KEY",
-                                     "contextWindow": 12288})
+                                     "model": SHARED_MODEL, "contextWindow": 12288})
+    write_model_settings(profile, settings, {"paired": PAIRED_KEY} if sessions else {})
     settings_path = profile / "model-services.json"
-    settings_path.write_text(json.dumps(settings), encoding="utf-8")
     print("Model settings relay fixture:", root, flush=True)
     saved_settings = None
-    for phase in (("legacy", "sessions") if sessions else ("legacy", "saved-direct", "override-url")):
+    for phase in (("save-direct", "sessions") if sessions else ("save-direct", "saved-direct", "polluted")):
         child_env = {**env, "AGENT_TEST_MODEL_RELAY_PHASE": phase}
-        expected_model = SHARED_MODEL
-        receiving = backend
-        if phase == "legacy":
-            child_env["AGENT_TEST_MODEL_SETTINGS_KEY"] = LEGACY_KEY
-            if sessions:
-                child_env["AGENT_TEST_PAIRED_MODEL_KEY"] = PAIRED_KEY
-            receiving.expected_authorization = ["Bearer " + LEGACY_KEY]
-            expected_model = model
-        elif phase == "saved-direct":
-            receiving.expected_authorization = ["Bearer " + DIRECT_KEY]
-        elif phase == "sessions":
-            backend.expected_authorization = ["Bearer " + DIRECT_KEY]
+        initial = phase == "save-direct"
+        backend.expected_authorization = [] if initial else ["Bearer " + DIRECT_KEY]
+        if phase != "saved-direct":
+            child_env.update(AGENTAPP_QWEN_BASE_URL=f"http://127.0.0.1:{alternate.server_port}{alternate.prefix}",
+                             AGENTAPP_QWEN_MODEL="fixture-environment-model", AGENTAPP_RELAY_API_KEY=POLLUTED_KEY,
+                             AGENT_TEST_MODEL_SETTINGS_KEY=POLLUTED_KEY, AGENT_TEST_PAIRED_MODEL_KEY=POLLUTED_KEY)
+        if phase == "sessions":
             alternate.expected_authorization = ["Bearer " + PAIRED_KEY]
             backend.reply_text, alternate.reply_text = SESSION_REPLIES["chosen"], SESSION_REPLIES["paired"]
-        else:
-            receiving = alternate
-            child_env["AGENTAPP_QWEN_BASE_URL"] = f"http://127.0.0.1:{alternate.server_port}{alternate.prefix}"
-            expected_model = "qwen3.8-flash-next"  # Existing URL-only override on a nonstandard endpoint.
-        before = len(receiving.receipts)
-        total_before = len(backend.receipts) + len(alternate.receipts)
+        before = len(backend.receipts)
         alternate_before = len(alternate.receipts)
         audit = root / "guard-audit-ready"
         audit.unlink(missing_ok=True)
@@ -187,14 +219,14 @@ def run(agent, driver, root, backend, alternate, sessions=False):
         with log.open("wb") as output:
             result = subprocess.run(command, cwd=root, env=child_env, stdout=output,
                                     stderr=subprocess.STDOUT, timeout=35)
-        receipts = receiving.receipts[before:]
+        receipts = backend.receipts[before:]
         if phase == "sessions":
             by_profile = {"chosen": receipts, "paired": alternate.receipts[alternate_before:]}
             receipt_text = json.dumps(by_profile, indent=2)
         else:
             receipt_text = json.dumps(receipts, indent=2)
         output = log.read_bytes()
-        for key in (DIRECT_KEY, LEGACY_KEY, PAIRED_KEY):
+        for key in FIXTURE_KEYS:
             if key in receipt_text or any(key.encode(codec) in output for codec in ("utf-8", "utf-16-le", "utf-16-be")):
                 raise AssertionError(f"A fixture key appeared in request data or the desktop log in {phase}")
         (root / f"upstream-{phase}.json").write_text(receipt_text, encoding="utf-8")
@@ -202,6 +234,23 @@ def run(agent, driver, root, backend, alternate, sessions=False):
             raise AssertionError(f"Desktop exit {result.returncode} in {phase} at {root}\n"
                                  + output.decode("utf-8", errors="replace")[-2500:])
         assert audit.is_file() and not (root / "blocked-upstream.txt").exists(), (phase, root)
+        if initial:
+            saved_settings = settings_path.read_bytes()
+            metadata = json.loads(saved_settings)
+            assert metadata["version"] == 2 and metadata["defaultId"] == "chosen"
+            assert all(not {"apiKey", "apiKeyEnv", "legacyKeyEnv", "legacyKeyPending"}.intersection(row)
+                       for row in metadata["profiles"])
+            store = profile / metadata["credentialFile"]
+            assert store.parent == profile and store.is_file()
+            saved_credentials = store.read_bytes()
+            assert saved_credentials
+        else:
+            assert settings_path.read_bytes() == saved_settings, f"{phase} rewrote the saved selection"
+            assert store.read_bytes() == saved_credentials, f"{phase} rewrote the saved credentials"
+        for path in profile.rglob("*.json"):
+            data = path.read_bytes()
+            if any(key.encode() in data for key in FIXTURE_KEYS):
+                raise AssertionError(f"A fixture key appeared in {path.name} in {phase}")
         if phase == "sessions":
             for profile_id, server, reserved in (("chosen", backend, 2048), ("paired", alternate, 3072)):
                 rows = by_profile[profile_id]
@@ -213,25 +262,15 @@ def run(agent, driver, root, backend, alternate, sessions=False):
                     assert pair[1]["max_output_tokens"] == reserved, (profile_id, turn, pair[1])
             replies = json.loads((root / "session-client.json").read_text(encoding="utf-8"))
             assert len(replies) == len(SESSION_ORDER), replies
-            assert settings_path.read_bytes() == saved_settings, "Bindings rewrote the saved selection"
             continue
-        assert len(backend.receipts) + len(alternate.receipts) == total_before + 2, phase
-        check_pair(receipts, receiving.prefix, expected_model, PROMPT, 0 if phase == "override-url" else 1)
-        if phase != "override-url":
-            # Saved context window 8192 limits the 16384 reader target and reserves a quarter for output.
-            assert receipts[1]["max_output_tokens"] == 2048, (phase, receipts)
-        if phase == "legacy":
-            saved_settings = settings_path.read_bytes()
-            metadata = json.loads(saved_settings)
-            assert metadata["version"] == 2 and metadata["defaultId"] == "chosen"
-            assert (profile / metadata["credentialFile"]).is_file()
-            assert all(key.encode() not in saved_settings for key in (DIRECT_KEY, LEGACY_KEY, PAIRED_KEY))
-        else:
-            assert settings_path.read_bytes() == saved_settings, f"{phase} rewrote the saved selection"
+        assert len(alternate.receipts) == alternate_before, f"Unexpected request to the alternate service in {phase}"
+        check_pair(receipts, backend.prefix, model if initial else SHARED_MODEL, PROMPT, 0 if initial else 1)
+        # Saved context window 8192 limits the 16384 reader target and reserves a quarter for output.
+        assert receipts[1]["max_output_tokens"] == 2048, (phase, receipts)
     if sessions:
         print("Verified four alternating thread replies, with authenticated counting and inference on both origins.")
     else:
-        print("Verified v1 environment key, saved direct key after restart, and anonymous URL override on both requests.")
+        print("Verified anonymous v2 startup, saved direct credentials after restart and unchanged routes under pollution.")
 
 
 if __name__ == "__main__":
