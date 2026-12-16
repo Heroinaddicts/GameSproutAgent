@@ -15,6 +15,24 @@ add_executable(AgentApp WIN32 main.cpp AgentMainWindow.cpp AgentMainWindow.h Age
 target_link_libraries(AgentApp PRIVATE AgentApp::LauncherApi Foundation::Foundation Qt6::Widgets ${CMAKE_DL_LIBS})
 set_target_properties(AgentApp PROPERTIES AUTOUIC ON AUTORCC ON RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 
+# Check the installed runtime even when AgentApp needs no relink. Under CMP0112
+# the two path components do not add a reverse dependency on the executable.
+set(AGENTAPP_CODEX_TARGET_DIR "${CMAKE_BINARY_DIR}/codex-release-target" CACHE PATH
+    "Dedicated Cargo target directory for the AgentApp Release runtime")
+set(AGENTAPP_CODEX_CARGO_CONFIG "" CACHE FILEPATH
+    "Optional Cargo configuration for building the AgentApp Release runtime")
+find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
+add_custom_target(AgentAppCodexRelease
+    COMMAND "${CMAKE_COMMAND}"
+        "-Drelease=$<CONFIG:Release>"
+        "-Dpython=$<$<BOOL:${Python3_Interpreter_FOUND}>:${Python3_EXECUTABLE}>"
+        "-Dapp=$<TARGET_FILE_DIR:AgentApp>/$<TARGET_FILE_NAME:AgentApp>"
+        "-Dtarget_dir=${AGENTAPP_CODEX_TARGET_DIR}"
+        "-Dcargo_config=${AGENTAPP_CODEX_CARGO_CONFIG}"
+        -P "${agentapp_root}/CMake/EnsureCodexRelease.cmake"
+    VERBATIM)
+add_dependencies(AgentApp AgentAppCodexRelease)
+
 if(WIN32)
     # Foundation stages its private libraries and matching CRT beside Foundation.dll.
     function(agent_sdk_dlls directory sources outputs)
