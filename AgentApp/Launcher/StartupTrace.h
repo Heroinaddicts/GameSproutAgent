@@ -17,6 +17,7 @@ namespace AgentApp::StartupTrace {
 
 // Available before QApplication exists and after it has been destroyed.
 inline bool enabled() noexcept {
+#ifdef AGENTAPP_TEST_HOST
     static const bool active = [] {
 #ifdef _MSC_VER
         char value[2]{};
@@ -29,6 +30,9 @@ inline bool enabled() noexcept {
 #endif
     }();
     return active;
+#else
+    return false;
+#endif
 }
 
 // Only fixed phase/event labels and numeric fields belong here. Plugin file

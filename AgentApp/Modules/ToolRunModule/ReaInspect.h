@@ -82,7 +82,7 @@ inline bool insideProject(QString root,QString path) {
 // Locate only an application-owned deployment. In particular do not run
 // node, an npm shim, or a REA installation discovered via the target's cwd.
 inline Runtime runtime(const QString& project) {
-    QString root = QDir::fromNativeSeparators(qEnvironmentVariable("AGENTAPP_REA_ROOT"));
+    QString root = QDir::fromNativeSeparators(ToolProcess::hostSettings().reaRoot);
     if (root.isEmpty()) {
         QDir dir(QCoreApplication::applicationDirPath());
         do {

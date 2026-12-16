@@ -11,6 +11,7 @@
 #include "TicketBuildTool.h"
 #include "TicketFileTools.h"
 #include "ToolArguments.h"
+#include "ToolProcess.h"
 #include "../Shared/CommandScratch.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/SessionDirectories.h"
@@ -139,6 +140,7 @@ void captureWorkspace(ProjectToolRecord& record) {
 }
 
 bool ToolRunModule::Initialize(AgentApp::AgentModuleApi* api) {
+    ToolProcess::hostSettings(QCoreApplication::instance());
     pool_.setMaxThreadCount(2);
     reader_.setMaxThreadCount(2);
     return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, collaboration_, CollaborationModule)

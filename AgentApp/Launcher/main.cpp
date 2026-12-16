@@ -2,11 +2,19 @@
 #include "FoundationExport.h"
 #include "PluginHost.h"
 #include "StartupTrace.h"
+#ifdef AGENTAPP_TEST_HOST
+#include "../Tests/TestHostBootstrap.h"
+#endif
+#ifdef AGENTAPP_CODEX_RELEASE
+#include <CodexManifest.h>
+#endif
 
 #include <QApplication>
+#include <QByteArray>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QTimer>
+#include <QVariant>
 
 #include <atomic>
 #include <csignal>
@@ -28,33 +36,31 @@ void requestStop(int) noexcept {
     stopRequested.store(true, std::memory_order_relaxed);
 }
 
-// The override names a deployment root containing Logic/Module and Logic/View.
-std::filesystem::path pluginRoot() {
+bool selectPluginRoot(std::filesystem::path& directory) {
     QString root = QCoreApplication::applicationDirPath();
     const QString prefix = QStringLiteral("--plugin-dir=");
     for (const QString& argument : QCoreApplication::arguments()) {
-        if (argument.startsWith(prefix)) {
-            root = argument.mid(prefix.size());
-        } else if (argument == QStringLiteral("--plugin-dir")) {
-            root.clear();
-        }
+        if (!argument.startsWith(prefix) && argument != QStringLiteral("--plugin-dir")) continue;
+#ifdef AGENTAPP_TEST_HOST
+        root = argument.mid(prefix.size());
+#else
+        std::fputs("AgentApp: --plugin-dir is only supported by AgentAppTestHost.\n", stderr);
+        return false;
+#endif
     }
-    return root.isEmpty() ? std::filesystem::path{} : QDir(root).filesystemAbsolutePath();
+    if (root.isEmpty() || !QDir(root).exists()) {
+        std::fputs("AgentApp: plugin root must be an existing directory.\n", stderr);
+        return false;
+    }
+    directory = QDir(root).filesystemAbsolutePath();
+    return true;
 }
 
 int run(QApplication& app, Foundation::FoundationApi& foundation, AgentApp::PluginHost& plugins,
-        AgentApp::AgentMainWindow& window, int argc, char** argv) {
+        AgentApp::AgentMainWindow& window, const std::filesystem::path& root, int argc, char** argv) {
     if (!trace::check("foundation_initialize", [&] { return foundation.Initialize(argc, argv); }) ||
         !trace::check("foundation_launch", [&] { return foundation.Launch(); })) {
         std::fputs("AgentApp: Foundation startup failed.\n", stderr);
-        return EXIT_FAILURE;
-    }
-    std::filesystem::path root;
-    if (!trace::check("plugin_root", [&] {
-            root = pluginRoot();
-            return !root.empty() && std::filesystem::is_directory(root);
-        })) {
-        std::fputs("AgentApp: plugin root must be an existing directory.\n", stderr);
         return EXIT_FAILURE;
     }
     if (!trace::check("plugin_start", [&] { return plugins.Start(root, window); })) {
@@ -62,7 +68,11 @@ int run(QApplication& app, Foundation::FoundationApi& foundation, AgentApp::Plug
     }
 
     const bool smokeTest = foundation.GetLaunchArg("smoke-test") != nullptr;
-    const bool diagnose = qEnvironmentVariableIntValue("AGENTAPP_UI_TIMING") == 1;
+#ifdef AGENTAPP_TEST_HOST
+    const bool diagnose = AgentApp::TestHostBootstrap::uiTiming();
+#else
+    constexpr bool diagnose = false;
+#endif
     QElapsedTimer frame;
     qint64 longestGap = 0, slowestUpdate = 0;
     bool firstUpdate = trace::enabled();
@@ -120,6 +130,10 @@ int launch(int argc, char** argv) {
         std::fputs("AgentApp: failed to install shutdown handlers.\n", stderr);
         return EXIT_FAILURE;
     }
+#ifdef AGENTAPP_TEST_HOST
+    // The temporary profile must outlive both QApplication and the plugin libraries.
+    AgentApp::TestHostBootstrap testHost;
+#endif
     // Qt plugins can register application-destruction callbacks in their dependent libraries.
     // Keep those libraries loaded until QApplication has finished invoking the callbacks.
     std::optional<AgentApp::PluginHost> pluginStorage;
@@ -128,6 +142,16 @@ int launch(int argc, char** argv) {
     trace::mark("qapplication", "end");
     // Keep the profile namespace stable even when a launcher lowercases argv[0].
     QCoreApplication::setApplicationName(QStringLiteral("AgentApp"));
+#ifdef AGENTAPP_CODEX_RELEASE
+    static_assert(sizeof(AGENTAPP_CODEX_MANIFEST_SHA256) == 65);
+    QCoreApplication::instance()->setProperty("agentapp.codexManifestSha256",
+                                             QByteArrayLiteral(AGENTAPP_CODEX_MANIFEST_SHA256));
+#endif
+#ifdef AGENTAPP_TEST_HOST
+    if (!testHost.configure()) return EXIT_FAILURE;
+#endif
+    std::filesystem::path root;
+    if (!trace::check("plugin_root", [&] { return selectPluginRoot(root); })) return EXIT_FAILURE;
     trace::mark("foundation_create", "begin");
     Foundation::FoundationApi* foundation = CreateFoundation();
     trace::mark("foundation_create", foundation ? "end" : "failed");
@@ -143,7 +167,7 @@ int launch(int argc, char** argv) {
         AgentApp::AgentMainWindow window;
         trace::mark("window_create", "end");
         try {
-            result = run(app, *foundation, plugins, window, argc, argv);
+            result = run(app, *foundation, plugins, window, root, argc, argv);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "AgentApp: %s\n", error.what());
         } catch (...) {

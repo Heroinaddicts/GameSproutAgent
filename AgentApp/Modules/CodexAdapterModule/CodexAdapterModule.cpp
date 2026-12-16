@@ -23,11 +23,31 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QScopeGuard>
-#include <QStandardPaths>
 #include <QTimer>
+#include <QVariant>
 #include <algorithm>
 
 namespace {
+
+QProcessEnvironment nativeEnvironment(const QString& home) {
+    auto env = QProcessEnvironment::systemEnvironment();
+    // Keep the host toolchain and protocol fixture controls. The relay alone
+    // supplies model routing. External aliases, credentials and proxy settings
+    // must not redirect the child or its local connection.
+    for (const auto& key : env.keys()) {
+        const auto name = key.toUpper();
+        if (name.startsWith("AGENT_PROTOCOL_")) continue;
+        if (name.startsWith("AGENTAPP_") || name.startsWith("CODEX_") || name.startsWith("GAMESPROUT_") ||
+            name.startsWith("OPENAI_") || name.startsWith("AZURE_OPENAI_") || name.startsWith("CHATGPT_") ||
+            name.startsWith("QWEN_") || name.startsWith("OLLAMA_") || name.startsWith("ANTHROPIC_") ||
+            name.endsWith("_API_KEY") || name.endsWith("_API_BASE") || name.endsWith("_BASE_URL") || name == "HTTP_PROXY" ||
+            name == "HTTPS_PROXY" || name == "ALL_PROXY" || name == "NO_PROXY")
+            env.remove(key);
+    }
+    env.insert("CODEX_HOME", QDir::toNativeSeparators(home));
+    env.insert("GAMESPROUT_CODEX_QUEUE_MODE", "manual");
+    return env;
+}
 
 bool projectEdit(const QString& tool) {
     return tool == "create_file" || tool == "edit_file" || tool == "export_command";
@@ -215,10 +235,6 @@ bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi* api) {
 bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
     modelSettings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
     if (!modelSettings_) return false;
-    for (const auto& profile : modelSettings_->ModelSettings().profiles)
-        if (!profile.apiKeyEnv.isEmpty()) credentialEnvironment_.append(profile.apiKeyEnv);
-    const auto key = modelSettings_->ActiveModel().apiKeyEnv;
-    if (!key.isEmpty()) credentialEnvironment_.append(key);
     sessionDirectorySubscription_ = productSessions_->Subscribe([this](const QString& id) {
         if (!id.isEmpty()) return;
         QString error;
@@ -933,6 +949,7 @@ void CodexAdapterModule::Failure(const QString& sessionId, const QString& messag
 
 void CodexAdapterModule::ProcessLost(const QString& cause) {
     ready_ = false;
+    ++connectionGeneration_;
     nativeQueue_.clear();
     CancelRestore();
     localShell_.clear();
@@ -963,34 +980,27 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
 
 void CodexAdapterModule::StartServer(const QString& endpoint) {
     const QString applicationDir = QCoreApplication::applicationDirPath();
-    const QString exe = CodexExecutable::resolve(applicationDir);
-    if (exe.isEmpty()) {
-        const auto bundled = CodexExecutable::bundledPath(applicationDir);
-        ProcessLost(bundled.isEmpty()
-            ? QStringLiteral("未找到 Codex。请部署应用配套的 codex-runtime 目录，安装系统 Codex，或设置 AGENTAPP_CODEX_EXE。")
-            : QStringLiteral("配套的 Codex 缺失或不可执行（%1）。请重新部署 codex-runtime 目录，或设置 AGENTAPP_CODEX_EXE。")
-                  .arg(QDir::toNativeSeparators(bundled)));
+    const auto* app = QCoreApplication::instance();
+    QString exe = QDir::fromNativeSeparators(app->property("agentapp.codexProgram").toString());
+    std::optional<CodexTransport::Runtime> runtime;
+    const auto paired = CodexExecutable::bundledPath(applicationDir);
+    if (exe.isEmpty() || QDir::cleanPath(exe) == paired || QFileInfo(exe) == QFileInfo(paired)) {
+        exe = CodexExecutable::resolve(applicationDir);
+        runtime.emplace(CodexTransport::Runtime{applicationDir, app->property("agentapp.codexManifestSha256").toByteArray()});
+    }
+    if (!QDir::isAbsolutePath(exe) || !QFileInfo(exe).isFile() || !QFileInfo(exe).isExecutable()) {
+        ProcessLost(QStringLiteral("未找到可执行的 Codex 配套程序，请重新部署应用同级的 codex-runtime 目录。"));
         return;
     }
-    const QString data = qEnvironmentVariable("AGENTAPP_DATA_DIR", QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
+    const auto data = projects_->DataDirectory();
     const QString home = QDir(data).absoluteFilePath("codex");
-    if (!QDir().mkpath(home)) {
+    if (!QDir::isAbsolutePath(data) || !QDir().mkpath(home) || ProjectFileAccess::isLink(QFileInfo(home))) {
         ProcessLost(QStringLiteral("无法建立 Codex 会话目录：") + home);
         return;
     }
-    auto environment = QProcessEnvironment::systemEnvironment();
-#ifdef Q_OS_WIN
-    // This standalone CLI is launched by Qt and has no registered Core package activation.
-    environment.remove("CODEX_WINDOWS_REGISTERED_CORE");
-    environment.remove("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY");
-#endif
-    environment.insert("CODEX_HOME", QDir::toNativeSeparators(home));
+    auto environment = nativeEnvironment(home);
     QString pathError;
     if (!AddLocalToolPaths(environment, data, pathError)) { ProcessLost(pathError); return; }
-    environment.remove("AGENTAPP_RELAY_API_KEY");
-    for (const auto& key : std::as_const(credentialEnvironment_)) environment.remove(key);
-    for (const auto& profile : modelSettings_->ModelSettings().profiles)
-        if (!profile.apiKeyEnv.isEmpty()) environment.remove(profile.apiKeyEnv);
     // 用 TOML 字符串传递 provider 的用户配置，QProcess 逐参数启动。
     const auto tomlString = [](const QString& value) {
         QByteArray array = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
@@ -1013,8 +1023,8 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
          << "-c" << "memories.generate_memories=false"
          << "-c" << "memories.use_memories=false";
     args << "app-server" << "--listen" << "stdio://";
-    environment.insert("GAMESPROUT_CODEX_QUEUE_MODE", "manual");
-    transport_->Start(exe, args, home, environment);
+    ++connectionGeneration_;
+    transport_->Start(exe, args, home, environment, runtime);
 }
 
 void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) {
@@ -1075,10 +1085,10 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
 void CodexAdapterModule::EnsureNativeConnection() {
     if (!transport_) {
         transport_ = std::make_unique<CodexTransport>([this] {
-            const auto generation = ++connectionGeneration_;
+            const auto generation = connectionGeneration_;
             QTimer::singleShot(30000, transport_.get(), [this, generation] {
                 if (!ready_ && transport_->Active() && connectionGeneration_ == generation) {
-                    disconnectCause_ = QStringLiteral("Codex 初始化超时，请检查当前 Codex 安装、配套目录 codex-runtime 或 AGENTAPP_CODEX_EXE 设置。");
+                    disconnectCause_ = QStringLiteral("Codex 初始化超时，请检查随应用部署的 codex-runtime 目录。");
                     transport_->Kill();
                 }
             });
@@ -1116,8 +1126,9 @@ void CodexAdapterModule::EnsureNativeConnection() {
         });
     }
     if (!transport_->Active()) {
-        budgets_->EnsureEndpoint([this, context=QPointer(transport_.get())](const QString& endpoint, const QString& error) {
-            if (!context || context->Active()) return;
+        budgets_->EnsureEndpoint([this, context=QPointer(transport_.get()), generation=connectionGeneration_]
+                                 (const QString& endpoint, const QString& error) {
+            if (!context || context->Active() || generation != connectionGeneration_) return;
             if (!error.isEmpty()) { ProcessLost(error); return; }
             StartServer(endpoint);
         });

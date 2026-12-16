@@ -10,10 +10,16 @@ if(NOT EXISTS "${foundation_runtime}" AND NOT (MSVC AND EXISTS "${foundation_deb
     message(FATAL_ERROR "Missing Foundation SDK. Build Foundation for the selected configuration or set FOUNDATION_BIN_DIR to its SDK binary directory.")
 endif()
 
-add_executable(AgentApp WIN32 main.cpp AgentMainWindow.cpp AgentMainWindow.h AgentMainWindow.ui
-    PluginHost.cpp PluginHost.h StartupTrace.h AgentLauncherApi.h Workbench.qrc)
-target_link_libraries(AgentApp PRIVATE AgentApp::LauncherApi Foundation::Foundation Qt6::Widgets ${CMAKE_DL_LIBS})
-set_target_properties(AgentApp PROPERTIES AUTOUIC ON AUTORCC ON RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+set(codex_manifest_dir "${CMAKE_CURRENT_BINARY_DIR}/codex/$<CONFIG>")
+function(agent_add_host target)
+    add_executable(${target} WIN32 main.cpp AgentMainWindow.cpp AgentMainWindow.h AgentMainWindow.ui
+        PluginHost.cpp PluginHost.h StartupTrace.h AgentLauncherApi.h Workbench.qrc)
+    target_link_libraries(${target} PRIVATE AgentApp::LauncherApi Foundation::Foundation Qt6::Widgets ${CMAKE_DL_LIBS})
+    set_target_properties(${target} PROPERTIES AUTOUIC ON AUTORCC ON RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
+    target_include_directories(${target} PRIVATE "$<$<CONFIG:Release>:${codex_manifest_dir}>")
+    target_compile_definitions(${target} PRIVATE "$<$<CONFIG:Release>:AGENTAPP_CODEX_RELEASE>")
+endfunction()
+agent_add_host(AgentApp)
 
 # Check the installed runtime even when AgentApp needs no relink. Under CMP0112
 # the two path components do not add a reverse dependency on the executable.
@@ -22,14 +28,31 @@ set(AGENTAPP_CODEX_TARGET_DIR "${CMAKE_BINARY_DIR}/codex-release-target" CACHE P
 set(AGENTAPP_CODEX_CARGO_CONFIG "" CACHE FILEPATH
     "Optional Cargo configuration for building the AgentApp Release runtime")
 find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
+set(codex_arch "")
+if(WIN32)
+    if(MSVC_CXX_ARCHITECTURE_ID)
+        set(codex_arch "${MSVC_CXX_ARCHITECTURE_ID}")
+    elseif(CMAKE_VS_PLATFORM_NAME)
+        set(codex_arch "${CMAKE_VS_PLATFORM_NAME}")
+    elseif(CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+        set(codex_arch "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+    elseif(CMAKE_CXX_COMPILER_TARGET)
+        string(REGEX MATCH "^[^-]+" codex_arch "${CMAKE_CXX_COMPILER_TARGET}")
+    else()
+        set(codex_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+endif()
 add_custom_target(AgentAppCodexRelease
     COMMAND "${CMAKE_COMMAND}"
         "-Drelease=$<CONFIG:Release>"
         "-Dpython=$<$<BOOL:${Python3_Interpreter_FOUND}>:${Python3_EXECUTABLE}>"
         "-Dapp=$<TARGET_FILE_DIR:AgentApp>/$<TARGET_FILE_NAME:AgentApp>"
+        "-Darch=${codex_arch}"
+        "-Dstamp=${codex_manifest_dir}/CodexManifest.h"
         "-Dtarget_dir=${AGENTAPP_CODEX_TARGET_DIR}"
         "-Dcargo_config=${AGENTAPP_CODEX_CARGO_CONFIG}"
         -P "${agentapp_root}/CMake/EnsureCodexRelease.cmake"
+    BYPRODUCTS "$<$<CONFIG:Release>:${codex_manifest_dir}/CodexManifest.h>"
     VERBATIM)
 add_dependencies(AgentApp AgentAppCodexRelease)
 
@@ -72,7 +95,12 @@ add_custom_command(TARGET AgentApp POST_BUILD
     VERBATIM)
 
 if(BUILD_TESTING)
-    add_test(NAME Agent.FoundationLifecycle COMMAND AgentApp --smoke-test)
+    agent_add_host(AgentAppTestHost)
+    target_sources(AgentAppTestHost PRIVATE ../Tests/TestHostBootstrap.h)
+    target_compile_definitions(AgentAppTestHost PRIVATE AGENTAPP_TEST_HOST)
+    # Only AgentApp stages the shared libraries and plugins beside both hosts.
+    add_dependencies(AgentAppTestHost AgentApp AgentAppCodexRelease)
+    add_test(NAME Agent.FoundationLifecycle COMMAND AgentAppTestHost --smoke-test)
     set_tests_properties(Agent.FoundationLifecycle PROPERTIES TIMEOUT 60 ENVIRONMENT
         "QT_QPA_PLATFORM=offscreen;AGENTAPP_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/smoke-profile/$<CONFIG>")
 endif()

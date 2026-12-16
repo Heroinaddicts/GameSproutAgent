@@ -312,7 +312,6 @@ private:
     QHash<qint64, RpcReply> pending_;
     QMap<qint64, QDeadlineTimer> expiredThreadStarts_;
     const IModelSettings* modelSettings_ = nullptr;
-    QStringList credentialEnvironment_;
     QString localShell_;
     QString disconnectCause_;
     qint64 nextRequest_ = 0;

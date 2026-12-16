@@ -1,17 +1,21 @@
 """Exercise the deployment CLI with synthetic Git and Cargo output, never a real install."""
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 
+VERIFIER = None
+TEST_ENV = os.environ.copy()
 SCRIPT = Path(__file__).resolve().parents[1] / "Tools/Codex/deploy.py"
 spec = importlib.util.spec_from_file_location("codex_deployment", SCRIPT)
 deploy = importlib.util.module_from_spec(spec)
@@ -223,19 +227,34 @@ class CodexDeployment(unittest.TestCase):
     def test_release_override_and_compiler_inputs(self):
         self.invoke("--build", self.target)
         wrong = self.root / CLI
-        shutil.copyfile(self.runtime / CLI, wrong)
+        wrong.write_bytes(b"ignored substitute")
         with patch.dict(os.environ, AGENTAPP_CODEX_EXE=str(wrong)):
             for mode in (("--verify",), ("--ensure-release", self.target), ("--build", self.target)):
-                self.invoke(*mode, reject=True)
+                self.invoke(*mode)
+                self.invoke("--verify")
+                self.assertNotEqual((self.runtime / CLI).read_bytes(), wrong.read_bytes())
         with patch.dict(os.environ, AGENTAPP_CODEX_EXE=str(self.runtime / CLI)):
             self.invoke("--verify")
         for name in ("RUSTFLAGS", "CARGO_PROFILE_RELEASE_OPT_LEVEL"):
             with patch.dict(os.environ, {name: "0"}):
                 self.invoke("--build", self.target, reject=True)
-        self.assertEqual(len(self.builds), 1)
-        self.change = lambda rows: os.environ.update(AGENTAPP_CODEX_EXE=str(wrong))
-        self.invoke("--build", self.target, reject=True)
         self.assertEqual(len(self.builds), 2)
+        self.change = lambda rows: os.environ.update(AGENTAPP_CODEX_EXE=str(wrong))
+        self.invoke("--build", self.target)
+        self.invoke("--verify")
+        self.assertEqual(len(self.builds), 3)
+        self.assertEqual(wrong.read_bytes(), b"ignored substitute")
+
+    def test_host_verifies_same_commit_packages(self):
+        if VERIFIER is None:
+            self.skipTest("provide --verifier to exercise the Qt host verifier")
+        first = self.invoke("--build", self.target)
+        second = self.invoke("--build", self.target, app=self.application("Different build"))
+        anchors = [hashlib.sha256((folder / deploy.MANIFEST).read_bytes()).hexdigest()
+                   for folder in (first, second)]
+        self.assertNotEqual(*anchors)
+        subprocess.run([VERIFIER, first.parent, anchors[0], second.parent, anchors[1]],
+                       env=TEST_ENV, check=True, timeout=10)
 
     def test_target_selection(self):
         with patch.dict(os.environ, CARGO_BUILD_TARGET="aarch64-pc-windows-msvc"):
@@ -246,4 +265,7 @@ class CodexDeployment(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--verifier"]:
+        VERIFIER = Path(sys.argv[2]).resolve(strict=True)
+        del sys.argv[1:3]
     unittest.main()

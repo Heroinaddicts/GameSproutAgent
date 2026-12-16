@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QProcessEnvironment>
 #include <QThread>
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <optional>
@@ -18,7 +19,12 @@ public:
 
     CodexTransport(Started started, Message message, Exited exited);
     ~CodexTransport() override;
-    void Start(QString executable, QStringList args, QString home, QProcessEnvironment environment);
+    struct Runtime {
+        QString applicationDir;
+        QByteArray manifestSha256;
+    };
+    void Start(QString executable, QStringList args, QString home, QProcessEnvironment environment,
+               std::optional<Runtime> runtime = std::nullopt);
     void Write(const QJsonObject& object);
     void Kill();
     bool Active() const { return active_; }
@@ -39,6 +45,7 @@ private:
     Worker* worker_;
     std::deque<QList<QJsonObject>> batches_;
     std::optional<std::pair<int,QString>> exit_;
+    std::atomic_bool cancelled_{false};
     bool active_ = false;
     bool draining_ = false;
     int backlog_ = 0, peak_ = 0;

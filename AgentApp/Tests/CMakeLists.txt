@@ -23,7 +23,7 @@ set_target_properties(AgentTestView PROPERTIES AUTOUIC ON FOLDER View)
 foreach(scenario IN ITEMS Lifecycle Rollback ApiMismatch AbiMismatch)
     add_test(NAME Agent.Plugins.${scenario}
         COMMAND "${CMAKE_COMMAND}"
-            "-Dagent=$<TARGET_FILE:AgentApp>"
+            "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
             "-Dfixtures=${plugin_test_dir}"
             "-Dscenario=${scenario}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckPlugins.cmake")
@@ -86,6 +86,10 @@ add_executable(AgentCodexExecutableTests CodexExecutableTests.cpp)
 target_include_directories(AgentCodexExecutableTests PRIVATE ../Modules/CodexAdapterModule)
 add_test(NAME Agent.Execution.CodexExecutable COMMAND AgentCodexExecutableTests)
 set_tests_properties(Agent.Execution.CodexExecutable PROPERTIES TIMEOUT 15)
+if(WIN32)
+    target_link_libraries(AgentCodexExecutableTests PRIVATE bcrypt)
+    target_link_libraries(AgentCodexTransportTests PRIVATE bcrypt)
+endif()
 foreach(driver IN ITEMS AgentTicketWriteTests AgentHistoryRecoveryTests AgentCodexTransportTests AgentCodexExecutableTests)
     target_compile_features(${driver} PRIVATE cxx_std_20)
     target_link_libraries(${driver} PRIVATE Qt6::Core AgentApp::LauncherApi)
@@ -113,7 +117,7 @@ set_property(TARGET AgentApprovalStateView PROPERTY FOLDER "View/Tests")
 if(MSVC)
     target_compile_options(AgentApprovalStateView PRIVATE /utf-8)
 endif()
-add_test(NAME Agent.Commands.ApprovalState COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+add_test(NAME Agent.Commands.ApprovalState COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
     "-Ddriver=$<TARGET_FILE:AgentApprovalStateView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/approval-state/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApprovalState.cmake")
 set_tests_properties(Agent.Commands.ApprovalState PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
@@ -121,7 +125,7 @@ set_tests_properties(Agent.Commands.ApprovalState PROPERTIES ENVIRONMENT "QT_QPA
 add_fixture(AgentBudgetView AgentBudgetView.cpp agent-budget-driver ZAgentBudgetView)
 target_link_libraries(AgentBudgetView PRIVATE Qt6::Widgets)
 set_property(TARGET AgentBudgetView PROPERTY FOLDER "View/Tests")
-add_test(NAME Agent.Context.AgentBudgets COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+add_test(NAME Agent.Context.AgentBudgets COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
     "-Ddriver=$<TARGET_FILE:AgentBudgetView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/agent-budgets/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAgentBudgets.cmake")
 set_tests_properties(Agent.Context.AgentBudgets PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
@@ -129,7 +133,7 @@ set_tests_properties(Agent.Context.AgentBudgets PROPERTIES ENVIRONMENT "QT_QPA_P
 add_fixture(AgentApprovalModeView ApprovalModeView.cpp approval-mode-driver ZApprovalModeView)
 target_link_libraries(AgentApprovalModeView PRIVATE Qt6::Widgets)
 set_property(TARGET AgentApprovalModeView PROPERTY FOLDER "View/Tests")
-add_test(NAME Agent.Desktop.ApprovalModes COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+add_test(NAME Agent.Desktop.ApprovalModes COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
     "-Ddriver=$<TARGET_FILE:AgentApprovalModeView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/approval-modes/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApprovalModes.cmake")
 if(WIN32 AND NOT "$ENV{QT_QPA_PLATFORM}" STREQUAL "offscreen")
@@ -149,7 +153,7 @@ set_property(TARGET AgentCommandOutcomeView PROPERTY FOLDER "View/Tests")
 if(MSVC)
     target_compile_options(AgentCommandOutcomeView PRIVATE /utf-8)
 endif()
-add_test(NAME Agent.Desktop.CommandOutcomes COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+add_test(NAME Agent.Desktop.CommandOutcomes COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
     "-Dadapter=$<TARGET_FILE:AgentCommandOutcomeAdapter>" "-Ddriver=$<TARGET_FILE:AgentCommandOutcomeView>"
     "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/command-outcomes/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckCommandOutcomes.cmake")
@@ -161,11 +165,11 @@ set_property(TARGET AgentTaskStateView PROPERTY FOLDER "View/Tests")
 if(MSVC)
     target_compile_options(AgentTaskStateView PRIVATE /utf-8)
 endif()
-add_test(NAME Agent.Tasks.Lifecycle COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+add_test(NAME Agent.Tasks.Lifecycle COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
     "-Ddriver=$<TARGET_FILE:AgentTaskStateView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/task-state/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAgentTaskState.cmake")
 set_tests_properties(Agent.Tasks.Lifecycle PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
-add_test(NAME Agent.Tasks.CorruptRecovery COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+add_test(NAME Agent.Tasks.CorruptRecovery COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
     "-Ddriver=$<TARGET_FILE:AgentTaskStateView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/task-recovery/$<CONFIG>"
     -Ddamaged=ON -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAgentTaskState.cmake")
 set_tests_properties(Agent.Tasks.CorruptRecovery PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
@@ -177,7 +181,7 @@ function(add_collaboration_fixture target source test_name script)
     if(MSVC)
         target_compile_options(${target} PRIVATE /utf-8)
     endif()
-    add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    add_test(NAME ${test_name} COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
         "-Dpython=${Python3_EXECUTABLE}"
         "-Ddriver=$<TARGET_FILE:${target}>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/${target}/$<CONFIG>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/${script}")
@@ -199,7 +203,7 @@ set_property(TARGET AgentAutomaticDispatchView PROPERTY FOLDER "View/Tests")
 if(MSVC)
     target_compile_options(AgentAutomaticDispatchView PRIVATE /utf-8)
 endif()
-add_test(NAME Agent.Collaboration.AutomaticDispatch COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+add_test(NAME Agent.Collaboration.AutomaticDispatch COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
     "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:AgentAutomaticDispatchView>"
     "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/dispatch/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
 set_tests_properties(Agent.Collaboration.AutomaticDispatch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
@@ -207,7 +211,7 @@ add_fixture(AgentReplyDocumentsView ReplyDocumentsView.cpp reply-documents-drive
 target_link_libraries(AgentReplyDocumentsView PRIVATE Qt6::Widgets)
 target_compile_options(AgentReplyDocumentsView PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 set_target_properties(AgentReplyDocumentsView PROPERTIES AUTOMOC ON FOLDER "View/Tests")
-add_test(NAME Agent.Desktop.ReplyDocuments COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+add_test(NAME Agent.Desktop.ReplyDocuments COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
     "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:AgentReplyDocumentsView>"
     "-Dscenario=ReplyDocuments" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/reply-documents/$<CONFIG>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
@@ -220,7 +224,7 @@ foreach(scenario IN ITEMS GuardianDispatch UpgradeDispatch ProjectMode PeerDispa
     if(MSVC)
         target_compile_options(${driver} PRIVATE /utf-8)
     endif()
-    add_test(NAME Agent.Collaboration.${scenario} COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    add_test(NAME Agent.Collaboration.${scenario} COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
         "-Dadapter=$<TARGET_FILE:AgentDispatchAdapter>" "-Ddriver=$<TARGET_FILE:${driver}>" "-Dscenario=${scenario}"
         "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/${scenario}/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckAutomaticDispatch.cmake")
     set_tests_properties(Agent.Collaboration.${scenario} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
@@ -278,11 +282,14 @@ elseif(WIN32)
 endif()
 set(test_codex_exe "$<TARGET_FILE_DIR:AgentApp>/codex-runtime/codex${CMAKE_EXECUTABLE_SUFFIX}")
 if(relay_test_python)
+    add_test(NAME Agent.Tests.HostIsolation COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckHostIsolation.py" "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentAppTestHost>")
+    set_tests_properties(Agent.Tests.HostIsolation PROPERTIES TIMEOUT 15)
     add_test(NAME Agent.Tests.CodexDeployment COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CodexDeploymentTests.py")
+        "${CMAKE_CURRENT_SOURCE_DIR}/CodexDeploymentTests.py" --verifier "$<TARGET_FILE:AgentCodexExecutableTests>")
     set_tests_properties(Agent.Tests.CodexDeployment PROPERTIES TIMEOUT 30)
     add_test(NAME Agent.Desktop.ModelSettingsConnection COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsConnection.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsConnection.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentModelSettingsView>" "${CMAKE_CURRENT_BINARY_DIR}/model-settings-connection/$<CONFIG>"
         "${CMAKE_COMMAND}")
     set_tests_properties(Agent.Desktop.ModelSettingsConnection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
@@ -294,13 +301,13 @@ if(relay_test_python)
     set_tests_properties(Agent.Execution.NativeHistoryContract PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Collaboration.CorruptRecovery COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckCorruptCollaboration.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
     set_tests_properties(Agent.Collaboration.CorruptRecovery PROPERTIES TIMEOUT 120 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_fixture(AgentUiReplayView UiReplayView.cpp ui-replay ZUiReplayView)
     target_link_libraries(AgentUiReplayView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentUiReplayView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.UiReplay COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckUiReplay.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckUiReplay.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentUiReplayView>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
     set_tests_properties(Agent.Desktop.UiReplay PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
     set_target_properties(AgentExecutionProtocolHost PROPERTIES FOLDER "Module/Tests")
@@ -311,7 +318,7 @@ if(relay_test_python)
     endif()
     set_property(TARGET AgentSessionModelRoutingView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.SessionModelRouting COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckSessionModelRouting.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckSessionModelRouting.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentSessionModelRoutingView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/session-model-routing/$<CONFIG>")
     set_tests_properties(Agent.Desktop.SessionModelRouting PROPERTIES TIMEOUT 120)
@@ -326,27 +333,27 @@ if(relay_test_python)
     target_compile_options(AgentProjectRequirementsView PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
     set_property(TARGET AgentProjectRequirementsView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.ProjectRequirements COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectRequirements.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectRequirements.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentProjectRequirementsView>" "$<TARGET_FILE:AgentDispatchAdapter>"
         "${CMAKE_CURRENT_BINARY_DIR}/requirements/$<CONFIG>")
     set_tests_properties(Agent.Desktop.ProjectRequirements PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 210)
     add_test(NAME Agent.Desktop.StoredReplay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
         "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>")
     add_test(NAME Agent.Desktop.PaymentFailureReplay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
         "${CMAKE_CURRENT_BINARY_DIR}/stored-replay/$<CONFIG>" --payment)
     set_tests_properties(Agent.Desktop.StoredReplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}" TIMEOUT 150)
     set_tests_properties(Agent.Desktop.PaymentFailureReplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
     foreach(mode IN ITEMS Offline Runtime)
         add_test(NAME Agent.Desktop.ReaPreview${mode} COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py" "$<TARGET_FILE:AgentApp>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckStoredReplay.py" "$<TARGET_FILE:AgentAppTestHost>"
             "$<TARGET_FILE:AgentStoredTraceView>" "$<TARGET_FILE:AgentDispatchAdapter>"
             "${CMAKE_CURRENT_BINARY_DIR}/rea-preview/$<CONFIG>" --rea-preview ${mode})
         set_tests_properties(Agent.Desktop.ReaPreview${mode} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
     endforeach()
     set_tests_properties(Agent.Desktop.ReaPreviewRuntime PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;local-rea")
-    add_test(NAME Agent.Desktop.TraceRoundsProtocol COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    add_test(NAME Agent.Desktop.TraceRoundsProtocol COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
         "-Ddriver=$<TARGET_FILE:AgentTraceRoundsView>" "-Dprotocol=$<TARGET_FILE:AgentExecutionProtocolHost>"
         "-Dpython=${Python3_EXECUTABLE}" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/trace-protocol/$<CONFIG>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckTraceRounds.cmake")
@@ -356,7 +363,7 @@ if(relay_test_python)
     set_property(TARGET AgentProjectExecutionProtocolView PROPERTY FOLDER "View/Tests")
     set(project_protocol_command ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectExecutionProtocol.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
     add_test(NAME Agent.Workflow.VerificationOnly COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/verification-only/$<CONFIG>")
     set_tests_properties(Agent.Workflow.VerificationOnly PROPERTIES TIMEOUT 180
@@ -404,7 +411,7 @@ if(relay_test_python)
         "${CMAKE_CURRENT_BINARY_DIR}/rea-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Tools.ReaDispatch PROPERTIES TIMEOUT 120 ENVIRONMENT "AGENT_PROTOCOL_CASE=rea-dispatch"
         SKIP_RETURN_CODE 77 LABELS "integration;local-rea")
-    foreach(provider IN ITEMS strata remote stored-remote stored-legacy-override)
+    foreach(provider IN ITEMS strata remote stored-remote stored-env-interference)
         add_test(NAME Agent.Execution.ProjectProtocol.${provider} COMMAND ${project_protocol_command}
             "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/${provider}/$<CONFIG>" "${provider}")
         set_tests_properties(Agent.Execution.ProjectProtocol.${provider} PROPERTIES TIMEOUT 120)
@@ -419,32 +426,32 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/RecoveryFixtureTests.py")
     add_test(NAME Agent.Execution.RecoveryInterleaving COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckRecoveryInterleaving.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "$<TARGET_FILE:AgentRecoveryInterleaveView>" "${CMAKE_CURRENT_BINARY_DIR}/recovery-interleave/$<CONFIG>")
     set_tests_properties(Agent.Execution.RecoveryInterleaving PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.QueuedDispatchRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/queued-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.QueuedDispatchRecovery PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Execution.ProvisionalRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckProvisionalRecovery.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/provisional-recovery/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProvisionalRecovery PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.AdmissionCrash COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --admission-crash
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/admission-crash/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.AdmissionCrash PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.FirstOpenRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --first-open
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/first-open-recovery/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.FirstOpenRecovery PROPERTIES TIMEOUT 180)
     add_test(NAME Agent.Execution.MissingRolloutRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckMissingRolloutRecovery.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/missing-rollout/$<CONFIG>")
     set_tests_properties(Agent.Execution.MissingRolloutRecovery PROPERTIES TIMEOUT 120)
     add_fixture(AgentDetachedDraftView DetachedDraftView.cpp detached-draft-driver ZDetachedDraftView)
@@ -452,7 +459,7 @@ if(relay_test_python)
     set_property(TARGET AgentDetachedDraftView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Execution.DetachedSpecConflict COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckDetachedSpecConflict.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/detached-spec-conflict/$<CONFIG>" "$<TARGET_FILE:AgentDetachedDraftView>")
     set_tests_properties(Agent.Execution.DetachedSpecConflict PROPERTIES TIMEOUT 90)
     add_fixture(AgentRecoveryPagingView RecoveryPagingView.cpp recovery-paging-driver ZRecoveryPagingView)
@@ -460,16 +467,16 @@ if(relay_test_python)
     set_property(TARGET AgentRecoveryPagingView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Execution.RecoveryPaging COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckRecoveryPaging.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/recovery-paging/$<CONFIG>" "$<TARGET_FILE:AgentRecoveryPagingView>")
     set_tests_properties(Agent.Execution.RecoveryPaging PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.DeliveryInputs COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckDeliveryInputs.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/delivery-inputs/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.DeliveryInputs PROPERTIES TIMEOUT 120)
     set(ticket_integrity_command ${relay_test_python} -B "${CMAKE_CURRENT_SOURCE_DIR}/CheckTicketIntegrity.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/ticket-integrity/$<CONFIG>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>")
     add_test(NAME Agent.Collaboration.TicketHistory COMMAND ${ticket_integrity_command} explicit bound)
     set_tests_properties(Agent.Collaboration.TicketHistory PROPERTIES TIMEOUT 180)
@@ -479,20 +486,20 @@ if(relay_test_python)
     endif()
     # Use the paired runtime even when no system CLI was present at configure time.
     add_test(NAME Agent.Context.NativeMemoryIsolation COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-memory/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeMemoryIsolation PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Context.NativeBudgetWindows COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeBudgetWindows.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeBudgetWindows.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-windows/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeBudgetWindows PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Context.NativeHostRecovery COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --exercise-tools
         --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-host/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeHostRecovery PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Context.NativeOutputBatch COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeOutputBatch.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeOutputBatch.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-output-batch/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeOutputBatch PROPERTIES TIMEOUT 150)
     add_test(NAME Agent.Context.NativeToolRecovery COMMAND ${relay_test_python} -B
@@ -504,29 +511,24 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeContextOverflow.py" --exe "${test_codex_exe}"
         --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-overflow/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeOverflow PROPERTIES TIMEOUT 120)
-    # Pin only the paired-runtime clients. Simulated hosts supply their own executables.
-    set_property(TEST Agent.Context.NativeMemoryIsolation Agent.Context.NativeBudgetWindows
-        Agent.Context.NativeHostRecovery Agent.Context.NativeOutputBatch Agent.Context.NativeToolRecovery
-        Agent.Context.NativeOverflow Agent.Execution.NativeHistoryContract APPEND PROPERTY ENVIRONMENT
-        "AGENTAPP_CODEX_EXE=${test_codex_exe}")
     add_test(NAME Agent.Collaboration.OutputLimitRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/output-limit-recovery/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.OutputLimitRecovery PROPERTIES TIMEOUT 300)
     add_test(NAME Agent.Collaboration.ReviewRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/review-recovery/$<CONFIG>" --review-recovery)
     set_tests_properties(Agent.Collaboration.ReviewRecovery PROPERTIES TIMEOUT 300)
     add_test(NAME Agent.Collaboration.PaymentRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/payment-recovery/$<CONFIG>" payment payment-review)
     set_tests_properties(Agent.Collaboration.PaymentRecovery PROPERTIES TIMEOUT 300)
     add_test(NAME Agent.Commands.ApprovalWorkingDirectory COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --approval-cwd
-        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/approval-working-directory/$<CONFIG>")
     set_tests_properties(Agent.Commands.ApprovalWorkingDirectory PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Context.BudgetRelay COMMAND ${relay_test_python}
@@ -551,19 +553,19 @@ if(relay_test_python)
     target_link_libraries(AgentModelSettingsRelayView PRIVATE Qt6::Core)
     set_property(TARGET AgentModelSettingsRelayView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Context.ModelSettingsRelay COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/model-settings-relay/$<CONFIG>")
     set_tests_properties(Agent.Context.ModelSettingsRelay PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Context.OptionalRemoteCount.usage COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOptionalCountUsage.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOptionalCountUsage.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/optional-remote-count/$<CONFIG>")
     set_tests_properties(Agent.Context.OptionalRemoteCount.usage PROPERTIES TIMEOUT 60)
     add_test(NAME Agent.Context.DeepSeekFineCount.usage COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOptionalCountUsage.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckOptionalCountUsage.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/deepseek-fine-count/$<CONFIG>" --fine)
     set_tests_properties(Agent.Context.DeepSeekFineCount.usage PROPERTIES TIMEOUT 60)
     add_test(NAME Agent.Context.SessionModelRelay COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentApp>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/session-model-relay/$<CONFIG>" --sessions)
     set_tests_properties(Agent.Context.SessionModelRelay PROPERTIES TIMEOUT 90)
     foreach(case IN ITEMS ContextProjection TaskUsage UsageRecovery RecoveryMemory RecoveryPolicy RecoveryRelay ToolEvidence VerifiedLessons UnknownRecoveryRelay NativeCorrection OutputBatch ReceiptHistory)
@@ -618,7 +620,7 @@ if(relay_test_python)
         endforeach()
         add_test(NAME Agent.Collaboration.BuiltDeliveryInputs COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckDeliveryInputs.py"
-            "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+            "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
             "${CMAKE_CURRENT_BINARY_DIR}/built-delivery-inputs/$<CONFIG>" --build)
         set_tests_properties(Agent.Collaboration.BuiltDeliveryInputs PROPERTIES TIMEOUT 220)
         add_test(NAME Agent.Execution.TicketNamespace COMMAND ${relay_test_python} -B
@@ -665,31 +667,31 @@ if(AGENTAPP_TEST_LIVE_QWEN)
     if(relay_test_python)
         if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             add_test(NAME Agent.Desktop.LiveTicketRestart COMMAND ${relay_test_python} -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveTicketRestart.py" "$<TARGET_FILE:AgentApp>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveTicketRestart.py" "$<TARGET_FILE:AgentAppTestHost>"
                 "$<TARGET_FILE:AgentLiveTicketRestartView>" "${CMAKE_CURRENT_BINARY_DIR}/ticket-restart/$<CONFIG>")
             set_tests_properties(Agent.Desktop.LiveTicketRestart PROPERTIES
                 LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 2200)
         endif()
         add_test(NAME Agent.Desktop.LiveGoEditor COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveGoEditor.py" "$<TARGET_FILE:AgentApp>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveGoEditor.py" "$<TARGET_FILE:AgentAppTestHost>"
             "$<TARGET_FILE:AgentLiveGoEditorView>" "${CMAKE_CURRENT_BINARY_DIR}/go-editor/$<CONFIG>")
         set_tests_properties(Agent.Desktop.LiveGoEditor PROPERTIES
             LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 1900)
         foreach(mode IN ITEMS serial parallel)
             add_test(NAME Agent.Desktop.LiveCollaboration.${mode} COMMAND ${relay_test_python}
-                "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCollaboration.py" "$<TARGET_FILE:AgentApp>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCollaboration.py" "$<TARGET_FILE:AgentAppTestHost>"
                 "$<TARGET_FILE:AgentLiveParcelLabView>" "${CMAKE_CURRENT_BINARY_DIR}/collaboration-lab/$<CONFIG>" ${mode})
             set_tests_properties(Agent.Desktop.LiveCollaboration.${mode} PROPERTIES
                 LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 1900)
         endforeach()
     endif()
-    add_test(NAME Agent.Desktop.LiveProjectSessions COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    add_test(NAME Agent.Desktop.LiveProjectSessions COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
         "-Ddriver=$<TARGET_FILE:AgentProjectSessionView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/project-sessions-live/$<CONFIG>"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectSessions.cmake")
     set_tests_properties(Agent.Desktop.LiveProjectSessions PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa};AGENT_ASSIGN_LIVE=1"
         LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 480)
     add_collaboration_fixture(AgentLiveCollaborationView LiveCollaborationView.cpp Agent.Desktop.LiveCollaboration CheckLiveCollaboration.cmake)
-    add_test(NAME Agent.Desktop.LiveProjectDispatch COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>"
+    add_test(NAME Agent.Desktop.LiveProjectDispatch COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>"
         "-Ddriver=$<TARGET_FILE:AgentLiveCollaborationView>" "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-project-dispatch/$<CONFIG>"
         "-DprojectLead=ON" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCollaboration.cmake")
     set_tests_properties(Agent.Desktop.LiveCollaboration Agent.Desktop.LiveProjectDispatch PROPERTIES
@@ -699,7 +701,7 @@ if(AGENTAPP_TEST_LIVE_QWEN)
     set_property(TARGET AgentLiveQwenView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.LiveQwen
         COMMAND "${CMAKE_COMMAND}"
-            "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveQwenView>"
+            "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentLiveQwenView>"
             "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-qwen/$<CONFIG>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveQwen.cmake")
     # The Windows platform plugin provides the same system fonts as the desktop app.
@@ -717,7 +719,7 @@ if(AGENTAPP_TEST_LIVE_QWEN)
     endif()
     set_property(TARGET AgentLiveProjectReadView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.LiveProjectRead
-        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveProjectReadView>"
+        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentLiveProjectReadView>"
             "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-project-read/$<CONFIG>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveProjectRead.cmake")
     set_tests_properties(Agent.Desktop.LiveProjectRead PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
@@ -729,13 +731,13 @@ if(AGENTAPP_TEST_LIVE_QWEN)
     endif()
     set_property(TARGET AgentLiveCommandBudgetView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.LiveCommandBudget
-        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveCommandBudgetView>"
+        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentLiveCommandBudgetView>"
             "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-command-budget/$<CONFIG>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveCommandBudget.cmake")
     set_tests_properties(Agent.Desktop.LiveCommandBudget PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
         LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 900)
     add_test(NAME Agent.Desktop.LiveTraceRounds
-        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentTraceRoundsView>"
+        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentTraceRoundsView>"
             "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/trace-rounds/$<CONFIG>" -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckTraceRounds.cmake")
     set_tests_properties(Agent.Desktop.LiveTraceRounds PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}" LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 1020)
     add_fixture(AgentLiveDelegationView LiveDelegationView.cpp delegation-driver ZLiveDelegationView)
@@ -745,7 +747,7 @@ if(AGENTAPP_TEST_LIVE_QWEN)
     endif()
     set_property(TARGET AgentLiveDelegationView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.LiveDelegation
-        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveDelegationView>"
+        COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentLiveDelegationView>"
             "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-delegation/$<CONFIG>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveDelegation.cmake")
     set_tests_properties(Agent.Desktop.LiveDelegation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
@@ -758,7 +760,7 @@ if(AGENTAPP_TEST_LIVE_QWEN)
         endif()
         set_property(TARGET AgentLiveNativeBuildView PROPERTY FOLDER "View/Tests")
         add_test(NAME Agent.Desktop.LiveNativeBuild
-            COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentApp>" "-Ddriver=$<TARGET_FILE:AgentLiveNativeBuildView>"
+            COMMAND "${CMAKE_COMMAND}" "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentLiveNativeBuildView>"
                 "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/live-native-build/$<CONFIG>"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveNativeBuild.cmake")
         set_tests_properties(Agent.Desktop.LiveNativeBuild PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
@@ -766,7 +768,7 @@ if(AGENTAPP_TEST_LIVE_QWEN)
         if(relay_test_python)
             add_test(NAME Agent.Desktop.LiveDependencyBuild COMMAND ${relay_test_python}
                 "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveDependencyBuild.py"
-                "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentLiveNativeBuildView>"
+                "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentLiveNativeBuildView>"
                 "${CMAKE_CURRENT_BINARY_DIR}/live-dependency-build/$<CONFIG>")
             set_tests_properties(Agent.Desktop.LiveDependencyBuild PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
                 LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 600)
@@ -775,7 +777,7 @@ if(AGENTAPP_TEST_LIVE_QWEN)
             set_property(TARGET AgentLiveApprovalModeView PROPERTY FOLDER "View/Tests")
             add_test(NAME Agent.Desktop.LiveApprovalModes COMMAND ${relay_test_python}
                 "${CMAKE_CURRENT_SOURCE_DIR}/CheckLiveApprovalModes.py"
-                "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentLiveApprovalModeView>"
+                "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentLiveApprovalModeView>"
                 "${CMAKE_CURRENT_BINARY_DIR}/live-approval-modes/$<CONFIG>")
             set_tests_properties(Agent.Desktop.LiveApprovalModes PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${live_qpa}"
                 LABELS "integration;local-qwen" RESOURCE_LOCK local_qwen TIMEOUT 240)
@@ -803,7 +805,6 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
         message(WARNING "Release runtime verification requires Python 3")
         set(check_runtime "${CMAKE_COMMAND}" -E false)
     endif()
-    # Inherit the caller's environment here so deploy.py can reject a conflicting override.
     add_test(NAME Agent.Tests.ReleaseRuntime COMMAND ${check_runtime} ${release_only})
     set_tests_properties(Agent.Tests.ReleaseRuntime PROPERTIES FIXTURES_SETUP agent_release_runtime TIMEOUT 60)
     get_property(registered_tests DIRECTORY PROPERTY TESTS)
@@ -813,4 +814,14 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
         endif()
     endforeach()
 endif()
+# Every desktop fixture selects its own isolated data and substitute (if any).
+# Do not inherit a substitute or a test hook in live and paired-runtime tests.
+get_property(agent_fixture_tests DIRECTORY PROPERTY TESTS)
+foreach(name IN LISTS agent_fixture_tests)
+    if(NOT name STREQUAL "Agent.Tests.ReleaseRuntime")
+        set_property(TEST "${name}" APPEND PROPERTY ENVIRONMENT
+            "AGENTAPP_DATA_DIR=" "AGENTAPP_CODEX_EXE=" "AGENT_TEST_RELAY_HOOK=" "AGENTAPP_PYTHON="
+            "AGENT_PROTOCOL_PROFILE=")
+    endif()
+endforeach()
 include(TestResources.cmake)

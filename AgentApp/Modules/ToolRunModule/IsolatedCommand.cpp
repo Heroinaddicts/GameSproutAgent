@@ -38,7 +38,8 @@ constexpr int automaticViewEntries = 20000;
 
 QProcessEnvironment supervisorEnvironment(const CommandScratch& scratch) {
     auto environment = QProcessEnvironment::systemEnvironment();
-    environment.remove("AGENTAPP_TOOL_TRACE");
+    for (const auto& key : environment.keys())
+        if (key.startsWith("AGENTAPP_",Qt::CaseInsensitive)) environment.remove(key);
     scratch.apply(environment);
 #ifdef Q_OS_WIN
     environment.insert("WSL_UTF8","1");

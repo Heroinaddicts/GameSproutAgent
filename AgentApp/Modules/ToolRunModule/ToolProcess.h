@@ -4,12 +4,28 @@
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QProcess>
+#include <QVariant>
 #include <atomic>
 #include <cstdio>
 #include <optional>
 
 namespace ToolProcess {
 enum class Outcome { End, Failed, Timeout, Cancelled };
+
+struct HostSettings {
+    QString reaRoot;
+    bool trace;
+};
+
+// Initialize once on the host thread, before scheduling any tool. Workers
+// only read the immutable snapshot. Standalone tools use product defaults.
+inline const HostSettings& hostSettings(const QCoreApplication* app = nullptr) {
+    static const HostSettings settings{
+        app ? app->property("agentapp.reaRoot").toString() : QString{},
+        app && app->property("agentapp.toolTrace").toBool()
+    };
+    return settings;
+}
 
 // Copies share an absolute deadline. A subsequent RPC or a short wait never
 // starts a new window. A zero budget is observational only.
@@ -25,9 +41,8 @@ struct Trace {
     const char* op;
     quint64 call = 0;
     explicit Trace(const char* operation) : op(operation) {
-        static const bool enabled = qgetenv("AGENTAPP_TOOL_TRACE") == "1";
         static std::atomic<quint64> sequence{0};
-        if (enabled) call = sequence.fetch_add(1,std::memory_order_relaxed) + 1;
+        if (hostSettings().trace) call = sequence.fetch_add(1,std::memory_order_relaxed) + 1;
     }
 };
 

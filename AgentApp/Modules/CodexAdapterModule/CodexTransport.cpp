@@ -1,4 +1,5 @@
 #include "CodexTransport.h"
+#include "CodexExecutable.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -32,7 +33,9 @@ class CodexTransport::Worker final : public QObject {
 public:
     explicit Worker(CodexTransport* owner) : owner_(owner), process_(this) {
         connect(&process_, &QProcess::started, this, [this] {
-            QMetaObject::invokeMethod(owner_, [host=owner_] { host->started_(); }, Qt::QueuedConnection);
+            QMetaObject::invokeMethod(owner_, [host=owner_] {
+                if (!host->cancelled_.load()) host->started_();
+            }, Qt::QueuedConnection);
         });
         connect(&process_, &QProcess::readyReadStandardError, this, [this] {
             const auto bytes = process_.readAllStandardError();
@@ -55,9 +58,32 @@ public:
     }
 
     void Launch(const QString& executable, const QStringList& args, const QString& home,
-                const QProcessEnvironment& environment) {
+                const QProcessEnvironment& environment, const std::optional<Runtime>& runtime) {
         fault_.clear();
         ended_.reset();
+        if (runtime) {
+            package_.emplace(runtime->applicationDir);
+#if defined(QT_DEBUG) && !defined(NDEBUG)
+            constexpr bool requireAnchor = false;
+#else
+            constexpr bool requireAnchor = true;
+#endif
+            if (executable != CodexExecutable::bundledPath(runtime->applicationDir) ||
+                !package_->check(runtime->manifestSha256, fault_, owner_->cancelled_, requireAnchor)) {
+                if (fault_.isEmpty()) fault_ = QStringLiteral("Codex 配套程序位置与当前应用不一致。");
+                End(-1);
+                return;
+            }
+        }
+        // The native arg0 loader reads this file even when the parent cleared
+        // its own environment. Never import additional startup settings.
+        const QFileInfo dotenv(QDir(home).filePath(".env"));
+        if (dotenv.exists() || ProjectFileAccess::isLink(dotenv)) {
+            fault_ = QStringLiteral("Codex 专用目录中存在 .env，可能覆盖启动设置。请将该文件移出后重新打开会话。");
+            End(-1);
+            return;
+        }
+        if (owner_->cancelled_.load()) { End(-1); return; }
         process_.setProcessEnvironment(environment);
         process_.setWorkingDirectory(home);
         process_.start(executable, args);
@@ -88,6 +114,7 @@ public:
 
 private:
     void End(int code) {
+        package_.reset();
         ended_ = code;
         Pump();
     }
@@ -129,6 +156,7 @@ private:
     }
 
     CodexTransport* owner_;
+    std::optional<CodexExecutable::Package> package_;
     QProcess process_;
     QString fault_;
     std::optional<int> ended_;
@@ -149,16 +177,19 @@ CodexTransport::CodexTransport(Started started, Message message, Exited exited)
 
 CodexTransport::~CodexTransport() {
     // No producer may retain a pointer into the plugin after Release.
+    cancelled_.store(true);
     QMetaObject::invokeMethod(worker_, &Worker::Close, Qt::BlockingQueuedConnection);
     io_.quit();
     io_.wait();
 }
 
-void CodexTransport::Start(QString executable, QStringList args, QString home, QProcessEnvironment environment) {
+void CodexTransport::Start(QString executable, QStringList args, QString home, QProcessEnvironment environment,
+                           std::optional<Runtime> runtime) {
     if (active_) return;
     active_ = true;
-    QMetaObject::invokeMethod(worker_, [w=worker_, executable, args, home, environment] {
-        w->Launch(executable, args, home, environment);
+    cancelled_.store(false);
+    QMetaObject::invokeMethod(worker_, [w=worker_, executable, args, home, environment, runtime] {
+        w->Launch(executable, args, home, environment, runtime);
     }, Qt::QueuedConnection);
 }
 
@@ -167,7 +198,9 @@ void CodexTransport::Write(const QJsonObject& object) {
 }
 
 void CodexTransport::Kill() {
-    if (active_) QMetaObject::invokeMethod(worker_, &Worker::Kill, Qt::QueuedConnection);
+    if (!active_) return;
+    cancelled_.store(true);
+    QMetaObject::invokeMethod(worker_, &Worker::Kill, Qt::QueuedConnection);
 }
 
 void CodexTransport::Accept(QList<QJsonObject> batch) {

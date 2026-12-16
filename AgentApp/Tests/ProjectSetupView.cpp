@@ -129,8 +129,10 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         require(previous.tryLock(0) && QFile::copy(source, marker), "cannot seed stale profile lock");
         qint64 pid = 0;
         QString host, name;
+        // Qt records the executable name. Both launchers share the AgentApp data namespace.
+        const auto process = QFileInfo(QCoreApplication::applicationFilePath()).completeBaseName();
         require(QLockFile(marker).getLockInfo(&pid, &host, &name) &&
-                pid == QCoreApplication::applicationPid() && name == QCoreApplication::applicationName(),
+                pid == QCoreApplication::applicationPid() && name == process,
                 "stale lock must have the current PID and process name");
     }
 
