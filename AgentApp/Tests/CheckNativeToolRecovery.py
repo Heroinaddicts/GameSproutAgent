@@ -293,8 +293,7 @@ if __name__ == "__main__":
              "capped", "permission", "spoof", "unmanaged", "cancelled", "ticket_mixed",
              "ticket_repeat", "ticket_malformed", "ticket_duplicate", "ticket_zero")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", type=Path, default=os.environ.get("AGENTAPP_CODEX_EXE") or
-                        APP / "build/arm64/bin/Debug/codex-runtime/codex.exe")
+    parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--relay", type=Path, default=MODULE / "budget_guard.py")
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--case", choices=cases, help="Run one native regression in isolation")

@@ -13,6 +13,14 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
     QList<Turn> turns_;
     QString actor_;
     bool finished_ = false;
+    int windowTurn_ = 0;
+
+    void traceWindow(const char* phase) const {
+        if (!windowTurn_) return;
+        std::fprintf(stderr, "BudgetWindow turn=%d phase=%s turn_ms=%lld\n",
+                     windowTurn_, phase, static_cast<long long>(timer_.elapsed()));
+        std::fflush(stderr);
+    }
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         return AgentGetModule(api, sessions_, SessionModule);
@@ -22,6 +30,7 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
         if (qEnvironmentVariableIsSet("AGENT_BATCH_PROMPT")) {
             turns_ = {{"a", "provider-a", qEnvironmentVariable("AGENT_BATCH_PROMPT")}};
         } else if (qEnvironmentVariableIsSet("AGENT_WINDOW_TEST")) {
+            windowTurn_ = 1;
             if (qEnvironmentVariableIsSet("AGENT_MEMORY_RESTART")) {
                 turns_ = {{"b", "provider-b", "check-b-resume"}, {"c", "provider-c", "check-c-resume"},
                           {"c", "provider-c", "check-c-last"}};
@@ -48,8 +57,10 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
                       {"a", "provider-b", "check-a-switch"}};
         }
         timer_.start();
+        traceWindow("wait_session");
     }
     void stop(const QString& message, int code) {
+        traceWindow(code ? "failed" : "finished");
         std::fprintf(stderr, "%s\n", message.toUtf8().constData());
         finished_ = true;
         QCoreApplication::exit(code);
@@ -66,9 +77,12 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
             if (!chat.error.isEmpty()) return stop(chat.error, 2);
             if (chat.busy) return;
             QString error;
-            if (!sessions_->SetModelProfile(id, turn.profile, error) ||
-                !sessions_->Send(id, turn.prompt, error)) return stop(error, 2);
+            traceWindow("select_profile");
+            if (!sessions_->SetModelProfile(id, turn.profile, error)) return stop(error, 2);
+            traceWindow("send");
+            if (!sessions_->Send(id, turn.prompt, error)) return stop(error, 2);
             actor_ = id;
+            traceWindow("wait_ack");
             return;
         }
         const auto chat = sessions_->Conversation(actor_);
@@ -80,10 +94,15 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
         if (chat.busy || chat.lastTurnId.isEmpty()) return;
         for (const auto& item : chat.messages) {
             if (item.turnId == chat.lastTurnId && item.role == "assistant" && item.text == "ack-" + turn.prompt) {
+                traceWindow("ack");
                 actor_.clear();
                 turns_.removeFirst();
                 timer_.restart();
                 if (turns_.isEmpty()) stop("Memory isolation turns finished", 0);
+                else if (windowTurn_) {
+                    ++windowTurn_;
+                    traceWindow("wait_session");
+                }
                 return;
             }
         }

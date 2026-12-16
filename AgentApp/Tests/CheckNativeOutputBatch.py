@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import threading
 
-from CheckNativeMemoryIsolation import LARGE, Responses, encode, prepare_driver
+from CheckNativeMemoryIsolation import LARGE, Responses, assert_private_home, encode, prepare_driver
 from BudgetRelayTests import read_facts
 from NativeCorrectionTests import HEADER
 from OutputBatchTests import call, frames, packets
@@ -110,6 +110,7 @@ def exercise(agent, driver, exe, root, peer, repeat):
         if failure:
             environment["AGENT_BATCH_EXPECT_FAILURE"] = "1"
         child = subprocess.run(command, env=environment, cwd=root, timeout=40, capture_output=True)
+        assert_private_home(env)
         log = child.stdout + child.stderr
         (root / (stage + ".log")).write_bytes(log)
         paths = [p for p, _ in peer.calls]
@@ -191,8 +192,6 @@ if __name__ == "__main__":
     parser.add_argument("--keep", action="store_true", help="Keep isolated profiles for local debugging")
     args = parser.parse_args()
     exe = args.agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
-    if not exe.is_file():
-        exe = Path(os.getenv("AGENTAPP_CODEX_EXE", ""))
     if not exe.is_file():
         parser.error("Missing packaged GameSproutCodex")
     args.scratch.mkdir(parents=True, exist_ok=True)

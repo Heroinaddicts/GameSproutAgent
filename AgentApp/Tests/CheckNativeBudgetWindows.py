@@ -5,11 +5,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
-from CheckNativeMemoryIsolation import Responses, encode, prepare_driver
+from CheckNativeMemoryIsolation import Responses, assert_private_home, encode, prepare_driver
+from CheckQueuedDispatchRecovery import STARTUP
 
 
 WINDOWS = {"a": (8192, 2048), "b": (131072, 16384), "c": (1048576, 16384)}
@@ -17,6 +20,7 @@ WINDOWS = {"a": (8192, 2048), "b": (131072, 16384), "c": (1048576, 16384)}
 # the raw window. The third model must not compact at a small catalog default.
 USAGE = {"check-a-first": (6000, 512), "check-b-first": (112000, 3500),
          "check-c-first": (310000, 100), "check-c-resume": (950000, 100)}
+WINDOW_TRACE = re.compile(rb"BudgetWindow turn=\d+ phase=(?:wait_session|select_profile|send|wait_ack|ack|failed|finished) turn_ms=\d+")
 
 
 class Model(Responses):
@@ -33,7 +37,8 @@ class Model(Responses):
         size, output = USAGE.get(name, (316, 7))
         if self.path.endswith("/responses/input_tokens"):
             self.server.counted.append((route, data["input"]))
-            return self.reply(encode({"input_tokens": size}))
+            self.reply(encode({"input_tokens": size}))
+            return self.server.mark(f"count_reply route={route}")
         self.server.sent.append((route, name, data))
         item = {"type": "message", "role": "assistant", "id": "msg_" + name, "status": "completed",
                 "content": [{"type": "output_text", "text": "ack-" + name}]}
@@ -43,11 +48,75 @@ class Model(Responses):
                   {"type": "response.output_item.done", "item": item},
                   {"type": "response.completed", "response": result}]
         self.reply(b"".join(b"data: " + encode(event) + b"\n\n" for event in events), "text/event-stream")
+        self.server.mark(f"response_reply route={route} compact={int(compact)}")
+
+
+def run_round(command, env, root, peer, number):
+    start = time.monotonic()
+    counts, calls = len(peer.counted), len(peer.sent)
+    timeline = []
+    pid = 0
+
+    def mark(stage, quiet=False):
+        line = (f"NativeBudgetWindows round={number} pid={pid} round_ms={int((time.monotonic() - start) * 1000)} "
+                f"counts={len(peer.counted) - counts} responses={len(peer.sent) - calls} {stage}")
+        timeline.append(line)
+        if not quiet:
+            print(line, flush=True)
+
+    peer.mark = mark
+    child = subprocess.Popen(command, env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    pid = child.pid
+    deadline = time.monotonic() + 60
+    mark(f"started scratch={root.name}")
+
+    # Keep both pipes and the original single deadline. A descendant can hold a
+    # pipe open even after the host exits. Capture progress without waiting for EOF.
+    def drain(pipe, lines):
+        with pipe:
+            for raw in pipe:
+                lines.append(raw)
+                line = raw.rstrip(b"\r\n")
+                startup = STARTUP.fullmatch(line)
+                if startup and int(startup[1]) == pid:
+                    mark(line.decode("ascii"), quiet=startup[2].startswith(b"plugin_"))
+                elif WINDOW_TRACE.fullmatch(line):
+                    mark(line.decode("ascii"))
+
+    stdout, stderr = [], []
+    readers = [threading.Thread(target=drain, args=pair, daemon=True)
+               for pair in ((child.stdout, stdout), (child.stderr, stderr))]
+    try:
+        for reader in readers:
+            reader.start()
+        child.wait(timeout=max(0, deadline - time.monotonic()))
+        mark(f"exited returncode={child.returncode}")
+        for reader in readers:
+            reader.join(max(0, deadline - time.monotonic()))
+            if reader.is_alive():
+                raise subprocess.TimeoutExpired(command, 60)
+        mark("pipes_closed")
+    except subprocess.TimeoutExpired as exc:
+        exc.cmd = "AgentAppTestHost"
+        mark(f"timeout exit_at_cutoff={child.poll()} stdout_pending={readers[0].is_alive()} "
+             f"stderr_pending={readers[1].is_alive()}")
+        raise
+    finally:
+        print("Last host stage", next((s for s in reversed(timeline) if " phase=" in s), "none"), flush=True)
+        if child.poll() is None:
+            child.kill()
+            mark(f"terminated returncode={child.wait()}")
+        # Keep only typed trace fields. Never copy arbitrary host output to CTest.
+        (root / f"round-{number}.log").write_text("\n".join(timeline) + "\n", encoding="utf-8")
+    assert_private_home(env)
+    log = b"".join(stdout + stderr)
+    assert child.returncode == 0 and b"turns finished" in log, child.returncode
 
 
 def check(agent, driver, exe, root, peer):
     command, env = prepare_driver(agent, driver, exe, root)
     env["AGENT_WINDOW_TEST"] = "1"
+    env["AGENTAPP_STARTUP_TRACE"] = "1"
     profile = root / "profile"
     home = profile / "codex"
     home.mkdir()
@@ -66,10 +135,8 @@ def check(agent, driver, exe, root, peer):
     (profile / "model-services.json").write_bytes(encode({"version": 2, "defaultId": "provider-a", "profiles": profiles}))
     peer.sent, peer.counted = [], []
     threads = None
-    for _ in range(2):
-        child = subprocess.run(command, env=env, cwd=root, timeout=60, capture_output=True)
-        log = child.stdout + child.stderr
-        assert child.returncode == 0 and b"turns finished" in log, ([n for _, n, _ in peer.sent], log[-1500:])
+    for number in (1, 2):
+        run_round(command, env, root, peer, number)
         sessions = json.loads((profile / "sessions.json").read_bytes())["sessions"]
         current = {s["projectId"]: s["threadId"] for s in sessions}
         assert set(current) == WINDOWS.keys() and all(current.values()) and len(set(current.values())) == 3
@@ -96,16 +163,23 @@ if __name__ == "__main__":
     parser.add_argument("driver", type=Path)
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()
-    bundled = args.agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
-    exe = bundled if bundled.is_file() else Path(os.getenv("AGENTAPP_CODEX_EXE", ""))
+    exe = args.agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
     if not exe.is_file():
-        parser.error("Build the paired codex-runtime or set AGENTAPP_CODEX_EXE")
+        parser.error("Missing packaged GameSproutCodex")
     args.scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.scratch) as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Model) as peer:
-        worker = threading.Thread(target=peer.serve_forever, daemon=True)
-        worker.start()
-        try:
-            check(args.agent.resolve(), args.driver.resolve(), exe.resolve(), Path(tmp).resolve(), peer)
-        finally:
-            peer.shutdown()
-            worker.join()
+    root = Path(tempfile.mkdtemp(dir=args.scratch)).resolve()
+    try:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Model) as peer:
+            worker = threading.Thread(target=peer.serve_forever, daemon=True)
+            worker.start()
+            try:
+                check(args.agent.resolve(), args.driver.resolve(), exe.resolve(), root, peer)
+            finally:
+                peer.shutdown()
+                worker.join()
+    except BaseException:
+        print(f"NativeBudgetWindows evidence under scratch/{root.name}", flush=True)
+        shutil.rmtree(root / "plugins", ignore_errors=True)
+        raise
+    else:
+        shutil.rmtree(root)

@@ -134,13 +134,25 @@ def prepare_driver(agent, driver, exe, root):
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PROGRAMFILES",
         "PROGRAMFILES(X86)", "PROGRAMW6432", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "OS"}}
-    env.update(AGENTAPP_DATA_DIR=str(profile), AGENTAPP_CODEX_EXE=str(exe), AGENTAPP_PYTHON=sys.executable,
+    assert exe.samefile(agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex"))
+    env.update(AGENTAPP_DATA_DIR=str(profile), AGENTAPP_PYTHON=sys.executable,
                USERPROFILE=str(root), HOME=str(root), APPDATA=str(root), LOCALAPPDATA=str(root),
                TEMP=str(profile / "tmp"), TMP=str(profile / "tmp"), TMPDIR=str(profile / "tmp"),
                QT_QPA_PLATFORM="offscreen", PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, NO_PROXY="127.0.0.1,localhost", HTTP_PROXY="http://127.0.0.1:9",
                HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9")
+    for name in ("CODEX_HOME", "CODEX_SQLITE_HOME"):
+        sentinel = root / ("ignored-" + name)
+        sentinel.mkdir()
+        env[name] = str(sentinel)
+    env.update(CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID="fixture-invalid",
+               GAMESPROUT_CODEX_QUEUE_MODE="auto")
     return [str(agent), f"--plugin-dir={plugins}"], env
+
+
+def assert_private_home(env):
+    for name in ("CODEX_HOME", "CODEX_SQLITE_HOME"):
+        assert not any(Path(env[name]).iterdir()), f"Native state redirected by {name}"
 
 
 def check_learning(profile, thread, calls, expected):
@@ -255,6 +267,7 @@ def check(agent, driver, exe, root, peer):
                                timeout=50, capture_output=True)
         log = child.stdout + child.stderr
         assert child.returncode == 0 and b"Memory isolation turns finished" in log, log[-1800:]
+        assert_private_home(env)
         assert [path for path, _ in peer.calls] == [
             f"/{name}/v1/responses{suffix}" for name in routes for suffix in ("/input_tokens", "")], [
                 path for path, _ in peer.calls]
@@ -325,10 +338,9 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--exercise-tools", action="store_true")
     args = parser.parse_args()
-    bundled = args.agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
-    exe = bundled if bundled.is_file() else Path(os.getenv("AGENTAPP_CODEX_EXE", ""))
+    exe = args.agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
     if not exe.is_file():
-        parser.error("Build the paired codex-runtime or set AGENTAPP_CODEX_EXE")
+        parser.error("Missing packaged GameSproutCodex")
     if args.scratch:
         args.scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.scratch) as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
