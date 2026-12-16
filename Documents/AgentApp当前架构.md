@@ -164,6 +164,10 @@ flowchart TD
 
 ## 并行离线验收
 
+更新 GameSproutCodex 时，先按[配套运行包流程](../AgentApp/Tools/Codex/README.md)构建 AgentApp Release。`AgentAppCodexRelease` 在每次 Release 构建前检查运行包。构建、预编译包导入和 CTest 共用 [deploy.py](../AgentApp/Tools/Codex/deploy.py) 的校验逻辑。标准构建目录和自定义输出目录都从 CMake 取得当前配置与宿主路径。
+
+Release 离线验收必须包含 `Agent.Tests.ReleaseRuntime` 和 `Agent.Tests.CodexDeployment`。前者核对实际安装，后者用隔离数据模拟换版和误部署。筛选原生测试时，CTest 会把随包检查加入执行计划。保留所有用例的通过、失败与未运行记录，并核对运行包清单。仅有相同的 Git 提交号不足以确认编译配置。
+
 每轮测试保留回执、项目数据和日志，运行时插件单独清理。[CMake 宿主测试](../AgentApp/Tests/FixturePlugins.cmake)只部署所需动态库，同卷优先使用硬链接，无法链接时临时复制。宿主成功、失败或超时返回后，先移除本次部署的文件，再检查结果。[Python 宿主测试](../AgentApp/Tests/TestPluginFixture.py)在独立的临时目录中准备插件，多次启动宿主可复用这份目录，测试进程正常退出或抛出未捕获异常时清理。强制终止测试进程可能跳过清理。验收时检查运行目录是否残留动态库和调试符号，同时保留构建目录中的原始插件和测试驱动。
 
 [CTest 资源配置](../AgentApp/Tests/TestResources.cmake)在同一次 CTest 运行中生效。真实隔离执行、REA 运行时、密集重启各有独立的资源锁，同组互斥，不同组仍能并行。大型编译、常规与官方 REA 分析、两万条回执读写各占用两个并行槽。资源锁不跨 CTest 进程，也不限制应用中的用户会话。
@@ -178,18 +182,25 @@ flowchart TD
 
 [命令控制台](../AgentApp/Views/ConsoleUI/ConsoleUI.cpp)对滚动时反复绘制的单行标签最多缓存 64 条显示文本。行号相同时仍核对原文、字体和可用宽度，窄列交给 Qt 原生布局。列表数据保留原标签，详情显示完整命令与输出。离屏回放会核对当前选中记录、标签和详情是否一致。
 
-从主仓根目录对已构建的 Debug 版本执行以下命令。启用 `AGENTAPP_TEST_LINUX_ISOLATION` 才会注册完整隔离测试。每次验收使用新目录，测试清单和实际运行使用相同过滤条件。若任一用例失败，先保留原始输出和现场。
+从主仓根目录对已构建的 Release 版本执行以下命令。日常调试可另设 `$config = "Debug"`。启用 `AGENTAPP_TEST_LINUX_ISOLATION` 才会注册完整隔离测试。每次验收使用新目录，测试清单和实际运行使用相同过滤条件。若任一用例失败，先保留原始输出和现场。
 
 ```powershell
 $dir = "AgentApp/build/arm64"
+$config = "Release"
 $run = Join-Path $dir ("parallel-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $run | Out-Null
 $jobs = 5
 $env:QT_QPA_PLATFORM = "offscreen"
 $env:AGENT_ASSIGN_LIVE = "0"
-$offline = @("--test-dir", $dir, "-C", "Debug", "-LE", "live-qwen|local-qwen", "-E", "^Agent\.Desktop\.Live")
+$offline = @("--test-dir", $dir, "-C", $config, "-LE", "live-qwen|local-qwen", "-E", "^Agent\.Desktop\.Live")
 ctest @offline --show-only=json-v1 > "$run/plan.json"
 if ($LASTEXITCODE) { throw "获取离线清单失败" }
+$tests = (Get-Content -Raw "$run/plan.json" | ConvertFrom-Json).tests
+if ($config -eq "Release") {
+    foreach ($name in "Agent.Tests.ReleaseRuntime", "Agent.Tests.CodexDeployment", "Agent.Execution.NativeHistoryContract", "Agent.Context.NativeToolRecovery") {
+        if ($name -notin $tests.name) { throw "Release 验收缺少 $name" }
+    }
+}
 ctest @offline --no-tests=error -j $jobs --output-on-failure --output-junit "$run/result.xml" *> "$run/run.log"
 $lastLog = Join-Path $dir "Testing/Temporary/LastTest.log"
 # JUnit 可能截断输出。下次执行前单独保留阶段记录。
@@ -198,6 +209,10 @@ if (Test-Path -LiteralPath $lastLog) {
         ForEach-Object { $_.Line } | Set-Content "$run/native-stages.log" -Encoding utf8
 }
 if ($LASTEXITCODE) { throw "请检查 $run/run.log 和 $run/result.xml" }
+$suite = ([xml](Get-Content -Raw "$run/result.xml")).testsuite
+if ([int]$suite.tests -ne $tests.Count -or [int]$suite.skipped -or [int]$suite.failures -or [int]$suite.errors) {
+    throw "有用例未运行或未通过，请检查 $run/result.xml"
+}
 python -B AgentApp/Tests/CheckTestResources.py --plan "$run/plan.json" --log "$run/run.log" --jobs $jobs
 if ($LASTEXITCODE) { throw "资源调度核对失败" }
 ```
