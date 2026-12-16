@@ -11,7 +11,7 @@ if(NOT EXISTS "${foundation_runtime}" AND NOT (MSVC AND EXISTS "${foundation_deb
 endif()
 
 add_executable(AgentApp WIN32 main.cpp AgentMainWindow.cpp AgentMainWindow.h AgentMainWindow.ui
-    PluginHost.cpp PluginHost.h AgentLauncherApi.h Workbench.qrc)
+    PluginHost.cpp PluginHost.h StartupTrace.h AgentLauncherApi.h Workbench.qrc)
 target_link_libraries(AgentApp PRIVATE AgentApp::LauncherApi Foundation::Foundation Qt6::Widgets ${CMAKE_DL_LIBS})
 set_target_properties(AgentApp PROPERTIES AUTOUIC ON AUTORCC ON RUNTIME_OUTPUT_DIRECTORY "${agent_bin}")
 

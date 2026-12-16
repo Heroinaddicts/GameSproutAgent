@@ -1,5 +1,6 @@
 #include "PluginHost.h"
 #include "AgentMainWindow.h"
+#include "StartupTrace.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -85,6 +86,7 @@ PluginHost::~PluginHost() {
     Stop();
     // Foundation 的任务和网络回调也可持有插件代码。Launcher 在 Foundation 释放
     // 完成后才销毁 PluginHost，此处再按装载的反序关闭库。
+    StartupTrace::Phase phase("plugin_unload");
     while (!libraries_.empty()) libraries_.pop_back();
 }
 
@@ -177,8 +179,11 @@ bool PluginHost::Start(const std::filesystem::path& pluginRoot, AgentMainWindow&
     window_ = &window;
     try {
         if (!pluginRoot.is_absolute()) throw std::runtime_error("plugin root must be an absolute path");
-        Discover(pluginRoot / "Logic" / "Module", Kind::Module);
-        Discover(pluginRoot / "Logic" / "View", Kind::View);
+        {
+            StartupTrace::Phase discovery("plugin_discovery");
+            Discover(pluginRoot / "Logic" / "Module", Kind::Module);
+            Discover(pluginRoot / "Logic" / "View", Kind::View);
+        }
         // 整张注册表的顺序也作为所有阶段的调用顺序，Release 按此顺序反向执行。
         std::sort(plugins_.begin(), plugins_.end(), [](const Plugin& left, const Plugin& right) {
             if (left.kind != right.kind) return left.kind < right.kind;
@@ -189,21 +194,35 @@ bool PluginHost::Start(const std::filesystem::path& pluginRoot, AgentMainWindow&
                 return left.kind == right.kind && left.name == right.name;
             });
         if (duplicate != plugins_.end()) throw std::runtime_error("duplicate plugin name: " + Utf8(duplicate->file));
-        for (auto& plugin : plugins_) Load(plugin);
+        // Use the same one-based index in every phase, never a plugin path or filename.
+        std::size_t index = 0;
+        for (auto& plugin : plugins_) {
+            StartupTrace::Phase step("plugin_load", ++index);
+            Load(plugin);
+        }
 
-        RunPhase("BeforeInitialize", [this](auto& plugin, auto* api) {
+        const auto startupPhase = [this](const char* hook, const char* phase, auto callback) {
+            std::size_t ordinal = 0;
+            RunPhase(hook, [&](auto& plugin, auto* api) {
+                StartupTrace::Phase step(phase, ++ordinal);
+                callback(plugin, api);
+            });
+        };
+        startupPhase("BeforeInitialize", "plugin_before_initialize", [this](auto& plugin, auto* api) {
             ++entered_;  // 即使钩子中途失败，也要让该插件清理已取得的资源。
             plugin.BeforeInitialize(api);
         });
-        RunPhase("Initialize", [](auto& plugin, auto* api) {
+        startupPhase("Initialize", "plugin_initialize", [](auto& plugin, auto* api) {
             if (!plugin.Initialize(api)) throw std::runtime_error("Initialize returned false");
             if (!plugin.TriggerInitialized(api)) throw std::runtime_error("initialized callback returned false");
         });
-        RunPhase("Launch", [](auto& plugin, auto* api) {
+        startupPhase("Launch", "plugin_launch", [](auto& plugin, auto* api) {
             if (!plugin.Launch(api)) throw std::runtime_error("Launch returned false");
             if (!plugin.TriggerLaunched(api)) throw std::runtime_error("launched callback returned false");
         });
-        RunPhase("LaunchFinished", [](auto& plugin, auto* api) { plugin.LaunchFinished(api); });
+        startupPhase("LaunchFinished", "plugin_launch_finished", [](auto& plugin, auto* api) {
+            plugin.LaunchFinished(api);
+        });
         const auto modules = static_cast<std::size_t>(std::count_if(plugins_.begin(), plugins_.end(),
             [](const Plugin& plugin) { return plugin.kind == Kind::Module; }));
         std::printf("AgentApp: %zu module(s), %zu view(s) ready in %s\n",
@@ -222,10 +241,12 @@ void PluginHost::Update() {
 }
 
 void PluginHost::Stop() noexcept {
+    StartupTrace::Phase phase(plugins_.empty() ? nullptr : "plugin_stop");
     running_ = false;
     while (entered_ > 0) {
         const auto& plugin = plugins_[--entered_];
         try {
+            StartupTrace::Phase release("plugin_release", entered_ + 1);
             Dispatch(plugin, [](auto& component, auto* api) { component.Release(api); });
         } catch (const std::exception& error) {
             std::fprintf(stderr, "AgentApp: Release %s: %s\n", plugin.name.c_str(), error.what());
