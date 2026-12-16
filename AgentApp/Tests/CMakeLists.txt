@@ -403,11 +403,26 @@ if(relay_test_python)
     add_test(NAME Agent.Execution.NativeReview COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/native-review/$<CONFIG>")
     set_tests_properties(Agent.Execution.NativeReview PROPERTIES ENVIRONMENT "AGENT_PROTOCOL_CASE=native-review" TIMEOUT 120)
+    add_fixture(AgentRecoveryInterleaveView RecoveryInterleaveView.cpp recovery-interleave-driver ZRecoveryInterleaveView)
+    target_link_libraries(AgentRecoveryInterleaveView PRIVATE Qt6::Widgets)
+    set_property(TARGET AgentRecoveryInterleaveView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Execution.RecoveryFixture COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/RecoveryFixtureTests.py")
+    add_test(NAME Agent.Execution.RecoveryInterleaving COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckRecoveryInterleaving.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentRecoveryInterleaveView>" "${CMAKE_CURRENT_BINARY_DIR}/recovery-interleave/$<CONFIG>")
+    set_tests_properties(Agent.Execution.RecoveryInterleaving PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.QueuedDispatchRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/queued-dispatch/$<CONFIG>")
     set_tests_properties(Agent.Collaboration.QueuedDispatchRecovery PROPERTIES TIMEOUT 90)
+    add_test(NAME Agent.Collaboration.AdmissionCrash COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --admission-crash
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/admission-crash/$<CONFIG>")
+    set_tests_properties(Agent.Collaboration.AdmissionCrash PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.FirstOpenRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --first-open
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
@@ -418,6 +433,22 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/missing-rollout/$<CONFIG>")
     set_tests_properties(Agent.Execution.MissingRolloutRecovery PROPERTIES TIMEOUT 120)
+    add_fixture(AgentDetachedDraftView DetachedDraftView.cpp detached-draft-driver ZDetachedDraftView)
+    target_link_libraries(AgentDetachedDraftView PRIVATE Qt6::Widgets)
+    set_property(TARGET AgentDetachedDraftView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Execution.DetachedSpecConflict COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckDetachedSpecConflict.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/detached-spec-conflict/$<CONFIG>" "$<TARGET_FILE:AgentDetachedDraftView>")
+    set_tests_properties(Agent.Execution.DetachedSpecConflict PROPERTIES TIMEOUT 90)
+    add_fixture(AgentRecoveryPagingView RecoveryPagingView.cpp recovery-paging-driver ZRecoveryPagingView)
+    target_link_libraries(AgentRecoveryPagingView PRIVATE Qt6::Widgets)
+    set_property(TARGET AgentRecoveryPagingView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Execution.RecoveryPaging COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckRecoveryPaging.py"
+        "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "${CMAKE_CURRENT_BINARY_DIR}/recovery-paging/$<CONFIG>" "$<TARGET_FILE:AgentRecoveryPagingView>")
+    set_tests_properties(Agent.Execution.RecoveryPaging PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.DeliveryInputs COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckDeliveryInputs.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"

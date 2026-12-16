@@ -140,10 +140,29 @@ flowchart TD
 
 [平台能力](../AgentApp/Modules/Shared/PlatformCapabilities.h)区分不启动进程的查询和实际隔离探测。启动程序存在仅说明具备探测入口。查询不会访问模型服务，隔离命令仍须在运行时校验工作目录、权限和工具链。
 
+## 重启时如何核对执行位
+
+1. [调度模块](../AgentApp/Modules/ProjectExecutionModule/ProjectExecutionModule.cpp)在发送原生请求前保存执行位。重启时保留已有执行位，包括尚未收到回合号的提交。单独一条没有回合号的派发记录不能补造执行位，仍由会话核对原生回执。结果未明的工单不会自动重派。
+2. [会话模块](../AgentApp/Modules/SessionModule/CollaborationDispatch.cpp)依据派发记录判断是否尚未发送。若在保存执行位后、更新提交标记前中断，允许打开原线程核对。即使临时线程已消失，旧执行位释放前也不能占用新位置。收到释放通知后重新读取工单状态，撤销或换版的工单不会沿用先前的准入决定。
+3. [协议适配器](../AgentApp/Modules/CodexAdapterModule/CodexAdapterModule.cpp)按原生线程协调后台核对与前台恢复。前台打开时，已经发出的后台查询收尾后交接，前台重新读取快照、核对队列。断线使旧请求失效。历史查询未命中时还要区分内存中的活动线程与真正缺失的记录，已知回合须有对应终态才能据此释放。
+
 ## 离线验证入口
+
+会话丢失临时线程 ID 后，若执行记录仍待核对，打开会话会建立连接，保留草稿并核对旧线程。若同一提交号对应多个原生回合，保留待核对的需求绑定并告警。原生线程已确认空闲且回合均已结束时，释放执行位，让其他项目继续。
+
+用户在后台核对期间点击“更早”时，同一线程的翻页等核对结束后再发出。重开会话优先于等待中的翻页，断线、换线程或游标失效会取消旧请求。不同线程可以并行查询。
+
+排查启动故障时可为单个进程设置 `AGENTAPP_STARTUP_TRACE=1`，捕获标准错误中的 `AgentApp startup` 行。默认关闭。每条记录带进程号、阶段、事件与自进入主函数起的单调耗时，插件以加载序号标识。相同阶段和插件的结束时间减去开始时间就是该阶段耗时。
+
+[重启测试驱动](../AgentApp/Tests/CheckQueuedDispatchRecovery.py)在隔离用例目录保存每次启动的 `*.startup.json` 和阶段日志。先查看 `outcome`、`missing`、`first_failed` 和 `last_stage`。若 `driver_killed` 为真，`returncode` 是测试终止进程后的回收结果，判断进程是否自行退出要看终止前的 `exit_code`。没有阶段记录时无法据此断定具体模块卡死。
 
 | 要核对的行为 | 测试或夹具 |
 |---|---|
+| 未加载线程、空页、进程早退和超时 | `Agent.Execution.RecoveryFixture` |
+| 提交号冲突、跨项目执行位释放、单会话断线后保留草稿 | `Agent.Execution.DetachedSpecConflict` |
+| 后台核对时请求更早页、断线取消与回调次数 | `Agent.Execution.RecoveryPaging` |
+| 前台打开与后台历史查询交错、旧执行位和派单恢复 | `Agent.Execution.RecoveryInterleaving`、`Agent.Collaboration.AdmissionCrash`、`Agent.Collaboration.QueuedDispatchRecovery`、`Agent.Execution.MissingRolloutRecovery` |
+| 部分线程创建失败、同一实例复用与实际任务停机 | [Foundation 独立测试](../Foundation/Tests/SafeThreadChecks/CMakeLists.txt)中的 `SafeThreadStartup`、`TaskCompletionBudget` |
 | 同项目切换串并行、重启恢复和中继排队 | [宿主恢复](../AgentApp/Tests/CheckExecutionRecovery.cmake)、[请求准入](../AgentApp/Tests/LocalAdmissionTests.py) |
 | 任务与运行记录、选择历史回合 | `Agent.Tasks.Lifecycle`、`Agent.Desktop.TraceRoundsProtocol` |
 | 费用中断、重启与重试额度 | `Agent.Context.UsageRecovery`、`Agent.Context.TaskUsage` |

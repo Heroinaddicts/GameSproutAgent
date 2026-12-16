@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import re
+import tempfile
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,7 +11,7 @@ import sys
 import threading
 import time
 import uuid
-from NativeHistoryFixture import NativeHistory, PAGES, external_item
+from NativeHistoryFixture import NativeHistory, PAGES, UnavailableHistory, external_item
 
 
 CWD_CASES = ("wrong-cwd", "empty-cwd", "missing-cwd")
@@ -23,13 +25,14 @@ def write(path, data):
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def server(root, read_thread=None):
+def server(root, read_thread=None, interleave=None):
     from NativeQueueFixture import NativeQueue
     queue = NativeQueue(root)
     history = NativeHistory(root)
     label = os.environ["AGENT_QUEUE_FIXTURE_PASS"]
     disconnect = label in ("disconnect-receipt", "disconnect-unconfirmed")
     actors = {}
+    resumed = set()
     effective = {}
     output_lock = threading.Lock()
 
@@ -49,6 +52,10 @@ def server(root, read_thread=None):
         request = json.loads(line)
         if "id" not in request:
             continue
+        if interleave:
+            request = interleave(request, send)
+            if request is None:
+                continue
         if "method" not in request:
             assert request["error"]["code"] == -32601
             (root / request["id"]).touch()  # AgentApp has processed the preceding response and notifications.
@@ -62,7 +69,8 @@ def server(root, read_thread=None):
             send({"id": request["id"], "result": queue.request(method,params,actors.get(thread))})
             # Resume publishes the snapshot only after the native queue is reconciled.
             # A capability probe before resume does not confirm the snapshot.
-            if thread in history.turns:
+            if thread in resumed:
+                resumed.remove(thread)
                 barrier("thread/resume", actors[thread])
             continue
         if method == "environment/info":
@@ -75,9 +83,31 @@ def server(root, read_thread=None):
             trace(method, params["threadId"])
             send({"id": request["id"], **read_thread(method,params)})
             continue
-        elif method in PAGES:
+        elif method in PAGES or method == "thread/read":
             thread = params["threadId"]
-            result, finished = history.page(method, params, turn_limit=1 if label == "receipt-check" else 50)
+            # Detached probes can precede resume. Consult the fixture store, not the
+            # per-connection resume cache, without inventing an empty history.
+            if thread not in history.turns:
+                turn = read(root / (thread + ".json"))
+                if turn:
+                    history.turns[thread] = read(root / (thread + ".older.json"), []) + [turn]
+            with (root / "probes.jsonl").open("a", encoding="utf-8") as out:
+                print(json.dumps([label, method, thread]), file=out)
+            finished = False
+            try:
+                if method == "thread/read":
+                    assert params["includeTurns"] is False
+                    if thread not in history.turns and thread not in history.unmaterialized:
+                        raise UnavailableHistory(method, thread)
+                    turns = history.turns.get(thread)
+                    active = turns and turns[-1]["status"] == "inProgress"
+                    status = {"type":"active", "activeFlags":[]} if active else {"type":"idle"}
+                    result = {"thread":{"id":thread, "turns":[], "status":status}}
+                else:
+                    result, finished = history.page(method, params, turn_limit=1 if label == "receipt-check" else 50)
+            except UnavailableHistory as error:
+                send({"id": request["id"], "error": error.error})
+                continue
             send({"id": request["id"], "result": result})
             if finished and label == "resume-before-history":
                 # The deliberately inconsistent active snapshot fails before queue reconciliation.
@@ -92,8 +122,10 @@ def server(root, read_thread=None):
             actors[thread] = actor
             trace(method, thread)
             turn = read(root / (thread + ".json"))
+            if method == "thread/start":
+                history.unmaterialized.add(thread)
             if method == "thread/resume" and not turn:
-                send({"id": request["id"], "error": {"code": -32602, "message": f"no rollout found for thread id {thread}"}})
+                send({"id": request["id"], "error": UnavailableHistory(method, thread).error})
                 barrier(method, actor)
                 continue
             if turn and (actor == "worker1" or (root / "finish-second").exists()):
@@ -115,6 +147,7 @@ def server(root, read_thread=None):
                 older = read(root / (thread + ".older.json"), [])
                 result["thread"]["turns"] = older + result["thread"]["turns"]
                 history.resume(params, result["thread"])
+                resumed.add(thread)
             effective[thread] = (result["approvalPolicy"], result["approvalsReviewer"], sandbox, result["cwd"])
             if label == "same-policy" and actor == "worker1":
                 assert effective[thread][:3] == ("never", "user", {"type": "readOnly", "networkAccess": False})
@@ -163,6 +196,8 @@ def server(root, read_thread=None):
             if label != "disconnect-unconfirmed":
                 turn["items"].append(external_item(params["toolOutput"], "external-" + turn_id))
             write(root / (thread + ".json"), turn)
+            history.unmaterialized.discard(thread)
+            history.turns.setdefault(thread, []).append(turn)
             if disconnect:
                 assert actors[thread] == "worker1" and json.loads(params["toolOutput"]["output"])["number"] == 1
                 return  # Close the transport before the RPC reply or turn/started reaches AgentApp.
@@ -203,6 +238,12 @@ def events(root):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def probes(root, label, thread):
+    path = root / "probes.jsonl"
+    rows = path.read_bytes().splitlines() if path.exists() else []
+    return [method for tag, method, key in map(json.loads, rows) if (tag, key) == (label, thread)]
+
+
 def submitted_event(root, thread):
     turn = read(root / (thread + ".json"))
     entry, = turn["items"]
@@ -211,30 +252,88 @@ def submitted_event(root, thread):
     return turn["id"], entry
 
 
-def drive(agent, host, root, label, *expected, continue_ticket=None, script=__file__):
+STARTUP = re.compile(
+    rb"AgentApp startup pid=(\d+) phase=(main|qapplication|foundation_create|foundation_initialize|"
+    rb"foundation_launch|plugin_root|plugin_start|plugin_load|plugin_initialize|plugin_launch|"
+    rb"plugin_discovery|plugin_before_initialize|plugin_launch_finished|plugin_stop|plugin_release|plugin_unload|"
+    rb"window_create|window_destroy|workbench|event_loop|first_update|foundation_release|shutdown_handlers)"
+    rb" event=(begin|end|failed) elapsed_ms=(\d+)(?: (module|exit_code)=(-?\d+))?")
+
+
+def startup_trace(log, size, pid, path):
+    # Keep only this process's typed startup fields. Qt diagnostics and native
+    # server output can include local paths or request data.
+    first_failed = last = None
+    with path.open("wb") as safe:
+        while size:
+            line = log.readline(size)
+            if not line.endswith(b"\n"):
+                break
+            size -= len(line)
+            match = STARTUP.fullmatch(line.rstrip(b"\r\n"))
+            if not match or int(match[1]) != pid:
+                continue
+            safe.write(line)
+            last = dict(phase=match[2].decode(), event=match[3].decode(), elapsed_ms=int(match[4]))
+            if match[5]:
+                last[match[5].decode()] = int(match[6])
+            if last["event"] == "failed" and first_failed is None:
+                first_failed = last
+    return first_failed, last
+
+
+def drive(agent, host, root, label, *expected, continue_ticket=None, script=__file__, plugins=None):
     env = {**os.environ, "AGENTAPP_DATA_DIR": str(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
            "AGENT_PROTOCOL_PYTHON": sys.executable, "AGENT_PROTOCOL_SCRIPT": str(Path(script).resolve()),
            "AGENT_QUEUE_FIXTURE_SERVER": str(root), "AGENTAPP_QWEN_BASE_URL": "http://127.0.0.1:1/v1",
            "QT_QPA_PLATFORM": "offscreen", "QT_FORCE_STDERR_LOGGING": "1", "AGENT_QUEUE_FIXTURE_PASS": label}
-    markers = [root / f"{label}-{name}" for name in expected]
-    with (root / (label + ".log")).open("wb") as log:
+    env["AGENTAPP_STARTUP_TRACE"] = "1"
+    markers = {name: root / f"{label}-{name}" for name in expected}
+    record = root / (label + ".startup.json")
+    # Windows keeps inherited handles alive beyond AgentApp. Delete on last
+    # close, outside the profile tree copied by the next crash-recovery case.
+    # Establish independent reader/writer handles before spawn. In particular
+    # Windows mmap can reset an inherited file pointer even for a read-only map.
+    def writer(name, flags):
+        return os.open(name, flags | getattr(os, "O_TEMPORARY", 0))
+
+    with tempfile.NamedTemporaryFile(dir=root.parent) as reader, open(reader.name, "wb", opener=writer) as log:
         command = [str(agent)]
         if continue_ticket is not None:
             command.append(f"--continue-collaboration={continue_ticket}")
+        if plugins:
+            command.append(f"--plugin-dir={plugins}")
+        start = time.monotonic()
         app = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+        outcome = "driver_interrupted"
         try:
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline and app.poll() is None:
-                if all(path.exists() for path in markers):
+                if all(path.exists() for path in markers.values()):
+                    outcome = "markers"
                     break
                 time.sleep(.05)
+            else:
+                outcome = "timeout"
         finally:
-            if app.poll() is None:
-                app.kill()  # Deliberately exercise crash recovery, including the native admission journal.
-            app.wait(timeout=6)
-    # Inspect QSaveFile journals only after the desktop exits. A live reader on Windows
-    # can otherwise prevent the very atomic replacement being tested.
-    assert all(path.exists() for path in markers), (label, jobs(root), events(root), root)
+            code = app.poll()
+            if code is not None:
+                outcome = "crash" if code < 0 or code >= 0x80000000 else "early_exit"
+            # Persist the live state before deliberately killing the application.
+            # Read QSaveFile journals only after exit to avoid blocking replacement.
+            evidence = dict(pid=app.pid, elapsed_ms=int((time.monotonic() - start) * 1000),
+                            outcome=outcome, driver_killed=code is None, exit_code=code,
+                            missing=[name for name, marker in markers.items() if not marker.exists()])
+            cutoff = os.fstat(log.fileno()).st_size
+            try:
+                write(record, evidence)
+            finally:
+                if code is None:
+                    app.kill()
+                evidence["returncode"] = app.wait(timeout=6)
+                evidence["first_failed"], evidence["last_stage"] = startup_trace(reader, cutoff, app.pid, root / (label + ".log"))
+                write(record, evidence)
+    assert outcome == "markers" and not evidence["missing"], (label, evidence)
 
 
 def run(agent, host, root, label, *expected, continue_ticket=None):
@@ -495,6 +594,53 @@ def check_first_open(agent, host, scratch):
     print(f"Verified single explicit admission after repairing the first open in {root}")
 
 
+def check_admission_crash(agent, host, scratch):
+    root = scratch / uuid.uuid4().hex[:12]
+    seed(root)
+    state = run(agent, host, root, "before", "turn-start-worker1", "thread-start-worker2")
+    assert state[1]["phase"] == "running" and state[2]["phase"] == "starting"
+    assert state[2]["awaitingAdmission"] and not state[2]["turn"]
+    profile = root / "profile"
+    sessions = read(profile / "sessions.json")["sessions"]
+    stale, = [s["threadId"] for s in sessions if s["id"] == "worker2" and s["provisional"]]
+    assert not (root / (stale + ".json")).exists()
+    first, = [t for m, t in events(root) if m == "turn/start"]
+
+    # #1 has yielded the serial slot. Lose power between Submitting's atomic
+    # execution journal commit for #2 and RecordProjectTurnSubmission.
+    path = profile / "collaboration-dispatch.json"
+    data = read(path)
+    prior = next(j for j in data["jobs"] if j["number"] == 1)
+    prior["phase"] = "blocked"
+    write(path, data)
+    journal = profile / "project-execution.json"
+    entry, = read(journal)["submitted"]
+    assert entry["thread"] == first and entry["turn"] == prior["turn"]
+    entry.update(owner="worker2", actor="worker2", thread=stale, turn="")
+    write(journal, {"version":1, "submitted":[entry]})
+    shutil.copyfile(journal, root / "at-crash-execution.json")
+    shutil.copyfile(path, root / "at-crash-dispatch.json")
+
+    state = run(agent, host, root, "admission", "turn-start-worker2")
+    assert state[1]["phase"] == "blocked" and state[1]["turn"] == prior["turn"]
+    assert state[2]["phase"] == "running" and not state[2]["awaitingAdmission"]
+    starts = [t for m, t in events(root) if m == "turn/start"]
+    assert len(starts) == 2 and starts[0] == first and starts[1] != stale, starts
+    second = starts[1]
+    turn, item = submitted_event(root, second)
+    event = json.loads(item["output"])
+    assert event["number"] == 2 and event["event_id"] == state[2]["eventId"]
+    current, = read(journal)["submitted"]
+    assert current["actor"] == current["owner"] == "worker2" and current["thread"] == second
+    assert current["turn"] == turn == state[2]["turn"]
+    (root / "finish-second").touch()
+    after = run(agent, host, root, "admission-reopen", "thread-resume-worker2")
+    assert after[2]["phase"] == "blocked" and after[2]["turn"] == turn
+    assert not read(journal)["submitted"]
+    assert [t for m, t in events(root) if m == "turn/start"] == starts
+    print(f"Verified admission crash recovery without replay in {root}")
+
+
 def main(agent, host, scratch):
     root = scratch / uuid.uuid4().hex[:12]
     check_workspace_preflight(agent, host, root / "bad-workspace")
@@ -609,6 +755,8 @@ def main(agent, host, scratch):
     assert [t for m, t in events(original) if m == "turn/start"] == starts
     state = run(agent, host, ambiguous, "unconfirmed", "thread-resume-worker1", "thread-resume-worker2")
     assert all(job["phase"] == "blocked" for job in state.values()), state
+    assert not probes(ambiguous, "unconfirmed", stale), "Empty dispatch hint was probed as a submission"
+    assert not read(ambiguous / "profile/project-execution.json")["submitted"]
     assert [t for m, t in events(ambiguous) if m == "turn/start"] == [first]
     assert any(row["id"] == "worker2" and row["threadId"] == stale for row in read(ambiguous / "profile/sessions.json")["sessions"])
     print(f"Verified original ticket #2 ran once, #1 was never replayed, and ambiguous submission stayed blocked in {root}")
@@ -617,6 +765,8 @@ def main(agent, host, scratch):
 if __name__ == "__main__":
     if "AGENT_QUEUE_FIXTURE_SERVER" in os.environ:
         server(Path(os.environ["AGENT_QUEUE_FIXTURE_SERVER"]))
+    elif sys.argv[1:2] == ["--admission-crash"]:
+        check_admission_crash(*(Path(p).resolve() for p in sys.argv[2:]))
     elif sys.argv[1:2] == ["--first-open"]:
         check_first_open(*(Path(p).resolve() for p in sys.argv[2:]))
     elif sys.argv[1:2] == ["--approval-cwd"]:

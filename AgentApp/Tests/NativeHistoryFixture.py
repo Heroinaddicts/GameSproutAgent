@@ -5,21 +5,42 @@ import json
 PAGES = ("thread/turns/list", "thread/items/list")
 
 
+class UnavailableHistory(Exception):
+    """A native RPC error, distinct from a known thread with zero turns."""
+    def __init__(self, method, thread, *, loaded=False):
+        code = -32600
+        if method == "thread/items/list":
+            # The default local store has no item index for an unknown thread.
+            code, message = -32601, "thread/items/list is not supported yet"
+        elif method in ("thread/turns/list", "thread/read"):
+            message = (f"thread {thread} is not materialized yet; thread/turns/list is unavailable "
+                       "before first user message" if loaded and method == "thread/turns/list" else f"thread not loaded: {thread}")
+        else:
+            assert method == "thread/resume"
+            message = f"no rollout found for thread id {thread}"
+        self.error = {"code": code, "message": message}
+        super().__init__(message)
+
+
 class NativeHistory:
     def __init__(self, root):
         self.root = root
         self.turns = {}
         self.cursors = {}
+        self.unmaterialized = set()
 
     def resume(self, params, thread):
         assert params.get("excludeTurns") is True, params.keys()
         assert thread["id"] == params["threadId"]
+        self.unmaterialized.discard(thread["id"])
         self.turns[thread["id"]] = thread["turns"]
         thread["turns"] = []
 
     def page(self, method, params, *, turn_limit=50):
         assert method in PAGES
         thread, turn = params["threadId"], params.get("turnId")
+        if thread not in self.turns:
+            raise UnavailableHistory(method, thread, loaded=thread in self.unmaterialized)
         turns = self.turns[thread]
         headers = method == PAGES[0]
         if headers:
