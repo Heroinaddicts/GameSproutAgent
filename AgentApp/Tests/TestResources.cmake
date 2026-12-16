@@ -9,8 +9,8 @@ function(agent_test_lock resource)
     endforeach()
 endfunction()
 
-# The namespace suite and full project protocol run multiple real Go/CMake
-# builds. CTest accounts for the extra processes within the caller's -j budget.
+# The namespace, project protocol and direct workflow suites run multiple real
+# Go/CMake builds. CTest accounts for the extra processes within the caller's -j budget.
 function(agent_test_weight category)
     foreach(name IN LISTS ARGN)
         if(TEST "${name}")
@@ -30,7 +30,7 @@ if(AGENTAPP_TEST_LINUX_ISOLATION)
         Agent.Execution.ManagedCommand Agent.Collaboration.BuiltDeliveryInputs
         Agent.Workflow.Direct Agent.Workflow.debug Agent.Workflow.spec
         Agent.Workflow.VerificationOnly Agent.Workflow.VerificationTicket)
-    agent_test_weight(cpu Agent.Execution.TicketNamespace Agent.Execution.ProjectProtocol)
+    agent_test_weight(cpu Agent.Execution.TicketNamespace Agent.Execution.ProjectProtocol Agent.Workflow.Direct)
 endif()
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The platform page starts AgentPlatformProbe even in the default build.

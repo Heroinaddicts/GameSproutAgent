@@ -49,7 +49,7 @@ def check_plan(tests):
             "Workflow.Direct", "Workflow.debug", "Workflow.spec", "Workflow.VerificationOnly",
             "Workflow.VerificationTicket",
         })
-        groups["cpu"].update({"Execution.ProjectProtocol", "Execution.TicketNamespace"})
+        groups["cpu"].update({"Execution.ProjectProtocol", "Execution.TicketNamespace", "Workflow.Direct"})
     for name, flag in (("Agent.Workflow.VerificationOnly", "AGENT_VERIFY_GO=1"),
                        ("Agent.Execution.ProjectProtocol", "AGENT_VERIFY_ISOLATED_EXEC=1")):
         if (flag in tests[name].get("ENVIRONMENT", [])) != isolation:
