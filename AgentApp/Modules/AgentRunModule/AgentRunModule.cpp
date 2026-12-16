@@ -1,13 +1,12 @@
+#include "IProjectExecutionModule.h"
 #include "AgentRunModule.h"
 #include "AgentStateFile.h"
-#include "HistoryFiles.h"
 #include "IProjectModule.h"
-#include "IToolRunModule.h"
 #include <QDateTime>
-#include <QDebug>
 #include <QDir>
 #include <QSet>
 #include <algorithm>
+#include <utility>
 
 namespace {
 bool active(const QString& status) {
@@ -16,6 +15,30 @@ bool active(const QString& status) {
 
 bool terminal(const QString& status) {
     return status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted";
+}
+
+// A delegated task returns a bounded receipt to its parent. This is the
+// idempotent reply. Its full, live presentation is not a second durable result.
+bool boundReceipt(const QJsonObject& receipt, const QString& task, const QString& status) {
+    return receipt["task_id"]==task && receipt["status"]==status && receipt["message"].isString() &&
+           (!receipt.contains("agent_answer") || (receipt["agent_answer"].isString() &&
+             receipt["answer_truncated"].isBool() && receipt["evidence"].isArray()));
+}
+
+QString receiptSummary(const QJsonObject& receipt) {
+    QStringList lines;
+    const auto answer=receipt["agent_answer"].toString();
+    if (!answer.isEmpty()) lines << answer;
+    if (receipt["answer_truncated"].toBool()) lines << QStringLiteral("（子任务回执仅保留了部分回复）");
+    const auto message=receipt["message"].toString();
+    if (!message.isEmpty()) lines << message;
+    for (const auto& value : receipt["evidence"].toArray()) {
+        const auto row=value.toObject();
+        lines << QStringLiteral("%1 · %2 · %3").arg(row["tool"].toString(),row["status"].toString(),
+            row["path"].toString(row["command"].toString()));
+        if (!row["excerpt"].toString().isEmpty()) lines << row["excerpt"].toString();
+    }
+    return lines.join('\n');
 }
 
 AgentRunRecord newRun(const AgentTaskRecord& task) {
@@ -32,7 +55,6 @@ AgentRunRecord newRun(const AgentTaskRecord& task) {
 }
 
 bool AgentRunModule::Initialize(AgentApp::AgentModuleApi* api) {
-    tools_=api->GetAgentModule<IToolRunModule>("ToolRunModule");
     if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, tasks_, AgentTaskModule)) return false;
     // The task ledger must be loaded before reconciling an interrupted dispatch.
     return GSRegLaunchedCallback(tasks_, [this](AgentApp::AgentModuleApi*) { return Load(); });
@@ -40,42 +62,34 @@ bool AgentRunModule::Initialize(AgentApp::AgentModuleApi* api) {
 
 bool AgentRunModule::Launch(AgentApp::AgentModuleApi*) { return true; }
 
-QList<AgentTraceEvent> AgentRunModule::Timeline(const AgentTraceRef& actor, qint64 through) const {
-    auto events=AgentHistoryStore::Timeline(actor,through);
-    if (!tools_) return events;
-    QHash<QString,qsizetype> starts;
-    for (qsizetype i=0; i<events.size(); ++i) {
-        // Native executions are owned by the command ledger. Their original
-        // command may not have a display-safe target; no MCP lookup can fill it.
-        if (events[i].kind=="tool-start" && events[i].toolTarget.isEmpty() &&
-            events[i].text!="commandExecution" && events[i].text!="fileChange")
-            starts.insert(events[i].itemId,i);
+void AgentRunModule::LaunchFinished(AgentApp::AgentModuleApi* api) {
+    // The scheduler owns outstanding submissions. A missing native page
+    // supplies neither a terminal result nor permission to dispatch again.
+    const auto* execution=api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
+    if (!execution) return;
+    for (const auto& work : execution->Work({})) {
+        if (work.phase!="recovering" || work.ephemeral || work.owner!=work.actor || work.turnId.isEmpty()) continue;
+        Observe({work.owner,work.threadId,work.turnId,{}},"state","unknown",
+                QStringLiteral("上次执行的结果尚未核对。"),0,{},{},0);
     }
-    if (starts.isEmpty()) return events;
-    const auto run=records_.value("run-"+actor.taskId);
-    const auto thread=actor.taskId.isEmpty() ? actor.parentThreadId : run.threadId;
-    const auto turn=actor.taskId.isEmpty() ? actor.parentTurnId : run.turnId;
-    for (const auto& record : tools_->DisplayRecords(actor.sessionId)) {
-        const auto& call=record.call;
-        if (call.threadId!=thread || call.turnId!=turn) continue;
-        const auto it=starts.constFind(call.callId);
-        if (it!=starts.cend() && events[*it].text==call.name)
-            events[*it].toolTarget=AgentToolTarget(call.arguments);
-    }
-    return events;
 }
 
 bool AgentRunModule::Load() {
     const QDir dir(QDir(projects_->DataDirectory()).filePath("agent-runs"));
     directory_ = dir.absolutePath();
-    if (!HistoryFiles::prepare(dir) ||
-        !OpenHistory(QDir(projects_->DataDirectory()).filePath("agent-history"), true)) return false;
+    if (!HistoryFiles::prepare(dir)) return false;
 
     // Inspect every filename and claimed owner before restoring any missing
     // run. A renamed or orphaned record is not evidence of an unstarted task.
     QHash<QString, AgentTaskRecord> tasks;
-    for (const auto& session : tasks_->SessionIds())
-        for (const auto& task : tasks_->Records(session)) tasks.insert("run-" + task.id, task);
+    QStringList taskOrder;
+    for (const auto& session : tasks_->SessionIds()) {
+        for (const auto& task : tasks_->Records(session)) {
+            const auto id = "run-" + task.id;
+            tasks.insert(id, task);
+            taskOrder.append(id);
+        }
+    }
     QHash<QString, AgentRunRecord> restored;
     QHash<QString, int> threads;
     for (const auto& file : dir.entryInfoList({"*.json"}, HistoryFiles::entries)) {
@@ -94,15 +108,18 @@ bool AgentRunModule::Load() {
         r.turnId = obj["turn"].toString();
         r.status = obj["status"].toString();
         r.activity = obj["activity"].toString();
-        r.result = obj["result"].toString();
         r.receipt = obj["receipt"].toObject();
+        const bool bound=boundReceipt(r.receipt,r.taskId,r.status);
+        r.result = bound ? receiptSummary(r.receipt) : obj["result"].toString();
         r.startedMs = obj["startedMs"].toInteger();
         r.updatedMs = obj["updatedMs"].toInteger();
         if (input.error() != QFileDevice::NoError || obj["version"] != 1 || task == tasks.cend() ||
             file.fileName() != r.id + ".json" || r.taskId != task->id || r.sessionId != task->sessionId ||
             r.parentThreadId != task->parentThreadId || (!active(r.status) && !terminal(r.status)) ||
             !obj["thread"].isString() || !obj["turn"].isString() || !obj["activity"].isString() ||
-            !obj["result"].isString() || !obj["receipt"].isObject() || r.startedMs <= 0 || r.updatedMs <= 0 ||
+            !obj["receipt"].isObject() || r.startedMs <= 0 || r.updatedMs <= 0 ||
+            (bound ? obj.contains("result") : !obj["result"].isString()) ||
+            (!bound && (r.receipt.contains("task_id") || r.receipt.contains("agent_answer"))) ||
             r.threadId == r.parentThreadId || (!r.turnId.isEmpty() && r.threadId.isEmpty()) ||
             // Finish is the only transition that attaches a result or receipt.
             // A contradictory active record must never be rewritten as interrupted.
@@ -118,8 +135,9 @@ bool AgentRunModule::Load() {
         restored.insert(id, r);
     }
 
-    for (auto task = tasks.cbegin(); task != tasks.cend(); ++task) {
-        const auto id = task.key();
+    // Reconstruct sibling nodes in task creation order, independent of hash seed.
+    for (const auto& id : std::as_const(taskOrder)) {
+        const auto task = tasks.constFind(id);
         const bool found = restored.contains(id);
         if (!found && runIssues_.blocked.contains(id)) continue;
         auto r = found ? restored.value(id) : newRun(*task);
@@ -133,7 +151,7 @@ bool AgentRunModule::Load() {
             records_.insert(id, r);
             sessionRuns_[r.sessionId].append(id);
             orderedRuns_.remove(r.sessionId);
-            RecordHistory(r, *task);
+            RecordHistory(r, *task, true);
             continue;
         }
         r.status = "interrupted";
@@ -154,10 +172,6 @@ QStringList AgentRunModule::TaskRecoveryWarnings() const {
     if (runIssues_.count)
         result << QStringLiteral("已隔离 %1 条异常的子 Agent 运行记录（%2），请检查原文件并在修复后重启。")
                       .arg(runIssues_.count).arg(runIssues_.location("agent-runs"));
-    const auto& history = HistoryIssues();
-    if (history.count)
-        result << QStringLiteral("已隔离 %1 组异常的执行回放（%2），原文件已保留。请修复后重启。")
-                      .arg(history.count).arg(history.location("agent-history"));
     return result;
 }
 
@@ -170,16 +184,18 @@ bool AgentRunModule::Store(AgentRunRecord r, QString& error, bool restoring) {
         return false;
     }
     r.updatedMs = QDateTime::currentMSecsSinceEpoch();
-    const QJsonObject obj{{"id", r.id}, {"task", r.taskId}, {"session", r.sessionId},
+    QJsonObject obj{{"id", r.id}, {"task", r.taskId}, {"session", r.sessionId},
                           {"parentThread", r.parentThreadId}, {"thread", r.threadId}, {"turn", r.turnId},
-                          {"status", r.status}, {"activity", r.activity}, {"result", r.result},
+                          {"status", r.status}, {"activity", r.activity},
                           {"startedMs", r.startedMs}, {"updatedMs", r.updatedMs}, {"receipt", r.receipt}};
+    if (!boundReceipt(r.receipt,r.taskId,r.status)) obj["result"]=r.result;
     if (!AgentApp::StateFile::Save(target.filePath(), obj, error)) return false;
-    if (!records_.contains(r.id)) sessionRuns_[r.sessionId].append(r.id);
+    const bool first = !records_.contains(r.id);
+    if (first) sessionRuns_[r.sessionId].append(r.id);
     records_.insert(r.id, r);
     orderedRuns_.remove(r.sessionId);
     for (const auto& task : tasks_->Records(r.sessionId)) if (task.id == r.taskId) {
-        RecordHistory(r, task);
+        RecordHistory(r, task, first);
         break;
     }
     for (const auto token : listeners_.keys()) {
@@ -189,13 +205,13 @@ bool AgentRunModule::Store(AgentRunRecord r, QString& error, bool restoring) {
     return true;
 }
 
-void AgentRunModule::RecordHistory(const AgentRunRecord& r, const AgentTaskRecord& task) {
+void AgentRunModule::RecordHistory(const AgentRunRecord& r, const AgentTaskRecord& task, bool first) {
     const AgentTraceRef ref{r.sessionId, task.parentThreadId, task.parentTurnId, task.id};
-    Observe(ref, "created", "task", task.spec.title);
-    Observe(ref, "state", r.status, r.activity.isEmpty() ? r.result : r.activity);
+    if (first) Observe(ref, "created", "task", task.spec.title,0,{},{},task.createdMs);
+    Observe(ref, "state", r.status, r.activity.isEmpty() ? r.result : r.activity,0,{},{},r.updatedMs);
     if (terminal(r.status))
         Observe({r.sessionId, task.parentThreadId, task.parentTurnId, {}}, "receipt", task.id,
-                task.spec.title + " · " + r.status);
+                task.spec.title + " · " + r.status,0,{},{},r.updatedMs);
 }
 
 bool AgentRunModule::Begin(const AgentTaskRecord& task, AgentRunRecord& run, QString& error) {
@@ -262,8 +278,13 @@ bool AgentRunModule::Finish(const QString& id, const QString& status, const QStr
         error = QStringLiteral("子 Agent 执行不存在或结束状态无效。");
         return false;
     }
+    const bool bound=boundReceipt(receipt,it->taskId,status);
+    if (!bound && (receipt.contains("task_id") || receipt.contains("agent_answer"))) {
+        error = QStringLiteral("子任务回执的任务身份、结束状态或内容无效。");
+        return false;
+    }
     if (terminal(it->status)) {
-        if (it->status == status && it->result == result && it->receipt == receipt) return true;
+        if (it->status == status && it->receipt == receipt && (bound || it->result == result)) return true;
         error = QStringLiteral("子 Agent 已经结束，不能覆盖原结果。");
         return false;
     }
@@ -297,14 +318,12 @@ quint64 AgentRunModule::Subscribe(std::function<void(const QString&)> listener) 
 }
 
 void AgentRunModule::Release(AgentApp::AgentModuleApi*) noexcept {
-    // Join before unloading the plugin, including partial initialization.
-    if (!CloseHistory()) qCritical("Not all execution history could be saved");
+    ResetHistory();
     listeners_.clear();
     sessionRuns_.clear();
     orderedRuns_.clear();
     records_.clear();
     runIssues_ = {};
     tasks_ = nullptr;
-    tools_ = nullptr;
     projects_ = nullptr;
 }

@@ -33,7 +33,7 @@ QJsonObject encode(const AgentTaskRecord& r) {
     return {{"id",r.id}, {"session",r.sessionId}, {"parentThread",r.parentThreadId}, {"parentTurn",r.parentTurnId},
             {"call",r.callId}, {"cwd",r.cwd}, {"createdMs",r.createdMs}, {"title",s.title},
             {"goal",s.goal}, {"scope",s.scope}, {"input",s.input}, {"acceptance",s.acceptance},
-            {"kind",s.kind}, {"budgetTokens",s.budgetTokens}};
+            {"kind",s.kind}, {"budgetTokens",s.budgetTokens}, {"verificationOnly",s.verificationOnly}};
 }
 }
 
@@ -68,13 +68,14 @@ bool AgentTaskModule::Launch(AgentApp::AgentModuleApi*) {
         r.createdMs = obj["createdMs"].toInteger();
         r.spec = {obj["title"].toString(), obj["goal"].toString(), obj["scope"].toString(),
                   obj["input"].toString(), obj["acceptance"].toString(), obj["kind"].toString(),
-                  obj["budgetTokens"].toInt()};
+                  obj["budgetTokens"].toInt(), obj["verificationOnly"].toBool()};
         const auto derived = taskId(r.sessionId, r.parentThreadId, r.parentTurnId, r.callId);
         auto expected = encode(r);
         expected.insert("version", 1);
         if (input.error() != QFileDevice::NoError || obj != expected || file.fileName() != r.id + ".json" ||
             r.id != derived || r.sessionId.isEmpty() || r.parentThreadId.isEmpty() || r.parentTurnId.isEmpty() ||
-            r.callId.isEmpty() || r.cwd.isEmpty() || r.createdMs <= 0 || !valid(r.spec)) {
+            r.callId.isEmpty() || r.cwd.isEmpty() || r.createdMs <= 0 || !valid(r.spec) ||
+            (r.spec.kind == "test" && !r.spec.verificationOnly)) {
             // A damaged record can name three different slots. Never create a
             // replacement at any of them, even if the damaged file is renamed.
             ++damagedTasks_;
@@ -107,6 +108,7 @@ bool AgentTaskModule::Create(const ProjectToolCall& owner, const AgentTaskSpec& 
         return false;
     }
     auto spec = input;
+    spec.verificationOnly = owner.verificationOnly || spec.verificationOnly || spec.kind == "test";
     if (spec.title.trimmed().isEmpty()) spec.title = spec.goal.simplified().left(60);
     const auto id = taskId(owner.sessionId, owner.threadId, owner.turnId, owner.callId);
     auto previous = records_.constFind(id);

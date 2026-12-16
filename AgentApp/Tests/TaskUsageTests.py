@@ -110,7 +110,7 @@ class UsageTests(unittest.TestCase):
                        agent_role="project_lead", task_id="private-accounting",
                        output_draft=dict(next_part=3, path="@output/test.html", tail="untrusted text"))
         req = {"input":[{"role":"user","content":"继续"}],
-               "tools":[{"type":"function","name":"mcp__gamesprout_project__create_file"}]}
+               "tools":[{"type":"function","name":"create_file"}]}
         budget_guard.pin_agent_context(req, context, False)
         self.assertNotIn("private-accounting", str(req))
         self.assertIn("output_draft.next_part", req["instructions"])
@@ -126,7 +126,7 @@ class UsageTests(unittest.TestCase):
         facts = dict(MAP, output_draft=draft)
         def view(context, items):
             req = request([user("继续", "live"), *items])
-            req["tools"] = [{"type":"function","name":"mcp__gamesprout_project__create_file"}]
+            req["tools"] = [{"type":"function","name":"create_file"}]
             original = list(req["input"])
             budget_guard.pin_document_cursor(req, context)
             self.assertEqual(original, req["input"][:len(original)])
@@ -146,7 +146,7 @@ class UsageTests(unittest.TestCase):
         from ContextProjectionTests import MAP, document, request, user
         def prepare(facts, extra=()):
             req = request([user("旧范例 @output/旧图.html", "old"), user("连连看那样的模块关系图", "live"), *extra])
-            req["tools"] = [{"type":"function", "name":"mcp__gamesprout_project__create_file",
+            req["tools"] = [{"type":"function", "name":"create_file",
                              "parameters":{"type":"object","properties":{"path":{}, "content":{}}}}]
             budget_guard.bind_ordinary_guard(req, facts)
             budget_guard.pin_agent_context(req, facts, False)
@@ -210,7 +210,7 @@ class UsageTests(unittest.TestCase):
                         check(ctx, {**base, **invalid})
                 # A cached export-only declaration is rebuilt with project paths and optional sections.
                 req = request([user("continue", "live")])
-                req["tools"] = [{"type":"function", "name":"mcp__gamesprout_project__create_file"}]
+                req["tools"] = [{"type":"function", "name":"create_file"}]
                 budget_guard.bind_ordinary_guard(req, MAP)
                 budget_guard.bind_ordinary_guard(req, ctx)
                 budget_guard.pin_agent_context(req, ctx, False)
@@ -230,7 +230,7 @@ class UsageTests(unittest.TestCase):
                 self.assertTrue({"root","path","content"} <= req["tools"][0]["parameters"]["properties"].keys())
                 # A deferred declaration with no parameters must be expanded from the live grant.
                 minimal = request([user("continue", "live")])
-                minimal["tools"] = [{"type":"function","name":"mcp__gamesprout_project__create_file"}]
+                minimal["tools"] = [{"type":"function","name":"create_file"}]
                 budget_guard.bind_ordinary_guard(minimal, ctx)
                 restored = minimal["tools"][0]["parameters"]
                 self.assertTrue({"root","part","final","content","path"} <= restored["properties"].keys())
@@ -254,18 +254,24 @@ class UsageTests(unittest.TestCase):
                          sandbox="workspace-write", relative_directories=["src"])
             h.policy.write_bytes(budget_guard.encode(policy))
             previous = request([user("给我一张能点击的关系图", "old")])
-            previous["tools"] = [{"type":"function","name":"mcp__gamesprout_project__create_file"}]
+            previous["tools"] = [{"type":"function","name":"create_file"}]
             budget_guard.bind_ordinary_guard(previous, MAP)
             cached = {"type":"additional_tools", "tools":previous["tools"]}
             req = request([cached, user("只解释这段代码", "live")])
             req["model"] = FLASH
             write = dict(document(MAP["output_filename"])[0], name=previous["tools"][0]["name"])
-            del write["namespace"]
             h.response_body = {"status":"completed", "output":[write], "usage":{"input_tokens":2000,"output_tokens":120}}
             status, response = h.request(req)
             self.assertEqual(status, 400, response)
             self.assertEqual(len(h.records), 1)
             sent = h.records[0]["body"]
+            self.assertFalse(sent["tools"], "A historical schema authorized a new tool")
+            self.assertFalse(sent["input"][-2]["tools"])
+            req["tools"] = [{"type":"function","name":"create_file"}]
+            status, response = h.request(req)
+            self.assertEqual(status,400,response)
+            self.assertEqual(len(h.records),2)
+            sent = h.records[-1]["body"]
             tool, = sent["tools"]
             self.assertNotIn("section", str(tool))
             self.assertNotIn(MAP["output_filename"], str(tool))
@@ -332,8 +338,7 @@ class UsageTests(unittest.TestCase):
                 item["call_id"] = "new-" + item["call_id"]
             req = request([user("生成策划案", "old"), *read("bulk", size=80000), *design,
                            user("画一份能点击的模块关系图", "live")])
-            req.update(model=FLASH, tools=[{"type":"namespace","name":"mcp__gamesprout_project",
-                                         "tools":[{"type":"function","name":"create_file"}]}])
+            req.update(model=FLASH, tools=[{"type":"function","name":"create_file"}])
             sent = []
             for index in (0, 2):
                 # Older examples can lead the provider to echo a different name.
@@ -355,7 +360,7 @@ class UsageTests(unittest.TestCase):
                 body = h.records[-1]["body"]
                 self.assertNotIn("output_document_sources", str(body))
                 sent.append(body)
-                self.assertNotIn("path", body["tools"][0]["tools"][0]["parameters"]["properties"])
+                self.assertNotIn("path", body["tools"][0]["parameters"]["properties"])
                 self.assertIn("无需传 path", body["instructions"])
                 self.assertNotIn("SVG", body["instructions"])
                 self.assertIn(design[-1], body["input"])
@@ -376,7 +381,7 @@ class UsageTests(unittest.TestCase):
             facts = policy["agents"]["component"]["pinnedContext"]
             facts.update(MAP, agent_id="component", session_id="component", agent_role="component_lead")
             req = request([user("保存这份说明", "live")])
-            name = "mcp__gamesprout_project__create_file"
+            name = "create_file"
             req.update(model=FLASH, tools=[{"type":"function","name":name}])
             for filename, hint in (("README", {}), ("说明.txt", {"path":"上一版.TXT"}),
                                    ("清单.csv", {"path":"@output/旧文档.md"})):
@@ -404,9 +409,8 @@ class UsageTests(unittest.TestCase):
             call = document("旧图.html")[0]
             args = json.loads(call["arguments"])
             req = request([user("我要的是关系拓扑图", "live")])
-            req.update(model=FLASH, tools=[{"type":"namespace","name":call["namespace"],
-                                           "tools":[{"type":"function","name":"create_file"},
-                                                    {"type":"function","name":"read_file"}]}])
+            req.update(model=FLASH, tools=[{"type":"function","name":"create_file"},
+                                                    {"type":"function","name":"read_file"}])
             invalid = [{"path":path} for path in ("@output/../x.html", "@output/nested/a.html",
                        "src/page.html", "D:/old.html", r"..\old.html", "app.py", "", None)]
             invalid.extend([{"root":"src"}, {"part":0}, {"final":1}, {"content":""}])
@@ -446,7 +450,7 @@ class UsageTests(unittest.TestCase):
                          output_filename="审阅记录.md", output_document_revision=True)
             h.policy.write_bytes(budget_guard.encode(policy))
             req = request([user("更新审阅记录", "live")])
-            name = "mcp__gamesprout_project__create_file"
+            name = "create_file"
             req.update(model=FLASH, stream=True, tools=[{"type":"function","name":name}])
             args = dict(path="旧记录.md", part=1, final=True, content="# 旧记录.md 🌱")
             call = dict(type="function_call", name=name, id="item", call_id="write", arguments=json.dumps(args))
@@ -515,7 +519,7 @@ class UsageTests(unittest.TestCase):
             facts.update(WRITER, task_id="fixture", output_path_only=True, agent_id="component",
                          session_id="component", agent_role="component_lead", output_filename="audit.html")
             h.policy.write_bytes(budget_guard.encode(data))
-            tools = [{"type":"namespace", "name":"mcp__gamesprout_project", "tools":[{"type":"function","name":"create_file"}]}]
+            tools = [{"type":"function","name":"create_file"}]
             name = "@output/audit.html"
             path = "D:\\exports\\audit.html"
             content = "<html>ok</html>"
@@ -579,12 +583,18 @@ class FamilyUsageTests(unittest.TestCase):
         h.response_body["usage"] = dict(input_tokens=200, output_tokens=8, input_tokens_details=dict(cached_tokens=0))
         self.payload = dict(model=FLASH, input=[{"role":"user", "content":"synthetic request"}])
 
+    def published(self,target):
+        route = self.h.routes.default
+        window = min(route.context_window, target or route.context_window)
+        cap = route.max_output_tokens or (16384 if window >= 65536 else 4096)
+        return dict(window=window, reserve=min(window//4,cap,route.output_budget_tokens or cap),margin=8)
+
     def review(self, target=0, owner="component", **changes):
         actor = "guardian/" + owner
         parent = self.agents[owner]
         facts = dict(parent["pinnedContext"], agent_id=actor, agent_role="guardian")
         self.agents[actor] = dict(role="guardian", parentAgent=owner, project="fixture",
-                                  target=target, pinnedContext=facts)
+                                  target=target,budgetPolicy=self.published(target), pinnedContext=facts)
         self.h.policy.write_bytes(encode(self.policy))
         headers = {"x-codex-parent-thread-id":parent["thread"], "x-openai-subagent":"guardian"}
         payload = dict(self.payload, client_metadata=dict(headers, thread_id="review-thread"), **changes)
@@ -594,7 +604,7 @@ class FamilyUsageTests(unittest.TestCase):
         facts = dict(self.parent["pinnedContext"], agent_id="worker", agent_role="read")
         facts.pop("task_id", None)
         self.agents["worker"] = dict(role="read", thread="child", parentAgent="component", project="fixture",
-                                    target=target, pinnedContext=facts, billingTask=task,
+                                    target=target,budgetPolicy=self.published(target), pinnedContext=facts, billingTask=task,
                                     reviewerModel=FLASH, reviewBinding="child-review")
         self.h.policy.write_bytes(encode(self.policy))
 

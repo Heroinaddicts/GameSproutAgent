@@ -3,8 +3,6 @@
 #include "IApprovalModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
-#include <QJsonArray>
-#include <QJsonDocument>
 #include <QFileInfo>
 #include <QRegularExpression>
 
@@ -24,8 +22,7 @@ inline QString status(const QString& value) {
 }
 
 inline QString commandText(const ProjectCommandRecord& record) {
-    if (record.native) return record.command.join(' ');
-    return QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(record.command)).toJson(QJsonDocument::Compact));
+    return record.command.join(' ');
 }
 
 inline QString operation(const ProjectCommandRecord& r) {
@@ -70,16 +67,15 @@ inline const ProjectCommandRecord* activeRecord(const QList<ProjectCommandRecord
 inline QString activity(const QList<ProjectCommandRecord>& records, const QString& thread, const QString& turn) {
     const auto* record = activeRecord(records, thread, turn);
     if (!record) return {};
-    const auto name = record->native ? record->command.join(' ').simplified().left(70)
-                                     : QFileInfo(record->command.value(0)).fileName();
+    const auto name = commandText(*record).simplified().left(70);
     return status(*record) + QStringLiteral(" · ") + name;
 }
 
 inline QString treeCommand(const ProjectCommandRecord& record) {
-    QString command = record.command.join(' ').trimmed();
+    QString command = commandText(record).trimmed();
     // Only remove the launcher and recognized switches. Never tokenize the script or
     // use this shortened text for approval, execution, or the command's stored record.
-    if (record.native && record.kind == "command" && record.command.size() == 1) {
+    if (record.kind == "command" && record.command.size() == 1) {
         static const QRegularExpression wrapper(QStringLiteral(
             R"rx(\A(?:"([^"\r\n]+)"|([^\s"';&|<>`$()]+))[ \t]+)rx"
             R"rx((?:(?:-NoLogo|-NoProfile|-NonInteractive)[ \t]+)*-(?:Command|c)[ \t]+)rx"),

@@ -223,7 +223,6 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
     if (line >= 0 && (body.left(line) == start.text + " ✓" || body.left(line) == start.text + " ×"))
         body.remove(0, line + 1);
     QString verb = start.text;
-    if (verb.startsWith("mcp__gamesprout_project__")) verb.remove(0, QStringLiteral("mcp__gamesprout_project__").size());
     if (verb == "rea_inspect")
         return reaResult(start.toolTarget, body, result.outcome=="error", compact,
                          result.toolTarget.value("receiptTruncated").toBool());

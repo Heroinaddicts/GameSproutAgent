@@ -3,11 +3,13 @@
 #include "TracePresentation.h"
 #include "SessionErrorText.h"
 #include "ToolReceiptPresentation.h"
+#include "ICodexAdapterModule.h"
 #include <QComboBox>
 #include <QDateTime>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSignalBlocker>
@@ -16,6 +18,8 @@
 #include <QTextBlockFormat>
 #include <QTextImageFormat>
 #include <QTextBrowser>
+#include <algorithm>
+#include <utility>
 
 namespace {
 constexpr int PageSize = 18;
@@ -28,7 +32,7 @@ QLabel* label(const char* name) {
 QString clockTime(qint64 ms) { return ms>0 ? QDateTime::fromMSecsSinceEpoch(ms).toString("HH:mm:ss") : QStringLiteral("时间未记录"); }
 } // namespace
 
-TraceWorkspace::TraceWorkspace() {
+TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages) : nativePages_(nativePages) {
     setObjectName("traceWorkspace");
     auto* column = new QVBoxLayout(this);
     column->setContentsMargins(0, 0, 0, 0);
@@ -59,7 +63,26 @@ TraceWorkspace::TraceWorkspace() {
     rounds_ = new QComboBox;
     rounds_->setObjectName("workbenchTurn");
     rounds_->setAccessibleName(QStringLiteral("执行轮次"));
+    rounds_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    rounds_->setMinimumContentsLength(11);
+    earlierTurns_ = new QPushButton(QStringLiteral("更早"));
+    laterTurns_ = new QPushButton(QStringLiteral("更近"));
+    earlierTurns_->setObjectName("traceEarlierTurns");
+    laterTurns_->setObjectName("traceLaterTurns");
+    earlierTurns_->setToolTip(QStringLiteral("加载更早的执行轮次"));
+    laterTurns_->setToolTip(QStringLiteral("返回较新的轮次列表"));
+    tools->addWidget(earlierTurns_);
     tools->addWidget(rounds_);
+    tools->addWidget(laterTurns_);
+    connect(earlierTurns_, &QPushButton::clicked, this, &TraceWorkspace::EarlierTurns);
+    connect(laterTurns_, &QPushButton::clicked, this, [this] {
+        if (beforeTurns_.isEmpty()) return;
+        ++loadGeneration_;
+        awaitingEarlier_ = false;
+        turnNotice_->hide();
+        beforeTurns_.removeLast();
+        RefreshTurns();
+    });
     tools->addWidget(new QLabel(QStringLiteral("回放")));
     cursor_ = new QSlider(Qt::Horizontal);
     cursor_->setObjectName("traceReplay");
@@ -70,6 +93,10 @@ TraceWorkspace::TraceWorkspace() {
     tools->addWidget(clock_);
     tools->addStretch();
     head->addLayout(tools);
+    turnNotice_=label("traceTurnNotice");
+    turnNotice_->setWordWrap(true);
+    turnNotice_->hide();
+    head->addWidget(turnNotice_);
     column->addLayout(head);
     auto* divider = new QFrame;
     divider->setObjectName("headerRule");
@@ -117,7 +144,8 @@ TraceWorkspace::TraceWorkspace() {
     connect(timeline_,&QTextBrowser::anchorClicked,this,[this](const QUrl& url){
         const auto n=url.path().toLongLong();
         if (url.scheme()=="ticket" && openTicket && n>0) { openTicket(n); return; }
-        if (url.scheme()!="event" || n<=0) return;
+        if (url.scheme()!="event" || n<=0 || std::none_of(shown_.cbegin(),shown_.cend(),
+            [n](const Row& row){ return row.toggle==n; })) return;
         if (!expanded_.remove(n)) expanded_.insert(n);
         PaintTimeline(false);
     });
@@ -132,6 +160,11 @@ TraceWorkspace::TraceWorkspace() {
     footer->setText(QStringLiteral("执行记录 · 只读     点击左侧会话名称可继续对话。"));
     column->addWidget(footer);
     connect(rounds_, &QComboBox::activated, this, [this](int index) {
+        if (index<0 || index>=rounds_->count()) return;
+        if (rounds_->itemData(index).toString().isEmpty()) {
+            beforeTurns_.clear();
+            Deactivate();
+        }
         if (chooseRound)
             chooseRound({actor_.sessionId,
                          rounds_->itemData(index, Qt::UserRole + 1).toString(),
@@ -145,51 +178,141 @@ TraceWorkspace::TraceWorkspace() {
     });
 }
 
+void TraceWorkspace::Deactivate() {
+    ++loadGeneration_;
+    awaitingEarlier_=false;
+    turnsDirty_=true;
+    turnNotice_->hide();
+}
+
+void TraceWorkspace::Invalidate(const AgentTraceRef& ref) {
+    if (ref.sessionId!=actor_.sessionId || ref.parentThreadId!=actor_.parentThreadId) return;
+    if (ref==actor_) timelineDirty_=true;
+    if (ref.taskId.isEmpty() && beforeTurns_.isEmpty() && !pageTurns_.contains(ref.parentTurnId)) turnsDirty_=true;
+}
+
+void TraceWorkspace::EarlierTurns() {
+    if (!history_ || awaitingEarlier_) return;
+    turnNotice_->hide();
+    if (hasEarlier_ && !firstTurn_.isEmpty()) {
+        beforeTurns_.append(firstTurn_);
+        RefreshTurns();
+    } else if (loadEarlier && nativePages_ && nativePages_->HasEarlierTurns(actor_.sessionId,actor_.parentThreadId)) {
+        awaitingEarlier_=true;
+        earlierTurns_->setEnabled(false);
+        turnNotice_->setText(QStringLiteral("正在读取更早的执行轮次…"));
+        turnNotice_->show();
+        const auto request=++loadGeneration_;
+        loadEarlier(actor_.sessionId,actor_.parentThreadId,
+            [self=QPointer<TraceWorkspace>(this),request,before=firstTurn_,session=actor_.sessionId,
+             thread=actor_.parentThreadId](const QString& error) {
+                if (!self || request!=self->loadGeneration_ || session!=self->actor_.sessionId ||
+                    thread!=self->actor_.parentThreadId) return;
+                self->awaitingEarlier_=false;
+                const bool advanced=error.isEmpty() && !self->history_->TurnPage(session,thread,before,1).turns.isEmpty();
+                if (advanced && !before.isEmpty())
+                    self->beforeTurns_.append(before);
+                self->RefreshTurns();
+                if (!advanced) {
+                    self->turnNotice_->setText(error.isEmpty() ? QStringLiteral("此页没有新增的执行轮次。")
+                                                              : sessionErrorText(error));
+                    self->turnNotice_->show();
+                }
+            });
+    }
+}
+
+void TraceWorkspace::RefreshAvailability() {
+    const bool native=nativePages_ && !actor_.parentThreadId.isEmpty() &&
+        nativePages_->HasEarlierTurns(actor_.sessionId,actor_.parentThreadId);
+    earlierTurns_->setVisible(hasEarlier_ || native || awaitingEarlier_);
+    earlierTurns_->setEnabled(!awaitingEarlier_);
+    laterTurns_->setVisible(!beforeTurns_.isEmpty());
+}
+
+void TraceWorkspace::RefreshTurns() {
+    turnsDirty_=false;
+    const auto& session=actor_.sessionId;
+    const auto& thread=actor_.parentThreadId;
+    auto page=history_->TurnPage(session,thread,beforeTurns_.isEmpty() ? QString{} : beforeTurns_.last());
+    if (page.turns.isEmpty() && !beforeTurns_.isEmpty()) {
+        beforeTurns_.clear();
+        page=history_->TurnPage(session,thread);
+    }
+    hasEarlier_=page.hasEarlier;
+    firstTurn_=page.turns.isEmpty() ? QString{} : page.turns.first().root.parentTurnId;
+    RefreshAvailability();
+    QSignalBlocker block(rounds_);
+    rounds_->clear();
+    pageTurns_.clear();
+    for (const auto& turn : std::as_const(page.turns)) {
+        const auto& r=turn.root;
+        if (r.sessionId!=session || r.parentThreadId!=thread || r.parentTurnId.isEmpty() || pageTurns_.contains(r.parentTurnId)) continue;
+        pageTurns_.insert(r.parentTurnId);
+        const auto stamp=turn.startedMs>0 ? QDateTime::fromMSecsSinceEpoch(turn.startedMs).toString("MM-dd HH:mm:ss")
+                                          : QStringLiteral("时间未记录");
+        rounds_->addItem(stamp + " · " + r.parentTurnId.left(8),r.parentTurnId);
+        rounds_->setItemData(rounds_->count()-1,thread,Qt::UserRole+1);
+    }
+    // Browsing another page does not implicitly change the displayed actor.
+    if (!actor_.parentTurnId.isEmpty() && !pageTurns_.contains(actor_.parentTurnId)) {
+        rounds_->addItem(QStringLiteral("当前 · ") + actor_.parentTurnId.left(8),actor_.parentTurnId);
+        rounds_->setItemData(rounds_->count()-1,thread,Qt::UserRole+1);
+    }
+    rounds_->addItem(QStringLiteral("跟随最新轮次"));
+    const int selected = rounds_->findData(actor_.parentTurnId);
+    rounds_->setCurrentIndex(selected < 0 ? rounds_->count() - 1 : selected);
+    if (!awaitingEarlier_ && !beforeTurns_.isEmpty()) {
+        turnNotice_->setText(QStringLiteral("轮次列表第 %1 页 · 在下拉框中选择要回放的轮次。").arg(beforeTurns_.size()+1));
+        turnNotice_->show();
+    }
+}
+
 void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, const QString& project,
                              const QString& session,const QList<CollaborationRequest>& orders) {
     orders_=orders;
     const bool changed = ref != actor_;
     const bool follow = changed || cursor_->value() == cursor_->maximum();
     if (changed) {
+        if (ref.sessionId!=actor_.sessionId || ref.parentThreadId!=actor_.parentThreadId ||
+            rounds_->findData(ref.parentTurnId)<0) beforeTurns_.clear();
+        ++loadGeneration_;
+        awaitingEarlier_=false;
+        turnNotice_->hide();
         expanded_.clear();
         shown_.clear();
         followLatest_ = true;
     }
     history_ = &history;
     actor_ = ref;
-    const auto rounds = history.Turns(ref.sessionId);
-    QSignalBlocker block(rounds_);
-    bool rebuild = rounds_->count() != rounds.size() + 1;
-    for (int i = 0; !rebuild && i < rounds.size(); ++i) {
-        const auto& r = rounds[i].root;
-        rebuild = rounds_->itemData(i) != r.parentTurnId || rounds_->itemData(i, Qt::UserRole + 1) != r.parentThreadId;
-    }
-    if (rebuild) {
-        rounds_->clear();
-        for (int i = 0; i < rounds.size(); ++i) {
-            const auto& r = rounds[i].root;
-            rounds_->addItem(QStringLiteral("第 %1 轮 · %2").arg(i + 1).arg(clockTime(rounds[i].startedMs)), r.parentTurnId);
-            rounds_->setItemData(i, r.parentThreadId, Qt::UserRole + 1);
-        }
-        rounds_->addItem(QStringLiteral("跟随最新轮次"));
-    }
-    const int selected = rounds_->findData(ref.parentTurnId);
-    rounds_->setCurrentIndex(selected < 0 ? rounds_->count() - 1 : selected);
+    if (changed || turnsDirty_) RefreshTurns();
     const auto kind = ref.taskId.isEmpty() ? QStringLiteral("主 Agent") : QStringLiteral("子 Agent");
     crumb_->setText(QStringList{project, session, kind}.join(QStringLiteral("    ›    ")));
-    QString name = kind;
-    for (const auto& node : history.DisplayAgents(ref))
-        if (node.taskId == ref.taskId) name = node.title;
-    title_->setToolTip(name);
-    title_->setText(title_->fontMetrics().elidedText(name, Qt::ElideRight, qMax(170, width() - 185)));
+    const auto cutoff = !follow && cursor_->value()<events_.size() ? events_.at(cursor_->value()).sequence : -1;
+    if (changed || timelineDirty_) {
+        pageAnchor_=!followLatest_ && pageStart_<visible_.size() ? events_.at(visible_.at(pageStart_)).sequence : 0;
+        timelineDirty_=false;
+        projectedThrough_=-2;
+        actorName_=kind;
+        actorStatus_.clear();
+        for (const auto& node : history.DisplayAgents(ref))
+            if (node.taskId == ref.taskId) { actorName_=node.title; actorStatus_=node.status; }
+        events_ = history.DisplayTimeline(ref);
+    }
+    title_->setToolTip(actorName_);
+    title_->setText(title_->fontMetrics().elidedText(actorName_, Qt::ElideRight, qMax(170, width() - 185)));
     const auto id = ref.taskId.isEmpty() ? ref.parentTurnId : ref.taskId;
     subtitle_->setText((ref.taskId.isEmpty() ? QStringLiteral("会话主 Agent") : QStringLiteral("由主 Agent 委派")) +
                        (id.isEmpty() ? QString{} : QStringLiteral("  ·  记录 %1").arg(id.left(12))));
-    events_ = history.DisplayTimeline(ref);
     {
         QSignalBlocker freeze(cursor_);
         cursor_->setRange(0, qMax(0, int(events_.size()) - 1));
         if (follow) cursor_->setValue(cursor_->maximum());
+        else if (cutoff>=0) {
+            const auto next=std::upper_bound(events_.cbegin(),events_.cend(),cutoff,
+                [](qint64 sequence, const auto& event){ return sequence<event.sequence; });
+            cursor_->setValue(qMax(0,int(next-events_.cbegin())-1));
+        }
         cursor_->setEnabled(events_.size() > 1);
     }
     PaintTimeline();
@@ -200,12 +323,38 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
     if (!history_) return;
     const int last = events_.isEmpty() ? -1 : cursor_->value();
     const qint64 cut = last < 0 || last == events_.size() - 1 ? -1 : events_[last].sequence;
-    QString status;
-    for (const auto& n : history_->DisplayAgents(actor_, cut))
-        if (n.taskId == actor_.taskId) status = n.status;
-    badge_->setText(TracePresentation::state(status));
+    if (projectedThrough_!=last) {
+        projectedThrough_=last;
+        overview_=TracePresentation::overview(events_.mid(0,last+1));
+        starts_.clear();
+        visible_.clear();
+        lastAnswer_=-1;
+        // Index the selected prefix once. Paging or expanding a receipt uses
+        // its original call even when the start is outside the displayed page.
+        QSet<QString> received;
+        for (int i=last;i>=0;--i) {
+            const auto& e=events_.at(i);
+            if (e.kind=="tool-result") received.insert(e.itemId);
+            if (e.kind=="tool-start") {
+                starts_.insert(e.itemId,i);
+                if (received.contains(e.itemId)) continue;
+            }
+            if (e.kind=="state" && !actor_.taskId.isEmpty() &&
+                (e.itemId=="queued" || e.itemId=="starting" || e.itemId=="running")) continue;
+            if (e.kind=="answer" && lastAnswer_<0) lastAnswer_=i;
+            visible_.append(i);
+        }
+        std::reverse(visible_.begin(),visible_.end());
+        if (pageAnchor_>0) {
+            const auto anchor=std::lower_bound(visible_.cbegin(),visible_.cend(),pageAnchor_,
+                [this](int index,qint64 seq){return events_.at(index).sequence<seq;});
+            pageEnd_=int(anchor-visible_.cbegin())+(pageEnd_-pageStart_);
+            pageAnchor_=0;
+        }
+    }
+    const auto& view=overview_;
+    badge_->setText(TracePresentation::state(cut<0 ? actorStatus_ : view.status));
     clock_->setText(last < 0 ? QStringLiteral("—") : clockTime(events_[last].observedMs));
-    const auto view=TracePresentation::overview(events_.mid(0,last+1));
     QList<Row> rows;
     rows.reserve(PageSize+2);
     QString html;
@@ -213,28 +362,7 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
         html="<h3>"+view.result.toHtmlEscaped()+"</h3>";
     if (view.ticket) html+=QStringLiteral("<p><a href='ticket:%1'>查看工单 #%1</a></p>").arg(view.ticket);
     if (!html.isEmpty()) rows.emplaceBack().html=std::move(html);
-    QSet<QString> received;
-    QHash<QString,int> starts;
-    starts.reserve((last+1)/2);
-    received.reserve((last+1)/2);
-    for (int i=0;i<=last;++i) {
-        const auto& e=events_.at(i);
-        if (e.kind=="tool-start") starts.insert(e.itemId,i);
-        if (e.kind=="tool-result") received.insert(e.itemId);
-    }
-    // Pair receipts across the whole replay prefix before slicing. A start and
-    // its result may be separated by a page boundary or another tool call.
-    QList<int> visible;
-    int lastAnswer=-1;
-    for (int i = 0; i <= last; ++i) {
-        const auto& e = events_.at(i);
-        if (e.kind=="tool-start" && received.contains(e.itemId)) continue;
-        if (e.kind=="state" && !actor_.taskId.isEmpty() &&
-            (e.itemId=="queued" || e.itemId=="starting" || e.itemId=="running")) continue;
-        if (e.kind=="answer") lastAnswer=i;
-        visible.append(i);
-    }
-    visibleCount_=int(visible.size());
+    visibleCount_=int(visible_.size());
     pageEnd_=followLatest_ ? visibleCount_ : qMin(pageEnd_,visibleCount_);
     pageStart_=qMax(0,pageEnd_-PageSize);
     const bool paged=visibleCount_>PageSize;
@@ -246,12 +374,12 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
     if (paged) count+=QStringLiteral("　显示第 %1–%2 项").arg(pageStart_+1).arg(pageEnd_);
     count_->setText(count);
     for (int row = pageStart_; row < pageEnd_; ++row) {
-        const int i = visible.at(row);
+        const int i = visible_.at(row);
         const auto& e = events_.at(i);
         QString name, icon = "pulse", detail = e.text;
         const bool evidence = e.kind == "tool-result";
-        const auto start = evidence ? events_.value(starts.value(e.itemId,-1)) : AgentTraceEvent{};
-        const bool note = e.kind == "summary" || e.kind == "work-note" || e.kind == "progress";
+        const auto start = evidence ? events_.value(starts_.value(e.itemId,-1)) : AgentTraceEvent{};
+        const bool note = e.kind == "summary" || e.kind == "work-note" || e.kind == "progress" || e.kind == "plan";
         if (e.kind == "state") {
             name = TracePresentation::state(e.itemId);
             icon = "check";
@@ -261,9 +389,10 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
         } else if (e.kind == "created") {
             name = QStringLiteral("接收委派任务");
             icon = "branch";
+        } else if (e.kind == "plan") {
+            name = QStringLiteral("执行计划");
         } else if (e.kind == "summary") {
             name = QStringLiteral("公开思考摘要");
-
         } else if (e.kind == "work-note")
             name = QStringLiteral("Agent 操作说明");
         else if (e.kind == "progress")
@@ -278,7 +407,7 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
                 e.outcome=="delivered" ? QStringLiteral(" · 交付成功") : e.outcome=="ok" ? QStringLiteral(" · 已完成") : QStringLiteral(" · 已返回"));
             icon = "terminal";
         } else if (e.kind == "answer") {
-            name = i==lastAnswer && view.status=="completed" ? QStringLiteral("最终答复") : QStringLiteral("Agent 消息");
+            name = i==lastAnswer_ && view.status=="completed" ? QStringLiteral("最终答复") : QStringLiteral("Agent 消息");
             icon = "session";
         } else if (e.kind == "receipt") {
             name = QStringLiteral("子任务回执");
@@ -291,7 +420,7 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
         line.icon=icon;
         line.note=note;
         line.tag=note ? QStringLiteral("公开记录") : evidence ? QStringLiteral("执行证据") : QString{};
-        const bool fold = evidence || (e.kind=="answer" && (detail.size()>180 || i!=lastAnswer)) ||
+        const bool fold = evidence || (e.kind=="answer" && (detail.size()>180 || i!=lastAnswer_)) ||
                           (detail.size()>640 && e.kind!="state");
         if (fold && !detail.isEmpty()) {
             line.toggle=e.sequence;

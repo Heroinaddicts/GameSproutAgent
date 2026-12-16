@@ -21,6 +21,7 @@ struct ProjectToolCall {
     QString ticketDirectory; // Trusted metadata outside the project, never supplied by the model.
     std::shared_ptr<std::atomic_bool> cancelled; // Live RPC only. Never part of a persisted receipt.
     QString outputDirectory; // Host-confirmed absolute directory for this turn's @output/ creation only.
+    bool verificationOnly = false; // Host-bound restriction, never a tool argument or an approval grant.
 };
 
 struct ProjectToolRecord {
@@ -29,12 +30,20 @@ struct ProjectToolRecord {
     QString summary;
     qint64 startedMs = 0;
     QString workspaceId, importsVersion; // Host evidence captured before starting a ticket operation.
+    QJsonObject childTest; // Frozen host identity and test roots for non-ticket child verification.
 };
 
 class IToolRunModule : public AgentApp::IAgentModule {
 public:
     using Completion = std::function<void(bool, const QString&)>;
+    // Project reads may be admitted under a read-only grant. The worker still
+    // resolves the selected root and checks each path against that grant.
+    static bool IsProjectRead(const QString& name) {
+        return name == "read_file" || name == "list_directory" || name == "search_text" || name == "rea_inspect";
+    }
     virtual QJsonArray Definitions() const = 0;
+    // Private field roles, keyed by tool and argument. Never grants access to a tool.
+    virtual QJsonObject LearnableReadControls() const = 0;
     // 主线程接收协议调用和回传结果，文件操作在后台执行。
     virtual void Execute(const ProjectToolCall& call, Completion completion) = 0;
     virtual void Cancel(const QString& sessionId, const QString& turnId) = 0;

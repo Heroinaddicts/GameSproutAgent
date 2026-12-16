@@ -1,4 +1,5 @@
 #include "DocumentHistory.h"
+#include "NativeHistory.h"
 #include "IProjectModule.h"
 #include "OutputDraft.h"
 #include "../Shared/OutputIntent.h"
@@ -13,6 +14,25 @@ void notePublished(QStringList& sources, const QString& file) {
     while (sources.size() > 8) sources.removeFirst();
 }
 } // namespace
+
+bool History::needsTopic(const QString& request) const {
+    return !topicCursor.isEmpty() && (TaskIntent::continuation(request) ||
+                                      OutputIntent::mayUsePriorDocument(request));
+}
+
+void History::prepend(const History& older, const QString& actor, const QString& thread) {
+    if (sources.isEmpty()) sources = older.sources;
+    if (older.lastUserTurn.isEmpty() || older.lastUserTurn == lastUserTurn) return;
+    if (lastUserTurn.isEmpty()) {
+        lastUserRequest = older.lastUserRequest;
+        lastUserTurn = older.lastUserTurn;
+        lastTaskId = older.lastTaskId;
+    } else if (lastTaskId == OutputDraftStore::taskId(actor,thread,{},lastUserRequest)) {
+        // The topic was the first user request in the newer page. Keep its
+        // identity and text, completing only its predecessor-dependent key.
+        lastTaskId = OutputDraftStore::taskId(actor,thread,older.lastUserTurn,lastUserRequest);
+    }
+}
 
 std::optional<Policy> History::plan(const QString& actor, const QString& thread, const AgentProject& project,
                                     const QString& text, bool user, QString& error) const {
@@ -29,6 +49,7 @@ std::optional<Policy> History::plan(const QString& actor, const QString& thread,
     output.fileName = plan.guarded ? plan.fileName : QString{};
     output.projectCommands = document.projectCommands;
     output.readOnly = document.readOnly;
+    output.verificationOnly = document.verificationOnly;
     output.workflow = continuation ? QStringLiteral("standard") : document.workflow;
     if (user) {
         output.userRequest = request;
@@ -50,6 +71,7 @@ std::optional<Policy> History::plan(const QString& actor, const QString& thread,
 bool History::start(Policy& output, const QString& turn) {
     output.turnId = turn;
     if (output.userRequest.isEmpty()) return false;
+    topicCursor.clear();
     if (output.sourceTurn.isEmpty()) output.sourceTurn = turn;
     lastUserRequest = output.userRequest;
     if (!output.usesPriorDocument && !output.continuation) sources.clear();
@@ -85,6 +107,7 @@ void Replay::user(History& history, const QString& actor, const QString& thread,
     } else {
         // Keep the topic through a failed correction so a
         // later "continue" can recover it after a restart.
+        if (linkedToEarlier && !OutputIntent::mayUsePriorDocument(text)) linkedToEarlier = false;
         if (!sources.isEmpty() &&
             !OutputIntent::planDocument(text, projectRoot, outputDirectory,
                                         sources.last()).usesPriorDocument())
@@ -98,18 +121,14 @@ void Replay::user(History& history, const QString& actor, const QString& thread,
 
 void Replay::observe(const QJsonObject& item) {
     if (!userTurn) return;
-    if (item["type"] != "mcpToolCall" || item["server"] != "gamesprout_project" ||
-        item["tool"] != "create_file" || item["status"] != "completed") return;
+    QString text;
+    if (item["tool"] != "create_file" || !NativeHistory::ProjectResult(item,text)) return;
     const auto args = item["arguments"].toObject();
     const bool segmented = args.contains("part") || args.contains("final");
     if (segmented && (!args["final"].isBool() || args["part"].toInt() < 1)) return;
     const auto path = args["path"].toString();
     if (ProjectOutputPath::relative(path).isEmpty()) return;
-    const auto receipt = item["result"].toObject();
-    if (receipt["isError"].toBool()) return;
-    const auto content = receipt["content"].toArray();
-    if (content.size() != 1) return;
-    const auto result = QJsonDocument::fromJson(content.first().toObject()["text"].toString().toUtf8()).object();
+    const auto result = QJsonDocument::fromJson(text.toUtf8()).object();
     if (!result["ok"].toBool() || result["path"] != path) return;
     if (segmented && !args["final"].toBool()) {
         if (result["staged"].toBool()) pending = path;
@@ -125,6 +144,7 @@ bool Replay::finish(QString& status, QString& error) {
     if (userTurn) {
         priorOutput = pending;
         notePublished(sources,turnDocument);
+        if (!turnDocument.isEmpty()) linkedToEarlier = false;
     }
     const auto result = publicationError(status,error,pending,false);
     if (result == error) return false;

@@ -72,26 +72,23 @@ def check_budget(guard, root):
             assert sent["instructions"] == payload["instructions"] and sent["tools"] == payload["tools"]
             # The relay pins the current host context immediately after the developer message.
             assert sent["input"][:1] + sent["input"][2:] == payload["input"], name
-            assert checked["trimmed"] == 0 and 0 < sent["max_output_tokens"] < window, checked
+            assert checked["inputLimit"] == window - checked["reserve"] - 8
+            assert 0 < sent["max_output_tokens"] < window, checked
 
         oversized = "0123456789ABCDEF" * 131072
-        payload = budget_request({**material, "receipt": oversized}, 37)
-        sent, checked = accepted(payload)
-        original = payload["input"]
-        history = sent["input"][:1] + sent["input"][2:]
-        assert history[:3] == original[:3] and history[4:] == original[4:]
-        receipt = history[3]
-        assert receipt["type"] == "function_call_output" and receipt["call_id"] == history[2]["call_id"]
-        assert checked["trimmed"] > 0 and len(receipt["output"]) < len(original[3]["output"]), checked
-        assert receipt["output"].startswith("START ") and receipt["output"].endswith(" END")
-
-        before = len(peer.records)
-        status, reply = r.request(budget_request({**material, "text": oversized}, 37))
-        assert status == 400, (status, reply)
-        assert all(not record["path"].endswith("/responses") for record in peer.records[before:])
-        rejected = r.wait_event("checked", rejected=True)
-        assert rejected["countMode"] == "estimate", rejected
-        assert rejected["input"] + rejected["reserve"] > rejected["effective"] == window, rejected
+        # Native compaction must see the overflow. Neither a truncated receipt
+        # nor a rewritten user message may reach inference.
+        rejected_ids = set()
+        for field in ("receipt", "text"):
+            before, offset = len(peer.records), len(r.events)
+            status, reply = r.request(budget_request({**material, field: oversized}, 37))
+            assert status == 400 and reply["error"]["code"] == "context_length_exceeded", (status, reply)
+            assert all(not record["path"].endswith("/responses") for record in peer.records[before:])
+            rejected = r.wait_event("checked", after=offset, rejected=True)
+            assert rejected["countMode"] == "estimate", rejected
+            assert rejected["input"] + rejected["reserve"] > rejected["effective"] == window, rejected
+            rejected_ids.add(rejected["requestId"])
+        assert len(rejected_ids) == 2
 
         payload = budget_request(material, 37)
         payload["input"][-1]["content"].append({"type": "input_file", "file_id": "file-fixture-reference"})
@@ -100,4 +97,4 @@ def check_budget(guard, root):
         assert status == 400, (status, reply)
         assert all(not record["path"].endswith("/responses") for record in peer.records[before:])
         error = r.wait_event("error")
-        assert error["decision"] and error["requestId"] != rejected["requestId"], error
+        assert error["decision"] and error["requestId"] not in rejected_ids, error

@@ -1,4 +1,5 @@
 #include "IAgentRunModule.h"
+#include "IAgentHistory.h"
 #include "IAgentTaskModule.h"
 #include "IApprovalModule.h"
 #include "ICodexAdapterModule.h"
@@ -9,13 +10,22 @@
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
 #include "RequirementChecks.h"
+#include "SessionTreeDriver.h"
+#include <QComboBox>
+#include <QAction>
+#include <QKeyEvent>
+#include <QPlainTextEdit>
+#include <QListWidget>
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonDocument>
 #include <QMainWindow>
+#include <QPushButton>
 #include <QSaveFile>
+#include <QTextBlock>
+#include <QTextBrowser>
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
@@ -38,6 +48,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     QElapsedTimer clock_;
     QString main_, firstChild_, secondChild_, phaseError_;
     QSet<QString> observed_;
+    QString firstApproval_;
     quint64 subscription_ = 0;
     int step_ = 0;
     qsizetype outputStep_ = 0;
@@ -57,7 +68,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     void LaunchFinished(AgentApp::AgentViewApi*) override {
         for (const auto& s : sessions_->Sessions("p")) if (s.parentSessionId.isEmpty()) main_ = s.id;
         check(!main_.isEmpty(), "No project coordinator");
-        if (qEnvironmentVariableIsSet("AGENT_SPEC_PHASE")) {
+        if (qEnvironmentVariableIsSet("AGENT_SPEC_PHASE") || qEnvironmentVariableIsSet("AGENT_TICKET_INTEGRITY") ||
+            qEnvironmentVariable("AGENT_PROTOCOL_CASE")=="native-skills") {
             clock_.start();
             return;
         }
@@ -130,7 +142,17 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         QString error;
         if (step_ == 0) {
             send("a","nativeGate");
-        } else if (step_ == 1 && first == "inProgress" && second == "inProgress" && human.size() == 1) {
+        } else if (step_ == 1 && first == "inProgress" && second == "inProgress" && file("approval-ready")) {
+            if (firstApproval_.isEmpty()) {
+                check(human.size()==1,"Resolving one RPC withdrew or duplicated the shared approval");
+                firstApproval_ = human.first().requestId;
+                check(approvals_->Decide("a",firstApproval_,true,error),error);
+                return;
+            }
+            if (human.isEmpty()) return;
+            check(human.size()==1 && file("human-accepted") && human.first().requestId != firstApproval_ &&
+                  !approvals_->Decide("a",firstApproval_,true,error) && approvals_->Pending("a").size() == 1,
+                  "An expired approval authorized a retry of the same native item");
             send("b","reviewHolder");
             allow("dispatch-nativeGate");
         } else if (step_ == 2 && !child.isEmpty() && phase("b") == "queued") {
@@ -148,18 +170,21 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(second == "timedOut" && phase("a") == "yielded" && phase(child) == "queued",
                   "Last approval did not release the position");
             allow("allow-reviewHolder");
-        } else if (step_ == 6 && status(child) == "waiting_approval") {
-            const auto rows = approvals_->Records("a");
-            const bool mapped = std::any_of(rows.cbegin(),rows.cend(),[&](const auto& r) {
-                return r.threadId == "thread-" + child && r.callId == "shared-review" && r.status == "inProgress";
-            });
-            check(mapped && approvals_->Records(child).isEmpty() && phase(child) == "running" && phase("a") == "yielded",
-                  "A child's reviewer was attributed to the wrong actor");
-            allow("abort-child-review");
-        } else if (step_ == 7 && status(child) == "running") {
-            check(!file("returned-nativeChild") && phase("a") == "yielded","A child's review resumed its parent");
+        } else if (step_ == 6 && file("review-child-read")) {
+            const auto work=execution_->Work("p");
+            check(status(child)=="running" && phase(child)=="running" && phase("a")=="yielded" &&
+                  std::any_of(work.cbegin(),work.cend(),[&](const auto& w){
+                      return w.actor==child && w.owner=="a" && w.ephemeral && !w.turnId.isEmpty();
+                  }),"Dynamic child lacks its own ephemeral execution identity");
+            check(approvals_->Records(child).isEmpty() && approvals_->Pending("a").isEmpty() &&
+                  !file("returned-nativeChild"),"Restricted thread acquired a review or resumed its parent");
+            for (const auto& r : approvals_->Records("a"))
+                check(r.callId!="shared-review" || r.threadId=="thread-a","Child spoofed a parent approval");
             allow("allow-nativeChild");
-        } else if (step_ == 8 && file("returned-nativeChild") && execution_->Work("p").isEmpty()) {
+        } else if (step_ == 7 && file("review-closed") && file("returned-nativeChild")) {
+            check(status(child)=="interrupted" && phase(child).isEmpty(),
+                  "Closed child retained a slot or reported a successful review");
+        } else if (step_ == 8 && execution_->Work("p").isEmpty()) {
             send("a","nativeCancel");
         } else if (step_ == 9 && first == "inProgress") {
             allow("dispatch-nativeCancel");
@@ -324,6 +349,219 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             QApplication::quit();
         }
     }
+    void nativeSkills() {
+        QMainWindow* window=nullptr;
+        for (auto* top : QApplication::topLevelWidgets())
+            if ((window=qobject_cast<QMainWindow*>(top))) break;
+        check(window && sessions_->ActiveSessionId("p")==main_,"Missing skill owner");
+        auto* input=window->findChild<QPlainTextEdit*>("messageInput");
+        auto* list=window->findChild<QListWidget*>("nativeSkillSuggestions");
+        check(input && list,"Missing native skills UI");
+        const auto chat=sessions_->Conversation(main_);
+        if (step_<4) check(chat.error.isEmpty(),chat.error);
+        if (step_==0) {
+            if (!input->isVisible() || !input->isEnabled()) return;
+            ++step_;
+            input->setFocus();
+            input->insertPlainText("Explain $");
+        } else if (step_==1) {
+            if (!list->isVisible() || !list->count()) return;
+            check(list->count()==1 && list->item(0)->data(Qt::UserRole)=="guide","Disabled or ambiguous skills exposed");
+            QKeyEvent tab(QEvent::KeyPress,Qt::Key_Tab,Qt::NoModifier);
+            QApplication::sendEvent(input,&tab);
+            check(!list->isVisible() && input->toPlainText()=="Explain $guide " &&
+                  chat.messages.isEmpty() && !chat.busy && !file("peer-queue.json"),"Skill selection submitted a turn");
+            ++step_;
+            for (auto* action : input->actions())
+                if (action->shortcuts().contains(QKeySequence(Qt::CTRL | Qt::Key_Return))) {
+                    action->trigger();
+                    return;
+                }
+            check(false,"Missing Ctrl+Enter action");
+        } else if (step_==2 || step_==3) {
+            if (chat.busy || chat.messages.isEmpty() ||
+                chat.messages.last().text!=(step_==2 ? "answer-picked" : "answer-plain")) return;
+            const bool tamper=step_==3;
+            const auto* history=dynamic_cast<IAgentHistory*>(runs_);
+            check(history && history->Turns(main_).size()==step_-1 && chat.messages.size()==2*(step_-1),
+                  "Out-of-order queue acknowledgement inserted a foreign or duplicate turn");
+            for (int i=0;i<step_-1;++i) {
+                const auto& question=chat.messages.at(2*i);
+                const auto& answer=chat.messages.at(2*i+1);
+                check(question.role=="user" && question.text=="Explain $guide " &&
+                      answer.role=="assistant" && answer.text==(i ? "answer-plain" : "answer-picked") &&
+                      question.turnId==answer.turnId && answer.turnId!="unrelated-start" &&
+                      history->Turns(main_).at(i).root.parentTurnId==answer.turnId,
+                      "Native grant bound a reply to the wrong user message");
+            }
+            const auto root = history->Turns(main_).first().root;
+            QList<AgentTraceEvent> plans;
+            for (const auto& event : history->Timeline(root))
+                if (event.kind=="plan") plans.append(event);
+            check(plans.size()==2 && plans[0].text.contains("plan-first") && plans[1].text.contains("plan-next") &&
+                  !plans[0].itemId.isEmpty() && !plans[1].itemId.isEmpty() && plans[0].itemId!=plans[1].itemId,
+                  "Native plan updates lost identity or accepted an invalid/foreign event");
+            if (tamper) allow("peer-tamper");
+            ++step_;
+            send(main_,tamper ? "Do not replace this text" : "Explain $guide ");
+        } else if (step_==4 && !chat.busy && !chat.error.isEmpty()) {
+            QFile state(run_.filePath("peer-queue.json"));
+            if (!state.open(QIODevice::ReadOnly) || state.readAll()!="{}") return;
+            check(execution_->Work("p").isEmpty(),"Tampered queued input retained its execution slot");
+            check(QFile::remove(run_.filePath("peer-tamper")),"Cannot clear isolated tamper marker");
+            ++step_;
+            send(main_,"Contradict this grant");
+        } else if (step_==5 && file("grant-conflict-interrupted") && !chat.busy) {
+            check(execution_->Work("p").isEmpty() && chat.lastTurnId!="late-conflict",
+                  "A conflicting submission acquired the execution slot");
+            std::puts("Verified project execution protocol");
+            step_=-1;
+            QApplication::quit();
+        }
+    }
+    void nativePages() {
+        const QString actor="b", thread="thread-b";
+        const auto chat=sessions_->Conversation(actor);
+        if (file("peer-auto-start")) {
+            if (chat.busy || chat.error.isEmpty()) return;
+            check(chat.messages.isEmpty() && execution_->Work("p").isEmpty(),"Unverified queue resumed a turn");
+            std::puts("Verified blocked queue");
+            step_=-1;
+            QApplication::quit();
+            return;
+        }
+        check(chat.error.isEmpty(),chat.error);
+        if (chat.busy || chat.messages.isEmpty()) return;
+        QMainWindow* window=nullptr;
+        for (auto* top : QApplication::topLevelWidgets())
+            if ((window=qobject_cast<QMainWindow*>(top))) break;
+        check(window && sessions_->ActiveSessionId("p")==actor,"Missing restored conversation");
+        check(chat.unsentText.isEmpty() && chat.lastTurnId=="page-52",
+              "A confirmed earlier submission became unsent or replaced the latest displayed turn");
+        const auto browser=window->findChild<QTextBrowser*>("messageHistory");
+        const auto older=window->findChild<QPushButton*>("conversationOlder");
+        const auto latest=window->findChild<QPushButton*>("conversationLatest");
+        check(browser && older && latest,"Missing conversation paging controls");
+        auto* pages=dynamic_cast<ICodexHistoryPages*>(adapter_);
+        auto* history=dynamic_cast<IAgentHistory*>(runs_);
+        check(pages && history && !pages->HasEarlierTurns("a",thread),"Wrong native history owner");
+        check(chat.lastTurnId=="page-52" && chat.messages.last().text=="answer-52" &&
+              execution_->Work("p").isEmpty(),"Older history affected the active session");
+        QStringList users;
+        for (const auto& m : chat.messages) if (m.role=="user") users << m.text;
+        if (!step_) {
+            if (!browser->toPlainText().contains("answer-52")) return;
+            check(users.size()==50 && users.first()=="question-3" && pages->HasEarlierTurns(actor,thread) &&
+                  !browser->toPlainText().contains("early-report.md"),"Cold start did not stop at the native page");
+            ++step_;
+        }
+        if (step_==1) {
+            if (!browser->toPlainText().contains("early-report.md")) {
+                if (older->isVisibleTo(window) && older->isEnabled()) older->click();
+                return;
+            }
+            int cards=0;
+            for (auto block=browser->document()->begin(); block.isValid(); block=block.next())
+                for (auto it=block.begin(); !it.atEnd(); ++it) {
+                    const auto f=it.fragment();
+                    if (f.text().trimmed()=="early-report.md" && f.charFormat().anchorHref().startsWith("replydoc:")) ++cards;
+                }
+            check(cards==1 && latest->isVisibleTo(window) && latest->isEnabled() &&
+                  !pages->HasEarlierTurns(actor,thread),"Missing or duplicate earlier report card");
+            check(users.size()==53 && history->Turns(actor).size()==53 && history->Turns("a").isEmpty(),
+                  "Duplicate or missing turns across native pages");
+            for (int n=0;n<53;++n) {
+                check(users[n]==QString("question-%1").arg(n),"User message duplicated or out of order");
+                const AgentTraceRef ref{actor,thread,QString("page-%1").arg(n),{}};
+                QStringList answers;
+                for (const auto& event : history->Timeline(ref))
+                    if (event.kind=="answer") answers << event.text;
+                check(answers.size()==1 && (n ? answers.first()==QString("answer-%1").arg(n) :
+                      answers.first().contains("early-report.md")),"Repeated native item id crossed turns");
+            }
+            ++step_;
+            latest->click();
+            return;
+        }
+        if (step_==2) {
+            const auto visible=browser->toPlainText();
+            if (!visible.contains("answer-52")) return;
+            check(visible.count("question-52")==1 && !visible.contains("early-report.md"),"Older page leaked into recent replies");
+            auto* tree=window->findChild<QTreeWidget*>("sessionTree");
+            check(tree,"Missing session navigation");
+            auto* primary=SessionTreeDriver::row(tree,actor)->child(0);
+            check(primary,"Missing primary agent");
+            ++step_;
+            tree->setCurrentItem(primary);
+            tree->itemClicked(primary,0);
+            return;
+        }
+        auto* picker=window->findChild<QComboBox*>("workbenchTurn");
+        auto* previous=window->findChild<QPushButton*>("traceEarlierTurns");
+        auto* timeline=window->findChild<QTextBrowser*>("agentTimeline");
+        check(picker && previous && timeline,"Missing native replay controls");
+        if (step_==3) {
+            if (!picker->isVisibleTo(window)) return;
+            if (picker->findData("page-0")<0) {
+                if (previous->isVisibleTo(window) && previous->isEnabled()) previous->click();
+                return;
+            }
+            const int i=picker->findData("page-0");
+            ++step_;
+            picker->setCurrentIndex(i);
+            check(QMetaObject::invokeMethod(picker,"activated",Qt::DirectConnection,Q_ARG(int,i)),
+                  "Cannot activate earlier replay");
+            return;
+        }
+        if (!timeline->toPlainText().contains("early-report.md")) return;
+        check(picker->currentData()=="page-0" && !timeline->toPlainText().contains("answer-52") &&
+              users.size()==53 && chat.lastTurnId=="page-52" && !chat.busy,"Earlier replay changed the active conversation");
+        std::puts("Verified project execution protocol");
+        step_=-1;
+        QApplication::quit();
+    }
+    void verification(bool ticket) {
+        QString error;
+        const auto actor = ticket ? QStringLiteral("a") : main_;
+        if (step_ == 0) {
+            if (sessions_->Conversation(actor).busy) return;
+            ++step_;
+            const bool resume=qEnvironmentVariableIsSet("AGENT_VERIFY_RESUME");
+            if (resume) {
+                check(sessions_->Sessions("p").first().approvalMode==AgentApprovalMode::FullAccess,
+                      "Verification lost the selected approval mode on restart");
+            } else check(sessions_->SetApprovalMode(actor,AgentApprovalMode::FullAccess,error),error);
+            const auto request = QStringLiteral("运行已有测试，禁止修改代码");
+            if (ticket) {
+                CollaborationRequest order;
+                check(collaboration_->Create("p",main_,actor,request,"Report test results",{},
+                                             "verify-ticket",order,error),error);
+                check(order.workflow["mode"]=="standard" && order.workflow["verificationOnly"]==true,
+                      "Verification permission lost on assignment");
+            } else send(actor,resume ? QStringLiteral("继续") : request);
+            return;
+        }
+        if (!execution_->Work("p").isEmpty() || sessions_->Conversation(actor).busy) return;
+        if (ticket) {
+            const auto orders = collaboration_->Requests("p",main_);
+            if (!file("started-review")) return;
+            check(orders.size()==1 && orders.first().status=="signed" &&
+                  orders.first().workflow["verificationOnly"]==true,"Verification-only delivery was not signed");
+        } else {
+            if (!file(qEnvironmentVariableIsSet("AGENT_VERIFY_RESUME") ? "started-recheck" : "started-verify")) return;
+            auto* workflow = dynamic_cast<ISessionWorkflow*>(collaboration_);
+            check(workflow && workflow->SessionProgress(actor)["verificationOnly"]==true,
+                  "Lost verification restriction in direct progress");
+        }
+        const auto* history = dynamic_cast<IAgentHistory*>(runs_);
+        check(history && !history->Turns(actor).isEmpty(),"Missing verification timeline");
+        for (const auto& turn : history->Turns(actor))
+            for (const auto& event : history->Timeline(turn.root))
+                check(event.kind!="plan","A verification-only turn accepted a native plan");
+        std::puts("Verified project execution protocol");
+        step_ = -1;
+        QApplication::quit();
+    }
     void directWork() {
         const auto conversation = sessions_->Conversation(main_);
         const bool resume = qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "resume";
@@ -423,6 +661,28 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         } else return;
         ++step_;
     }
+    void captureDelivery() {
+        const auto phase=qEnvironmentVariable("AGENT_INTEGRITY_PHASE");
+        if (!file(phase=="initial" ? "done-initial-review" : "ready-replayed")) return;
+        const auto* history=dynamic_cast<IAgentHistory*>(runs_);
+        check(history,"Missing native history projection");
+        QJsonArray entries;
+        for (const auto& turn : history->Turns("worker1")) {
+            for (const auto& e : history->Timeline(turn.root)) {
+                if ((e.kind!="tool-start" && e.kind!="tool-result") || e.action.isEmpty()) continue;
+                check(turn.root.parentThreadId=="thread-worker1","Wrong delivery thread");
+                const auto number=e.toolTarget.value("number");
+                entries.append(QJsonArray{e.kind,e.itemId,e.ticket,e.action,e.outcome,
+                    number.isUndefined() ? QJsonValue(QJsonValue::Null) : number});
+            }
+        }
+        if (entries.isEmpty()) return;
+        QSaveFile fileOut(run_.filePath(phase+"-projection.json"));
+        const auto bytes=QJsonDocument(entries).toJson();
+        check(fileOut.open(QIODevice::WriteOnly) && fileOut.write(bytes)==bytes.size() && fileOut.commit(),
+              "Could not export delivery assertions");
+        step_=-1;
+    }
     void Update(AgentApp::AgentViewApi*) override {
         if (step_ < 0) return;
         check(phaseError_.isEmpty(),phaseError_);
@@ -431,7 +691,12 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         // The official REA suite starts a restricted process for each uncached request.
         const auto timeoutMs = qEnvironmentVariable("AGENT_REA_OFFICIAL")=="1" ? 240000 : 65000;
         check(clock_.elapsed() < timeoutMs,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
+        if (qEnvironmentVariableIsSet("AGENT_TICKET_INTEGRITY")) { captureDelivery(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-review") { nativeReview(); return; }
+        if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-skills") { nativeSkills(); return; }
+        if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "history-pages") { nativePages(); return; }
+        if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "verification-ticket") { verification(true); return; }
+        if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "verify") { verification(false); return; }
         if (qEnvironmentVariableIsSet("AGENT_SPEC_PHASE")) { requirementRecovery(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "requirement-dispatch") { requirementDispatch(); return; }
         if (qEnvironmentVariableIsSet("AGENT_DIRECT_WORKFLOW")) { directWork(); return; }
@@ -459,7 +724,17 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                     else if (layoutCase == "direct")
                         check(conversation.lastTurnId == "recovered-topology-turn" && conversation.error.isEmpty(),
                               "Expected the published topology before the direct layout request");
-                    else if (replayTopology)
+                    else if (qEnvironmentVariable("AGENT_OUTPUT_TOPOLOGY_RECOVERY")=="title") {
+                        int requests=0;
+                        for (const auto& message : conversation.messages)
+                            if (message.role=="user") {
+                                ++requests;
+                                check(message.text.contains(QStringLiteral("模块总览")),
+                                      "An earlier document request leaked into the visible page");
+                            }
+                        check(requests==1 && conversation.lastTurnId=="auto-48",
+                              "Automatic turns or earlier publication became user requests");
+                    } else if (replayTopology)
                         check(conversation.lastTurnId == "old-topology" && !conversation.error.isEmpty() &&
                               !conversation.messages.isEmpty() &&
                               conversation.messages.last().text.contains(QStringLiteral("关系拓扑图")),
@@ -686,7 +961,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             const auto receipts = receipts_->DispatchReceipts(main_);
             check(receipts.size() == 1 && receipts.first().tickets.isEmpty() &&
                   receipts.first().unconfirmedRecipients == QStringList{"Session b"},
-                  "Native MCP rejection, unrelated tools or an earlier review counted as a dispatch");
+                  "Native dynamic tool rejection, unrelated tools or an earlier review counted as a dispatch");
             check(projects_->SetExecutionMode(ProjectCollaborationMode::Serial,error),error);
             send(main_,"repairProbe");
             ++step_;
@@ -708,7 +983,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(ids.commit(),ids.errorString());
             ++step_;
         } else if (step_ == 23 && file("verified-native-repair-reuse")) {
-            check(collaboration_->Requests("p",main_).size() == 3,"MCP repair follow-up created a duplicate ticket");
+            check(collaboration_->Requests("p",main_).size() == 3,"dynamic tool repair follow-up created a duplicate ticket");
             std::puts("Verified project execution protocol");
             step_ = -1;
             QApplication::quit();

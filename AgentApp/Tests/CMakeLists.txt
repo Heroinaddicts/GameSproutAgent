@@ -76,8 +76,7 @@ target_include_directories(AgentTicketWriteTests PRIVATE ../Modules/ToolRunModul
 target_compile_definitions(AgentTicketWriteTests PRIVATE AGENT_TEST_TICKET_WRITES)
 target_link_libraries(AgentTicketWriteTests PRIVATE Qt6::Concurrent)
 add_executable(AgentHistoryRecoveryTests AgentHistoryRecoveryTests.cpp
-    ../Modules/AgentRunModule/AgentHistoryJournal.cpp
-    ../Modules/AgentRunModule/AgentHistoryStore.cpp ../Modules/AgentRunModule/RolloutHistory.cpp)
+    ../Modules/AgentRunModule/AgentHistoryStore.cpp)
 target_include_directories(AgentHistoryRecoveryTests PRIVATE ../Modules/AgentRunModule)
 add_executable(AgentCodexTransportTests CodexTransportTests.cpp ../Modules/CodexAdapterModule/CodexTransport.cpp)
 target_include_directories(AgentCodexTransportTests PRIVATE ../Modules/CodexAdapterModule)
@@ -349,6 +348,18 @@ if(relay_test_python)
     set(project_protocol_command ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectExecutionProtocol.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
+    add_test(NAME Agent.Workflow.VerificationOnly COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/verification-only/$<CONFIG>")
+    set_tests_properties(Agent.Workflow.VerificationOnly PROPERTIES TIMEOUT 180
+        ENVIRONMENT "AGENT_DIRECT_WORKFLOW=verify")
+    add_test(NAME Agent.Execution.NativeSkillsQueue COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/native-runtime/$<CONFIG>")
+    set_tests_properties(Agent.Execution.NativeSkillsQueue PROPERTIES TIMEOUT 120
+        ENVIRONMENT "AGENT_PROTOCOL_CASE=native-skills")
+    add_test(NAME Agent.Execution.NativeHistoryPages COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/native-history-pages/$<CONFIG>")
+    set_tests_properties(Agent.Execution.NativeHistoryPages PROPERTIES TIMEOUT 120
+        ENVIRONMENT "AGENT_PROTOCOL_CASE=history-pages")
     add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
@@ -414,7 +425,7 @@ if(relay_test_python)
     set_tests_properties(Agent.Collaboration.DeliveryInputs PROPERTIES TIMEOUT 120)
     set(ticket_integrity_command ${relay_test_python} -B "${CMAKE_CURRENT_SOURCE_DIR}/CheckTicketIntegrity.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
-        "${CMAKE_CURRENT_BINARY_DIR}/ticket-integrity/$<CONFIG>")
+        "${CMAKE_CURRENT_BINARY_DIR}/ticket-integrity/$<CONFIG>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>")
     add_test(NAME Agent.Collaboration.TicketHistory COMMAND ${ticket_integrity_command} explicit bound)
     set_tests_properties(Agent.Collaboration.TicketHistory PROPERTIES TIMEOUT 180)
     if(WIN32)
@@ -512,6 +523,7 @@ if(relay_test_python)
             "${CMAKE_CURRENT_SOURCE_DIR}/${case}Tests.py")
         set_tests_properties(Agent.Context.${case} PROPERTIES TIMEOUT 60)
     endforeach()
+    set_tests_properties(Agent.Context.ReceiptHistory PROPERTIES TIMEOUT 240)
     add_test(NAME Agent.Context.TicketWorkState COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/TicketWorkStateTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
@@ -530,6 +542,11 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
     set_tests_properties(Agent.Context.LocalAdmission PROPERTIES TIMEOUT 30)
     if(AGENTAPP_TEST_LINUX_ISOLATION)
+        set_property(TEST Agent.Workflow.VerificationOnly APPEND PROPERTY ENVIRONMENT "AGENT_VERIFY_GO=1")
+        add_test(NAME Agent.Workflow.VerificationTicket COMMAND ${project_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/verification-ticket/$<CONFIG>")
+        set_tests_properties(Agent.Workflow.VerificationTicket PROPERTIES TIMEOUT 120
+            ENVIRONMENT "AGENT_PROTOCOL_CASE=verification-ticket;AGENT_VERIFY_GO=1")
         add_test(NAME Agent.Execution.ManagedCommand COMMAND ${project_protocol_command}
             "${CMAKE_CURRENT_BINARY_DIR}/managed-command/$<CONFIG>")
         set_tests_properties(Agent.Execution.ManagedCommand PROPERTIES TIMEOUT 120

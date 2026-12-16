@@ -1,10 +1,22 @@
 #pragma once
 
 #include "OutputDraft.h"
+#include "../Shared/DocumentLimits.h"
 #include "../Shared/ProjectOutputPath.h"
 #include <QSaveFile>
 
 namespace OutputDraftStore {
+// A saved prefix must be achievable with non-empty, ordered sections, with
+// space for at least one more UTF-16 unit in the final section.
+inline bool validPrefix(const Draft& draft) {
+    const auto name = ProjectOutputPath::relative(draft.path);
+    return !name.isEmpty() && !name.contains('/') && !ProjectOutputPath::isReserved(name) &&
+           draft.nextPart >= 2 && draft.nextPart <= DocumentLimits::MaxParts &&
+           draft.text.size() >= draft.nextPart - 1 &&
+           draft.text.size() <= (draft.nextPart - 1) * DocumentLimits::PartUnits &&
+           draft.text.size() < DocumentLimits::DocumentUnits && DocumentLimits::validText(draft.text);
+}
+
 // Run on the ordered I/O worker. This is a preflight, not a reservation:
 // publication still uses the file tool's exclusive creation checks.
 inline bool occupied(const QString& destination, const QString& name) {
@@ -50,7 +62,7 @@ struct Slot {
         if (safe()) QFile::remove(file);
     }
     bool save(const Draft& draft) const {
-        if (binding.isEmpty() || !QDir().mkpath(directory) || !safe()) return false;
+        if (binding.isEmpty() || !validPrefix(draft) || !QDir().mkpath(directory) || !safe()) return false;
         const auto sum = digest({binding,draft.path,draft.nextPart,draft.text});
         const QJsonObject row{{"version",1},{"binding",binding},{"path",draft.path},{"next",draft.nextPart},
                               {"text",draft.text},{"sha256",sum}};
@@ -65,7 +77,8 @@ struct Slot {
         QFile stream(file);
         if (!stream.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(QFileInfo(directory).canonicalFilePath(),stream))
             return Result::Invalid;
-        const auto bytes = stream.read(2*1024*1024);
+        // Escaped JSON takes at most six bytes per UTF-16 unit plus the envelope.
+        const auto bytes = stream.read(6LL * DocumentLimits::DocumentUnits + DocumentLimits::CallBytes);
         if (stream.error() != QFileDevice::NoError || !stream.atEnd()) return Result::Invalid;
         stream.close();
         const auto row = QJsonDocument::fromJson(bytes).object();
@@ -74,10 +87,9 @@ struct Slot {
         // consume the checkpoint or silently restart the document at part 1.
         if (destination.isEmpty() || row["binding"] != binding) return Result::Mismatch;
         Draft saved{row["path"].toString(),row["text"].toString(),row["next"].toInt()};
+        if (!validPrefix(saved) || row["sha256"] != digest({binding,saved.path,saved.nextPart,saved.text}))
+            return Result::Invalid;
         const auto name = ProjectOutputPath::relative(saved.path);
-        if (name.isEmpty() || name.contains('/') || saved.nextPart < 2 || saved.nextPart > 64 ||
-            saved.text.isEmpty() || saved.text.size() >= documentLimit || !saved.text.isValidUtf16() ||
-            row["sha256"] != digest({binding,saved.path,saved.nextPart,saved.text})) return Result::Invalid;
         draft = std::move(saved);
         // Another session may have published first, or a shutdown may have
         // interrupted cleanup. Do not pay for another response to discover it.

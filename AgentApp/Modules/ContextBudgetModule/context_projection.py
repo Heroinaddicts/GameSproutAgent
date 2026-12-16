@@ -1,17 +1,28 @@
-"""Construct a smaller upstream view of completed, ordinary turns. Never edit the rollout."""
-from bisect import bisect_right
-from collections import Counter
+"""Verify published documents and their exact revision sources. Codex owns general history."""
 import hashlib
 import json
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 
 
-_NAMESPACE = "mcp__gamesprout_project"
+def load_document_limits(module=__file__):
+    path = Path(module).with_name("DocumentLimits.def")
+    if not path.is_file() and path.parent.name == "ContextBudgetModule":
+        path = path.parent.parent / "Shared" / path.name
+    fields = {"MaxParts","PartUnits","DocumentUnits","CallBytes","PartCallBytes","NoteUnits","CommandUnits","ExportInputs"}
+    limits = {}
+    for line in path.read_text(encoding="ascii").splitlines():
+        pair = re.fullmatch(r"DOCUMENT_LIMIT\(([A-Za-z]+), *([1-9][0-9]{0,8})\)",line)
+        if not pair or pair[1] not in fields or pair[1] in limits:
+            raise ValueError("文档限制定义无效")
+        limits[pair[1]] = int(pair[2])
+    if fields != limits.keys():
+        raise ValueError("文档限制定义不完整")
+    return limits
+
+
+DOC = load_document_limits()
 _READS = {"rea_inspect": "items", "read_file": "lines", "search_text": "matches", "list_directory": "entries"}
-_HISTORY_BYTES = 48 * 1024
-_PREVIEW_BYTES = 1536
-_TASK_ROW_BYTES = _HISTORY_BYTES // 2
 _MAX_EDITIONS = 8
 _OUTPUT_HEADER = re.compile(r"^Wall time: [0-9]+(?:\.[0-9]+)? seconds\r?\nOutput:\s*")
 
@@ -51,13 +62,7 @@ def _task(item):
 
 
 def _project_tool(item):
-    namespace, name = item.get("namespace"), item["name"]
-    if namespace not in (None, "", "functions", _NAMESPACE):
-        return None
-    for separator in ("__", "::"):
-        if name.startswith(_NAMESPACE + separator):
-            return name.removeprefix(_NAMESPACE + separator)
-    return name if namespace == _NAMESPACE else None
+    return item["name"] if item.get("namespace") in ("",None) else None
 
 
 def _history(items, turn, minimum_tasks=2, project=None):
@@ -112,7 +117,7 @@ def _history(items, turn, minimum_tasks=2, project=None):
 
 
 def _payload(item):
-    # Native MCP emits an optional elapsed-time text part followed by the structured receipt.
+    # Codex emits an optional elapsed-time text part followed by the structured receipt.
     parts = _parts(item["output"])
     if not 1 <= len(parts) <= 2 or (len(parts) == 2 and not _OUTPUT_HEADER.fullmatch(parts[0])):
         return ""
@@ -131,7 +136,7 @@ def _receipt(item):
 
 
 def _native_read(item, path):
-    # ProjectReadTools emits text to MCP. Its JSON details are only stored locally.
+    # ProjectReadTools returns text to Codex. Its JSON details are only stored locally.
     text = _payload(item)
     version, _, data = text.partition("\n")
     if (not isinstance(path, str) or not path or not re.fullmatch(r"version=[0-9a-f]{64}", version)
@@ -149,7 +154,7 @@ def _staged(body, path, n):
 def _draft_prefix(items, pairs, draft):
     """Identify the unbroken set of staged calls for the host's current draft."""
     next_part = draft["next_part"]
-    if type(next_part) is not int or not 2 <= next_part <= 64 or len(pairs) < next_part - 1:
+    if type(next_part) is not int or not 2 <= next_part <= DOC["MaxParts"] or len(pairs) < next_part - 1:
         return None
     prefix = pairs[-(next_part - 1):]
     chunks = []
@@ -184,7 +189,7 @@ def _publication(items, writes, directory):
     if not root.is_absolute() or ".." in root.parts or cls(body["output_path"]) != root / name:
         return None
     count = args.get("part", 1)
-    if type(count) is not int or not 1 <= count <= min(len(writes), 64):
+    if type(count) is not int or not 1 <= count <= min(len(writes), DOC["MaxParts"]):
         return None
     digest = hashlib.sha256()
     for n, (start, end, _) in enumerate(writes[-count:], 1):
@@ -257,76 +262,11 @@ def _document(items, tasks, pairs, current, directory, sources):
     elif not earlier.intersection(later) and not any(
             name in part for i in after + [current] for part in _parts(items[i]["content"])):
         return None
-    # Only preview old analysis when no unlinked publication precedes this
-    # document. Crossing that boundary could truncate an unrelated task.
-    preview = (_previews(items, [i for i in tasks if i <= start], pairs)
-               if sources and writes[0][0] == call else None)
     if not removed:
-        return preview
-    source_items, preview_count = preview or (items, 0)
-    # The verified document stays in its original tool call at its original priority.
-    # Keep the assistant batch that published it, all instructions and all subsequent data.
-    last = max(removed)
-    return [item for i, item in enumerate(source_items)
-            if i not in removed and not (start < i < last and item.get("type") == "reasoning")], len(removed) // 2 + preview_count
-
-
-def _previews(items, tasks, pairs):
-    """Only old read-only results. Leave the most recent prior task and current turn untouched."""
-    if len(tasks) < 2:
         return None
-    recent = tasks[-1]
-    active = _turn_id(items[recent])
-    if active:
-        recent = next(i for i, item in enumerate(items) if _turn_id(item) == active)
-    reads = [(call, end, _READS[tool], bisect_right(tasks, call)) for call, end, tool in pairs
-             if tasks[0] < call <= end < recent and tool in _READS]
-    if sum(len(_encode(items[end]["output"])) for _, end, _, _ in reads) < _HISTORY_BYTES:
-        return None
-    # Many small pages can outweigh one large result. Divide the row allowance
-    # within each closed task, never across the growing conversation. Count the
-    # same pairs after projection so a second pass cannot shrink them again.
-    pages = Counter(task for _, _, _, task in reads)
-    projected = list(items)
-    count = 0
-    for call, end, field, task in reads:
-        original = items[end]
-        path = json.loads(items[call]["arguments"]).get("path")
-        body = _receipt(original)
-        if not body and field == "lines":
-            body = _native_read(original, path)
-            field = "numbered_lines"
-        if (not body or not isinstance(path, str) or not path or path != body.get("path")
-                or not isinstance(body.get(field), list) or "omitted_records" in body):
-            continue
-        rows = body[field]
-        remaining = min(_PREVIEW_BYTES, max(128, _TASK_ROW_BYTES // pages[task]))
-        if not rows or len(_encode(rows)) <= remaining:
-            continue
-        visible = []
-        for row in rows:
-            size = len(_encode(row)) + 1
-            # Retain a first record if it fits the regular single-page cap.
-            if size > remaining and (visible or size > _PREVIEW_BYTES):
-                break
-            visible.append(row)
-            remaining -= size
-        if len(visible) == len(rows):
-            continue
-        # A previous end-of-file cursor no longer describes this partial page.
-        body.pop("next_line", None)
-        body.pop("next_offset", None)
-        body.update({field: visible, "omitted_records": len(rows) - len(visible), "truncated": True,
-                     "history_preview": "Partial history only. Read the source again if exact evidence is needed."})
-        text = _encode(body).decode()
-        output = original["output"]
-        if isinstance(output, list):
-            text = output[:-1] + [{**output[-1], "text": text}]
-        if len(_encode(text)) >= len(_encode(output)):
-            continue
-        projected[end] = {**original, "output": text}
-        count += 1
-    return (projected, count) if count else None
+    # Omit only reads covered by the authenticated publication. Preserve native
+    # reasoning, task boundaries and all unrelated tool calls unchanged.
+    return [item for i, item in enumerate(items) if i not in removed], len(removed) // 2
 
 
 def project_request(req, context):
@@ -339,6 +279,8 @@ def project_request(req, context):
                                             "dispatch_only", "opening_work_inbox", "work_state"))):
         return {}
     try:
+        if not all(context.get(k) is True for k in ("output_only", "output_parts", "output_writable", "output_parts_required")):
+            return {}
         turn = _request_turn(req)
         if turn.get("request_kind") not in (None, "turn") or turn.get("thread_source") == "thread_title":
             return {}
@@ -346,30 +288,21 @@ def project_request(req, context):
         if not history:
             return {}
         tasks, pairs, current = history
-        if context.get("output_parts_required") is True:
-            if not all(context.get(k) is True for k in ("output_only", "output_parts", "output_writable")):
+        host_bound = context.get("output_host_bound") is True
+        sources = context.get("output_document_sources", [])
+        if (not isinstance(sources, list) or len(sources) > _MAX_EDITIONS
+                or any(not isinstance(name, str) or not name for name in sources)
+                or (sources and not host_bound)
+                or (context.get("output_document_revision") is True and not sources)):
+            return {}
+        if context.get("output_draft"):
+            prefix = _draft_prefix(items, pairs, context["output_draft"])
+            if not prefix:
                 return {}
-            host_bound = context.get("output_host_bound") is True
-            sources = context.get("output_document_sources", [])
-            if (not isinstance(sources, list) or len(sources) > _MAX_EDITIONS
-                    or any(not isinstance(name, str) or not name for name in sources)
-                    or (sources and not host_bound)
-                    or (context.get("output_document_revision") is True and not sources)):
-                return {}
-            if context.get("output_draft"):
-                # A continuation belongs to the task that started the draft. Keep
-                # its entire history; search for prior publications only before it.
-                prefix = _draft_prefix(items, pairs, context["output_draft"])
-                if not prefix:
-                    return {}
-                current = max(i for i in tasks if i < prefix[0][0])
-                tasks = [i for i in tasks if i < current]
-                pairs = [p for p in pairs if p[1] < current]
-            projection = _document(items, tasks, pairs, current, context["output_directory"], sources)
-            mode = "document"
-        else:
-            projection = _previews(items, tasks, pairs)
-            mode = "history"
+            current = max(i for i in tasks if i < prefix[0][0])
+            tasks = [i for i in tasks if i < current]
+            pairs = [p for p in pairs if p[1] < current]
+        projection = _document(items, tasks, pairs, current, context["output_directory"], sources)
         if not projection:
             return {}
         result, count = projection
@@ -380,7 +313,7 @@ def project_request(req, context):
     if after >= before:
         return {}
     req["input"] = result
-    return {"mode": mode, "beforeBytes": before, "afterBytes": after, "beforeItems": len(items),
+    return {"mode": "document", "beforeBytes": before, "afterBytes": after, "beforeItems": len(items),
             "afterItems": len(result), "evidencePairs": count}
 
 

@@ -2,10 +2,12 @@
 #include "ReaInspect.h"
 #include "ToolArguments.h"
 #include "AgentStateFile.h"
+#include "../Shared/DocumentLimits.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/WorkspaceBinding.h"
 #include "../Shared/WorkspaceAccess.h"
+#include "../Shared/WorkflowRules.h"
 
 #include <QCryptographicHash>
 #include <QDebug>
@@ -548,25 +550,25 @@ QJsonArray Definitions() {
     defs.append(definition("ticket_find_files","Recursively find files under path by basename wildcard, e.g. *.go or **/*.go. "
         "If truncated, narrow path or pattern.",
         {{"pattern",str},{"path",str},{"limit",FindPage.schema()}},{"pattern"}));
-    defs.append(definition("ticket_stage_text","Save one ordered chunk in this ticket without changing project files. "
-        "Use up to 4096 characters per call (32768 UTF-8 bytes max, entire JSON request <=65536 bytes). "
+    defs.append(definition("ticket_stage_text",QStringLiteral("Save one ordered chunk in this ticket without changing project files. "
+        "Use up to 4096 characters per call (32768 UTF-8 bytes max, entire JSON request <=%1 bytes). "
         "Omit previous_id for the first part. For each next part pass the last returned draft_id as previous_id. "
         "Use kind=more until the last part, then kind=file for creation or replacement for a patch. "
-        "Commit the final draft_id via ticket_create_file or ticket_apply_patch. Total <=8 MiB and <=2048 parts.",
+        "Commit the final draft_id via ticket_create_file or ticket_apply_patch. Total <=8 MiB and <=2048 parts.").arg(DocumentLimits::CallBytes),
         {{"path",str},{"text",str},{"previous_id",str},
          {"kind",QJsonObject{{"type","string"},{"enum",QJsonArray{"more","file","replacement"}}}}},
         {"path","text","kind"}));
     defs.append(definition("ticket_read_draft","Read staged or failed text from this ticket revision. Offset counts UTF-16 units.",
         {{"path",str},{"draft_id",str},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}}},{"path","draft_id"}));
-    defs.append(definition("ticket_create_file","Create a missing UTF-8 text file in an assigned directory. Provide exactly one of complete content or a saved full-file draft_id. An existing file is never overwritten. For large content use ticket_stage_text first (entire JSON request <=65536 bytes, file <=8 MiB).",
+    defs.append(definition("ticket_create_file",QStringLiteral("Create a missing UTF-8 text file in an assigned directory. Provide exactly one of complete content or a saved full-file draft_id. An existing file is never overwritten. For large content use ticket_stage_text first (entire JSON request <=%1 bytes, file <=8 MiB).").arg(DocumentLimits::CallBytes),
         {{"path",str},{"content",str},{"draft_id",str}},{"path"}));
     const QJsonObject lineNumber{{"type","integer"},{"minimum",1}};
-    defs.append(definition("ticket_apply_patch","Atomically edit a file using its ticket_read_file SHA-256. "
+    defs.append(definition("ticket_apply_patch",QStringLiteral("Atomically edit a file using its ticket_read_file SHA-256. "
         "Replace complete lines using inclusive 1-based start_line and end_line already read on that version. "
         "new_text contains replacement lines without number prefixes; the final line ending is preserved, "
         "one trailing newline is optional, and empty text deletes the selected lines. "
-        "Use draft_id instead of new_text to reuse a failed write or a ticket_stage_text replacement (entire JSON request <=65536 bytes). For a full-file creation draft, omit selectors to replace the entire observed file. "
-        "Alternatively omit both line numbers and supply unique exact old_text for a substring replacement.",
+        "Use draft_id instead of new_text to reuse a failed write or a ticket_stage_text replacement (entire JSON request <=%1 bytes). For a full-file creation draft, omit selectors to replace the entire observed file. "
+        "Alternatively omit both line numbers and supply unique exact old_text for a substring replacement.").arg(DocumentLimits::CallBytes),
         {{"path",str},{"expected_version",str},{"start_line",lineNumber},{"end_line",lineNumber},{"old_text",str},{"new_text",str},{"draft_id",str}},
         {"path","expected_version"}));
     defs.append(definition("ticket_get_changes","List this ticket's changed paths and content versions; use path for a bounded textual diff of one file.",
@@ -649,6 +651,9 @@ static bool assembleDraft(const ProjectToolCall& call, const Workspace& ws, cons
 
 Result Execute(const ProjectToolCall& call,const QStringList& writable,const QString& ticket,
                const std::atomic_bool& cancel,const QStringList& readReceipts,const QString& receiptDirectory) {
+    if (call.verificationOnly && (!WorkflowRules::checkTool({{"verificationOnly",true}},call.name).isEmpty()
+        || (call.name=="ticket_checkpoint" && call.arguments["next"]=="change")))
+        return error("OUT_OF_SCOPE",QStringLiteral("验证任务不允许修改文件或暂存草稿。"));
     if (!call.outputDirectory.isEmpty() || ProjectOutputPath::isReserved(call.arguments.value("path").toString()))
         return error("OUT_OF_SCOPE","Ticket tools cannot use @output/.",call.arguments.value("path").toString());
     Workspace ws;
@@ -774,6 +779,8 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
     }
     const auto read=ProjectReadTools::Execute(ws.root,name.mid(7),args,cancel,true);
     if (!read.success) return error(cancel.load()?"CANCELLED":"READ_FAILED",read.text,rel);
+    // The reader has already measured and serialized the entire public page.
+    if (name=="ticket_read_file") return read;
     auto details=read.details;
     details.insert("path",rel);
     return result(true,details);

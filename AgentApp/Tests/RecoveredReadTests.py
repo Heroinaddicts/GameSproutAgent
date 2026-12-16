@@ -7,7 +7,7 @@ import threading
 from http.server import ThreadingHTTPServer
 
 from BudgetRelayTests import Backend, CHECKPOINT_TOOL, agent_facts, read_facts, request
-from TicketWorkStateTests import digest, fixture_path, relay_process, save
+from TicketWorkStateTests import ReceiptManifest, digest, fixture_path, relay_process, save
 
 
 def work_state(sent):
@@ -44,7 +44,7 @@ def visible_lines(sent, source, call_id):
 
 
 def tool_call(key, name, args):
-    return {"type": "function_call", "namespace": "mcp__gamesprout_project", "name": name,
+    return {"type": "function_call", "name": name,
             "call_id": key, "arguments": json.dumps(args)}
 
 
@@ -65,13 +65,14 @@ class RecoveredReadFixture:
         self.revision, self.clock = 2, 0
         private = root / "workspaces" / digest(self.project.encode()) / "tickets/1"
         self.workspace = private / "workspace"
+        self.manifest = ReceiptManifest(root,self.project,self.actor,1,self.revision,"inventory-workspace")
         self.path = "src/ledger.cpp"
         self.lines = [f"    int ledger_entry_{n:03d} = account_{n:03d}.amount;" for n in range(1, 261)]
         source = fixture_path(self.workspace / self.path)
         source.parent.mkdir(parents=True)
         source.write_bytes(("\n".join(self.lines) + "\n").encode())
         self.version = digest(source.read_bytes())
-        self.job = {"number": 1, "owner": self.actor, "kind": "execute", "hostEvent": True, "phase": "running"}
+        self.job = {"number": 1, "owner": self.actor, "kind": "execute", "phase": "running"}
         self.ticket = {"project": self.project, "number": 1, "requester": "lead", "responder": self.actor,
                        "title": "Inventory ledger declarations", "acceptance": "Locate the declared accounts.",
                        "events": [{"action": "create"}, {"action": "accept"}]}
@@ -85,6 +86,8 @@ class RecoveredReadFixture:
         self.dispatch("morning")
 
     def dispatch(self, turn, resumed_from=None):
+        if self.manifest.header["revision"] != self.revision:
+            self.manifest = ReceiptManifest(self.root,self.project,self.actor,1,self.revision,"inventory-workspace")
         self.job.update(turn=turn, revision=self.revision, eventId="event-" + turn, resumedFrom=resumed_from or "")
         save(self.root / "collaboration-dispatch.json", {"jobs": [self.job]})
         save(self.root / "collaborations/1.json", self.ticket)
@@ -99,14 +102,16 @@ class RecoveredReadFixture:
                 tool_call("inbox-" + turn, "collaboration_inbox", {"number": 1}),
                 {"type": "function_call_output", "call_id": "inbox-" + turn, "output": "Received ticket 1."}]
 
-    def record(self, key, turn, name, args, result, **overrides):
+    def record(self, key, turn, name, args, result, *, publish=True, **overrides):
         self.clock += 1
         row = {"session": self.actor, "thread": self.thread, "turn": turn, "id": key, "name": name, "args": args,
                "ticketNumber": 1, "ticketRevision": self.revision, "workspaceId": "inventory-workspace",
                "cwd": str(self.workspace), "importsVersion": digest(b""), "startedMs": self.clock,
                "status": "completed", "output": json.dumps(result), **overrides}
         filename = digest("\0".join(row[k] for k in ("thread", "turn", "id")).encode()) + ".json"
-        save(self.root / "project-tool-runs" / digest(row["session"].encode()) / filename, row)
+        path = self.root / "project-tool-runs" / digest(row["session"].encode()) / filename
+        save(path, row)
+        self.manifest.add(path, publish)
         return [tool_call(key, name, args), {"type": "function_call_output", "call_id": key, "output": [
             {"type": "input_text", "text": "Wall time: 0.01 seconds\nOutput:"},
             {"type": "input_text", "text": json.dumps(result)}]}]
@@ -136,7 +141,7 @@ class RecoveredReadFixture:
                            "title": text, "acceptance": text, "task_id": text, "note": text, "root": text,
                            "paths": {"type": "array", "items": text}, "path_base": {**text, "enum": ["session", "project"]}},
             "required": ["action"], "additionalProperties": False}})
-        return {"model": "fixture", "input": items, "tools": [{**CHECKPOINT_TOOL, "tools": [*functions, *CHECKPOINT_TOOL["tools"]]}],
+        return {"model": "fixture", "input": items, "tools": [*functions, CHECKPOINT_TOOL],
                 "client_metadata": {"x-codex-turn-metadata": json.dumps({"turn_id": turn})}}
 
     def send(self, endpoint, turn, items, reply=None):
@@ -350,14 +355,12 @@ def exercise(script, root, backend):
 
     turn = "recovered"
     fixture.job["outputLimitRecoveryTurn"] = "morning"
-    prior = [fixture.actor, fixture.thread, "morning"]
-    source = digest(json.dumps(prior, separators=(",",":")).encode())
-    save(root / "agent-history" / (source + ".json"), {
-        **dict(zip(("session","thread","turn"), prior)),
-        "events":[{"kind":"state","item":"running","ticket":1},
-                  {"kind":"progress","text":"Confirmed the ledger declarations. Check the tail."},
-                  {"kind":"answer","text":"UNFINISHED-DELIVERY"},
-                  {"kind":"progress","actor":"sibling","text":"OTHER-ACTOR"}]})
+    policy = root / "budget/policy.json"
+    data = json.loads(policy.read_bytes())
+    data["agents"][fixture.actor]["pinnedContext"]["recovery_progress"] = {
+        "session":fixture.actor, "thread":fixture.thread, "turn":"morning", "number":1,
+        "notes":["Confirmed the ledger declarations. Check the tail."]}
+    save(policy, data)
     fixture.dispatch(turn, resumed_from="morning")
     items = [{"type": "compaction", "encrypted_content": "old tool history"}, *fixture.opening(turn)]
     with relay_process(script, root, backend) as endpoint:
@@ -454,6 +457,9 @@ def exercise_retry_tail(script, root, backend):
         return replies[-1]
 
     with relay_process(script, root, backend) as endpoint:
+        code, body, _ = f.send(endpoint, turn, items, reply=choose)
+        assert code == 400 and len(replies)==1 and "output" not in body, (code,body,replies)
+        # Non-native requests have no correction grant. Explicitly ask for the missing range.
         code, body, _ = f.send(endpoint, turn, items, reply=choose)
         save(root / "result.json", {"status": code, "responses": replies, "returned": body})
         assert len(replies) == 2 and code == 200 and body.get("output") == [replies[1]], (code, body, replies)

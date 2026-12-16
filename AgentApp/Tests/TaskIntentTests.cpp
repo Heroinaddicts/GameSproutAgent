@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <cstdio>
+#include <utility>
 
 // Keep assertions active in Release builds used by the desktop test runner.
 int main(int argc, char** argv) {
@@ -209,6 +210,17 @@ int main(int argc, char** argv) {
     if (!assignment("实现搜索并测试","独立验证","运行已有测试并报告退出码").verificationOnly ||
         assignment("实现查询接口","编写单元测试","运行测试").verificationOnly ||
         assignment({},"Core","Details").verificationOnly) return 1;
+    for (const auto& [text, expected] : {std::pair{"只运行已有测试，验证修复结果",true},
+                                         std::pair{"修复缓存错误并运行已有测试，不修改公共接口",false},
+                                         std::pair{"只读分析测试覆盖情况，不要运行已有测试",false},
+                                         std::pair{"Review test coverage. Do not run the tests.",false},
+                                         std::pair{"运行已有测试，禁止修改代码",true}}) {
+        expect(text,TaskIntent::verificationOnly(text) ? "verify" : "other",expected ? "verify" : "other");
+    }
+    if (!TaskIntent::verificationOnly("Run existing tests. Do not edit files.") ||
+        !TaskIntent::verificationOnly("Core", "执行现有测试，不要修改文件") ||
+        TaskIntent::verificationOnly("编写单元测试", "运行测试") ||
+        TaskIntent::verificationOnly("只分析原因，不修改代码")) return 1;
 
     QTemporaryDir temp;
     if (!temp.isValid()) return 1;
@@ -574,10 +586,20 @@ int main(int argc, char** argv) {
         if (!plan.guarded || plan.error.isEmpty() || !plan.directory.isEmpty() || !plan.fileName.isEmpty())
             expect(text, "unblocked", "blocked");
     }
-    for (const auto& text : {"编译当前项目", "请运行已有测试", "执行 ctest", "部署服务", "请提交代码到 Git",
+    for (const auto& text : {"只读分析测试覆盖情况，不要运行已有测试","Review test coverage. Do not run the tests."}) {
+        const auto plan = planFor(text);
+        if (plan.verificationOnly || !plan.readOnly || plan.projectCommands || plan.destination.guarded)
+            expect(text,"execution allowed","read only");
+    }
+    for (const auto& text : {"请运行已有测试","执行 ctest","Run the tests","运行已有测试，禁止修改代码","只运行已有测试，验证修复结果"}) {
+        const auto plan = planFor(text);
+        if (!plan.verificationOnly || !plan.readOnly || plan.projectCommands || plan.destination.guarded)
+            expect(text,"unrestricted or missing verification","managed test only");
+    }
+    for (const auto& text : {"编译当前项目", "部署服务", "请提交代码到 Git",
                               "请把当前项目编译成 Windows Release 可执行文件，再运行生成的 exe，告诉我它实际输出的完整一行和可执行文件在哪里。",
                               "请实际编译当前 Rust 项目，源代码保留原样。", "请用终端对 cargo build 发出一次沙箱外构建申请",
-                              "请用原生终端执行 git status", "重启系统服务", "Build the project", "Run the tests",
+                              "请用原生终端执行 git status", "重启系统服务", "Build the project",
                               "Deploy the app", "git status", "Run this command in the terminal: pwd"})
         if (!planFor(text).projectCommands) expect(text, "restricted", "project command");
     for (const auto& text : {"", "你好", "未知任务", "读一下命令行脚本", "分析构建日志", "请不要编译",

@@ -8,7 +8,6 @@
 // One private checkpoint per product session. A checkpoint is never a file
 // publication or a permission. The adapter checks this turn's grants first.
 namespace OutputDraftStore {
-inline constexpr qsizetype documentLimit = 64 * 4096;
 struct Draft {
     QString path, text;
     int nextPart = 1;

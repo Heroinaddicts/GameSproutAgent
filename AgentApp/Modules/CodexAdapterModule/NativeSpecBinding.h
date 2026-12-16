@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonArray>
 #include <QString>
 
@@ -8,14 +9,16 @@
 struct NativeSpecBinding {
     QString project, actor, thread;
     int revision = -1;
-    QString submission, turn, previous, inputHash, requestHash;
+    QString submission, turn, requestHash;
 
-    bool stage(const QString& root, const QString& predecessor, const QString& text,
+    bool stage(const QString& root, const QString& queuedSubmissionId, const QJsonArray& input,
                const QString& request, QString& error);
     bool confirm(const QString& root, const QString& nativeTurn, QString& error);
     bool read(const QString& root, const QString& nativeTurn, QString& error);
     bool matches(const QString& request) const;
-    bool matchesInput(const QJsonObject& nativeTurn) const;
+    bool matchesTurn(const QJsonObject& nativeTurn) const;
+    // Native claims on this page only. Ambiguous or invalid identities are omitted.
+    static QHash<QString,QString> confirmedTurns(const QString& thread, const QJsonArray& turns);
     bool reconcile(const QString& root, const QJsonArray& turns, QString& error);
     void cancel(const QString& root) const;
     bool operator==(const NativeSpecBinding&) const = default;

@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -11,6 +12,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Modules" / "ContextBudgetModule"))
 import tool_evidence
 import lesson_engine
+from ticket_context import io_path
+from RecoveryMemoryTests import MemoryPeer
 
 
 def digest(text):
@@ -35,7 +38,7 @@ class ToolEvidenceTests(unittest.TestCase):
                            status="completed" if ok else "failed", args=args, output=output)
         self.record.update(fields)
         self.save()
-        return [dict(type="function_call", namespace="mcp__gamesprout_project", name=name,
+        return [dict(type="function_call", name=name,
                      call_id=key, arguments=json.dumps(args)),
                 dict(type="function_call_output", call_id=key, output=output)]
 
@@ -52,12 +55,11 @@ class ToolEvidenceTests(unittest.TestCase):
         returned["output"] = [dict(type="input_text", text="Wall time: 0.1234 seconds\nOutput:"),
                               dict(type="input_text", text=json.dumps(json.loads(output), sort_keys=True))]
         next_call, success = self.pair("b", output="version=" + "a"*64 + "\n中文/报告.txt:1:ok")
-        next_call.update(namespace="functions", name="mcp__gamesprout_project__read_file")
+        next_call.update(namespace=None)
         success["output"] = "Wall time: 1 seconds\r\nOutput:\r\n" + success["output"]
         result = self.extract([first, next_call, success, returned])
         self.assertEqual([(r["id"], r["ok"]) for r in result], [("a", False), ("b", True)])
-        self.assertEqual(result[0]["fingerprint"], digest("NEW_BACKEND_FAULT"))
-        self.assertEqual(result[1]["fingerprint"], "")
+        self.assertFalse(any("fingerprint" in row for row in result))
         self.assertEqual(len({r["proof"] for r in result}), 2)
         self.assertTrue(all(len(r["proof"]) == 64 for r in result))
         self.assertEqual(result[0]["args"], self.args)
@@ -145,13 +147,13 @@ class ToolEvidenceTests(unittest.TestCase):
         self.path.unlink()
         self.assertFalse(self.extract(items))
 
-    def test_limit_and_normalization(self):
+    def test_limit_preserves_distinct_proofs(self):
         items = []
         for index in range(17):
             items.extend(self.pair(str(index), ok=False, output=f"Range {index} unavailable"))
         rows = self.extract(items)
         self.assertEqual([row["id"] for row in rows], [str(i) for i in range(5,17)])
-        self.assertEqual(len({r["fingerprint"] for r in rows}), 1)
+        self.assertFalse(any(r["ok"] for r in rows))
         self.assertEqual(len({r["proof"] for r in rows}), len(rows))
 
     def test_host_assignment_marks_a_fresh_request_and_malformed_latest_is_not_blank(self):
@@ -197,6 +199,72 @@ class ToolEvidenceTests(unittest.TestCase):
         self.assertFalse(bind(direct))
         self.assertFalse(bind(scope))
 
+    @unittest.skipUnless(os.name == "nt", "Windows extended names")
+    def test_real_extended_workspace_and_plain_host_receipt(self):
+        extended = io_path(self.root)
+        directory = self.root / "workspaces" / digest("project") / "tickets" / "8"
+        workspace = directory / "workspace"
+        workspace.mkdir(parents=True)
+        ident = dict(projectId="project",actorId="session",number=8,workspaceId="w")
+        (directory / "identity.json").write_text(json.dumps(ident),encoding="utf-8")
+        ticket = tool_evidence.bind_workspace(extended,"project","session",dict(number=8,revision=1))
+        self.assertTrue(str(extended).startswith("\\\\?\\"))
+        self.assertIsNotNone(ticket)
+        pair = self.pair(name="ticket_read_file",ticketNumber=8,ticketRevision=1,workspaceId="w",
+                         ticketDirectory=directory.as_posix(),cwd=workspace.as_posix())
+        def read():
+            return tool_evidence.recent(extended,"session","thread","turn",pair,ticket)
+        ordinary, = read()
+        self.save(ticketDirectory=str(io_path(directory)),cwd=str(io_path(workspace)))
+        self.assertEqual(read()[0]["target"], ordinary["target"])
+        for bad in (dict(cwd=str(directory / "other")),dict(ticketDirectory=str(directory.parent / "9")),
+                    dict(ticketDirectory=str(directory)+r"\other\.."),dict(workspaceId="another"),
+                    dict(ticketRevision=2),dict(cwd=r"\\?\GLOBALROOT\Device\HarddiskVolume1\workspace")):
+            self.save(**bad)
+            self.assertFalse(read(),bad)
+
+    @unittest.skipUnless(os.name == "nt", "Windows UNC keys")
+    def test_unc_comparison_never_opens_a_share(self):
+        key = tool_evidence.path_key
+        name = key(r"\\?\UNC\Host\Share\folder")
+        self.assertEqual(name,key("//host/share/Folder"))
+        self.assertNotEqual(name,key(r"\\host\other\folder"))
+        self.assertNotEqual(name,key(r"\\foreign\share\folder"))
+        self.assertNotEqual(name,key(r"C:\share\folder"))
+        for path in (r"\\.\C:\share\folder",r"\\?\UNC\host",r"\\?\UNC\host\share\..\share\folder"):
+            with self.assertRaises(ValueError):
+                key(path)
+
+    def test_effective_host_arguments_decide_whether_a_quantity_changed(self):
+        schema=dict(properties=dict(path=dict(type="string"),line_count=dict(type="integer",minimum=1)))
+        controls={"line_count":"quantity"}
+        version = digest("fixture file version")
+        def page(key, requested, actual, returned, **kwargs):
+            proof = dict(version=version,requested=actual,returned=returned,
+                         outcome="output_limit" if returned < actual else "page_limit")
+            return self.pair(key,args=dict(path="sample",line_count=requested),
+                             effectiveReadControls={"line_count":actual},readPageEvidence={**proof,**kwargs})
+        first = page("a",500,200,64)
+        for requested,actual,expected in ((300,200,None),(50,50,[1,0,200,50]),(100,120,None),
+                                          (65,65,None),(64,64,[1,0,200,64])):
+            second = page("b",requested,actual,actual)
+            self.assertEqual(lesson_engine._correction(*self.extract(first+second),schema,controls),expected)
+        for n, version_fields in ((50,dict(version=digest("different version"))),(3,{})):
+            second = page("b",50,50,n,**version_fields)
+            self.assertIsNone(lesson_engine._correction(*self.extract(first+second),schema,controls))
+        second = page("b",50,50,50)
+        self.save(effectiveReadControls={}, readPageEvidence=None)
+        self.assertIsNone(lesson_engine._correction(*self.extract(first+second),schema,controls))
+        for bad in ({},{"line_count":True},{"line_count":0},{"line_count":49},["not a control"]):
+            self.save(effectiveReadControls=bad)
+            self.assertEqual(len(self.extract(first+second)),1)
+        for bad in (dict(version="bad"),dict(requested=True),dict(returned=0),dict(returned=51),
+                    dict(outcome="output_limit"),dict(untrusted=True)):
+            self.save(readPageEvidence={**self.record["readPageEvidence"],**bad})
+            self.assertEqual(len(self.extract(first+second)),1)
+        self.save(status="failed")
+        self.assertEqual(len(self.extract(first+second)),1)
+
     def test_contract_not_error_words_controls_unknown_fields_and_candidates(self):
         backend = "host_preview"
         contract = {backend: {"samples": "quantity", "pack": "presentation", "style": "presentation"}}
@@ -205,65 +273,74 @@ class ToolEvidenceTests(unittest.TestCase):
             "style":{"type":"string","enum":["private-label","other-private-label"]},
             "pack":{"type":"boolean"}, "position":{"type":"integer","minimum":1,"maximum":99}})
         context = dict(session_id="session",agent_id="session",project_id="p",agent_role="component_lead",
-                       workspace_roots=["/work"],task_id="one",_lesson_read_tools={backend})
-        functions = [("mcp__gamesprout_project",dict(type="function",name=backend,parameters=schema))]
+                       workspace_roots=["/work"],task_id="one",learnableReadControls=contract)
+        functions = [("",dict(type="function",name=backend,parameters=schema))]
         def send(history, binding=context, stage="project"):
             req = {"model":"fixture", "input":list(history)}
             trace = engine.apply(req,history,"p","session","thread",self.turn,"profile","origin",stage,
                                  binding,functions,lambda **kw:None)
             return trace, req["input"][-1]["content"] if "lessonApplied" in trace else ""
         for i,(field,a,b,ok) in enumerate([
-                ("samples",2,12,True), ("style","private-label","other-private-label",True),
-                ("pack",False,True,True), ("samples",2,90,False), ("samples",2,11,False),
+                ("samples",24,12,True), ("style","private-label","other-private-label",False),
+                ("pack",False,True,False), ("samples",90,12,False), ("samples",24,11,False),
                 ("position",10,5,False), ("style","private-label","out-of-schema",False),
                 ("samples",False,4,False), ("pack",1,False,False)]):
             with self.subTest(field=field,b=b):
                 folder = self.root / str(i)
                 folder.mkdir()
-                engine = lesson_engine.Engine(folder,controls=contract)
+                native = MemoryPeer()
+                engine = lesson_engine.Engine(folder,memory=native.bridge)
                 self.turn = "first"
                 args = {"path":"private.txt",field:a}
-                failed = self.pair("a",name=backend,args=args,output="new execution failure",ok=False,cwd="/work")
-                self.assertTrue(send(failed)[0]["lessonDiagnosis"])
-                success = self.pair("b",name=backend,args={**args,field:b},output="reviewed",cwd="/work")
-                result = send(failed+success)[0]
+                def observe_pair():
+                    def observed(key, n, returned, outcome):
+                        proof = {}
+                        if type(n) is int and n>0:
+                            proof = dict(effectiveReadControls={field:n},readPageEvidence=dict(
+                                version=digest("file snapshot"),requested=n,returned=returned,outcome=outcome))
+                        return self.pair(key,name=backend,args={**args,field:n},output="visible page",
+                                         cwd="/work",**proof)
+                    first = observed("a",a,12,"output_limit")
+                    self.assertFalse(send(first)[0].get("lessonDiagnosis"))
+                    second = observed("b",b,b,"page_limit")
+                    return send(first+second)[0]
+                result = observe_pair()
                 self.assertEqual(bool(result.get("lessonCandidate")),ok)
                 self.assertFalse(result.get("lessonVerified"))
                 self.assertFalse(send([])[1])
                 if ok:
                     self.turn = "second"
-                    failed = self.pair("again",name=backend,args=args,output="another message",ok=False,cwd="/work")
-                    self.assertTrue(send(failed)[0]["lessonDiagnosis"])
-                    success = self.pair("proof",name=backend,args={**args,field:b},output="reviewed",cwd="/work")
-                    self.assertTrue(send(failed+success)[0]["lessonVerified"])
+                    self.assertTrue(observe_pair()["lessonVerified"])
                     self.assertFalse(send([])[1])
                     self.turn = "first"
                     self.assertFalse(send([])[1])
                     self.turn = "third"
                     message = send([])[1]
                     self.assertIn(field,message)
-                    stored = (folder/"verified-lessons.json").read_text(encoding="utf-8")
+                    self.assertFalse((folder/"verified-lessons.json").exists())
+                    stored = json.dumps(native.frames)
                     self.assertNotIn("private",message+stored)
                     self.assertNotIn(field,stored)
                     self.assertFalse(send([],dict(context,sandbox="read-only"))[1])
                     self.assertFalse(send([],dict(context,agent_role="project_lead"))[1])
                     self.assertFalse(send([],stage="other")[1])
-                    self.assertFalse(send([],dict(context,_lesson_read_tools=set()))[1])
+                    self.assertFalse(send([],dict(context,learnableReadControls={}))[1])
 
     def test_command_and_receipts_with_changed_failure_or_tool_do_not_prove_a_repair(self):
         folder = self.root / "budget"
         folder.mkdir()
         context = dict(project_id="p",agent_id="session",session_id="session",agent_role="component_lead",
-                       workspace_roots=["/root"],_lesson_read_tools={"list_directory","search_text"})
+                       workspace_roots=["/root"],learnableReadControls={n:{"limit":"quantity"} for n in ("list_directory","search_text")})
         names = ("list_directory","search_text","run_project_command")
-        functions = [("mcp__gamesprout_project",dict(name=name,parameters=dict(
+        functions = [("",dict(name=name,parameters=dict(
                      properties=dict(limit={"type":"integer"},path={"type":"string"})))) for name in names]
         def observe(items):
             return engine.apply({"input":list(items)},items,"p","session","thread","turn","","origin","project",
                                 context,functions,lambda **fields:None)
         for kind in ("command","different-tool","changed-failure","before-diagnosis"):
             with self.subTest(kind=kind):
-                engine = lesson_engine.Engine(folder)
+                native = MemoryPeer()
+                engine = lesson_engine.Engine(folder,memory=native.bridge)
                 name = names[2] if kind == "command" else names[0]
                 args = dict(path="p",limit=20)
                 first = self.pair("f",name=name,ok=False,args=args,output="no results",cwd="/root")
@@ -277,6 +354,7 @@ class ToolEvidenceTests(unittest.TestCase):
                     self.save(startedMs=1)
                 self.assertFalse(observe(first+last))
                 self.assertFalse(observe([]).get("lessonApplied"))
+                self.assertFalse([f for f in native.frames if f["op"]=="observe"])
 
 
 if __name__ == "__main__":

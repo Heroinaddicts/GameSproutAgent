@@ -1,4 +1,4 @@
-"""Run the real desktop, shared project execution gate, and Qt MCP against a bounded local protocol fixture."""
+"""Run the real desktop, shared project execution gate, and native Qt tools against a bounded local protocol fixture."""
 import hashlib
 import json
 import os
@@ -18,15 +18,19 @@ strata_model = "qwen3.8-flash-next"
 stored_model = "fixture-stored-remote-model"
 stored_window = 98304
 # Leave the default environment empty. The remote case uses a known local alias to catch catalog leaks.
-upstream, override, expected_model, catalog_window = {
-    "default": (None, None, basalt_model, 262144),
-    "strata": ("http://127.0.0.1:8081/v1", None, strata_model, 131072),
-    "remote": ("https://models.example.invalid:8082/v1", basalt_model, basalt_model, None),
+upstream, override, expected_model, expected_window = {
+    "default": (None, None, basalt_model, None),
+    "strata": ("http://127.0.0.1:8081/v1", None, strata_model, None),
+    "remote": ("https://models.example.invalid:8082/v1", basalt_model, basalt_model, 131072),
     "override": ("http://127.0.0.1:8082/v1", "fixture-custom-model", "fixture-custom-model", None),
-    "stored-remote": (None, None, stored_model, None),
-    "stored-legacy-override": ("http://127.0.0.1:8081/v1", strata_model, strata_model, 131072),
+    "stored-remote": (None, None, stored_model, stored_window),
+    "stored-legacy-override": ("http://127.0.0.1:8081/v1", strata_model, strata_model, None),
 }[model_case]
 managed_command = os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command"
+verification_direct = os.getenv("AGENT_DIRECT_WORKFLOW") == "verify"
+verification_ticket = os.getenv("AGENT_PROTOCOL_CASE") == "verification-ticket"
+native_skills = os.getenv("AGENT_PROTOCOL_CASE") == "native-skills"
+history_pages = os.getenv("AGENT_PROTOCOL_CASE") == "history-pages"
 additional_directories = os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories"
 direct_resume = os.getenv("AGENT_DIRECT_WORKFLOW") == "resume"
 requirement_context = os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements"
@@ -34,7 +38,7 @@ requirement_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-dispatch
 requirement_recovery = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-recovery"
 rea_case = os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
 rea_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch"
-if (managed_command or rea_case or rea_dispatch or direct_resume or additional_directories
+if (native_skills or managed_command or verification_direct or verification_ticket or history_pages or rea_case or rea_dispatch or direct_resume or additional_directories
         or requirement_context or requirement_dispatch or requirement_recovery):
     scratch.mkdir(parents=True, exist_ok=True)
     fixture = tempfile.TemporaryDirectory(dir=scratch)
@@ -67,7 +71,10 @@ if use_stored_service:
     ]}
     service_file.write_text(json.dumps(services), encoding="utf-8")
 shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module", ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
-(plugins / "Logic/View").mkdir()
+if history_pages or native_skills:
+    shutil.copytree(agent.parent / "Logic/View", plugins / "Logic/View", ignore=shutil.ignore_patterns("*.pdb","*.lib"))
+else:
+    (plugins / "Logic/View").mkdir()
 shutil.copy2(driver, plugins / "Logic/View")
 projects = []
 for pid in ("p","q"):
@@ -79,6 +86,11 @@ for pid in ("p","q"):
         projects[-1]["outputDirectory"] = outputs[pid].as_posix()
 (root / "p/Common").mkdir()
 (root / "p/Service").mkdir()
+if verification_direct or verification_ticket or managed_command:
+    from VerificationOnly import seed
+    seed(root)
+if verification_ticket:
+    (root / "p/Service/page.txt").write_bytes(b"".join(f"fixture row {i} ".ljust(450,"x").encode()+b"\n" for i in range(50)))
 shutil.copyfile(root / "p/proof.txt", root / "p/Service/proof.txt")
 (root / "p/Service/go.mod").write_bytes(b"module fixtures.local/parcel\n\ngo 1.20\n")
 (root / "p/Service/parcel.go").write_bytes(b"package parcel\n\nfunc Capacity() int { return unknownCapacity }\n")
@@ -106,9 +118,9 @@ sessions = [{"id":actor,"projectId":project,"name":"Session " + actor,"threadId"
              "approvalMode":"full-access" if actor == "q-worker" and external_access else
                             "auto-review" if actor == "b" else "ask"}
             for project, actor in (("p","a"),("p","b"),("q","q-worker"))]
-if os.getenv("AGENT_DIRECT_WORKFLOW"):
+if native_skills or os.getenv("AGENT_DIRECT_WORKFLOW"):
     sessions = []
-(profile / "sessions.json").write_text(json.dumps({"version":1,"selected":{},"sessions":sessions}))
+(profile / "sessions.json").write_text(json.dumps({"version":1,"selected":{"p":"b"} if history_pages else {},"sessions":sessions}))
 env = {**os.environ,"AGENTAPP_DATA_DIR":str(profile),"AGENTAPP_CODEX_EXE":str(mock),
        "AGENT_PROTOCOL_DIR":str(root),"AGENT_PROTOCOL_PYTHON":sys.executable,
        "AGENT_PROTOCOL_SCRIPT":str(Path(__file__).resolve().with_name("ExecutionProtocolServer.py")),
@@ -177,6 +189,47 @@ if (not rea_case and (sys.platform == "darwin" or sys.platform.startswith("linux
     env.pop("AGENTAPP_CODEX_EXE")
     env.update(HOME=str(home), PATH=str(root / "empty-path"), AGENTAPP_PYTHON=sys.executable)
 print("Execution protocol fixture:", root, flush=True)
+if history_pages:
+    report = root / "p/early-report.md"
+    report.write_text("Earlier native report",encoding="utf-8")
+    history = [dict(id=f"page-{i}", status="completed", startedAt=1700000000+i, completedAt=1700000001+i, items=[
+        dict(type="userMessage", id="user", content=[dict(type="text", text=f"question-{i}")]),
+        dict(type="agentMessage", phase="commentary", id="note", text=f"progress-{i}"),
+        dict(type="agentMessage", id="answer", text=f"answer-{i}" if i else f"Report: `{report}`")])
+        for i in (*range(4), *range(3,53))]  # turn 3 overlaps the two header pages
+    # The last visible turn B must not hide the only native claim for A.
+    for row in history:
+        row["clientTurnId"] = "grant-" + row["id"]
+    snapshot = json.loads((profile/"sessions.json").read_bytes())
+    owner, = [s for s in snapshot["sessions"] if s["id"]=="b"]
+    owner.update(unconfirmedInput="question-51",queuedSubmissionId="grant-page-51")
+    (profile/"sessions.json").write_text(json.dumps(snapshot),encoding="utf-8")
+    (root / "thread-b.json").write_text(json.dumps(history),encoding="utf-8")
+
+
+def diagnostic():
+    paths = (root / "methods.log", root / "protocol-failure", profile / "collaboration-dispatch.json")
+    return "\n".join(f"{p.name}: {p.read_text(encoding='utf-8',errors='replace')[-3000:]}"
+                     for p in paths if p.is_file())
+
+
+if history_pages:
+    from NativeQueueFixture import message_id
+    stale = "unconfirmed input"
+    pending = {"thread-b":dict(id="before-crash",input=[dict(type="text",text=stale)],
+                   clientUserMessageId=message_id("b","thread-b",stale,str(uuid.uuid4())))}
+    queue_file = root / "peer-queue.json"
+    queue_file.write_text(json.dumps(pending),encoding="utf-8")
+    gate = root / "peer-auto-start"
+    gate.touch()
+    denied = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,timeout=80)
+    assert denied.returncode==0 and b"Verified blocked queue" in denied.stdout, (denied.stdout[-2000:], diagnostic())
+    methods = (root/"methods.log").read_text().splitlines()
+    assert "thread/queue/list" in methods and not set(methods).intersection({
+        "thread/resume","thread/start","thread/queue/start","thread/queue/delete","turn/start"}),methods
+    assert json.loads(queue_file.read_bytes())==pending
+    gate.unlink()
 if requirement_recovery:
     missing = root / "missing"
     for phase, data in (("seed", profile), ("missing", missing), ("restore", profile)):
@@ -225,9 +278,9 @@ if output_routing:
     history.append({"id":(root / "seed-staged").read_text(encoding="utf-8"), "status":"interrupted",
                     "items":[{"type":"userMessage","id":"seed-user","content":[{"type":"text","text":"继续"}]}]})
     def receipt(label, final, result):
-        return {"type":"mcpToolCall", "id":label, "server":"gamesprout_project", "tool":"create_file",
-                "arguments":{"path":"@output/restored.html","part":2 if final else 1,"final":final},
-                "status":"completed","result":{"content":[{"type":"text","text":json.dumps(result)}]}}
+        from NativeToolsFixture import native_item
+        return native_item(label, "create_file", {"path":"@output/restored.html","part":2 if final else 1,"final":final},
+                           json.dumps(result))
 
     history[-1]["items"].append(receipt("saved-prefix",False,
                                       {"ok":True,"staged":True,"path":"@output/restored.html","next_part":2}))
@@ -274,6 +327,15 @@ if output_routing:
         for settings, original in saved_settings.items():
             settings.write_bytes(original)
     (root / "thread-b.json").write_text(json.dumps(history),encoding="utf-8")
+if verification_direct:
+    initial = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=80)
+    assert initial.returncode == 0 and b"Verified project execution protocol" in initial.stdout, (
+        initial.stdout[-4000:].decode(errors="replace"), diagnostic())
+    first_work, = (profile / "session-work").glob("*.json")
+    original = json.loads(first_work.read_bytes())
+    assert original["workflow"]["verificationOnly"] is True and not original["completed"]
+    env["AGENT_VERIFY_RESUME"] = "1"
 log = root / "host.log"
 with log.open("wb") as output:
     result = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, env=env,
@@ -281,7 +343,7 @@ with log.open("wb") as output:
                             timeout=270 if env.get("AGENT_REA_OFFICIAL") == "1" else 100)
 text = log.read_text(encoding="utf-8", errors="replace")
 if result.returncode or "Verified project execution protocol" not in text:
-    raise SystemExit(f"Host exit {result.returncode:#x} at {root}\n{text[-4000:]}")
+    raise SystemExit(f"Host exit {result.returncode:#x} at {root}\n{text[-4000:]}\n{diagnostic()}")
 if env.get("AGENT_REA_OFFICIAL") == "1":
     buckets = list(temporary.glob("GameSprout-AgentApp-command-scratch*"))
     assert len(buckets) == 1 and not list(buckets[0].iterdir()), "REA snapshots or leases left behind"
@@ -300,6 +362,75 @@ for row in rows:
     if row["method"] in ("thread/start","thread/resume"):
         assert row["shell"] is False, "Native terminal enabled for " + row["thread"]
 stored = {s["id"]: s for s in json.loads((profile / "sessions.json").read_bytes())["sessions"]}
+if native_skills:
+    wire = (root/"methods.log").read_text().splitlines()
+    assert wire.count("skills/list")==1 and wire.index("skills/list")<wire.index("thread/start"), wire
+    assert wire.index("thread/start") < wire.index("thread/queue/add") < wire.index("thread/queue/start"),wire
+    assert "turn/start" not in wire and wire.count("thread/queue/start")==3 and wire.count("thread/start")==1,wire
+    assert [m for m in wire if m in ("thread/turns/list","thread/items/list")] == [
+        "thread/turns/list","thread/items/list"],wire
+    starts = [i for i,m in enumerate(wire) if m=="thread/queue/start"]
+    assert starts[1] < wire.index("thread/turns/list") < starts[2] and wire.count("turn/interrupt")==1,wire
+    audit = [json.loads(line) for line in (root/"peer-queue.jsonl").read_bytes().splitlines()]
+    added, started, dropped = [[row["id"] for row in audit if row["method"]=="thread/queue/"+op]
+                               for op in ("add","start","delete")]
+    assert len(set(added))==len(added)==4 and started==[added[0],added[1],added[3]] and dropped==[added[2]],audit
+    claims = [json.loads(path.read_bytes()) for path in (profile/"native-spec-bindings").glob("*.json")]
+    conflict = {"version":1,"conflict":True}
+    assert claims.count(conflict) == 1, claims
+    claims.remove(conflict)
+    assert len(claims)==2 and {c["submission"] for c in claims}==set(started[:2]),claims
+    assert all(c["turn"] and c["turn"] not in {"late-foreign","late-conflict","unrelated-start","later-other-grant"}
+               for c in claims),claims
+    assert len({c["requestHash"] for c in claims})==1,claims
+    assert len({r["actor"] for r in audit})==len({r["thread"] for r in audit})==1
+    assert json.loads((root/"peer-queue.json").read_bytes())=={}
+    assert [r["label"] for r in rows if r["method"]=="turn/start"]==["picked","plain"]
+    assert not (profile/"budget/provider-usage.jsonl").exists()
+    assert not list((profile/"agent-history").glob("*"))
+    print("Verified cold skill selection, lost reply, exact turn and input recovery, and refusal of tampered input.")
+    raise SystemExit(0)
+if history_pages or verification_direct or verification_ticket:
+    # The startup /health probe is rejected by the hook before a socket can connect.
+    assert all(a == {"host":"127.0.0.1","port":8082,"event":"socket.getaddrinfo"} for a in attempts), attempts
+if history_pages:
+    assert json.loads(queue_file.read_bytes())=={}, "Owned stale queue was not cleared"
+    assert not {"unconfirmedInput","queuedSubmissionId"}.intersection(stored["b"]), stored["b"]
+    methods = (root/"methods.log").read_text().splitlines()
+    assert methods.count("thread/resume")==methods.count("thread/queue/delete")==1
+    assert not set(methods).intersection({"turn/start","thread/queue/start","thread/queue/add"})
+    pages = [json.loads(line) for line in (root / "page-requests.jsonl").read_bytes().splitlines()]
+    assert [p["offset"] for p in pages if p["method"] == "thread/turns/list"] == [0,50], pages
+    assert {p["turn"] for p in pages if p["method"]=="thread/items/list" and p["offset"]==2} == {
+        f"page-{i}" for i in range(53)}
+    assert [r["method"] for r in rows] == ["thread/resume"], rows
+    fixture.cleanup()
+    print("Verified native turn and item continuations, overlapping pages and no automatic submission")
+    raise SystemExit(0)
+if verification_direct or verification_ticket:
+    turns = [r for r in rows if r["method"] == "turn/start"]
+    assert len(turns) == 2 and all(r["context"]["output_directory"] == "" for r in turns), turns
+    if verification_ticket:
+        assert stored["a"]["approvalMode"] == "full-access" and all(r["automatic"] for r in turns)
+        ticket = json.loads((profile / "collaborations/1.json").read_bytes())
+        assert ticket["workflow"]["verificationOnly"] is True
+        assert [e["action"] for e in ticket["events"]] == ["create","accept","deliver","sign"]
+    else:
+        path, = (profile / "session-work").glob("*.json")
+        work = json.loads(path.read_bytes())
+        assert stored[work["actor"]]["approvalMode"] == "full-access" and work["id"] == original["id"]
+        assert work["workflow"]["verificationOnly"] is True and work["workflow"]["mode"] == "standard"
+        assert all(not r["automatic"] and r["thread"] == original["thread"] and
+                   r["binding"] == {"number": original["number"], "id": original["id"]} for r in turns)
+        assert sum(r["method"] == "thread/resume" for r in rows) == 1
+        if env.get("AGENT_VERIFY_GO"):
+            assert work["completed"] and work["workflow"]["stage"] == "ready"
+            assert work["workflow"]["build"]["source_read_only"] is True
+        else:
+            assert not work["completed"], "A text-only answer was treated as a completed test"
+    fixture.cleanup()
+    print("Verified read-only test authorization", "ticket" if verification_ticket else "across direct restart")
+    raise SystemExit(0)
 if requirement_dispatch:
     turns = [row for row in rows if row["method"] == "turn/start"]
     expected = [f"{stage}-{i}" for i in (0, 1) for stage in ("spec-holder", "spec-request", "execute", "review")]
@@ -490,7 +621,7 @@ if output_routing:
     assert not any((root / "p").rglob("unrequested.md"))
     assert (root / "p/Service/ordinary.txt").read_bytes() == b"ordinary project file\n"
     assert "outputDirectory" not in receipts["ordinary-after-export"]
-    print("Verified per-turn export destinations, restricted native policy, direct MCP denials and ordinary write recovery.")
+    print("Verified per-turn export destinations, restricted native policy, direct dynamic tools denials and ordinary write recovery.")
 if rea_dispatch:
     assigned = {r["id"]:r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
                 if (r := json.loads(path.read_bytes()))["id"] in ("rea-assigned","rea-assigned-il","rea-assigned-official")}
@@ -509,11 +640,13 @@ assert stored["a"]["responsibility"] == "Maintain parcel rules"
 instructions = {}
 child_prompts = []
 expected_kernel = "winnt" if os.name == "nt" else platform.system().lower()
-prompt_source = Path(__file__).resolve().parents[2] / "codex_source/codex-rs/models-manager/prompt.md"
 policy = json.loads((profile / "budget/sessions.json").read_bytes())
 registry = policy["agents"]
 for row in rows:
-    actor = row["thread"].removeprefix("thread-")
+    if row.get("ephemeral"):
+        actor, = [a for a,r in registry.items() if r.get("thread")==row["thread"] and r.get("role") in ("read","test")]
+    else:
+        actor = row["thread"].removeprefix("thread-")
     child = actor not in stored
     session = stored["a" if child else actor]  # This fixture always delegates from session a.
     project = projects_by_id[session["projectId"]]
@@ -522,29 +655,28 @@ for row in rows:
     if row["method"] in ("thread/start", "thread/resume"):
         coordinator = not child and not session["parentSessionId"] and any(s["parentSessionId"] == actor for s in stored.values())
         assert row["model"] == expected_model, (model_case, row["method"], actor, row["model"])
-        assert not row["has_base"], f"{actor} overrides Codex's selected base instructions"
-        # A custom catalog changes the instructions, not the budget binding.
-        window = stored_window if model_case == "stored-remote" else (catalog_window or 131072)
+        assert row["has_base"] is child and bool(row.get("ephemeral")) is child
+        # Model metadata is resolved natively. No generated or user-provided catalog enters thread settings.
+        window = expected_window
         if child:
             window = {"read": 8192, "test": 16384}[registry[actor]["role"]]
         assert row["window"] == window, (model_case, actor, row["window"], window)
-        expected_compact = {8192:5727, 16384:11461}.get(window, window * 9 // 10)
-        if project["id"] == "q":
+        expected_compact = {8192:5727, 16384:11461}.get(window, window * 9 // 10 if window else None)
+        if window and project["id"] == "q":
             expected_compact = min(45678, expected_compact)
         assert row["scope"] == "total" and row["compact"] == expected_compact, (actor, row["compact"])
-        if child or project["id"] == "q" or not prompt_source.is_file() or catalog_window is None:
-            assert row["catalog"] is None, (actor, row["catalog"])
-        else:
-            catalog_path = Path(row["catalog"])
-            assert catalog_path.parent == profile and catalog_path.is_file()
-            model, = json.loads(catalog_path.read_bytes())["models"]
-            assert model["slug"] == expected_model, (model_case, model["slug"])
-            assert model["context_window"] == model["max_context_window"] == catalog_window, (model_case, model["context_window"])
-            assert "apply_patch_tool_type" not in model
-            assert model["base_instructions"] == model["model_messages"]["instructions_template"]
-            assert model["base_instructions"].encode("utf-8") == prompt_source.read_bytes()
+        assert row["catalog"] is None, (actor,row["catalog"])
         assert Path(row["cwd"]) == roots[0], (actor, row["cwd"], roots)
         developer = row["developer"]
+        if child:
+            assert developer and "Fixture policy" not in developer and "gamesprout_session" not in developer
+            expected = {"read_file","list_directory","search_text"}
+            if registry[actor]["role"]=="test":
+                expected.add("ticket_build")
+            assert set(row["tools"])==expected, row
+            child_prompts.append(developer)
+            instructions[actor] = developer
+            continue
         if coordinator:
             assert "dispatch receipt" in developer and "independent tests" in developer
         assert developer and "gamesprout_session" in developer, f"{actor} lost its product rules"
@@ -556,8 +688,10 @@ for row in rows:
         assert all(p["name"] not in developer for p in projects), f"{actor} embedded project identity in static rules"
         assert "Maintain parcel rules" not in developer, f"{actor} embedded an assignment in static rules"
         instructions[actor] = developer
-        if child:
-            child_prompts.append(developer)
+        continue
+    if child:
+        assert row["ephemeral"] and actor in instructions and "context" not in row and row["label"]
+        assert row["thread"] == registry[actor]["thread"] and not row["automatic"]
         continue
     state = row["context"]
     selected_models = [value for value in (row["model"], row["mode_model"]) if value is not None]
@@ -597,6 +731,7 @@ if model_case in ("default", "strata"):
     for agent_row in registry.values():
         expected_target = {"project_lead": 0, "component_lead": 0, "read": 8192,
                            "test": 16384, "guardian": 32768}[agent_row["role"]]
+        assert agent_row["budgetPolicy"] == dict(window=expected_target, reserve=2048 if expected_target==8192 else 4096,margin=8), agent_row["budgetPolicy"]
         assert agent_row["target"] == expected_target, (model_case, agent_row["role"], agent_row["target"])
 if model_case == "default":
     assert any((a["host"], a["port"]) == ("127.0.0.1", 8082) for a in attempts), (model_case, attempts)
@@ -616,10 +751,19 @@ for actor in instructions:
     task = json.loads((profile / "agent-tasks" / (actor + ".json")).read_bytes()) if child else {}
     roots = [Path(project["path"], directory).resolve() for directory in session["relativeDirectories"]]
     role = task["kind"] if child else ("component_lead" if session["parentSessionId"] else "project_lead")
-    assert row["thread"] == "thread-" + actor and row["role"] == role, (actor, row)
+    if child:
+        run = json.loads((profile / "agent-runs" / ("run-"+actor+".json")).read_bytes())
+        assert run["thread"] == row["thread"] != task["parentThread"] and run["task"] == actor, run
+    else:
+        assert row["thread"] == "thread-" + actor, row
+    assert row["role"] == role, (actor,row)
     assert (facts["agent_id"], facts["agent_role"], facts["session_id"]) == (actor, role, session["id"])
     assert (facts["project_id"], facts["project_name"]) == (project["id"], project["name"])
-    assert Path(facts["output_directory"]) == outputs[project["id"]], (actor, facts)
+    if role == "test":
+        assert facts["verificationOnly"] is True and facts["output_directory"] == "", facts
+        assert not any(facts[k] for k in ("native_commands", "project_commands", "output_writable")), facts
+    else:
+        assert Path(facts["output_directory"]) == outputs[project["id"]], (actor, facts)
     assert (facts["session_name"], facts["relative_directories"]) == (session["name"], session["relativeDirectories"])
     assert Path(facts["cwd"]) == roots[0] and list(map(Path, facts["workspace_roots"])) == roots
     assert facts["responsibility"] == (task["goal"] if child else session["responsibility"])
@@ -627,7 +771,7 @@ for actor in instructions:
         assert facts["session_responsibility"] == session["responsibility"]
     assert facts["host_os"] and facts["host_kernel"] == expected_kernel and facts["shell"] == "bash", facts
     coordinator = role == "project_lead" and len(policy["projectSessions"][project["id"]]) > 1
-    expected_policy = ("read-only", "never") if role == "read" or coordinator else ("workspace-write", "on-request")
+    expected_policy = ("read-only", "never") if role in ("read","test") or coordinator else ("workspace-write", "on-request")
     if actor == "q-worker" and external_access:
         expected_policy = ("danger-full-access", "never")
     assert (facts["sandbox"], facts["approval_policy"]) == expected_policy, (actor, role, expected_policy)
@@ -654,7 +798,7 @@ if output_routing:
     # Replay the two distinct export errors and the intervening interruption after a real publication.
     # The only new input is "继续". All existing maps must remain byte-for-byte intact.
     published = json.loads((root / "published-map.json").read_bytes())
-    last_result = json.loads(published["items"][-2]["result"]["content"][0]["text"])
+    last_result = json.loads(published["items"][-2]["contentItems"][0]["text"])
     assert last_result["ok"] and last_result["status"] == "added" and Path(last_result["output_path"]) == initial
     correction = "我要的是你这种连连看吗？？ 我要的是关系拓扑图"
     def correction_turn(turn_id, text, message=None):
@@ -706,6 +850,23 @@ if output_routing:
         assert not list((replay_profile / "output-drafts").glob("*.json"))
         return target
 
+    from NativeHistoryFixture import external_item
+    # Only the failed title change and 49 automatic turns fit the visible page.
+    # The authentic publication is on the previous page.
+    title_history = [published, correction_turn("title-change","只把刚才的 HTML 标题改成模块总览，其他内容不变。","Interrupted")]
+    for i in range(49):
+        scope = dict(kind="execute",number=100+i,revision=2,requester=stored["b"]["parentSessionId"],
+                     responder="b",event_id=f"automatic-{i}")
+        item = external_item(dict(name="gamesprout_collaboration_event",output=json.dumps(scope)),f"event-{i}")
+        title_history.append(dict(id=f"auto-{i}",status="completed",items=[item]))
+    page_log = root / "page-requests.jsonl"
+    page_offset = page_log.stat().st_size
+    replay_revision("title", {"AGENT_OUTPUT_TOPOLOGY_RECOVERY":"title"}, title_history, initial,
+                    module_map.format(1).replace("模块关系图","模块总览"),"Verified topology correction after restart")
+    pages = [json.loads(row) for row in page_log.read_bytes()[page_offset:].splitlines()]
+    assert [p["offset"] for p in pages if p["method"]=="thread/turns/list"] == [0,50], pages
+    assert any(p["turn"] == published["id"] and p["offset"] > 0 for p in pages), pages
+    print("Verified the original HTML publication was recovered before continuing a title change across 49 automatic turns.")
     recovered = replay_revision("topology", {"AGENT_OUTPUT_TOPOLOGY_RECOVERY":"1"}, history, initial, topology,
                                 "Verified topology correction after restart")
     print("Verified published HTML correction from a failed turn on a fresh host.")
@@ -713,12 +874,12 @@ if output_routing:
     # continuation. A layout refinement must bind to that map even after two rejected calls.
     published_topology = json.loads((root / "published-topology.json").read_bytes())
     assert published_topology["items"][0]["content"][0]["text"] == "继续"
-    topology_result = json.loads(published_topology["items"][-2]["result"]["content"][0]["text"])
+    topology_result = json.loads(published_topology["items"][-2]["contentItems"][0]["text"])
     assert topology_result["ok"] and Path(topology_result["output_path"]) == recovered
     history.append(published_topology)
     request = ("调整一下，拓扑图在屏幕左边，点击具体的，在右边显示策划案 \n"
                "还有你这个策划案逆向的也太简单了吧，不够系统不够精细")
-    denied = "stream disconnected before completion: 该会话本轮未开放工具 mcp__gamesprout_project::create_file"
+    denied = "stream disconnected before completion: 该会话本轮未开放工具 create_file"
     failed = [correction_turn("old-layout-1", request + "\n", denied), correction_turn("old-layout-2", request, denied)]
     layout = (topology.replace("<svg", '<style>main{display:grid;grid-template-columns:1fr 1fr}'
                                'section:not(:target){display:none}</style><main><svg')
@@ -737,7 +898,7 @@ if mode := os.getenv("AGENT_NATIVE_WORKFLOW"):
         assert state["archived"] and len(record["publishedSpecs"]) == 1 and state["items"][0]["verification"]["mode"] == "test"
     else:
         assert state["failure"]["mode"] == "test" and state["failure"]["exit_code"] != 0
-    print("Verified native workflow", mode, "on the real MCP and isolated Go toolchain")
+    print("Verified native workflow", mode, "on the real dynamic tools and isolated Go toolchain")
 if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
     assert (root / "verified-isolated-writes").is_file()
     receipts = {r["id"]:r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")

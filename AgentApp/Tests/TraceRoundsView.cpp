@@ -1,5 +1,6 @@
 #include "SessionTreeDriver.h"
 #include "IAgentHistory.h"
+#include "IAgentRunModule.h"
 #include "IAgentTaskModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
@@ -39,6 +40,7 @@ class TraceRoundsView final : public AgentApp::IAgentView {
     ISessionModule* sessions_ = nullptr;
     IAgentHistory* history_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
     QElapsedTimer elapsed_;
     QString root_ = qEnvironmentVariable("AGENT_TRACE_LAB"), sid_;
     bool restore_ = qEnvironmentVariableIsSet("AGENT_TRACE_RESUME");
@@ -87,26 +89,35 @@ class TraceRoundsView final : public AgentApp::IAgentView {
                 page->anchorClicked(QUrl(href));
         }
         const auto text = page->toPlainText();
+        const bool receiptOnly = restore_ && !ref.taskId.isEmpty();
+        const auto details = widget<QTextBrowser>("agentDetails");
+        require(details->isVisibleTo(window_) && details->isReadOnly(), "Inspector is not read-only");
+        const auto evidence = receiptOnly ? details->toPlainText() : text;
         require(page->isVisibleTo(window_) && !widget<QPlainTextEdit>("messageInput")->isVisibleTo(window_),
                 "Agent page is writable");
         if (qEnvironmentVariableIsSet("AGENT_TRACE_PROTOCOL")) {
             const auto first = history_->Turns(sid_).first().root;
             QString label = ref.taskId.isEmpty() ? (ref == first ? "first" : "pair") : row->text(0);
-            require(text.contains("published-summary-" + label) && !text.contains("PRIVATE-FIXTURE"),
-                    "Wrong summary ownership");
-            require(text.contains("public-action-" + label), "Missing actor-provided public tool note");
-            if (label!="pair")
-                require(text.contains(QStringLiteral("读取文件 · %1.txt").arg(label)), "Missing the actual read target on the agent timeline");
+            require(!text.contains("PRIVATE-FIXTURE") && !details->toPlainText().contains("PRIVATE-FIXTURE"),
+                    "Private reasoning became visible");
+            if (receiptOnly) {
+                require(!text.contains("published-summary-") && !text.contains("public-action-") &&
+                        evidence.contains("Checked "+label) && evidence.contains(label+".txt"),
+                        "Ephemeral child must show its own preserved receipt without invented native history");
+            } else {
+                require(text.contains("published-summary-" + label), "Wrong summary ownership");
+                require(text.contains("public-action-" + label), "Missing actor-provided public tool note");
+                if (label!="pair")
+                    require(text.contains(QStringLiteral("读取文件 · %1.txt").arg(label)), "Missing the actual read target on the agent timeline");
+            }
             for (const auto& other : QStringList{"first", "pair", "left", "right"})
                 if (label != other) require(!text.contains("published-summary-" + other) && !text.contains("public-action-" + other), "Sibling activity leaked");
         }
-        const auto details = widget<QTextBrowser>("agentDetails");
-        require(details->isVisibleTo(window_) && details->isReadOnly(), "Inspector is not read-only");
         if (!ref.taskId.isEmpty())
             require(widget<QLabel>("agentTitle")->text() == row->text(0), "Inspector shows another agent");
-        require(text.contains(allowed), "Missing own evidence in timeline: " + allowed);
+        require(evidence.contains(allowed), "Missing own evidence in selected view: " + allowed);
         for (const auto& other : excluded)
-            require(!text.contains(other), "Foreign tool result in child timeline");
+            require(!text.contains(other) && !evidence.contains(other), "Foreign tool result in child timeline");
     }
     QString marker(const QString& name) {
         QFile f(root_ + "/project/" + name + ".txt");
@@ -166,23 +177,58 @@ class TraceRoundsView final : public AgentApp::IAgentView {
         inspect(two, QStringLiteral("子任务回执"), {first});
         QSet<QString> childMarkers;
         QJsonArray report;
+        QJsonObject proof;
+        const auto runs = runs_->Records(sid_);
+        require(runs.size()==2, "Delegation repeated or lost a child run");
         for (const auto& turn : turns)
             for (const auto& node : history_->Agents(turn.root)) {
                 auto ref = turn.root;
                 ref.taskId = node.taskId;
-                QJsonArray events;
+                QJsonArray events, nativeItems;
                 QString tools;
+                qint64 lastSequence = 0;
                 for (const auto& e : history_->Timeline(ref)) {
+                    require(e.sequence>lastSequence && e.observedMs>0 && e.taskId==ref.taskId, "Invalid trace identity or ordering");
+                    lastSequence=e.sequence;
                     events.append(QJsonObject{{"seq", e.sequence},
                                               {"kind", e.kind},
                                               {"item", e.itemId},
                                               {"text", e.text},
                                               {"ms", e.observedMs}});
                     if (e.kind == "tool-result") tools += e.text;
+                    if (ref.taskId.isEmpty()) {
+                        // Receipt order relative to native items is different when the run ledger loads first.
+                        if (e.kind=="receipt") {
+                            const auto key="receipt/"+e.itemId;
+                            require(!proof.contains(key), "Duplicate child receipt");
+                            proof[key]=QJsonObject{{"turn",ref.parentTurnId},{"text",e.text},{"ms",e.observedMs}};
+                        } else {
+                            nativeItems.append(QJsonObject{{"kind",e.kind},{"item",e.itemId},{"text",e.text},
+                                                           {"target",e.toolTarget},{"outcome",e.outcome}});
+                        }
+                    }
                 }
-                if (!ref.taskId.isEmpty()) {
+                if (ref.taskId.isEmpty()) {
+                    proof["turn/"+ref.parentTurnId]=QJsonObject{{"session",sid_},{"thread",ref.parentThreadId},{"items",nativeItems}};
+                } else {
+                    AgentRunRecord run;
+                    for (const auto& r : runs) if (r.taskId==ref.taskId) run=r;
+                    require(run.status=="completed" && run.parentThreadId==ref.parentThreadId &&
+                            !run.threadId.isEmpty() && !run.turnId.isEmpty() &&
+                            run.receipt["task_id"]==ref.taskId && run.receipt["status"]==run.status &&
+                            proof.contains("receipt/"+ref.taskId), "Child receipt not bound to parent");
+                    proof["child/"+ref.taskId]=QJsonObject{{"thread",run.threadId},{"turn",run.turnId},
+                        {"parent",ref.parentTurnId},{"receipt",run.receipt},{"started",run.startedMs},{"ended",run.updatedMs}};
+                    if (restore_) {
+                        require(tools.isEmpty() && events.size()==2 && events.first().toObject()["kind"]=="created" &&
+                                events.last().toObject()["item"]=="completed", "Temporary thread replayed live operations");
+                        tools = run.result;
+                    }
                     const bool l = tools.contains(left), r = tools.contains(right);
                     require(l != r, "Expected a single distinct read result per child: " + tools.left(400));
+                    const auto evidence=QString::fromUtf8(QJsonDocument(run.receipt["evidence"].toArray()).toJson());
+                    require(evidence.contains(l ? left : right) && !evidence.contains(l ? right : left) &&
+                            !evidence.contains(first), "Bound child evidence differs from tool result");
                     childMarkers.insert(l ? left : right);
                     inspect(ref, l ? left : right, {first, l ? right : left});
                     auto* slider = widget<QSlider>("traceReplay");
@@ -231,13 +277,19 @@ class TraceRoundsView final : public AgentApp::IAgentView {
         widget<QPushButton>("enterSession")->click();
         require(widget<QPlainTextEdit>("messageInput")->isVisibleTo(window_),"Map did not return to session");
         inspect(one, first, {left, right});
-        const auto path = root_ + "/fresh.json";
+        // Compare native items in order and the entire durable child receipts.
+        // Live arrival times and ephemeral streams are not stored in an app-side mirror.
+        const auto path = root_ + "/trace-proof.json";
         if (restore_) {
             QFile f(path);
-            require(f.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(f.readAll()).array() == report,
-                    "Persisted event identities, ordering or contents changed on restart");
+            require(f.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(f.readAll()).object() == proof,
+                    "Native item identities, ordering or child receipts changed on restart");
+        } else {
+            QSaveFile f(path);
+            const auto bytes=QJsonDocument(proof).toJson();
+            require(f.open(QIODevice::WriteOnly) && f.write(bytes)==bytes.size() && f.commit(),"Cannot save trace proof");
         }
-        QSaveFile f(restore_ ? root_ + "/restored.json" : path);
+        QSaveFile f(root_ + (restore_ ? "/restored.json" : "/fresh.json"));
         const auto bytes = QJsonDocument(report).toJson();
         require(f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size() && f.commit(), "Cannot save report");
         window_->grab().save(root_ + (restore_ ? "/restored.png" : "/fresh.png"));
@@ -249,7 +301,8 @@ class TraceRoundsView final : public AgentApp::IAgentView {
         elapsed_.start();
         history_ = api->GetAgentModule<IAgentHistory>("AgentRunModule");
         return history_ && AgentGetModule(api, projects_, ProjectModule) &&
-               AgentGetModule(api, sessions_, SessionModule) && AgentGetModule(api, tasks_, AgentTaskModule);
+               AgentGetModule(api, sessions_, SessionModule) && AgentGetModule(api, tasks_, AgentTaskModule) &&
+               AgentGetModule(api, runs_, AgentRunModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void LaunchFinished(AgentApp::AgentViewApi*) override {

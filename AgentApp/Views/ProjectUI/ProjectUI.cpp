@@ -46,6 +46,11 @@ bool ProjectUI::Initialize(AgentApp::AgentViewApi* api) {
 
 bool ProjectUI::Launch(AgentApp::AgentViewApi*) {
     subscription_ = projects_->Subscribe([this] { Refresh(); });
+    // A change of responsibilities can revoke direct execution without
+    // changing the project execution queue. The host recomputes canResume.
+    if (sessions_) rosterSubscription_ = sessions_->Subscribe([this](const QString& id) {
+        if (id.isEmpty() && requirementsDialog_) requirementsDialog_->QueueRefresh();
+    });
     if (execution_) executionSubscription_ = execution_->Subscribe([this](const QString& projectId) {
         RefreshExecution();
         if (requirementsDialog_ && (projectId.isEmpty() || projectId == displayedProject_))
@@ -214,6 +219,8 @@ void ProjectUI::Hide() {
 void ProjectUI::Release(AgentApp::AgentViewApi* api) noexcept {
     delete requirementsDialog_.data();
     requirements_ = nullptr;
+    if (sessions_ && rosterSubscription_) sessions_->Unsubscribe(rosterSubscription_);
+    rosterSubscription_ = 0;
     sessions_ = nullptr;
     requirementsButton_ = nullptr;
     delete modelDialog_.data();

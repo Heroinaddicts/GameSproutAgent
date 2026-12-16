@@ -2,11 +2,12 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDebug>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QUuid>
 #include <algorithm>
 
-namespace {
-QString itemKey(const NativeCommandItem& item) {
+QString ApprovalModule::ItemKey(const NativeCommandItem& item) {
     // Network checkpoints belong to their command. Scoped grants and patches have
     // their own lifecycles even when the backend reuses the triggering call ID.
     QString category = "codex-command";
@@ -17,6 +18,7 @@ QString itemKey(const NativeCommandItem& item) {
                                                        QCryptographicHash::Sha256).toHex());
 }
 
+namespace {
 bool onlyRefused(const ProjectCommandRecord& r, const QString& decision) {
     if (r.approvalHistory.isEmpty()) return false;
     for (const auto& checkpoint : r.approvalHistory) {
@@ -27,11 +29,11 @@ bool onlyRefused(const ProjectCommandRecord& r, const QString& decision) {
 }
 
 QString ApprovalModule::EnsureNative(const NativeCommandItem& item) {
-    if (item.sessionId.isEmpty() || item.threadId.isEmpty() || item.turnId.isEmpty() || item.itemId.isEmpty()) return {};
-    const auto key = itemKey(item);
+    if (item.sessionId.isEmpty() || item.threadId.isEmpty() || item.turnId.isEmpty() || item.itemId.isEmpty() ||
+        item.kind.isEmpty()) return {};
+    const auto key = ItemKey(item);
     if (!entries_.contains(key)) {
         ProjectCommandRecord record;
-        record.native = true;
         record.kind = item.kind;
         record.sessionId = item.sessionId;
         record.threadId = item.threadId;
@@ -49,10 +51,6 @@ QString ApprovalModule::EnsureNative(const NativeCommandItem& item) {
 
 QList<ProjectCommandRecord> ApprovalModule::Pending(const QString& sessionId) const {
     QList<ProjectCommandRecord> rows;
-    for (const auto& id : manualPending_) {
-        const auto it=entries_.constFind(id);
-        if (it!=entries_.cend() && it->record.sessionId==sessionId && it->record.status=="pending") rows << it->record;
-    }
     for (auto it = nativePrompts_.cbegin(); it != nativePrompts_.cend(); ++it) {
         const auto entry = entries_.constFind(it->recordId);
         if (entry == entries_.cend() || entry->record.sessionId != sessionId) continue;
@@ -236,7 +234,7 @@ void ApprovalModule::EndNativeTurn(const QString& sessionId, const QString& thre
     if (sessionId.isEmpty() || threadId.isEmpty() || turnId.isEmpty()) return;
     for (const auto& id : entries_.keys()) {
         const auto r = entries_.value(id).record;
-        if (!r.native || r.nativeFinal || r.sessionId != sessionId || r.threadId != threadId || r.turnId != turnId) continue;
+        if (r.nativeFinal || r.sessionId != sessionId || r.threadId != threadId || r.turnId != turnId) continue;
         ClearNativePrompts(id, "resolved", false);
         auto& row = entries_[id].record;
         if (onlyRefused(row, "decline")) row.status = "denied";

@@ -33,6 +33,15 @@ private:
     QString previousHtml_;
     IAgentHistory* history_ = nullptr;
     AgentTraceRef inspecting_;
+    struct TraceSummary {
+        AgentTraceRef actor;
+        qint64 cutoff = -1, ticket = 0;
+        QString status, activity, call, stamp, evidence;
+        qsizetype calls = 0, receipts = 0;
+        bool pending = false, hasResult = false;
+    };
+    TraceSummary summary_;
+    void RefreshSummary();
     quint64 traceSubscription_ = 0;
     void FollowSession();
     void QueueRefresh();

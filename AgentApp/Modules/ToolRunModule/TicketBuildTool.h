@@ -4,6 +4,10 @@
 #include <QJsonObject>
 
 namespace TicketBuildTool {
+inline bool IsTest(const QJsonObject& args) {
+    return args["mode"] == "test" && (args["system"] == "go" || args["system"] == "cmake");
+}
+
 inline QJsonObject Definition() {
     const QJsonObject system{{"type","string"},{"enum",QJsonArray{"go","cmake"}}};
     return {{"name","ticket_build"},

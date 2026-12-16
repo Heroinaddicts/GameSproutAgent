@@ -1,4 +1,5 @@
 #include "ICodexAdapterModule.h"
+#include "INativeSkills.h"
 
 namespace {
 // Supply the same completed turn on resume without an inference server or a terminal.
@@ -22,7 +23,8 @@ class CommandOutcomeAdapter final : public ICodexAdapterModule {
         }
         listener_(snapshot);
     }
-    void Send(const QString& session, const QString& text, AgentApprovalMode, const QStringList&, CodexInputKind, int) override {
+    void Send(const QString& session, const QString& text, AgentApprovalMode, const QStringList&, CodexInputKind, int,
+              const INativeSkills::Selection&) override {
         const QString thread = "thread-" + session, turn = "checked-turn";
         listener_({CodexChatEvent::TurnStarted, session, thread, turn});
         listener_({CodexChatEvent::UserMessage, session, thread, turn, "user-id", text});

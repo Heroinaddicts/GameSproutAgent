@@ -29,6 +29,18 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
                 turns_ = {{"a", "provider-a", "check-a-first"}, {"a", "provider-a", "check-a-next"},
                           {"b", "provider-b", "check-b-first"}, {"c", "provider-c", "check-c-first"}};
             }
+        } else if (qEnvironmentVariableIsSet("AGENT_MEMORY_LEARN")) {
+            if (qEnvironmentVariableIsSet("AGENT_MEMORY_RESTART")) {
+                turns_ = {{"b", "provider-b", "check-b-resume"}, {"a", "provider-b", "check-a-resume"},
+                          {"a", "provider-a", "check-a-restored"}};
+            } else {
+                // Keep one thread for both observations. Probe B with A's model
+                // before changing the model on A's original thread.
+                turns_ = {{"a", "provider-a", "check-a-first"}, {"a", "provider-a", "check-a-learn"},
+                          {"a", "provider-a", "check-a-repeat"}, {"a", "provider-a", "check-a-reuse"},
+                          {"b", "provider-a", "check-b-other"}, {"b", "provider-b", "check-b-first"},
+                          {"a", "provider-b", "check-a-switch"}};
+            }
         } else if (qEnvironmentVariableIsSet("AGENT_MEMORY_RESTART")) {
             turns_ = {{"b", "provider-b", "check-b-resume"}, {"a", "provider-b", "check-a-resume"}};
         } else {

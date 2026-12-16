@@ -2,6 +2,7 @@
 #include "CollaborationTools.h"
 #include "IIsolatedCommand.h"
 #include "OutputDraft.h"
+#include "../Shared/DocumentLimits.h"
 #include "../Shared/OutputIntent.h"
 #include "../Shared/ProjectOutputPath.h"
 
@@ -9,10 +10,15 @@
 
 namespace DocumentOutput {
 namespace {
+bool ticketInspection(const QString& name) {
+    return IIsolatedCommand::IsFileQuery(name) || name == "rea_inspect" || name == "ticket_get_changes" ||
+           name == "ticket_read_draft" || name == "ticket_checkpoint";
+}
+
 bool validExportInputs(const QJsonValue& value) {
     if (!value.isArray()) return false;
     const auto inputs = value.toArray();
-    if (inputs.size() > 64) return false;
+    if (inputs.size() > DocumentLimits::ExportInputs) return false;
     QSet<QString> seen;
     for (const auto& entry : inputs) {
         const auto path = entry.toString();
@@ -46,6 +52,13 @@ QString ticketOutputDirectory(const QString& project, const QString& output, con
     return relative;
 }
 
+void Policy::restrictToVerification() {
+    verificationOnly = readOnly = true;
+    projectCommands = parts = partsRequired = hostBound = false;
+    directory.clear();
+    ticketPrefix.clear();
+}
+
 bool Policy::writable(const QString& project, const QStringList& roots, AgentApprovalMode mode) const {
     if (readOnly || roots.isEmpty() || directory.isEmpty() || projectId != project ||
         !QFileInfo(directory).filesystemFilePath().is_absolute() || QDir::cleanPath(directory) != directory ||
@@ -57,20 +70,25 @@ bool Policy::writable(const QString& project, const QStringList& roots, AgentApp
 }
 
 bool Policy::allowsTool(Role role, const QString& name, bool mayPublish) const {
+    if (verificationOnly) {
+        if (name == "collaboration_inbox" || name == "collaboration_request")
+            return role == Role::Executor || role == Role::Reviewer || role == Role::Coordinator;
+        if (role == Role::Executor) return ticketInspection(name) || name == "ticket_build";
+        return role == Role::Ordinary && IToolRunModule::IsProjectRead(name);
+    }
     if (!guarded) return true;
     if (role == Role::Executor || role == Role::Reviewer) {
         if (CollaborationTools::IsTool(name)) return true;
         if (role == Role::Reviewer) return false;
         if (name == "ticket_create_file" || name == "ticket_stage_text")
             return !readOnly && !ticketPrefix.isEmpty();
-        return name == "rea_inspect" || IIsolatedCommand::IsFileQuery(name) || name == "ticket_get_changes" ||
-               name == "ticket_read_draft" || name == "ticket_checkpoint";
+        return ticketInspection(name);
     }
     if (role == Role::Coordinator)
         return name == "collaboration_inbox" || (name == "collaboration_request" && !userRequest.isEmpty());
     if (name == "export_command" && partsRequired) return false;
     if (name == "create_file" || name == "export_command") return mayPublish;
-    return name == "read_file" || name == "list_directory" || name == "search_text" || name == "rea_inspect";
+    return IToolRunModule::IsProjectRead(name);
 }
 
 Target Policy::check(const ProjectToolCall& call, const QJsonValue& publicNote, bool isolated, bool allowed) const {
@@ -97,7 +115,7 @@ Target Policy::check(const ProjectToolCall& call, const QJsonValue& publicNote, 
         return deny("OUT_OF_SCOPE",QStringLiteral("@output/ 不能用作工作目录或职责根。"));
     }
     if (outputPath) {
-        if ((!commandExport && call.name != "create_file") || isolated || call.ticketNumber ||
+        if ((!commandExport && call.name != "create_file") || readOnly || verificationOnly || isolated || call.ticketNumber ||
             call.ticketRevision || !call.ticketDirectory.isEmpty()) {
             return deny("OUT_OF_SCOPE",QStringLiteral("仅普通可写会话可以新建输出文件。"));
         }
@@ -117,15 +135,15 @@ Target Policy::check(const ProjectToolCall& call, const QJsonValue& publicNote, 
         }
         if (commandExport) {
             if (hasInputs && !validExportInputs(call.arguments.value("inputs"))) {
-                return deny("INVALID_ARGUMENT",QStringLiteral("inputs 最多接受 64 个不重复的项目相对文件路径。无需文件时传 []，完整项目请单独传 [\".\"]。"));
+                return deny("INVALID_ARGUMENT",QStringLiteral("inputs 最多接受 %1 个不重复的项目相对文件路径。无需文件时传 []，完整项目请单独传 [\".\"]。")
+                            .arg(DocumentLimits::ExportInputs));
             }
             const auto command = call.arguments.value("command").toString();
-            if (!publicNote.isUndefined() || command.trimmed().isEmpty() || command.size() > 16000 ||
-                !command.isValidUtf16() || command.contains(QChar::Null)) {
+            if (!publicNote.isUndefined() || !DocumentLimits::validCommand(command)) {
                 return deny("INVALID_ARGUMENT",QStringLiteral("命令导出仅接受文件名 path、有效的 command 和可选的 inputs。"));
             }
         } else if (!call.arguments.value("content").isString() ||
-                   (!publicNote.isUndefined() && (!publicNote.isString() || publicNote.toString().size() > 240))) {
+                   (!publicNote.isUndefined() && (!publicNote.isString() || publicNote.toString().size() > DocumentLimits::NoteUnits))) {
             return deny("INVALID_ARGUMENT",QStringLiteral("创建输出文件仅接受 path、content 和可选的 public_note。"));
         }
         return {target,segmented,{}};
@@ -151,7 +169,7 @@ void Policy::bindParts(QJsonObject& facts, bool sessionWork, bool isolated, cons
                        const QJsonObject& progress) {
     const auto sandbox = facts.value("sandbox").toString();
     // Sections require an existing write grant and never change the workflow.
-    parts = facts.value("output_writable").toBool() &&
+    parts = !isolated && !readOnly && !verificationOnly && facts.value("output_writable").toBool() &&
             !userRequest.isEmpty() && !sessionWork &&
             (guarded || sandbox == "workspace-write" || sandbox == "danger-full-access");
     partsRequired = parts && partsRequired;

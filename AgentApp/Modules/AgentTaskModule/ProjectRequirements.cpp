@@ -4,6 +4,7 @@
 #include "IDispatchWorkspace.h"
 #include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
+#include "ISessionModule.h"
 #include "ISessionRoster.h"
 #include "../Shared/ProjectSpecification.h"
 #include "../Shared/RequirementWorkspace.h"
@@ -96,14 +97,29 @@ public:
             if (AgentApp::ProjectSpecification::Load(projects_, project_, value, error, revision))
                 specs_.insert(revision, value);
         }
-        bool current = false;
+        bool current = false, coordinating = false;
         if (roster_ && work["current"].toBool() && !work["completed"].toBool() && group.tickets.isEmpty()) {
             const auto member = roster_->FindSession(project_, group.sessionId);
             current = member && member->threadId == group.threadId;
+            if (current && member->parentSessionId.isEmpty()) {
+                const auto* sessions = dynamic_cast<const ISessionModule*>(roster_);
+                if (!sessions) current = false;
+                else {
+                    const auto members = sessions->Sessions(project_);
+                    coordinating = std::any_of(members.cbegin(),members.cend(),[&](const auto& actor) {
+                        return actor.parentSessionId == group.sessionId;
+                    });
+                }
+            }
         }
         QMap<qint64,QJsonObject> accepted;
         auto row = ProjectRequirement(group, project_, specs_.value(revision), current,
                                       busy_.contains(group.sessionId), collaboration_, plan ? &accepted : nullptr);
+        if (coordinating) {
+            row["canResume"] = false;
+            row["status"] = "blocked";
+            row["reason"] = QStringLiteral("项目已有职责会话，主会话负责协调和验收。请将实施任务派给职责会话。");
+        }
         if (plan) {
             plan->root = root_;
             plan->required = row.value("workspaceRequired").toBool();

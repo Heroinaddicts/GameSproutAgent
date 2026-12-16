@@ -1,21 +1,21 @@
 """Protected output must not change which independent project queries can run together."""
-import io
 import json
 import unittest
 
-from NativeCorrectionTests import MARKER, RelayFixture, encode, frames, guard, packets, request
+from NativeCorrectionTests import RelayFixture, encode, frames, guard, packets, request
+from CheckNativeToolRecovery import eligible
 
 
-NAMESPACE = "mcp__gamesprout_project"
 READERS = ("read_file", "list_directory", "search_text", "rea_inspect")
 WRITERS = ("create_file", "export_command")
-TOOLS = [dict(type="namespace", name=NAMESPACE, tools=[
-    dict(type="function", name=name) for name in (*READERS, *WRITERS, "edit_file", "run_project_command")])]
+TOOLS = [dict(type="function", name=name) for name in (*READERS, *WRITERS, "edit_file", "run_project_command")]
+TOOLS[3]["parameters"] = {"type":"object","properties":{"path":{"type":"string"},"view":{"type":"string"},
+                                                         "public_note":{"type":"string"}},"required":["path"]}
 USER = dict(role="user", content="Prepare a report using the local samples.")
 
 
 def call(name, key, **arguments):
-    return dict(type="function_call", name=name, namespace=NAMESPACE, status="completed",
+    return dict(type="function_call", name=name, status="completed",
                 id="fc_" + key, call_id="call_" + key, arguments=json.dumps(arguments))
 
 
@@ -50,12 +50,12 @@ class OutputBatchTests(RelayFixture):
                             output_parts=True, output_writable=True, output_directory=self.context["cwd"]+"/Output")
         self.publish()
 
-    def propose(self, calls, turn, *, stream=True, raw=None, items=None, tools=TOOLS):
+    def propose(self, calls, turn, *, stream=True, raw=None, receipt=None, tools=TOOLS):
         events = frames(*calls)
         self.peer.media = "text/event-stream" if stream else "application/json"
         self.peer.wire = raw or (packets(*events) if stream else encode(events[-1]["response"]))
         before = len(self.peer.paths)
-        result = self.send(request(turn, items or [USER], tools=tools, stream=stream, parallel_tool_calls=False))
+        result = self.send(request(turn, [USER], tools=tools, stream=stream, parallel_tool_calls=False),receipt)
         self.assertEqual(self.peer.paths[before:], ["/v1/responses/input_tokens", "/v1/responses"], result[1][:300])
         return result
 
@@ -69,41 +69,37 @@ class OutputBatchTests(RelayFixture):
                         self.assertEqual(status, 200, wire)
                         self.assertEqual(wire, self.peer.wire)
                         sent = json.loads(self.peer.requests[-1])
-                        menu = {t["name"] for g in sent["tools"] for t in g["tools"]}
+                        menu = {t["name"] for t in sent["tools"]}
                         self.assertEqual(menu, set(READERS) | ({"create_file"} if required else set(WRITERS)))
 
     def rejection(self, calls, turn):
         status, wire = self.propose(calls, turn)
-        self.assertEqual(status, 200, wire)
+        self.assertEqual(status, 422, wire)
         for item in calls:
             self.assertNotIn(item["call_id"].encode(), wire)
             self.assertNotIn(item["arguments"].encode(), wire)
-        result, = [e["response"] for _, e in guard.response_packets(io.BytesIO(wire))
-                   if isinstance(e, dict) and e["type"] == "response.completed"]
-        marker, = result["output"]
-        self.assertEqual((marker["name"], marker["arguments"]), (MARKER, "{}"))
-        self.assertEqual(result["usage"], frames(*calls)[-1]["response"]["usage"])
-        receipt = dict(type="function_call_output", call_id=marker["call_id"], output="unsupported call: " + MARKER)
-        return [USER, marker, receipt]
+        self.assertEqual(json.loads(wire)["error"]["code"],"tool_rejected")
+        self.assertNotIn(self.responses.token.encode(),wire)
+        return self.responses.token
 
     def test_native_correction_releases_only_corrected_queries(self):
-        history = self.rejection([READS[0], WRITE], "correct")
-        self.denied(request("other", history, tools=TOOLS, parallel_tool_calls=False))
-        narrowed = [dict(TOOLS[0], tools=[t for t in TOOLS[0]["tools"] if t["name"] != "search_text"])]
-        self.denied(request("correct", history, tools=narrowed, parallel_tool_calls=False))
+        receipt = self.rejection([READS[0], WRITE], "correct")
+        self.denied(request("other", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
+        narrowed = [t for t in TOOLS if t["name"] != "search_text"]
+        self.denied(request("correct", [USER], tools=narrowed, parallel_tool_calls=False),receipt=receipt)
         self.publish(route="second")
-        self.denied(request("correct", history, tools=TOOLS, parallel_tool_calls=False))
+        self.denied(request("correct", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
         self.publish()
-        status, wire = self.propose(READS[:2], "correct", items=history)
+        status, wire = self.propose(READS[:2], "correct", receipt=receipt)
         self.assertEqual(status, 200, wire)
         self.assertEqual(wire, self.peer.wire)
-        self.assertNotIn(MARKER.encode(), self.peer.requests[-1])
+        self.assertNotIn(receipt.encode(), self.peer.requests[-1])
         self.assertNotIn(b"private report", self.peer.requests[-1])
         notes = [str(item["content"]) for item in json.loads(self.peer.requests[-1])["input"]
                  if item.get("role") == "developer"]
         self.assertTrue(any(all(name in note for name in READERS) for note in notes), notes)
         self.assertNotIn("run_project_command", str(notes))
-        self.denied(request("correct", history, tools=TOOLS, parallel_tool_calls=False))
+        self.denied(request("correct", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
         self.assertEqual(self.peer.paths.count("/v1/responses"), 2)
         self.assertEqual(sum(e.get("recovery") == "native_correction" for e in self.events), 1)
 
@@ -111,7 +107,7 @@ class OutputBatchTests(RelayFixture):
         status, wire = self.propose(calls, turn, **options)
         self.assertEqual(status, 400, wire[:240])
         self.assertTrue(json.loads(wire)["error"]["message"])
-        for value in (MARKER, "response.output_item", "private report", "first.txt",
+        for value in ("tool_rejected", "response.output_item", "private report", "first.txt",
                       *(item["call_id"] for item in calls)):
             self.assertNotIn(value.encode(), wire)
 
@@ -130,17 +126,28 @@ class OutputBatchTests(RelayFixture):
                     self.stopped(group, f"json-{required}-{n}", stream=False)
                     self.rejection(group, f"sse-{required}-{n}")
 
+    def test_host_path_projection_never_changes_the_rejected_wire(self):
+        self.publish(output_parts_required=True,output_host_bound=True,output_filename="report.md")
+        section = call("create_file","part",part=1,final=True,content="private report")
+        receipt = self.rejection([READS[0],section],"bound")
+        status, wire = self.propose([section],"bound",receipt=receipt)
+        self.assertEqual(status,200,wire)
+        for _, record in guard.response_packets(wire):
+            if "item" in record:
+                self.assertEqual(json.loads(record["item"]["arguments"])["path"],"@output/report.md")
+        self.assertEqual(self.peer.paths.count("/v1/responses"),2)
+
     def test_second_batch_rejection_stops_and_cannot_be_replayed(self):
-        history = self.rejection(READS, "repeat")
-        self.stopped(REPEATED, "repeat", items=history)
-        self.denied(request("repeat", history, tools=TOOLS, parallel_tool_calls=False))
+        receipt = self.rejection(READS, "repeat")
+        self.stopped(REPEATED, "repeat", receipt=receipt)
+        self.denied(request("repeat", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
         self.assertEqual(self.peer.paths.count("/v1/responses"), 2)
 
     def test_correction_cannot_replenish_the_task_retry_allowance(self):
         first = self.rejection(REPEATED, "first")
-        self.assertEqual(self.propose(READS[:2], "first", items=first)[0], 200)
+        self.assertEqual(self.propose(READS[:2], "first", receipt=first)[0], 200)
         second = self.rejection(READS, "another")
-        status, wire = self.send(request("another", second, tools=TOOLS, parallel_tool_calls=False))
+        status, wire = self.send(request("another", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=second)
         self.assertEqual(status, 400, wire)
         self.assertEqual(self.peer.paths.count("/v1/responses"), 3)
         usage = self.relay.policy.with_name("provider-usage.jsonl")
@@ -152,7 +159,7 @@ class OutputBatchTests(RelayFixture):
         for stream in (False, True):
             for i, invalid in enumerate((
                 dict(READS[1], namespace="other"), dict(READS[1], call_id=READS[0]["call_id"]),
-                dict(READS[1], id=READS[0]["id"]), dict(READS[1], name=MARKER),
+                dict(READS[1], id=READS[0]["id"]), dict(READS[1], name="unregistered"),
                 call("read_file", "outside", path="../outside.txt"),
                 call("read_file", "root", path="sample.txt", root="foreign"),
                 call("read_file", "bad_page", path="sample.txt", start_line=0),
@@ -163,7 +170,7 @@ class OutputBatchTests(RelayFixture):
             )):
                 with self.subTest(stream=stream, invalid=i):
                     self.stopped([READS[0], invalid], f"invalid-{stream}-{i}", stream=stream)
-            reduced = [dict(TOOLS[0], tools=[t for t in TOOLS[0]["tools"] if t["name"] != "list_directory"])]
+            reduced = [t for t in TOOLS if t["name"] != "list_directory"]
             self.stopped(READS[:2], "unlisted-" + str(stream), stream=stream, tools=reduced)
 
     def test_no_partial_release_or_receipt_for_unattested_streams(self):
@@ -178,16 +185,13 @@ class OutputBatchTests(RelayFixture):
         calls = [READS[0], WRITE]
         raw = packets(*frames(*calls))
         req = request(items=[USER], tools=TOOLS)
-        build = guard.tool_rejection.build
-        self.assertIsNone(build(raw, req))
-        self.assertIsNone(build(raw, req, batch=True, started=True))
-        receipt, key = build(raw, req, batch=True)
-        self.assertIn(MARKER.encode(), receipt)
-        self.assertRegex(key, r"^call_[0-9a-f]{32}$")
+        self.assertFalse(eligible(raw,req))
+        self.assertTrue(eligible(raw,req,batch=True))
+        self.assertFalse(eligible(raw,dict(req,stream=False),batch=True))
         for wire in (*conflicting_frames(calls).values(), raw[:-1], packets(*frames(*calls)[:-1])):
-            self.assertIsNone(build(wire, req, batch=True))
+            self.assertFalse(eligible(wire,req,batch=True))
         for item in calls:
-            self.assertIsNone(build(raw, dict(req, input=[USER, item]), batch=True))
+            self.assertFalse(eligible(raw,dict(req,input=[USER,item]),batch=True))
 
 
 if __name__ == "__main__":

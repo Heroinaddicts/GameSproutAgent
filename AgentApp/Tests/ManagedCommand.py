@@ -1,11 +1,10 @@
-"""Drive the real Qt MCP command path with an offline app-server fixture."""
-import http.client
+"""Drive the real native Qt command path with an offline app-server fixture."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
 import time
-from urllib.parse import urlsplit
 
 from TicketSandboxFixture import filesystem_path
 
@@ -21,77 +20,62 @@ def receipts(root):
             if (row := json.loads(path.read_bytes()))["name"] == "run_project_command"}
 
 
-def cancel_running(root, route, meta):
-    # Cancel a real MCP request by JSON-RPC id, independently of the call's
-    # HTTP connection. The pending reply must wait for the subprocess tree.
-    endpoint = urlsplit(route["url"])
-    headers = {**route["http_headers"], "Content-Type":"application/json"}
+def cancel_running(root, thread, turn, tool):
+    call = "managed-cancelled"
     command = "touch /tmp/cancelled; /bin/sh -c 'sleep 45' & wait"
-    params = {"name":"run_project_command", "arguments":{"command":command}, "_meta":meta}
-    pending = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=18)
-    cancel = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
-    try:
-        pending.request("POST", endpoint.path, json.dumps({"jsonrpc":"2.0","id":"stop",
-                        "method":"tools/call","params":params}), headers)
+    def cancel(resolve):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            row = receipts(root).get(meta["callId"])
+            row = receipts(root).get(call)
             if row and row["status"] == "running" and any(scratch_root(root).glob("*.lease")):
                 break
             time.sleep(.05)
         else:
             raise AssertionError("Managed command never acquired a private scratch lease")
-        cancel.request("POST", endpoint.path, json.dumps({"jsonrpc":"2.0","method":"notifications/cancelled",
-                       "params":{"requestId":"stop"}}), headers)
-        assert cancel.getresponse().status == 202
-        result = json.load(pending.getresponse())["result"]
-        assert result["isError"] and receipts(root)[meta["callId"]]["status"] == "cancelled", result
-    finally:
-        cancel.close()
-        pending.close()
+        resolve()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if receipts(root)[call]["status"] == "cancelled" and not list(scratch_root(root).glob("*")):
+                return
+            time.sleep(.05)
+        raise AssertionError("Cancelled command did not release its scratch lease")
+    tool(thread,turn,call,"run_project_command",{"command":command},cancel=cancel)
 
 
-def exercise(root, thread, turn, label, route, rpc, tool):
-    tools = {item["name"]: item for item in rpc(route,"tools/list",{})["tools"]}
+def exercise(root, thread, turn, label, tools, tool):
     registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
     owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
     facts = owner["pinnedContext"]
-    enabled = label in ("managedCommand", "managedTester")
+    if label == "managedTester":
+        from VerificationOnly import exercise as verify_only
+        assert "delegate_tasks" not in tools
+        verify_only(root, thread, turn, tools, tool, build=True, child=True)
+        return
+    enabled = label == "managedCommand"
     assert facts.get("project_commands", False) is enabled and not facts.get("native_commands"), facts
     assert ("run_project_command" in tools) == enabled, (label, list(tools))
-
-    def meta(name):
-        return {"threadId":thread,"callId":name,"x-codex-turn-metadata":{"turn_id":turn}}
 
     forbidden = ["exec_command","shell_command","run_isolated_command","ticket_build"]
     if not enabled:
         forbidden.append("run_project_command")
     for name in forbidden:
-        err = rpc(route,"tools/call",{"name":name,"arguments":{"command":"pwd"},"_meta":meta("deny-"+name)},
-                  expected_error=True)
-        assert err["code"] == -32602 and "unavailable" in err["message"], err
+        assert name not in tools and not tool(thread,turn,"deny-"+name,name,{"command":"pwd"})["success"]
     if label == "managedReader":
-        assert not tool(thread,turn,"reader-proof","read_file",{"path":"proof.txt"})["isError"]
+        assert tool(thread,turn,"reader-proof","read_file",{"path":"proof.txt"})["success"]
     if not enabled:
         return
     schema = tools["run_project_command"]["inputSchema"]
     assert schema["required"] == ["command"] and not schema["additionalProperties"], schema
-    if label == "managedTester":
-        assert not {"create_file","edit_file","delegate_tasks","export_command"}.intersection(tools)
-        result = tool(thread,turn,"tester-proof","run_project_command",
-                      {"command":"touch /tmp/test-child && echo CHILD_SCRATCH_OK"})
-        assert not result["isError"] and "CHILD_SCRATCH_OK" in result["content"][0]["text"], result
-        return
     invalid = [("cwd","../q"),("cwd","@output/"),("root","../q"),("path","unexpected.txt")]
     for index, (key, value) in enumerate(invalid):
         reply = tool(thread,turn,f"invalid-{index}","run_project_command",
                      {"command":"printf wrong",key:value})
-        assert reply["isError"], reply
+        assert not reply["success"], reply
 
     def execute(call, command, expected=0):
         result = tool(thread,turn,call,"run_project_command",{"cwd":"Service","command":command})
-        text = result["content"][0]["text"]
-        assert result["isError"] == (expected != 0) and text.startswith(f"exit_code={expected}\n"), result
+        text = result["contentItems"][0]["text"]
+        assert result["success"] == (expected == 0) and text.startswith(f"exit_code={expected}\n"), result
         assert not list(scratch_root(root).glob("*")), "Command returned before scratch cleanup"
         return text
 
@@ -125,16 +109,17 @@ print('MANAGED_CHILD_OK')
     execute("managed-failed","""test ! -e /tmp/model_test && test ! -e model_test &&
 test ! -e ../ExportedFBX_model_test && grep -q 'proof from fixture p' proof.txt || exit 3
 touch /tmp/failed && exit 17""",17)
-    cancel_running(root,route,meta("managed-cancelled"))
+    cancel_running(root,thread,turn,tool)
     tasks = [{"kind":role,"title":title,"goal":title,"scope":".","input":"proof.txt","acceptance":"Check scratch"}
              for role,title in (("test","tester"),("read","reader"))]
     result = tool(thread,turn,"managed-children","delegate_tasks",{"tasks":tasks})
-    assert not result["isError"], result
-    tester, reader = json.loads(result["content"][0]["text"])
+    assert result["success"], result
+    tester, reader = json.loads(result["contentItems"][0]["text"])
     assert tester["status"] == reader["status"] == "completed", (tester,reader)
-    evidence, = tester["evidence"]
-    assert evidence["tool"] == "run_project_command" and evidence["exit_code"] == 0
-    assert "CHILD_SCRATCH_OK" in evidence["excerpt"]
+    evidence, = [row for row in tester["evidence"] if row["tool"] == "ticket_build"]
+    assert evidence["exit_code"] == 0 and evidence["call_id"] == "verify-go", evidence
+    assert evidence["source_read_only"] is True, evidence
+    assert not any(row["tool"] == "run_project_command" for row in tester["evidence"])
     execute("managed-again","test ! -e /tmp/failed && test ! -e /tmp/cancelled && "
             "test ! -e /tmp/model_test && test ! -e /tmp/test-child")
 
@@ -146,6 +131,25 @@ def verify(root, owner, trace):
     for key, status in (("ok","completed"),("failed","failed"),("cancelled","cancelled"),("again","completed")):
         row = records["managed-"+key]
         assert row["status"] == status and row["session"] == owner["id"] and "ticketNumber" not in row
+    profile = filesystem_path(root / "profile")
+    receipt, = [row for path in (profile / "project-tool-runs").glob("*/*.json")
+                if (row := json.loads(path.read_bytes()))["id"] == "verify-go"]
+    assert receipt["status"] == "completed" and receipt["name"] == "ticket_build" and receipt["verificationOnly"]
+    assert not {"ticketNumber","ticketRevision","ticketDirectory","outputDirectory"}.intersection(receipt)
+    task, = [t for path in (profile / "agent-tasks").glob("*.json")
+             if (t := json.loads(path.read_bytes()))["kind"] == "test"]
+    run, = [r for path in (profile / "agent-runs").glob("*.json")
+            if (r := json.loads(path.read_bytes()))["task"] == task["id"]]
+    assert task["verificationOnly"] and run["status"] == "completed"
+    assert receipt["session"] == task["session"] == run["session"] == owner["id"]
+    assert receipt["thread"] == run["thread"] != task["parentThread"] and receipt["turn"] == run["turn"]
+    key = [receipt[k] for k in ("session","thread","turn","id")]
+    execution = hashlib.sha256(json.dumps(key,separators=(",",":")).encode()).hexdigest()
+    binding = receipt["childTest"]
+    assert binding["taskId"] == task["id"] and binding["runId"] == run["id"]
+    assert binding["parentThread"] == task["parentThread"] and binding["parentTurn"] == task["parentTurn"]
+    assert binding["_host_execution"] == execution and binding["scope"] == owner["relativeDirectories"]
+    assert receipt["input_files"] and all(len(value)==64 for value in receipt["input_files"].values())
     assert not list(scratch_root(root).glob("*"))
     assert not (root / "ExportedFBX_animtest").exists()
     assert not (root / "p/ExportedFBX_model_test").exists() and not (root / "p/Service/model_test").exists()

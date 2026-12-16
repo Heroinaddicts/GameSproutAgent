@@ -1,4 +1,5 @@
 #include "DispatchFixtureAdapter.h"
+#include "INativeSkills.h"
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
 #include <QFile>
@@ -110,7 +111,8 @@ class DispatchAdapter final : public DispatchFixtureAdapter, public ICodexRequir
         }
         listener_(event);
     }
-    void Send(const QString& session, const QString& text, AgentApprovalMode mode, const QStringList& roots, CodexInputKind kind, int) override {
+    void Send(const QString& session, const QString& text, AgentApprovalMode mode, const QStringList& roots, CodexInputKind kind, int,
+              const INativeSkills::Selection&) override {
         RecordTurn(session,text,mode,roots,kind,{});
     }
     void ResumeRequirement(const QString& session, const QString& id, const QString& text,

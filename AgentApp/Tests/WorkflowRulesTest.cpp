@@ -47,6 +47,14 @@ void simpleModes() {
     auto ordinary = initial("standard");
     confirmStage(ordinary,"work");
     CHECK(canDeliver(ordinary,{}).isEmpty() && canDeliver(ordinary,files).isEmpty());
+    auto verifier = ordinary;
+    verifier["verificationOnly"] = true;
+    CHECK(!verificationOnly(ordinary) && verificationOnly(verifier));
+    CHECK(checkTool(verifier,"ticket_read_file").isEmpty() && checkTool(verifier,"ticket_build").isEmpty());
+    for (const auto* tool : {"ticket_create_file","ticket_apply_patch","ticket_stage_text","run_isolated_command"})
+        CHECK(!checkTool(verifier,tool).isEmpty());
+    returned(verifier);
+    CHECK(verificationOnly(verifier) && summary(verifier)["verificationOnly"] == true);
     auto explore = initial("explore");
     confirmStage(explore,"explore");
     for (const auto* tool : {"ticket_create_file","ticket_apply_patch","ticket_stage_text",

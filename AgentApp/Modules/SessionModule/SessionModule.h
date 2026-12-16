@@ -17,7 +17,7 @@
 #include <QSet>
 
 class SessionModule final : public ISessionModule, public ISessionDispatchReceipts, public ISessionDispatchRecovery,
-                            public IProjectRemovalRoster, public ISessionRoster, public IRequirementResume {
+                            public ISessionRoster, public IRequirementResume {
 private:
     struct State {
         struct RestoredTurn { QString status, error; };
@@ -26,10 +26,13 @@ private:
         QHash<QString, qsizetype> humanTurnEnds;
         QHash<QString, QStringList> attemptedRecipients;
         QString queuedText;
+        INativeSkills::Selection queuedSkills;
         QString queuedRequirementId;
         int queuedSpecRevision = -1;
         qint64 queuedDispatchNumber = 0;
         QString unconfirmedText;
+        QString queuedSubmissionId;
+        bool resumingRequirement = false;
         QString turnId;
         QString lastTurnStatus;
         QHash<QString, RestoredTurn> restoredTurnResults;
@@ -59,7 +62,8 @@ private:
     bool SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) override;
     bool AssignModel(AgentSession& session, const QString& id, QString& error) const;
     bool HasPendingModelWork(const AgentSession& session, bool includeWaiting = true) const;
-    bool CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const override;
+    bool CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const;
+    std::shared_ptr<const IProjectRemovalGuard::Check> removalCheck_;
     void DropRemovedSessions();
     const IProjectRemoval* removal_ = nullptr;
     AgentConversation Conversation(const QString& sessionId) const override;
@@ -68,12 +72,14 @@ private:
     AgentCollaborationWork RecoverableDispatch(const QString& sessionId) const override;
     QList<AgentOutgoingDispatch> OutgoingDispatches(const QString& requester) const override;
     bool ContinueDispatch(const QString& sessionId, const AgentCollaborationWork& expected, QString& error) override;
-    bool Send(const QString& sessionId, const QString& text, QString& error) override;
+    bool Send(const QString& sessionId, const QString& text, QString& error,
+              const INativeSkills::Selection& skills) override;
     bool ResumeRequirement(const QString& projectId, const QString& requirementId, QString& error) override;
     bool SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber,
-                  const QString& requirementId = {});
+                  const QString& requirementId = {}, INativeSkills::Selection skills = {});
     void Submit(const AgentSession& session, const QString& text, const QStringList& directories,
-                qint64 dispatchNumber, const QString& requirementId, int frozenSpecRevision);
+                qint64 dispatchNumber, const QString& requirementId, int frozenSpecRevision,
+                const INativeSkills::Selection& skills);
     bool Interrupt(const QString& sessionId, QString& error) override;
     bool InterruptTurn(const QString& sessionId, QString& error, bool userRequested);
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
@@ -100,7 +106,6 @@ private:
         AgentCollaborationWork work;
         QString owner, title;
         QString promptHash, eventId;
-        bool hostEvent = false;
         int deliveryVersion = 0;
         qint64 readyMs = 0;
         qint64 resumedThroughDependency = 0;
@@ -161,10 +166,11 @@ private:
     void RetryDispatchConnection(const QString& owner);
     void DispatchEvent(const CodexChatEvent& event, bool clearedProvisionalThread = false);
     void PrepareExecution(const AgentSession& session, qint64 dispatchNumber);
-    bool RecordProjectTurnSubmission(const QString& owner,const QString& text) override;
+    bool RecordProjectTurnSubmission(const QString& owner,const QString& text,const QString& queuedSubmissionId) override;
     void FinishDispatch(Dispatch& job, const QString& status, const QString& error);
     QString DispatchEnvelope(const Dispatch& job) const;
     QString PendingCollaborationReceipt(const QString& sessionId) const override;
+    QStringList PendingCollaborationTurns(const QString& sessionId, const QString& threadId) const override;
     static QString ActiveDispatchDetail(const Dispatch& job);
     static void Block(Dispatch& job, const QString& reason);
 

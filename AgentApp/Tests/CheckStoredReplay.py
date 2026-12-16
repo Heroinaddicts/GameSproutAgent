@@ -1,7 +1,5 @@
 """Run the Qt Agent page twice on an isolated, read-only copy of an archived delivery."""
 import argparse
-import datetime as dt
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,7 +34,6 @@ def load_archive():
              if (j := read(p))["turn"] == args.turn]
     assert len(match) == 1
     old = match[0]
-    path, = (args.source / "codex/sessions").rglob(f"*{old['thread']}.jsonl")
     order = read(args.source / "collaborations" / f"{args.ticket}.json")
     assert order["responder"] == old["session"]
     # Only replay through this delivery's first sign-off. Importing later open
@@ -44,44 +41,40 @@ def load_archive():
     signed = next(i for i, event in enumerate(order["events"]) if event["action"] == "sign")
     order["events"] = order["events"][:signed+1]
     order.pop("repairTurns", None)
-    return old, path, order
+    return old, order
 
 def example():
     pid, sid, thread, turn = (str(uuid.uuid4()) for _ in range(4))
     main = str(uuid.uuid5(uuid.UUID("e427b384-2a44-49bb-8104-cea7f0559698"), pid))
-    old = dict(version=1, session=sid, thread=thread, turn=turn, events=[
-        dict(seq=1, ms=100000, actor="", kind="answer", item="old", text="交付完成")])
+    events = []
+    def observe(kind, item, text, ticket=0, action="", outcome="", **extra):
+        seq = len(events)+1
+        events.append(dict(seq=seq, ms=1000*seq, actor="", kind=kind, item=item, text=text,
+                           ticket=ticket, action=action, outcome=outcome, **extra))
+    old = dict(version=1, session=sid, thread=thread, turn=turn, revision=1, events=events)
+    observe("state","running","running",args.ticket)
     if args.payment:
-        old["events"] = [
-            dict(seq=1, ms=1000, actor="", kind="state", item="running", text="running", ticket=args.ticket),
-            dict(seq=2, ms=2000, actor="", kind="work-note", item="build-note", text="准备构建"),
-            dict(seq=3, ms=3000, actor="", kind="state", item="failed",
-                 text="unexpected status 402 Payment Required: Insufficient Balance, url: http://127.0.0.1:1/private-route/v1/responses")]
-    rows = []
-    def emit(kind, **payload):
-        stamp = dt.datetime.fromtimestamp(len(rows)+1, dt.timezone.utc).isoformat()
-        rows.append(dict(timestamp=stamp, type=kind, payload=payload))
-    emit("session_meta", id=thread)
-    emit("event_msg", type="task_started", turn_id=turn)
-    emit("response_item", type="function_call_output", name="gamesprout_collaboration_event",
-         internal_chat_message_metadata_passthrough={"turn_id": turn},
-         output=json.dumps(dict(number=args.ticket, kind="execute", requester=main, responder=sid, revision=2)))
-    for number, name, action, failed in [(1,"collaboration_inbox","",False),(2,"collaboration_request","deliver",True),
-                                         (3,"collaboration_request","deliver",False)]:
-        cid = str(number)
-        target = args.ticket + 1 if name == "collaboration_inbox" else args.ticket
-        # The rejected delivery specifies its target. The retry relies on the turn's assignment.
-        fields = dict(number=target) if not action else dict(action=action)
-        if failed:
-            fields.update(number=target, revision=2)
-        emit("response_item", type="function_call", call_id=cid, name=name, arguments=json.dumps(fields))
-        emit("event_msg", type="item_completed", turn_id=turn, item=dict(type="McpToolCall", id=cid,
-             status="failed" if failed else "completed",result=dict(isError=failed)))
-        output = "invalid field" if failed else json.dumps(dict(number=target, status="delivered", delivery_version=1,
-                                                                requester=main, responder=sid, revision=3))
-        emit("response_item", type="function_call_output", call_id=cid, output=output)
-    for cid, name, path in [("read", "ticket_read_file", "src/one.go"), ("list", "ticket_list_directory", "tests/Bin")]:
-        emit("response_item", type="function_call", call_id=cid, name=name, arguments=json.dumps({"path":path}))
+        observe("work-note","build-note","准备构建")
+        observe("state","failed","unexpected status 402 Payment Required: Insufficient Balance, url: http://127.0.0.1:1/private-route/v1/responses")
+
+    # The desktop opens an already observed timeline. TicketHistory separately
+    # replays the real native items through the application and checks attribution.
+    def tool(cid, name, fields, body, *, failed=False, deferred=False):
+        target, action = fields.get("number",0), fields.get("action","")
+        observe("tool-start",cid,name,target,action,toolTarget=fields)
+        output = body if isinstance(body,str) else json.dumps(body,separators=(",",":"))
+        def finish():
+            observe("tool-result",cid,name+(" ×\n" if failed else " ✓\n")+output,target,action,
+                    "error" if failed else "delivered" if action=="deliver" else "ok")
+        if deferred:
+            return finish
+        finish()
+    if not args.payment:
+        tool("1","collaboration_inbox",dict(number=args.ticket+1),dict(number=args.ticket+1))
+        fields = dict(number=args.ticket,action="deliver")
+        tool("2","collaboration_request",fields,"invalid field",failed=True)
+        tool("3","collaboration_request",fields,dict(number=args.ticket,status="delivered",delivery_version=1,
+                                                     requester=main,responder=sid,revision=3))
     hostile = '<a href="ticket:98765">fixture</a> & value'
     snippet = {18:"func renderNotice(w io.Writer, value string) error {",
                19:"    const markup = `"+hostile+"`", 20:'    if value == "" {',
@@ -92,30 +85,25 @@ def example():
     read_result = dict(lines=lines, path="src/one.go", next_line=140, version="abcd", ok=True)
     directory = dict(entries=[dict(path="tests/Bin/lib", type="directory"), dict(path="tests/Bin/main.go", type="file")],
                      next_offset=2, ok=True)
-    def result(cid, body):
-        emit("event_msg", type="item_completed", turn_id=turn, item=dict(type="McpToolCall", id=cid, status="completed"))
-        emit("response_item", type="function_call_output", call_id=cid,
-             output=body if isinstance(body,str) else json.dumps(body, separators=(",", ":")))
-    result("read", read_result)
-    result("list", directory)
-    for cid, name, body in [
-        ("find", "ticket_find_files", dict(matches=["src/a.go","tests/a.go"],truncated=True)),
-        ("search", "ticket_search_text", dict(matches=[dict(path="src/a.go",line=37,text="    set(value)")],skipped=2,truncated=False)),
-        ("partial", "ticket_read_file", "ticket_read_file ✓\n"+json.dumps(read_result, separators=(",", ":"))[:931]),
-    ]:
-        emit("response_item", type="function_call", call_id=cid, name=name, arguments=json.dumps({"path":"src"}))
-        result(cid,body)
-    emit("response_item", type="message", role="assistant", content=[dict(type="output_text",text="交付完成")])
-    emit("event_msg", type="task_complete", turn_id=turn)
-    source = run / f"rollout-fixture-{thread}.jsonl"
-    source.write_text("\n".join(map(json.dumps, rows)),encoding="utf-8")
+    if not args.payment:
+        # Keep the directory scan pending when the file result arrives.
+        read_done = tool("read","ticket_read_file",dict(path="src/one.go"),read_result,deferred=True)
+        list_done = tool("list","ticket_list_directory",dict(path="tests/Bin"),directory,deferred=True)
+        read_done()
+        list_done()
+        tool("find","ticket_find_files",dict(path="src"),dict(matches=["src/a.go","tests/a.go"],truncated=True))
+        tool("search","ticket_search_text",dict(path="src"),dict(
+            matches=[dict(path="src/a.go",line=37,text="    set(value)")],skipped=2,truncated=False))
+        tool("partial","ticket_read_file",dict(path="src"),json.dumps(read_result,separators=(",",":"))[:931])
+        observe("answer","answer","交付完成")
+        observe("state","completed","completed")
     order = dict(version=1, number=args.ticket, project=pid, requester=main, responder=sid,title="修复编译",acceptance="交付可核对的回执",
                  events=[dict(action=a, actor=who, operation="op-"+a, note=a, paths=[], snapshot="",received=True,
                               createdMs=ms) for a,who,ms in [("create",main,1000),("accept",sid,2000),
                                                            ("deliver",sid,11000),("sign",main,60000)]])
-    return old,source,order
+    return old,order
 
-old, journal, order = load_archive() if args.source else example()
+old, order = load_archive() if args.source else example()
 sid, thread, turn = (old[k] for k in ("session","thread","turn"))
 project = order["project"]
 workspace = run / "project"
@@ -124,12 +112,7 @@ write(profile/"projects.json", dict(version=1,activeProject=project,projects=[di
 write(profile/"sessions.json", dict(version=1,selected={},sessions=[dict(id=sid,projectId=project,name="GFoundation",threadId="",
       parentSessionId=order["requester"],responsibility="开发 GFoundation",relativeDirectory=".",relativeDirectories=["."])]))
 write(profile/"collaborations"/f"{args.ticket}.json",order)
-key = hashlib.sha256(json.dumps([sid,thread,turn],separators=(",",":")).encode()).hexdigest()
-write(profile/"agent-history"/(key+".json"),old)
-dest=profile/"codex/sessions/archive"
-dest.mkdir(parents=True)
-if not args.payment:
-    shutil.copyfile(journal,dest/journal.name)
+write(run/"trace-input.json", dict(old, source="offline"))
 plugins=run/"plugins"/"Logic"
 shutil.copytree(args.agent.parent/"Logic",plugins,ignore=shutil.ignore_patterns("*.pdb","CodexAdapterModule.*"))
 shutil.copy2(args.adapter,plugins/"Module")
@@ -174,7 +157,7 @@ for attempt in range(1 if args.rea_preview else 2):
         assert not (profile/"fixture-rollouts.json").exists()
         assert not any((profile/"project-tool-runs").rglob("*.json"))
         assert not any((profile/"session-work").glob("*.json"))
-        assert len(list((profile/"agent-history").glob("*.json"))) == 1
+        assert not list((profile/"agent-history").glob("*"))
         assert [event["action"] for event in read(profile/"collaborations"/f"{args.ticket}.json")["events"]] == [
             event["action"] for event in order["events"]]
         assert (workspace / "sample data.bin").read_bytes() == sample()
@@ -183,7 +166,8 @@ for attempt in range(1 if args.rea_preview else 2):
             assert (workspace / "CalculatorV2.dll").read_bytes() == managed_sample().replace(b"LongAnswer", b"NextAnswer")
         continue
     if not args.source and not args.payment:
-        history = read(profile/"agent-history"/(key+".json"))
+        assert not list((profile/"agent-history").glob("*"))
+        history = read(run/"trace-input.json")
         ledger = read(profile/"collaborations"/f"{args.ticket}.json")
         delivered, = [e for e in ledger["events"] if e["action"] == "deliver"]
         assert history["session"] == delivered["actor"]

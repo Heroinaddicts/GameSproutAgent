@@ -66,7 +66,7 @@ qint64 ticketArgument(const QString& name) {
 // participants against the same session roster as the dispatch planner.
 bool hasParticipants(const CollaborationRequest& request, const QHash<QString,AgentSession>& members) {
     const auto from = members.constFind(request.requesterId), to = members.constFind(request.responderId);
-    return from != members.cend() && to != members.cend() &&
+    return from != members.cend() && to != members.cend() && !to->parentSessionId.isEmpty() &&
            from->projectId == request.projectId && to->projectId == request.projectId;
 }
 
@@ -425,7 +425,6 @@ bool SessionModule::LoadDispatches(QString& error) {
         }
         job.title = row["title"].toString();
         job.promptHash = row["promptHash"].toString();
-        job.hostEvent = row["hostEvent"].toBool();
         job.eventId = row["eventId"].toString();
         job.deliveryVersion = row["deliveryVersion"].toInt();
         job.readyMs = row["readyMs"].toInteger();
@@ -483,7 +482,7 @@ bool SessionModule::SaveDispatches() {
         const auto ticket = ledger.constFind(w.number);
         if (ticket != ledger.cend() && ticket->status == "signed") continue;
         QJsonObject row{{"number",w.number},{"revision",w.revision},{"kind",w.kind},{"phase",w.phase},
-            {"turn",w.turnId},{"detail",w.detail},{"owner",job.owner},{"title",job.title},{"promptHash",job.promptHash},{"hostEvent",job.hostEvent},{"eventId",job.eventId},
+            {"turn",w.turnId},{"detail",w.detail},{"owner",job.owner},{"title",job.title},{"promptHash",job.promptHash},{"eventId",job.eventId},
             {"deliveryVersion",job.deliveryVersion},{"readyMs",job.readyMs},{"receiptOnly",job.receiptOnly},
             {"resumedThroughDependency",job.resumedThroughDependency},
             {"guardianApplied",job.guardianApplied},{"guardianRecoveryUsed",job.guardianRecoveryUsed},{"resumedFrom",job.resumedFrom},
@@ -534,9 +533,27 @@ QString SessionModule::DispatchEnvelope(const Dispatch& job) const {
 
 QString SessionModule::PendingCollaborationReceipt(const QString& owner) const {
     for (const auto& job : dispatches_)
-        if (job.owner == owner && job.hostEvent && job.work.phase == "starting" &&
+        if (job.owner == owner && !job.eventId.isEmpty() && job.work.phase == "starting" &&
             job.work.turnId.isEmpty() && !job.awaitingAdmission) return job.promptHash;
     return {};
+}
+
+QStringList SessionModule::PendingCollaborationTurns(const QString& owner, const QString& thread) const {
+    const auto session = sessions_.constFind(owner);
+    if (thread.isEmpty() || session == sessions_.cend() || session->threadId != thread ||
+        !dispatchLedger_ || !dispatchStorageError_.isEmpty()) return {};
+    QSet<QString> turns;
+    // A delivery or withdrawal can outlive the job but still own an execution slot.
+    if (unfinishedOwners_.contains(owner)) turns.insert(lastDispatchTurn_.value(owner).turnId);
+    const auto ledger = dispatchLedger_->DispatchSnapshot();
+    for (const auto& job : dispatches_) {
+        const auto& work = job.work;
+        if (job.owner != owner || work.turnId.isEmpty() ||
+            (work.phase != "blocked" && work.phase != "starting" && work.phase != "running")) continue;
+        if (MatchesRequest(job,ledger.value(work.number))) turns.insert(work.turnId);
+    }
+    turns.remove(QString{});
+    return turns.values();
 }
 
 SessionModule::Dispatch SessionModule::NewDispatch(const CollaborationRequest& request) {
@@ -850,7 +867,15 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
     // turn. Bind this specific send to its native rollout before crossing the RPC boundary.
     job.eventId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const auto prompt = DispatchEnvelope(job);
-    job.hostEvent = true;
+    if (prompt.isEmpty()) {
+        preparedDispatch_.remove(owner);
+        if (execution_) execution_->Release(owner,{});
+        Block(job,QStringLiteral("工单修订已变化，未生成提交凭据。"));
+        SaveDispatches();
+        Notify(owner);
+        ScheduleDispatch();
+        return false;
+    }
     job.promptHash = hashPrompt(prompt);
     if (!SaveDispatches()) { Notify(owner); return false; }
     submitting_[owner] = number;
@@ -866,11 +891,24 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
     return true;
 }
 
-bool SessionModule::RecordProjectTurnSubmission(const QString& owner,const QString& text) {
+bool SessionModule::RecordProjectTurnSubmission(const QString& owner,const QString& text,const QString& queuedSubmissionId) {
     const auto number = submitting_.value(owner);
-    if (!number) return true;
+    if (!number) {
+        auto state = states_.find(owner);
+        if (queuedSubmissionId.trimmed().isEmpty() || state == states_.end() || !state->chat.busy ||
+            !state->opened || sessions_.value(owner).threadId.isEmpty()) return false;
+        // Continuing a selected requirement does not own the user's composer.
+        if (std::exchange(state->resumingRequirement,false)) return true;
+        if (state->unconfirmedText.isEmpty() || !state->queuedSubmissionId.isEmpty()) return false;
+        state->queuedSubmissionId = queuedSubmissionId;
+        QString error;
+        if (Save(error)) return true;
+        state->queuedSubmissionId.clear();
+        return false;
+    }
     auto job = dispatches_.find(number);
-    if (job == dispatches_.end() || job->owner != owner || job->work.phase != "starting" ||
+    if (!queuedSubmissionId.isEmpty() || job == dispatches_.end() || job->owner != owner ||
+        job->eventId.isEmpty() || job->work.phase != "starting" ||
         !job->awaitingAdmission || job->promptHash != hashPrompt(text)) return false;
     job->awaitingAdmission = false;
     return SaveDispatches();
@@ -1066,20 +1104,8 @@ void SessionModule::DispatchEvent(const CodexChatEvent& event, bool clearedProvi
                 continue;
             }
             if (w.turnId.isEmpty()) {
-                if (job.hostEvent) {
+                if (!job.eventId.isEmpty() && !job.promptHash.isEmpty() && !job.awaitingAdmission)
                     w.turnId = event.collaborationReceipts.value(job.promptHash);
-                } else if (!job.promptHash.isEmpty()) {
-                    // A pre-event journal records the hash of its original user-message envelope.
-                    for (const auto& item : event.history) {
-                        if (item.role != "user" || !item.id.contains('/') || hashPrompt(item.text) != job.promptHash) continue;
-                        const auto candidate = item.id.section('/', 0, 0);
-                        if (!w.turnId.isEmpty() && w.turnId != candidate) {
-                            w.turnId.clear(); // Old text-only envelopes cannot identify one of two distinct turns.
-                            break;
-                        }
-                        w.turnId = candidate;
-                    }
-                }
                 if (IsGuardianDispatch(job) && !job.guardianApplied && !job.guardianRecoveryUsed)
                     recoveringAskTurn_ = w.turnId;
                 if (MatchesContinuation(job) && continuations_[w.number].turn.isEmpty())

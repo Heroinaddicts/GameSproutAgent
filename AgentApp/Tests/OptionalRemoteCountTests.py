@@ -19,7 +19,8 @@ AGENT = "optional-component"
 
 
 def encode(data):
-    return json.dumps(data, ensure_ascii=False).encode("utf-8")
+    from BudgetRelayTests import policy_snapshot
+    return json.dumps(policy_snapshot(data), ensure_ascii=False).encode("utf-8")
 
 
 def record(path, data):
@@ -107,9 +108,9 @@ class Relay:
                 self.eof = True
                 self.condition.notify_all()
 
-    def wait_event(self, kind, **fields):
+    def wait_event(self, kind, *, after=0, **fields):
         def match():
-            return next((row for row in self.events if row.get("kind") == kind and
+            return next((row for row in self.events[after:] if row.get("kind") == kind and
                          all(row.get(key) == value for key, value in fields.items())), None)
 
         with self.condition:

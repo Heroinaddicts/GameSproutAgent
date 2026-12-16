@@ -53,21 +53,17 @@ def compare(items, context, turn, previous, mode="document"):
     metadata = {"request_kind": "turn", "turn_id": turn}
     req = {"input": items, "client_metadata": {"x-codex-turn-metadata": json.dumps(metadata)}}
     frame = guard.pin_agent_context(req, context, False)
-    req["input"] = guard.deepseek_history(guard.provider_history(req["input"]), "fixture", "session", "fixture")
+    req["input"] = guard.deepseek_history(req["input"], "fixture", "session", "fixture")
     before = req["input"]
     metric = guard.project_request(req, context)
-    require(metric.get("mode") == mode, "requested projection was not applied")
+    require(metric.get("mode") == mode if mode=="document" else not metric, "unexpected projection policy")
     after = req["input"]
     require(after[:len(previous)] == previous, "unstable continuation prefix")
     for role in ("system", "developer", "user"):
         require([i for i in after if i.get("role") == role] == [i for i in before if i.get("role") == role],
                 "changed instructions")
     if mode == "history":
-        def structure(history):
-            return [{**i, "output": None} if i.get("type") == "function_call_output" else i for i in history]
-        require(structure(before) == structure(after), "changed calls, pairs or reasoning")
-        tasks = [n for n, item in enumerate(before) if guard.projection._task(item)]
-        require(len(tasks) >= 2 and before[tasks[-2]:] == after[tasks[-2]:], "changed recent history")
+        require(before == after, "changed the unprojected ordinary history")
     else:
         published = [i for i, item in enumerate(before) if item.get("name") == "create_file"
                      and "part" not in json.loads(item["arguments"])]
@@ -84,7 +80,7 @@ def compare(items, context, turn, previous, mode="document"):
     projected = {"input":wire(before), "client_metadata":req["client_metadata"]}
     guard.project_request(projected, context)
     require(projected["input"] == wire(after), "projection changed without local IDs")
-    return after, (size(before), size(after), metric["evidencePairs"])
+    return after, (size(before), size(after), metric.get("evidencePairs",0))
 
 
 def history_control(data, first_only=False):

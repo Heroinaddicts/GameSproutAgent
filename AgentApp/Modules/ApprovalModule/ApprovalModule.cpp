@@ -1,25 +1,12 @@
 #include "ApprovalModule.h"
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
-#include <QCryptographicHash>
-#include <QDateTime>
+#include <QJsonArray>
 #include <QDebug>
 #include <QDir>
 #include <algorithm>
 
 namespace {
-QString requestKey(const ProjectToolCall& c) {
-    const QByteArray identity = QJsonDocument(QJsonArray{c.sessionId, c.threadId, c.turnId, c.callId}).toJson(QJsonDocument::Compact);
-    return QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex());
-}
-
-QString replyText(const ProjectCommandRecord& r) {
-    QString text = r.status;
-    if (r.exitCode) text += QStringLiteral(" · exit code %1").arg(*r.exitCode);
-    if (!r.output.isEmpty()) text += '\n' + r.output;
-    return text;
-}
-
 bool before(const ProjectCommandRecord& a, const ProjectCommandRecord& b) {
     return a.startedMs < b.startedMs || (a.startedMs == b.startedMs && a.requestId < b.requestId);
 }
@@ -52,13 +39,15 @@ bool ApprovalModule::Launch(AgentApp::AgentModuleApi*) {
         for (const auto arg : obj["argv"].toArray()) r.command << arg.toString();
         r.output = obj["output"].toString();
         if (obj["exitCode"].isDouble()) r.exitCode = obj["exitCode"].toInt();
-        r.native = obj["native"].toBool();
-        r.kind = obj["kind"].toString("command");
+        r.kind = obj["kind"].toString();
+        if (r.sessionId.isEmpty() || r.threadId.isEmpty() || r.turnId.isEmpty() || r.callId.isEmpty() ||
+            r.kind.isEmpty() || !obj["nativeFinal"].isBool() || !obj["approvals"].isObject() ||
+            ItemKey({r.sessionId,r.threadId,r.turnId,r.callId,{},{},r.kind}) != r.requestId) continue;
         r.targetItemId = obj["targetItemId"].toString();
         r.riskLevel = obj["riskLevel"].toString();
         r.nativeFinal = obj["nativeFinal"].toBool();
         r.approvalHistory = obj["approvals"].toObject();
-        if (r.native && !r.nativeFinal) {
+        if (!r.nativeFinal) {
             for (const auto& key : r.approvalHistory.keys()) {
                 auto prompt = r.approvalHistory.value(key).toObject();
                 if (prompt["decision"] == "pending") {
@@ -67,12 +56,6 @@ bool ApprovalModule::Launch(AgentApp::AgentModuleApi*) {
                 }
             }
             if (r.status != "denied" && r.status != "cancelled") r.status = "unknown";
-            if (!Save(r, error)) qWarning().noquote() << error;
-        } else if (!r.native && (r.status == "running" || r.status == "stopping" || r.status == "pending")) {
-            const bool pending = r.status == "pending";
-            r.status = pending ? "cancelled" : "unknown";
-            r.output += pending ? QStringLiteral("\n客户端已关闭，本次审批失效。")
-                                : QStringLiteral("\n客户端已关闭，无法核实最终退出状态。");
             if (!Save(r, error)) qWarning().noquote() << error;
         }
         entries_.insert(r.requestId, {r});
@@ -89,12 +72,9 @@ static bool persist(const QString& directory, const ProjectCommandRecord& r, QSt
         obj.insert("targetItemId", r.targetItemId);
         obj.insert("riskLevel", r.riskLevel);
     }
-    if (r.native) {
-        obj.insert("kind", r.kind);
-        obj.insert("native", true);
-        obj.insert("nativeFinal", r.nativeFinal);
-        obj.insert("approvals", r.approvalHistory);
-    }
+    obj.insert("kind", r.kind);
+    obj.insert("nativeFinal", r.nativeFinal);
+    obj.insert("approvals", r.approvalHistory);
     return AgentApp::StateFile::Save(QDir(directory).filePath(r.requestId + ".json"), obj, error);
 }
 
@@ -133,138 +113,33 @@ QList<ProjectCommandRecord> ApprovalModule::Records(const QString& sessionId) co
     auto& rows=rows_[sessionId];
     for (const auto& e : entries_) if (e.record.sessionId == sessionId) {
         auto r = e.record;
-        if (r.native) {
-            for (const auto& prompt : nativePrompts_) if (prompt.recordId == r.requestId) { r.status = "pending"; break; }
-        }
+        for (const auto& prompt : nativePrompts_) if (prompt.recordId == r.requestId) { r.status = "pending"; break; }
         rows << r;
     }
     std::sort(rows.begin(), rows.end(), before);
     return rows;
 }
 
-void ApprovalModule::Submit(const ProjectToolCall& c, const QStringList& command, const QString& reason,
-                            Start start, IToolRunModule::Completion reply) {
-    const QString id = requestKey(c);
-    auto it = entries_.find(id);
-    if (it != entries_.end()) {
-        const auto& r = it->record;
-        if (r.cwd != c.cwd || r.command != command || r.reason != reason) {
-            reply(false, QStringLiteral("重复调用与原命令不同"));
-        } else if (r.status == "pending" || r.status == "running" || r.status == "stopping") {
-            it->replies.append(std::move(reply));
-        } else {
-            reply(r.status == "completed", replyText(r));
-        }
-        return;
-    }
-    ProjectCommandRecord r{id, c.sessionId, c.threadId, c.turnId, c.callId, c.cwd, reason, "pending", {},
-                           command, QDateTime::currentMSecsSinceEpoch(), {}};
-    entries_.insert(id, {r, std::move(start), {std::move(reply)}});
-    manualPending_.insert(id);
-    QString error;
-    if (!Save(r, error)) Close(id, "failed", error);
-    else Notify(r.sessionId);
-}
-
 bool ApprovalModule::Decide(const QString& sessionId, const QString& id, bool allow, QString& error) {
     const auto prompt = nativePrompts_.constFind(id);
-    if (prompt != nativePrompts_.cend()) {
-        if (entries_.value(prompt->recordId).record.sessionId != sessionId) {
-            error = QStringLiteral("该审批不属于当前会话");
-            return false;
-        }
-        return FinishPrompt(id, allow ? "accept" : "decline", true, error);
-    }
-    auto it = entries_.find(id);
-    if (it == entries_.end() || it->record.sessionId != sessionId || it->record.status != "pending" || !it->start) {
+    if (prompt == nativePrompts_.cend() || entries_.value(prompt->recordId).record.sessionId != sessionId) {
         error = QStringLiteral("该审批已失效或不属于当前会话");
         return false;
     }
-    if (!allow) {
-        Close(id, "denied", QStringLiteral("用户拒绝了此次命令。"));
-        return true;
-    }
-    it->record.status = "running";
-    if (!Save(it->record, error)) {
-        Close(id, "failed", error);
-        return false;
-    }
-    const auto entry = it->record;
-    auto start = std::move(it->start);
-    manualPending_.remove(id);
-    rows_.remove(sessionId); // start() can synchronously inspect or finish this command.
-    start(entry);
-    Notify(sessionId);
-    return true;
+    return FinishPrompt(id, allow ? "accept" : "decline", true, error);
 }
 
-void ApprovalModule::Output(const QString& id, const QString& output) {
-    auto it = entries_.find(id);
-    if (it == entries_.end() || (it->record.status != "running" && it->record.status != "stopping")) return;
-    it->record.output = it->stopError.isEmpty() ? output : it->stopError + '\n' + output;
-    Notify(it->record.sessionId);
-}
-
-void ApprovalModule::Finish(const QString& id, std::optional<int> code, const QString& error) {
-    auto it = entries_.find(id);
-    if (it == entries_.end() || (it->record.status != "running" && it->record.status != "stopping")) return;
-    it->record.exitCode = code;
-    if (it->record.status == "stopping") Close(id, "cancelled", error);
-    else Close(id, code == 0 && error.isEmpty() ? "completed" : "failed", error);
-}
-
-void ApprovalModule::StopFailed(const QString& id, const QString& error) {
-    auto it = entries_.find(id);
-    if (it == entries_.end() || it->record.status != "stopping") return;
-    it->record.status = "running";
-    it->stopError = QStringLiteral("停止命令未获执行端确认，仍在等待进程退出：") + error;
-    it->record.output = it->stopError + '\n' + it->record.output;
-    QString saveError;
-    if (!Save(it->record, saveError)) qWarning().noquote() << saveError;
-    Notify(it->record.sessionId);
-}
-
-void ApprovalModule::Close(const QString& id, const QString& status, const QString& message) {
-    manualPending_.remove(id);
-    auto& e = entries_[id];
-    e.record.status = status;
-    if (!message.isEmpty()) {
-        if (!e.record.output.isEmpty()) e.record.output += '\n';
-        e.record.output += message;
-    }
-    QString error;
-    if (!Save(e.record, error)) { qWarning().noquote() << error; e.record.output += '\n' + error; }
-    const QString text = replyText(e.record);
-    const QString session = e.record.sessionId;
-    const auto replies = std::exchange(e.replies, {});
-    e.start = {};
-    Notify(session);
-    for (const auto& reply : replies) reply(status == "completed", text);
-}
-
-QStringList ApprovalModule::Cancel(const QString& sessionId, const QString& turnId, bool disconnected,
-                                   const QString& callId, const QString& threadId) {
-    QStringList terminate;
-    const auto ids = entries_.keys();
-    for (const auto& id : ids) {
-        auto& r = entries_[id].record;
+void ApprovalModule::Cancel(const QString& sessionId, const QString& turnId, bool disconnected,
+                            const QString& callId, const QString& threadId) {
+    // A decision callback can re-enter the adapter. Iterate stable record IDs.
+    for (const auto& id : entries_.keys()) {
+        const auto entry = entries_.constFind(id);
+        if (entry == entries_.cend()) continue;
+        const auto& r = entry->record;
         if (r.sessionId != sessionId || (!threadId.isEmpty() && r.threadId != threadId) ||
-            (!turnId.isEmpty() && r.turnId != turnId) ||
-            (!callId.isEmpty() && r.callId != callId)) continue;
-        if (r.native) { CancelNative(id, disconnected); continue; }
-        if (r.status == "pending") Close(id, "cancelled", QStringLiteral("审批已取消，命令未启动。"));
-        else if (r.status == "running" || r.status == "stopping") {
-            if (disconnected) Close(id, "unknown", QStringLiteral("执行连接已断开，最终退出状态未知。"));
-            else if (r.status != "stopping") {
-                r.status = "stopping";
-                QString error;
-                if (!Save(r, error)) qWarning().noquote() << error;
-                terminate << id;
-                Notify(sessionId);
-            }
-        }
+            (!turnId.isEmpty() && r.turnId != turnId) || (!callId.isEmpty() && r.callId != callId)) continue;
+        CancelNative(id, disconnected);
     }
-    return terminate;
 }
 
 quint64 ApprovalModule::Subscribe(std::function<void(const QString&)> listener) {
@@ -303,7 +178,6 @@ void ApprovalModule::Release(AgentApp::AgentModuleApi*) {
         if (!persist(directory_,entry.record,error)) qCritical().noquote()<<error;
     }
     rows_.clear();
-    manualPending_.clear();
     nativePrompts_.clear();
     entries_.clear();
     projects_ = nullptr;

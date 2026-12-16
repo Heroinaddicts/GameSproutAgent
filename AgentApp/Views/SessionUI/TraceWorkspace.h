@@ -1,6 +1,8 @@
 #pragma once
 #include "IAgentHistory.h"
 #include "ICollaborationModule.h"
+#include "TracePresentation.h"
+#include <QStringList>
 #include <QWidget>
 #include <functional>
 
@@ -9,13 +11,18 @@ class QLabel;
 class QPushButton;
 class QSlider;
 class QTextBrowser;
+class ICodexHistoryPages;
 
 class TraceWorkspace final : public QWidget {
 public:
-    TraceWorkspace();
+    explicit TraceWorkspace(ICodexHistoryPages* nativePages);
+    void Deactivate();
+    void Invalidate(const AgentTraceRef& ref);
+    void RefreshAvailability();
     void Display(IAgentHistory& history, const AgentTraceRef& actor, const QString& project, const QString& session, const QList<CollaborationRequest>& orders = {});
     std::function<void(qint64)> openTicket;
     std::function<void(const AgentTraceRef&)> chooseRound;
+    std::function<void(const QString&, const QString&, std::function<void(const QString&)>)> loadEarlier;
     std::function<void(const AgentTraceRef&, qint64)> replay;
 
 private:
@@ -27,16 +34,32 @@ private:
     };
     void PaintTimeline(bool scrollToLatest = true);
     void ShowPage(QList<Row> rows, bool scrollToLatest);
+    void RefreshTurns();
+    void EarlierTurns();
     IAgentHistory* history_ = nullptr;
+    ICodexHistoryPages* nativePages_;
+    QStringList beforeTurns_;
+    QSet<QString> pageTurns_;
+    QString firstTurn_;
+    quint64 loadGeneration_ = 0;
+    QLabel* turnNotice_;
+    bool hasEarlier_ = false, awaitingEarlier_ = false, turnsDirty_ = true, timelineDirty_ = true;
     AgentTraceRef actor_;
     QList<AgentTraceEvent> events_;
+    int projectedThrough_ = -2, lastAnswer_ = -1;
+    TracePresentation::Overview overview_;
+    QList<int> visible_;
+    QHash<QString,int> starts_;
+    QString actorName_, actorStatus_;
     QList<CollaborationRequest> orders_;
     QSet<qint64> expanded_;
     // Pages are presentation-only. The replay cursor still addresses the full turn.
     int pageStart_ = 0, pageEnd_ = 0, visibleCount_ = 0;
+    qint64 pageAnchor_ = 0;
     bool followLatest_ = true;
     QList<Row> shown_;
     QPushButton *older_, *newer_, *latest_;
+    QPushButton *earlierTurns_, *laterTurns_;
     QLabel *crumb_, *title_, *badge_, *subtitle_, *clock_, *count_;
     QComboBox* rounds_;
     QSlider* cursor_;

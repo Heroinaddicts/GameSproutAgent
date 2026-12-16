@@ -10,7 +10,8 @@ import threading
 
 from CheckNativeMemoryIsolation import LARGE, Responses, encode, prepare_driver
 from BudgetRelayTests import read_facts
-from OutputBatchTests import MARKER, call, frames, packets
+from NativeCorrectionTests import HEADER
+from OutputBatchTests import call, frames, packets
 
 
 PROMPT = "游戏是不是有个捏脸，逆向分析，给我一份非常详细的报告"
@@ -38,6 +39,7 @@ class Peer(Responses):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         peer = self.server
+        peer.forwarded_correction |= HEADER in self.headers
         peer.calls.append((self.path, request))
         if self.path == "/v1/responses/input_tokens":
             return self.reply(encode({"input_tokens": 316}))
@@ -103,6 +105,7 @@ def exercise(agent, driver, exe, root, peer, repeat):
 
     def run(stage, prompt, plan, failure=False):
         peer.stage, peer.calls, peer.plan = stage, [], list(plan)
+        peer.forwarded_correction = False
         environment = dict(env, AGENT_BATCH_PROMPT=prompt)
         if failure:
             environment["AGENT_BATCH_EXPECT_FAILURE"] = "1"
@@ -114,16 +117,32 @@ def exercise(agent, driver, exe, root, peer, repeat):
         expected = b"Verified terminal refusal" if failure else b"Memory isolation turns finished"
         assert child.returncode == 0 and expected in log, log[-2000:]
         assert not peer.plan and paths == ["/v1/responses/input_tokens", "/v1/responses"] * len(plan), paths
+        assert not peer.forwarded_correction, "A private native correction header reached the provider"
         requests = [r for path, r in peer.calls if path == "/v1/responses"]
+        if stage != "begin":
+            first, corrected = requests[:2]
+            # Authorization is out of band. No invented call or receipt may be
+            # appended to the model history to induce its single correction.
+            def calls(body):
+                return [i for i in body["input"] if i.get("type") in ("function_call","function_call_output")]
+            assert calls(corrected) == calls(first)
+            assert first["tools"] == corrected["tools"]
+            assert any(i.get("role")=="developer" and i not in first["input"] and
+                       "read_file" in str(i) for i in corrected["input"]), "Missing correction guidance"
         session, = json.loads((profile / "sessions.json").read_bytes())["sessions"]
         for body in requests:
             assert prompt in str(body["input"]), (stage, body["input"][-1])
             facts, = [read_facts(item) for item in body["input"] if item.get("role") == "user"
                       and "<agent_runtime_context>" in str(item.get("content"))]
             assert facts["output_only"] and facts["output_parts"] and "output_parts_required" not in facts, facts
-            menu = {tool["name"] for group in body["tools"] for tool in group.get("tools", [])}
+            menu = {tool["name"] for tool in body["tools"] if tool["type"]=="function" and not tool.get("namespace")}
             assert {"read_file", "create_file"} <= menu and not menu.intersection({"edit_file", "run_project_command"}), menu
-            assert MARKER not in str(body["input"]) and "never-publish" not in str(body["input"])
+        for _, body in peer.calls:
+            assert "never-publish" not in str(body) and "rejected.md" not in str(body)
+            for item in body["input"]:
+                if item.get("type") in ("function_call", "function_call_output"):
+                    assert item["call_id"] in {"call_"+k.removesuffix(".txt") for k in CONTENTS} | {"call_report"}
+
         assert session["threadId"] and session["projectId"] == "a"
         return requests, (session["id"], session["threadId"])
 

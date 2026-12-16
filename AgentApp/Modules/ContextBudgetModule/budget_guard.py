@@ -26,18 +26,23 @@ def sibling(name):
     return module
 
 
+def load_document_limits():
+    return projection.load_document_limits(__file__)
+
+
 task_usage = sibling("task_usage")
-recovery_memory = sibling("recovery_memory")
-recovery_policy = sibling("recovery_policy")
 tool_rejection = sibling("tool_rejection")
 lesson_engine = sibling("lesson_engine")
 projection = sibling("context_projection")
+DOC = projection.DOC
 project_request = projection.project_request
 
 try:
-    from ticket_context import effective_read_page
+    from ticket_context import effective_read_page, verification_only
 except ModuleNotFoundError:  # Embedded runners may load the relay by filename.
-    effective_read_page = sibling("ticket_context").effective_read_page
+    ticket_module = sibling("ticket_context")
+    effective_read_page = ticket_module.effective_read_page
+    verification_only = ticket_module.verification_only
 
 
 def encode(obj):
@@ -202,13 +207,12 @@ class CheckpointArgumentError(CorrectableSelection):
     reason = "checkpoint"
 
 
-class ReplayedReadError(ToolSelectionError):
+class ReplayedReadError(CorrectableSelection):
     reason = "repeat_read"
 
-    def __init__(self, reads, source):
+    def __init__(self, path, lo, hi):
         super().__init__("请求行段已在当前文件版本回读。请查看本轮核验原文与缺口，读取新行或给出阶段报告。")
-        self.reads = reads
-        self.source = source
+        self.requested_read = (path, lo, hi)
 
 
 def exhausted_read(source, lo, hi):
@@ -221,26 +225,13 @@ def exhausted_read(source, lo, hi):
     return lo <= hi and any(a <= lo and hi <= b for a,b in source.get("replayed_ranges", ()))
 
 
-def recovery_excerpts(source):
-    """Offer only requested, complete lines when the full recovery frame exceeds the input budget."""
-    lo, hi = source["requested_range"]
-    lines = [(n,text) for block in source["exact_excerpts"]
-             for n,text in enumerate(block["text"].split("\n"), block["start_line"]) if lo <= n <= hi]
-    keep = len(lines)
-    while keep:
-        blocks = []
-        for n,text in lines[:keep]:
-            if blocks and blocks[-1]["end_line"] == n-1:
-                blocks[-1]["end_line"] = n
-                blocks[-1]["text"] += "\n" + text
-            else:
-                blocks.append({"start_line":n, "end_line":n, "text":text})
-        yield blocks
-        keep //= 2
-    # A long first line may not fit. Check the other authenticated lines before reporting zero.
-    for n,text in sorted(lines[1:], key=lambda pair: len(pair[1].encode("utf-8"))):
-        yield [{"start_line":n, "end_line":n, "text":text}]
-    yield []
+def valid_text(value, limit):
+    if not isinstance(value, str) or "\x00" in value:
+        return False
+    try:
+        return len(value.encode("utf-16-le")) <= 2 * limit
+    except UnicodeEncodeError:
+        return False
 
 
 def check_checkpoint_arguments(args, fields):
@@ -265,8 +256,8 @@ def check_checkpoint_arguments(args, fields):
     if "public_note" in fields:
         allowed.add("public_note")
         if "public_note" in args:
-            limit = min(240, fields["public_note"].get("maxLength", 240))
-            if not isinstance(args["public_note"], str) or len(args["public_note"]) > limit:
+            limit = min(DOC["NoteUnits"], fields["public_note"].get("maxLength", DOC["NoteUnits"]))
+            if not valid_text(args["public_note"], limit):
                 raise CheckpointArgumentError(f"可选字段 public_note 须为不超过 {limit} 字符的文本。")
     if args.keys() - allowed:
         raise CheckpointArgumentError("检查点含未声明字段，本轮允许：" + ", ".join(sorted(allowed)))
@@ -284,13 +275,15 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
         if kind in ("message", "reasoning", "compaction"):
             continue
         name = item.get("name", "")
-        namespace = item.get("namespace") or ""
+        if not isinstance(item.get("namespace",""), str) or not isinstance(name,str):
+            raise ToolSelectionError("工具调用身份无效。")
+        namespace = item.get("namespace","")
         if (inspection_only and not inspection_name(name, namespace)
-                and name.removeprefix("mcp__gamesprout_project__") != "export_command"):
+                and name != "export_command"):
             continue
         if kind == "function_call" and (namespace, name) in allowed:
             if required_checkpoint:
-                if name.removeprefix("mcp__gamesprout_project__") != "ticket_checkpoint":
+                if name != "ticket_checkpoint":
                     raise ToolSelectionError("本轮只能调用已公布的工单检查点")
                 call_id = item.get("call_id")
                 if isinstance(call_id, str) and call_id:
@@ -300,7 +293,7 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
                 if len(checkpoint_calls) > 1:
                     raise ToolSelectionError("一次工单检查点只能选择一个后续动作")
             if terminal:
-                error = (CheckpointArgumentError if name.removeprefix("mcp__gamesprout_project__") == "ticket_checkpoint"
+                error = (CheckpointArgumentError if name == "ticket_checkpoint"
                          else ToolSelectionError)
                 try:
                     args = json.loads(item.get("arguments") or "null", object_pairs_hook=unique_object)
@@ -308,9 +301,9 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
                     raise error("工具调用参数不是有效 JSON") from None
                 if item.get("status") in ("incomplete", "in_progress") or not isinstance(args, dict):
                     raise error("工具调用参数不完整，未提交给执行器")
-                if name.removeprefix("mcp__gamesprout_project__") == PROJECT_INSPECTION:
+                if name == PROJECT_INSPECTION:
                     check_inspection_arguments(args)
-                if name.removeprefix("mcp__gamesprout_project__") == "export_command":
+                if name == "export_command":
                     check_export_command(args)
                 if work_args and (args != work_args or not all(type(v) is int for v in args.values())):
                     raise ToolSelectionError("工单首次读取的编号或交付版本与原生事件不符")
@@ -327,8 +320,21 @@ def unique_object(pairs):
     return obj
 
 
-def response_packets(response, *, governed=False):
+class BufferedStream(bytes):
+    """One wire decode shared by validation, metering and rejection checks."""
+    def __new__(cls, wire, frames=None):
+        body = super().__new__(cls, wire)
+        body.frames = frames if frames is not None else list(response_packets(io.BytesIO(wire)))
+        return body
+
+
+def response_packets(response):
     """Decode whole SSE events, retaining their original bytes for forwarding."""
+    if isinstance(response, BufferedStream):
+        yield from response.frames
+        return
+    if isinstance(response, bytes):
+        response = io.BytesIO(response)
     packet, data = [], []
     for line in response:
         packet.append(line)
@@ -340,7 +346,7 @@ def response_packets(response, *, governed=False):
         if data == [b"[DONE]"]:
             record = b"[DONE]"
         elif data:
-            record = json.loads(b"\n".join(data), object_pairs_hook=unique_object if governed else None)
+            record = json.loads(b"\n".join(data), object_pairs_hook=unique_object, parse_constant=tool_rejection.invalid_constant)
             if not isinstance(record, dict):
                 raise ValueError("模型返回了无效的流事件")
             if "response" in record and not isinstance(record["response"],dict):
@@ -356,7 +362,7 @@ def buffered_calls(body, streaming):
     if not streaming:
         yield from json.loads(body).get("output") or []
         return
-    for _, record in response_packets(io.BytesIO(body)):
+    for _, record in response_packets(body):
         if not isinstance(record, dict):
             continue
         if record.get("type") == "response.output_item.done":
@@ -411,7 +417,7 @@ def coordinator_stream(response, allowed, work_args=None, required_checkpoint=Fa
     called = False
     checkpoint_calls = set()
     ended = False
-    for packet, record in response_packets(response, governed=bool(inspect_record)):
+    for packet, record in response_packets(response):
         if inspect_record and record is not None:
             if ended:
                 raise ValueError("模型在流结束后继续发送数据")
@@ -455,7 +461,7 @@ MISSING_COMPLETION = "模型响应中断，未收到结束事件，未下发工�
 def require_completed_stream(body):
     """An invalid selection can count as an attempt only after a complete upstream response."""
     completed = False
-    for _, record in response_packets(io.BytesIO(body)):
+    for _, record in response_packets(body):
         if record is None or (completed and record == b"[DONE]"):
             continue
         if record == b"[DONE]":
@@ -475,8 +481,7 @@ def require_completed_stream(body):
 
 
 MAX_GOVERNED_RESPONSE = 2 * 1024 * 1024
-DEFAULT_OUTPUT_TOKENS = 4096
-DEEPSEEK_OUTPUT_TOKENS = 16384
+BUFFER_TOKEN_BLOCK = 4096
 FILE_DISCOVERY = frozenset({"ticket_find_files", "ticket_list_directory", "ticket_search_text"})
 FILE_QUERIES = FILE_DISCOVERY | {"ticket_read_file"}
 # Static inspection stays separate from ticket file-query batches.
@@ -530,7 +535,7 @@ MAX_INSPECTION_CALLS = 8
 
 
 def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_fields, allow_text_terminal=False,
-                      check_action=None, batch_policy=None, output_context=None, expected_part=None):
+                      check_action=None, batch_policy=None, output_context=None, expected_part=None, verification=False):
     """Validate the final snapshot and every earlier executable item before publishing any tool bytes."""
     identities, finished_calls, done_items = {}, {}, {}
     item_ids, indexes, final_arguments = {}, {}, set()
@@ -563,7 +568,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             if key in finished_calls and not same_arguments(finished_calls[key],args):
                 raise ToolSelectionError("模型在已完成的工具调用上修改了参数")
             finished_calls[key] = args
-            if name[1].removeprefix("mcp__gamesprout_project__") == "ticket_checkpoint":
+            if name[1] == "ticket_checkpoint":
                 check_checkpoint_arguments(args, checkpoint_fields[name])
 
     def snapshot(result, expected_status=None):
@@ -680,7 +685,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
 
     if streaming:
         try:
-            for _ in coordinator_stream(io.BytesIO(body), allowed, required_checkpoint=required_checkpoint, inspect_record=inspect):
+            for _ in coordinator_stream(body, allowed, required_checkpoint=required_checkpoint, inspect_record=inspect):
                 pass
         except ToolSelectionError:
             # An item or heartbeat can expose bad arguments before a connection drops.
@@ -704,8 +709,12 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
     # A changed filename between the deltas and final snapshot is still an error.
     bound = {}
     if completed and completed.get("status") == "completed":
-        calls = [i for i in completed.get("output", []) if client_tool(i)]
+        # SSE frames are shared with the rejection verifier. Project the
+        # host filename on copies until the entire batch has passed.
+        calls = [dict(i) if streaming else i for i in completed.get("output", []) if client_tool(i)]
         for item in calls:
+            if verification:
+                check_verification_action(item,finished_calls[item["call_id"]],batch_policy)
             if output_context is not None:
                 if bind_document_path(item, output_context):
                     if expected_part is not None and finished_calls[item["call_id"]].get("part") != expected_part:
@@ -716,6 +725,8 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             if check_action:
                 check_action(item)
         if len(calls) > 1:
+            if verification and any(i["name"] == "ticket_build" for i in calls):
+                raise BatchError("受管隔离测试须单独调用并等待回执。")
             if not batch_policy:
                 raise BatchError("本轮仅可提交一个工具调用，请等待回执")
             batch_policy.check(calls, finished_calls, output_context)
@@ -734,7 +745,7 @@ def bound_argument_stream(body, bound, streams):
 
     output = bytearray()
     emitted = set()
-    for packet, record in response_packets(io.BytesIO(body)):
+    for packet, record in response_packets(body):
         changed = False
         if isinstance(record, dict):
             kind = record["type"]
@@ -767,7 +778,7 @@ def collaboration_event(item):
 
 def request_turn(req):
     metadata = (req.get("client_metadata") or {}).get("x-codex-turn-metadata")
-    return json.loads(metadata) if isinstance(metadata, str) else {}
+    return json.loads(metadata,object_pairs_hook=unique_object) if isinstance(metadata, str) else {}
 
 
 def is_execution_turn(turn):
@@ -797,25 +808,13 @@ class NativeStream:
 
 
 class NativeCorrections:
-    """One non-executable rejection per native turn. Never trust a marker from history alone."""
+    """A volatile lease binds a single native resampling to its durable turn claim."""
     TTL = 1800
 
-    def __init__(self):
+    def __init__(self, ledger):
         self.lock = threading.Lock()
         self.entries = {}
-
-    @staticmethod
-    def has_receipt(items):
-        if not isinstance(items, list) or not items:
-            return False
-        last = items[-1]
-        if not isinstance(last, dict):
-            return False
-        if last.get("name") == tool_rejection.NAME:
-            return True
-        return (last.get("type") == "function_call_output" and
-                (last.get("output") == "unsupported call: " + tool_rejection.NAME
-                 or len(items) > 1 and isinstance(items[-2], dict) and items[-2].get("name") == tool_rejection.NAME))
+        self.ledger = ledger
 
     def _expire(self):
         cutoff = time.monotonic() - self.TTL
@@ -825,38 +824,43 @@ class NativeCorrections:
                 break
             del self.entries[oldest]
 
-    def issue(self, key, binding, call_id, *, batch=False):
+    def issue(self, key, binding, billing, reason, requested_read=None, *, proposal):
+        token = secrets.token_hex(32)
+        digest = hashlib.sha256(bytes.fromhex(token)).digest()
         with self.lock:
             self._expire()
-            if key in self.entries or len(self.entries) >= 512:
-                return False
-            self.entries[key] = (time.monotonic(), (binding, call_id, batch))
-            return True
+            if (key in self.entries or len(self.entries) >= 512 or not billing
+                    or not self.ledger.issue_correction(hashlib.sha256(encode(key)).digest(),billing,digest,proposal)):
+                return None
+            self.entries[key] = time.monotonic(), digest, binding, reason, requested_read
+        return token
 
-    def consume(self, key, binding, items):
+    def requested_read(self, key, receipt):
+        # Reopen only the targeted interval. No file text survives a request.
         with self.lock:
             self._expire()
-            issued, pending = self.entries.get(key, (None, None))
-            if not pending and not self.has_receipt(items):
-                return False
-            if not pending or binding is None or pending[0] != binding or not tool_rejection.matching_output(items, pending[1]):
-                raise ValueError("无法核对本轮拒绝回执或任务授权已变化，未追加推理请求。")
-            self.entries[key] = (issued, None)
-            return "batch" if pending[2] else "selection"
+            row = self.entries.get(key)
+            if row and receipt and secrets.compare_digest(receipt, row[1]):
+                return row[4]
+        return None
 
-
-def provider_history(items):
-    """The native no-op pair has no provider call or reasoning to echo."""
-    if not isinstance(items, list):
-        return items
-    result = []
-    for item in items:
-        if (result and isinstance(result[-1], dict) and result[-1].get("name") == tool_rejection.NAME
-                and tool_rejection.matching_output([result[-1], item], result[-1].get("call_id"))):
-            result.pop()
-        else:
-            result.append(item)
-    return result
+    def consume(self, key, binding, billing, receipt, *, proposal):
+        turn = hashlib.sha256(encode(key)).digest()
+        with self.lock:
+            self._expire()
+            row = self.entries.get(key)
+            if not receipt:
+                if self.ledger.rejected_proposal(turn,proposal):
+                    raise ValueError("本轮原请求已被拒绝，不可无凭据重复推理。")
+                self.entries.pop(key,None)
+                return None
+            if (not row or not receipt or not secrets.compare_digest(receipt,row[1])
+                    or binding != row[2] or not billing):
+                raise ValueError("原生纠正缺少有效的本轮回执或授权已变更，未追加推理请求。")
+            del self.entries[key]
+            if not self.ledger.consume_correction(turn,billing,receipt,proposal):
+                raise ValueError("本轮纠正资格已使用或费用归属无效，未追加推理请求。")
+            return row[3]
 
 
 def starts_user_turn(req):
@@ -925,8 +929,8 @@ def first_dispatch_inbox(req, context):
         if not isinstance(key, str) or not key:
             continue
         if (item_type == "function_call" and current.get("status") not in ("in_progress","incomplete")
-                and (current.get("namespace") or "") in ("","functions","mcp__gamesprout_project")
-                and current.get("name","").removeprefix("mcp__gamesprout_project__") == "collaboration_inbox"):
+                and current.get("namespace") in (None,"")
+                and current.get("name","") == "collaboration_inbox"):
             try:
                 actual = json.loads(current.get("arguments",""))
             except (TypeError,ValueError):
@@ -995,13 +999,9 @@ WORK_TOOLS = TICKET_TOOLS | {PROJECT_INSPECTION}
 
 
 def declared_functions(groups):
-    for group in groups or ():
-        if group.get("type") == "namespace":
-            for tool in group.get("tools", ()):
-                if tool.get("type") == "function":
-                    yield group["name"], tool
-        elif group.get("type") == "function":
-            yield "", group
+    for tool in groups or ():
+        if tool.get("type") == "function" and tool.get("namespace") in (None, ""):
+            yield "", tool
 
 
 def delivery_parameters(params, ticket):
@@ -1031,10 +1031,11 @@ def delivery_parameters(params, ticket):
 
 def workflow_menu(req, workflow, control):
     """Narrow the advertised menu using the authenticated host projection. C++ checks calls again."""
-    workflow = workflow or {}
-    steps = [step for step in workflow.get("actions", [])
-             if step in ("compare","hypothesize","propose","update","apply","task","verify")]
-    denied = WORK_TOOLS.intersection(workflow.get("denied_tools", []))
+    steps = workflow["workflow_actions"]
+    denied = WORK_TOOLS.difference(workflow["allowed_tools"])
+    if workflow.get("verificationOnly") is True:
+        steps = []
+        denied |= WORK_TOOLS - VERIFICATION_TOOLS
     if (control and (control.get("stage") in ("checkpoint", "recovery_review")
                      or control.get("allow_inspection") is False
                      or control.get("stage") == "act" and control["decision"]["next"] != "inspect")):
@@ -1042,13 +1043,14 @@ def workflow_menu(req, workflow, control):
         # must not re-enable inspection in a restricted round.
         denied = denied | {PROJECT_INSPECTION}
     omit_ticket_tools(req, denied | (set() if steps else {"ticket_workflow"}))
-    if not workflow:
-        return control
     for _, tool in declared_functions(req.get("tools")):
-        name = tool["name"].removeprefix("mcp__gamesprout_project__")
+        name = tool["name"]
         fields = tool.get("parameters", {}).get("properties", {})
         if name == "ticket_workflow" and "action" in fields:
-            fields["action"]["enum"] = steps
+            action = fields["action"]
+            action["enum"] = [v for v in steps if v in action.get("enum", steps) and v == action.get("const",v)]
+            if not action["enum"]:
+                raise ValueError("流程操作与当前原生工具声明不匹配。")
         if name == "ticket_checkpoint" and "next" in fields:
             choices = fields["next"].get("enum", [])
             if "ticket_apply_patch" in denied:
@@ -1056,14 +1058,15 @@ def workflow_menu(req, workflow, control):
             if "ticket_build" in denied and "run_isolated_command" in denied:
                 choices = [value for value in choices if value != "verify"]
             fields["next"]["enum"] = choices
-    req["instructions"] = (req.get("instructions") or "") + (
-        "\nFollow work_state.workflow.next and its current actions. Only ticket_workflow advances a plan or diagnosis. "
-        "A checkpoint cannot grant permissions. A build does not prove tests passed. Cite the current receipt, "
-        "and report an unavailable prerequisite instead of claiming completion.")
+    if not workflow.get("verificationOnly"):
+        req["instructions"] = (req.get("instructions") or "") + (
+            "\nFollow work_state.workflow.next and its current actions. Only ticket_workflow advances a plan or diagnosis. "
+            "A checkpoint cannot grant permissions. A build does not prove tests passed. Cite the current receipt, "
+            "and report an unavailable prerequisite instead of claiming completion.")
     # A checkpoint from before a workflow transition cannot force a now forbidden tool.
     # The file replay detector is still active in the normal execution menu.
     next_step = ((control or {}).get("decision") or {}).get("next")
-    if (steps and workflow.get("stage") in ("compare","hypothesize","propose","apply","verify")
+    if (workflow["requires_action"]
             or next_step == "change" and "ticket_apply_patch" in denied
             or next_step == "verify" and "ticket_build" in denied):
         return None
@@ -1082,7 +1085,7 @@ def bind_ticket_export(req, context):
     if "ticket_create_file" not in published:
         omit_ticket_tools(req, {"ticket_stage_text"})
     for _, tool in declared_functions(req.get("tools")):
-        name = tool["name"].removeprefix("mcp__gamesprout_project__")
+        name = tool["name"]
         if name == "ticket_stage_text":
             tool["description"] = "Stage a new output file with kind=file. Commit its draft_id via ticket_create_file."
             params = tool.setdefault("parameters", {"type":"object"})
@@ -1119,7 +1122,7 @@ def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(),
         allowed = FILE_QUERIES | {PROJECT_INSPECTION, "collaboration_request", "ticket_checkpoint"}
         if req.get("tool_choice") == "none":
             allowed = set()
-        current_names = {name.removeprefix("mcp__gamesprout_project__") for _, name in current_tools}
+        current_names = {name for _, name in current_tools}
         transitions = {step for step in ("change","verify") if current_names.intersection(menus[step])}
     if active == "act":
         if drafts and control["decision"]["next"] == "change":
@@ -1133,39 +1136,32 @@ def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(),
     published = []
     published_names = set()
     checkpoint_options = []
-    for group in req.get("tools", []):
-        namespaced = group.get("type") == "namespace"
-        functions = []
-        for tool in group.get("tools", []) if namespaced else [group]:
-            name = tool.get("name", "").removeprefix("mcp__gamesprout_project__")
-            if name not in allowed:
+    for _, tool in declared_functions(req.get("tools")):
+        name = tool.get("name", "")
+        if name not in allowed:
+            continue
+        if active == "read_stall" and ("", tool.get("name")) not in current_tools:
+            continue
+        if active in ("read_stall","recovery_review") and name == "collaboration_request":
+            params = delivery_parameters(tool.get("parameters", {}), ticket)
+            if params is None:
                 continue
-            if active == "read_stall" and (group.get("name") if namespaced else "", tool.get("name")) not in current_tools:
+            tool = {**tool, "parameters":params}
+        if name == "ticket_checkpoint":
+            params = tool.get("parameters", {})
+            props = params.get("properties", {})
+            inspect_allowed = not control or control.get("allow_inspection", False)
+            options = [value for value in props.get("next", {}).get("enum", [])
+                       if value in menus and (value != "inspect" or inspect_allowed)]
+            if active == "read_stall":
+                options = [value for value in options if value in transitions]
+            if not options or "reason" not in props:
                 continue
-            if active in ("read_stall","recovery_review") and name == "collaboration_request":
-                params = delivery_parameters(tool.get("parameters", {}), ticket)
-                if params is None:
-                    continue
-                tool = {**tool, "parameters":params}
-            if name == "ticket_checkpoint":
-                params = tool.get("parameters", {})
-                props = params.get("properties", {})
-                inspect_allowed = not control or control.get("allow_inspection", False)
-                options = [value for value in props.get("next", {}).get("enum", [])
-                           if value in menus and (value != "inspect" or inspect_allowed)]
-                if active == "read_stall":
-                    options = [value for value in options if value in transitions]
-                if not options or "reason" not in props:
-                    continue
-                checkpoint_options.extend(option for option in options if option not in checkpoint_options)
-                tool = {**tool, "parameters":{**params, "properties":{**props,
-                    "next":{**props["next"], "enum":options}}}}
-            functions.append(tool)
-            published_names.add(name)
-        if namespaced and functions:
-            published.append({**group, "tools":functions})
-        else:
-            published.extend(functions)
+            checkpoint_options.extend(option for option in options if option not in checkpoint_options)
+            tool = {**tool, "parameters":{**params, "properties":{**props,
+                "next":{**props["next"], "enum":options}}}}
+        published.append(tool)
+        published_names.add(name)
     if active in ("checkpoint", "act") and not published:
         raise ValueError("当前工单缺少下一步所需的已注册工具，请重新打开使用新版插件的 AgentApp。")
     req["tools"] = published
@@ -1232,21 +1228,8 @@ def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(),
     req["instructions"] = previous + "\n" + guidance
 
 
-def tool_declarations(req, drain_cached=False):
-    # Strata can also call historical and deferred functions. Preserve native item
-    # identities when republishing all eligible tools in the current menu.
-    declarations = list(req.get("tools") or [])
-    if isinstance(req.get("input"), list):
-        for item in req["input"]:
-            if isinstance(item, dict) and item.get("type") in ("additional_tools", "tool_search_output"):
-                declarations.extend(item.get("tools") or [])
-                if drain_cached:
-                    item["tools"] = []
-    return declarations
-
-
 def restrict_project_tools(req, inbox=None, isolated_executor=False, direct_tools=None):
-    """Publish only host-authorized functions, including cached and deferred declarations."""
+    """Intersect this request’s native dynamicTools with the host grants."""
     if direct_tools is not None:
         allowed = direct_tools
     else:
@@ -1266,36 +1249,26 @@ def restrict_project_tools(req, inbox=None, isolated_executor=False, direct_tool
             if (not isinstance(target, dict) or target.get("type") != "function"
                     or set(target) - {"type", "name", "namespace"} or not isinstance(target.get("name"), str)):
                 raise ValueError("只接受本轮已公布的项目工具名称")
-            targets.add((target.get("namespace"), target["name"]))
+            if target.get("namespace") not in (None,""):
+                raise ValueError("项目工具必须来自本轮原生声明")
+            targets.add(target["name"])
         choice = choice.get("mode", "auto") if choice.get("type") == "allowed_tools" else "required"
     if choice not in (None, "auto", "required", "none"):
         raise ValueError("项目工具选择模式无效")
-    for group in tool_declarations(req, drain_cached=True):
-        namespace = group.get("name") if group.get("type") == "namespace" else None
-        if namespace is not None and namespace not in ("mcp__gamesprout_project", "functions"):
+    for _, tool in declared_functions(req.get("tools")):
+        name = tool.get("name")
+        if name not in allowed or targets and name not in targets:
             continue
-        functions = []
-        for tool in group.get("tools", []) if namespace is not None else [group]:
-            name = tool.get("name", "")
-            if (tool.get("type") != "function" or name.removeprefix("mcp__gamesprout_project__") not in allowed
-                    or (namespace, name) in advertised):
-                continue
-            if targets:
-                selected = targets.intersection(((namespace, name), (None, name)))
-                if not selected:
-                    continue
-                matched.update(selected)
-            # These turns use host-bound tools directly without native discovery.
-            published = {k: v for k, v in tool.items() if k != "defer_loading"}
-            if inbox:
-                published["parameters"] = {"type": "object", "additionalProperties": False, "required": list(inbox),
-                    "properties": {k: {"type": "integer", "enum": [v]} for k, v in inbox.items()}}
-            functions.append(published)
-            advertised.add((namespace, name))
-        if functions and namespace is not None:
-            groups.append({**group, "tools": functions})
-        else:
-            groups.extend(functions)
+        if name in advertised:
+            raise ValueError("本轮原生工具声明重名")
+        if targets:
+            matched.add(name)
+        published = {k: v for k, v in tool.items() if k != "defer_loading"}
+        if inbox:
+            published["parameters"] = {"type": "object", "additionalProperties": False, "required": list(inbox),
+                "properties": {k: {"type": "integer", "enum": [v]} for k, v in inbox.items()}}
+        groups.append(published)
+        advertised.add(name)
     req["tools"] = groups
     if targets != matched:
         raise ValueError("请求选择了当前会话未开放的工具")
@@ -1314,21 +1287,7 @@ def restrict_project_tools(req, inbox=None, isolated_executor=False, direct_tool
 
 
 def omit_ticket_tools(req, names=TICKET_TOOLS):
-    # Codex caches declarations across turns, including lazily discovered ones in history.
-    items = req.get("input")
-    for item in [req, *(items if isinstance(items, list) else [])]:
-        if not isinstance(item, dict) or "tools" not in item:
-            continue
-        kept = []
-        for spec in item["tools"]:
-            if spec.get("type") == "namespace" and spec.get("name") in ("functions", "mcp__gamesprout_project"):
-                members = [t for t in spec.get("tools", [])
-                           if t.get("name", "").removeprefix("mcp__gamesprout_project__") not in names]
-                if members:
-                    kept.append({**spec, "tools": members})
-            elif spec.get("name", "").removeprefix("mcp__gamesprout_project__") not in names:
-                kept.append(spec)
-        item["tools"] = kept
+    req["tools"] = [t for t in req.get("tools") or () if t.get("name") not in names]
 
 
 PROJECT_WRITES = frozenset({"create_file", "edit_file"})
@@ -1338,10 +1297,9 @@ BOUND_DOCUMENT_DESCRIPTION = ("Write one section to the host-bound document. Omi
                               "Supply part, final, content in that order.")
 COMPLETE_FILE_HINT = (" Supply complete content in one call using only the current schema. "
                       "Ignore earlier staging instructions and receipts.")
-OUTPUT_PARTS_MAX = 64
-DOCUMENT_PART_UNITS = 32768
-DOCUMENT_CALL_BYTES = 256 * 1024  # The native MCP server also accounts for envelope bytes.
-PROJECT_NAMESPACE = "mcp__gamesprout_project"
+OUTPUT_PARTS_MAX = DOC["MaxParts"]
+DOCUMENT_PART_UNITS = DOC["PartUnits"]
+DOCUMENT_CALL_BYTES = DOC["PartCallBytes"]
 SHARED_READS = {
     "read_file": {"path","start_line","line_count","public_note"},
     "list_directory": {"path","offset","limit","public_note"},
@@ -1368,7 +1326,7 @@ def check_batch_fields(args, schema):
 
 
 def project_query(name, args, context, fields):
-    """Compare effective pages even for name-only registrations. The MCP host
+    """Compare effective pages even for name-only registrations. The tool host
     resolves roots and checks filesystem permissions. Never open a model path here.
     """
     args = dict(args)
@@ -1381,7 +1339,7 @@ def project_query(name, args, context, fields):
         elif not isinstance(value, str) or "\0" in value:
             raise ToolSelectionError("批量读取的文本参数无效")
     note = args.pop("public_note","")
-    if name in SHARED_READS and len(note.encode("utf-16-le")) > 480:
+    if name in SHARED_READS and not valid_text(note, DOC["NoteUnits"]):
         raise ToolSelectionError("批量读取的说明过长")
     for key, spec in fields.items():
         if "default" in spec and key != "public_note":
@@ -1437,7 +1395,7 @@ class BatchPolicy:
     def __init__(self, stage, req, ticket_reads=False):
         self.stage = stage
         menu = set(available_project_functions(req))
-        names = {name.removeprefix(PROJECT_NAMESPACE+"__") for _,name in menu}
+        names = {name for _,name in menu}
         reads = PROJECT_READS if stage == "output" else FILE_QUERIES if ticket_reads else set()
         self.queries = names & reads
         self.functions = {(ns,t["name"]):t for ns,t in declared_functions(req.get("tools"))
@@ -1457,7 +1415,7 @@ class BatchPolicy:
         queries = set()
         reads = 0
         for item in calls:
-            name = item["name"].removeprefix(PROJECT_NAMESPACE+"__")
+            name = item["name"]
             args = arguments[item["call_id"]]
             if self.stage == "project":
                 if name == "create_file" and ("part" in args or "final" in args):
@@ -1491,104 +1449,13 @@ class BatchPolicy:
             raise error("同一批包含重复查询，请合并重复项。")
 
 
-def bind_read_names(body, streaming, allowed, context, stage, req):
-    """Resolve read spellings against the final menu, without adding any tool or changing arguments."""
-    if not allowed or (b"ticket_" not in body and b"mcp__gamesprout_project::" not in body):
-        return body
-    # A ticket path is project-relative. A project tool normally uses a selected
-    # responsibility root. They coincide only for the sole owner of the whole project.
-    roots = context.get("workspace_roots")
-    project_root = (stage in ("project","output") and context.get("agent_role") == "project_lead"
-                    and context.get("agent_id") == context.get("session_id") and context.get("agent_id")
-                    and context.get("callable_sessions") == [] and context.get("relative_directories") == ["."]
-                    and isinstance(roots,list) and len(roots) == 1 and roots[0] == context.get("cwd"))
-    menu = set(available_project_functions(req)) & allowed
-    aliases = {}
-    for read in SHARED_READS:
-        for source in (read, "ticket_" + read):
-            target = read if project_root else source
-            matches = [(ns,name) for ns,name in menu if name.removeprefix(PROJECT_NAMESPACE+"__") == target]
-            if len(matches) != 1:
-                continue
-            # Some providers serialize namespace::name as a single bare name.
-            aliases["", PROJECT_NAMESPACE+"::"+source] = matches[0]
-            if source != target:
-                aliases[PROJECT_NAMESPACE,source] = matches[0]
-                aliases["",PROJECT_NAMESPACE+"__"+source] = matches[0]
-                aliases["",source] = matches[0]
-    if not aliases:
-        return body
-    identities = {}
-
-    def translate(item, final):
-        if not isinstance(item,dict) or item.get("type") != "function_call":
-            return False
-        key = item.get("call_id")
-        original = item.get("namespace", ""), item.get("name")
-        if not all(isinstance(v, str) for v in original):
-            raise ToolSelectionError("工具名称或命名空间无效")
-        if isinstance(key,str):
-            first = identities.setdefault(key,original)
-            if first != original and (first in aliases or original in aliases):
-                raise ToolSelectionError("模型在同一调用标识上修改了工具")
-        if original in allowed or original not in aliases:
-            return False
-        ns,name = aliases[original]
-        read = name.removeprefix(PROJECT_NAMESPACE+"__")
-        if final and read in SHARED_READS:
-            try:
-                args = json.loads(item.get("arguments",""))
-            except (ValueError,TypeError):
-                raise ToolSelectionError("读取参数不是有效 JSON") from None
-            if not isinstance(args,dict) or args.keys() - SHARED_READS[read]:
-                raise ToolSelectionError("历史读取调用不能选择其他工作区或使用额外字段")
-            path = args.get("path",".")
-            if (path != "." or read == "read_file") and not valid_project_path(path):
-                raise ToolSelectionError("读取路径必须是项目内的相对路径")
-        item["name"] = name
-        if ns:
-            item["namespace"] = ns
-        else:
-            item.pop("namespace",None)
-        return True
-
-    def translate_output(result, final):
-        changed = False
-        for item in result.get("output") or []:
-            changed |= translate(item, final or isinstance(item,dict) and item.get("status") == "completed")
-        if stage == "output" and final and len(identities) > 1 and any(
-                pair not in allowed and pair in aliases for pair in identities.values()):
-            raise ToolSelectionError("批量调用必须直接使用当前菜单的工具名称和命名空间")
-        return changed
-
-    if not streaming:
-        result = json.loads(body)
-        return encode(result) if translate_output(result,True) else body
-    updated = bytearray()
-    changed = False
-    for packet,record in response_packets(io.BytesIO(body)):
-        rewrite = False
-        if isinstance(record,dict):
-            kind = record.get("type")
-            rewrite = translate(record.get("item"),kind == "response.output_item.done")
-            if "response" in record:
-                rewrite |= translate_output(record["response"],kind == "response.completed")
-        if rewrite:
-            changed = True
-            updated.extend(b"".join(line for line in packet if not line.startswith(b"data:") and line.strip()))
-            updated.extend(b"data: " + encode(record) + b"\n\n")
-        else:
-            updated.extend(b"".join(packet))
-    return bytes(updated) if changed else body
-
-
 def ordinary_guard(context):
     # Only the authenticated per-turn binding chooses this mode. Workflow,
     # dispatch and review sessions keep their existing, narrower menus.
     if (context.get("isolated_work_order") or context.get("session_work") or context.get("dispatch_only")
             or context.get("opening_work_inbox") or context.get("work_state", {}).get("workflow")):
         return None
-    if context.get("output_only") is True:
+    if context.get("output_only") is True and not context.get("verificationOnly"):
         return "output"
     # Even restored sessions or requests with cached native declarations must
     # use host-owned tools. No user text or role can grant a raw host shell.
@@ -1598,7 +1465,7 @@ def ordinary_guard(context):
 
 
 def can_publish(context):
-    return (context.get("output_writable") is True and bool(context.get("output_directory"))
+    return (not context.get("verificationOnly") and context.get("output_writable") is True and bool(context.get("output_directory"))
             and context.get("agent_role") in ("project_lead", "component_lead")
             and bool(context.get("agent_id")) and context["agent_id"] == context.get("session_id"))
 
@@ -1634,7 +1501,7 @@ def document_target(context):
 
 def bind_document_path(item, context):
     """Only a new, validated model response can receive the host target. Never repair history."""
-    if item["name"].removeprefix(PROJECT_NAMESPACE + "__") != "create_file":
+    if item["name"] != "create_file":
         return False
     target = document_target(context)
     if not target:
@@ -1657,14 +1524,13 @@ def bind_document_path(item, context):
     return True
 
 
-def bind_ordinary_guard(req, context):
+def bind_ordinary_guard(req, context, *, child_test=False):
     stage = ordinary_guard(context)
     if not stage:
         return
     choice = req.get("tool_choice")
     disabled = choice == "none" or isinstance(choice, dict) and choice.get("mode") == "none"
     if disabled or not is_execution_turn(request_turn(req)):
-        tool_declarations(req, drain_cached=True)
         req["tools"] = []
         req.pop("tool_choice", None)
         return
@@ -1674,13 +1540,19 @@ def bind_ordinary_guard(req, context):
     if stage == "output":
         if can_publish(context):
             allowed = allowed | ({"create_file"} if output_parts_required(context) else OUTPUT_TOOLS)
-    elif context.get("agent_role") in ("project_lead", "component_lead"):
+    elif not context.get("verificationOnly") and context.get("agent_role") in ("project_lead", "component_lead"):
         allowed = allowed | {"collaboration_request", "collaboration_inbox", "delegate_tasks"}
         if context.get("sandbox") != "read-only":
             allowed = allowed | PROJECT_WRITES
         if can_publish(context):
             allowed = allowed | {"export_command"}
-    if (stage == "project" and context.get("project_commands") is True
+    if (stage == "project" and context.get("allow_plan") is True and not context.get("verificationOnly")
+            and not context.get("output_only") and context.get("agent_role") in ("project_lead","component_lead")):
+        allowed = allowed | {"update_plan"}
+    if child_test:
+        allowed = allowed | {"ticket_build"}
+        req["parallel_tool_calls"] = False
+    if (stage == "project" and not context.get("verificationOnly") and context.get("project_commands") is True
             and context.get("agent_role") in ("project_lead", "component_lead", "test")):
         allowed = allowed | {"run_project_command"}
     restrict_project_tools(req, direct_tools=allowed)
@@ -1689,7 +1561,7 @@ def bind_ordinary_guard(req, context):
     if stage == "output" and available_project_tools(req) & OUTPUT_TOOLS:
         req["parallel_tool_calls"] = False
     for _, tool in declared_functions(req["tools"]):
-        name = tool["name"].removeprefix("mcp__gamesprout_project__")
+        name = tool["name"]
         if name == "create_file":
             bind_create_file(tool, context, stage)
 
@@ -1701,12 +1573,12 @@ def bind_create_file(tool, context, stage):
     fields = params.get("properties", {})
     cached_export = "root" not in fields and fields.get("path", {}).get("pattern") == OUTPUT_PATH_PATTERN
     project_description = ("Create a missing UTF-8 text file without overwriting. "
-                           "The whole JSON request must fit in 65536 bytes.")
+                           f"The whole JSON request must fit in {DOC['CallBytes']} bytes.")
     if dedicated or cached_export or not {"path","content"} <= fields.keys():
         # Replace a prior turn's declaration as a unit. bind_session_tools
         # constrains a restored project root to the current session.
         fields = {"path":{"type":"string"}, "content":{"type":"string"},
-                  "public_note":{"type":"string","maxLength":240}}
+                  "public_note":{"type":"string","maxLength":DOC["NoteUnits"]}}
         if dedicated:
             tool["description"] = "Create a text deliverable at @output/filename. No subdirectories or root."
             fields["path"]["pattern"] = OUTPUT_PATH_PATTERN
@@ -1730,7 +1602,7 @@ def bind_create_file(tool, context, stage):
     required = output_parts_required(context)
     if not dedicated:
         tool["description"] = ("Create a missing UTF-8 text file without overwriting. Use complete content for "
-                               "project files (65536 bytes per JSON request). Only @output/filename accepts "
+                               f"project files ({DOC['CallBytes']} bytes per JSON request). Only @output/filename accepts "
                                f"sections, with no root or subdirectories ({DOCUMENT_CALL_BYTES} bytes per JSON request).")
     tool["description"] += (" Write one section per call. Always supply path, part, final, content in that order."
                             if required else " For long deliverables send successive sections to the same path, "
@@ -1764,18 +1636,18 @@ def check_output_name(path, filename=None, bare=True):
 def check_export_command(args):
     command = args.get("command")
     if ("path" not in args or args.keys() - {"path","command","inputs"} or not isinstance(command, str) or not command.strip()
-            or "\x00" in command or len(command.encode("utf-16-le")) > 32000):
+            or "\x00" in command or len(command.encode("utf-16-le")) > 2*DOC["CommandUnits"]):
         raise ToolSelectionError("命令导出需要文件名 path 和有效的 command，可选填 inputs")
     check_output_name(args["path"])
     inputs = args.get("inputs", [])
-    if inputs != ["."] and (not isinstance(inputs,list) or len(inputs) > 64
+    if inputs != ["."] and (not isinstance(inputs,list) or len(inputs) > DOC["ExportInputs"]
                             or not all(valid_project_path(path) for path in inputs)
                             or len(set(inputs)) != len(inputs)):
-        raise ToolSelectionError("inputs 只能是最多 64 个不重复的项目相对文件路径或单独的 [\".\"]")
+        raise ToolSelectionError(f"inputs 只能是最多 {DOC['ExportInputs']} 个不重复的项目相对文件路径或单独的 [\".\"]")
 
 
 def check_output_action(item, context, args=None):
-    name = item["name"].removeprefix("mcp__gamesprout_project__")
+    name = item["name"]
     if name not in OUTPUT_TOOLS:
         return
     if args is None:
@@ -1815,8 +1687,7 @@ def check_output_action(item, context, args=None):
             raise ToolSelectionError("当前文件与已保存的草稿不一致，未写入文件")
         path = path[len("@output/"):]
         if (args.keys() - fields or not isinstance(args.get("content"), str)
-                or not isinstance(args.get("public_note",""), str)
-                or len(args.get("public_note","").encode("utf-16-le")) > 480):
+                or not valid_text(args.get("public_note",""), DOC["NoteUnits"])):
             raise SectionFieldsError("输出文档含未声明字段或无效的 content、public_note")
     if not can_publish(context):
         raise ToolSelectionError("本轮没有发布文件的权限")
@@ -1848,14 +1719,14 @@ def check_inspection_arguments(args):
             raise ToolSelectionError("rea_inspect 需要项目内的相对文件路径")
     # The host validates method, offset and limit. Let it return a recoverable
     # tool receipt instead of interrupting the stream or repeating inference.
-    for field, limit in (("query", 128), ("public_note", 240)):
+    for field, limit in (("query", 128), ("public_note", DOC["NoteUnits"])):
         value = args.get(field, "")
-        if not isinstance(value, str) or "\x00" in value or len(value.encode("utf-16-le", "surrogatepass")) > 2 * limit:
+        if not valid_text(value, limit):
             raise ToolSelectionError(f"rea_inspect 的 {field} 须为不超过 {limit} 个 UTF-16 单元的文本")
 
 
 def bind_inspection(req, context, directory, direct):
-    """A cached declaration supplies a schema, never the authority to use it."""
+    """Inspect only with a live host declaration and the current session grant."""
     role, actor = context.get("agent_role"), context.get("session_id")
     members = directory.get(context.get("project_id"), [])
     owner = next((m for m in members if m.get("id") == actor), None)
@@ -1879,69 +1750,44 @@ def bind_inspection(req, context, directory, direct):
                and is_execution_turn(request_turn(req))
                and choice != "none" and not (isinstance(choice,dict) and choice.get("mode") == "none")
                and (not isolated or role == "component_lead" and context.get("isolated_executor") is True))
-    selected = None
-    cached = None
-    items = req.get("input")
-    sources = [req]
-    if isinstance(items, list):
-        sources.extend(item for item in reversed(items) if isinstance(item,dict)
-                       and item.get("type") in ("additional_tools", "tool_search_output"))
-    for source in sources:
-        if not source.get("tools"):
+    selected = False
+    kept = []
+    for tool in req.get("tools") or ():
+        name = tool.get("name")
+        if not inspection_name(name):
+            kept.append(tool)
             continue
-        kept = []
-        for group in source["tools"]:
-            namespaced = group.get("type") == "namespace"
-            ns = group.get("name") if namespaced else ""
-            if ns in ("rea", "mcp__rea"):
-                continue
-            functions = []
-            for tool in group.get("tools", []) if namespaced else [group]:
-                name = tool.get("name", "")
-                if not inspection_name(name):
-                    functions.append(tool)
-                    continue
-                if (not enabled or selected or tool.get("type") != "function"
-                        or ns not in ("", "functions", "mcp__gamesprout_project")
-                        or name.removeprefix("mcp__gamesprout_project__") != PROJECT_INSPECTION):
-                    continue
-                if targets is not None and not any(t.get("type") == "function" and t.get("name") == name
-                                                   and t.get("namespace", ns) == ns for t in targets):
-                    continue
-                params = tool.get("parameters")
-                # A current function registration can be name-only. Never
-                # recover a schema-less declaration from an earlier round.
-                if params is None and source is not req:
-                    continue
-                if params is not None and (not isinstance(params, dict) or params.get("type") != "object"
-                        or not isinstance(params.get("properties"), dict)
-                        or "path" not in params["properties"] or params["properties"].keys() - INSPECTION_FIELDS):
-                    continue
-                selected = ns, name
-                published = {k:v for k,v in tool.items() if k != "defer_loading"}
-                if source is not req and not (isolated or direct):
-                    cached = published
-                else:
-                    functions.append(published)
-            if namespaced and functions:
-                kept.append({**group, "tools":functions})
-            elif not namespaced:
-                kept.extend(functions)
-        source["tools"] = kept
-    if cached:
-        # Scoped menus drain the cache themselves. For ordinary sessions lift
-        # just the one project function, preserving its native namespace.
-        ns, _ = selected
-        groups = req.setdefault("tools", [])
-        group = next((g for g in groups if g.get("type") == "namespace" and g.get("name") == ns), None)
-        if group is not None:
-            group["tools"].append(cached)
-        else:
-            groups.append({"type":"namespace","name":ns,"tools":[cached]} if ns else cached)
+        if (not enabled or tool.get("type") != "function" or name != PROJECT_INSPECTION
+                or tool.get("namespace") not in ("",None)):
+            continue
+        params = tool.get("parameters")
+        if not isinstance(params,dict) or params.get("type") != "object":
+            continue
+        fields = params.get("properties")
+        if not isinstance(fields,dict) or "path" not in fields or fields.keys() - INSPECTION_FIELDS:
+            continue
+        selected = True
+        kept.append(tool)
+    req["tools"] = kept
     if targets and any(inspection_name(t.get("name"), t.get("namespace")) and
-                       (not selected or t.get("name") != selected[1] or t.get("namespace", selected[0]) != selected[0])
+                       (not selected or t.get("name") != PROJECT_INSPECTION or t.get("namespace") not in ("",None))
                        for t in targets):
         raise ValueError("当前回合未开放所选的项目静态查阅工具")
+
+
+def validated_summary(flow, revision):
+    fields = ("allowed_tools", "denied_tools", "actions", "workflow_actions")
+    if (not isinstance(flow, dict) or type(flow.get("revision")) is not int or flow["revision"] != revision
+            or type(flow.get("requires_action")) is not bool or type(flow.get("verificationOnly")) is not bool
+            or any(not isinstance(flow.get(k),str) or not flow[k] for k in ("stage","mode"))
+            or any(not isinstance(flow.get(k),list) or not all(isinstance(v,str) for v in flow[k])
+                   or len(flow[k]) != len(set(flow[k])) for k in fields)):
+        raise ValueError("宿主流程摘要缺失或修订不符。")
+    allowed, denied, actions, steps = (set(flow[k]) for k in fields)
+    if (allowed & denied or allowed | denied != WORK_TOOLS or not steps <= actions
+            or flow["requires_action"] and not steps or "ticket_workflow" in allowed and not steps):
+        raise ValueError("宿主流程权限分区无效。")
+    return flow
 
 
 def session_workflow(root, context, project, actor, thread):
@@ -1961,16 +1807,92 @@ def session_workflow(root, context, project, actor, thread):
     expected = dict(version=1, number=binding["number"], id=binding["id"], project=project, actor=actor, thread=thread)
     if not isinstance(state, dict) or any(type(state.get(k)) is not type(v) or state[k] != v for k, v in expected.items()):
         raise ValueError("开发流程与本轮会话、项目或线程不匹配。")
-    flow = state.get("workflowSummary")
-    stages = {"explore":("explore",), "change":("build","ready"),
-              "debug":("reproduce","compare","hypothesize","fix","retest","ready","escalated"),
-              "spec":("propose","apply","implement","verify","ready")}
-    if (not isinstance(flow, dict) or flow.get("stage") not in stages.get(flow.get("mode"), ())
-            or flow.get("completed", False) is not state.get("completed", False)
-            or any(not isinstance(flow.get(key), list) or not all(isinstance(x, str) for x in flow[key])
-                   for key in ("denied_tools", "actions"))):
+    flow = validated_summary(state.get("workflowSummary"),1)
+    verify = verification_only(context,state.get("workflow"),flow)
+    if flow.get("completed") is not state.get("completed", False) or "ticket_checkpoint" in flow["allowed_tools"]:
         raise ValueError("当前会话的开发流程摘要无效。")
-    return flow
+    return {**flow,"verificationOnly":True} if verify else flow
+
+
+VERIFICATION_TOOLS = PROJECT_READS | TICKET_QUERIES | {
+    "ticket_build","ticket_get_changes","ticket_checkpoint","collaboration_inbox","collaboration_request"}
+
+
+def verification_menu(req,context):
+    """Intersect the final menu. Never manufacture a test tool or a workflow grant."""
+    state = context.get("work_state",{})
+    ticket = state.get("ticket",{})
+    actions = {"sign","return"} if ticket.get("kind") == "review" else set()
+    if ticket.get("kind") == "execute":
+        actions.add("deliver")
+    if context.get("callable_sessions") and ticket.get("kind") != "review":
+        actions.add("create")
+    allowed = VERIFICATION_TOOLS
+    if not actions:
+        allowed = allowed - {"collaboration_request"}
+    if not context.get("isolated_work_order") and not context.get("dispatch_only"):
+        allowed = allowed - {"collaboration_inbox"}
+    if context.get("isolated_work_order") and (ticket.get("kind") != "execute"
+            or ticket.get("phase") not in ("starting","running")):
+        allowed = allowed - WORK_TOOLS
+    restrict_project_tools(req, direct_tools=allowed)
+    if req.get("tool_choice") == "none":
+        req["tools"] = []
+    for _, tool in declared_functions(req["tools"]):
+        name = tool["name"]
+        if name not in ("ticket_build","ticket_checkpoint","collaboration_request"):
+            continue
+        params = tool.setdefault("parameters",{"type":"object"})
+        fields = params.setdefault("properties",{})
+        if name == "ticket_build":
+            for field, choices in (("system",("go","cmake")), ("mode",("test",))):
+                spec = fields.setdefault(field,{})
+                options = [v for v in choices if v in spec.get("enum",choices) and spec.get("const",v) == v]
+                if not options or spec.get("type","string") != "string":
+                    raise ValueError("当前测试工具不支持受管隔离测试参数。")
+                spec.update(type="string",enum=options)
+                spec.pop("default",None)
+            fields.setdefault("cwd",{"type":"string"})
+            params["required"] = list(dict.fromkeys([*params.get("required",()),"mode","system","cwd"]))
+            tool["description"] = "Run existing tests in a managed isolated copy. Use mode=test and a project-relative cwd."
+        elif name == "ticket_checkpoint" and "next" in fields:
+            selection = fields["next"]
+            selection["enum"] = [v for v in selection.get("enum",[]) if v != "change"]
+        elif name == "collaboration_request":
+            for field in ("paths","root","path_base"):
+                fields.pop(field,None)
+            action = fields.setdefault("action",{"type":"string"})
+            action["enum"] = [v for v in action.get("enum",sorted(actions)) if v in actions]
+            if not action["enum"]:
+                omit_ticket_tools(req,{"collaboration_request"})
+    req["instructions"] = (req.get("instructions") or "") + (
+        "\nVerification only. Read evidence and run existing tests only through a published managed test tool. "
+        "No shell, edits, new tests or file publication. Report observed results and gaps. "
+        "Only a test receipt with source_read_only=true confirms source isolation.")
+
+
+def check_verification_action(item,args,policy):
+    name = item["name"]
+    if name not in VERIFICATION_TOOLS:
+        raise ToolSelectionError("验证任务不允许修改、发布文件或执行任意命令。")
+    if name in ("ticket_build","collaboration_request") and policy:
+        registration = policy.functions.get((item.get("namespace") or "",item["name"]))
+        if not registration:
+            raise ToolSelectionError("验证任务没有开放该操作。")
+        schema = registration.get("parameters",{})
+        if name == "ticket_build":
+            check_batch_fields(args,schema)
+        elif args.get("action") not in schema.get("properties",{}).get("action",{}).get("enum",()):
+            raise ToolSelectionError("验证任务不能变更其他工单状态。")
+    if name == "ticket_build" and (args.get("mode") != "test" or args.get("system") not in ("go","cmake")
+            or args.get("cwd") != "." and not valid_project_path(args.get("cwd"))
+            or "fresh" in args and type(args["fresh"]) is not bool
+            or args.keys() - {"mode","system","cwd","fresh","public_note"}):
+        raise ToolSelectionError("验证任务只允许受管隔离测试，须指定 mode=test、测试系统和项目相对目录 cwd。")
+    if name == "ticket_checkpoint" and args.get("next") == "change":
+        raise ToolSelectionError("验证任务不能转入修改阶段。")
+    if name == "collaboration_request" and (args.get("paths",[]) != [] or "root" in args or "path_base" in args):
+        raise ToolSelectionError("验证任务只可报告结果，不能交付文件。")
 
 
 def bind_direct_tools(req, flow):
@@ -1982,33 +1904,37 @@ def bind_direct_tools(req, flow):
         return
     if flow.get("completed"):
         raise ValueError("当前会话任务已结束，不能继续执行旧请求。")
-    allowed = WORK_TOOLS.difference(flow["denied_tools"], {"ticket_checkpoint"})
-    mode, stage = flow["mode"], flow["stage"]
-    if mode != "change" and not (mode == "spec" and stage in ("implement","verify","ready")):
-        allowed -= {"run_isolated_command"}
-    if mode == "explore" or mode == "spec" and stage in ("propose","apply"):
-        allowed -= {"ticket_build","ticket_create_file","ticket_apply_patch","ticket_stage_text"}
-    if mode == "debug" and stage not in ("fix","retest","ready"):
-        allowed -= {"ticket_create_file","ticket_apply_patch","ticket_stage_text"}
-    if not flow["actions"]:
-        allowed -= {"ticket_workflow"}
+    allowed = WORK_TOOLS.intersection(flow["allowed_tools"])
+    if flow.get("verificationOnly"):
+        allowed &= VERIFICATION_TOOLS
     restrict_project_tools(req, direct_tools=allowed)
     workflow_menu(req, flow, None)
     req["parallel_tool_calls"] = False
-    req["instructions"] += (
+    req["instructions"] = (req.get("instructions") or "") + (
         "\nWork directly on the user's request in this session. Use only the published tools, one call at a time. "
         "Answer the user directly with the results and any missing evidence. No dispatch or delivery is required.")
 
 
-def bind_session_tools(req, context, directory, direct_flow=None):
+def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=False):
     """Bind session-scoped tool choices after admission, before counting or forwarding."""
     role = context.get("agent_role")
     primary = role in ("project_lead", "component_lead")
+    if verification_only(context,direct_flow):
+        context = {**context,"verificationOnly":True,"output_writable":False,"project_commands":False}
+        if direct_flow is not None:
+            direct_flow = {**direct_flow, "verificationOnly":True}
     if context.get("isolated_work_order") and not primary:
         raise ValueError("自动工单需要已绑定的职责会话，不能转交给未隔离的 Agent")
+    # History is evidence only. Neither the provider nor a cached search
+    # result may restore a function missing from this turn's live catalog.
+    if isinstance(req.get("input"), list):
+        req["input"] = [dict(i, tools=[]) if isinstance(i,dict) and
+                        i.get("type") in ("additional_tools","tool_search_output") else i for i in req["input"]]
+    if not primary or context.get("allow_plan") is not True:
+        omit_ticket_tools(req,{"update_plan"})
     bind_inspection(req, context, directory, direct_flow is not None)
     if direct_flow is None and not context.get("isolated_work_order"):
-        omit_ticket_tools(req)
+        omit_ticket_tools(req,TICKET_TOOLS - {"ticket_build"} if child_test else TICKET_TOOLS)
     # A model's native patch tool can overwrite an existing file without a
     # version check. Use the same edit contract for every AgentApp role.
     excluded = {"apply_patch"} if primary or role in ("read", "test") else set()
@@ -2031,8 +1957,8 @@ def bind_session_tools(req, context, directory, direct_flow=None):
     choice = req.get("tool_choice")
     if isinstance(choice, dict):
         targets = choice.get("tools", []) if choice.get("type") == "allowed_tools" else [choice]
-        if any(t.get("namespace") in (None, "", "functions", "mcp__gamesprout_project") and
-               t.get("name", "").removeprefix("mcp__gamesprout_project__") in excluded for t in targets):
+        if any(t.get("namespace") in (None, "") and
+               t.get("name", "") in excluded for t in targets):
             raise ValueError("本轮未开放此文件写入工具")
     if not primary and role not in ("read", "test"):
         bind_ordinary_guard(req, context)
@@ -2078,50 +2004,42 @@ def bind_session_tools(req, context, directory, direct_flow=None):
                     " When concrete feedback concerns a signed delivery, inspect the original ticket and use "
                     "action=reopen with its signed revision, delivery_version and the observed defect."
                 )
-    bind_ordinary_guard(req, context)
-    # Codex can send flat functions or a Responses namespace. Unrelated tools keep their original schema.
-    for group in tool_declarations(req):
-        if group.get("type") == "namespace":
-            if group.get("name") not in ("mcp__gamesprout_project", "functions"):
-                continue
-            tools = group.get("tools", [])
-        else:
-            tools = [group]
-        for tool in tools:
-            name = tool.get("name", "").removeprefix("mcp__gamesprout_project__")
-            fields = tool.get("parameters", {}).get("properties", {})
-            if name == "export_command" and tool.get("type") == "function":
-                # Bind deferred declarations to the current export schema.
-                tool["description"] = ("Publish successful stdout from isolated Linux /bin/sh -c. "
-                                       "Use a bare filename and send diagnostics to stderr.")
-                tool["parameters"] = {"type":"object","additionalProperties":False,"required":["path","command"],
-                    "properties":{"path":{"type":"string","pattern":r"^[^/\\]+$"},
-                                  "command":{"type":"string","minLength":1,"maxLength":16000},
-                                  "inputs":{"type":"array","items":{"type":"string","minLength":1},
-                                            "uniqueItems":True,"maxItems":64,
-                                            "description":"Use [] for no files or list project-relative files. "
-                                                          "Omission allows up to 512 MiB / 20000 entries. "
-                                                          "Only [\".\"] requests the entire filtered project."}}}
-                continue
-            if name in ("read_file", "list_directory", "search_text", "run_project_command") or name in PROJECT_WRITES:
-                root = fields.get("root")
-                labels = context.get("workspace_labels", context.get("relative_directories"))
-                if isinstance(root, dict) and labels:
-                    root["enum"] = labels
-            if name != "collaboration_request" or not primary:
-                continue
-            # A resumed native thread may still hold the old creation schema.
-            fields.pop("workflow", None)
-            required = tool.get("parameters", {}).get("required", [])
-            if isinstance(required, list) and "workflow" in required:
-                required.remove("workflow")
-            peer_field = fields.get("peer")
-            if isinstance(peer_field, dict) and candidates:
-                peer_field["enum"] = candidates
-            action = fields.get("action", {})
-            if isinstance(action.get("enum"), list):
-                action["enum"] = [value for value in action["enum"] if (value != "create" or candidates)
-                                  and (value not in ("reopen","sync","archive","resume") or not context.get("isolated_work_order"))]
+    bind_ordinary_guard(req, context, child_test=child_test)
+    for _, tool in declared_functions(req.get("tools")):
+        name = tool.get("name", "")
+        fields = tool.get("parameters", {}).get("properties", {})
+        if name == "export_command" and tool.get("type") == "function":
+            # Bind deferred declarations to the current export schema.
+            tool["description"] = ("Publish successful stdout from isolated Linux /bin/sh -c. "
+                                   "Use a bare filename and send diagnostics to stderr.")
+            tool["parameters"] = {"type":"object","additionalProperties":False,"required":["path","command"],
+                "properties":{"path":{"type":"string","pattern":r"^[^/\\]+$"},
+                              "command":{"type":"string","minLength":1,"maxLength":DOC["CommandUnits"]},
+                              "inputs":{"type":"array","items":{"type":"string","minLength":1},
+                                        "uniqueItems":True,"maxItems":DOC["ExportInputs"],
+                                        "description":"Use [] for no files or list project-relative files. "
+                                                      "Omission allows up to 512 MiB / 20000 entries. "
+                                                      "Only [\".\"] requests the entire filtered project."}}}
+            continue
+        if name in ("read_file", "list_directory", "search_text", "run_project_command") or name in PROJECT_WRITES:
+            root = fields.get("root")
+            labels = context.get("workspace_labels", context.get("relative_directories"))
+            if isinstance(root, dict) and labels:
+                root["enum"] = labels
+        if name != "collaboration_request" or not primary:
+            continue
+        # A resumed native thread may still hold the old creation schema.
+        fields.pop("workflow", None)
+        required = tool.get("parameters", {}).get("required", [])
+        if isinstance(required, list) and "workflow" in required:
+            required.remove("workflow")
+        peer_field = fields.get("peer")
+        if isinstance(peer_field, dict) and candidates:
+            peer_field["enum"] = candidates
+        action = fields.get("action", {})
+        if isinstance(action.get("enum"), list):
+            action["enum"] = [value for value in action["enum"] if (value != "create" or candidates)
+                              and (value not in ("reopen","sync","archive","resume") or not context.get("isolated_work_order"))]
     if primary and is_execution_turn(request_turn(req)) and ordinary_guard(context) != "output":
         available = available_project_tools(req)
         hints = []
@@ -2147,7 +2065,7 @@ def available_project_functions(req):
         return
     groups = (group for group in req.get("tools") or () if not group.get("defer_loading"))
     for ns, tool in declared_functions(groups):
-        if ns not in ("", "functions", "mcp__gamesprout_project") or tool.get("defer_loading"):
+        if tool.get("defer_loading"):
             continue
         if isinstance(choice, dict):
             targets = choice.get("tools", []) if choice.get("type") == "allowed_tools" else [choice]
@@ -2158,7 +2076,7 @@ def available_project_functions(req):
 
 
 def available_project_tools(req):
-    return {name.removeprefix(PROJECT_NAMESPACE+"__") for _, name in available_project_functions(req)}
+    return {name for _, name in available_project_functions(req)}
 
 
 def staged_next_part(req, context):
@@ -2179,13 +2097,13 @@ def staged_next_part(req, context):
             outputs[key] = item.get("output") if key not in outputs else None
         if item.get("type") != "function_call":
             continue
-        if item.get("name") not in ("create_file", PROJECT_NAMESPACE + "__create_file"):
+        if item.get("name") != "create_file":
             outputs.pop(key, None)
             continue
         # An unpaired later receipt could belong to another write. Do not
         # constrain the model's next section based on an older receipt.
         if (outputs.keys() != {key} or item.get("status","completed") != "completed"
-                or item.get("namespace") not in (None, "", "functions", PROJECT_NAMESPACE)):
+                or item.get("namespace") not in (None, "")):
             return None
         output = outputs[key]
         # Codex may prepend an elapsed-time part to the structured JSON receipt.
@@ -2246,13 +2164,13 @@ def section_guidance(context):
                  "(part=1, final=false).")
     return (rule + " Do not plan or draft ahead. On continuation, write only the next small section. "
             "Use the latest next_part from an ok:true, staged:true receipt. Preserve separators and newlines. "
-            f"Finish with final=true within {OUTPUT_PARTS_MAX} parts and 262144 UTF-16 units. "
+            f"Finish with final=true within {OUTPUT_PARTS_MAX} parts and {DOC['DocumentUnits']} UTF-16 units. "
             "Confirm publication only on ok:true with output_path.")
 
 
 def output_guidance(req, context):
     """Use field names only. All paths remain host data at user priority."""
-    if not context.get("output_directory") or context.get("agent_role") == "guardian":
+    if context.get("verificationOnly") or not context.get("output_directory") or context.get("agent_role") == "guardian":
         return ""
     turn = request_turn(req)
     if turn.get("request_kind") == "compaction":
@@ -2264,7 +2182,7 @@ def output_guidance(req, context):
     stage = ordinary_guard(context)
     tools = available_project_tools(req)
     command_rule = (" Command-line exports require export_command with a bare filename path and command. "
-                    "Use inputs=[] if no files are needed, otherwise list up to 64 project-relative files in inputs. "
+                    f"Use inputs=[] if no files are needed, otherwise list up to {DOC['ExportInputs']} project-relative files in inputs. "
                     "Avoid whole-project copies. Linux /bin/sh -c runs in read-only /workspace with private /tmp. "
                     "Only successful stdout bytes are published. Send diagnostics to stderr.")
     if stage == "output":
@@ -2391,105 +2309,6 @@ def pin_agent_context(req, context, local):
     return frame
 
 
-def compact_lookup(text, tool, limit):
-    """Return a valid JSON receipt with complete records and the actual observed range."""
-    try:
-        body = json.loads(text)
-    except ValueError:
-        return None
-    if not isinstance(body, dict):
-        return None
-    if tool in OUTPUT_TOOLS and body.get("ok") is True and isinstance(body.get("output_path"), str):
-        # A cut-off path is not usable evidence of the saved location.
-        return encode({k:body[k] for k in ("ok","status","output_path","version") if k in body}).decode("utf8")
-    if tool == "ticket_build" or (tool.startswith("ticket_") or tool == PROJECT_INSPECTION) and body.get("ok") is False:
-        from ticket_context import build_diagnostics, failure_evidence
-        summary = {k:body[k] for k in ("ok","kind","path","candidate_version","cwd","mode","system",
-                   "reused","original_call_id","artifact_path","evidence_kind","exit_code") if k in body}
-        if body.get("ok") is False:
-            summary.update(failure_evidence(body))
-            if tool == "ticket_build" and body.get("kind") == "build":
-                diagnostics = body.get("diagnostics") or build_diagnostics(body)
-                if diagnostics:
-                    summary["diagnostics"] = diagnostics
-        # As with the file-version receipt, a minimum semantic record can exceed
-        # the emergency preview size. The outer budget still recounts the whole request.
-        return encode(summary).decode("utf8")
-    if not body.get("ok"):
-        return None
-    field = {PROJECT_INSPECTION:"items", "ticket_read_file":"lines", "ticket_list_directory":"entries",
-             "ticket_find_files":"matches", "ticket_search_text":"matches"}.get(tool)
-    if not field or not isinstance(body.get(field), list):
-        return None
-    records = body[field]
-    summary = {k:body[k] for k in ("ok","path","version","next_line","next_offset","truncated","skipped",
-                                    "observed_range","truncated_lines") if k in body}
-    if tool == PROJECT_INSPECTION:
-        summary.update({k:body[k] for k in ("view","engine","effective_limit","method","offset","other","cache_hit") if k in body})
-    total = body.get("record_count", len(records))
-    if field == "lines" and records and "observed_range" not in summary:
-        if not all(isinstance(row, dict) and type(row.get("number")) is int for row in records):
-            return None
-        summary["observed_range"] = [records[0]["number"], records[-1]["number"]]
-    summary.update(record_count=total)
-    summary[field] = []
-    # Ensure serialized data always includes the SHA and whole line or match boundaries,
-    # even if all that fits is the observed interval and count.
-    remaining = limit - len(encode(summary).decode("utf8"))
-    for record in records:
-        cost = len(encode(record).decode("utf8")) + 1
-        if cost > remaining:
-            break
-        summary[field].append(record)
-        remaining -= cost
-    if tool == PROJECT_INSPECTION:
-        if len(summary[field]) < len(records):
-            summary["truncated"] = True
-            if type(body.get("offset")) is int:
-                # Some rows were removed for the context window. Resume at the
-                # first unseen row even if REA had reached the end of the list.
-                summary["next_offset"] = body["offset"] + len(summary[field])
-        if isinstance(body.get("summary"), str) and len(encode({"summary":body["summary"]}).decode("utf8")) <= remaining:
-            summary["summary"] = body["summary"]
-    return encode(summary).decode("utf8")
-
-
-def shorten_tools(items, limit, keep_latest, tool_names=None, protected_part=None):
-    """Preserve every user message and tool identity. Shorten only actual tool output text."""
-    if not isinstance(items, list):
-        return 0
-    changes = 0
-    marker = "\n[项目工具输出因上下文预算截断，可按文件和行号再次读取]\n"
-    def shorten(text, tool):
-        nonlocal changes
-        if not isinstance(text, str) or len(text) <= limit:
-            return text
-        if tool:
-            compact = compact_lookup(text, tool, limit)
-            if compact is not None:
-                if len(compact) >= len(text):
-                    return text
-                changes += 1
-                return compact
-        changes += 1
-        return text[:limit * 3 // 4] + marker + text[-limit // 4:]
-    outputs = [item for item in items if isinstance(item, dict)
-               and item.get("type") in ("function_call_output", "custom_tool_call_output")
-               and not collaboration_event(item)]
-    if keep_latest:
-        outputs = outputs[:-keep_latest]
-    for item in outputs:
-        tool = (tool_names or {}).get(item.get("call_id"))
-        out = item.get("output")
-        if isinstance(out, str):
-            item["output"] = shorten(out, tool)
-        elif isinstance(out, list):
-            for part in out:
-                if part is not protected_part and isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text"):
-                    part["text"] = shorten(part.get("text"), tool)
-    return changes
-
-
 def dispatch_boundary(item):
     if not collaboration_event(item):
         return {}
@@ -2597,117 +2416,6 @@ def ticket_input(items, start):
                          or not item.get("call_id") or item["call_id"] in calls)]
 
 
-def dispatch_history_groups(items, context, keep_recent=True):
-    """Return only complete, dispensable call groups in this agent's current native work turn."""
-    if not isinstance(items, list):
-        return None
-    boundary = {}
-    for start in range(len(items) - 1, -1, -1):
-        item = items[start]
-        if not isinstance(item, dict):
-            return None
-        if collaboration_event(item):
-            boundary = dispatch_boundary(item)
-            break
-        if item.get("role") == "user" or item.get("type") == "compaction":
-            return None
-    actor = {"execute": "responder", "review": "requester"}.get(boundary.get("kind"))
-    number = boundary.get("number")
-    if (not actor or not boundary.get("event_id") or type(number) is not int or number <= 0
-            or not context.get("session_id") or boundary.get(actor) != context["session_id"]
-            or not context.get("project_id") or boundary.get("project") != context["project_id"]):
-        return None
-    def origin(i):
-        return (items[i].get("internal_chat_message_metadata_passthrough") or {}).get("turn_id")
-
-    # Upgrade recovery starts a *new* native event, with resumed_from naming its terminal predecessor.
-    # Only contiguous linked submissions of this exact job may contribute earlier pairs.
-    keys = ("project", "requester", "responder", "kind", "number", "revision", "delivery_version")
-    segments = [(start, len(items), origin(start))]
-    current = boundary
-    while current.get("reconcile") is True and current.get("resumed_from"):
-        position = segments[-1][0]
-        for i in range(position - 1, -1, -1):
-            item = items[i]
-            if (not isinstance(item, dict) or item.get("type") == "compaction"
-                    or item.get("role") == "user" and not host_context_item(item)):
-                return _dispatch_groups_in_segments(items, segments, number, keep_recent)
-            if not collaboration_event(item):
-                continue
-            previous = dispatch_boundary(item)
-            if (not previous or previous["event_id"] == current["event_id"]
-                    or any(previous.get(key) != current.get(key) for key in keys)
-                    or origin(i) and origin(i) != current["resumed_from"]):
-                    return _dispatch_groups_in_segments(items, segments, number, keep_recent)
-            segments.append((i, position, current["resumed_from"]))
-            current = previous
-            break
-        else:
-            break
-    return _dispatch_groups_in_segments(items, segments, number, keep_recent)
-
-
-def _dispatch_groups_in_segments(items, segments, number, keep_recent):
-    references = {}
-    for i, item in enumerate(items):
-        if not isinstance(item, dict):
-            continue
-        call_id = item.get("call_id")
-        if isinstance(call_id, str) and call_id:
-            references.setdefault(call_id, []).append(i)
-    span = {}
-    for start, end, turn in segments:
-        for i in range(start + 1, end):
-            item = items[i]
-            origin = (item.get("internal_chat_message_metadata_passthrough") or {}).get("turn_id")
-            if turn and origin and origin != turn:
-                if start == segments[0][0]:
-                    return None
-                continue
-            span[i] = start
-    pairs, work_details = [], []
-    outputs = {"function_call": "function_call_output", "custom_tool_call": "custom_tool_call_output"}
-    for indices in references.values():
-        first = indices[0]
-        if len(indices) < 2 or first not in span or any(span.get(i) != span[first] for i in indices[1:]):
-            continue
-        call = items[first]
-        output_type = outputs.get(call.get("type"))
-        if (not output_type or call.get("status") in ("incomplete", "in_progress")
-                or any(items[i].get("type") != output_type for i in indices[1:])):
-            continue
-        # Tool IDs reused across turns, orphan receipts and unfinished calls cannot enter this list.
-        pairs.append(indices)
-        name = call.get("name", "").removeprefix("mcp__gamesprout_project__")
-        if name == "collaboration_inbox":
-            try:
-                args = json.loads(call.get("arguments", ""))
-            except (ValueError, TypeError):
-                continue
-            if isinstance(args, dict) and args.get("number") == number and "delivery_version" not in args:
-                work_details.append(first)
-    # The inbox carries the original user goal and exact acceptance. Keep those receipts,
-    # all state transitions, and the two most recently completed calls at their original fidelity.
-    keep = set(work_details[:1] + work_details[-1:])
-    if keep_recent:
-        keep.update(g[0] for g in sorted(pairs, key=lambda g: g[-1])[-2:])
-    return [g for g in pairs if g[0] not in keep
-            and items[g[0]].get("name", "").removeprefix("mcp__gamesprout_project__") != "collaboration_request"]
-
-
-def fit_dispatch_history(req, groups, count, limit, recount):
-    original = req["input"]
-    omitted, used, batch = set(), 0, 1
-    while used < len(groups) and count > limit:
-        end = min(len(groups), used + batch)
-        for group in groups[used:end]:
-            omitted.update(group)
-        req["input"] = [item for i, item in enumerate(original) if i not in omitted]
-        count = recount(req)
-        used, batch = end, batch * 2
-    return count, used
-
-
 def local_provider(url):
     if url.scheme != "http" or url.path not in ("/v1", "/v1/") or url.query or url.fragment:
         return None
@@ -2748,14 +2456,24 @@ def local_capacity(url):
         client.close()
 
 
-def output_allowance(window, requested, deepseek, capability=0, budget=0):
-    # Reasoning and visible output share one allowance, including on the first attempt.
-    automatic = DEEPSEEK_OUTPUT_TOKENS if deepseek and window >= 65536 else DEFAULT_OUTPUT_TOKENS
+def budget_policy(row):
+    policy = row.get("budgetPolicy")
+    if (not isinstance(policy,dict) or policy.keys() != {"window","reserve","margin"}
+            or any(type(n) is not int or not 0 <= n <= 2147483647 for n in policy.values())
+            or not policy["reserve"] or not policy["margin"]
+            or policy["window"] and policy["reserve"] > policy["window"] // 4):
+        raise ValueError("宿主未发布有效的窗口预算策略")
+    return policy
+
+
+def request_limits(policy, capacity, requested):
     if requested is not None and (type(requested) is not int or requested <= 0):
         raise ValueError("max_output_tokens 须为正整数")
-    if window < 4:
+    window = min(capacity, policy["window"] or capacity)
+    reserve = min(window // 4, policy["reserve"], requested or policy["reserve"])
+    if reserve <= 0:
         raise ValueError("模型窗口不足以预留输出")
-    return min(window // 4, capability or automatic, budget or window, requested or window)
+    return window, reserve, max(0, window - reserve - policy["margin"])
 
 
 def ordinary_limit_hint(req, result, context):
@@ -2792,12 +2510,14 @@ def ordinary_limit_hint(req, result, context):
     return paused + "此前操作可能已生效，请核对回执后继续。"
 
 
-def budget_capacity(server):
+def budget_capacity(server, window=0):
     limit = getattr(server, "context_window", 0)
     if getattr(getattr(server, "counter", None), "local", False):
         live = local_capacity(server.upstream)
         return min(live, limit) if limit else live
-    return limit or 131072
+    if not limit and not window:
+        raise ValueError("远端模型缺少已绑定的上下文窗口")
+    return limit or window
 
 
 class CountEndpointUnavailable(Exception):
@@ -2939,8 +2659,8 @@ def deepseek_history(items, project, actor, thread):
                 continue
         key = item.get("call_id") if isinstance(item, dict) else None
         if isinstance(key, str) and key in expected_inbox and item.get("type") == "function_call" and (
-                item.get("namespace") in (None, "", "functions", "mcp__gamesprout_project") and
-                item.get("name","").removeprefix("mcp__gamesprout_project__") == "collaboration_inbox" and
+                item.get("namespace") in (None, "") and
+                item.get("name","") == "collaboration_inbox" and
                 item.get("status","completed") == "completed"):
             try:
                 args = json.loads(item.get("arguments",""))
@@ -2996,7 +2716,7 @@ def pack_numbered_lines(text):
 
 def pack_file_receipts(items):
     read_ids = {item["call_id"] for item in items if item.get("type") == "function_call" and item.get("call_id")
-                and item.get("name","").removeprefix("mcp__gamesprout_project__") == "ticket_read_file"}
+                and item.get("name","") == "ticket_read_file"}
     for index,item in enumerate(items):
         if item.get("type") != "function_call_output" or item.get("call_id") not in read_ids:
             continue
@@ -3331,9 +3051,12 @@ class Handler(BaseHTTPRequestHandler):
             return "模型服务的诊断包含认证信息，详情已省略"
         return text
 
-    def fail(self, status, message, code="budget_guard"):
+    def fail(self, status, message, code="budget_guard", *, correction=None):
         body = encode({"error":{"message":self.diagnostic(message), "type":"invalid_request_error", "code":code}})
         self.send_response(status)
+        if correction:
+            self.send_header(tool_rejection.HEADER, correction)
+            self.send_header("Cache-Control","no-store")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -3346,6 +3069,12 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(400, str(exc), code=exc.code)
         return False
 
+    def task_ledger(self):
+        with write_lock:
+            if not hasattr(self.server, "ledger"):
+                self.server.ledger = task_usage.Ledger(self.server.policy.parent / "provider-usage.jsonl")
+            return self.server.ledger
+
     def bind_correction(self, req, items, agent, thread, turn, binding):
         meta = req.get("client_metadata") or {}
         turn_id = turn.get("turn_id")
@@ -3354,28 +3083,31 @@ class Handler(BaseHTTPRequestHandler):
                 or turn.get("request_kind") != "turn" or turn.get("thread_id") != thread
                 or meta.get("thread_id", thread) != thread or meta.get("turn_id", turn_id) != turn_id
                 or not isinstance(items, list) or self.opening_work_inbox):
-            if NativeCorrections.has_receipt(items):
+            if self.correction_receipt:
                 raise ValueError("拒绝回执缺少原生回合绑定，未追加推理请求。")
-            if hasattr(self.server, "corrections"):
-                self.server.corrections.consume(key, None, items)
             return
+        ledger = self.task_ledger()
         with write_lock:
             if not hasattr(self.server, "corrections"):
-                self.server.corrections = NativeCorrections()
+                self.server.corrections = NativeCorrections(ledger)
         # A name alone does not bind the tool's argument contract. Include the
         # effective menu after host filtering, even if the profile is unchanged.
-        digest = hashlib.sha256(json.dumps([binding, req.get("tools", []), req.get("tool_choice"),
+        billing = task_usage.identity(self.billing_context)
+        digest = hashlib.sha256(json.dumps([billing, binding, self.correction_input.hex(), req.get("tools", []), req.get("tool_choice"),
                                             sorted(self.batch_policy.queries)], sort_keys=True,
                                            separators=(",", ":")).encode()).digest()
         self.correction_key = key, digest
-        correction = self.server.corrections.consume(key, digest, items)
+        correction = self.server.corrections.consume(key, digest, billing, self.correction_receipt,
+                                                      proposal=self.correction_input)
         self.native_retry = bool(correction)
         if self.native_retry:
-            note = ("The host rejected the last proposal before execution. The unsupported call is only a receipt. "
-                    "Nothing ran. Do not call the receipt. ")
+            note = ("The previous tool proposal was rejected before execution. Nothing ran. ")
             if correction == "batch":
                 note += ("Regroup once. Drop duplicates, defer excess calls, and separate reads from publication. "
                          "Request only missing evidence or report the blocker. " + self.batch_policy.guidance())
+            elif correction == "read":
+                note += ("Check work_state.reads for current excerpts and missing_ranges. Do not repeat an "
+                         "already covered page. Read only a gap, choose another authorized action or report limits.")
             else:
                 note += ("Check the current tools, arguments and task scope. Choose a valid next step, "
                          "or report the blocker. Do not retry the rejected operation.")
@@ -3383,29 +3115,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def return_rejection(self, exc, req, body):
         if (not self.correction_key or not isinstance(exc, CorrectableSelection)
-                or self.native_retry or self.attempts > 1 or self.disconnected()
+                or self.native_retry or self.disconnected()
                 or getattr(self.endpoint, "limits", (0,0,-1))[2] == 0):
             return False
         batch = isinstance(exc, CorrectableBatch)
-        result = tool_rejection.build(body, req, started=getattr(self,"upstream_started",False), batch=batch)
-        if not result:
+        if (getattr(self,"upstream_started",False)
+                or not tool_rejection.eligible(body, req, batch=batch)):
             return False
-        packet, call_id = result
-        if not self.server.corrections.issue(*self.correction_key, call_id, batch=batch):
+        read = getattr(exc,"requested_read",None)
+        token = self.server.corrections.issue(*self.correction_key,task_usage.identity(self.billing_context),
+                                              "batch" if batch else "read" if read else "selection",read,
+                                              proposal=self.correction_input)
+        if not token:
             return False
-        if batch:
-            self.recovery.reject(exc.reason)
         event(kind="tool_validation", agent=self.correction_key[0][0], requestId=self.receipt,
               stage=self.governed_stage, decision="调用未执行，交由原生线程核对本轮工具和参数", released=False)
-        self.begin_response(200, "text/event-stream")
-        self.wfile.write(packet)
-        self.wfile.flush()
+        self.fail(422, "本轮工具请求未执行，允许原生回合纠正一次。", "tool_rejected", correction=token)
         return True
 
     def do_POST(self):
         s = self.server
         self.endpoint = None
-        self.recovery = None
+        self.expected_part = None
         self.correction_key = None
         self.native_retry = False
         self.failed_invocation = None
@@ -3418,9 +3149,13 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 32 * 1024 * 1024 or self.headers.get("Content-Encoding", "identity") != "identity":
                 return self.fail(413, "模型请求超过传输上限，或使用了不支持的内容编码")
             policy = json.loads(s.policy.read_text(encoding="utf-8-sig"))["agents"]
-            req = json.loads(self.rfile.read(size))
+            req = json.loads(self.rfile.read(size),object_pairs_hook=unique_object)
             if not isinstance(req, dict):
                 return self.fail(400, "请求格式无效")
+            headers = self.headers.get_all(tool_rejection.HEADER, [])
+            if headers and (len(headers) != 1 or not re.fullmatch("[0-9a-f]{64}",headers[0])):
+                return self.fail(400,"原生纠正回执格式无效")
+            self.correction_receipt = hashlib.sha256(bytes.fromhex(headers[0])).digest() if headers else None
             thread = self.headers.get("thread-id") or self.headers.get("session-id")
             owner = thread
             meta = req.get("client_metadata")
@@ -3469,9 +3204,10 @@ class Handler(BaseHTTPRequestHandler):
             endpoint = self.endpoint
             auth = getattr(endpoint, "profile_authorization", None)
             self.upstream_authorization = self.headers.get("Authorization") if auth is None else auth
-            target = row["target"]
-            if type(target) is not int or target not in (0,8192,16384,32768,65536,131072,262144,524288,1048576):
-                return self.fail(400, "Agent 目标窗口无效")
+            policy_limits = budget_policy(row)
+            target = policy_limits["window"]
+            if not target and not getattr(endpoint.counter,"local",False):
+                raise ValueError("远端模型未指定本轮窗口上限")
             current_registry = None
             serial_stamp = None
             def allow_parallel():
@@ -3506,7 +3242,7 @@ class Handler(BaseHTTPRequestHandler):
                     or (project and context.get("project_id") != project)
                     or current.get("thread") != owner
                     or current.get("pinnedContext") != parent_row.get("pinnedContext")
-                    or current_policy.get(agent_id, {}).get("target") != target
+                    or current_policy.get(agent_id, {}).get("budgetPolicy") != policy_limits
                     or current_policy.get(agent_id, {}).get("pinnedContext") != context):
                 return self.fail(409, "当前 Agent 的执行环境尚未绑定或已变更，请重新打开该回合")
             if guardian:
@@ -3538,25 +3274,41 @@ class Handler(BaseHTTPRequestHandler):
                         any((record.get("billingTask"), record.get("billingTicket")) != (task, self.billing_ticket)
                             for record in (current, parent_row))):
                     return self.fail(409, "子任务所属父任务的费用绑定已变更，请重新派发。")
+            # A transient tester has no ticket or session_work binding. Its
+            # verified parent and task above must be the ones that launched it.
+            child_test = (not guardian and bool(parent_agent) and parent_agent != agent_id
+                          and row.get("role") == current.get("role") == context.get("agent_role") == "test"
+                          and context.get("verificationOnly") is True and context.get("sandbox") == "read-only"
+                          and not self.billing_ticket and not context.get("output_only")
+                          and not context.get("isolated_work_order") and "session_work" not in context)
             context = dict(context)
             context.pop("billing_ticket", None)
+            controls = context.pop("learnableReadControls", {})
+            if not guardian and verification_only(context,self.billing_context):
+                context["verificationOnly"] = True
             if guardian:
                 # Review uses the parent's budget, never its workflow or write grants.
                 for field in ("session_work", "isolated_work_order", "isolated_executor", "work_state",
                               "project_spec", "requirement_resume",
                               "output_writable", "output_only", "project_commands"):
                     context.pop(field, None)
+            # Bind the request before any business or provider projection. Never forward
+            # the private correction header or turn it into a model-facing tool.
+            raw_items = req.get("input") if isinstance(req.get("input"),list) else []
+            # Native metadata can include per-HTTP tracing. The proposal,
+            # model input, controls and tool schema must remain identical.
+            proposal = {k:v for k,v in req.items() if k != "client_metadata"}
+            self.correction_input = hashlib.sha256(json.dumps(proposal,ensure_ascii=False,sort_keys=True,
+                                                              separators=(",",":")).encode()).digest()
             if getattr(endpoint, "model", ""):
                 req["model"] = endpoint.model
-            # Ticket folding replaces receipt fields. Keep the original envelopes for evidence checks.
-            raw_items = ([dict(i) if isinstance(i,dict) else i for i in req["input"]]
-                         if isinstance(req.get("input"), list) else [])
-            marker_declared = tool_rejection.NAME in json.dumps(req.get("tools", []))
             # A previous assignment's deferred declarations cannot open a transition out of a stalled read.
             registered = {(ns, tool["name"]) for ns, tool in declared_functions(req.get("tools"))} if context.get("isolated_executor") else set()
             direct_flow = (session_workflow(s.policy.parent.parent, context, project, agent_id, thread)
                            if "session_work" in context else None)
-            context = bind_session_tools(req, context, current_registry.get("projectSessions", {}), direct_flow)
+            context = bind_session_tools(req, context, current_registry.get("projectSessions", {}), direct_flow,
+                                         child_test=child_test)
+            context.pop("allow_plan",None)
             trace = dict(self.route_meta)
             deepseek = getattr(getattr(endpoint, "counter", None), "deepseek", False)
             parallel_requested = req.get("parallel_tool_calls") is True
@@ -3575,24 +3327,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.governed_stage = "execute"
                 req["parallel_tool_calls"] = False
             self.count_mode = "exact"
-            self.try_service_estimate = False
-            self.service_estimates = {}
             receipt = None
             # Host-only receipts can complete without probing a local model server.
-            configured = getattr(endpoint, "context_window", 0)
-            work_window = min(target, configured) if target and configured else target or configured
+            work_window = target
             if context.get("isolated_work_order") and hasattr(s, "ticket_context"):
                 items = req.get("input", [])
                 start, boundary = ticket_boundary(items, turn, thread)
                 current_items = items[start:] if isinstance(items,list) and start is not None else []
                 work_args = (s.policy.parent.parent, {**context,"_recovery_bytes":min(192*1024,work_window//2) if deepseek and work_window>=65536 else 0},
                              thread, turn.get("turn_id"), boundary, current_items)
-                state, folded = s.ticket_context(*work_args)
+                requested_read = None
+                if hasattr(s, "corrections") and self.correction_receipt:
+                    requested_read = s.corrections.requested_read((agent_id,thread,native_turn.get("turn_id")),self.correction_receipt)
+                state, _ = s.ticket_context(*work_args, requested_read) if requested_read else s.ticket_context(*work_args)
                 if not state and (boundary or turn.get("request_kind") == "compaction" and start is not None
                                   and start < len(items)-1):
                     raise ValueError("工单上下文与本机调度记录的会话、回合或修订不匹配。")
                 if state:
                     context = {**context, "work_state": state}
+                    if verification_only(context,state.get("workflow")):
+                        context.update(verificationOnly=True,output_writable=False,project_commands=False)
                     number = state["ticket"]["number"]
                     if self.billing_ticket and self.billing_ticket != number:
                         return self.fail(409, "工单与费用绑定不一致，未发送推理请求。")
@@ -3601,6 +3355,8 @@ class Handler(BaseHTTPRequestHandler):
                         self.binding_task, self.billing_ticket = task_usage.binding(self.billing_context)
                     if execution_turn and not guardian:
                         receipt = state.get("terminal_receipt")
+                    if not state.get("terminal_receipt") and not state.get("superseded"):
+                        validated_summary(state.get("workflow"),state["ticket"]["revision"])
                     if req.get("previous_response_id") or req.get("conversation"):
                         raise ValueError("工单需要完整原生输入，以核对会话范围并恢复工具回执。")
                     items = req["input"] = ticket_input(items, start)
@@ -3614,10 +3370,13 @@ class Handler(BaseHTTPRequestHandler):
                                 "\nThe host closed this work revision. Finish this turn with a brief acknowledgement of its recorded status.")
                     elif state["ticket"]["kind"] == "execute" and execution_turn and not guardian:
                         if not context.get("opening_work_inbox") and self.governed_stage == "execute":
-                            control = workflow_menu(req, state.get("workflow"), state.get("activity", {}).get("lookup_control"))
-                            if context.get("output_only") is True:
+                            workflow = state.get("workflow")
+                            if context.get("verificationOnly"):
+                                workflow = {**workflow,"verificationOnly":True}
+                            control = workflow_menu(req, workflow, state.get("activity", {}).get("lookup_control"))
+                            if context.get("output_only") is True and not context.get("verificationOnly"):
                                 bind_ticket_export(req, context)
-                            drafts = [] if context.get("output_only") else state.get("saved_drafts", [])
+                            drafts = [] if context.get("output_only") or context.get("verificationOnly") else state.get("saved_drafts", [])
                             current_tools = registered.intersection((ns, tool["name"]) for ns, tool in declared_functions(req.get("tools")))
                             apply_lookup_control(req, control, drafts, state["ticket"], current_tools, parallel_requested or deepseek)
                             phase = (control or {}).get("stage")
@@ -3644,7 +3403,7 @@ class Handler(BaseHTTPRequestHandler):
                             "Give the concrete findings, checks run this revision, and any untested scope. Label historical evidence. "
                             "Sibling assignments have their own owners. Read their directories when needed for an interface or dependency. "
                             "In work_state.reads, observed_ranges records past inspection. exact_excerpts contains verified source text "
-                            "at the stated file version; use its exact lines and version for a patch when sufficient.")
+                            "at the stated file version. Use these as evidence within the current permissions.")
                     work = state["ticket"]
                     if work["kind"] == "review" and not receipt:
                         req["instructions"] = (req.get("instructions") or "") + (
@@ -3656,33 +3415,31 @@ class Handler(BaseHTTPRequestHandler):
                         "buildCallId":build.get("call_id"), "buildCurrent":build.get("current"), "buildMode":build.get("mode"),
                         "deliveryVersion":(state.get("delivery") or {}).get("version"),
                         "terminalAction":(state.get("terminal_receipt") or {}).get("action"),
-                        "resumedFrom":state.get("resumed_from"), "pendingCount":state.get("pending_count", 0),
-                        "foldedReads":0}
+                        "resumedFrom":state.get("resumed_from"), "pendingCount":state.get("pending_count", 0)}
                     if "activity" in state:
                         trace["workContext"].update(siblingAssignmentCount=state.get("sibling_count",0),
                             recentLookupScopes=state["activity"]["scope_counts"])
-                    # Replace already-superseded reads only inside this ticket's completed call groups.
-                    for group in dispatch_history_groups(items, context, keep_recent=False) or []:
-                        key = items[group[0]]["call_id"]
-                        if key in folded:
-                            for i in group[1:]:
-                                items[i]["output"] = folded[key]
-                            trace["workContext"]["foldedReads"] += 1
-            if context.get("isolated_executor") and context.get("work_state", {}).get("ticket", {}).get("kind") != "execute":
-                omit_ticket_tools(req, {"ticket_checkpoint", PROJECT_INSPECTION})
-                if context.get("output_only"):
-                    omit_ticket_tools(req, WORK_TOOLS | {"collaboration_request"})
-            if (context.get("isolated_work_order") and
-                    context.get("work_state", {}).get("ticket", {}).get("phase") not in ("running", "starting")):
-                omit_ticket_tools(req, {PROJECT_INSPECTION})
+            assigned = context.get("work_state", {}).get("ticket", {})
+            if context.get("isolated_work_order") and (assigned.get("kind") != "execute"
+                    or assigned.get("phase") not in ("running", "starting")):
+                omit_ticket_tools(req, WORK_TOOLS)
+                if context.get("isolated_executor") and context.get("output_only"):
+                    omit_ticket_tools(req,{"collaboration_request"})
             self.opening_work_inbox = context.get("opening_work_inbox")
+            verification = context.get("verificationOnly") is True and not guardian
+            if verification:
+                if is_execution_turn(native_turn):
+                    verification_menu(req,context)
+                else:
+                    req["tools"] = []
+                    req.pop("tool_choice",None)
             self.coordinator_tools = None
-            if context.get("dispatch_only") or context.get("opening_work_inbox") or scoped or self.governed_stage:
+            if verification or context.get("dispatch_only") or context.get("opening_work_inbox") or scoped or self.governed_stage:
                 self.coordinator_tools = set()
                 for namespace, tool in declared_functions(req.get("tools")):
                     key = namespace, tool["name"]
                     self.coordinator_tools.add(key)
-                    if tool["name"].removeprefix("mcp__gamesprout_project__") == "ticket_checkpoint":
+                    if tool["name"] == "ticket_checkpoint":
                         self.checkpoint_fields[key] = tool.get("parameters", {}).get("properties", {})
             path = (projection.confirmed_path(req, context) if output_parts_required(context)
                     and not guardian and is_execution_turn(request_turn(req)) else None)
@@ -3733,6 +3490,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 decision = None
             if decision:
+                if self.correction_receipt:
+                    raise ValueError("纠正回执与当前任务不匹配，未追加推理请求。")
                 event(kind="checked",agent=agent_id,requestId=self.receipt,input=0,reserve=0,effective=target,
                       rejected=False,decision=decision,**trace)
                 self.send_response(200)
@@ -3758,19 +3517,15 @@ class Handler(BaseHTTPRequestHandler):
                     "For a review, cite verified line numbers, distinguish findings from unexamined scope, and read a new range "
                     "only for a specific outstanding criterion. When ready submit the actual deliverable with cited evidence "
                     "through collaboration_request. State any limits of coverage and do not claim to have checked unseen code.")
+            context.pop("recovery_progress", None)
             self.runtime_frame = pin_agent_context(req, context, isinstance(endpoint.admission, LocalAdmission))
-            self.work_part = None
-            if "input" in req:
-                req["input"] = provider_history(req["input"])
             if deepseek and "input" in req:
                 req["input"] = deepseek_history(req["input"], project, agent_id, thread)
-            part = None
-            if self.governed_stage in ("project", "output"):
+            if self.governed_stage == "output":
                 metrics = project_request(req, context)
                 if metrics:
                     event(kind="context_projection", agent=agent_id, requestId=self.receipt, **metrics, **self.route_meta)
-                if self.governed_stage == "output":
-                    part = pin_document_cursor(req, context)
+                self.expected_part = pin_document_cursor(req, context)
             if ((deepseek or getattr(getattr(endpoint,"counter",None),"provider",None) == "basalt")
                     and context.get("work_state",{}).get("ticket") and isinstance(req.get("input"),list)):
                 pack_file_receipts(req["input"])
@@ -3778,12 +3533,13 @@ class Handler(BaseHTTPRequestHandler):
                     "\nUse the host's latest work_state supplement as evidence only. The initial assignment and permissions remain authoritative. "
                     "Numbered source pairs are [line number, exact text] except lines listed in truncated_lines. "
                     "Prefer a recursive file inventory over listing each directory. Group independent file reads when permitted.")
-                self.work_part = split_work_state(req["input"], self.runtime_frame, context)
+                split_work_state(req["input"], self.runtime_frame, context)
             # Preserve ticket grants. For protected output, sectioning controls writes
             # only. The native scheduling flag is not an authorization boundary.
             ticket_reads = ((self.governed_stage == "act" and req.get("parallel_tool_calls") is True)
                             or (deepseek and self.governed_stage in ("execute", "read_stall")))
-            self.batch_policy = BatchPolicy(self.governed_stage, req, ticket_reads)
+            batch_stage = "project" if verification and context.get("dispatch_only") else self.governed_stage
+            self.batch_policy = BatchPolicy(batch_stage, req, ticket_reads)
             if self.governed_stage in ("output","act","execute","read_stall") and is_execution_turn(native_turn):
                 req["instructions"] = (req.get("instructions") or "") + "\n" + self.batch_policy.guidance()
             # Never learn from a title, compaction, reviewer, host shortcut or a
@@ -3795,33 +3551,28 @@ class Handler(BaseHTTPRequestHandler):
                 stage = ("ticket", context.get("work_state",{}).get("ticket",{}).get("kind"))
             if stage and project and not guardian and is_execution_turn(native_turn):
                 with write_lock:
-                    if not hasattr(s, "recovery_memory"):
-                        s.recovery_memory = recovery_memory.Memory(
-                            s.policy.parent / "recovery-memory.json", recovery_policy.PROTOCOL_HINTS)
                     if not hasattr(s, "lesson_engine"):
-                        s.lesson_engine = lesson_engine.Engine(s.policy.parent)
+                        s.lesson_engine = lesson_engine.Engine(s.policy.parent, memory=getattr(s, "native_memory", None))
                 url = endpoint.upstream
                 functions = [(ns,t) for (ns,_),t in self.batch_policy.functions.items()]
                 def notify(**details):
                     event(kind="recovery", agent=agent_id, requestId=self.receipt, **self.route_meta, **details)
                 origin = (url.scheme,url.hostname,url.port,url.path)
-                self.recovery = recovery_policy.Plan(s.recovery_memory, project, profile_id,
-                    origin, stage, context, req, functions, notify, part, self.batch_policy)
                 ticket_info = context.get("work_state",{}).get("ticket") or {}
-                self.bind_correction(req, raw_items, agent_id, thread, native_turn, None if marker_declared else
-                                     [self.recovery.scope, self.binding_task, token, ticket_info.get("number"),
+                self.bind_correction(req, raw_items, agent_id, thread, native_turn,
+                                     [project, profile_id, origin, req.get("model"), stage,
+                                      self.binding_task, token, policy_limits, ticket_info.get("number"),
                                       ticket_info.get("revision"), row.get("pinnedContext")])
                 # Observe the host ledger against the original call pairs. Only the current
                 # authorized menu may contribute advice, before the request is counted.
-                evidence_context = {**context, "_lesson_read_tools":PROJECT_READS | TICKET_QUERIES}
+                evidence_context = {**context, "learnableReadControls":controls}
                 if direct_flow is not None:
                     evidence_context["session_work"] = row["pinnedContext"]["session_work"]
                 def remember_failure(digest):
                     self.failed_invocation = digest
                 observations = s.lesson_engine.apply(req, raw_items, project, agent_id, thread,
                     native_turn.get("turn_id"), profile_id, origin, stage, evidence_context, functions, notify,
-                    on_failure=remember_failure)
-                trace.update(self.recovery.apply(req))
+                    on_failure=remember_failure, route=token)
                 trace.update(observations)
                 for flag, status in (("lessonRevoked","execution_withdrawn"), ("lessonDiagnosis","execution_diagnosis"),
                                      ("lessonVerified","execution_learned"), ("lessonCandidate","execution_candidate"),
@@ -3833,44 +3584,26 @@ class Handler(BaseHTTPRequestHandler):
                     trace.update(recovery="native_correction", recoveryFormatPassed=False)
             else:
                 self.bind_correction(req, raw_items, agent_id, thread, native_turn, None)
-            capability = getattr(endpoint, "max_output_tokens", 0)
-            budget = getattr(endpoint, "output_budget_tokens", 0)
+            # A memory RPC may have been pending when the native turn was
+            # interrupted. Never start a capacity probe or send evidence after EOF.
+            if self.disconnected():
+                return
             if req.get("previous_response_id") or req.get("conversation"):
                 raise ValueError("无法计量服务端外置历史，请使用完整的本地会话输入")
             if not endpoint.counter.local and any(req.get(k) for k in ("prompt", "tool_resources", "tool_results", "attachments")):
                 raise ValueError("无法计量服务端模板或外置工具资源，请使用完整的本地会话输入")
-            capacity = budget_capacity(endpoint)
-            effective = min(target, capacity) if target else capacity
-            reserve = output_allowance(effective, req.get("max_output_tokens"), deepseek, capability, budget)
+            capacity = budget_capacity(endpoint,target)
+            effective, reserve, input_limit = request_limits(policy_limits, capacity, req.get("max_output_tokens"))
             req["max_output_tokens"] = reserve
             if not (req.get("reasoning") or {}).get("effort"):
                 req["reasoning"] = {**(req.get("reasoning") or {}), "effort":"none"}
-            input_limit = max(0, effective - reserve - 8)
-            self.retry_input_limit = input_limit
+            self.input_limit = input_limit
+            if self.disconnected():
+                return
             count = self.count_input(req)
-            shortened = dropped = 0
-            groups = None
-            shorten_from = req.get("input")
-            tool_names = {item.get("call_id"):item.get("name","").removeprefix("mcp__gamesprout_project__")
-                          for item in shorten_from or [] if isinstance(item,dict) and item.get("type") == "function_call"}
-            if count > input_limit and endpoint.counter.local:
-                groups = dispatch_history_groups(shorten_from, context)
-                if groups is not None:
-                    shorten_from = [req["input"][i] for group in groups for i in group[1:]]
-            # Keep recent evidence intact when older tool output alone can make the request fit.
-            preview = max(512, effective // 8)
-            for limit, keep_latest in ((preview, 2), (160, 2), (preview, 0), (160, 0)):
-                if count <= input_limit:
-                    break
-                n = shorten_tools(shorten_from, limit, keep_latest, tool_names, self.work_part)
-                if n:
-                    shortened += n
-                    count = self.count_input(req)
-            if groups and count > input_limit:
-                count, dropped = fit_dispatch_history(req, groups, count, input_limit, self.count_input)
             report = {"agent":agent_id, "requestId":self.receipt, "input":count, "reserve":reserve, "effective":effective,
                       "capacity":capacity, "inputLimit":input_limit,
-                      "trimmed":shortened, "droppedPairs":dropped, "kind":"checked", **self.count_provenance(), **trace}
+                      "kind":"checked", **self.count_provenance(), **trace}
             label = "输入"
             if self.count_mode == "estimate":
                 label = "同服务估算输入" if self.estimate_source == "service" else "本地保守估算输入"
@@ -3878,13 +3611,8 @@ class Handler(BaseHTTPRequestHandler):
                 reason = f"超出输入预算：{label} {count}，输出预留 {reserve}，窗口 {effective}"
                 event(**report, rejected=True, decision=reason)
                 return self.fail(400, reason, code="context_length_exceeded")
-            decision = f"已截断工具输出并重新计数（{shortened} 处）" if shortened else "已按完整请求计数"
-            if dropped:
-                decision = f"本次推理已省略本工单早期已结束的工具调用及回执（{dropped} 组），已重新计数"
-            if self.count_mode == "estimate":
-                decision = (f"已截断工具输出（{shortened} 处），" if shortened else "") + f"{label} {count}"
-            # Do not announce a successful preflight until the ledger has also
-            # admitted the request. A retry reuses this client request ID.
+            decision = f"{label} {count}" if self.count_mode == "estimate" else "已按完整请求计数"
+            # Native Codex owns compaction. Reject before a provider reservation or generation.
             self.preflight = dict(report, rejected=False, decision=decision)
             if self.disconnected():
                 return
@@ -3909,26 +3637,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self.endpoint.counter.count(req, self.upstream_authorization, self.disconnected)
                 return self.endpoint.counter.count(req, self.upstream_authorization)
             except CountEndpointUnavailable:
-                # Cache capability only for this request and its budget/validation retries.
                 self.count_mode = "estimate"
-                self.try_service_estimate = self.endpoint.counter.deepseek
         self.estimate_source = "local"
         serialized = serialized_text_input(req)
         size = len(serialized)
         coarse = size + (size + 7) // 8 + 256
-        if coarse <= self.retry_input_limit or not self.try_service_estimate:
+        if coarse <= self.input_limit or not self.endpoint.counter.deepseek:
             return coarse
-        key = hashlib.sha256(serialized).digest()
-        if key not in self.service_estimates:
-            try:
-                tokens = self.endpoint.counter.count_deepseek_text(req["model"], serialized, self.upstream_authorization)
-            except CountEndpointUnavailable:
-                self.try_service_estimate = False
-                return coarse
-            # Different renderers on the same service. Reserve 12.5%, 256 tokens and 8 per Responses frame.
-            self.service_estimates[key] = tokens + (tokens + 7) // 8 + 256 + 8 * responses_frame_count(req)
+        if self.disconnected():
+            raise ConnectionResetError
+        try:
+            tokens = self.endpoint.counter.count_deepseek_text(req["model"], serialized, self.upstream_authorization)
+        except CountEndpointUnavailable:
+            return coarse
+        # Different renderers on the same service. Reserve 12.5%, 256 tokens and 8 per Responses frame.
         self.estimate_source = "service"
-        return self.service_estimates[key]
+        return tokens + (tokens + 7) // 8 + 256 + 8 * responses_frame_count(req)
 
     def count_provenance(self):
         if self.count_mode == "estimate":
@@ -3943,8 +3667,8 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def check_ticket_action(self, item):
-        name = item["name"].removeprefix("mcp__gamesprout_project__")
-        export = self.runtime_context.get("output_only") is True
+        name = item["name"]
+        export = self.runtime_context.get("output_only") is True and not self.runtime_context.get("verificationOnly")
         if export and name in ("ticket_create_file","ticket_stage_text"):
             args = json.loads(item["arguments"])
             path = args.get("path")
@@ -3986,143 +3710,41 @@ class Handler(BaseHTTPRequestHandler):
                     and any(a <= lo and hi <= b for a,b in shown.get("missing_ranges", ()))):
                 # A smaller request inside an actual visible gap can recover the complete host output once.
                 return
-            raise ReplayedReadError(fresh["reads"], source)
-
-    def recovered_input(self, items, reads):
-        state = self.runtime_context["work_state"]
-        if self.work_part is not None:
-            # Locate the exact host-owned part. A prevention instruction may
-            # follow the receipt and must not be mistaken for the receipt.
-            for i in reversed(range(len(items))):
-                output = items[i].get("output")
-                if isinstance(output, list) and output and output[-1] is self.work_part:
-                    changed = {k:v for k,v in state.items() if k not in STABLE_WORK_FIELDS}
-                    part = runtime_part({"work_state":{**changed, "reads":reads}})
-                    return [*items[:i], {**items[i], "output":[*output[:-1], part]}, *items[i+1:]]
-            raise ValueError("找不到本轮工单状态，已停止纠错。")
-        part = runtime_part({**self.runtime_context, "work_state":{**state, "reads":reads}})
-        return [{**item, "content":[part]} if item is self.runtime_frame else item for item in items]
+            raise ReplayedReadError(path, lo, hi)
 
     def forward(self, agent_id, req, counted_input):
-        stage = self.governed_stage
-        recovery = getattr(self, "recovery", None)
-        self.attempts = 0
-        if not stage:
-            return self.forward_once(agent_id,req,counted_input)
-        if stage in ("output","project"):
-            # No hidden second generation for an ordinary turn. Project text
-            # may already be visible, but no tool bytes have been released.
-            try:
-                return self.forward_once(agent_id,req,counted_input)
-            except UnregisteredToolError as exc:
-                if recovery:
-                    recovery.reject(exc.reason)
-                return self.reject_unavailable_tool(exc)
-            except (OSError,ValueError,KeyError,TypeError,http.client.HTTPException) as exc:
-                if recovery and isinstance(exc, ToolSelectionError):
-                    recovery.reject(exc.reason)
-                if getattr(self,"upstream_started",False):
-                    if isinstance(exc,ToolSelectionError):
-                        self.stream_failure("invalid_tool_call","本轮工具调用未通过校验，未执行。")
-                    else:
-                        self.stream_failure("incomplete_response","模型响应中断或无效，未下发工具调用。")
-                    return False
-                if not isinstance(exc,ToolSelectionError):
-                    raise
-                detail = self.diagnostic(exc)
-                if recovery and recovery.sections and exc.reason in ("section_fields","section_size"):
-                    detail = ("文档段落过长" if exc.reason == "section_size" else "文档段落未通过格式或顺序校验")
-                    detail += "，未发布文件。" + ordinary_limit_hint(req, {}, self.runtime_context)
-                self.fail(400, f"当前会话的工具调用未执行：{detail}")
-                return False
+        # Only a fresh, authenticated native receipt can admit another inference.
         self.visible_reads = self.runtime_context.get("work_state", {}).get("reads", [])
-        for attempt in range(2):
+        stage = self.governed_stage
+        try:
+            return self.forward_once(agent_id, req, counted_input)
+        except UnregisteredToolError as exc:
+            return self.reject_unavailable_tool(exc)
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
             if self.disconnected():
                 return False
-            try:
-                return self.forward_once(agent_id,req,counted_input)
-            except ToolSelectionError as exc:
-                repeated = recovery and recovery.reject(exc.reason)
-                event(kind="tool_validation",agent=agent_id,requestId=self.receipt,stage=stage,
-                      attempt=attempt+1,decision=self.diagnostic(exc),released=False)
-                if self.disconnected():
-                    return False
-                # A native hand-off owns the entire correction budget. In particular, a
-                # rejected mixed batch must never fall back to the inline retry below.
-                if self.correction_key or getattr(self, "native_stream", False) and req.get("stream") is True:
-                    self.fail(400, f"本轮工单调用未执行，已停止追加请求。{self.diagnostic(exc)}",
-                              code=getattr(exc,"code","budget_guard"))
-                    return False
-                if stage == "checkpoint" or isinstance(exc, CheckpointArgumentError):
-                    self.fail(400, f"工单检查点未执行（ticket_checkpoint）：{self.diagnostic(exc)}")
-                    return False
-                if repeated and not attempt:
-                    recovery.notify(action="stopped", reason=exc.reason)
-                    self.fail(400, f"已应用纠错措施，模型仍返回同类错误。本次调用未执行，已停止追加请求。{self.diagnostic(exc)}",
-                              code=getattr(exc,"code","budget_guard"))
-                    return False
-                if attempt:
-                    # Native Codex treats HTTP 400 as terminal. Replaying this request
-                    # would start another pair of attempts for the same invalid selection.
-                    self.fail(400,f"隔离工单 {stage} 阶段连续两次返回无效工具调用：{exc}")
-                    return False
-                names = ", ".join(".".join(filter(None,pair)) for pair in sorted(self.coordinator_tools))
-                correction = "The host rejected your previous tool selection before execution. "
-                if exc.reason in recovery_policy.PROTOCOL_HINTS:
-                    if recovery:
-                        recovery.correcting(exc.reason)
-                    correction += recovery_policy.PROTOCOL_HINTS[exc.reason] + " "
-                correction += self.batch_policy.guidance()
-                if names:
-                    correction += " Current tools: " + names + "."
-                retry = {**req, "instructions":(req.get("instructions") or "") + "\n" + correction}
-                if isinstance(exc, ReplayedReadError):
-                    retry["instructions"] += (" The requested lines were reread at this version. Use the exact_excerpts "
-                                              "and missing_ranges for requested_range in work_state.reads. "
-                                              "You may read a smaller interval within a displayed gap, read new lines, "
-                                              "or report verified facts and gaps.")
-                    self.visible_reads = exc.reads
-                    retry["input"] = self.recovered_input(req["input"], self.visible_reads)
-                size = self.count_input(retry)
-                if size > self.retry_input_limit and isinstance(exc, ReplayedReadError):
-                    # Preserve caller instructions. Give the requested source priority over other cached excerpts.
-                    retry["instructions"] = req.get("instructions") or ""
-                    size = self.count_input(retry)
-                    if size > self.retry_input_limit:
-                        from ticket_context import missing_read_ranges
-                        target = dict(exc.source)
-                        self.visible_reads = []
-                        for read in exc.reads:
-                            if read is exc.source:
-                                read = target
-                            elif "exact_excerpts" in read:
-                                read = {**read, "exact_excerpts":[]}
-                            self.visible_reads.append(read)
-                        for blocks in recovery_excerpts(exc.source):
-                            target["exact_excerpts"] = blocks
-                            for read in self.visible_reads:
-                                if "requested_range" in read:
-                                    read["missing_ranges"] = missing_read_ranges(read, read["exact_excerpts"])
-                            retry["input"] = self.recovered_input(req["input"], self.visible_reads)
-                            size = self.count_input(retry)
-                            if size <= self.retry_input_limit:
-                                break
-                    if size > self.retry_input_limit:
-                        self.fail(400,f"本轮输入预算不足。请求行段 {target['requested_range']}，可见原文 0 行，缺口 {target['missing_ranges']}。")
-                        return False
-                if size > self.retry_input_limit:
-                    self.fail(400, f"本轮输入预算无法容纳工具纠错提示，已停止重试：{self.diagnostic(exc)}")
-                    return False
-                req, counted_input = retry, size
-                event(kind="recounted", agent=agent_id, requestId=self.receipt, input=counted_input,
-                      **self.count_provenance(), **self.route_meta)
-            except (OSError, ValueError, http.client.HTTPException) as exc:
-                if not self.disconnected() and not getattr(self,"upstream_started",False):
-                    # Never let the native client replay a rejected budget or an already billed attempt.
-                    terminal = isinstance(exc, task_usage.BudgetRejected) or (
-                        getattr(self, "sent", False) and getattr(getattr(self.endpoint, "counter", None), "deepseek", False))
-                    self.fail(400 if terminal else 502, f"隔离工单 {stage} 阶段的模型响应未完成验证：{exc}")
+            if getattr(self, "upstream_started", False):
+                if isinstance(exc, ToolSelectionError):
+                    self.stream_failure("invalid_tool_call", "本轮工具调用未通过校验，未执行。")
+                else:
+                    self.stream_failure("incomplete_response", "模型响应中断或无效，未下发工具调用。")
                 return False
+            if isinstance(exc, ToolSelectionError):
+                detail = self.diagnostic(exc)
+                if stage == "output" and exc.reason in ("section_fields", "section_size"):
+                    detail = ("文档段落过长" if exc.reason == "section_size" else "文档段落未通过格式或顺序校验")
+                    detail += "，未发布文件。" + ordinary_limit_hint(req, {}, self.runtime_context)
+                event(kind="tool_validation", agent=agent_id, requestId=self.receipt, stage=stage,
+                      decision=detail, released=False)
+                self.fail(400, f"本轮工具调用未执行，已停止追加请求。{detail}",
+                          code=getattr(exc, "code", "budget_guard"))
+                return False
+            if stage and stage not in ("output", "project"):
+                paid = getattr(self, "sent", False) and getattr(getattr(self.endpoint, "counter", None), "deepseek", False)
+                self.fail(400 if paid or isinstance(exc, task_usage.BudgetRejected) else 502,
+                          f"隔离工单 {stage} 阶段的模型响应未完成验证：{self.diagnostic(exc)}")
+                return False
+            raise
 
     def begin_response(self, status, content_type):
         self.send_response(status)
@@ -4145,12 +3767,13 @@ class Handler(BaseHTTPRequestHandler):
         project = self.governed_stage == "project"
         # Projection intentionally drops fields in response.created. Only the
         # original SSE bytes can prove that a rejected call was unambiguous.
-        self.rejection_wire = bytearray() if project and getattr(self, "correction_key", None) else None
+        frames = []
+        raw_size = 0
         for packet, record in response_packets(response):
-            if self.rejection_wire is not None:
-                self.rejection_wire.extend(b"".join(packet))
-                if len(self.rejection_wire) > limit:
-                    raise ValueError("模型响应超过验证缓冲上限")
+            raw_size += sum(map(len,packet))
+            if raw_size > limit:
+                raise ValueError("模型响应超过验证缓冲上限")
+            frames.append((packet,record))
             if getattr(self, "stream_state", None):
                 self.stream_state.observe(record)
                 if self.stream_state.invalid:
@@ -4189,12 +3812,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(pending)
                 self.wfile.flush()
                 pending.clear()
-                self.rejection_wire = None
+                frames.clear()
+                raw_size = 0
             else:
                 held = True
         if (held or project) and not terminal:
             raise BudgetServiceUnavailable(502, "模型推理流中断，未下发工具调用")
-        return bytes(pending)
+        return BufferedStream(pending, frames)
 
     def forward_once(self, agent_id, req, counted_input):
         s = self.endpoint
@@ -4205,29 +3829,23 @@ class Handler(BaseHTTPRequestHandler):
         self.sent = False
         self.reservation = None
         if paid or limits != (0, 0, -1):
-            with write_lock:
-                if not hasattr(self.server, "ledger"):
-                    self.server.ledger = task_usage.Ledger(self.server.policy.parent / "provider-usage.jsonl")
-            ledger = self.server.ledger
+            ledger = self.task_ledger()
             model = req.get("model") if paid else None
             self.meter_model = model if model in task_usage.RATES else "other"
             self.attempt_time = int(time.time())
             key = task_usage.identity(self.billing_context)
             try:
-                self.reservation = ledger.reserve(key, self.meter_model, limits, self.native_retry or self.attempts > 0,
+                self.reservation = ledger.reserve(key, self.meter_model, limits, self.native_retry,
                                                   counted_input, req["max_output_tokens"], self.attempt_time)
             except task_usage.BudgetRejected as exc:
                 if exc.totals is not None:
                     self.report_task_usage(exc.totals)
-                if not self.attempts:
-                    event(**dict(self.preflight, rejected=True, decision=str(exc)))
+                event(**dict(self.preflight, rejected=True, decision=str(exc)))
                 raise
         try:
             if self.disconnected():
                 return False
-            if not self.attempts:
-                event(**self.preflight)
-            self.attempts += 1
+            event(**self.preflight)
             return self.send_upstream(agent_id, req, counted_input, self.reservation is not None)
         finally:
             if self.reservation is not None:
@@ -4280,15 +3898,16 @@ class Handler(BaseHTTPRequestHandler):
             if key and key in content_type:
                 content_type = "text/event-stream" if streaming else "application/json"
             allowed = self.coordinator_tools if 200 <= response.status < 300 else None
-            governed = self.governed_stage is not None and allowed is not None
+            verification = self.runtime_context.get("verificationOnly") is True
+            governed = allowed is not None and (self.governed_stage is not None or verification)
             ticket = allowed is not None and bool(self.runtime_context.get("work_state", {}).get("ticket"))
             buffered = 200 <= response.status < 300
             if buffered:
                 limit = req.get("max_output_tokens")
                 buffer_limit = MAX_GOVERNED_RESPONSE
-                if type(limit) is int and limit > DEFAULT_OUTPUT_TOKENS:
+                if type(limit) is int and limit > BUFFER_TOKEN_BLOCK:
                     # SSE may carry a separate JSON envelope for each generated token.
-                    buffer_limit = buffer_limit * min(limit, 131072 if streaming else 32768) // DEFAULT_OUTPUT_TOKENS
+                    buffer_limit = buffer_limit * min(limit, 131072 if streaming else 32768) // BUFFER_TOKEN_BLOCK
                 length = response.length
                 if length is not None and length > buffer_limit:
                     raise ValueError("模型响应超出验证缓冲上限")
@@ -4302,12 +3921,14 @@ class Handler(BaseHTTPRequestHandler):
                     body = response.read(buffer_limit+1)
                     if len(body) > buffer_limit or length is not None and length != len(body):
                         raise ValueError("模型响应被截断或超出验证缓冲上限")
+                    if streaming:
+                        body = BufferedStream(body)
                     if self.stream_state:
-                        for _, record in response_packets(io.BytesIO(body)):
+                        for _, record in response_packets(body):
                             self.stream_state.observe(record)
                 if body:
                     if streaming:
-                        results = ((packet["type"], packet["response"]) for _, packet in response_packets(io.BytesIO(body))
+                        results = ((packet["type"], packet["response"]) for _, packet in response_packets(body)
                                    if isinstance(packet, dict) and "response" in packet and packet.get("type") in
                                    ("response.completed", "response.incomplete", "response.failed"))
                     else:
@@ -4320,8 +3941,6 @@ class Handler(BaseHTTPRequestHandler):
                         details = result.get("incomplete_details") if isinstance(result, dict) else None
                         if (isinstance(details, dict) and details.get("reason") == "max_output_tokens"
                                 and result.get("status") == "incomplete"):
-                            if getattr(self, "recovery", None):
-                                self.recovery.reject("output_limit")
                             # Check the provider's terminal status before parsing any partial tool arguments.
                             # HTTP 502 causes the native client to replay the same paid request.
                             self.usage(agent_id, result)
@@ -4361,19 +3980,18 @@ class Handler(BaseHTTPRequestHandler):
                     return False
             else:
                 body = None if streaming else response.read()
-            if streaming and buffered and allowed is not None:
-                # Only the unchanged, fully buffered upstream bytes can prove a terminal selection.
-                rejected_body = bytes(self.rejection_wire) if live and self.rejection_wire is not None else body
-            if body and allowed:
-                body = bind_read_names(body, streaming, allowed, self.runtime_context, self.governed_stage, req)
+            if streaming and buffered:
+                stream = body
+                if allowed is not None:
+                    rejected_body = body
             if governed:
                 ordinary = self.governed_stage in ("output","project")
                 body = validate_governed(body,streaming,allowed,self.governed_stage == "checkpoint",self.checkpoint_fields,
                                          allow_text_terminal=ordinary or self.governed_stage in ("execute", "read_stall"),
                                          output_context=self.runtime_context if ordinary else None,
-                                         expected_part=getattr(getattr(self,"recovery",None),"part",None),
+                                         expected_part=self.expected_part,
                                          check_action=None if ordinary else self.check_ticket_action,
-                                         batch_policy=self.batch_policy)
+                                         batch_policy=self.batch_policy, verification=verification)
                 if self.disconnected():
                     return False
             if key and not streaming and not 200 <= response.status < 300 and self.echoes_key(body, key):
@@ -4388,22 +4006,17 @@ class Handler(BaseHTTPRequestHandler):
             inspection_only = buffered and allowed is None
             if inspection_only:
                 guarded = available_project_tools(req) & {PROJECT_INSPECTION, "export_command"}
-                allowed = {(ns, tool["name"]) for ns, tool in declared_functions(req.get("tools"))
-                           if ns in ("", "functions", "mcp__gamesprout_project")
-                           and tool.get("name", "").removeprefix("mcp__gamesprout_project__") in guarded}
+                allowed = {("", name) for name in guarded}
             isolated = self.runtime_context.get("isolated_work_order")
             direct = not isolated and "workflow" in self.runtime_context.get("work_state", {})
             scoped = buffered and not governed and not inspection_only and (direct or isolated)
-            if streaming:
-                source = io.BytesIO(body) if buffered else response
-            if not governed and allowed is not None and (not streaming or scoped):
+            if not governed and allowed is not None:
                 try:
                     if streaming:
                         # Scoped turns are already buffered. Validate the entire batch before
                         # releasing headers or a valid prefix, then replay the same bytes.
-                        for _ in coordinator_stream(source, allowed, self.opening_work_inbox):
+                        for _ in coordinator_stream(stream, allowed, self.opening_work_inbox, inspection_only=inspection_only):
                             pass
-                        source.seek(0)
                     else:
                         called = check_coordinator_output(json.loads(body).get("output") or [], allowed,
                                                           work_args=self.opening_work_inbox, inspection_only=inspection_only)
@@ -4412,11 +4025,13 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     if scoped and streaming and self.return_rejection(exc, req, rejected_body):
                         return False
-                    if scoped and self.recovery and isinstance(exc, ToolSelectionError):
-                        self.recovery.reject(exc.reason)
                     if scoped and isinstance(exc, UnregisteredToolError):
                         return self.reject_unavailable_tool(exc)
-                    self.fail(400 if scoped or inspection_only else 502, str(exc))
+                    if getattr(self, "upstream_started", False):
+                        self.stream_failure("invalid_tool_call",self.diagnostic(exc))
+                    else:
+                        # Completed invalid tools must never trigger a new paid HTTP attempt.
+                        self.fail(400, self.diagnostic(exc),code="invalid_tool_call")
                     return False
             if buffered and getattr(self, "failed_invocation", None):
                 # Diagnosis must not replay an already executed failure as a fresh proposal.
@@ -4433,53 +4048,37 @@ class Handler(BaseHTTPRequestHandler):
                 self.begin_response(response.status, content_type)
             finished, tool = {}, False
             if streaming:
-                lines = (source if governed or scoped or allowed is None else
-                         coordinator_stream(source, allowed, self.opening_work_inbox, inspection_only=inspection_only))
-                try:
-                    for line in lines:
-                        if key and not 200 <= response.status < 300 and self.echoes_key(line, key):
+                if not buffered:
+                    for line in response:
+                        if key and self.echoes_key(line, key):
                             line = b'data: {"type":"error","code":"upstream_error","message":"Upstream request failed"}\n'
-                        elif (key and line.startswith(b"data:") and (b'"error"' in line or b'"response.failed"' in line)
-                                and self.echoes_key(line, key)):
-                            record = json.loads(line[5:])
-                            if isinstance(record, dict) and record.get("type") in ("error","response.failed"):
-                                failure = {"code":"upstream_error", "message":"模型服务请求失败"}
-                                record = ({"type":"error", **failure} if record["type"] == "error" else
-                                          {"type":"response.failed", "response":{"status":"failed","error":failure}})
-                                line = b"data: " + encode(record) + b"\n"
-                        if line.startswith(b"data:") and (b"response.completed" in line or b"response.incomplete" in line
-                                or b"response.failed" in line
-                                or b"response.output_item." in line and b"_call" in line):
-                            try:
-                                record = json.loads(line[5:])
-                                if record.get("type") in ("response.completed", "response.incomplete", "response.failed"):
-                                    if paid:
-                                        self.provider_usage(req, record.get("response"))
-                                    self.usage(agent_id, record.get("response", {}))
-                                    if record["type"] == "response.completed":
-                                        finished = record.get("response") or {}
-                                elif record.get("type") == "response.output_item.done":
-                                    tool |= client_tool(record.get("item"))
-                            except (ValueError, TypeError):
-                                pass
                         self.wfile.write(line)
                         self.wfile.flush()
-                except ValueError as exc:
-                    self.stream_failure("invalid_tool_call",self.diagnostic(exc))
                     return False
+                for packet, record in stream.frames:
+                    if not isinstance(record, dict):
+                        continue
+                    kind = record.get("type")
+                    if kind in ("error", "response.failed") and key and self.echoes_key(b"".join(packet), key):
+                        self.stream_failure("upstream_error", "模型服务请求失败")
+                        return False
+                    if kind in ("response.completed", "response.incomplete", "response.failed"):
+                        self.usage(agent_id, record.get("response", {}))
+                        if kind == "response.completed":
+                            finished = record.get("response") or {}
+                    elif kind == "response.output_item.done":
+                        tool |= client_tool(record.get("item"))
+                self.wfile.write(body)
+                self.wfile.flush()
             else:
                 self.wfile.write(body)
                 if response.status == 200:
                     result = json.loads(body)
-                    if paid:
-                        self.provider_usage(req, result)
                     self.usage(agent_id, result)
                     if result.get("status") == "completed":
                         finished = result
             if response.status != 200 or not finished:
                 return False
-            if (governed or scoped) and getattr(self, "recovery", None):
-                self.recovery.confirm_format(finished)
             used = (finished.get("usage") or {}).get("input_tokens", counted_input)
             return (isinstance(used, int) and used >= 16384
                     and (tool or any(client_tool(item) for item in (finished.get("output") or []))))
@@ -4595,6 +4194,8 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.route = "/" + secrets.token_hex(24) + "/v1"
         server.policy = policy
+        if managed and os.environ.get("AGENTAPP_RELAY_NATIVE_MEMORY") == "1":
+            server.native_memory = lesson_engine.NativeMemory(event)
         server.ticket_context = work_context
         model = os.environ.get("AGENTAPP_RELAY_MODEL", "") if managed else ""
         limits = task_usage.policy({k: int(os.environ["AGENTAPP_RELAY_" + k.upper()])
@@ -4630,13 +4231,19 @@ def main():
                     while line := sys.stdin.buffer.readline(limit + 1):
                         if len(line) > limit or not line.endswith(b"\n"):
                             raise ValueError
-                        routes.replace(json.loads(line.decode("utf-8")))
+                        frame = json.loads(line.decode("utf-8"))
+                        if hasattr(server, "native_memory") and isinstance(frame, dict) and frame.get("op") == "memory":
+                            server.native_memory.accept(frame)
+                        else:
+                            routes.replace(frame)
                 else:
                     sys.stdin.buffer.read()
             except (ValueError, RecursionError):
                 # The control pipe contains credentials. Never include a rejected frame in diagnostics.
                 print("模型中继收到无效路由更新，已停止服务。", file=sys.stderr, flush=True)
             finally:
+                if hasattr(server, "native_memory"):
+                    server.native_memory.close()
                 with routes.condition:
                     routes.closed = True
                     routes.condition.notify_all()

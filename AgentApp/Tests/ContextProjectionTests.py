@@ -11,7 +11,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Modules" / "Contex
 from context_projection import confirmed_path, project_request
 
 
-MCP = "mcp__gamesprout_project"
 META = "internal_chat_message_metadata_passthrough"
 HEADER = "Wall time: 0.001 seconds\nOutput:"
 LEAD = dict(agent_role="project_lead", agent_id="session", session_id="session")
@@ -31,13 +30,11 @@ def reasoning():
 
 
 def pair(key, name, args, body, flat=False):
-    call = dict(type="function_call", name=name, namespace=MCP, call_id=key,
+    call = dict(type="function_call", name=name, call_id=key,
                 arguments=json.dumps(args, ensure_ascii=False))
     raw = json.dumps(body, ensure_ascii=False)
     output = [{"type": "input_text", "text": t} for t in (HEADER, raw)]
     if flat:
-        del call["namespace"]
-        call["name"] = MCP + "__" + name
         output = raw
     return [call, dict(type="function_call_output", call_id=key, output=output)]
 
@@ -86,7 +83,7 @@ class ProjectionTests(unittest.TestCase):
             req = request(start + reads + published + current)
             original = copy.deepcopy(req)
             self.assertEqual(project_request(req, linked)["mode"], "document")
-            self.assertEqual(req["input"], start + published + current)
+            self.assertEqual(req["input"], start + [reads[0]] + published + current)
             self.assertIsNone(confirmed_path(original, MAP))
         self.unchanged(request(start + reads + design + current), WRITER)
         self.unchanged(request(start + reads + design + current), MAP)
@@ -150,7 +147,7 @@ class ProjectionTests(unittest.TestCase):
             result["text"] = json.dumps({**json.loads(result["text"]), **change})
             self.unchanged(request(broken), linked)
 
-    def test_map_previews_older_analysis_and_keeps_all_published_parts(self):
+    def test_map_preserves_prior_analysis_and_only_omits_proven_design_reads(self):
         historical = [user("分析", "analysis"), *read("bulk", size=80000)]
         published = document("原策划.html")
         linked = dict(MAP, output_document_sources=["原策划.html"])
@@ -158,10 +155,8 @@ class ProjectionTests(unittest.TestCase):
         for source in ([], read("recent")):
             req = request(historical + [user("生成方案", "design")] + source + published + current)
             metrics = project_request(req, linked)
-            self.assertEqual(metrics["evidencePairs"], 1 + len(source)//2)
-            self.assertGreater(metrics["beforeBytes"] - metrics["afterBytes"], 70000)
-            self.assertEqual(req["input"][-5:], published + current)
-            self.assertTrue(json.loads(req["input"][2]["output"][-1]["text"])["truncated"])
+            self.assertEqual(metrics.get("evidencePairs",0), len(source)//2)
+            self.assertEqual(req["input"], historical + [user("生成方案","design")] + published + current)
             self.unchanged(req, linked)
 
     def test_host_linked_retries_preserve_every_user_message_without_matching_prose(self):
@@ -342,7 +337,7 @@ class ProjectionTests(unittest.TestCase):
         self.assertLess(metrics["afterBytes"], metrics["beforeBytes"])
         self.assertEqual(metrics["beforeBytes"] - metrics["afterBytes"], first["beforeBytes"] - first["afterBytes"])
         self.assertEqual(req["input"], base["input"] + more)
-        self.assertEqual(req["input"], prefix + [original[0]] + original[4:] + more)
+        self.assertEqual(req["input"], prefix + original[:2] + original[4:] + more)
         self.assertIs(req["input"][1], frame)
         self.assertEqual(source, before)
         self.assertEqual(req["instructions"], "preserve")
@@ -356,7 +351,7 @@ class ProjectionTests(unittest.TestCase):
         items = history()[:5] + first + [reasoning(), call, result, user("Use audit.md", "live")]
         req = request(items)
         self.assertEqual(project_request(req, WRITER)["mode"], "document")
-        self.assertEqual(req["input"], [items[0]] + items[4:])
+        self.assertEqual(req["input"], items[:2] + items[4:])
         self.unchanged(request(items[:5] + items[7:]))
         first[1]["output"] = '{"ok":true,"staged":true,"part":1,"next_part":3,"path":"@output/audit.md"}'
         self.unchanged(request(items))
@@ -374,7 +369,7 @@ class ProjectionTests(unittest.TestCase):
             text = items[6]["output"][-1]
             text["text"] = json.dumps({**json.loads(text["text"]), **change})
             self.unchanged(request(items))
-        for change in ({"namespace": "other"}, {"namespace": ""}, {"call_id": "r"}, {"status": "incomplete"},
+        for change in ({"namespace": "other"}, {"namespace": "functions"}, {"call_id": "r"}, {"status": "incomplete"},
                        {"arguments": "not-json"}):
             items = history()
             items[5].update(change)
@@ -402,7 +397,7 @@ class ProjectionTests(unittest.TestCase):
                      {"type": "function_call_output", "call_id": "no-pair", "output": "{}"}, read("pending")[0]):
             self.unchanged(request(history() + [item]))
 
-    def test_ordinary_only_previews_old_successful_reads(self):
+    def test_ordinary_preserves_complete_native_tool_results(self):
         old = read("big", size=80000)
         failed = read("error")
         failed[1]["output"] = '{"ok": false, "message": "failed"}'
@@ -410,15 +405,8 @@ class ProjectionTests(unittest.TestCase):
                   reasoning(), *read("current", size=50000)]
         original = [user("original", "old"), reasoning(), *old, *failed, *publish()] + recent
         req = request(original)
-        summary = project_request(req, LEAD)
-        self.assertEqual((summary["mode"], summary["evidencePairs"]), ("history", 1))
-        preview = json.loads(req["input"][3]["output"][-1]["text"])
-        self.assertEqual(len(preview["items"]) + preview["omitted_records"], 800)
-        self.assertEqual(preview["path"], "data/symbols.bin")
-        self.assertIs(preview["truncated"], True)
-        self.assertEqual(len(json.loads(original[3]["output"][-1]["text"])["items"]), 800)
-        self.assertEqual(req["input"][:3], original[:3])
-        self.assertEqual(req["input"][4:], original[4:])
+        self.unchanged(req, LEAD)
+        self.assertEqual(req["input"], original)
         self.unchanged(request(recent), LEAD)
         self.unchanged(request([user("small", "old"), *read("small")] + recent), LEAD)
 
@@ -434,12 +422,9 @@ class ProjectionTests(unittest.TestCase):
         last = [user("now", "live")]
         self.unchanged(request(before + last + results), LEAD)
         req = request(before + results + [user("other", "next")] + last)
-        self.assertEqual(project_request(req, LEAD)["evidencePairs"], 5)
-        body = json.loads(req["input"][len(before)]["output"])
-        self.assertEqual(body["version"], "a" * 64)
-        self.assertEqual(len(body["numbered_lines"]) + body["omitted_records"], 100)
-        self.assertEqual(body["numbered_lines"][0], rows[0])
-        self.assertNotIn("next_line", body)
+        self.unchanged(req, LEAD)
+        for n, result in enumerate(results):
+            self.assertEqual(req["input"][len(before)+n], result)
 
     def test_dense_old_pages_share_one_task_budget_and_have_stable_prefixes(self):
         pages = [user("old", "first")]
@@ -451,20 +436,8 @@ class ProjectionTests(unittest.TestCase):
         original = pages + recent + live
         pristine = copy.deepcopy(original)
         req = request(original)
-        metric = project_request(req, LEAD)
-        self.assertEqual(metric.get("evidencePairs"), 100)
-        self.assertGreater(metric["beforeBytes"] - metric["afterBytes"], 50000)
-        self.assertEqual(original, pristine)
-        for pos, (old, new) in enumerate(zip(original, req["input"], strict=True)):
-            if old["type"] == "function_call_output" and old["call_id"].isdigit():
-                self.assertEqual({**new, "output": old["output"]}, old)
-                body = json.loads(new["output"][-1]["text"])
-                self.assertEqual(len(body["items"]) + body["omitted_records"], 10)
-                self.assertTrue(body["items"])
-                self.assertTrue(body["truncated"])
-            else:
-                self.assertEqual(new, old, pos)
         self.unchanged(req, LEAD)
+        self.assertEqual(req["input"], pristine)
         enlarged = request(original + read("more"))
         project_request(enlarged, LEAD)
         self.assertEqual(enlarged["input"][:len(original)], req["input"])
@@ -489,7 +462,7 @@ class ProjectionTests(unittest.TestCase):
     def test_keep_all_messages_from_the_most_recent_native_turn(self):
         recent = [user("one", "next"), *read("recent", size=70000), user("two", "next")]
         req = request([user("old", "old"), *read("large", size=80000), *recent, user("now", "live")])
-        self.assertEqual(project_request(req, LEAD)["evidencePairs"], 1)
+        self.unchanged(req, LEAD)
         self.assertEqual(req["input"][3:-1], recent)
 
     def test_receipt_replay_verifies_directory_digest_pairing_and_parts_without_disk(self):

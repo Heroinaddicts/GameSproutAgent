@@ -4,7 +4,6 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QSet>
-#include <QUuid>
 
 namespace {
 QString digest(const QString& value) {
@@ -30,18 +29,59 @@ QString path(const QString& root, const NativeSpecBinding& key, const QString& t
 QJsonObject record(const NativeSpecBinding& b) {
     return {{"version",1},{"project",b.project},{"actor",b.actor},{"thread",b.thread},
             {"revision",b.revision},{"submission",b.submission},{"turn",b.turn},
-            {"previous",b.previous},{"inputHash",b.inputHash},{"requestHash",b.requestHash}};
+            {"requestHash",b.requestHash}};
+}
+
+struct PageClaims {
+    QHash<QString,QString> confirmed;
+    QSet<QString> conflicts;
+
+    void invalidate(const QString& submission) {
+        if (submission.isEmpty()) return;
+        confirmed.remove(submission);
+        conflicts.insert(submission);
+    }
+};
+
+// Match only native headers in this page. Repeated claims stay invalid even
+// when a later header looks valid or contains the same user message.
+PageClaims claimsFor(const QString& thread, const QJsonArray& turns) {
+    PageClaims claims;
+    QHash<QString,QString> owners;
+    for (const auto& value : turns) {
+        const auto header = value.toObject();
+        const auto submission = header.value("clientTurnId").toString();
+        const auto id = header.value("id").toString();
+        const auto owner = owners.constFind(id);
+        if (owner != owners.cend()) {
+            claims.invalidate(owner.value());
+            claims.invalidate(submission);
+            continue;
+        }
+        owners.insert(id,submission);
+        if (submission.isEmpty() || claims.conflicts.contains(submission)) continue;
+        const auto status = header.value("status").toString();
+        if (claims.confirmed.contains(submission) || submission.size() > 512 || submission.trimmed().isEmpty() ||
+            thread.trimmed().isEmpty() || id.trimmed().isEmpty() ||
+            (header.contains("threadId") && header.value("threadId") != thread) ||
+            (status != "inProgress" && status != "completed" && status != "failed" && status != "interrupted")) {
+            claims.invalidate(submission);
+            continue;
+        }
+        claims.confirmed.insert(submission,id);
+    }
+    return claims;
 }
 } // namespace
 
-bool NativeSpecBinding::stage(const QString& root, const QString& predecessor, const QString& text,
+bool NativeSpecBinding::stage(const QString& root, const QString& queuedSubmissionId, const QJsonArray& input,
                               const QString& request, QString& error) {
     const auto file = path(root,*this,{},true);
-    if (file.isEmpty() || revision < 0 || request.isEmpty() || text.isEmpty()) return reject(error);
-    submission = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    if (file.isEmpty() || revision < 0 || request.isEmpty() || queuedSubmissionId.trimmed().isEmpty() ||
+        queuedSubmissionId.size() > 512 || input.isEmpty() || input.first().toObject()["type"] != "text")
+        return reject(error);
+    submission = queuedSubmissionId;
     turn.clear();
-    previous = predecessor;
-    inputHash = digest(text);
     requestHash = digest(request);
     return AgentApp::StateFile::Save(file,record(*this),error);
 }
@@ -55,10 +95,8 @@ bool NativeSpecBinding::read(const QString& root, const QString& nativeTurn, QSt
         binding.revision = data.value("revision").toInt(-1);
         binding.submission = data.value("submission").toString();
         binding.turn = nativeTurn;
-        binding.previous = data.value("previous").toString();
-        binding.inputHash = data.value("inputHash").toString();
         binding.requestHash = data.value("requestHash").toString();
-        if (binding.revision < 0 || QUuid(binding.submission).isNull() || binding.inputHash.size() != 64 ||
+        if (binding.revision < 0 || binding.submission.trimmed().isEmpty() || binding.submission.size() > 512 ||
             binding.requestHash.size() != 64 || data != record(binding)) return reject(error);
     }
     *this = binding;
@@ -69,18 +107,11 @@ bool NativeSpecBinding::matches(const QString& request) const {
     return revision >= 0 && !request.isEmpty() && digest(request) == requestHash;
 }
 
-bool NativeSpecBinding::matchesInput(const QJsonObject& nativeTurn) const {
-    QString text;
-    for (const auto& value : nativeTurn.value("items").toArray()) {
-        const auto item = value.toObject();
-        if (item.value("type") != "userMessage") continue;
-        const auto content = item.value("content").toArray();
-        if (!text.isEmpty() || item.value("id").toString().isEmpty() || content.size() != 1 ||
-            content.first().toObject().value("type") != "text") return false;
-        text = content.first().toObject().value("text").toString();
-        if (text.isEmpty()) return false;
-    }
-    return !text.isEmpty() && digest(text) == inputHash;
+bool NativeSpecBinding::matchesTurn(const QJsonObject& nativeTurn) const {
+    const auto id = nativeTurn.value("id").toString();
+    return !submission.isEmpty() && nativeTurn.value("clientTurnId") == submission &&
+           !id.trimmed().isEmpty() && (turn.isEmpty() || turn == id) &&
+           (!nativeTurn.contains("threadId") || nativeTurn.value("threadId") == thread);
 }
 
 void NativeSpecBinding::cancel(const QString& root) const {
@@ -101,7 +132,7 @@ bool NativeSpecBinding::confirm(const QString& root, const QString& nativeTurn, 
         return reject(error);
     }
     NativeSpecBinding pending{project,actor,thread}, saved{project,actor,thread};
-    if (nativeTurn.trimmed().isEmpty() || nativeTurn == previous ||
+    if (nativeTurn.trimmed().isEmpty() ||
         !pending.read(root,{},error) || pending != *this || !saved.read(root,nativeTurn,error)) return reject(error);
     auto confirmed = *this;
     confirmed.turn = nativeTurn;
@@ -113,27 +144,15 @@ bool NativeSpecBinding::confirm(const QString& root, const QString& nativeTurn, 
     return true;
 }
 
-// Only invoked for a matching host execution slot that lost both replies.
-// A prompt match alone is not a receipt: require exactly one new native turn
-// after the recorded predecessor, with one unambiguous original user input.
+QHash<QString,QString> NativeSpecBinding::confirmedTurns(const QString& thread, const QJsonArray& turns) {
+    return claimsFor(thread,turns).confirmed;
+}
+
 bool NativeSpecBinding::reconcile(const QString& root, const QJsonArray& turns, QString& error) {
-    if (turns.isEmpty()) return true;
     if (!read(root,{},error)) return false;
     if (submission.isEmpty()) return true;
-    const auto candidate = turns.last().toObject();
-    const auto id = candidate.value("id").toString();
-    if (id.trimmed().isEmpty() || (previous.isEmpty() ? turns.size() != 1 :
-        turns.size() < 2 || turns.at(turns.size()-2).toObject().value("id") != previous)) return true;
-    QSet<QString> seen{id};
-    for (qsizetype i = 0; i + 1 < turns.size(); ++i) {
-        const auto prior = turns.at(i).toObject();
-        const auto key = prior.value("id").toString();
-        const auto status = prior.value("status").toString();
-        if (key.trimmed().isEmpty() || seen.contains(key) ||
-            (status != "completed" && status != "failed" && status != "interrupted")) return true;
-        seen.insert(key);
-    }
-    const auto status = candidate.value("status").toString();
-    if (status != "inProgress" && status != "completed" && status != "failed" && status != "interrupted") return true;
-    return !matchesInput(candidate) || confirm(root,id,error);
+    const auto claims = claimsFor(thread,turns);
+    if (claims.conflicts.contains(submission)) return reject(error);
+    const auto matched = claims.confirmed.value(submission);
+    return matched.isEmpty() || confirm(root,matched,error);
 }

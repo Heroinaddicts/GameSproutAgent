@@ -1,5 +1,6 @@
-"""Exercise bounded ticket recovery through AgentApp's native dispatch and Qt MCP."""
+"""Exercise bounded ticket recovery through AgentApp's native dispatch and Qt dynamic tools."""
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -22,7 +23,7 @@ REPORT = "proof.txt contains the assigned verification message."
 RELAY_LIMIT = ("unexpected status 400 Bad Request: " + json.dumps({"error": RELAY_ERROR}, ensure_ascii=False)
                + ", url: http://127.0.0.1/v1/responses")
 
-# (ticket, kind, MCP action before the model stops, native terminal error)
+# (ticket, kind, dynamic action before the model stops, native terminal error)
 LIMIT = (1, "execute", None, NATIVE_LIMIT)
 DELIVER = (1, "execute", "deliver", "")
 REVIEW_LIMIT = (1, "review", None, NATIVE_LIMIT)
@@ -186,7 +187,9 @@ def verify_signed(root, number=1):
     events = order["events"]
     assert [(e["action"], e["actor"]) for e in events] == [
         ("create", main), ("accept", worker), ("deliver", worker), ("sign", main)], events
-    assert all(e["operation"].startswith("mcp:") for e in events[2:]), events
+    operations = [e["operation"] for e in events[2:]]
+    assert len(set(operations)) == len(operations), events
+    assert all(re.fullmatch(r"dynamic:[0-9a-f]{64}", key) for key in operations), events
     assert number not in jobs(root), jobs(root)
 
 

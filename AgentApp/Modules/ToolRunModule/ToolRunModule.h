@@ -2,6 +2,7 @@
 
 #include "Header.h"
 #include "ProjectReadTools.h"
+#include "TicketReceiptIndex.h"
 #include "IIsolatedCommand.h"
 #include "IReaPreview.h"
 #include <QFuture>
@@ -12,6 +13,10 @@
 #include <memory>
 
 class IProjectModule;
+class ICollaborationModule;
+class IAgentTaskModule;
+class IAgentRunModule;
+class ISessionModule;
 
 class ToolRunModule final : public IToolRunModule, public IIsolatedCommand, public IReaPreview {
 private:
@@ -23,13 +28,18 @@ private:
     void Update(AgentApp::AgentModuleApi*) override;
     void Release(AgentApp::AgentModuleApi*) override;
     QJsonArray Definitions() const override;
+    QJsonObject LearnableReadControls() const override;
     void Execute(const ProjectToolCall& call, Completion completion) override;
+    bool PrepareReceipts(const QString& projectId, const QString& sessionId, qint64 number,
+                         int revision, QString& error) override;
     void ExecuteIsolated(const ProjectToolCall& call, const QStringList& writable, const QString& ticket, Completion completion) override;
+    void ExecuteChildTest(const ProjectToolCall& call, const ChildTest& binding, Completion done) override;
     void InspectLocal(const QString& projectId, const QJsonObject& args,
                       std::shared_ptr<std::atomic_bool> cancelled, Completion done) override;
     QString PreviewRoot(const QString& projectId) const;
     void Schedule(const ProjectToolCall& call, Completion completion,
-                  std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation);
+                  std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation,
+                  const QJsonObject& childTest = {});
     void Cancel(const QString& sessionId, const QString& turnId) override;
     QList<ProjectToolRecord> Records(const QString& sessionId) const override;
     QList<ProjectToolRecord> DisplayRecords(const QString& sessionId) override;
@@ -53,7 +63,9 @@ private:
     QList<std::shared_ptr<Preview>> previews_;
     quint64 previewWatch_ = 0;
     QString Directory(const QString& sessionId) const;
-    bool Save(const ProjectToolRecord& record, const QString& output, QString& error, const QJsonObject& details = {}) const;
+    bool Save(const ProjectToolRecord& record, const QString& output, QString& error,
+              const QJsonObject& details = {}, const ProjectReadTools::ReadPageEvidence& page = {},
+              QByteArray* recovered = nullptr) const;
     QList<ProjectToolRecord>& History(const QString& sessionId) const;
     QList<ProjectToolRecord> ReadHistory(const QString& sessionId) const;
     using Load = QFutureWatcher<QList<ProjectToolRecord>>;
@@ -64,10 +76,15 @@ private:
     void Finish(const std::shared_ptr<Job>& job, bool shuttingDown);
 
     IProjectModule* projects_ = nullptr;
+    ICollaborationModule* collaboration_ = nullptr;
+    IAgentTaskModule* tasks_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
+    ISessionModule* sessions_ = nullptr;
     QString root_;
     QThreadPool pool_;
     QList<std::shared_ptr<Job>> jobs_;
     mutable QHash<QString, QList<ProjectToolRecord>> history_;
+    mutable TicketReceiptIndex receipts_;
     QHash<quint64, std::function<void(const QString&)>> listeners_;
     quint64 nextToken_ = 0;
 };

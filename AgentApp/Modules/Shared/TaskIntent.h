@@ -56,13 +56,40 @@ inline Goal reaIntent(const QString& text) {
     return QString(text).remove(quoted).contains(development) ? Goal::Unknown : Goal::ReadOnly;
 }
 
+// A test name inside a prohibition cannot grant execution, even when a
+// separate clause calls the task independent verification.
+inline Goal testDirective(const QString& text) {
+    static const QRegularExpression verify(QStringLiteral(
+        R"((?:运行|执行|跑|独立|仅|只)(?:一次|一遍|一下|现有|已有|全部|全量|回归|单元|自动化|集成|独立|\s)*(?:测试|验证|单测|用例|回归|验收|ctest|go test)|)"
+        R"(\b(?:(?:run|execute|rerun) (?:the |existing |all |unit |regression |integration )*(?:tests?|test suite|ctest|go test)|independent(?:ly)? (?:tests?|testing|verify|validate|verification)|test(?:ing)? only|go test)\b)"));
+    static const QRegularExpression negated(QStringLiteral(
+        R"((?:不要|不用|无需|不需要|禁止|请勿|别|暂不|不允许|不)(?:再|直接|实际|真的|去)?\s*$|)"
+        R"(\b(?:not|don't|don’t|never|without|cannot|can't|can’t)(?: actually| directly)?\s*$)"));
+    auto matches = verify.globalMatch(text);
+    if (!matches.hasNext()) return Goal::Unknown;
+    while (matches.hasNext()) {
+        const auto start = matches.next().capturedStart();
+        if (QStringView(text).left(start).right(48).contains(negated)) return Goal::ReadOnly;
+    }
+    return Goal::Verify;
+}
+
 inline Goal detect(const QString& input, const QString& acceptance = {}) {
-    const auto text = (acceptance.isEmpty() ? input : input + QLatin1Char(' ') + acceptance).simplified().toLower();
+    auto text = (acceptance.isEmpty() ? input : input + QLatin1Char(' ') + acceptance).simplified().toLower();
     if (text.isEmpty()) return Goal::Unknown;
 
     static const QRegularExpression readOnly(QStringLiteral(
         R"(只读(?:调研|分析|检查|查看|探索|审查|模式|操作|[，。 ,]|$)|(?:只|仅|先)(?:需|做|进行)?(?:分析|调研|调查|查看|看看|排查|检查|研究|探索|审查|定位)|)"
         R"(\b(?:read[ -]only|(?:only|just|first) (?:analy[sz]e|investigate|inspect|review|explore)|(?:analysis|investigation|review) only|analy[sz]e first)\b)"));
+    // A protected interface, test or dependency is a constraint on the work.
+    // Remove that negated verb from both the global ban and the edit detectors.
+    static const QRegularExpression limitedEdit(QStringLiteral(
+        R"((?:不要|不用|无需|不需要|禁止|请勿|别|暂不|不允许|不)(?:再|直接)?(?:修改|改动|更改|编辑|改|动)\s*)"
+        R"((?=(?:公共|公开|对外|外部|现有|已有|原有|其他|其它|其余|无关|别的)*(?:接口|协议|签名|配置|依赖|测试|用例|文档|api|abi)(?:[，,。；;！!\s]|$))|)"
+        R"(\b(?:do not|don't|never|without) (?:chang(?:e|ing)|modif(?:y|ying)|edit(?:ing)?) )"
+        R"((?=(?:the |any |our |existing |public |external |other )*(?:apis?|abi|interfaces?|protocols?|signatures?|configuration|dependencies|tests?|documentation)(?:[.,;!\s]|$)))"));
+    const bool scoped = text.contains(limitedEdit);
+    if (scoped) text.remove(limitedEdit);
     static const QRegularExpression noEdit(QStringLiteral(
         R"((?:不要|不用|无需|不需要|禁止|请勿|别|暂不|不允许|不)(?:再|做任何|直接)?(?:修改|改动|更改|编辑|写入|写(?:任何)?文件|动代码|改代码|改文件|改任何|修复|实现|写代码|动手|改(?=[。， ,]|$))(?!其他|其它|其余|无关|别的)|)"
         R"(\b(?:no (?:(?:code|file) )?(?:changes?|edits?|writes?)|(?:do not|don't|never|without) (?:make changes|chang(?:e|ing)|modif(?:y|ying)|edit(?:ing)?|writ(?:e|ing)|fix(?:ing)?))\b)"));
@@ -72,11 +99,18 @@ inline Goal detect(const QString& input, const QString& acceptance = {}) {
     if (text.contains(readOnly) && !text.contains(thenEdit)) return Goal::ReadOnly;
 
     // Running an existing test needs commands, but has no source file to attach.
-    static const QRegularExpression verify(QStringLiteral(
-        R"((?:运行|执行|跑|独立|仅|只)(?:一次|一遍|一下|现有|已有|全部|全量|回归|单元|自动化|集成|独立|\s)*(?:测试|验证|单测|用例|回归|验收|ctest|go test)|)"
-        R"(\b(?:(?:run|execute|rerun) (?:the |existing |all |unit |regression |integration )*(?:tests?|test suite|ctest)|independent(?:ly)? (?:tests?|testing|verify|validate|verification)|test(?:ing)? only|go test)\b)"));
-    const bool checking = text.contains(verify);
+    const auto test = testDirective(text);
+    if (test == Goal::ReadOnly) return test;
+    const bool checking = test == Goal::Verify;
     if (text.contains(noEdit)) return checking ? Goal::Verify : Goal::ReadOnly;
+    if (scoped && !checking && !projectDirective(text)) return Goal::ReadOnly;
+    if (checking) {
+        // The object being verified is not a request to make the change.
+        static const QRegularExpression subject(QStringLiteral(
+            R"((?:验证|核验|检查|确认|复核|评估|检验|测试|报告)(?:一下|本次|这次|此次|现有|已有|上次|\s)*(?:修复|修改|改动|修正)|)"
+            R"(\b(?:the|this|that|a|an) (?:proposed |latest |current |previous |existing )*(?:fix|repair|change|implementation)\b)"));
+        text.remove(subject);
+    }
     const auto rea = reaIntent(text);
     if (rea != Goal::Unknown) return rea;
 
@@ -181,6 +215,22 @@ inline QString classify(const QString& request) {
     return detail::mode(detail::detect(request));
 }
 
+namespace detail {
+inline Goal assignedGoal(const QString& input, const QString& acceptance) {
+    // Acceptance may describe the fix under test. It cannot grant permission
+    // to implement it when the requested task itself is verification.
+    const auto task = detect(input);
+    if (task == Goal::ReadOnly || acceptance.isEmpty()) return task;
+    if (task == Goal::Verify)
+        return testDirective(acceptance.simplified().toLower()) == Goal::ReadOnly ? Goal::ReadOnly : task;
+    return detect(input,acceptance);
+}
+}
+
+inline bool verificationOnly(const QString& input, const QString& acceptance = {}) {
+    return detail::assignedGoal(input,acceptance) == detail::Goal::Verify;
+}
+
 struct Assignment {
     QString mode;
     bool verificationOnly;
@@ -191,8 +241,7 @@ inline Assignment assignment(const QString& userRequest, const QString& title, c
     const auto decision = [](Goal goal) { return Assignment{detail::mode(goal),goal == Goal::Verify}; };
     const auto user = detail::detect(userRequest);
     if (user == Goal::ReadOnly || user == Goal::Explore || user == Goal::Verify) return decision(user);
-    if (detail::detect(title) == Goal::Verify) return decision(Goal::Verify);
-    const auto task = detail::detect(title, acceptance);
+    const auto task = detail::assignedGoal(title,acceptance);
     if (task == Goal::ReadOnly || task == Goal::Verify) return decision(task);
     if (user == Goal::Debug || user == Goal::Spec) return decision(user);
     return decision(task != Goal::Unknown ? task : user);

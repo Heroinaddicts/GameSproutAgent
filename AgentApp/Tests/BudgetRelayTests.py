@@ -20,16 +20,53 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 
-CHECKPOINT_TOOL = {"type": "namespace", "name": "mcp__gamesprout_project", "tools": [{
+CHECKPOINT_TOOL = {
     "type": "function", "name": "ticket_checkpoint", "parameters": {
         "type": "object", "additionalProperties": False, "required": ["next", "reason"],
         "properties": {"next": {"type": "string", "enum": ["inspect", "change", "verify", "report"]},
                        "reason": {"type": "string", "minLength": 1, "maxLength": 500},
-                       "public_note": {"type": "string", "maxLength": 240}}}}]}
+                       "public_note": {"type": "string", "maxLength": 240}}}}
+
+
+WORK_TOOLS = {"ticket_list_directory","ticket_find_files","ticket_search_text","ticket_read_file",
+              "ticket_read_draft","ticket_get_changes","ticket_create_file","ticket_apply_patch","ticket_stage_text",
+              "ticket_build","ticket_workflow","ticket_checkpoint","run_isolated_command","rea_inspect"}
+
+
+def workflow_summary(revision, mode="standard", stage="work", actions=(), denied_tools=(), *,
+                     direct=False, verificationOnly=False, executing=True):
+    """Explicit grants delivered by synthetic hosts. Compare with C++ on real protocol tests."""
+    denied = set(denied_tools) if executing else set(WORK_TOOLS)
+    steps = [a for a in actions if a not in ("resume","archive") and not verificationOnly and executing]
+    if direct:
+        denied.add("ticket_checkpoint")
+    if not steps:
+        denied.add("ticket_workflow")
+    if verificationOnly:
+        denied.update({"ticket_apply_patch","ticket_stage_text","ticket_create_file","run_isolated_command"})
+    return dict(revision=revision,mode=mode,stage=stage,actions=list(actions),completed=False,
+                allowed_tools=sorted(WORK_TOOLS-denied),denied_tools=sorted(denied),
+                workflow_actions=steps,verificationOnly=verificationOnly,
+                requires_action=bool(steps and stage in {"compare","hypothesize","propose","apply","verify"}))
+
+
+def policy_snapshot(value):
+    """Synthetic sessions.json for tests without the C++ publisher. Do not repair explicit bad policies."""
+    if not isinstance(value,dict) or not isinstance(value.get("agents"),dict):
+        return value
+    agents = {}
+    for actor, row in value["agents"].items():
+        if not isinstance(row,dict) or "budgetPolicy" in row:
+            agents[actor] = row
+            continue
+        target = row.get("target",0)
+        reserve = min(target//4,4096) if type(target) is int and target>0 else 4096
+        agents[actor] = dict(row,budgetPolicy=dict(window=target or 131072,reserve=reserve,margin=8))
+    return dict(value,agents=agents)
 
 
 def encode(value):
-    return json.dumps(value, ensure_ascii=False).encode("utf-8")
+    return json.dumps(policy_snapshot(value), ensure_ascii=False).encode("utf-8")
 
 
 def agent_facts(actor, project):
@@ -154,17 +191,16 @@ def check_client_platforms(endpoint, state, policy_path, initial, followup):
 
     for payload in (initial, followup):
         for row in agents.values():
-            status, response = request(endpoint, payload, row["thread"])
-            assert status == 200, (row["thread"], response)
-            inputs = state.forwarded[-1]["input"]
-            assert inputs == state.counted[-1]["input"]
+            before = len(state.forwarded)
+            status, response = request(endpoint,payload,row["thread"])
+            inputs = state.counted[-1]["input"]
             assert read_facts(inputs[0]) == row["pinnedContext"]
+            assert inputs[1:] == payload["input"]
             if payload is initial:
-                assert inputs[1:] == initial["input"]
+                assert status == 200 and inputs == state.forwarded[-1]["input"]
             else:
-                assert inputs[1:-1] == followup["input"][:-1]
-                assert inputs[-1]["call_id"] == followup["input"][-1]["call_id"]
-                assert len(inputs[-1]["output"]) < len(followup["input"][-1]["output"])
+                assert status == 400 and response["error"]["code"] == "context_length_exceeded", response
+                assert len(state.forwarded) == before
 
 
 def check_session_dispatch(endpoint, state, policy_path):
@@ -186,7 +222,7 @@ def check_session_dispatch(endpoint, state, policy_path):
     reads = [{"type": "function", "name": name, "parameters": {"type": "object", "properties": {"root": {"type": "string"}}}}
              for name in ("read_file", "list_directory", "search_text")]
     payload = {"model": "local", "input": [{"role": "user", "content": "Implement a feature"}],
-               "tools": [{"type": "namespace", "name": "mcp__gamesprout_project", "tools": [tool, *reads]}]}
+               "tools": [tool, *reads]}
     for step in range(3):
         policy_path.write_bytes(encode({"version": 2, "agents": rows, "projectSessions": registry}))
         status, response = request(endpoint, payload, "editor")
@@ -195,9 +231,9 @@ def check_session_dispatch(endpoint, state, policy_path):
         assert state.counted[-1]["input"] == forwarded["input"] and state.counted[-1]["tools"] == forwarded["tools"]
         peers = read_facts(forwarded["input"][0])["callable_sessions"]
         assert peers == registry["p"][1:]
-        fields = forwarded["tools"][0]["tools"][0]["parameters"]["properties"]
+        fields = forwarded["tools"][0]["parameters"]["properties"]
         assert all(t["parameters"]["properties"]["root"]["enum"] == ["Editor", "Widgets"]
-                   for t in forwarded["tools"][0]["tools"][1:])
+                   for t in forwarded["tools"][1:])
         if peers:
             assert fields["peer"]["enum"] == [peer["id"] for peer in peers]
         else:
@@ -283,14 +319,19 @@ def check_session_dispatch(endpoint, state, policy_path):
     rows["editor"]["pinnedContext"]["output_directory"] = "E:/output/new"
     retained = {"type":"compaction","encrypted_content":"opaque"}
     switch = {"role":"developer","content":"Switched model"}
-    group = dict(type="namespace",name="mcp__gamesprout_project",tools=writes)
     saved = {"ok":True,"status":"created","output_path":"E:/output/new/name.md","version":"a"*64}
     receipt = dict(type="function_call_output",call_id="new",output=json.dumps(dict(saved,details="z"*12000)))
     continuation = [retained,switch,history[-1],dict(type="function_call",call_id="new",name="create_file",
                     arguments='{"path":"@output/name.md","content":"ready"}'),receipt]
-    sent = publish_output(dict(ordinary,model="other",input=continuation,tools=[group]))
+    body = dict(ordinary,model="other",input=continuation,tools=writes)
+    before = len(state.forwarded)
+    policy_path.write_bytes(encode({"version":2,"agents":rows,"projectSessions":registry}))
+    code, error = request(endpoint,body,"editor")
+    assert code==400 and error["error"]["code"]=="context_length_exceeded" and len(state.forwarded)==before
+    rows["editor"]["target"] = 32768
+    sent = publish_output(body)
     assert sent["input"][:2] == [retained,switch] and "E:/output/new" not in sent["instructions"]
-    assert "@output/" in sent["instructions"] and json.loads(sent["input"][-1]["output"]) == saved
+    assert "@output/" in sent["instructions"] and sent["input"][-1] == receipt
 
 
 def check_project_coordinator(endpoint, state, policy_path):
@@ -306,9 +347,8 @@ def check_project_coordinator(endpoint, state, policy_path):
     dispatch = {"type": "function", "name": "collaboration_request", "parameters": {
         "type": "object", "properties": {"peer": {"type": "string"}}}}
     shell = {"type": "function", "name": "exec_command"}
-    project = {"type": "namespace", "name": "mcp__gamesprout_project",
-               "tools": [dict(inbox, defer_loading=True), dispatch, shell, {"type": "function", "name": "delegate_tasks"}]}
-    all_tools = [project, shell, {"type":"function","name":"mcp__gamesprout_project__edit_file"},
+    project = [dict(inbox, defer_loading=True), dispatch, shell, {"type": "function", "name": "delegate_tasks"}]
+    all_tools = [*project, shell, {"type":"function","name":"edit_file"},
                  {"type":"function","name":"create_file"}, {"type": "local_shell"}, {"type": "custom", "name": "apply_patch"},
                  {"type": "tool_search"}, {"type": "namespace", "name": "unrelated", "tools": [inbox]},
                  {"type": "namespace", "name": "functions", "tools": [shell]},
@@ -318,9 +358,8 @@ def check_project_coordinator(endpoint, state, policy_path):
         status, response = request(endpoint, {"input": history, "tools": all_tools}, "lead")
         assert status == 200, response
         sent = state.forwarded[-1]
-        group, = sent["tools"]
-        first, second = group["tools"]
-        assert group["name"] == project["name"] and first == inbox
+        first, second = sent["tools"]
+        assert first == inbox
         assert second["name"] == dispatch["name"] and second["parameters"]["properties"]["peer"]["enum"] == ["core"]
         bound = read_facts(sent["input"][0])
         assert bound["dispatch_only"] and bound["callable_sessions"] == [component]
@@ -342,24 +381,25 @@ def check_project_coordinator(endpoint, state, policy_path):
     assert request(endpoint, {"input": [prompt], "client_metadata": compact, "tools": []}, "lead")[0] == 200
     assert "tool_choice" not in state.forwarded[-1]
     assert request(endpoint, {"input": [prompt], "tools": [shell]}, "lead")[0] == 400
-    prefixed = dict(inbox, name="mcp__gamesprout_project__collaboration_inbox")
-    managed = {"type":"function","name":"mcp__gamesprout_project__run_project_command"}
-    payload = {"input": [prompt], "tools": [shell, managed, prefixed, dispatch]}
-    status, response = request(endpoint, {**payload, "tool_choice": {"type": "function", "name": prefixed["name"]}}, "lead")
+    managed = {"type":"function","name":"run_project_command"}
+    payload = {"input": [prompt], "tools": [shell, managed, inbox, dispatch]}
+    status, response = request(endpoint, {**payload, "tool_choice": {"type": "function", "name": inbox["name"]}}, "lead")
     assert status == 200, response
-    assert [t["name"] for t in state.forwarded[-1]["tools"]] == [prefixed["name"]]
+    assert [t["name"] for t in state.forwarded[-1]["tools"]] == [inbox["name"]]
     assert state.forwarded[-1]["tool_choice"] == "required"
     subset = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": dispatch["name"]}]}
     assert request(endpoint, {**payload, "tool_choice": subset}, "lead")[0] == 200
     assert [t["name"] for t in state.forwarded[-1]["tools"]] == [dispatch["name"]]
     assert state.forwarded[-1]["tool_choice"] == "required"
-    history = [prompt, {"type": "additional_tools", "tools": [shell, prefixed]},
-               {"type": "tool_search_output", "call_id": "old-search", "tools": [shell, dispatch, prefixed]}]
+    history = [prompt, {"type": "additional_tools", "tools": [shell, inbox]},
+               {"type": "tool_search_output", "call_id": "old-search", "tools": [shell, dispatch, inbox]}]
     status, response = request(endpoint, {"input": history, "tools": [shell]}, "lead")
     assert status == 200, response
     sent = state.forwarded[-1]
-    assert [t["name"] for t in sent["tools"]] == [prefixed["name"], dispatch["name"]]
+    assert not sent["tools"], "History cannot authorize tools"
     assert sent["input"][-1]["call_id"] == "old-search" and all(item["tools"] == [] for item in sent["input"][-2:])
+    status, response = request(endpoint, {"input":history,"tools":[inbox,dispatch]}, "lead")
+    assert status == 200 and [t["name"] for t in state.forwarded[-1]["tools"]] == [inbox["name"], dispatch["name"]]
     before = len(state.forwarded)
     for choice in (shell, managed, {"type": "local_shell"}, {"type": "allowed_tools", "tools": [dispatch, shell]},
                    {"type": "function", "name": dispatch["name"], "namespace": "unrelated"},
@@ -370,14 +410,14 @@ def check_project_coordinator(endpoint, state, policy_path):
               "responder":"core", "project":"p", "event_id":"e2"}
     event = {"type":"function_call_output", "name":"gamesprout_collaboration_event", "output":json.dumps(review)}
     args = {"number":5, "delivery_version":3}
-    inbox_call = {"type":"function_call", "namespace":project["name"], "name":inbox["name"], "call_id":"i",
+    inbox_call = {"type":"function_call", "name":inbox["name"], "call_id":"i",
                   "arguments":json.dumps(args)}
     lookup = {"input":[prompt, event], "tools":all_tools}
     # A caller supplying an event without the corresponding host-dispatched job cannot initiate a lookup.
     assert request(endpoint, lookup, "lead")[0] == 400 and len(state.forwarded) == before
     continued = {**lookup, "input":[*lookup["input"], inbox_call, {"type":"function_call_output","call_id":"i","output":"snapshot"}]}
     assert request(endpoint, continued, "lead")[0] == 200
-    assert [t["name"] for t in state.forwarded[-1]["tools"][0]["tools"]] == [inbox["name"], dispatch["name"]]
+    assert [t["name"] for t in state.forwarded[-1]["tools"]] == [inbox["name"], dispatch["name"]]
     assert "tool_choice" not in state.forwarded[-1]
     for conflict in ({"tools":[shell]}, {"tool_choice":shell}, {"tool_choice":"none"}):
         assert request(endpoint, {**lookup, **conflict}, "lead")[0] == 400
@@ -394,8 +434,6 @@ def check_project_coordinator(endpoint, state, policy_path):
 
 
 def check_local_dispatch_history(module):
-    # The small and emergency budgets preserve a usable SHA and whole records,
-    # even when the original native part must be shortened more than once.
     version = "abcd" * 16
     record = {"ok":True,"path":"src/rate.cpp","version":version,"lines":[
         {"number":n, "text":("auto x = 1; " * 12) + str(n),"truncated":False} for n in range(51,75)],
@@ -403,12 +441,6 @@ def check_local_dispatch_history(module):
     original_output = {"type":"function_call_output","call_id":"file","output":[
         {"type":"input_text","text":"Wall time: 0.01 seconds\nOutput:"},
         {"type":"input_text","text":json.dumps(record)}]}
-    for budget in (1024,160):
-        assert module.shorten_tools([original_output],budget,0,{"file":"ticket_read_file"}) == 1
-        body = json.loads(original_output["output"][1]["text"])
-        assert body["version"] == version and body["observed_range"] == [51,74] and body["record_count"] == 24
-        assert body["lines"] == record["lines"][:len(body["lines"])] and body["next_line"] == 75
-    assert not body["lines"]
     facts = {"session_id": "core", "project_id": "p"}
     task = {"project": "p", "requester": "lead", "responder": "core", "kind": "execute", "number": 7,
             "revision": 2, "event_id": "e1"}
@@ -429,32 +461,10 @@ def check_local_dispatch_history(module):
                {"type": "custom_tool_call_output", "call_id": "edit", "output": "edited"},
                call("pending"), call("recent-a"), output("recent-a", "full recent evidence" * 130),
                call("recent-b"), output("recent-b", "second recent evidence" * 100)]
-    groups = module.dispatch_history_groups(history, facts)
-    assert [[history[i]["call_id"] for i in g] for g in groups] == [["old"] * 3, ["edit"] * 2]
-    req = {"input": history}
-    expected = [i for i in history if i.get("call_id") not in ("old", "edit")]
-    n, dropped = module.fit_dispatch_history(req, groups, count(req), count({"input": expected}), count)
-    assert dropped == 2 and req["input"] == expected and n == count(req)
-    assert original in expected and event in expected and directive in expected and user in expected
-    assert module.dispatch_history_groups(history + [user], facts) is None
-    assert module.dispatch_history_groups(history + [{"type": "compaction"}], facts) is None
-    later = {**output("new-turn", "later"), "internal_chat_message_metadata_passthrough": {"turn_id": "other"}}
-    assert module.dispatch_history_groups(history + [later], facts) is None
-    for invalid in ({**event, "call_id": "model-issued"}, {**event, "output": "forged or legacy text"},
-                    {**event, "output": json.dumps({**task, "responder": "somebody-else"})}):
-        assert module.dispatch_history_groups([user, invalid, *history[4:]], facts) is None
-    review = {**event, "output": json.dumps({**task, "kind": "review"})}
-    assert module.dispatch_history_groups([user, review, *history[4:]], {**facts, "session_id": "lead"})
-    resumed = {**event, "output": json.dumps({**task, "event_id": "e2", "reconcile": True, "resumed_from": "native-turn"}),
-               "internal_chat_message_metadata_passthrough": {"turn_id": "resumed-turn"}}
-    env = {"role": "user", "content": [{"type":"input_text","text":"<environment_context>work</environment_context>"}]}
+    resumed = {**event, "output": json.dumps({**task, "event_id":"e2", "reconcile":True, "resumed_from":"native-turn"}),
+               "internal_chat_message_metadata_passthrough":{"turn_id":"resumed-turn"}}
+    env = {"role":"user","content":[{"type":"input_text","text":"<environment_context>work</environment_context>"}]}
     linked = [*history, env, directive, resumed]
-    assert module.dispatch_history_groups(linked, facts) == groups
-    again = {**event, "output": json.dumps({**task, "event_id": "e3", "reconcile": True, "resumed_from": "resumed-turn"}),
-             "internal_chat_message_metadata_passthrough": {"turn_id": "third-turn"}}
-    assert module.dispatch_history_groups([*linked, directive, again], facts) == groups
-    # An orphan in the new submission cannot pair with the previous submission's unfinished call.
-    assert module.dispatch_history_groups([*linked, output("pending", "late output")], facts) == groups
     def opening(items, **metadata):
         return module.first_dispatch_inbox({"input":items,"client_metadata":{"x-codex-turn-metadata":json.dumps(metadata)}}, facts)
     assert opening(linked, turn_id="resumed-turn") == {"number":7}
@@ -486,15 +496,9 @@ def check_local_dispatch_history(module):
             assert False
         except ValueError:
             pass
-    assert module.dispatch_history_groups([*history, user, resumed], facts) == []
-    for wrong in ({"revision": 3}, {"number": 8}, {"resumed_from": "other-turn"}, {"reconcile": False}):
-        unlinked = {**resumed, "output": json.dumps({**json.loads(resumed["output"]), **wrong})}
-        assert module.dispatch_history_groups([*history, unlinked], facts) == []
-    assert not module.dispatch_history_groups([user, event, call("only"), output("only", "recent")], facts)
-    oversized = {"input": [*history, {"role": "developer", "content": "keep" * 12000}]}
-    n, dropped = module.fit_dispatch_history(oversized, groups, count(oversized), 4096, count)
-    assert n > 4096 and dropped == len(groups)
 
+    # The adapter may select a ticket boundary. Only native compaction owns history within it.
+    intact = [user, call("file","{}", "ticket_read_file"),original_output]
     # Exercise the actual local-only Handler path with a deterministic tokenizer, including its final refusal.
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Backend) as upstream, \
             ThreadingHTTPServer(("127.0.0.1", 0), module.Handler) as guard:
@@ -514,18 +518,22 @@ def check_local_dispatch_history(module):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         endpoint = urlsplit(f"http://127.0.0.1:{guard.server_port}/v1")
         try:
-            status, detail = request(endpoint, {"input": history}, "native")
+            status, detail = request(endpoint, {"input": intact}, "native")
             assert status == 200, detail
             forwarded, = upstream.forwarded
             assert count(forwarded) + 4096 + 8 <= 16384 and forwarded["max_output_tokens"] == 4096
-            assert all(item in forwarded["input"] for item in expected)
-            assert any(row.get("droppedPairs", 0) > 0 and row["effective"] == 16384 for row in logs)
+            assert forwarded["input"][-len(intact):] == intact
+            counted, = [row for row in logs if row.get("kind") == "checked"]
+            assert not counted["rejected"] and counted["input"] == count(forwarded)
+            # A short, authentic-looking event without a matching host ticket journal
+            # must fail the dispatch check, independently of input size.
             inbox = {"type":"function","name":"collaboration_inbox"}
-            upstream.output = [call("native-lookup", '{"number":7}', inbox["name"])]
-            status, detail = request(endpoint, {"input": linked, "tools":[inbox]}, "native")
-            assert status == 400, detail  # this fixture has no host ticket journal
-            for attempt in ([*history, {"role": "developer", "content": "keep" * 12000}], [*history, user]):
-                assert request(endpoint, {"input": attempt}, "native")[0] == 400
+            status, detail = request(endpoint, {"input":[user,event,env,directive,resumed], "tools":[inbox]}, "native")
+            assert status == 400 and detail["error"]["code"] != "context_length_exceeded", detail
+            assert len(upstream.forwarded) == 1
+            for attempt in (history, [*history, {"role":"developer","content":"keep" * 12000}], [*history,user]):
+                code, body = request(endpoint, {"input":attempt}, "native")
+                assert code == 400 and body["error"]["code"]=="context_length_exceeded", body
             assert len(upstream.forwarded) == 1
 
             # Compaction can name the current execution turn but cannot choose its next action.
@@ -533,7 +541,7 @@ def check_local_dispatch_history(module):
             registry["agents"]["core"]["pinnedContext"].update(isolated_work_order=True, isolated_executor=True)
             guard.policy.write_bytes(encode(registry))
             activity = {"scope_counts": {}}
-            guard.ticket_context = lambda *unused: ({"ticket": task, "activity": activity}, {})
+            guard.ticket_context = lambda *unused: ({"ticket": task, "activity": activity, "workflow":workflow_summary(task["revision"])}, {})
             # Native compaction can retain AdditionalTools from the executor's history.
             cached_tools = {"type": "additional_tools", "role": "developer", "tools": [CHECKPOINT_TOOL]}
             compact = {"input": [user, cached_tools], "tools": [], "client_metadata": {
@@ -547,8 +555,7 @@ def check_local_dispatch_history(module):
                 forwarded = upstream.forwarded[-1]
                 assert not forwarded["tools"], (control, forwarded["tools"])
                 assert all(not item["tools"] for item in forwarded["input"] if item.get("type") == "additional_tools")
-                upstream.output = [{**call("compaction-decision", '{"next":"report","reason":"Summary"}', "ticket_checkpoint"),
-                                    "namespace": CHECKPOINT_TOOL["name"]}]
+                upstream.output = [call("compaction-decision", '{"next":"report","reason":"Summary"}', "ticket_checkpoint")]
                 status, body = request(endpoint, compact, "native")
                 assert status == 400 and "output" not in body, (control, status, body)
                 assert body["error"]["code"] == "tool_unavailable" and body["error"]["message"], body
@@ -583,6 +590,9 @@ def check_deepseek_count_origin(module):
                 threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
             try:
                 for address, official in cases:
+                    host = json.loads(guard.policy.read_bytes())
+                    host["agents"]["a"]["budgetPolicy"]["reserve"] = 16384 if official else 4096
+                    guard.policy.write_bytes(encode(host))
                     logical = urlsplit(address)
                     guard.model_routes = module.ModelRoutes(logical, "probe-model", 131072, "", None)
                     backend.prefix = logical.path.rstrip("/")
@@ -752,21 +762,18 @@ def exercise(endpoint, state, policy_path):
     tool_output = "prefix " + "project result " * 1300 + " suffix"
     result = {"type": "function_call_output", "call_id": "test-call", "output": tool_output}
     followup = {**base, "input": [prompt, call, result]}
-    assert request(endpoint, followup)[0] == 200
-    shortened = state.forwarded[-1]
-    assert read_facts(shortened["input"][0]) == agent_facts("a", "p")
-    assert shortened["input"][1:3] == [prompt, call] and shortened["input"][3]["call_id"] == "test-call"
-    text = shortened["input"][3]["output"]
-    assert len(text) < len(tool_output) and text.startswith("prefix ") and text.endswith(" suffix")
-    assert count(shortened) + shortened["max_output_tokens"] + 8 <= 8192
-    assert state.counted[-1]["input"] == shortened["input"]
+    accepted = len(state.forwarded)
+    status, refusal = request(endpoint,followup)
+    assert status == 400 and refusal["error"]["code"]=="context_length_exceeded", refusal
+    assert state.counted[-1]["input"][1:] == followup["input"] and len(state.forwarded)==accepted
     recent = [{"type": "function_call_output", "call_id": "recent-" + str(i), "output": "exact result " * 150}
               for i in range(2)]
     history = [prompt, call, result]
     for output in recent:
         history.extend([{**call, "call_id": output["call_id"]}, output])
-    assert request(endpoint, {**base, "input": history})[0] == 200
-    assert state.forwarded[-1]["input"][-4:] == history[-4:]
+    status, refusal = request(endpoint, {**base, "input":history})
+    assert status == 400 and refusal["error"]["code"]=="context_length_exceeded", refusal
+    assert state.counted[-1]["input"][1:] == history and len(state.forwarded)==accepted
     assert request(endpoint, followup, "large")[0] == 200
     assert state.forwarded[-1]["input"][1:] == followup["input"] and count(state.forwarded[-1]) + state.forwarded[-1]["max_output_tokens"] <= 131072
     assert read_facts(state.forwarded[-1]["input"][0]) == agent_facts("b", "q")

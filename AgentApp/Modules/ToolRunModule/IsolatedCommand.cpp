@@ -1,6 +1,7 @@
 #include "IsolatedCommand.h"
 #include "ProjectEditTools.h"
 #include "../Shared/CommandScratch.h"
+#include "../Shared/DocumentLimits.h"
 #include "../Shared/PlatformCapabilities.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketBuildEvidence.h"
@@ -31,7 +32,6 @@ constexpr qsizetype outputLimit = 48 * 1024;
 constexpr int exportLimit = 8 * 1024 * 1024;
 constexpr qint64 automaticViewBytes = 512LL * 1024 * 1024;
 constexpr int automaticViewEntries = 20000;
-constexpr int maxExportInputs = 64;
 
 QProcessEnvironment supervisorEnvironment(const CommandScratch& scratch) {
     auto environment = QProcessEnvironment::systemEnvironment();
@@ -123,7 +123,8 @@ Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QStr
     if (!launcher.available)
         return {false,launcher.reason,{{"code",launcher.backend=="wsl" ? "WSL_NOT_FOUND" : "ISOLATION_UNAVAILABLE"}}};
     QString workspacePath = sourcePath, scriptPath = scratch.filePath("isolated_exec.py");
-    if (!QFile::copy(":/gamesprout/isolation/isolated_exec.py",scriptPath))
+    if (!QFile::copy(":/gamesprout/isolation/isolated_exec.py",scriptPath) ||
+        !QFile::copy(":/gamesprout/isolation/DocumentLimits.def",scratch.filePath("DocumentLimits.def")))
         return {false,QStringLiteral("无法提取隔离执行程序。"),{{"code","SCRIPT_COPY_FAILED"}}};
 #ifdef Q_OS_WIN
     const auto workspace = guestPath(program, sourcePath, "workspace", scratch, stop);
@@ -166,12 +167,14 @@ struct ViewEntry { QString path; bool directory; };
 
 bool sourceView(const QString& root, const QString& view, const QStringList& directories, QString& error,
                 const std::function<bool()>& stop, const QList<ViewEntry>* entries = nullptr,
-                const ProjectFileAccess::DriveBinding* drive = nullptr) {
+                const ProjectFileAccess::DriveBinding* drive = nullptr,
+                TicketSource::Enumeration enumeration = TicketSource::Enumeration::Default,
+                const QStringList& readScope = {}) {
     QStorageInfo volume(view);
     qint64 available = volume.bytesAvailable();
     const auto copy = [&](const QString& path, bool directory) {
         if (stop()) return false;
-        if (ProjectOutputPath::isReserved(path)) return true;
+        if (ProjectOutputPath::isReserved(path) || (!readScope.isEmpty() && !TicketPaths::inScope(readScope,path))) return true;
         if (directory) return path.isEmpty() || QDir(view).mkpath(path);
         const auto size = QFileInfo(QDir(root).filePath(path)).size();
         if (available >= 0 && size > available) {
@@ -188,7 +191,7 @@ bool sourceView(const QString& root, const QString& view, const QStringList& dir
     if (entries) {
         for (const auto& entry : *entries)
             if (!copy(entry.path,entry.directory)) return false;
-    } else if (!TicketSource::visitSource(root,copy,error,drive)) return false;
+    } else if (!TicketSource::visitSource(root,copy,error,drive,enumeration)) return false;
     for (const auto& dir : directories)
         if (!TicketPaths::safeRelative(dir) || ProjectOutputPath::isReserved(dir) || !QDir(view).mkpath(dir)) return false;
 #ifndef Q_OS_WIN
@@ -201,6 +204,10 @@ bool sourceView(const QString& root, const QString& view, const QStringList& dir
     }
 #endif
     return !stop();
+}
+
+QJsonObject commandSchema() {
+    return {{"type","string"},{"minLength",1},{"maxLength",DocumentLimits::CommandUnits}};
 }
 
 void startSupervisor(QProcess& process, const CommandScratch& scratch, const QString& program, const QStringList& args) {
@@ -216,7 +223,7 @@ void startSupervisor(QProcess& process, const CommandScratch& scratch, const QSt
 }
 
 QJsonObject IsolatedCommand::ExportDefinition() {
-    const QJsonObject inputs{{"type","array"},{"maxItems",maxExportInputs},{"uniqueItems",true},
+    const QJsonObject inputs{{"type","array"},{"maxItems",DocumentLimits::ExportInputs},{"uniqueItems",true},
         {"items",QJsonObject{{"type","string"},{"minLength",1}}},
         {"description","List the exact project-relative files needed, or [] for an empty workspace. "
                        "Omit for a complete filtered view up to 512 MiB / 20000 entries. "
@@ -228,7 +235,7 @@ QJsonObject IsolatedCommand::ExportDefinition() {
              "For generated files, write to /tmp and cat the result to stdout. Send diagnostics to stderr."},
             {"inputSchema",QJsonObject{{"type","object"},{"additionalProperties",false},{"required",QJsonArray{"path","command"}},
                 {"properties",QJsonObject{{"inputs",inputs},{"path",QJsonObject{{"type","string"},{"description","Bare filename only. No directories, prefixes or separators."}}},
-                                          {"command",QJsonObject{{"type","string"},{"minLength",1},{"maxLength",16000}}}}}}}};
+                                          {"command",commandSchema()}}}}}};
 }
 
 Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bool& cancelled) {
@@ -240,21 +247,21 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
     const auto stopped = [&] { return reject("CANCELLED",QStringLiteral("已停止本次命令导出。")); };
     if (stop()) return stopped();
     const auto fileName = ProjectOutputPath::relative(requested);
-    if (call.name!="export_command" || call.outputDirectory.isEmpty() || call.ticketNumber || call.ticketRevision
+    if (call.verificationOnly || call.name!="export_command" || call.outputDirectory.isEmpty() || call.ticketNumber || call.ticketRevision
         || !call.ticketDirectory.isEmpty() || !ProjectEditTools::singleOutputName(fileName))
         return reject("OUT_OF_SCOPE",QStringLiteral("命令导出只接受本轮已授权输出目录下的单个文件名。"));
     static const auto schema = ExportDefinition()["inputSchema"].toObject();
     const auto invalid = ToolArguments::Check(call.name,schema,call.arguments);
     if (!invalid.isEmpty()) return reject("INVALID_ARGUMENT",invalid);
     const auto command = call.arguments.value("command").toString();
-    if (command.trimmed().isEmpty() || command.size()>16000 || command.contains(QChar::Null) || !command.isValidUtf16())
-        return reject("INVALID_ARGUMENT",QStringLiteral("command 需要 1 到 16000 字符的非空命令文本，不能包含 NUL。"));
+    if (!DocumentLimits::validCommand(command))
+        return reject("INVALID_ARGUMENT",QStringLiteral("command 需要 1 到 %1 个 UTF-16 单元的非空命令文本，不能包含 NUL。").arg(DocumentLimits::CommandUnits));
     const auto inputValue = call.arguments.value("inputs");
     const auto inputs = inputValue.toArray();
     const bool automatic = inputValue.isUndefined();
     const bool complete = inputs == QJsonArray{"."};
-    if ((!automatic && !inputValue.isArray()) || inputs.size()>maxExportInputs)
-        return reject("INVALID_ARGUMENT",QStringLiteral("inputs 必须是最多 64 个项目相对文件路径组成的数组。"));
+    if ((!automatic && !inputValue.isArray()) || inputs.size() > DocumentLimits::ExportInputs)
+        return reject("INVALID_ARGUMENT",QStringLiteral("inputs 必须是最多 %1 个项目相对文件路径组成的数组。").arg(DocumentLimits::ExportInputs));
     QStringList paths;
     if (!complete) {
         for (const auto& value : inputs) {
@@ -392,7 +399,7 @@ QJsonObject IsolatedCommand::Definition() {
             {"description","Run /bin/sh in isolated Linux. Writes in assigned directories and /tmp are disposable. Use structured file tools for lasting edits. Use a project-relative cwd; "
              "it defaults to your first assigned directory. Each invocation starts a fresh shell. Return exit status and output."},
             {"inputSchema",QJsonObject{{"type","object"},{"additionalProperties",false},{"required",QJsonArray{"command"}},
-                {"properties",QJsonObject{{"command",QJsonObject{{"type","string"}}},{"cwd",QJsonObject{{"type","string"}}}}}}}};
+                {"properties",QJsonObject{{"command",commandSchema()},{"cwd",QJsonObject{{"type","string"}}}}}}}};
 }
 
 QJsonObject IsolatedCommand::ProjectCommandDefinition() {
@@ -406,11 +413,13 @@ QJsonObject IsolatedCommand::ProjectCommandDefinition() {
 }
 
 Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& writable, const QString& ticket,
-                                const std::atomic_bool& cancelled) {
+                                const std::atomic_bool& cancelled, const ChildTestGrant* child) {
     const auto stop = [&] { return cancelled.load() || (call.cancelled && call.cancelled->load()); };
     if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     const bool project = call.name == "run_project_command";
     const bool build = call.name == "ticket_build";
+    if (call.verificationOnly && (!build || !TicketBuildTool::IsTest(call.arguments)))
+        return {false,QStringLiteral("验证任务仅可在隔离副本上运行已有 Go 或 CMake 测试。")};
     if (!project && !build && call.name != "run_isolated_command") return {false,QStringLiteral("未注册的隔离命令。")};
     static const auto buildSchema = TicketBuildTool::Definition()["inputSchema"].toObject();
     static const auto shellSchema = Definition()["inputSchema"].toObject();
@@ -427,7 +436,16 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     const auto cwd = call.arguments.value("cwd").toString(project ? QStringLiteral(".") : writable.value(0));
     if (project && (!ticket.isEmpty() || call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty()))
         return rejectArguments(QStringLiteral("项目命令不可在工单中使用。"));
-    if (!project && (writable.isEmpty() || ticket.isEmpty())) return {false,QStringLiteral("工单尚未绑定有效的可写工作区。")};
+    if (child) {
+        if (!call.verificationOnly || !build || !TicketBuildEvidence::digest(child->execution) || writable.isEmpty()
+            || !ticket.isEmpty() || call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty()
+            || !TicketPaths::safeRelative(cwd) || !TicketPaths::allowedName(cwd) || !TicketPaths::inScope(writable,cwd))
+            return rejectArguments(QStringLiteral("临时测试仅可使用当前职责目录内的已有测试目标。"));
+        for (const auto& dir : writable)
+            if (!TicketPaths::safeRelative(dir) || !TicketPaths::allowedName(dir) || ProjectOutputPath::isReserved(dir)
+                || !QFileInfo(ProjectFileAccess::resolve(call.cwd,dir)).isDir())
+                return rejectArguments(QStringLiteral("临时测试目录已变化。"));
+    } else if (!project && (writable.isEmpty() || ticket.isEmpty())) return {false,QStringLiteral("工单尚未绑定有效的可写工作区。")};
     if (!call.outputDirectory.isEmpty() || ProjectOutputPath::isReserved(cwd)
         || !ProjectFileAccess::validRelative(cwd) || cwd.contains('\\') || !cwd.isValidUtf16()) {
         return rejectArguments(QStringLiteral("cwd 必须是有效的项目相对路径。"));
@@ -435,8 +453,8 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     if (build) {
         if (call.arguments.contains("mode") && system != "go" && mode != "test")
             return rejectArguments(QStringLiteral("仅 Go 接受 mode=default 或 plugin。CMake 测试请使用 mode=test。"));
-    } else if (command.trimmed().isEmpty() || command.size() > 16000 || command.contains(QChar::Null) || !command.isValidUtf16()) {
-        return rejectArguments(QStringLiteral("command 需要 1 到 16000 字符的非空命令文本，不能包含 NUL。"));
+    } else if (!DocumentLimits::validCommand(command)) {
+        return rejectArguments(QStringLiteral("command 需要 1 到 %1 个 UTF-16 单元的非空命令文本，不能包含 NUL。").arg(DocumentLimits::CommandUnits));
     }
     if (!QDir::isAbsolutePath(call.cwd) || QDir::fromNativeSeparators(call.cwd).startsWith("//")
         || QDir(call.cwd).isRoot() || ProjectFileAccess::isLink(QFileInfo(call.cwd)))
@@ -444,14 +462,17 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     ProjectEditTools::Pins pins;
     if (!ProjectEditTools::pinWorkspace(call.cwd, pins, project)) return {false,QStringLiteral("工作区已变化。")};
     TicketFileTools::Binding binding;
-    if (!project && (call.ticketNumber <= 0 || call.ticketRevision <= 0
+    if (!project && !child && (call.ticketNumber <= 0 || call.ticketRevision <= 0
         || !binding.load(call,ticket,&writable)))
         return {false,QStringLiteral("无法确认本次命令所属的工单、职责或工作区。")};
     const bool live = binding.identity.contains("projectRoot");
+    if (call.verificationOnly && !live && !child)
+        return {false,QStringLiteral("无法为本次验证确认独立的项目源码副本。")};
     CommandScratch staging(call.cwd);
     if (!staging.isValid()) return {false,QStringLiteral("无法创建受信工具临时目录。")};
     QString sourcePath = call.cwd;
-    if (project || live) {
+    const bool privateCopy = project || live || child;
+    if (privateCopy) {
         sourcePath = staging.filePath("workspace");
         if (!QDir().mkdir(sourcePath)) return {false,QStringLiteral("无法建立命令工作区。")};
     }
@@ -460,22 +481,40 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     const auto prepared = supervisor(staging,sourcePath,program,args,stop,live ? call.ticketDirectory : QString{});
     if (!prepared.success) return prepared;
     if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
-    if (project || live) {
+    if (privateCopy) {
         QString error;
-        if (!sourceView(call.cwd,sourcePath,live ? writable : QStringList{},error,stop,nullptr,pins.drive.get()))
+        const auto enumeration = call.verificationOnly ? TicketSource::Enumeration::RequireComplete
+                                                       : TicketSource::Enumeration::Default;
+        if (!sourceView(call.cwd,sourcePath,(live || child) ? writable : QStringList{},error,stop,nullptr,pins.drive.get(),
+                        enumeration,child ? writable : QStringList{}))
             return {false,stop() ? QStringLiteral("隔离命令已取消。") : QStringLiteral("无法准备本次命令的源码副本：")+error};
     }
     if (project) args << "--project";
+    else if (child) {
+        args << "--verification-only" << "--child-test" << child->execution;
+        for (const auto& dir : writable) args << ("--test-scope=" + dir);
+    }
     else {
+        if (call.verificationOnly) args << "--verification-only";
         args << "--ticket" << ticket;
         for (const auto& dir : writable) args << "--writable" << dir;
     }
     args << "--watch-stdin" << "--timeout" << QString::number(timeoutSeconds) << "--cwd" << cwd;
-    if (build) args << "--build-system" << system << "--build-revision" << QString::number(call.ticketRevision)
-                    << "--build-call" << call.callId << "--build-owner" << call.sessionId;
+    if (build) {
+        args << "--build-system" << system << "--build-call" << call.callId << "--build-owner" << call.sessionId;
+        if (!child) args << "--build-revision" << QString::number(call.ticketRevision);
+    }
     else args << "--command-receipt" << "--" << "/bin/sh" << "-c" << command;
     if (build && (system == "go" || mode == "test")) args << "--build-mode" << mode;
     if (build && fresh) args << "--build-fresh";
+    // The runner has already committed "running" and deduplicated this call.
+    // Retire the previous proof before any project code can run.
+    if (call.verificationOnly && !child) {
+        QString error;
+        if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
+        if (!TicketBuildEvidence::setPending(call,binding.identity["workspaceId"].toString(),true,error))
+            return {false,error};
+    }
     QProcess process;
     startSupervisor(process,staging,program,args);
     if (!process.waitForStarted(10000)) return {false,QStringLiteral("无法启动隔离执行程序：") + process.errorString()};
@@ -519,12 +558,15 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         if (file.open(QIODevice::ReadOnly)) receipt = QJsonDocument::fromJson(file.readAll()).object();
         // The supervisor's file inventory is private host evidence, including on reused builds.
         const auto manifest = receipt.take("input_files").toObject();
+        const auto childId = receipt.take("child_test");
         const bool freshPlugin = ok && mode == "plugin" && !receipt.value("reused").toBool();
         const QString artifactDir = receipt.value("artifact_dir").toString();
         if (process.exitStatus() != QProcess::NormalExit || receipt.value("kind") != "build"
+                || (child ? childId != child->execution : !childId.isUndefined())
                 || !receipt.value("ok").isBool() || receipt.value("ok").toBool() != ok
                 || receipt.value("exit_code").toInt(-1) != process.exitCode()
                 || receipt.value("system") != system || receipt.value("cwd") != cwd || receipt.value("mode") != mode
+                || (mode == "test" && receipt.value("source_read_only") != true)
                 || !receipt.value("reused").isBool() || receipt.value("original_call_id").toString().isEmpty()
                 || (receipt.value("reused").toBool()
                     ? (fresh || !ok || receipt.value("evidence_kind") != "prior_success"
@@ -535,14 +577,24 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
                                 : receipt.contains("artifact_path"))
                 || !TicketBuildEvidence::digest(receipt.value("candidate_version").toString()))
             return {false,QStringLiteral("隔离构建未产生可验证的退出回执。\n") + text};
-        if (ok) {
+        if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
+        QJsonObject details;
+        if (child) {
+            if (manifest.isEmpty()) return {false,QStringLiteral("临时测试缺少可核验的输入。")};
+            for (auto it = manifest.begin(); it != manifest.end(); ++it)
+                if (!TicketPaths::safeRelative(it.key()) || !TicketPaths::allowedName(it.key()) ||
+                    ProjectOutputPath::isReserved(it.key()) || !TicketPaths::inScope(writable,it.key()) ||
+                    !TicketBuildEvidence::digest(it.value().toString()))
+                    return {false,QStringLiteral("临时测试输入与职责范围不符。")};
+            details["input_files"] = manifest;
+        } else if (ok) {
             QString error;
             if (!TicketBuildEvidence::record(call,receipt,manifest,error,binding.identity))
                 return {false,QStringLiteral("无法保存本次构建的输入证据：") + error};
         }
         receipt["output"] = text;
         receipt["truncated"] = truncated;
-        return {ok,QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact))};
+        return {ok,QString::fromUtf8(QJsonDocument(receipt).toJson(QJsonDocument::Compact)),details};
     }
     QJsonObject details;
     QFile proof(staging.filePath("command-result.json"));

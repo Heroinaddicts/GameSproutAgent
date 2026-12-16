@@ -140,8 +140,7 @@ bool prepareProject(ProjectSetup& input, const AgentProject& before, QString& er
 }
 }
 
-bool ProjectModule::Initialize(AgentApp::AgentModuleApi* api) {
-    moduleApi_ = api;
+bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
     auto location = qEnvironmentVariable("AGENTAPP_DATA_DIR");
     if (location.isEmpty()) location = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     if (location.isEmpty() || !QDir().mkpath(location)) {
@@ -391,6 +390,12 @@ bool ProjectModule::SelectProject(const QString& id, QString& error) {
     return false;
 }
 
+bool ProjectModule::RegisterRemovalCheck(const std::shared_ptr<const Check>& check) {
+    if (!check || !*check || !removalCheck_.expired()) return false;
+    removalCheck_ = check;
+    return true;
+}
+
 bool ProjectModule::RemoveProject(const QString& id, QString& error) {
     error.clear();
     const auto it = std::find_if(projects_.cbegin(), projects_.cend(),
@@ -399,13 +404,18 @@ bool ProjectModule::RemoveProject(const QString& id, QString& error) {
         error = QStringLiteral("该项目已从工作区移除。");
         return false;
     }
-    const auto* roster = moduleApi_->GetAgentModule<IProjectRemovalRoster>("SessionModule");
-    if (!roster) {
+    const auto check = removalCheck_.lock();
+    if (!check || !*check) {
         error = QStringLiteral("无法核对项目会话的执行状态。");
         return false;
     }
-    QStringList ids{id};
-    if (!roster->CollectIdleSessions(id, ids, error)) return false;
+    QStringList ids;
+    if (!(*check)(id,ids,error)) return false;
+    if (ids.isEmpty() || ids.contains(QString{})) {
+        error = QStringLiteral("项目会话名册不完整，不能删除。");
+        return false;
+    }
+    ids.append(id);
     const auto index = it - projects_.cbegin();
     const auto previous = activeId_;
     const auto project = projects_.takeAt(index);
@@ -484,7 +494,7 @@ void ProjectModule::Release(AgentApp::AgentModuleApi*) noexcept {
     listeners_.clear();
     projects_.clear();
     removedIds_.clear();
-    moduleApi_ = nullptr;
+    removalCheck_.reset();
     initialChildren_.clear();
     mode_ = ProjectCollaborationMode::Serial;
     activeId_.clear();

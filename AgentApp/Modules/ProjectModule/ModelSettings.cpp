@@ -132,16 +132,18 @@ bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer
     return validateSettings(settings, error);
 }
 
-// A URL override is independent of the stored default. Never attach that default's key
-// to another host. Preserve the original model inference for scripts specifying only a URL.
+// An endpoint override uses the preset model name only, never a saved route or its key.
 AgentModelProfile environmentEndpoint(const QString& endpoint) {
-    AgentModelProfile result{QStringLiteral("environment"), QStringLiteral("启动环境"), endpoint,
-                             QStringLiteral("qwen3.8-flash-next"), {}, 0};
-    const QUrl url(endpoint);
-    if (url.scheme() == "http" && (url.host() == "127.0.0.1" || url.host() == "localhost" || url.host() == "::1") &&
-        (url.path() == "/v1" || url.path() == "/v1/") && (url.port() == 8081 || url.port() == 8082)) {
-        const auto defaults = builtins();
-        result.model = defaults.profiles.at(url.port() == 8082 ? 0 : 1).model;
+    AgentModelProfile result{QStringLiteral("environment"), QStringLiteral("启动环境"), endpoint};
+    auto url = QUrl(endpoint).adjusted(QUrl::StripTrailingSlash);
+    if (url.host() == "localhost" || url.host() == "::1") url.setHost("127.0.0.1");
+    const auto defaults = builtins();
+    for (const auto& preset : defaults.profiles) {
+        if (preset.id == "strata") result.model = preset.model; // URL-only service default.
+        if (url == QUrl(preset.baseUrl)) {
+            result.model = preset.model;
+            break;
+        }
     }
     return result;
 }

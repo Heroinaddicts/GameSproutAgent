@@ -2,10 +2,12 @@
 
 #include "AgentLauncherApi.h"
 #include "AgentApprovalMode.h"
+#include "INativeSkills.h"
 
 #include <QHash>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 
 enum class CodexInputKind { User, Collaboration };
 
@@ -19,7 +21,8 @@ struct CodexChatMessage {
 struct CodexChatEvent {
     // RestoredTurnResult carries a terminal status/error for one historical turn
     // immediately before the Snapshot for that same thread. It is not a live finish.
-    enum Kind { Snapshot, UserMessage, AssistantMessage, TurnStarted, TurnFinished, Failure, InterruptFailed, RestoredTurnResult, QueueCancelled, DispatchAttempt };
+    // EarlierHistory supplies display-only messages. It is never a turn outcome or a new snapshot.
+    enum Kind { Snapshot, UserMessage, AssistantMessage, TurnStarted, TurnFinished, Failure, InterruptFailed, RestoredTurnResult, QueueCancelled, DispatchAttempt, EarlierHistory };
     Kind kind;
     QString sessionId;
     QString threadId;
@@ -32,6 +35,8 @@ struct CodexChatEvent {
     QString lastTurnStatus; // Snapshot status, "failed" on a verified turn error, or "disconnected" on transport loss.
     QString lastTurnError;  // Snapshot: server error from the last turn.
     QHash<QString, QString> collaborationReceipts; // Snapshot: exact host payload SHA-256 to native turn ID.
+    QString clientTurnId; // Native queued submission for TurnStarted or the snapshot's lastTurnId.
+    QHash<QString,QString> confirmedTurns; // Snapshot only. Unique submission -> turn claims on this page.
 };
 
 class ICodexAdapterModule : public AgentApp::IAgentModule {
@@ -42,7 +47,8 @@ public:
     virtual void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) = 0;
     // A user submission freezes its revision before admission. Zero means no specification, -1 means unbound.
     virtual void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
-                      CodexInputKind kind = CodexInputKind::User, int frozenSpecRevision = -1) = 0;
+                      CodexInputKind kind = CodexInputKind::User, int frozenSpecRevision = -1,
+                      const INativeSkills::Selection& skills = {}) = 0;
     void Open(const QString& sessionId, const QString& cwd, const QString& threadId, AgentApprovalMode mode) {
         Open(sessionId, QStringList{cwd}, threadId, mode);
     }
@@ -52,6 +58,16 @@ public:
     virtual void Interrupt(const QString& sessionId) = 0;
     virtual void InterruptTask(const QString& sessionId, const QString& taskId) = 0;
     virtual bool UsesProjectExecution() const { return false; }
+};
+
+// Native cursors never leave the adapter. Earlier pages feed the trace and
+// EarlierHistory before completion, without changing the active turn.
+class ICodexHistoryPages {
+public:
+    virtual ~ICodexHistoryPages() = default;
+    virtual bool HasEarlierTurns(const QString& sessionId, const QString& threadId) const = 0;
+    using Completion = std::function<void(const QString& error)>;
+    virtual void LoadEarlierTurns(const QString& sessionId, const QString& threadId, Completion done = {}) = 0;
 };
 
 // Explicit user action only. Keep the selected requirement separate from the

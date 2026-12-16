@@ -1,5 +1,6 @@
 #include "ReaViews.h"
 #include "TaskReceipt.h"
+#include "../Modules/Shared/WorkflowRules.h"
 #include "ProjectToolPresentation.h"
 #include <QCoreApplication>
 #include <QJsonDocument>
@@ -97,14 +98,85 @@ void checkReceipts() {
     }
 
     task.spec.kind = "test";
+    task.spec.verificationOnly = true;
+    task.sessionId = "session";
+    task.id = "test-task";
+    task.parentThreadId = "parent";
+    task.parentTurnId = "delegation";
+    ProjectToolRecord isolated;
+    isolated.call = {"session","child","turn","go-test","root","ticket_build",
+                     {{"system","go"},{"mode","test"},{"cwd","src"}}};
+    isolated.call.verificationOnly = true;
+    isolated.status = "completed";
+    isolated.summary = "PASS";
+    const auto scope=[&](const QString& id) {
+        return QJsonObject{{"project","demo"},{"taskId",task.id},{"runId","run"},
+            {"parentThread",task.parentThreadId},{"parentTurn",task.parentTurnId},{"scope",QJsonArray{"src"}},
+            {"_host_execution",WorkflowRules::detail::fingerprint({task.sessionId,"child","turn",id})}};
+    };
+    isolated.childTest=scope(isolated.call.callId);
+    const auto finish=[&](const QList<ProjectToolRecord>& records, bool changed=false) {
+        QHash<QString,QJsonObject> proofs;
+        for (const auto& row : records) {
+            auto raw=row.call.arguments;
+            const bool ok=row.status=="completed";
+            raw["kind"]="build";
+            raw["ok"]=ok;
+            raw["exit_code"]=ok ? 0 : 1;
+            raw["candidate_version"]=QString(64,'a');
+            raw["source_read_only"]=true;
+            raw["original_call_id"]=row.call.callId;
+            raw["evidence_kind"]="executed";
+            raw["reused"]=false;
+            proofs.insert(row.call.callId,WorkflowRules::detail::buildProof(raw,row.call.callId));
+        }
+        if (changed) proofs[records.last().call.callId]["candidate_version"]=QString(64,'b');
+        return TaskReceipt::Build(task,"child","turn","completed","done",{},records,{},1024,proofs);
+    };
+    const auto verified = finish({isolated});
+    check(verified.status=="completed" && verified.json["evidence"].toArray().size()==1,
+          "Missing temporary verifier proof");
+    const auto proof = verified.json["evidence"].toArray().first().toObject();
+    check(proof["call_id"]=="go-test" && proof["tool"]=="ticket_build" && proof["source_read_only"]==true &&
+          proof["exit_code"]==0 && proof["mode"]=="test","Lost managed test identity or scope");
+    check(TaskReceipt::Build(task,"child","turn","completed","passed",{}, {isolated},{},1024).status=="failed",
+          "Temporary verification accepted a summary without a checked receipt");
+    for (const QString field : {"mode","authorization","session","turn","status","ticket","parent","identity"}) {
+        auto invalid = isolated;
+        if (field=="mode") invalid.call.arguments["mode"]="default";
+        if (field=="authorization") invalid.call.verificationOnly=false;
+        if (field=="session") invalid.call.sessionId="other";
+        if (field=="turn") invalid.call.turnId="prior";
+        if (field=="status") invalid.status="failed";
+        if (field=="ticket") invalid.call.ticketNumber=1;
+        if (field=="parent") invalid.childTest["parentTurn"]="other";
+        if (field=="identity") invalid.childTest["_host_execution"]="other";
+        check(finish({invalid}).status=="failed",
+              "An unverified build was accepted for a temporary test task");
+    }
+    auto failedTest=isolated;
+    failedTest.call.callId="failed-test";
+    failedTest.childTest=scope(failedTest.call.callId);
+    failedTest.status="failed";
+    failedTest.summary="FAIL";
+    const auto priorFailure=finish({failedTest,isolated});
+    const auto laterFailure=finish({isolated,failedTest});
+    check(priorFailure.status=="completed" && laterFailure.status=="failed",
+          "Temporary verifier did not use the latest result for the same target");
+    auto otherTarget=isolated;
+    otherTarget.call.callId="other-target";
+    otherTarget.childTest=scope(otherTarget.call.callId);
+    otherTarget.call.arguments["cwd"]="other";
+    check(finish({failedTest,otherTarget}).status=="failed" && finish({failedTest,isolated},true).status=="failed",
+          "Success for a different target erased a verifier failure");
     ProjectToolRecord managed;
     managed.call = {"session","child","turn","managed","root","run_project_command",
                     {{"cwd","src"},{"command","go test ."}}};
     managed.status = "completed";
     managed.summary = "exit_code=0\nPASS";
     const auto checked = TaskReceipt::Build(task,"child","turn","completed","done",{}, {managed},{},1024);
-    check(checked.status == "completed" && checked.json["evidence"].toArray().size()==1,
-          "Managed command was not recognized as test evidence");
+    check(checked.status == "failed" && checked.json["evidence"].toArray().size()==1,
+          "An arbitrary shell command counted as managed test evidence");
     const auto result = checked.json["evidence"].toArray().first().toObject();
     check(result["command"]=="go test ." && result["exit_code"].toInt(-1)==0 && result["excerpt"]=="PASS",
           "Managed test lost the actual exit status or output");
@@ -120,7 +192,7 @@ void checkReceipts() {
     command.callId = "command-call";
     command.requestId = "approval";
     command.command = {"ctest", "-R", "proof"};
-    command.native = true;
+    command.nativeFinal = true;
     auto review = command;
     review.kind = "autoReview";
     review.status = "approved";

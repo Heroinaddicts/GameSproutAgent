@@ -47,7 +47,8 @@ QString preview(const QString& text) {
     return lead.size()<text.trimmed().size() ? lead+QStringLiteral("…") : lead;
 }
 QString key(const QString& role,const QString& turn,qsizetype index) {
-    return role+"/"+turn+"/"+QString::number(index);
+    // Row numbers change when an earlier request or an async summary arrives.
+    return role + (turn.isEmpty() ? "/row/"+QString::number(index) : "/turn/"+turn);
 }
 
 void prepareReplyMarkdown(QTextDocument* document,int start,int end) {
@@ -239,6 +240,7 @@ QList<ConversationTranscript::Update> ConversationTranscript::PublicUpdates(cons
     for (const auto& e : events) {
         QString label;
         if (e.kind=="summary") label=QStringLiteral("公开摘要");
+        else if (e.kind=="plan") label=QStringLiteral("执行计划");
         else if (e.kind=="progress" || e.kind=="work-note") label=QStringLiteral("执行进展");
         else if (e.kind=="receipt") label=QStringLiteral("子任务回执");
         else if (e.kind=="tool-result" && e.ticket>0 && e.outcome=="ok" && (e.action=="create" || e.action=="reopen")) {
@@ -336,7 +338,8 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
             while (last+1<chat.messages.size() && chat.messages[last+1].role=="assistant" &&
                    chat.messages[last+1].turnId==first.turnId) ++last;
         }
-        const bool stream=chat.busy && last+1==chat.messages.size() && first.role=="assistant";
+        const bool stream=chat.busy && last+1==chat.messages.size() && first.role=="assistant" &&
+            (chat.lastTurnId.isEmpty() || chat.lastTurnId==first.turnId);
         if (!stream && first.role=="assistant" && first.turnId!=requestTurn && !first.turnId.isEmpty() && !resultTickets.isEmpty()) {
             if (!reviewTickets_.contains(first.turnId)) {
                 const auto events=history.DisplayTimeline({session,thread,first.turnId,{}});
@@ -373,9 +376,9 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         if (final.role=="assistant" && !stream && hasRequest && final.turnId==requestTurn &&
             !receipt && !byRequest.contains(requestTurn) && !next.last().blockedTicket &&
             !(latestReply && (chat.interrupted || !chat.error.isEmpty())) && !session.isEmpty() && !projectRoot.isEmpty()) {
-            // Message indices are stable during streaming. Cache misses as well
-            // as hits; a restored or replaced item must still match its text.
-            auto& parsed=parsedReplies_[last];
+            // Cache both hits and misses by turn, even when paging changes
+            // message positions. Replaced replies still have to match the text.
+            auto& parsed=parsedReplies_[final.turnId];
             if (parsed.text!=final.text) {
                 parsed={final.text,ReplyDocumentPaths(final.text,projectRoot)};
                 parsed.pathOnly=parsed.paths.size()==1 && IsReplyDocumentOnly(final.text,parsed.paths.first());
@@ -429,17 +432,46 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
                             rows_.at(common).role=="thinking" && next.at(common).role=="thinking" &&
                             rows_.at(common).turn==next.at(common).turn &&
                             std::equal(rows_.cbegin()+common+1,rows_.cend(),next.cbegin()+common+1);
+    // Preserve the first visible card when older summaries arrive or the
+    // latest page advances. A raw scrollbar offset would jump by a whole card.
+    qsizetype anchor=-1;
+    int anchorY=0;
+    const auto rowTop=[this](qsizetype index) {
+        QTextCursor cursor(document());
+        cursor.setPosition(rowStarts_.at(index));
+        return cursorRect(cursor).top();
+    };
+    if (!follow && !switched && !delta && !rowStarts_.isEmpty()) {
+        const auto position=cursorForPosition(QPoint(1,1)).position();
+        const auto top=std::upper_bound(rowStarts_.cbegin(),rowStarts_.cend(),position)-rowStarts_.cbegin()-1;
+        if (top>=0 && top<rows_.size() && !rows_.at(top).turn.isEmpty()) {
+            const auto& old=rows_.at(top);
+            const auto it=std::find_if(next.cbegin(),next.cend(),[&](const auto& row) {
+                return row.turn==old.turn && row.role==old.role;
+            });
+            if (it!=next.cend()) {
+                anchor=it-next.cbegin();
+                anchorY=rowTop(top);
+            }
+        }
+    }
+    const auto restoreAnchor=[&] {
+        if (anchor>=0 && anchor<rowStarts_.size())
+            verticalScrollBar()->setValue(verticalScrollBar()->value()+rowTop(anchor)-anchorY);
+    };
     if (updatingCard) {
         rows_[common]=next.at(common);
         const auto previous=verticalScrollBar()->value();
         if (RefreshThinking(common)) {
             verticalScrollBar()->setValue(follow ? verticalScrollBar()->maximum() : previous);
+            restoreAnchor();
             return;
         }
     }
     const bool rebuild=!reuse || common<rows_.size();
     rows_=std::move(next);
     if (!delta) Redraw(common,rebuild,follow);
+    restoreAnchor();
 }
 
 void ConversationTranscript::Redraw(qsizetype first,bool rebuild,bool follow) {

@@ -3,6 +3,7 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QUuid>
 #ifdef Q_OS_WIN
@@ -22,6 +23,62 @@ void check(bool ok, const char* where) {
 void write(const QString& name,const QByteArray& bytes) {
     QFile file(name);
     check(file.open(QIODevice::WriteOnly) && file.write(bytes)==bytes.size(),"cannot prepare fixture");
+}
+
+// Measure the actual text delivered to the native client, including the
+// version, continuation and (for tickets) the serialized JSON envelope.
+void checkReadPages(const QString& workspace) {
+    const auto path=QStringLiteral("Owner/中文 页.txt");
+    const auto emoji=QStringLiteral("\U0001F4C4");
+    QStringList source{QString(599,u'首') + emoji.repeated(4000),QString(600,u'界'),QString()};
+    for (int i=1;i<=40;++i)
+        source.append(QString::number(i) + (i<=20 ? QStringLiteral(" 中文数据").repeated(100)
+                                                  : QStringLiteral("\"\\\t\f").repeated(130)));
+    source.append(QStringLiteral("末行") + emoji);
+    const auto bytes=source.join('\n').toUtf8();
+    const auto version=hash(bytes);
+    write(workspace+"/"+path,bytes);
+    const std::atomic_bool cancel=false;
+    ProjectToolCall call{"actor","thread","turn","page",workspace,"ticket_read_file",{}};
+    for (const bool ticket : {false,true}) {
+        int cursor=1;
+        while (cursor<=source.size()) {
+            call.arguments={{"path",path},{"start_line",cursor},{"line_count",80}};
+            const auto result=ticket ? TicketFileTools::Execute(call,{"Owner"},"1",cancel)
+                                     : ProjectReadTools::Execute(workspace,"read_file",call.arguments,cancel);
+            const auto wire=result.text.toUtf8();
+            check(result.success && !wire.isEmpty() && wire.size()<=10000 && QString::fromUtf8(wire)==result.text,
+                  ticket ? "Ticket JSON exceeds native UTF-8 limit or splits a character"
+                         : "Ordinary page exceeds native UTF-8 limit or splits a character");
+            const auto body=ticket ? QJsonDocument::fromJson(wire).object() : result.details;
+            check((!ticket || body["ok"]==true) && body["path"]==path && body["version"]==version,
+                  "Missing page envelope or version");
+            check(!body.contains("effectiveReadControls") && !body.contains("readPageEvidence"),
+                  "Private read proof appeared in public response");
+            const auto rows=body["lines"].toArray();
+            check(!rows.isEmpty() && cursor-1+rows.size()<=source.size(),"Skipped or invented file contents");
+            QString plain="version="+version+'\n';
+            for (const auto& value: rows) {
+                const auto row=value.toObject();
+                const auto text=row["text"].toString();
+                check(row["number"].toInt()==cursor && row["text"].isString() && text.isValidUtf16(),
+                      "Page split a Unicode character or repeated a line");
+                if (cursor==1) {
+                    check(row["truncated"]==true && text.endsWith(QStringLiteral("…")) && text.size()>1 &&
+                          source.first().startsWith(text.chopped(1)), "Overlong first line was lost or silently shortened");
+                } else {
+                    check(row["truncated"]==false && text==source.at(cursor-1),"Short row lost text or JSON escaping");
+                }
+                plain+=path+':'+QString::number(cursor)+": "+text+'\n';
+                ++cursor;
+            }
+            const int next=cursor<=source.size() ? cursor : 0;
+            check(body["next_line"].toInt(-1)==next,"Continuation skipped unread bytes or missed EOF");
+            if (!ticket)
+                check(result.text.startsWith(plain) && (!next || result.text.contains("start_line="+QString::number(next))),
+                      "Visible plain text disagrees with the returned lines or cursor");
+        }
+    }
 }
 }
 
@@ -186,6 +243,7 @@ void exerciseTicketFiles() {
           "cancelled create wrote a file");
     QFile original(marker);
     check(original.open(QIODevice::ReadOnly) && original.readAll()=="canary","modified external file");
+    checkReadPages(workspace);
     call.sessionId="wrong actor";
     check(invoke("apply_patch",edit)["code"]=="INVALID_WORKSPACE","forged workspace accepted");
 }

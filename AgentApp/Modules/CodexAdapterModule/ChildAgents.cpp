@@ -8,12 +8,14 @@
 
 void CodexAdapterModule::Delegate(const ProjectToolCall& parent, IToolRunModule::Completion done) {
     QString error;
-    const auto specs = Delegation::Parse(parent.arguments, error);
+    auto specs = Delegation::Parse(parent.arguments, error);
     if (!error.isEmpty()) { done(false, error); return; }
+    for (auto& spec : specs)
+        spec.verificationOnly = parent.verificationOnly || spec.verificationOnly || spec.kind == "test";
     const auto key = Delegation::Identity(parent);
     auto existing = batches_.find(key);
     if (existing != batches_.end()) {
-        if (existing->parent.arguments != parent.arguments) {
+        if (existing->parent.arguments != parent.arguments || existing->parent.verificationOnly != parent.verificationOnly) {
             done(false, QStringLiteral("重复派单的内容已改变。"));
         } else existing->replies.append(std::move(done));
         return;
@@ -65,7 +67,7 @@ void CodexAdapterModule::Delegate(const ProjectToolCall& parent, IToolRunModule:
         }
         if (!run.AwaitingLaunch()) {
             const auto saved = run.receipt.isEmpty() ? QJsonObject{{"task_id",task.id}, {"status",run.status},
-                {"legacy_result",run.result.left(256)}} : run.receipt;
+                {"message",modelServiceErrorText(run.result).left(256)}} : run.receipt;
             ReturnChild(key, i, saved);
             continue;
         }
@@ -96,7 +98,8 @@ void CodexAdapterModule::StartChild(const QString& id) {
     if (child == children_.end() || child->launched || child->stopping) return;
     const auto owner = child->task.sessionId;
     const auto parent = sessions_.value(owner);
-    if (!ready_ || parent.turnId != child->task.parentTurnId || parent.interrupting || parent.output.guarded) {
+    if (!ready_ || parent.threadId != child->task.parentThreadId || parent.turnId != child->task.parentTurnId ||
+        parent.interrupting || parent.output.guarded || parent.isolatedWorkOrder) {
         EndChild(id, "cancelled", QStringLiteral("父回合已结束"));
         return;
     }
@@ -106,11 +109,7 @@ void CodexAdapterModule::StartChild(const QString& id) {
         EndChild(id, "failed", error);
         return;
     }
-    // A temporary grant on a collaboration turn does not flow to its children.
-    const auto configured = ProductSession(owner);
-    const auto mode = parent.mode == AgentApprovalMode::AutoReview && configured.approvalMode == AgentApprovalMode::Ask
-                    ? AgentApprovalMode::Ask : parent.mode;
-    if (children_.contains(id)) Open(id, parent.roots, {}, mode);
+    if (children_.contains(id)) Open(id, parent.roots, {}, AgentApprovalMode::Ask);
 }
 
 void CodexAdapterModule::ChildActivity(const QString& id, const QString& status, const QString& activity) {
@@ -129,8 +128,19 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
     switch (event.kind) {
     case CodexChatEvent::Snapshot: {
         if (child->stopping) { EndChild(id,"cancelled",QStringLiteral("任务在开始推理前已停止。")); return; }
+        auto binding = nativeChildren_.find(id);
+        if (binding == nativeChildren_.end() || binding->thread != event.threadId || !NativeChildOwner(id)) {
+            EndChild(id,"failed",QStringLiteral("原生审阅线程与父任务绑定不一致。"));
+            return;
+        }
+        const auto live = sessions_.constFind(id);
+        if (live->queued || live->startingTurn || !live->turnId.isEmpty() || binding->submitted) return;
         const auto prompt = Delegation::Prompt(child->task.spec);
-        ChildActivity(id,"starting",QStringLiteral("子线程已就绪"));
+        QString error;
+        if (!runs_->Update(child->runId,event.threadId,{},"starting",QStringLiteral("子线程已就绪"),error)) {
+            EndChild(id,"failed",error);
+            return;
+        }
         child = children_.find(id);
         if (child != children_.end() && !child->stopping) {
             const auto session = sessions_.value(id);
@@ -138,42 +148,34 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
         }
         break;
     }
-    case CodexChatEvent::TurnStarted:
-        child->turnId = event.turnId;
-        if (child->stopping) Interrupt(id);
-        else ChildActivity(id,"running",QStringLiteral("正在处理任务"));
-        break;
-    case CodexChatEvent::AssistantMessage:
-        child->answer = event.text;
-        break;
-    case CodexChatEvent::TurnFinished: {
-        if (event.text == "interrupted") {
-            QString rejection;
-            if (!child->stopping) {
-                const auto commands = approvals_->Records(child->task.sessionId);
-                for (auto it = commands.crbegin(); it != commands.crend(); ++it) {
-                    if (!it->native || it->threadId != event.threadId || it->turnId != event.turnId) continue;
-                    if (it->kind == "autoReview" && (it->status == "denied" || it->status == "timedOut")) {
-                        rejection = it->status == "denied" ? QStringLiteral("自动审核拒绝了此次操作。")
-                                                           : QStringLiteral("自动审核超时。");
-                        break;
-                    }
-                    if (it->status != "denied") continue;
-                    const auto& decisions = it->approvalHistory;
-                    if (std::any_of(decisions.cbegin(), decisions.cend(), [](const QJsonValue& prompt) {
-                        return prompt.toObject()["decision"] == "decline";
-                    })) {
-                        rejection = QStringLiteral("用户拒绝执行命令。");
-                        break;
-                    }
-                    rejection = QStringLiteral("此次操作未获准。");
-                }
-            }
-            if (!rejection.isEmpty()) EndChild(id,"failed",rejection);
-            else EndChild(id,"cancelled",QStringLiteral("子任务已停止。"));
+    case CodexChatEvent::TurnStarted: {
+        const auto binding = nativeChildren_.constFind(id);
+        if (binding == nativeChildren_.cend() || !binding->submitted || binding->thread != event.threadId ||
+            !child->turnId.isEmpty() || event.turnId.isEmpty()) {
+            EndChild(id,"interrupted",QStringLiteral("原生审阅返回了未绑定的回合。"));
             return;
         }
-        EndChild(id,"completed",{});
+        child->turnId = event.turnId;
+        QString error;
+        const bool stop = child->stopping;
+        if (!runs_->Update(child->runId,event.threadId,event.turnId,stop ? "stopping" : "running",
+                            stop ? QStringLiteral("正在停止子任务") : QStringLiteral("正在处理任务"),error)) {
+            Interrupt(id);
+            EndChild(id,"failed",error);
+        } else if (stop) Interrupt(id);
+        break;
+    }
+    case CodexChatEvent::AssistantMessage:
+        if (!child->turnId.isEmpty() && child->turnId == event.turnId && event.threadId == nativeChildren_.value(id).thread)
+            child->answer = event.text;
+        break;
+    case CodexChatEvent::TurnFinished: {
+        if (event.text == "interrupted" || child->stopping)
+            EndChild(id,"cancelled",QStringLiteral("子任务已停止。"));
+        else if (event.text != "completed" || child->turnId.isEmpty() || child->turnId != event.turnId ||
+                 event.threadId != nativeChildren_.value(id).thread || !NativeChildOwner(id))
+            EndChild(id,"interrupted",QStringLiteral("无法确认原生审阅的最终回合或职责范围。"));
+        else EndChild(id,"completed",{});
         break;
     }
     case CodexChatEvent::Failure:
@@ -185,6 +187,10 @@ void CodexAdapterModule::ChildEvent(const CodexChatEvent& event) {
         if (!runs_->StopFailed(child->runId,modelServiceErrorText(event.text),error)) qWarning().noquote() << modelServiceErrorText(error);
         break;
     }
+    case CodexChatEvent::EarlierHistory:
+    case CodexChatEvent::RestoredTurnResult:
+    case CodexChatEvent::QueueCancelled:
+    case CodexChatEvent::DispatchAttempt:
     case CodexChatEvent::UserMessage:
         break;
     }
@@ -195,18 +201,40 @@ void CodexAdapterModule::EndChild(const QString& id, QString status, QString res
     if (it == children_.end()) return;
     const Child child = it.value();
     children_.erase(it);
-    // On transport loss the execution journal must reconcile submitted turns with Codex.
-    if (ready_) execution_->Release(id, child.turnId);
+    const auto binding = nativeChildren_.value(id);
+    ForgetNativeChild(id);
     const auto session = sessions_.take(id);
+    execution_->Release(id,child.turnId.isEmpty() ? session.turnId : child.turnId);
     if (!session.threadId.isEmpty()) {
         CloseReviewerRoute(id, session);
         sessionByThread_.remove(session.threadId);
-        if (ready_) Request("thread/unsubscribe", {{"threadId",session.threadId}}, {});
+        // Bound children close at their native terminal event or parent exit.
+        // Only abandon a thread here if it never got a turn.
+        if (ready_ && child.turnId.isEmpty()) Request("thread/unsubscribe", {{"threadId",session.threadId}}, {});
     }
-    toolServer_->Forget(id);
+    QList<ProjectToolRecord> evidence;
+    // Never let an earlier success hide a cancelled or unfinished verification.
+    if (status == "completed") {
+        for (auto call = binding.calls.cbegin(); call != binding.calls.cend(); ++call) {
+            if (call.value() == "ticket_build" && !binding.returned.contains(call.key())) {
+                status = "interrupted";
+                result = QStringLiteral("受管测试没有可核实的最终回执。");
+                break;
+            }
+        }
+    }
+    if (binding.submitted && binding.thread == session.threadId && !child.turnId.isEmpty()) {
+        for (const auto& record : tools_->Records(child.task.sessionId)) {
+            const auto& call = record.call;
+            if (call.sessionId == child.task.sessionId && call.threadId == binding.thread &&
+                call.turnId == child.turnId && binding.returned.contains(call.callId) &&
+                binding.calls.value(call.callId) == call.name)
+                evidence.append(record);
+        }
+    }
     QString error;
     auto receipt = TaskReceipt::Build(child.task,session.threadId,child.turnId,status,child.answer,result,
-                tools_->Records(child.task.sessionId),approvals_->Records(child.task.sessionId),child.receiptLimit);
+                                      evidence,{},child.receiptLimit,child.testProofs);
     if (!runs_->Finish(child.runId,receipt.status,receipt.text,error,receipt.json)) {
         receipt.json = {{"task_id",id}, {"status","failed"}, {"message",QStringLiteral("无法保存子任务结果：") + modelServiceErrorText(error).left(128)}};
     }
@@ -301,15 +329,15 @@ void CodexAdapterModule::InterruptTask(const QString& owner, const QString& id) 
     }
     if (child->task.sessionId != owner || child->stopping) return;
     child->stopping = true;
-    if (!child->launched) {
+    // startingTurn also covers asynchronous local workspace checks. Until
+    // submission there is no native turn to interrupt or wait for.
+    if (!nativeChildren_.value(id).submitted) {
         EndChild(id,"cancelled",QStringLiteral("任务在启动前已停止。"));
         return;
     }
     ChildActivity(id,"stopping",QStringLiteral("正在停止子任务"));
-    const auto s = sessions_.value(id);
-    if (!s.turnId.isEmpty()) Interrupt(id);
     // An accepted turn may not yet have produced turn/started. Interrupt once its id arrives.
-    else if (!s.startingTurn) EndChild(id,"cancelled",QStringLiteral("任务在启动前已停止。"));
+    if (!sessions_.value(id).turnId.isEmpty()) Interrupt(id);
 }
 
 void CodexAdapterModule::DisconnectChildren(const QString& cause) {
@@ -317,6 +345,15 @@ void CodexAdapterModule::DisconnectChildren(const QString& cause) {
     // thread, turn, call ID and batch contents again before any queued slot can start.
     delegating_.clear();
     batches_.clear();
+    // During application shutdown the recovery handler has already been removed.
+    // Use the journal's explicit ephemeral marker here too, never the actor name.
+    if (execution_ && !nativeChildren_.isEmpty()) {
+        for (const auto& work : execution_->Work({})) {
+            const auto binding = nativeChildren_.constFind(work.actor);
+            if (binding != nativeChildren_.cend() && binding->thread == work.threadId)
+                RecoverNativeChild(work);
+        }
+    }
     for (const auto& id : children_.keys()) {
         const auto child = children_.value(id);
         if (child.stopping || child.launched) {
@@ -354,7 +391,6 @@ void CodexAdapterModule::StopBatch(const ProjectToolCall& parent) {
 
 void CodexAdapterModule::StopOwnedChildren(const QString& owner, const QString& turn) {
     if (sessions_.value(owner).turnId != turn) {
-        toolServer_->ForgetTurn(owner, turn);
         delegating_.remove({owner,turn});
         for (auto it = batches_.begin(); it != batches_.end();) {
             if (it->parent.sessionId == owner && it->parent.turnId == turn) it = batches_.erase(it);

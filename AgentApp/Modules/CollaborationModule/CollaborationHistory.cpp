@@ -1,7 +1,10 @@
 #include "CollaborationModule.h"
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
+#include "../Shared/ProjectFileAccess.h"
+#include "../Shared/WorkflowRules.h"
 
+#include <QCryptographicHash>
 #include <QDebug>
 #include <QDir>
 #include <algorithm>
@@ -11,6 +14,11 @@
 namespace {
 QString fileName(qint64 number) {
     return QString::number(number) + ".json";
+}
+
+QString originFile(const QStringList& origin) {
+    const auto bytes = QJsonDocument(QJsonArray::fromStringList(origin)).toJson(QJsonDocument::Compact);
+    return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()) + ".json";
 }
 
 bool restoreRepairs(CollaborationRequest& source, const QJsonArray& turns,
@@ -37,6 +45,58 @@ bool restoreRepairs(CollaborationRequest& source, const QJsonArray& turns,
     }
     return true;
 }
+}
+
+// This is a locator, not a second ledger. Membership changes only on creation
+// or recovery. The relay rechecks each ticket, including its current status.
+bool CollaborationModule::PublishOrigin(const QStringList& origin, qint64 addition, QString& error) const {
+    const QDir dir(QDir(projects_->DataDirectory()).filePath("collaboration-origins"));
+    const auto path = dir.filePath(originFile(origin));
+    if (!dir.mkpath(".") || ProjectFileAccess::isLink(QFileInfo(dir.path())) || ProjectFileAccess::isLink(QFileInfo(path))) {
+        error = QStringLiteral("无法安全写入同源工单清单。");
+        return false;
+    }
+    QJsonArray numbers;
+    for (const auto n : groups_.value(originRoots_.value(origin))) {
+        const auto& ticket = records_.constFind(n).value();
+        if (!ticket.parentNumber) numbers.append(n);
+    }
+    if (addition) numbers.append(addition);
+    if (numbers.isEmpty()) {
+        if (!QFileInfo::exists(path) || QFile::remove(path)) return true;
+        error = QStringLiteral("无法撤销未落盘工单的同源清单。");
+        return false;
+    }
+    const QJsonObject manifest{{"version",1},{"project",origin.at(0)},{"requester",origin.at(1)},
+                               {"thread",origin.at(2)},{"turn",origin.at(3)},{"numbers",numbers}};
+    if (!addition) {
+        QJsonObject prior;
+        QString ignored;
+        if (AgentApp::StateFile::Load(path,prior,ignored) && prior == manifest) return true;
+    }
+    return AgentApp::StateFile::Save(path,manifest,error);
+}
+
+bool CollaborationModule::RebuildOrigins(QString& error) const {
+    const QDir dir(QDir(projects_->DataDirectory()).filePath("collaboration-origins"));
+    if (ProjectFileAccess::isLink(QFileInfo(dir.path()))) {
+        error = QStringLiteral("同源工单清单目录不能是链接。");
+        return false;
+    }
+    QSet<QString> active;
+    for (auto it = originRoots_.cbegin(); it != originRoots_.cend(); ++it) {
+        if (!PublishOrigin(it.key(),0,error)) return false;
+        active.insert(originFile(it.key()));
+    }
+    // A missing or quarantined group must not leave a previous locator behind.
+    for (const auto& name : dir.entryList({"*.json"},QDir::Files | QDir::NoSymLinks)) {
+        if (active.contains(name) || !WorkflowRules::detail::validCandidate(name.chopped(5))) continue;
+        if (!QFile::remove(dir.filePath(name))) {
+            error = QStringLiteral("无法清理失效的同源工单清单。");
+            return false;
+        }
+    }
+    return true;
 }
 
 bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
@@ -66,7 +126,8 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         }
         QJsonObject object;
         QString error;
-        if (!AgentApp::StateFile::Load(dir.filePath(file),object,error,std::numeric_limits<int>::max()) || object.isEmpty()) {
+        if (ProjectFileAccess::isLink(QFileInfo(dir.filePath(file))) ||
+            !AgentApp::StateFile::Load(dir.filePath(file),object,error,std::numeric_limits<int>::max()) || object.isEmpty()) {
             unreadableTickets_ = true;
             isolate(number,QStringLiteral("无法读取文件、JSON 损坏或版本不兼容"));
             continue;
@@ -78,6 +139,7 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
             isolate(number,supported ? QStringLiteral("工单编号、字段或事件顺序无效") : QStringLiteral("工单版本不兼容"));
             // Even an early workflow/version rejection may retain an identifiable
             // parent or dispatch turn. These fields can only restrict recovery.
+            request = {};
             request.projectId = object["project"].toString();
             request.requesterId = object["requester"].toString();
             request.responderId = object["responder"].toString();
@@ -86,20 +148,9 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
             request.parentNumber = object["parentNumber"].toInteger();
             request.parentRevision = object["parentRevision"].toInt();
             request.number = number;
-        } else {
-            for (const auto& event : std::as_const(request.history)) {
-                auto& actor = operations_[event.actorId];
-                const auto prior = actor.value(event.operationId);
-                if (prior) {
-                    const auto reason = QStringLiteral("同一会话的操作标识重复");
-                    isolate(prior,reason);
-                    isolate(number,reason);
-                } else actor.insert(event.operationId,number);
-            }
-            if (object.contains("repairTurns")) {
-                if (!object["repairTurns"].isArray()) isolate(number,QStringLiteral("返修记录格式无效"));
-                else repairTurns_.insert(number,object["repairTurns"].toArray());
-            }
+        } else if (object.contains("repairTurns")) {
+            if (!object["repairTurns"].isArray()) isolate(number,QStringLiteral("返修记录格式无效"));
+            else repairTurns_.insert(number,object["repairTurns"].toArray());
         }
         records_.insert(number,std::move(request));
     }
@@ -126,12 +177,17 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
             else {
                 dependents.insert(first,request.number);
                 dependents.insert(request.number,first);
+                const auto& source = records_.constFind(first).value();
+                if (source.origin.userRequest != origin.userRequest ||
+                    source.workflow.value("specRevision") != request.workflow.value("specRevision"))
+                    isolate(request.number,QStringLiteral("同一来源工单的用户需求或规格修订冲突"));
             }
             continue;
         }
         const auto parent = records_.constFind(request.parentNumber);
         if (parent == records_.cend() || parent->projectId != request.projectId ||
-            parent->responderId != request.requesterId || parent->revision < request.parentRevision) {
+            parent->responderId != request.requesterId || parent->revision < request.parentRevision ||
+            (WorkflowRules::verificationOnly(parent->workflow) && !WorkflowRules::verificationOnly(request.workflow))) {
             isolate(request.number,QStringLiteral("父工单或其修订无效"));
             continue;
         }
@@ -141,11 +197,29 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         if (parent->revision == request.parentRevision && (parent->status == "accepted" || parent->status == "returned"))
             dependents.insert(request.number,parent->number);
     }
-    while (!pending.isEmpty()) {
-        const auto failed = pending.takeLast();
-        for (const auto dependent : dependents.values(failed))
-            isolate(dependent,QStringLiteral("关联工单 #%1 已隔离").arg(failed));
+    const auto propagate = [&] {
+        while (!pending.isEmpty()) {
+            const auto failed = pending.takeLast();
+            for (const auto dependent : dependents.values(failed))
+                isolate(dependent,QStringLiteral("关联工单 #%1 已隔离").arg(failed));
+        }
+    };
+    propagate();
+    // A malformed record cannot claim a healthy operation. Two otherwise
+    // valid records claiming it are ambiguous and must both be isolated.
+    decltype(operations_) candidates;
+    for (const auto& request : std::as_const(records_)) {
+        if (quarantined_.contains(request.number)) continue;
+        for (const auto& event : request.history) {
+            auto& prior = candidates[event.actorId][event.operationId];
+            if (prior) {
+                const auto reason = QStringLiteral("同一会话的操作标识重复");
+                isolate(prior,reason);
+                isolate(request.number,reason);
+            } else prior = request.number;
+        }
     }
+    propagate();
 
     QJsonArray numbers;
     auto isolated = quarantined_.values();
@@ -156,6 +230,16 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         // exhaust the sequence. Its original path stays reserved by Save.
         if (number != std::numeric_limits<qint64>::max()) lastNumber_ = std::max(lastNumber_,number);
         const auto record = records_.take(number);
+        for (const auto& event : record.history) {
+            auto actor = candidates.find(event.actorId);
+            if (actor != candidates.end()) {
+                const auto owner = actor->value(event.operationId);
+                if (owner && owner != number) continue;
+                actor->remove(event.operationId);
+                if (actor->isEmpty()) candidates.erase(actor);
+            }
+            isolatedOperations_.insert({event.actorId,event.operationId});
+        }
         if (!record.origin.turnId.isEmpty())
             isolatedAssignments_.insert({record.projectId,record.requesterId,record.origin.threadId,
                                          record.origin.turnId,record.responderId});
@@ -163,7 +247,13 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
     }
     if (!records_.isEmpty()) lastNumber_ = std::max(lastNumber_,records_.lastKey());
     // Only publish indexes after the entire dependency graph has passed recovery.
+    operations_ = std::move(candidates);
     for (const auto& ticket : std::as_const(records_)) IndexTicket(ticket);
+    QString manifestError;
+    if (!RebuildOrigins(manifestError)) {
+        qCritical().noquote() << manifestError;
+        return false;
+    }
     LoadSessionWorkFacts();
     for (auto it = failures.cbegin(); it != failures.cend(); ++it) {
         const auto message = QStringLiteral("已隔离 collaborations/%1，%2。").arg(it.key(),it.value());

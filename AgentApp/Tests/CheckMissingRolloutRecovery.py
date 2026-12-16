@@ -1,11 +1,12 @@
 """Reconcile a detached submission in Q before starting an accepted ticket in P."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 import uuid
 
-from CheckQueuedDispatchRecovery import drive, events, jobs, read, seed, server, write
+from CheckQueuedDispatchRecovery import drive, events, jobs, read, seed, server, submitted_event, write
 
 
 THREAD = "c204765c-8309-4f5b-8749-d25d71f56046"
@@ -19,6 +20,9 @@ CASES = {
     "memory-only": ("missing", "metadata-active", "terminal"),
     "uncertain": ("service-error", "wrong-code", "wrong-thread", "active", "active-empty", "terminal"),
     "known-turn": ("missing", "other-terminal", "terminal"),
+    "persistent-child": ("missing", "other-terminal", "terminal"),
+    "ephemeral": (),
+    "ephemeral-submitting": (),
 }
 
 
@@ -38,31 +42,55 @@ def seed_projects(root, case):
     sessions["sessions"].append({"id": main, "projectId": "q", "name": "Q", "parentSessionId": "",
                                  "responsibility": "Q", "relativeDirectories": ["."]})
     worker = next(s for s in sessions["sessions"] if s["id"] == "worker2")
-    worker.update(projectId="q", parentSessionId=main, threadId=THREAD)
+    worker.update(projectId="q", relativeDirectories=["."], parentSessionId=main, threadId=THREAD)
     write(profile / "sessions.json", sessions)
     submitted = {"project": "q", "owner": "worker2", "actor": "worker2", "thread": THREAD,
                  "turn": TURN if case == "known-turn" else ""}
+    if case.startswith("ephemeral") or case == "persistent-child":
+        for folder in ("agent-tasks","agent-runs"):
+            (profile / folder).mkdir(exist_ok=True)
+        identity = ["worker2", THREAD, "parent-turn", "child-call"]
+        actor = hashlib.sha256(json.dumps(identity, separators=(",",":")).encode()).hexdigest()
+        submitted.update(actor=actor, thread="child-"+THREAD, ephemeral=case.startswith("ephemeral"),
+                         turn="" if case.endswith("-submitting") else TURN)
+        write(profile / "agent-tasks" / (actor+".json"),dict(version=1,id=actor,session="worker2",parentThread=THREAD,
+              parentTurn=identity[2],call=identity[3],cwd=str(q),createdMs=1000,title="Review",goal="Inspect",
+              scope=".",input="Read",acceptance="Report",kind="read",budgetTokens=8192,verificationOnly=False))
+        write(profile / "agent-runs" / ("run-"+actor+".json"),dict(version=1,id="run-"+actor,task=actor,
+              session="worker2",parentThread=THREAD,thread=submitted["thread"],turn=submitted["turn"],
+              status="running",activity="Review",result="",receipt={},startedMs=1000,updatedMs=1100))
     write(profile / "project-execution.json", {"version": 1, "submitted": [submitted]})
 
 
 def serve(root, case):
     history = iter(s for s in CASES.get(case, ()) if not s.startswith("metadata-"))
 
-    def read_thread(params):
-        assert params["threadId"] == THREAD and isinstance(params["includeTurns"], bool), params
-        if params["includeTurns"]:
-            step = next(history, "missing" if case == "missing" else "unexpected")
+    status = None
+    def read_thread(method, params):
+        nonlocal status
+        thread = params["threadId"]
+        assert thread == ("child-"+THREAD if case == "persistent-child" else THREAD), params
+        if method == "thread/turns/list":
+            assert params["sortDirection"]=="desc" and params["itemsView"]=="notLoaded"
+            step = next(history, "unexpected")
         else:
+            assert method == "thread/read" and params["includeTurns"] is False
+            if status:
+                reply = {"result":{"thread":{"id":thread,"status":status,"turns":[]}}}
+                status = None
+                return reply
             step = "metadata-active" if case == "memory-only" else "metadata-missing"
-        if step in ("active", "active-empty", "metadata-active", "other-terminal", "terminal"):
-            status = {"type": "idle"} if step in ("other-terminal", "terminal") else {"type": "active", "activeFlags": []}
-            turns = [] if not params["includeTurns"] or step == "active-empty" else [{
-                "id": "other" if step == "other-terminal" else TURN,
-                "status": "inProgress" if step == "active" else "completed", "items": []}]
-            reply = {"result": {"thread": {"id": THREAD, "status": status, "turns": turns}}}
+        if step in ("active", "active-empty", "other-terminal", "terminal"):
+            status = {"type":"idle"} if step in ("other-terminal","terminal") else {"type":"active","activeFlags":[]}
+            turns = [] if step == "active-empty" else [{
+                "id":"other" if step == "other-terminal" else TURN, "itemsView":"notLoaded",
+                "status":"inProgress" if step == "active" else "completed","items":[]}]
+            reply = {"result":{"data":turns,"nextCursor":None}}
+        elif step == "metadata-active":
+            reply = {"result":{"thread":{"id":thread,"status":{"type":"active","activeFlags":[]},"turns":[]}}}
         else:
             code, message = {
-                "missing": (-32600, MISSING),
+                "missing": (-32600, f"no rollout found for thread id {thread}"),
                 "metadata-missing": (-32600, f"thread not loaded: {THREAD}"),
                 "service-error": (-32603, "temporarily unavailable"),
                 "wrong-code": (-32602, MISSING),
@@ -82,16 +110,29 @@ def check(agent, host, root, case):
     seed_projects(root, case)
     drive(agent, host, root, case, "turn-start-worker1", script=__file__)
     trace = events(root)
-    assert ["thread/read", THREAD] in trace, (case, trace)
-    steps = [json.loads(line)["step"] for line in (root / "reads.jsonl").read_text().splitlines()]
+    detached = "child-"+THREAD if case.startswith("ephemeral") or case=="persistent-child" else THREAD
+    path = root / "reads.jsonl"
+    steps = [json.loads(line)["step"] for line in path.read_text().splitlines()] if path.exists() else []
     assert tuple(steps) == CASES[case], (case, steps, trace)
     thread, = [t for method, t in trace if method == "turn/start"]
     assert thread.startswith("worker1-"), trace
-    assert [e for e in trace if e[0] in ("thread/read", "turn/start")] == (
-        [["thread/read", THREAD]] * len(steps) + [["turn/start", thread]]), trace
+    expected = []
+    for step in steps:
+        if not step.startswith("metadata-"):
+            expected.append(["thread/turns/list", detached])
+        if step in ("active","active-empty","other-terminal","terminal","metadata-active","metadata-missing"):
+            expected.append(["thread/read", detached])
+    assert [e for e in trace if e[0] in ("thread/read","thread/turns/list","turn/start")] == (
+        expected + [["turn/start",thread]]), trace
+    if case.startswith("ephemeral"):
+        run, = (root/"profile/agent-runs").glob("*.json")
+        ended = read(run)
+        assert ended["status"]=="interrupted" and ended["thread"]==detached and not ended["receipt"], ended
+        assert all(t!=detached for _,t in trace), trace
     job = jobs(root)[1]
     assert (job["phase"], job["owner"], job["turn"]) == ("running", "worker1", "turn-" + thread), job
-    payload = json.loads((root / (thread + ".jsonl")).read_text().splitlines()[1])["payload"]
+    submitted_turn, payload = submitted_event(root, thread)
+    assert submitted_turn == job["turn"], (submitted_turn, job)
     order = json.loads(payload["output"])
     assert (order["number"], order["responder"], order["event_id"]) == (1, "worker1", job["eventId"]), order
     journal = root / "profile/project-execution.json"
@@ -105,7 +146,9 @@ def check(agent, host, root, case):
     assert (restored["phase"], restored["turn"]) == ("blocked", job["turn"]), restored
     assert read(journal)["submitted"] == [], read(journal)
     assert [t for method, t in events(root) if method == "turn/start"] == [thread], events(root)
-    assert all(t != THREAD for method, t in events(root)[len(trace):]), events(root)
+    assert all(t != detached for method, t in events(root)[len(trace):]), events(root)
+    if case.startswith("ephemeral"):
+        assert read(run)==ended, "Ephemeral work changed after second restart"
     print(f"Verified {case}: {steps} before one start for P and none for Q", flush=True)
 
 

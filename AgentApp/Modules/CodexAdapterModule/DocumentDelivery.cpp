@@ -1,8 +1,8 @@
 #include "DocumentDelivery.h"
 #include "OutputDraftStore.h"
+#include "../Shared/DocumentLimits.h"
 #include "../Shared/OutputIntent.h"
 #include <QMetaObject>
-#include <algorithm>
 #include <utility>
 
 namespace DocumentOutput {
@@ -59,23 +59,17 @@ Decision Publication::decide(const Target& target, QJsonObject& arguments, bool 
         const int part = arguments.value("part").toInt();
         const auto last = arguments.value("final");
         const auto text = arguments.value("content").toString();
-        // A complete, validated long-document section may exceed the suggested
-        // writing size. Keep the original per-document ceiling and leave room
-        // for a non-empty final section when staging.
-        constexpr qsizetype documentLimit = OutputDraftStore::documentLimit;
-        constexpr qsizetype sectionLimit = 32768;
-        if (part < 1 || part > 64 || !last.isBool() || (part == 64 && !last.toBool()) ||
-            text.isEmpty() || text.size() > sectionLimit || !text.isValidUtf16() ||
-            std::any_of(text.cbegin(),text.cend(),[](QChar c) {
-                return c.unicode() < 32 && c != '\n' && c != '\r' && c != '\t' && c != '\f';
-            }))
-            return reject("INVALID_ARGUMENT",QStringLiteral("part 须为 1–64 的整数，final 须为布尔值。每段正文须为 1–%1 个有效 UTF-16 单元，第 64 段必须结束。").arg(sectionLimit));
+        if (part < 1 || part > DocumentLimits::MaxParts || !last.isBool() ||
+            (part == DocumentLimits::MaxParts && !last.toBool()) ||
+            text.isEmpty() || text.size() > DocumentLimits::PartUnits || !DocumentLimits::validText(text))
+            return reject("INVALID_ARGUMENT",QStringLiteral("part 须为 1–%1 的整数，final 须为布尔值。每段正文须为 1–%2 个有效 UTF-16 单元，第 %1 段必须结束。")
+                          .arg(DocumentLimits::MaxParts).arg(DocumentLimits::PartUnits));
         if (part != draft_.nextPart)
             return reject("OUTPUT_PART_ORDER",QStringLiteral("分段序号不符，请提交第 %1 段。").arg(draft_.nextPart));
-        const auto remaining = documentLimit - draft_.text.size();
+        const auto remaining = DocumentLimits::DocumentUnits - draft_.text.size();
         if (text.size() > remaining || (text.size() == remaining && !last.toBool()))
             return reject("INVALID_ARGUMENT",QStringLiteral("文档最多 %1 个 UTF-16 单元，还可提交 %2 个。用尽额度时必须以 final=true 结束。")
-                          .arg(documentLimit).arg(remaining));
+                          .arg(DocumentLimits::DocumentUnits).arg(remaining));
         // Non-final parts are deliberately absent from the durable tool log.
         // Do not admit an ID that already identifies a real worker operation.
         if (recorded()) return reject("DUPLICATE_CALL",QStringLiteral("工具调用标识已使用，未重复提交。"));

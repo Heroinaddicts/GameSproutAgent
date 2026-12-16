@@ -50,6 +50,11 @@ public:
     using Ready = std::function<void(const QString& endpoint, const QString& error)>;
     virtual void EnsureEndpoint(Ready ready) = 0;
     virtual void SetDisconnectHandler(std::function<void(const QString&)> handler) = 0;
+    // The adapter owns the native connection. Never resolve private evidence via another endpoint.
+    using MemoryReply = std::function<void(const QJsonObject&, const QString&)>;
+    using MemoryHandler = std::function<void(const QString& agent, const QString& method,
+                                             const QJsonObject& params, MemoryReply)>;
+    virtual void SetNativeMemoryHandler(MemoryHandler handler) = 0;
     // A primary agent keeps its session's stable ID. Each delegated agent uses its own task ID.
     virtual bool Bind(const QString& agentId, AgentContextRole role, const QString& threadId,
                       QString& error, const QString& reviewerModel = {}, const QString& projectId = {},

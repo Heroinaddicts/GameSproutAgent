@@ -51,7 +51,23 @@ flowchart TD
 
 ## 跨模块约定
 
+### 原生运行与宿主边界
+
+每个提交、执行和自动纠正都只有一个发起方。GameSproutCodex 提供线程、工具调度、压缩和持久化。AgentApp 通过 App Server 取回事实，补充项目范围、业务身份和用户验收。参见[七阶段去重验收](../openspec/changes/transfer-agentapp-runtime-to-codex/verification-gs-native-7.md)、[原生能力移交](../openspec/changes/transfer-agentapp-runtime-to-codex/verification.md)及[前期接入记录](../openspec/changes/use-gamesproutcodex-native-runtime/verification.md)。
+
+- **会话历史**　[原生历史读取](../AgentApp/Modules/CodexAdapterModule/NativeHistory.cpp)恢复时排除内嵌回合，按每页 50 轮取回合头，逐轮按页读取条目。对话、文件卡片和执行回放共享游标。翻页不发起推理。待核工单可独立补查旧回合终态，存在未确认的宿主事件时可跨页核对唯一性。缺少证据时不重发。原生历史和工单查询均不另建 SQLite 镜像。
+- **身份与审批**　按会话、线程、回合、调用四项归并工具事实。同一回合的重复通知只处理一次。命令审批由内核发起，工作台按原生请求展示、回应和结束，重试按独立请求核对。
+- **工具**　普通线程在 `thread/start.dynamicTools` 注册项目工具，恢复时使用内核持久化的定义。受限临时任务只注册获准的子集。模型当轮看到的工具受当前权限限制。宿主收到 `item/tool/call` 后复核绑定和当轮资格，未确认会话的请求即时拒绝。项目工具无需另启 HTTP 服务。
+- **仅验证任务**　[任务授权](../AgentApp/Modules/Shared/TaskIntent.h)独立于流程模板。受限会话和测试角色只可读取授权范围并在隔离环境运行受管测试。执行新验证前标记对应目标待核。签收时核对[构建证据](../AgentApp/Modules/Shared/TicketBuildEvidence.h)、执行修订、工作区和源码版本。同一目标采用复验结果，其他未通过的目标仍须处理。
+- **检索与模型**　[回执清单](../AgentApp/Modules/ToolRunModule/TicketReceiptIndex.h)按工作区与修订定位原件。清单不能代替原件，旧清单所列证据缺失时停止使用受影响修订。模型能力由内核 [models-manager](../codex_source/codex-rs/models-manager/src/model_info.rs) 解析。宿主传递模型标识和窗口配置，保留提供商协议转换、费用准入及工单材料选择。通用历史压缩交给内核，超窗时中继返回结构化错误，不另行裁剪重发。
+- **排队与取消**　项目决定执行资格、并发和让位。[普通会话输入](../AgentApp/Modules/CodexAdapterModule/NativeQueue.cpp)在确认内核手动模式后进入线程队列。取得执行位后重读条目，核对线程、条目与消息标识，再由内核取出并启动一次。在线确认和冷恢复都用 `queuedSubmissionId` 对应原生 `clientTurnId`。失联后旧准入失效，恢复时不可自动重提。工单回执仍按原生工具输出传递。
+- **技能与计划**　自由文本由内核解析。主会话和职责会话可用 `$` 查询当前目录的[原生技能](../AgentApp/Modules/CodexAdapterModule/NativeSkills.cpp)。显式选择绑定技能路径和范围，提交时重新核对身份、目录和启用状态。计划进度来自 `turn/plan/updated`。宿主不扫描技能文件或拼接技能正文。
+- **临时审阅**　[受限子任务](../AgentApp/Modules/CodexAdapterModule/NativeReview.cpp)通过实验字段 `isolatedParent` 绑定活动父线程和回合。内核负责单回合限制和随父回合关闭。宿主核对角色、工作目录和实际回执，在线程关闭或失联时归还执行位。正式工单、费用准入、审批、让位和验收仍归宿主。
+- **经验**　[工具目录](../AgentApp/Modules/ToolRunModule/ToolRunModule.cpp)从工具定义提供可调整的读取参数。只有真实执行回执确认生效的值才能作为[提炼依据](../AgentApp/Modules/ContextBudgetModule/lesson_engine.py)。内核[分区记忆](../codex_source/codex-rs/app-server/src/request_processors/thread_memory.rs)按当前项目、线程、提供商、模型及授权范围读写。证据不足、过期或不匹配时不使用。通用共享记忆和后台模型提取保持关闭。
+
 ### 执行方式与模型请求
+
+窗口、输出预留和输入余量见[共享策略](../AgentApp/Modules/Shared/ContextWindowPolicy.h)。预算模块仅为有效路由发布 `budgetPolicy`。远端使用配置的窗口，未设置时采用远端默认值。未探测出本地容量时普通会话使用内核默认值，子任务仍受自己的预算限制。实测容量只能收窄当前窗口。显式配置在重启后先失效，重新绑定前禁止发出请求。
 
 项目模块保存全局 `executionMode`。预算模块启动时取得有效值，订阅设置变化，将版本 1 的 `executionPolicy` 与会话绑定写到同一份 `budget/sessions.json`。中继按 `mode` 选择串行或并行，缺失或不识别时保守串行。中继调度无需解析 `projects.json`。用户切换模式不会取消已经开始的回合。同线程互斥、本地服务容量和审批归属仍分别检查。
 
@@ -65,7 +81,7 @@ flowchart TD
 
 工单模块通过[只读会话名册](../AgentApp/Modules/Interface/ISessionRoster.h)查找同一项目的成员，只取得上级会话、线程和职责目录。会话调度从工单台账快照按编号查找请求，再核对参与者身份。工单模块与会话调度仍需交换信息，双方各自维护自己的状态。
 
-任务、运行记录和执行回放分别按记录核对身份与状态。损坏记录留在原位置，阻止同名补写。回放快照与待合并事件按回合共同隔离，正文按需读取。工作台从恢复接口汇总受影响的类别、数量和定位信息。修复原件后重启重新核对。基础目录无法可靠访问时仍停止加载。
+宿主保存任务与运行身份等业务记录。[执行回放](../AgentApp/Modules/AgentRunModule/AgentHistoryStore.cpp)在内存中按回合归并事件。重启后从原生线程按需读取正文，不另存回放快照和待合并日志。临时隔离线程没有可供恢复的原生正文，验收只采信实际留存的业务凭据。工作台汇总受影响的类别、数量和定位信息，基础目录无法可靠访问时停止加载。
 
 ### 工作台查询
 
@@ -87,9 +103,9 @@ flowchart TD
 
 ### 报告任务怎样使用多个工具
 
-受保护的输出任务在收集资料时可以一次提交最多八个不同的只读查询。可用范围取自当轮已授权的工具，输出文件是否分段不改变这个范围。中继先检查完整回复，再将原始调用交给 GameSproutCodex。原生执行器可以根据 MCP 的 `readOnlyHint` 并发读取，宿主按调用编号逐条返回结果。文件发布和命令导出仍须各自单独提交。
+受保护的输出任务在收集资料时可以一次提交最多八个不同的只读查询。可用范围取自当轮已授权的工具，输出文件是否分段不改变这个范围。中继先检查完整回复，再将原始调用交给 GameSproutCodex。内核调度原生动态工具，宿主按调用编号逐条返回结果。文件发布和命令导出仍须各自单独提交。[文档限制](../AgentApp/Modules/Shared/DocumentLimits.def)供工具声明、宿主执行与中继共同读取。
 
-如果各项单独可用、组合方式不合规，而且中继能够证明整批尚未执行，可以通过[原生拒绝回执](../AgentApp/Modules/ContextBudgetModule/tool_rejection.py)让同一线程重新选择一次。纠正请求仍消费任务额度，必须通过回合身份、菜单和预算检查。已执行的操作不因这份回执而重放。流不完整、授权无效或无法核对调用身份时停止。验收以宿主保存的实际工具结果和发布文件为准。
+当[整批检查](../AgentApp/Modules/ContextBudgetModule/tool_rejection.py)证明尚未放行且满足纠正条件时，受管中继在开流前返回 HTTP 422 和一次性标识。[内核请求循环](../codex_source/codex-rs/core/src/client.rs)限同一回合纠正一次。中继核销标识，复核菜单和预算，每次请求分别计费。未执行的调用不写成工具事件。流不完整、授权无效或无法核对调用身份时停止。验收以宿主保存的实际工具结果和发布文件为准。
 
 ## 项目需求如何跨会话追踪
 
@@ -103,7 +119,7 @@ flowchart TD
 
 [协议适配器](../AgentApp/Modules/CodexAdapterModule/RequirementContext.cpp)在准入后复核项目、会话和线程，按冻结修订读取归档。已有直接任务、同源工单、依赖工单和原任务续作优先使用各自可信来源。模型不能指定宿主的修订参数。无原生来源的手工新建工单在创建时读取规格。
 
-[原生回合绑定](../AgentApp/Modules/CodexAdapterModule/NativeSpecBinding.cpp)只保存身份、修订、前序回合和输入摘要。宿主在提交前暂存，按启动通知或请求响应中的回合号确认，重复事件幂等。恢复时，若本地只有待确认记录，需同时核对恢复中的执行位、上一个回合、唯一新增的原生回合和用户输入。还原协调者的首派来源不授予额外的文件写入权限。缺少可信来源时禁止首派，不能靠相似文本或新规格推测。
+[原生回合绑定](../AgentApp/Modules/CodexAdapterModule/NativeSpecBinding.cpp)在提交前暂存原生队列标识和立项修订，按启动通知或请求响应确认。冷恢复时按同一线程的原生提交标识匹配唯一回合，缺失时保留待确认状态，冲突时停止。相同文本不能确认另一次提交。还原协调者的首派来源不授予额外的文件写入权限。缺少可信来源时禁止首派。
 
 ### 查看交付后工作区有无变化
 

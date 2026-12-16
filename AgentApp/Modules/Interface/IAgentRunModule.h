@@ -4,6 +4,8 @@
 
 struct AgentRunRecord {
     QString id, taskId, sessionId, parentThreadId, threadId, turnId;
+    // For a bound delegation, result is a live presentation reconstructed
+    // from the bounded receipt on restart. The receipt is the replay identity.
     QString status, activity, result;
     qint64 startedMs = 0, updatedMs = 0;
     QJsonObject receipt;

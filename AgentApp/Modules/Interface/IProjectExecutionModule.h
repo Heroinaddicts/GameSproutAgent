@@ -7,6 +7,7 @@
 
 struct ProjectExecutionWork {
     QString projectId, owner, actor, threadId, turnId, phase;
+    bool ephemeral = false;
 };
 
 class IProjectExecutionModule : public AgentApp::IAgentModule {
@@ -23,8 +24,8 @@ public:
     virtual void Release(const QString& actor, const QString& turn) = 0;
     virtual void Started(const QString& project, const QString& owner, const QString& actor,
                          const QString& thread, const QString& turn) = 0;
-    // Write-ahead marker for the actual turn/start request. A reserved child may not have a thread until now.
-    virtual bool Submitting(const QString& actor, const QString& thread) = 0;
+    // Commit once before the native start. Only ephemeral threads die with the server.
+    virtual bool Submitting(const QString& actor, const QString& thread, bool ephemeral = false) = 0;
     virtual void Disconnected() = 0;
     virtual void Reconcile(const QString& project, const QString& owner, const QString& actor,
                            const QString& thread, const QString& active, const QSet<QString>& terminal) = 0;
@@ -33,9 +34,12 @@ public:
     virtual void Unsubscribe(quint64 token) = 0;
     virtual void Remember(const QString& project, const QString& owner, const QString& actor,
                           const QString& thread, const QString& turn) = 0;
-    // Preserve send order while an unselected session's thread is being opened. Acquire supplies its ready callback.
+    // Reserve admission order before opening. After opening, bind the native
+    // enqueue cancellation to that reservation. Acquire never stores the body.
     virtual bool Prepare(const QString& project,const QString& owner,const QString& actor,const QString& thread,
-                         Callback cancelled) = 0;
+                         Callback cancelled, bool bindOpened = false) = 0;
     // Run the scheduled recovery check now. A release still requires confirmation and a journal commit.
     virtual void Recheck() = 0;
+    // A live connection still owns this start. Don't run disconnected recovery on it.
+    virtual void AwaitingConfirmation(const QString& actor, const QString& thread) = 0;
 };

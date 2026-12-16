@@ -53,6 +53,12 @@ inline QJsonObject verify(const QString& root, const QList<Input>& inputs) {
         if (!TicketBuildEvidence::load(input.directory,root,ticket,call,candidate,evidence,live,error)
             || !live || !WorkflowRules::detail::sameTarget(check,evidence))
             return unknown(QStringLiteral("无法核对工单 %1 的工作区身份、构建回执或输入清单。").arg(ticket.number));
+        // A signed verifier contributes its compact check without the ticket workflow.
+        const auto isolation = check.value("source_read_only");
+        if ((check.contains("source_read_only") && !isolation.isBool()) ||
+            ((isolation == true || WorkflowRules::verificationOnly(ticket.workflow)) &&
+             (mode != "test" || isolation != true || evidence["source_read_only"] != true)))
+            return unknown(QStringLiteral("无法核对工单 %1 的只读隔离测试证明。").arg(ticket.number));
         const auto files = evidence.value("files").toObject();
         if (files.isEmpty() || (!expected.isEmpty() && files != expected))
             return unknown(QStringLiteral("已验收候选的构建输入清单为空或互相矛盾。"));

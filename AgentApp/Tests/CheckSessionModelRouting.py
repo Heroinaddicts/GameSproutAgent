@@ -2,7 +2,8 @@
 import hashlib
 import json
 import os
-from http.client import HTTPConnection
+from collections import deque
+from NativeToolsFixture import actor_for, catalog, projected_menu
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import re
@@ -15,6 +16,7 @@ import time
 import traceback
 import uuid
 from urllib.parse import urlsplit
+from NativeHistoryFixture import NativeHistory, PAGES
 
 from CheckModelSettingsRelay import Backend, SHARED_MODEL, request
 
@@ -23,20 +25,24 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2), encoding="utf-8")
 
 
-def mcp(config, method, params, unavailable=False):
-    url = urlsplit(config["url"])
-    assert url.scheme == "http" and url.hostname == "127.0.0.1" and url.port not in (None, 8081, 8082)
-    connection = HTTPConnection(url.hostname, url.port, timeout=8)
-    try:
-        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-        connection.request("POST", url.path, json.dumps(body), {**config["http_headers"], "Content-Type": "application/json"})
-        response = json.load(connection.getresponse())
-        if unavailable:
-            assert response["error"]["code"] == -32602, response
-            return
-        return response["result"]
-    finally:
-        connection.close()
+pending = deque()
+
+
+def invoke(thread, turn, name, args, *, call=None, success=True, **extra):
+    key = "request-" + uuid.uuid4().hex
+    params = dict(threadId=thread, turnId=turn, tool=name, arguments=args, callId=call or uuid.uuid4().hex, **extra)
+    print(json.dumps(dict(id=key, method="item/tool/call", params=params)), flush=True)
+    for line in sys.stdin.buffer:
+        reply = json.loads(line)
+        if reply.get("id") != key:
+            pending.append(reply)
+            continue
+        result = reply["result"]
+        assert result["success"] is success, (name,result)
+        item, = result["contentItems"]
+        assert item["type"] == "inputText" and item["text"]
+        return item["text"]
+    raise AssertionError(("Missing dynamic tool result",name))
 
 
 EDIT_TOOLS = {"create_file", "edit_file"}
@@ -56,55 +62,41 @@ def seed_running_ticket(root, profile):
               for i, (action, actor) in enumerate((("create", main), ("accept", owner)), 1)]
     save(orders / "1.json", {"version": 1, "number": 1, "project": "p", "requester": main, "responder": owner,
                              "title": "Route test", "acceptance": "Check tools", "events": events})
+    ticket = profile / "workspaces" / hashlib.sha256(b"p").hexdigest() / "tickets" / "1"
+    ticket.mkdir(parents=True)
+    save(ticket / "identity.json", dict(version=1, workspaceId=str(uuid.uuid4()), projectId="p", actorId=owner,
+          number=1, projectRoot=(root/"project").resolve().as_posix(), writableDirectories=worker["relativeDirectories"]))
     turn = uuid.uuid4().hex
     binding = dict(owner=owner, turn=turn, number=1, revision=2, kind="execute")
     save(profile / "collaboration-dispatch.json", {"version": 1, "turns": [dict(binding, unfinished=True)],
          "jobs": [dict(binding, phase="running", title="Route test", userStoppedTurn=turn)]})
     snapshot = root / (worker["threadId"] + ".json")
     save(snapshot, [*json.loads(snapshot.read_bytes()), {"id": turn, "status": "inProgress", "items": []}])
+    return turn
 
 
-def live_menu(config, *, ticket):
-    # Stdio turn events and MCP discovery travel on different transports. A
-    # pre-turn component catalog contains both families until the event lands.
-    inactive = "read_file" if ticket else "ticket_create_file"
-    deadline = time.monotonic() + 3
-    while True:
-        tools = mcp(config, "tools/list", {})["tools"]
-        if all(d["name"] != inactive for d in tools):
-            return tools
-        assert time.monotonic() < deadline, [t["name"] for t in tools]
-        time.sleep(0.01)
-
-
-def verify_ticket(root, config, thread, turn):
-    listed = {t["name"] for t in live_menu(config, ticket=True)}
-    assert "ticket_create_file" in listed and EDIT_TOOLS.isdisjoint(listed), listed
-    meta = {"threadId": thread, "x-codex-turn-metadata": {"turn_id": turn}}
+def verify_ticket(root, definitions, thread, turn):
+    # In-order stdio call doubles as a barrier for the active work binding.
     for name in EDIT_TOOLS:
-        mcp(config, "tools/call", {"name": name, "arguments": {"path": "denied.txt", "content": "denied"},
-            "_meta": {**meta, "callId": "deny-" + name}}, unavailable=True)
+        invoke(thread,turn,name,{"path":"denied.txt","content":"denied"},success=False)
+    listed = projected_menu(root/"profile",thread,definitions)
+    assert "ticket_create_file" in listed and EDIT_TOOLS.isdisjoint(listed), listed.keys()
     assert not (root / "project/denied.txt").exists()
     for label, extra in (("bad-field", {}), ("stale", {"revision": 1})):
-        result = mcp(config, "tools/call", {"name": "collaboration_request", "_meta": {**meta, "callId": label},
-                     "arguments": {"action": "deliver", "delivery_version": 1, **extra}})
-        assert result["isError"] and "delivery_version" in result["content"][0]["text"], result
+        text = invoke(thread,turn,"collaboration_request",{"action":"deliver","delivery_version":1,**extra},
+                      call=label,success=False)
+        assert "delivery_version" in text, text
 
 
-def verify_project_edits(root, config, prompt, params, turn, definitions, notify):
+def verify_project_edits(root, prompt, params, turn, definitions, notify):
     coordinator = prompt.startswith("main-")
-    listed = {d["name"]: d for d in definitions}
+    listed = projected_menu(root/"profile", params["threadId"], definitions)
     instructions = params["collaborationMode"]["settings"]["developer_instructions"]
     path = "protocol-edit-" + prompt + ".txt"
     file = root / "project" / path
 
     def call(name, arguments, *, success=True, unavailable=False, turn_id=turn):
-        result = mcp(config, "tools/call", {"name": name, "arguments": arguments, "_meta": {
-            "threadId": params["threadId"], "callId": uuid.uuid4().hex,
-            "x-codex-turn-metadata": {"turn_id": turn_id}}}, unavailable=unavailable)
-        if not unavailable:
-            assert result["isError"] is not success, result
-            return result["content"][0]["text"]
+        return invoke(params["threadId"],turn_id,name,arguments,success=success and not unavailable)
 
     create = {"path": path, "content": "version one\n"}
     if coordinator:
@@ -115,12 +107,16 @@ def verify_project_edits(root, config, prompt, params, turn, definitions, notify
         assert not file.exists()
         return
     assert params["sandboxPolicy"]["type"] == "workspaceWrite"
-    assert all(not listed[name]["annotations"]["readOnlyHint"] and name in instructions for name in EDIT_TOOLS)
+    assert all(name in listed and name in instructions for name in EDIT_TOOLS)
     assert "expected_version" in listed["edit_file"]["inputSchema"]["required"]
     call("create_file", create, success=False, turn_id="other-turn")
     call("create_file", {**create, "root": "unassigned"}, success=False)
     assert not file.exists()
-    call("create_file", {**create, "root": "."})
+    invoke(params["threadId"],turn,"create_file",create,namespace="unregistered",success=False)
+    assert not file.exists()
+    invoke(params["threadId"],turn,"create_file",{**create,"root":"."},call="single-use")
+    invoke(params["threadId"],turn,"create_file",dict(create,path="duplicate.txt"),call="single-use",success=False)
+    assert not (root/"project/duplicate.txt").exists()
     assert file.read_bytes() == b"version one\n"
     call("create_file", {**create, "content": "overwrite"}, success=False)
     read = call("read_file", {"path": path})
@@ -133,11 +129,7 @@ def verify_project_edits(root, config, prompt, params, turn, definitions, notify
     settings = {key: params[key] for key in ("cwd", "approvalPolicy", "approvalsReviewer", "sandboxPolicy")}
     notify("thread/settings/updated", threadId=params["threadId"],
            threadSettings={**settings, "sandboxPolicy": {"type": "readOnly", "networkAccess": False}})
-    # The settings notification travels over stdio, independently of the MCP socket.
-    deadline = time.monotonic() + 3
-    while not EDIT_TOOLS.isdisjoint(t["name"] for t in mcp(config, "tools/list", {})["tools"]):
-        assert time.monotonic() < deadline, "Unconfirmed edit permission remained published"
-        time.sleep(0.01)
+    # Native tool RPC and settings changes use the same ordered channel.
     call("edit_file", {**edit, "expected_version": hashlib.sha256(file.read_bytes()).hexdigest(),
                        "old_text": "two", "new_text": "forbidden"}, unavailable=True)
     notify("thread/settings/updated", threadId=params["threadId"], threadSettings=settings)
@@ -153,6 +145,10 @@ def native(root):
     phase = os.environ["AGENT_SESSION_ROUTE_PHASE"]
     routes = {}
     catalogs = {}
+    from NativeQueueFixture import NativeQueue
+    queue = NativeQueue(root)
+    native_history = NativeHistory(root)
+    awaiting_reconciliation = set()
 
     def trace(method, **fields):
         with (root / "native.jsonl").open("a", encoding="utf-8") as log:
@@ -161,12 +157,18 @@ def native(root):
     def notify(method, **params):
         print(json.dumps({"method": method, "params": params}), flush=True)
 
-    for line in sys.stdin.buffer:
-        req = json.loads(line)
+    while pending or (line := sys.stdin.buffer.readline()):
+        req = pending.popleft() if pending else json.loads(line)
         if "id" not in req or "method" not in req:
             continue
         method, params = req["method"], req.get("params", {})
         result = {}
+        assert method != "turn/start", "Ordinary user submission bypassed native admission"
+        if method.startswith("thread/queue/"):
+            actor = routes.get(params["threadId"])
+            result = queue.request(method, params, actor)
+            if method == "thread/queue/start":
+                method, params = "turn/start", params["turn"]
         if method == "environment/info":
             result = {"shell": {"name": "sh", "path": "/fixture/sh"}, "cwd": root.as_uri()}
         elif method == "config/read":
@@ -175,28 +177,20 @@ def native(root):
             native = params["config"]
             window = native["model_context_window"]
             assert native["model_auto_compact_token_limit"] == window * 9 // 10
-            if window == 1048576:
-                path = Path(native["model_catalog_json"])
-                assert path.is_file() and path.parent == root / "profile"
-                model, = json.loads(path.read_bytes())["models"]
-                assert model["slug"] == model["display_name"] == params["model"] == SHARED_MODEL
-                assert model["context_window"] == model["max_context_window"] == window
-                assert model["effective_context_window_percent"] == 95
-                assert model["base_instructions"] == model["model_messages"]["instructions_template"]
-                assert not {"api_key", "base_url", "http_headers"}.intersection(model)
-            else:
-                assert window == 98304 and "model_catalog_json" not in native
-            config = params["config"]["mcp_servers.gamesprout_project"]
-            actor = config["http_headers"]["X-GameSprout-Session"]
+            assert window in (1048576, 98304) and "model_catalog_json" not in native
+            assert params["modelProvider"] == "gamesprout" and params["model"] == SHARED_MODEL
+            assert "baseInstructions" not in params
+            actor = actor_for(root/"profile",params)
             if method == "thread/start":
                 thread = uuid.uuid4().hex
                 save(root / (thread + ".json"), [])
+                save(root / (thread + ".tools"),catalog(params))
             else:
                 thread = params["threadId"]
+                assert "dynamicTools" not in params
             turns = json.loads((root / (thread + ".json")).read_bytes())
-            routes[thread] = config
-            # Native Codex keeps the connection's discovery result across turn boundaries.
-            catalogs[thread] = mcp(config, "tools/list", {})["tools"]
+            routes[thread] = actor
+            catalogs[thread] = json.loads((root / (thread + ".tools")).read_bytes())
             trace(method, actor=actor, thread=thread, model=params["model"], window=params["config"].get("model_context_window"))
             box = {"read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}
             sandbox = {"type": box[params["sandbox"]]}
@@ -206,22 +200,34 @@ def native(root):
                 sandbox["writableRoots"] = params["runtimeWorkspaceRoots"][1:]
             active = bool(turns) and turns[-1]["status"] == "inProgress"
             if active:
+                assert params["sandbox"] == "read-only"
                 # A cached declaration cannot authorize a call before resume is confirmed.
-                denied = mcp(config, "tools/call", {"name": "create_file",
-                    "arguments": {"path": "denied.txt", "content": "denied"},
-                    "_meta": {"threadId": thread, "callId": "before-resume",
-                              "x-codex-turn-metadata": {"turn_id": turns[-1]["id"]}}})
-                assert denied["isError"] and not (root / "project/denied.txt").exists(), denied
+                invoke(thread, turns[-1]["id"],"create_file",dict(path="denied.txt",content="denied"),
+                       call="before-resume",success=False)
+                assert not (root / "project/denied.txt").exists()
             result = {"thread": {"id": thread, "turns": turns, "status": {"type": "active" if active else "idle"}}, "model": params["model"],
                       "cwd": params["cwd"], "sandbox": sandbox, "approvalPolicy": params["approvalPolicy"],
                       "approvalsReviewer": params["approvalsReviewer"]}
+            if method == "thread/resume":
+                native_history.resume(params, result["thread"])
+        elif method in PAGES:
+            thread = params["threadId"]
+            result, finished = native_history.page(method, params)
+            turns = native_history.turns[thread]
         elif method == "thread/unsubscribe":
             trace(method, thread=params["threadId"])
             result = {"status": "unsubscribed"}
         print(json.dumps({"id": req["id"], "result": result}), flush=True)
-        if method == "thread/resume" and active:
-            assert phase == "resume" and params["sandbox"] == "read-only"
-            verify_ticket(root, config, thread, turns[-1]["id"])
+        if method in PAGES and finished and turns and turns[-1]["status"] == "inProgress":
+            assert phase == "resume"
+            # The adapter publishes the active binding only after its post-page
+            # queue check. Keep serving stdio until that check is answered.
+            awaiting_reconciliation.add(thread)
+        elif method == "thread/queue/list" and params["threadId"] in awaiting_reconciliation:
+            thread = params["threadId"]
+            awaiting_reconciliation.remove(thread)
+            turns = native_history.turns[thread]
+            verify_ticket(root, catalogs[thread], thread, turns[-1]["id"])
             turns[-1]["status"] = "interrupted"
             save(root / (thread + ".json"), turns)
             notify("turn/completed", threadId=thread, turn=turns[-1])
@@ -230,34 +236,30 @@ def native(root):
             notify("thread/settings/updated", threadId=params["threadId"], threadSettings=settings)
         elif method == "turn/start":
             thread, prompt, model = params["threadId"], params["input"][0]["text"], params["model"]
-            turn = uuid.uuid4().hex
+            turn = result["turn"]["id"]
             trace(method, thread=thread, prompt=prompt, model=model,
                   mode_model=params.get("collaborationMode", {}).get("settings", {}).get("model"))
-            notify("turn/started", threadId=thread, turn={"id": turn, "status": "inProgress"})
-            config = routes[thread]
-            definitions = live_menu(config, ticket=False)
-            verify_project_edits(root, config, prompt, params, turn, definitions, notify)
-            cached = {d["name"] for d in catalogs[thread]}
-            if prompt.startswith("main-"):
-                assert EDIT_TOOLS.isdisjoint(cached)
-            else:
-                assert EDIT_TOOLS | {"ticket_create_file"} <= cached, cached
-            prefix = "mcp__gamesprout_project__"
-            tools = [{"type": "function", "name": prefix + d["name"], "parameters": d["inputSchema"]}
-                     for d in catalogs[thread] if d["name"] in EDIT_TOOLS | {
+            live = json.loads((root / "profile/budget/sessions.json").read_bytes())["agents"]
+            bound, = [r for r in live.values() if r.get("thread") == thread]
+            window = 1048576 if prompt in ("child-first", "child-resumed") else 98304
+            assert not bound.get("modelRouteError") and bound["budgetPolicy"] == dict(
+                window=window,reserve=4096,margin=8), (prompt,bound.get("budgetPolicy"))
+            notify("turn/started", threadId=thread, turn=result["turn"])
+            definitions = catalogs[thread]
+            verify_project_edits(root, prompt, params, turn, definitions, notify)
+            assert EDIT_TOOLS | {"ticket_create_file"} <= definitions.keys()
+            tools = [{"type":"function", "name":name, "parameters":d["inputSchema"]}
+                     for name,d in definitions.items() if name in EDIT_TOOLS | {
                          "ticket_create_file", "collaboration_inbox", "collaboration_request"}]
             response = request(endpoint, model, thread, prompt, tools)
             first, = response["output"]
             if first["type"] == "function_call":
-                assert first["name"] == prefix + "collaboration_inbox"
+                assert first["name"] == "collaboration_inbox"
                 call_id = first["call_id"]
-                result = mcp(config, "tools/call", {"name": "collaboration_inbox", "arguments": json.loads(first["arguments"]),
-                             "_meta": {"threadId": thread, "callId": call_id, "x-codex-turn-metadata": {"turn_id": turn}}})
-                assert not result["isError"], result
-                output = result["content"][0]["text"]
+                output = invoke(thread,turn,"collaboration_inbox",json.loads(first["arguments"]),call=call_id)
                 inbox = json.loads(output)
-                assert inbox["self"] == config["http_headers"]["X-GameSprout-Session"] and not inbox["requests"]
-                trace("tools/call", thread=thread, prompt=prompt, call_id=call_id, owner=inbox["self"])
+                assert inbox["self"] == routes[thread] and not inbox["requests"]
+                trace("item/tool/call", thread=thread, prompt=prompt, call_id=call_id, owner=inbox["self"])
                 history = [{"role": "user", "content": prompt}, first,
                            {"type": "function_call_output", "call_id": call_id, "output": output}]
                 response = request(endpoint, model, thread, history, tools)
@@ -267,7 +269,7 @@ def native(root):
             for item in items:
                 notify("item/completed", threadId=thread, turnId=turn, item=item)
             snapshot = root / (thread + ".json")
-            finished = {"id": turn, "status": "completed", "items": items}
+            finished = dict(result["turn"], status="completed", items=items)
             save(snapshot, [*json.loads(snapshot.read_bytes()), finished])
             notify("turn/completed", threadId=thread, turn=finished)
 
@@ -287,13 +289,13 @@ def exercise(agent, driver, host, root, servers):
         env.pop(key, None)
     profiles = []
     def model_output(server, body):
-        names = {t["name"].removeprefix("mcp__gamesprout_project__") for t in body["tools"]}
+        names = {t["name"] for t in body["tools"]}
         prompt = next(item["content"] for item in body["input"] if item.get("role") == "user" and
                       isinstance(item.get("content"), str) and item["content"].startswith(("main-", "child-")))
         assert (names & EDIT_TOOLS) == (set() if prompt.startswith("main-") else EDIT_TOOLS), names
         assert "ticket_create_file" not in names, names
         if body.get("tool_choice") == "required":
-            tool, = [t for t in body["tools"] if t["name"].endswith("__collaboration_inbox")]
+            tool, = [t for t in body["tools"] if t["name"] == "collaboration_inbox"]
             return [{"type": "function_call", "name": tool["name"], "call_id": uuid.uuid4().hex, "arguments": "{}"}]
         return [{"type": "message", "role": "assistant", "status": "completed",
                  "content": [{"type": "output_text", "text": server.reply_text}]}]
@@ -341,26 +343,35 @@ if Path(sys.argv[0]).name == "budget_guard.py":
         exits[phase] = child.returncode
         save(root / "phase-exits.json", exits)
         save(root / "receipts.json", {s.prefix: s.receipts for s in servers})
-        assert child.returncode == 0 and b"Verified session routing transcript" in log, (phase, child.returncode, root)
+        if child.returncode or b"Verified session routing transcript" not in log:
+            failure = root / "native-error.log"
+            trace = failure.read_bytes() if failure.exists() else b""
+            for key in ("A", "B"):
+                trace = trace.replace(env["AGENT_FIXTURE_SESSION_KEY_" + key].encode(), b"[redacted]")
+            raise AssertionError((phase, child.returncode, root, (log + trace)[-3500:].decode(errors="replace")))
 
         if phase == "first":
             states = json.loads((profile / "budget/sessions.json").read_bytes())["agents"]
             windows = {row["modelProfileId"]: row["usage"] for row in states.values() if row.get("usage")}
+            policies = {row["modelProfileId"]: row["budgetPolicy"] for row in states.values() if row.get("usage")}
+            for model, window in (("service-a",98304),("service-b",1048576)):
+                assert policies[model] == dict(window=window,reserve=4096,margin=8), (model,policies)
             assert windows["service-a"]["effectiveWindow"] == 98304
             assert windows["service-b"]["effectiveWindow"] == 1048576 and windows["service-b"]["input"] == 200000
-            seed_running_ticket(root, profile)
+            env["AGENT_ROUTE_TURN"] = seed_running_ticket(root, profile)
 
-    attempts = [(e["item"], e["kind"], e["ticket"], e["outcome"], e.get("toolTarget", {}).get("number"))
-                for path in (profile / "agent-history").glob("*.json") for e in json.loads(path.read_bytes())["events"]
-                if e.get("action") == "deliver" and e["kind"] in ("tool-start", "tool-result")]
-    assert attempts == [("bad-field", "tool-start", 1, "", 1), ("bad-field", "tool-result", 1, "error", None),
-                        ("stale", "tool-start", 0, "", None), ("stale", "tool-result", 0, "error", None)], attempts
+    assert not list((profile / "agent-history").glob("*")), "Native history was duplicated on disk"
     assert (root / "guard-audited").exists() and not (root / "blocked-upstream").exists(), root
     rows = [json.loads(line) for line in (root / "native.jsonl").read_bytes().splitlines()]
     turns = [r for r in rows if r["method"] == "turn/start"]
     assert [r["prompt"] for r in turns] == ["main-first", "child-first", "main-again", "child-resumed", "child-default"], turns
     assert all(r["model"] == SHARED_MODEL and r["mode_model"] in (None, SHARED_MODEL) for r in turns)
     main, component = turns[0]["thread"], turns[1]["thread"]
+    operations = [json.loads(row) for row in (root / "peer-queue.jsonl").read_bytes().splitlines()]
+    added, started = [[(r["thread"], r["id"]) for r in operations if r["method"] == "thread/queue/" + op]
+                      for op in ("add", "start")]
+    assert added == started and len(set(started)) == 5 and [t for t, _ in started] == [r["thread"] for r in turns]
+    assert json.loads((root / "peer-queue.json").read_bytes()) == {}
     assert main != component and [r["thread"] for r in turns] == [main, component, main, component, component], turns
     started = [r for r in rows if r["method"] == "thread/start"]
     assert [(r["phase"], r["thread"], r["window"]) for r in started] == [
@@ -372,9 +383,15 @@ if Path(sys.argv[0]).name == "budget_guard.py":
     switched = [r for r in rows[rows.index(turns[3]) + 1:rows.index(turns[4])] if r.get("thread") == component]
     assert [r["method"] for r in switched] == ["thread/unsubscribe", "thread/resume"], switched
     assert switched[-1]["model"] == SHARED_MODEL and switched[-1]["window"] == 98304, switched
-    calls = [row for row in rows if row["method"] == "tools/call"]
+    calls = [row for row in rows if row["method"] == "item/tool/call"]
     assert [(r["thread"], r["prompt"]) for r in calls] == [(main, "main-first"), (main, "main-again")], calls
     agents = json.loads((profile / "budget/sessions.json").read_bytes())["agents"]
+    stale, = [r for r in agents.values() if r.get("thread")==main]
+    active, = [r for r in agents.values() if r.get("thread")==component]
+    assert stale["modelProfileId"]=="service-a" and stale.get("modelRouteError") and "modelRoute" not in stale
+    assert "budgetPolicy" not in stale, stale.get("budgetPolicy")
+    assert not active.get("modelRouteError") and active["budgetPolicy"] == dict(window=98304,reserve=4096,margin=8)
+    assert all(r["thread"]!=main for r in turns[3:]), "Inactive binding issued a new turn"
     assert [(agents[r["actor"]]["thread"], agents[r["actor"]]["target"]) for r in started] == [(main, 0), (component, 0)]
     for server, prompts in zip(servers, (("main-first", "main-first", "main-again", "main-again", "child-default"),
                                          ("child-first", "child-resumed"))):

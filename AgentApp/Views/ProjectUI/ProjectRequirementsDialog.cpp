@@ -310,6 +310,7 @@ void ProjectRequirementsDialog::ShowRequirement(const QJsonObject& confirmed) {
     confirm_->setEnabled(false);
     resume_->show();
     resume_->setEnabled(false);
+    resume_->setToolTip({});
     message(notice_, {});
     if (row < 0 || row >= items_.size()) {
         details_->setPlainText(QStringLiteral("本项目暂无需求记录。\n\n可以先在“项目规格”中整理目标、验收条件和执行计划。"));
@@ -338,6 +339,10 @@ void ProjectRequirementsDialog::ShowRequirement(const QJsonObject& confirmed) {
                                    : QStringLiteral("当前宿主未提供任务恢复服务。"), !recovery_);
     } else if (!item["tickets"].toArray().isEmpty() && item["status"] != "completed") {
         message(notice_, QStringLiteral("工单的继续操作请在原会话中办理。"));
+    } else if (item["number"].toInteger()>0 && item["status"]=="blocked") {
+        const auto reason=item["reason"].toString();
+        resume_->setToolTip(reason.toHtmlEscaped());
+        message(notice_, reason, true);
     }
     if (!required) {
         message(workspace_, QStringLiteral("本次工作区核对 · 不适用，此需求无需核对源码。"));

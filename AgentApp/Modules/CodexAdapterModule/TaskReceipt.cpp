@@ -1,6 +1,7 @@
 #include "TaskReceipt.h"
 #include "ModelServiceError.h"
 #include "ReaViews.h"
+#include "../Shared/WorkflowRules.h"
 #include <QJsonDocument>
 #include <algorithm>
 
@@ -35,11 +36,12 @@ QString fittingPrefix(const QString& text, int limit, Put put) {
 
 TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QString& thread, const QString& turn,
         QString status, const QString& rawAnswer, QString message, const QList<ProjectToolRecord>& tools,
-        const QList<ProjectCommandRecord>& commands, int limit) {
+        const QList<ProjectCommandRecord>& commands, int limit, const QHash<QString,QJsonObject>& testProofs) {
     // Remove service diagnostics before either the display text or the byte-limited JSON is built.
     message = modelServiceErrorText(message);
     const auto answer = status == "completed" ? rawAnswer : modelServiceErrorText(rawAnswer);
-    bool observedCommand = false, unsuccessfulCommand = false, observedRead = false;
+    bool observedTest = false, unsuccessfulCommand = false, observedRead = false;
+    QSet<QString> checkedTargets, observedCalls;
     QList<QJsonObject> entries;
     const auto note = [&message](const QString& detail) {
         if (!message.isEmpty()) message += '\n';
@@ -48,10 +50,9 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
     for (auto it = commands.crbegin(); it != commands.crend(); ++it) {
         if (thread.isEmpty() || turn.isEmpty() || it->threadId != thread || it->turnId != turn) continue;
         if (it->kind == "autoReview" || it->kind == "permission" || it->kind == "fileChange") continue;
-        observedCommand = true;
-        unsuccessfulCommand |= it->status != "completed";
+        unsuccessfulCommand |= task.spec.verificationOnly || it->status != "completed";
         const auto cmd = it->command.join(' ');
-        QJsonObject row{{"tool",it->native ? "commandExecution" : "run_project_command"}, {"call_id",it->callId.left(96)},
+        QJsonObject row{{"tool","commandExecution"}, {"call_id",it->callId.left(96)},
                         {"approval_id",it->requestId.left(96)}, {"command",commandPreview(cmd)},
                         {"status",it->status}, {"excerpt",it->status == "failed" ? modelServiceErrorText(it->output) : it->output}};
         if (it->exitCode) row["exit_code"] = *it->exitCode;
@@ -61,16 +62,56 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
     // Managed commands are project tool records. Only the first line is a
     // host-generated status. Command stdout can contain arbitrary exit_code text.
     for (auto it = tools.crbegin(); it != tools.crend(); ++it) {
-        if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
-            it->call.name != "run_project_command") continue;
+        if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn) continue;
+        if (it->call.name == "ticket_build") {
+            // ToolRun validates the supervisor's full receipt before reporting
+            // completion. A bounded display excerpt is never execution proof.
+            const auto& call = it->call;
+            const auto system = call.arguments["system"].toString();
+            const auto proof = testProofs.value(call.callId);
+            const bool checked = proof["source_read_only"] == true && proof["callId"] == call.callId &&
+                WorkflowRules::detail::sameTarget(proof,call.arguments) &&
+                WorkflowRules::detail::fresh(proof,call.callId,it->status == "completed");
+            const auto& identity = it->childTest;
+            const bool sameTask = !identity["runId"].toString().isEmpty() && !identity["project"].toString().isEmpty() &&
+                !identity["scope"].toArray().isEmpty() && identity["taskId"] == task.id &&
+                identity["parentThread"] == task.parentThreadId && identity["parentTurn"] == task.parentTurnId &&
+                identity["_host_execution"] == WorkflowRules::detail::fingerprint({call.sessionId,thread,turn,call.callId});
+            const bool valid = checked && sameTask && task.spec.verificationOnly && call.sessionId == task.sessionId &&
+                !call.callId.isEmpty() && call.verificationOnly &&
+                !call.ticketNumber && !call.ticketRevision && call.ticketDirectory.isEmpty() && call.outputDirectory.isEmpty() &&
+                call.arguments["mode"] == "test" && (system == "go" || system == "cmake") &&
+                !observedCalls.contains(call.callId);
+            observedCalls.insert(call.callId);
+            const bool passed = valid && it->status == "completed";
+            observedTest |= passed;
+            // Records are in submission order. Only a fresh result on the
+            // exact same source version and target supersedes an older one.
+            if (valid && (passed || it->status == "failed")) {
+                const auto target = WorkflowRules::detail::fingerprint({call.cwd,system,proof["cwd"],
+                    proof["mode"],proof["candidate_version"],identity["project"],identity["scope"],identity["runId"]});
+                if (!checkedTargets.contains(target)) unsuccessfulCommand |= !passed;
+                checkedTargets.insert(target);
+            } else unsuccessfulCommand |= !passed;
+            QJsonObject row{{"tool",call.name},{"call_id",call.callId.left(96)},{"system",system},{"mode","test"},
+                            {"path",call.arguments["cwd"].toString(".")},{"status",it->status},
+                            {"excerpt",passed ? it->summary : modelServiceErrorText(it->summary)},
+                            {"truncated",it->summary.size() >= 1000}};
+            if (valid) {
+                row["source_read_only"] = true;
+                row["exit_code"] = proof["exit_code"];
+            }
+            entries << row;
+            continue;
+        }
+        if (it->call.name != "run_project_command") continue;
         const auto command = it->call.arguments["command"].toString();
         const auto newline = it->summary.indexOf('\n');
         bool valid = false;
         int code = -1;
         if (newline > 10 && it->summary.startsWith("exit_code="))
             code = it->summary.mid(10,newline-10).toInt(&valid);
-        observedCommand = true;
-        unsuccessfulCommand |= it->status != "completed" || !valid || code != 0;
+        unsuccessfulCommand |= task.spec.verificationOnly || it->status != "completed" || !valid || code != 0;
         auto excerpt = valid ? it->summary.mid(newline+1) : it->summary;
         if (it->status != "completed") excerpt = modelServiceErrorText(excerpt);
         QJsonObject row{{"tool",it->call.name},{"call_id",it->call.callId.left(96)},
@@ -80,13 +121,15 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         if (command.size() > 160) row["command_truncated"] = true;
         entries << row;
     }
+    for (auto proof = testProofs.cbegin(); proof != testProofs.cend(); ++proof)
+        if (!observedCalls.contains(proof.key())) unsuccessfulCommand = true;
     // Keep direct file evidence ahead of directory and search context in a bounded receipt.
     for (const bool preferRead : {true,false}) {
         for (auto it = tools.crbegin(); it != tools.crend(); ++it) {
             const bool inspect = it->call.name == "rea_inspect";
             const bool fileRead = it->call.name == "read_file" || inspect;
             if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
-                fileRead != preferRead || it->call.name == "run_project_command") continue;
+                fileRead != preferRead || it->call.name == "run_project_command" || it->call.name == "ticket_build") continue;
             const auto& args = it->call.arguments;
             const auto view = inspect ? args["view"].toString("overview") : QString{};
             const auto other = ReaViews::needsOther(view) ? args["other"].toString() : QString{};
@@ -107,16 +150,16 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         }
     }
     if (status == "completed") {
-        if ((task.spec.kind == "test" && (!observedCommand || unsuccessfulCommand)) ||
+        if ((task.spec.kind == "test" && (!observedTest || unsuccessfulCommand)) ||
             (task.spec.kind == "read" && !observedRead)) {
             status = "failed";
-            note(QStringLiteral("本次任务缺少成功的项目读取或命令执行证据。"));
+            note(QStringLiteral("本次任务缺少成功的项目读取或受管测试证据。"));
         }
         if (answer.trimmed().isEmpty()) { status = "failed"; note(QStringLiteral("子回合缺少模型答复。")); }
     }
     const auto source = task.spec.kind == "read"
         ? QStringLiteral("GameSprout host tool records. Cite these file excerpts directly.")
-        : QStringLiteral("GameSprout host tool and terminal records. A denied command is a final outcome.");
+        : QStringLiteral("GameSprout host read and managed test records. Only verified read-only tests count.");
     QJsonObject obj{{"task_id",task.id}, {"title",prefix(task.spec.title,40)}, {"status",status}, {"evidence_source",source},
                     {"message",prefix(message,96)}, {"agent_answer",""}, {"evidence",QJsonArray{}},
                     {"omitted_records",entries.size()}, {"answer_truncated",true}};

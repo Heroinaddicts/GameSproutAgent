@@ -1,4 +1,4 @@
-"""Read-only REA checks for the desktop's project MCP, using only inert fixture bytes."""
+"""Read-only REA checks for the desktop's project dynamic tool, using only inert fixture bytes."""
 import hashlib
 import json
 import os
@@ -199,7 +199,7 @@ def inspection_views():
 
 def exercise(root, thread, turn, tools, tool_result):
     spec, = [row for row in tools if row["name"] == "rea_inspect"]
-    assert spec["annotations"]["readOnlyHint"] is True, spec
+    assert spec["type"] == "function" and not spec.get("namespace"), spec
     schema = spec["inputSchema"]
     fields = schema["properties"]
     assert schema["required"] == [] and schema["additionalProperties"] is False, schema
@@ -373,4 +373,4 @@ def verify(profile, main, work, turns):
         expected.update(f"rea-page-{requested}" for requested, _ in LIMIT_CASES)
         expected.update(f"rea-il-{label}" for label in IL_PAGES)
     assert successful == expected, successful
-    print("Verified REA project scope, read-only workflow and MCP receipts", sorted(successful))
+    print("Verified REA project scope, read-only workflow and dynamic tool receipts", sorted(successful))

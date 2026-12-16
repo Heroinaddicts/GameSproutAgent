@@ -12,7 +12,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from BudgetRelayTests import Backend, agent_facts, count, encode, read_facts, request
+from BudgetRelayTests import workflow_summary, Backend, agent_facts, count, encode, read_facts, request
 
 
 def fixture_path(path):
@@ -24,6 +24,9 @@ def fixture_path(path):
 
 
 def save(path, value):
+    if (path.parent.name == "collaborations" and isinstance(value,dict) and value.get("events")
+            and "workflowSummary" not in value):
+        value = dict(value,workflowSummary=workflow_summary(len(value["events"])))
     path = fixture_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(encode(value))
@@ -31,6 +34,31 @@ def save(path, value):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class ReceiptManifest:
+    def __init__(self, root, project, actor, number, revision, workspace):
+        self.path = root / "workspaces" / digest(project.encode()) / "tickets" / str(number) / f"receipts-{revision}.json"
+        self.header = dict(version=1, project=project, session=actor, number=number, revision=revision,
+                           workspaceId=workspace)
+        self.entries = {}
+        self.publish()
+
+    def publish(self):
+        save(self.path, dict(self.header, items=[dict(id=k, sha256=v) for k, v in self.entries.items()]))
+
+    def add(self, path, publish=True):
+        self.entries[path.stem] = digest(fixture_path(path).read_bytes())
+        if publish:
+            self.publish()
+
+
+def publish_origin(root, project, requester, origin, numbers):
+    key = json.dumps([project, requester, origin["thread"], origin["turn"]], ensure_ascii=False, separators=(",",":"))
+    path = root / "collaboration-origins" / (digest(key.encode()) + ".json")
+    save(path, dict(version=1, project=project, requester=requester, thread=origin["thread"],
+                    turn=origin["turn"], numbers=numbers))
+    return path
 
 
 @contextmanager
@@ -149,15 +177,18 @@ def exercise_session_work(script, root, backend):
     tools.append({"type":"function","name":"collaboration_request","parameters":{"required":["workflow"],
         "type":"object","properties":{"workflow":{"type":"string"},"peer":{"type":"string"}}}})
     tools.append({"type":"function","name":"ticket_workflow","parameters":{
-        "type":"object","properties":{"action":{"type":"string","enum":["compare","apply","propose"]}}}})
-    group = {"type":"namespace","name":"mcp__gamesprout_project","tools":tools}
-    payload = {"input":[*previous,prompt],"tools":[group,{"type":"local_shell"}],
+        "type":"object","properties":{"action":{"type":"string","enum":["compare","apply","propose","task","verify"]}}}})
+    payload = {"input":[*previous,prompt],"tools":[*tools,{"type":"local_shell"}],
                "client_metadata":{"x-codex-turn-metadata":json.dumps({"turn_id":"user-turn"})}}
     backend.output = [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Here is my analysis."}]}]
     with relay_process(script,root,backend) as ep:
-        def publish(mode,stage,actions=(),denied=(),request_body=payload):
-            flow = dict(mode=mode,stage=stage,actions=list(actions),denied_tools=list(denied))
-            save(state_file,dict(record,workflowSummary=flow))
+        def publish(mode,stage,actions=(),denied=(),request_body=payload,*,verification=False):
+            flow = workflow_summary(1,mode,stage,actions,denied,direct=True,verificationOnly=verification)
+            state = dict(record,workflowSummary=flow)
+            if verification:
+                flow["verificationOnly"] = True
+                state["workflow"] = {**record["workflow"],"verificationOnly":True}
+            save(state_file,state)
             status, response = request(ep,request_body,thread)
             assert status == 200 and response["output"] == backend.output and not response.get("end_turn"), response
             sent = backend.forwarded[-1]
@@ -166,39 +197,40 @@ def exercise_session_work(script, root, backend):
             runtime = read_facts(sent["input"][0])
             assert runtime["work_state"] == {"workflow":flow} and "session_work" not in runtime
             assert binding["id"] not in str(sent)
-            advertised, = sent["tools"]
-            return {t["name"]:t for t in advertised["tools"]}
+            return {t["name"]:t for t in sent["tools"]}
 
         writes = ["ticket_create_file","ticket_apply_patch","ticket_stage_text"]
         shell = "run_isolated_command"
-        cached = {"type":"additional_tools","tools":[group]}
+        cached = {"type":"additional_tools","tools":tools}
+        assert not publish("explore","explore",denied=[*writes,shell,"ticket_build"],
+                           request_body=dict(payload,tools=[],input=[*payload["input"],cached]))
         menu = publish("explore","explore",denied=[*writes,shell,"ticket_build"],
-                       request_body=dict(payload,tools=[],input=[*payload["input"],cached]))
+                       request_body=dict(payload,input=[*payload["input"],cached]))
         assert set(menu) == {"ticket_read_file"}
         assert backend.forwarded[-1]["input"][-1]["tools"] == []
         answer = backend.output
-        # Direct workflow keeps the ticket tool. Repair only the provider's
-        # flattened spelling, never route it through ordinary project reads.
-        read = dict(type="function_call", call_id="read-flattened", status="completed",
-                    name=group["name"]+"::ticket_read_file", arguments='{"path":"src/file.txt"}')
+        # The registered bare name is the only authorized identity.
+        read = dict(type="function_call",call_id="read-registered",status="completed",
+                    name="ticket_read_file",arguments='{"path":"src/file.txt"}')
         backend.output = [read]
         count = len(backend.forwarded)
         status, response = request(ep,payload,thread)
-        assert status == 200 and response["output"] == [
-            dict(read,namespace=group["name"],name="ticket_read_file")], response
+        assert status == 200 and response["output"] == [read], response
         assert len(backend.forwarded) == count + 1
+        backend.output = [dict(read,namespace="foreign")]
+        assert request(ep,payload,thread)[0] == 400
         backend.output = answer
         # The direct read-only session may inspect local artifacts. Cached declarations
         # must not bring back shell, write, or arbitrary REA commands.
         inspection = dict(inspection_tool(),defer_loading=True)
-        rea_group = dict(group,tools=[*tools,inspection,{"type":"function","name":"rea_run"}])
-        rea_request = dict(payload,tools=[],input=[*payload["input"],dict(cached,tools=[rea_group])])
+        rea_group = [*tools,inspection,{"type":"function","name":"rea_run"}]
+        rea_request = dict(payload,tools=rea_group,input=[*payload["input"],dict(cached,tools=rea_group)])
         menu = publish("explore","explore",denied=[*writes,shell,"ticket_build"],request_body=rea_request)
         assert set(menu) == {"ticket_read_file","rea_inspect"}, menu.keys()
         assert menu["rea_inspect"]["parameters"] == inspection["parameters"]
         assert "defer_loading" not in menu["rea_inspect"] and backend.forwarded[-1]["input"][-1]["tools"] == []
         assert backend.counted[-1]["tools"] == backend.forwarded[-1]["tools"]
-        backend.output = [{"type":"function_call","namespace":group["name"],"name":"rea_inspect",
+        backend.output = [{"type":"function_call","name":"rea_inspect",
                            "call_id":"inspect","arguments":json.dumps({"path":"fixture.bin","view":"strings","limit":1})}]
         status, response = request(ep,rea_request,thread)
         assert status == 200 and response["output"] == backend.output, response
@@ -246,16 +278,16 @@ def exercise_session_work(script, root, backend):
         denied = [*writes,shell,"ticket_build","rea_inspect"]
         assert set(publish("explore","explore",denied=denied,request_body=rea_request)) == {"ticket_read_file"}
         for forbidden in ("ticket_build", "ticket_apply_patch", "exec_command", "collaboration_request", "delegate_tasks"):
-            backend.output = [{"type":"function_call","namespace":group["name"],"name":forbidden,
+            backend.output = [{"type":"function_call","name":forbidden,
                                "call_id":"forged","arguments":"{}"}]
             assert request(ep,payload,thread)[0] == 400
         # Direct development has no document publisher. A valid first read must
         # not escape before a later write is rejected, even on the SSE path.
-        ns = group["name"]
-        read = dict(type="function_call",namespace=ns,name="ticket_read_file",call_id="earlier-read",
+        ns = "unregistered"
+        read = dict(type="function_call",name="ticket_read_file",call_id="earlier-read",
                     arguments='{"path":"src/demo.txt"}')
-        for namespace, name in ((ns,"create_file"), ("",ns+"::create_file"),
-                                ("",ns+"__create_file"), (ns,"ticket_create_file"), (ns,"unlisted_tool")):
+        for namespace, name in (("","create_file"), ("",ns+"::create_file"),
+                                ("",ns+"__create_file"), ("","ticket_create_file"), ("","unlisted_tool")):
             denied = dict(type="function_call",name=name,call_id="forged-write",arguments='{"content":"private-marker"}')
             if namespace:
                 denied["namespace"] = namespace
@@ -278,7 +310,7 @@ def exercise_session_work(script, root, backend):
         following = dict(payload,input=[*payload["input"],
             {"type":"function_call","call_id":"r","name":"ticket_read_file","arguments":"{}"},
             {"type":"function_call_output","call_id":"r","output":"original response"}])
-        menu = publish("debug","compare",["compare"],writes,following)
+        menu = publish("debug","compare",["compare"],[*writes,shell],following)
         assert set(menu) == {"ticket_read_file","ticket_build","ticket_workflow"}
         assert menu["ticket_workflow"]["parameters"]["properties"]["action"]["enum"] == ["compare"]
         assert backend.forwarded[-1]["input"][-2:] == following["input"][-2:]
@@ -288,8 +320,42 @@ def exercise_session_work(script, root, backend):
         summary = backend.forwarded[-1]
         assert not summary["tools"] and "tool_choice" not in summary
         assert summary["input"][1:] == following["input"] and summary["instructions"] == compact["instructions"]
-        assert set(publish("debug","fix")) == {*writes,"ticket_read_file","ticket_build"}
+        assert set(publish("debug","fix",denied=[shell])) == {*writes,"ticket_read_file","ticket_build"}
         assert set(publish("change","build")) == {*writes,"ticket_read_file","ticket_build",shell}
+        bind(verificationOnly=True)
+        menu = publish("standard","work",verification=True)
+        assert set(menu) == {"ticket_read_file","ticket_build"}, menu
+        params = menu["ticket_build"]["parameters"]
+        assert {"system","mode","cwd"} <= set(params["required"])
+        assert set(params["properties"]["system"]["enum"]) == {"go","cmake"}
+        assert params["properties"]["mode"]["enum"] == ["test"]
+        assert set(publish("standard","ready",verification=True)) == {"ticket_read_file","ticket_build"}
+        for role, bound in (("test", True), ("test", False), ("read", True), ("unrecognized", True)):
+            child = dict(agent_facts("temp","demo"),agent_role=role,session_id=actor,task_id="temp-work",
+                         verificationOnly=True,sandbox="read-only")
+            parent = dict(agent_facts(actor,"demo"),agent_role="project_lead",session_id=actor,task_id="parent")
+            row = dict(thread="child-thread",project="demo",role=role,target=0,pinnedContext=child)
+            if bound:
+                row.update(parentAgent=actor,billingTask="parent")
+            save(root/"budget/policy.json", dict(version=2,executionPolicy=dict(version=1,mode="serial"),
+                 projectSessions={"demo":[dict(id=actor,role="project_main",relative_directories=["."])]},
+                 agents={actor:dict(thread=thread,project="demo",role="project_lead",target=0,pinnedContext=parent),
+                         "temp":row}))
+            permitted = role == "test" and bound
+            if permitted:
+                backend.output = [dict(type="function_call",name="ticket_build",
+                    call_id="child-test",arguments=json.dumps(dict(system="go",mode="test",cwd=".")))]
+            status, response = request(ep,payload,"child-thread")
+            assert status == 200 and response["output"] == backend.output, (role,bound,response)
+            sent = backend.forwarded[-1]
+            offered = {tool["name"]:tool for ns in sent["tools"] for tool in ns.get("tools",[ns])}
+            assert ("ticket_build" in offered) == permitted and set(offered) <= {"read_file","ticket_build"}, (role,bound,offered)
+            if role in ("test","read"):
+                assert "read_file" in offered, (role,bound,offered)
+            if permitted:
+                assert offered["ticket_build"]["parameters"]["properties"]["mode"]["enum"] == ["test"]
+                assert sent["parallel_tool_calls"] is False
+                backend.output = answer
         for prefix in (".", "docs/final"):
             bind(output_directory="D:/configured/export",ticket_output_directory=prefix)
             publish("change","build")
@@ -303,17 +369,20 @@ def exercise_session_work(script, root, backend):
             rules = backend.forwarded[-1]["instructions"]
             assert "ticket_output_directory" not in rules and "@output/" not in rules and "Read-only" in rules
         bind()
-        assert set(publish("spec","apply",["apply"],[*writes,"ticket_build"])) == {"ticket_workflow","ticket_read_file"}
+        assert set(publish("spec","apply",["apply"],[*writes,shell,"ticket_build"])) == {"ticket_workflow","ticket_read_file"}
+        mismatch = dict(payload,tools=[*tools[:-1],dict(tools[-1],parameters={"properties":{"action":{"enum":["compare"]}}})])
+        before = len(backend.forwarded)
+        assert request(ep,mismatch,thread)[0] == 400 and len(backend.forwarded)==before
         assert shell in publish("spec","implement",["task"])
         assert shell not in publish("spec","verify",["verify"],[shell])
         bind(True,owner_role="component",agent_role="component_lead")
         assert "ticket_build" in publish("change","build")
         bind()
-        save(state_file,dict(record,workflowSummary=dict(mode="debug",stage="escalated",actions=["resume"],denied_tools=[])))
+        save(state_file,dict(record,workflowSummary=workflow_summary(1,"debug","escalated",["resume"],direct=True)))
         before = len(backend.forwarded)
         terminal = host_lookup(ep,payload,thread,False,terminal=True)
         assert host_lookup(ep,payload,thread,True,terminal=True) == terminal and len(backend.forwarded) == before
-        valid = dict(record,workflowSummary=dict(mode="change",stage="build",actions=[],denied_tools=[]))
+        valid = dict(record,workflowSummary=workflow_summary(1,"change","build",direct=True))
         def rejected(body=payload):
             status, response = request(ep,body,thread)
             assert status == 400 and len(backend.forwarded) == before, response
@@ -339,7 +408,7 @@ def exercise_session_work(script, root, backend):
         assert "ticket_" not in str(backend.forwarded[-1]["tools"])
         assert "workflow" not in str(backend.forwarded[-1]["input"][1])
         bind(True)
-        assert request(ep,dict(payload,tools=[rea_group]),thread)[0] == 200
+        assert request(ep,dict(payload,tools=rea_group),thread)[0] == 200
         coordinated = backend.forwarded[-1]
         assert coordinated["tool_choice"] == "required"
         assert "rea_inspect" not in str(coordinated["tools"]) and "rea_run" not in str(coordinated["tools"])
@@ -359,7 +428,7 @@ def exercise(script, root, backend):
                                     "version":2,"executionPolicy":{"version":1,"mode":"serial"},
                                     "projectSessions":{"demo":members}})
     boundary = {"kind":"execute","event_id":"evt","project":"demo","number":1,"revision":2,"requester":"lead","responder":actor}
-    job = {"kind":"execute","hostEvent":True,"eventId":"evt","owner":actor,"turn":"resume","number":1,
+    job = {"kind":"execute","eventId":"evt","owner":actor,"turn":"resume","number":1,
            "revision":2,"phase":"running","resumedFrom":"old"}
     origin = {"userRequest":"Fix the score and test it", "turn":"human-turn", "thread":"lead-thread"}
     sibling = dict(number=2,project="demo",requester="lead",responder="tests",title="Independent score tests",origin=origin,
@@ -371,6 +440,8 @@ def exercise(script, root, backend):
     save(root/"collaborations/1.json",dict(boundary,title="Fix score",acceptance="expect 9",
          events=[{"action":"create"},{"action":"accept"}],origin=origin))
     save(private/"identity.json",{"projectId":"demo","number":1,"actorId":actor,"workspaceId":"snapshot"})
+    publish_origin(root,"demo","lead",origin,[1,2])
+    receipts = ReceiptManifest(root,"demo",actor,1,2,"snapshot")
 
     receipt_turn = job["resumedFrom"]
     def receipt(key, name, tm, output, status="completed", legacy=False, **overrides):
@@ -381,7 +452,10 @@ def exercise(script, root, backend):
         if legacy:
             call.pop("importsVersion")
         filename = digest("\0".join(call[k] for k in ("thread","turn","id")).encode()) + ".json"
-        save(root/"project-tool-runs"/digest(actor.encode())/filename,call)
+        path = root/"project-tool-runs"/digest(actor.encode())/filename
+        save(path,call)
+        if (call["ticketNumber"],call["ticketRevision"],call["session"],call["workspaceId"]) == (1,2,actor,"snapshot"):
+            receipts.add(path)
     receipt("r","ticket_read_file",1,{"ok":True,"version":"A","lines":["old"]})
     receipt("x","ticket_apply_patch",2,{"ok":True,"status":"modified","version":"B"})
     receipt("b","ticket_build",3,{"ok":True,"kind":"build","system":"go","cwd":"src","exit_code":0,"candidate_version":"shaB"})
@@ -418,13 +492,12 @@ def exercise(script, root, backend):
             "next":{"type":"string","enum":["inspect","change","verify","report"]},
             "reason":{"type":"string","minLength":1,"maxLength":500},"public_note":{"type":"string","maxLength":240}}}}
     with relay_process(script,root,backend) as ep:
-        opening = {**req,"input":[hist[0]],"tools":[{"type":"namespace","name":"mcp__gamesprout_project",
-                                "tools":[{"type":"function","name":"collaboration_inbox"},checkpoint_tool,
-                                         inspection_tool()]}]}
+        opening = {**req,"input":[hist[0]],"tools":[{"type":"function","name":"collaboration_inbox"},checkpoint_tool,
+                                inspection_tool()]}
         before = len(backend.forwarded)
         initial = host_lookup(ep,opening,thread,False)
         assert host_lookup(ep,opening,thread,True) == initial
-        assert initial["namespace"] == "mcp__gamesprout_project" and initial["name"] == "collaboration_inbox"
+        assert not initial.get("namespace") and initial["name"] == "collaboration_inbox"
         assert json.loads(initial["arguments"]) == {"number":1} and len(backend.forwarded)==before
         prior_boundary = {**boundary,"event_id":"prior-native-event"}
         resumed_boundary = {**boundary,"reconcile":True,"resumed_from":"old"}
@@ -433,9 +506,9 @@ def exercise(script, root, backend):
             {**hist[0],"output":json.dumps(resumed_boundary)}]}
         assert host_lookup(ep,replay,thread,True) == initial and len(backend.forwarded)==before
         continuation = {**opening,"input":[hist[0],initial,{"type":"function_call_output","call_id":initial["call_id"],
-                                                            "output":"reply from the registered MCP tool"}]}
+                                                            "output":"reply from the registered native tool"}]}
         assert request(ep,continuation,thread)[0]==200 and len(backend.forwarded)==before+1
-        assert "reply from the registered MCP tool" in str(backend.forwarded[-1]["input"])
+        assert "reply from the registered native tool" in str(backend.forwarded[-1]["input"])
         state, inputs = sent(ep)
         assert state["ticket"]["acceptance"]=="expect 9" and state["resumed_from"]=="old"
         assert state["background"]=={"original_user_request":origin["userRequest"]}
@@ -452,6 +525,7 @@ def exercise(script, root, backend):
         fixture_path(root/"collaborations/7.json").write_bytes(b"{")
         save(root/"collaborations/8.json",dict(sibling,number=8,events=[{"action":[]}]))
         save(root/"collaborations/9.json",[])
+        publish_origin(root,"demo","lead",origin,[1,2,5,6])
         isolated, _ = sent(ep)
         assert isolated["sibling_assignments"] == state["sibling_assignments"], isolated
         save(quarantine,dict(version=1,files=[],numbers=[1]))
@@ -459,6 +533,7 @@ def exercise(script, root, backend):
         assert request(ep,req,thread)[0] >= 400 and len(backend.forwarded)==before
         for n in range(5,10):
             fixture_path(root/f"collaborations/{n}.json").unlink()
+        publish_origin(root,"demo","lead",origin,[1,2])
         save(quarantine,dict(version=1,files=[],numbers=[]))
         observed = state["activity"]
         assert observed["scope_counts"]=={"assigned":1,"sibling":3,"other":1}
@@ -467,7 +542,8 @@ def exercise(script, root, backend):
                                  "version":"B","change":"modified","current":True}], state
         assert state["last_build"]["exit_code"]==0 and state["last_build"]["current"] and state["last_build"]["mode"]=="default"
         assert state["pending"][0]["call_id"]=="pending"
-        assert "obsolete source" not in str(inputs) and "LEAK" not in str(inputs)
+        assert "LEAK" not in str(inputs) and "obsolete source" not in str(state)
+        assert inputs[-len(hist):] == hist, "Current native history was rewritten"
         assert inputs[0] == rule and "OLD-ORDER-SENTINEL" not in str(inputs)
         assert inputs[-4:] == hist[-4:]
         # Native compaction appends the summary request as a user message, even
@@ -552,7 +628,7 @@ def exercise(script, root, backend):
         specs = [{"type":"function","name":name} for name in ("ticket_read_file","ticket_read_draft","ticket_list_directory","ticket_apply_patch","ticket_get_changes","collaboration_request")]
         specs.append(inspection_tool())
         specs.append(checkpoint_tool)
-        req["tools"] = [{"type":"namespace","name":"mcp__gamesprout_project","tools":specs}]
+        req["tools"] = specs
         def page(i, lo, hi, version="version1", path="src/ledger"):
             receipt(str(i), "ticket_read_file", i, {"ok":True,"version":version,
                 "lines":[{"number":n, "text":f"row {n}"} for n in range(lo,hi+1)]},
@@ -561,7 +637,7 @@ def exercise(script, root, backend):
             receipt(str(i), "ticket_list_directory", i, {"ok": True, "entries": [entry]},
                     args={"path": path, "offset": offset})
         def respond(name=None, args=None):
-            backend.output = [{"type":"function_call","namespace":"mcp__gamesprout_project","name":name,
+            backend.output = [{"type":"function_call","name":name,
                                "call_id":"reply","arguments":json.dumps(args or {})}] if name else []
         ledger, rules = "src/ledger", "src/score_rules"
         for i in range(11,23):
@@ -574,7 +650,7 @@ def exercise(script, root, backend):
         assert sent(ep)[0]["activity"] == state["activity"]
         assert (state["ticket"]["kind"],state["ticket"]["phase"]) == ("execute","running")
         ordinary = backend.forwarded[-1]
-        names = {f["name"] for f in ordinary["tools"][0]["tools"]}
+        names = {f["name"] for f in ordinary["tools"]}
         assert names == {f["name"] for f in specs}, names
         assert backend.counted[-1]["tools"] == ordinary["tools"]
         assert ordinary.get("tool_choice","auto") == "auto"
@@ -586,12 +662,13 @@ def exercise(script, root, backend):
         enabled.append({"type":"function","name":"ticket_workflow","parameters":{"type":"object",
             "properties":{"action":{"type":"string","enum":["propose","apply","compare","hypothesize"]}}}})
         original_tools = req["tools"]
-        req["tools"] = [{"type":"namespace","name":"mcp__gamesprout_project","tools":[*specs,*enabled]}]
+        req["tools"] = [*specs,*enabled]
         def publish(flow):
+            flow = workflow_summary(2,**flow)
             save(order_path, {**original_order,"workflow":{"private":"DO-NOT-INJECT"},"workflowSummary":flow})
             projected, current = sent(ep)
             assert projected["workflow"] == flow and "DO-NOT-INJECT" not in str(current)
-            return {tool["name"]:tool for tool in backend.forwarded[-1]["tools"][0]["tools"]}
+            return {tool["name"]:tool for tool in backend.forwarded[-1]["tools"]}
         writes = ["ticket_apply_patch","ticket_create_file","run_isolated_command"]
         menu = publish(dict(mode="explore",stage="explore",actions=[],denied_tools=writes+["ticket_build"]))
         assert set(menu).isdisjoint(writes+["ticket_build","ticket_workflow"]) and "ticket_read_file" in menu
@@ -636,13 +713,18 @@ def exercise(script, root, backend):
         pinned.pop("ticket_output_directory")
         pinned["output_directory"] = facts["output_directory"]
         save(policy_path,policy)
-        save(order_path, {**original_order, "workflowSummary":dict(mode="debug",stage="escalated",
+        save(order_path, {**original_order, "workflowSummary":workflow_summary(2,mode="debug",stage="escalated",
             actions=["resume"],denied_tools=writes+["ticket_build"])})
         before = len(backend.forwarded)
         terminal_id = host_lookup(ep,req,thread,True,terminal=True)
         assert host_lookup(ep,req,thread,False,terminal=True) == terminal_id and len(backend.forwarded)==before
+        for stale in (None,dict(workflow_summary(3)),dict(workflow_summary(2),denied_tools=[]),
+                      dict(workflow_summary(2),workflow_actions=["resume"])):
+            save(order_path,dict(original_order,workflowSummary=stale))
+            status, response = request(ep,req,thread)
+            assert status==400 and len(backend.forwarded)==before, response
         save(order_path, original_order)
-        assert "workflow" not in sent(ep)[0]
+        assert sent(ep)[0]["workflow"] == workflow_summary(2)
         req["tools"] = original_tools
         for i,path,offset in [(23,ledger,11),(24,ledger,12),(25,rules,20)]:
             directory(i,path,offset)
@@ -651,7 +733,7 @@ def exercise(script, root, backend):
             respond("ticket_checkpoint",args)
             state,_ = sent(ep)
             forwarded = backend.forwarded[-1]
-            assert [f["name"] for f in forwarded["tools"][0]["tools"]] == ["ticket_checkpoint"]
+            assert [f["name"] for f in forwarded["tools"]] == ["ticket_checkpoint"]
             assert forwarded["tool_choice"] == "required"
             receipt(str(i),"ticket_checkpoint",i,{"ok":True,**args},args=args)
             respond()
@@ -665,7 +747,7 @@ def exercise(script, root, backend):
             assert after_menu["activity"]["lookup_control"]["decision"]["next"] == "inspect"
             assert not any(p["call_id"].startswith("view-") for p in after_menu["pending"])
             assert not (after_menu.get("last_failure") or {}).get("call_id", "").startswith("view-")
-            assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"ticket_read_file","ticket_read_draft","ticket_list_directory","ticket_checkpoint","rea_inspect"}
+            assert {f["name"] for f in backend.forwarded[-1]["tools"]} == {"ticket_read_file","ticket_read_draft","ticket_list_directory","ticket_checkpoint","rea_inspect"}
             directory(i+1,path,offset)
         def rejected_checkpoint(*diagnostics):
             attempts = len(backend.forwarded)
@@ -673,7 +755,7 @@ def exercise(script, root, backend):
             assert status == 400, (status,body)
             assert len(backend.forwarded) == attempts + 1
             message = body["error"]["message"]
-            assert "checkpoint" in message and all(part in message for part in diagnostics), message
+            assert body["error"]["code"]=="budget_guard" and all(part in message for part in diagnostics), message
         respond("ticket_checkpoint", {"next":"inspect","reason":"Same already observed page"})
         rejected_checkpoint("next","inspect","change","verify","report")
         verify_reason = "Check the current changes before reporting the score."
@@ -705,7 +787,7 @@ def exercise(script, root, backend):
         assert (ticket["number"],ticket["revision"],ticket["latest_revision"],ticket["phase"]) == (1,2,2,"running")
         order = json.loads(fixture_path(root/"collaborations/1.json").read_bytes())
         assert [e["action"] for e in order["events"]] == ["create","accept"]
-        assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"collaboration_request","ticket_checkpoint"}
+        assert {f["name"] for f in backend.forwarded[-1]["tools"]} == {"collaboration_request","ticket_checkpoint"}
         print("PASS: repeated directory queries, sibling receipt ignored, incomplete report returned; ticket 1 revision 2 remains running")
         respond()
         directory(31,ledger,12,"new-inventory.txt")
@@ -740,7 +822,7 @@ def exercise(script, root, backend):
         assert review["covered"] == 0 and review["allow_inspection"]
         state,_ = sent(ep)
         assert state["activity"]["lookup_control"]["preparatory_read"]
-        assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {
+        assert {f["name"] for f in backend.forwarded[-1]["tools"]} == {
             "ticket_read_file","ticket_read_draft","ticket_apply_patch","ticket_checkpoint"}
         page(62,400,405,"version2")
         state,_ = sent(ep)
@@ -748,7 +830,7 @@ def exercise(script, root, backend):
         assert not state["activity"]["lookup_control"]["preparatory_read"]
         draft, = state["saved_drafts"]
         assert draft["path"] == "src/score.cpp" and draft["kind"] == "file"
-        assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {
+        assert {f["name"] for f in backend.forwarded[-1]["tools"]} == {
             "ticket_read_file","ticket_read_draft","ticket_apply_patch","ticket_checkpoint"}
         receipt("change-done","ticket_apply_patch",63,{"ok":True,"status":"modified","version":"written"},
                 args={"path":draft["path"],"draft_id":draft["draft_id"]})
@@ -806,7 +888,7 @@ def exercise(script, root, backend):
     req["client_metadata"]["x-codex-turn-metadata"] = json.dumps({"turn_id":"resume"})
     policy_path = root/"budget/policy.json"
     policy = json.loads(fixture_path(policy_path).read_bytes())
-    policy["agents"][actor]["target"] = 16384
+    policy["agents"][actor].update(target=16384, budgetPolicy=dict(window=16384,reserve=4096,margin=8))
     policy["agents"][actor]["thread"] = thread
     save(policy_path,policy)
     backend.counted = []
@@ -838,8 +920,15 @@ def exercise(script, root, backend):
     for i in range(4):
         record(f"list-{i}","ticket_list_directory",24+i,{"path":f"fixtures/{i}"},{"ok":True,"entries":[]})
     with relay_process(script,root,backend) as ep:
+        before = len(backend.forwarded)
+        status, refusal = request(ep,req,thread)
+        assert status == 400 and refusal["error"]["code"] == "context_length_exceeded", refusal
+        assert len(backend.forwarded)==before and paths[-1] in str(backend.counted[-1]["input"])
+        # With a sufficiently large native window every tool pair must reach the provider unchanged.
+        policy["agents"][actor].update(target=65536, budgetPolicy=dict(window=65536,reserve=4096,margin=8))
+        save(policy_path,policy)
         state, inputs = sent(ep)
-        assert count(backend.forwarded[-1]) + 4096 + 8 <= 16384
+        assert count(backend.forwarded[-1]) + 4096 + 8 <= 65536
         assert backend.counted[-1]["input"] == inputs
         match = next(x for x in state["reads"] if x["path"] == "src/pricing.cpp")
         assert match["version"] == sha and match["observed_ranges"] == [[1,4],[6,6]]
@@ -847,14 +936,14 @@ def exercise(script, root, backend):
             {"start_line":1,"end_line":4,"text":"\n".join(lines[:4])},
             {"start_line":6,"end_line":6,"text":lines[5]}]
         results = {i["call_id"]:i["output"] for i in inputs if i.get("call_id") and i.get("type")=="function_call_output"}
-        assert json.loads(results["price-a"]) == {"same_result_as":"price-a2"}
-        brief = json.loads(results["find"][-1]["text"])
-        assert brief["record_count"] == len(paths) and brief["matches"] == paths[:len(brief["matches"])]
-        assert 0 < len(brief["matches"]) < len(paths)
+        assert results["price-a"]==results["price-a2"]
+        assert json.loads(results["find"][-1]["text"])["matches"]==paths
         assert lines[4] not in json.dumps(inputs), "Another ticket or workspace supplied the missing source line"
         req["input"] = [{"type":"compaction","encrypted_content":"opaque"}]
+        policy["agents"][actor].update(target=16384, budgetPolicy=dict(window=16384,reserve=4096,margin=8))
+        save(policy_path,policy)
         restored, _ = sent(ep)
-        assert match in restored["reads"]
+        assert count(backend.forwarded[-1]) + 4096 + 8 <= 16384 and match in restored["reads"]
         # A file changed outside the previous receipt cannot provide exact text for an edit.
         source.write_bytes(b"constexpr int tax = 9;\n")
         stale, inputs = sent(ep)
@@ -863,11 +952,12 @@ def exercise(script, root, backend):
         record("edit-price","ticket_apply_patch",28,{"path":"src/pricing.cpp","expected_version":sha,
                "old_text":lines[0],"new_text":"constexpr int tax = 9;"},
                {"ok":True,"status":"modified","version":new_sha})
+        policy["agents"][actor].update(target=65536, budgetPolicy=dict(window=65536,reserve=4096,margin=8))
+        save(policy_path,policy)
         req["input"] = history
         edited, inputs = sent(ep)
         assert edited["edits"][-1]["version"] == new_sha and not edited["reads"]
-        assert all("superseded" in i["output"] for i in inputs if i.get("call_id","").startswith("price-")
-                   and i.get("type")=="function_call_output")
+        assert inputs[-len(history):]==history and sha not in str(edited["reads"])
         # A build preserves source, and an unrelated import need not invalidate an
         # unstamped source read whose exact bytes can still be authenticated.
         sha, lines = new_sha, ["constexpr int tax = 9;"]
@@ -881,13 +971,14 @@ def exercise(script, root, backend):
             for i, (name, args, key) in enumerate((
                     ("ticket_list_directory", {}, "entries"), ("ticket_search_text", {"query":"price"}, "matches"),
                     ("ticket_find_files", {"pattern":"*.cpp"}, "matches"))):
-                record(f"lookup-{tm+i}",name,tm+i,{"path":f"fixtures/{tm}", **args},{"ok":True,key:[]})
+                record(f"lookup-{tm+i}",name,tm+i,{"path":f"fixtures/{tm}", **args},{"ok":True,key:[]},legacy=False)
         lookups(31)
         assert len(sent(ep)[0]["recent_discovery_pages"]) == 3
         save(private/"imports.json", {"files":{"api.hpp":"next"}})
         clean, _ = sent(ep)
         assert clean["reads"] == rebuilt["reads"] and "recent_discovery_pages" not in clean
         clock_ms = fixture_path(private/"imports.json").stat().st_mtime_ns//1_000_000 + 1
+        generation = digest(fixture_path(private/"imports.json").read_bytes())
         lookups(clock_ms)
         assert len(sent(ep)[0]["recent_discovery_pages"]) == 3
         save(private/"imports.json", {"files":{"api.hpp":"next"},"pending":{"path":"src/pricing.cpp"}})
@@ -919,7 +1010,7 @@ def exercise(script, root, backend):
         assert notes["source_truncated"] and len(notes["lines"]) + notes["omitted_lines"] == 180
         assert {"line":81,"text":report_lines[80]} in notes["lines"] and {"line":82,"text":report_lines[81]} in notes["lines"]
         trimmed = next(i["output"] for i in inputs if i.get("call_id")=="pricing-red" and i["type"]=="function_call_output")
-        assert json.loads(trimmed[-1]["text"])["diagnostics"] == notes and backend.counted[-1]["input"] == inputs
+        assert json.loads(trimmed[-1]["text"]) == failure and backend.counted[-1]["input"] == inputs
         req["input"] = [{"type":"compaction","encrypted_content":"opaque"}]
         assert sent(ep)[0]["last_build"] == build
         args = {"path":"src/pricing.cpp"}
@@ -938,7 +1029,7 @@ def exercise(script, root, backend):
     # earlier page holds a searched patch site. Opaque compaction removes both
     # raw outputs, so the actual request must still contain the site's exact text.
     thread = "paged-repair-thread"
-    policy["agents"][actor].update(thread=thread, target=16384)
+    policy["agents"][actor].update(thread=thread,target=16384,budgetPolicy=dict(window=16384,reserve=4096,margin=8))
     save(policy_path,policy)
     lines = [f"    int field_{n} = read_value({n});" for n in range(1,282)]
     source.write_bytes(("\n".join(lines)+"\n").encode())
@@ -989,9 +1080,9 @@ def exercise(script, root, backend):
         assert tail not in json.dumps(inputs)
 
         # Retain native tool history while more files are read than the pinned summary can display.
-        # Replacing the oldest file must also invalidate the raw call/output pair in that history.
+        # Invalidate current evidence without rewriting the immutable historical call/output pair.
         thread = "rotation-thread"
-        policy["agents"][actor].update(thread=thread, target=0)
+        policy["agents"][actor].update(thread=thread,target=0,budgetPolicy=dict(window=131072,reserve=4096,margin=8))
         save(policy_path, policy)
         req["input"] = history = hist[:3]
         req["tools"] = original_tools
@@ -1009,11 +1100,14 @@ def exercise(script, root, backend):
         fixture_path(private / "workspace/src/source-0.txt").write_bytes(b"changed outside the active turn\n")
         refreshed, inputs = sent(ep)
         assert all(r["path"] != "src/source-0.txt" for r in refreshed["reads"])
-        assert original not in json.dumps(inputs), "A superseded native tool output survived file rotation"
+        assert original not in json.dumps(refreshed) and inputs[-len(history):]==history
+        req["input"] = [{"type":"compaction","encrypted_content":"rotated"}]
+        refreshed, inputs = sent(ep)
+        assert original not in json.dumps(inputs) and "src/source-0.txt" not in str(refreshed["reads"])
 
     req["tools"] = original_tools
     thread = original_thread
-    policy["agents"][actor].update(thread=thread, target=0)
+    policy["agents"][actor].update(thread=thread,target=0,budgetPolicy=dict(window=131072,reserve=4096,margin=8))
     save(policy_path,policy)
     # The same actor can own a sub-ticket as requester while serving its own.
     # A review must see the immutable delivery at its nominated revision only.
@@ -1063,6 +1157,7 @@ def exercise(script, root, backend):
     save(root/"collaboration-dispatch.json",{"jobs":[repair]})
     save(root/"collaborations/1.json",dict(boundary,title="Fix score",acceptance="expect 9",origin=origin,events=events))
     save(root/"collaborations/2.json",{**sibling,"events":[*events[:-1],{**events[-1],"note":"PRIVATE-SIBLING-DEFECT"}]})
+    ReceiptManifest(root,"demo",actor,1,5,"snapshot")
     req["input"]=[{"type":"compaction","encrypted_content":"reopened"}]
     req["client_metadata"]["x-codex-turn-metadata"]=json.dumps({"turn_id":"repair-turn"})
     with relay_process(script,root,backend) as ep:
@@ -1079,7 +1174,7 @@ def exercise(script, root, backend):
             number, rev = (2,3) if review else (1,2)
             env = {**(other if review else boundary),"delivery_version":int(review)}
             key, turn = "final-"+action, "closing-"+action
-            op = "mcp:" + digest(json.dumps([actor,thread,turn,key],separators=(",",":")).encode())
+            op = "dynamic:" + digest(json.dumps([actor,thread,turn,key],separators=(",",":")).encode())
             events = [{"action":"create"},{"action":"accept"}] + ([old] if review else [])
             history = [{"type":"function_call_output","name":"gamesprout_collaboration_event","output":json.dumps(env)},
                 {"type":"function_call","name":"collaboration_inbox","arguments":json.dumps({"number":number}),"call_id":"in"},
@@ -1091,7 +1186,8 @@ def exercise(script, root, backend):
                 path, line = "src/pricing.cpp", 53
                 data = fixture_path(private/"workspace"/path).read_bytes()
                 evidence = data.decode().splitlines()[line-1]
-                active = {**env,"title":"Inventory the score source","acceptance":"Report the declaration on line 53","events":events}
+                active = {**env,"title":"Inventory the score source","acceptance":"Report the declaration on line 53",
+                          "events":events,"workflowSummary":workflow_summary(len(events))}
                 order_file = root/f"collaborations/{number}.json"
                 save(order_file,active)
                 save(root/"collaboration-dispatch.json",{"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
@@ -1099,9 +1195,9 @@ def exercise(script, root, backend):
                         "lines":[{"number":line,"text":evidence,"truncated":False}]},turn=turn,importsVersion=generation,
                         args={"path":path,"start_line":line,"line_count":1})
                 req["input"] = history
-                req["tools"] = [{"type":"namespace","name":"mcp__gamesprout_project","tools":specs}]
+                req["tools"] = specs
                 args = {"next":"report","reason":"The requested declaration is present in the observed source."}
-                choice = {"type":"function_call","name":"ticket_checkpoint","namespace":"mcp__gamesprout_project",
+                choice = {"type":"function_call","name":"ticket_checkpoint",
                           "call_id":"inventory-step","arguments":json.dumps(args)}
                 backend.output = [choice]
                 ordinary, _ = sent(ep, expected_output=[choice])
@@ -1118,14 +1214,14 @@ def exercise(script, root, backend):
                 assert "lookup_control" not in sent(ep)[0]["activity"]
                 receipt(choice["call_id"],"ticket_checkpoint",72,confirmation,turn=turn,args=args)
                 note = f"{path}:{line} declares {evidence.strip()}"
-                call.update(namespace="mcp__gamesprout_project",arguments=json.dumps({
+                call.update(arguments=json.dumps({
                     "action":"deliver","number":number,"revision":rev,"note":note}))
                 backend.output = [call]
                 reporting, _ = sent(ep, expected_output=[call])
                 control = reporting["activity"]["lookup_control"]
                 assert control["stage"] == "act" and control["decision"] == {**args,"call_id":choice["call_id"]}
                 assert reporting["ticket"]["phase"] == "running" and "delivery" not in reporting
-                assert {f["name"] for f in backend.forwarded[-1]["tools"][0]["tools"]} == {"collaboration_request","ticket_checkpoint"}
+                assert {f["name"] for f in backend.forwarded[-1]["tools"]} == {"collaboration_request","ticket_checkpoint"}
                 assert json.loads(fixture_path(order_file).read_bytes()) == active
             # Seed the collaboration event as a separate executor acknowledgement.
             events.append({"action":action,"actor":actor,"operation":op,**({"note":note} if not review else {})})
@@ -1151,7 +1247,7 @@ def exercise(script, root, backend):
             req["input"][-1]["output"]=current_output
             req["input"][-2]["namespace"]="different_project"
             assert request(ep,req,thread)[0] == 400
-            req["input"][-2]["namespace"]="mcp__gamesprout_project"
+            del req["input"][-2]["namespace"]
             req["input"][-2]["call_id"] = req["input"][-1]["call_id"] = "forged-call"
             assert request(ep,req,thread)[0] == 400
             assert len(backend.forwarded)==before

@@ -1,4 +1,4 @@
-"""Test filtered Git delivery through the desktop's real MCP and dispatch services."""
+"""Test filtered Git delivery through the desktop's real dynamic tool and dispatch services."""
 import hashlib
 import os
 from pathlib import Path

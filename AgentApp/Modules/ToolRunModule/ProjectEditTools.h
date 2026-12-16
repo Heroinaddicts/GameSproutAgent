@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ProjectReadTools.h"
+#include "../Shared/DocumentLimits.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/WorkspaceAccess.h"
@@ -32,13 +33,6 @@ inline Result error(const QString& code, const QString& message, const QString& 
 
 inline QString version(const QByteArray& bytes) {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-}
-
-inline bool validText(const QString& text) {
-    if (!text.isValidUtf16()) return false;
-    for (const auto c : text)
-        if (c.unicode() < 32 && c != '\n' && c != '\r' && c != '\t' && c != '\f') return false;
-    return true;
 }
 
 // Require a writable regular file with no other directory entries, including hard links.
@@ -213,8 +207,10 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
     static const QRegularExpression sha(QStringLiteral("\\A[a-f0-9]{64}\\z"));
     auto before = args["old_text"].toString();
     auto after = args[create ? "content" : "new_text"].toString();
+    if (exporting && !commandOutput && after.size() > DocumentLimits::DocumentUnits)
+        return reject("INVALID_ARGUMENT", QStringLiteral("文档最多 %1 个 UTF-16 单元。").arg(DocumentLimits::DocumentUnits));
     if ((!create && !sha.match(previous).hasMatch()) || before.size() > limit || after.size() > limit
-        || !validText(before) || !validText(after))
+        || !DocumentLimits::validText(before) || !DocumentLimits::validText(after))
         return reject("INVALID_ARGUMENT", "Supply bounded UTF-8 text and, when editing, the SHA-256 from read_file.");
 
     if (cancelledNow()) return stopped();
@@ -260,7 +256,7 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
         if (version(original) != previous) return changed();
         QStringDecoder decoder(QStringConverter::Utf8, QStringConverter::Flag::Stateless);
         QString content = decoder(original);
-        if (decoder.hasError() || !validText(content)) return reject("NON_TEXT", "Editing requires valid UTF-8 text.");
+        if (decoder.hasError() || !DocumentLimits::validText(content)) return reject("NON_TEXT", "Editing requires valid UTF-8 text.");
         // Model-visible lines omit CR. Match uniform LF and CRLF files in their native style.
         const auto crlf = content.count("\r\n");
         if (!crlf || crlf == content.count('\n')) {

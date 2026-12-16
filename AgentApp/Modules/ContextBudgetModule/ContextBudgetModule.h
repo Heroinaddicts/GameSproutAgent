@@ -13,6 +13,8 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void Release(AgentApp::AgentModuleApi*) override;
     void EnsureEndpoint(Ready ready) override;
     void SetDisconnectHandler(std::function<void(const QString&)> fn) override { disconnected_ = std::move(fn); }
+    void SetNativeMemoryHandler(MemoryHandler handler) override { memoryHandler_ = std::move(handler); }
+    void NativeMemory(const QJsonObject& event, const QJsonObject& row);
     bool Bind(const QString&, AgentContextRole, const QString&, QString&, const QString& reviewerModel,
               const QString& projectId, const QJsonObject& pinnedContext, const QString& modelProfileId) override;
     ContextBudgetSnapshot Snapshot(const QString&, AgentContextRole, const QString*) const override;
@@ -29,6 +31,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void ConfigureRelay();
     enum class Provider { Remote, Strata, Basalt };
     struct Route {
+        QString profileId;
         Provider provider = Provider::Remote;
         int window = 0;
         int capacity = 0;
@@ -57,6 +60,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
     QHash<quint64,std::function<void(const QString&)>> listeners_;
     QList<Ready> waiting_;
     std::function<void(const QString&)> disconnected_;
+    MemoryHandler memoryHandler_;
     QProcess process_;
     quint64 nextId_ = 0;
     QString directory_, policy_, endpoint_, diagnostics_, startupError_;

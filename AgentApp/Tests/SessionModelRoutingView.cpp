@@ -1,4 +1,5 @@
 #include "ISessionModule.h"
+#include "IAgentHistory.h"
 #include "IModelSettings.h"
 #include <QApplication>
 #include <QElapsedTimer>
@@ -11,6 +12,7 @@ struct Submission {
 
 class SessionModelRoutingView final : public AgentApp::IAgentView {
     IModelSettings* models_ = nullptr;
+    IAgentHistory* history_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     QList<Submission> turns_;
     QElapsedTimer timer_;
@@ -20,7 +22,8 @@ class SessionModelRoutingView final : public AgentApp::IAgentView {
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         models_ = api->GetAgentModule<IModelSettings>("ProjectModule");
-        return models_ && AgentGetModule(api, sessions_, SessionModule);
+        history_ = api->GetAgentModule<IAgentHistory>("AgentRunModule");
+        return history_ && models_ && AgentGetModule(api, sessions_, SessionModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void stop(const QString& message, int code) {
@@ -85,6 +88,24 @@ class SessionModelRoutingView final : public AgentApp::IAgentView {
             sawAnswer |= message.role == "assistant" && message.text == turn.answer;
         }
         if (!sawUser || !sawAnswer) return;
+        if (resumed_ && index_==0) {
+            QJsonArray attempts;
+            for (const auto& actor : sessions_->Sessions("p"))
+                for (const auto& trace : history_->Turns(actor.id))
+                    for (const auto& e : history_->Timeline(trace.root)) {
+                        if (e.action!="deliver" || (e.kind!="tool-start" && e.kind!="tool-result")) continue;
+                        if (actor.id!=child_ || trace.root.parentThreadId!=actor.threadId ||
+                            trace.root.parentTurnId!=qEnvironmentVariable("AGENT_ROUTE_TURN"))
+                            return stop("Delivery crossed sessions or turns",2);
+                        attempts.append(QJsonArray{e.itemId,e.kind,e.ticket,e.outcome,
+                                                   e.toolTarget.value("number").toInteger(-1)});
+                    }
+            if (attempts!=QJsonArray{QJsonArray{"bad-field","tool-start",1,"",1},
+                                     QJsonArray{"bad-field","tool-result",1,"error",-1},
+                                     QJsonArray{"stale","tool-start",0,"",-1},
+                                     QJsonArray{"stale","tool-result",0,"error",-1}})
+                return stop("Incorrect delivery target or result",2);
+        }
         submitted_ = false;
         if (++index_ == turns_.size()) stop("Verified session routing transcript", 0);
     }

@@ -58,13 +58,7 @@ QJsonObject encode(const CollaborationRequest& request) {
             {"task",request.taskId},{"parentNumber",request.parentNumber},{"parentRevision",request.parentRevision},{"events",events}};
     // Keep the model-facing projection separate from private replay identities and previous versions.
     data["workflow"] = request.workflow;
-    auto projection = WorkflowRules::summary(request.workflow);
-    if (request.status == "delivered" && request.workflow.value("mode") != "standard") {
-        projection["next"] = QStringLiteral("复核本次交付的依据和验收条件，逐个打开附件，再说明签收或退回理由。");
-        projection["actions"] = QJsonArray{};
-        if (request.workflow.contains("items")) projection["items"] = request.workflow.value("items");
-    }
-    data["workflowSummary"] = projection;
+    data["workflowSummary"] = WorkflowRules::ticketSummary(request.workflow,request.revision,request.status);
     if (!request.publishedSpecs.isEmpty()) {
         QJsonArray versions;
         for (const auto& entry : request.publishedSpecs) versions.append(entry);
@@ -85,8 +79,9 @@ bool reject(QString& error, const QString& message) {
 bool CollaborationModule::DecodeRecord(const QJsonObject& object, CollaborationRequest& request) {
     request.workflow = object.contains("workflow") ? object.value("workflow").toObject()
                                                    : WorkflowRules::initial("standard");
-    if (WorkflowRules::initial(request.workflow.value("mode").toString()).isEmpty() ||
-        request.workflow.value("stage").toString().isEmpty()) return false;
+    if (!WorkflowRules::validStage(request.workflow) ||
+        request.workflow.value("specRevision").toInt(-1) < 0 ||
+        !request.workflow.value("verificationOnly").isBool()) return false;
     for (const auto& publication : object.value("publishedSpecs").toArray()) {
         if (!publication.isObject()) return false;
         request.publishedSpecs.append(publication.toObject());
@@ -118,7 +113,8 @@ bool CollaborationModule::DecodeRecord(const QJsonObject& object, CollaborationR
         e.actorId = row["actor"].toString();
         e.note = row["note"].toString();
         e.snapshotId = row["snapshot"].toString();
-        if (!row["paths"].isArray() || !row["received"].isBool()) return false;
+        if (!row["paths"].isArray() || !row["received"].isBool() ||
+            (WorkflowRules::verificationOnly(request.workflow) && !row["paths"].toArray().isEmpty())) return false;
         for (const auto path : row["paths"].toArray()) {
             if (!path.isString() || path.toString().isEmpty()) return false;
             e.paths << path.toString();
@@ -135,7 +131,9 @@ bool CollaborationModule::DecodeRecord(const QJsonObject& object, CollaborationR
         e.deliveryVersion = request.deliveryVersion + (e.action == "deliver");
         appendEvent(request,std::move(e),status);
     }
-    return request.revision > 0;
+    return request.revision > 0 && (!object.contains("workflowSummary") ||
+        WorkflowRules::samePolicy(object["workflowSummary"].toObject(),
+            WorkflowRules::ticketSummary(request.workflow,request.revision,request.status)));
 }
 
 bool CollaborationModule::Initialize(AgentApp::AgentModuleApi* api) {
@@ -188,7 +186,16 @@ bool CollaborationModule::Save(const CollaborationRequest& request, QString& err
     auto turns = repairTurns_.value(request.number);
     if (!repairTurn.isEmpty()) turns.append(repairTurn);
     if (!turns.isEmpty()) data["repairTurns"] = turns;
-    if (!AgentApp::StateFile::Save(path,data,error)) return false;
+    // Publish prospective membership first. Until the new ticket exists, a
+    // reader cannot validate the set. A failed save restores the previous set.
+    const bool newRoot = !records_.contains(request.number) && !request.parentNumber && !request.origin.turnId.isEmpty();
+    const QStringList origin{request.projectId,request.requesterId,request.origin.threadId,request.origin.turnId};
+    if (newRoot && !PublishOrigin(origin,request.number,error)) return false;
+    if (!AgentApp::StateFile::Save(path,data,error)) {
+        QString restoreError;
+        if (newRoot && !PublishOrigin(origin,0,restoreError)) error += restoreError;
+        return false;
+    }
     if (!repairTurn.isEmpty()) repairTurns_.insert(request.number,turns);
     if (!records_.contains(request.number)) IndexTicket(request);
     records_.insert(request.number,request);
@@ -205,12 +212,27 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                                 int frozenSpecRevision) {
     error.clear();
     if (frozenSpecRevision < -1) return reject(error,QStringLiteral("提交时绑定的项目规格修订无效。"));
-    const auto [workflowMode,verificationOnly] = TaskIntent::assignment(origin.userRequest,title,acceptance);
+    auto [workflowMode,verificationOnly] = TaskIntent::assignment(origin.userRequest,title,acceptance);
+    const auto sourceTicket = records_.constFind(parentNumber);
+    if (sourceTicket != records_.cend()) verificationOnly |= WorkflowRules::verificationOnly(sourceTicket->workflow);
+    if (!taskId.isEmpty()) {
+        const auto tasks = tasks_->Records(requesterId);
+        const auto source = std::find_if(tasks.cbegin(),tasks.cend(),[&](const auto& task){ return task.id == taskId; });
+        if (source == tasks.cend()) return reject(error,QStringLiteral("关联任务不属于发起会话。"));
+        verificationOnly |= source->spec.verificationOnly ||
+                            TaskIntent::verificationOnly(source->spec.goal,source->spec.acceptance);
+    }
+    if (verificationOnly && workflowMode == "explore")
+        return reject(error,QStringLiteral("只读调查不能通过关联任务扩大为测试执行。"));
+    if (verificationOnly) workflowMode = QStringLiteral("standard");
     auto workflow = WorkflowRules::initial(workflowMode);
     if (workflow.isEmpty()) return reject(error,QStringLiteral("无法识别本次任务的执行规则。"));
-    if (verificationOnly) workflow["verificationOnly"] = true;
-    if (requesterId == responderId || !InProject(projectId,requesterId) || !InProject(projectId,responderId))
+    workflow["verificationOnly"] = verificationOnly;
+    const auto responder = roster_->FindSession(projectId,responderId);
+    if (requesterId == responderId || !InProject(projectId,requesterId) || !responder)
         return reject(error,QStringLiteral("请在同一项目中选择两个不同的会话。"));
+    if (responder->parentSessionId.isEmpty())
+        return reject(error,QStringLiteral("项目主会话负责协调和验收，请选择职责子会话接单。"));
     if (operationId.trimmed().isEmpty() || title.trimmed().isEmpty() || acceptance.trimmed().isEmpty())
         return reject(error,QStringLiteral("请求需要目标、验收条件和操作标识。"));
     const bool fromCoordinator = origin != CollaborationOrigin{};
@@ -219,16 +241,16 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
         return reject(error,QStringLiteral("派单缺少此次用户回合的确切来源。"));
     if (fromCoordinator && !CoordinatorOwnsTurn(projectId,requesterId,origin))
         return reject(error,QStringLiteral("用户需求来源不属于当前项目主会话的线程。"));
+    if (isolatedOperations_.contains({requesterId,operationId}))
+        return reject(error,QStringLiteral("此操作涉及已隔离的工单，请先恢复工单记录。"));
     const qint64 prior = operations_.value(requesterId).value(operationId);
     if (prior) {
-        if (IsQuarantined(prior))
-            return reject(error,QStringLiteral("此操作涉及已隔离的工单 #%1，请先恢复工单记录。").arg(prior));
         const auto& request = records_.constFind(prior).value();
         if (request.history.first().operationId != operationId || request.requesterId != requesterId ||
             request.projectId != projectId || request.responderId != responderId || request.title != title.trimmed() ||
             request.acceptance != acceptance.trimmed() || request.taskId != taskId ||
             request.parentNumber != parentNumber || request.parentRevision != parentRevision || request.origin != origin ||
-            request.workflow.value("mode") != workflowMode)
+            request.workflow.value("mode") != workflowMode || WorkflowRules::verificationOnly(request.workflow) != verificationOnly)
             return reject(error,QStringLiteral("此操作标识已用于不同的协作操作。"));
         result = request;
         return true;
@@ -280,7 +302,8 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
             return reject(error,QStringLiteral("只能从当前由本会话执行的工单修订派生协作请求。"));
         if (parent->workflow.value("stage") == "escalated")
             return reject(error,QStringLiteral("调试工单等待发起方复核，不能派发新的依赖。"));
-        if (workflowMode != "explore" && !WorkflowRules::checkTool(parent->workflow,"ticket_apply_patch").isEmpty())
+        if (!WorkflowRules::verificationOnly(parent->workflow) && workflowMode != "explore" &&
+            !WorkflowRules::checkTool(parent->workflow,"ticket_apply_patch").isEmpty())
             return reject(error,QStringLiteral("当前阶段只允许派生只读调研工单。"));
         // A caller can serve a separate task while waiting. Only reject recursion
         // into the same assignment, not a distinct request to an earlier participant.
@@ -289,11 +312,6 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                 return reject(error,QStringLiteral("同一任务已在本工单的依赖链中。"));
             parent = records_.constFind(parent->parentNumber);
         }
-    }
-    if (!taskId.isEmpty()) {
-        const auto tasks = tasks_->Records(requesterId);
-        if (std::none_of(tasks.cbegin(),tasks.cend(),[&](const AgentTaskRecord& task){ return task.id == taskId; }))
-            return reject(error,QStringLiteral("关联任务不属于发起会话。"));
     }
     if (lastNumber_ == std::numeric_limits<qint64>::max())
         return reject(error,QStringLiteral("协作编号已用尽。"));
@@ -359,6 +377,8 @@ bool CollaborationModule::DeliverWorkspace(const QString& projectId, const QStri
 void CollaborationModule::DeliverAsync(const QString& project, const QString& actor, qint64 number, int revision,
                                         const QString& note, const QStringList& paths, const QString& operation,
                                         std::function<bool()> stillCurrent, DeliveryReply reply) {
+    if (paths.isEmpty())
+        return VerifyAsync(project,actor,number,revision,"deliver",note,operation,std::move(stillCurrent),std::move(reply));
     Capture capture;
     CollaborationRequest result;
     QString error;
@@ -388,12 +408,18 @@ void CollaborationModule::DeliverAsync(const QString& project, const QString& ac
 void CollaborationModule::SignAsync(const QString& project, const QString& actor, qint64 number, int revision,
                                     const QString& note, const QString& operation,
                                     std::function<bool()> stillCurrent, DeliveryReply reply) {
-    if (!stillCurrent()) { reply(false,{},QStringLiteral("回合已结束，未签收。")); return; }
+    VerifyAsync(project,actor,number,revision,"sign",note,operation,std::move(stillCurrent),std::move(reply));
+}
+
+void CollaborationModule::VerifyAsync(const QString& project, const QString& actor, qint64 number, int revision,
+                                      const QString& action, const QString& note, const QString& operation,
+                                      std::function<bool()> stillCurrent, DeliveryReply reply) {
+    if (!stillCurrent()) { reply(false,{},QStringLiteral("回合已结束，未变更工单。")); return; }
     Verification verify;
     CollaborationRequest result;
     QString error;
-    const bool ok = ApplyAction(project,actor,number,revision,"sign",note,{},operation,result,error,
-                                false,0,{},nullptr,{},&verify);
+    const bool ok = ApplyAction(project,actor,number,revision,action,note,{},operation,result,error,
+                                action == "deliver",0,{},nullptr,{},&verify);
     if (!ok || !verify) { reply(ok,result,error); return; }
 
     // Compare the relevant deliveries and proofs again after I/O. Reading a
@@ -403,7 +429,9 @@ void CollaborationModule::SignAsync(const QString& project, const QString& actor
         for (const auto& item : projects_->Projects())
             if (item.id == project) root = item.path;
         QMap<qint64, QPair<int, QJsonObject>> proofs;
-        const auto tickets = IntegrationAcceptance::group(records_,records_.value(number));
+        const auto subject = records_.value(number);
+        proofs.insert(number,{subject.revision,subject.workflow});
+        const auto tickets = IntegrationAcceptance::group(records_,subject);
         for (const auto& ticket : tickets)
             proofs.insert(ticket.number,{ticket.revision,ticket.workflow});
         return std::make_pair(root,proofs);
@@ -413,18 +441,18 @@ void CollaborationModule::SignAsync(const QString& project, const QString& actor
         Checked result{};
         result.passed = verify(result.proof,result.reason);
         return result;
-    }, [this,project,actor,number,revision,note,operation,snapshot,before=snapshot(),
+    }, [this,project,actor,number,revision,action,note,operation,snapshot,before=snapshot(),
         stillCurrent=std::move(stillCurrent),reply=std::move(reply)](const auto& checked) {
-        if (!stillCurrent()) { reply(false,{},QStringLiteral("验收时回合已停止，未签收。")); return; }
+        if (!stillCurrent()) { reply(false,{},QStringLiteral("核验时回合已停止，未变更工单。")); return; }
         if (!checked.passed) { reply(false,{},checked.reason); return; }
         if (before != snapshot()) {
-            reply(false,{},QStringLiteral("验收期间项目或相关交付已变化，请核对最新版本后重新签收。"));
+            reply(false,{},QStringLiteral("核验期间项目或相关交付已变化，请核对最新版本后重试。"));
             return;
         }
         CollaborationRequest saved;
         QString reason;
-        const bool committed = ApplyAction(project,actor,number,revision,"sign",note,{},operation,
-                                            saved,reason,false,0,{},nullptr,{},nullptr,checked.proof);
+        const bool committed = ApplyAction(project,actor,number,revision,action,note,{},operation,
+                                            saved,reason,action == "deliver",0,{},nullptr,{},nullptr,&checked.proof);
         reply(committed,saved,reason);
     });
 }
@@ -447,17 +475,20 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
                                       const QString& action, const QString& note, const QStringList& paths,
                                       const QString& operationId, CollaborationRequest& result, QString& error,
                                       bool fromWorkOrder, int signedVersion, const CollaborationOrigin& feedback,
-                                      Capture* prepare, const QString& captured, Verification* pending, QJsonObject proof,
+                                      Capture* prepare, const QString& captured, Verification* pending, const QJsonObject* checked,
                                       const QJsonObject& revalidation) {
     error.clear();
     auto found = records_.constFind(number);
-    if (found == records_.cend() || found->projectId != projectId || !InProject(projectId,actorId) ||
+    const auto actor = roster_->FindSession(projectId,actorId);
+    if (found == records_.cend() || found->projectId != projectId || !actor ||
         (found->requesterId != actorId && found->responderId != actorId))
         return reject(error,QStringLiteral("当前会话无权操作此协作请求。"));
     if (operationId.trimmed().isEmpty() || action == "create")
         return reject(error,QStringLiteral("协作操作或标识无效。"));
     if (action == "reopen" && (signedVersion < 1 || found->requesterId != actorId || note.trimmed().isEmpty()))
         return reject(error,QStringLiteral("签收后返修需要原发单会话指定已签收的交付版本，并说明观察到的缺陷。"));
+    if (isolatedOperations_.contains({actorId,operationId}))
+        return reject(error,QStringLiteral("此操作涉及已隔离的工单，请先恢复工单记录。"));
     const auto prior = operations_.value(actorId).value(operationId);
     if (prior) {
         if (prior == number && expectedRevision >= 1 && expectedRevision < found->revision) {
@@ -476,17 +507,15 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
         return reject(error,QStringLiteral("返修所指的版本与工单 #%1 当前的交付 R%2 不一致。").arg(number).arg(found->deliveryVersion));
     const auto status = nextStatus(*found,action,actorId);
     if (status.isEmpty()) return reject(error,QStringLiteral("当前会话或请求状态不允许这项操作。"));
+    if (actorId == found->responderId && actor->parentSessionId.isEmpty())
+        return reject(error,QStringLiteral("项目主会话不能接单或交付执行结果。"));
     if (action == "sign" && found->workflow.value("mode") != "standard" && note.trimmed().isEmpty())
         return reject(error,QStringLiteral("请说明核对了哪些验收条件和证据，再签收本次交付。"));
     if ((action == "sign" || (action == "deliver" && found->workflow.value("verificationOnly").toBool()))
         && !VerificationReady(*found,error)) return false;
-    if (action == "sign" && proof.isEmpty()) {
-        Verification verify;
-        if (!PrepareIntegration(*found,verify,error)) return false;
-        if (verify && pending) { *pending=std::move(verify); return true; }
-        if (verify && !verify(proof,error)) return false;
-    }
     if (action == "deliver") {
+        if (WorkflowRules::verificationOnly(found->workflow) && !paths.isEmpty())
+            return reject(error,QStringLiteral("验证工单仅可交付测试结果，不能发布文件。"));
         const auto missing = WorkflowRules::canDeliver(found->workflow,paths);
         if (!missing.isEmpty()) return reject(error,missing);
         for (const auto& child : std::as_const(records_)) {
@@ -497,6 +526,14 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
     }
     if (!validDetail(action,note,paths))
         return reject(error,QStringLiteral("交付时请填写交付说明，退回时请填写理由。仅交付可附带文件。"));
+    QJsonObject proof;
+    if (checked) proof = *checked;
+    else if (action == "sign" || (action == "deliver" && WorkflowRules::verificationOnly(found->workflow))) {
+        Verification verify;
+        if (!PrepareIntegration(*found,verify,error)) return false;
+        if (verify && pending) { *pending=std::move(verify); return true; }
+        if (verify && !verify(proof,error)) return false;
+    }
     auto request = *found;
     if (action == "sign" && !proof.isEmpty()) request.workflow["integrationProof"] = proof;
     if (action == "return" || action == "reopen") {
@@ -515,7 +552,6 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
             request.workflow["verificationHistory"] = history;
             // Keep the test targets but retire the proof of the earlier execution.
             IntegrationAcceptance::observe(request.workflow,request.revision,{},false,{});
-            request.workflow.remove("verificationReceipts");
             if (!revalidation.isEmpty()) request.workflow["revalidation"] = revalidation;
             else request.workflow.remove("revalidation");
         }
@@ -523,6 +559,7 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
         request.workflow.remove("synced");
         request.workflow.remove("archived");
         request.workflow.remove("observedCalls");
+        request.workflow.remove("verificationReceipts");
     }
     CollaborationEvent event;
     if (action == "deliver") {
@@ -624,6 +661,7 @@ void CollaborationModule::Release(AgentApp::AgentModuleApi*) {
     listeners_.clear();
     records_.clear();
     operations_.clear();
+    isolatedOperations_.clear();
     isolatedAssignments_.clear();
     quarantined_.clear();
     recoveryWarnings_.clear();

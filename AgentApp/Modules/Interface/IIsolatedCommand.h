@@ -18,6 +18,17 @@ public:
         return name == "run_isolated_command" || name == "ticket_build" || IsFileTool(name);
     }
     virtual ~IIsolatedCommand() = default;
+    // After PrepareWorkspace and before binding the relay, including a new revision with no tools yet.
+    virtual bool PrepareReceipts(const QString& projectId, const QString& sessionId, qint64 number,
+                                 int revision, QString& error) = 0;
+    // No ticket is inherited. The adapter authenticates the live parent and
+    // child turns. The runner checks the task, run and current project roster.
+    struct ChildTest {
+        QString projectId, taskId, runId;
+        QStringList scope;
+    };
+    virtual void ExecuteChildTest(const ProjectToolCall& call, const ChildTest& binding,
+                                  IToolRunModule::Completion done) = 0;
     virtual void ExecuteIsolated(const ProjectToolCall& call, const QStringList& writable, const QString& ticket,
                                  IToolRunModule::Completion completion) = 0;
 };

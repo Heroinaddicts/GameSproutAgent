@@ -2,6 +2,7 @@
 
 #include "AgentApprovalMode.h"
 #include "AgentLauncherApi.h"
+#include "INativeSkills.h"
 #include <QList>
 #include <optional>
 #include <QString>
@@ -108,7 +109,8 @@ public:
     virtual bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) = 0;
     virtual AgentConversation Conversation(const QString& sessionId) const = 0;
     virtual QList<AgentCollaborationWork> CollaborationWork(const QString& sessionId) const = 0;
-    virtual bool Send(const QString& sessionId, const QString& text, QString& error) = 0;
+    virtual bool Send(const QString& sessionId, const QString& text, QString& error,
+                      const INativeSkills::Selection& skills = {}) = 0;
     virtual bool Interrupt(const QString& sessionId, QString& error) = 0;
     // Empty ID indicates a list/selection change. All callbacks run on the GUI thread.
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
@@ -116,9 +118,12 @@ public:
     // Authenticated dispatch identity, including the tail of a turn whose request
     // already moved to the next participant. An unrelated/manual turn returns number 0.
     virtual AgentCollaborationWork CollaborationTurn(const QString& sessionId, const QString& turnId) const = 0;
-    // Only a submitted host event without a native turn ID requires reading its rollout receipt.
+    // Only a submitted host event without a native turn ID needs a native tool-output receipt.
     virtual QString PendingCollaborationReceipt(const QString& sessionId) const = 0;
-    // Persist the exact automatic job's submission intent before the adapter sends turn/start.
-    virtual bool RecordProjectTurnSubmission(const QString& sessionId, const QString& text) = 0;
+    // Persist the native queue claim or exact automatic event before its one start RPC.
+    virtual bool RecordProjectTurnSubmission(const QString& sessionId, const QString& text,
+                                             const QString& queuedSubmissionId = {}) = 0;
     virtual bool SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) = 0;
+    // Exact native turns whose terminal state is needed before a cold snapshot.
+    virtual QStringList PendingCollaborationTurns(const QString& sessionId, const QString& threadId) const = 0;
 };

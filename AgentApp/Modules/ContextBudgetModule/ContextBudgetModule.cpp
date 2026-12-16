@@ -2,9 +2,12 @@
 #include "IModelSettings.h"
 #include "IProjectModule.h"
 #include "../Shared/ContextWindowPolicy.h"
+#include <limits>
 #include "AgentStateFile.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -88,11 +91,11 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     projectSessions_ = state.value("projectSessions").toObject();
     for (auto it = agents_.begin(); it != agents_.end(); ++it) {
         auto row = it.value().toObject();
-        if (row.contains("reviewerModel")) {
-            row.remove("reviewerModel");
-            row.remove("reviewBinding");
-            it.value() = row;
-        }
+        // Only the current host can derive these grants from a live route.
+        row.remove("budgetPolicy");
+        row.remove("reviewerModel");
+        row.remove("reviewBinding");
+        it.value() = row;
     }
     settings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
     ConfigureRelay();
@@ -101,8 +104,9 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     // by ProjectModule even when no agent binding changed across a restart.
     if (!Save(error)) { qCritical().noquote() << error; return false; }
     const QDir scripts(QStringLiteral(":/gamesprout/budget"));
-    const auto bundles = scripts.entryList({QStringLiteral("*.py")}, QDir::Files);
-    if (!bundles.contains(QStringLiteral("budget_guard.py"))) return false;
+    const auto bundles = scripts.entryList({QStringLiteral("*.py"), QStringLiteral("DocumentLimits.def")}, QDir::Files);
+    if (!bundles.contains(QStringLiteral("budget_guard.py")) ||
+        !bundles.contains(QStringLiteral("DocumentLimits.def"))) return false;
     for (const QString& name : bundles) {
         QFile resource(scripts.filePath(name));
         if (!resource.open(QIODevice::ReadOnly)) return false;
@@ -110,7 +114,9 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
         QSaveFile file(QDir(directory_).filePath(name));
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return false;
     }
-    process_.setWorkingDirectory(directory_);
+    // A killed parent cannot wait for stdin EOF. On Windows the child's cwd
+    // stays locked until it exits, even when no budget files remain open.
+    process_.setWorkingDirectory(QCoreApplication::applicationDirPath());
     QObject::connect(&process_, &QProcess::started, &process_, [this] {
         if (!policyStopError_.isEmpty()) { process_.kill(); return; }
         QString error;
@@ -204,6 +210,7 @@ void ContextBudgetModule::ConfigureRelay() {
         if (settings_) env.insert("AGENTAPP_RELAY_MODEL", model.model);
     }
     env.insert("AGENTAPP_RELAY_CONTEXT_WINDOW", QString::number(defaultRoute_.window));
+    env.insert("AGENTAPP_RELAY_NATIVE_MEMORY", "1");
     env.insert("AGENTAPP_RELAY_MAX_OUTPUT_TOKENS", QString::number(model.maxOutputTokens));
     env.insert("AGENTAPP_RELAY_OUTPUT_BUDGET_TOKENS", QString::number(model.outputBudgetTokens));
     const auto limit = [&env](const QString& name, int value, int unset) {
@@ -226,6 +233,7 @@ void ContextBudgetModule::ConfigureRelay() {
 ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const AgentModelProfile& profile) {
     static const QRegularExpression localEndpoint(QStringLiteral(R"(\A(?i:http://(?:127\.0\.0\.1|localhost|\[::1\])):(8081|8082)/v1/?\z)"));
     Route route;
+    route.profileId = profile.id;
     const auto match = localEndpoint.match(profile.baseUrl);
     if (match.hasMatch()) route.provider = match.captured(1) == "8082" ? Provider::Basalt : Provider::Strata;
     route.deepseek = ContextWindowPolicy::deepSeekEndpoint(profile.baseUrl);
@@ -243,7 +251,7 @@ ContextBudgetModule::Route ContextBudgetModule::MakeRoute(const AgentModelProfil
 
 int ContextBudgetModule::InitialCapacity(const Route& route) {
     if (route.provider != Provider::Remote) return 0;
-    return route.window > 0 ? route.window : 131072;
+    return route.window > 0 ? route.window : ContextWindowPolicy::RemoteFallback;
 }
 
 const ContextBudgetModule::Route& ContextBudgetModule::BoundRoute(const QJsonObject& row) const {
@@ -342,7 +350,7 @@ void ContextBudgetModule::EnsureEndpoint(Ready ready) {
     if (exe.isEmpty()) { CompleteStartup(QStringLiteral("未找到 Python 3，请配置 AGENTAPP_PYTHON")); return; }
     diagnostics_.clear();
     buffer_.clear();
-    args << "-u" << QDir(directory_).filePath("budget_guard.py") << policy_ << "--parent-stdin";
+    args << "-B" << "-u" << QDir(directory_).filePath("budget_guard.py") << policy_ << "--parent-stdin";
     process_.start(exe, args);
 }
 
@@ -364,7 +372,25 @@ bool ContextBudgetModule::EnsureExecutionPolicy(QString& error) {
 
 bool ContextBudgetModule::Save(QString& error) {
     const auto execution = ExecutionPolicy();
-    if (AgentApp::StateFile::Save(policy_, {{"agents",agents_},{"projectSessions",projectSessions_},
+    auto published = agents_;
+    for (auto it = published.begin(); it != published.end(); ++it) {
+        auto row = it.value().toObject();
+        const auto& route = BoundRoute(row);
+        // No route means no published budget. In particular, never interpret
+        // an invalidated explicit token as a remote route with default limits.
+        if (route.config.isEmpty()) continue;
+        // Live local capacity can change on the next request. Publish the
+        // configured ceiling and let the relay tighten it after its probe.
+        const int capacity = route.provider == Provider::Remote ? InitialCapacity(route) : route.window;
+        const int target = row.value("target").toInt();
+        const auto policy = ContextWindowPolicy::limits(capacity > 0 ? capacity : std::numeric_limits<int>::max(),
+            target, route.deepseek, route.config.value("max_output_tokens").toInt(),
+            route.config.value("output_budget_tokens").toInt());
+        row["budgetPolicy"] = QJsonObject{{"window", capacity || target ? policy.window : 0},
+                                          {"reserve",policy.reserve},{"margin",ContextWindowPolicy::InputMargin}};
+        it.value() = row;
+    }
+    if (AgentApp::StateFile::Save(policy_, {{"agents",published},{"projectSessions",projectSessions_},
                                            {"executionPolicy",execution}}, error, 2)) {
         publishedExecutionPolicy_ = execution;
         return true;
@@ -649,6 +675,56 @@ void ContextBudgetModule::Notify(const QString& id) {
         if (fn) fn(id);
     }
 }
+void ContextBudgetModule::NativeMemory(const QJsonObject& event, const QJsonObject& row) {
+    const auto agent = event.value("agent").toString();
+    const auto request = event.value("requestId").toString();
+    const auto thread = row.value("thread").toString();
+    const auto facts = row.value("pinnedContext").toObject();
+    const auto token = row.value("modelRoute").toString();
+    const auto pid = process_.processId();
+    auto reply = [this, pid, agent, request, thread, facts, token](const QJsonObject& result, const QString& error) {
+        if (!pid || pid != process_.processId() || process_.state() != QProcess::Running) return;
+        const auto current = agents_.value(agent).toObject();
+        const bool valid = error.isEmpty() && !current.contains("modelRouteError")
+            && current.value("thread") == thread && current.value("modelRoute").toString() == token
+            && current.value("pinnedContext").toObject() == facts;
+        QJsonObject frame{{"op","memory"},{"requestId",request},{"result",valid ? result : QJsonObject{}}};
+        const auto bytes = QJsonDocument(frame).toJson(QJsonDocument::Compact) + '\n';
+        if (bytes.size() <= MaxRoutesFrame && process_.write(bytes) != bytes.size()) process_.kill();
+    };
+    const auto role = facts.value("agent_role").toString();
+    const auto project = row.value("project").toString();
+    const auto op = event.value("op").toString();
+    const auto turn = event.value("turn").toString();
+    const auto& route = BoundRoute(row);
+    const auto& config = route.config;
+    const auto model = config.value("model").toString();
+    static const QRegularExpression digest(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+    const auto scope = event.value("scope").toString();
+    if (!memoryHandler_ || (op != "read" && op != "observe") || turn.isEmpty() || thread.isEmpty()
+        || !digest.match(scope).hasMatch() || config.value("base_url").toString().isEmpty()
+        || (role != "component_lead" && role != "project_lead") || row.contains("parentAgent")
+        || agent.isEmpty() || facts.value("session_id") != agent || facts.value("agent_id") != agent
+        || project.isEmpty() || facts.value("project_id") != project || event.value("project") != project
+        || event.value("thread") != thread || model.isEmpty() || event.value("model") != model) {
+        reply({}, QStringLiteral("记忆分区与当前会话不匹配"));
+        return;
+    }
+    const auto hash = [](const QJsonArray& identity) {
+        return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(identity).toJson(QJsonDocument::Compact),
+                                                            QCryptographicHash::Sha256).toHex());
+    };
+    // Always subordinate the filtered menu and evidence digest to the live host grants.
+    const QJsonObject partition{{"turnId",turn},{"model",model},
+        {"scope",hash({scope,role,facts.value("sandbox"),facts.value("approval_policy"),facts.value("verificationOnly"),
+                       facts.value("isolated_work_order"),facts.value("isolated_executor"),facts.value("dispatch_only")})},
+        {"project",hash({project,agent,facts.value("workspace_roots")})},
+        {"provider",hash({route.profileId,config.value("base_url")})}};
+    QJsonObject params{{"threadId",thread},{"partition",partition}};
+    if (op == "observe") params.insert("observation",event.value("observation").toObject());
+    memoryHandler_(agent, QStringLiteral("thread/memory/") + op, params, std::move(reply));
+}
+
 void ContextBudgetModule::Receive(const QJsonObject& event) {
     const auto kind = event.value("kind").toString();
     if (kind == "ready") {
@@ -676,6 +752,10 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
     const auto token = row.value("modelRoute").toString();
     if (row.contains("modelRouteError") || ((row.contains("modelProfileId") || row.contains("modelRoute")) && !routes_.contains(token))) return;
     if (event.value("modelRoute").toString() != token) return;
+    if (kind == "native_memory") {
+        NativeMemory(event, row);
+        return;
+    }
     if (kind == "task_usage") {
         if (event.value("bindingTask") != bindingTask(row)) return;
         // This is an absolute snapshot. It may also follow a failed admission
@@ -702,14 +782,9 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
     const bool measured = mode == "estimate" || mode == "exact";
     QString estimateSource = event.value("estimateSource").toString();
     if (mode != "estimate" || (estimateSource != "service" && estimateSource != "local")) estimateSource.clear();
-    if (kind == "usage" || kind == "recounted") {
+    if (kind == "usage") {
         if (requestId.isEmpty() || usage.value("id").toString() != requestId || usage.value("modelRoute").toString() != token) return;
-        if (event.value("input").toInt(-1) < 0) return;
-        if (kind == "recounted" && (!measured || usage.value("countMode") == "actual")) return;
-        if (kind == "usage" && event.value("output").toInt(-1) < 0) return;
-        if (kind == "recounted" && (usage.value("countedMode").toString() != mode ||
-                                    usage.value("estimateSource").toString() != estimateSource))
-            usage["checkedDecisionSuperseded"] = true;
+        if (event.value("input").toInt(-1) < 0 || event.value("output").toInt(-1) < 0) return;
     } else if (kind == "checked" || kind == "error") {
         if (event.contains("capacity")) {
             auto& route = token.isEmpty() ? defaultRoute_ : routes_[token];
@@ -724,8 +799,7 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
         usage["requests"] = usage.value("requests").toInt() + 1;
         usage["rejected"] = kind == "error" || event.value("rejected").toBool();
         usage["checkedDecision"] = event.value("decision").toString();
-        usage.remove("checkedDecisionSuperseded");
-        // Only the new request can supply a reminder. Usage and recount events retain it.
+        // Only the new request can supply a reminder. Actual usage retains it.
         if (!usage.value("rejected").toBool() && !requestId.isEmpty() && event.value("recovery").isString()) {
             usage.insert("recovery", event.value("recovery"));
             usage.insert("recoveryFormatPassed", event.value("recoveryFormatPassed").toBool());
@@ -743,7 +817,7 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
     // Retain the original policy decision separately so retries and repeated usage reports
     // can replace the displayed measurement without accumulating obsolete summaries.
     if (!usage.contains("checkedDecision")) usage["checkedDecision"] = usage.value("decision").toString();
-    QString decision = usage.value("checkedDecisionSuperseded").toBool() ? QString() : usage.value("checkedDecision").toString();
+    QString decision = usage.value("checkedDecision").toString();
     const int input = event.value("input").toInt(-1);
     QString detail;
     if (kind == "usage") {
@@ -770,8 +844,7 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
             usage["countedMode"] = mode;
             usage["countMode"] = mode;
             const auto label = mode == "estimate" ? estimateLabel(estimateSource) : QStringLiteral("精确计数");
-            if (kind == "recounted") detail = QStringLiteral("重计输入%1 %2").arg(label).arg(input);
-            else if (!decision.contains(label)) detail = QStringLiteral("输入%1 %2").arg(label).arg(input);
+            if (!decision.contains(label)) detail = QStringLiteral("输入%1 %2").arg(label).arg(input);
         } else {
             usage.remove("countMode");
             usage.remove("countedMode");
@@ -795,6 +868,7 @@ void ContextBudgetModule::Release(AgentApp::AgentModuleApi*) {
     if (projects_ && projectSubscription_) projects_->Unsubscribe(std::exchange(projectSubscription_, 0));
     waiting_.clear();
     disconnected_ = {};
+    memoryHandler_ = {};
     listeners_.clear();
     process_.disconnect();
     if (process_.state() != QProcess::NotRunning) {

@@ -58,7 +58,10 @@ bool AgentInspectorUI::Initialize(AgentApp::AgentViewApi* api) {
 }
 
 bool AgentInspectorUI::Launch(AgentApp::AgentViewApi*) {
-    traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref){ if (ref==inspecting_) QueueRefresh(); });
+    traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref) {
+        if (ref==summary_.actor) summary_={};
+        if (ref==inspecting_) QueueRefresh();
+    });
     const auto changed = [this](const QString& id) { if (sessionId_ == id) QueueRefresh(); };
     projectSub_ = projects_->Subscribe([this] { FollowSession(); });
     sessionSub_ = sessions_->Subscribe([this, changed](const QString& id) {
@@ -118,6 +121,51 @@ void AgentInspectorUI::QueueRefresh() {
     if (refreshPending_ || cutoff_ >= 0 || !dock_->isVisible()) return;
     refreshPending_ = true;
     refreshTimer_->start(120);
+}
+
+void AgentInspectorUI::RefreshSummary() {
+    if (summary_.actor==inspecting_ && summary_.cutoff==cutoff_) return;
+    summary_={};
+    summary_.actor=inspecting_;
+    summary_.cutoff=cutoff_;
+    if (inspecting_.parentTurnId.isEmpty()) return;
+    const auto events=history_->DisplayTimeline(inspecting_,cutoff_);
+    const auto view=TracePresentation::overview(events);
+    summary_.status=view.status;
+    summary_.ticket=view.ticket;
+    summary_.hasResult=!view.result.isEmpty();
+    if (!events.isEmpty() && events.last().observedMs)
+        summary_.stamp=QDateTime::fromMSecsSinceEpoch(events.last().observedMs).toString("HH:mm:ss");
+    const AgentTraceEvent *latest=nullptr, *start=nullptr;
+    QString failure;
+    QSet<QString> calls, completed;
+    for (auto it=events.crbegin(); it!=events.crend(); ++it) {
+        const auto& event=*it;
+        if (event.kind=="state" && event.itemId=="failed" && view.status=="failed" && failure.isEmpty())
+            failure=inspecting_.taskId.isEmpty() ? sessionErrorText(event.text) : failedRunText(event.text);
+        if (summary_.activity.isEmpty() && (event.kind=="work-note" || event.kind=="summary" ||
+            event.kind=="answer" || event.kind=="progress" || event.kind=="plan")) summary_.activity=event.text;
+        if (event.kind=="tool-result") {
+            completed.insert(event.itemId);
+            if (!latest) latest=&event;
+        }
+        if (event.kind!="tool-start") continue;
+        calls.insert(event.itemId);
+        if (!start && latest && latest->itemId==event.itemId) start=&event;
+        if (!summary_.pending && !completed.contains(event.itemId)) {
+            summary_.pending=true;
+            summary_.call=TracePresentation::toolAction(event);
+        }
+    }
+    summary_.calls=calls.size();
+    summary_.receipts=completed.size();
+    if (!failure.isEmpty()) summary_.activity=failure;
+    else if (summary_.hasResult) summary_.activity=view.result;
+    summary_.activity=summary_.activity.simplified().left(220);
+    if (summary_.pending && TracePresentation::ended(view.status)) summary_.call+=QStringLiteral(" · 未收到回执");
+    if (!summary_.pending && start) summary_.call=TracePresentation::toolAction(*start);
+    if (!summary_.pending && latest && !latest->text.isEmpty())
+        summary_.evidence=ToolReceiptPresentation::render(start ? *start : AgentTraceEvent{},*latest,true);
 }
 
 void AgentInspectorUI::Refresh() {
@@ -206,52 +254,20 @@ void AgentInspectorUI::Refresh() {
         return "<p style='margin:4px 0'><span style='color:#65756a'>"+key+"　</span>"+plain(val)+"</p>";
     };
     if(!sessionId_.isEmpty()){
-        QString projectName,status,activity,latestCall;
-        AgentTraceEvent latestResult;
+        QString projectName;
         for(const auto& p:projects_->Projects()) if(p.id==projects_->ActiveProjectId()) projectName=p.name;
-        const auto events=history_->DisplayTimeline(inspecting_,cutoff_);
-        QString failure;
-        bool awaitingReceipt=false;
-        QSet<QString> completedCalls;
-        QHash<QString,const AgentTraceEvent*> starts;
-        starts.reserve(events.size()/2);
-        for(const auto& e:events) {
-            if(e.kind=="state") {
-                status=e.itemId;
-                failure=status=="failed" ? (taskId_.isEmpty() ? sessionErrorText(e.text) : failedRunText(e.text)) : QString{};
-            }
-            if(e.kind=="work-note"||e.kind=="summary"||e.kind=="answer"||e.kind=="progress") activity=e.text;
-            if(e.kind=="tool-start") starts.insert(e.itemId,&e);
-            if(e.kind=="tool-result") {
-                completedCalls.insert(e.itemId);
-                latestResult=e;
-            }
-        }
-        for (auto it=events.crbegin(); it!=events.crend(); ++it) {
-            if (it->kind=="tool-start" && !completedCalls.contains(it->itemId)) {
-                latestCall=TracePresentation::toolAction(*it);
-                awaitingReceipt=true;
-                break;
-            }
-        }
-        const auto* latestStart=starts.value(latestResult.itemId);
-        if (!awaitingReceipt && latestStart) latestCall=TracePresentation::toolAction(*latestStart);
-        const auto view=TracePresentation::overview(events);
-        if (!failure.isEmpty()) activity=failure;
-        else if (!view.result.isEmpty()) activity=view.result;
-        const auto stamp=events.isEmpty() || !events.last().observedMs ? QString{} : QDateTime::fromMSecsSinceEpoch(events.last().observedMs).toString("HH:mm:ss");
+        RefreshSummary();
         html="<p style='color:#586c60'>"+plain(sessionName)+(taskId_.isEmpty()?QStringLiteral(" · 主 Agent"):QStringLiteral(" · 子 Agent"))+"</p>";
-        html+="<p style='background-color:#e8f1e6;color:#42674e'>● "+plain(TracePresentation::state(status))+"　"+stamp+
-              "<br>"+plain(activity.simplified().left(220))+"</p>";
-        if(!latestCall.isEmpty()) {
-            if (awaitingReceipt && TracePresentation::ended(view.status)) latestCall+=QStringLiteral(" · 未收到回执");
-            const auto heading=awaitingReceipt && !TracePresentation::ended(view.status) ? QStringLiteral("当前工具调用") : QStringLiteral("最近工具调用");
-            html+=block(heading,"<p style='background-color:#24382d;color:#f3f8f0'>"+plain(latestCall)+"</p>");
+        html+="<p style='background-color:#e8f1e6;color:#42674e'>● "+plain(TracePresentation::state(summary_.status))+"　"+summary_.stamp+
+              "<br>"+plain(summary_.activity)+"</p>";
+        if(!summary_.call.isEmpty()) {
+            const auto heading=summary_.pending && !TracePresentation::ended(summary_.status) ? QStringLiteral("当前工具调用") : QStringLiteral("最近工具调用");
+            html+=block(heading,"<p style='background-color:#24382d;color:#f3f8f0'>"+plain(summary_.call)+"</p>");
         }
         const auto work=sessions_->CollaborationTurn(sessionId_,inspecting_.parentTurnId);
         QString facts=field(QStringLiteral("项目"),projectName)+field(QStringLiteral("会话"),sessionName);
         if(!taskId_.isEmpty()) facts+=field(QStringLiteral("上级"),QStringLiteral("主 Agent"));
-        const auto ticket=work.number ? work.number : view.ticket;
+        const auto ticket=work.number ? work.number : summary_.ticket;
         facts+=field(QStringLiteral("工单"),ticket ? "#"+QString::number(ticket):QStringLiteral("无关联工单"));
         html+=block(QStringLiteral("任务归属"),facts);
         if(cutoff_<0 && !historicalMain) {
@@ -274,13 +290,12 @@ void AgentInspectorUI::Refresh() {
             }
         }
         if(!goal.isEmpty()) html+=block(QStringLiteral("任务与验收"),plain(goal)+"<br>"+plain(accept));
-        if(!awaitingReceipt && !latestResult.text.isEmpty())
-            html+=block(QStringLiteral("相关证据"),ToolReceiptPresentation::render(latestStart ? *latestStart : AgentTraceEvent{},latestResult,true));
+        if(!summary_.evidence.isEmpty()) html+=block(QStringLiteral("相关证据"),summary_.evidence);
         // The central trace owns individual commands and receipts. The inspector
         // stays bounded even when the current turn contains thousands of calls.
-        if(!starts.isEmpty())
-            html+=block(QStringLiteral("执行记录"),QStringLiteral("%1 次工具调用 · %2 条回执").arg(starts.size()).arg(completedCalls.size()));
-        if(cutoff_<0 && !text.isEmpty() && view.result.isEmpty()) html+=block(QStringLiteral("执行详情"),plain(text));
+        if(summary_.calls)
+            html+=block(QStringLiteral("执行记录"),QStringLiteral("%1 次工具调用 · %2 条回执").arg(summary_.calls).arg(summary_.receipts));
+        if(cutoff_<0 && !text.isEmpty() && !summary_.hasResult) html+=block(QStringLiteral("执行详情"),plain(text));
     }
     if(html!=previousHtml_) {
         auto* scroll=ui_.agentDetails->verticalScrollBar();const auto pos=scroll->value();

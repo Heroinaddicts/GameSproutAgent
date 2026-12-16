@@ -76,7 +76,7 @@ def verify(lab, original, checkpoint):
     events = ticket["events"]
     assert [e["action"] for e in events] == ["create", "accept", "deliver", "sign"]
     assert [e["actor"] for e in events] == [lead, worker, worker, lead]
-    assert events[0]["operation"].startswith("mcp:")
+    assert events[0]["operation"].startswith("dynamic:")
     rows = [read(p) for p in (profile / "project-tool-runs" / sha256(worker.encode()).hexdigest()).glob("*.json")]
     worker_session, = [s for s in read(profile / "sessions.json")["sessions"] if s["id"] == worker]
     assert worker_session["threadId"] == checkpoint["thread"]

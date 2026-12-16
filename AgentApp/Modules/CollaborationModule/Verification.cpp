@@ -14,10 +14,11 @@ QString candidate(const CollaborationRequest& ticket) {
         ? build["candidate_version"].toString() : QString{};
 }
 
-bool tested(const CollaborationRequest& verifier, const QString& version) {
-    // Deliver and sign each advanced the journal once after the actual run.
-    const auto execution = verifier.revision - (verifier.status == "signed" ? 2 : verifier.status == "delivered" ? 1 : 0);
-    return WorkflowRules::independentTests(verifier.workflow,execution,version);
+bool tested(const CollaborationRequest& verifier, const QString& version, const QString& directory, QString& error) {
+    // A newer run may have started without its result reaching the journal.
+    const auto execution = IntegrationAcceptance::executionRevision(verifier);
+    return WorkflowRules::independentTests(verifier.workflow,execution,version) &&
+        TicketBuildEvidence::settled(directory,execution,error);
 }
 }
 
@@ -99,12 +100,24 @@ bool CollaborationModule::VerificationReady(const CollaborationRequest& ticket, 
     }
     if (!independent && !IntegrationAcceptance::developer(ticket)) return true;
     const auto* latest = LatestDelivery(members);
+    // A parent must have its dependencies signed before it can deliver.
+    // A sibling's older candidate cannot bind a test of that pending revision.
+    for (auto child = &ticket; independent && latest && child->parentNumber; ) {
+        const auto parent = records_.constFind(child->parentNumber);
+        if (parent == records_.cend() || parent->revision != child->parentRevision ||
+            (parent->status != "accepted" && parent->status != "returned")) break;
+        if (IntegrationAcceptance::developer(*parent)) latest = nullptr;
+        child = &parent.value();
+    }
     if (!latest) {
-        // An early report can precede the implementation. Once a real test
-        // ran, every known target must pass together, even on a standalone order.
-        if (!independent || !ticket.workflow.contains("verificationTargets")) return true;
+        // An independent test can run before implementation delivery. It still
+        // needs a complete result on the current sources, including at sign-off.
+        if (!independent) return true;
+        const auto directory = TicketDirectory(ticket.projectId,ticket.number);
         const auto checks = ticket.workflow.value("integrationChecks").toArray();
-        if (!checks.isEmpty() && tested(ticket,checks.last().toObject()["candidate_version"].toString())) return true;
+        if (!checks.isEmpty() && tested(ticket,checks.last().toObject()["candidate_version"].toString(),directory,error))
+            return true;
+        if (!error.isEmpty()) return false;
         error = QStringLiteral("工单 #%1 的独立测试尚未全部通过。请在同一候选版本上逐项执行 ticket_build(mode=test, fresh=true)。")
                     .arg(ticket.number);
         return false;
@@ -114,8 +127,10 @@ bool CollaborationModule::VerificationReady(const CollaborationRequest& ticket, 
         const auto& peer = records_.constFind(number).value();
         if (!peer.workflow.value("verificationOnly").toBool() || (independent && number != ticket.number)) continue;
         if (peer.status == "withdrawn" && !latest->workflow.value("verificationTickets").toArray().contains(number)) continue;
-        if (peer.responderId != latest->responderId && (independent || peer.status == "signed") && tested(peer,version))
+        if (peer.responderId != latest->responderId && (independent || peer.status == "signed") &&
+            tested(peer,version,TicketDirectory(peer.projectId,peer.number),error))
             continue;
+        if (!error.isEmpty()) return false;
         error = QStringLiteral("当前集成版本仍需工单 #%1 独立复验。请用 ticket_build(mode=test, fresh=true) 通过后交付并签收验证单。")
                     .arg(number);
         return false;
@@ -136,7 +151,9 @@ void CollaborationModule::ScheduleRevalidation(const CollaborationRequest& deliv
         const auto prior = peer.workflow.value("revalidation").toObject();
         // Pending, exhausted and already completed attempts on this candidate
         // are durable. Recovery must not spend another attempt or rewrite them.
-        if (prior["candidate_version"] == version || tested(peer,version)) continue;
+        QString reason;
+        if (prior["candidate_version"] == version ||
+            tested(peer,version,TicketDirectory(peer.projectId,peer.number),reason)) continue;
         // Several implementations can finish before a pending verifier runs.
         // Retarget that same execution, without another event or retry.
         const bool pending = peer.status == "returned" && prior["state"] == "pending";
@@ -157,7 +174,7 @@ void CollaborationModule::ScheduleRevalidation(const CollaborationRequest& deliv
                 .arg(delivery.number).arg(delivery.deliveryVersion);
             CollaborationRequest result;
             ApplyAction(peer.projectId,peer.requesterId,peer.number,peer.revision,signedOff ? "reopen" : "return",
-                        note,{},operation,result,error,false,signedOff ? peer.deliveryVersion : 0,{},nullptr,{},nullptr,{},next);
+                        note,{},operation,result,error,false,signedOff ? peer.deliveryVersion : 0,{},nullptr,{},nullptr,nullptr,next);
         }
         // The implementation delivery is already durable. Its sign gate also
         // checks the actual receipts if publishing the second record failed.

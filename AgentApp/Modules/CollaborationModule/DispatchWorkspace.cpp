@@ -194,14 +194,22 @@ QString CollaborationModule::TicketDirectory(const QString& project, qint64 numb
 
 bool CollaborationModule::PrepareIntegration(const CollaborationRequest& request, Verification& verify, QString& error) const {
     verify = {};
-    const auto tickets = IntegrationAcceptance::group(records_,request);
-    if (tickets.isEmpty()) return true;
+    QList<CollaborationRequest> tickets;
+    if (request.status == "delivered") tickets = IntegrationAcceptance::group(records_,request);
+    if (tickets.isEmpty()) {
+        // Even before any implementation delivery, an independent test must
+        // match the live source manifest. A plain report has no such obligation.
+        if (!WorkflowRules::verificationOnly(request.workflow)) return true;
+        tickets.append(request);
+    }
     const auto root = projectDirectory(*projects_,request.projectId);
     if (root.isEmpty()) return fail(error,QStringLiteral("无法核对当前集成版本的项目目录。"));
     QMap<qint64,QString> directories;
     for (const auto& ticket : tickets)
         directories.insert(ticket.number,TicketDirectory(ticket.projectId,ticket.number));
     verify = [tickets,root,directories,signing=request.number](QJsonObject& proof, QString& reason) {
+        if (tickets.size() == 1)
+            return IntegrationAcceptance::verify(tickets,root,directories,reason);
         if (!IntegrationAcceptance::verify(tickets,root,directories,reason,&proof)) return false;
         QJsonArray members;
         for (const auto& ticket : tickets) {
@@ -242,6 +250,11 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     const auto projectRoot = projectDirectory(*projects_, projectId);
     const auto session = roster_->FindSession(projectId,sessionId);
     if (!session) return fail(error, QStringLiteral("工单执行会话不属于当前项目。"));
+    if (direct && (session->threadId != local["thread"].toString() ||
+                   currentWork_.value(local["id"].toString()) != number))
+        return fail(error,QStringLiteral("会话任务与当前线程或工作编号不符。"));
+    if (!direct && session->parentSessionId.isEmpty())
+        return fail(error,QStringLiteral("项目主会话不能承接执行工单。"));
     const auto& directories = session->relativeDirectories;
     const auto data = projects_->DataDirectory();
     const auto store = WorkspaceBinding::store(data,projectId);

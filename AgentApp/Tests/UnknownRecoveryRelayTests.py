@@ -1,5 +1,6 @@
 """Unknown execution failures through the real relay, with a loopback model and a local reader."""
 import hashlib
+from contextlib import contextmanager
 import json
 import re
 import tempfile
@@ -8,9 +9,10 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from ContextProjectionTests import HEADER, MCP, request, user
+from ContextProjectionTests import HEADER, request, user
 from DeepSeekFineCountTests import harness
 from RecoveryRelayTests import FLASH, GUARD, bind, reply
+from RecoveryMemoryTests import MemoryPeer
 
 
 DIAGNOSIS = "AgentApp diagnosis"
@@ -30,7 +32,7 @@ def advice(body):
 
 
 def read(key, count, path=ORIGINAL):
-    return dict(type="function_call", name="read_file", namespace=MCP, call_id=key,
+    return dict(type="function_call", name="read_file", call_id=key,
                 arguments=json.dumps(dict(path=path, start_line=1, line_count=count)))
 
 
@@ -40,25 +42,33 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.budget = self.root / "budget"
-        self.memory = self.budget / "verified-lessons.json"
+        self.native = MemoryPeer()
         self.error_id = "fixture-" + uuid4().hex
         self.limit = 11 + uuid4().int % 19
         for path in ORIGINAL, OTHER:
             (self.root / path).write_text("\n".join(f"fixture-content-{i}" for i in range(100)), encoding="utf-8")
 
+    @contextmanager
     def relay(self):
-        return harness(GUARD, self.budget, model=FLASH, window=1048576, target=0)
+        with self.native.attached(), harness(GUARD, self.budget, model=FLASH, window=1048576, target=0) as h:
+            yield h
+            self.assertFalse((self.budget / "verified-lessons.json").exists())
+            self.assertFalse((self.budget / "recovery-memory.json").exists())
+            self.assertFalse(self.native.bridge.waiting)
 
     def task(self, h, project="fixture", *, max_count=200):
         self.turn = str(uuid4())
         bind(h, self.turn, project=project, document=False)
+        state = json.loads(h.policy.read_bytes())
+        state["agents"]["component"]["pinnedContext"]["learnableReadControls"] = {"read_file":{"line_count":"quantity"}}
+        h.policy.write_text(json.dumps(state),encoding="utf-8")
         payload = request([user("Read the first page", self.turn)])
         payload["client_metadata"]["x-codex-turn-metadata"] = json.dumps(dict(turn_id=self.turn, request_kind="turn"))
         schema = dict(type="object", required=["path"], additionalProperties=False, properties=dict(
             path=dict(type="string"), start_line=dict(type="integer", minimum=1),
             line_count=dict(type="integer", minimum=1, maximum=max_count)))
         tool = dict(type="function", name="read_file", parameters=schema)
-        payload.update(model=FLASH, tools=[dict(type="namespace", name=MCP, tools=[tool])])
+        payload.update(model=FLASH, tools=[tool])
         return payload
 
     def send(self, h, payload, model=TERMINAL):
@@ -72,21 +82,28 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
         return sent, response["output"][0]
 
     def execute(self, payload, call, *, evidence="valid"):
-        # Simulate a runtime page restriction absent from the declared schema.
+        # Simulate the executor returning as many whole rows as the output buffer allows.
         # Only the executor has access to the fixture. The model receives its output.
         args = json.loads(call["arguments"])
         path = args["path"]
         self.assertIn(path, (ORIGINAL, OTHER))
         self.assertEqual(args["start_line"], 1)
         count = args["line_count"]
-        if count > self.limit:
-            status = "failed"
-            raw = f"{self.error_id} page refused. runtime line_count ceiling = {self.limit}"
+        fields = {}
+        source = self.root / path
+        if not source.exists():
+            status, raw = "failed", self.error_id
         else:
             status = "completed"
-            content = (self.root / path).read_text(encoding="utf-8")
+            content = source.read_text(encoding="utf-8")
+            lines = content.splitlines()
+            returned = min(len(lines), count, self.limit)
+            if returned < len(lines):
+                fields = dict(effectiveReadControls={"line_count":count},
+                              readPageEvidence=dict(version=digest(content),requested=count,returned=returned,
+                                outcome="output_limit" if returned < count else "page_limit"))
             raw = "version=" + digest(content) + "\n" + "".join(
-                f"{path}:{i}: {line}\n" for i, line in enumerate(content.splitlines()[:count], 1))
+                f"{path}:{i}: {line}\n" for i, line in enumerate(lines[:returned], 1))
         key = call["call_id"]
         if evidence != "absent":
             # Mirror ToolRunModule::Save. History alone is not an execution receipt.
@@ -94,7 +111,7 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
             base.mkdir(parents=True, exist_ok=True)
             row = dict(session="component", thread="small", turn=self.turn, id=key, cwd="/fixture",
                        startedMs=time.time_ns()//1_000_000,
-                       name="read_file", args=args, status=status, output=raw)
+                       name="read_file", args=args, status=status, output=raw, **fields)
             if evidence == "running":
                 row["status"] = "running"
             elif evidence == "mismatch":
@@ -106,34 +123,36 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
         return status
 
     def entries(self):
-        return json.loads(self.memory.read_bytes())["entries"] if self.memory.exists() else []
+        return list(self.native.witnesses.values())
 
     def confirm_independently(self,h):
         payload = self.task(h)
         sent, bad = self.send(h,payload,read("independent",80,OTHER))
         self.assertNotIn(LEARNED,advice(sent))
-        self.assertEqual(self.execute(payload,bad),"failed")
+        self.assertEqual(self.execute(payload,bad),"completed")
         sent, fixed = self.send(h,payload,read("confirmation",self.limit,OTHER))
-        self.assertIn(DIAGNOSIS,advice(sent))
+        self.assertNotIn(DIAGNOSIS,advice(sent))
         self.assertNotIn(LEARNED,advice(sent))
         self.assertEqual(self.execute(payload,fixed),"completed")
         self.send(h,payload)
         self.assertTrue(any(e.get("action")=="verified" and e.get("reason")=="execution" for e in h.events))
 
-    def test_failure_diagnosis_execution_proof_then_first_request_prevention_after_restart(self):
+    def test_limited_page_execution_proof_then_first_request_prevention_after_restart(self):
         def diagnose(body):
-            # The model substitute can only derive the new value from the receipt,
-            # and only proposes the fix when asked to diagnose the failure.
-            match = re.search(r"runtime line_count ceiling = (\d+)", str(body["input"]))
-            return read("repair", int(match[1])) if match and DIAGNOSIS in advice(body) else TERMINAL
+            # The next page size can be derived from the visible lines. Private
+            # execution evidence may not be supplied to the provider.
+            self.assertNotIn("readPageEvidence",str(body))
+            self.assertNotIn("effectiveReadControls",str(body))
+            count = str(body["input"]).count("fixture-content-")
+            return read("repair",count) if count else TERMINAL
 
         with self.relay() as h:
             payload = self.task(h)
             sent, bad = self.send(h, payload, read("bad", 80))
             self.assertNotIn(LEARNED, advice(sent))
-            self.assertEqual(self.execute(payload, bad), "failed")
+            self.assertEqual(self.execute(payload, bad), "completed")
             sent, fixed = self.send(h, payload, diagnose)
-            self.assertIn(DIAGNOSIS, advice(sent))
+            self.assertNotIn(DIAGNOSIS, advice(sent))
             self.assertNotIn(self.error_id, advice(sent))
             self.assertEqual(json.loads(fixed["arguments"])["line_count"], self.limit)
             self.assertFalse(self.entries(), "a proposed call is not execution proof")
@@ -142,7 +161,7 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
             self.assertEqual(len(self.entries()), 1)
             self.assertIsNone(self.entries()[0]["first"])
             self.assertTrue(any(e.get("action")=="candidate" and e.get("reason")=="execution" for e in h.events))
-            retained = self.memory.read_text(encoding="utf-8") + str(h.events)
+            retained = json.dumps(self.native.frames) + str(h.events)
             for secret in (self.error_id, PRIVATE, "fixture-content-", h.api_key, "runtime line_count ceiling"):
                 self.assertNotIn(secret, retained)
             rows = (self.budget / "provider-usage.jsonl").read_text(encoding="utf-8").splitlines()
@@ -174,7 +193,29 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
             self.assertNotIn(self.error_id, str(sent))
             self.assertEqual(self.execute(payload, good), "completed")
 
+    def test_missing_file_or_short_read_never_teaches_a_page_size(self):
+        with self.relay() as h:
+            file = self.root / ORIGINAL
+            original = file.read_bytes()
+            for variant in ("missing","short","modified"):
+                with self.subTest(variant=variant):
+                    payload = self.task(h)
+                    if variant=="missing":
+                        file.unlink()
+                    elif variant=="short":
+                        file.write_text("one line",encoding="utf-8")
+                    self.assertEqual(self.execute(payload, read("before",80)),
+                                     "failed" if variant=="missing" else "completed")
+                    sent,_ = self.send(h,payload)
+                    self.assertEqual(DIAGNOSIS in advice(sent),variant=="missing")
+                    file.write_bytes(original + (b"revision" if variant=="modified" else b""))
+                    self.assertEqual(self.execute(payload,read("after",self.limit)),"completed")
+                    self.send(h,payload)
+                    self.assertFalse(self.entries())
+                    self.assertFalse(any(f["op"]=="observe" for f in self.native.frames))
+
     def test_unchanged_execution_failure_is_not_sent_back_to_host(self):
+        (self.root / ORIGINAL).unlink()
         with self.relay() as h:
             for stream in (False, True):
                 payload = self.task(h)
@@ -200,12 +241,13 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
                     self.execute(payload, first)
                     path = OTHER if variant == "different-target" else ORIGINAL
                     sent, second = self.send(h, payload, read("candidate", self.limit, path))
-                    self.assertIn(DIAGNOSIS, advice(sent))
+                    self.assertNotIn(DIAGNOSIS, advice(sent))
                     self.execute(payload, second, evidence=variant)
                     self.send(h, payload)
                     self.assertFalse(self.entries())
 
     def test_history_without_host_failure_cannot_start_learning(self):
+        (self.root / ORIGINAL).unlink()
         with self.relay() as h:
             payload = self.task(h)
             self.execute(payload, read("only-in-history", 80), evidence="absent")
@@ -213,7 +255,7 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
             self.assertNotIn(DIAGNOSIS, advice(sent))
             self.assertFalse(self.entries())
 
-    def test_a_past_failure_and_a_new_success_do_not_establish_a_repair(self):
+    def test_a_past_limit_and_a_new_page_do_not_establish_a_repair(self):
         with self.relay() as h:
             old = self.task(h)
             _, call = self.send(h, old, read("prior", 80))
@@ -273,18 +315,17 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
         with self.relay() as h:
             self.assertNotIn(LEARNED, advice(self.send(h,self.task(h))[0]))
 
-    def test_different_failures_with_the_same_controlled_change_share_one_observation(self):
+    def test_different_files_with_the_same_proven_page_adjustment_share_one_observation(self):
         with self.relay() as h:
             seen = []
-            for message,path in (("another backend fault",ORIGINAL),("完全不同的报错",OTHER)):
-                self.error_id = message + "-" + uuid4().hex
+            for path in (ORIGINAL,OTHER):
                 payload = self.task(h)
                 self.execute(payload,read("failed",80,path))
                 self.send(h,payload)
                 self.execute(payload,read("fixed",self.limit,path))
                 self.send(h,payload)
                 entry, = self.entries()
-                self.assertNotIn(self.error_id, str(entry))
+                self.assertNotIn(path, str(entry))
                 seen.append(entry)
             self.assertEqual(seen[0]["fingerprint"],seen[1]["fingerprint"])
             self.assertEqual(seen[0]["pattern"],seen[1]["pattern"])

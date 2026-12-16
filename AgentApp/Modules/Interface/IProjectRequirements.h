@@ -13,6 +13,9 @@ public:
     // Zero-based offset, limit 1..100. Returns {items, total}, newest first.
     // Each item includes id, title, sessionId, threadId, turnId, number (direct work
     // key or zero), specRevision, tickets, criteria, plan, evidence, status and reason.
+    // verificationOnly describes a group made entirely of verification work.
+    // Mixed groups identify each verifier in evidence. Never use this projection
+    // to authorize tools: each execution has its own frozen workflow restriction.
     // status, needsConfirmation and candidateId describe historical acceptance.
     // workspaceRequired indicates that current source inputs must be checked
     // separately. Pass the displayed candidateId back unchanged.
@@ -21,7 +24,8 @@ public:
     virtual bool RequirementPage(const QString& projectId, int offset, int limit,
                                  QJsonObject& page, QString& error) const = 0;
     // canResume is only a hint for current, unfinished direct work on its original
-    // idle thread. Re-read by id and recheck the work key and session before sending.
+    // idle thread. A coordinator with assigned sessions cannot resume implementation.
+    // Re-read by id and recheck the work key and session before sending.
     // Ticket dispatches have their own recovery path.
     virtual bool Requirement(const QString& projectId, const QString& requirementId,
                              QJsonObject& item, QString& error) const = 0;

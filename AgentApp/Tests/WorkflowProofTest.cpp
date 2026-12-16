@@ -179,10 +179,21 @@ void testIntegration() {
         call.sessionId = ticket.responderId;
         call.cwd = root;
         call.ticketDirectory = directories[n];
+        call.verificationOnly = WorkflowRules::verificationOnly(ticket.workflow);
         const QJsonObject receipt{{"kind","build"},{"system","go"},{"mode",mode},{"cwd",cwd},{"ok",ok},
+            {"source_read_only",call.verificationOnly},
             {"exit_code",ok ? 0 : 1},{"candidate_version",sha(source)},{"original_call_id",reused ? "old" : id},
             {"reused",reused},{"evidence_kind",reused ? "prior_success" : "executed"}};
-        if (ok) check(TicketBuildEvidence::record(call,receipt,{{"main.go",sha(source)}},error),"integration manifest");
+        if (ok) {
+            if (call.verificationOnly) {
+                auto unproven = receipt;
+                unproven.remove("source_read_only");
+                check(!TicketBuildEvidence::record(call,unproven,{{"main.go",sha(source)}},error),
+                      "verification manifest accepted without isolation");
+            }
+            const auto recorded = TicketBuildEvidence::record(call,receipt,{{"main.go",sha(source)}},error);
+            check(recorded == !(call.verificationOnly && reused),"integration manifest isolation or reuse");
+        }
         WorkflowRules::observe(ticket.workflow,"ticket_build",id,ok,receipt);
         return IntegrationAcceptance::observe(ticket.workflow,call.ticketRevision,id,ok,receipt);
     };

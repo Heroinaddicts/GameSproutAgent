@@ -25,6 +25,7 @@ class IAgentTaskModule;
 class IConsoleUI;
 class QActionGroup;
 class ReaAnalysisDialog;
+class SkillSuggestions;
 class QTimer;
 
 class SessionUI final : public ISessionUI, public IAgentTracePage, public IWorkbenchNavigation {
@@ -49,6 +50,7 @@ private:
     bool traceDirty_=false, conversationDirty_=false, commandsDirty_=false, toolsDirty_=false;
     quint64 traceSubscription_ = 0;
     QStackedWidget* stack_ = nullptr;
+    SkillSuggestions* skillSuggestions_ = nullptr;
     TraceWorkspace* tracePage_ = nullptr;
     TicketBoard* board_ = nullptr;
     IAgentTracePage* detail_ = nullptr;
@@ -61,12 +63,29 @@ private:
     void ShowModelProfile(const QString& id);
     bool CanChangeModel(const AgentConversation& state) const;
     void RefreshDeliveries();
+    void DisplayTranscript(const QString& thread, const AgentConversation& state, qint64 blockedTicket);
+    using HistoryDone = std::function<void(const QString&)>;
+    void LoadHistoryPage(const QString& session, const QString& thread, HistoryDone done);
+    void ChangeTranscriptPage(QPushButton* button);
+    void LoadEarlierConversation();
+    void CancelConversationLoad();
+    ICodexHistoryPages* nativePages_ = nullptr;
+    QHash<QPair<QString,QString>,QList<HistoryDone>> historyRequests_;
+    QString transcriptThread_, firstRequest_, loadingBefore_;
+    QStringList requestStarts_;
+    qsizetype requestPage_ = 0;
+    quint64 historyGeneration_ = 0;
+    bool loadingConversation_ = false;
+    QLabel* historyNotice_ = nullptr;
+    QPushButton *olderRequests_ = nullptr, *newerRequests_ = nullptr, *latestRequests_ = nullptr;
+    QHash<qint64, QString> deferredSummaries_;
     void ReadSummary(const QString& project, const ConversationDelivery& delivery, const QString& note);
     void OpenReport(const ConversationDelivery& delivery, const QString& path);
     IChangeSetModule* changes_ = nullptr;
     AgentApp::BackgroundQueue summaries_;
     quint64 selectionEpoch_=0, reportRequest_=0;
     QList<ConversationDelivery> deliveries_;
+    QList<CollaborationRequest> conversationOrders_;
     void RefreshOutgoing(const AgentConversation& state);
     void UpdateDispatchNotice(const QString& draft);
     void ResumeOutgoing();

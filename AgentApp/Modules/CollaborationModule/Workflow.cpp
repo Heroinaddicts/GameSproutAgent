@@ -53,6 +53,8 @@ bool CollaborationModule::AdvanceWorkflow(const QString& project, const QString&
         found->revision != revision)
         return reject(error,QStringLiteral("开发流程与当前项目或工单修订不符。"));
     auto request = *found;
+    if (WorkflowRules::verificationOnly(request.workflow))
+        return reject(error,QStringLiteral("验证工单不能变更开发流程或发布规格。"));
     if (action == "sync" || action == "archive") {
         if (actor != request.requesterId || !data.isEmpty())
             return reject(error,QStringLiteral("仅发起会话可同步或归档已签收的规格，不接受自填证据。"));
@@ -61,6 +63,9 @@ bool CollaborationModule::AdvanceWorkflow(const QString& project, const QString&
         const bool review = action == "resume";
         if (!executing(request) || actor != (review ? request.requesterId : request.responderId))
             return reject(error,QStringLiteral("当前工单状态或操作人无权推进这个步骤。"));
+        const auto policy = WorkflowRules::ticketSummary(request.workflow,request.revision,request.status);
+        if (!policy[review ? "actions" : "workflow_actions"].toArray().contains(action))
+            return reject(error,QStringLiteral("当前工单阶段不允许此操作。"));
         error = WorkflowRules::advance(request.workflow,action,data);
     }
     if (!error.isEmpty()) return false;
@@ -84,32 +89,46 @@ bool CollaborationModule::ObserveWorkflow(const QString& project, const QString&
         found->responderId != actor || found->revision != revision || !executing(*found))))
         return reject(error,QStringLiteral("工具结果不属于当前执行修订，未更新验证状态。"));
     const auto prior = direct ? local["workflow"].toObject() : found->workflow;
+    const bool verification = WorkflowRules::verificationOnly(prior);
+    if (verification && tool != "ticket_build")
+        return reject(error,QStringLiteral("验证任务仅接受受管测试回执。"));
+    if (prior.value("mode") == "explore" || (prior.value("mode") == "standard" && tool != "ticket_build"))
+        return true;
     auto state = prior;
-    if (state.value("mode") == "explore" ||
-        (state.value("mode") == "standard" && (direct || tool != "ticket_build"))) return true;
-    // A cancelled call, a restored response and a joined RPC must not count as a second attempt.
-    auto calls = state.value("observedCalls").toArray();
-    const bool ticketBuild = !direct && tool == "ticket_build";
-    if (calls.contains(callId) && !(ticketBuild && state.value("verificationOnly").toBool())) return true;
-    WorkflowRules::observe(state,tool,callId,ok,receipt);
     bool consistent = true;
-    if (ticketBuild) {
+    if (tool == "ticket_build") {
         consistent = IntegrationAcceptance::observe(state,revision,callId,ok,receipt);
     } else {
-        if (state == prior && tool != "ticket_build") return true;
-        calls.append(callId);
-        state["observedCalls"] = calls;
+        using WorkflowRules::detail::Observation;
+        const auto key = WorkflowRules::detail::executionKey(receipt,callId);
+        const auto digest = WorkflowRules::detail::fingerprint({revision,callId,tool,ok,receipt});
+        const auto result = WorkflowRules::detail::remember(state,callId,key,digest);
+        consistent = result == Observation::New || result == Observation::Replay;
+        if (result == Observation::Conflict)
+            IntegrationAcceptance::observe(state,revision,{},false,{});
     }
-    if (direct) {
-        local["workflow"] = state;
-        return SaveSessionWork(local,error);
-    }
-    // Commit the failed obligation before reporting an identity conflict.
+    // Decide replay before advancing a debug attempt or invalidating a newer proof.
     if (state != prior) {
-        auto request = *found;
-        request.workflow = state;
-        if (!Save(request,error)) return false;
-        Notify(project,number);
+        if (!consistent) WorkflowRules::detail::invalidate(state);
+        else if (direct && verification) {
+            if (ok && WorkflowRules::independentTests(state,revision,receipt["candidate_version"].toString())) {
+                state["build"] = WorkflowRules::detail::buildProof(receipt,callId);
+                state["stage"] = "ready";
+            } else WorkflowRules::detail::invalidate(state);
+        } else WorkflowRules::observe(state,tool,callId,ok,receipt);
+        if (direct) {
+            local["workflow"] = state;
+            if (!SaveSessionWork(local,error)) return false;
+        } else {
+            auto request = *found;
+            request.workflow = state;
+            if (!Save(request,error)) return false;
+            Notify(project,number);
+        }
     }
-    return consistent || reject(error,QStringLiteral("独立验证回执的执行身份冲突，请使用新调用重新验证。"));
+    if (!consistent) return reject(error,QStringLiteral("工具回执的执行身份冲突，请核对后重新验证。"));
+    if (verification && ok && (receipt["mode"] != "test" || receipt["source_read_only"] != true ||
+        !WorkflowRules::detail::fresh(receipt,callId,ok)))
+        return reject(error,QStringLiteral("缺少隔离副本实际执行已有测试的有效回执。"));
+    return true;
 }

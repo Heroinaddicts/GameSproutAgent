@@ -1,4 +1,4 @@
-"""Join current MCP pairs to ToolRunModule's terminal records, without scanning the store."""
+"""Join native calls to ToolRunModule's terminal records, without scanning the store."""
 from collections import deque
 import hashlib
 import json
@@ -7,7 +7,6 @@ import re
 import stat
 
 
-_SERVER = "mcp__gamesprout_project"
 _HEADER = re.compile(r"^Wall time: [0-9]+(?:\.[0-9]+)? seconds\r?\nOutput:(?:\r?\n)?")
 _MAX_BYTES = 512 * 1024
 
@@ -40,12 +39,8 @@ def _load(text):
 
 def _name(call):
     namespace, name = call.get("namespace"), call.get("name")
-    if namespace not in (None, "", "functions", _SERVER) or not isinstance(name, str):
+    if namespace not in (None,"") or not isinstance(name,str):
         return None
-    for separator in ("__", "::"):
-        if name.startswith(_SERVER + separator):
-            name = name[len(_SERVER + separator):]
-            break
     if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,127}", name) and not name.startswith("mcp__"):
         return name
 
@@ -62,15 +57,6 @@ def _payload(output):
         output = output[0]["text"]
     if isinstance(output, str) and len(output) <= _MAX_BYTES:
         return _HEADER.sub("", output, count=1)
-
-
-def _fingerprint(body, text):
-    for data in (body, body.get("error")):
-        if isinstance(data, dict) and type(data.get("code")) in (int, str) and str(data["code"]).strip():
-            return _digest(str(data["code"]).strip())
-    reason = next((body[k] for k in ("message", "error") if isinstance(body.get(k), str)), text)
-    reason = re.sub(r"0x[0-9a-f]+|[0-9a-f]{16,}|\d+", "#", reason[:2048].casefold())
-    return _digest(" ".join(reason.split()))
 
 
 def _file(path):
@@ -96,8 +82,25 @@ def _local_dir(root, *parts):
     return path
 
 
-def _path(value):
-    return os.path.normcase(os.path.normpath(value))
+def path_key(value):
+    """Compare host identities only. Leave extended paths intact for every actual open."""
+    path = os.fspath(value)
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError("invalid host path")
+    if os.name == "nt":
+        path = os.path.normcase(path)
+        if path.startswith("\\\\?\\unc\\"):
+            path = "\\\\" + path[8:]
+        elif path.startswith("\\\\?\\"):
+            if not re.match(r"^[a-z]:\\", path[4:]):
+                raise ValueError("unsupported Windows namespace")
+            path = path[4:]
+        if path.startswith("\\\\") and not re.match(r"^\\\\[^\\?.]+[^\\]*\\[^\\]+", path):
+            raise ValueError("invalid UNC identity")
+        for part in path.split("\\"):
+            if part.endswith((".", " ")) or "?" in part:
+                raise ValueError("ambiguous host path")
+    return os.path.normcase(os.path.normpath(path))
 
 
 def bind_workspace(root, project, actor, ticket):
@@ -115,8 +118,12 @@ def bind_workspace(root, project, actor, ticket):
             or not isinstance(identity.get("workspaceId"), str) or not identity["workspaceId"]
             or ticket.get("workspace_id", identity["workspaceId"]) != identity["workspaceId"]):
         return None
-    return dict(ticket, workspace_id=identity["workspaceId"], directory=_path(directory),
-                cwd=_path(identity.get("projectRoot") or directory / "workspace"))
+    try:
+        return dict(ticket, workspace_id=identity["workspaceId"], directory=path_key(directory),
+                    implicit_directory=not identity.get("projectRoot"),
+                    cwd=path_key(identity.get("projectRoot") or directory / "workspace"))
+    except (ValueError, TypeError):
+        return None
 
 
 def _bound_ticket(row, ticket, session):
@@ -132,9 +139,9 @@ def _bound_ticket(row, ticket, session):
             and ticket.get("phase", "running") in ("running","starting")
             and ticket.get("responder", session) == session
             and ("workspace_id" not in ticket or row.get("workspaceId") == ticket["workspace_id"])
-            and ("directory" not in ticket or "ticketDirectory" not in row
-                 or _path(row["ticketDirectory"]) == ticket["directory"])
-            and ("cwd" not in ticket or _path(row.get("cwd", "")) == ticket["cwd"]))
+            and ("directory" not in ticket or "ticketDirectory" not in row and ticket.get("implicit_directory")
+                 or path_key(row.get("ticketDirectory", "")) == ticket["directory"])
+            and ("cwd" not in ticket or path_key(row.get("cwd", "")) == ticket["cwd"]))
 
 
 def _consistent(data, ok):
@@ -168,7 +175,7 @@ def _evidence(directory, session, thread, turn, key, call, receipt, ticket):
                 or meta.get("thread_id", thread) != thread or item.get("status") not in (None,"completed")):
             return None
     if ("name" in receipt and _name(receipt) != name
-            or receipt.get("namespace") not in (None, "", "functions", _SERVER)):
+            or receipt.get("namespace") not in (None, "")):
         return None
     path = directory / (_digest("\0".join((thread, turn, key))) + ".json")
     row, stamp = _file(path)
@@ -210,9 +217,24 @@ def _evidence(directory, session, thread, turn, key, call, receipt, ticket):
     if type(started) is not int or started <= 0:
         return None
     target = [row.get(k) for k in ("cwd","outputDirectory","ticketNumber","ticketRevision","workspaceId","importsVersion")]
-    proof = _digest(_canonical([session,thread,turn,key,name,args,ok,started,target,_digest(text)]))
-    return dict(id=key, name=name, args=args, ok=ok, invocation=None if ok else invocation(call),
-                fingerprint="" if ok else _fingerprint(body, text),
+    if target[0]:
+        target[0] = path_key(target[0])
+    effective = row.get("effectiveReadControls", {})
+    if not isinstance(effective, dict) or any(type(n) is not int or n < 1 for n in effective.values()):
+        return None
+    page = row.get("readPageEvidence")
+    if page is not None:
+        # This is a private executor result. Never infer a page limit from a
+        # message, a requested quantity or the length of a visible excerpt.
+        if (not ok or not isinstance(page,dict) or set(page) != {"version","requested","returned","outcome"}
+                or not isinstance(page["version"],str) or not re.fullmatch("[0-9a-f]{64}",page["version"])
+                or type(page["requested"]) is not int or type(page["returned"]) is not int
+                or not 0 < page["returned"] <= page["requested"]
+                or list(effective.values()) != [page["requested"]]
+                or page["outcome"] != ("output_limit" if page["returned"] < page["requested"] else "page_limit")):
+            return None
+    proof = _digest(_canonical([session,thread,turn,key,name,args,effective,page,ok,started,target,_digest(text)]))
+    return dict(id=key, name=name, args=args, effective=effective, page=page, ok=ok, invocation=None if ok else invocation(call),
                 proof=proof, started=started,
                 target=_digest(_canonical(target)), cwd=row.get("cwd"))
 

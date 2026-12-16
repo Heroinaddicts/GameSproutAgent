@@ -165,7 +165,7 @@ class LiveNativeBuildView final : public IAgentView {
         running_ = true;
     }
     void decide(const ProjectCommandRecord& record) {
-        check(record.native && record.sessionId == session_ && !record.threadId.isEmpty() &&
+        check(record.kind=="command" && record.sessionId == session_ && !record.threadId.isEmpty() &&
               !record.turnId.isEmpty() && !record.callId.isEmpty(), "Missing native identity");
         check(QFileInfo(record.cwd) == QFileInfo(cwd_), "Unexpected command working directory: " + record.cwd);
         auto* list = widget<QListWidget>("approvalList");
@@ -191,7 +191,7 @@ class LiveNativeBuildView final : public IAgentView {
         QJsonArray records;
         bool failure = false, refused = false, build = false, confirmedBuild = false;
         for (const auto& record : approvals_->Records(session_)) {
-            check(record.native && record.sessionId == session_ && record.turnId == chat.lastTurnId && !record.callId.isEmpty(),
+            check(record.kind=="command" && record.sessionId == session_ && record.turnId == chat.lastTurnId && !record.callId.isEmpty(),
                   "Non-native command or wrong owner");
             for (const QString& prior : priorSessions_)
                 for (const auto& other : approvals_->Records(prior))

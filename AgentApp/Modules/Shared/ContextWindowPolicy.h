@@ -2,9 +2,10 @@
 #include <QUrl>
 #include <algorithm>
 
-// Keep the relay's output_allowance and admission margin in sync. The role
-// target narrows the window before either output or compaction is calculated.
+// Native compaction, the budget view and the relay snapshot use this policy.
 namespace ContextWindowPolicy {
+inline constexpr int InputMargin = 8;
+inline constexpr int RemoteFallback = 131072;
 inline bool deepSeekEndpoint(const QString& baseUrl) {
     const QUrl url(baseUrl);
     const auto path = url.adjusted(QUrl::StripTrailingSlash).path();
@@ -16,7 +17,7 @@ struct Limits {
     int window;
     int reserve;
 
-    int input() const { return std::max(0, window - reserve - 8); }
+    int input() const { return std::max(0, window - reserve - InputMargin); }
     int compact(qint64 configured = 0) const {
         // Leave space for growth between native usage samples (tool results,
         // instructions and the next message). A single oversize input still

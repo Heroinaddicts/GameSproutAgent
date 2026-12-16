@@ -141,7 +141,7 @@ class LiveCommandBudgetView final : public IAgentView {
                 line = line.sliced(1, line.size() - 2);
             const QRegularExpression expected(QStringLiteral(R"rx(^cmake(?:\.exe)?\s+-P\s+(['"]?)(?:\./)?%1\1$)rx")
                                               .arg(QRegularExpression::escape(scripts_[attempt_])), QRegularExpression::CaseInsensitiveOption);
-            check(r.native && expected.match(line).hasMatch(),
+            check(r.kind=="command" && expected.match(line).hasMatch(),
                   "Unexpected command: " + r.command.join(' '));
             check(r.sessionId == session() && QFileInfo(r.cwd) == QFileInfo(root_) && !r.threadId.isEmpty()
                   && !r.turnId.isEmpty() && !r.callId.isEmpty(), "Missing command identity or incorrect cwd");

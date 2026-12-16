@@ -1,7 +1,6 @@
 """Verify which upstream Responses items actually reach a project coordinator's HTTP client."""
 import http.client
 import importlib.util
-import itertools
 import json
 import select
 import sys
@@ -14,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from BudgetRelayTests import agent_facts, encode
+from BudgetRelayTests import workflow_summary, agent_facts, encode
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -76,13 +75,13 @@ def event(record, multiline=False):
 
 
 def verify(relay, backend):
-    ns = "mcp__gamesprout_project"
+    ns = "unregistered"
     dispatch = "collaboration_request"
-    inbox = f"{ns}__collaboration_inbox"
-    tools = [{"type": "namespace", "name": ns, "tools": [{"type": "function", "name": dispatch}]},
+    inbox = "collaboration_inbox"
+    tools = [{"type": "function", "name": dispatch},
              {"type": "function", "name": inbox}]
     text = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Waiting for delivery."}]}
-    calls = [{"type": "function_call", "namespace": ns, "name": dispatch, "arguments": "{}", "call_id": "registered"},
+    calls = [{"type": "function_call", "name": dispatch, "arguments": "{}", "call_id": "registered"},
              {"type": "function_call", "name": inbox, "arguments": "{}", "call_id": "registered-flat"}]
 
     def post(output, stream, allowed, only_completed=False, in_progress=None):
@@ -103,8 +102,8 @@ def verify(relay, backend):
         client = http.client.HTTPConnection("127.0.0.1", relay.server_port, timeout=5)
         try:
             client.request("POST", "/private/v1/responses", encode({"model": "local", "input": "Deliver the task",
-                           "tools": [*tools,{"type":"function","name":ns+"__run_project_command"},
-                                     {"type":"function","name":ns+"__read_file"}],
+                           "tools": [*tools,{"type":"function","name":"run_project_command"},
+                                     {"type":"function","name":"read_file"}],
                            "stream": stream}), {"Content-Type": "application/json", "thread-id": "thread"})
             response = client.getresponse()
             received = response.read()
@@ -113,22 +112,20 @@ def verify(relay, backend):
         assert backend.received["tools"] == tools, backend.received
         if allowed:
             assert response.status == 200 and received == body, (output, received)
-        elif stream:
-            assert response.status == 200 and b"response.failed" in received and b"invalid_tool_call" in received, received
-            assert b"forbidden-marker" not in received and b"response.completed" not in received, received
         else:
-            assert response.status == 502 and json.loads(received)["error"]["message"], received
-            assert b"forbidden-marker" not in received, received
+            assert response.status == 400 and json.loads(received)["error"]["message"], (output,response.status,received.decode())
+            assert b"forbidden-marker" not in received and b"response.completed" not in received
+            assert b"response.output_item" not in received and b"response.in_progress" not in received
 
     forbidden = [
         {"type": "function_call", "namespace": "functions", "name": "exec_command"},
-        {"type": "function_call", "namespace": ns, "name": "run_project_command", "arguments": "{}"},
+        {"type": "function_call", "name": "run_project_command", "arguments": "{}"},
         {"type": "local_shell_call", "action": {"type": "exec", "command": ["noop"]}},
         {"type": "custom_tool_call", "name": "apply_patch", "input": ""},
         {"type": "function_call_output", "name": "gamesprout_collaboration_event", "output": "{}"},
-        {"type": "function_call", "namespace": ns, "name": "unregistered_function"},
+        {"type": "function_call", "name": "unregistered_function"},
         {"type":"function_call","name":ns+"::ticket_read_file","call_id":"stale","arguments":'{"path":"x"}'},
-        {"type": "function_call", "name": dispatch},  # registered only within the project namespace
+        {"type":"function_call","name":dispatch,"namespace":"functions"},
         {"type": "function_call", "namespace": "unrelated", "name": dispatch},
     ]
     for stream in (False, True):
@@ -202,12 +199,12 @@ def main():
 
 def verify_isolation(relay, backend):
     schema = lambda name: {"type": "function", "name": name}
-    ns = "mcp__gamesprout_project"
+    ns = ""
     workspace = ["run_isolated_command", "ticket_list_directory", "ticket_find_files", "ticket_search_text",
                  "ticket_read_file", "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_build"]
     workspace_definitions = [schema(name) for name in workspace]
-    definitions = [{"type":"namespace", "name":ns, "tools":[*workspace_definitions,schema("delegate_tasks"),schema("collaboration_inbox"),
-                                                              schema("run_project_command")]},
+    definitions = [*workspace_definitions,schema("delegate_tasks"),schema("collaboration_inbox"),
+                   schema("run_project_command"),
                    {"type":"function","name":"exec_command"}, {"type":"custom","name":"apply_patch"}]
     registry = json.loads(relay.policy.read_bytes())
     component = {**agent_facts("component","project"),"session_id":"component","agent_role":"component_lead",
@@ -216,6 +213,10 @@ def verify_isolation(relay, backend):
     for isolated, executor in ((True, True), (True, False), (False, False)):
         registry["agents"]["component"]["pinnedContext"] = {**component,"isolated_work_order":isolated,"isolated_executor":executor}
         relay.policy.write_bytes(encode(registry))
+        if isolated:
+            state = {"ticket":dict(number=1,revision=2,kind="execute" if executor else "review",phase="running"),
+                     "workflow":workflow_summary(2,executing=executor)}
+            relay.ticket_context = lambda *unused: (state,{})
         probes = [(ns, name, executor, 200) for name in workspace] if isolated else [("","exec_command",False,200)]
         probes.append((ns,"run_project_command",not isolated,200))
         if isolated:
@@ -240,7 +241,7 @@ def verify_isolation(relay, backend):
             advertised = backend.received["tools"]
             if isolated:
                 expected = workspace_definitions if executor else []
-                assert advertised == [{"type":"namespace","name":ns,"tools":[*expected,schema("collaboration_inbox")]}], advertised
+                assert advertised == [*expected,schema("collaboration_inbox")], advertised
             else:
                 assert "exec_command" not in str(advertised) and all(name not in str(advertised) for name in workspace)
                 assert "run_project_command" in str(advertised)
@@ -248,7 +249,7 @@ def verify_isolation(relay, backend):
 
 
 def verify_exports(relay, backend):
-    ns = "mcp__gamesprout_project"
+    ns = "unregistered"
     registry = json.loads(relay.policy.read_bytes())
     actor = registry["agents"]["component"]
     normal = actor["pinnedContext"]
@@ -257,18 +258,21 @@ def verify_exports(relay, backend):
     forbidden = ("edit_file","exec_command","local_shell","shell","shell_command","write_stdin",
                  "apply_patch","delegate_tasks","spawn_agent","collaboration_request","run_isolated_command","run_project_command")
     def fn(name):
-        return {"type":"function","name":name}
-    group = {"type":"namespace","name":ns,"tools":[fn(n) for n in sorted(readers | publishers | set(forbidden))]}
-    tools = [group,fn("exec_command"),{"type":"local_shell"},{"type":"custom","name":"apply_patch"},
+        schema = {"type":"function","name":name}
+        if name == "rea_inspect":
+            schema["parameters"] = dict(type="object",properties={"path":{"type":"string"}},required=["path"])
+        return schema
+    group = [fn(n) for n in sorted(readers | publishers | set(forbidden))]
+    tools = [*group,fn("exec_command"),{"type":"local_shell"},{"type":"custom","name":"apply_patch"},
              {"type":"namespace","name":"other","tools":[fn("export_command")]}]
     def call(name, **args):
-        return {"type":"function_call","name":name,"namespace":ns,"call_id":"export-marker",
+        return {"type":"function_call","name":name,"call_id":"export-marker",
                 "status":"completed","arguments":json.dumps(args)}
     def read_events(item):
         return [{"type":"response.output_item.added","item":dict(item,status="in_progress",arguments="")},
                 {"type":"response.function_call_arguments.delta","item_id":item["id"],"delta":item["arguments"]},
                 {"type":"response.function_call_arguments.done","item_id":item["id"],"arguments":item["arguments"]}]
-    def send(items, stream=False, *, prefix=b"", fail=False, definitions=tools, corrected=None, **extra):
+    def send(items, stream=False, *, prefix=b"", fail=False, definitions=tools, preflight=False, **extra):
         relay.policy.write_bytes(encode(registry))
         result = {"status":"completed","output":items}
         if stream:
@@ -288,20 +292,9 @@ def verify_exports(relay, backend):
             received = r.read()
         finally:
             c.close()
-        assert len(backend.attempts)==1
+        assert len(backend.attempts)==(0 if preflight else 1), (r.status,received[:320])
         if fail:
             assert r.status == 400 and b"export-marker" not in received and b"output_item" not in received, received
-        elif corrected is not None:
-            assert r.status == 200, (r.status, received)
-            expected = dict(result,output=[corrected])
-            if stream:
-                lines = [line[5:].strip() for line in received.splitlines() if line.startswith(b"data:")]
-                assert lines.pop() == b"[DONE]", received
-                assert list(map(json.loads,lines)) == [*read_events(corrected),
-                    {"type":"response.output_item.done","item":corrected},
-                    {"type":"response.completed","response":expected}], received
-            else:
-                assert json.loads(received) == expected, received
         else:
             assert r.status == 200 and received == body, (r.status, received)
         return backend.received
@@ -314,7 +307,6 @@ def verify_exports(relay, backend):
     member = {"id":owner["agent_id"],"role":"project_main","relative_directories":["."]}
     original = dict(call("ticket_read_file",path="src/demo.txt",start_line=2,line_count=10),id="fc-read")
     flat = dict(original,name=ns+"::ticket_read_file")
-    del flat["namespace"]
     corrected = dict(original,name="read_file")
     with patch.dict(registry["projectSessions"],project=[member]), patch.dict(actor,pinnedContext=owner):
         for output_only in (False,True):
@@ -323,27 +315,28 @@ def verify_exports(relay, backend):
             for stream in (False,True):
                 for stale in (flat,original):
                     prefix = b"".join(map(event,read_events(stale)))
-                    sent = send([stale],stream,prefix=prefix,corrected=corrected)
-                    assert [(g["name"],t["name"]) for g in sent["tools"] for t in g["tools"]
-                            if t["name"].endswith("read_file")] == [(ns,"read_file")]
+                    send([stale],stream,prefix=prefix,fail=True)
+                sent = send([corrected],stream,prefix=b"".join(map(event,read_events(corrected))))
+                assert [t["name"] for t in sent["tools"] if t["name"].endswith("read_file")] == ["read_file"]
                 for name, args in (("list_directory",{"path":".","offset":0}),
                                    ("search_text",{"query":ns+"::ticket_read_file","limit":5})):
                     stale = dict(call("ticket_"+name,**args),id="fc-query")
                     send([stale],stream,prefix=b"".join(map(event,read_events(stale))),
-                         corrected=dict(stale,name=name))
+                         fail=True)
+                    send([dict(stale,name=name)],stream)
                 for denied in (dict(original,namespace="other"),call("ticket_read_file",path="demo",root="."),
                                call("ticket_read_file",path="../elsewhere"),call("ticket_read_file",path="@output/report"),
                                call("ticket_create_file",path=write_path,content="x")):
                     send([denied],stream,fail=True)
-                send([original],stream,fail=True,definitions=[group,fn(ns+"__read_file")])
+                send([original],stream,fail=True,definitions=[*group,fn("read_file")],preflight=True)
                 send([original],stream,fail=True,tool_choice="none")
-                send([original],stream,fail=True,tool_choice=dict(fn("list_directory"),namespace=ns))
+                send([original],stream,fail=True,tool_choice=fn("list_directory"))
                 with patch.dict(owner, workspace_roots=["/project","/extra"], workspace_labels=[".","/extra"]):
                     send([original],stream,fail=True)
                     reader = dict(fn("read_file"), parameters={"properties":{"root":{"type":"string"}}})
                     explicit = call("read_file", root="/extra", path="src/demo.txt")
-                    forwarded = send([explicit], stream, definitions=[dict(group, tools=[reader])])
-                    schema = forwarded["tools"][0]["tools"][0]["parameters"]["properties"]["root"]
+                    forwarded = send([explicit], stream, definitions=[reader])
+                    schema = forwarded["tools"][0]["parameters"]["properties"]["root"]
                     assert schema["enum"] == [".","/extra"], schema
                 with patch.dict(owner,relative_directories=["src"]):
                     send([original],stream,fail=True)
@@ -377,9 +370,8 @@ def verify_exports(relay, backend):
         send([cli],stream,fail=True,tool_choice="none")
         for valid in (document,cli,call("read_file",path="sample")):
             sent = send([valid],stream)
-            group_sent, = sent["tools"]
-            assert {t["name"] for t in group_sent["tools"]} == readers | publishers
-            schemas = {t["name"]:t["parameters"] for t in group_sent["tools"] if t["name"] in publishers}
+            assert {t["name"] for t in sent["tools"]} == readers | publishers, [t.get("name",t.get("type")) for t in sent["tools"]]
+            schemas = {t["name"]:t["parameters"] for t in sent["tools"] if t["name"] in publishers}
             command = schemas["export_command"]
             assert set(command["required"]) == {"path","command"} and "root" not in schemas["create_file"]["properties"]
             assert set(command["properties"]) == {"path","command","inputs"}
@@ -406,7 +398,7 @@ def verify_exports(relay, backend):
     facts["output_writable"] = False
     for item in (cli,document):
         sent = send([item],True,fail=True)
-        assert {t["name"] for t in sent["tools"][0]["tools"]} == readers
+        assert {t["name"] for t in sent["tools"]} == readers
         assert "@output/" not in sent["instructions"] and "create_file" not in sent["instructions"]
     facts.update(output_only=False,output_writable=True,native_commands=False,project_commands=False,sandbox="workspace-write")
     project = readers | publishers | {"edit_file","delegate_tasks","collaboration_request"}
@@ -415,7 +407,7 @@ def verify_exports(relay, backend):
                        {"type":"local_shell_call","action":{"type":"exec","command":["export-marker"]}},
                        {"type":"custom_tool_call","name":"apply_patch","input":"export-marker"}):
             sent = send([denied],stream,fail=True)
-            assert {t["name"] for t in sent["tools"][0]["tools"]} == project and len(sent["tools"]) == 1
+            assert {t["name"] for t in sent["tools"]} == project and len(sent["tools"]) == len(project)
             assert "export_command" in sent["instructions"] and all(not i.get("tools") for i in sent["input"])
         for valid in (call("create_file",path="src/demo",content="example"),call("edit_file",path="src/demo"),
                       call("collaboration_request",action="create"),call("delegate_tasks"),cli,
@@ -506,8 +498,7 @@ def verify_exports(relay, backend):
                 if permission is not None:
                     facts["project_commands"] = permission
                 ordinary = send([managed],stream,fail=permission is not True)
-                advertised, = ordinary["tools"]
-                names = {tool["name"] for tool in advertised["tools"]}
+                names = {tool["name"] for tool in ordinary["tools"]}
                 assert names == project | ({"run_project_command"} if permission is True else set()), names
                 assert all(not item.get("tools") for item in ordinary["input"])
                 send([dict(call("exec_command"),namespace="")],stream,fail=True)
@@ -522,7 +513,7 @@ def verify_exports(relay, backend):
         for role in ("test","read"):
             facts["agent_role"] = role
             sent = send([managed],stream,fail=role=="read")
-            names = {tool["name"] for tool in sent["tools"][0]["tools"]}
+            names = {tool["name"] for tool in sent["tools"]}
             assert names == readers | ({"run_project_command"} if role == "test" else set()), names
             send([document],stream,fail=True)
         facts["agent_role"] = "component_lead"
@@ -536,7 +527,6 @@ def verify_exports(relay, backend):
 
 
 def verify_governed(relay, backend, guard):
-    ns = "mcp__gamesprout_project"
     reg = json.loads(relay.policy.read_bytes())
     reg["agents"]["component"]["pinnedContext"].update(isolated_work_order=True,isolated_executor=True)
     relay.policy.write_bytes(encode(reg))
@@ -551,11 +541,11 @@ def verify_governed(relay, backend, guard):
     specs.append({"type":"function","name":"collaboration_request"})
     control = {"stage":"act","decision":{"next":"change"}}
     ticket = {"number":1,"revision":2,"kind":"execute","phase":"running"}
-    relay.ticket_context = lambda *unused: ({"ticket":ticket,"activity":{"lookup_control":control,"scope_counts":{}}},{})
+    relay.ticket_context = lambda *unused: ({"ticket":ticket,"workflow":workflow_summary(ticket["revision"]),"activity":{"lookup_control":control,"scope_counts":{}}},{})
     req = {"model":"local","input":[{"type":"compaction","encrypted_content":"restored"}],
-           "tools":[{"type":"namespace","name":ns,"tools":specs}]}
+           "tools":specs}
     def call(name, marker, args=None):
-        return {"type":"function_call","name":name,"namespace":ns,"call_id":marker,
+        return {"type":"function_call","name":name,"call_id":marker,
                 "status":"completed","arguments":json.dumps(args or {})}
     good = call("ticket_apply_patch","published-once")
     hidden = call("ticket_apply_patch","invalid-attempt-must-never-escape")
@@ -572,21 +562,14 @@ def verify_governed(relay, backend, guard):
             for phase in ("added","done"):
                 body += event({"type":"response.output_item."+phase,"item":item})
         return "text/event-stream",body+event({"type":"response.completed","response":result})+b"data: [DONE]\n\n"
-    # Each planned sequence below specifies the first exposure to an independent
-    # fault, including its original correction allowance. RecoveryRelayTests
-    # covers the different behaviour when a later request shares that memory.
-    first_exposure = itertools.count()
+    # No native authorization is present. A second scripted response is a trap for hidden retries.
     def send(planned):
-        relay.recovery_memory = guard.recovery_memory.Memory(
-            relay.policy.with_name(f"scenario-{next(first_exposure)}.json"), guard.recovery_policy.PROTOCOL_HINTS)
         backend.planned, backend.attempts = list(planned), []
         c = http.client.HTTPConnection("127.0.0.1",relay.server_port,timeout=5)
         c.request("POST",relay.route+"/responses",encode({**req,"stream":planned[0][0]=="text/event-stream"}),
                   {"Content-Type":"application/json","thread-id":"child"})
         return c
-    def exercise(planned, status, expected_attempts=None):
-        if expected_attempts is None:
-            expected_attempts = len(planned)
+    def exercise(planned, status):
         c = send(planned)
         try:
             response = c.getresponse()
@@ -594,15 +577,11 @@ def verify_governed(relay, backend, guard):
             assert response.status == status, (response.status, status, data.decode("utf-8", errors="replace"))
         finally:
             c.close()
-        assert len(backend.attempts) == expected_attempts, (len(backend.attempts),expected_attempts,data[:512])
-        assert len(backend.planned) == len(planned) - expected_attempts
+        assert len(backend.attempts) == 1, (len(backend.attempts),data[:512])
+        assert len(backend.planned) == len(planned) - 1
         assert b"invalid-attempt-must-never-escape" not in data and b"forbidden-marker" not in data
-        if expected_attempts==2:
-            assert backend.attempts[0]["tools"] == backend.attempts[1]["tools"]
-            assert backend.attempts[0]["input"] == backend.attempts[1]["input"]
-            assert "before execution" in backend.attempts[1]["instructions"]
         if status==200:
-            assert data==planned[expected_attempts-1][1]
+            assert data==planned[0][1]
         return data
     backend.response_code = 200
     facts = reg["agents"]["component"]["pinnedContext"]
@@ -613,11 +592,11 @@ def verify_governed(relay, backend, guard):
     guarded = dict(output_only=True,native_commands=False,output_writable=False,
                    output_directory="D:/project/reports",output_filename="report.md")
     with patch.dict(facts,guarded), patch.dict(control,{},clear=True), patch.dict(
-            req,tools=[{"type":"namespace","name":ns,"tools":export_tools}]):
+            req,tools=export_tools):
         def menu():
             relay.policy.write_bytes(encode(reg))
             exercise([reply([call("ticket_read_file","read",{"path":"sample"})])],200)
-            return {t["name"]:t for t in backend.received["tools"][0]["tools"]}
+            return {t["name"]:t for t in backend.received["tools"]}
         disallowed = {"ticket_build","run_isolated_command","ticket_apply_patch","export_command","create_file"}
         for mode,prefix in (("private",None),("project",None),("private","reports")):
             facts["workspace_mode"] = mode
@@ -642,19 +621,19 @@ def verify_governed(relay, backend, guard):
     relay.policy.write_bytes(encode(reg))
     for stream in (True,False):
         exercise([reply([good],stream)],200)
-        exercise([reply([hidden,wrong],stream),reply([good],stream)],200)
+        exercise([reply([hidden,wrong],stream),reply([good],stream)],400)
         err = exercise([reply([hidden,wrong],stream)]*2,400)
-        assert "act" in json.loads(err)["error"]["message"]
+        assert json.loads(err)["error"]["message"] and "output" not in json.loads(err)
     control.update(allow_replan=True,allow_inspection=True,preparatory_read=True)
     read = call("ticket_read_file","read-1",{"path":"src/rate.cpp"})
     exercise([reply([read])],200)
-    exercise([reply([read,{**read,"call_id":"read-2"}]),reply([read])],200)
+    exercise([reply([read,{**read,"call_id":"read-2"}]),reply([read])],400)
     assert not backend.attempts[0]["parallel_tool_calls"]
-    assert "at most one tool call" in backend.attempts[1]["instructions"]
+    assert "at most one tool call" in backend.attempts[0]["instructions"]
     exercise([reply([checkpoint])],200)
-    exercise([reply([checkpoint,good]),reply([good])],200)
+    exercise([reply([checkpoint,good]),reply([good])],400)
     control["allow_inspection"]=False
-    exercise([reply([checkpoint]),reply([good])],400,expected_attempts=1)
+    exercise([reply([checkpoint]),reply([good])],400)
     # Strata sends an announced function, argument fragments, an argument snapshot
     # and finally a completed item. Conflicting or orphaned fragments never escape.
     opened = {**good,"status":"in_progress","id":"fc-id","arguments":""}
@@ -668,8 +647,8 @@ def verify_governed(relay, backend, guard):
             {"type":"response.completed","response":{"status":"completed","output":[done]}}]))
     valid_fragments = fragments(done["arguments"],"fc-id")
     exercise([valid_fragments],200)
-    exercise([fragments('{"path":"unexpected"}',"fc-id"),valid_fragments],200)
-    exercise([fragments(done["arguments"],"wrong-id"),valid_fragments],200)
+    exercise([fragments('{"path":"unexpected"}',"fc-id"),valid_fragments],400)
+    exercise([fragments(done["arguments"],"wrong-id"),valid_fragments],400)
     incomplete = ("text/event-stream",event({"type":"response.output_item.done","item":good}))
     exercise([incomplete],502)
     exercise([("application/json",b" "*(guard.MAX_GOVERNED_RESPONSE+1))],502)
@@ -707,17 +686,17 @@ def verify_governed(relay, backend, guard):
     text = {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Waiting for the next action."}]}
     for stream in (False,True):
         # The provider would make the same choice if retried. A registered voluntary decision needs one attempt.
-        exercise([reply([voluntary],stream)] * 2, 200, expected_attempts=1)
+        exercise([reply([voluntary],stream)] * 2, 200)
         offered, = backend.attempts
         assert offered.get("tool_choice","auto") == "auto"
-        assert check in offered["tools"][0]["tools"] and offered["parallel_tool_calls"] is False
+        assert check in offered["tools"] and offered["parallel_tool_calls"] is False
         for args in ({"next":"report","reason":" "}, {"next":"deliver","reason":"Report ready."},
                      {"next":"report","reason":"Report ready.","action":"deliver"}):
             invalid = call("ticket_checkpoint","invalid-attempt-must-never-escape",args)
-            exercise([reply([invalid],stream),reply([voluntary],stream)],400,expected_attempts=1)
+            exercise([reply([invalid],stream),reply([voluntary],stream)],400)
         for invalid_json in ("{", "[]"):
             invalid = {**voluntary, "arguments":invalid_json}
-            exercise([reply([invalid],stream),reply([voluntary],stream)],400,expected_attempts=1)
+            exercise([reply([invalid],stream),reply([voluntary],stream)],400)
         exercise([reply([voluntary,read],stream)] * 2,400)
 
     announced = {**voluntary, "id":"fc-checkpoint", "status":"in_progress", "arguments":""}
@@ -725,19 +704,19 @@ def verify_governed(relay, backend, guard):
         {"type":"response.output_item.added","item":announced},
         {"type":"response.function_call_arguments.done","item_id":"fc-checkpoint","arguments":"{"},
         {"type":"response.completed","response":{"status":"completed","output":[voluntary]}})))
-    exercise([broken_arguments,reply([voluntary])],400,expected_attempts=1)
+    exercise([broken_arguments,reply([voluntary])],400)
 
     next_field = check["parameters"]["properties"]["next"]
     next_field["enum"] = ["report"]
-    exercise([reply([checkpoint]),reply([voluntary])],400,expected_attempts=1)
-    menu = backend.attempts[0]["tools"][0]["tools"]
+    exercise([reply([checkpoint]),reply([voluntary])],400)
+    menu = backend.attempts[0]["tools"]
     assert [tool for tool in menu if tool["name"] == "ticket_checkpoint"] == [check]
     exercise([reply([text])],200)
     next_field["enum"] = choices
 
     control.update(stage="execute",allow_inspection=False)
-    exercise([reply([checkpoint]),reply([voluntary])],400,expected_attempts=1)
-    menu = backend.attempts[0]["tools"][0]["tools"]
+    exercise([reply([checkpoint]),reply([voluntary])],400)
+    menu = backend.attempts[0]["tools"]
     optional, = [tool for tool in menu if tool["name"] == "ticket_checkpoint"]
     assert set(optional["parameters"]["properties"]["next"]["enum"]) == {"change","verify","report"}
     assert backend.attempts[0].get("tool_choice","auto") == "auto"
@@ -746,32 +725,31 @@ def verify_governed(relay, backend, guard):
 
     # An explicit client tool selection is narrower than the executor's registered capabilities.
     req["tool_choice"] = {"type":"allowed_tools", "mode":"auto", "tools":[
-        {"type":"function", "namespace":ns, "name":"ticket_read_file"}]}
-    exercise([reply([voluntary]),reply([read])],200)
-    assert [tool["name"] for tool in backend.attempts[0]["tools"][0]["tools"]] == ["ticket_read_file"]
+        {"type":"function",  "name":"ticket_read_file"}]}
+    exercise([reply([voluntary]),reply([read])],400)
+    assert [tool["name"] for tool in backend.attempts[0]["tools"]] == ["ticket_read_file"]
     req["tool_choice"] = "none"
-    exercise([reply([voluntary]),reply([text])],200)
+    exercise([reply([voluntary]),reply([text])],400)
     assert backend.attempts[0]["tool_choice"] == "none"
     del req["tool_choice"]
 
     # A stale executor binding alone does not identify an active assignment.
     with patch.object(relay,"ticket_context",return_value=(None,{})), \
             patch.dict(req,input=[{"role":"user","content":"Inspect the fixture file."}]):
-        exercise([reply([voluntary]),reply([read])],200)
-        assert all(t["name"] != "ticket_checkpoint" for t in backend.attempts[0]["tools"][0]["tools"])
+        exercise([reply([voluntary]),reply([read])],400)
+        assert all(t["name"] != "ticket_checkpoint" for t in backend.attempts[0]["tools"])
 
     for registered, stage in ((False,{}), (False,{"stage":"act","decision":{"next":"change"},"allow_replan":True}),
                               (True,{"stage":"act","decision":{"next":"change"},"allow_replan":False})):
         control.clear()
         control.update(stage)
-        req["tools"][0]["tools"] = specs if registered else specs[1:]
-        exercise([reply([voluntary]),reply([good])],200)
-        first, retry = backend.attempts
-        assert all(tool["name"] != "ticket_checkpoint" for tool in first["tools"][0]["tools"])
+        req["tools"] = specs if registered else specs[1:]
+        exercise([reply([voluntary]),reply([good])],400)
+        first, = backend.attempts
+        assert all(tool["name"] != "ticket_checkpoint" for tool in first["tools"])
         assert "use ticket_checkpoint" not in first["instructions"].lower()
-        assert "ticket_checkpoint" not in retry["instructions"].removeprefix(first["instructions"])
         exercise([reply([voluntary])] * 2,400)
-    req["tools"][0]["tools"] = specs
+    req["tools"] = specs
     control.clear()
     for stream in (False,True):
         exercise([reply([read],stream)],200)
@@ -779,14 +757,16 @@ def verify_governed(relay, backend, guard):
         assert published["parallel_tool_calls"] is False
         assert "at most one tool call" in published["instructions"].lower(), published["instructions"]
         for partial in (partial_text, partial_read):
-            err = exercise([capped_reply(partial,stream), reply([read],stream)],400,expected_attempts=1)
+            err = exercise([capped_reply(partial,stream), reply([read],stream)],400)
             assert json.loads(err)["error"]["code"] == "max_output_tokens"
-        exercise([reply(pair,stream),reply([read],stream)],200)
+        exercise([reply(pair,stream),reply([read],stream)],400)
         exercise([reply(pair,stream)] * 2,400)
 
     # DeepSeek ignores parallel_tool_calls. A batch of safe reads must reach the native
     # runner even when the client executes them serially. A write never rides with a read.
     with patch.object(relay.counter, "deepseek", True):
+        reg["agents"]["component"]["budgetPolicy"] = dict(window=131072,reserve=16384,margin=8)
+        relay.policy.write_bytes(encode(reg))
         # SSE framing for a long generation can exceed the short-response buffer.
         mime, wire = reply([read], True)
         with patch.dict(req, max_output_tokens=16384):
@@ -794,7 +774,7 @@ def verify_governed(relay, backend, guard):
         for stream in (False, True):
             for partial in (partial_text, partial_read):
                 with patch.dict(req, max_output_tokens=4096):
-                    failure = exercise([capped_reply(partial,stream), reply([read],stream)],400,expected_attempts=1)
+                    failure = exercise([capped_reply(partial,stream), reply([read],stream)],400)
                 error = json.loads(failure)["error"]
                 assert error["code"] == "max_output_tokens" and "4096" in error["message"], error
                 assert "输入 93452、输出 4096" in error["message"], error
@@ -804,13 +784,13 @@ def verify_governed(relay, backend, guard):
             journal = relay.policy.parent / "provider-usage.jsonl"
             before = len(journal.read_bytes().splitlines()) if journal.exists() else 0
             usage = {"input_tokens":600,"output_tokens":27,"input_tokens_details":{"cached_tokens":256}}
-            exercise([reply([read,good],stream,usage),reply([read],stream,usage)],200)
+            exercise([reply([read,good],stream,usage),reply([read],stream,usage)],400)
             rows = list(map(json.loads,journal.read_bytes().splitlines()[before:]))
-            assert len(rows) == 2 and rows[0]["request_id"] == rows[1]["request_id"]
-            assert [row["retry"] for row in rows] == [False, True]
+            assert len(rows)==1 and rows[0]["request_id"]
+            assert [row["retry"] for row in rows] == [False]
             with patch.object(relay, "limits", (0, 0, 0), create=True):
-                rejected = exercise([reply([read,good],stream,usage), reply([read],stream,usage)],400,expected_attempts=1)
-                assert "自动重试次数已达上限" in json.loads(rejected)["error"]["message"]
+                rejected = exercise([reply([read,good],stream,usage), reply([read],stream,usage)],400)
+                assert "error" in json.loads(rejected) and "output" not in json.loads(rejected)
             assert all((r["input"],r["cached"],r["output"]) == (600,256,27) for r in rows)
     for provider in ("deepseek", "basalt"):
         with patch.multiple(relay.counter, deepseek=provider == "deepseek", provider=provider, create=True):
@@ -820,7 +800,7 @@ def verify_governed(relay, backend, guard):
                        search, {"type":"function_call_output","call_id":search["call_id"],"output":"second evidence"}]
             samples = []
             for count in (1,2):
-                state = {"ticket":ticket,"activity":{"scope_counts":{},"completed_lookups":count}}
+                state = {"ticket":ticket,"workflow":workflow_summary(ticket["revision"]),"activity":{"scope_counts":{},"completed_lookups":count}}
                 with patch.object(relay,"ticket_context",return_value=(state,{})), patch.dict(req,input=history[:2*count]):
                     exercise([reply([search])],200)
                     sent = backend.attempts[0]["input"]
@@ -841,20 +821,16 @@ def verify_governed(relay, backend, guard):
                 assert len(packed) < len(encode(raw)) * .75
                 assert rows["lines"] == [[i["number"],i["text"]] for i in raw["lines"]]
                 assert rows["truncated_lines"] == [42] and rows["version"] == "same-hash" and rows["next_line"] == 51
-                assert json.loads(guard.compact_lookup(packed,"ticket_read_file",240))["observed_range"] == [31,50]
 
     il = {"ok":True,"view":"il","path":"src/demo.dll","offset":64,"method":"0x06000003","truncated":False,
           "items":[f"IL_{i:04x}: ldc.i4.1" for i in range(64,84)]}
-    compact = json.loads(guard.compact_lookup(json.dumps(il),"rea_inspect",270))
-    assert compact["method"] == il["method"] and compact["offset"] == 64
-    assert compact["truncated"] and 0 < len(compact["items"]) < len(il["items"])
-    assert compact["next_offset"] == 64 + len(compact["items"])
     diff = dict(il,view="compare",other="src/new.dll",cache_hit=False)
     del diff["method"]
-    compact = json.loads(guard.compact_lookup(json.dumps(diff),"rea_inspect",320))
-    assert compact["other"] == diff["other"] and compact["cache_hit"] is False
-    assert compact["truncated"] and 0 < len(compact["items"]) < len(diff["items"])
-    assert compact["next_offset"] == 64 + len(compact["items"])
+    for raw in (il, diff):
+        receipt = dict(type="function_call_output",call_id="inspect-il",output=json.dumps(raw))
+        with patch.dict(req,input=[call("rea_inspect","inspect-il",{"path":raw["path"]}),receipt]):
+            exercise([reply([read])],200)
+            assert backend.attempts[0]["input"][-1]==receipt
 
     control.update(stage="act",decision={"next":"inspect"},allow_inspection=True,allow_replan=True)
     pages = [call("ticket_read_file", f"page-{i}", {"path":"src/ledger", "start_line":i, "line_count":1})
@@ -864,7 +840,7 @@ def verify_governed(relay, backend, guard):
     invalid_lead = {**read,"call_id":"invalid-attempt-must-never-escape"}
     build = call("ticket_build","build-in-batch",{"system":"cmake","cwd":"src"})
     for stream in (False,True):
-        exercise([reply(pair,stream)] * 2,200,expected_attempts=1)
+        exercise([reply(pair,stream)] * 2,200)
         exercise([reply(batch,stream)],200)
         published, = backend.attempts
         assert published["parallel_tool_calls"] is True
@@ -878,9 +854,9 @@ def verify_governed(relay, backend, guard):
                         [read,call("ticket_read_file","explicit-defaults",{"path":"src/rate.cpp","start_line":1,"line_count":80})]):
             result = exercise([reply(invalid,stream)] * 2,400)
             assert "error" in json.loads(result) and b'"type":"function_call"' not in result, result
-        exercise([reply([invalid_lead,hidden],stream),reply(batch,stream)],200)
+        exercise([reply([invalid_lead,hidden],stream),reply(batch,stream)],400)
         with patch.dict(req,parallel_tool_calls=False):
-            exercise([reply(pair,stream),reply([read],stream)],200)
+            exercise([reply(pair,stream),reply([read],stream)],400)
             assert backend.attempts[0]["parallel_tool_calls"] is False
         exercise([capped_reply(partial_read,stream)],400)
     # Pause after a complete first read. Its bytes must stay buffered while a later item can invalidate the batch.
@@ -897,7 +873,7 @@ def verify_governed(relay, backend, guard):
         response = client.getresponse()
         result = response.read()
         assert response.status == 400 and "error" in json.loads(result) and b"invalid-attempt-must-never-escape" not in result
-        assert len(backend.attempts) == 2
+        assert len(backend.attempts) == 1
     finally:
         send_tail.set()
         client.close()
@@ -914,21 +890,21 @@ def verify_governed(relay, backend, guard):
     cut = ("text/event-stream",event({"type":"response.output_item.done","output_index":0,"item":blank}))
     for responses, status, rejected in (([complete,cut],400,[1]), ([cut],502,[]), ([complete,complete],400,[1])):
         with patch.object(guard,"event",wraps=guard.event) as events:
-            data = exercise(responses,status,expected_attempts=1)
+            data = exercise(responses,status)
         checks = [entry.kwargs for entry in events.call_args_list if entry.kwargs.get("kind") == "tool_validation"]
-        assert [check["attempt"] for check in checks] == rejected, checks
+        assert len(checks)==len(rejected), checks
         assert all(check["released"] is False and "reason" in check["decision"] for check in checks), checks
         assert json.loads(data)["error"]["message"] and b"response.output_item" not in data
     valid = call("ticket_checkpoint","chosen",{"next":"change","reason":"Evidence includes the complete source."})
     exercise([reply([valid])],200)
-    exercise([reply([valid,valid]),reply([valid])],400,expected_attempts=1)
+    exercise([reply([valid,valid]),reply([valid])],400)
     report = call("ticket_checkpoint", "inventory-limit", {
         "next":"report", "reason":"Two entries verified; remaining owners are unknown.",
         "public_note":"Reporting the extent of the inventory."})
     for stream in (False,True):
-        error = json.loads(exercise([reply([checkpoint],stream),reply([report],stream)],400,expected_attempts=1))["error"]["message"]
+        error = json.loads(exercise([reply([checkpoint],stream),reply([report],stream)],400))["error"]["message"]
         first, = backend.attempts
-        menu, = first["tools"][0]["tools"]
+        menu, = first["tools"]
         props = menu["parameters"]["properties"]
         assert set(props["next"]["enum"]) == {"change","verify","report"}
         assert props["reason"] == check["parameters"]["properties"]["reason"]
@@ -937,11 +913,11 @@ def verify_governed(relay, backend, guard):
         for selection, expected in (({}, "缺失"), ({"next":None}, "null"), ({"next":[]}, "list"),
                                     ({"next":"sk-private-fixture"}, "长度")):
             bad_next = call("ticket_checkpoint","invalid-attempt-must-never-escape",{**selection, "reason":"Review."})
-            data = exercise([reply([bad_next],stream),reply([report],stream)],400,expected_attempts=1)
+            data = exercise([reply([bad_next],stream),reply([report],stream)],400)
             assert expected in json.loads(data)["error"]["message"] and b"sk-private-fixture" not in data
         for reason in (" ", "x" * 501, "\U0001f4c1" * 251):
             bad_reason = call("ticket_checkpoint","invalid-attempt-must-never-escape",{"next":"report","reason":reason})
-            result = exercise([reply([bad_reason],stream),reply([report],stream)],400,expected_attempts=1)
+            result = exercise([reply([bad_reason],stream),reply([report],stream)],400)
             error = json.loads(result)["error"]["message"]
             assert "reason" in error and "500" in error, error
         at_limit = call("ticket_checkpoint","limit",{"next":"report","reason":"x"*500})
@@ -952,8 +928,8 @@ def verify_governed(relay, backend, guard):
     check["parameters"]["properties"]["next"]["enum"] = ["inspect","report"]
     for stream in (False,True):
         for items in ([valid],[]):
-            exercise([reply(items,stream)] * 2,400,expected_attempts=1)
-            menu, = backend.attempts[0]["tools"][0]["tools"]
+            exercise([reply(items,stream)] * 2,400)
+            menu, = backend.attempts[0]["tools"]
             assert menu["parameters"]["properties"]["next"]["enum"] == ["report"]
         exercise([reply([report],stream)],200)
 

@@ -74,9 +74,9 @@ def verify_delivery(profile, workspace, ticket_number, path):
     for action in ("create", "accept", "deliver", "sign"):
         assert sum(e["action"] == action for e in events) == 1, (ticket_number, action, events)
     assert events[1]["operation"].startswith("scheduler:accept:") and events[-1]["action"] == "sign"
-    assert events[-1]["operation"].startswith("mcp:")
+    assert events[-1]["operation"].startswith("dynamic:")
     delivery, = [e for e in events if e["action"] == "deliver"]
-    assert delivery["operation"].startswith("mcp:") and delivery["paths"] == [path], delivery
+    assert delivery["operation"].startswith("dynamic:") and delivery["paths"] == [path], delivery
     snapshot, = list((profile / "change-sets").rglob(delivery["snapshot"] + ".json"))
     entry, = read(snapshot)["files"]
     assert entry["path"] == path and hashlib.sha256(snapshot.read_bytes()).hexdigest() == delivery["snapshot"]

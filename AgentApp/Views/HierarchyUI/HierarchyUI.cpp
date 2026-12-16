@@ -253,18 +253,16 @@ bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
 }
 
 AgentTraceRef HierarchyUI::CurrentTurn(const QString& id, const AgentConversation& chat) const {
-    if (!chat.lastTurnId.isEmpty()) {
-        for (const auto& session : sessions_->Sessions(sessionProjects_.value(id))) if (session.id==id)
-            return {id,session.threadId,chat.lastTurnId,{}};
-    }
+    for (const auto& session : sessions_->Sessions(sessionProjects_.value(id))) if (session.id==id)
+        return {id,session.threadId,chat.lastTurnId,{}};
     return {id,{},{},{}};
 }
 
 AgentTraceRef HierarchyUI::ShownTurn(const AgentTraceRef& current) const {
     if (pinnedTurn_.sessionId == current.sessionId) return pinnedTurn_;
-    if (!current.parentTurnId.isEmpty()) return current;
-    const auto turns = history_->Turns(current.sessionId);
-    return turns.isEmpty() ? current : turns.last().root;
+    if (!current.parentTurnId.isEmpty() || current.parentThreadId.isEmpty()) return current;
+    const auto page = history_->TurnPage(current.sessionId, current.parentThreadId, {}, 1);
+    return page.turns.isEmpty() ? current : page.turns.last().root;
 }
 void HierarchyUI::Navigate(QTreeWidgetItem* item, int column, const AgentTraceRef& shown) {
     if (!item) return;
@@ -318,8 +316,8 @@ void HierarchyUI::SelectRound(const AgentTraceRef& ref) {
     auto* row=sessionRows_.value(ref.sessionId);
     if(!row) return;
     if (!ref.parentTurnId.isEmpty()) {
-        const auto turns = history_->Turns(ref.sessionId);
-        if (std::none_of(turns.cbegin(), turns.cend(), [&](const auto& turn) { return turn.root == ref; })) return;
+        const auto turn = history_->FindTurn(ref);
+        if (!turn || turn->root != ref) return;
     }
     pinnedTurn_ = ref.parentTurnId.isEmpty() ? AgentTraceRef{} : ref;
     const auto chat = sessions_->Conversation(ref.sessionId);
@@ -391,8 +389,7 @@ bool HierarchyUI::Launch(AgentApp::AgentViewApi*) {
         if (!tasks.isEmpty())
             groups << QStringLiteral("【历史任务】\n应用数据目录下的 agent-tasks/\n") + tasks.join('\n');
         if (!runs.isEmpty())
-            groups << QStringLiteral("【任务运行历史】\n应用数据目录下的 agent-runs/（运行记录）、"
-                                     "agent-history/（执行回放）\n") + runs.join('\n');
+            groups << QStringLiteral("【任务运行历史】\n应用数据目录下的 agent-runs/\n") + runs.join('\n');
         if (hasHistory) summary << QStringLiteral("异常的历史任务或运行记录已隔离，相关历史可能不完整。");
         summary << (hasHistory ? QStringLiteral("请核对详情，关闭应用后修复原始记录，再重新启动。")
                                : QStringLiteral("请核对详情中的记录，恢复原文件后重启应用。"));
@@ -408,7 +405,8 @@ bool HierarchyUI::Launch(AgentApp::AgentViewApi*) {
         });
     }
     traceSubscription_=history_->SubscribeTrace([this](const AgentTraceRef& ref) {
-        if (pinnedTurn_.parentTurnId==ref.parentTurnId && pinnedTurn_.sessionId==ref.sessionId)
+        if (pinnedTurn_.parentTurnId==ref.parentTurnId && pinnedTurn_.sessionId==ref.sessionId &&
+            pinnedTurn_.parentThreadId==ref.parentThreadId)
             QueueActivity(ref.sessionId);
     });
     toolSubscription_ = tools_->Subscribe([this](const QString& id) { QueueActivity(id); });
@@ -700,6 +698,11 @@ void HierarchyUI::RefreshAgents(QTreeWidgetItem* item, const AgentTraceRef& ref,
     }
     // For a main-only turn preserve the actual read / command operation from the session row.
     if (pinnedTurn_.sessionId == id) {
+        // A cold historical read is asynchronous. Never show the live turn's
+        // status or error on the selected historical row while it is loading.
+        main->setText(1,QStringLiteral("读取记录中…"));
+        main->setToolTip(0,{});
+        main->setToolTip(1,{});
         for (const auto& node : history_->DisplayAgents(ref)) if (node.taskId.isEmpty()) {
             main->setText(1,TracePresentation::state(node.status));
             main->setToolTip(0, (node.status=="failed" ? sessionErrorText(node.activity) : node.activity).left(320).toHtmlEscaped());
@@ -763,8 +766,7 @@ void HierarchyUI::RefreshToolActivity(QTreeWidgetItem* item, const AgentTraceRef
     if (threadId.isEmpty()) return;
     const auto commands = approvals_->Records(id);
     if (const auto* active = CommandPresentation::activeRecord(commands,threadId,turnId)) {
-        const auto name = active->native ? CommandPresentation::treeCommand(*active).left(70)
-                                         : QFileInfo(active->command.value(0)).fileName();
+        const auto name = CommandPresentation::treeCommand(*active).left(70);
         item->setData(1, Qt::UserRole, CommandPresentation::status(*active) + " · " + name);
         item->setData(1, CommandDetailRole, CommandPresentation::commandText(*active));
         return;

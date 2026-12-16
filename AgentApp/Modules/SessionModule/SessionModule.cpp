@@ -78,7 +78,13 @@ bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
     }
     adapter_->SetListener([this](const CodexChatEvent& event) { Handle(event); });
     projectSubscription_ = projects_->Subscribe([this] { DropRemovedSessions(); RestoreSelection(); ScheduleDispatch(); });
-    return projectSubscription_ != 0;
+    if (!projectSubscription_) return false;
+    if (auto* guard = dynamic_cast<IProjectRemovalGuard*>(projects_)) {
+        removalCheck_ = std::make_shared<const IProjectRemovalGuard::Check>(
+            [this](const QString& id, QStringList& ids, QString& reason) { return CollectIdleSessions(id,ids,reason); });
+        if (!guard->RegisterRemovalCheck(removalCheck_)) return false;
+    }
+    return true;
 }
 
 void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
@@ -165,9 +171,11 @@ bool SessionModule::Load(QString& error) {
         sessions_.insert(session.id, session);
         const auto text = row.value("unconfirmedInput").toString();
         if (!text.isEmpty()) {
-            auto& chat = states_[session.id].chat;
-            chat.unsentText = text;
-            chat.unsentRevision = 1;
+            auto& state = states_[session.id];
+            state.queuedSubmissionId = row.value("queuedSubmissionId").toString();
+            state.chat.unsentText = text;
+            // Do not populate the editor until a previously submitted claim is reconciled.
+            if (state.queuedSubmissionId.isEmpty()) state.chat.unsentRevision = 1;
         }
         order_.append(session.id);
     }
@@ -196,6 +204,7 @@ bool SessionModule::Save(QString& error) const {
         if (it != states_.cend()) {
             const auto& input = it->unconfirmedText.isEmpty() ? it->chat.unsentText : it->unconfirmedText;
             if (!input.isEmpty()) row["unconfirmedInput"] = input;
+            if (!input.isEmpty() && !it->queuedSubmissionId.isEmpty()) row["queuedSubmissionId"] = it->queuedSubmissionId;
         }
         sessions.append(row);
     }
@@ -336,6 +345,10 @@ bool SessionModule::HasPendingModelWork(const AgentSession& session, bool includ
 }
 
 bool SessionModule::CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const {
+    if (!sessions_.contains(MainSessionId(projectId)) || !dispatchStorageError_.isEmpty() || !execution_) {
+        error = QStringLiteral("无法核对项目会话和执行状态，请恢复后再删除项目。");
+        return false;
+    }
     for (const auto& session : Sessions(projectId)) {
         if (HasPendingModelWork(session)) {
             error = QStringLiteral("「%1」还有待处理的工作。请先停止任务或等它结束，再删除项目。").arg(session.name);
@@ -343,7 +356,7 @@ bool SessionModule::CollectIdleSessions(const QString& projectId, QStringList& i
         }
         ids.append(session.id);
     }
-    if (execution_ && !execution_->Work(projectId).isEmpty()) {
+    if (!execution_->Work(projectId).isEmpty()) {
         error = QStringLiteral("该项目的 Agent 仍在执行或排队，请先停止任务或等它结束。");
         return false;
     }
@@ -449,8 +462,9 @@ AgentConversation SessionModule::Conversation(const QString& sessionId) const {
     return result;
 }
 
-bool SessionModule::Send(const QString& sessionId, const QString& text, QString& error) {
-    return SendText(sessionId, text, error, 0);
+bool SessionModule::Send(const QString& sessionId, const QString& text, QString& error,
+                         const INativeSkills::Selection& skills) {
+    return SendText(sessionId, text, error, 0, {}, skills);
 }
 
 bool SessionModule::ResumeRequirement(const QString& projectId, const QString& requirementId, QString& error) {
@@ -490,13 +504,15 @@ bool SessionModule::ResumeRequirement(const QString& projectId, const QString& r
 }
 
 void SessionModule::Submit(const AgentSession& session, const QString& text, const QStringList& directories,
-                           qint64 dispatchNumber, const QString& requirementId, int frozenSpecRevision) {
+                           qint64 dispatchNumber, const QString& requirementId, int frozenSpecRevision,
+                           const INativeSkills::Selection& skills) {
+    states_[session.id].resumingRequirement = !requirementId.isEmpty();
     if (!requirementId.isEmpty()) {
         resumeAdapter_->ResumeRequirement(session.id,requirementId,text,session.approvalMode,directories);
         return;
     }
     adapter_->Send(session.id,text,DispatchMode(session,dispatchNumber),directories,
-                   dispatchNumber ? CodexInputKind::Collaboration : CodexInputKind::User,frozenSpecRevision);
+                   dispatchNumber ? CodexInputKind::Collaboration : CodexInputKind::User,frozenSpecRevision,skills);
 }
 
 void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) {
@@ -506,6 +522,7 @@ void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) 
         preparedDispatch_.remove(owner);
         auto& state = states_[owner];
         state.queuedText.clear();
+        state.queuedSkills.clear();
         state.queuedRequirementId.clear();
         state.queuedSpecRevision = -1;
         state.queuedDispatchNumber = 0;
@@ -521,7 +538,7 @@ void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) 
 }
 
 bool SessionModule::SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber,
-                             const QString& requirementId) {
+                             const QString& requirementId, INativeSkills::Selection skills) {
     const auto s = sessions_.value(sessionId);
     if (s.id.isEmpty() || text.trimmed().isEmpty()) {
         error = QStringLiteral("请选择会话并输入消息");
@@ -553,17 +570,20 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     // A selected requirement must never become an unbound "continue" in the composer.
     if (!dispatchNumber && requirementId.isEmpty()) {
         const auto previous = state.chat.unsentText;
+        const auto priorClaim = std::exchange(state.queuedSubmissionId,QString{});
         state.unconfirmedText = text;
         state.chat.unsentText.clear();
         if (!Save(error)) {
             state.unconfirmedText.clear();
             state.chat.unsentText = previous;
+            state.queuedSubmissionId = priorClaim;
             return false;
         }
     }
     if (!state.opened) {
         PrepareExecution(s,dispatchNumber);
         state.queuedText = text;
+        state.queuedSkills = std::move(skills);
         state.queuedRequirementId = requirementId;
         state.queuedSpecRevision = frozenSpecRevision;
         state.queuedDispatchNumber = dispatchNumber;
@@ -571,7 +591,7 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     } else {
         state.chat.busy = true;
         Notify(sessionId);
-        Submit(s,text,directories,dispatchNumber,requirementId,frozenSpecRevision);
+        Submit(s,text,directories,dispatchNumber,requirementId,frozenSpecRevision,skills);
     }
     if (!requirementId.isEmpty()) {
         const auto current = states_.constFind(sessionId);
@@ -672,11 +692,16 @@ void SessionModule::PutMessage(State& state, const QString& itemId, const QStrin
 }
 
 void SessionModule::PreserveUnconfirmed(State& state) {
+    state.resumingRequirement = false;
     state.queuedText.clear();
+    state.queuedSkills.clear();
     state.queuedRequirementId.clear();
     state.queuedSpecRevision = -1;
     state.queuedDispatchNumber = 0;
-    if (state.unconfirmedText.isEmpty()) return;
+    if (state.unconfirmedText.isEmpty()) {
+        if (!state.chat.unsentText.isEmpty() && !state.chat.unsentRevision) ++state.chat.unsentRevision;
+        return;
+    }
     state.chat.unsentText = std::move(state.unconfirmedText);
     state.unconfirmedText.clear();
     ++state.chat.unsentRevision;
@@ -689,7 +714,48 @@ void SessionModule::Handle(const CodexChatEvent& event) {
     if (!event.threadId.isEmpty() && !sit->threadId.isEmpty() && event.threadId != sit->threadId) return;
 
     bool clearedProvisionalThread = false;
+    const auto confirmInput = [&] {
+        if (state.queuedSubmissionId.isEmpty() || event.threadId.isEmpty() || sit->threadId != event.threadId)
+            return false;
+        if (event.kind == CodexChatEvent::Snapshot) {
+            // The newest turn is for display. Only an unambiguous native claim acknowledges this draft.
+            if (event.confirmedTurns.value(state.queuedSubmissionId).trimmed().isEmpty()) return false;
+        } else if (event.kind != CodexChatEvent::TurnStarted || event.turnId.trimmed().isEmpty() ||
+                   event.clientTurnId != state.queuedSubmissionId) return false;
+        state.queuedSubmissionId.clear();
+        state.unconfirmedText.clear();
+        state.chat.unsentText.clear();
+        provisionalThreads_.remove(event.sessionId);
+        QString error;
+        if (!Save(error)) state.chat.error = error;
+        return true;
+    };
     switch (event.kind) {
+    case CodexChatEvent::EarlierHistory: {
+        if (!state.opened || state.opening || event.threadId.isEmpty() || event.threadId != sit->threadId) return;
+        // Only prepend display rows. An overlapping page must never replace a
+        // newer streamed item or acknowledge a pending input with the same text.
+        State prefix;
+        for (const auto& msg : event.history) {
+            if (msg.role != "user" && msg.role != "assistant") continue;
+            const auto slash = msg.id.indexOf('/');
+            if (slash <= 0 || slash + 1 == msg.id.size() || state.messagePositions.contains(msg.id)) continue;
+            const auto turn = msg.id.left(slash);
+            if (turn != state.turnId) PutMessage(prefix,msg.id,turn,msg.role,msg.text);
+        }
+        const auto count = prefix.chat.messages.size();
+        if (!count) return;
+        for (auto it = state.messagePositions.cbegin(); it != state.messagePositions.cend(); ++it)
+            prefix.messagePositions.insert(it.key(),it.value()+count);
+        for (auto it = state.humanTurnEnds.cbegin(); it != state.humanTurnEnds.cend(); ++it)
+            prefix.humanTurnEnds.insert(it.key(),it.value()+count);
+        prefix.chat.messages.append(std::move(state.chat.messages));
+        state.chat.messages.swap(prefix.chat.messages);
+        state.messagePositions.swap(prefix.messagePositions);
+        state.humanTurnEnds.swap(prefix.humanTurnEnds);
+        Notify(event.sessionId);
+        return;
+    }
     case CodexChatEvent::RestoredTurnResult:
         if (state.opening && !event.turnId.isEmpty() && !sit->threadId.isEmpty() && event.threadId == sit->threadId)
             state.restoredTurnResults.insert(event.turnId, {event.lastTurnStatus, event.lastTurnError});
@@ -732,8 +798,11 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             const auto slash = msg.id.indexOf('/');
             PutMessage(state,msg.id,slash > 0 ? msg.id.left(slash) : QString{},msg.role,msg.text);
         }
+        if (!confirmInput() && !state.chat.unsentText.isEmpty() && !state.chat.unsentRevision)
+            ++state.chat.unsentRevision;
         QString pending;
         pending.swap(state.queuedText);
+        const auto skills = std::exchange(state.queuedSkills,INativeSkills::Selection{});
         const auto requirementId = std::exchange(state.queuedRequirementId, QString{});
         const auto frozenSpecRevision = std::exchange(state.queuedSpecRevision,-1);
         const auto dispatchNumber = std::exchange(state.queuedDispatchNumber, qint64{0});
@@ -748,7 +817,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             }
             else {
                 state.chat.busy = true;
-                Submit(*sit,pending,directories,dispatchNumber,requirementId,frozenSpecRevision);
+                Submit(*sit,pending,directories,dispatchNumber,requirementId,frozenSpecRevision,skills);
             }
         }
         break;
@@ -761,15 +830,9 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.chat.error.clear();
         Save(state.chat.error);
         break;
-    case CodexChatEvent::UserMessage: {
-        const bool confirmed = !state.unconfirmedText.isEmpty() && event.text == state.unconfirmedText &&
-                               !state.messagePositions.contains(event.itemId);
-        if (confirmed)
-            state.unconfirmedText.clear();
-        if (provisionalThreads_.remove(event.sessionId) || confirmed) Save(state.chat.error);
+    case CodexChatEvent::UserMessage:
         PutMessage(state, event.itemId, event.turnId, "user", event.text);
         break;
-    }
     case CodexChatEvent::AssistantMessage:
         PutMessage(state, event.itemId, event.turnId, "assistant", event.text);
         break;
@@ -777,7 +840,8 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         PutMessage(state, event.itemId, event.turnId, "dispatch_attempt", event.text);
         break;
     case CodexChatEvent::TurnStarted:
-        if (submitting_.contains(event.sessionId) && provisionalThreads_.remove(event.sessionId)) Save(state.chat.error);
+        if (!confirmInput() && submitting_.contains(event.sessionId) &&
+            provisionalThreads_.remove(event.sessionId)) Save(state.chat.error);
         state.turnId = event.turnId;
         state.chat.queueCancelled = false;
         state.chat.lastTurnId = event.turnId;
@@ -788,6 +852,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         break;
     case CodexChatEvent::TurnFinished:
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
+        if (!state.unconfirmedText.isEmpty()) PreserveUnconfirmed(state);
         if (!event.turnId.isEmpty() && event.turnId == state.chat.lastTurnId) state.lastTurnStatus = event.text;
         state.chat.busy = false;
         state.chat.canInterrupt = false;
@@ -812,7 +877,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             event.text.contains(QStringLiteral("no rollout found"), Qt::CaseInsensitive)) {
             // If submission could have reached Codex, keep its thread for reconciliation,
             // including the interval before turn/started supplied an ID.
-            const bool possiblySubmitted = unfinishedOwners_.contains(event.sessionId) ||
+            const bool possiblySubmitted = !state.queuedSubmissionId.isEmpty() || unfinishedOwners_.contains(event.sessionId) ||
                 std::any_of(dispatches_.cbegin(), dispatches_.cend(), [&](const Dispatch& job) {
                     const auto replacement = replacementChecks_.value(job.work.number);
                     if (!replacement.isEmpty() && replacement == sit->threadId &&
@@ -861,6 +926,7 @@ void SessionModule::Notify(const QString& id) {
 }
 
 void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
+    removalCheck_.reset();
     if (execution_ && executionSubscription_) execution_->Unsubscribe(executionSubscription_);
     executionSubscription_ = 0;
     execution_ = nullptr;

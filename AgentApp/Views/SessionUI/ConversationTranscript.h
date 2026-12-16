@@ -82,7 +82,7 @@ private:
     void DrawRow(QTextCursor& cursor,qsizetype index);
     void Redraw(qsizetype first,bool rebuild,bool follow);
     QString session_, thread_, projectRoot_;
-    QHash<qsizetype,ParsedReply> parsedReplies_;
+    QHash<QString,ParsedReply> parsedReplies_;
     QHash<QString,DocumentLink> documentLinks_;
     QList<Row> rows_;
     QSet<qint64> ticketNumbers_;

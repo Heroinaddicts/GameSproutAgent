@@ -19,9 +19,10 @@ bool ProjectExecutionModule::Launch(AgentApp::AgentModuleApi*) {
     for (const auto value : data["submitted"].toArray()) {
         const auto row = value.toObject();
         ProjectExecutionWork work{row["project"].toString(),row["owner"].toString(),row["actor"].toString(),
-                                  row["thread"].toString(),row["turn"].toString(),"recovering"};
+                                  row["thread"].toString(),row["turn"].toString(),"recovering",row["ephemeral"].toBool()};
         if (work.projectId.isEmpty() || work.owner.isEmpty() || work.actor.isEmpty() || work.threadId.isEmpty()
-            || entries_.contains(work.actor)) return false;
+            || entries_.contains(work.actor) || (row.contains("ephemeral") && !row["ephemeral"].isBool())
+            || (work.ephemeral && work.actor == work.owner)) return false;
         entries_.insert(work.actor,{work,{},{},++sequence_,true});
     }
     pump_.setSingleShot(true);
@@ -47,7 +48,10 @@ void ProjectExecutionModule::Release(AgentApp::AgentModuleApi*) noexcept {
 
 QList<ProjectExecutionWork> ProjectExecutionModule::Work(const QString& project) const {
     QList<ProjectExecutionWork> result;
-    for (const auto& e : entries_) if (project.isEmpty() || e.work.projectId == project) result.append(e.work);
+    for (const auto& e : entries_) if (project.isEmpty() || e.work.projectId == project) {
+        result.append(e.work);
+        if (e.confirming) result.last().phase = "recovering";
+    }
     std::sort(result.begin(),result.end(),[this](const auto& a,const auto& b){
         return entries_.constFind(a.actor)->sequence < entries_.constFind(b.actor)->sequence;
     });
@@ -73,8 +77,16 @@ bool ProjectExecutionModule::Acquire(const QString& project,const QString& owner
 }
 
 bool ProjectExecutionModule::Prepare(const QString& project,const QString& owner,const QString& actor,const QString& thread,
-                                     Callback cancelled) {
-    if (project.isEmpty() || owner.isEmpty() || actor.isEmpty() || entries_.contains(actor)) return false;
+                                     Callback cancelled, bool bindOpened) {
+    if (project.isEmpty() || owner.isEmpty() || actor.isEmpty() || (bindOpened && thread.isEmpty())) return false;
+    auto it = entries_.find(actor);
+    if (it != entries_.end()) {
+        if (!bindOpened || it->ready || it->work.phase != "queued" || it->work.projectId != project ||
+            it->work.owner != owner || (!it->work.threadId.isEmpty() && it->work.threadId != thread)) return false;
+        it->work.threadId = thread;
+        it->cancelled = std::move(cancelled);
+        return true;
+    }
     entries_.insert(actor,{{project,owner,actor,thread,{},"queued"},{},std::move(cancelled),++sequence_});
     Changed(project);
     return true;
@@ -115,14 +127,25 @@ void ProjectExecutionModule::Release(const QString& actor,const QString& turn) {
     Changed(entry.work.projectId);
 }
 
-bool ProjectExecutionModule::Submitting(const QString& actor,const QString& thread) {
+bool ProjectExecutionModule::Submitting(const QString& actor,const QString& thread,bool ephemeral) {
     auto it = entries_.find(actor);
-    if (it == entries_.end() || it->work.phase != "starting" || thread.isEmpty()) return false;
+    if (it == entries_.end() || it->work.phase != "starting" || it->submitted || thread.isEmpty() ||
+        (!it->work.threadId.isEmpty() && it->work.threadId != thread) || (ephemeral && it->work.owner == actor)) return false;
     it->work.threadId = thread;
+    it->work.ephemeral = ephemeral;
     it->submitted = true;
     if (Save()) return true;
     it->submitted = false;
     return false;
+}
+
+void ProjectExecutionModule::AwaitingConfirmation(const QString& actor,const QString& thread) {
+    auto it = entries_.find(actor);
+    if (it == entries_.end() || !it->submitted || it->confirming ||
+        it->work.phase != "starting" || it->work.threadId != thread) return;
+    // Retain the existing slot and journal. Only a disconnect hands it to Recheck().
+    it->confirming = true;
+    Changed(it->work.projectId);
 }
 
 void ProjectExecutionModule::Started(const QString& project,const QString& owner,const QString& actor,const QString& thread,const QString& turn) {
@@ -130,7 +153,9 @@ void ProjectExecutionModule::Started(const QString& project,const QString& owner
     auto it = entries_.find(actor);
     if (it != entries_.end() && it->work.turnId == turn &&
         (it->work.phase != "recovering" || it->releasePending)) return;
-    entries_.insert(actor,{{project,owner,actor,thread,turn,"running"},{},{},++sequence_,true});
+    const bool ephemeral = it != entries_.end() && it->work.projectId == project && it->work.owner == owner &&
+                           it->work.threadId == thread && it->work.ephemeral;
+    entries_.insert(actor,{{project,owner,actor,thread,turn,"running",ephemeral},{},{},++sequence_,true});
     Save();
     Changed(project);
 }
@@ -145,6 +170,7 @@ void ProjectExecutionModule::Disconnected() {
             entries_.erase(it);
         } else {
             it->work.phase = "recovering";
+            it->confirming = false;
             it->ready = {};
             it->cancelled = {};
         }
@@ -255,7 +281,8 @@ bool ProjectExecutionModule::Save(const QString& releasedActor) const {
     QJsonArray rows;
     for (const auto& e : entries_) if (e.submitted && e.work.actor != releasedActor) {
         const auto& w = e.work;
-        rows.append(QJsonObject{{"project",w.projectId},{"owner",w.owner},{"actor",w.actor},{"thread",w.threadId},{"turn",w.turnId}});
+        rows.append(QJsonObject{{"project",w.projectId},{"owner",w.owner},{"actor",w.actor},{"thread",w.threadId},
+                                {"turn",w.turnId},{"ephemeral",w.ephemeral}});
     }
     QString error;
     if (AgentApp::StateFile::Save(path_,{{"submitted",rows}},error)) return true;

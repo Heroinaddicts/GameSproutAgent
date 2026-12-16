@@ -77,6 +77,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         ProjectToolCall call;
         call.name = "ticket_build";
         call.sessionId = ticket.responderId;
+        call.verificationOnly = ticket.workflow["verificationOnly"].toBool();
         call.ticketNumber = ticket.number;
         call.ticketRevision = ticket.revision;
         call.ticketDirectory = workspace_->TicketDirectory("p",ticket.number);
@@ -101,6 +102,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         }
         const auto version = sha(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
         QJsonObject receipt{{"kind","build"},{"system","go"},{"mode",mode},{"cwd",cwd},{"ok",ok},
+            {"source_read_only",call.verificationOnly},
             {"exit_code",ok ? 0 : 1},{"candidate_version",version},{"original_call_id",call.callId},
             {"reused",false},{"evidence_kind","executed"}};
         if (ok) check(TicketBuildEvidence::record(call,receipt,files,error_),error_);
@@ -172,6 +174,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
                   saved.history.size() == tests.history.size() && saved.deliveryVersion == 0,
                   "Rejected early verification consumed a delivery");
         };
+        reject("An independent verification without any test receipt was accepted");
         // No implementation has delivered yet. A failure establishes a target even at this point.
         build(tests,"test",false,".","x","turn-1");
         build(tests,"test",true,"Checks","checks-pass");
@@ -267,6 +270,39 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         check(saved.status == "delivered" && saved.revision == 3 && saved.history.size() == 3 &&
               saved.history.last().snapshotId == impl.history.last().snapshotId && !saved.history.last().received,
               "Failed sign-off changed the delivery");
+    }
+
+    void interruptedRetest(bool seed) {
+        const auto tests=seed ? open("pending","tests","Run existing tests without editing files","standard")
+                              : current("pending","tests");
+        check(tests.workflow["verificationOnly"]==true,"Missing verification-only scope");
+        if (seed) {
+            build(tests,"test",true,".","test-pass","pass-turn");
+            const auto delivery=deliver(tests,{});
+            check(delivery.status=="delivered","Missing previous passing delivery");
+        }
+        const auto directory=workspace_->TicketDirectory("p",tests.number);
+        QJsonObject identity;
+        check(WorkspaceBinding::load(directory,identity,error_),error_);
+        const auto workspace=identity["workspaceId"].toString();
+        ProjectToolCall retry{"tests","verification-thread","retry-turn","test-pass",root_,"ticket_build",
+                              {{"system","go"},{"mode","test"},{"cwd","."}},tests.number,2,directory};
+        retry.verificationOnly=true;
+        if (seed) {
+            // A retest started, but no new completion or workflow update survived the crash.
+            check(TicketBuildEvidence::settled(directory,2,error_) &&
+                  TicketBuildEvidence::setPending(retry,workspace,true,error_),error_);
+            return;
+        }
+        check(tests.status=="delivered" && tests.revision==3 &&
+              !TicketBuildEvidence::settled(directory,2,error_) && !error_.isEmpty(),
+              "A cold restart lost the pending retest");
+        auto stale=retry;
+        stale.turnId="pass-turn";
+        check(!TicketBuildEvidence::setPending(stale,workspace,false,error_),
+              "An old completion cleared the current retest");
+        check(!sign(tests) && !error_.isEmpty() && current("pending","tests").status=="delivered",
+              "Old success survived an interrupted retest at sign-off");
     }
 
     void firstDelivery(const QString& turn) {
@@ -438,7 +474,19 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         check(!collab_->Create("p",lead_,"impl","Implement version","Build",{},"unbound",ignored,error_,0,0,unbound)
               && !error_.isEmpty(),"A new native origin silently adopted the latest revision");
         const auto single = open("single","impl","Implement the public version","change",1);
-        build(single,"default");
+        build(single,"default",true,".","shared","build-first");
+        const auto first = current("single","impl").workflow;
+        check(first["stage"]=="ready","Initial ticket build was lost");
+        build(single,"default",true,".","shared","build-first");
+        check(current("single","impl").workflow==first,"Same-turn duplicate counted as a fresh build");
+        build(single,"default",false,".","shared","build-second");
+        const auto failed = current("single","impl").workflow;
+        check(failed["stage"]=="build" && !failed.contains("build"),"Cross-turn ticket failure was ignored");
+        build(single,"default",true,".","shared","build-third");
+        const auto ready = current("single","impl").workflow;
+        check(ready["stage"]=="ready","Cross-turn ticket recovery was ignored");
+        build(single,"default",false,".","shared","build-second");
+        check(current("single","impl").workflow==ready,"Replayed failure removed the latest ticket proof");
         check(sign(deliver(single,{source_})),error_);
         workspaceCycle("single",current("single","impl"),true);
     }
@@ -458,6 +506,12 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         done_ = true;
         root_ = QFileInfo(QDir(qEnvironmentVariable("AGENTAPP_DATA_DIR")).filePath("../project")).canonicalFilePath();
         const auto pass = qEnvironmentVariable("AGENT_TEST_ACCEPTANCE_PASS");
+        if (pass=="pending-seed" || pass=="pending-restart") {
+            interruptedRetest(pass=="pending-seed");
+            std::puts("Verified integration acceptance");
+            QCoreApplication::quit();
+            return;
+        }
         if (pass == "deliver") {
             const auto a = open("reports","impl","Share the version number","standard");
             const auto b = open("reports","tests","Share the contract name","standard");

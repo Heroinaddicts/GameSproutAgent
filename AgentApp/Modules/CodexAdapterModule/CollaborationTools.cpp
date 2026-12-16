@@ -1,9 +1,11 @@
 #include "CollaborationTools.h"
 #include "IDispatchWorkspace.h"
+#include "IIsolatedCommand.h"
 #include "CodexAdapterModule.h"
 #include "CodexApprovalPolicy.h"
 #include "../Shared/SessionDirectories.h"
 #include "../Shared/TicketPaths.h"
+#include "../Shared/TaskIntent.h"
 #include "../Shared/WorkflowRules.h"
 
 #include <QCryptographicHash>
@@ -116,7 +118,7 @@ QJsonObject inboxSummary(const CollaborationRequest& r, const ISessionModule& se
 QJsonObject details(const CollaborationRequest& r, int offset, const ISessionModule& sessions) {
     auto row = inboxSummary(r, sessions);
     row["acceptance"] = r.acceptance;
-    row["workflow_state"] = WorkflowRules::summary(r.workflow);
+    row["workflow_state"] = WorkflowRules::ticketSummary(r.workflow,r.revision,r.status);
     if (r.workflow.value("mode") == "spec") {
         row["spec_synced"] = r.workflow.value("synced").toBool();
         row["archived"] = r.workflow.value("archived").toBool();
@@ -204,7 +206,7 @@ QJsonArray CollaborationTools::Definitions() {
     const QJsonObject str{{"type","string"}}, positive{{"type","integer"},{"minimum",1}};
     return {
         schema("ticket_workflow",
-               "Advance the host-bound execution step from work_state.workflow.actions. "
+               "Advance the host-bound execution step from work_state.workflow.workflow_actions. "
                "debug: compare(reference,difference), hypothesize(cause,experiment). "
                "spec: propose(proposal,design,items), update(reason,proposal,design,items) with the full plan, "
                "apply(), task(id,result), verify(id,callId,evidence) using the current host build or test callId. "
@@ -275,6 +277,13 @@ AgentSession CodexAdapterModule::ProductSession(const QString& sessionId) const 
     return {};
 }
 
+qint64 DispatchToolScope::TraceNumber(const QString& turn, const QString& action, Target target, bool isolated) const {
+    if (target.number <= 0 || target.revision <= 0 || !requestFields(action).contains("number")) return 0;
+    if (!number) return isolated ? 0 : target.number;
+    return turnId == turn && OwnsAction(action) && target.number == number && target.revision == revision
+        ? number : 0;
+}
+
 bool CodexAdapterModule::CoordinatesProject(const QString& actor) const {
     const auto owner = ProductSession(ExecutionOwner(actor));
     if (owner.id.isEmpty() || !owner.parentSessionId.isEmpty()) return false;
@@ -311,8 +320,11 @@ std::optional<DocumentOutput::Policy> CodexAdapterModule::ResolveOutput(
         auto output = parent->output;
         output.turnId.clear();
         output.userRequest.clear();
+        if (child->task.spec.verificationOnly || TaskIntent::verificationOnly(child->task.spec.goal,child->task.spec.acceptance))
+            output.restrictToVerification();
         return output;
     }
+    bool verification = false;
     QString request = kind == CodexInputKind::User ? text : QString{};
     if (kind != CodexInputKind::User) {
         // Follow authenticated dependencies to the coordinator. Never treat a ticket title,
@@ -330,6 +342,7 @@ std::optional<DocumentOutput::Policy> CodexAdapterModule::ResolveOutput(
                  (session.isolatedExecutor ? found->responderId : found->requesterId) != actor)) ||
                 (!visited.isEmpty() && found->responderId != participant)) break;
             visited.insert(number);
+            verification |= WorkflowRules::verificationOnly(found->workflow);
             if (!found->parentNumber) {
                 const auto& origin = found->origin;
                 if (origin != CollaborationOrigin{}) {
@@ -366,7 +379,9 @@ std::optional<DocumentOutput::Policy> CodexAdapterModule::ResolveOutput(
             output->workflow = QStringLiteral("standard");
             return output;
         }
-        return session.documents.plan(actor,session.threadId,project,request,kind == CodexInputKind::User,error);
+        auto output = session.documents.plan(actor,session.threadId,project,request,kind == CodexInputKind::User,error);
+        if (output && (verification || output->verificationOnly)) output->restrictToVerification();
+        return output;
     }
     error = QStringLiteral("无法确认本轮请求的项目。");
     return std::nullopt;
@@ -424,9 +439,14 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             output = parent->output;
             output.turnId.clear();
             output.userRequest.clear();
+            if (live->output.verificationOnly || child->task.spec.verificationOnly)
+                output.restrictToVerification();
         }
         const auto responsibility = child == children_.cend() ? owner.responsibility : child->task.spec.goal;
         QJsonObject facts{{"project_id",project.id},{"project_name",project.name},{"session_id",owner.id},
+            {"verificationOnly",output.verificationOnly},
+            {"allow_plan",boundTurn && CanUseTerminal(actor,*live)},
+            {"learnableReadControls",tools_->LearnableReadControls()},
             {"output_directory",output.directory},{"output_only",output.guarded},
             {"native_commands",false},
             {"project_commands",output.projectCommands && !output.guarded && CanUseTerminal(actor,*live)},
@@ -459,6 +479,19 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                     productSessions_->CollaborationTurn(actor,resumedTurn).number == live->activeTicket)))
                     facts["billing_ticket"] = live->activeTicket;
                 facts["isolated_executor"] = live->isolatedExecutor && !owner.parentSessionId.isEmpty();
+                if (live->startingTurn && owner.id == actor && child == children_.cend() &&
+                    live->activeTicket > 0 && !live->recoverySource.isEmpty()) {
+                    const auto* history = dynamic_cast<const IAgentHistory*>(runs_);
+                    const auto notes = history ? history->PublicProgress({actor,thread,live->recoverySource,{}},
+                                                                        live->activeTicket) : QStringList{};
+                    if (!notes.isEmpty()) {
+                        QJsonArray bounded;
+                        for (const auto& note : notes.last(std::min<qsizetype>(3,notes.size())))
+                            bounded.append(note.left(600));
+                        facts["recovery_progress"] = QJsonObject{{"session",actor},{"thread",thread},
+                            {"turn",live->recoverySource},{"number",live->activeTicket},{"notes",bounded}};
+                    }
+                }
             }
             facts["desktop_shell"] = localShell_;
             const auto* workspaces=dynamic_cast<const IDispatchWorkspace*>(collaboration_);
@@ -468,7 +501,8 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                     "of the assigned directories and /tmp are discarded on exit. Use structured tools to persist edits.";
                 facts["project_root"] = project.path;
                 facts["workspace_mode"] = "project";
-                output.ticketPrefix = DocumentOutput::ticketOutputDirectory(project.path, output.directory, owner.relativeDirectories);
+                if (!output.verificationOnly)
+                    output.ticketPrefix = DocumentOutput::ticketOutputDirectory(project.path, output.directory, owner.relativeDirectories);
                 if (!output.ticketPrefix.isEmpty()) facts["ticket_output_directory"] = output.ticketPrefix;
             } else {
                 facts["execution_os"] = "Linux";
@@ -482,7 +516,18 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                 facts["shell"] = "/bin/sh";
             }
         }
+        if (output.verificationOnly)
+            facts["execution_environment"] = "Read only. When ticket_build is published, use mode=test for existing "
+                "Go or CMake tests in the managed isolated copy. No shell, edits or publishing.";
         if (boundTurn && !BindRequirementContext(project.id,*live,facts,error)) return false;
+        if (boundTurn && live->isolatedExecutor && (facts.contains("billing_ticket") || facts.contains("session_work"))) {
+            auto* runner = dynamic_cast<IIsolatedCommand*>(tools_);
+            if (!runner || live->activeRevision < 1 ||
+                !runner->PrepareReceipts(project.id,actor,live->activeTicket,live->activeRevision,error)) {
+                if (error.isEmpty()) error = QStringLiteral("无法核对本轮工作区的受管工具回执。");
+                return false;
+            }
+        }
         const auto role = ContextRole(actor);
         if (!budgets_->Bind(actor, role, thread, error, reviewerModel, project.id, facts, model.profileId)) return false;
         auto current = sessions_.find(actor);
@@ -594,7 +639,7 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         if (!collaboration_->AdvanceWorkflow(owner.projectId,owner.id,scope.number,scope.revision,step,data,accepted,reason)) {
             done(false,reason); return;
         }
-        done(true,json(WorkflowRules::summary(accepted.workflow)));
+        done(true,json(WorkflowRules::ticketSummary(accepted.workflow,accepted.revision,accepted.status)));
         return;
     }
     if (call.name == "collaboration_inbox") {
@@ -656,11 +701,14 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     const bool boundHere = scope.number > 0 && scope.turnId == call.turnId;
     // Attribute a rejected attempt to its authenticated target even if the payload
     // is invalid or a required review has not yet been performed.
-    const bool targeted = number > 0 && revision > 0 && fields.contains("number") &&
-        (scope.number ? boundHere && scope.OwnsAction(action) && number == scope.number && revision == scope.revision
-                      : !live->isolatedWorkOrder);
+    const auto target = scope.TraceNumber(call.turnId,action,{number,revision},live->isolatedWorkOrder);
 
     auto scopeError = requestFieldsError(a, action, fields);
+    if (live->output.verificationOnly && !(action == "create" || scope.OwnsAction(action)))
+        scopeError = QStringLiteral("仅验证回合不允许改变其他工单的状态。");
+    if (live->output.verificationOnly && action == "deliver" &&
+        (!a.value("paths").toArray().isEmpty() || a.contains("root") || a.contains("path_base")))
+        scopeError = QStringLiteral("仅验证回合只可交付测试结果，不允许发布文件。");
     if (live->isolatedWorkOrder && !boundHere)
         scopeError = QStringLiteral("自动工单未绑定到当前回合，无法变更工单。");
     if (scopeError.isEmpty()) scopeError = scope.Check(action, number, revision);
@@ -671,10 +719,10 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     }
     if (scopeError.isEmpty() && action != "create" && (number < 1 || revision < 1))
         scopeError = QStringLiteral("%1 需要正整数 number 和 revision。请从收件箱或上次操作的回执读取。").arg(action);
-    done = TraceTool(call, std::move(done), targeted ? number : 0, revision);
+    done = TraceTool(call, std::move(done), target, revision);
     if (!scopeError.isEmpty()) { done(false, scopeError); return; }
     const auto op = QJsonDocument(QJsonArray{owner.id,call.threadId,call.turnId,call.callId}).toJson(QJsonDocument::Compact);
-    const QString operation = "mcp:" + QString::fromLatin1(QCryptographicHash::hash(op,QCryptographicHash::Sha256).toHex());
+    const QString operation = "dynamic:" + QString::fromLatin1(QCryptographicHash::hash(op,QCryptographicHash::Sha256).toHex());
     QString error;
     CollaborationRequest result;
     bool ok = false;

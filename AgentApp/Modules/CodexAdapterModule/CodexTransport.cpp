@@ -157,7 +157,6 @@ CodexTransport::~CodexTransport() {
 void CodexTransport::Start(QString executable, QStringList args, QString home, QProcessEnvironment environment) {
     if (active_) return;
     active_ = true;
-    home_ = home;
     QMetaObject::invokeMethod(worker_, [w=worker_, executable, args, home, environment] {
         w->Launch(executable, args, home, environment);
     }, Qt::QueuedConnection);

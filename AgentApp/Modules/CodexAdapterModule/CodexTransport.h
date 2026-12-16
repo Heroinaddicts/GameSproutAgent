@@ -22,7 +22,6 @@ public:
     void Write(const QJsonObject& object);
     void Kill();
     bool Active() const { return active_; }
-    const QString& WorkingDirectory() const { return home_; }
 
     static constexpr int BatchSize = 32;
     static constexpr int MaxBatches = 4;
@@ -36,7 +35,6 @@ private:
     Started started_;
     Message message_;
     Exited exited_;
-    QString home_;
     QThread io_;
     Worker* worker_;
     std::deque<QList<QJsonObject>> batches_;

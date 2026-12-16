@@ -301,7 +301,7 @@ class LiveDelegationView final : public IAgentView {
         const auto project = QDir(workspace_);
         const bool defaultDir = cwd == QFileInfo(project.filePath("Editor"));
         const bool checksDir = cwd == QFileInfo(project.filePath("Editor/checks"));
-        return cmd.native && line.contains("ctest", Qt::CaseInsensitive)
+        return cmd.kind=="command" && line.contains("ctest", Qt::CaseInsensitive)
                && ((defaultDir && line.contains("checks")) || checksDir)
                && (line.contains("-R") || line.contains("--tests-regex"))
                && line.contains("proof") && !line.contains(" -N ");

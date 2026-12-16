@@ -15,26 +15,13 @@ void verify(bool value, const char* message) {
 class ApprovalStateView final : public IAgentView {
     IApprovalModule* approvals_ = nullptr;
     bool finished_ = false;
-    int starts_ = 0;
-    int replies_ = 0;
-    ProjectToolCall call_{"s", "thread", "turn", "once", "test-root", "run_project_command", {}};
     bool Initialize(AgentViewApi* api) override { return AgentGetModule(api, approvals_, ApprovalModule); }
     bool Launch(AgentViewApi*) override { return true; }
     void Release(AgentViewApi*) override {}
 
-    void send(const QString& callId) {
-        call_.callId = callId;
-        approvals_->Submit(call_, {"cmake", "--version"}, "test",
-            [this](const ProjectCommandRecord&){ ++starts_; },
-            [this](bool, const QString&){ ++replies_; });
-    }
-    ProjectCommandRecord find(const QString& callId) const {
-        for (const auto& r : approvals_->Records("s")) if (r.callId == callId) return r;
-        throw std::runtime_error("Missing command");
-    }
     ProjectCommandRecord nativeRecord(const NativeCommandItem& item) const {
         for (const auto& record : approvals_->Records(item.sessionId)) {
-            if (record.native && record.kind == item.kind && record.threadId == item.threadId && record.turnId == item.turnId &&
+            if (record.sessionId == item.sessionId && record.kind == item.kind && record.threadId == item.threadId && record.turnId == item.turnId &&
                 record.callId == item.itemId) return record;
         }
         throw std::runtime_error("Missing native item");
@@ -188,8 +175,8 @@ class ApprovalStateView final : public IAgentView {
         verify(approvals_->Pending(build.sessionId).size() == 1, "Closing main turn cancelled sibling's checkpoint");
         approvals_->Cancel(build.sessionId, build.turnId, false, {}, build.threadId);
         verify(approvals_->Pending(build.sessionId).size() == 1, "Interrupting main thread cancelled sibling's checkpoint");
-        const auto ids = approvals_->Cancel(sibling.sessionId, sibling.turnId, false, sibling.itemId, sibling.threadId);
-        verify(ids.isEmpty() && decisions.last() == "cancel", "Native cancellation launched a standalone process termination");
+        approvals_->Cancel(sibling.sessionId, sibling.turnId, false, sibling.itemId, sibling.threadId);
+        verify(approvals_->Pending(sibling.sessionId).isEmpty() && decisions.last()=="cancel", "Native cancellation did not revoke the prompt");
         approvals_->ObserveNative(sibling, "denied", {});
         verify(nativeRecord(sibling).status == "cancelled", "Cancelled checkpoint relabelled as a user rejection");
 
@@ -200,37 +187,55 @@ class ApprovalStateView final : public IAgentView {
         approvals_->ObserveNative(orphan, "running");
         approvals_->RequestNativeApproval(orphan, "lost-checkpoint", "pending when the client closes", [](const QString&){});
     }
+    void lifecycle(bool restore) {
+        const auto command = [](const QString& id) {
+            return NativeCommandItem{"s","thread","turn",id,"cmake --version",qEnvironmentVariable("AGENTAPP_DATA_DIR")};
+        };
+        const auto once=command("once"), deny=command("deny"), waiting=command("waiting"), orphan=command("orphan");
+        QString error;
+        QStringList replies;
+        auto request = [&](const NativeCommandItem& item) {
+            return approvals_->RequestNativeApproval(item,"prompt","test",[&replies](const QString& d){ replies << d; });
+        };
+        if (!restore) {
+            const auto id=request(once);
+            verify(!id.isEmpty() && request(once)==id && approvals_->Pending("s").size()==1 && replies.isEmpty(),
+                   "Duplicate command started before consent");
+            verify(!approvals_->Decide("other",id,true,error) && approvals_->Decide("s",id,true,error) &&
+                   !approvals_->Decide("s",id,true,error) && replies==QStringList{"accept","accept"},
+                   "Cross-session or duplicate decision");
+            verify(nativeRecord(once).status=="approved" && !nativeRecord(once).exitCode, "Consent counted as execution");
+            approvals_->ObserveNative(once,"running");
+            approvals_->ObserveNative(once,"completed","exact output",0);
+            verify(request(once).isEmpty() && replies.last()=="cancel" && nativeRecord(once).exitCode==0,
+                   "Terminal item reopened");
+            verify(approvals_->Decide("s",request(deny),false,error) && replies.last()=="decline", "Cannot deny");
+            approvals_->ObserveNative(deny,"denied");
+            const auto cancelled=request(waiting);
+            approvals_->Cancel("s","turn",false,waiting.itemId,"thread");
+            verify(replies.last()=="cancel" && !approvals_->Decide("s",cancelled,true,error), "Cancelled prompt remained valid");
+            verify(approvals_->Decide("s",request(orphan),true,error) && replies.last()=="accept", "Cannot approve orphan");
+            approvals_->ObserveNative(orphan,"running");
+        } else {
+            const auto saved=nativeRecord(once);
+            verify(saved.status=="completed" && saved.output=="exact output" && saved.exitCode==0, "Lost completion");
+            verify(nativeRecord(deny).status=="denied" && nativeRecord(waiting).status=="cancelled" &&
+                   nativeRecord(orphan).status=="unknown" && approvals_->Pending("s").isEmpty(),
+                   "Revived stale decision or lost uncertain process");
+            for (const auto& item : {once,deny,waiting,orphan}) {
+                const auto prompts=nativeRecord(item).approvalHistory.keys();
+                verify(prompts.size()==1 && !approvals_->Decide("s",prompts.first(),true,error) &&
+                       request(item).isEmpty(), "Reused historical consent");
+            }
+            verify(replies.size()==4 && !replies.contains("accept") && approvals_->Records("s").size()==4,
+                   "Replayed a recovered command");
+        }
+    }
     void Update(AgentViewApi*) override {
         if (finished_) return;
         finished_ = true;
-        QString error;
-        if (qEnvironmentVariable("AGENT_TEST_APPROVAL_PASS") == "first") {
-            send("once");
-            send("once");
-            const auto id = find("once").requestId;
-            verify(approvals_->Records("s").size() == 1 && starts_ == 0, "Executed before approval");
-            verify(!approvals_->Decide("other", id, true, error), "Cross-session approval");
-            verify(approvals_->Decide("s", id, true, error), "Cannot approve");
-            verify(!approvals_->Decide("s", id, true, error), "Duplicate approval");
-            approvals_->Output(id, "exact output");
-            approvals_->Finish(id, 0, {});
-            send("once");
-            verify(starts_ == 1 && replies_ == 3 && find("once").exitCode == 0, "Repeated call relaunched");
-            send("deny");
-            verify(approvals_->Decide("s", find("deny").requestId, false, error), "Cannot deny");
-            send("waiting");
-            send("orphan");
-            verify(approvals_->Decide("s", find("orphan").requestId, true, error), "Cannot stage interrupted process");
-            verify(starts_ == 2 && replies_ == 4, "Pending call executed");
-        } else {
-            verify(find("once").status == "completed" && find("once").output == "exact output", "Lost completion");
-            verify(find("deny").status == "denied" && find("waiting").status == "cancelled" &&
-                   find("orphan").status == "unknown", "Revived stale decision or lost uncertain process");
-            for (const auto& id : {"once", "deny", "waiting", "orphan"}) send(id);
-            verify(starts_ == 0 && replies_ == 4, "Replayed a recovered command");
-            verify(!approvals_->Decide("s", find("waiting").requestId, true, error), "Approved stale request");
-        }
         const bool restore = qEnvironmentVariable("AGENT_TEST_APPROVAL_PASS") != "first";
+        lifecycle(restore);
         nativeCommands(restore);
         permissionDecisions(restore);
         automaticReviews(restore);

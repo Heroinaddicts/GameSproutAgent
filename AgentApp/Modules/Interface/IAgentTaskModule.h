@@ -14,6 +14,9 @@ public:
 struct AgentTaskSpec {
     QString title, goal, scope, input, acceptance, kind;
     int budgetTokens = 8192;
+    // Host-supplied restriction inherited before queuing. Never grants
+    // execution to a read-only child or permits an unrestricted command.
+    bool verificationOnly = false;
     bool operator==(const AgentTaskSpec&) const = default;
 };
 

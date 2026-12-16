@@ -1,6 +1,5 @@
 """Project the host's durable work order and tool receipts into one agent's next inference."""
 from collections import OrderedDict, deque
-from functools import lru_cache
 import hashlib
 import json
 import os
@@ -13,6 +12,13 @@ import threading
 DISCOVERY_TOOLS = {"ticket_find_files", "ticket_list_directory", "ticket_search_text", "ticket_read_file", "rea_inspect"}
 EDIT_TOOLS = {"ticket_create_file", "ticket_apply_patch"}
 REVIEW_INTERVAL = 16
+
+
+def verification_only(*states):
+    flags = [state["verificationOnly"] for state in states if isinstance(state,dict) and "verificationOnly" in state]
+    if any(type(flag) is not bool for flag in flags):
+        raise ValueError("宿主验证权限标记无效，已停止本轮。")
+    return any(flags)
 
 
 def effective_read_page(args):
@@ -104,57 +110,100 @@ class HeaderIndex:
             return None
         return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
 
-    def scan(self, directory, load, excluded=()):
-        # The host replaces running receipts atomically. Re-enumerate metadata
-        # so deleted, replaced and newly completed rows are visible on this turn.
-        # Check all hits before inserting misses: a sequential scan larger than
-        # the cache must not evict the entire next scan's working set.
-        missing = []
-        for path in directory.glob("*.json"):
-            if path.name in excluded:
-                continue
+    def select(self, directory, refs, load):
+        """Only follow the host manifest. A missing receipt invalidates this evidence set."""
+        rows, missing = [], []
+        for stem, expected in refs.items():
+            path = directory / (stem + ".json")
             stamp = self.stamp(path)
             if stamp is None:
+                if expected:
+                    return None
                 continue
             with self.lock:
                 entry = self.entries.get(path)
-                if entry and entry[0] == stamp:
+                if entry and entry[:2] == (stamp,expected):
                     self.entries.move_to_end(path)
                 else:
-                    missing.append((path,stamp))
+                    missing.append((path,stamp,expected))
                     continue
-            if entry[1]:
-                yield entry[1]
-        for path,stamp in missing:
-            row = load(path,stamp)
-            if self.stamp(path) != stamp:
-                continue  # Replaced during the read. Never cache it as its predecessor.
+            if entry[2]:
+                rows.append(entry[2])
+        # Keep at least one active revision warm, including unusually long tasks.
+        limit = max(self.limit,len(refs))
+        for path,stamp,expected in missing:
+            row = load(path,stamp,expected)
+            if self.stamp(path) != stamp or row is None:
+                if expected:
+                    return None
+                continue
             with self.lock:
-                self.entries[path] = stamp,row
+                self.entries[path] = stamp,expected,row
                 self.entries.move_to_end(path)
-                if len(self.entries) > self.limit:
+                while len(self.entries) > limit:
                     self.entries.popitem(last=False)
             if row:
-                yield row
+                rows.append(row)
+        return rows
 
 
 _receipts = HeaderIndex(16384)
 _siblings = HeaderIndex(4096)
 
 
-def receipt_header(path, file_stamp):
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Ambiguous manifest")
+    return obj
+
+
+def manifest(path, identity, field):
+    stamp = HeaderIndex.stamp(path)
+    if stamp is None:
+        return None, None
+    try:
+        data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    except (OSError,ValueError,RecursionError):
+        return None, None
+    if (not isinstance(data,dict) or type(data.get("version")) is not int or data["version"] != 1
+            or not isinstance(data.get(field),list)
+            or any(type(data.get(k)) is not type(v) or data[k] != v for k,v in identity.items())):
+        return None, None
+    return data[field], stamp
+
+
+def receipt_rows(profile, directory, identity):
+    path = directory / f'receipts-{identity["revision"]}.json'
+    items, stamp = manifest(path,identity,"items")
+    if items is None:
+        return None
+    refs = {}
+    for item in items:
+        if (not isinstance(item,dict) or any(not isinstance(item.get(k),str)
+                or not re.fullmatch("[0-9a-f]{64}",item[k]) for k in ("id","sha256")) or item["id"] in refs):
+            return None
+        refs[item["id"]] = item["sha256"]
+    run_dir = profile / "project-tool-runs" / digest(identity["session"].encode())
+    rows = _receipts.select(run_dir,refs,receipt_header)
+    return rows if HeaderIndex.stamp(path) == stamp else None
+
+
+def receipt_header(path, file_stamp, expected=None):
     # QSaveFile atomically replaces running receipts. Cache only their headers.
     try:
         raw = path.read_bytes()
-        row = json.loads(raw)
-    except (OSError, ValueError):
-        return {}
+        if expected and digest(raw) != expected:
+            return None
+        row = json.loads(raw,object_pairs_hook=unique_fields)
+    except (OSError, ValueError, RecursionError):
+        return None
     if not isinstance(row, dict) or not isinstance(row.get("args", {}), dict):
-        return {}
+        return None
     call_id = row.get("id")
     identity = [row.get(k) for k in ("thread", "turn", "id")]
     if not all(isinstance(x, str) and x for x in identity) or path.stem != digest("\0".join(identity).encode()):
-        return {}
+        return None
     h = {k:row.get(k) for k in ("session", "thread", "turn", "ticketNumber", "ticketRevision", "cwd", "name",
                                 "startedMs", "status", "importsVersion", "workspaceId")}
     h["call_id"] = call_id
@@ -166,7 +215,7 @@ def receipt_header(path, file_stamp):
         return {}
     h["path"] = arguments.get("path", "")
     if not isinstance(h["path"], str):
-        return {}
+        return None
     if row.get("status") in ("failed","cancelled") and h["name"] in EDIT_TOOLS and isinstance(arguments,dict):
         field = "content" if h["name"] == "ticket_create_file" else "new_text"
         text = arguments.get(field)
@@ -216,7 +265,7 @@ def receipt_header(path, file_stamp):
                     if numbers:
                         h["read_range"] = [numbers[0], numbers[-1]]
                     if payload.get("path") == h["path"] and isinstance(payload.get("version"),str):
-                        h["read_digest"] = digest(raw)
+                        h["read_digest"] = expected or digest(raw)
                         if ("next_line" in payload and all(type(line.get("truncated")) is bool
                                 and isinstance(line.get("text"),str) for line in lines)):
                             h["read_start"], h["read_count"], h["read_next"] = start, count, next_line
@@ -228,7 +277,7 @@ def receipt_header(path, file_stamp):
                 h["decision"] = {k: payload[k] for k in ("next", "reason") if isinstance(payload.get(k), str)}
             h["result"] = {k:payload[k] for k in ("ok", "kind", "status", "version", "exit_code",
                                                    "candidate_version", "system", "cwd", "mode", "artifact_path",
-                                                   "reused", "original_call_id") if k in payload}
+                                                   "reused", "original_call_id", "source_read_only") if k in payload}
             if row.get("status") == "failed":
                 h["failure"] = failure_evidence(payload)
                 if h["name"] == "ticket_build" and payload.get("kind") == "build":
@@ -522,26 +571,13 @@ def lookup_progress(rows, assigned, siblings, verified_reads=(), active_turn=Non
             "same_query_and_result_repeats":repeated}
 
 
-@lru_cache(maxsize=32)
-def recovery_progress(path, stamp, actor, thread, turn, number):
-    """Use only public progress from the root agent of the exact prior assignment."""
-    try:
-        record = state_file(path)
-        if (record["session"], record["thread"], record["turn"]) != (actor, thread, turn):
-            return []
-        events = record["events"]
-        if not any(not e.get("actor") and e.get("kind") == "state" and e.get("item") == "running"
-                   and e.get("ticket") == number for e in events):
-            return []
-        notes = deque(maxlen=3)
-        for event in events:
-            if not event.get("actor") and event.get("kind") == "progress" and isinstance(event.get("text"), str):
-                note = event["text"].strip()[:600]
-                if note and note not in notes:
-                    notes.append(note)
-        return list(notes)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+def recovery_progress(binding, actor, thread, turn, number):
+    """Use only the host's public progress projection of the exact prior native turn."""
+    if (not isinstance(binding, dict) or type(binding.get("number")) is not int
+            or (binding.get("session"), binding.get("thread"), binding.get("turn"), binding["number"])
+            != (actor, thread, turn, number) or not isinstance(binding.get("notes"), list)):
         return []
+    return [note.strip()[:600] for note in binding["notes"][-3:] if isinstance(note, str) and note.strip()]
 
 
 def previous_read_evidence(sources, workspace, turn, budget):
@@ -583,29 +619,34 @@ def previous_read_evidence(sources, workspace, turn, budget):
 
 
 def tool_progress(profile, project, actor, thread, number, revision, assigned, siblings,
-                  requested_read=None, native_read_ids=(), active_turn=None, previous_turn=None, recovery_bytes=0,
-                  review_recovery=False):
+                  requested_read=None, active_turn=None, previous_turn=None, recovery_bytes=0,
+                  review_recovery=False, verification=False):
     ticket_dir = profile / "workspaces" / digest(project.encode()) / "tickets" / str(number)
     identity = state_file(ticket_dir / "identity.json")
     workspace = io_path(identity["projectRoot"]) if identity.get("projectRoot") else ticket_dir / "workspace"
     result = {"edits": [], "reads": [], "last_build": None, "pending": [], "last_failure": None}
-    if (not identity.get("workspaceId")
+    if (not isinstance(identity.get("workspaceId"),str) or not identity["workspaceId"]
+            or type(identity.get("number")) is not int
             or (identity.get("actorId"), identity.get("projectId"), identity.get("number")) != (actor, project, number)):
         return result, {}
+    selected = receipt_rows(profile,ticket_dir,{"project":project,"session":actor,"number":number,
+                                               "revision":revision,"workspaceId":identity["workspaceId"]})
+    if selected is None:
+        result["receipt_evidence_unavailable"] = True
+        return result, {}
     rows = []
-    for row in _receipts.scan(profile / "project-tool-runs" / digest(actor.encode()), receipt_header):
+    for row in selected:
         if ((row.get("session"), row.get("thread"), row.get("ticketNumber"), row.get("ticketRevision"), row.get("workspaceId")) ==
                 (actor, thread, number, revision, identity["workspaceId"])
+                and all(type(row[k]) is int for k in ("ticketNumber","ticketRevision","startedMs"))
                 and isinstance(row.get("cwd"),str) and Path(row["cwd"]).is_absolute() and io_path(row["cwd"]) == workspace):
             rows.append(row)
     rows.sort(key=lambda r:(r["startedMs"], r["call_id"]))
-    edits, reads, recent_reads, folded, pending = {}, {}, {}, {}, {}
-    repeated_queries = {}
+    edits, recent_reads, pending = {}, {}, {}
     lookups = {}
     imports = ticket_dir / "imports.json"
     imports_raw = imports.read_bytes() if imports.exists() else b""
     imports_version = digest(imports_raw)
-    import_time_ms = imports.stat().st_mtime_ns // 1_000_000 if imports_raw else None
     imported = json.loads(imports_raw) if imports_raw else {}
     if imported.get("files") or imported.get("pending"):
         paths = sorted(imported.get("files", {}))
@@ -631,28 +672,17 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             version = body.get("version")
             src = previous_sources.setdefault((path,version), {"path":path,"version":version,"pages":[]})
             src["pages"].append(row)
-        # Older Qt hosts only stamped build receipts. In workspaces with imports,
-        # accept unstamped observations strictly after the latest import ledger write.
-        # Source excerpts additionally require an exact current SHA below.
-        stamp = row["importsVersion"]
-        current_generation = not imported.get("pending") and (
-            stamp == imports_version or stamp is None and (
-                import_time_ms is None or type(row["startedMs"]) is int and row["startedMs"] > import_time_ms))
+        current_generation = not imported.get("pending") and row["importsVersion"] == imports_version
         shell_may_change = name == "run_isolated_command" and row.get("workspace_changed") is not False
         mutation = shell_may_change or name in EDIT_TOOLS and (
             status != "failed" and body.get("status") != "unchanged")
         if result["last_build"] and (mutation or name == "run_isolated_command"):
             result["last_build"]["current"] = False
         if shell_may_change:
-            for file, keys in reads.items():
-                for old in keys:
-                    folded[old] = f"Historical read of {file}. Command {key} may have changed the workspace."
-            reads.clear()
             recent_reads.clear()
             for edit in edits.values():
                 edit["current"] = False
         if mutation:
-            repeated_queries.clear()
             lookups.clear()
         if status == "unknown" and name in EDIT_TOOLS and path:
             # The process died between staging and the final receipt. The file
@@ -662,8 +692,6 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
                 edits[path]["current"] = False
             drafts.pop(path,None)
             recent_reads.pop(path,None)
-            for old in reads.pop(path,[]):
-                folded[old] = f"Interrupted edit {key}. Read {path} again before changing it."
             continue
         if status in ("running", "cancelled"):
             # A supervisor crash may leave private files even when the command's final exit is unknown.
@@ -687,51 +715,40 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
                 edits.pop(path,None)
                 edits[path] = {**entry,"version":body.get("version"),"change":body.get("status"),"current":True}
                 recent_reads.pop(path,None)
-                for old in reads.pop(path,[]):
-                    folded[old] = f"Earlier file contents superseded by edit {key}. Read {path} for current contents."
         elif name == "ticket_read_file" and status == "completed" and path and body.get("ok") is True:
             # Numbered source reads can survive an unrelated, completed import:
             # their original bytes are independently provable by file hash.
             verify_source = not imported.get("pending") and bool(row.get("read_digest"))
             if not current_generation and not verify_source:
-                folded[key] = f"Historical read of {path} before an import. Revalidate its version before editing."
                 continue
             if current_generation and body.get("version"):
                 pending.pop(("write",path),None)
             previous = recent_reads.pop(path,None) or {}
             pages = previous.get("pages", [])
             if previous.get("version") != body.get("version"):
-                for old in reads.pop(path,[]):
-                    folded[old] = f"Earlier file version superseded by read {key}."
                 pages = []
             if row.get("read_digest"):
                 pages.append(row)
-            reads.setdefault(path,[]).append(key)
             recent_reads[path] = {**entry, "version":body.get("version"), "pages":pages}
             if path in edits:
                 edits[path]["current"] = edits[path]["version"] == body.get("version")
         elif name == "ticket_build" and body.get("kind") == "build" and type(body.get("exit_code")) is int:
             result["last_build"] = {**entry,"exit_code":body["exit_code"], "candidate_version":body.get("candidate_version"),
                                     "current": not identity.get("projectRoot") and bool(body.get("candidate_version")) and row["importsVersion"] == imports_version}
-            # Receipts predating build modes can only be evidence for an ordinary build.
-            result["last_build"]["mode"] = body.get("mode", "default")
+            result["last_build"]["mode"] = body.get("mode","default")
+            if verification and (body.get("source_read_only") is not True or body.get("mode") != "test"
+                                 or body.get("system") not in ("go","cmake") or body.get("reused") is not False):
+                result["last_build"]["current"] = False
             if row.get("diagnostics"):
                 result["last_build"]["diagnostics"] = row["diagnostics"]
-            for k in ("system","cwd","artifact_path","reused","original_call_id"):
+            for k in ("system","cwd","artifact_path","reused","original_call_id","source_read_only"):
                 if k in body:
                     result["last_build"][k] = body[k]
         if name in DISCOVERY_TOOLS and status == "completed" and body.get("ok") and row.get("observation"):
-            fingerprint = (row["importsVersion"], row["operation"], row["observation"])
-            repeated_queries.setdefault(fingerprint, []).append(key)
             if row.get("lookup") and current_generation:
                 lookups.pop(row["operation"],None)
                 lookups[row["operation"]] = {**entry, **row["lookup"]}
 
-    for calls in repeated_queries.values():
-        if len(calls) > 1:
-            receipt = json.dumps({"same_result_as":calls[-1]}, separators=(",",":"))
-            for old in calls[:-1]:
-                folded.setdefault(old, receipt)
     kept = []
     requested_path = requested_read[0] if requested_read else None
     sources = list(recent_reads.values())
@@ -743,16 +760,9 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             result["previous_read_evidence"] = carried
     if requested_path:
         sources.sort(key=lambda source:source["path"] == requested_path)
-    for i,source in enumerate(sources):
+    for source in sources[-8:]:
         pages = source.pop("pages")
-        summarize = i >= len(sources)-8
-        if not pages or (not summarize and not any(key in native_read_ids for key in reads[source["path"]])):
-            continue
-        if not source["version"] or current_file_version(workspace, source["path"]) != source["version"]:
-            for old in reads[source["path"]]:
-                folded[old] = f"Historical read of {source['path']}. Its version is no longer current."
-            continue
-        if not summarize:
+        if not pages or not source["version"] or current_file_version(workspace, source["path"]) != source["version"]:
             continue
         # Headers are bound to the enumerated receipt generation. Only the few
         # pages selected by retained_source need their original bytes reopened
@@ -876,10 +886,10 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         if len(versions) > 1:
             result["activity"]["lookup_control"] = {"stage":"checkpoint", "trigger":"handoff",
                 "build_call_id":build["call_id"], "waiting_for_slot":waiting[:16], "allow_inspection":True}
-    return result, folded
+    return result, {}
 
 
-def sibling_header(path, stamp):
+def sibling_header(path, stamp, expected=None):
     # Optional sibling records can be large and can disappear independently.
     # Keep only the join key and the summary, never notes or event histories.
     try:
@@ -908,7 +918,19 @@ def sibling_assignments(profile, ticket, context, jobs, excluded):
     siblings = []
     origin_key = digest(json.dumps(origin,sort_keys=True).encode())
     skip = {*excluded, f'{ticket["number"]}.json'}
-    for other in _siblings.scan(profile / "collaborations", sibling_header, skip):
+    binding = {"project":ticket["project"], "requester":ticket["requester"],
+               "thread":origin["thread"], "turn":origin["turn"]}
+    key = digest(json.dumps(list(binding.values()),ensure_ascii=False,separators=(",",":")).encode())
+    path = profile / "collaboration-origins" / (key + ".json")
+    numbers,stamp = manifest(path,binding,"numbers")
+    if (not numbers or any(type(n) is not int or n <= 0 for n in numbers)
+            or len(set(numbers)) != len(numbers) or ticket["number"] not in numbers):
+        return []
+    refs = {str(n):None for n in numbers if f"{n}.json" not in skip}
+    candidates = _siblings.select(profile / "collaborations",refs,sibling_header)
+    if HeaderIndex.stamp(path) != stamp:
+        return []
+    for other in candidates:
         if (other["origin"] != origin_key or other["project"] != ticket["project"]
                 or other["requester"] != ticket["requester"]):
             continue
@@ -962,11 +984,11 @@ def terminal_receipt(index, profile, actor, project, thread, turn, boundary, ite
             call = items[i]
             key = call.get("call_id")
             if (not isinstance(key,str) or not key or key not in returned or returned[key][0]<=i or call.get("type")!="function_call"
-                    or call.get("status","completed")!="completed" or call.get("namespace") not in (None,"","functions","mcp__gamesprout_project")
-                    or call.get("name","").removeprefix("mcp__gamesprout_project__") != "collaboration_request"):
+                    or call.get("status","completed")!="completed" or call.get("namespace") not in (None,"")
+                    or call.get("name","") != "collaboration_request"):
                 continue
             op = json.dumps([actor,thread,prior_turn,key], ensure_ascii=False, separators=(",",":")).encode()
-            if event.get("operation") != "mcp:" + digest(op):
+            if event.get("operation") != "dynamic:" + digest(op):
                 continue
             output = returned[key][1].get("output")
             # Codex may wrap the JSON result with a leading elapsed-time text part.
@@ -999,7 +1021,7 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
         return acknowledgement, {}
     jobs = index.get("jobs", [])
     for job in jobs:
-        if job.get("owner") != actor or not job.get("hostEvent"):
+        if job.get("owner") != actor or not job.get("eventId"):
             continue
         number, rev, kind = job["number"], job["revision"], job["kind"]
         if (type(number) is not int or number <= 0 or type(rev) is not int or rev <= 0
@@ -1030,8 +1052,12 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
         # The host publishes only the projection for this revision. Do not copy
         # private call IDs, archived plans or a future repair into an older turn.
         workflow = ticket.get("workflowSummary")
-        if len(events) == rev and isinstance(workflow, dict) and workflow.get("mode") != "standard":
-            state["workflow"] = workflow
+        verification = verification_only(context,ticket.get("workflow"),workflow)
+        if len(events) == rev:
+            if isinstance(workflow, dict):
+                state["workflow"] = workflow
+            if verification:
+                state["workflow"] = {**(workflow or {}),"verificationOnly":True}
         if ticket.get("origin",{}).get("userRequest"):
             state["background"] = {"original_user_request":ticket["origin"]["userRequest"]}
         if len(events) > rev:
@@ -1044,13 +1070,7 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
             state["resumed_from"] = job["resumedFrom"]
             if job.get("outputLimitRecoveryTurn") == job["resumedFrom"]:
                 source_turn = job["resumedFrom"]
-                key = digest(json.dumps([actor,thread,source_turn], ensure_ascii=False, separators=(",",":")).encode())
-                path = profile / "agent-history" / (key + ".json")
-                try:
-                    stamp = path.stat()
-                    notes = recovery_progress(path, (stamp.st_mtime_ns, stamp.st_size), actor, thread, source_turn, number)
-                except OSError:
-                    notes = []
+                notes = recovery_progress(context.get("recovery_progress"), actor, thread, source_turn, number)
                 state["output_limit_recovery"] = {"public_progress":notes}
         delivery = next((e for e in reversed(exact) if e["action"] == "deliver"), None)
         if delivery:
@@ -1062,14 +1082,11 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
             if siblings:
                 state["sibling_assignments"] = siblings[:16]
                 state["sibling_count"] = len(siblings)
-            native_read_ids = {item.get("call_id") for item in items if item.get("type") == "function_call" and
-                               item.get("name") in ("ticket_read_file","mcp__gamesprout_project__ticket_read_file")
-                               and isinstance(item.get("call_id"),str)}
-            progress, folded = tool_progress(profile,project,actor,thread,number,rev,context.get("relative_directories",[]),
-                                             siblings,requested_read,native_read_ids,active_turn=job.get("turn") or turn,
+            progress, _ = tool_progress(profile,project,actor,thread,number,rev,context.get("relative_directories",[]),
+                                             siblings,requested_read,active_turn=job.get("turn") or turn,
                                              previous_turn=job.get("resumedFrom"), recovery_bytes=context.get("_recovery_bytes",8192),
-                                             review_recovery=len(set(job.get("continuedTurns",[])))>=2)
+                                             review_recovery=len(set(job.get("continuedTurns",[])))>=2,
+                                             verification=verification)
             state.update(progress)
-            return state, folded
         return state, {}
     return None, {}

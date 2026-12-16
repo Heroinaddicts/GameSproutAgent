@@ -455,10 +455,20 @@ struct DocumentPlan {
     QString suggestedName, workflow;
     bool revision = false, interactive = false;
     bool hostBound = false, partsRequired = false, pathOnly = false;
-    bool readOnly = false, projectCommands = false;
+    bool readOnly = false, projectCommands = false, verificationOnly = false;
 
     bool usesPriorDocument() const { return revision || interactive; }
 };
+
+// Decide whether an earlier publication could affect this request without
+// inventing a source name, a destination or a write grant.
+inline bool mayUsePriorDocument(const QString& request) {
+    if (TaskIntent::verificationOnly(request)) return false;
+    const auto shadow = detail::masked(request);
+    const auto goal = TaskIntent::detail::detect(request);
+    return (revisionRequest(request,shadow,goal) || detail::interactive(shadow,goal)) &&
+           !detail::parse(request,shadow,true).command;
+}
 
 inline DocumentPlan planDocument(const QString& request, const QString& root, const QString& directory,
                                  const QString& previous) {
@@ -467,6 +477,11 @@ inline DocumentPlan planDocument(const QString& request, const QString& root, co
     const auto goal = TaskIntent::detail::detect(request);
     result.readOnly = goal == TaskIntent::detail::Goal::ReadOnly;
     result.workflow = TaskIntent::detail::mode(goal);
+    result.verificationOnly = TaskIntent::verificationOnly(request);
+    if (result.verificationOnly) {
+        result.readOnly = true;
+        return result;
+    }
     const bool revise = textDocument(previous) && revisionRequest(request,shadow,goal);
     const bool create = !revise && detail::interactive(shadow,goal);
     const auto parsed = detail::parse(request,shadow,revise || create);

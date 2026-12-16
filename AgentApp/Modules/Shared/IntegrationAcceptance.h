@@ -11,6 +11,11 @@ inline bool developer(const CollaborationRequest& ticket) {
     return mode == "change" || mode == "debug" || mode == "spec";
 }
 
+// Delivery and signature each advance the journal after the actual run.
+inline int executionRevision(const CollaborationRequest& ticket) {
+    return ticket.revision - (ticket.status == "signed" ? 2 : ticket.status == "delivered" ? 1 : 0);
+}
+
 // Only the last signature can close a development group. A manually created
 // root has no user turn: it shares work with its own descendants only.
 inline QList<CollaborationRequest> group(const QMap<qint64,CollaborationRequest>& records,
@@ -42,43 +47,37 @@ inline QList<CollaborationRequest> group(const QMap<qint64,CollaborationRequest>
 // Only authenticated executions can establish a test target. An independent
 // verifier owes that target even if its very first execution failed.
 inline bool observe(QJsonObject& workflow, int revision, const QString& id, bool ok, const QJsonObject& receipt) {
-    const bool independent = workflow.value("verificationOnly").toBool();
+    const bool independent = WorkflowRules::verificationOnly(workflow);
     const auto key = WorkflowRules::detail::executionKey(receipt,id);
-    const bool fresh = (!independent || !key.isEmpty()) && WorkflowRules::detail::fresh(receipt,id,ok);
+    const bool fresh = !key.isEmpty() && WorkflowRules::detail::fresh(receipt,id,ok) &&
+        (!independent || (receipt["mode"] == "test" && receipt["source_read_only"] == true));
     bool conflict = false;
     if (!id.isEmpty()) {
-        auto calls = workflow.value("observedCalls").toArray();
-        if (independent) {
-            // Native call IDs are turn-scoped. A different observation under
-            // the same ID can establish a failure, never prove a success.
-            auto receipts = workflow.value("verificationReceipts").toObject();
-            auto seen = receipts.value(key).toArray();
-            const auto observation = WorkflowRules::detail::testObservation(receipt,revision,id,
-                fresh ? receipt["exit_code"].toInt() : -1);
-            if (seen.contains(observation)) return !key.isEmpty() && seen.size() == 1;
-            conflict = key.isEmpty() || !seen.isEmpty();
-            seen.append(observation);
-            receipts[key] = seen;
-            workflow["verificationReceipts"] = receipts;
-        } else if (calls.contains(id)) return true;
-        if (!calls.contains(id)) calls.append(id);
-        workflow["observedCalls"] = calls;
+        using WorkflowRules::detail::Observation;
+        const auto digest = fresh
+            ? WorkflowRules::detail::testObservation(receipt,revision,id,receipt["exit_code"].toInt())
+            : WorkflowRules::detail::fingerprint({revision,id,"ticket_build",ok,receipt});
+        const auto result = WorkflowRules::detail::remember(workflow,id,key,digest);
+        if (result == Observation::Replay || result == Observation::RejectedReplay)
+            return result == Observation::Replay;
+        conflict = result == Observation::Conflict;
     }
     auto checks = workflow.value("integrationChecks").toArray();
-    if (independent && fresh && receipt["mode"] == "test") {
+    if (independent && !id.isEmpty()) {
         auto targets = workflow.value("verificationTargets").toArray();
         const auto target = WorkflowRules::detail::target(receipt);
-        if (!targets.contains(target)) targets.append(target);
+        if (fresh && !targets.contains(target)) targets.append(target);
         workflow["verificationTargets"] = targets;
     }
     for (qsizetype i = checks.size(); i > 0; --i) {
         auto check = checks.at(i-1).toObject();
         if (fresh && !WorkflowRules::detail::sameTarget(check,receipt) &&
             !(conflict && WorkflowRules::detail::executionKey(check,check["callId"].toString()) == key)) continue;
-        if (independent || (fresh && ok)) {
+        if (independent || (fresh && ok && !conflict)) {
             checks.removeAt(i-1);
         } else {
             check.remove("callId");
+            check.remove("_host_execution");
             check.remove("candidate_version");
             checks.replace(i-1,check);
         }
@@ -88,7 +87,8 @@ inline bool observe(QJsonObject& workflow, int revision, const QString& id, bool
         check["revision"] = revision;
         check["callId"] = id;
         check["candidate_version"] = receipt["candidate_version"];
-        if (independent && receipt.contains("_host_execution")) check["_host_execution"] = receipt["_host_execution"];
+        if (receipt.contains("_host_execution")) check["_host_execution"] = receipt["_host_execution"];
+        if (independent) check["source_read_only"] = true;
         checks.append(check);
     }
     workflow["integrationChecks"] = checks;
@@ -116,7 +116,7 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
     const auto build = workflow.value("build").toObject();
     if (developer(ticket)) required.append({ticket.number,build});
     const auto checks = workflow.value("integrationChecks").toArray();
-    const bool independent = workflow.value("verificationOnly").toBool();
+    const bool independent = WorkflowRules::verificationOnly(workflow);
     if (independent) {
         const auto targets = workflow.value("verificationTargets").toArray();
         // A developer's own test cannot stand in for the verifier, even
@@ -142,7 +142,7 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
     // candidate may prove other targets, never another revision or workspace.
     if (checks.isEmpty()) return;
     auto execution = ticket;
-    execution.revision -= ticket.status == "signed" ? 2 : 1;
+    execution.revision = executionRevision(ticket);
     const auto last = checks.last().toObject();
     const auto candidate = last["candidate_version"].toString(), call = last["callId"].toString();
     if (last["revision"].toInt() != execution.revision || call.isEmpty() || !TicketBuildEvidence::digest(candidate)) return;

@@ -87,7 +87,7 @@ class BudgetRejected(ValueError):
 class Ledger:
     """The JSONL journal contains one final record per upstream attempt.
 
-    A small SQLite sidecar holds only unresolved attempts. BEGIN IMMEDIATE
+    A SQLite sidecar holds unresolved attempts and hashed one-use grants. BEGIN IMMEDIATE
     serializes admission and settlement across threads and overlapping relays.
     Never keep that transaction open while contacting the provider.
     """
@@ -136,6 +136,31 @@ class Ledger:
             except FileNotFoundError:
                 pass
 
+    # Mark installation in the database header, independently of the table.
+    # Once installed, a missing or malformed index must never re-enable a turn.
+    # Issuance consumes the unique turn slot. Redemption additionally needs a
+    # live relay binding. The proposal digest blocks a headerless replay even
+    # across restarts, without blocking later input after a real tool receipt.
+    _CORRECTION_SCHEMA = """CREATE TABLE consumed_corrections (
+        turn BLOB PRIMARY KEY CHECK(typeof(turn)='blob' AND length(turn)=32),
+        billing BLOB NOT NULL CHECK(typeof(billing)='blob' AND length(billing)=32),
+        receipt BLOB NOT NULL UNIQUE CHECK(typeof(receipt)='blob' AND length(receipt)=32),
+        proposal BLOB NOT NULL CHECK(typeof(proposal)='blob' AND length(proposal)=32),
+        redeemed INTEGER NOT NULL CHECK(redeemed IN (0,1))) WITHOUT ROWID"""
+    _INDEX_ID = 0x47534332  # GSC2
+
+    def _correction_index(self, db):
+        marker = db.execute("PRAGMA application_id").fetchone()[0]
+        if marker == 0:
+            db.execute("SELECT attempt,task,at,retry,amount,model FROM holds LIMIT 0")
+            db.execute(self._CORRECTION_SCHEMA)
+            db.execute(f"PRAGMA application_id={self._INDEX_ID}")
+        elif marker != self._INDEX_ID:
+            raise ValueError("预算预留库标记无效")
+        row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='consumed_corrections'").fetchone()
+        if not row or row[0] != self._CORRECTION_SCHEMA:
+            raise ValueError("纠正资格索引无效")
+
     @contextmanager
     def _transaction(self, *, starting=None, finishing=None):
         """Refresh only the new journal tail under the same lock as the holds."""
@@ -159,6 +184,7 @@ class Ledger:
                         raise ValueError("预算预留库无效")
                     self.opened = True
                     self._refresh(db)
+                    self._correction_index(db)
                     reconciled = bool(db.total_changes)
                     yield db
                     db.commit()
@@ -271,6 +297,30 @@ class Ledger:
             result["cost_nano_cny"] = t["cost_nano_cny"]
         result["daily_cost_nano_cny"] = self.daily[bucket]
         return result
+
+    def rejected_proposal(self, turn, proposal):
+        if not self.opened and not self.holds.exists():
+            return False
+        with self._transaction() as db:
+            return db.execute("SELECT 1 FROM consumed_corrections WHERE turn=? AND proposal=?",
+                              (turn,proposal)).fetchone() is not None
+
+    def issue_correction(self, turn, billing, receipt, proposal):
+        """Claim the turn before publishing the one-use response header."""
+        with self._transaction() as db:
+            return db.execute("INSERT INTO consumed_corrections VALUES (?,?,?,?,0) ON CONFLICT DO NOTHING",
+                              (turn,bytes.fromhex(billing),receipt,proposal)).rowcount == 1
+
+    def consume_correction(self, turn, billing, receipt, proposal):
+        """One claim per native turn for the lifetime of its accounting record.
+
+        A route, menu or task change cannot create a new grant for the same
+        turn. This records no charge. Actual requests still go through reserve.
+        """
+        with self._transaction() as db:
+            return db.execute("""UPDATE consumed_corrections SET redeemed=1
+                                 WHERE redeemed=0 AND turn=? AND billing=? AND receipt=? AND proposal=?""",
+                              (turn,bytes.fromhex(billing),receipt,proposal)).rowcount == 1
 
     def reserve(self, key, model, limits, retry, inputs, outputs, now=None):
         task_limit, daily_limit, retries = limits

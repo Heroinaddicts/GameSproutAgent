@@ -61,7 +61,27 @@ inline void buildDirect(ICollaborationModule& collaboration,ISessionWorkflow& wo
     if (mode=="spec") step("task",{{"id","range"},{"result","Checked bounds"}});
     const auto passed=receipt(call.callId,after,true);
     require(TicketBuildEvidence::record(call,passed,{{"main.go",after}},error),error);
-    observe(call.name,call.callId,true,passed);
+    if (mode=="change") {
+        const auto report=[&](const QString& turn,bool ok) {
+            auto proof=receipt(call.callId,after,ok);
+            const QJsonArray key{actor,"direct-thread",turn,call.callId};
+            proof["_host_execution"]=sha(QJsonDocument(key).toJson(QJsonDocument::Compact));
+            observe(call.name,call.callId,ok,proof);
+        };
+        report("t1",true);
+        require(workflow.SessionProgress(actor)["stage"]=="ready","Initial direct build was lost");
+        report("t2",false);
+        const auto failed=workflow.SessionProgress(actor);
+        require(failed["stage"]=="build" && !failed.contains("build"),"A reused item id hid a fresh failure");
+        report("t1",true);
+        require(workflow.SessionProgress(actor)==failed,"An old success replaced a fresh failure");
+        report("t3",true);
+        const auto ready=workflow.SessionProgress(actor);
+        require(ready["stage"]=="ready","A reused item id hid a fresh success");
+        report("t3",true);
+        report("t2",false);
+        require(workflow.SessionProgress(actor)==ready,"Duplicate notifications rewound direct work");
+    } else observe(call.name,call.callId,true,passed);
     if (mode=="spec") step("verify",{{"id","range"},{"callId",call.callId},{"evidence","Passed"}});
 }
 }

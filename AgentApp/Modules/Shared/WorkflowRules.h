@@ -12,8 +12,25 @@
 // Per-task state. Only observe() consumes host receipts. User-supplied workflow
 // arguments can describe a finding or cite a call, never mint a successful build.
 namespace WorkflowRules {
+inline bool verificationOnly(const QJsonObject& state) {
+    return state["verificationOnly"].toBool();
+}
+
+inline bool validStage(const QJsonObject& state) {
+    const auto mode = state["mode"], stage = state["stage"];
+    if (mode == "standard") return stage == "work" || (verificationOnly(state) && stage == "ready");
+    if (verificationOnly(state)) return false;
+    if (mode == "explore") return stage == "explore";
+    if (mode == "change") return stage == "build" || stage == "ready";
+    if (mode == "debug") return stage == "reproduce" || stage == "compare" || stage == "hypothesize" ||
+        stage == "fix" || stage == "retest" || stage == "ready" || stage == "escalated";
+    if (mode == "spec") return stage == "propose" || stage == "apply" || stage == "implement" ||
+        stage == "verify" || stage == "ready";
+    return false;
+}
+
 inline QJsonObject initial(const QString& mode) {
-    QJsonObject state{{"mode",mode},{"specRevision",0}};
+    QJsonObject state{{"mode",mode},{"specRevision",0},{"verificationOnly",false}};
     if (mode == "standard") state["stage"] = "work";
     else if (mode == "explore") state["stage"] = "explore";
     else if (mode == "change") state["stage"] = "build";
@@ -69,15 +86,47 @@ inline QString executionKey(const QJsonObject& receipt, const QString& callId) {
     const auto stamp = receipt.value("_host_execution");
     if (stamp.isUndefined()) return "call:" + callId;
     const auto identity = stamp.toString();
-    return identity.trimmed().isEmpty() ? QString{} : "host:" + identity;
+    return validCandidate(identity) ? "host:" + identity : QString{};
 }
 
 // Save only a fingerprint of the authenticated result, never the tool output.
-inline QString testObservation(const QJsonObject& receipt, int revision, const QString& callId, int exitCode) {
-    const QJsonArray fields{revision,callId,receipt["system"],receipt["mode"],receipt["cwd"],
-                            receipt["candidate_version"],exitCode};
+inline QString fingerprint(const QJsonArray& fields) {
     return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(fields).toJson(QJsonDocument::Compact),
                                                        QCryptographicHash::Sha256).toHex());
+}
+
+inline QString testObservation(const QJsonObject& receipt, int revision, const QString& callId, int exitCode) {
+    const QJsonArray fields{revision,callId,receipt["system"],receipt["mode"],receipt["cwd"],
+                            receipt["candidate_version"],exitCode,receipt["source_read_only"]};
+    return fingerprint(fields);
+}
+
+// Keep historical identities even after a newer result replaces the live proof.
+// Raw call IDs remain available for matching the tool's build manifest.
+enum class Observation { New, Replay, Conflict, RejectedReplay };
+inline Observation remember(QJsonObject& state, const QString& call, const QString& key, const QString& digest) {
+    auto receipts = state.value("verificationReceipts").toObject();
+    auto seen = receipts.value(key).toArray();
+    if (seen.contains(digest))
+        return !key.isEmpty() && seen.size() == 1 ? Observation::Replay : Observation::RejectedReplay;
+    const bool conflict = key.isEmpty() || !seen.isEmpty();
+    seen.append(digest);
+    receipts[key] = seen;
+    state["verificationReceipts"] = receipts;
+    if (!conflict) {
+        auto calls = state.value("observedCalls").toArray();
+        calls.append(call);
+        state["observedCalls"] = calls;
+    }
+    return conflict ? Observation::Conflict : Observation::New;
+}
+
+inline QJsonObject buildProof(const QJsonObject& receipt, const QString& callId) {
+    QJsonObject proof{{"callId",callId}};
+    for (const auto key : {"kind","system","cwd","mode","candidate_version","exit_code","ok",
+                           "original_call_id","reused","evidence_kind","source_read_only"})
+        if (receipt.contains(key)) proof.insert(key,receipt[key]);
+    return proof;
 }
 
 inline bool sameTarget(const QJsonObject& a, const QJsonObject& b) {
@@ -108,6 +157,7 @@ inline void specProgress(QJsonObject& state) {
 
 inline void invalidate(QJsonObject& state) {
     state.remove("build");
+    if (verificationOnly(state)) state["stage"] = "work";
     if (state["mode"] == "change") state["stage"] = "build";
     if (state["mode"] == "debug" && state["stage"] == "ready") state["stage"] = "retest";
     if (state["mode"] == "spec" && state["stage"] != "propose" && state["stage"] != "apply") {
@@ -245,6 +295,7 @@ inline void debugBuild(QJsonObject& state, const QJsonObject& receipt, bool ok) 
 } // namespace detail
 
 inline QString advance(QJsonObject& state, const QString& action, const QJsonObject& data) {
+    if (verificationOnly(state)) return QStringLiteral("验证任务只允许查阅和运行已有测试。");
     const auto mode = state.value("mode"), stage = state.value("stage");
     if (mode == "spec") return detail::specStep(state,action,data);
     if (mode != "debug") return QStringLiteral("当前工作流无需手动推进。");
@@ -268,7 +319,18 @@ inline QString advance(QJsonObject& state, const QString& action, const QJsonObj
 
 inline QString checkTool(const QJsonObject& state, const QString& tool) {
     const auto mode = state["mode"], stage = state["stage"];
+    if (state.contains("allowed_tools") && !state["allowed_tools"].toArray().contains(tool))
+        return QStringLiteral("当前工作流未授权此工具。");
     const bool shell = tool == "run_isolated_command", build = tool == "ticket_build";
+    if (verificationOnly(state)) {
+        // The executor must also check the build arguments and isolate the source.
+        if ((build && mode != "explore") || tool == "rea_inspect" || tool == "ticket_list_directory" ||
+            tool == "ticket_find_files" || tool == "ticket_search_text" || tool == "ticket_read_file" ||
+            tool == "ticket_read_draft" || tool == "ticket_get_changes" || tool == "ticket_checkpoint" ||
+            tool == "collaboration_inbox" || tool == "collaboration_request") return {};
+        return QStringLiteral("验证任务只允许读取和在隔离副本运行已有测试，不能执行任意命令、修改或发布文件。");
+    }
+    if (!validStage(state)) return QStringLiteral("工作流阶段无效。");
     const bool write = tool == "ticket_apply_patch" || tool == "ticket_create_file" || tool == "ticket_stage_text";
     if (mode == "standard" || mode == "change" || (!write && !shell && !build)) return {};
     if (mode == "explore") return QStringLiteral("探索只读，请查阅项目后交付分析。");
@@ -306,10 +368,7 @@ inline void observe(QJsonObject& state, const QString& tool, const QString& call
         return;
     }
     // Do not persist project output, compiler logs, or artifact paths in workflow state.
-    QJsonObject proof{{"callId",callId}};
-    for (const auto key : {"kind","system","cwd","mode","candidate_version","exit_code","ok",
-                           "original_call_id","reused","evidence_kind"})
-        proof.insert(key,receipt[key]);
+    const auto proof = detail::buildProof(receipt,callId);
     if (mode == "debug") {
         detail::debugBuild(state,proof,ok);
         return;
@@ -336,7 +395,7 @@ inline void returned(QJsonObject& state) {
 // The assignment's targets survive failed runs and revision changes. Each
 // needs its own current host-observed test, on one and the same candidate.
 inline bool independentTests(const QJsonObject& state, int executionRevision, const QString& candidate) {
-    if (!state["verificationOnly"].toBool() || executionRevision < 1 || !detail::validCandidate(candidate)) return false;
+    if (!verificationOnly(state) || executionRevision < 1 || !detail::validCandidate(candidate)) return false;
     const auto required = state["verificationTargets"].toArray();
     if (required.isEmpty()) return false;
     const auto calls = state["observedCalls"].toArray();
@@ -352,7 +411,8 @@ inline bool independentTests(const QJsonObject& state, int executionRevision, co
         if (check["mode"] != "test") continue;
         const auto target = detail::target(check);
         const auto observations = receipts[key].toArray();
-        if ((check["system"] != "go" && check["system"] != "cmake") || check["cwd"].toString().trimmed().isEmpty()
+        if (check["source_read_only"] != true || (check["system"] != "go" && check["system"] != "cmake")
+            || check["cwd"].toString().trimmed().isEmpty()
             || check["revision"].toInt() != executionRevision || call.trimmed().isEmpty() || !calls.contains(call)
             || observations.size() != 1 || observations.first() != detail::testObservation(check,executionRevision,call,0)
             || check["candidate_version"] != candidate || !required.contains(target) || passed.contains(target)) return false;
@@ -407,15 +467,15 @@ inline QString canDeliver(const QJsonObject& state, const QStringList& paths) {
 }
 
 // Keep the projection independent of the host's replay log and of compiler output.
-inline QJsonObject summary(const QJsonObject& state) {
+inline QJsonObject summary(const QJsonObject& state, int revision = 1, bool direct = false, bool executing = true) {
     const auto mode = state["mode"], stage = state["stage"];
-    QJsonObject out{{"mode",mode},{"stage",stage}};
+    QJsonObject out{{"mode",mode},{"stage",stage},{"revision",revision},{"verificationOnly",verificationOnly(state)}};
     QJsonArray actions, missing;
     QString next;
     const auto build = state["build"].toObject();
     if (!build.isEmpty()) out["build"] = build;
     if (mode == "standard") next = QStringLiteral("按工单验收条件交付，说明实际完成的验证。");
-    if (state["verificationOnly"].toBool()) {
+    if (verificationOnly(state)) {
         next = QStringLiteral("针对当前集成版本独立运行 ticket_build(mode=test, fresh=true)，通过后再交付。");
         const auto retry = state["revalidation"].toObject();
         if (!retry.isEmpty()) {
@@ -508,17 +568,54 @@ inline QJsonObject summary(const QJsonObject& state) {
     else if (state["synced"].toBool()) {
         actions.append("archive");
         next = QStringLiteral("规格已同步，发起人可以归档。");
-    } else if (stage == "ready") {
+    } else if (stage == "ready" && !verificationOnly(state)) {
         next = QStringLiteral("交付已验证的修改文件，说明实际检查结果和剩余风险。");
     }
+    // The relay intersects this complete partition with the actual native catalog.
+    // Requester actions (resume/archive) never grant the executor a workflow step.
+    const bool active = executing && revision > 0 && validStage(state);
+    QJsonArray steps, allowed, denied;
+    if (active && !verificationOnly(state)) {
+        for (const auto& action : actions)
+            if (action != "resume" && action != "archive") steps.append(action);
+    }
+    for (const auto* name : {"ticket_workflow","ticket_list_directory","ticket_find_files","ticket_search_text",
+                             "ticket_read_file","ticket_create_file","ticket_apply_patch","ticket_stage_text",
+                             "ticket_read_draft","ticket_get_changes","ticket_build","run_isolated_command",
+                             "ticket_checkpoint","rea_inspect"}) {
+        const auto tool = QString::fromLatin1(name);
+        const bool permit = active && !(direct && tool == "ticket_checkpoint") &&
+            (tool != "ticket_workflow" || !steps.isEmpty()) && checkTool(state,tool).isEmpty();
+        (permit ? allowed : denied).append(tool);
+    }
     out["next"] = next;
-    out["actions"] = actions;
+    out["actions"] = active ? actions : QJsonArray{};
+    out["workflow_actions"] = steps;
+    out["requires_action"] = !steps.isEmpty() && (stage == "compare" || stage == "hypothesize" ||
+        stage == "propose" || stage == "apply" || stage == "verify");
     out["missing"] = missing;
-    QJsonArray denied;
-    for (const auto* name : {"ticket_create_file","ticket_apply_patch","ticket_stage_text","run_isolated_command","ticket_build"})
-        if (!checkTool(state,name).isEmpty()) denied.append(name);
+    out["allowed_tools"] = allowed;
     out["denied_tools"] = denied;
     return out;
+}
+
+inline QJsonObject ticketSummary(const QJsonObject& state, int revision, const QString& status) {
+    auto out = summary(state,revision,false,status == "accepted" || status == "returned");
+    if (status == "delivered") {
+        out["next"] = QStringLiteral("复核本次交付的依据和验收条件，逐个打开附件，再说明签收或退回理由。");
+        if (state.contains("items")) out["items"] = state.value("items");
+    } else if (status == "signed" && state["mode"] == "spec" && !state["archived"].toBool()) {
+        out["actions"] = QJsonArray{state["synced"].toBool() ? "archive" : "sync"};
+    }
+    return out;
+}
+
+// Validate the grant independently of localized guidance or presentation details.
+inline bool samePolicy(const QJsonObject& saved, const QJsonObject& current) {
+    for (const auto* key : {"revision","mode","stage","completed","verificationOnly","actions",
+                            "workflow_actions","requires_action","allowed_tools","denied_tools"})
+        if (saved[key] != current[key]) return false;
+    return true;
 }
 
 } // namespace WorkflowRules

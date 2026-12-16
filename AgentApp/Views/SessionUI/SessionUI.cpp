@@ -1,7 +1,9 @@
 #include "SessionUI.h"
 #include "IConsoleUI.h"
+#include "ICodexAdapterModule.h"
 #include "ICollaborationUI.h"
 #include <QTimer>
+#include <QScrollBar>
 #include "IProjectModule.h"
 #include "IProjectExecutionModule.h"
 #include "ModelProfileChoice.h"
@@ -18,6 +20,7 @@
 #include "../../Modules/Shared/ProjectOutputPath.h"
 #include "../../Modules/Shared/SessionActivity.h"
 #include "ReaAnalysisDialog.h"
+#include "SkillSuggestions.h"
 #include "IReaPreview.h"
 #include "IChangeSetModule.h"
 
@@ -79,8 +82,32 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     sessionWorkflow_->hide();
     tabs->addWidget(sessionWorkflow_);
     ui_.conversationLayout->insertLayout(ui_.conversationLayout->indexOf(ui_.messageHistory),tabs);
+    auto* pages=new QHBoxLayout;
+    historyNotice_=new QLabel;
+    historyNotice_->setObjectName("conversationHistoryNotice");
+    historyNotice_->setTextFormat(Qt::PlainText);
+    historyNotice_->setWordWrap(true);
+    historyNotice_->hide();
+    pages->addWidget(historyNotice_,1);
+    const auto pageButton=[this,pages](const char* name,const QString& text) {
+        auto* button=new QPushButton(text);
+        button->setObjectName(name);
+        button->hide();
+        pages->addWidget(button);
+        QObject::connect(button,&QPushButton::clicked,panel_,[this,button] { ChangeTranscriptPage(button); });
+        return button;
+    };
+    olderRequests_=pageButton("conversationOlder",QStringLiteral("更早对话"));
+    newerRequests_=pageButton("conversationNewer",QStringLiteral("较新对话"));
+    latestRequests_=pageButton("conversationLatest",QStringLiteral("回到最新"));
+    ui_.conversationLayout->insertLayout(ui_.conversationLayout->indexOf(ui_.messageHistory),pages);
     QObject::connect(map,&QPushButton::clicked,panel_,[this]{ShowBoard(true);});
-    ui_.messageInput->setPlaceholderText(QStringLiteral("向当前会话发送消息…    Ctrl+Enter 发送"));
+    if (auto* skills = api->GetAgentModule<INativeSkills>("CodexAdapterModule")) {
+        skillSuggestions_ = new SkillSuggestions(panel_, ui_.messageInput, *skills);
+        ui_.messageInput->setPlaceholderText(QStringLiteral("输入消息，按 $ 选择技能    Ctrl+Enter 发送"));
+    } else {
+        ui_.messageInput->setPlaceholderText(QStringLiteral("向当前会话发送消息…    Ctrl+Enter 发送"));
+    }
     CreateApprovalMenu();
     QObject::connect(ui_.sessionModelProfile, &QComboBox::activated, panel_, [this](int index) {
         auto* box = ui_.sessionModelProfile;
@@ -105,7 +132,11 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     refreshTimer_->setSingleShot(true);
     QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] { FlushVisiblePage(); });
     stack_->addWidget(panel_);
-    tracePage_ = new TraceWorkspace;
+    nativePages_=api->GetAgentModule<ICodexHistoryPages>("CodexAdapterModule");
+    tracePage_ = new TraceWorkspace(nativePages_);
+    tracePage_->loadEarlier=[this](const QString& session,const QString& thread,HistoryDone done) {
+        LoadHistoryPage(session,thread,std::move(done));
+    };
     stack_->addWidget(tracePage_);
     auto* tree = api->GetAgentView<IWorkspaceTree>("HierarchyUI");
     detail_ = api->GetAgentView<IAgentTracePage>("AgentInspectorUI");
@@ -167,6 +198,11 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     QObject::connect(stack_, &QStackedWidget::currentChanged, panel_, [this, playback] {
         ++reportRequest_;
         const bool composing = stack_->currentWidget() == panel_;
+        if (!composing) {
+            CancelConversationLoad();
+            conversationDirty_=true;
+        }
+        if (stack_->currentWidget()!=tracePage_) tracePage_->Deactivate();
         if (!composing && reaDialog_) reaDialog_->reject();
         reaAnalysisButton_->setEnabled(composing && !displayedSession_.isEmpty());
         if (playback) playback->SetReplayActive(stack_->currentWidget() == tracePage_);
@@ -175,7 +211,9 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
             displayedSession_==sessions_->ActiveSessionId(projects_->ActiveProjectId())) RefreshSelection();
     });
     traceSubscription_ = history_->SubscribeTrace([this](const AgentTraceRef& ref) {
-        if (ref == inspecting_ && stack_->currentWidget()==tracePage_) {
+        tracePage_->Invalidate(ref);
+        if (ref.sessionId==inspecting_.sessionId && ref.parentThreadId==inspecting_.parentThreadId &&
+            (ref == inspecting_ || ref.taskId.isEmpty()) && stack_->currentWidget()==tracePage_) {
             traceDirty_=true;
             if (!refreshTimer_->isActive()) refreshTimer_->start(120);
         }
@@ -228,7 +266,7 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
         }
     });
     QObject::connect(ui_.continueTicketButton, &QPushButton::clicked, panel_, [this] {
-        if (!dispatchRecovery_ || !recoverable_.number) return;
+        if (!dispatchRecovery_ || !recoverable_.number || stack_->currentWidget()!=panel_) return;
         const auto owner = displayedSession_;
         const auto expected = recoverable_;
         ui_.continueTicketButton->setEnabled(false);
@@ -261,6 +299,8 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
     });
     projectSubscription_ = projects_->Subscribe([this] { RefreshSelection(); });
     sessionSubscription_ = sessions_->Subscribe([this](const QString& id) {
+        if (stack_->currentWidget()==tracePage_ && (id.isEmpty() || id==inspecting_.sessionId))
+            tracePage_->RefreshAvailability();
         if (id.isEmpty()) {
             RefreshSelection();
             return;
@@ -300,6 +340,7 @@ void SessionUI::RefreshSelection() {
     const auto active = sessions_->ActiveSessionId(projectId);
     if (reaDialog_ && (reaDialog_->projectId()!=projectId || displayedSession_!=active)) reaDialog_->reject();
     if (displayedSession_ != active) {
+        if (skillSuggestions_) skillSuggestions_->SetOwner({});
         ++selectionEpoch_;
         ++reportRequest_;
         LeaveTrace();
@@ -311,6 +352,10 @@ void SessionUI::RefreshSelection() {
             else drafts_.insert(displayedSession_, draft);
         }
         displayedSession_ = active;
+        CancelConversationLoad();
+        requestStarts_.clear();
+        requestPage_=0;
+        deferredSummaries_.clear();
         chosenTicket_ = 0;
         outgoing_.clear();
         lastGoal_.clear();
@@ -329,6 +374,7 @@ void SessionUI::RefreshSelection() {
     auto mode = AgentApprovalMode::Ask;
     for (const auto& session : sessions_->Sessions(projectId)) {
         if (session.id == active) {
+            if (skillSuggestions_) skillSuggestions_->SetOwner(session);
             title = session.name;
             displayedRole_ = session.parentSessionId.isEmpty() ? AgentContextRole::ProjectLead : AgentContextRole::ComponentLead;
             scope = QStringLiteral("职责：%1　%2").arg(session.responsibility, SessionDirectoryPresentation::details(session));
@@ -473,11 +519,17 @@ void SessionUI::RefreshBudget() {
 
 void SessionUI::RefreshDeliveries() {
     const auto previous=std::move(deliveries_);
+    QHash<qint64,const ConversationDelivery*> byNumber;
+    for (const auto& delivery : previous) byNumber.insert(delivery.number,&delivery);
+    const auto deferred=std::move(deferredSummaries_);
+    deferredSummaries_.clear();
     deliveries_.clear();
+    conversationOrders_.clear();
     ticketNumbers_.clear();
     const auto project=projects_->ActiveProjectId();
     if (!collaboration_ || displayedSession_.isEmpty()) return;
-    for (const auto& order : collaboration_->Requests(project,displayedSession_)) {
+    conversationOrders_=collaboration_->Requests(project,displayedSession_);
+    for (const auto& order : std::as_const(conversationOrders_)) {
         ticketNumbers_.insert(order.number);
         if (order.requesterId!=displayedSession_ || order.origin.turnId.isEmpty() || order.origin.threadId.isEmpty()) continue;
         ConversationDelivery result{order.number,order.deliveryVersion,order.origin.threadId,order.origin.turnId,order.title,order.status};
@@ -487,16 +539,17 @@ void SessionUI::RefreshDeliveries() {
             result.snapshot=submitted->snapshotId;
             result.paths=submitted->paths;
             if (result.paths.isEmpty()) result.inlineNote=submitted->note;
-            const auto cached=std::find_if(previous.cbegin(),previous.cend(),[&](const auto& old){
-                return old.number==result.number && old.version==result.version && old.snapshot==result.snapshot;
-            });
-            if (cached!=previous.cend()) result.summary=cached->summary;
+            const auto* cached=byNumber.value(result.number);
+            if (cached && cached->version==result.version && cached->snapshot==result.snapshot) {
+                result.summary=cached->summary;
+                if (deferred.contains(result.number)) deferredSummaries_.insert(result.number,submitted->note);
+            }
             else {
                 const bool hasReport=std::any_of(result.paths.cbegin(),result.paths.cend(),[](const QString& path){
                     return path.endsWith(".md",Qt::CaseInsensitive) || path.endsWith(".markdown",Qt::CaseInsensitive);
                 });
                 result.summary=SummarizeDelivery(submitted->note,{});
-                if (changes_ && hasReport) ReadSummary(project,result,submitted->note);
+                if (changes_ && hasReport) deferredSummaries_.insert(result.number,submitted->note);
             }
         }
         deliveries_.append(std::move(result));
@@ -663,6 +716,165 @@ void SessionUI::ResumeOutgoing() {
     }
 }
 
+void SessionUI::LoadHistoryPage(const QString& session, const QString& thread, HistoryDone done) {
+    // Both views consume the same native cursor. A view switch while a request
+    // is in flight can subscribe to its result, never advance it a second time.
+    const auto key=qMakePair(session,thread);
+    auto& waiting=historyRequests_[key];
+    waiting.append(std::move(done));
+    if (waiting.size()>1) return;
+    nativePages_->LoadEarlierTurns(session,thread,[this,guard=QPointer<QWidget>(panel_),key](const QString& error) {
+        if (!guard) return;
+        const auto callbacks=historyRequests_.take(key);
+        for (const auto& callback : callbacks) {
+            if (!guard) break;
+            callback(error);
+        }
+    });
+}
+
+void SessionUI::CancelConversationLoad() {
+    ++historyGeneration_;
+    loadingConversation_=false;
+    loadingBefore_.clear();
+    historyNotice_->hide();
+    olderRequests_->setEnabled(true);
+}
+
+void SessionUI::ChangeTranscriptPage(QPushButton* button) {
+    if (stack_->currentWidget()!=panel_ || displayedSession_.isEmpty()) return;
+    if (button==olderRequests_) {
+        if (loadingConversation_) return;
+        if (firstRequest_.isEmpty()) { LoadEarlierConversation(); return; }
+        if (requestStarts_.value(requestPage_)!=firstRequest_) {
+            requestStarts_.resize(requestPage_);
+            requestStarts_.append(firstRequest_);
+        }
+        ++requestPage_;
+    } else if (button==newerRequests_ && requestPage_>0) {
+        --requestPage_;
+    } else {
+        requestStarts_.clear();
+        requestPage_=0;
+    }
+    CancelConversationLoad();
+    ++reportRequest_;
+    RefreshConversation(sessions_->Conversation(displayedSession_));
+    auto* scroll=ui_.messageHistory->verticalScrollBar();
+    scroll->setValue(button==newerRequests_ ? 0 : scroll->maximum());
+}
+
+void SessionUI::LoadEarlierConversation() {
+    const auto session=displayedSession_, thread=transcriptThread_, project=projects_->ActiveProjectId();
+    if (!nativePages_ || thread.isEmpty() || !nativePages_->HasEarlierTurns(session,thread)) return;
+    const auto state=sessions_->Conversation(session);
+    loadingBefore_=state.messages.isEmpty() ? QString{} : state.messages.first().turnId;
+    loadingConversation_=true;
+    olderRequests_->setEnabled(false);
+    historyNotice_->setText(QStringLiteral("正在读取更早的对话…"));
+    historyNotice_->show();
+    const auto generation=++historyGeneration_;
+    LoadHistoryPage(session,thread,[this,generation,session,thread,project](const QString& error) {
+        if (generation!=historyGeneration_ || session!=displayedSession_ || thread!=transcriptThread_ ||
+            project!=projects_->ActiveProjectId() || session!=sessions_->ActiveSessionId(project) ||
+            stack_->currentWidget()!=panel_) return;
+        const auto before=loadingBefore_;
+        CancelConversationLoad();
+        const auto members=sessions_->Sessions(project);
+        if (std::none_of(members.cbegin(),members.cend(),[&](const auto& member) {
+            return member.id==session && member.threadId==thread;
+        })) return;
+        const auto state=sessions_->Conversation(session);
+        // EarlierHistory has already been merged by the session module. Only
+        // move the viewport if this exact boundary has a new prefix.
+        if (error.isEmpty() && !state.messages.isEmpty() && state.messages.first().turnId!=before) {
+            if (!before.isEmpty() && std::any_of(state.messages.cbegin(),state.messages.cend(),
+                    [&](const auto& m){ return m.turnId==before; })) {
+                firstRequest_=before;
+                ChangeTranscriptPage(olderRequests_);
+                return;
+            }
+            if (before.isEmpty()) {
+                RefreshConversation(state);
+                return;
+            }
+        }
+        RefreshConversation(state);
+        historyNotice_->setText(error.isEmpty() ? QStringLiteral("此页没有新增的对话消息。") : sessionErrorText(error));
+        historyNotice_->show();
+    });
+}
+
+void SessionUI::DisplayTranscript(const QString& thread, const AgentConversation& state, qint64 blockedTicket) {
+    // Page by human request so that automatic reviews and result cards stay
+    // together. The original message indices still identify dispatch receipts.
+    constexpr int requestsPerPage=20;
+    if (transcriptThread_!=thread) {
+        transcriptThread_=thread;
+        CancelConversationLoad();
+        requestStarts_.clear();
+        requestPage_=0;
+    }
+    const auto& messages=state.messages;
+    if (loadingConversation_ && !messages.isEmpty() && messages.first().turnId!=loadingBefore_) return;
+    auto end=messages.size();
+    if (requestPage_>0) {
+        const auto& anchor=requestStarts_.at(requestPage_-1);
+        while (end>0 && messages.at(end-1).turnId!=anchor) --end;
+        while (end>0 && messages.at(end-1).turnId==anchor) --end;
+        if (end==0) {
+            requestStarts_.clear();
+            requestPage_=0;
+            end=messages.size();
+        }
+    }
+    // Preserve partial pages when a native prepend extends the local history.
+    const auto lower=requestStarts_.value(requestPage_);
+    qsizetype first=0;
+    int count=0;
+    for (auto i=end; i>0;) {
+        const auto& message=messages.at(--i);
+        if (message.turnId.isEmpty()) continue;
+        if ((!lower.isEmpty() && message.turnId==lower) || (message.role=="user" && ++count==requestsPerPage)) {
+            first=i;
+            while (first>0 && messages.at(first-1).turnId==message.turnId) --first;
+            break;
+        }
+    }
+    firstRequest_=first>0 ? messages.at(first).turnId : QString{};
+    const auto native=nativePages_ && !thread.isEmpty() && nativePages_->HasEarlierTurns(displayedSession_,thread);
+    olderRequests_->setVisible(first>0 || loadingConversation_ || native);
+    newerRequests_->setVisible(requestPage_>0);
+    latestRequests_->setVisible(requestPage_>0);
+    auto page=state;
+    if (first || end<messages.size()) page.messages=messages.mid(first,end-first);
+    if (end<messages.size()) {
+        page.busy=false;
+        page.interrupted=false;
+        page.error.clear();
+    }
+    QList<SessionDispatchReceipt> receipts;
+    if (dispatchReceipts_) {
+        for (auto receipt : dispatchReceipts_->DispatchReceipts(displayedSession_)) {
+            if (receipt.afterMessage<first || receipt.afterMessage>=end) continue;
+            receipt.afterMessage-=first;
+            receipts.append(std::move(receipt));
+        }
+    }
+    QSet<QString> turns;
+    for (const auto& message : std::as_const(page.messages))
+        if (message.role=="user") turns.insert(message.turnId);
+    QList<ConversationDelivery> visible;
+    for (const auto& delivery : std::as_const(deliveries_)) {
+        if (delivery.thread!=thread || !turns.contains(delivery.turn)) continue;
+        visible.append(delivery);
+        if (deferredSummaries_.contains(delivery.number))
+            ReadSummary(projects_->ActiveProjectId(),delivery,deferredSummaries_.take(delivery.number));
+    }
+    ui_.messageHistory->Display(displayedSession_,thread,page,receipts,ticketNumbers_,*history_,blockedTicket,
+                                visible,projectRoot_,publishedByThread_.value(thread));
+}
+
 void SessionUI::RefreshConversation(const AgentConversation& state) {
     if (stack_->currentWidget()!=panel_) {
         conversationDirty_=true;
@@ -673,7 +885,6 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     if (commandTurn_ != state.lastTurnId || commandsDirty_) RefreshCommandStatus(state.lastTurnId);
     if (toolsDirty_) RefreshActiveTools();
     commandsDirty_=toolsDirty_=false;
-    const auto receipts = dispatchReceipts_ ? dispatchReceipts_->DispatchReceipts(displayedSession_) : QList<SessionDispatchReceipt>{};
     QString thread;
     for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId()))
         if (session.id==displayedSession_) { thread=session.threadId; break; }
@@ -685,8 +896,7 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
             break;
         }
     }
-    ui_.messageHistory->Display(displayedSession_,thread,state,receipts,ticketNumbers_,*history_,blockedTicket,
-                                deliveries_,projectRoot_,publishedByThread_.value(thread));
+    DisplayTranscript(thread,state,blockedTicket);
     QString status = sessionErrorText(state.error);
     recoverable_ = selected && dispatchRecovery_ ? dispatchRecovery_->RecoverableDispatch(displayedSession_)
                                                   : AgentCollaborationWork{};
@@ -898,9 +1108,13 @@ void SessionUI::Send() {
         return;
     }
     QString error;
-    if (sessions_->Send(id, text, error)) {
+    const auto skills = skillSuggestions_ ? skillSuggestions_->Selected(id) : INativeSkills::Selection{};
+    if (sessions_->Send(id, text, error, skills)) {
         drafts_.remove(id);
-        if (displayedSession_ == id) ui_.messageInput->clear();
+        if (displayedSession_ == id) {
+            ui_.messageInput->clear();
+            if (requestPage_>0 || loadingConversation_) ChangeTranscriptPage(latestRequests_);
+        }
     } else if (displayedSession_ == id) {
         ui_.sessionStatus->setText(sessionErrorText(error));
         ui_.sessionStatus->show();
@@ -933,7 +1147,10 @@ void SessionUI::RefreshTrace() {
     const auto pid=projects_->ActiveProjectId();
     for(const auto& p:projects_->Projects()) if(p.id==pid) project=p.name;
     for(const auto& s:sessions_->Sessions(pid)) if(s.id==inspecting_.sessionId) session=s.name;
-    tracePage_->Display(*history_,inspecting_,project,session, collaboration_ ? collaboration_->Requests(pid,inspecting_.sessionId) : QList<CollaborationRequest>{});
+    // The collaboration subscription already refreshed this session's records.
+    // Trace deltas must not query the full ticket ledger again.
+    tracePage_->Display(*history_,inspecting_,project,session,
+        inspecting_.sessionId==displayedSession_ ? conversationOrders_ : QList<CollaborationRequest>{});
 }
 void SessionUI::ShowBoard(bool board) {
     if(board && board_) {
@@ -952,7 +1169,12 @@ void SessionUI::Show() { if (stack_) stack_->show(); }
 void SessionUI::Hide() { if (stack_) stack_->hide(); }
 
 void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (skillSuggestions_) skillSuggestions_->SetOwner({});
+    skillSuggestions_ = nullptr;
     if (reaDialog_) reaDialog_->reject();
+    ++historyGeneration_;
+    historyRequests_.clear();
+    nativePages_=nullptr;
     ++selectionEpoch_;
     ++reportRequest_;
     summaries_.Close();

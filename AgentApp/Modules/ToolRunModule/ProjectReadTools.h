@@ -7,10 +7,22 @@
 
 namespace ProjectReadTools {
 
+// Bound the complete UTF-8 result retained by the native client, including
+// continuation and the ticket's compact JSON envelope.
+inline constexpr int MaxReadPageBytes = 10000;
+
+// Produced by the reader at a real page boundary. Keep this separate from
+// details, which a ticket serializes into its public tool result.
+struct ReadPageEvidence {
+    QString field, version;
+    int requested = 0, returned = 0;
+};
+
 struct Result {
     bool success;
     QString text;
     QJsonObject details{};
+    ReadPageEvidence page{};
 };
 
 inline bool IsEditTool(const QString& name) { return name == "create_file" || name == "edit_file"; }

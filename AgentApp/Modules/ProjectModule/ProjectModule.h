@@ -10,7 +10,8 @@
 #include "../Shared/BackgroundQueue.h"
 #include <memory>
 
-class ProjectModule final : public IProjectModule, public IProjectSetup, public IModelSettings, public IProjectRemoval {
+class ProjectModule final : public IProjectModule, public IProjectSetup, public IModelSettings, public IProjectRemoval,
+                            public IProjectRemovalGuard {
 private:
     bool Initialize(AgentApp::AgentModuleApi*) override;
     bool Launch(AgentApp::AgentModuleApi*) override { return true; }
@@ -24,7 +25,8 @@ private:
     bool RemoveProject(const QString& id, QString& error) override;
     bool IsRemoved(const QString& id) const override { return removedIds_.contains(id); }
     QSet<QString> removedIds_;
-    AgentApp::AgentModuleApi* moduleApi_ = nullptr;
+    bool RegisterRemovalCheck(const std::shared_ptr<const Check>& check) override;
+    std::weak_ptr<const Check> removalCheck_;
     quint64 Subscribe(std::function<void()> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
     ProjectCollaborationMode ExecutionMode() const override;

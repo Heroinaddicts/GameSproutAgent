@@ -1,6 +1,7 @@
 #include "ProjectReadTools.h"
 #include "ProjectEditTools.h"
 #include "ToolArguments.h"
+#include "../Shared/DocumentLimits.h"
 #include "../Shared/ProjectFileAccess.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TicketPaths.h"
@@ -9,6 +10,7 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QQueue>
 #include <QRegularExpression>
 #include <QStringConverter>
@@ -76,9 +78,12 @@ Result loadText(const QString& root, const DriveBinding* drive, const QString& p
 
 QString excerpt(QStringView line, qsizetype match = 0) {
     if (line.size() <= MaxLine) return line.toString();
-    const qsizetype start = std::clamp(match - 64, qsizetype(0), line.size() - MaxLine);
-    return (start ? QStringLiteral("…") : QString()) + line.sliced(start, MaxLine).toString()
-         + (start + MaxLine < line.size() ? QStringLiteral("…") : QString());
+    auto start = std::clamp(match - 64, qsizetype(0), line.size() - MaxLine);
+    auto end = start + MaxLine;
+    if (line[start].isLowSurrogate()) ++start;
+    if (line[end-1].isHighSurrogate()) --end;
+    return (start ? QStringLiteral("…") : QString()) + line.sliced(start, end-start).toString()
+         + (end < line.size() ? QStringLiteral("…") : QString());
 }
 
 template<typename F>
@@ -91,38 +96,78 @@ void eachLine(const QString& content, const std::atomic_bool& cancel, F visit) {
         if (end == -1) end = data.size();
         auto line = data.sliced(start, end - start);
         if (line.endsWith('\r')) line.chop(1);
-        if (!visit(number++, line)) break;
+        if (!visit(number++, line, end + 1 < data.size())) break;
         start = end + 1;
     }
 }
 
-Result read(const QString& root, const DriveBinding* drive, const QString& path, const QJsonObject& args, const std::atomic_bool& cancel) {
+Result read(const QString& root, const DriveBinding* drive, const QString& path, const QJsonObject& args,
+            const std::atomic_bool& cancel, bool ticket) {
     const int start = args.value("start_line").toInt(1);
-    const int count = ReadPage.from(args, "line_count");
     QString content;
     int bytes = 0;
     QString version;
     const auto loaded = loadText(root, drive, path, cancel, content, bytes, MaxFileBytes, &version);
     if (!loaded.success) return loaded;
-    QString output;
+    const auto field = QStringLiteral("line_count");
+    const int count = ReadPage.from(args, field);
+    const auto relative = ticket ? args["path"].toString() : QDir(root).relativeFilePath(path);
+    const auto continuation = [](int next) {
+        return next ? QStringLiteral("结果已截断。下一页 start_line=%1。").arg(next).toUtf8() : QByteArray{};
+    };
+    QJsonObject body{{"path",relative},{"version",version},{"lines",QJsonArray{}},{"next_line",0}};
+    const auto compact = [](const QJsonObject& object) { return QJsonDocument(object).toJson(QJsonDocument::Compact); };
+    QByteArray output;
+    qsizetype used = 0;
+    if (ticket) {
+        body["ok"] = true;
+        // The empty array already includes both brackets. Replace the single
+        // zero in next_line with its actual digit count as we admit rows.
+        used = compact(body).size() - 1;
+    } else {
+        output = "version=" + version.toUtf8() + '\n';
+        used = output.size();
+    }
     bool more = false;
-    const auto relative = QDir(root).relativeFilePath(path);
+    bool abbreviated = false;
+    ReadPageEvidence page;
     int hits = 0;
     QJsonArray lines;
-    eachLine(content, cancel, [&](int n, QStringView line) {
+    eachLine(content, cancel, [&](int n, QStringView line, bool hasNext) {
         if (n < start) return true;
-        const auto row = relative + ':' + QString::number(n) + ": " + excerpt(line) + '\n';
-        if (hits >= count || output.size() + row.size() > MaxOutput) { more = true; return false; }
-        output += row;
-        lines.append(QJsonObject{{"number",n},{"text",excerpt(line)},{"truncated",line.size()>MaxLine}});
+        const auto text = excerpt(line);
+        const QJsonObject item{{"number",n},{"text",text},{"truncated",line.size()>MaxLine}};
+        const auto row = ticket ? compact(item) : (relative + ':' + QString::number(n) + ": " + text + '\n').toUtf8();
+        const int next = hasNext ? n + 1 : 0;
+        const auto trailer = ticket ? QByteArray::number(next) : continuation(next);
+        const auto size = row.size() + (ticket && hits ? 1 : 0); // JSON array separator
+        const bool full = hits == count;
+        const bool overflow = used + size + trailer.size() > MaxReadPageBytes;
+        if (full || overflow) {
+            more = true;
+            // A further row proves this was not EOF. If both limits bind,
+            // or rows were shortened, no single page-size effect is proven.
+            if (full != overflow && hits > 0 && !abbreviated && args.contains(field))
+                page = {field,version,count,hits};
+            return false;
+        }
+        abbreviated |= line.size() > MaxLine;
+        used += size;
+        if (!ticket) output += row;
+        lines.append(item);
         ++hits;
         return true;
     });
     if (cancel.load()) return stopped();
-    if (more) output += QStringLiteral("结果已截断。下一页 start_line=%1。").arg(start + hits);
-    if (output.isEmpty()) output = QStringLiteral("所选行范围没有内容。");
-    return {true, "version=" + version + '\n' + output,
-            {{"path",relative},{"version",version},{"lines",lines},{"next_line",more ? start+hits : 0}}};
+    const int next = more ? start + hits : 0;
+    body["lines"] = lines;
+    body["next_line"] = next;
+    if (ticket) output = compact(body);
+    else if (!hits) output += QStringLiteral("所选行范围没有内容。").toUtf8();
+    else output += continuation(next);
+    if ((more && !hits) || output.size() > MaxReadPageBytes)
+        return fail(QStringLiteral("路径和单页内容超过读取回执的字节上限，无法返回完整页面。"));
+    return {true,QString::fromUtf8(output),body,page};
 }
 
 constexpr auto Entries = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
@@ -180,7 +225,7 @@ Result search(const QString& root, const DriveBinding* drive, const QString& pat
         auto result = loadText(root, drive, file, cancel, content, bytes, MaxSearchBytes - bytes);
         if (!result.success) { ++ignored; return result; }
         const auto relative = QDir(root).relativeFilePath(file);
-        eachLine(content, cancel, [&](int n, QStringView line) {
+        eachLine(content, cancel, [&](int n, QStringView line, bool) {
             const auto match = line.indexOf(query, 0, Qt::CaseInsensitive);
             if (match < 0) return true;
             const auto row = relative + ':' + QString::number(n) + ": " + excerpt(line, match) + '\n';
@@ -242,17 +287,18 @@ QJsonArray Definitions(bool includeEdits) {
              {{"root", root}, {"query", text("Literal single-line search text.")}, {"path", path}, {"limit", SearchPage.schema()}}, {"query"}),
         tool("read_file", "Read one bounded page of numbered lines and the SHA-256 version of a UTF text file (up to 8 MiB). "
              "Continue at the returned next_line when positive; zero means end of file.",
-             {{"root", root}, {"path", path}, {"start_line", integer(1, MaxFileBytes)}, {"line_count", ReadPage.schema()}}, {"path"})
+             {{"root", root}, {"path", path}, {"start_line", integer(1, MaxFileBytes)}, {"line_count", ReadPage.versionedSchema()}}, {"path"})
     };
     if (includeEdits) {
         const auto target = text("File path relative to the selected root. Use / separators. Links and sensitive paths are excluded.");
-        definitions.append(tool("create_file", "Create a missing UTF-8 text file. Never overwrites an existing file. "
+        definitions.append(tool("create_file", QStringLiteral("Create a missing UTF-8 text file. Never overwrites an existing file. "
             "For an authorized output file use @output/name.md without root. This destination only accepts new files. "
-            "The entire JSON request including metadata must fit in 65536 bytes. For large project files only, start small and use versioned edits.",
+            "The entire JSON request including metadata must fit in %1 bytes. For large project files only, start small and use versioned edits.")
+             .arg(DocumentLimits::CallBytes),
             {{"root", root}, {"path", target}, {"content", text("Complete file content.")}}, {"path", "content"}));
-        definitions.append(tool("edit_file", "Atomically replace one unique exact substring in an existing UTF-8 file. "
-            "If its version changed, read the file again before editing. Keep the whole JSON request within 65536 bytes. "
-            "For sequential edits use the version returned by the previous successful edit.",
+        definitions.append(tool("edit_file", QStringLiteral("Atomically replace one unique exact substring in an existing UTF-8 file. "
+            "If its version changed, read the file again before editing. Keep the whole JSON request within %1 bytes. "
+            "For sequential edits use the version returned by the previous successful edit.").arg(DocumentLimits::CallBytes),
             {{"root", root}, {"path", target}, {"expected_version", text("SHA-256 from read_file's version line.")},
              {"old_text", text("Unique text without line number prefixes. Empty only for an empty file.")},
              {"new_text", text("Replacement text. Empty deletes the matched text.")}},
@@ -302,7 +348,7 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
         return fail(QStringLiteral("目标不在工单可访问范围内。"));
     const auto* drive = pins.drive.get();
     if (name == "list_directory") return list(root, drive, path, args, cancel, ticketPathsOnly);
-    if (name == "read_file") return read(root, drive, path, args, cancel);
+    if (name == "read_file") return read(root, drive, path, args, cancel, ticketPathsOnly);
     return search(root, drive, path, args, cancel, ticketPathsOnly);
 }
 }

@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from NativeHistoryFixture import NativeHistory, PAGES, external_item
 
 
 CWD_CASES = ("wrong-cwd", "empty-cwd", "missing-cwd")
@@ -23,6 +24,9 @@ def write(path, data):
 
 
 def server(root, read_thread=None):
+    from NativeQueueFixture import NativeQueue
+    queue = NativeQueue(root)
+    history = NativeHistory(root)
     label = os.environ["AGENT_QUEUE_FIXTURE_PASS"]
     disconnect = label in ("disconnect-receipt", "disconnect-unconfirmed")
     actors = {}
@@ -52,19 +56,38 @@ def server(root, read_thread=None):
         method = request["method"]
         params = request.get("params", {})
         result = {}
+        if method.startswith("thread/queue/"):
+            assert method in ("thread/queue/list","thread/queue/delete"), "Background work entered the user queue"
+            thread = params["threadId"]
+            send({"id": request["id"], "result": queue.request(method,params,actors.get(thread))})
+            # Resume publishes the snapshot only after the native queue is reconciled.
+            # A capability probe before resume does not confirm the snapshot.
+            if thread in history.turns:
+                barrier("thread/resume", actors[thread])
+            continue
         if method == "environment/info":
             assert params == {"environmentId": "local"}
             shell = "zsh" if label == "reopen" else "sh"
             result = {"shell": {"name": shell, "path": "/bin/" + shell}, "cwd": root.as_uri()}
         elif method == "config/read":
             result = {"config": {}, "origins": {}}
-        elif method == "thread/read" and read_thread:
+        elif read_thread and (method == "thread/read" or (method in PAGES and params["threadId"] not in history.turns)):
             trace(method, params["threadId"])
-            send({"id": request["id"], **read_thread(params)})
+            send({"id": request["id"], **read_thread(method,params)})
+            continue
+        elif method in PAGES:
+            thread = params["threadId"]
+            result, finished = history.page(method, params, turn_limit=1 if label == "receipt-check" else 50)
+            send({"id": request["id"], "result": result})
+            if finished and label == "resume-before-history":
+                # The deliberately inconsistent active snapshot fails before queue reconciliation.
+                barrier("thread/resume", actors[thread])
             continue
         elif method in ("thread/start", "thread/resume"):
-            headers = params["config"]["mcp_servers.gamesprout_project"]["http_headers"]
-            actor = headers["X-GameSprout-Session"]
+            from NativeToolsFixture import actor_for, catalog
+            actor = actor_for(root / "profile", params)
+            if method == "thread/start":
+                catalog(params)
             thread = params.get("threadId", f"{actor}-{uuid.uuid4().hex}")
             actors[thread] = actor
             trace(method, thread)
@@ -83,12 +106,15 @@ def server(root, read_thread=None):
             if box == "workspaceWrite":
                 sandbox["writableRoots"] = params["runtimeWorkspaceRoots"][1:]
             status = {"type": "active", "activeFlags": []} if turn and turn["status"] == "inProgress" else {"type": "idle"}
-            result = {"thread": {"id": thread, "turns": [turn] if turn else [], "status": status,
-                                 "path": str(root / (thread + ".jsonl"))},
+            result = {"thread": {"id": thread, "turns": [turn] if turn else [], "status": status},
                       "cwd": params["cwd"], "approvalPolicy": params["approvalPolicy"],
                       "approvalsReviewer": params["approvalsReviewer"], "sandbox": sandbox}
             if label == "resume-before-history" and method == "thread/resume" and actor == "worker1":
                 result["thread"].update(status={"type": "active", "activeFlags": []}, turns=[])
+            if method == "thread/resume":
+                older = read(root / (thread + ".older.json"), [])
+                result["thread"]["turns"] = older + result["thread"]["turns"]
+                history.resume(params, result["thread"])
             effective[thread] = (result["approvalPolicy"], result["approvalsReviewer"], sandbox, result["cwd"])
             if label == "same-policy" and actor == "worker1":
                 assert effective[thread][:3] == ("never", "user", {"type": "readOnly", "networkAccess": False})
@@ -100,7 +126,6 @@ def server(root, read_thread=None):
             # than a provisional sibling. Do not stall the shared protocol transport.
             def finish_resume(message=response):
                 send(message)
-                barrier("thread/resume","worker1")
             threading.Timer(.75,finish_resume).start()
             continue
         if disconnect and method == "thread/resume" and actor == "worker1":
@@ -135,18 +160,14 @@ def server(root, read_thread=None):
             assert params["input"] == [] and params["turnTrigger"] == params["toolOutput"]["name"] == "gamesprout_collaboration_event"
             turn_id = "turn-" + thread if not (root / (thread + ".json")).exists() else "resumed-" + uuid.uuid4().hex
             turn = {"id": turn_id, "status": "inProgress", "items": []}
+            if label != "disconnect-unconfirmed":
+                turn["items"].append(external_item(params["toolOutput"], "external-" + turn_id))
             write(root / (thread + ".json"), turn)
-            payload = dict(params["toolOutput"], type="function_call_output",
-                           internal_chat_message_metadata_passthrough={"turn_id":turn["id"]})
-            with (root / (thread + ".jsonl")).open("w",encoding="utf-8") as journal:
-                print(json.dumps({"type":"session_meta","payload":{"id":thread}}),file=journal)
-                if label != "disconnect-unconfirmed":
-                    print(json.dumps({"type":"response_item","payload":payload}),file=journal)
             if disconnect:
-                assert actors[thread] == "worker1" and json.loads(payload["output"])["number"] == 1
+                assert actors[thread] == "worker1" and json.loads(params["toolOutput"]["output"])["number"] == 1
                 return  # Close the transport before the RPC reply or turn/started reaches AgentApp.
             send({"method": "turn/started", "params": {"threadId": thread, "turn": turn}})
-        if method in ("thread/start", "thread/resume", "turn/start"):
+        if method in ("thread/start", "turn/start"):
             barrier(method, actors[thread])
         if method == "turn/start":
             barrier(method, "any")
@@ -154,7 +175,7 @@ def server(root, read_thread=None):
 
 def seed(root):
     profile, project = root / "profile", root / "project"
-    project.mkdir(parents=True)
+    (project/"qa-second").mkdir(parents=True)
     orders = profile / "collaborations"
     orders.mkdir(parents=True)
     main = str(uuid.uuid5(uuid.UUID("e427b384-2a44-49bb-8104-cea7f0559698"), "p"))
@@ -162,7 +183,7 @@ def seed(root):
         {"id": "p", "name": "Queue recovery fixture", "path": project.as_posix()}]})
     write(profile / "sessions.json", {"version": 1, "selected": {"p": main}, "sessions": [
         {"id": actor, "name": actor, "projectId": "p", "parentSessionId": "" if actor == main else main,
-         "responsibility": actor, "relativeDirectories": ["."]} for actor in (main, "worker1", "worker2")]})
+         "responsibility": actor, "relativeDirectories": [".","qa-second"] if actor == "worker2" else ["."]} for actor in (main, "worker1", "worker2")]})
     for number in (1, 2):
         owner = f"worker{number}"
         events = [{"action": action, "actor": actor, "operation": f"{action}-{number}", "received": True,
@@ -180,6 +201,14 @@ def jobs(root):
 def events(root):
     path = root / "events.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def submitted_event(root, thread):
+    turn = read(root / (thread + ".json"))
+    entry, = turn["items"]
+    assert entry == external_item(dict(name="gamesprout_collaboration_event", output=entry["output"]),
+                                  "external-" + turn["id"]), entry
+    return turn["id"], entry
 
 
 def drive(agent, host, root, label, *expected, continue_ticket=None, script=__file__):
@@ -247,9 +276,8 @@ def check_submitted_disconnect(agent, host, root):
         assert after[1]["eventId"] == job["eventId"] and not after[1]["resumedFrom"], after[1]
 
 
-def check_legacy_replacement(agent, host, seed_root, root, first):
-    # A pre-admission journal lacks a definitive submission flag. An earlier missing
-    # rollout and a replacement provisional thread must remain distinct across restart.
+def check_blocked_replacement(agent, host, seed_root, root, first):
+    # A missing thread and a replacement provisional thread must remain distinct across restart.
     shutil.copytree(seed_root, root)
     previous, current = str(uuid.uuid4()), str(uuid.uuid4())
     draft = "请保留测试会话的原始草稿"
@@ -264,18 +292,18 @@ def check_legacy_replacement(agent, host, seed_root, root, first):
     write(budget_path, budget)
     journal_path = root / "profile/collaboration-dispatch.json"
     journal = read(journal_path)
-    legacy = next(job for job in journal["jobs"] if job["number"] == 2)
-    assert legacy["turn"] == "" and legacy["promptHash"] and not legacy["resumedFrom"]
-    legacy.pop("hostEvent",None)  # Previous clients saved only a user-envelope hash.
+    pending = next(job for job in journal["jobs"] if job["number"] == 2)
+    assert pending["turn"] == "" and pending["promptHash"] and not pending["resumedFrom"]
+    assert str(uuid.UUID(pending["eventId"])) == pending["eventId"]
     missing = "no rollout found for thread id "
-    legacy.update(phase="blocked", detail=missing + previous, awaitingAdmission=False)
+    pending.update(phase="blocked", detail=missing + previous, awaitingAdmission=False)
     write(journal_path, journal)
 
     # If both IDs identify the same lost thread, its previous submission is ambiguous.
     # Selecting the affected session also exercises ordinary restoration in that case.
     same = root.with_name("same-thread")
     shutil.copytree(root, same)
-    legacy["detail"] = missing + current
+    pending["detail"] = missing + current
     write(same / "profile/collaboration-dispatch.json", journal)
     index["selected"]["p"] = "worker2"
     write(same / "profile/sessions.json", index)
@@ -298,7 +326,7 @@ def check_legacy_replacement(agent, host, seed_root, root, first):
     assert saved["threadId"] == current and saved["unconfirmedInput"] == draft
     assert read(history / (current + ".json")) == turn
 
-    # An ordinary start must not silently reopen a legacy blocked ticket.
+    # An ordinary start must not silently reopen a blocked ticket.
     state = run(agent, host, root, "no-flag", "thread-resume-worker1")
     assert state[2]["phase"] == "blocked" and [t for m, t in events(root) if m == "turn/start"] == [first]
     state = run(agent, host, root, "explicit", "thread-resume-worker2", "turn-start-worker2", continue_ticket=2)
@@ -309,7 +337,8 @@ def check_legacy_replacement(agent, host, seed_root, root, first):
     assert second not in (current, previous)
     assert trace.index(["thread/resume", current]) < trace.index(["thread/start", second])
     assert state[2]["phase"] == "running" and state[2]["turn"] == "turn-" + second, state[2]
-    message = json.loads((root / (second + ".jsonl")).read_text().splitlines()[1])["payload"]["output"]
+    _, entry = submitted_event(root, second)
+    message = entry["output"]
     assert json.loads(message)["number"] == 2 and draft not in message
     saved = next(row for row in read(index_path)["sessions"] if row["id"] == "worker2")
     assert saved["threadId"] == second and saved["unconfirmedInput"] == draft
@@ -374,12 +403,38 @@ def check_same_policy(agent, host, same_policy):
     trace = events(same_policy)
     assert [t for method, t in trace if method == "turn/start"] == [thread], trace
     assert all(method != "thread/settings/update" for method, _ in trace), trace
-    payload = json.loads((same_policy / (thread + ".jsonl")).read_text().splitlines()[1])["payload"]
+    turn, payload = submitted_event(same_policy, thread)
     envelope = json.loads(payload["output"])
     assert (envelope["number"], envelope["revision"], envelope["kind"], envelope["responder"]) == (2, 2, "execute", "worker1"), envelope
     assert envelope["event_id"] == result[2]["eventId"]
-    turn = read(same_policy / (thread + ".json"))["id"]
-    assert turn != "stopped-turn" and turn == result[2]["turn"] == payload["internal_chat_message_metadata_passthrough"]["turn_id"]
+    assert turn != "stopped-turn" and turn == result[2]["turn"]
+
+
+def check_older_blocked_turn(agent, host, root):
+    seed(root)
+    profile = root / "profile"
+    (profile / "collaborations/2.json").unlink()
+    index = read(profile / "sessions.json")
+    thread = str(uuid.uuid4())
+    next(s for s in index["sessions"] if s["id"] == "worker1")["threadId"] = thread
+    write(profile / "sessions.json", index)
+    scope = dict(number=1,revision=2,owner="worker1",kind="execute",turn="original-blocked")
+    write(profile / "collaboration-dispatch.json",dict(version=1,
+          jobs=[dict(scope,phase="blocked",title="Ticket 1")],turns=[dict(scope,unfinished=False)]))
+    # Only this old terminal receipt authorizes an explicit continuation.
+    turns = [dict(id=scope["turn"],status="interrupted",items=[])]
+    turns.extend(dict(id=f"recent-{i}",status="completed",items=[]) for i in range(50))
+    write(root / (thread+".older.json"),turns[:-1])
+    write(root / (thread+".json"),turns[-1])
+    drive(agent,host,root,"older-blocked","turn-start-worker1",continue_ticket=1)
+    trace = events(root)
+    assert [t for m,t in trace if m=="turn/start"] == [thread], trace
+    pages = [json.loads(row) for row in (root / "page-requests.jsonl").read_bytes().splitlines()]
+    assert [p["offset"] for p in pages if p["method"]=="thread/turns/list"] == [0,50], pages
+    assert all(p["turn"] != scope["turn"] for p in pages), "Reconciliation loaded earlier tool bodies"
+    current = jobs(root)[1]
+    assert current["phase"]=="running" and current["resumedFrom"]==scope["turn"], current
+    assert current["turn"] == read(root / (thread+".json"))["id"] != scope["turn"], current
 
 
 def check_workspace_preflight(agent, host, root):
@@ -427,7 +482,8 @@ def check_first_open(agent, host, scratch):
     previous, thread = [t for m, t in trace if m == "turn/start"]
     assert previous == other and thread.startswith("worker1-") and current["turn"] == "turn-" + thread
     assert trace.index(["thread/settings/update", thread]) < trace.index(["turn/start", thread])
-    payload = json.loads((root / (thread + ".jsonl")).read_text().splitlines()[1])["payload"]
+    turn, payload = submitted_event(root, thread)
+    assert current["turn"] == turn
     event = json.loads(payload["output"])
     assert (event["number"], event["revision"], event["kind"], event["responder"]) == (1, 2, "execute", "worker1")
     assert event["event_id"] == current["eventId"] and not event.get("resumed_from"), event
@@ -443,6 +499,7 @@ def main(agent, host, scratch):
     root = scratch / uuid.uuid4().hex[:12]
     check_workspace_preflight(agent, host, root / "bad-workspace")
     check_same_policy(agent, host, root / "same-policy")
+    check_older_blocked_turn(agent, host, root / "older-blocked")
     original = root / "queued"
     seed(original)
     state = run(agent, host, original, "before", "turn-start-worker1", "thread-start-worker2")
@@ -485,7 +542,7 @@ def main(agent, host, scratch):
     # Crash between native submission and journaling turn/started. Only an authentic
     # native standalone output can identify this turn; copied user text or the
     # ordinary result of a model-initiated tool call must not match it.
-    for case in ("receipt", "forged", "retried", "legacy-single", "legacy-ambiguous"):
+    for case in ("receipt", "forged", "retried", "duplicate", "other-event", "other-project"):
         copy = root / case
         shutil.copytree(ambiguous, copy)
         path = copy / "profile/collaboration-dispatch.json"
@@ -493,36 +550,45 @@ def main(agent, host, scratch):
         first_job = next(j for j in saved["jobs"] if j["number"] == 1)
         first_job.update(phase="starting",turn="",awaitingAdmission=False)
         saved["turns"] = []
-        rollout = copy / (first + ".jsonl")
-        rows = [json.loads(line) for line in rollout.read_text().splitlines()]
-        native = rows[-1]["payload"]
+        turn, native = submitted_event(copy, first)
         envelope = json.loads(native["output"])
         assert str(uuid.UUID(envelope["event_id"])) == first_job["eventId"]
-        if case.startswith("legacy-"):
-            del envelope["event_id"]
-            del first_job["eventId"]
-            native["output"] = json.dumps(envelope,sort_keys=True,separators=(",",":"))
-            first_job["promptHash"] = hashlib.sha256(native["output"].encode()).hexdigest()
-        if case in ("retried","legacy-ambiguous"):
+        assert first_job["promptHash"] == hashlib.sha256(native["output"].encode()).hexdigest()
+        if case in ("other-event", "other-project"):
+            wrong = {"event_id":str(uuid.uuid4())} if case=="other-event" else {"project":"different-project"}
+            native["output"] = json.dumps({**envelope,**wrong},sort_keys=True,separators=(",",":"))
+        has_previous = case in ("retried","duplicate")
+        active = dict(id=turn, status="inProgress", items=[])
+        if has_previous:
             previous = dict(envelope)
             if case == "retried":
                 previous["event_id"] = str(uuid.uuid4())  # The earlier send had otherwise identical semantics.
-            earlier = dict(native,output=json.dumps(previous,sort_keys=True,separators=(",",":")),
-                           internal_chat_message_metadata_passthrough={"turn_id":"previous-turn"})
-            rows.insert(1,{"type":"response_item","payload":earlier})
+            earlier = dict(native,output=json.dumps(previous,sort_keys=True,separators=(",",":")))
+            prior = dict(id="previous-turn",status="completed",items=[external_item(earlier, "earlier")])
+            write(copy / (first + ".older.json"), [prior])
         elif case == "forged":
-            native["call_id"] = "model-call"
-            visible = read(copy / (first + ".json"))
-            visible["items"] = [{"id":"spoof","type":"userMessage","content":[{"type":"text","text":native["output"]}]}]
-            write(copy / (first + ".json"), visible)
+            active["items"].append({"id":"spoof","type":"userMessage","content":[{"type":"text","text":native["output"]}]})
         write(path, saved)
-        rollout.write_text("".join(json.dumps(row) + "\n" for row in rows),encoding="utf-8")
+        # Only the protocol can reconstruct the submission. Split matching
+        # and nonmatching outputs across both header and item page boundaries.
+        visible = external_item(native, "active-receipt")
+        if case == "forged":
+            visible["callId"] = "model-call"
+        active["items"] += [{"type":"agentMessage", "id":f"note-{i}", "text":str(i)} for i in range(2)]
+        active["items"].append(visible)
+        write(copy / (first + ".json"), active)
         state = run(agent,host,copy,"receipt-check","thread-resume-worker1","thread-resume-worker2")
-        assert state[1]["turn"] == ("" if case in ("forged","legacy-ambiguous") else "turn-" + first), (case,state[1])
+        assert state[1]["turn"] == ("" if case in ("forged","duplicate","other-event","other-project") else "turn-" + first), (case,state[1])
+        pages = [json.loads(row) for row in (copy / "page-requests.jsonl").read_bytes().splitlines()]
+        # The item limit is two. With older headers the entire thread is
+        # audited once, so both an earlier duplicate and the active receipt count.
+        scope = None if has_previous else active["id"]
+        items = [(r["turn"],r["offset"]) for r in pages if r["thread"] == first and r["method"] == "thread/items/list"]
+        assert items == [(scope,0),(scope,2)], (case,pages)
         assert [t for m,t in events(copy) if m == "turn/start"] == [first]
 
     check_submitted_disconnect(agent, host, root)
-    check_legacy_replacement(agent, host, original, root / "old-blocked", first)
+    check_blocked_replacement(agent, host, original, root / "blocked-replacement", first)
     state = run(agent, host, original, "recover", "thread-resume-worker1", "turn-start-worker2")
     assert state[1]["phase"] == "blocked" and state[2]["phase"] == "running", state
     starts = [t for m, t in events(original) if m == "turn/start"]
@@ -530,9 +596,8 @@ def main(agent, host, scratch):
     second = starts[1]
     rebound = read(budget_path)["agents"]["worker2"]
     assert rebound["thread"] == second and rebound["pinnedContext"]["agent_id"] == "worker2"
-    assert read(original / (second + ".json"))["items"] == []
-    payload = json.loads((original / (second + ".jsonl")).read_text().splitlines()[1])["payload"]["output"]
-    assert json.loads(payload)["number"] == 2
+    turn, entry = submitted_event(original, second)
+    assert turn == "turn-" + second and json.loads(entry["output"])["number"] == 2
     (original / "finish-second").touch()
     state = run(agent, host, original, "reopen", "thread-resume-worker2")
     assert state[2]["phase"] == "blocked" and state[2]["turn"] == "turn-" + second, state[2]

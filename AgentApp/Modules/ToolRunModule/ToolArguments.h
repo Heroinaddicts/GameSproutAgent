@@ -17,13 +17,22 @@ struct PageSize {
                 {"description",QStringLiteral("Requested page size. Defaults to %1. The host returns at most %2 per call.").arg(defaultSize).arg(cap)}};
     }
 
+    // Only opt in controls whose reader can attest to a boundary on a
+    // versioned input. Ticket aliases inherit the same private field role.
+    static constexpr auto Metadata = "x-host-page";
+    QJsonObject versionedSchema() const {
+        auto field = schema();
+        field[Metadata] = "quantity";
+        return field;
+    }
+
     // Called after Check. Clamp before converting to support large JSON integers.
     int from(const QJsonObject& args, const QString& key) const {
         return static_cast<int>(std::min(args.value(key).toDouble(defaultSize), static_cast<double>(cap)));
     }
 };
 
-// Validate against the same definition published through tools/list.
+// Validate against the registered tool definition.
 inline QString Check(const QString& name, const QJsonObject& schema, const QJsonObject& args) {
     const auto properties = schema["properties"].toObject();
     QStringList extra, missing, issues;

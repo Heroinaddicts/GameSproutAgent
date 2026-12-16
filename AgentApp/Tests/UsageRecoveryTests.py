@@ -65,6 +65,50 @@ class UsageRecovery(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_one_correction_per_turn_across_cold_relays(self):
+        path = self.root / "provider-usage.jsonl"
+        turn = bytes.fromhex("ab"*32)
+        billing = "cd"*32
+        receipt, fresh = bytes.fromhex("01"*32), bytes.fromhex("02"*32)
+        proposal = bytes.fromhex("03"*32)
+        ledgers = [guard.task_usage.Ledger(path) for _ in range(8)]
+        start, ready = Barrier(len(ledgers), timeout=10), Barrier(len(ledgers), timeout=10)
+
+        def claim(ledger):
+            start.wait()
+            self.assertFalse(ledger.rejected_proposal(turn,proposal))
+            ready.wait()
+            return ledger.issue_correction(turn, billing, receipt,proposal)
+
+        with ThreadPoolExecutor(max_workers=len(ledgers)) as pool:
+            self.assertEqual(sum(pool.map(claim, ledgers)), 1)
+        restored = guard.task_usage.Ledger(path)
+        self.assertTrue(restored.rejected_proposal(turn,proposal))
+        self.assertFalse(restored.rejected_proposal(turn,bytes(32)))
+        self.assertFalse(restored.issue_correction(turn, billing, fresh,proposal))
+        self.assertFalse(restored.consume_correction(turn, "ef"*32, receipt,proposal))
+        self.assertFalse(restored.consume_correction(turn, billing, fresh,proposal))
+        self.assertFalse(restored.consume_correction(turn,billing,receipt,bytes(32)))
+        with ThreadPoolExecutor(max_workers=len(ledgers)) as pool:
+            self.assertEqual(sum(pool.map(lambda db:db.consume_correction(turn,billing,receipt,proposal),ledgers)),1)
+        self.assertFalse(restored.consume_correction(turn,billing,receipt,proposal))
+        other = bytes.fromhex("bc"*32)
+        self.assertFalse(restored.consume_correction(other, billing, fresh,proposal))
+        self.assertFalse(restored.issue_correction(other, billing, receipt,proposal))
+        self.assertTrue(restored.issue_correction(other, billing, fresh,proposal))
+        self.assertTrue(restored.consume_correction(other, billing, fresh,proposal))
+        self.assertFalse(path.exists() and path.stat().st_size, "A claim alone counted as provider usage")
+        with guard.task_usage.sqlite3.connect(restored.holds) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM holds").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumed_corrections").fetchone()[0], 2)
+            db.execute("DROP TABLE consumed_corrections")
+        db.close()
+        corrupt = guard.task_usage.Ledger(path)
+        with self.assertRaises(guard.task_usage.BudgetRejected):
+            corrupt.rejected_proposal(turn,proposal)
+        with self.assertRaises(guard.task_usage.BudgetRejected):
+            corrupt.consume_correction(turn, billing, receipt,proposal)
+
     def test_concurrent_cold_start(self):
         # Each relay owns a different Ledger and lock. Two half-fen reservations fit exactly.
         ledgers = [guard.task_usage.Ledger(self.root / "provider-usage.jsonl") for _ in range(8)]

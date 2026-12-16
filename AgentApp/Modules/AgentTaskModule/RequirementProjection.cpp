@@ -7,6 +7,13 @@
 #include <utility>
 
 namespace {
+QString displayedCall(const QJsonObject& check) {
+    const auto call = check["callId"].toString();
+    const auto execution = check["_host_execution"].toString();
+    return TicketBuildEvidence::digest(execution)
+        ? QStringLiteral("%1（执行 %2）").arg(call,execution.left(12)) : call;
+}
+
 struct Review {
     QJsonArray evidence, criteria, plan, tickets, inputs;
     QString blocked, pending, verifying;
@@ -15,11 +22,20 @@ struct Review {
     QHash<qint64,const CollaborationRequest*> members;
     QMap<qint64,QJsonObject> accepted;
     bool workspaceRequired = false;
+    bool hasVerification = false, hasOtherWork = false;
 
     void workflow(const QJsonObject& state, const QString& owner) {
         const auto mode = state["mode"];
-        if (mode == "change" || mode == "debug" || mode == "spec" || state["verificationOnly"].toBool())
+        if (!state["verificationOnly"].isBool()) {
+            blocked = owner + QStringLiteral(" 缺少可核对的验证范围。");
+            return;
+        }
+        if (mode == "change" || mode == "debug" || mode == "spec" || WorkflowRules::verificationOnly(state))
             workspaceRequired = true;
+        if (WorkflowRules::verificationOnly(state)) {
+            hasVerification = true;
+            evidence.append(owner + QStringLiteral(" · 仅验证，可查阅和隔离运行已有测试，不允许修改源码或发布文件。"));
+        } else hasOtherWork = true;
         if (state["stage"] == "escalated") blocked = QStringLiteral("任务已暂停，等待复核和新的排查方向。");
         const auto calls = state["observedCalls"].toArray();
         if (!calls.isEmpty()) evidence.append(QStringLiteral("%1 · 已登记 %2 次工具调用，最近一次 %3")
@@ -54,6 +70,12 @@ struct Review {
             blocked = QStringLiteral("无法核对直接任务的原始回合或结束记录。");
             return;
         }
+        const bool verification = WorkflowRules::verificationOnly(state);
+        if (work["workflowSummary"].toObject().value("verificationOnly") != verification ||
+            (verification && state["mode"] != "standard")) {
+            blocked = QStringLiteral("直接任务的验证范围与结束记录不一致。");
+            return;
+        }
         if (state["mode"] == "explore" && state["stage"] == "explore" && !state.contains("build")) {
             evidence.append(QStringLiteral("宿主已核对并结束只读任务。"));
             return;
@@ -68,8 +90,16 @@ struct Review {
             verifying = QStringLiteral("直接任务缺少有效的实际构建回执。");
             return;
         }
+        const auto checks = state["integrationChecks"].toArray();
+        const auto last = checks.isEmpty() ? QJsonObject{} : checks.last().toObject();
+        if (verification && (proof["mode"] != "test" || proof["source_read_only"] != true ||
+            !WorkflowRules::independentTests(state,1,proof["candidate_version"].toString()) ||
+            last["callId"] != proof["callId"] || !WorkflowRules::detail::sameTarget(last,proof))) {
+            verifying = QStringLiteral("直接验证任务缺少与当前候选和执行身份一致的隔离测试证明。");
+            return;
+        }
         evidence.append(QStringLiteral("直接任务 · %1/%2 · 调用 %3 · 候选 %4")
-            .arg(proof["system"].toString(), proof["mode"].toString(), proof["callId"].toString(),
+            .arg(proof["system"].toString(), proof["mode"].toString(), displayedCall(verification ? last : proof),
                  proof["candidate_version"].toString()));
     }
 
@@ -129,7 +159,7 @@ struct Review {
             const int seq = t.workflow.value("candidateSequence").toInt();
             if (!latest || seq > latest->workflow.value("candidateSequence").toInt()) latest = &t;
         }
-        if (t.workflow.value("verificationOnly").toBool()) independent.insert(t.number);
+        if (WorkflowRules::verificationOnly(t.workflow)) independent.insert(t.number);
     }
 
     // A previous sign-off may remain in the journal after a repair. Match
@@ -174,7 +204,7 @@ struct Review {
             if (independent.contains(number) && check["mode"] == "test") tested.insert(number);
             results.append(QStringLiteral("#%1 · %2 · %3/%4 · 调用 %5").arg(number)
                 .arg(independent.contains(number) ? QStringLiteral("独立验证") : QStringLiteral("执行验证"),
-                     check["system"].toString(), check["mode"].toString(), check["callId"].toString()));
+                     check["system"].toString(), check["mode"].toString(), displayedCall(check)));
         }
         if (tested != independent) return false;
         for (auto number : std::as_const(independent)) {
@@ -232,7 +262,8 @@ struct Review {
                 return;
             }
             accepted.insert(number,checks.last().toObject());
-            evidence.append(QStringLiteral("#%1 · 独立验证候选 %2").arg(number).arg(candidate));
+            evidence.append(QStringLiteral("#%1 · 独立验证候选 %2 · 调用 %3")
+                .arg(number).arg(candidate,displayedCall(checks.last().toObject())));
         }
     }
 };
@@ -283,5 +314,6 @@ QJsonObject ProjectRequirement(const RequirementGroup& group, const QString& pro
             {"tickets",review.tickets},{"criteria",criteria},{"specCriteria",spec["criteria"].toArray()},
             {"plan",plan},{"evidence",review.evidence},{"status",status},{"reason",reason},
             {"canResume",current && !busy && review.blocked.isEmpty()},
+            {"verificationOnly",review.hasVerification && !review.hasOtherWork},
             {"workspaceRequired",review.workspaceRequired},{"needsConfirmation",confirm},{"candidateId",candidateId}};
 }

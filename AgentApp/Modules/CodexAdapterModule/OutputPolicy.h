@@ -8,7 +8,7 @@ namespace DocumentOutput {
 QString failure(const QString& code, const QString& message);
 QString ticketOutputDirectory(const QString& project, const QString& output, const QStringList& scope);
 
-// Validation never changes the incoming MCP arguments. A deferred call is
+// Validation never changes the incoming tool arguments. A deferred call is
 // checked again before the host attaches the actual directory and worker path.
 struct Target {
     QString path; // Empty for operations unrelated to ordinary output.
@@ -25,6 +25,7 @@ struct Policy {
     QString fileName, ticketPrefix, userRequest;
     bool guarded = false;
     bool readOnly = false;
+    bool verificationOnly = false;
     bool projectCommands = false;
     bool parts = false;
     bool partsRequired = false;
@@ -38,6 +39,7 @@ struct Policy {
     bool continuation = false;
 
     bool writable(const QString& project, const QStringList& roots, AgentApprovalMode mode) const;
+    void restrictToVerification();
     bool allowsTool(Role role, const QString& name, bool mayPublish) const;
     Target check(const ProjectToolCall& call, const QJsonValue& publicNote, bool isolated, bool allowed) const;
     bool acceptsTicketFile(const ProjectToolCall& call, const QStringList& scope) const;

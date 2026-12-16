@@ -1,197 +1,145 @@
-#include "ProjectToolServer.h"
+#include "CodexAdapterModule.h"
 #include "CollaborationTools.h"
-#include "IIsolatedCommand.h"
-
-#include <QHostAddress>
 #include <QJsonDocument>
-#include <QTcpServer>
-#include <QUuid>
-
-#include <memory>
+#include <QPointer>
 #include <algorithm>
 
-namespace {
-using Status = QHttpServerResponder::StatusCode;
-constexpr qsizetype MaxCallBytes = 64 * 1024;
-// A JSON-escaped UTF-16 unit can take six bytes, plus the MCP envelope.
-constexpr qsizetype MaxSectionBytes = 256 * 1024;
-bool projectEdit(const QString& name) {
-    return name == "create_file" || name == "edit_file" || name == "export_command";
+static bool validPublicNote(const QJsonValue& value) {
+    if (value.isUndefined()) return true;
+    const auto note = value.toString();
+    return value.isString() && note.size() <= DocumentLimits::NoteUnits && note.isValidUtf16() && !note.contains(QChar::Null);
 }
 
-void reply(QHttpServerResponder& responder, const QJsonValue& id, const QJsonObject& result) {
-    responder.write(QJsonDocument(QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"result", result}}));
-}
-}
-
-bool ProjectToolServer::Start(QJsonArray definitions, Dispatch dispatch, Cancel cancel,
-                              std::function<bool(const QString&, const QString&)> toolAvailable) {
-    for (const auto definition : definitions) {
+QJsonArray NativeProjectTools::Definitions(const QJsonArray& tools) {
+    QJsonArray functions;
+    QSet<QString> names;
+    for (const auto& definition : tools) {
         const auto spec = definition.toObject();
+        const auto name = spec.value("name").toString();
         auto schema = spec.value("inputSchema").toObject();
+        if (name.isEmpty() || names.contains(name) || schema.isEmpty()) return {};
+        names.insert(name);
         auto properties = schema.value("properties").toObject();
-        if (spec.value("name") == "export_command") {
+        if (name == "export_command") {
             auto path = properties.value("path").toObject();
             path["description"] = "Bare filename only. The host selects this turn's output directory.";
             properties["path"] = path;
         } else {
-            if (spec.value("name") == "run_project_command")
+            if (name == "run_project_command")
                 properties["root"] = QJsonObject{{"type","string"},{"description","Exact workspace_labels entry. Defaults to the first assigned directory."}};
-            properties["public_note"] = QJsonObject{{"type", "string"}, {"maxLength", 240},
-                {"description", "Optional user-visible activity note in the user's language: what action you are taking and its purpose. Keep it short."}};
+            properties["public_note"] = QJsonObject{{"type","string"},{"maxLength",DocumentLimits::NoteUnits},
+                {"description","Optional short user-visible activity note in the user's language. Describe intent only. "
+                               "Do not include file contents, commands, results or private data."}};
         }
         schema["properties"] = properties;
-        tools_.append(QJsonObject{{"name", spec.value("name")}, {"description", spec.value("description")},
-                                  {"inputSchema", schema},
-                                  {"annotations", QJsonObject{{"readOnlyHint", spec.value("name") != "delegate_tasks" &&
-                                                                             spec.value("name") != "collaboration_request" &&
-                                                                             spec.value("name") != "ticket_workflow" &&
-                                                                             spec.value("name") != "run_isolated_command" &&
-                                                                             spec.value("name") != "run_project_command" &&
-                                                                             !projectEdit(spec.value("name").toString()) &&
-                                                                             spec.value("name") != "ticket_stage_text" &&
-                                                                             spec.value("name") != "ticket_create_file" &&
-                                                                             spec.value("name") != "ticket_apply_patch" &&
-                                                                             spec.value("name") != "ticket_build"},
-                                                             {"openWorldHint", false}}}});
+        functions.append(QJsonObject{{"type","function"},{"name",name},{"description",spec.value("description")},
+                                     {"inputSchema",schema}});
     }
-    dispatch_ = std::move(dispatch);
-    cancel_ = std::move(cancel);
-    toolAvailable_ = std::move(toolAvailable);
-    auto config = http_.configuration();
-    // Allow one bounded overflow band so a caller gets actionable feedback
-    // instead of a dropped HTTP connection. Ordinary calls still have a 64 KiB limit.
-    config.setMaximumBodySize(MaxSectionBytes + MaxCallBytes);
-    http_.setConfiguration(config);
-    http_.route("/mcp", [this](const QHttpServerRequest& request, QHttpServerResponder& responder) {
-        Handle(request, responder);
-    });
-    auto* tcp = new QTcpServer(&http_);
-    if (!tcp->listen(QHostAddress::LocalHost, 0) || !http_.bind(tcp)) return false;
-    port_ = tcp->serverPort();
-    return true;
+    return functions;
 }
 
-void ProjectToolServer::ForgetTurn(const QString& sessionId, const QString& turnId) {
-    for (auto it = pendingCommands_.begin(); it != pendingCommands_.end();) {
-        if (it->sessionId == sessionId && it->turnId == turnId) it = pendingCommands_.erase(it);
-        else ++it;
-    }
+bool CodexAdapterModule::NativeToolAllowed(const ProjectToolCall& call, const Session& live) const {
+    const auto& actor = call.sessionId;
+    if (!ready_ || actor.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty() ||
+        sessionByThread_.value(call.threadId) != actor || live.threadId != call.threadId || live.turnId != call.turnId ||
+        live.opening || live.startingTurn || live.interrupting || live.verifying || !live.bindingError.isEmpty() ||
+        live.isolatedDynamicTools != IsNativeReview(actor)) return false;
+    return live.isolatedDynamicTools ? NativeChildToolAllowed(call) : ProjectToolAllowed(actor,live,call.name);
 }
 
-QJsonObject ProjectToolServer::ConfigFor(const QString& sessionId, const QString& role) {
-    const auto token = "Bearer " + QUuid::createUuid().toString(QUuid::WithoutBraces).toLatin1();
-    Access access{token};
-    for (const auto value : tools_) {
-        const auto name = value.toObject().value("name").toString();
-        if (name == "run_project_command" && role != "main" && role != "test") continue;
-        if (role != "main" && (projectEdit(name) || name == "delegate_tasks" || IIsolatedCommand::IsTool(name) || CollaborationTools::IsTool(name))) continue;
-        access.tools.append(value);
-    }
-    tokens_.insert(sessionId, access);
-    const QJsonObject headers{{"Authorization", QString::fromLatin1(token)}, {"X-GameSprout-Session", sessionId}};
-    return {{"url", QStringLiteral("http://127.0.0.1:%1/mcp").arg(port_)}, {"http_headers", headers},
-            {"required", true}, {"supports_parallel_tool_calls", false}, {"tool_timeout_sec", 86400},
-            {"default_tools_approval_mode", "approve"}};
+void CodexAdapterModule::ReplyNativeTool(const QJsonValue& id, bool ok, const QString& text) {
+    const QJsonArray content{QJsonObject{{"type","inputText"},{"text",text}}};
+    Write({{"id",id},{"result",QJsonObject{{"contentItems",content},{"success",ok}}}});
 }
 
-void ProjectToolServer::Handle(const QHttpServerRequest& request, QHttpServerResponder& responder) {
-    const auto session = QString::fromLatin1(request.value("x-gamesprout-session"));
-    const auto credential = tokens_.constFind(session);
-    if (credential == tokens_.cend() || credential->token != request.value("authorization")) {
-        responder.write(Status::Forbidden);
+void CodexAdapterModule::NativeToolCall(const QJsonValue& id, const QJsonObject& params) {
+    if (!ready_ || (!id.isDouble() && !id.isString())) return;
+    const auto thread = params["threadId"].toString();
+    const auto actor = sessionByThread_.value(thread);
+    const auto turn = params["turnId"].toString();
+    const auto name = params["tool"].toString();
+    const auto callId = params["callId"].toString();
+    const auto args = params["arguments"].toObject();
+    ProjectToolCall call{actor,thread,turn,callId,{},name,args};
+    auto live = sessions_.find(actor);
+    if (live == sessions_.end() || callId.trimmed().isEmpty() || live->dynamicCalls.contains(callId) ||
+        (!params["namespace"].isUndefined() && !params["namespace"].isNull()) || !params["arguments"].isObject() ||
+        std::none_of(projectTools_.cbegin(),projectTools_.cend(),[&name](const QJsonValue& spec) {
+            return spec.toObject().value("name") == name;
+        }) || !NativeToolAllowed(call,*live)) {
+        ReplyNativeTool(id,false,QStringLiteral("原生工具未授权、身份无效或调用编号重复，未执行。"));
         return;
     }
-    if (request.method() != QHttpServerRequest::Method::Post) {
-        responder.write(Status::MethodNotAllowed);
+    live->dynamicCalls.insert(callId);
+    const bool section = name == "create_file" && args["part"].isDouble() && args["final"].isBool() &&
+        args["path"].toString().startsWith("@output/") && args["content"].isString();
+    const auto limit = section ? DocumentLimits::PartCallBytes : DocumentLimits::CallBytes;
+    const auto bytes = QJsonDocument(params).toJson(QJsonDocument::Compact).size();
+    if (bytes > limit) {
+        auto error = QStringLiteral("请求正文为 %1 字节，含 JSON 转义和元数据最多 %2 字节。未执行工具，请缩小请求。")
+                         .arg(bytes).arg(limit);
+        if ((name == "ticket_create_file" || name == "ticket_apply_patch" || name == "ticket_stage_text") &&
+            ProjectToolAllowed(actor,*live,"ticket_stage_text"))
+            error += QStringLiteral("用 ticket_stage_text 分段保存正文，最后用 draft_id 提交。");
+        ReplyNativeTool(id,false,error);
         return;
     }
-    const auto message = QJsonDocument::fromJson(request.body()).object();
-    const auto method = message.value("method").toString();
-    if (message.value("jsonrpc") != "2.0" || method.isEmpty()) {
-        responder.write(Status::BadRequest);
+    if (!validPublicNote(args["public_note"])) {
+        ReplyNativeTool(id,false,QStringLiteral("public_note 需要不超过 %1 个字符的简短说明。").arg(DocumentLimits::NoteUnits));
         return;
     }
-    const auto id = message.value("id");
-    const auto params = message.value("params").toObject();
-    const auto section = params.value("arguments").toObject();
-    const bool documentSection = method == "tools/call" && params.value("name") == "create_file" &&
-        section.value("part").isDouble() && section.value("final").isBool() &&
-        section.value("path").toString().startsWith("@output/") && section.value("content").isString();
-    const auto byteLimit = documentSection ? MaxSectionBytes : MaxCallBytes;
-    if (request.body().size() > byteLimit) {
-        const auto name = params.value("name").toString();
-        QString reason = QStringLiteral("请求正文为 %1 字节，含 JSON 转义和元数据最多 %2 字节。未执行工具，请缩小请求。")
-                             .arg(request.body().size()).arg(byteLimit);
-        if (method == "tools/call" && !id.isUndefined()) {
-            if ((name == "ticket_create_file" || name == "ticket_apply_patch" || name == "ticket_stage_text")
-                && toolAvailable_(session, "ticket_stage_text"))
-                reason += QStringLiteral("用 ticket_stage_text 分段保存正文，每段建议不超过 4096 字符，最后用 draft_id 提交。");
-            const QJsonArray content{QJsonObject{{"type","text"},{"text",reason}}};
-            reply(responder,id,{{"isError",true},{"content",content}});
-        } else {
-            responder.write(Status::BadRequest);
+
+    const auto key = NativeRpcKey(id);
+    const auto owner = ExecutionOwner(actor);
+    const bool child = live->isolatedDynamicTools;
+    // Keep the original child identity here. DispatchTool assigns the product
+    // session only to the executor's copy of the call.
+    if (child) nativeChildren_.find(actor)->calls.insert(callId,name);
+    call.cancelled = std::make_shared<std::atomic_bool>(false);
+    nativeToolRequests_.insert(key,call);
+    auto reply = [this,key,id,child,cancelled=call.cancelled,transport=QPointer<CodexTransport>(transport_.get())]
+                 (bool ok, const QString& text) {
+        if (!transport || !ready_) return;
+        const auto pending = nativeToolRequests_.constFind(key);
+        if (pending == nativeToolRequests_.cend() || pending->cancelled != cancelled) return;
+        const auto request = nativeToolRequests_.take(key);
+        if (child) {
+            if (cancelled->load() || !CurrentNativeChild(request.sessionId,request.threadId,request.turnId))
+                return ReplyNativeTool(id,false,QStringLiteral("临时任务已停止或授权已改变。"));
+            nativeChildren_.find(request.sessionId)->returned.insert(request.callId);
         }
-        return;
-    }
-    const auto pendingKey = [&session, &credential](const QJsonValue& requestId) {
-        return QJsonDocument(QJsonArray{session, QString::fromLatin1(credential->token), requestId}).toJson(QJsonDocument::Compact);
+        ReplyNativeTool(id,ok,text);
     };
-    if (id.isUndefined()) {
-        if (method == "notifications/cancelled") {
-            const auto call = pendingCommands_.take(pendingKey(params.value("requestId")));
-            if (call.cancelled) call.cancelled->store(true);
-            if (!call.callId.isEmpty()) cancel_(call);
-        }
-        responder.write(Status::Accepted);
+    // Inbox and receipt-only actions need no workspace index. All other calls
+    // retain their original turn and cancellation token through cold recovery.
+    if (name == "delegate_tasks" || (name != "ticket_workflow" && CollaborationTools::IsTool(name) &&
+        args["action"] != "deliver")) {
+        DispatchTool(std::move(call),std::move(reply));
         return;
     }
-    if (method == "initialize") {
-        reply(responder, id, {{"protocolVersion", "2025-06-18"}, {"capabilities", QJsonObject{{"tools", QJsonObject{}}}},
-                              {"serverInfo", QJsonObject{{"name", "gamesprout_project"}, {"version", "1"}}}});
-    } else if (method == "tools/list") {
-        QJsonArray available;
-        for (const auto value : credential->tools) {
-            if (toolAvailable_(session, value.toObject()["name"].toString()))
-                available.append(value);
+    tools_->WhenReady(owner,[this,call=std::move(call),reply=std::move(reply)]() mutable {
+        if (call.cancelled->load()) return reply(false,QStringLiteral("调用已取消，未执行项目操作。"));
+        DispatchTool(std::move(call),std::move(reply));
+    });
+}
+
+void CodexAdapterModule::ResolveNativeTool(const QJsonObject& params) {
+    const auto key = NativeRpcKey(params["requestId"]);
+    const auto pending = nativeToolRequests_.constFind(key);
+    if (pending == nativeToolRequests_.cend() || params["threadId"] != pending->threadId) return;
+    const auto call = nativeToolRequests_.take(key);
+    call.cancelled->store(true);
+    if (call.name == "delegate_tasks") StopBatch(call);
+    else CancelQueuedQueries(call.sessionId,call.turnId,call.callId);
+}
+
+void CodexAdapterModule::ForgetNativeTools(const QString& thread, const QString& turn) {
+    for (auto it = nativeToolRequests_.begin(); it != nativeToolRequests_.end();) {
+        if ((!thread.isEmpty() && it->threadId != thread) || (!turn.isEmpty() && it->turnId != turn)) {
+            ++it;
+            continue;
         }
-        reply(responder, id, {{"tools", available}});
-    } else if (method == "ping") {
-        reply(responder, id, {});
-    } else if (method == "tools/call") {
-        const auto arguments = params.value("arguments");
-        const auto name = params.value("name").toString();
-        if (name.isEmpty() || (!arguments.isUndefined() && !arguments.isObject())) {
-            const QJsonObject error{{"code", -32602}, {"message", "Expected a tool name and object arguments"}};
-            responder.write(QJsonDocument(QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"error", error}}));
-            return;
-        }
-        if (!toolAvailable_(session,name) ||
-            std::none_of(credential->tools.begin(), credential->tools.end(), [&name](const QJsonValue& tool) {
-                return tool.toObject()["name"] == name;
-            })) {
-            const QJsonObject error{{"code", -32602}, {"message", "Tool unavailable for this agent"}};
-            responder.write(QJsonDocument(QJsonObject{{"jsonrpc","2.0"},{"id",id},{"error",error}}));
-            return;
-        }
-        // _meta 由本机 Codex 填充。项目根目录只从适配器绑定的会话取得。
-        const auto meta = params.value("_meta").toObject();
-        const auto turn = meta.value("x-codex-turn-metadata").toObject();
-        ProjectToolCall call{session, meta.value("threadId").toString(), turn.value("turn_id").toString(),
-                             meta.value("callId").toString(), {}, name, arguments.toObject()};
-        const auto key = pendingKey(id);
-        if (pendingCommands_.contains(key)) { responder.write(Status::Conflict); return; }
-        const auto cancelled = std::make_shared<std::atomic_bool>(false);
-        call.cancelled = cancelled;
-        pendingCommands_.insert(key, call);
-        auto response = std::make_shared<QHttpServerResponder>(std::move(responder));
-        dispatch_(std::move(call), [this, response, id, key, cancelled](bool ok, const QString& text) {
-            if (pendingCommands_.value(key).cancelled == cancelled) pendingCommands_.remove(key);
-            const QJsonArray content{QJsonObject{{"type", "text"}, {"text", text}}};
-            reply(*response, id, {{"content", content}, {"isError", !ok}});
-        });
-    } else {
-        const QJsonObject error{{"code", -32601}, {"message", "Unknown MCP method"}};
-        responder.write(QJsonDocument(QJsonObject{{"jsonrpc", "2.0"}, {"id", id}, {"error", error}}));
+        it->cancelled->store(true);
+        it = nativeToolRequests_.erase(it);
     }
 }

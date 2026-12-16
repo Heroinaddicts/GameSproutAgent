@@ -10,6 +10,10 @@ namespace DocumentOutput {
 struct History {
     QString lastUserRequest, lastUserTurn, lastTaskId;
     QStringList sources;
+    // A private continuation for topic recovery. Paging the UI never advances it.
+    QString topicCursor;
+    bool needsTopic(const QString& request) const;
+    void prepend(const History& older, const QString& actor, const QString& thread);
 
     std::optional<Policy> plan(const QString& actor, const QString& thread, const AgentProject& project,
                                const QString& text, bool user, QString& error) const;
@@ -31,9 +35,11 @@ public:
     void user(History& history, const QString& actor, const QString& thread, const QString& turn, const QString& text);
     void observe(const QJsonObject& item);
     bool finish(QString& status, QString& error);
+    bool hasTopic() const { return !precedingUserTurn.isEmpty(); }
+    bool missingSource() const { return linkedToEarlier && sources.isEmpty(); }
 
 private:
     QString pending, priorOutput, precedingUserTurn, turnDocument;
-    bool userTurn = false;
+    bool userTurn = false, linkedToEarlier = true;
 };
 } // namespace DocumentOutput

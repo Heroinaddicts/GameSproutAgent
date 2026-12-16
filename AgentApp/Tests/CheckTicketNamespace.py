@@ -152,6 +152,7 @@ def run(args, root):
     backend = root / "supervisor" / "isolated_exec.py"
     backend.parent.mkdir()
     shutil.copyfile(Path(__file__).resolve().parents[1] / "Modules/ToolRunModule/isolated_exec.py", backend)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "Modules/Shared/DocumentLimits.def", backend.with_name("DocumentLimits.def"))
     view = backend.parent / "workspace"
     (view / "src").mkdir(parents=True)
     (view / "src/input.txt").write_text("original")

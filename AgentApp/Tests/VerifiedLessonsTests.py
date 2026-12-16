@@ -1,192 +1,232 @@
-"""Offline tests for receipt-backed learning. All identifiers here are synthetic."""
+"""Offline RPC and policy checks. The real relay uses its private stdin channel."""
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
+import os
 from pathlib import Path
+import queue
+import socket
+import subprocess
 import sys
-from tempfile import TemporaryDirectory
+import threading
 import unittest
-from unittest.mock import patch
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Modules" / "ContextBudgetModule"))
-import verified_lessons as lessons
+import budget_guard as guard
+import lesson_engine as engine
+from NativeCorrectionTests import AGENT, ANSWER, MODEL, THREAD, RelayFixture, encode, request
 
-SCOPE, TOOL, FINGERPRINT, PATTERN, PROOF, OTHER = [c * 64 for c in "abcdef"]
-RECIPE = [[0, 1, 2, 65535], [4, 5, 6, 7]]
-NOW = 1800000000
-TURN, NEXT = "1"*64, "2"*64
-ARGS = (SCOPE, TOOL, FINGERPRINT, PATTERN, PROOF, RECIPE, TURN)
-RESULT = dict(fingerprint=FINGERPRINT, pattern=PATTERN, recipe=RECIPE, verified=False)
+
+SCHEMA = dict(required=["path"],properties={"path":{"type":"string"},
+              "line_count":{"type":"integer","minimum":1,"maximum":200}})
+TOOL = dict(name="read_file",type="function",parameters=SCHEMA)
+CONTROLS = {"read_file":{"line_count":"quantity"}}
+
+
+def evidence(old=80,new=10,verified=True):
+    recipe = [1,0,old,new]
+    return dict(tool=engine._hash("read_file"),pattern=engine._hash(*recipe[:2]),
+                fingerprint=engine._hash(*recipe),recipe=recipe,verified=verified)
 
 
 class VerifiedLessonsTests(unittest.TestCase):
     def setUp(self):
-        root = TemporaryDirectory()
-        self.addCleanup(root.cleanup)
-        self.path = Path(root.name) / "lessons.json"
-        clock = patch.object(lessons.time, "time", return_value=NOW)
-        self.now = clock.start()
-        self.addCleanup(clock.stop)
+        self.frames = []
+        self.summary = json.dumps([evidence()])
+        self.root = Path(__file__).resolve().parent
+        self.ctx = dict(agent_role="component_lead",agent_id="a",project_id="p",session_id="a",
+                        workspace_roots=["/fixture"],learnableReadControls=CONTROLS)
+        self.memory = engine.NativeMemory(self.respond)
 
-    def test_isolation_and_forgetting_survive_restart(self):
-        store = lessons.Store(self.path)
-        self.assertTrue(store.put(*ARGS))
-        self.assertFalse(store.lookup(OTHER, TOOL))
-        self.assertFalse(store.lookup(SCOPE, OTHER))
-        self.assertFalse(store.forget(SCOPE, TOOL, OTHER))
-        self.assertTrue(store.put(OTHER, TOOL, *ARGS[2:]))
-        self.assertTrue(store.put(SCOPE, OTHER, *ARGS[2:]))
-        store = lessons.Store(self.path)
-        self.assertEqual(store.lookup(SCOPE, TOOL), [RESULT])
-        self.assertTrue(store.forget(SCOPE, TOOL, PATTERN))
-        store = lessons.Store(self.path)
-        self.assertFalse(store.lookup(SCOPE, TOOL))
-        self.assertEqual(store.lookup(SCOPE, OTHER), [RESULT])
-        self.assertEqual(store.lookup(OTHER, TOOL), [RESULT])
+    def respond(self, **frame):
+        self.assertEqual(frame["op"], "read")
+        self.frames.append(frame)
+        self.memory.accept({"requestId":frame["requestId"],"result":{"summary":self.summary}})
 
-    def test_duplicate_proof_cannot_change_lesson_or_extend_retention(self):
-        store = lessons.Store(self.path)
-        self.assertTrue(store.put(*ARGS))
-        self.now.return_value += 30 * 86400 - 1
-        store = lessons.Store(self.path)
-        with patch.object(lessons.os, "replace") as replace:
-            self.assertFalse(store.put(*ARGS))
-            self.assertFalse(store.put(SCOPE, TOOL, OTHER, PATTERN, PROOF, [[1, 2, 3, 4]], NEXT))
-            replace.assert_not_called()
-        self.assertEqual(store.lookup(SCOPE, TOOL), [RESULT])
-        self.now.return_value += 1
-        self.assertFalse(store.lookup(SCOPE, TOOL))
-        self.assertFalse(lessons.Store(self.path).lookup(SCOPE, TOOL))
+    def apply(self, *, context=None, tool=TOOL, model="model", origin="service-a", profile="profile",
+              stage="project", turn="turn", thread="thread", native=True):
+        agent = engine.Engine(self.root,memory=self.memory if native else None)
+        req = {"model":model,"input":[]}
+        trace = agent.apply(req,[],"p","a",thread,turn,profile,origin,stage,
+                            context or self.ctx,[("",tool)],lambda **kw:None,route="host-id")
+        if trace:
+            self.assertEqual(trace,{"lessonApplied":True})
+            self.assertEqual(len(req["input"]),1)
+        else:
+            self.assertEqual(req["input"],[])
+        return str(req["input"]) if trace else ""
 
-    def test_eligibility_tracks_execution_time_not_time_of_replay(self):
-        store = lessons.Store(self.path)
-        for stamp in (NOW + 1, NOW-lessons.MAX_AGE, False, "1"):
-            self.assertFalse(store.put(*ARGS, verified_at=stamp))
-        self.assertTrue(store.put(*ARGS, verified_at=NOW-lessons.MAX_AGE+1))
-        self.now.return_value += 1
-        self.assertFalse(store.lookup(SCOPE,TOOL))
-        self.assertFalse(store.put(*ARGS, verified_at=NOW-lessons.MAX_AGE+1))
+    def test_verified_advice_is_numeric_only_and_current_menu_bound(self):
+        note=self.apply()
+        self.assertIn("read_file",note)
+        self.assertIn("line_count=10",note)
+        self.assertNotIn("host-id",note)
+        self.assertNotIn("evidence",str(self.frames))
+        self.assertEqual(self.frames[0]["modelRoute"],"host-id")
+        self.assertFalse(self.apply(tool=dict(TOOL,parameters=dict(SCHEMA,required=["path","line_count"]))))
+        self.assertFalse(self.apply(tool=dict(TOOL,parameters={"properties":{"other":dict(type="integer")}})))
 
-    def test_ambiguous_serialized_keys_cannot_restore_an_experience(self):
-        self.assertTrue(lessons.Store(self.path).put(*ARGS))
-        self.path.write_bytes(self.path.read_bytes().replace(b'"version":2',b'"version":1,"version":2'))
-        self.assertFalse(lessons.Store(self.path).lookup(SCOPE,TOOL))
+    def test_scope_is_stable_per_grant_not_per_task(self):
+        self.apply()
+        first=self.frames[-1]["scope"]
+        self.apply(turn="new",context=dict(self.ctx,task_id="next"))
+        self.assertEqual(first,self.frames[-1]["scope"])
+        for changed in (dict(profile="alternate"),dict(origin="another-service"),dict(model="other"),
+                        dict(thread="other"),dict(stage="act"),dict(context=dict(self.ctx,verificationOnly=True)),
+                        dict(context=dict(self.ctx,workspace_roots=["/other"])),
+                        dict(context=dict(self.ctx,sandbox="read-only")),
+                        dict(tool=dict(TOOL,parameters=dict(SCHEMA,title="changed")))):
+            self.apply(**changed)
+            self.assertNotEqual(first,self.frames[-1]["scope"],changed)
 
-    def test_confirmation_needs_an_independent_turn_and_proof_after_restart(self):
-        self.assertEqual(lessons.Store(self.path).put(*ARGS),"candidate")
-        store = lessons.Store(self.path)
-        self.assertFalse(store.put(*ARGS[:4],OTHER,RECIPE,TURN))
-        self.assertFalse(store.put(*ARGS[:4],PROOF,RECIPE,NEXT))
-        self.assertEqual(store.lookup(SCOPE,TOOL),[RESULT])
-        self.now.return_value += 10
-        self.assertEqual(store.put(*ARGS[:4],OTHER,RECIPE,NEXT),"verified")
-        store = lessons.Store(self.path)
-        self.assertEqual(store.lookup(SCOPE,TOOL),[dict(RESULT,verified=True)])
-        self.assertFalse(store.put(*ARGS))
-        self.assertFalse(store.put(*ARGS[:4],OTHER,RECIPE,NEXT))
-        self.now.return_value += lessons.MAX_AGE-10
-        self.assertFalse(store.lookup(SCOPE,TOOL))
+    def test_denied_or_foreign_principal_never_calls_memory(self):
+        for changed in (dict(agent_id="other"),dict(session_id="a2"),dict(project_id="other"),
+                        dict(learnableReadControls={}),dict(work_state={"terminal_receipt":{"action":"done"}}),
+                        dict(agent_role="guardian"),dict(agent_role="read"),dict(agent_role="test")):
+            self.assertFalse(self.apply(context=dict(self.ctx,**changed)))
+        self.assertFalse(self.apply(turn=""))
+        self.assertFalse(self.frames)
 
-    def test_damaged_or_self_confirmed_evidence_is_not_restored(self):
-        store = lessons.Store(self.path)
-        self.assertEqual(store.put(*ARGS),"candidate")
-        self.assertEqual(store.put(*ARGS[:4],OTHER,RECIPE,NEXT),"verified")
-        data = json.loads(self.path.read_bytes())
-        row, = data["entries"]
-        for broken in (False, [], [TURN,PROOF], ["secret",PROOF,NOW],
-                       [NEXT,PROOF,NOW],[TURN,OTHER,NOW],[TURN,PROOF,NOW+1],[TURN,PROOF,NOW-lessons.MAX_AGE]):
-            self.path.write_text(json.dumps(dict(data,entries=[dict(row,first=broken)])),encoding="utf-8")
-            self.assertFalse(lessons.Store(self.path).lookup(SCOPE,TOOL))
-        self.path.write_text(json.dumps(dict(data,version=1)),encoding="utf-8")
-        self.assertFalse(lessons.Store(self.path).lookup(SCOPE,TOOL))
+    def test_no_file_fallback_after_native_disconnect(self):
+        self.assertTrue(self.apply())
+        self.assertFalse(self.apply(native=False))
+        self.memory.close()
+        self.assertFalse(self.apply())
+        self.assertEqual(len(self.frames),1)
 
-    def test_latest_proof_replaces_pattern_and_preserves_order_with_timestamp_ties(self):
-        store = lessons.Store(self.path)
-        self.assertTrue(store.put(*ARGS))
-        self.assertTrue(store.put(SCOPE, TOOL, FINGERPRINT, OTHER, OTHER, RECIPE,TURN))
-        self.assertEqual(store.lookup(SCOPE, TOOL), [dict(RESULT, pattern=OTHER), RESULT])
-        recipe = [[3, 2, 1, 0]]
-        self.assertTrue(store.put(SCOPE, TOOL, OTHER, PATTERN, "0" * 64, recipe,NEXT))
-        self.assertEqual(lessons.Store(self.path).lookup(SCOPE, TOOL),
-                         [dict(RESULT, fingerprint=OTHER, recipe=recipe), dict(RESULT, pattern=OTHER)])
+    def test_unverified_and_wrong_types_never_recalled(self):
+        for verified in (False,0,1,"true",None,[]):
+            self.summary=json.dumps([evidence(verified=verified)])
+            self.assertFalse(self.apply())
 
-    def test_validate_digests_and_integer_recipes_before_writing(self):
-        store = lessons.Store(self.path)
-        for bad in ("private", SCOPE.upper(), SCOPE + "\n", "0"*63, "g"*64, [], None):
-            for index in (0,1,2,3,4,6):
-                args = list(ARGS)
-                args[index] = bad
-                self.assertFalse(store.put(*args))
-            self.assertFalse(store.lookup(bad, TOOL))
-            self.assertFalse(store.forget(SCOPE, TOOL, bad))
-        for recipe in [None, {}, [], [None], [(0, 1, 2, 3)], [[1, 2, 3]], [[1, 2, 3, 4, 5]], RECIPE * 5,
-                       *([[0, 0, 0, bad]] for bad in (True, -1, 65536, "0", 1.0, None, [], {}))]:
-            self.assertFalse(store.put(*ARGS[:5], recipe,TURN))
-        self.assertFalse(self.path.exists())
+    def test_bad_recipe_and_schema_mismatch(self):
+        for recipe in ([1,0,80,201],[1,0,80,0],[1,0,1,1],[True,0,80,10],
+                       [1,0,80,-1],[1,-1,80,1],[2,0,80,10],[1,0,80,"secret"],[1,0,80],None):
+            row=dict(evidence(),recipe=recipe)
+            if recipe:
+                row.update(pattern=engine._hash(*recipe[:2]),fingerprint=engine._hash(*recipe))
+            self.summary=json.dumps([row])
+            self.assertFalse(self.apply(),recipe)
 
-    def test_input_and_output_cannot_mutate_store(self):
-        store = lessons.Store(self.path)
-        recipe = [row.copy() for row in RECIPE]
-        self.assertTrue(store.put(*ARGS[:5], recipe,TURN))
-        recipe[0][0] = "private"
-        store.lookup(SCOPE, TOOL)[0]["recipe"][1].clear()
-        self.assertEqual(store.lookup(SCOPE, TOOL), [RESULT])
-        self.assertTrue(store.put(OTHER, TOOL, *ARGS[2:]))
-        self.assertNotIn(b"private", self.path.read_bytes())
+    def test_invalid_digest_or_untrusted_content_is_not_an_instruction(self):
+        for change in (dict(tool=engine._hash("write")),dict(pattern="a"*64),
+                       dict(fingerprint="b"*64),dict(note="untrusted")):
+            self.summary=json.dumps([dict(evidence(),**change)])
+            self.assertFalse(self.apply())
 
-    def test_bounded_file_and_malformed_rows(self):
-        self.assertTrue(lessons.Store(self.path).put(*ARGS))
-        data = json.loads(self.path.read_bytes())
-        entry, = data["entries"]
-        for raw in (b"{", b"\xff", b"[" * 5000, b" " * lessons.MAX_BYTES + self.path.read_bytes(),
-                    json.dumps(dict(data, version=True)).encode(), json.dumps(dict(data, extra=1)).encode(),
-                    json.dumps(dict(data, entries=[entry] * 129)).encode()):
-            self.path.write_bytes(raw)
-            self.assertFalse(lessons.Store(self.path).lookup(SCOPE, TOOL))
-        changes = [dict(recipe=[[0, 0, 0, False]]), dict(scope="private"), dict(extra="private"),
-                   dict(proof=None), dict(verified_at=NOW+1), dict(verified_at=True)]
-        bad = [dict(entry, pattern=f"{i:064x}", **change) for i, change in enumerate(changes)]
-        self.path.write_bytes(json.dumps(dict(data, entries=[entry, *bad, None, []])).encode())
-        store = lessons.Store(self.path)
-        self.assertEqual(store.lookup(SCOPE, TOOL), [RESULT])
-        self.assertTrue(store.put(OTHER, TOOL, *ARGS[2:]))
-        self.assertEqual(len(json.loads(self.path.read_bytes())["entries"]), 2)
-        self.assertNotIn(b"private", self.path.read_bytes())
+    def test_duplicate_keys_and_conflicting_patterns_fail_closed(self):
+        for summary in (self.summary.replace('"verified": true','"verified": false, "verified": true'),
+                        json.dumps([evidence(),evidence(new=20)]),json.dumps([evidence(),None])):
+            self.summary=summary
+            self.assertFalse(self.apply())
 
-    def test_full_capacity_with_largest_recipe(self):
-        recipe = [[65535] * 4] * 8
-        store = lessons.Store(self.path)
-        for i in range(129):
-            digest = f"{i:064x}"
-            self.assertTrue(store.put(SCOPE, TOOL, FINGERPRINT, digest, digest, recipe,TURN))
-        self.assertLessEqual(self.path.stat().st_size, lessons.MAX_BYTES)
-        self.assertEqual([r["pattern"] for r in lessons.Store(self.path).lookup(SCOPE, TOOL)],
-                         [f"{i:064x}" for i in range(128, 0, -1)])
-        for i in range(128,0,-1):
-            self.assertTrue(store.put(SCOPE, TOOL, FINGERPRINT, f"{i:064x}", f"{i+128:064x}",recipe,NEXT))
-        self.assertLessEqual(self.path.stat().st_size, lessons.MAX_BYTES)
-        self.assertEqual(store.lookup(SCOPE,TOOL),lessons.Store(self.path).lookup(SCOPE,TOOL))
+    def test_large_and_corrupt_summary_is_not_repaired_by_the_relay(self):
+        for value in (None,{},'{"broken":',"[",json.dumps([evidence()]*129),self.summary+" "*(96*1024)):
+            self.summary=value
+            self.assertFalse(self.apply())
+        self.assertEqual(len(self.frames),6)
+        self.assertTrue(all(row["op"]=="read" for row in self.frames))
 
-    def test_failed_commit_never_publishes_unwritten_changes(self):
-        store = lessons.Store(self.path)
-        self.assertTrue(store.put(*ARGS))
-        before = self.path.read_bytes()
-        with patch.object(lessons.os, "replace", side_effect=OSError):
-            self.assertFalse(store.put(OTHER, TOOL, *ARGS[2:]))
-            self.assertFalse(store.forget(SCOPE, TOOL, PATTERN))
-        self.assertFalse(store.lookup(OTHER, TOOL))
-        self.assertEqual(store.lookup(SCOPE, TOOL), [RESULT])
-        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
-        self.assertEqual(self.path.read_bytes(), before)
-        self.assertFalse(lessons.Store(self.path / "missing").put(*ARGS))
+    def test_revocation_takes_effect_on_the_very_next_request(self):
+        self.assertTrue(self.apply())
+        self.summary=None
+        self.assertFalse(self.apply(turn="other"))
+        self.assertEqual(len(self.frames),2)
 
-    def test_concurrent_writers_keep_distinct_patterns_and_deduplicate_proofs(self):
-        store = lessons.Store(self.path)
-        def put(i):
-            digest = f"{i:064x}"
-            return bool(store.put(SCOPE, TOOL, FINGERPRINT, digest, digest, RECIPE,TURN))
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            self.assertEqual(sum(pool.map(put, list(range(16)) * 3)), 16)
-        self.assertEqual(len(lessons.Store(self.path).lookup(SCOPE, TOOL)), 16)
+    def test_unpublished_tools_do_not_trigger_a_read(self):
+        for name in ("write_file","create_file","ticket_build","shell","run_isolated_command","unknown"):
+            self.assertFalse(self.apply(tool=dict(TOOL,name=name)))
+        self.assertFalse(self.frames)
+
+
+class RelayMemoryTests(RelayFixture):
+    def setUp(self):
+        super().setUp()
+        policy = json.loads(self.relay.policy.read_bytes())
+        policy["agents"][AGENT]["pinnedContext"]["learnableReadControls"] = CONTROLS
+        self.relay.policy.write_bytes(encode(policy))
+
+    def test_disconnect_during_memory_wait_never_sends_count_or_generation(self):
+        frames = queue.Queue()
+        memory = self.relay.native_memory = engine.NativeMemory(lambda **frame: frames.put(frame))
+        client=http.client.HTTPConnection("127.0.0.1",self.relay.server_port,timeout=5)
+        self.addCleanup(client.close)
+        client.request("POST","/guard/responses",encode(request(tools=[TOOL])),{"thread-id":THREAD})
+        frame = frames.get(timeout=3)
+        self.assertEqual((frame["op"],frame["agent"],frame["thread"]),("read",AGENT,THREAD))
+        client.sock.shutdown(socket.SHUT_WR)
+        memory.accept(dict(requestId=frame["requestId"],result={"summary":json.dumps([evidence()])}))
+        self.assertEqual(client.sock.recv(1),b"")
+        self.assertFalse(self.peer.paths)
+        self.assertFalse(memory.waiting)
+        self.assertFalse((self.relay.policy.parent/"provider-usage.jsonl").exists())
+
+    def test_managed_relay_stdin_routes_and_memory_are_separate(self):
+        root=self.relay.policy.parent
+        env={k:v for k,v in os.environ.items() if not k.startswith(("AGENTAPP_","PYTHON"))}
+        env.update(AGENTAPP_QWEN_BASE_URL=f"http://127.0.0.1:{self.peer.server_port}/v1",
+                   AGENTAPP_RELAY_NATIVE_MEMORY="1", AGENTAPP_RELAY_MODEL=MODEL)
+        self.peer.item=ANSWER
+        self.peer.media="application/json"
+        self.peer.wire=encode(dict(status="completed",output=[ANSWER],usage=dict(input_tokens=20,output_tokens=5)))
+        policy=json.loads(self.relay.policy.read_bytes())
+        row=policy["agents"][AGENT]
+        del row["modelRoute"],row["modelProfileId"]
+        self.relay.policy.write_bytes(encode(policy))
+        result=queue.Queue()
+        def read(frame):
+            for line in frame:
+                result.put(json.loads(line))
+        with subprocess.Popen([sys.executable,"-B","-u",str(Path(guard.__file__).resolve()),str(self.relay.policy),
+                               "--parent-stdin"],cwd=root.parent,env=env,stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE) as process:
+            reader=threading.Thread(target=read,args=(process.stdout,),daemon=True)
+            reader.start()
+            def write(frame):
+                process.stdin.write(encode(frame)+b"\n")
+                process.stdin.flush()
+            try:
+                write(dict(auth_mode="profile",api_key=""))
+                endpoint=urlsplit(result.get(timeout=6)["endpoint"])
+                self.assertEqual(endpoint.hostname,"127.0.0.1")
+                def generate():
+                    client=http.client.HTTPConnection(endpoint.hostname,endpoint.port,timeout=8)
+                    try:
+                        client.request("POST",endpoint.path+"/responses",encode(request(stream=False,tools=[TOOL])),
+                                       {"thread-id":THREAD})
+                        with client.getresponse() as response:
+                            return response.status,response.read()
+                    finally:
+                        client.close()
+                with ThreadPoolExecutor(1) as pool:
+                    pending=pool.submit(generate)
+                    frame=result.get(timeout=4)
+                    self.assertEqual(frame["kind"],"native_memory")
+                    self.assertEqual(frame["op"],"read")
+                    self.assertEqual(frame["turn"],"turn-1")
+                    self.assertFalse(self.peer.paths)
+                    write(dict(op="routes",routes={}))
+                    write(dict(op="memory",requestId=frame["requestId"],result={"summary":json.dumps([evidence()])}))
+                    status,body=pending.result(timeout=6)
+                    self.assertEqual(status,200,body)
+                self.assertEqual(self.peer.paths,["/v1/responses/input_tokens","/v1/responses"])
+                for wire in self.peer.requests:
+                    self.assertIn(b"line_count=10",wire)
+                    self.assertNotIn(frame["requestId"].encode(),wire)
+                    self.assertNotIn(frame["scope"].encode(),wire)
+                self.assertFalse((root/"verified-lessons.json").exists())
+            finally:
+                process.stdin.close()
+                try:
+                    process.wait(timeout=5)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    reader.join(timeout=2)
+            self.assertFalse(reader.is_alive())
+            self.assertEqual(process.returncode,0,process.stderr.read())
 
 
 if __name__ == "__main__":

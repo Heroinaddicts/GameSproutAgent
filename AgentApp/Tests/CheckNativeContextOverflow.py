@@ -150,29 +150,22 @@ def native(exe, root, client, window, thread=None):
             config = {"features.shell_tool": False, "agents.enabled": False, "web_search": "disabled",
                       "model_context_window": window, "model_auto_compact_token_limit": window * 9 // 10,
                       "model_reasoning_effort": "none", "features.tool_search": False}
-            if window == FULL:
-                # Match the desktop's per-thread descriptor. Just setting the window
-                # leaves unknown slugs capped at the native fallback of 272,000.
-                app = Path(__file__).resolve().parents[1]
-                model = json.loads((app / "Modules/CodexAdapterModule/qwen.json").read_bytes())
-                prompt = (app.parent / "codex_source/codex-rs/models-manager/prompt.md").read_bytes().decode()
-                model.update(slug=MODEL, display_name=MODEL, context_window=window, max_context_window=window,
-                             effective_context_window_percent=95, base_instructions=prompt,
-                             model_messages={"instructions_template": prompt})
-                catalog = root / "fixture-catalog.json"
-                catalog.write_bytes(encode({"models": [model]}))
-                config["model_catalog_json"] = str(catalog)
+            # Native provider resolution must honor the requested window without a generated catalog.
+            assert "model_catalog_json" not in config
             params = {"model": MODEL, "modelProvider": "gamesprout", "cwd": str(work),
                       "runtimeWorkspaceRoots": [str(work)], "approvalPolicy": "never",
                       "sandbox": "read-only", "config": config}
             if thread:
-                params["threadId"] = thread
+                params.update(threadId=thread, excludeTurns=True)
             opened = request(2, "thread/resume" if thread else "thread/start", params)
             active = opened["thread"]["id"]
             assert opened["modelProvider"] == "gamesprout" and (not thread or thread == active)
+            if thread:
+                assert opened["thread"]["turns"] == []
             registry = json.loads(client.policy.read_bytes())
             entry = registry["agents"][AGENT]
-            entry.update(thread=active, target=window)
+            entry.update(thread=active, target=window,
+                         budgetPolicy=dict(entry["budgetPolicy"],window=window,reserve=min(4096,window//4)))
             entry["pinnedContext"].update(cwd=str(work), workspace_roots=[str(work)], sandbox="read-only")
             client.policy.write_bytes(encode(registry))
             yield active, turn, info["userAgent"]

@@ -98,10 +98,8 @@ void ApprovalUI::ShowDetails() {
         label = QStringLiteral("申请的网络访问");
         scope = QStringLiteral("此次批准仅适用于当前请求中的网络访问。");
     } else {
-        label = r.native ? QStringLiteral("终端命令") : QStringLiteral("程序与参数（按顺序）");
-        scope = r.native
-            ? QStringLiteral("本次批准允许 Codex 执行所示命令。沙箱拒绝后，Codex 可能按当前用户权限重试，影响项目外的文件。")
-            : QStringLiteral("本次批准允许构建或测试脚本按当前用户权限修改文件。");
+        label = QStringLiteral("终端命令");
+        scope = QStringLiteral("本次批准允许 Codex 执行所示命令。沙箱拒绝后，Codex 可能按当前用户权限重试，影响项目外的文件。");
     }
     ui_.approvalScope->setText(scope);
     QString details = QStringLiteral("申请者  %1\n\n工作目录\n%2\n\n%3\n%4").arg(

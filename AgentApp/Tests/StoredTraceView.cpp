@@ -15,6 +15,8 @@
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
+#include <QJsonDocument>
 #include <QHash>
 #include <QLabel>
 #include <QLineEdit>
@@ -47,7 +49,7 @@ void checkOutputPresentation() {
     const auto title = QStringLiteral("输出文件 · 报告.md");
     const auto actual = QStringLiteral("D:/导出 & <b>测试</b>/报告.md");
     AgentTraceEvent write, saved;
-    write.text = "mcp__gamesprout_project__create_file";
+    write.text = "create_file";
     write.toolTarget = AgentToolTarget(output.arguments);
     check(ProjectToolPresentation::action(output) == title && TracePresentation::toolAction(write) == title,
           "Output file title exposed its alias or lost the file name");
@@ -97,7 +99,7 @@ void checkCommandExportPresentation() {
                       {"inputs",QJsonArray{"PRIVATE_INPUT"}},
                       {"command","PRIVATE_PROGRAM PRIVATE_ARGUMENT"}};
     AgentTraceEvent start, result;
-    start.text = "mcp__gamesprout_project__export_command";
+    start.text = "export_command";
     start.toolTarget = AgentToolTarget(call.arguments);
     const auto title = QStringLiteral("命令行导出 · 汇总.csv");
     const auto path = QStringLiteral("D:/数据 & 报告/tables/汇总.csv");
@@ -163,7 +165,7 @@ void checkWritePresentation() {
         const auto label = stage ? QStringLiteral("暂存草稿 · src/a.cpp") : QStringLiteral("修改文件 · Engine/src/a.cpp");
         check(ProjectToolPresentation::action(call) == label, "Live write action lost its target");
         AgentTraceEvent start, result;
-        start.text = "mcp__gamesprout_project__" + call.name;
+        start.text = call.name;
         start.toolTarget = AgentToolTarget(call.arguments);
         check(TracePresentation::toolAction(start) == label &&
               !QJsonDocument(start.toolTarget).toJson().contains("PRIVATE_"), "Write target exposed input text");
@@ -196,7 +198,7 @@ void checkReaPresentation() {
     call.arguments = {{"path","Service/sample.bin"},{"view","strings"},{"limit",2}};
     const auto label = ProjectToolPresentation::action(call);
     AgentTraceEvent start, result;
-    start.text = "mcp__gamesprout_project__rea_inspect";
+    start.text = "rea_inspect";
     start.toolTarget = AgentToolTarget(call.arguments);
     check(label.contains("REA") && label.contains("Service/sample.bin") && label.contains(QStringLiteral("字符串"))
           && start.toolTarget["view"] == "strings" && TracePresentation::toolAction(start) == label,
@@ -877,6 +879,19 @@ class StoredTraceView final : public AgentApp::IAgentView {
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void LaunchFinished(AgentApp::AgentViewApi*) override {
+        auto* writer=dynamic_cast<IAgentTraceWriter*>(history_);
+        QFile input(qEnvironmentVariable("REPLAY_EVIDENCE")+"/trace-input.json");
+        check(writer && input.open(QIODevice::ReadOnly),"Missing replay input");
+        const auto source=QJsonDocument::fromJson(input.readAll()).object();
+        check(source["source"]=="offline" && source["version"]==1,"Unexpected fixture source");
+        for (const auto value : source["events"].toArray()) {
+            const auto row=value.toObject();
+            const AgentTraceRef ref{source["session"].toString(),source["thread"].toString(),
+                                    source["turn"].toString(),row["actor"].toString()};
+            writer->Observe(ref,row["kind"].toString(),row["item"].toString(),row["text"].toString(),
+                            row["ticket"].toInteger(),row["action"].toString(),row["outcome"].toString(),
+                            row["ms"].toInteger(),row["toolTarget"].toObject());
+        }
         for(auto* w:QApplication::topLevelWidgets()) if ((window_=qobject_cast<QMainWindow*>(w))) {
             window_->setAttribute(Qt::WA_DontShowOnScreen);
             break;

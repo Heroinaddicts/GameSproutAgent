@@ -1,37 +1,20 @@
-"""Exercise the real MCP body limit and resumable drafts. No model or shell is involved."""
+"""Exercise the real native tool parameters byte limit and resumable drafts. No model or shell is involved."""
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
 
 
-def check_chunks(route, thread, turn):
-    endpoint = urlsplit(route["url"])
+def check_chunks(tool, thread, turn):
     project = Path(os.environ["AGENT_PROTOCOL_DIR"]) / "p"
     path = "Service/chunks.txt"
     target = project / path
 
     def send(tag, name, args, *, size=None, fail=False):
-        meta = {"threadId": thread, "callId": "chunks-" + tag, "x-codex-turn-metadata": {"turn_id": turn}}
-        body = {"jsonrpc": "2.0", "id": tag, "method": "tools/call",
-                "params": {"name": name, "arguments": args, "_meta": meta}}
-        raw = json.dumps(body, ensure_ascii=False).encode()
-        if size:
-            assert len(raw) <= size
-            raw = raw.ljust(size)
-        conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=15)
-        try:
-            conn.request("POST", endpoint.path, raw, {**route["http_headers"], "Content-Type": "application/json"})
-            resp = conn.getresponse()
-            assert resp.status == 200, (tag, resp.status)
-            reply = json.load(resp)["result"]
-            text = reply["content"][0]["text"]
-            assert reply["isError"] == fail, (tag, text[:200])
-            return text if fail else json.loads(text)
-        finally:
-            conn.close()
+        result = tool(thread, turn, "chunks-"+tag, name, args, size=size)
+        text = result["contentItems"][0]["text"]
+        assert result["success"] != fail, (tag, text[:200])
+        return text if fail else json.loads(text)
 
     segment = '多行文本 🌱\r\n"quoted" \\ 路径\n' * 650
     args = {"path": path, "text": segment, "kind": "more"}

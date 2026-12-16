@@ -285,6 +285,11 @@ def inner(config):
     if not data.get("export"):
         for scope, mirror in data["mirrors"].items():
             bind(mirror, jail / "workspace" / scope, False)
+    if data["test"]:
+        require(not data["mirrors"] and not data["plugins"], "tests cannot use writable source mirrors or plugins")
+        # Only the trusted launcher can open this fresh, private file. Close
+        # both copies before running any project code, including CMake setup.
+        proof = (config.parent / "test-mount").open("xb")
     cap_end = int(Path("/proc/sys/kernel/cap_last_cap").read_text())
     for cap in range(cap_end + 1):
         checked(libc.prctl(24, cap, 0, 0, 0), "drop capability")
@@ -295,6 +300,8 @@ def inner(config):
     # therefore always kills PID 1 and tears down the whole PID namespace.
     child = os.fork()
     if child:
+        if data["test"]:
+            proof.close()
         _, status = os.waitpid(child, 0)
         code = os.waitstatus_to_exitcode(status)
         os._exit(code if code >= 0 else 128 - code)
@@ -324,6 +331,9 @@ def inner(config):
                GOCACHE="/tmp/go-cache", GOPATH="/tmp/go", GOTOOLCHAIN="local",
                GOPROXY="file:///public-go-proxy", GOSUMDB="off", GOTELEMETRY="off", GOMAXPROCS="4")
     if data["test"]:
+        with proof:
+            require(os.statvfs("/workspace").f_flag & os.ST_RDONLY, "read-only test mount not available")
+            proof.write(b"ro")
         if data["prepare"]:
             status = subprocess.run(data["prepare"], env=env).returncode
             if status:
@@ -446,13 +456,27 @@ class ExportFailure(Exception):
         self.status = status
 
 
+def require_shell_command(command):
+    # The trusted host stages the exact same contract as the C++ validator
+    # beside this file, outside the guest's disposable workspace.
+    source = Path(__file__).resolve().with_name("DocumentLimits.def")
+    require(source.is_file() and not source.is_symlink(), "missing host command limits")
+    limits = {}
+    for line in source.read_text("ascii").splitlines():
+        field = re.fullmatch(r"DOCUMENT_LIMIT\(([A-Za-z]+), *([1-9][0-9]{0,8})\)", line)
+        require(field and field[1] not in limits, "invalid host command limits")
+        limits[field[1]] = int(field[2])
+    require(len(command) == 4 and command[:3] == ["--", "/bin/sh", "-c"] and command[3].strip()
+            and "\0" not in command[3] and len(command[3].encode("utf-16-le")) <= 2 * limits["CommandUnits"],
+            "expected one bounded shell command")
+
+
 def run_export(args):
     require(not (args.ticket is not None or args.live_view or args.writable or args.command_receipt
                  or args.build_system or args.build_mode or args.build_fresh or args.build_revision is not None
                  or args.build_call is not None or args.build_owner is not None) and args.cwd == ".",
             "export cannot use a ticket, writable scope or build")
-    require(len(args.command) == 4 and args.command[:3] == ["--", "/bin/sh", "-c"]
-            and args.command[3].strip() and len(args.command[3]) <= 16000, "expected one bounded shell command")
+    require_shell_command(args.command)
     workspace = exact_dir(Path(args.workspace))
     require(workspace.name == "workspace" and workspace.parent == Path(__file__).resolve().parent,
             "expected a private export view beside the host supervisor")
@@ -529,17 +553,38 @@ def run(args):
             "unsupported mode for this build system")
     require(not args.build_fresh or build, "fresh requires a build")
     mode = args.build_mode or "default"
+    child = args.child_test is not None
+    if child:
+        require(args.verification_only and re.fullmatch("[a-f0-9]{64}", args.child_test) and args.test_scope
+                and not args.writable and args.ticket is None and args.live_view is None and args.build_revision is None,
+                "invalid temporary test binding")
+    else:
+        require(not args.test_scope, "unexpected test scope")
+    if args.verification_only:
+        require(build in ("go", "cmake") and mode == "test" and args.build_owner and args.build_call
+                and (child or (args.live_view and args.ticket and (args.build_revision or 0) > 0))
+                and not (args.project or args.export or args.command or args.command_receipt),
+                "verification requires a bound test on a private source copy")
     require(1 <= args.timeout <= 600 and (not args.command if build else args.command[:1] == ["--"] and len(args.command) > 1),
             "expected a bounded timeout and -- followed by a program")
     if args.export:
         require(not args.project, "choose one isolated command mode")
         return run_export(args)
     require(not args.export_receipt, "unexpected export receipt")
-    if args.project:
+    if child:
+        workspace = exact_dir(Path(args.workspace))
+        require(workspace.name == "workspace" and workspace.parent == Path(__file__).resolve().parent,
+                "expected a private temporary test copy")
+        scopes = [relative(s) for s in args.test_scope]
+        target = relative(args.cwd)
+        require(any(target.is_relative_to(scope) for scope in scopes), "test target outside assigned roots")
+        for directory in [*scopes, target]:
+            exact_dir(workspace / directory)
+        work_key, profile = None, None
+    elif args.project:
         require(not (args.ticket is not None or args.live_view or args.writable or build or args.build_revision is not None
                      or args.build_call is not None or args.build_owner is not None), "project command cannot use a ticket")
-        require(len(args.command) == 4 and args.command[:3] == ["--", "/bin/sh", "-c"]
-                and args.command[3].strip() and len(args.command[3]) <= 16000, "expected one bounded shell command")
+        require_shell_command(args.command)
         workspace = exact_dir(Path(args.workspace))
         require(workspace.name == "workspace" and workspace.parent == Path(__file__).resolve().parent,
                 "expected a private project view beside the host supervisor")
@@ -584,6 +629,10 @@ def run(args):
             key = None if mode == "test" else build_key(args, work_key, workspace, modules, version, builder)
             evidence = dict(kind="build", system=build, mode=mode, cwd=args.cwd, candidate_version=version,
                             input_files=inputs)
+            if child:
+                require(inputs and all(any(Path(name).is_relative_to(scope) for scope in scopes) for name in inputs),
+                        "temporary test input outside assigned roots")
+                evidence["child_test"] = args.child_test
             if key and not args.build_fresh and witness.is_file():
                 try:
                     previous = json.loads(witness.read_bytes())
@@ -643,6 +692,9 @@ def run(args):
         require(not args.watch_stdin or not watch.poll(0), "execution owner disconnected")
         code = process.returncode if process.returncode >= 0 else 128 - process.returncode
         if build:
+            if mode == "test":
+                require((stage / "test-mount").read_bytes() == b"ro", "missing read-only test mount proof")
+                evidence["source_read_only"] = True
             require(candidate_version(workspace) == version, "candidate changed during build")
             if mode == "plugin" and code == 0:
                 plugin = exact_dir(output) / "plugin.so"
@@ -686,6 +738,9 @@ if __name__ == "__main__":
             parser = argparse.ArgumentParser(description=__doc__)
             parser.add_argument("--workspace", required=True)
             parser.add_argument("--live-view", metavar="TICKET_DIRECTORY")
+            parser.add_argument("--verification-only", action="store_true")
+            parser.add_argument("--child-test", metavar="EXECUTION_SHA256")
+            parser.add_argument("--test-scope", action="append")
             parser.add_argument("--project", action="store_true")
             parser.add_argument("--export", action="store_true")
             parser.add_argument("--export-receipt", action="store_true")

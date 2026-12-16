@@ -30,6 +30,8 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     bool RequirementFacts(const QString&, QList<CollaborationRequest>&, QList<QJsonObject>&, QString&) const override;
     bool BindSessionTurn(const QString&, const QString&, const QString&, qint64, const QString&, QString&) override;
     void IndexTicket(const CollaborationRequest& request);
+    bool PublishOrigin(const QStringList& origin, qint64 addition, QString& error) const;
+    bool RebuildOrigins(QString& error) const;
     void LoadSessionWorkFacts();
     void IndexSessionWork(const QJsonObject& work, bool current);
     bool Create(const QString& projectId, const QString& requesterId, const QString& responderId, const QString& title,
@@ -77,6 +79,9 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                       const QString&, std::function<bool()>, DeliveryReply) override;
     void SignAsync(const QString&, const QString&, qint64, int, const QString&, const QString&,
                    std::function<bool()>, DeliveryReply) override;
+    void VerifyAsync(const QString& project, const QString& actor, qint64 number, int revision,
+                     const QString& action, const QString& note, const QString& operation,
+                     std::function<bool()> stillCurrent, DeliveryReply reply);
     using Verification = std::function<bool(QJsonObject&,QString&)>;
     struct Archive { QString id, error; };
     using Capture = std::function<Archive()>;
@@ -85,7 +90,7 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                      const QString& note, const QStringList& paths, const QString& operationId, CollaborationRequest& result,
                      QString& error, bool fromWorkOrder, int signedVersion = 0, const CollaborationOrigin& feedback = {},
                      Capture* prepare = nullptr, const QString& captured = {},
-                     Verification* pending = nullptr, QJsonObject proof = {}, const QJsonObject& revalidation = {});
+                     Verification* pending = nullptr, const QJsonObject* checked = nullptr, const QJsonObject& revalidation = {});
     void PrepareCandidate(CollaborationRequest& delivery) const;
     const CollaborationRequest* LatestDelivery(const QList<qint64>& members) const;
     void ScheduleRevalidation(const CollaborationRequest& delivery);
@@ -103,6 +108,7 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     QStringList recoveryWarnings_;
     QSet<qint64> quarantined_;
     QSet<QStringList> isolatedAssignments_;
+    QSet<QStringList> isolatedOperations_;
     bool unreadableTickets_ = false;
     qint64 lastNumber_ = 0;
     QMap<qint64, CollaborationRequest> records_;

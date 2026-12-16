@@ -1,10 +1,11 @@
-"""Offline MCP write failure and bound ticket history, including a second desktop process."""
-import datetime as dt
+"""Offline dynamic tool write failure and bound ticket history, including a second desktop process."""
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import sys
 import time
 import traceback
@@ -12,6 +13,7 @@ import uuid
 
 from CheckQueuedDispatchRecovery import jobs, read, seed, write
 from CheckOutputLimitRecovery import verify_signed
+from NativeHistoryFixture import external_item
 
 
 def check_write(root, call, phase):
@@ -83,25 +85,15 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
         send({"method": "turn/started", "params": {"threadId": thread, "turn": started}})
         send({"id": "ready-" + turn, "method": "fixture/barrier", "params": {}})
         wait("ready-" + turn)
-        rows = []
-
-        def emit(category, **payload):
-            rows.append(json.dumps({"type": category, "payload": payload,
-                                    "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")}))
+        items = [external_item(envelope, "opening")]
 
         def call(cid, name, arguments, failed=False):
             cid = phase + "-" + cid
-            emit("response_item", type="function_call", call_id=cid, name=name, arguments=json.dumps(arguments))
             result = tool_result(thread, turn, cid, name, arguments, expect_error=failed)
-            emit("event_msg", type="item_completed", turn_id=turn, item={
-                "type": "McpToolCall", "id": cid, "status": "failed" if failed else "completed", "result": {"isError": failed}})
-            emit("response_item", type="function_call_output", call_id=cid, output=result if failed else json.dumps(result))
+            from NativeToolsFixture import native_item
+            items.append(native_item(cid, name, arguments, result if failed else json.dumps(result), not failed))
             return result
 
-        emit("session_meta", id=thread)
-        emit("event_msg", type="task_started", turn_id=turn)
-        emit("response_item", type="function_call_output", name=envelope["name"], output=envelope["output"],
-             internal_chat_message_metadata_passthrough={"turn_id": turn})
         order = call("order", "collaboration_inbox", {"number": 1})
         assert order["execution_phase"] == "running" and order["revision"] == event["revision"], order
         if case == "write":
@@ -112,21 +104,15 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
         result = dict(started, status="completed")
         if case == "write":
             result.update(status="failed", error={"message": "Fixture pause before manual continuation"})
-        emit("event_msg", type="task_complete", turn_id=turn, error=result.get("error"))
-        log = root / (thread + ".jsonl")
-        with log.open("a", encoding="utf-8") as journal:
-            if journal.tell():
-                rows = rows[1:]
-            journal.write("\n".join(rows) + "\n")
         snapshot = root / (thread + ".json")
-        write(snapshot, read(snapshot, []) + [result])
+        write(snapshot, read(snapshot, []) + [dict(result, items=items)])
         send({"method": "turn/completed", "params": {"threadId": thread, "turn": result}})
         send({"id": f"done-{phase}-{kind}", "method": "fixture/barrier", "params": {}})
     except Exception:
         (root / "fixture-error").write_text(traceback.format_exc(), encoding="utf-8")
 
 
-def launch(agent, host, root, case, phase, *, replay_path=None):
+def launch(agent, host, root, case, phase):
     print(f"{case}/{phase}: {root}", flush=True)
     env = {**os.environ, "AGENTAPP_DATA_DIR": str(root / "profile"), "AGENTAPP_CODEX_EXE": str(host),
            "AGENTAPP_PYTHON": sys.executable, "AGENTAPP_QWEN_BASE_URL": "http://127.0.0.1:1/v1",
@@ -139,9 +125,8 @@ def launch(agent, host, root, case, phase, *, replay_path=None):
     expected = [f"done-{phase}-execute"]
     if case != "write":
         expected = ["ready-replayed"] if phase == "replay" else expected + ["done-initial-review"]
-    # The protocol barrier can arrive before the history writer commits its atomic save.
-    if replay_path is not None:
-        expected.append(replay_path.relative_to(root))
+        command.append(f"--plugin-dir={root.parent / 'plugins'}")
+        expected.append(phase + "-projection.json")
     with (root / (phase + ".log")).open("wb") as log:
         app = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -162,9 +147,7 @@ def launch(agent, host, root, case, phase, *, replay_path=None):
 
 
 def history(path):
-    events = read(path)["events"]
-    return [(e["kind"], e["item"], e["ticket"], e["action"], e["outcome"], e.get("toolTarget", {}).get("number"))
-            for e in events if e["kind"] in ("tool-start", "tool-result") and e["action"]]
+    return [tuple(row) for row in read(path)]
 
 
 def check(agent, host, root, case):
@@ -183,17 +166,20 @@ def check(agent, host, root, case):
         return
 
     verify_signed(root)
-    path, = [p for p in (profile / "agent-history").glob("*.json") if read(p)["session"] == "worker1"]
-    live = history(path)
-    # Keep the live evidence, then force thread/resume to reconstruct history from actual MCP receipts.
-    path.rename(root / "live-history.json")
+    def projection(phase):
+        assert not list((profile / "agent-history").glob("*")), "Native events were mirrored"
+        return history(root / (phase + "-projection.json"))
+    live = projection("initial")
     index = profile / "sessions.json"
     sessions = read(index)
     sessions["selected"]["p"] = "worker1"
     write(index, sessions)
-    launch(agent, host, root, case, "replay", replay_path=path)
+    launch(agent, host, root, case, "replay")
     verify_signed(root)
-    replayed = history(path)
+    replayed = projection("replay")
+    pages = [json.loads(row) for row in (root / "page-requests.jsonl").read_bytes().splitlines()]
+    assert any(row["thread"] == "thread-worker1" and row["method"] == "thread/items/list"
+               and row["offset"] > 0 for row in pages), pages
     expected = []
     for label, ticket, action in (("other-ticket", 0, "deliver"), ("invalid-number", 0, "deliver"),
                                   ("stale-revision", 0, "deliver"), ("wrong-action", 0, "sign"),
@@ -207,10 +193,33 @@ def check(agent, host, root, case):
     print("Verified live and replayed delivery", case, replayed)
 
 
+def cleanup(fixture):
+    # launch() simulates a crash. The relay exits on stdin EOF, and Windows
+    # holds its working directory until that process finishes shutting down.
+    deadline = time.monotonic() + 8
+    while True:
+        try:
+            fixture.cleanup()
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                raise
+            time.sleep(.1)
+
+
 if __name__ == "__main__":
     agent, host, scratch = (Path(arg).resolve() for arg in sys.argv[1:4])
-    root = scratch / uuid.uuid4().hex[:12]
-    cases = sys.argv[4:] or ["explicit", "bound"]
-    for case in cases:
-        assert case in ("explicit", "bound") or (case == "write" and os.name == "nt"), case
-        check(agent, host, root / case, case)
+    scratch.mkdir(parents=True, exist_ok=True)
+    cases = sys.argv[5:] or ["explicit", "bound"]
+    fixture = tempfile.TemporaryDirectory(dir=scratch)
+    try:
+        root = Path(fixture.name)
+        if any(case != "write" for case in cases):
+            logic = root / "plugins/Logic"
+            shutil.copytree(agent.parent / "Logic", logic, ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
+            shutil.copy2(Path(sys.argv[4]).resolve(), logic / "View")
+        for case in cases:
+            assert case in ("explicit", "bound") or (case == "write" and os.name == "nt"), case
+            check(agent, host, root / case, case)
+    finally:
+        cleanup(fixture)

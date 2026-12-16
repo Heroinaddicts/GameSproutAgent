@@ -121,11 +121,15 @@ def check_graph(agent, host, root):
 def detached_server(root):
     # A damaged ticket is not evidence that its native execution stopped.
     # The serial slot can only be released by reading the exact terminal turn.
-    def read_thread(params):
+    def read_thread(method, params):
         thread = params["threadId"]
-        assert thread.startswith("worker1-") and params["includeTurns"], params
-        terminal = dict(read(root / (thread + ".json")), status="interrupted")
-        return {"result": {"thread": {"id": thread, "status": {"type": "idle"}, "turns": [terminal]}}}
+        assert thread.startswith("worker1-"), params
+        if method == "thread/turns/list":
+            assert params["itemsView"] == "notLoaded" and params["sortDirection"] == "desc"
+            terminal = dict(read(root / (thread + ".json")), status="interrupted", items=[], itemsView="notLoaded")
+            return {"result": {"data":[terminal], "nextCursor":None}}
+        assert method == "thread/read" and params["includeTurns"] is False
+        return {"result": {"thread": {"id": thread, "status": {"type": "idle"}, "turns": []}}}
     server(root, read_thread)
 
 
@@ -166,8 +170,8 @@ def check_restart(agent, host, root):
     assert jobs(root)[1] == running and tail in read(journal)["turns"]
     assert jobs(root)[2]["phase"] == "running"
     calls = [(method, thread.split("-")[0]) for method, thread in events(root)
-             if method in ("turn/start", "thread/read", "thread/resume") and thread.split("-")[0] == "worker1"]
-    assert calls == [("turn/start", "worker1"), ("thread/read", "worker1")], events(root)
+             if method in ("turn/start", "thread/turns/list", "thread/read", "thread/resume") and thread.split("-")[0] == "worker1"]
+    assert calls == [("turn/start", "worker1"), ("thread/turns/list","worker1"), ("thread/read", "worker1")], events(root)
     first.write_bytes(original)
     drive(agent, host, root, "restored", "thread-resume-worker1", "thread-resume-worker2")
     assert read(profile / "collaboration-quarantine.json")["files"] == []

@@ -12,15 +12,17 @@ QJsonObject Definition() {
                            {"required",QJsonArray{"kind","goal","scope","input","acceptance"}}};
     const QJsonObject tasks{{"type","array"}, {"minItems",1}, {"maxItems",4}, {"items",task}};
     return {{"name","delegate_tasks"},
-            {"description","Delegate independent goals inside your own session's assigned directories to temporary agents. "
+            {"description","Delegate independent goals inside your own session's assigned directories to one-turn, isolated agents. "
                            "They inherit the caller's roots. To have another configured session inspect or change its files, "
                            "use collaboration_request with that session's peer ID. "
-                           "Put independent tasks in one batch. Each child gets only the supplied input, scope and "
-                           "acceptance criteria, with its own token budget. Omit budget to use 8192 for a focused read "
+                           "Put independent tasks in one batch. Each child starts without inherited native history, MCP, "
+                           "execution environments or local instructions. It receives the assignment, frozen project "
+                           "specification and host-authorized context, with its own token budget. Omit budget to use 8192 for a focused read "
                            "or 16384 for a test; select 32768/65536 only when a larger input warrants it. A read child uses project read tools. "
-                           "A test child can use run_project_command when available, in its own disposable copy. "
+                           "A test child can only run existing Go or CMake tests with ticket_build(mode=test) "
+                           "when published, in its own managed read-only copy. "
                            "The returned evidence comes from the host's recorded tool calls. Cite the returned file "
-                           "excerpts and command outcomes directly. A denied command is a final outcome."},
+                           "excerpts and managed test outcomes directly. Children have no shell, edits or nested delegation."},
             {"inputSchema",QJsonObject{{"type","object"}, {"properties",QJsonObject{{"tasks",tasks}}},
                 {"additionalProperties",false}, {"required",QJsonArray{"tasks"}}}}};
 }

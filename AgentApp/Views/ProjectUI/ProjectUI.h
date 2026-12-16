@@ -52,5 +52,6 @@ private:
     QDockWidget* dock_ = nullptr;
     quint64 subscription_ = 0;
     quint64 executionSubscription_ = 0;
+    quint64 rosterSubscription_ = 0;
     QString displayedProject_;
 };

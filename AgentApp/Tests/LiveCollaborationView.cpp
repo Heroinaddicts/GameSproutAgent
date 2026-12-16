@@ -100,7 +100,7 @@ class LiveCollaborationView final : public AgentApp::IAgentView {
         QStringList operations;
         for (const auto& e : r.history) {
             operations << e.action;
-            require(e.operationId.startsWith(e.action == "accept" ? "scheduler:" : "mcp:"), "Missing scheduler/tool receipt");
+            require(e.operationId.startsWith(e.action == "accept" ? "scheduler:" : "dynamic:"), "Missing scheduler/tool receipt");
         }
         require(operations == QStringList{"create","accept","deliver","sign"}, "Unexpected ticket transitions");
         require(r.history[2].paths == QStringList{"GameSproutRuntime/contract.txt"} && !r.history[2].snapshotId.isEmpty(),

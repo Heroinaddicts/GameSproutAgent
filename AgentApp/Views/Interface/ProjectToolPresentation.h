@@ -9,8 +9,7 @@
 namespace ProjectToolPresentation {
 inline constexpr QStringView outputPrefix = u"@output/";
 
-inline QString action(QString name, const QJsonObject& args) {
-    if (name.startsWith("mcp__gamesprout_project__")) name.remove(0,QStringLiteral("mcp__gamesprout_project__").size());
+inline QString action(const QString& name, const QJsonObject& args) {
     const bool ticket=name.startsWith("ticket_");
     const QString verb=ticket ? name.mid(7) : name;
     auto path=args["path"].toString();

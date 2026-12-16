@@ -58,6 +58,7 @@ struct DispatchToolScope {
     }
 
     struct Target { qint64 number; int revision; };
+    qint64 TraceNumber(const QString& turn, const QString& action, Target target, bool isolated) const;
     Target ResolveTarget(const QString& action, const QJsonObject& arguments) const {
         const bool bound = number > 0 && OwnsAction(action);
         const auto ticket = arguments.value("number");

@@ -78,7 +78,7 @@ class LiveApprovalModeView final : public IAgentView {
         QString call, target;
         for (const auto& record : approvals_->Records(id_)) {
             if (record.turnId != chat.lastTurnId) continue;
-            check(record.native && record.threadId == thread_ && record.sessionId == id_, "Wrong record owner");
+            check(!record.callId.isEmpty() && record.threadId == thread_ && record.sessionId == id_, "Wrong record owner");
             if (record.kind == "autoReview") {
                 check(phase_ == 1 && record.status == "approved" && record.riskLevel == "low", "Guardian did not approve the low-risk request");
                 target = record.targetItemId;

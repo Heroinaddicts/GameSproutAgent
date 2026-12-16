@@ -21,7 +21,7 @@ class GuardianDispatchView final : public AgentApp::IAgentView {
     ICollaborationModule* collaboration_ = nullptr;
     DispatchFixtureAdapter* adapter_ = nullptr;
     QMainWindow* window_ = nullptr;
-    QString main_, owner_;
+    QString main_, owner_, reserve_;
     QString pass_ = qEnvironmentVariable("AGENT_DISPATCH_PASS");
     QElapsedTimer elapsed_;
     int step_ = 0;
@@ -37,12 +37,14 @@ class GuardianDispatchView final : public AgentApp::IAgentView {
         QString error;
         if (pass_ == "original") {
             check(sessions_->CreateChildSession("p", "Tests", "Test Log", "GFoundation", error), error);
+            check(sessions_->CreateChildSession("p", "Reserve", "Record results", "GFoundation", error), error);
         }
         for (const auto& session : sessions_->Sessions("p")) {
             if (session.parentSessionId.isEmpty()) main_ = session.id;
             if (session.name == "Tests") owner_ = session.id;
+            if (session.name == "Reserve") reserve_ = session.id;
         }
-        check(window_ && !main_.isEmpty() && !owner_.isEmpty(), "Missing fixture sessions");
+        check(window_ && !main_.isEmpty() && !owner_.isEmpty() && !reserve_.isEmpty(), "Missing fixture sessions");
         if (pass_ == "review") step_ = 2;
         elapsed_.start();
     }
@@ -51,12 +53,12 @@ class GuardianDispatchView final : public AgentApp::IAgentView {
         QString error;
         CollaborationRequest result;
         // Reserve #1 as a terminal request so it does not occupy either execution slot.
-        check(collaboration_->Create("p", reserved ? owner_ : main_, reserved ? main_ : owner_,
+        check(collaboration_->Create("p", main_, reserved ? reserve_ : owner_,
               QStringLiteral("Log test #%1").arg(number), "Record test results", {},
               QStringLiteral("create-%1").arg(number), result, error), error);
         check(result.number == number, "Wrong request number");
         if (reserved)
-            check(collaboration_->Apply("p", owner_, number, result.revision, "withdraw", {}, {},
+            check(collaboration_->Apply("p", main_, number, result.revision, "withdraw", {}, {},
                                         "withdraw-reservation", result, error), error);
     }
     void toolResult(int number, const QString& actor, const QString& action) {
@@ -85,6 +87,7 @@ class GuardianDispatchView final : public AgentApp::IAgentView {
               "Unexpected approval mode or wrong operation on the turn");
     }
     void done() {
+        check(adapter_->Turns(reserve_).isEmpty(), "Withdrawn reservation started work");
         step_ = -1;
         std::printf("Verified automatic collaboration %s\n", pass_.toUtf8().constData());
         window_->close();

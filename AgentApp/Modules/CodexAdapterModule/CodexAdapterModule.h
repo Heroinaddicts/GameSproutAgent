@@ -14,26 +14,32 @@
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
 #include "IModelSettings.h"
+#include "INativeSkills.h"
 #include "IProjectExecutionModule.h"
 #include "ISessionModule.h"
 #include "../Shared/BackgroundQueue.h"
 
+#include <QDeadlineTimer>
 #include <QHash>
+#include <QMap>
 #include <QJsonObject>
 #include "CodexTransport.h"
 #include <QSet>
-#include <QThreadPool>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 
 struct CodexApprovalPolicy;
-class CodexAdapterModule final : public ICodexAdapterModule, public ICodexRequirementResume {
+class CodexAdapterModule final : public ICodexAdapterModule, public ICodexRequirementResume, public ICodexHistoryPages, public INativeSkills {
 public:
+    bool HasEarlierTurns(const QString& sessionId, const QString& threadId) const override;
+    void LoadEarlierTurns(const QString& sessionId, const QString& threadId, Completion done = {}) override;
     void SetListener(Listener listener) override;
     void Open(const QString& sessionId, const QStringList& roots, const QString& threadId, AgentApprovalMode mode) override;
     void Send(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
-              CodexInputKind kind = CodexInputKind::User, int frozenSpecRevision = -1) override;
+              CodexInputKind kind = CodexInputKind::User, int frozenSpecRevision = -1,
+              const INativeSkills::Selection& skills = {}) override;
     void ResumeRequirement(const QString& sessionId, const QString& requirementId,
                            const QString& text, AgentApprovalMode mode, const QStringList& roots) override;
     void Interrupt(const QString& sessionId) override;
@@ -63,19 +69,26 @@ private:
         ModelSelection nativeModel;
         int nativeWindow = 0;
         std::optional<AgentContextRole> reviewerRole;
-        QJsonObject projectToolConfig;
+        QSet<QString> dynamicCalls;
+        quint64 planVersion = 0;
         QJsonObject effectiveSettings;
         QJsonObject pendingModelResume;
         bool isolatedWorkOrder = false;
         bool isolatedExecutor = false;
         qint64 activeTicket = 0;
+        int activeRevision = 0;
         QJsonObject sessionWork;
+        QJsonArray skillInputs;
+        bool isolatedDynamicTools = false;
         std::optional<DirectResume> resume;
         NativeSpecBinding spec;
-        QString lastNativeTurn;
-        QSet<QString> endedTurns;
+        QSet<QString> endedTurns;    // Includes reconciled headers, to reject late native notifications.
+        QSet<QString> replayedTurns; // Only bodies imported for the current display cursor.
+        QString earlier;
+        QSet<QString> historyCursors;
+        quint64 pageRequest = 0;
         quint64 startRequest = 0;
-        QString bindingError;
+        QString bindingError, recoverySource;
         bool verifying = false;
         QString turnId;
         DocumentOutput::Policy output;
@@ -93,13 +106,14 @@ private:
     };
     using Reply = std::function<void(const QJsonObject&, const QString&)>;
     void SendInput(const QString& sessionId, const QString& text, AgentApprovalMode mode, const QStringList& roots,
-                   CodexInputKind kind, const QString& requirementId, int frozenSpecRevision = -1);
+                   CodexInputKind kind, const QString& requirementId, int frozenSpecRevision = -1,
+                   const INativeSkills::Selection& skills = {});
     bool CheckRequirement(DirectResume& resume, QString& error) const;
     bool CaptureSpec(const QString& project, int& revision, QString& error) const;
     bool RestoreSpec(const QString& actor, Session& session, const QJsonArray& history, const QString& turn, QString& error) const;
     bool InheritSpec(const QString& actor, Session& session, QString& error) const;
     bool ConfirmSpec(const QString& actor, Session& session, const QString& turn);
-    void NativeTurnStarted(const QString& actor, const QString& thread, const QString& turn);
+    void NativeTurnStarted(const QString& actor, const QString& thread, const QString& turn, const QString& clientTurnId);
     bool DispatchSpec(const AgentSession& owner, const Session& session, const CollaborationOrigin& origin,
                       int& revision, QString& error) const;
     bool BindRequirementContext(const QString& project, const Session& session, QJsonObject& facts, QString& error) const;
@@ -115,6 +129,7 @@ private:
         QString turnId;
         int receiptLimit = 2048;
         bool launched = false;
+        QHash<QString,QJsonObject> testProofs;
     };
     struct Batch {
         ProjectToolCall parent;
@@ -128,6 +143,12 @@ private:
         bool resuming = false;
     };
 
+#include "NativeQueue.inc"
+#include "NativeSkills.inc"
+#include "NativeAgents.inc"
+#include "NativeMemory.inc"
+
+private:
     bool Initialize(AgentApp::AgentModuleApi*) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
     void Release(AgentApp::AgentModuleApi*) noexcept override;
@@ -135,7 +156,15 @@ private:
     void ProcessLost(const QString& cause);
     void Receive(const QJsonObject& message, bool replay = false);
     struct Resume;
-    void Restore(const QString& sessionId, const QJsonObject& thread, bool isChild);
+    struct TopicSearch;
+    void FindEarlierTopic(const std::shared_ptr<TopicSearch>& search);
+    void ResumeNativeThread(const QString& actor, const QJsonObject& params, Reply reply);
+    void ResumeThreadPage(const QString& sessionId, const QJsonObject& params, Reply apply);
+    DispatchToolScope HistoryScope(const QString& actor, const QJsonObject& turn) const;
+    DispatchToolScope BeginHistoryTurn(const QString& actor, const QString& thread, const QJsonObject& turn);
+    CodexChatMessage TraceNativeItem(const QString& actor, const QString& thread, const QString& turn,
+                                     const QJsonObject& item, bool terminal, const DispatchToolScope& scope);
+    void Restore(const QString& sessionId, const QJsonObject& thread);
     void RestoreBatch(const std::shared_ptr<Resume>& state);
     void FinishRestore(const QString& id);
     void DrainServerCalls();
@@ -143,6 +172,7 @@ private:
     void Write(const QJsonObject& object);
     void Request(const QString& method, const QJsonObject& params, Reply callback, int timeoutMs = 0);
     void RequestRpc(const QString& method, const QJsonObject& params, RpcReply callback, int timeoutMs);
+    void UnsubscribeAbandonedThread(const QJsonObject& thread);
     void OpenThread(const QString& sessionId);
     void OpenConfiguredThread(const QString& sessionId, const QJsonObject& config);
     void RequestThread(const QString& sessionId, const QJsonObject& config);
@@ -152,7 +182,7 @@ private:
     bool ResolveModel(const QString& actor, ModelSelection& model, QString& error) const;
     void PrepareTurn(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind);
     QString ExecutionOwner(const QString& actor) const;
-    void RecoverExecution(const ProjectExecutionWork& work, bool includeTurns = true);
+    void RecoverExecution(const ProjectExecutionWork& work);
     AgentContextRole ContextRole(const QString& agentId) const;
     void StartTurn(const QString& sessionId, const QString& text, CodexInputKind kind);
     void CloseReviewerRoute(const QString& sessionId, const Session& session);
@@ -162,7 +192,8 @@ private:
     IAgentTraceWriter* trace_ = nullptr;
     AgentTraceRef TraceRef(const QString& actor, const QString& thread, const QString& turn) const;
     void TraceItem(const AgentTraceRef&, const QJsonObject&, bool completed, qint64 eventMs=-1);
-    IToolRunModule::Completion TraceTool(const ProjectToolCall&, IToolRunModule::Completion, qint64 number, int revision = 0);
+    IToolRunModule::Completion TraceTool(const ProjectToolCall&, IToolRunModule::Completion, qint64 number, int revision = 0,
+                                         qint64 startedMs = -1, qint64 completedMs = -1);
     struct FileQuery { ProjectToolCall call; IToolRunModule::Completion reply; };
     QHash<QString, QList<FileQuery>> fileQueries_;
     void StartNextQuery(const QString& session);
@@ -242,9 +273,18 @@ private:
     QHash<QByteArray, NativePrompt> nativePrompts_;
     QHash<QByteArray, NativeStop> nativeStops_;
     quint64 connectionGeneration_ = 0;
-    std::unique_ptr<ProjectToolServer> toolServer_;
+    QJsonArray projectTools_;
+    const QJsonArray& ProjectToolDefinitions() const { return projectTools_; }
+    QHash<QByteArray,ProjectToolCall> nativeToolRequests_;
+    bool NativeToolAllowed(const ProjectToolCall& call, const Session& live) const;
+    bool ProjectToolAllowed(const QString& actor, const Session& live, const QString& name) const;
+    void NativeToolCall(const QJsonValue& id, const QJsonObject& params);
+    void ReplyNativeTool(const QJsonValue& id, bool ok, const QString& text);
+    void ResolveNativeTool(const QJsonObject& params);
+    void ForgetNativeTools(const QString& thread = {}, const QString& turn = {});
     std::unique_ptr<CodexTransport> transport_;
-    QThreadPool historyPool_;
+    quint64 nextPageRequest_ = 0;
+    QHash<quint64,Completion> historyRequests_;
     DocumentOutput::DraftQueue drafts_;
     AgentApp::BackgroundQueue workspaceChecks_;
     QHash<QString,std::shared_ptr<Resume>> restoring_;
@@ -261,13 +301,13 @@ private:
     QHash<QString, PolicyChange> policyChanges_;
     quint64 policySerial_ = 0;
     QHash<QString, QString> sessionByThread_;
-    QHash<int, RpcReply> pending_;
+    QHash<qint64, RpcReply> pending_;
+    QMap<qint64, QDeadlineTimer> expiredThreadStarts_;
     const IModelSettings* modelSettings_ = nullptr;
-    ModelSelection legacyModel_;
     QStringList credentialEnvironment_;
     QString localShell_;
     QString disconnectCause_;
-    int nextRequest_ = 0;
+    qint64 nextRequest_ = 0;
     quint64 nextStartRequest_ = 0;
     bool ready_ = false;
 };

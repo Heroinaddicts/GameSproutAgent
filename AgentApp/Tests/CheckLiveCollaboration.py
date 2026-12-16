@@ -51,8 +51,8 @@ def main(agent, driver, scratch, mode):
         deliveries = [e for e in events if e["action"] == "deliver"]
         component = ticket["title"].split()[0]
         assert events[1]["operation"].startswith("scheduler:accept:")
-        assert events[-1]["action"] == "sign" and events[-1]["operation"].startswith("mcp:")
-        assert deliveries[-1]["operation"].startswith("mcp:") and deliveries[-1]["snapshot"]
+        assert events[-1]["action"] == "sign" and events[-1]["operation"].startswith("dynamic:")
+        assert deliveries[-1]["operation"].startswith("dynamic:") and deliveries[-1]["snapshot"]
         assert f"{component}/rule.py" in deliveries[-1]["paths"]
     agents = json.loads((profile / "budget/sessions.json").read_bytes())["agents"]
     observed = {}

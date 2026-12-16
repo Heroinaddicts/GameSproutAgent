@@ -155,6 +155,60 @@ struct TicketWriteFixture {
 
     void restart() { tools.Release(nullptr); } // Clear memory and reopen receipts from the same data directory.
 
+    void verifyReadOnlyBoundary() {
+        QString error;
+        check(tools.PrepareReceipts("demo","actor",1,1,error),"cannot initialize receipt manifest");
+        const auto manifest=ticket+"/receipts-1.json";
+        const auto empty=load(manifest);
+        check(empty["version"]==1 && empty["number"]==1 && empty["revision"]==1 && empty["project"]=="demo" &&
+              empty["session"]=="actor" && empty["workspaceId"]==load(ticket+"/identity.json")["workspaceId"] &&
+              empty["items"].isArray() && empty["items"].toArray().isEmpty(),"wrong initial receipt manifest");
+        const auto deny=[&](ProjectToolCall c) {
+            c.verificationOnly=true;
+            int rejected=0;
+            execute(c,[&](bool ok,const QString& why){ if (!ok && !why.isEmpty()) ++rejected; });
+            check(rejected==1 && tools.jobs_.isEmpty(),"restricted operation reached the worker");
+        };
+        deny(patch("edit","old","new"));
+        deny(call("create","ticket_create_file",{{"content","blocked"}}));
+        deny(call("stage","ticket_stage_text",{{"text","blocked"}}));
+        for (const QString mode : {"default","plugin"}) {
+            auto c=call(mode,"ticket_build",{});
+            c.arguments={{"mode",mode},{"system","go"},{"cwd","Owner"}};
+            deny(c);
+        }
+        for (const QString name : {"run_project_command","edit_file","create_file","export_command"}) {
+            ProjectToolCall c{"actor","thread","turn",name,root,name,{{"path",rel},{"content","blocked"}}};
+            c.outputDirectory=temp.filePath("result");
+            deny(c);
+        }
+        auto read=call("allowed","ticket_read_file",{});
+        read.verificationOnly=true;
+        check(run(read)["status"]=="completed" && version(target)==hash("old") &&
+              !QFileInfo::exists(ledger),"restricted read or disk protection failed");
+        const auto id=receiptId(read);
+        const auto items=load(manifest)["items"].toArray();
+        check(items.size()==1 && items.first().toObject()["id"]==id &&
+              items.first().toObject()["sha256"]==version(receipts+"/"+id+".json"),"wrong receipt reference");
+        check(QFile::remove(manifest),"remove generated receipt index");
+        restart();
+        check(tools.PrepareReceipts("demo","actor",1,1,error) && load(manifest)["items"].toArray()==items,
+              "cold recovery failed to regenerate the receipt index");
+        auto other=read;
+        other.callId="missing-input";
+        other.arguments["path"]="Owner/missing.txt";
+        check(run(other)["status"]=="failed" && load(manifest)["items"].toArray().size()==2,
+              "failed receipt missing from the same revision");
+        const auto digest=version(manifest);
+        for (const auto& removed : {receiptId(other),id}) {
+            check(QFile::remove(receipts+"/"+removed+".json"),"cannot simulate missing receipt");
+            restart();
+            error.clear();
+            check(!tools.PrepareReceipts("demo","actor",1,1,error) && !error.isEmpty() && version(manifest)==digest,
+                  "cold recovery replaced a previously published index after losing receipt originals");
+        }
+    }
+
     void unblockPublication(const ProjectToolCall& call, bool cancel) {
         if (cancel) tools.Cancel(call.sessionId,call.turnId);
         resumeWrite.release();
@@ -762,6 +816,7 @@ int main(int argc,char** argv) {
                   "A cancelled output RPC published a document");
         }
         wrongWorkspaceBinding();
+        TicketWriteFixture{}.verifyReadOnlyBoundary();
         unavailablePlatform();
         concurrentEdits(false);
         concurrentEdits(true);

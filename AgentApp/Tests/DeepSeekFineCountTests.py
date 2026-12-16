@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from BudgetRelayTests import agent_facts, encode, read_facts, request
+from BudgetRelayTests import workflow_summary, agent_facts, encode, read_facts, request
 
 
 ORIGIN = "https://api.deepseek.com/v1"
@@ -154,9 +154,12 @@ def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=13107
         facts = {**agent_facts("component", "fixture"), "agent_role": "component_lead", "session_id": "component"}
         if assigned:
             facts.update(isolated_work_order=True, isolated_executor=assigned == "execute")
-            relay.ticket_context = lambda *args: ({"ticket":{"number":6,"revision":2,"kind":assigned}}, {})
+            relay.ticket_context = lambda *args: ({"ticket":{"number":6,"revision":2,"kind":assigned,"phase":"running"},"workflow":workflow_summary(2,executing=assigned=="execute")}, {})
+        published = min(window, target or window)
+        reserve = min(published//4,16384 if origin == ORIGIN and published >= 65536 else 4096)
         relay.policy.write_bytes(encode({"version": 2, "agents": {"component": {"thread": "small", "project": "fixture",
-                                        "target": target, "role": "component_lead", "pinnedContext": facts}},
+                                        "target": target, "role": "component_lead", "pinnedContext": facts,
+                                        "budgetPolicy":dict(window=published,reserve=reserve,margin=8)}},
                                         "executionPolicy": {"version": 1, "mode": "serial"},
                                         "projectSessions": {"fixture": [{"id": "component"}]}}))
         relay.model_routes = module.ModelRoutes(logical, model, window, "Bearer " + state.api_key, None)
@@ -190,16 +193,16 @@ def check_output_parts(guard, root, projection):
     path = "@output/策划案.html"
     base = {"path":path, "content":"<!DOCTYPE html><body>", "part":1, "final":False}
     def call(args):
-        return {"type":"function_call","call_id":"write1","namespace":"mcp__gamesprout_project",
+        return {"type":"function_call","call_id":"write1",
                 "name":"create_file","arguments":json.dumps(args)}
     def reply(*items):
         return {"status":"completed","output":list(items),"usage":{"input_tokens":117110,"output_tokens":2100}}
-    tools = [{"type":"namespace","name":"mcp__gamesprout_project","tools":[
+    tools = [
         {"name":"create_file","type":"function","parameters":{"type":"object",
          "properties":{"path":{"type":"string"},"content":{"type":"string"},"part":{},"final":{}},
          "required":["path","content","part","final"]}},
         {"name":"rea_inspect","type":"function","parameters":{"type":"object",
-         "properties":{"path":{"type":"string"}}}}]}]
+         "properties":{"path":{"type":"string"}}}}]
     history = [{"role":"user","content":"我要你出完整的策划案，用html格式。"}]
     for index in range(10):
         query = {"path":"demo.dll","view":"il","offset":index*10}
@@ -217,7 +220,7 @@ def check_output_parts(guard, root, projection):
         status, result = h.request(payload)
         assert status == 200 and result == h.response_body, (status,result)
         sent = h.records[-1]["body"]
-        published = {t["name"]:t for t in sent["tools"][0]["tools"]}
+        published = {t["name"]:t for t in sent["tools"]}
         assert set(published) == {"create_file","rea_inspect"} and sent["parallel_tool_calls"] is False
         schema = published["create_file"]["parameters"]
         fields = schema["properties"]
@@ -274,7 +277,7 @@ def check_output_parts(guard, root, projection):
         assert status == 400 and len(h.records) == before + 1
         assert "未发布" not in result["error"]["message"] and "工具回执" in result["error"]["message"]
         assert "续写正文" not in projection.ordinary_limit_hint(payload,h.response_body,facts)
-        # The permanent MCP server knows only the normal complete-file shape.
+        # The native tool catalog knows only the normal complete-file shape.
         # A full HTML brief may omit the filename and arrive again via "continue".
         facts.pop("output_filename")
         facts["output_parts_required"] = True
@@ -286,7 +289,7 @@ def check_output_parts(guard, root, projection):
                                               "public_note":{"type":"string","maxLength":240}}}}
         command = {"type":"function","name":"export_command"}
         current = history + [{"role":"user","content":"刚出错了，你继续"}]
-        native = dict(payload,input=current,tools=[dict(tools[0],tools=[create,command,tools[0]["tools"][1]])])
+        native = dict(payload,input=current,tools=[create,command,tools[1]])
         h.response_body = reply(call(base))
         status, result = h.request(native)
         assert status == 200 and result == h.response_body, result
@@ -442,11 +445,10 @@ def check_core(guard, root):
     window = projection.ticket_input([old,extra,mixed,new,new_order],4)
     assert window == [extra,{"role":"user","content":mixed["content"][:1]},new,new_order], window
     assert projection.ticket_input([old,extra,new_order,new],2) == [extra,new_order,new]
-    assert projection.output_allowance(131072,None,True) == 16384
-    assert projection.output_allowance(131072,2048,True) == 2048
-    assert projection.output_allowance(131072,None,False) == 4096
-    assert projection.output_allowance(8192,None,True) == 2048
-    assert projection.output_allowance(8192,10000,True,9000,8000) == 2048
+    for capacity,reserve,requested,expected in ((131072,16384,None,16384),(131072,16384,2048,2048),
+            (131072,4096,None,4096),(8192,16384,None,2048),(8192,8000,10000,2048)):
+        limits = projection.budget_policy(dict(budgetPolicy=dict(window=131072,reserve=reserve,margin=8)))
+        assert projection.request_limits(limits,capacity,requested) == (capacity,expected,capacity-expected-8)
     for kind in ("", "execute", "review"):
         with harness(guard, root / ("first-ticket-" + kind), target=0, window=1048576, assigned=kind) as h:
             policy = json.loads(h.policy.read_bytes())
@@ -462,8 +464,7 @@ def check_core(guard, root):
                         "usage":{"input_tokens":93452,"output_tokens":used}}
             h.response_body = long_reply
             status, response = h.request({"model":MODEL,"input":[{"role":"user","content":"Summarize the review."}],
-                                          "tools":[{"type":"namespace","name":"mcp__gamesprout_project",
-                                                    "tools":[{"type":"function","name":"collaboration_request"}]}]})
+                                          "tools":[{"type":"function","name":"collaboration_request"}]})
             assert status == 200 and response["status"] == "completed", (kind, status, response)
             sent, = [r["body"] for r in h.records if r["path"].endswith("/responses")]
             assert read_facts(sent["input"][0])["output_directory"] == directory
@@ -525,7 +526,8 @@ def check_core(guard, root):
             spec = dict(base_url=ORIGIN, model=MODEL, api_key=h.api_key, context_window=131072,
                         max_output_tokens=cap, output_budget_tokens=cost)
             h.routes.replace({"op":"routes","routes":{token:spec}})
-            policy["agents"]["component"].update(modelRoute=token, modelProfileId="same")
+            policy["agents"]["component"].update(modelRoute=token, modelProfileId="same",
+                budgetPolicy=dict(window=131072,reserve=min(cap,cost or cap),margin=8))
             h.policy.write_bytes(encode(policy))
             status, result = h.request({"model":MODEL,"input":"Fixture.","max_output_tokens":requested})
             assert status == 200, result
@@ -594,7 +596,8 @@ def check_core(guard, root):
         checked, = (event for event in h.events if event["kind"] == "checked")
         assert checked["requestId"] and not checked["rejected"]
         assert (checked["countMode"], checked["estimateSource"]) == ("estimate", "service")
-        assert checked["trimmed"] == checked["droppedPairs"] == 0 and checked["effective"] == 131072
+        assert checked["effective"] == 131072 and checked["inputLimit"] == 131072 - checked["reserve"] - 8
+        assert forwarded["input"][5]["output"] == receipt
         assert checked["reserve"] == forwarded["max_output_tokens"] == 4096
         assert fine["response"]["input_tokens"] < checked["input"] <= checked["effective"] - checked["reserve"] - 8
         usage, = (event for event in h.events if event["kind"] == "usage")
@@ -620,7 +623,7 @@ def check_dispatch_replay(guard, root):
                      "responder":actor if kind == "execute" else "worker", "delivery_version":2}
             notification = {"type":"function_call_output","name":"gamesprout_collaboration_event","output":json.dumps(event)}
             _, raw = module.host_inbox_response(MODEL, [project,actor,thread,event["event_id"],3,args],
-                                               ("mcp__gamesprout_project","collaboration_inbox"),args,False)
+                                               ("","collaboration_inbox"),args,False)
             call, = json.loads(raw)["output"]
             output = {"type":"function_call_output","call_id":call["call_id"],"output":[
                 {"type":"input_text","text":"unique-inbox-evidence-"+kind}]}
