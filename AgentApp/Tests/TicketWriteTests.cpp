@@ -398,17 +398,19 @@ void projectCommand() {
               "a subprocess wrote outside its private copy");
         return reply;
     };
+    // Exercise the real isolation launch before asking WSL for the fixture's guest path.
+    check(run("nonzero","touch /tmp/failed; exit 21","failed").contains("21"),"lost process exit code");
     const auto script = QStringLiteral(
         "set -eu\n"
+        "test ! -e /tmp/failed\n"
         "test \"$(cat example.txt)\" = old\n"
         "test \"$TEMP:$TMP:$TMPDIR:$AGENTAPP_SCRATCH\" = /tmp:/tmp:/tmp:/tmp\n"
         "mkdir run-test\n"
         "/bin/sh -ec 'echo trial > example.txt; echo child > \"$TMP/child.tmp\"; touch run-test/file'\n"
-        "if mkdir %1 || printf overwritten > %2; then exit 82; fi\n"
+        "if mkdir %1/ExportedFBX_animtest || printf overwritten > %1/untouched; then exit 82; fi\n"
         "test -f run-test/file; cat \"$TEMP/child.tmp\"; echo managed-ok\n")
-        .arg(shellPath(base+"/ExportedFBX_animtest"),shellPath(marker));
+        .arg(shellPath(base));
     check(run("parent",script,"completed").contains("managed-ok"),"missing command output");
-    check(run("nonzero","touch /tmp/failed; exit 21","failed").contains("21"),"lost process exit code");
     run("cancel","touch /tmp/stopped; /bin/sh -c 'sleep 60' & wait","cancelled","Owner",true);
     run("next","test ! -e run-test && test ! -e /tmp/child.tmp && test ! -e /tmp/failed && test ! -e /tmp/stopped","completed");
     run("outside","echo invalid","failed","../");
