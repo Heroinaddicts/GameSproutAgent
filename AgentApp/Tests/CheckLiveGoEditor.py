@@ -119,10 +119,14 @@ def check_role(profile, owner, ticket_number, tool):
 
 
 def main(agent, driver, scratch):
+    from TestPluginFixture import temporary_plugins
+
     root = scratch / ("go-" + uuid.uuid4().hex[:10])
-    project, profile, plugins = root / "GoDesk", root / "profile", root / "plugins"
+    project, profile = root / "GoDesk", root / "profile"
     seed(project, profile)
-    shutil.copytree(agent.parent / "Logic", plugins / "Logic", ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
+    plugins = temporary_plugins(root)
+    shutil.copytree(agent.parent / "Logic", plugins / "Logic",
+                    ignore=shutil.ignore_patterns("*.pdb", "*.lib", "*.exp"))
     shutil.copy2(driver, plugins / "Logic/View")
     label = "parcel-" + secrets.token_hex(3)
     edit = "ticket_apply_patch"

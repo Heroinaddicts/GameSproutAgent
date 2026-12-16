@@ -12,6 +12,7 @@ import uuid
 from CheckMissingRolloutRecovery import THREAD, TURN, seed_projects
 from CheckQueuedDispatchRecovery import drive, events, jobs, read, seed, server, submitted_event, write
 from NativeHistoryFixture import UnavailableHistory
+from TestPluginFixture import temporary_plugins
 
 
 SUBMISSION = "7bf263d466414de9a519e31e460091cb"
@@ -62,7 +63,7 @@ def single_session(agent, host, root, driver):
     journal = profile / "project-execution.json"
     write(journal, dict(version=1, submitted=[dict(project="p", actor=main["id"], owner=main["id"],
                                                    thread=THREAD, turn="", ephemeral=False)]))
-    plugins = root / "plugins"
+    plugins = temporary_plugins(root)
     shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module",
                     ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
     (plugins / "Logic/View").mkdir()

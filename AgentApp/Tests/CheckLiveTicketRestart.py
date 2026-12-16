@@ -137,8 +137,10 @@ def verify(lab, original, checkpoint):
 
 
 def main(agent, driver, scratch):
+    from TestPluginFixture import temporary_plugins
+
     lab = filesystem_path(scratch) / ("parcel-restart-" + uuid.uuid4().hex)
-    host, profile, plugins = lab / "ParcelCapacity", lab / "profile", lab / "plugins"
+    host, profile = lab / "ParcelCapacity", lab / "profile"
     (host / "Packing").mkdir(parents=True)
     (host / SOURCE).write_bytes(b"package packing\n\nfunc Capacity() int { return missingLimit }\n")
     (host / "Packing/go.mod").write_bytes(b"module parcel/packing\n\ngo 1.22\n")
@@ -151,6 +153,7 @@ def main(agent, driver, scratch):
     (profile / "codex").mkdir(parents=True)
     (profile / "codex/config.toml").write_text("[projects." + json.dumps(str(native_path(host))) + ']\ntrust_level = "trusted"\n',
                                                encoding="utf-8")
+    plugins = temporary_plugins(lab)
     shutil.copytree(filesystem_path(agent.parent) / "Logic", plugins / "Logic", ignore=shutil.ignore_patterns("*.lib", "*.pdb", "*.exp"))
     shutil.copy2(filesystem_path(driver), plugins / "Logic/View")
     env = dict(model_environment(), AGENTAPP_DATA_DIR=str(native_path(profile)), AGENT_RESTART_LAB=str(native_path(lab)),

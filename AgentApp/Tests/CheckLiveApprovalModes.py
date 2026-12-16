@@ -78,6 +78,8 @@ class Actor(BaseHTTPRequestHandler):
 
 
 def main(agent, driver, scratch):
+    from TestPluginFixture import temporary_plugins
+
     root = scratch.resolve() / uuid.uuid4().hex[:10]
     project, output = root / "project", root / "output"
     project.mkdir(parents=True)
@@ -86,8 +88,9 @@ def main(agent, driver, scratch):
     for name in ("full", "ask"):
         (project / (name + ".cmake")).write_text(
             f'file(WRITE "${{CMAKE_CURRENT_LIST_DIR}}/../output/{name}.txt" "{root.name}")\n', encoding="utf-8")
-    plugins = root / "plugins"
-    shutil.copytree(agent.parent / "Logic", plugins / "Logic")
+    plugins = temporary_plugins(root)
+    shutil.copytree(agent.parent / "Logic", plugins / "Logic",
+                    ignore=shutil.ignore_patterns("*.pdb", "*.lib", "*.exp"))
     shutil.copy2(driver, plugins / "Logic" / "View")
     upstream_env = model_environment()
     wait_for_model(upstream_env)

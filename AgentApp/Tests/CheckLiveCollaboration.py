@@ -11,13 +11,14 @@ from CheckLiveModel import model_environment, wait_for_model
 
 
 def main(agent, driver, scratch, mode):
+    from TestPluginFixture import temporary_plugins
+
     if mode not in ("serial", "parallel"):
         raise ValueError("Unknown collaboration mode")
     root = scratch.resolve() / f"{mode}-{uuid.uuid4().hex[:10]}"
     project = root / "ParcelLab"
     profile = root / "profile"
     profile.mkdir(parents=True)
-    plugins = root / "plugins"
     checks = []
     for component, operation in (("Packing", "+"), ("Shipping", "*")):
         number = secrets.randbelow(12) + 2
@@ -34,7 +35,9 @@ def main(agent, driver, scratch, mode):
     subprocess.run(["git", "init", "-q", str(project)], check=True)
     print("ParcelLab:", root, flush=True)
     wait_for_model(env)
-    shutil.copytree(agent.parent / "Logic", plugins / "Logic")
+    plugins = temporary_plugins(root)
+    shutil.copytree(agent.parent / "Logic", plugins / "Logic",
+                    ignore=shutil.ignore_patterns("*.pdb", "*.lib", "*.exp"))
     shutil.copy2(driver, plugins / "Logic/View")
     with (root / "desktop.log").open("wb") as log:
         run = subprocess.run([str(agent), "--plugin-dir=" + str(plugins)],

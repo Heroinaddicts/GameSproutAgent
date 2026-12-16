@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from TestPluginFixture import temporary_plugins
 
 
 def write(path, data):
@@ -19,7 +20,7 @@ def main(agent, driver, adapter, scratch):
     print(root, flush=True)
     profile = root / "profile"
     profile.mkdir()
-    plugins = root / "plugins"
+    plugins = temporary_plugins(root)
     shutil.copytree(agent.parent / "Logic", plugins / "Logic",
                     ignore=shutil.ignore_patterns("*.pdb", "CodexAdapterModule.*"))
     shutil.copy2(adapter, plugins / "Logic/Module")

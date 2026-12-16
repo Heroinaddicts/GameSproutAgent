@@ -10,6 +10,7 @@ import uuid
 
 from CheckMissingRolloutRecovery import THREAD, TURN, seed_projects
 from CheckQueuedDispatchRecovery import drive, events, jobs, probes, read, server, submitted_event, write
+from TestPluginFixture import temporary_plugins
 
 
 def interleaver(root):
@@ -61,7 +62,7 @@ def main(agent, host, driver, scratch):
     seed_projects(root, "known-turn")
     write(root / (THREAD + ".json"), {"id":TURN, "status":"completed", "items":[
         {"type":"agentMessage", "id":"answer", "text":"restored evidence"}]})
-    plugins = root / "plugins"
+    plugins = temporary_plugins(root)
     shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module",
                     ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
     (plugins / "Logic/View").mkdir()

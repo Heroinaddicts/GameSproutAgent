@@ -96,9 +96,12 @@ def check_pair(receipts, prefix, model, prompt, authorization_count):
 
 
 def desktop_fixture(agent, driver, root, ports):
+    # The same script runs as a standalone request client under python -I.
+    from TestPluginFixture import temporary_plugins
+
     profile = root / "profile"
     profile.mkdir()
-    plugins = root / "plugins"
+    plugins = temporary_plugins(root)
     modules = plugins / "Logic/Module"
     views = plugins / "Logic/View"
     modules.mkdir(parents=True)

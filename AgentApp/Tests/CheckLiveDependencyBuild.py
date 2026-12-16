@@ -110,10 +110,14 @@ def check_transcript(root, hits, crate_path):
 
 
 def main(agent, driver, scratch):
+    from TestPluginFixture import temporary_plugins
+
     root = scratch.resolve() / uuid.uuid4().hex[:12]
-    plugins, profile = root / "plugins", root / "profile"
+    profile = root / "profile"
     profile.mkdir(parents=True)
-    shutil.copytree(agent.parent / "Logic", plugins / "Logic")
+    plugins = temporary_plugins(root)
+    shutil.copytree(agent.parent / "Logic", plugins / "Logic",
+                    ignore=shutil.ignore_patterns("*.pdb", "*.lib", "*.exp"))
     shutil.copy2(driver, plugins / "Logic/View")
     if os.environ.get("AGENTAPP_TEST_RUST_BIN"):
         (profile / "toolchain-paths.txt").write_text(os.environ["AGENTAPP_TEST_RUST_BIN"] + "\n", encoding="utf-8")

@@ -11,6 +11,7 @@ import uuid
 from CheckMissingRolloutRecovery import THREAD
 from CheckQueuedDispatchRecovery import drive, events, read, seed, server, write
 from NativeHistoryFixture import NativeHistory, PAGES
+from TestPluginFixture import temporary_plugins
 
 
 def serve(root, label):
@@ -109,7 +110,7 @@ if __name__ == "__main__":
         agent, host, scratch, driver = (Path(p).resolve() for p in sys.argv[1:5])
         os.environ["AGENTAPP_PYTHON"] = sys.executable
         root = scratch / uuid.uuid4().hex[:12]
-        plugins = root / "plugins"
+        plugins = temporary_plugins(root)
         shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module",
                         ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
         (plugins / "Logic/View").mkdir()
