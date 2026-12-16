@@ -156,7 +156,15 @@ flowchart TD
 
 用户在后台核对期间点击“更早”时，同一线程的翻页等核对结束后再发出。重开会话优先于等待中的翻页，断线、换线程或游标失效会取消旧请求。不同线程可以并行查询。
 
-排查启动故障时可为单个进程设置 `AGENTAPP_STARTUP_TRACE=1`，捕获标准错误中的 `AgentApp startup` 行。默认关闭。每条记录带进程号、阶段、事件与自进入主函数起的单调耗时，插件以加载序号标识。相同阶段和插件的结束时间减去开始时间就是该阶段耗时。
+## 运行配置与测试隔离
+
+正式宿主使用系统应用数据目录。默认模型、会话指定的模型、服务地址、密钥和预算只取自应用保存的现行配置与凭据。中继使用构建时确定的 Python 绝对路径，以隔离模式启动，通过私有标准输入接收配置。发布时须保证目标机器上该解释器可用。禁止通过环境变量补齐缺失配置。
+
+每次启动 GameSproutCodex 时，适配器仅从宿主同级的 `codex-runtime` 取程序。Release 在后台核对编入宿主的清单摘要、文件集合及各程序摘要。清单或程序变化时停止启动，重新部署经过验证的宿主与配套运行包。内核使用应用指定的独立 `CODEX_HOME`，检测到该目录的 `.env` 时拒绝启动并保留原文件。
+
+仅测试构建生成 `AgentAppTestHost`，负责隔离数据、模拟程序及测试诊断。正式宿主拒绝 `--plugin-dir`，不能启用测试引导。发布使用独立的 `BUILD_TESTING=OFF` 构建目录，禁止混入测试宿主及测试插件。
+
+排查启动故障时可为测试宿主单独设置 `AGENTAPP_STARTUP_TRACE=1`，捕获标准错误中的 `AgentApp startup` 行。默认关闭。每条记录带进程号、阶段、事件与自进入主函数起的单调耗时，插件以加载序号标识。相同阶段和插件的结束时间减去开始时间就是该阶段耗时。
 
 [重启测试驱动](../AgentApp/Tests/CheckQueuedDispatchRecovery.py)在隔离用例目录保存每次启动的 `*.startup.json` 和阶段日志。先查看 `outcome`、`missing`、`first_failed` 和 `last_stage`。若 `driver_killed` 为真，`returncode` 是测试终止进程后的回收结果，判断进程是否自行退出要看终止前的 `exit_code`。没有阶段记录时无法据此断定具体模块卡死。
 
@@ -166,7 +174,7 @@ flowchart TD
 
 更新 GameSproutCodex 时，先按[配套运行包流程](../AgentApp/Tools/Codex/README.md)构建 AgentApp Release。`AgentAppCodexRelease` 在每次 Release 构建前检查运行包。构建、预编译包导入和 CTest 共用 [deploy.py](../AgentApp/Tools/Codex/deploy.py) 的校验逻辑。标准构建目录和自定义输出目录都从 CMake 取得当前配置与宿主路径。
 
-Release 离线验收必须包含 `Agent.Tests.ReleaseRuntime` 和 `Agent.Tests.CodexDeployment`。前者核对实际安装，后者用隔离数据模拟换版和误部署。筛选原生测试时，CTest 会把随包检查加入执行计划。保留所有用例的通过、失败与未运行记录，并核对运行包清单。仅有相同的 Git 提交号不足以确认编译配置。
+Release 离线验收通过 `Agent.Tests.ReleaseRuntime` 核对实际安装，`Agent.Tests.CodexDeployment` 模拟换版和误部署，`Agent.Execution.CodexExecutable` 检查内核定位，`Agent.Tests.HostIsolation` 检查两个宿主的边界。筛选原生测试时，CTest 会把随包检查加入执行计划。保留所有用例的通过、失败与未运行记录，并核对运行包清单。仅有相同的 Git 提交号不足以确认编译配置。
 
 每轮测试保留回执、项目数据和日志，运行时插件单独清理。[CMake 宿主测试](../AgentApp/Tests/FixturePlugins.cmake)只部署所需动态库，同卷优先使用硬链接，无法链接时临时复制。宿主成功、失败或超时返回后，先移除本次部署的文件，再检查结果。[Python 宿主测试](../AgentApp/Tests/TestPluginFixture.py)在独立的临时目录中准备插件，多次启动宿主可复用这份目录，测试进程正常退出或抛出未捕获异常时清理。强制终止测试进程可能跳过清理。验收时检查运行目录是否残留动态库和调试符号，同时保留构建目录中的原始插件和测试驱动。
 
@@ -197,7 +205,7 @@ ctest @offline --show-only=json-v1 > "$run/plan.json"
 if ($LASTEXITCODE) { throw "获取离线清单失败" }
 $tests = (Get-Content -Raw "$run/plan.json" | ConvertFrom-Json).tests
 if ($config -eq "Release") {
-    foreach ($name in "Agent.Tests.ReleaseRuntime", "Agent.Tests.CodexDeployment", "Agent.Execution.NativeHistoryContract", "Agent.Context.NativeToolRecovery") {
+    foreach ($name in "Agent.Tests.ReleaseRuntime", "Agent.Tests.CodexDeployment", "Agent.Execution.CodexExecutable", "Agent.Tests.HostIsolation", "Agent.Execution.NativeHistoryContract", "Agent.Context.NativeToolRecovery") {
         if ($name -notin $tests.name) { throw "Release 验收缺少 $name" }
     }
 }
@@ -217,7 +225,7 @@ python -B AgentApp/Tests/CheckTestResources.py --plan "$run/plan.json" --log "$r
 if ($LASTEXITCODE) { throw "资源调度核对失败" }
 ```
 
-排查工具超时时可为被测应用单独设置 `AGENTAPP_TOOL_TRACE=1`。标准错误里用 `(pid, call)` 关联同一次调用，查看 `phase`、`event`、阶段时长 `elapsed_ms` 和剩余预算 `remaining_ms`。多个阶段可以共用同一个截止时间，不能把各阶段预算相加。工具追踪默认关闭，记录中不含命令、文件名或工具输出正文。
+排查工具超时时可为测试宿主单独设置 `AGENTAPP_TOOL_TRACE=1`。标准错误里用 `(pid, call)` 关联同一次调用，查看 `phase`、`event`、阶段时长 `elapsed_ms` 和剩余预算 `remaining_ms`。多个阶段可以共用同一个截止时间，不能把各阶段预算相加。工具追踪默认关闭，记录中不含命令、文件名或工具输出正文。
 
 受管命令的 `command_run` 记录宿主等待监督进程的结果。若隔离环境内部先触发超时，宿主可能只收到非零退出码。还要核对工具回执和监督器诊断。取消测试等待本次子进程的标准输出，再核对同一次调用的取消、进程退出、租约释放及回执。
 

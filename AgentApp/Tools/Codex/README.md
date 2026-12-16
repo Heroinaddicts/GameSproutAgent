@@ -5,7 +5,7 @@ AgentApp Release 只接受由 Cargo `release` 配置构建、能核对到主仓�
 ## 正常更新
 
 1. 确认主仓 HEAD 中的 `codex_source` 指针已指向要交付的 GameSproutCodex 提交。拉取主仓后，先保存子模块中已有的本地工作，再按以下命令同步。维护私有分支和合并上游见 [GameSproutCodex 维护指南](../../../codex_source/GAMESPROUT.md)。
-2. 准备 Git、Python 3.9+、仓库指定的 Rust 工具链及目标平台构建依赖。使用外部 Cargo 配置时需要 Python 3.11+ 解析 TOML。构建和验收前确保 `AGENTAPP_CODEX_EXE` 没有指向其他程序。先退出正在使用待替换文件的宿主。
+2. 准备 Git、Python 3.9+、仓库指定的 Rust 工具链及目标平台构建依赖。使用外部 Cargo 配置时需要 Python 3.11+ 解析 TOML。先退出正在使用待替换文件的宿主。正式宿主和部署脚本均忽略 `AGENTAPP_CODEX_EXE`。
 3. 正常构建 Release。首次安装或锁定版本变化时，构建会自动准备配套程序。已有包符合要求时只校验并复用，不重复编译 Rust。
 
 ```powershell
@@ -25,6 +25,12 @@ if ($LASTEXITCODE) { throw "Release 构建失败" }
 - Cargo 缓存默认在构建树的 `codex-release-target`，可用 `-DAGENTAPP_CODEX_TARGET_DIR=<独立目录>` 设置。更新时复用同一目录，避免逐版本保存整套中间文件。
 - 离线依赖已准备好时，可设置 `CARGO_NET_OFFLINE=true`。用 `-DAGENTAPP_CODEX_CARGO_CONFIG=<配置文件>` 指定本机依赖源。用 `CARGO_BUILD_TARGET` 选择 Rust 目标，交叉编译时要与宿主架构一致。Windows ARM64 参见[上游 MSVC 环境准备](../../../codex_source/.github/actions/setup-msvc-env/setup-msvc-env.ps1)。
 - 缺件、文件被替换、清单缺失或格式不符时会停止，保留原目录供排查。首次切换到新流程时，把缺少构建记录的旧 `codex-runtime` 单独保留，再运行正常构建。不要给旧文件补写 Release 标签。
+
+## 运行包与宿主一起发布
+
+Release 构建把已验证的原始清单的 SHA-256 编入宿主。在 Windows 上还会逐个检查程序的 PE 架构与构建目标是否一致。清单内容发生变化时必须重新构建宿主，再成套发布。单独调入预编译包后也需执行这一步。发布构建使用独立目录并关闭 `BUILD_TESTING`，不分发测试宿主、测试驱动和模拟程序。
+
+正式宿主只使用应用同级的 `codex-runtime`。每次启动内核前，后台核对 Release 清单与编入宿主的摘要，检查文件集合和每个程序的 SHA-256。缺失、损坏、替换或版本不一致时停止启动，恢复同一构建的完整宿主与运行包后再试。不要通过改环境变量、修改清单或复制单个程序修复。
 
 ## 验收
 
