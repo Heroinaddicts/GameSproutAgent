@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import queue
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -250,13 +249,14 @@ def check(exe, guard, root, peer, case):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", type=Path, default=os.getenv("AGENTAPP_CODEX_EXE"))
     parser.add_argument("--relay", type=Path,
                         default=Path(__file__).resolve().parents[1] / "Modules/ContextBudgetModule/budget_guard.py")
     parser.add_argument("--scratch", type=Path)
     args = parser.parse_args()
-    exe = os.environ.get("AGENTAPP_CODEX_EXE") or shutil.which("codex")
-    if not exe:
-        parser.error("Set AGENTAPP_CODEX_EXE to the Codex CLI used by AgentApp")
+    if not args.exe or not args.exe.is_file():
+        parser.error("Set --exe to the bundled Codex binary")
+    exe = args.exe.resolve()
     if args.scratch:
         args.scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.scratch) as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Responses) as peer:

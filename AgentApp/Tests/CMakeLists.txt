@@ -276,7 +276,11 @@ elseif(WIN32)
         set(relay_test_python "${agent_python_launcher}" -3)
     endif()
 endif()
+set(test_codex_exe "$<TARGET_FILE_DIR:AgentApp>/codex-runtime/codex${CMAKE_EXECUTABLE_SUFFIX}")
 if(relay_test_python)
+    add_test(NAME Agent.Tests.CodexDeployment COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CodexDeploymentTests.py")
+    set_tests_properties(Agent.Tests.CodexDeployment PROPERTIES TIMEOUT 30)
     add_test(NAME Agent.Desktop.ModelSettingsConnection COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsConnection.py" "$<TARGET_FILE:AgentApp>"
         "$<TARGET_FILE:AgentModelSettingsView>" "${CMAKE_CURRENT_BINARY_DIR}/model-settings-connection/$<CONFIG>"
@@ -285,7 +289,7 @@ if(relay_test_python)
     add_executable(AgentExecutionProtocolHost ExecutionProtocolHost.cpp)
     add_test(NAME Agent.Execution.NativeHistoryContract COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeHistoryContract.py" --exe
-        "$<TARGET_FILE_DIR:AgentApp>/codex-runtime/codex${CMAKE_EXECUTABLE_SUFFIX}"
+        "${test_codex_exe}"
         --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-history-contract/$<CONFIG>")
     set_tests_properties(Agent.Execution.NativeHistoryContract PROPERTIES TIMEOUT 120)
     add_test(NAME Agent.Collaboration.CorruptRecovery COMMAND "${Python3_EXECUTABLE}" -B
@@ -473,35 +477,38 @@ if(relay_test_python)
         add_test(NAME Agent.Tools.LockedFileRecovery COMMAND ${ticket_integrity_command} write)
         set_tests_properties(Agent.Tools.LockedFileRecovery PROPERTIES TIMEOUT 180)
     endif()
-    find_program(agent_codex_cli NAMES codex)
-    if(agent_codex_cli OR DEFINED ENV{AGENTAPP_CODEX_EXE})
-        add_test(NAME Agent.Context.NativeMemoryIsolation COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
-            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-memory/$<CONFIG>")
-        set_tests_properties(Agent.Context.NativeMemoryIsolation PROPERTIES TIMEOUT 120)
-        add_test(NAME Agent.Context.NativeBudgetWindows COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeBudgetWindows.py" "$<TARGET_FILE:AgentApp>"
-            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-windows/$<CONFIG>")
-        set_tests_properties(Agent.Context.NativeBudgetWindows PROPERTIES TIMEOUT 120)
-        add_test(NAME Agent.Context.NativeHostRecovery COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
-            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --exercise-tools
-            --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-host/$<CONFIG>")
-        set_tests_properties(Agent.Context.NativeHostRecovery PROPERTIES TIMEOUT 120)
-        add_test(NAME Agent.Context.NativeOutputBatch COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeOutputBatch.py" "$<TARGET_FILE:AgentApp>"
-            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-output-batch/$<CONFIG>")
-        set_tests_properties(Agent.Context.NativeOutputBatch PROPERTIES TIMEOUT 150)
-        add_test(NAME Agent.Context.NativeToolRecovery COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeToolRecovery.py"
-            --exe "$<TARGET_FILE_DIR:AgentApp>/codex-runtime/codex${CMAKE_EXECUTABLE_SUFFIX}"
-            --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-recovery/$<CONFIG>")
-        set_tests_properties(Agent.Context.NativeToolRecovery PROPERTIES TIMEOUT 120)
-        add_test(NAME Agent.Context.NativeOverflow COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeContextOverflow.py"
-            --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-overflow/$<CONFIG>")
-        set_tests_properties(Agent.Context.NativeOverflow PROPERTIES TIMEOUT 120)
-    endif()
+    # Use the paired runtime even when no system CLI was present at configure time.
+    add_test(NAME Agent.Context.NativeMemoryIsolation COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-memory/$<CONFIG>")
+    set_tests_properties(Agent.Context.NativeMemoryIsolation PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Context.NativeBudgetWindows COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeBudgetWindows.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-windows/$<CONFIG>")
+    set_tests_properties(Agent.Context.NativeBudgetWindows PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Context.NativeHostRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --exercise-tools
+        --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-host/$<CONFIG>")
+    set_tests_properties(Agent.Context.NativeHostRecovery PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Context.NativeOutputBatch COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeOutputBatch.py" "$<TARGET_FILE:AgentApp>"
+        "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-output-batch/$<CONFIG>")
+    set_tests_properties(Agent.Context.NativeOutputBatch PROPERTIES TIMEOUT 150)
+    add_test(NAME Agent.Context.NativeToolRecovery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeToolRecovery.py"
+        --exe "${test_codex_exe}"
+        --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-recovery/$<CONFIG>")
+    set_tests_properties(Agent.Context.NativeToolRecovery PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Context.NativeOverflow COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeContextOverflow.py" --exe "${test_codex_exe}"
+        --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-overflow/$<CONFIG>")
+    set_tests_properties(Agent.Context.NativeOverflow PROPERTIES TIMEOUT 120)
+    # Pin only the paired-runtime clients. Simulated hosts supply their own executables.
+    set_property(TEST Agent.Context.NativeMemoryIsolation Agent.Context.NativeBudgetWindows
+        Agent.Context.NativeHostRecovery Agent.Context.NativeOutputBatch Agent.Context.NativeToolRecovery
+        Agent.Context.NativeOverflow Agent.Execution.NativeHistoryContract APPEND PROPERTY ENVIRONMENT
+        "AGENTAPP_CODEX_EXE=${test_codex_exe}")
     add_test(NAME Agent.Collaboration.OutputLimitRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
         "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
@@ -781,5 +788,29 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckTestResources.py"
         --ctest "${CMAKE_CTEST_COMMAND}" --config=$<CONFIG>
         --registration "${CMAKE_CURRENT_BINARY_DIR}/CTestTestfile.cmake")
+endif()
+# CTest automatically includes a required fixture even for a single -R selection.
+# Single-config builds also need the check when ctest is invoked without -C.
+string(TOUPPER "${CMAKE_BUILD_TYPE}" test_build_type)
+if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
+    if(CMAKE_CONFIGURATION_TYPES)
+        set(release_only CONFIGURATIONS Release)
+    endif()
+    if(relay_test_python)
+        set(check_runtime ${relay_test_python} -I -B "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/Codex/deploy.py"
+            --app "$<TARGET_FILE:AgentApp>" --config Release --verify)
+    else()
+        message(WARNING "Release runtime verification requires Python 3")
+        set(check_runtime "${CMAKE_COMMAND}" -E false)
+    endif()
+    # Inherit the caller's environment here so deploy.py can reject a conflicting override.
+    add_test(NAME Agent.Tests.ReleaseRuntime COMMAND ${check_runtime} ${release_only})
+    set_tests_properties(Agent.Tests.ReleaseRuntime PROPERTIES FIXTURES_SETUP agent_release_runtime TIMEOUT 60)
+    get_property(registered_tests DIRECTORY PROPERTY TESTS)
+    foreach(name IN LISTS registered_tests)
+        if(name MATCHES "^Agent[.](Execution[.]Native|Context[.]Native|Desktop[.]Live)")
+            set_property(TEST "${name}" APPEND PROPERTY FIXTURES_REQUIRED "$<$<CONFIG:Release>:agent_release_runtime>")
+        endif()
+    endforeach()
 endif()
 include(TestResources.cmake)
