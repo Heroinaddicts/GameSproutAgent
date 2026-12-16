@@ -20,7 +20,7 @@ import ticket_context
 @contextmanager
 def measured():
     reads, scans = [], []
-    original, scan, listing = Path.read_bytes, os.scandir, os.listdir
+    original, scan, listing = ticket_context.read_state_bytes, os.scandir, os.listdir
 
     def watched(path):
         reads.append(path)
@@ -32,7 +32,7 @@ def measured():
             return fn(path)
         return wrapper
 
-    with patch.object(Path, "read_bytes", watched), patch.object(os, "scandir", count(scan)), \
+    with patch.object(ticket_context, "read_state_bytes", watched), patch.object(os, "scandir", count(scan)), \
             patch.object(os, "listdir", count(listing)):
         yield reads, scans
 
@@ -69,6 +69,50 @@ def seed_builds(f, count):
 
 
 class ReceiptHistory(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing")
+    def test_review_dispatch_during_atomic_replacement(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dispatch = root / "collaboration-dispatch.json"
+            job = dict(owner="lead", eventId="review-1", turn="review-turn", number=1,
+                       revision=3, kind="review", phase="running")
+            save(dispatch, dict(version=1, jobs=[job], turns=[]))
+            save(root / "collaborations/1.json", dict(project="demo", number=1, requester="lead",
+                 responder="worker", title="Review", acceptance="Verify", events=[
+                     dict(action="create"), dict(action="accept"),
+                     dict(action="deliver", actor="worker", snapshot="candidate")]))
+            facts = dict(project_id="demo", agent_id="lead", session_id="lead",
+                         isolated_work_order=True, verificationOnly=True)
+
+            def review():
+                return ticket_context.work_context(root, facts, "thread", job["turn"], None)[0]
+
+            @contextmanager
+            def writer(share):
+                # Hold DELETE access throughout the read, as in a Windows atomic rename.
+                delete_access = 0x10000
+                handle = _winapi.CreateFile(str(dispatch), _winapi.GENERIC_WRITE | delete_access,
+                                            share, 0, _winapi.OPEN_EXISTING, 0, 0)
+                try:
+                    yield
+                finally:
+                    _winapi.CloseHandle(handle)
+
+            share_read, share_write, share_delete = 1, 2, 4
+            with writer(share_read | share_write | share_delete):
+                state = review()
+                self.assertEqual(state["ticket"]["kind"], "review")
+                self.assertEqual(state["delivery"]["snapshot"], "candidate")
+                self.assertTrue(state["workflow"]["verificationOnly"])
+            with writer(share_write | share_delete), self.assertRaises(PermissionError):
+                review()
+            replacement = dispatch.with_suffix(".new")
+            save(replacement, dict(version=1, jobs=[], turns=[]))
+            replacement.replace(dispatch)
+            self.assertIsNone(review())
+
     def test_history_size_and_one_long_revision(self):
         with tempfile.TemporaryDirectory(prefix="receipt-history-") as directory:
             f = RecoveredReadFixture(Path(directory), None)
@@ -144,20 +188,13 @@ class ReceiptHistory(unittest.TestCase):
             seed_builds(f, count)
             self.assertEqual(len(f.manifest.entries), count)
             f.manifest.publish()
-            reads = []
-            original = Path.read_bytes
-
-            def watched(path):
-                if path.parent == receipts:
-                    reads.append(path)
-                return original(path)
 
             def snapshot(expected, expected_reads):
-                reads.clear()
-                with patch.object(Path, "read_bytes", watched):
+                with measured() as (reads, scans):
                     state, _ = ticket_context.tool_progress(profile, f.project, f.actor, f.thread,
                                                             1, f.revision, ["src"], [])
-                self.assertEqual(len(reads), expected_reads)
+                self.assertEqual(scans, [])
+                self.assertEqual(sum(path.parent == receipts for path in reads), expected_reads)
                 self.assertEqual(state["last_build"]["call_id"], str(expected))
                 return state["last_build"]["candidate_version"]
 

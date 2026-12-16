@@ -255,14 +255,14 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
         if (c.name == "run_isolated_command" && details.value("workspaceChanged").isBool())
             row["workspaceChanged"] = details.value("workspaceChanged");
     }
-    // Hash exactly the bytes committed by QSaveFile, including whitespace and
+    // Hash exactly the bytes committed by SaveBytes, including whitespace and
     // version. A second open here would race a later receipt replacement.
     row["version"] = 1;
     const auto bytes = QJsonDocument(row).toJson(QJsonDocument::Indented);
     const auto name = filename(c);
-    QSaveFile file(dir.filePath(name));
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
-        error = QStringLiteral("无法保存工具回执：") + file.errorString();
+    QString reason;
+    if (!AgentApp::StateFile::SaveBytes(dir.filePath(name), bytes, reason)) {
+        error = QStringLiteral("无法保存工具回执：") + reason;
         return false;
     }
     if (recovered) {

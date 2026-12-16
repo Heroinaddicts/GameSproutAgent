@@ -64,6 +64,45 @@ void save(const QString& path, const QJsonObject& data) {
     check(AgentApp::StateFile::Save(path,data,error),"fixture state write");
 }
 
+#ifdef Q_OS_WIN
+void sharedStateReplacement() {
+    QTemporaryDir dir;
+    check(dir.isValid(),"state directory");
+    const auto path = dir.filePath("state.json");
+    const auto native = QDir::toNativeSeparators(path);
+    const QJsonObject first{{"version",1},{"revision",1},{"text","首版\n完整内容"}};
+    const QJsonObject next{{"version",1},{"revision",2},{"text","新版本"}};
+    save(path,first);
+    const auto original = version(path);
+    auto reader = [&](DWORD share) {
+        HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()), GENERIC_READ,
+                                    share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(handle != INVALID_HANDLE_VALUE,"open state reader");
+        return handle;
+    };
+    {
+        const auto held = reader(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        const auto close = qScopeGuard([&]{ CloseHandle(held); });
+        save(path,next);
+        char bytes[1024];
+        DWORD size = 0;
+        check(ReadFile(held,bytes,sizeof(bytes),&size,nullptr) && hash(QByteArray(bytes,size)) == original &&
+              QJsonDocument::fromJson(QByteArray(bytes,size)).object() == first,"reader lost the old snapshot");
+        check(load(path) == next,"a new reader did not see the complete replacement");
+    }
+    const auto committed = version(path);
+    {
+        const auto held = reader(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        const auto close = qScopeGuard([&]{ CloseHandle(held); });
+        QString error;
+        check(!AgentApp::StateFile::Save(path,first,error) && !error.isEmpty(),"replacement bypassed delete sharing");
+    }
+    check(version(path) == committed && load(path) == next,"failed replacement changed committed state");
+    const auto entries = QDir(dir.path()).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    check(entries == QStringList{"state.json"},"state replacement left a temporary file");
+}
+#endif
+
 QJsonObject output(const QJsonObject& row) {
     return QJsonDocument::fromJson(row["output"].toString().toUtf8()).object();
 }
@@ -815,6 +854,9 @@ int main(int argc,char** argv) {
             check(row["status"] == "cancelled" && !QFileInfo::exists(c.outputDirectory + "/plan.html"),
                   "A cancelled output RPC published a document");
         }
+#ifdef Q_OS_WIN
+        sharedStateReplacement();
+#endif
         wrongWorkspaceBinding();
         TicketWriteFixture{}.verifyReadOnlyBoundary();
         unavailablePlatform();

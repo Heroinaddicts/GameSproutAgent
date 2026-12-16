@@ -38,11 +38,16 @@ DOC = projection.DOC
 project_request = projection.project_request
 
 try:
-    from ticket_context import effective_read_page, verification_only
+    from ticket_context import effective_read_page, read_state_bytes, verification_only
 except ModuleNotFoundError:  # Embedded runners may load the relay by filename.
     ticket_module = sibling("ticket_context")
     effective_read_page = ticket_module.effective_read_page
+    read_state_bytes = ticket_module.read_state_bytes
     verification_only = ticket_module.verification_only
+
+
+def read_host_json(path):
+    return json.loads(read_state_bytes(path).decode("utf-8-sig"))
 
 
 def encode(obj):
@@ -1801,7 +1806,7 @@ def session_workflow(root, context, project, actor, thread):
         raise ValueError("当前会话的开发流程绑定无效。")
     path = root / "session-work" / (binding["id"] + ".json")
     try:
-        state = json.loads(path.read_text(encoding="utf-8-sig"))
+        state = read_host_json(path)
     except (OSError, ValueError):
         raise ValueError("无法读取当前会话的开发流程。") from None
     expected = dict(version=1, number=binding["number"], id=binding["id"], project=project, actor=actor, thread=thread)
@@ -3148,7 +3153,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "-1"))
             if not 0 < size <= 32 * 1024 * 1024 or self.headers.get("Content-Encoding", "identity") != "identity":
                 return self.fail(413, "模型请求超过传输上限，或使用了不支持的内容编码")
-            policy = json.loads(s.policy.read_text(encoding="utf-8-sig"))["agents"]
+            policy = read_host_json(s.policy)["agents"]
             req = json.loads(self.rfile.read(size),object_pairs_hook=unique_object)
             if not isinstance(req, dict):
                 return self.fail(400, "请求格式无效")
@@ -3218,7 +3223,7 @@ class Handler(BaseHTTPRequestHandler):
                 stat = s.policy.stat()
                 stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
                 if stamp != serial_stamp:
-                    snapshot = json.loads(s.policy.read_text(encoding="utf-8-sig"))
+                    snapshot = read_host_json(s.policy)
                     if parallel_execution(snapshot):
                         current_registry = snapshot
                         return True
@@ -3233,7 +3238,7 @@ class Handler(BaseHTTPRequestHandler):
                 if project_ticket is None:
                     return
             if current_registry is None:
-                current_registry = json.loads(s.policy.read_text(encoding="utf-8-sig"))
+                current_registry = read_host_json(s.policy)
             current_policy = current_registry["agents"]
             current = current_policy.get(parent_id, {})
             context = row.get("pinnedContext")

@@ -1042,6 +1042,10 @@ def execute(thread, turn, label):
                     result = json.loads((root / ("returned-" + n)).read_text())
                     assert result["success"] and json.loads(result["contentItems"][0]["text"])[0]["status"] == "completed"
         elif label == "review":
+            if verification_ticket:
+                # The verification menu reads the dispatch projection written during turn/started.
+                send({"id":"ready-" + turn,"method":"fixture/barrier","params":{}})
+                wait("ready-" + turn)
             assert set(menu(thread,turn)) == {"collaboration_inbox","collaboration_request"}
             for forbidden in ("delegate_tasks", "read_file", "create_file", "edit_file", "exec_command", "apply_patch", "rea_inspect"):
                 assert not tool(thread, turn, "deny-"+forbidden, forbidden, {})["success"]

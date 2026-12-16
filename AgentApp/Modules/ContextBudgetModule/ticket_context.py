@@ -48,9 +48,37 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+if os.name == "nt":
+    import _winapi
+    import msvcrt
+
+    def _open_state(path, flags):
+        # A QSaveFile commit can hold DELETE access to the destination.
+        # Share the rename while reading one generation via a single handle.
+        share_read, share_write, share_delete = 1, 2, 4
+        try:
+            handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, share_read | share_write | share_delete,
+                                        0, _winapi.OPEN_EXISTING, 0, 0)
+        except OSError as error:
+            error.filename = path
+            raise
+        try:
+            return msvcrt.open_osfhandle(handle, flags)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+
+
+def read_state_bytes(path):
+    if os.name != "nt":
+        return path.read_bytes()
+    with open(path, "rb", buffering=0, opener=_open_state) as source:
+        return source.read()
+
+
 def state_file(path):
     try:
-        return json.loads(path.read_bytes())
+        return json.loads(read_state_bytes(path))
     except FileNotFoundError:
         return {}
 
@@ -163,7 +191,7 @@ def manifest(path, identity, field):
     if stamp is None:
         return None, None
     try:
-        data = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+        data = json.loads(read_state_bytes(path), object_pairs_hook=unique_fields)
     except (OSError,ValueError,RecursionError):
         return None, None
     if (not isinstance(data,dict) or type(data.get("version")) is not int or data["version"] != 1
@@ -192,7 +220,7 @@ def receipt_rows(profile, directory, identity):
 def receipt_header(path, file_stamp, expected=None):
     # QSaveFile atomically replaces running receipts. Cache only their headers.
     try:
-        raw = path.read_bytes()
+        raw = read_state_bytes(path)
         if expected and digest(raw) != expected:
             return None
         row = json.loads(raw,object_pairs_hook=unique_fields)
@@ -356,7 +384,7 @@ def retained_source(pages, byte_budget, locations=(), requested=None, max_lines=
         if not targeted and (span in recent or len(recent) >= 4):
             continue
         try:
-            raw = row["receipt_path"].read_bytes()
+            raw = read_state_bytes(row["receipt_path"])
             # This binds the reopened text to every original identity field, arguments and output.
             if digest(raw) != row["read_digest"]:
                 continue
@@ -645,7 +673,7 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
     edits, recent_reads, pending = {}, {}, {}
     lookups = {}
     imports = ticket_dir / "imports.json"
-    imports_raw = imports.read_bytes() if imports.exists() else b""
+    imports_raw = read_state_bytes(imports) if imports.exists() else b""
     imports_version = digest(imports_raw)
     imported = json.loads(imports_raw) if imports_raw else {}
     if imported.get("files") or imported.get("pending"):
