@@ -6,7 +6,11 @@
 #include "IModelSettings.h"
 #include <QHash>
 #include <QSet>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#else
 #include <QLockFile>
+#endif
 #include "../Shared/BackgroundQueue.h"
 #include <memory>
 
@@ -64,7 +68,12 @@ private:
     QString modelCatalogError_;
 
     QString dataDirectory_, activeId_, statePath_;
+    bool AcquireProfileLock(const QString& path);
+#ifdef Q_OS_WIN
+    std::unique_ptr<void, decltype(&::CloseHandle)> lock_{nullptr, &::CloseHandle};
+#else
     std::unique_ptr<QLockFile> lock_;
+#endif
     QList<AgentProject> projects_;
     ProjectCollaborationMode mode_ = ProjectCollaborationMode::Serial;
     QHash<quint64, std::function<void()>> listeners_;

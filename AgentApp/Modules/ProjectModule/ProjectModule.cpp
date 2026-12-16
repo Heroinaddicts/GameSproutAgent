@@ -140,6 +140,28 @@ bool prepareProject(ProjectSetup& input, const AgentProject& before, QString& er
 }
 }
 
+bool ProjectModule::AcquireProfileLock(const QString& path) {
+#ifdef Q_OS_WIN
+    // The non-inheritable handle owns the lock. A copied file or a recycled
+    // PID is irrelevant. Never truncate or unlink the marker on either path.
+    const auto name = ProjectFileAccess::nativeFileName(path);
+    const auto handle = CreateFileW(reinterpret_cast<LPCWSTR>(name.utf16()), GENERIC_READ | GENERIC_WRITE,
+                                    0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    decltype(lock_) held(handle, &::CloseHandle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+        info.nNumberOfLinks != 1) return false;
+    lock_ = std::move(held);
+    return true;
+#else
+    lock_ = std::make_unique<QLockFile>(path);
+    lock_->setStaleLockTime(0);
+    return lock_->tryLock(0);
+#endif
+}
+
 bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
     auto location = qEnvironmentVariable("AGENTAPP_DATA_DIR");
     if (location.isEmpty()) location = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
@@ -167,9 +189,7 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
 #endif
     dataDirectory_ = dir.absolutePath();
     statePath_ = dir.filePath("projects.json");
-    lock_ = std::make_unique<QLockFile>(dir.filePath("client.lock"));
-    lock_->setStaleLockTime(0);
-    if (!lock_->tryLock(0)) {
+    if (!AcquireProfileLock(dir.filePath("client.lock"))) {
         qCritical() << "AgentApp data directory already in use or not writable:" << dataDirectory_;
         return false;
     }

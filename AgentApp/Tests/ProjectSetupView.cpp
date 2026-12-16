@@ -29,6 +29,8 @@
 #include <QToolButton>
 #include <cstdio>
 #ifdef Q_OS_WIN
+#include <QLockFile>
+#include <QProcess>
 #include <qt_windows.h>
 #endif
 
@@ -116,6 +118,38 @@ class ProjectSetupView final : public AgentApp::IAgentView {
     bool updating_ = false;
     int step_ = 0;
 
+#ifdef Q_OS_WIN
+    void BeforeInitialize(AgentApp::AgentViewApi*) override {
+        if (pass_ != "create") return;
+        // All BeforeInitialize hooks run before ProjectModule takes the profile lock.
+        // Copy Qt's real record for this PID and executable, without a live owner.
+        const auto marker = root_.filePath("profile/client.lock");
+        const auto source = root_.filePath("previous.lock");
+        QLockFile previous(source);
+        require(previous.tryLock(0) && QFile::copy(source, marker), "cannot seed stale profile lock");
+        qint64 pid = 0;
+        QString host, name;
+        require(QLockFile(marker).getLockInfo(&pid, &host, &name) &&
+                pid == QCoreApplication::applicationPid() && name == QCoreApplication::applicationName(),
+                "stale lock must have the current PID and process name");
+    }
+
+    void checkProfileExclusion() {
+        // The first host has recovered the stale marker. Its live lock must exclude a second host.
+        QProcess other;
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("AGENTAPP_STARTUP_TRACE", "1");
+        env.insert("QT_QPA_PLATFORM", "offscreen");
+        other.setProcessEnvironment(env);
+        other.start(QCoreApplication::applicationFilePath(), {"--smoke-test"});
+        require(other.waitForFinished() && other.exitStatus() == QProcess::NormalExit && other.exitCode() == 1,
+                "second host did not reject the occupied profile");
+        const auto trace = other.readAllStandardError();
+        require(trace.contains("phase=plugin_initialize event=failed") && trace.contains("ProjectModule.dll"),
+                "second host failed outside ProjectModule initialization");
+    }
+#endif
+
     bool Initialize(AgentApp::AgentViewApi* api) override {
         return AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule);
     }
@@ -128,6 +162,9 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         local_ = work.filePath(QStringLiteral("共享 资源"));
         removable_ = work.filePath(QStringLiteral("旧版 资料"));
         if (pass_ == "create") {
+#ifdef Q_OS_WIN
+            checkProfileExclusion();
+#endif
             require(work.mkdir(local_) && work.mkdir(removable_) && base.mkdir(secondary_), "cannot prepare workspaces");
             QFile marker(QDir(removable_).filePath("keep.txt"));
             require(marker.open(QIODevice::WriteOnly | QIODevice::NewOnly) && marker.write("keep") == 4, "marker write failed");
