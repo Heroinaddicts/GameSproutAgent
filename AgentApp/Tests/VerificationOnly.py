@@ -3,6 +3,7 @@ import hashlib
 import json
 
 from TicketSandboxFixture import filesystem_path
+from NativeToolsFixture import host_state
 
 
 def seed(root):
@@ -52,7 +53,7 @@ def check_ticket_pages(root, facts, thread, turn, tool):
 
 
 def exercise(root, thread, turn, route, tool, *, build, child=False):
-    row, = [r for r in json.loads((root / "profile/budget/sessions.json").read_bytes())["agents"].values()
+    row, = [r for r in host_state(root / "profile", "budget/sessions.json")["agents"].values()
             if r.get("thread") == thread]
     facts = row["pinnedContext"]
     assert facts["verificationOnly"] is True and facts["sandbox"] == "read-only", thread

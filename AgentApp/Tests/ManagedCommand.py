@@ -8,6 +8,7 @@ import time
 
 import ExecutionStages
 from TicketSandboxFixture import filesystem_path
+from NativeToolsFixture import host_state
 
 
 def scratch_root(root):
@@ -61,7 +62,7 @@ def cancel_running(root, thread, turn, tool):
 
 
 def exercise(root, thread, turn, label, tools, tool):
-    registry = json.loads((root / "profile/budget/sessions.json").read_bytes())
+    registry = host_state(root / "profile", "budget/sessions.json")
     owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
     facts = owner["pinnedContext"]
     if label == "managedTester":

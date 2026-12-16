@@ -1,13 +1,29 @@
 """Native app-server boundary. Use real host definitions and the deployed relay policy."""
+from functools import lru_cache
 import importlib.util
 import json
 from pathlib import Path
-import sys
 import uuid
 
 
+@lru_cache(maxsize=2)
+def _module(path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def host_state(profile, name):
+    # Read a single generation without blocking an in-flight Windows replacement.
+    # Missing, malformed and genuinely inaccessible state must still fail the fixture.
+    # Native queue tests also exercise actor lookup without deploying the relay.
+    source = Path(__file__).resolve().parents[1] / "Modules/ContextBudgetModule/ticket_context.py"
+    return json.loads(_module(source).read_state_bytes(profile / name))
+
+
 def actor_for(profile, params):
-    sessions = json.loads((profile/"sessions.json").read_bytes())["sessions"]
+    sessions = host_state(profile, "sessions.json")["sessions"]
     if "threadId" in params:
         bound = [s["id"] for s in sessions if s.get("threadId") == params["threadId"]]
         if bound:
@@ -15,7 +31,7 @@ def actor_for(profile, params):
             return actor
         # A clean restart can precede the fixture's session index save.
         return params["threadId"].removeprefix("thread-").split("-")[0]
-    projects = json.loads((profile/"projects.json").read_bytes())["projects"]
+    projects = host_state(profile, "projects.json")["projects"]
     roots = [Path(r).resolve() for r in params["runtimeWorkspaceRoots"]]
     assert roots[0] == Path(params["cwd"]).resolve()
     project, = [p for p in projects if roots[0].is_relative_to(Path(p["path"]).resolve())]
@@ -49,18 +65,12 @@ def native_item(call, name, arguments, text, ok=True, namespace=None):
 
 
 def projected_menu(profile, thread, definitions, turn=None):
-    budget = profile/"budget"
-    registry = json.loads((budget/"sessions.json").read_bytes())
+    guard = _module(profile / "budget/budget_guard.py")
+    registry = guard.read_host_json(profile / "budget/sessions.json")
     actor, = [key for key, a in registry["agents"].items() if a.get("thread") == thread]
     agent = registry["agents"][actor]
     facts = dict(agent["pinnedContext"])
     assert facts["session_id"] == actor
-    if "guard_fixture" not in sys.modules:
-        spec = importlib.util.spec_from_file_location("guard_fixture", budget/"budget_guard.py")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-    guard = sys.modules["guard_fixture"]
     facts.update(agent_role=agent["role"], agent_id=actor)
     direct = guard.session_workflow(profile, facts, facts["project_id"], actor, thread) if facts.get("session_work") else None
     req = dict(input=[], tools=[dict(type="function", name=name, parameters=t["inputSchema"],

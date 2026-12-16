@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -68,11 +69,52 @@ def seed_builds(f, count):
     print(f"history={count} seed_batch_s={perf_counter()-start:.3f}", flush=True)
 
 
+@contextmanager
+def writer(path, share):
+    import _winapi
+    # Keep DELETE access throughout the read, as in a Windows atomic rename.
+    delete_access = 0x10000
+    handle = _winapi.CreateFile(str(path), _winapi.GENERIC_WRITE | delete_access,
+                                share, 0, _winapi.OPEN_EXISTING, 0, 0)
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
+
+
 class ReceiptHistory(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows file sharing")
-    def test_review_dispatch_during_atomic_replacement(self):
-        import _winapi
+    def test_native_menu_during_budget_publication(self):
+        from xml.etree import ElementTree
+        from NativeToolsFixture import projected_menu
 
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory)
+            budget = profile / "budget"
+            budget.mkdir()
+            source = Path(ticket_context.__file__).parent
+            for entry in ElementTree.parse(source / "budget.qrc").iter("file"):
+                shutil.copyfile(source / entry.text, budget / entry.get("alias", entry.text))
+            policy = budget / "sessions.json"
+            facts = dict(session_id="worker", project_id="p", sandbox="workspace-write")
+            agent = dict(thread="t", role="component_lead", pinnedContext=facts)
+            state = dict(agents={"worker": agent}, projectSessions={"p": [dict(id="worker", role="component")]})
+            tools = {name: dict(inputSchema={"type": "object"}, description=name)
+                     for name in ("read_file", "edit_file")}
+            save(policy, state)
+            share_read, share_delete = 1, 4
+            with writer(policy, share_read | share_delete):
+                self.assertEqual(set(projected_menu(profile, "t", tools)), set(tools))
+            with writer(policy, share_delete), self.assertRaises(PermissionError):
+                projected_menu(profile, "t", tools)
+            facts["sandbox"] = "read-only"
+            replacement = policy.with_suffix(".new")
+            save(replacement, state)
+            replacement.replace(policy)
+            self.assertEqual(set(projected_menu(profile, "t", tools)), {"read_file"})
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing")
+    def test_review_dispatch_during_atomic_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             dispatch = root / "collaboration-dispatch.json"
@@ -89,24 +131,13 @@ class ReceiptHistory(unittest.TestCase):
             def review():
                 return ticket_context.work_context(root, facts, "thread", job["turn"], None)[0]
 
-            @contextmanager
-            def writer(share):
-                # Hold DELETE access throughout the read, as in a Windows atomic rename.
-                delete_access = 0x10000
-                handle = _winapi.CreateFile(str(dispatch), _winapi.GENERIC_WRITE | delete_access,
-                                            share, 0, _winapi.OPEN_EXISTING, 0, 0)
-                try:
-                    yield
-                finally:
-                    _winapi.CloseHandle(handle)
-
             share_read, share_write, share_delete = 1, 2, 4
-            with writer(share_read | share_write | share_delete):
+            with writer(dispatch, share_read | share_write | share_delete):
                 state = review()
                 self.assertEqual(state["ticket"]["kind"], "review")
                 self.assertEqual(state["delivery"]["snapshot"], "candidate")
                 self.assertTrue(state["workflow"]["verificationOnly"])
-            with writer(share_write | share_delete), self.assertRaises(PermissionError):
+            with writer(dispatch, share_write | share_delete), self.assertRaises(PermissionError):
                 review()
             replacement = dispatch.with_suffix(".new")
             save(replacement, dict(version=1, jobs=[], turns=[]))
