@@ -18,6 +18,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QHash>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -34,10 +35,14 @@
 #include <QTextDocumentFragment>
 #include <QTextLayout>
 #include <QTextTable>
+#include <QThreadPool>
 #include <QTimer>
 #include <QTreeView>
 #include <QUuid>
+#include <atomic>
 #include <cstdio>
+#include <memory>
+#include <string>
 
 namespace {
 void check(bool ok,const char* msg) { if (!ok) throw std::runtime_error(msg); }
@@ -381,6 +386,10 @@ class StoredTraceView final : public AgentApp::IAgentView {
     bool done_=false;
     QElapsedTimer previewClock_;
     int previewStep_=0;
+    qint64 previewStepStart_=0, lastUpdate_=0, longestGap_=0;
+    int previewUpdates_=0;
+    std::atomic_int failedCaptureStep_{-1};
+    std::unique_ptr<QThreadPool> captures_;
     QList<AgentTraceEvent> originalEvents_;
     template<class T> T* widget(const char* name) {
         auto* w=window_->findChild<T*>(name);
@@ -408,7 +417,68 @@ class StoredTraceView final : public AgentApp::IAgentView {
         }
         return false; // QFileSystemModel loads asynchronously.
     }
+    void checkCaptures() const {
+        const int step=failedCaptureStep_.load();
+        if (step>=0)
+            throw std::runtime_error("REA preview capture failed at step "+std::to_string(step));
+    }
     void preview(const AgentTraceRef& ref, const QString& mode) {
+        // Each phase includes waiting for the previous action's observable result.
+        static constexpr const char* phases[] = {
+            "open_session", "reject_outside", "open_exports", "exports", "strings",
+            "cancel_il", "il_methods", "il_first", "il_last", "il_previous", "il_back", "il_insert",
+            "open_catalog", "catalog", "catalog_next", "catalog_previous", "sections", "inventory",
+            "choose_other", "compare", "compare_narrow", "open_official", "official_tools",
+            "official_index", "official_empty", "official_search", "official_artifact", "official_pair",
+            "open_directory", "choose_directory", "official_directory", "open_settings",
+            "official_settings", "read_only", "screenshots"
+        };
+        const bool runtime = mode=="Runtime";
+        const auto now = [this] { return previewClock_.isValid() ? previewClock_.elapsed() : 0; };
+        const auto report = [&](int step, const char* event) {
+            const auto elapsed = now();
+            const auto* cancel = window_ ? window_->findChild<QPushButton*>("reaCancelPreviewButton") : nullptr;
+            std::fprintf(stderr, "AgentApp preview mode=%s step=%d phase=%s event=%s elapsed_ms=%lld "
+                         "step_ms=%lld updates=%d max_gap_ms=%lld busy=%d\n",
+                         runtime ? "Runtime" : "Offline",step,!runtime && step==5 ? "read_only" : phases[step],
+                         event,elapsed,elapsed-previewStepStart_,previewUpdates_,longestGap_,cancel && cancel->isVisible());
+            std::fflush(stderr);
+        };
+        const int step = previewStep_;
+        if (!step) report(step,"begin");
+        const auto elapsed = now();
+        longestGap_=qMax(longestGap_,elapsed-lastUpdate_);
+        lastUpdate_=elapsed;
+        ++previewUpdates_;
+        const auto enforceBudget = [&](qint64 ms) {
+            if (ms<45000) return;
+            report(step,"timeout");
+            throw std::runtime_error("REA preview exceeded its 45000 ms total budget");
+        };
+        enforceBudget(elapsed);
+        try {
+            checkCaptures();
+            advancePreview(ref,mode);
+        } catch (...) {
+            report(step,"failed");
+            throw;
+        }
+        if (previewStep_==step && !done_) return;
+        const auto finished=now();
+        longestGap_=qMax(longestGap_,finished-lastUpdate_);
+        enforceBudget(finished);
+        report(step,"end");
+        if (done_) {
+            std::puts("Verified local REA preview, retained draft, read-only Agent and unchanged timeline");
+            window_->close();
+            return;
+        }
+        lastUpdate_=previewStepStart_=now();
+        longestGap_=0;
+        previewUpdates_=0;
+        report(previewStep_,"begin");
+    }
+    void advancePreview(const AgentTraceRef& ref, const QString& mode) {
         const auto draft = QStringLiteral("保留我的原始草稿\n第二行");
         const auto path = QStringLiteral("sample data.bin");
         const auto filter = QStringLiteral("fIXture tWO");
@@ -416,8 +486,17 @@ class StoredTraceView final : public AgentApp::IAgentView {
         auto* open = widget<QPushButton>("reaAnalysisButton");
         const auto capture = [this](const QString& file) {
             const auto home = qEnvironmentVariable("REPLAY_EVIDENCE");
-            check(!home.isEmpty() && widget<QDialog>("reaAnalysisDialog")->grab().save(home+"/"+file),
-                  "REA preview capture failed");
+            // Snapshot the exact UI state here. Encode all PNGs on a single fixture
+            // worker so that tool completions and deferred deletes can be dispatched.
+            const QImage image = widget<QDialog>("reaAnalysisDialog")->grab().toImage();
+            check(!home.isEmpty() && !image.isNull(),"REA preview capture failed");
+            if (!captures_) {
+                captures_=std::make_unique<QThreadPool>();
+                captures_->setMaxThreadCount(1);
+            }
+            captures_->start([this,image,path=home+"/"+file,step=previewStep_] {
+                if (!image.save(path) && failedCaptureStep_.load()<0) failedCaptureStep_.store(step);
+            });
         };
         if (!previewStep_) {
             checkReaPresentation();
@@ -428,7 +507,6 @@ class StoredTraceView final : public AgentApp::IAgentView {
             ++previewStep_;
             return;
         }
-        check(previewClock_.elapsed() < 45000,"Timed out waiting for offline REA preview");
         if (previewStep_ == 1) {
             if (!open->isEnabled() || !open->isVisibleTo(window_)) return;
             input->setPlainText(draft);
@@ -783,16 +861,23 @@ class StoredTraceView final : public AgentApp::IAgentView {
             check(added.contains("inspect_analysis_settings") && !added.contains("inventory") && !added.contains(path),
                   "Settings draft exposed a previous file or selected inventory");
             nav_->SelectRound(ref);
+        } else if (mode=="Runtime" && previewStep_==34) {
+            // Keep every write and its assertion inside the same 45 s deadline.
+            check(bool(captures_),"No REA preview captures were queued");
+            if (!captures_->waitForDone(0)) return;
+            checkCaptures();
+            done_=true;
+            return;
         } else {
             check(!open->isEnabled() && !open->isVisibleTo(window_),"Read-only Agent page exposes REA");
             open->click();
             for (auto* dialog : window_->findChildren<QDialog*>("reaAnalysisDialog"))
                 check(!dialog->isVisible(),"Read-only Agent page opened an inspection");
             check(history_->Timeline(ref)==originalEvents_,"Manual preview altered Agent history");
-            std::puts("Verified local REA preview, retained draft, read-only Agent and unchanged timeline");
-            done_=true;
-            window_->close();
-            return;
+            if (mode!="Runtime") {
+                done_=true;
+                return;
+            }
         }
         ++previewStep_;
     }
@@ -1083,7 +1168,10 @@ class StoredTraceView final : public AgentApp::IAgentView {
                     int(events.size()),calls,outputs,events.last().observedMs-events.first().observedMs);
         window_->close();
     }
-    void Release(AgentApp::AgentViewApi*) override {}
+    void Release(AgentApp::AgentViewApi*) override {
+        // Also join outstanding writes on the assertion/timeout path before DLL unload.
+        captures_.reset();
+    }
 };
 }
 AgentViewInstance(StoredTraceView)

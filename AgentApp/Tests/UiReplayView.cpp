@@ -6,7 +6,9 @@
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QListWidget>
 #include <QMainWindow>
+#include <QPlainTextEdit>
 #include <QTextBrowser>
 #include <QTimer>
 #include <cstdio>
@@ -62,6 +64,19 @@ class UiReplayView final : public AgentApp::IAgentView {
         check(rows.size()==n && std::all_of(rows.cbegin(), rows.cend(), [](const auto& r){
             return r.status=="completed" && r.exitCode==0 && r.output.size()>500;
         }), "incomplete console output");
+        if (session==id_) {
+            auto* list=window_->findChild<QListWidget*>("commandList");
+            auto* output=window_->findChild<QPlainTextEdit*>("commandOutput");
+            const auto& last=rows.last();
+            const auto command=last.command.join(' ');
+            check(list && list->count()==n && list->currentRow()==n-1 &&
+                  list->currentItem()->data(Qt::UserRole).toString()==last.requestId &&
+                  list->currentItem()->text().contains(command.simplified().left(160)),
+                  "command list lost the latest record or stored its visual elision");
+            const auto text=output ? output->toPlainText() : QString{};
+            check(!command.isEmpty() && text.contains(command) && text.contains(last.output),
+                  "console elided the selected command or its output");
+        }
     }
     void Update(AgentApp::AgentViewApi*) override {
         QString error;

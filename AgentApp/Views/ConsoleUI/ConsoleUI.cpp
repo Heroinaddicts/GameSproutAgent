@@ -1,13 +1,51 @@
 #include "ConsoleUI.h"
 #include "AgentPresentation.h"
 
+#include <QCache>
 #include <QDockWidget>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QStyledItemDelegate>
 #include <QTextCursor>
 #include <QTimer>
 
 namespace {
+// Scrolling a busy console repaints unchanged commands as well as new ones.
+// Cache only their single-line display text. The model, selection, highlights
+// and full output remain owned by the list and the current Qt style.
+class CommandDelegate final : public QStyledItemDelegate {
+    struct Label {
+        QString original, display;
+        QFont font;
+        int width;
+    };
+    mutable QCache<int, Label> labels_{64};
+
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        if (!option.widget || option.textElideMode != Qt::ElideRight)
+            return QStyledItemDelegate::paint(painter, option, index);
+        auto row = option;
+        initStyleOption(&row, index);
+        const auto* style = row.widget->style();
+        const int margin = style->pixelMetric(QStyle::PM_FocusFrameHMargin, &row, row.widget) + 1;
+        const int width = row.rect.width() - 2 * margin;
+        // Very narrow rows need Qt's full layout for mixed-font line metrics.
+        if (width > 8 * row.fontMetrics.height()) {
+            auto* label = labels_.object(index.row());
+            if (!label || label->width != width || label->font != row.font || label->original != row.text) {
+                const auto display = QFontMetrics(row.font).elidedText(row.text, Qt::ElideRight, width);
+                label = new Label{row.text, display, row.font, width};
+                labels_.insert(index.row(), label);
+            }
+            row.text = label->display;
+        }
+        style->drawControl(QStyle::CE_ItemViewItem, &row, painter, row.widget);
+    }
+};
+
 QString RiskLabel(const QString& level) {
     if (level == "low") return QStringLiteral("低");
     if (level == "medium") return QStringLiteral("中");
@@ -30,6 +68,7 @@ bool ConsoleUI::Initialize(AgentApp::AgentViewApi* api) {
         if (refreshPending_ && !refreshTimer_->isActive()) Refresh(true);
     }, Qt::QueuedConnection);
     ui_.setupUi(panel_);
+    ui_.commandList->setItemDelegate(new CommandDelegate(ui_.commandList));
     ui_.commandList->setUniformItemSizes(true);
     ui_.commandList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     dock_ = api->AddDock("ConsoleUI", panel_, AgentApp::AgentDockArea::Bottom);
