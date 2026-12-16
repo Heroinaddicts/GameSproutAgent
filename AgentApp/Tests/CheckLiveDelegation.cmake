@@ -13,6 +13,7 @@ file(WRITE "${work}/Editor/checks/proof.cmake" [=[
 file(WRITE "${CMAKE_CURRENT_LIST_DIR}/proof.ran" "executed")
 ]=])
 set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
+agent_live_model()
 file(MAKE_DIRECTORY "${root}/profile/codex/rules")
 file(WRITE "${root}/profile/codex/rules/fixture.rules" "prefix_rule(pattern=[\"ctest\"], decision=\"prompt\")\n")
 set(ENV{AGENT_TEST_B3_RUN} "${root}")

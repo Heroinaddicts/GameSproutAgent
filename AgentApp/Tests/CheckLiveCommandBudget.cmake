@@ -17,6 +17,7 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 5)
 file(WRITE "${CMAKE_CURRENT_LIST_DIR}/slow.finished" "finished")
 ]=])
 set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
+agent_live_model()
 # This fixture explicitly reviews its CMake commands under the standard on-request preset.
 file(MAKE_DIRECTORY "${root}/profile/codex/rules")
 file(WRITE "${root}/profile/codex/rules/fixture.rules" "prefix_rule(pattern=[\"cmake\"], decision=\"prompt\")\n")

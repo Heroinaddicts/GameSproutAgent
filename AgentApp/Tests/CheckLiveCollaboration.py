@@ -30,7 +30,7 @@ def main(agent, driver, scratch, mode):
             expected = value + number if operation == "+" else value * number
             checks.append(f"assert run_path('{component}/rule.py')['amount']({value}) == {expected}")
     (project / "verify.py").write_text("from runpy import run_path\n" + "\n".join(checks) + "\n", encoding="utf-8")
-    env = dict(model_environment(), AGENTAPP_DATA_DIR=str(profile), AGENT_LAB_DIRECTORY=str(root),
+    env = dict(model_environment(profile), AGENTAPP_DATA_DIR=str(profile), AGENT_LAB_DIRECTORY=str(root),
                AGENT_LAB_MODE=mode, QT_QPA_PLATFORM="offscreen")
     subprocess.run(["git", "init", "-q", str(project)], check=True)
     print("ParcelLab:", root, flush=True)

@@ -131,7 +131,7 @@ def main(agent, driver, scratch):
     label = "parcel-" + secrets.token_hex(3)
     edit = "ticket_apply_patch"
     save(root / "specification.json", {"expectedLabel": label, "editTool": edit})
-    env = dict(model_environment(), AGENTAPP_DATA_DIR=str(profile), AGENT_GO_LAB=str(root), AGENT_GO_LABEL=label,
+    env = dict(model_environment(profile), AGENTAPP_DATA_DIR=str(profile), AGENT_GO_LAB=str(root), AGENT_GO_LABEL=label,
                QT_QPA_PLATFORM="offscreen")
     print("Go editor lab:", root, flush=True)
     wait_for_model(env)

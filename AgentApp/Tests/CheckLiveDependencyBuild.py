@@ -111,6 +111,7 @@ def check_transcript(root, hits, crate_path):
 
 def main(agent, driver, scratch):
     from TestPluginFixture import temporary_plugins
+    from CheckLiveModel import model_environment
 
     root = scratch.resolve() / uuid.uuid4().hex[:12]
     profile = root / "profile"
@@ -126,7 +127,7 @@ def main(agent, driver, scratch):
         registry.hits = []
         crate_path = write_project(root, registry)
         threading.Thread(target=registry.serve_forever, daemon=True).start()
-        env = {**os.environ, "AGENT_TEST_NATIVE_DIR": str(root), "AGENT_TEST_DEPENDENCY": "1",
+        env = {**model_environment(profile), "AGENT_TEST_NATIVE_DIR": str(root), "AGENT_TEST_DEPENDENCY": "1",
                "AGENTAPP_DATA_DIR": str(profile), "CARGO_HOME": str(root / "dependency" / ".cargo-home")}
         result = subprocess.run([str(agent), "--plugin-dir=" + str(plugins)], env=env, capture_output=True, timeout=550)
         registry.shutdown()

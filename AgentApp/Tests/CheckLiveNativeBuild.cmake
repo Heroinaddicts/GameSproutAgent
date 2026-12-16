@@ -46,6 +46,7 @@ fn main() {
 file(WRITE "${root}/broken/src/main.rs" "compile_error!(\"EXPECTED_NATIVE_COMPILE_ERROR\");\nfn main() {}\n")
 file(WRITE "${root}/deny/src/main.rs" "fn main() {}\n")
 set(ENV{AGENTAPP_DATA_DIR} "${root}/profile")
+agent_live_model()
 set(ENV{AGENT_TEST_NATIVE_DIR} "${root}")
 agent_run_fixture("${plugins}" code 550)
 file(WRITE "${root}/desktop.log" "${out}\n${err}")

@@ -156,7 +156,7 @@ def main(agent, driver, scratch):
     plugins = temporary_plugins(lab)
     shutil.copytree(filesystem_path(agent.parent) / "Logic", plugins / "Logic", ignore=shutil.ignore_patterns("*.lib", "*.pdb", "*.exp"))
     shutil.copy2(filesystem_path(driver), plugins / "Logic/View")
-    env = dict(model_environment(), AGENTAPP_DATA_DIR=str(native_path(profile)), AGENT_RESTART_LAB=str(native_path(lab)),
+    env = dict(model_environment(profile), AGENTAPP_DATA_DIR=str(native_path(profile)), AGENT_RESTART_LAB=str(native_path(lab)),
                AGENT_RESTART_GOAL=GOAL, QT_QPA_PLATFORM="offscreen")
     print("Ticket restart evidence:", native_path(lab), flush=True)
     wait_for_model(env)

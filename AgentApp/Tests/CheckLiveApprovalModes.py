@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from CheckLiveModel import connection, model_environment, wait_for_model
+from TestModelFixture import write_model
 
 
 def encode(value):
@@ -95,11 +96,11 @@ def main(agent, driver, scratch):
     upstream_env = model_environment()
     wait_for_model(upstream_env)
     with ThreadingHTTPServer(("127.0.0.1", 0), Actor) as server:
-        server.upstream = urlsplit(upstream_env["AGENTAPP_QWEN_BASE_URL"])
+        server.upstream = urlsplit(upstream_env["AGENT_TEST_LIVE_BASE_URL"])
         server.root, server.sent, server.reviews, server.guidance = root, set(), [], {}
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = {**upstream_env, "AGENTAPP_QWEN_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
-               "AGENT_TEST_LIVE_MODES": str(root), "AGENTAPP_DATA_DIR": str(root / "profile")}
+        write_model(root / "profile", f"http://127.0.0.1:{server.server_port}/v1", upstream_env["AGENT_TEST_LIVE_MODEL"])
+        env = {**upstream_env, "AGENT_TEST_LIVE_MODES": str(root), "AGENTAPP_DATA_DIR": str(root / "profile")}
         proc = subprocess.run([str(agent), "--plugin-dir=" + str(plugins)], env=env,
                               capture_output=True, timeout=220)
         logs = proc.stdout + b"\n" + proc.stderr
@@ -121,7 +122,7 @@ def main(agent, driver, scratch):
             sandbox = "danger-full-access" if stage == "FULL" else "workspace-write"
             assert sandbox in policy, f"Wrong effective permissions in {stage} model input"
             assert ("require_escalated" in policy) == (stage != "FULL"), f"Wrong escalation guidance in {stage} turn"
-        assert all(r["httpStatus"] == 200 and r["model"] == env["AGENTAPP_QWEN_MODEL"]
+        assert all(r["httpStatus"] == 200 and r["model"] == env["AGENT_TEST_LIVE_MODEL"]
                    and r["parent"] == result["thread"] and r["reviewer"] != r["parent"] for r in server.reviews)
         print("Verified three modes on", result["thread"], "with", len(server.reviews), "local Guardian request(s)")
 

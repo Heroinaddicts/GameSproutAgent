@@ -6,32 +6,39 @@ import re
 import time
 from urllib.parse import urlsplit
 
+from TestModelFixture import write_model
+
 
 LOCAL_ENDPOINT = re.compile(r"(?i:http://(?:127\.0\.0\.1|localhost|\[::1\])):(8081|8082)/v1/?")
 
 
-def model_environment():
+def model_environment(profile=None):
     env = dict(os.environ)
-    base = env.setdefault("AGENTAPP_QWEN_BASE_URL", "http://127.0.0.1:8082/v1")
+    env.pop("AGENTAPP_CODEX_EXE", None)
+    env.pop("AGENTAPP_QWEN_BASE_URL", None)
+    env.pop("AGENTAPP_QWEN_MODEL", None)
+    base = env.setdefault("AGENT_TEST_LIVE_BASE_URL", "http://127.0.0.1:8082/v1")
     local = LOCAL_ENDPOINT.fullmatch(base)
     basalt = local and local[1] == "8082"
-    env.setdefault("AGENTAPP_QWEN_MODEL", "qwen3.8-flash-next-basalt" if basalt else "qwen3.8-flash-next")
+    env.setdefault("AGENT_TEST_LIVE_MODEL", "qwen3.8-flash-next-basalt" if basalt else "qwen3.8-flash-next")
+    if profile is not None:
+        write_model(profile, base, env["AGENT_TEST_LIVE_MODEL"])
     return env
 
 
 def connection(url, timeout):
     if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment:
-        raise ValueError("Invalid AGENTAPP_QWEN_BASE_URL")
+        raise ValueError("Invalid AGENT_TEST_LIVE_BASE_URL")
     client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     return client(url.hostname, url.port, timeout=timeout)
 
 
 def wait_for_model(env):
-    base = env["AGENTAPP_QWEN_BASE_URL"]
+    base = env["AGENT_TEST_LIVE_BASE_URL"]
     url = urlsplit(base)
     local = LOCAL_ENDPOINT.fullmatch(base)
     path = "/health" if local else url.path.rstrip("/") + "/models"
-    model = env["AGENTAPP_QWEN_MODEL"]
+    model = env["AGENT_TEST_LIVE_MODEL"]
     deadline = time.monotonic() + int(env.get("AGENT_LAB_WAIT_READY", "20"))
     while True:
         client = connection(url, timeout=3)
