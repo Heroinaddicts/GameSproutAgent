@@ -11,6 +11,9 @@ using TicketPaths::allowedName;
 using TicketPaths::safeRelative;
 enum class Enumeration { Default, RequireComplete };
 inline bool fail(QString& error, const QString& message) { error = message; return false; }
+inline bool current(const ProjectFileAccess::DriveBinding* drive, QString& error) {
+    return !drive || drive->current() || fail(error,QStringLiteral("源码驱动器已变化或无法访问。"));
+}
 inline bool transfer(QFile& input, QFileDevice& output, QString& error, const std::function<bool()>& stop = {}) {
     while (!input.atEnd()) {
         if (stop && stop()) return fail(error,QStringLiteral("已取消复制。"));
@@ -117,10 +120,12 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
     return true;
 }
 
-inline bool checkIncluded(const QString& root, const QStringList& paths, QString& error) {
+inline bool checkIncluded(const QString& root, const QStringList& paths, QString& error,
+                          const ProjectFileAccess::DriveBinding* drive = nullptr) {
     if (paths.isEmpty()) return true;
     const QFileInfo project(root);
-    if (root.isEmpty() || !project.isDir() || project.canonicalFilePath() != root || ProjectFileAccess::isLink(project))
+    const ProjectFileAccess::Directory opened(root,drive);
+    if (root.isEmpty() || root.startsWith("//") || !project.isDir() || opened.resolved != root || ProjectFileAccess::isLink(project))
         return fail(error, QStringLiteral("无法核对构建源码根目录。"));
     for (const auto& path : paths) {
         if (!safeRelative(path) || !allowedName(path) || path == ".")
@@ -140,10 +145,10 @@ inline bool checkIncluded(const QString& root, const QStringList& paths, QString
         const auto actual = ProjectFileAccess::resolve(root,path);
         QFile file(actual);
         if (actual.isEmpty() || !QFileInfo(actual).isFile() || !file.open(QIODevice::ReadOnly)
-                || !ProjectFileAccess::openedWithin(root,file))
+                || !ProjectFileAccess::openedWithin(root,file,drive))
             return fail(error, QStringLiteral("附件不是可读取的构建源文件：") + path);
     }
-    return true;
+    return current(drive,error);
 }
 
 // Keep build staging and delivery revalidation on exactly the same source filters.
@@ -151,8 +156,14 @@ template<class Visitor>
 inline bool visitSource(const QString& source, const Visitor& visit, QString& error,
                         const ProjectFileAccess::DriveBinding* drive = nullptr,
                         Enumeration enumeration = Enumeration::Default) {
+    if (source.isEmpty() || source.startsWith("//") || (drive && !drive->covers(source))
+        || ProjectFileAccess::isLink(QFileInfo(source)))
+        return fail(error,QStringLiteral("无法确认源码目录。"));
+    const ProjectFileAccess::Directory pinned(source,drive);
+    if (pinned.resolved != source) return fail(error,QStringLiteral("源码工作区已变化。"));
     const auto repository = repositoryRoot(source);
-    if (repository.isEmpty()) return visitTree(source, {}, visit, error, drive, enumeration);
+    if (repository.isEmpty())
+        return visitTree(source, {}, visit, error, drive, enumeration) && current(drive,error);
     QByteArray listed;
     if (!listGitFiles(source,{},listed,error,enumeration)) return false;
     QSet<QString> seen;
@@ -169,15 +180,16 @@ inline bool visitSource(const QString& source, const Visitor& visit, QString& er
         if (actual.isEmpty() || !QFileInfo(actual).isFile()) continue; // Deleted working files, links and submodules.
         if (!visit(path,false)) return false;
     }
-    return true;
+    return current(drive,error);
 }
 
-inline bool copySource(const QString& source, const QString& destination, QString& error) {
+inline bool copySource(const QString& source, const QString& destination, QString& error,
+                       const ProjectFileAccess::DriveBinding* drive = nullptr) {
     return visitSource(source, [&](const QString& path, bool directory) {
-        if (!directory) return copyFile(source, destination, path, error);
+        if (!directory) return copyFile(source, destination, path, error, {}, drive);
         return QDir(destination).mkpath(path.isEmpty() ? "." : path)
             || fail(error, QStringLiteral("无法建立独立目录：") + path);
-    }, error);
+    }, error, drive);
 }
 
 #ifndef Q_OS_WIN

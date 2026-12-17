@@ -46,17 +46,26 @@ QString ChangeSetModule::Directory(const QString& id) const {
 }
 
 bool ChangeSetModule::Capture(const QString& projectId, const QStringList& paths, QString& snapshotId, QString& error) {
-    return CaptureWorkspace(projectId, Root(projectId), paths, {}, snapshotId, error);
+    snapshotId.clear();
+    AgentProject project;
+    if (!projects_->CheckProjectRoot(projectId,project,error)) return false;
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(project.path);
+    if (!drive.available() || !drive.matches(project.rootDriveIdentity))
+        return fail(error,QStringLiteral("项目驱动器已变化。"));
+    return CaptureWorkspace(projectId, project.path, paths, {}, snapshotId, error, &drive);
 }
 
 bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& rootPath, const QStringList& paths,
-                                       const Validator& validate, QString& snapshotId, QString& error) {
+                                       const Validator& validate, QString& snapshotId, QString& error,
+                                       const ProjectFileAccess::DriveBinding* drive) {
     error.clear();
     snapshotId.clear();
     if (paths.isEmpty() || paths.size() > MaxFiles)
         return fail(error, QStringLiteral("一次交付可附加 1 至 32 个项目文件。"));
     if (rootPath.isEmpty()) return fail(error, QStringLiteral("项目不存在。"));
-    ProjectFileAccess::Directory root(rootPath);
+    if (rootPath.startsWith("//") || (drive && !drive->available()))
+        return fail(error, QStringLiteral("无法确认工作区驱动器。"));
+    ProjectFileAccess::Directory root(rootPath,drive);
     if (root.resolved != rootPath || ProjectFileAccess::isLink(QFileInfo(rootPath)))
         return fail(error, QStringLiteral("工作区路径已变化或无法访问。"));
     // Keep all attachment paths reserved until the verified archive is durable.
@@ -68,10 +77,10 @@ bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& 
         const auto path = ProjectFileAccess::resolve(rootPath, relative);
         if (path.isEmpty() || !QFileInfo(path).isFile())
             return fail(error, QStringLiteral("交付路径必须是项目内可读的普通文件：") + relative);
-        if (!snapshot.acquire(path,WorkspaceAccess::Read))
+        if (!snapshot.acquire(drive ? drive->physicalPath(path) : path,WorkspaceAccess::Read))
             return fail(error,relative + " " + snapshot.reason());
         QFile file(path);
-        if (!file.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(rootPath, file))
+        if (!file.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(rootPath, file, drive))
             return fail(error, QStringLiteral("无法读取项目文件：") + relative);
         const QString name = QDir(rootPath).relativeFilePath(path);
         if (contents.contains(name)) continue;
@@ -96,7 +105,7 @@ bool ChangeSetModule::CaptureWorkspace(const QString& projectId, const QString& 
         const auto path = ProjectFileAccess::resolve(rootPath,it.key());
         QFile current(path);
         if (path.isEmpty() || !QFileInfo(path).isFile() || !current.open(QIODevice::ReadOnly)
-            || !ProjectFileAccess::openedWithin(rootPath,current) || current.read(it.value().size()+1) != it.value()
+            || !ProjectFileAccess::openedWithin(rootPath,current,drive) || current.read(it.value().size()+1) != it.value()
             || current.error() != QFileDevice::NoError || !current.atEnd())
             return fail(error,QStringLiteral("交付校验期间文件已变化或无法读取，请重新验证：") + it.key());
         entries.append(QJsonObject{{"path", it.key()}, {"data", QString::fromLatin1(it.value().toBase64())}});

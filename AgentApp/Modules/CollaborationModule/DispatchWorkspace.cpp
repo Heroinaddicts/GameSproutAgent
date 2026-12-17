@@ -4,6 +4,7 @@
 #include "IProjectModule.h"
 #include "ISessionRoster.h"
 #include "../Shared/IntegrationAcceptance.h"
+#include "../Shared/SessionDirectories.h"
 #include "../Shared/TicketBuildEvidence.h"
 #include "../Shared/TicketSource.h"
 #include "../Shared/WorkspaceBinding.h"
@@ -14,17 +15,12 @@
 #include <QUuid>
 #include <QSet>
 #include <functional>
+#include <optional>
 
 namespace {
 bool fail(QString& error, const QString& message) {
     error = message;
     return false;
-}
-
-QString projectDirectory(const IProjectModule& projects, const QString& projectId) {
-    for (const auto& project : projects.Projects())
-        if (project.id == projectId) return project.path;
-    return {};
 }
 
 QString hash(const QByteArray& bytes) {
@@ -202,15 +198,16 @@ bool CollaborationModule::PrepareIntegration(const CollaborationRequest& request
         if (!WorkflowRules::verificationOnly(request.workflow)) return true;
         tickets.append(request);
     }
-    const auto root = projectDirectory(*projects_,request.projectId);
-    if (root.isEmpty()) return fail(error,QStringLiteral("无法核对当前集成版本的项目目录。"));
+    AgentProject project;
+    if (!SessionDirectories::boundProject(*projects_, request.projectId, project, error)) return false;
     QMap<qint64,QString> directories;
     for (const auto& ticket : tickets)
         directories.insert(ticket.number,TicketDirectory(ticket.projectId,ticket.number));
-    verify = [tickets,root,directories,signing=request.number](QJsonObject& proof, QString& reason) {
+    verify = [tickets,root=project.path,identity=project.rootDriveIdentity,directories,signing=request.number]
+             (QJsonObject& proof, QString& reason) {
         if (tickets.size() == 1)
-            return IntegrationAcceptance::verify(tickets,root,directories,reason);
-        if (!IntegrationAcceptance::verify(tickets,root,directories,reason,&proof)) return false;
+            return IntegrationAcceptance::verify(tickets,root,directories,reason,nullptr,identity);
+        if (!IntegrationAcceptance::verify(tickets,root,directories,reason,&proof,identity)) return false;
         QJsonArray members;
         for (const auto& ticket : tickets) {
             members.append(QJsonObject{{"number",ticket.number},{"revision",ticket.revision + (ticket.number == signing)},
@@ -247,7 +244,6 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     if (!direct && (request == records_.cend() || request->projectId != projectId || request->responderId != sessionId
         || (request->status != "accepted" && request->status != "returned")))
         return fail(error, QStringLiteral("当前会话没有可执行的这张工单。"));
-    const auto projectRoot = projectDirectory(*projects_, projectId);
     const auto session = roster_->FindSession(projectId,sessionId);
     if (!session) return fail(error, QStringLiteral("工单执行会话不属于当前项目。"));
     if (direct && (session->threadId != local["thread"].toString() ||
@@ -256,20 +252,24 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     if (!direct && session->parentSessionId.isEmpty())
         return fail(error,QStringLiteral("项目主会话不能承接执行工单。"));
     const auto& directories = session->relativeDirectories;
+    AgentProject project;
+    if (!SessionDirectories::boundProject(*projects_, projectId, project, error)) return false;
+    const auto& projectRoot = project.path;
     const auto data = projects_->DataDirectory();
     const auto store = WorkspaceBinding::store(data,projectId);
     // Conserve the boundary on case-insensitive filesystems even when a profile uses a different spelling.
-    if (projectRoot.isEmpty() || directories.isEmpty() || QFileInfo(projectRoot).canonicalFilePath() != projectRoot
+    if (projectRoot.isEmpty() || directories.isEmpty()
         || ProjectFileAccess::within(projectRoot.toCaseFolded(), store.toCaseFolded())
         || ProjectFileAccess::within(store.toCaseFolded(), projectRoot.toCaseFolded()))
         return fail(error, QStringLiteral("工单数据必须保存在真实项目目录之外。"));
     for (const QString& dir : directories)
-        if (!safeRelative(dir) || !allowedName(dir) || !QFileInfo(ProjectFileAccess::resolve(projectRoot, dir)).isDir())
+        if (!safeRelative(dir) || !allowedName(dir))
             return fail(error, QStringLiteral("职责目录不是项目内的普通目录：") + dir);
+    if (SessionDirectories::resolve(project, directories, error).isEmpty()) return false;
 
     const auto ticket = TicketDirectory(projectId,number);
     if (!ensureStore(data,QFileInfo(ticket).absolutePath(),error)) return false;
-    const auto live = WorkspaceBinding::live(projectId,sessionId,number,projectRoot,directories);
+    const auto live = WorkspaceBinding::live(projectId,sessionId,number,projectRoot,directories,project.rootDriveIdentity);
     // Only a missing directory is populated. Classify and verify the same persisted binding.
     if (!makeDirectory(ticket, [&](const QString& stage) {
         auto identity = live;
@@ -332,7 +332,9 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
     QStringList dirs;
     if (fromWorkOrder && !PrepareWorkspace(request.projectId, request.responderId, request.number, root, dirs, error)) return false;
     if (paths.isEmpty()) return true;
-    const auto projectRoot = projectDirectory(*projects_, request.projectId);
+    AgentProject project;
+    if (!SessionDirectories::boundProject(*projects_, request.projectId, project, error)) return false;
+    const auto& projectRoot = project.path;
     const auto& sourceRoot = fromWorkOrder ? root : projectRoot;
     if (projectRoot.isEmpty() || sourceRoot.isEmpty()) return fail(error, QStringLiteral("项目不存在。"));
 
@@ -353,17 +355,22 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
     const auto writer = dynamic_cast<IWorkspaceSnapshotWriter*>(changes_);
     if (!writer) return fail(error, QStringLiteral("快照模块无法归档本工单的文件。"));
     const auto ticket = TicketDirectory(request.projectId, request.number);
-    capture = [writer,ticket,sourceRoot,projectRoot,attachments,request] {
+    capture = [writer,ticket,sourceRoot,projectRoot,identity=project.rootDriveIdentity,attachments,request] {
         Archive result;
-        if (sourceRoot == projectRoot && !TicketSource::checkIncluded(sourceRoot,attachments,result.error))
-            return result;
+        std::optional<ProjectFileAccess::DriveBinding> binding;
+        if (sourceRoot == projectRoot) {
+            binding.emplace(ProjectFileAccess::DriveBinding::forPath(sourceRoot));
+            if (!SessionDirectories::checkRoot(sourceRoot,*binding,identity,result.error) ||
+                !TicketSource::checkIncluded(sourceRoot,attachments,result.error,&*binding)) return result;
+        }
+        const auto* drive = binding ? &*binding : nullptr;
         const auto validate = [&](const QList<ChangeSetFile>& files, QString& reason) {
             if (files.isEmpty()) return fail(reason, QStringLiteral("交付快照中没有可核对的附件。"));
             const auto proof = request.workflow.value("build").toObject();
             return TicketBuildEvidence::validate(ticket, sourceRoot, request, files, reason,
-                proof.value("callId").toString(),proof.value("candidate_version").toString());
+                proof.value("callId").toString(),proof.value("candidate_version").toString(),drive);
         };
-        if (!writer->CaptureWorkspace(request.projectId, sourceRoot, attachments, validate, result.id, result.error))
+        if (!writer->CaptureWorkspace(request.projectId, sourceRoot, attachments, validate, result.id, result.error, drive))
             result.id.clear();
         return result;
     };

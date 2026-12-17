@@ -37,6 +37,7 @@ private:
     void InspectLocal(const QString& projectId, const QJsonObject& args,
                       std::shared_ptr<std::atomic_bool> cancelled, Completion done) override;
     QString PreviewRoot(const QString& projectId) const;
+    bool BindProjectDrive(ProjectToolCall& call, QString& error) const;
     void Schedule(const ProjectToolCall& call, Completion completion,
                   std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation,
                   const QJsonObject& childTest = {});

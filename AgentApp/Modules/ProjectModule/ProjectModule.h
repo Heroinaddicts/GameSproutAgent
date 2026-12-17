@@ -25,6 +25,9 @@ private:
     QString ActiveProjectId() const override { return activeId_; }
     QString DataDirectory() const override { return dataDirectory_; }
     bool OpenProject(const QString& path, QString& error) override;
+    bool CheckProjectRoot(const QString& projectId, AgentProject& project, QString& error) override;
+    bool BindProjectDirectory(const QString& projectId, const QString& directory,
+                              AgentProject& project, QString& error) override;
     bool SelectProject(const QString& id, QString& error) override;
     bool RemoveProject(const QString& id, QString& error) override;
     bool IsRemoved(const QString& id) const override { return removedIds_.contains(id); }
@@ -41,8 +44,8 @@ private:
     void SubmitProject(const QString& projectId, ProjectSetup setup, QObject* request,
                        std::function<void(QString)> finished) override;
     AgentProject FindProject(const QString& id) const;
-    bool CommitCreation(const ProjectSetup& checked, QString& error);
-    bool CommitEdit(const AgentProject& before, const ProjectSetup& checked, QString& error);
+    bool CommitCreation(const ProjectSetup& setup, AgentProject checked, QString& error);
+    bool CommitEdit(const AgentProject& before, const AgentProject& checked, QString& error);
     AgentApp::BackgroundQueue validation_;
     QList<InitialChildSession> InitialChildren(const QString& id) const override { return initialChildren_.value(id); }
     QHash<QString, QList<InitialChildSession>> initialChildren_;

@@ -308,7 +308,8 @@ QJsonArray Definitions(bool includeEdits) {
 }
 
 Result Execute(const QString& workingDirectory, const QString& name, const QJsonObject& args, const std::atomic_bool& cancel,
-               bool ticketPathsOnly, const QString& outputDirectory, const std::atomic_bool* rpcCancelled) {
+               bool ticketPathsOnly, const QString& outputDirectory, const std::atomic_bool* rpcCancelled,
+               const QString& rootDriveIdentity, const DriveBinding* ticketDrive, const QString& outputDriveIdentity) {
     const bool edit = IsEditTool(name);
     const auto reject = [&](const QString& message, const QString& code = "INVALID_ARGUMENT") {
         return edit ? ProjectEditTools::error(code, message, args["path"].toString()) : fail(message);
@@ -336,19 +337,32 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
     // The product validated this binding before starting the turn. Check again when opening the directory.
     const auto root = QDir::cleanPath(QDir::fromNativeSeparators(workingDirectory));
     ProjectEditTools::Pins pins;
-    if (!ProjectEditTools::pinWorkspace(root, pins, !ticketPathsOnly && outputDirectory.isEmpty()))
+    // Only a validated live ticket can supply its pinned drive. The flag alone
+    // must never opt a private ticket workspace into mapped access.
+    const bool authorized = ticketDrive
+        ? ticketPathsOnly && ticketDrive->matches(rootDriveIdentity) && Directory(root,ticketDrive).resolved == root
+        : ProjectEditTools::pinWorkspace(root, pins, !ticketPathsOnly,rootDriveIdentity);
+    if (!authorized)
         return reject(QStringLiteral("会话工作目录无法访问或已改为其他目标，请检查目录配置。"), "INVALID_WORKSPACE");
-    if (edit) return ProjectEditTools::execute(root, name, args, cancel, MaxFileBytes, std::move(pins), outputDirectory,
-                                               nullptr, rpcCancelled);
+    if (edit) {
+        ProjectEditTools::Pins destination;
+        if (!outputDirectory.isEmpty() && !ProjectEditTools::bindOutput(outputDirectory,outputDriveIdentity,pins,destination))
+            return reject(QStringLiteral("输出目录的驱动器已变化或无法访问。"), "INVALID_WORKSPACE");
+        return ProjectEditTools::execute(root,name,args,cancel,MaxFileBytes,std::move(pins),outputDirectory,
+                                         nullptr,rpcCancelled,std::move(destination));
+    }
     if ((!pathArg.isUndefined() && !pathArg.isString()) || (name == "read_file" && pathArg.isUndefined()))
         return fail(QStringLiteral("path 必须是会话工作目录的相对路径。"));
     const auto path = resolve(root, pathArg.toString("."));
     if (path.isEmpty()) return fail(QStringLiteral("项目路径无效、不存在、越界或经过链接。"));
     if (ticketPathsOnly && !TicketPaths::allowedName(QDir(root).relativeFilePath(path)))
         return fail(QStringLiteral("目标不在工单可访问范围内。"));
-    const auto* drive = pins.drive.get();
-    if (name == "list_directory") return list(root, drive, path, args, cancel, ticketPathsOnly);
-    if (name == "read_file") return read(root, drive, path, args, cancel, ticketPathsOnly);
-    return search(root, drive, path, args, cancel, ticketPathsOnly);
+    const auto* drive = ticketDrive ? ticketDrive : pins.drive.get();
+    auto result = name == "list_directory" ? list(root, drive, path, args, cancel, ticketPathsOnly)
+                : name == "read_file" ? read(root, drive, path, args, cancel, ticketPathsOnly)
+                : search(root, drive, path, args, cancel, ticketPathsOnly);
+    if (result.success && drive && drive->mapped() && !drive->current())
+        return fail(QStringLiteral("读取期间工作目录的驱动器映射已变化。"));
+    return result;
 }
 }

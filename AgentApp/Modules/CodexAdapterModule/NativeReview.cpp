@@ -60,8 +60,10 @@ void CodexAdapterModule::NativeReviewEvent(const QString& sessionId, const QJson
     const auto status = review["status"].toString();
     if (completed == (status == "inProgress")) return;
     const auto action = params["action"].toObject();
+    const auto cwd = action["cwd"].toString();
+    const auto logical = session->workspace.logical(cwd,true);
     const NativeCommandItem item{sessionId,thread,turn,reviewId,actionSummary(action),
-                                 action["cwd"].toString(),QStringLiteral("autoReview")};
+                                 logical.isEmpty() ? cwd : logical,QStringLiteral("autoReview")};
     approvals_->ObserveAutoReview({item,params["targetItemId"].toString(),status,review["riskLevel"].toString(),
                                    review["rationale"].toString(),params["startedAtMs"].toInteger()});
     if (completed) ResumeDelegation(sessionId,turn);
@@ -91,11 +93,8 @@ bool CodexAdapterModule::NativeChildOwner(const QString& actor) const {
         CoordinatesProject(task.sessionId) || productSessions_->CollaborationTurn(task.sessionId,task.parentTurnId).number ||
         ((live->startingTurn || !live->turnId.isEmpty()) &&
          (task.spec.verificationOnly || parent->output.verificationOnly) && !live->output.verificationOnly)) return false;
-    QString error;
-    for (const auto& project : projects_->Projects())
-        if (project.id == owner.projectId)
-            return SessionDirectories::workspace(project,owner,error) == live->roots;
-    return false;
+    return live->workspace.current(*projects_,owner) && live->workspace.roots == live->roots &&
+           parent->workspace.driveIdentities == live->workspace.driveIdentities;
 }
 
 bool CodexAdapterModule::ConfigureNativeChild(const QString& actor, QJsonObject& params, QString& error) const {

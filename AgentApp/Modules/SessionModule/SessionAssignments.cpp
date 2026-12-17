@@ -57,13 +57,11 @@ void SessionModule::EnsureMainSessions() {
 
 QStringList SessionModule::WorkingDirectories(const AgentSession& session, qint64 dispatchNumber, QString& error) const {
     // Project settings can change while a native thread stays open.
-    for (const auto& project : projects_->Projects()) {
-        if (project.id != session.projectId) continue;
-        if (dispatchNumber) return SessionDirectories::resolve(project.path, session.relativeDirectories, error);
-        return SessionDirectories::workspace(project, session, error);
-    }
-    error = QStringLiteral("未找到该会话的项目");
-    return {};
+    AgentProject project;
+    const bool lead = !dispatchNumber && session.parentSessionId.isEmpty();
+    if (!SessionDirectories::boundProject(*projects_, session.projectId, project, error, lead)) return {};
+    if (dispatchNumber) return SessionDirectories::resolve(project, session.relativeDirectories, error);
+    return SessionDirectories::workspace(project, session, error);
 }
 
 bool SessionModule::SetAssignment(AgentSession& session, const QString& name, const QString& responsibility,
@@ -80,9 +78,11 @@ bool SessionModule::SetAssignment(AgentSession& session, const QString& name, co
     }
     QStringList input;
     for (const auto& relative : relativeDirectories) input.append(relative.trimmed());
-    const auto directories = SessionDirectories::resolve(ProjectPath(session.projectId), input, error);
+    AgentProject project;
+    if (!SessionDirectories::boundProject(*projects_, session.projectId, project, error)) return false;
+    const auto directories = SessionDirectories::resolve(project, input, error);
     if (directories.isEmpty()) return false;
-    const QDir root(ProjectPath(session.projectId));
+    const QDir root(project.path);
     QStringList normalized;
     for (const auto& directory : directories) {
         const auto relative = root.relativeFilePath(directory);

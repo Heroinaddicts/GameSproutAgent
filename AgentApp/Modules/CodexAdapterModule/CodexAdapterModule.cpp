@@ -485,6 +485,12 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         done(false,QStringLiteral(R"({"ok":false,"code":"DUPLICATE_CALL","message":"此分段调用已暂存，请按回执提交下一段。"})"));
         return;
     }
+    if (it->roots != it->workspace.roots || it->roots.size() != it->workspace.driveIdentities.size() ||
+        !it->workspace.current(*projects_,ProductSession(ExecutionOwner(key)))) {
+        done(false,QStringLiteral("项目工作目录已更改，请重新发送。"));
+        return;
+    }
+    call.rootDriveIdentity = it->workspace.driveIdentities.first();
     call.verificationOnly = it->output.verificationOnly;
     if (!dequeued && it->isolatedExecutor && workspaceQuery(call.name)) {
         auto& queue = fileQueries_[key];
@@ -609,6 +615,7 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             // Join the running call through its idempotency check. Preparing its
             // workspace a second time could import new files during a build.
             call.cwd = active->cwd;
+            call.rootDriveIdentity = active->rootDriveIdentity;
             call.ticketDirectory = active->ticketDirectory;
             runner->ExecuteIsolated(call, owner.relativeDirectories, QString::number(work.number), std::move(done));
             return;
@@ -619,6 +626,8 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             done(false, error); return;
         }
         call.ticketDirectory = workspace->TicketDirectory(owner.projectId, work.number);
+        if (!workspace->UsesProjectDirectory(owner.projectId,work.number))
+            call.rootDriveIdentity = QStringLiteral("");
         runner->ExecuteIsolated(call, writable, QString::number(work.number), std::move(done));
         return;
     }
@@ -666,13 +675,9 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
                 done(false,QStringLiteral("当前会话与已绑定的项目操作范围不符。")); return;
             }
         }
-        AgentProject currentProject;
-        for (const auto& project : projects_->Projects())
-            if (project.id == owner.projectId) { currentProject = project; break; }
-        QString error;
-        if (it->roots.isEmpty() || SessionDirectories::workspace(currentProject, owner, error) != it->roots) {
-            done(false,QStringLiteral("当前职责目录与本轮已确认的工作目录不一致，未执行文件操作。")); return;
-        }
+        // The owner and ordered roots were checked above. ToolRun pins the
+        // selected root against its frozen identity again when opening it.
+        const auto& currentProject = it->workspace.project;
         if (selectRoot) labels = SessionDirectories::labels(owner, it->roots);
         if (childTest) {
             testScope = owner.relativeDirectories;
@@ -767,6 +772,7 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             return;
         }
         call.cwd = roots.at(index);
+        call.rootDriveIdentity = it->workspace.driveIdentities.at(index);
         if (command) call.arguments.remove("root");
     }
     // Add the reserved prefix only after any parent-permit deferral. A requeued
@@ -1335,18 +1341,55 @@ void CodexAdapterModule::OpenThread(const QString& sessionId) {
         };
         return;
     }
-    // An explicit developerInstructions replaces the same setting in Codex's effective config.
-    // Resolve it for this working directory, including the project's trusted config layers.
-    const auto cwd = sessions_.value(sessionId).roots.first();
-    Request("config/read", {{"cwd", cwd}}, [this, sessionId](const QJsonObject& result, const QString& error) {
+    // Only a resumed native thread may already be executing a ticket. A fresh
+    // thread keeps the session policy until SendInput binds the actual turn.
+    auto& opening = sessions_[sessionId];
+    if (!opening.sessionWork.isEmpty()) {
+        opening.isolatedWorkOrder = true;
+    } else if (!opening.threadId.isEmpty()) {
+        const auto jobs = productSessions_->CollaborationWork(sessionId);
+        const auto last = productSessions_->CollaborationTurn(sessionId, productSessions_->Conversation(sessionId).lastTurnId);
+        opening.isolatedWorkOrder = !jobs.isEmpty() || last.number > 0;
+        opening.activeTicket = last.number ? last.number : (jobs.isEmpty()?0:jobs.first().number);
+        opening.isolatedExecutor = last.kind == "execute" || std::any_of(jobs.cbegin(), jobs.cend(), [](const auto& job) {
+            return job.kind == "execute";
+        });
+        // A cold direct task can still own a native turn before its session
+        // workflow is reattached. Never resume that turn with a broader policy.
+        if (!opening.isolatedWorkOrder && !children_.contains(sessionId)) {
+            const auto* ledger = dynamic_cast<const ICollaborationFacts*>(collaboration_);
+            QList<CollaborationRequest> tickets;
+            QList<QJsonObject> rows;
+            QString error;
+            const auto project = ProductSession(sessionId).projectId;
+            if (ledger && !ledger->RequirementFacts(project,tickets,rows,error)) {
+                opening.opening = false;
+                Failure(sessionId,error,true);
+                return;
+            }
+            for (const auto& row : rows)
+                if (row.value("project") == project && row.value("actor") == sessionId &&
+                    row.value("thread") == opening.threadId && row.value("current") == true &&
+                    WorkflowRules::verificationOnly(row.value("workflow").toObject()))
+                    opening.output.restrictToVerification();
+        }
+    }
+    // Even config/read can load a trusted project layer. Verify before sending cwd.
+    CheckWorkspace(sessionId, [this,sessionId] { ReadThreadConfig(sessionId); });
+}
+
+void CodexAdapterModule::ReadThreadConfig(const QString& sessionId) {
+    const auto& current = sessions_[sessionId];
+    Request("config/read", {{"cwd", current.roots.first()}},
+            [this, sessionId, check=current.workspaceCheck](const QJsonObject& result, const QString& error) {
         auto session = sessions_.find(sessionId);
-        if (session == sessions_.end() || !session->opening) return;
+        if (session == sessions_.end() || !session->opening || session->workspaceCheck != check) return;
         if (!error.isEmpty() || !result.value("config").isObject()) {
             session->opening = false;
             Failure(sessionId, error.isEmpty() ? QStringLiteral("Codex 未返回当前工作目录的有效配置。") : error, true);
             return;
         }
-        OpenConfiguredThread(sessionId, result.value("config").toObject());
+        RequestThread(sessionId, result.value("config").toObject());
     }, 30000);
 }
 
@@ -1438,84 +1481,51 @@ QJsonObject CodexAdapterModule::ThreadParams(const QString& sessionId, const QJs
     return params;
 }
 
-void CodexAdapterModule::OpenConfiguredThread(const QString& sessionId, const QJsonObject& config) {
-    // During recovery the app-server may still own a turn. Bind conservatively
-    // before resuming; the turn journal resolves the exact ticket at tool dispatch.
-    auto& opening = sessions_[sessionId];
-    if (!opening.sessionWork.isEmpty()) {
-        opening.isolatedWorkOrder = true;
-    } else if (!opening.threadId.isEmpty()) {
-        const auto jobs = productSessions_->CollaborationWork(sessionId);
-        const auto last = productSessions_->CollaborationTurn(sessionId, productSessions_->Conversation(sessionId).lastTurnId);
-        opening.isolatedWorkOrder = !jobs.isEmpty() || last.number > 0;
-        opening.activeTicket = last.number ? last.number : (jobs.isEmpty()?0:jobs.first().number);
-        opening.isolatedExecutor = last.kind == "execute" || std::any_of(jobs.cbegin(), jobs.cend(), [](const auto& job) {
-            return job.kind == "execute";
-        });
-        // A cold direct task can still own a native turn before its session
-        // workflow is reattached. Never resume that turn with a broader policy.
-        if (!opening.isolatedWorkOrder && !children_.contains(sessionId)) {
-            const auto* ledger = dynamic_cast<const ICollaborationFacts*>(collaboration_);
-            QList<CollaborationRequest> tickets;
-            QList<QJsonObject> rows;
-            QString error;
-            const auto project = ProductSession(sessionId).projectId;
-            if (ledger && !ledger->RequirementFacts(project,tickets,rows,error)) {
-                opening.opening = false;
-                Failure(sessionId,error,true);
-                return;
-            }
-            for (const auto& row : rows)
-                if (row.value("project") == project && row.value("actor") == sessionId &&
-                    row.value("thread") == opening.threadId && row.value("current") == true &&
-                    WorkflowRules::verificationOnly(row.value("workflow").toObject()))
-                    opening.output.restrictToVerification();
-        }
-    }
-    CheckWorkspace(sessionId, [this, sessionId, config] { RequestThread(sessionId, config); });
-}
-
 void CodexAdapterModule::CheckWorkspace(const QString& sessionId, std::function<void()> ready) {
     auto& session = sessions_[sessionId];
-    if (session.roots.size() == 1 || !ProductSession(ExecutionOwner(sessionId)).parentSessionId.isEmpty()) {
-        ready();
+    const auto owner = ProductSession(ExecutionOwner(sessionId));
+    AgentProject project;
+    QString error;
+    // Open can grant just the project root for the first review. This narrows
+    // directories only; it grants no ticket rights. Ordinary sends recheck all roots.
+    const bool primaryOnly = session.opening && session.threadId.isEmpty() && sessionId == owner.id &&
+        session.roots.size() == 1 && !CanUseTerminal(sessionId,session);
+    const bool includeAdditional = owner.parentSessionId.isEmpty() && !session.isolatedWorkOrder && !primaryOnly;
+    const bool bound = SessionDirectories::boundProject(*projects_, owner.projectId, project, error, includeAdditional);
+    if (bound && owner.parentSessionId.isEmpty() && session.isolatedWorkOrder &&
+        session.roots != QStringList{project.path} && session.roots != QStringList{project.path} + project.additionalDirectories)
+        error = QStringLiteral("工单工作目录与本轮已授权的项目范围不一致。");
+    if (!bound || !error.isEmpty()) {
+        const bool initial = session.opening;
+        session.opening = session.startingTurn = false;
+        if (!initial) execution_->Release(sessionId,{});
+        Failure(sessionId,error,initial);
         return;
     }
     // A direct session workflow can acquire isolation after Send resolves
     // the user request. Its project-relative scope excludes additional roots.
-    if (session.isolatedWorkOrder) {
-        session.roots.resize(1);
-        ready();
-        return;
-    }
+    if (session.isolatedWorkOrder && owner.parentSessionId.isEmpty()) session.roots.resize(1);
     // A mapped drive can take seconds to report a lost connection. Keep all
     // handles on the worker and discard replies from a previous connection.
-    workspaceChecks_.Post([roots=session.roots] {
-        QString error;
-        for (qsizetype i = 1; i < roots.size(); ++i) {
-            if (!SessionDirectories::checkAdditional(roots[i], error)) break;
-        }
-        return error;
-    }, [this, sessionId, generation=connectionGeneration_, opening=session.opening,
-        ready=std::move(ready)](QString error) {
+    session.workspaceCheck = ++nextWorkspaceCheck_;
+    workspaceChecks_.Post([project, owner, includeAdditional,
+                           output=session.isolatedExecutor && !session.output.verificationOnly ? session.output.directory : QString{}] {
+        return NativeWorkspace::check(project, owner, includeAdditional, output);
+    }, [this, sessionId, generation=connectionGeneration_, initial=session.opening,
+        check=session.workspaceCheck, ready=std::move(ready)](NativeWorkspace checked) {
         auto current = sessions_.find(sessionId);
         if (!ready_ || generation != connectionGeneration_ || current == sessions_.end() ||
-            !(opening ? current->opening : current->startingTurn)) return;
-        if (error.isEmpty()) {
-            const auto owner = ProductSession(ExecutionOwner(sessionId));
-            for (const auto& project : projects_->Projects()) {
-                if (project.id != owner.projectId) continue;
-                if (project.path == current->roots.first() && project.additionalDirectories == current->roots.mid(1)) {
-                    ready();
-                    return;
-                }
-                break;
-            }
-            error = QStringLiteral("项目工作目录已更改，请重新发送。");
+            current->workspaceCheck != check || !(initial ? current->opening : current->startingTurn)) return;
+        const auto live = ProductSession(ExecutionOwner(sessionId));
+        if (checked.roots == current->roots && checked.current(*projects_,live) &&
+            (current->workspace.roots != checked.roots || current->workspace.driveIdentities == checked.driveIdentities)) {
+            current->workspace = std::move(checked);
+            ready();
+            return;
         }
         current->opening = current->startingTurn = false;
-        if (!opening) execution_->Release(sessionId,{});
-        Failure(sessionId, error, opening);
+        if (!initial) execution_->Release(sessionId,{});
+        Failure(sessionId, checked.error.isEmpty() ? QStringLiteral("项目工作目录已更改，请重新发送。") : checked.error, initial);
     });
 }
 
@@ -1543,12 +1553,12 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
         (!opening.nativeModel.model.isEmpty() && (opening.nativeModel != model || opening.nativeWindow != window)));
     const auto policy = CodexApprovalPolicy::For(opening.mode, CanUseTerminal(sessionId, opening));
     const auto apply =
-        [this, sessionId, policy, isChild, params, needsReload, window, direct](const QJsonObject& result, const QString& error,
+        [this, sessionId, policy, isChild, params, needsReload, window, direct, check=opening.workspaceCheck](QJsonObject result, const QString& error,
                                                                              bool threadMissing = false) {
             auto it = sessions_.find(sessionId);
             const QJsonObject thread = result.value("thread").toObject();
             const QString id = thread.value("id").toString();
-            if (it == sessions_.end()) {
+            if (it == sessions_.end() || it->workspaceCheck != check) {
                 if (error.isEmpty()) UnsubscribeAbandonedThread(thread);
                 return;
             }
@@ -1559,6 +1569,13 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
                 return;
             }
             QString childError;
+            const bool validWorkspace = it->workspace.current(*projects_,ProductSession(ExecutionOwner(sessionId)));
+            if (!params.contains("threadId") &&
+                (!validWorkspace || !it->workspace.normalize(result, "sandbox", IsNativeReview(sessionId)))) {
+                Request("thread/unsubscribe", {{"threadId",id}}, {});
+                Failure(sessionId,QStringLiteral("Codex 返回的工作目录与授权范围不一致。"),true);
+                return;
+            }
             if (!params.contains("threadId") && !AcceptNativeChild(sessionId,params,result,childError)) {
                 Request("thread/unsubscribe", {{"threadId",id}}, {});
                 Failure(sessionId,childError,true);
@@ -1616,8 +1633,14 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
             }
             if (!running && !direct.isEmpty()) it->isolatedWorkOrder = false;
             if (it->isolatedWorkOrder && it->roots.size() > 1 &&
-                ProductSession(ExecutionOwner(sessionId)).parentSessionId.isEmpty())
+                ProductSession(ExecutionOwner(sessionId)).parentSessionId.isEmpty()) {
+                // A signed ticket's still-running tail may only be identified
+                // by the restored native turn, after the initial workspace check.
                 it->roots.resize(1);
+                it->workspace.roots.resize(1);
+                it->workspace.driveIdentities.resize(1);
+            }
+            const bool validResume = !params.contains("threadId") || it->workspace.normalize(result, "sandbox", false);
             const auto readOnly = CodexApprovalPolicy::For(it->mode,false);
             // An idle thread may retain the preceding export's narrower policy. The
             // next Send still has to confirm its requested policy before turn/start.
@@ -1654,7 +1677,7 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
                     if (verification) it->output.restrictToVerification();
                 }
             }
-            if (!effectivePolicy.Matches(result, "sandbox", it->roots)) {
+            if (!validWorkspace || !validResume || !effectivePolicy.Matches(result, "sandbox", it->roots)) {
                 if (!activeWorkTurn.isEmpty()) {
                     // Keep only collaboration tools exposed while the native server
                     // interrupts an older work order resumed with broader permissions.
@@ -2266,14 +2289,16 @@ void CodexAdapterModule::PrepareTurn(const QString& sessionId, const QString& te
     params["approvalsReviewer"] = policy.reviewer;
     const auto id = session.threadId;
     const int window = params["config"].toObject()["model_context_window"].toInt();
-    const auto resumed = [this, sessionId, id, text, mode, kind, window](const QJsonObject& result, const QString& error,
+    const auto resumed = [this, sessionId, id, text, mode, kind, window, check=session.workspaceCheck](QJsonObject result, const QString& error,
                                                                       bool threadMissing = false) {
         auto it = sessions_.find(sessionId);
-        if (it == sessions_.end() || it->threadId != id || !it->opening) return;
+        if (it == sessions_.end() || it->threadId != id || !it->opening || it->workspaceCheck != check) return;
         it->opening = false;
         const auto thread = result["thread"].toObject();
         if (!error.isEmpty() || thread["id"] != id || result["model"] != it->model.model ||
-            (result.contains("modelProvider") && result["modelProvider"] != "gamesprout") || thread["status"].toObject()["type"] != "idle") {
+            (result.contains("modelProvider") && result["modelProvider"] != "gamesprout") || thread["status"].toObject()["type"] != "idle" ||
+            !it->workspace.current(*projects_,ProductSession(ExecutionOwner(sessionId))) ||
+            !it->workspace.normalize(result, "sandbox", false)) {
             it->startingTurn = false;
             Failure(sessionId, error.isEmpty() ? QStringLiteral("Codex 尚未以请求的模型恢复空闲会话，未发送本轮输入。") : error,
                     true,threadMissing);

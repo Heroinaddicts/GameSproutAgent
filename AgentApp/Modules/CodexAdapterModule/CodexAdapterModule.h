@@ -5,6 +5,7 @@
 #include "DocumentDelivery.h"
 #include "NativeSpecBinding.h"
 #include "NativeHistory.h"
+#include "NativeWorkspace.h"
 #include "IContextBudgetModule.h"
 #include "IApprovalModule.h"
 #include "IAgentTaskModule.h"
@@ -67,6 +68,8 @@ private:
         QString threadId;
         AgentApprovalMode mode = AgentApprovalMode::Ask;
         ModelSelection model;
+        NativeWorkspace workspace;
+        quint64 workspaceCheck = 0;
         ModelSelection nativeModel;
         int nativeWindow = 0;
         std::optional<AgentContextRole> reviewerRole;
@@ -178,7 +181,7 @@ private:
     void RequestRpc(const QString& method, const QJsonObject& params, RpcReply callback, int timeoutMs);
     void UnsubscribeAbandonedThread(const QJsonObject& thread);
     void OpenThread(const QString& sessionId);
-    void OpenConfiguredThread(const QString& sessionId, const QJsonObject& config);
+    void ReadThreadConfig(const QString& sessionId);
     void RequestThread(const QString& sessionId, const QJsonObject& config);
     void CheckWorkspace(const QString& sessionId, std::function<void()> ready);
     QJsonObject ThreadParams(const QString& sessionId, const QJsonObject& config, QString& error) const;
@@ -295,6 +298,7 @@ private:
     QHash<quint64,Completion> historyRequests_;
     DocumentOutput::DraftQueue drafts_;
     AgentApp::BackgroundQueue workspaceChecks_;
+    quint64 nextWorkspaceCheck_ = 0;
     QHash<QString,std::shared_ptr<Resume>> restoring_;
     std::deque<QJsonObject> deferredServerCalls_;
     QHash<QString, Session> sessions_;

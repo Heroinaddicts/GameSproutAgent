@@ -356,13 +356,14 @@ inline Result projectPage(const ReaViews::Entry& entry,const QJsonObject& reques
 
 inline Result runSpecial(const QString& node,const QString& package,const ReaViews::Entry& entry,
                          const QJsonObject& request,const CommandScratch& scratch,const QString& root,
-                         const QString& target,const std::function<bool()>& stop,ToolProcess::Phase& prepare) {
+                         const QString& target,const std::function<bool()>& stop,ToolProcess::Phase& prepare,
+                         const ProjectFileAccess::DriveBinding* drive) {
     const auto onExit=qScopeGuard([&] { prepare.finish(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::Failed); });
     const auto& id=entry.id;
     const bool directory=ReaViews::needsDirectory(id);
     ReaInput::Snapshot snapshot;
     if (directory) {
-        const auto issue=ReaInput::snapshot(root,target,scratch,stop,snapshot);
+        const auto issue=ReaInput::snapshot(root,target,scratch,stop,snapshot,drive);
         if (!issue.isEmpty()) return {issue,{}};
     } else if (id!="inspect_analysis_settings") return {"REA_INVALID_RESULT",{}};
 

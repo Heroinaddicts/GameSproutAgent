@@ -4,9 +4,12 @@
 #include "IToolRunModule.h"
 #include <QStringList>
 
+namespace ProjectFileAccess { class DriveBinding; }
+
 namespace DocumentOutput {
 QString failure(const QString& code, const QString& message);
-QString ticketOutputDirectory(const QString& project, const QString& output, const QStringList& scope);
+QString ticketOutputDirectory(const QString& project, const QString& output, const QStringList& scope,
+                              const ProjectFileAccess::DriveBinding& drive);
 
 // Validation never changes the incoming tool arguments. A deferred call is
 // checked again before the host attaches the actual directory and worker path.

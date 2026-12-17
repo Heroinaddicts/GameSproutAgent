@@ -3,6 +3,7 @@
 #include "IModelSettings.h"
 #include "../Shared/ProjectFileAccess.h"
 #include "../Shared/ProjectSpecification.h"
+#include "../Shared/SessionDirectories.h"
 
 #include <QDebug>
 #include <QDir>
@@ -125,7 +126,7 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
         Notify(MainSessionId(project));
     });
     ScheduleDispatch();
-    RestoreSelection();
+    RestoreSelection(true);
 }
 
 bool SessionModule::Load(QString& error) {
@@ -299,11 +300,52 @@ bool SessionModule::SelectSession(const QString& projectId, const QString& sessi
     return true;
 }
 
-void SessionModule::RestoreSelection() {
+void SessionModule::RestoreSelection(bool startup) {
     EnsureMainSessions();
     Notify({});
     const auto session = sessions_.value(selected_.value(projects_->ActiveProjectId()));
-    if (!session.id.isEmpty()) Open(session);
+    if (session.id.isEmpty()) return;
+    if (!startup || (session.threadId.isEmpty() && !RecoveringExecution(session))) return Open(session);
+    // Never block launcher initialization on a disconnected drive. Keep this
+    // independent of the dispatch planner so other projects can still progress.
+    auto& state = states_[session.id];
+    if (state.opened || state.opening) return;
+    for (const auto& project : projects_->Projects()) {
+        if (project.id != session.projectId) continue;
+        if (!project.rootDriveIdentity.isNull() && project.rootDriveIdentity.isEmpty()) return Open(session);
+        state.opening = state.chat.busy = true;
+        Notify(session.id);
+        struct Result { QString identity, error; QStringList roots; };
+        restoreChecks_.Post([project,session] {
+            const auto drive = ProjectFileAccess::DriveBinding::forPath(project.path);
+            Result result;
+            result.identity = project.rootDriveIdentity.isNull() ? drive.identity() : project.rootDriveIdentity;
+            if (!SessionDirectories::checkRoot(project.path,drive,result.identity,result.error)) return result;
+            result.roots = SessionDirectories::resolveChecked(project.path,session.relativeDirectories,result.error,drive);
+            if (!result.roots.isEmpty() && session.parentSessionId.isEmpty())
+                result.roots.append(project.additionalDirectories);
+            return result;
+        }, [this,session,project](Result result) {
+            auto it = states_.find(session.id);
+            if (it == states_.end() || !it->opening) return;
+            it->opening = it->chat.busy = false;
+            const auto live = sessions_.value(session.id);
+            auto checked = project;
+            checked.rootDriveIdentity = result.identity;
+            if (!result.roots.isEmpty() && live.id == session.id && live.threadId == session.threadId &&
+                live.relativeDirectories == session.relativeDirectories &&
+                SessionDirectories::boundProject(*projects_,session.projectId,checked,result.error,session.parentSessionId.isEmpty()) &&
+                checked.path == project.path && checked.additionalDirectories == project.additionalDirectories &&
+                SessionDirectories::samePath(checked.rootDriveIdentity,result.identity)) {
+                Open(live,0,result.roots);
+            } else {
+                it->chat.error = result.error.isEmpty() ? QStringLiteral("恢复期间项目目录已变更，请重新打开会话。") : result.error;
+                Notify(session.id);
+                ScheduleDispatch();
+            }
+        });
+        return;
+    }
 }
 
 bool SessionModule::SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) {
@@ -429,7 +471,7 @@ bool SessionModule::AssignModel(AgentSession& session, const QString& id, QStrin
     return true;
 }
 
-void SessionModule::Open(const AgentSession& session, qint64 dispatchNumber) {
+void SessionModule::Open(const AgentSession& session, qint64 dispatchNumber, const QStringList& checkedDirectories) {
     auto& state = states_[session.id];
     if (state.opened || state.opening) return;
     // A missing provisional thread may have been cleared before the old slot
@@ -437,7 +479,8 @@ void SessionModule::Open(const AgentSession& session, qint64 dispatchNumber) {
     if (!dispatchNumber && session.threadId.isEmpty() && state.queuedText.isEmpty() &&
         !RecoveringExecution(session)) return;
     QString error;
-    const auto directories = WorkingDirectories(session, dispatchNumber, error);
+    const auto directories = checkedDirectories.isEmpty()
+        ? WorkingDirectories(session, dispatchNumber, error) : checkedDirectories;
     if (directories.isEmpty()) {
         PreserveUnconfirmed(state);
         state.chat.error = error;
@@ -557,16 +600,16 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
         error = QStringLiteral("该会话有尚未核实的在途工单，请修复隔离记录后重启。");
         return false;
     }
-    const auto directories = WorkingDirectories(s, dispatchNumber, error);
-    if (directories.isEmpty()) return false;
     auto& state = states_[sessionId];
     if (state.chat.busy) {
         error = QStringLiteral("该会话正在处理请求");
         return false;
     }
+    const auto directories = WorkingDirectories(s, dispatchNumber, error);
+    if (directories.isEmpty()) return false;
     if (!dispatchNumber && RecoveringExecution(s)) {
         // A new input must not replace the pending native submission identity.
-        Open(s);
+        Open(s, 0, directories);
         error = QStringLiteral("正在核对该会话上次提交的回合，请在核对完成后发送");
         return false;
     }
@@ -602,7 +645,7 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
         state.queuedRequirementId = requirementId;
         state.queuedSpecRevision = frozenSpecRevision;
         state.queuedDispatchNumber = dispatchNumber;
-        Open(s, dispatchNumber);
+        Open(s, dispatchNumber, directories);
     } else {
         state.chat.busy = true;
         Notify(sessionId);
@@ -958,6 +1001,7 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     }
     if (saveClosingTurns && dispatchStorageError_.isEmpty()) SaveDispatches();
     dispatchPlanner_.Close();
+    restoreChecks_.Close();
     dispatchDirty_ = false;
     delete dispatchContext_;
     dispatchContext_ = nullptr;

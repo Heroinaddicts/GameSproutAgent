@@ -6,6 +6,8 @@
 #include <QStringList>
 #include <functional>
 
+namespace ProjectFileAccess { class DriveBinding; }
+
 struct ChangeSetFile {
     QString path, sha256;
     QByteArray content;
@@ -19,7 +21,8 @@ public:
     using Validator = std::function<bool(const QList<ChangeSetFile>&, QString&)>;
     virtual ~IWorkspaceSnapshotWriter() = default;
     virtual bool CaptureWorkspace(const QString& projectId, const QString& root, const QStringList& paths,
-                                  const Validator& validate, QString& snapshotId, QString& error) = 0;
+                                  const Validator& validate, QString& snapshotId, QString& error,
+                                  const ProjectFileAccess::DriveBinding* drive = nullptr) = 0;
 };
 
 class IChangeSetModule : public AgentApp::IAgentModule {

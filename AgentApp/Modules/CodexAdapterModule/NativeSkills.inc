@@ -5,7 +5,7 @@ private:
     void EnsureNativeConnection();
     struct SkillRequest {
         AgentSession owner;
-        QString cwd;
+        NativeWorkspace workspace;
         INativeSkills::Callback done;
     };
     QHash<quint64, SkillRequest> skillRequests_;

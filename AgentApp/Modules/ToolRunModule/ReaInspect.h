@@ -10,6 +10,7 @@
 #include <QMutex>
 #include <QSet>
 #include "ProjectReadTools.h"
+#include "ProjectEditTools.h"
 #include "ToolArguments.h"
 #include "ReaInput.h"
 
@@ -290,7 +291,7 @@ inline Result officialReceipt(const ReaOfficial::Result& result,const QString& p
 // Worker thread only. No file names, query text or other caller-supplied
 // values enter the command line, module resolution or process environment.
 template<class Stop>
-inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
+inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,const ProjectFileAccess::DriveBinding* drive) {
     if (stop()) return stopped();
     static const auto schema = Definition()["inputSchema"].toObject();
     const auto issue = ToolArguments::Check("rea_inspect",schema,args);
@@ -316,7 +317,7 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
     }
     if (!QDir::isAbsolutePath(cwd) || QDir::fromNativeSeparators(cwd).startsWith("//") || ProjectFileAccess::isLink(QFileInfo(cwd)))
         return failure("INVALID_WORKSPACE",QStringLiteral("未绑定有效的本地项目目录。"));
-    ProjectFileAccess::Directory root(cwd);
+    ProjectFileAccess::Directory root(cwd,drive);
     if (root.resolved.isEmpty() || root.resolved!=cwd)
         return failure("INVALID_WORKSPACE",QStringLiteral("本次调用绑定的项目目录已变化。"));
     const int offset = args["offset"].toInt();
@@ -344,7 +345,7 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
         ToolProcess::Scratch storage(trace,cwd);
         const auto& scratch=storage.get();
         if (!scratch.isValid()) return failure("REA_START_FAILED",QStringLiteral("无法准备分析临时目录。"));
-        const auto result=ReaOfficial::runSpecial(engine.node,engine.package,*official,request,scratch,cwd,path,stop,prepare);
+        const auto result=ReaOfficial::runSpecial(engine.node,engine.package,*official,request,scratch,cwd,path,stop,prepare,drive);
         return officialReceipt(result,path,request,args,{},stop,trace);
     }
     QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -355,7 +356,7 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
         const auto name=ProjectFileAccess::resolve(root.resolved,args[field].toString());
         QFile file(name);
         if (name.isEmpty() || !QFileInfo(name).isFile() || !file.open(QIODevice::ReadOnly)
-            || !ReaInput::ordinaryFile(root.resolved,file))
+            || !ReaInput::ordinaryFile(root.resolved,file,drive))
             return failure("UNREADABLE",QStringLiteral("目标不存在、不可读、经过链接或不是项目内普通文件。"));
         const auto size=file.size();
         if (size<0 || size>MaxBytes) return failure("SIZE_LIMIT",QStringLiteral("REA 单文件分析上限为 32 MiB。"));
@@ -371,7 +372,7 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
             input.append(chunk);
             left-=chunk.size();
         }
-        if (file.size()!=size || !ReaInput::ordinaryFile(root.resolved,file))
+        if (file.size()!=size || !ReaInput::ordinaryFile(root.resolved,file,drive))
             return failure("VERSION_CHANGED",QStringLiteral("读取期间文件已变化。"));
     }
     const auto header = QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';
@@ -472,7 +473,19 @@ inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop) {
     return PageCache::instance().publish(key,page,*running,stop);
 }
 
-inline Result Execute(const ProjectToolCall& call,const std::atomic_bool& cancelled) {
-    return Execute(call.cwd,call.arguments,[&] { return cancelled.load() || rpcStopped(call); });
+template<class Stop>
+inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop,const QString& expected = {}) {
+    if (stop()) return stopped();
+    ProjectEditTools::Pins pins;
+    if (!ProjectEditTools::pinWorkspace(cwd,pins,true,expected))
+        return failure("INVALID_WORKSPACE",QStringLiteral("本次调用绑定的项目目录已变化。"));
+    return executeBound(cwd,args,stop,pins.drive.get());
+}
+
+inline Result Execute(const ProjectToolCall& call,const std::atomic_bool& cancelled,
+                      const ProjectFileAccess::DriveBinding* ticketDrive = nullptr) {
+    const auto stop = [&] { return cancelled.load() || rpcStopped(call); };
+    if (call.ticketNumber) return executeBound(call.cwd,call.arguments,stop,ticketDrive);
+    return Execute(call.cwd,call.arguments,stop,call.rootDriveIdentity);
 }
 } // namespace ReaInspect

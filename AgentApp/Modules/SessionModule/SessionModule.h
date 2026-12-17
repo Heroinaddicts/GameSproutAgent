@@ -94,8 +94,8 @@ private:
     bool SetAssignment(AgentSession& session, const QString& name, const QString& responsibility,
                        const QStringList& relativeDirectories, QString& error) const;
     QStringList WorkingDirectories(const AgentSession& session, qint64 dispatchNumber, QString& error) const;
-    void Open(const AgentSession& session, qint64 dispatchNumber = 0);
-    void RestoreSelection();
+    void Open(const AgentSession& session, qint64 dispatchNumber = 0, const QStringList& checkedDirectories = {});
+    void RestoreSelection(bool startup = false);
     void Handle(const CodexChatEvent& event);
     static void PreserveUnconfirmed(State& state);
     static void PutMessage(State& state, const QString& itemId, const QString& turn, const QString& role, const QString& text);
@@ -207,6 +207,7 @@ private:
     bool dispatchScheduled_ = false;
     bool dispatchDirty_ = false;
     AgentApp::BackgroundQueue dispatchPlanner_;
+    AgentApp::BackgroundQueue restoreChecks_;
     QString dispatchStorageError_;
     GuardianGrant guardianGrant_;
     QString recoveringAskTurn_;

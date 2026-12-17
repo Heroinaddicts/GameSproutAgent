@@ -17,11 +17,11 @@ QString changedDirectory() {
 }
 
 QList<INativeSkills::Skill> enabledSkills(const QJsonObject& result, const AgentSession& owner,
-                                        const QString& cwd, QString& error) {
+                                        const NativeWorkspace& workspace, QString& error) {
     const auto data = result.value("data").toArray();
     const auto entry = data.size() == 1 ? data.first().toObject() : QJsonObject{};
-    const auto returned = QDir::fromNativeSeparators(entry.value("cwd").toString());
-    if (returned != QDir::fromNativeSeparators(cwd) || !entry.value("skills").isArray()) {
+    const auto cwd = workspace.roots.first();
+    if (workspace.logical(entry.value("cwd").toString()) != cwd || !entry.value("skills").isArray()) {
         error = QStringLiteral("无法核对当前工作目录的技能列表。");
         return {};
     }
@@ -68,19 +68,21 @@ void CodexAdapterModule::ListSkills(const QString& sessionId, INativeSkills::Cal
     }
     // New conversations have no thread until the first send. Resolve the same
     // authorised cwd without opening a thread, requesting a model or reading skills.
-    QString projectPath;
-    for (const auto& project : projects_->Projects())
-        if (project.id == owner.projectId) projectPath = project.path;
-    workspaceChecks_.Post([projectPath, directories=owner.relativeDirectories] {
-        QString error;
-        return SessionDirectories::resolve(projectPath, directories, error).value(0);
-    }, [this, owner, done=std::move(done)](const QString& cwd) mutable {
-        if (cwd.isEmpty() || !CurrentSkillOwner(owner)) {
+    AgentProject project;
+    QString error;
+    if (!SessionDirectories::boundProject(*projects_, owner.projectId, project, error)) {
+        done({},error);
+        return;
+    }
+    workspaceChecks_.Post([project,owner] {
+        return NativeWorkspace::check(project,owner,false);
+    }, [this, owner, done=std::move(done)](NativeWorkspace workspace) mutable {
+        if (!workspace.current(*projects_,owner) || !CurrentSkillOwner(owner)) {
             done({}, changedDirectory());
             return;
         }
         const auto id = ++nextSkillRequest_;
-        skillRequests_.insert(id, {owner, cwd, std::move(done)});
+        skillRequests_.insert(id, {owner, std::move(workspace), std::move(done)});
         if (ready_) RequestSkillCatalog(id);
         else EnsureNativeConnection();
     });
@@ -98,15 +100,15 @@ void CodexAdapterModule::FinishSkillConnection(bool connected) {
 void CodexAdapterModule::RequestSkillCatalog(quint64 id) {
     const auto pending = skillRequests_.constFind(id);
     if (pending == skillRequests_.cend()) return;
-    if (!CurrentSkillOwner(pending->owner)) {
+    if (!CurrentSkillOwner(pending->owner) || !pending->workspace.current(*projects_,pending->owner)) {
         skillRequests_.take(id).done({}, changedDirectory());
         return;
     }
-    Request("skills/list", {{"cwds", QJsonArray{pending->cwd}}},
+    Request("skills/list", {{"cwds", QJsonArray{pending->workspace.roots.first()}}},
         [this, id](const QJsonObject& result, const QString& rpcError) {
             const auto request = skillRequests_.take(id);
             if (!request.done) return;
-            if (!ready_ || !CurrentSkillOwner(request.owner)) {
+            if (!ready_ || !CurrentSkillOwner(request.owner) || !request.workspace.current(*projects_,request.owner)) {
                 request.done({}, changedDirectory());
                 return;
             }
@@ -115,7 +117,7 @@ void CodexAdapterModule::RequestSkillCatalog(quint64 id) {
                 return;
             }
             QString error;
-            const auto skills = enabledSkills(result, request.owner, request.cwd, error);
+            const auto skills = enabledSkills(result, request.owner, request.workspace, error);
             request.done(skills, error);
         }, 10000);
 }

@@ -14,6 +14,7 @@
 #include <QJsonArray>
 #include <algorithm>
 #include <limits>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -334,6 +335,8 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     }
     if (fromCoordinator && revision < 0)
         return reject(error,QStringLiteral("无法确认原始用户回合提交时的项目规格修订，未创建工单。"));
+    AgentProject project;
+    if (!projects_->CheckProjectRoot(projectId, project, error)) return false;
     QJsonObject spec;
     if (!AgentApp::ProjectSpecification::Load(*projects_,projectId,spec,error,revision)) return false;
     workflow["specRevision"] = spec.value("revision");
@@ -425,16 +428,20 @@ void CollaborationModule::VerifyAsync(const QString& project, const QString& act
     // Compare the relevant deliveries and proofs again after I/O. Reading a
     // notification or advancing a different project does not invalidate them.
     auto snapshot = [this,project,number] {
-        QString root;
+        QString root, identity;
         for (const auto& item : projects_->Projects())
-            if (item.id == project) root = item.path;
+            if (item.id == project) {
+                root = item.path;
+                identity = item.rootDriveIdentity;
+                break;
+            }
         QMap<qint64, QPair<int, QJsonObject>> proofs;
         const auto subject = records_.value(number);
         proofs.insert(number,{subject.revision,subject.workflow});
         const auto tickets = IntegrationAcceptance::group(records_,subject);
         for (const auto& ticket : tickets)
             proofs.insert(ticket.number,{ticket.revision,ticket.workflow});
-        return std::make_pair(root,proofs);
+        return std::make_tuple(root,identity,proofs);
     };
     struct Checked { QJsonObject proof; QString reason; bool passed; };
     archives_.Post([verify=std::move(verify)] {
@@ -509,6 +516,13 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
     if (status.isEmpty()) return reject(error,QStringLiteral("当前会话或请求状态不允许这项操作。"));
     if (actorId == found->responderId && actor->parentSessionId.isEmpty())
         return reject(error,QStringLiteral("项目主会话不能接单或交付执行结果。"));
+    // Scoped deliveries check the root together with the actor's directories
+    // in PrepareWorkspace. Manual reports and post-archive commits skip it.
+    const bool scoped = fromWorkOrder || found->workflow.value("mode") != "standard";
+    if (action == "accept" || action == "sign" || (action == "deliver" && (!scoped || !captured.isEmpty()))) {
+        AgentProject project;
+        if (!projects_->CheckProjectRoot(projectId, project, error)) return false;
+    }
     if (action == "sign" && found->workflow.value("mode") != "standard" && note.trimmed().isEmpty())
         return reject(error,QStringLiteral("请说明核对了哪些验收条件和证据，再签收本次交付。"));
     if ((action == "sign" || (action == "deliver" && found->workflow.value("verificationOnly").toBool()))
@@ -566,7 +580,6 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
         event.snapshotId=captured;
         if (captured.isEmpty()) {
             Capture capture;
-            const bool scoped = fromWorkOrder || request.workflow.value("mode") != "standard";
             if (!CaptureDelivery(request,paths,scoped,capture,error)) return false;
             if (capture && prepare) { *prepare=std::move(capture); return true; }
             if (capture) {

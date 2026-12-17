@@ -22,6 +22,8 @@ struct ProjectToolCall {
     std::shared_ptr<std::atomic_bool> cancelled; // Live RPC only. Never part of a persisted receipt.
     QString outputDirectory; // Host-confirmed absolute directory for this turn's @output/ creation only.
     bool verificationOnly = false; // Host-bound restriction, never a tool argument or an approval grant.
+    QString rootDriveIdentity; // Host snapshot for the project drive. Never provided by a tool argument.
+    QString outputDriveIdentity; // Null for a one-off destination with no registered drive identity.
 };
 
 struct ProjectToolRecord {

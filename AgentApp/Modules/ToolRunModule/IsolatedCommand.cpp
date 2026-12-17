@@ -167,16 +167,16 @@ Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QStr
 
 // A requested subset must pass the same Git/name/link filters as a complete view.
 // Reject hard links and Windows short-name aliases as well.
-bool ordinaryInput(const QString& root, const QString& path) {
+bool ordinaryInput(const QString& root, const QString& path, const ProjectFileAccess::DriveBinding* drive) {
     const auto resolved = ProjectFileAccess::resolve(root,path);
     QFile file(resolved);
     if (resolved.isEmpty() || !QFileInfo(resolved).isFile() || !file.open(QIODevice::ReadOnly)
-        || !ProjectFileAccess::openedWithin(root,file)) return false;
+        || !ProjectFileAccess::openedWithin(root,file,drive)) return false;
 #ifdef Q_OS_WIN
     BY_HANDLE_FILE_INFORMATION info{};
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
     return GetFileInformationByHandle(handle,&info) && info.nNumberOfLinks == 1
-           && ProjectFileAccess::handlePath(handle) == resolved;
+           && ProjectFileAccess::handlePath(handle,drive) == resolved;
 #else
     struct stat info{};
     return !::fstat(file.handle(),&info) && S_ISREG(info.st_mode) && info.st_nlink == 1;
@@ -338,8 +338,13 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
     if (!QDir::isAbsolutePath(call.cwd) || QDir::fromNativeSeparators(call.cwd).startsWith("//")
         || QDir(call.cwd).isRoot() || ProjectFileAccess::isLink(QFileInfo(call.cwd)))
         return reject("INVALID_WORKSPACE",QStringLiteral("命令导出需要已绑定的本地项目目录。"));
-    ProjectFileAccess::Directory root(call.cwd);
-    if (root.resolved!=call.cwd) return reject("INVALID_WORKSPACE",QStringLiteral("项目目录已变化。"));
+    ProjectEditTools::Pins pins;
+    if (!ProjectEditTools::pinWorkspace(call.cwd,pins,true,call.rootDriveIdentity))
+        return reject("INVALID_WORKSPACE",QStringLiteral("项目目录已变化。"));
+    ProjectEditTools::Pins destination;
+    if (!ProjectEditTools::bindOutput(call.outputDirectory,call.outputDriveIdentity,pins,destination))
+        return reject("INVALID_WORKSPACE",QStringLiteral("输出目录的驱动器已变化或无法访问。"));
+    const auto* drive = pins.drive.get();
     const Trace trace("export");
     Phase prepare(trace,"prepare");
     ToolProcess::Scratch storage(trace,call.cwd);
@@ -371,7 +376,7 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
         const auto measure = [&](const QString& path, bool directory) {
             if (stop()) return false;
             if (path.isEmpty() || ProjectOutputPath::isReserved(path)) return true;
-            if (!directory) remaining -= QFileInfo(QDir(root.resolved).filePath(path)).size();
+            if (!directory) remaining -= QFileInfo(QDir(call.cwd).filePath(path)).size();
             if (entries.size() >= automaticViewEntries || remaining < 0) {
                 exceeded = true;
                 return false;
@@ -379,7 +384,7 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
             entries.append(ViewEntry{path,directory});
             return true;
         };
-        if (!TicketSource::visitSource(root.resolved,measure,error)) {
+        if (!TicketSource::visitSource(call.cwd,measure,error,drive)) {
             if (stop()) return stopped();
             if (exceeded) return reject("WORKSPACE_TOO_LARGE",QStringLiteral(
                 "自动副本超过 512 MiB 或 20000 个条目，尚未复制项目或运行命令。请用 inputs 列出所需文件；"
@@ -387,16 +392,16 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
             return reject("INVALID_WORKSPACE",QStringLiteral("无法核对导出命令所需的项目文件。"));
         }
     } else if (!complete) {
-        if (!TicketSource::checkIncluded(root.resolved,paths,error))
+        if (!TicketSource::checkIncluded(call.cwd,paths,error,drive))
             return reject("OUT_OF_SCOPE",QStringLiteral("inputs 中有文件不存在、不可读取或被项目过滤规则排除。"));
         for (const auto& path : paths) {
             if (stop()) return stopped();
-            if (!ordinaryInput(root.resolved,path))
+            if (!ordinaryInput(call.cwd,path,drive))
                 return reject("OUT_OF_SCOPE",QStringLiteral("inputs 必须指向项目内的普通文件，不允许链接或别名。"));
             entries.append(ViewEntry{path,false});
         }
     }
-    if (!sourceView(root.resolved,view,{},error,stop,complete ? nullptr : &entries))
+    if (!sourceView(call.cwd,view,{},error,stop,complete ? nullptr : &entries,drive) || !pins.current())
         return stop() ? stopped() : reject("INVALID_WORKSPACE",QStringLiteral("无法创建命令所需的只读项目副本。"));
     args << "--export" << "--export-receipt" << "--watch-stdin" << "--timeout" << QString::number(timeoutSeconds)
          << "--" << "/bin/sh" << "-c" << command;
@@ -438,8 +443,8 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
         || receipt["bytes"].toInteger()!=output.size() || receipt["sha256"]!=ProjectEditTools::version(output))
         return reject("INVALID_OUTPUT",QStringLiteral("无法核实命令输出的完整性，未生成输出文件。"));
     proofCheck.finish();
-    return ProjectEditTools::execute(root.resolved,call.name,call.arguments,cancelled,exportLimit,{},call.outputDirectory,
-                                     &output,call.cancelled.get());
+    return ProjectEditTools::execute(call.cwd,call.name,call.arguments,cancelled,exportLimit,std::move(pins),call.outputDirectory,
+                                     &output,call.cancelled.get(),std::move(destination));
 }
 
 QJsonObject IsolatedCommand::Definition() {
@@ -507,13 +512,15 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     if (!QDir::isAbsolutePath(call.cwd) || QDir::fromNativeSeparators(call.cwd).startsWith("//")
         || QDir(call.cwd).isRoot() || ProjectFileAccess::isLink(QFileInfo(call.cwd)))
         return {false,QStringLiteral("隔离命令需要已绑定的本地工作区。")};
-    ProjectEditTools::Pins pins;
-    if (!ProjectEditTools::pinWorkspace(call.cwd, pins, project)) return {false,QStringLiteral("工作区已变化。")};
     TicketFileTools::Binding binding;
     if (!project && !child && (call.ticketNumber <= 0 || call.ticketRevision <= 0
         || !binding.load(call,ticket,&writable)))
         return {false,QStringLiteral("无法确认本次命令所属的工单、职责或工作区。")};
     const bool live = binding.identity.contains("projectRoot");
+    ProjectEditTools::Pins pins;
+    const auto expected = live ? binding.identity.value("rootDriveIdentity").toString(QStringLiteral("")) : call.rootDriveIdentity;
+    if (!ProjectEditTools::pinWorkspace(call.cwd,pins,project || live || child,expected))
+        return {false,QStringLiteral("工作区已变化。")};
     if (call.verificationOnly && !live && !child)
         return {false,QStringLiteral("无法为本次验证确认独立的项目源码副本。")};
     const Trace trace(build ? "build" : "command");
@@ -541,6 +548,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
                         enumeration,child ? writable : QStringList{}))
             return {false,stop() ? QStringLiteral("隔离命令已取消。") : QStringLiteral("无法准备本次命令的源码副本：")+error};
     }
+    if (!pins.current()) return {false,QStringLiteral("工作区驱动器已变化。")};
     if (project) args << "--project";
     else if (child) {
         args << "--verification-only" << "--child-test" << child->execution;
@@ -586,6 +594,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         return {false,QStringLiteral("无法启动隔离执行程序：") + process.errorString()};
     if (run!=Run::Exited) return {false,QStringLiteral("隔离命令已取消或超时。")};
     Phase proofCheck(trace,"receipt");
+    if (!pins.current()) return {false,QStringLiteral("工作区驱动器已变化，请重新验证。")};
     const bool ok = process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
     auto diagnostic =
 #ifdef Q_OS_WIN

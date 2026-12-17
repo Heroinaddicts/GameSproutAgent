@@ -1,6 +1,7 @@
 #include "CodexAdapterModule.h"
 #include "NativeApproval.h"
 
+#include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
 
@@ -40,24 +41,42 @@ bool CodexAdapterModule::NativeRequest(const QString& method, const QJsonValue& 
     }
 
     const auto owner = isChild ? child->task.sessionId : sessionKey;
-    const NativeCommandItem item{owner,thread,turn,itemId,offer.action,params["cwd"].toString(session->roots.first()),offer.kind};
+    const auto reported = params["cwd"].toString(session->roots.first());
+    const auto logical = session->workspace.logical(reported,true);
+    if (logical.isEmpty() && (session->workspace.mapped() || QDir::fromNativeSeparators(reported).startsWith("//"))) {
+        Write({{"id",id},{"result",offer.reply("cancel")}});
+        return true;
+    }
+    const NativeCommandItem item{owner,thread,turn,itemId,offer.action,logical.isEmpty() ? reported : logical,offer.kind};
     const auto key = NativeRpcKey(id);
     if (nativePrompts_.contains(key)) return true;
     nativePrompts_.insert(key, {thread,turn,{}});
     const auto generation = connectionGeneration_;
     const auto approval = params["approvalId"].toString(QString::number(generation) + ":rpc:" + QString::fromUtf8(key));
     if (isChild) ChildActivity(sessionKey,"waiting_approval",QStringLiteral("等待批准 ") + offer.action);
-    const auto promptId = approvals_->RequestNativeApproval(item,approval,offer.reason,
-        [this,id,key,sessionKey,thread,turn,itemId,generation,offer,changes](const QString& decision) {
+    const auto reply = [this,id,key,sessionKey,thread,turn,itemId,generation,offer,changes](const QString& decision) {
             if (!ready_ || generation != connectionGeneration_ || !nativePrompts_.remove(key)) return;
             const auto session = sessions_.constFind(sessionKey);
             const auto child = children_.constFind(sessionKey);
             const bool current = session != sessions_.cend() && session->threadId == thread && session->turnId == turn &&
                 !session->interrupting && CanUseTerminal(sessionKey,*session) &&
+                session->workspace.current(*projects_,ProductSession(ExecutionOwner(sessionKey))) &&
                 (child == children_.cend() || !child->stopping) &&
                 (offer.kind != "fileChange" || session->patchChanges.value(itemId) == changes);
             Write({{"id",id},{"result",offer.reply(decision == "accept" && !current ? QStringLiteral("cancel") : decision)}});
             ResumeDelegation(sessionKey,turn);
+    };
+    const auto promptId = approvals_->RequestNativeApproval(item,approval,offer.reason,
+        [this,key,sessionKey,generation,reply](const QString& decision) {
+            if (generation != connectionGeneration_ || !nativePrompts_.contains(key)) return;
+            const auto live = sessions_.constFind(sessionKey);
+            if (decision != "accept" || live == sessions_.cend() || !live->workspace.mapped()) return reply(decision);
+            // A mapping may have been replaced while the user was deciding.
+            workspaceChecks_.Post([expected=live->workspace,owner=ProductSession(ExecutionOwner(sessionKey))] {
+                const auto checked = NativeWorkspace::check(expected.project,owner,true);
+                return checked.error.isEmpty() && checked.roots == expected.roots &&
+                       checked.driveIdentities == expected.driveIdentities;
+            }, [reply](bool valid) { reply(valid ? QStringLiteral("accept") : QStringLiteral("cancel")); });
         });
     const auto pending = nativePrompts_.find(key);
     if (pending != nativePrompts_.end()) pending->id = promptId;
@@ -91,7 +110,9 @@ void CodexAdapterModule::NativeCommandEvent(const QString& sessionKey,const QStr
     const bool isChild = child != children_.cend();
     const auto owner = isChild ? child->task.sessionId : sessionKey;
     const auto key = itemKey(thread,turn,id);
-    const NativeCommandItem item{owner,thread,turn,id,raw["command"].toString(),raw["cwd"].toString()};
+    const auto cwd = raw["cwd"].toString();
+    const auto logical = session->workspace.logical(cwd,true);
+    const NativeCommandItem item{owner,thread,turn,id,raw["command"].toString(),logical.isEmpty() ? cwd : logical};
     const bool current = session->turnId == turn;
     if (!completed) {
         if (!current) return;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SessionDirectories.h"
 #include "TicketBuildEvidence.h"
 #include "WorkflowRules.h"
 #include <algorithm>
@@ -110,7 +111,7 @@ inline bool covers(const QJsonObject& actual, const QJsonObject& target) {
 }
 
 inline void collect(const CollaborationRequest& ticket, const QString& directory, const QString& root,
-                    const QJsonObject& inputs, QList<Requirement>& required,
+                    const ProjectFileAccess::DriveBinding& drive, const QJsonObject& inputs, QList<Requirement>& required,
                     QMap<QString,QList<QJsonObject>>& witnessed) {
     const auto& workflow = ticket.workflow;
     const auto build = workflow.value("build").toObject();
@@ -151,7 +152,7 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
     QJsonObject proof;
     QString reason;
     bool live = false;
-    if (inputs.isEmpty() || !TicketBuildEvidence::load(directory,root,execution,call,candidate,proof,live,reason) || !live ||
+    if (inputs.isEmpty() || !TicketBuildEvidence::load(directory,root,execution,call,candidate,proof,live,reason,&drive) || !live ||
         !WorkflowRules::detail::sameTarget(last,proof) || proof["files"].toObject() != inputs) return;
     auto& current = witnessed[candidate];
     for (const auto& value : checks) {
@@ -166,19 +167,24 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
 } // namespace detail
 
 inline bool verify(const QList<CollaborationRequest>& tickets, const QString& root,
-                   const QMap<qint64,QString>& directories, QString& error, QJsonObject* proof = nullptr) {
+                   const QMap<qint64,QString>& directories, QString& error, QJsonObject* proof = nullptr,
+                   const QString& rootDriveIdentity = {}) {
     if (proof) *proof = {};
     if (tickets.isEmpty()) return true;
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(root);
+    if (!SessionDirectories::checkRoot(root,drive,rootDriveIdentity,error)) return false;
     QJsonObject inputs;
     const auto record = [&](const QString& path, const QString& digest) {
         inputs.insert(path,digest);
         return true;
     };
-    if (!TicketBuildEvidence::scanInputs(root,true,record,error)) return false;
+    if (!TicketBuildEvidence::scanInputs(root,true,record,error,TicketSource::Enumeration::Default,&drive)) return false;
     QList<detail::Requirement> required;
     QMap<QString,QList<QJsonObject>> witnessed;
     for (const auto& ticket : tickets)
-        detail::collect(ticket,directories.value(ticket.number),root,inputs,required,witnessed);
+        detail::collect(ticket,directories.value(ticket.number),root,drive,inputs,required,witnessed);
+    if (!drive.current())
+        return TicketSource::fail(error,QStringLiteral("项目驱动器映射在集成核验期间已变化，请恢复原映射后重新核验。"));
     // Do not combine evidence from distinct candidate versions.
     if (witnessed.isEmpty()) witnessed.insert(QString{},QList<QJsonObject>{});
     for (auto it = witnessed.cbegin(); it != witnessed.cend(); ++it) {

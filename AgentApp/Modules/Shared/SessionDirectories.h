@@ -5,6 +5,66 @@
 #include "TicketPaths.h"
 
 namespace SessionDirectories {
+inline bool samePath(const QString& left, const QString& right) {
+#ifdef Q_OS_WIN
+    return left.compare(right, Qt::CaseInsensitive) == 0;
+#else
+    return left == right;
+#endif
+}
+
+// Compare the drive before touching any path in the selected share.
+inline bool checkRoot(const QString& path, const ProjectFileAccess::DriveBinding& drive,
+                      const QString& expected, QString& error, QString* spelling = nullptr) {
+    error.clear();
+    if (!drive.available()) {
+        error = QStringLiteral("无法访问项目驱动器，请检查连接和映射：%1").arg(path);
+        return false;
+    }
+    if (!drive.matches(expected)) {
+        error = QStringLiteral("项目驱动器的映射已变化，请恢复原映射后再使用：%1").arg(path);
+        return false;
+    }
+    const auto volume = path.left(path.indexOf('/') + 1);
+    const auto tail = path.mid(volume.size());
+    if (tail.isEmpty() || !ProjectFileAccess::resolve(volume, tail).isEmpty()) {
+        const ProjectFileAccess::Directory root(path, &drive);
+        const QFileInfo info(path);
+        if (samePath(root.resolved, path) && info.isDir() && !ProjectFileAccess::isLink(info)) {
+            if (spelling) *spelling = root.resolved;
+            return true;
+        }
+    }
+    error = QStringLiteral("项目根目录不存在、不是目录、经过链接或路径已变化：%1").arg(path);
+    return false;
+}
+
+inline bool checkRoot(const AgentProject& project, QString& error) {
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(project.path);
+    // A detached snapshot can verify an existing grant, never issue a new one.
+    return checkRoot(project.path, drive, project.rootDriveIdentity, error);
+}
+
+// Obtain the expected identity on the host. Already bound projects need no
+// extra filesystem pass before resolve() checks the root and its children.
+inline bool boundProject(IProjectModule& projects, const QString& id, AgentProject& project, QString& error,
+                         bool includeAdditional = false) {
+    for (const auto& item : projects.Projects()) {
+        if (item.id != id) continue;
+        if (item.rootDriveIdentity.isNull()) {
+            if (!projects.CheckProjectRoot(item.id, project, error)) return false;
+        } else project = item;
+        if (includeAdditional) {
+            for (const auto& path : item.additionalDirectories)
+                if (project.driveIdentityFor(path).isNull() &&
+                    !projects.BindProjectDirectory(item.id,path,project,error)) return false;
+        }
+        return true;
+    }
+    error = QStringLiteral("未找到该会话的项目");
+    return false;
+}
+
 // Loading the project registry must never wait for a disconnected network drive.
 // Use the same lexical rules on load, edit and before opening the workspace.
 inline bool normalizeAdditional(QString& path, QString& error) {
@@ -33,31 +93,21 @@ inline bool normalizeAdditional(QString& path, QString& error) {
 
 // Run on a worker. Do not resolve symlinks into new grants. On Windows a
 // network share must be bound through its drive letter for the entire check.
-inline bool checkAdditional(const QString& path, QString& error, QString* spelling = nullptr) {
+inline bool checkAdditional(const QString& path, QString& error, QString* spelling = nullptr, QString* identity = nullptr) {
     QString normalized = path;
     if (!normalizeAdditional(normalized, error)) return false;
-    const auto volume = normalized.left(normalized.indexOf('/') + 1);
-    const ProjectFileAccess::DriveBinding drive(volume);
-    const auto resolved = drive.available()
-        ? ProjectFileAccess::resolve(volume, normalized.mid(volume.size())) : QString{};
-    if (!resolved.isEmpty() && QFileInfo(resolved).isDir()) {
-        const ProjectFileAccess::Directory dir(resolved, &drive);
-#ifdef Q_OS_WIN
-        const bool matches = dir.resolved.compare(normalized, Qt::CaseInsensitive) == 0;
-#else
-        const bool matches = dir.resolved == normalized;
-#endif
-        if (matches && !ProjectFileAccess::isLink(QFileInfo(resolved))) {
-            if (spelling) *spelling = dir.resolved;
-            return true;
-        }
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(normalized);
+    if (drive.available() && checkRoot(normalized,drive,identity && !identity->isNull() ? *identity : drive.identity(),error,spelling)) {
+        if (identity) *identity = drive.identity();
+        return true;
     }
     error = QStringLiteral("无法访问附加工作目录 %1。请检查目录、驱动器连接和权限，路径不能经过链接。")
         .arg(QDir::toNativeSeparators(path));
     return false;
 }
 
-inline QStringList resolve(const QString& projectPath, const QStringList& relativeDirectories, QString& error) {
+inline QStringList resolveChecked(const QString& projectPath, const QStringList& relativeDirectories, QString& error,
+                                  const ProjectFileAccess::DriveBinding& drive) {
     error.clear();
     if (relativeDirectories.isEmpty()) {
         error = QStringLiteral("请至少指定一个职责目录");
@@ -67,17 +117,16 @@ inline QStringList resolve(const QString& projectPath, const QStringList& relati
         error = QStringLiteral("未找到该会话的项目");
         return {};
     }
-    ProjectFileAccess::Directory root(projectPath);
-    if (root.resolved != projectPath || ProjectFileAccess::isLink(QFileInfo(projectPath))) {
-        error = QStringLiteral("项目工作区不存在或路径已变化：%1").arg(projectPath);
-        return {};
-    }
     QStringList directories;
     for (const auto& relative : relativeDirectories) {
-        const auto path = ProjectFileAccess::resolve(root.resolved, relative);
+        if (relative == ".") {
+            directories.append(projectPath);
+            continue;
+        }
+        const auto path = ProjectFileAccess::resolve(projectPath, relative);
         if (!path.isEmpty() && QFileInfo(path).isDir()) {
-            ProjectFileAccess::Directory bound(path);
-            if (ProjectFileAccess::within(root.resolved, bound.resolved)) {
+            ProjectFileAccess::Directory bound(path, &drive);
+            if (samePath(path, bound.resolved) && ProjectFileAccess::within(projectPath, bound.resolved)) {
                 directories.append(bound.resolved);
                 continue;
             }
@@ -88,12 +137,23 @@ inline QStringList resolve(const QString& projectPath, const QStringList& relati
     return directories;
 }
 
+inline QStringList resolve(const QString& path, const QStringList& directories, QString& error,
+                           const QString& rootDriveIdentity = {}) {
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(path);
+    if (!checkRoot(path, drive, rootDriveIdentity, error)) return {};
+    return resolveChecked(path, directories, error, drive);
+}
+
+inline QStringList resolve(const AgentProject& project, const QStringList& directories, QString& error) {
+    return resolve(project.path, directories, error, project.rootDriveIdentity);
+}
+
 inline QStringList workspace(const AgentProject& project, const AgentSession& session, QString& error) {
     if (project.id.isEmpty() || session.projectId != project.id) {
         error = QStringLiteral("未找到该会话的项目");
         return {};
     }
-    auto roots = resolve(project.path, session.relativeDirectories, error);
+    auto roots = resolve(project, session.relativeDirectories, error);
     if (!roots.isEmpty() && session.parentSessionId.isEmpty()) roots.append(project.additionalDirectories);
     return roots;
 }

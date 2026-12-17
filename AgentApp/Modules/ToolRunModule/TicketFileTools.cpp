@@ -1,4 +1,5 @@
 #include "TicketFileTools.h"
+#include "ProjectEditTools.h"
 #include "ReaInspect.h"
 #include "ToolArguments.h"
 #include "AgentStateFile.h"
@@ -17,6 +18,7 @@
 #include <QTemporaryFile>
 #include <QStringConverter>
 #include <algorithm>
+#include <cerrno>
 
 namespace TicketFileTools {
 #ifdef AGENT_TEST_TICKET_WRITES
@@ -40,7 +42,9 @@ bool Binding::load(const ProjectToolCall& call, const QString& ticket, const QSt
     for (const auto& dir : scope)
         if (!TicketPaths::safeRelative(dir.toString()) || !TicketPaths::allowedName(dir.toString())) return false;
     if (identity.contains("projectRoot"))
-        return !call.ticketDirectory.isEmpty() && identity.value("projectRoot") == call.cwd;
+        return !call.ticketDirectory.isEmpty() && identity.value("projectRoot") == call.cwd
+            && (call.rootDriveIdentity.isNull() || identity.value("rootDriveIdentity").toString()
+                .compare(call.rootDriveIdentity,Qt::CaseInsensitive) == 0);
     static const QRegularExpression validGroup("^(?:[1-9][0-9]*|[a-f0-9]{64})$");
     return call.cwd == QDir(directory).filePath("workspace") && validGroup.match(identity.value("group").toString()).hasMatch();
 }
@@ -71,31 +75,37 @@ struct Workspace {
     QString root, baseline, imports, id, liveLedger;
     QStringList writable;
     const std::atomic_bool* rpcCancelled = nullptr;
+    ProjectEditTools::Pins pins;
+    const DriveBinding* drive() const { return pins.drive.get(); }
     bool stopped(const std::atomic_bool& job) const { return job.load() || (rpcCancelled && rpcCancelled->load()); }
 };
 bool bind(const ProjectToolCall& call, const QStringList& writable, const QString& ticket, Workspace& ws) {
-    const QFileInfo root(call.cwd);
     Binding binding;
-    if (!QDir::isAbsolutePath(call.cwd) || root.canonicalFilePath() != call.cwd || isLink(root) || !root.isDir()
-        || !binding.load(call,ticket,&writable)) return false;
+    if (!binding.load(call,ticket,&writable)) return false;
     const QDir order(binding.directory);
     const auto& id = binding.identity;
     if (id.contains("projectRoot")) {
         ws = {call.cwd,resolve(order.path(),"originals"),{},id["workspaceId"].toString(),order.filePath("edits.json"),writable};
-        return !ws.baseline.isEmpty() && !isLink(QFileInfo(ws.liveLedger));
+        return !ws.baseline.isEmpty() && !isLink(QFileInfo(ws.liveLedger))
+            && ProjectEditTools::pinWorkspace(ws.root,ws.pins,true,id.value("rootDriveIdentity").toString(QStringLiteral("")));
     }
     ws = {call.cwd, resolve(binding.store,"baselines/"+id.value("group").toString()),order.filePath("imports.json"),id["workspaceId"].toString()};
-    return !ws.baseline.isEmpty() && QFileInfo(ws.baseline).isDir() && !isLink(QFileInfo(ws.imports));
+    return !ws.baseline.isEmpty() && QFileInfo(ws.baseline).isDir() && !isLink(QFileInfo(ws.imports))
+        && ProjectEditTools::pinWorkspace(ws.root,ws.pins,false);
 }
 
 // The adapter serializes this operation against every other operation on this order.
 // The agent cannot modify the private tree directly: isolated processes publish ordinary files only.
-QString targetPath(const QString& root, const QString& rel, bool createParents) {
+QString targetPath(const QString& root, const QString& rel, bool createParents, ProjectEditTools::Pins* pins = nullptr) {
     if (!TicketPaths::safeRelative(rel) || !TicketPaths::allowedName(rel)) return {};
     if (rel == ".") return root;
     auto current = root;
     const auto parts = rel.split('/');
     for (qsizetype i=0; i<parts.size(); ++i) {
+        if (pins && i+1 < parts.size()) {
+            if (!ProjectEditTools::pinChild(current,parts[i],createParents,*pins)) return {};
+            continue;
+        }
         const auto next = QDir(current).filePath(parts[i]);
         QFileInfo info(next);
         if (isLink(info)) return {};
@@ -124,6 +134,28 @@ bool settleIntent(const Workspace& ws, QJsonObject& ledger, bool published, QStr
     return AgentApp::StateFile::Save(ws.liveLedger,ledger,failure);
 }
 
+// A missing entry is conclusive only in an accessible, still-bound parent.
+// QFileInfo::exists() also returns false on connection and permission errors.
+bool confirmedMissing(const Workspace& ws, const QString& rel) {
+    const auto parent = resolve(ws.root,QFileInfo(rel).path());
+    if (parent.isEmpty() || !ws.pins.current()) return false;
+    const Directory pinned(parent,ws.drive());
+    if (pinned.resolved != parent) return false;
+    const auto target = QDir(ws.root).filePath(rel);
+#ifdef Q_OS_WIN
+    const auto native = nativeFileName(target);
+    if (GetFileAttributesW(reinterpret_cast<LPCWSTR>(native.utf16())) != INVALID_FILE_ATTRIBUTES
+        || GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+#elif defined(Q_OS_UNIX)
+    struct stat info{};
+    const auto name = QFile::encodeName(target);
+    if (::lstat(name.constData(),&info) == 0 || errno != ENOENT) return false;
+#else
+    return false;
+#endif
+    return ws.pins.current() && Directory(parent,ws.drive()).resolved == parent;
+}
+
 // Hold the ticket ledger during recovery. A different path from an earlier
 // interrupted write also needs a read reservation until its intent is settled.
 bool loadEdits(const Workspace& ws, QJsonObject& ledger, QString& failure, const QString& writing = {}) {
@@ -138,20 +170,27 @@ bool loadEdits(const Workspace& ws, QJsonObject& ledger, QString& failure, const
         return false;
     }
     WorkspaceAccess recovered;
-    if (rel != writing && !recovered.acquire(QDir(ws.root).filePath(rel),WorkspaceAccess::Read)) {
+    if (rel != writing && !recovered.acquire(ws.pins.lockPath(QDir(ws.root).filePath(rel)),WorkspaceAccess::Read)) {
         failure = rel + " " + recovered.reason();
         return false;
     }
     if (QFileInfo::exists(QDir(ws.root).filePath(rel))) {
-        const auto path = targetPath(ws.root,rel,false);
+        const auto path = resolve(ws.root,rel);
         QFile current(path);
-        if (path.isEmpty() || !QFileInfo(path).isFile() || !current.open(QIODevice::ReadOnly) || !openedWithin(ws.root,current)) {
+        if (path.isEmpty() || !QFileInfo(path).isFile() || !current.open(QIODevice::ReadOnly) || !openedWithin(ws.root,current,ws.drive())) {
             failure = "Cannot verify the interrupted ticket write.";
             return false;
         }
         const auto bytes = current.read(MaxFileBytes+1);
         if (current.error()!=QFileDevice::NoError) { failure=current.errorString(); return false; }
+        if (!ws.pins.current() || (bytes.size()<=MaxFileBytes && (!current.atEnd() || current.size()!=bytes.size()))) {
+            failure = "Cannot confirm the complete contents of the interrupted ticket write.";
+            return false;
+        }
         published = bytes.size()<=MaxFileBytes && sha(bytes)==pending["version"].toString();
+    } else if (!confirmedMissing(ws,rel)) {
+        failure = "Cannot confirm whether the interrupted ticket write reached the workspace.";
+        return false;
     }
     return settleIntent(ws,ledger,published,failure);
 }
@@ -186,12 +225,47 @@ Result publish(const Workspace& ws, const QString& rel, const QString& previous,
     auto outcome = ws.stopped(cancelled) ? error("CANCELLED","Operation cancelled.",rel) : commit(staged,version);
     // Publication cannot be undone by a failure to update the ledger. The durable
     // pending record will be resolved against actual bytes on the next access.
-    if (!ws.liveLedger.isEmpty() && !settleIntent(ws,ledger,outcome.success,failure))
+    if (!outcome.publicationUnverified && !ws.liveLedger.isEmpty() && !settleIntent(ws,ledger,outcome.success,failure))
         qWarning().noquote() << failure;
     return outcome;
 }
 
-Result createFile(const Workspace& ws, const QStringList& writable, const QString& rel, const QString& text,
+// Qt's local temporary-file ACL and replacement path are not portable to SMB.
+// Inherit the destination ACL, keep the ledger barrier and use the same atomic
+// sibling rename and byte check as an ordinary project write.
+Result publishMapped(const Workspace& ws, const QString& rel, const QString& path, const QString& previous,
+                     const QByteArray& original, const QByteArray& updated, const std::atomic_bool& cancelled,
+                     const QString& existsCode = {}) {
+    const auto temporary = QFileInfo(path).dir().filePath(".agentapp-" + QUuid::createUuid().toString(QUuid::Id128));
+    QFile out(temporary);
+    if (!ws.pins.current() || !out.open(QIODevice::NewOnly|QIODevice::WriteOnly))
+        return error("WRITE_FAILED","Cannot stage a file on the bound drive.",rel);
+    auto cleanup = qScopeGuard([&] { out.close(); if (ws.pins.current()) QFile::remove(temporary); });
+    if (!openedWithin(ws.root,out,ws.drive()) || out.write(updated)!=updated.size() || !out.flush())
+        return error("WRITE_FAILED",out.errorString(),rel);
+    return publish(ws,rel,previous,original,updated,cancelled,out,[&](QFile& file,const QString& version) {
+        file.close();
+        const bool create = previous=="absent";
+        if (file.error()!=QFile::NoError || isLink(QFileInfo(path)) || !ws.pins.current()
+            || !ProjectEditTools::matchesPublication(ws.root,temporary,version,MaxFileBytes,ws.pins))
+            return error("WRITE_FAILED","The mapped working directory or staged file changed.",rel);
+        QByteArray current;
+        if (!create && (!ProjectEditTools::load(ws.root,path,MaxFileBytes,current,ws.drive()) || current!=original))
+            return error("VERSION_CHANGED","The working file changed during the edit.",rel);
+        if (ws.stopped(cancelled)) return error("CANCELLED","Operation cancelled.",rel);
+        if (!ProjectEditTools::publish(temporary,path,create,true)) {
+            if (!ws.pins.current()) return ProjectEditTools::unverified(rel);
+            return create && QFileInfo::exists(path) ? error(existsCode,"File already exists.",rel)
+                : error("WRITE_FAILED","Could not publish the staged file.",rel);
+        }
+        cleanup.dismiss();
+        if (!ProjectEditTools::matchesPublication(ws.root,path,version,MaxFileBytes,ws.pins))
+            return ProjectEditTools::unverified(rel);
+        return result(true,{{"path",rel},{"base_version",previous},{"version",version},{"status",create?"added":"modified"}});
+    });
+}
+
+Result createFile(Workspace& ws, const QStringList& writable, const QString& rel, const QString& text,
                   const std::atomic_bool& cancelled, const QString& existsCode) {
     if (rel == "." || !TicketPaths::inScope(writable,rel))
         return error("OUT_OF_SCOPE","Path is outside this ticket's writable directories.",rel);
@@ -201,11 +275,12 @@ Result createFile(const Workspace& ws, const QStringList& writable, const QStrin
     const QByteArray bytes = encoder(text);
     if (encoder.hasError() || bytes.size()>MaxFileBytes)
         return error("SIZE_OR_ENCODING","Result exceeds the text limit or cannot be encoded.",rel);
-    const auto path = targetPath(ws.root,rel,true);
+    const auto path = targetPath(ws.root,rel,true,&ws.pins);
     if (path.isEmpty()) return error("INVALID_PATH","Invalid path or link in target ancestry.",rel);
     const auto exists = [&] { return error(existsCode,"File already exists. Use ticket_read_file then ticket_apply_patch to edit it.",rel); };
     if (QFileInfo::exists(path)) return exists();
     if (ws.stopped(cancelled)) return error("CANCELLED","Operation cancelled.",rel);
+    if (ws.pins.mapped()) return publishMapped(ws,rel,path,"absent",{},bytes,cancelled,existsCode);
     QTemporaryFile staged(QFileInfo(path).dir().filePath(".agentapp-create-XXXXXX"));
     if (!staged.open() || staged.write(bytes)!=bytes.size() || !staged.flush())
         return error("WRITE_FAILED",staged.errorString(),rel);
@@ -272,7 +347,7 @@ bool replaceLines(QString& content, int first, int last, QString replacement) {
     return true;
 }
 
-Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject& args,
+Result patch(Workspace& ws, const QStringList& writable, const QJsonObject& args,
              const QStringList& readReceipts, const std::atomic_bool& cancelled, bool wholeDraft = false) {
     const auto rel = args["path"].toString(), expected = args["expected_version"].toString();
     const auto oldText = args["old_text"].toString(), newText = args["new_text"].toString();
@@ -289,14 +364,14 @@ Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject
         || newText.contains(QChar::Null) || oldText.contains(QChar::Null))
         return error("INVALID_ARGUMENT","Use a SHA-256 and either inclusive start_line/end_line or exact old_text. For a new file call ticket_create_file(path, content).",rel);
     if (expected=="absent") return createFile(ws,writable,rel,newText,cancelled,"VERSION_CHANGED");
-    const auto path = targetPath(ws.root,rel,false);
+    const auto path = targetPath(ws.root,rel,false,&ws.pins);
     if (path.isEmpty()) return error("INVALID_PATH","Invalid path or link in target ancestry.",rel);
     const QFileInfo info(path);
     if (!info.exists()) return error("VERSION_CHANGED","File does not exist. To create it use ticket_create_file(path, content).",rel);
     QByteArray bytes;
     {
         QFile f(path);
-        if (!info.isFile() || !f.open(QIODevice::ReadOnly) || !openedWithin(ws.root,f) || f.size()>MaxFileBytes)
+        if (!info.isFile() || !f.open(QIODevice::ReadOnly) || !openedWithin(ws.root,f,ws.drive()) || f.size()>MaxFileBytes)
             return error("UNREADABLE","Expected a bounded ordinary text file.",rel);
         bytes=f.read(MaxFileBytes+1);
         if (f.error()!=QFile::NoError || bytes.size()>MaxFileBytes) return error("READ_FAILED",f.errorString(),rel);
@@ -347,6 +422,7 @@ Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject
     const bool changed = updated!=bytes;
     if (ws.stopped(cancelled)) return error("CANCELLED","Operation cancelled.",rel);
     if (changed) {
+        if (ws.pins.mapped()) return publishMapped(ws,rel,path,expected,bytes,updated,cancelled);
         QSaveFile out(path);
         if (!out.open(QIODevice::WriteOnly) || out.write(updated)!=updated.size())
             return error("WRITE_FAILED",out.errorString(),rel);
@@ -364,12 +440,13 @@ Result patch(const Workspace& ws, const QStringList& writable, const QJsonObject
 }
 
 bool walk(const QString& root, const QString& start, const std::atomic_bool& cancel,
-          const std::function<bool(const QString&, const QString&)>& visit, bool& stopped, QString& failure, int& seen) {
+          const std::function<bool(const QString&, const QString&)>& visit, bool& stopped, QString& failure, int& seen,
+          const DriveBinding* drive = nullptr) {
     QQueue<QString> dirs;
     dirs.enqueue(start);
     while (!dirs.isEmpty() && !stopped && !cancel.load()) {
         const auto current=dirs.dequeue();
-        Directory dir(current);
+        Directory dir(current,drive);
         if (dir.resolved != current || !within(root,dir.resolved) || !QFileInfo(current).isReadable()) {
             failure="Cannot enumerate workspace directory."; return false;
         }
@@ -383,12 +460,13 @@ bool walk(const QString& root, const QString& start, const std::atomic_bool& can
             else if (info.isFile() && !visit(rel,info.absoluteFilePath())) { stopped=true; break; }
         }
     }
+    if (drive && !drive->current()) failure="The bound workspace drive changed.";
     return !cancel.load() && failure.isEmpty();
 }
 
-QString digestFile(const QString& root, const QString& path, const std::atomic_bool& cancel) {
+QString digestFile(const QString& root, const QString& path, const std::atomic_bool& cancel, const DriveBinding* drive = nullptr) {
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly) || !openedWithin(root,file)) return {};
+    if (!file.open(QIODevice::ReadOnly) || !openedWithin(root,file,drive)) return {};
     QCryptographicHash digest(QCryptographicHash::Sha256);
     while (!file.atEnd() && !cancel.load()) {
         const auto block=file.read(256*1024);
@@ -398,12 +476,13 @@ QString digestFile(const QString& root, const QString& path, const std::atomic_b
     return cancel.load() ? QString{} : QString::fromLatin1(digest.result().toHex());
 }
 
-bool previewText(const QString& root, const QString& rel, const QString& version, QStringList& lines) {
+bool previewText(const QString& root, const QString& rel, const QString& version, QStringList& lines,
+                 const DriveBinding* drive = nullptr) {
     if (version=="absent") return true;
     const auto path=resolve(root,rel);
     QFile file(path);
     constexpr int maxPreviewBytes=256*1024;
-    if (path.isEmpty() || !file.open(QIODevice::ReadOnly) || !openedWithin(root,file) || file.size()>maxPreviewBytes) return false;
+    if (path.isEmpty() || !file.open(QIODevice::ReadOnly) || !openedWithin(root,file,drive) || file.size()>maxPreviewBytes) return false;
     const auto bytes=file.read(maxPreviewBytes+1);
     if (file.error()!=QFile::NoError || bytes.size()>maxPreviewBytes || sha(bytes)!=version) return false;
     QStringDecoder decoder(QStringConverter::encodingForData(bytes).value_or(QStringConverter::Utf8),QStringConverter::Flag::Stateless);
@@ -417,7 +496,7 @@ bool previewText(const QString& root, const QString& rel, const QString& version
 // lines between the first and last difference. Both complete file versions remain addressable.
 QJsonObject changePreview(const Workspace& ws, const QString& rel, const QString& oldVersion, const QString& newVersion) {
     QStringList before,after;
-    if (!previewText(ws.baseline,rel,oldVersion,before) || !previewText(ws.root,rel,newVersion,after))
+    if (!previewText(ws.baseline,rel,oldVersion,before) || !previewText(ws.root,rel,newVersion,after,ws.drive()))
         return {{"available",false},{"reason","Imported base, binary or large file; use the recorded content versions."}};
     qsizetype prefix=0, suffix=0;
     const auto common=std::min(before.size(),after.size());
@@ -493,9 +572,13 @@ Result changes(const Workspace& ws, const QStringList& writable, const QJsonObje
             paths.insert(rel);
             const auto original=it.value().toObject()["base"].toString();
             if (original!="absent") base[rel]=original;
-            if (!QFileInfo::exists(QDir(ws.root).filePath(rel))) continue;
+            if (!QFileInfo::exists(QDir(ws.root).filePath(rel))) {
+                if (ws.pins.mapped() && !confirmedMissing(ws,rel))
+                    return error("READ_FAILED","Cannot confirm whether the mapped file exists.",rel);
+                continue;
+            }
             const auto actual=resolve(ws.root,rel);
-            const auto version=actual.isEmpty()?QString{}:digestFile(ws.root,actual,cancel);
+            const auto version=actual.isEmpty()?QString{}:digestFile(ws.root,actual,cancel,ws.drive());
             if (version.isEmpty()) return error("READ_FAILED","Cannot read current project file.",rel);
             current[rel]=version;
         }
@@ -522,6 +605,7 @@ Result changes(const Workspace& ws, const QStringList& writable, const QJsonObje
         if (!path.isEmpty()) entry["diff"]=changePreview(ws,rel,previous,version);
         changed.append(entry);
     }
+    if (!ws.pins.current()) return error("INVALID_WORKSPACE","The bound workspace drive changed.");
     return result(true,{{"changes",changed},{"total",total},{"next_offset",total-offset>changed.size()?offset+changed.size():-1}});
 }
 }
@@ -667,7 +751,7 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
             if (!TicketPaths::safeRelative(path.toString()) || !TicketPaths::inScope(writable,path.toString()))
                 return ReaInspect::failure("OUT_OF_SCOPE",QStringLiteral("仅允许分析本工单职责目录内的文件。"));
         }
-        return ReaInspect::Execute(call,cancel);
+        return ReaInspect::Execute(call,cancel,ws.drive());
     }
     if (!bind(call,writable,ticket,ws)) return error("INVALID_WORKSPACE","Ticket workspace, owner or scope no longer matches.");
     const auto& args=call.arguments;
@@ -737,7 +821,7 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
         };
         if (!ws.liveLedger.isEmpty() && !ledger.acquire(ws.liveLedger,WorkspaceAccess::Write,stopped,WorkspaceAccess::WriteWaitMs))
             return blocked(ledger);
-        if (!target.acquire(QDir(ws.root).filePath(rel),WorkspaceAccess::Write,stopped,WorkspaceAccess::WriteWaitMs))
+        if (!target.acquire(ws.pins.lockPath(QDir(ws.root).filePath(rel)),WorkspaceAccess::Write,stopped,WorkspaceAccess::WriteWaitMs))
             return blocked(target);
         if (stopped()) return error("CANCELLED","Operation cancelled.",rel);
     }
@@ -774,10 +858,11 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
                 matches.append(file);
             }
             return true;
-        },stopped,failure,seen)) return error(cancel.load()?"CANCELLED":"READ_FAILED",failure,rel);
+        },stopped,failure,seen,ws.drive())) return error(cancel.load()?"CANCELLED":"READ_FAILED",failure,rel);
         return result(true,{{"path",rel},{"matches",matches},{"truncated",stopped}});
     }
-    const auto read=ProjectReadTools::Execute(ws.root,name.mid(7),args,cancel,true);
+    const auto read=ProjectReadTools::Execute(ws.root,name.mid(7),args,cancel,true,{},nullptr,
+                                              ws.drive() ? ws.drive()->identity() : QString{},ws.drive());
     if (!read.success) return error(cancel.load()?"CANCELLED":"READ_FAILED",read.text,rel);
     // The reader has already measured and serialized the entire public page.
     if (name=="ticket_read_file") return read;

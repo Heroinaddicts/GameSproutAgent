@@ -8,6 +8,7 @@
 #include "ISessionRoster.h"
 #include "../Shared/ProjectSpecification.h"
 #include "../Shared/RequirementWorkspace.h"
+#include "../Shared/SessionDirectories.h"
 #include <QDateTime>
 #include <QJsonArray>
 #include <QSet>
@@ -28,11 +29,13 @@ QJsonObject unknown(const QString& reason) {
 // called from the worker. A candidate digest does not include local paths.
 struct WorkspacePlan {
     QString root;
+    QString rootDriveIdentity;
     bool required = false;
     QList<RequirementWorkspace::Input> inputs;
 
     bool matches(const WorkspacePlan& other) const {
-        if (root != other.root || required != other.required || inputs.size() != other.inputs.size()) return false;
+        if (root != other.root || !SessionDirectories::samePath(rootDriveIdentity,other.rootDriveIdentity) ||
+            required != other.required || inputs.size() != other.inputs.size()) return false;
         for (qsizetype i = 0; i < inputs.size(); ++i) {
             const auto& a = inputs.at(i);
             const auto& b = other.inputs.at(i);
@@ -78,7 +81,6 @@ public:
     Page(const IProjectModule& projects, const QString& project, const ISessionRoster* roster,
          const IProjectExecutionModule* execution, const ICollaborationModule* collaboration)
         : projects_(projects), project_(project), roster_(roster), collaboration_(collaboration) {
-        for (const auto& p : projects.Projects()) if (p.id == project) root_ = p.path;
         if (execution) {
             for (const auto& work : execution->Work(project)) {
                 busy_.insert(work.owner);
@@ -121,7 +123,6 @@ public:
             row["reason"] = QStringLiteral("项目已有职责会话，主会话负责协调和验收。请将实施任务派给职责会话。");
         }
         if (plan) {
-            plan->root = root_;
             plan->required = row.value("workspaceRequired").toBool();
             const auto* workspace = dynamic_cast<const IDispatchWorkspace*>(collaboration_);
             const auto add = [&](qint64 number, const QString& actor, int executionRevision,
@@ -168,7 +169,6 @@ public:
 private:
     const IProjectModule& projects_;
     const QString project_;
-    QString root_;
     const ISessionRoster* roster_;
     const ICollaborationModule* collaboration_;
     QSet<QString> busy_;
@@ -262,7 +262,7 @@ void AgentTaskModule::CheckWorkspace(const QString& project, const QString& id, 
             for (const auto& callback : callbacks) callback(result);
         };
     }
-    const auto freeze = [this,project,id,expected,confirm](WorkspacePlan& plan) -> QString {
+    const auto freeze = [this,project,id,expected,confirm](WorkspacePlan& plan, bool returning) -> QString {
         QString error;
         const auto index = Requirements(project,error);
         if (!index) return error.isEmpty() ? QStringLiteral("无法读取当前项目的需求记录。") : error;
@@ -274,14 +274,27 @@ void AgentTaskModule::CheckWorkspace(const QString& project, const QString& id, 
             return QStringLiteral("需求尚未通过验证、候选已变化或无需确认，请刷新后核对。");
         if (plan.required != !plan.inputs.isEmpty())
             return QStringLiteral("无法确定此需求的构建输入，请核对原始验收记录。");
+        // Only a new source check may establish a binding. A queued result
+        // may compare the stored grant, never issue one for a reassigned drive.
+        AgentProject source;
+        if (plan.required && !returning) {
+            if (!SessionDirectories::boundProject(*projects_,project,source,error))
+                return error.isEmpty() ? QStringLiteral("无法核对当前项目的驱动器绑定。") : error;
+        } else {
+            for (const auto& p : projects_->Projects()) if (p.id == project) { source = p; break; }
+        }
+        if (source.id != project || (plan.required && source.rootDriveIdentity.isNull()))
+            return QStringLiteral("项目驱动器绑定已变化，请重新核对。");
+        plan.root = source.path;
+        plan.rootDriveIdentity = source.rootDriveIdentity;
         return {};
     };
 
     WorkspacePlan plan;
-    const auto error = freeze(plan);
+    const auto error = freeze(plan,false);
     workspaceChecks_.Post([plan,error] {
         if (!error.isEmpty()) return unknown(error);
-        return RequirementWorkspace::verify(plan.root,plan.inputs);
+        return RequirementWorkspace::verify(plan.root,plan.inputs,plan.rootDriveIdentity);
     }, [this,project,id,expected,confirm,done=std::move(done),freeze,plan](QJsonObject result) {
         bool confirmed = false;
         if (result.value("workspaceStatus") != "unknown") {
@@ -291,12 +304,14 @@ void AgentTaskModule::CheckWorkspace(const QString& project, const QString& id, 
             // Confirmation always reads fresh facts before persisting.
             if (confirm) requirements_.remove(project);
             WorkspacePlan current;
-            auto reason = freeze(current);
+            auto reason = freeze(current,true);
             if (!reason.isEmpty() || !current.matches(plan)) {
                 result = unknown(reason.isEmpty() ? QStringLiteral("项目路径或验收依据已变更，请重新核对。") : reason);
             } else if (confirm && result.value("workspaceStatus") == (plan.required ? "current" : "not_applicable")) {
                 bool previous = false;
-                confirmed = confirmation(*projects_,project,id,expected,true,previous,reason);
+                if (!plan.required || SessionDirectories::checkRoot(plan.root,
+                        ProjectFileAccess::DriveBinding::forPath(plan.root),plan.rootDriveIdentity,reason))
+                    confirmed = confirmation(*projects_,project,id,expected,true,previous,reason);
                 if (!confirmed) result = unknown(reason);
             }
         }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SessionDirectories.h"
 #include "TicketBuildEvidence.h"
 #include "WorkflowRules.h"
 
@@ -12,7 +13,7 @@ struct Input {
 
 // Worker only. The caller supplies just the checks used by the accepted candidate.
 // An empty list is reserved for requirements with no source verification obligation.
-inline QJsonObject verify(const QString& root, const QList<Input>& inputs) {
+inline QJsonObject verify(const QString& root, const QList<Input>& inputs, const QString& rootDriveIdentity) {
     const auto result = [](const QString& status, const QString& reason) {
         return QJsonObject{{"workspaceStatus",status},{"workspaceReason",reason}};
     };
@@ -25,6 +26,8 @@ inline QJsonObject verify(const QString& root, const QList<Input>& inputs) {
 
     QJsonObject expected;
     QString error;
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(root);
+    if (!SessionDirectories::checkRoot(root,drive,rootDriveIdentity,error)) return unknown(error);
     for (const auto& input : inputs) {
         const auto& ticket = input.ticket;
         const auto& check = input.check;
@@ -50,7 +53,7 @@ inline QJsonObject verify(const QString& root, const QList<Input>& inputs) {
             return unknown(QStringLiteral("构建回执不能证明本次实际执行成功。"));
         QJsonObject evidence;
         bool live = false;
-        if (!TicketBuildEvidence::load(input.directory,root,ticket,call,candidate,evidence,live,error)
+        if (!TicketBuildEvidence::load(input.directory,root,ticket,call,candidate,evidence,live,error,&drive)
             || !live || !WorkflowRules::detail::sameTarget(check,evidence))
             return unknown(QStringLiteral("无法核对工单 %1 的工作区身份、构建回执或输入清单。").arg(ticket.number));
         // A signed verifier contributes its compact check without the ticket workflow.
@@ -72,7 +75,10 @@ inline QJsonObject verify(const QString& root, const QList<Input>& inputs) {
 
     // candidate_version also covers directories. Only the file map is directly
     // comparable to the current source view, and it needs one shared scan.
-    const auto status = TicketBuildEvidence::compareInputs(root,true,expected,error,TicketSource::Enumeration::RequireComplete);
+    const auto status = TicketBuildEvidence::compareInputs(root,true,expected,error,
+                                                           TicketSource::Enumeration::RequireComplete,&drive);
+    if (!drive.current())
+        return unknown(QStringLiteral("项目驱动器映射在核对期间已变化，请恢复原映射后重新核对。"));
     if (status == TicketBuildEvidence::InputStatus::Current)
         return result("current",QStringLiteral("本次核对的源码文件与已验收候选的构建输入一致。"));
     if (status == TicketBuildEvidence::InputStatus::Changed) return result("changed",error);

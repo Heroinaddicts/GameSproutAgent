@@ -399,6 +399,10 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
     }
     if (!RefreshSessionDirectory(error)) return false;
     const auto owner = ProductSession(ExecutionOwner(actor));
+    if (!live->workspace.current(*projects_,owner) || live->workspace.roots != roots) {
+        error = QStringLiteral("项目工作目录已更改，请重新发送。");
+        return false;
+    }
     for (const auto& project : projects_->Projects()) {
         if (project.id != owner.projectId) continue;
         const auto child = children_.constFind(actor);
@@ -501,8 +505,8 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                     "of the assigned directories and /tmp are discarded on exit. Use structured tools to persist edits.";
                 facts["project_root"] = project.path;
                 facts["workspace_mode"] = "project";
-                if (!output.verificationOnly)
-                    output.ticketPrefix = DocumentOutput::ticketOutputDirectory(project.path, output.directory, owner.relativeDirectories);
+                if (!output.verificationOnly && !output.directory.isEmpty() && output.directory == live->output.directory)
+                    output.ticketPrefix = live->workspace.ticketPrefix;
                 if (!output.ticketPrefix.isEmpty()) facts["ticket_output_directory"] = output.ticketPrefix;
             } else {
                 facts["execution_os"] = "Linux";

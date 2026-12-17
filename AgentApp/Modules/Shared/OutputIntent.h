@@ -292,6 +292,9 @@ inline bool addLocation(Kind kind, QString value, const QString& root, QString& 
         value.chop(1);
     }
     const bool absolute = QDir::isAbsolutePath(value);
+#ifdef Q_OS_WIN
+    if (absolute && value.size() >= 3 && value.mid(1,2) == ":/") value[0] = value.at(0).toUpper();
+#endif
     const bool projectRelative = !absolute && value.startsWith("./");
     if (projectRelative) value.remove(0,2);
     if (value.isEmpty() || value == "." || (!absolute && !TicketPaths::safeRelative(value))) return false;
@@ -376,7 +379,7 @@ inline Plan destination(const detail::Request& request, const QString& projectRo
             return {true, {}, {}, QStringLiteral("无法确认唯一安全的输出位置。请指定一个绝对路径或项目相对路径，含空格的路径请加引号。")};
     }
     if (!directory.isEmpty()) result.directory = directory;
-    if (!QDir::isAbsolutePath(result.directory))
+    if (!QDir::isAbsolutePath(result.directory) || result.directory.startsWith("//"))
         return {true, {}, {}, QStringLiteral("项目未设置有效的输出目录。")};
     return result;
 }
@@ -444,7 +447,7 @@ inline QString publishedDocument(const QString& path, const QJsonObject& receipt
         receipt["path"] != path) return {};
     const auto file = ProjectOutputPath::relative(path);
     const auto saved = QDir::fromNativeSeparators(receipt["output_path"].toString());
-    if (!textDocument(file) || !QDir::isAbsolutePath(saved) || saved.section('/', -1) != file) return {};
+    if (!textDocument(file) || !QDir::isAbsolutePath(saved) || saved.startsWith("//") || saved.section('/', -1) != file) return {};
     return file;
 }
 

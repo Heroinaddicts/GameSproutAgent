@@ -107,10 +107,13 @@ inline bool record(const ProjectToolCall& call, const QJsonObject& receipt, cons
 // the writable scope. A group of deliveries shares one scan of the live project.
 template<class Visitor>
 inline bool scanInputs(const QString& root, bool live, const Visitor& visit, QString& error,
-                       TicketSource::Enumeration enumeration = TicketSource::Enumeration::Default) {
+                       TicketSource::Enumeration enumeration = TicketSource::Enumeration::Default,
+                       const ProjectFileAccess::DriveBinding* drive = nullptr) {
     const QFileInfo project(root);
-    if (root.isEmpty() || project.canonicalFilePath() != root || ProjectFileAccess::isLink(project)
-        || (enumeration == TicketSource::Enumeration::RequireComplete && !project.isDir()))
+    if (!live) drive = nullptr;
+    const ProjectFileAccess::Directory opened(root,drive);
+    if (root.isEmpty() || root.startsWith("//") || opened.resolved != root || ProjectFileAccess::isLink(project)
+        || !project.isDir())
         return TicketSource::fail(error, QStringLiteral("构建源码根目录无效。"));
     const auto check = [&](const QString& path, bool directory) {
         if (directory) return true;
@@ -121,18 +124,19 @@ inline bool scanInputs(const QString& root, bool live, const Visitor& visit, QSt
         QFile input(source);
         QCryptographicHash hash(QCryptographicHash::Sha256);
         if (source.isEmpty() || !QFileInfo(source).isFile() || !input.open(QIODevice::ReadOnly)
-            || !ProjectFileAccess::openedWithin(root,input) || !hash.addData(&input) || input.error() != QFile::NoError)
+            || !ProjectFileAccess::openedWithin(root,input,drive) || !hash.addData(&input) || input.error() != QFile::NoError)
             return TicketSource::fail(error, QStringLiteral("无法核对构建输入：") + path);
         return visit(path,QString::fromLatin1(hash.result().toHex()));
     };
-    return live ? TicketSource::visitSource(root,check,error,nullptr,enumeration)
+    return live ? TicketSource::visitSource(root,check,error,drive,enumeration)
                 : TicketSource::visitTree(root,{},check,error,nullptr,enumeration);
 }
 
 enum class InputStatus { Current, Changed, Unknown };
 
 inline InputStatus compareInputs(const QString& root, bool live, const QJsonObject& inputs, QString& error,
-                                 TicketSource::Enumeration enumeration = TicketSource::Enumeration::Default) {
+                                 TicketSource::Enumeration enumeration = TicketSource::Enumeration::Default,
+                                 const ProjectFileAccess::DriveBinding* drive = nullptr) {
     error.clear();
     if (inputs.isEmpty()) {
         error = QStringLiteral("构建输入清单无效。");
@@ -158,20 +162,22 @@ inline InputStatus compareInputs(const QString& root, bool live, const QJsonObje
         return true;
     };
     // Do not report a partial scan as a conclusive comparison.
-    if (!scanInputs(root,live,match,error,enumeration)) return InputStatus::Unknown;
+    if (!scanInputs(root,live,match,error,enumeration,drive)) return InputStatus::Unknown;
     if (difference.isEmpty() && matched != inputs.size())
         difference = QStringLiteral("验证后源码文件已删除或被排除，请重新验证。");
     error = difference;
     return difference.isEmpty() ? InputStatus::Current : InputStatus::Changed;
 }
 
-inline bool verifyInputs(const QString& root, bool live, const QJsonObject& inputs, QString& error) {
-    return compareInputs(root,live,inputs,error) == InputStatus::Current;
+inline bool verifyInputs(const QString& root, bool live, const QJsonObject& inputs, QString& error,
+                         const ProjectFileAccess::DriveBinding* drive = nullptr) {
+    return compareInputs(root,live,inputs,error,TicketSource::Enumeration::Default,drive) == InputStatus::Current;
 }
 
 inline bool load(const QString& ticket, const QString& root, const CollaborationRequest& request,
                  const QString& requiredCallId, const QString& requiredCandidate,
-                 QJsonObject& evidence, bool& live, QString& error) {
+                 QJsonObject& evidence, bool& live, QString& error,
+                 const ProjectFileAccess::DriveBinding* drive = nullptr) {
     evidence = {};
     live = false;
     // Reports and other deliveries without a successful build have no build claim.
@@ -196,6 +202,10 @@ inline bool load(const QString& ticket, const QString& root, const Collaboration
         || (!requiredCandidate.isEmpty() && evidence["candidate"] != requiredCandidate)))
         return TicketSource::fail(error, QStringLiteral("缺少与当前候选版本一致的实际执行回执，请重新验证。"));
     live = binding.contains("projectRoot");
+    const auto expected = binding.value("rootDriveIdentity").toString();
+    if (live && (drive ? !drive->covers(root) || !drive->matches(expected) || !drive->current()
+                       : !expected.isEmpty() || root.startsWith("//") || ProjectFileAccess::Directory(root).resolved != root))
+        return TicketSource::fail(error,QStringLiteral("项目驱动器映射已变化，无法核对本次构建。"));
     if (WorkflowRules::verificationOnly(request.workflow) && (!live || evidence["mode"] != "test"
         || evidence["source_read_only"] != true || evidence["reused"] != false || evidence["evidenceKind"] != "executed"))
         return TicketSource::fail(error, QStringLiteral("本次验证缺少只读隔离测试证明，请重新验证。"));
@@ -204,15 +214,15 @@ inline bool load(const QString& ticket, const QString& root, const Collaboration
 
 inline bool validate(const QString& ticket, const QString& root, const CollaborationRequest& request,
                      const QList<ChangeSetFile>& files, QString& error, const QString& requiredCallId = {},
-                     const QString& requiredCandidate = {}) {
+                     const QString& requiredCandidate = {}, const ProjectFileAccess::DriveBinding* drive = nullptr) {
     QJsonObject evidence;
     bool live = false;
-    if (!load(ticket,root,request,requiredCallId,requiredCandidate,evidence,live,error)) return false;
+    if (!load(ticket,root,request,requiredCallId,requiredCandidate,evidence,live,error,drive)) return false;
     const bool required = !requiredCallId.isEmpty() || !requiredCandidate.isEmpty();
     if (WorkflowRules::verificationOnly(request.workflow)) {
         if (!required || !files.isEmpty())
             return TicketSource::fail(error, QStringLiteral("验证任务只接受本次测试回执，不能交付文件。"));
-        return verifyInputs(root,live,evidence["files"].toObject(),error);
+        return verifyInputs(root,live,evidence["files"].toObject(),error,drive);
     }
     if (evidence.isEmpty()) return true; // A report without a build claim.
     if (required && files.isEmpty())
@@ -224,6 +234,6 @@ inline bool validate(const QString& ticket, const QString& root, const Collabora
         if (!digest(file.sha256) || inputs[file.path] != file.sha256)
             return TicketSource::fail(error, QStringLiteral("此附件与上次成功构建的文件版本不一致，请重新构建：") + file.path);
     }
-    return !required || verifyInputs(root,live,inputs,error);
+    return !required || verifyInputs(root,live,inputs,error,drive);
 }
 } // namespace TicketBuildEvidence

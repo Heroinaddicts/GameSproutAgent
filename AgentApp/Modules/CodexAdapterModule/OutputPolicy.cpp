@@ -36,7 +36,8 @@ QString failure(const QString& code, const QString& message) {
     return QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact));
 }
 
-QString ticketOutputDirectory(const QString& project, const QString& output, const QStringList& scope) {
+QString ticketOutputDirectory(const QString& project, const QString& output, const QStringList& scope,
+                              const ProjectFileAccess::DriveBinding& drive) {
     if (project.isEmpty() || !output.isValidUtf16() || !ProjectFileAccess::within(project, output)) return {};
     const auto relative = output == project ? QStringLiteral(".") : QDir(project).relativeFilePath(output);
     if (!TicketPaths::safeRelative(relative) || !TicketPaths::allowedName(relative) ||
@@ -44,10 +45,12 @@ QString ticketOutputDirectory(const QString& project, const QString& output, con
     // The destination may not exist yet. Never suggest a path redirected since project setup.
     auto current = project;
     for (const auto& part : relative.split('/')) {
+        if (part == ".") continue;
         current = QDir(current).filePath(part);
         const QFileInfo info(current);
         if (ProjectFileAccess::isLink(info) || (info.exists() && !info.isDir())) return {};
         if (!info.exists()) break;
+        if (ProjectFileAccess::Directory(current, &drive).resolved != current) return {};
     }
     return relative;
 }
@@ -61,7 +64,7 @@ void Policy::restrictToVerification() {
 
 bool Policy::writable(const QString& project, const QStringList& roots, AgentApprovalMode mode) const {
     if (readOnly || roots.isEmpty() || directory.isEmpty() || projectId != project ||
-        !QFileInfo(directory).filesystemFilePath().is_absolute() || QDir::cleanPath(directory) != directory ||
+        directory.startsWith("//") || !QFileInfo(directory).filesystemFilePath().is_absolute() || QDir::cleanPath(directory) != directory ||
         QDir(directory).isRoot() || !TicketPaths::allowedName(directory)) return false;
     return mode == AgentApprovalMode::FullAccess ||
         std::any_of(roots.cbegin(),roots.cend(),[&](const QString& root) {

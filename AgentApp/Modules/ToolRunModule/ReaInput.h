@@ -25,14 +25,14 @@ inline bool allowed(const QString& target) {
         && TicketPaths::allowedName(target) && !sensitive.match(target).hasMatch() && target.isValidUtf16();
 }
 
-inline bool ordinaryFile(const QString& root,const QFile& file) {
-    if (!ProjectFileAccess::openedWithin(root,file)) return false;
+inline bool ordinaryFile(const QString& root,const QFile& file,const ProjectFileAccess::DriveBinding* drive = nullptr) {
+    if (!ProjectFileAccess::openedWithin(root,file,drive)) return false;
 #ifdef Q_OS_WIN
     BY_HANDLE_FILE_INFORMATION info{};
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
     return GetFileInformationByHandle(handle,&info) && info.nNumberOfLinks==1
         && !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))
-        && ProjectFileAccess::handlePath(handle)==file.fileName();
+        && ProjectFileAccess::handlePath(handle,drive)==file.fileName();
 #elif defined(Q_OS_UNIX)
     struct stat info{};
     return ::fstat(file.handle(),&info)==0 && S_ISREG(info.st_mode) && info.st_nlink==1;
@@ -50,7 +50,7 @@ struct Snapshot {
 };
 
 inline QString snapshot(const QString& root,const QString& target,const CommandScratch& scratch,
-                        const std::function<bool()>& stop,Snapshot& out) {
+                        const std::function<bool()>& stop,Snapshot& out,const ProjectFileAccess::DriveBinding* drive) {
     const auto base=ProjectFileAccess::resolve(root,target);
     if (base.isEmpty() || !QFileInfo(base).isDir()) return "INVALID_DIRECTORY";
     const auto privateRoot=scratch.filePath("layout");
@@ -63,7 +63,7 @@ inline QString snapshot(const QString& root,const QString& target,const CommandS
         const auto rel=tail.isEmpty() ? target : target+"/"+tail;
         const auto current=ProjectFileAccess::resolve(root,rel);
         if (current.isEmpty() || !QFileInfo(current).isReadable()) return "UNREADABLE";
-        ProjectFileAccess::Directory pinned(current);
+        ProjectFileAccess::Directory pinned(current,drive);
         if (pinned.resolved!=current || !ProjectFileAccess::within(base,current)) return "OUT_OF_SCOPE";
         QDirIterator entries(current,QDir::AllEntries|QDir::NoDotAndDotDot|QDir::Hidden|QDir::System);
         while (entries.hasNext()) {
@@ -88,7 +88,7 @@ inline QString snapshot(const QString& root,const QString& target,const CommandS
             if (!entry.isFile()) return "OUT_OF_SCOPE";
             QFile from(source),to(dest);
             if (!from.open(QIODevice::ReadOnly)) return "UNREADABLE";
-            if (!ordinaryFile(base,from)) return "OUT_OF_SCOPE";
+            if (!ordinaryFile(base,from,drive)) return "OUT_OF_SCOPE";
             const auto length=from.size();
             if (length<0 || length>MaxBytes-out.bytes) return "DIRECTORY_LIMIT";
             if (!to.open(QIODevice::WriteOnly|QIODevice::NewOnly) || !ordinaryFile(privateRoot,to))
@@ -104,7 +104,7 @@ inline QString snapshot(const QString& root,const QString& target,const CommandS
                 left-=chunk.size();
             }
             if (!to.flush() || to.size()!=length) return "REA_INPUT_FAILED";
-            if (from.size()!=length || !ordinaryFile(base,from)) return "VERSION_CHANGED";
+            if (from.size()!=length || !ordinaryFile(base,from,drive)) return "VERSION_CHANGED";
             manifest.insert(name,QString::fromLatin1(hash.result().toHex()));
             ++out.files;
             out.bytes+=length;

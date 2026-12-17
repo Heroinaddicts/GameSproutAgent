@@ -81,10 +81,22 @@ private:
 #endif
 };
 
-// Bind a drive letter to the actual root handle for an explicitly selected
-// workspace or output operation. Ticket paths do not opt into drive mappings.
+// Only explicitly selected project and output roots opt in. Private stores
+// continue to compare the unmodified handle path.
 class DriveBinding {
 public:
+    static DriveBinding forPath(const QString& absolutePath) {
+        const auto path = QDir::fromNativeSeparators(absolutePath);
+        if (path.isEmpty() || path.contains(QChar::Null) || path.startsWith("//")
+            || !QDir::isAbsolutePath(path) || QDir::cleanPath(path) != path)
+            return DriveBinding(QString{});
+#ifdef Q_OS_WIN
+        return DriveBinding(path.left(3));
+#else
+        return DriveBinding(path.startsWith('/') ? QStringLiteral("/") : QString{});
+#endif
+    }
+
     explicit DriveBinding(const QString& root) {
 #ifdef Q_OS_WIN
         static const QRegularExpression drive(QStringLiteral("\\A[A-Za-z]:/\\z"));
@@ -107,11 +119,34 @@ public:
     }
 
     bool available() const { return !root_.isEmpty(); }
-    bool mapped() const { return anchor_ != nullptr; }
+    bool mapped() const { return available() && anchor_ != nullptr; }
+    QString identity() const { return mapped() ? anchor_->resolved : QStringLiteral(""); }
+    bool matches(const QString& expected) const {
+        return available() && identity().compare(expected,Qt::CaseInsensitive) == 0;
+    }
+    bool covers(const QString& logical) const {
+        return available() && within(root_,logical) && !logical.contains(QChar::Null) && QDir::cleanPath(logical) == logical;
+    }
+    bool current() const {
+        if (!available()) return false;
+#ifdef Q_OS_WIN
+        return DriveBinding(root_).matches(identity());
+#else
+        return true;
+#endif
+    }
+
+    // For coordinating operations on the same share via different letters.
+    // Never use this name in place of the selected path for file I/O.
+    QString physicalPath(const QString& logical) const {
+        if (!covers(logical)) return {};
+        if (!mapped()) return logical;
+        return root_ == logical ? identity() : identity() + '/' + logical.mid(root_.size());
+    }
 
     QString drivePath(const QString& physical) const {
         if (!available()) return {};
-        if (!mapped()) return physical;
+        if (!mapped()) return within(root_, physical) ? physical : QString{};
         const auto& share = anchor_->resolved;
         if (!within(share, physical)) return {};
         return root_ + physical.mid(share.size() + 1);
