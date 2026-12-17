@@ -285,13 +285,18 @@ set(AGENTAPP_TEST_MAPPED_PARENT "" CACHE STRING "Opt in to SMB project tests und
 if(NOT AGENTAPP_TEST_MAPPED_PARENT STREQUAL "" AND (NOT WIN32 OR NOT relay_test_python))
     message(FATAL_ERROR "Mapped project tests require Windows and a Python interpreter")
 endif()
+# Use the launcher's exact interpreter for both deployment checks. The relay's
+# optional Windows py launcher can resolve a different Python from PATH.
+if(NOT IS_ABSOLUTE "${AGENTAPP_CODEX_PYTHON}")
+    message(FATAL_ERROR "Codex deployment tests require the launcher's absolute Python interpreter path.")
+endif()
+add_test(NAME Agent.Tests.CodexDeployment COMMAND "${AGENTAPP_CODEX_PYTHON}" -I -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/CodexDeploymentTests.py" --verifier "$<TARGET_FILE:AgentCodexExecutableTests>")
+set_tests_properties(Agent.Tests.CodexDeployment PROPERTIES TIMEOUT 30)
 if(relay_test_python)
     add_test(NAME Agent.Tests.HostIsolation COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckHostIsolation.py" "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentAppTestHost>")
     set_tests_properties(Agent.Tests.HostIsolation PROPERTIES TIMEOUT 15)
-    add_test(NAME Agent.Tests.CodexDeployment COMMAND ${relay_test_python} -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/CodexDeploymentTests.py" --verifier "$<TARGET_FILE:AgentCodexExecutableTests>")
-    set_tests_properties(Agent.Tests.CodexDeployment PROPERTIES TIMEOUT 30)
     add_test(NAME Agent.Desktop.ModelSettingsConnection COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsConnection.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentModelSettingsView>" "${CMAKE_CURRENT_BINARY_DIR}/model-settings-connection/$<CONFIG>"
@@ -832,14 +837,9 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
     if(CMAKE_CONFIGURATION_TYPES)
         set(release_only CONFIGURATIONS Release)
     endif()
-    if(relay_test_python)
-        set(check_runtime ${relay_test_python} -I -B "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/Codex/deploy.py"
-            --app "$<TARGET_FILE:AgentApp>" --config Release --verify)
-    else()
-        message(WARNING "Release runtime verification requires Python 3")
-        set(check_runtime "${CMAKE_COMMAND}" -E false)
-    endif()
-    add_test(NAME Agent.Tests.ReleaseRuntime COMMAND ${check_runtime} ${release_only})
+    add_test(NAME Agent.Tests.ReleaseRuntime COMMAND "${AGENTAPP_CODEX_PYTHON}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/Codex/deploy.py"
+        --app "$<TARGET_FILE:AgentApp>" --config Release --verify ${AGENTAPP_CODEX_VERIFY_ARGS} ${release_only})
     set_tests_properties(Agent.Tests.ReleaseRuntime PROPERTIES FIXTURES_SETUP agent_release_runtime TIMEOUT 60)
     get_property(registered_tests DIRECTORY PROPERTY TESTS)
     foreach(name IN LISTS registered_tests)

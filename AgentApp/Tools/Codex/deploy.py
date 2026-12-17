@@ -1,6 +1,7 @@
 """Build, deploy or verify AgentApp's private GameSproutCodex runtime."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,16 @@ import tempfile
 from typing import NamedTuple
 
 
+def load_build_tools():
+    # Python -I deliberately leaves the script directory off sys.path.
+    path = Path(__file__).resolve().with_name("build_tools.py")
+    spec = importlib.util.spec_from_file_location("agentapp_codex_build_tools", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+build_tools = load_build_tools()
 ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = "manifest.json"
 SCHEMA = "agentapp-codex-runtime-v2"
@@ -34,6 +45,26 @@ PE_MACHINES = {
     "x64": 0x8664, "amd64": 0x8664, "x86_64": 0x8664,
     "win32": 0x014c, "x86": 0x014c, "i686": 0x014c,
 }
+WINDOWS_TARGETS = {0xaa64: "aarch64-pc-windows-msvc", 0x8664: "x86_64-pc-windows-msvc",
+                   0x014c: "i686-pc-windows-msvc"}
+
+
+def ascii_text(value):
+    return str(value).encode("ascii", "backslashreplace").decode("ascii")
+
+
+def failure_detail(error):
+    if isinstance(error, subprocess.CalledProcessError):
+        detail = error.stderr or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", "backslashreplace")
+        program = error.cmd[0] if isinstance(error.cmd, (list, tuple)) and error.cmd else "process"
+        return f"{program} exited with code {error.returncode}. {detail.strip()}".rstrip()
+    if isinstance(error, OSError):
+        message = {FileNotFoundError: "file or directory not found", PermissionError: "access denied",
+                   NotADirectoryError: "not a directory"}.get(type(error), str(error))
+        return f"{message}: {error.filename}" if error.filename else message
+    return str(error)
 
 
 class VerifiedPackage(NamedTuple):
@@ -49,7 +80,10 @@ def unique_object(pairs):
 
 
 def git(folder, *args):
-    return subprocess.check_output(["git", "--no-optional-locks", "-C", folder, *args], text=True).strip()
+    try:
+        return build_tools.git(folder, *args)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise ValueError(f"Git {args[0]} in {folder} failed (AGENTAPP_CODEX_GIT): {failure_detail(exc)}") from exc
 
 
 def pinned_sha():
@@ -76,7 +110,7 @@ def compiler_override(name):
         r"CARGO_(?:CONFIG|ENV|PATCH|PATHS)(?:_.*)?", name.upper())
 
 
-def check_config(path):
+def check_config(path, *, explicit=False, managed_home=False):
     # Cargo reads ancestor and user configs in addition to --config. Only the
     # pinned workspace itself may provide compiler settings.
     try:
@@ -84,31 +118,43 @@ def check_config(path):
     except ImportError as exc:
         raise ValueError("Checking external Cargo configuration requires Python 3.11+") from exc
     ordinary(path)
-    with path.open("rb") as stream:
-        config = tomllib.load(stream)
-    # Target-specific linkers (including the upstream MSVC setup), job counts,
-    # dependency mirrors and native dependencies do not select the Rust profile.
-    if (set(config) & {"include", "patch", "paths"} or "release" in config.get("profile", {})
-            or set(config.get("build", {})) & {"rustc", "rustc-wrapper", "rustc-workspace-wrapper",
-                                               "rustflags", "target"}
-            or any("rustflags" in item for item in config.get("target", {}).values())
-            or any(compiler_override(name) or name.upper() in {"STABLE_GIT_COMMIT", "CARGO_BUILD_TARGET"}
+    try:
+        with path.open("rb") as stream:
+            config = tomllib.load(stream)
+    except ValueError as exc:
+        raise ValueError(f"Invalid Cargo configuration {path}: {exc}") from exc
+    # A managed Cargo home may configure the dependency mirror. Do not let
+    # implicit ancestor configs select sources, inject tools or set variables.
+    if not explicit and (set(config) & {"env", "target", "registry", "registries", "net"}
+                         or ("source" in config and not managed_home)):
+        raise ValueError(f"Implicit Cargo tool or source configuration: {path}. "
+                         "Use AGENTAPP_CODEX_CARGO_CONFIG for an explicit file.")
+    if not all(isinstance(config.get(section, {}), dict) for section in ("profile", "build", "target", "env")):
+        raise ValueError(f"Invalid Cargo configuration tables: {path}")
+    # Explicit configs can supply a target linker and native dependency
+    # settings, but cannot replace the selected toolchain or build options.
+    if (set(config) & {"include", "patch", "paths", "unstable"} or "release" in config.get("profile", {})
+            or set(config.get("build", {})) & {"rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustflags",
+                                               "target", "target-dir", "build-dir"}
+            or any(not isinstance(item, dict) or "rustflags" in item for item in config.get("target", {}).values())
+            or any(compiler_override(name) or name.upper().startswith(("GIT_", "RUSTUP_", "CARGO_")) or
+                   name.upper() in {"STABLE_GIT_COMMIT", "PATH", "CARGO", "HOME", "USERPROFILE"}
                    for name in config.get("env", {}))):
         raise ValueError(f"Unexpected Cargo compiler or source override: {path}")
 
 
 def check_build_options(workspace, config):
-    for name, value in os.environ.items():
-        if value and compiler_override(name):
-            raise ValueError(f"Unexpected Cargo compiler override: {name}")
-    home = workspace / (os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    home = build_tools.cargo_home()
     for folder in [home, *(parent / ".cargo" for parent in workspace.parent.parents)]:
         for filename in ("config", "config.toml"):
             path = folder / filename
-            if path.exists():
-                check_config(path)
+            if path != config and os.path.lexists(path):
+                check_config(path, managed_home=folder == home)
     if config:
-        check_config(config)
+        try:
+            check_config(config, explicit=True)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"Check AGENTAPP_CODEX_CARGO_CONFIG ({config}). {failure_detail(exc)}") from exc
 
 
 def cargo_owners(metadata, workspace):
@@ -145,15 +191,15 @@ def build(target_dir, profile, target, sha, config):
     workspace = ROOT / "codex_source" / "codex-rs"
     if profile == "release":
         check_build_options(workspace, config)
-    env = dict(os.environ, STABLE_GIT_COMMIT=sha)
-    if target:
-        env["CARGO_BUILD_TARGET"] = target
-    cargo = ["cargo"]
-    if config:
-        cargo.extend(["--config", str(config.resolve(strict=True))])
+    cargo, env = build_tools.cargo_command(workspace, sha, target, config, profile == "release")
 
     def run(*args):
-        return subprocess.check_output([*cargo, *args], cwd=workspace, env=env, encoding="utf-8")
+        try:
+            return subprocess.check_output([*cargo, *args], cwd=workspace, env=env,
+                                           encoding="utf-8", stderr=subprocess.PIPE)
+        except (OSError, subprocess.CalledProcessError, UnicodeError) as exc:
+            raise ValueError(f"cargo {args[0]} failed (tool={cargo[0]}, workspace={workspace}). "
+                             f"Check AGENTAPP_CODEX_CARGO and AGENTAPP_CODEX_RUSTC. {failure_detail(exc)}") from exc
 
     owners = cargo_owners(json.loads(run("metadata", "--locked", "--no-deps", "--format-version=1"),
                                     object_pairs_hook=unique_object), workspace)
@@ -219,7 +265,7 @@ def digest(path, machine=None):
                 raise ValueError(f"Invalid Windows executable: {path}")
             stream.seek(offset)
             if stream.read(6) != b"PE\0\0" + machine.to_bytes(2, "little"):
-                raise ValueError(f"Expected Windows PE machine 0x{machine:04x}: {path}")
+                raise ValueError(f"Expected Windows PE for {WINDOWS_TARGETS[machine]} (0x{machine:04x}): {path}")
             stream.seek(0)
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             result.update(block)
@@ -300,16 +346,17 @@ def write_stamp(path, package):
         os.replace(pending, path)
 
 
-def deploy(runtime, sources, data, previous, release, machine=None):
+def deploy(runtime, sources, data, previous, release, machine=None, donor=None):
     # No existing files are moved until all bytes in the staged package match.
     with tempfile.TemporaryDirectory(prefix=".codex-stage-", dir=runtime.parent) as temp:
         stage = Path(temp) / "new"
         stage.mkdir()
         for name, source in sources.items():
             shutil.copy2(source, stage / name)
-        (stage / MANIFEST).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if donor is None:
+            (stage / MANIFEST).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         staged = verify(stage, machine)
-        if staged.data != data:
+        if staged.data != data or (donor is not None and staged != donor):
             raise ValueError("Staged runtime changed")
         if release:
             if pinned_sha() != data["source_sha"]:
@@ -333,12 +380,13 @@ def deploy(runtime, sources, data, previous, release, machine=None):
                 (backup / name).unlink()
             backup.rmdir()
         except OSError:
-            print(f"Runtime updated, previous files remain in {backup}", file=sys.stderr)
+            print(ascii_text(f"Runtime updated, previous files remain in {backup}"), file=sys.stderr)
         return staged
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    build_tools.configure(parser)
     parser.add_argument("--app", type=Path, required=True, help="AgentApp executable")
     parser.add_argument("--config", type=str.lower, choices=["release", "debug"], help="default Release outside Debug")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -349,10 +397,16 @@ def main():
     parser.add_argument("--source-sha", help="expected commit, mandatory for raw Debug executables")
     parser.add_argument("--profile", help="Cargo profile (default: release for --build)")
     parser.add_argument("--cargo-config", type=Path, help="local Cargo source configuration file")
+    parser.add_argument("--release-package", type=Path, metavar="DIR",
+                        help="absolute path to a complete Release codex-runtime for --ensure-release")
     parser.add_argument("--stamp", type=Path, help="absolute manifest header path for --ensure-release")
-    parser.add_argument("--arch", type=str.lower, choices=PE_MACHINES, help="AgentApp Windows target architecture")
-    parser.add_argument("--target", default=os.environ.get("CARGO_BUILD_TARGET") or None, help="Rust target triple")
+    parser.add_argument("--arch", type=str.lower, choices=PE_MACHINES, help="required for Windows Release")
+    parser.add_argument("--target", help="Rust target triple (must match --arch when specified)")
     args = parser.parse_args()
+    build_tools.setup(args, ROOT)
+    if args.release_package and (not args.ensure_release or not args.release_package.is_absolute()):
+        parser.error("--release-package requires --ensure-release and an absolute codex-runtime directory "
+                     "(AGENTAPP_CODEX_RELEASE_PACKAGE)")
     if not args.ensure_release or os.path.lexists(args.app):
         ordinary(args.app)
     app_dir = args.app.resolve().parent
@@ -364,6 +418,14 @@ def main():
         parser.error("Release requires the release Cargo profile, other profiles are Debug-only")
     if args.target is not None and not TARGET.fullmatch(args.target):
         parser.error("--target must be a single Rust target triple")
+    if WINDOWS and release and not args.arch:
+        parser.error("Windows Release requires --arch ARM64, x64 or Win32 to verify the target and PE files")
+    machine = PE_MACHINES.get(args.arch)
+    if machine is not None:
+        expected = WINDOWS_TARGETS[machine]
+        if args.target and args.target != expected:
+            parser.error(f"--target {args.target} conflicts with --arch {args.arch}. Expected {expected}")
+        args.target = expected
     if args.source_sha is not None and not SHA.fullmatch(args.source_sha.lower()):
         parser.error("--source-sha must be a full 40-character Git SHA")
     runtime = app_dir / "codex-runtime"
@@ -371,11 +433,9 @@ def main():
         if not args.ensure_release or not args.stamp.is_absolute():
             parser.error("--stamp requires --ensure-release and an absolute header path")
         destination = args.stamp.resolve()
-        if destination.is_relative_to(runtime) or destination == args.app.resolve():
+        if (destination.is_relative_to(runtime) or destination == args.app.resolve()
+                or (args.release_package and destination.is_relative_to(args.release_package.absolute()))):
             parser.error("--stamp must be separate from AgentApp and codex-runtime")
-        if WINDOWS and not args.arch:
-            parser.error("--stamp requires --arch on Windows")
-    machine = PE_MACHINES.get(args.arch)
     target_dir = args.build or args.ensure_release
     sha = pinned_sha() if release or target_dir or not args.source_sha else args.source_sha.lower()
     if args.source_sha and args.source_sha.lower() != sha:
@@ -386,38 +446,56 @@ def main():
         check_source(sha)
     previous = verify(runtime, machine) if os.path.lexists(runtime) else None
     reuse = args.ensure_release and previous and matches(previous.data, sha, True, args.target)
+    donor = None
+    source_dir = args.release_package or args.from_dir
     if args.verify or reuse:
         data = previous.data if previous else None
-    elif target_dir:
-        if target_dir.resolve().is_relative_to(runtime):
-            parser.error("The Cargo target directory must be outside the installed codex-runtime")
-        sources, info = build(target_dir, args.profile or "release", args.target, sha, args.cargo_config)
-        data = manifest(sources, sha, info)
-    else:
-        ordinary(args.from_dir, directory=True)
-        sources = {name: args.from_dir / name for name in BINARIES}
-        if release or os.path.lexists(args.from_dir / MANIFEST):
-            data = verify(args.from_dir, machine).data
+    elif source_dir is not None:
+        sources = {name: source_dir / name for name in BINARIES}
+        if release or os.path.lexists(source_dir / MANIFEST):
+            try:
+                donor = verify(source_dir, machine)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                option = "--release-package (AGENTAPP_CODEX_RELEASE_PACKAGE)" if args.release_package else "--from-dir"
+                raise ValueError(f"Cannot verify {option} {source_dir}: {failure_detail(exc)}. "
+                                 "Use a complete codex-runtime generated by --build.") from exc
+            # The stamp binds raw manifest bytes, including whitespace and newlines.
+            sources[MANIFEST] = source_dir / MANIFEST
+            data = donor.data
         else:
+            ordinary(source_dir, directory=True)
             if not args.source_sha:
                 parser.error("Raw Debug executables require --source-sha")
             data = manifest(sources, sha, {"kind": "prebuilt", "profile": args.profile or "prebuilt",
                                            "target": args.target or "host"})
+    else:
+        if target_dir.resolve().is_relative_to(runtime):
+            parser.error("The Cargo target directory must be outside the installed codex-runtime")
+        sources, info = build(target_dir, args.profile or "release", args.target, sha, args.cargo_config)
+        data = manifest(sources, sha, info)
     if not data or not matches(data, sha, release, args.target, args.profile):
-        raise ValueError(f"Runtime missing or inconsistent with the required profile, target or commit {sha}. "
+        requested = "AGENTAPP_CODEX_RELEASE_PACKAGE" if args.release_package else "runtime"
+        actual = (f"{data['build']['kind']} {data['build']['profile']} {data['build']['target']} "
+                  f"at {data['source_sha']}") if data else "missing"
+        expected = "cargo release" if release else args.profile or "Debug"
+        raise ValueError(f"Invalid {requested} {source_dir or runtime}: {actual}. "
+                         f"Expected {expected} {args.target or 'target'} at {sha}. "
                          "Deploy a complete codex-runtime generated by --build.")
     package = previous
     if not (args.verify or reuse):
         if args.ensure_release:
             app_dir.mkdir(parents=True, exist_ok=True)
-        package = deploy(runtime, sources, data, previous, release, machine)
+        package = deploy(runtime, sources, data, previous, release, machine, donor)
     if args.stamp:
         write_stamp(args.stamp, package)
-    print(f"Verified {runtime} at {sha} ({data['build']['profile']}, {data['build']['target']})")
+    print(ascii_text(f"Verified {runtime} at {sha} ({data['build']['profile']}, {data['build']['target']})"))
 
 
 if __name__ == "__main__":
+    # VS/MSBuild can decode stdout and stderr using different Windows code pages.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="ascii", errors="backslashreplace")
     try:
         main()
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
-        sys.exit(f"Codex deployment failed: {error}")
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(ascii_text(f"Codex deployment failed: {failure_detail(error)}"))

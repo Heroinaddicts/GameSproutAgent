@@ -16,12 +16,26 @@ from unittest.mock import patch
 
 VERIFIER = None
 TEST_ENV = os.environ.copy()
+run_process = subprocess.run
 SCRIPT = Path(__file__).resolve().parents[1] / "Tools/Codex/deploy.py"
 spec = importlib.util.spec_from_file_location("codex_deployment", SCRIPT)
 deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 CLI = "codex.exe" if os.name == "nt" else "codex"
 HELPER = "codex-command-runner.exe" if os.name == "nt" else CLI
+ARM64 = "aarch64-pc-windows-msvc"
+X64 = "x86_64-pc-windows-msvc"
+TARGET = ARM64 if os.name == "nt" else ""
+MIRROR = '[source.crates-io]\nreplace-with="vendor"\n[source.vendor]\ndirectory="vendor"\n'
+
+
+def executable(path, data, target=TARGET):
+    # Only the DOS/PE signatures and machine field are needed. Never execute the fixture.
+    if os.name == "nt":
+        machine = {ARM64: 0xaa64, X64: 0x8664}[target]
+        data = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + machine.to_bytes(2, "little") + data
+    path.write_bytes(data)
+    path.chmod(0o755)
 
 
 def snapshot(folder):
@@ -36,25 +50,62 @@ class CodexDeployment(unittest.TestCase):
         self.workspace = self.root / "codex_source/codex-rs"
         self.workspace.mkdir(parents=True)
         self.target = self.root / "cargo target"
+        self.stamp = self.root / "headers" / "CodexManifest.h"
         self.app = self.application("Release")
         self.runtime = self.app.parent / "codex-runtime"
         self.sha = "a" * 40
+        self.tools = self.root / "工具 bin"
+        self.tools.mkdir()
+        self.home = self.root / "cargo home"
+        self.home.mkdir()
+        self.git, self.cargo, self.rustc = [self.tools / (name + (".exe" if os.name == "nt" else ""))
+                                           for name in ("git", "cargo", "rustc")]
+        for path in (self.git, self.cargo, self.rustc):
+            executable(path, b"test tool")
+        self.tool_calls = []
         self.builds = []
         self.change = lambda records: None
-        for mock in (patch.dict(os.environ, {"CARGO_HOME": str(self.root / "cargo-home")}, clear=True),
-                     patch.object(deploy, "ROOT", self.root), patch.object(deploy, "git", self.git),
-                     patch.object(deploy.subprocess, "check_output", self.cargo)):
+        env = dict(PATH="", HOME=str(self.root), USERPROFILE=str(self.root))
+        for mock in (patch.dict(os.environ, env, clear=True), patch.object(deploy, "ROOT", self.root),
+                     patch.object(deploy.subprocess, "run", self.run_tool)):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def application(self, directory):
+    def application(self, directory, target=TARGET):
         path = self.root / directory / ("AgentApp.exe" if os.name == "nt" else "AgentApp")
         path.parent.mkdir()
-        path.write_bytes(b"fixture")
+        executable(path, b"fixture", target)
         return path
 
-    def git(self, folder, *args):
+    def assert_stamp(self, app):
+        digest = hashlib.sha256((app.parent / "codex-runtime" / deploy.MANIFEST).read_bytes()).hexdigest()
+        self.assertEqual(self.stamp.read_bytes(), f'#define AGENTAPP_CODEX_MANIFEST_SHA256 "{digest}"\n'.encode())
+
+    @property
+    def invocations(self):
+        return [Path(args[0]) for args, _ in self.tool_calls]
+
+    def run_tool(self, command, **kwargs):
+        # Keep deployment's real tool resolution, argument and environment construction.
+        program = Path(command[0])
+        self.assertTrue(program.is_absolute(), command)
+        self.assertFalse(kwargs.get("shell"))
+        env = kwargs["env"]
+        args = list(map(str, command))
+        self.tool_calls.append((args, env))
+        if program == self.git:
+            pos = args.index("-C")
+            output = self.git_output(Path(args[pos+1]), *args[pos+2:])
+        else:
+            self.assertEqual(program, self.cargo)
+            output = self.cargo_output(args, Path(kwargs["cwd"]), env)
+        if not (kwargs.get("text") or kwargs.get("encoding") or kwargs.get("universal_newlines")):
+            output = output.encode("utf-8")
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    def git_output(self, folder, *args):
         if args[0] == "ls-tree":
+            self.assertEqual(folder, self.root)
             return f"160000 commit {self.sha}\tcodex_source"
         self.assertEqual(folder, self.workspace.parent)
         if args[0] == "status":
@@ -62,11 +113,12 @@ class CodexDeployment(unittest.TestCase):
         self.assertEqual(args[0], "rev-parse")
         return str(folder) if "--show-toplevel" in args else self.sha
 
-    def cargo(self, command, *, cwd, env, encoding):
+    def cargo_output(self, command, cwd, env):
         self.assertEqual(cwd, self.workspace)
-        self.assertEqual(command[0], "cargo")
         self.assertIn("--locked", command)
         self.assertEqual(env["STABLE_GIT_COMMIT"], self.sha)
+        self.assertEqual(Path(env["CARGO_HOME"]), self.home)
+        self.assertEqual(Path(env["RUSTC"]), self.rustc)
         if "metadata" in command:
             packages = [dict(name=p, id=p, manifest_path=str(cwd / p / "Cargo.toml"),
                              targets=[dict(kind=["bin"], name=n) for n, owner in deploy.PACKAGES.items()
@@ -83,8 +135,7 @@ class CodexDeployment(unittest.TestCase):
         for filename, name in deploy.BINARIES.items():
             self.assertIn(name, command)
             exe = out / filename
-            exe.write_bytes(f"{name} {self.sha} {profile} {target} {len(self.builds)}".encode())
-            exe.chmod(0o755)
+            executable(exe, f"{name} {self.sha} {profile} {target} {len(self.builds)}".encode(), target)
             rows.append(dict(reason="compiler-artifact", executable=str(exe),
                              package_id=deploy.PACKAGES[name], target=dict(name=name, kind=["bin"]),
                              profile=dict(opt_level="3" if profile == "release" else "0",
@@ -93,11 +144,20 @@ class CodexDeployment(unittest.TestCase):
         self.change(rows)
         return "\n".join(map(json.dumps, rows))
 
-    def invoke(self, *args, app=None, config="Release", reject=False):
+    def invoke(self, *args, app=None, config="Release", reject=False, build_tools=True, arch=True):
         app = app or self.app
         runtime = app.parent / "codex-runtime"
         before = snapshot(runtime)
+        header = self.stamp.read_bytes() if self.stamp.exists() else None
         argv = [str(SCRIPT), "--app", str(app), "--config", config, *map(str, args)]
+        if "--git" not in args:
+            argv.extend(["--git", str(self.git)])
+        if os.name == "nt" and arch and "--arch" not in args:
+            argv.extend(["--arch", "ARM64"])
+        if build_tools and ("--build" in args or "--ensure-release" in args):
+            for flag, path in (("--cargo", self.cargo), ("--rustc", self.rustc), ("--cargo-home", self.home)):
+                if flag not in args:
+                    argv.extend([flag, str(path)])
         log = io.StringIO()
         with patch.object(sys, "argv", argv), redirect_stdout(log), redirect_stderr(log):
             try:
@@ -105,24 +165,27 @@ class CodexDeployment(unittest.TestCase):
             except (OSError, ValueError, KeyError, SystemExit) as exc:
                 if not reject or (isinstance(exc, SystemExit) and not exc.code):
                     self.fail(f"{argv}: {exc} {log.getvalue()}")
+                self.assertNotIn("unrecognized arguments", log.getvalue())
+                self.failure = f"{exc}\n{log.getvalue()}"
             else:
                 if reject:
                     self.fail(f"Accepted invalid deployment: {argv}")
         if reject or "--verify" in args:
             self.assertEqual(snapshot(runtime), before, "failed deployment or verification modified the package")
+            self.assertEqual(self.stamp.read_bytes() if self.stamp.exists() else None, header)
         return runtime
 
     def test_debug_and_same_commit_wrong_package(self):
         debug = self.invoke("--build", self.target, "--profile", "dev-small",
                             app=self.application("Debug"), config="Debug")
-        self.assertEqual(self.builds, [("dev-small", "")])
+        self.assertEqual(self.builds, [("dev-small", TARGET)])
         self.invoke("--verify", app=debug.parent / self.app.name, config="Debug")
         shutil.copytree(debug, self.runtime)
         self.invoke("--verify", reject=True)
         self.invoke("--verify", config="Debug", reject=True)
         self.invoke("--build", self.target, "--profile", "dev-small", reject=True)
         self.invoke("--ensure-release", self.target)
-        self.assertEqual(self.builds, [("dev-small", ""), ("release", "")])
+        self.assertEqual(self.builds, [("dev-small", TARGET), ("release", TARGET)])
         self.assertNotEqual((debug / CLI).read_bytes(), (self.runtime / CLI).read_bytes())
         self.invoke("--verify")
         self.invoke("--ensure-release", self.target)
@@ -132,13 +195,14 @@ class CodexDeployment(unittest.TestCase):
 
     def test_first_link_and_prebuilt_with_only_a_profile_label(self):
         app = self.root / "before-link" / self.app.name
-        self.invoke("--ensure-release", self.target, app=app)
+        self.invoke("--ensure-release", self.target, "--stamp", self.stamp, app=app)
         self.assertFalse(app.exists())
-        self.assertEqual(self.builds, [("release", "")])
-        app.write_bytes(b"fixture")
+        self.assertEqual(self.builds, [("release", TARGET)])
+        self.assert_stamp(app)
+        executable(app, b"fixture")
         self.invoke("--verify", app=app)
         # Debug accepts a raw directory. Even a "release" label cannot supply Cargo evidence.
-        donor = self.invoke("--from-dir", self.target / "release", "--source-sha", self.sha,
+        donor = self.invoke("--from-dir", self.target / TARGET / "release", "--source-sha", self.sha,
                             "--profile", "release", config="Debug", app=self.application("Debug"))
         self.invoke("--from-dir", donor, "--source-sha", self.sha, app=app, reject=True)
         self.invoke("--verify", reject=True)
@@ -146,7 +210,7 @@ class CodexDeployment(unittest.TestCase):
 
     def test_invalid_cargo_output_preserves_install(self):
         self.invoke("--build", self.target)
-        self.assertEqual(self.builds, [("release", "")])
+        self.assertEqual(self.builds, [("release", TARGET)])
         for problem in ("unoptimized", "assertions", "test", "missing-profile", "missing-helper",
                         "wrong-owner", "unfinished", "duplicate"):
             def corrupt(rows):
@@ -181,7 +245,7 @@ class CodexDeployment(unittest.TestCase):
         source = self.invoke("--build", self.target, app=self.application("producer"))
         args = ("--from-dir", source, "--source-sha", self.sha)
         self.invoke("--from-dir", source, "--source-sha", "c" * 40, reject=True)
-        self.invoke("--from-dir", self.target / "release", "--source-sha", self.sha, reject=True)
+        self.invoke("--from-dir", self.target / TARGET / "release", "--source-sha", self.sha, reject=True)
         self.assertEqual(snapshot(self.runtime), old)
         self.invoke(*args)
         self.assertEqual(snapshot(self.runtime), snapshot(source))
@@ -235,15 +299,132 @@ class CodexDeployment(unittest.TestCase):
                 self.assertNotEqual((self.runtime / CLI).read_bytes(), wrong.read_bytes())
         with patch.dict(os.environ, AGENTAPP_CODEX_EXE=str(self.runtime / CLI)):
             self.invoke("--verify")
-        for name in ("RUSTFLAGS", "CARGO_PROFILE_RELEASE_OPT_LEVEL"):
-            with patch.dict(os.environ, {name: "0"}):
-                self.invoke("--build", self.target, reject=True)
-        self.assertEqual(len(self.builds), 2)
+        overrides = {"RUSTFLAGS": "-Copt-level=0", "CARGO_PROFILE_RELEASE_OPT_LEVEL": "0",
+                     "RUSTC_WRAPPER": str(wrong), "CARGO_BUILD_RUSTC": str(wrong),
+                     "CARGO_ENCODED_RUSTFLAGS": "-Copt-level=0",
+                     "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS": "-Copt-level=0"}
+        self.tool_calls.clear()
+        with patch.dict(os.environ, overrides):
+            self.invoke("--build", self.target)
+            self.invoke("--verify")
+        cargo = [(args, env) for args, env in self.tool_calls if Path(args[0]) == self.cargo]
+        self.assertEqual(len(cargo), 2)
+        for (args, env), step in zip(cargo, ("metadata", "build")):
+            self.assertIn(step, args)
+            self.assertFalse(overrides.keys() & env.keys(), step)
+        self.assertEqual(len(self.builds), 3)
         self.change = lambda rows: os.environ.update(AGENTAPP_CODEX_EXE=str(wrong))
         self.invoke("--build", self.target)
         self.invoke("--verify")
-        self.assertEqual(len(self.builds), 3)
+        self.assertEqual(len(self.builds), 4)
         self.assertEqual(wrong.read_bytes(), b"ignored substitute")
+
+    def test_explicit_tools_ignore_foreign_paths_and_source_settings(self):
+        foreign = self.root / "other bin"
+        foreign.mkdir()
+        for tool in (self.git, self.cargo, self.rustc):
+            executable(foreign / tool.name, b"not selected")
+        (foreign / "config.toml").write_text('[build]\ntarget="invalid"\n', encoding="ascii")
+        noise = dict(PATH=str(foreign), CARGO=str(foreign / self.cargo.name), CARGO_HOME=str(foreign),
+                     CARGO_BUILD_TARGET=X64, CARGO_TARGET_DIR=str(foreign),
+                     CARGO_REGISTRIES_CRATES_IO_INDEX=str(foreign), RUSTUP_TOOLCHAIN="other-toolchain",
+                     RUSTUP_HOME=str(foreign), GIT_DIR=str(foreign), GIT_WORK_TREE=str(foreign),
+                     GIT_INDEX_FILE=str(foreign), GIT_CONFIG_GLOBAL=str(foreign / "gitconfig"),
+                     GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.worktree", GIT_CONFIG_VALUE_0=str(foreign))
+        for name in ("TEMP", "TMP", "TMPDIR"):
+            noise[name] = str(foreign / ("missing-" + name))
+        with patch.dict(os.environ, noise):
+            self.invoke("--ensure-release", self.target, "--stamp", self.stamp)
+            self.invoke("--verify")
+        self.assertEqual(self.builds, [("release", TARGET)])
+        self.assertEqual(set(self.invocations), {self.git, self.cargo})
+        for args, env in self.tool_calls:
+            for key, value in noise.items():
+                self.assertNotEqual(env.get(key), value, (key, args[0]))
+            for key in ("TEMP", "TMP", "TMPDIR"):
+                if key in env:
+                    self.assertTrue(Path(env[key]).is_absolute() and Path(env[key]).is_dir(), (key, args[0]))
+            self.assertNotIn(foreign, map(Path, env.get("PATH", "").split(os.pathsep)))
+        self.assert_stamp(self.app)
+
+    def test_external_cargo_config_requires_explicit_selection(self):
+        # An ancestor's implicit configuration has no authority to switch sources.
+        config = self.root / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text(MIRROR, encoding="ascii")
+        self.invoke("--build", self.target, reject=True)
+        self.assertNotIn(self.cargo, self.invocations)
+        if sys.version_info < (3, 11):
+            self.assertIn("3.11", self.failure)
+            return
+        self.invoke("--build", self.target, "--cargo-config", config)
+        commands = [args for args, env in self.tool_calls if Path(args[0]) == self.cargo]
+        self.assertEqual(len(commands), 2)
+        for args in commands:
+            self.assertEqual(Path(args[args.index("--config") + 1]), config)
+        for setting in ('[profile.release]\nopt-level=0', '[build]\ntarget="other"',
+                        '[env]\nRUSTC="untrusted"', '[build]\nrustflags=["-Copt-level=0"]'):
+            with self.subTest(setting=setting):
+                config.write_text(setting, encoding="ascii")
+                self.invoke("--build", self.target, "--cargo-config", config, reject=True)
+        self.assertEqual(self.invocations.count(self.cargo), 2)
+
+    def test_managed_cargo_homes_and_default_toolchain(self):
+        # Both the operator-selected home and the repository home may provide
+        # dependency mirrors. Neither may change the compiler's release options.
+        for explicit in (True, False):
+            if not explicit:
+                rust = self.root / "build-tools/rust"
+                self.home = rust / "cargo"
+                self.home.mkdir(parents=True)
+                tools = rust / "toolchain/bin"
+                tools.mkdir(parents=True)
+                self.cargo, self.rustc = tools / self.cargo.name, tools / self.rustc.name
+                for tool in (self.cargo, self.rustc):
+                    executable(tool, b"default tool")
+            with self.subTest(explicit=explicit), patch.dict(os.environ, PATH=str(self.tools)):
+                config = self.home / "config.toml"
+                config.write_text(MIRROR, encoding="ascii")
+                self.tool_calls.clear()
+                if sys.version_info >= (3, 11):
+                    self.invoke("--build", self.target, build_tools=explicit)
+                    self.assertEqual(self.invocations.count(self.cargo), 2)
+                else:
+                    self.invoke("--build", self.target, build_tools=explicit, reject=True)
+                    self.assertIn("3.11", self.failure)
+                config.write_text(MIRROR + '[profile.release]\nopt-level=0\n', encoding="ascii")
+                self.tool_calls.clear()
+                self.invoke("--build", self.target, build_tools=explicit, reject=True)
+                self.assertNotIn(self.cargo, self.invocations)
+
+    def test_explicit_paths_must_be_absolute(self):
+        for flag in ("--git", "--cargo", "--rustc", "--cargo-home", "--release-package"):
+            with self.subTest(flag=flag):
+                self.invoke("--ensure-release", self.target, flag, "relative", reject=True)
+        self.assertNotIn(self.cargo, self.invocations)
+
+    def test_missing_tool_diagnostic(self):
+        missing = self.tools / "缺失" / self.git.name
+        # Exercise the real CLI exit channel seen by Visual Studio, including Python -I.
+        env = dict(os.environ)
+        if os.name == "nt":
+            env["SystemRoot"] = TEST_ENV["SYSTEMROOT"]
+        result = run_process([sys.executable, "-I", "-B", SCRIPT, "--app", self.app, "--config", "Release",
+                              "--ensure-release", self.target, "--stamp", self.stamp, "--git", missing,
+                              *(["--arch", "ARM64"] if os.name == "nt" else [])],
+                             env=env, cwd=self.root, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        diagnostic = result.stderr.decode("ascii")
+        self.assertNotIn("Traceback", diagnostic)
+        self.assertIn("AGENTAPP_CODEX_GIT", diagnostic)
+        self.assertIn(str(missing).encode("ascii", "backslashreplace").decode("ascii"), diagnostic)
+        self.assertFalse(self.stamp.exists() or self.runtime.exists())
+        with patch.object(self, "cargo_output", side_effect=FileNotFoundError(2, "missing", str(self.cargo))):
+            self.invoke("--ensure-release", self.target, "--stamp", self.stamp, reject=True)
+        self.assertIn("metadata", self.failure)
+        self.assertIn("AGENTAPP_CODEX_CARGO", self.failure)
+        self.assertIn(str(self.cargo), self.failure)
+        self.assertFalse(self.stamp.exists() or self.runtime.exists())
 
     def test_host_verifies_same_commit_packages(self):
         if VERIFIER is None:
@@ -253,15 +434,98 @@ class CodexDeployment(unittest.TestCase):
         anchors = [hashlib.sha256((folder / deploy.MANIFEST).read_bytes()).hexdigest()
                    for folder in (first, second)]
         self.assertNotEqual(*anchors)
-        subprocess.run([VERIFIER, first.parent, anchors[0], second.parent, anchors[1]],
-                       env=TEST_ENV, check=True, timeout=10)
+        run_process([VERIFIER, first.parent, anchors[0], second.parent, anchors[1]],
+                    env=TEST_ENV, check=True, timeout=10)
 
     def test_target_selection(self):
-        with patch.dict(os.environ, CARGO_BUILD_TARGET="aarch64-pc-windows-msvc"):
-            self.invoke("--build", self.target)
-            self.invoke("--build", self.target, "--target", "x86_64-pc-windows-msvc")
-        self.assertEqual(self.builds, [("release", "aarch64-pc-windows-msvc"),
-                                       ("release", "x86_64-pc-windows-msvc")])
+        with patch.dict(os.environ, CARGO_BUILD_TARGET=X64):
+            self.invoke("--ensure-release", self.target, "--stamp", self.stamp)
+            self.assert_stamp(self.app)
+            self.invoke("--verify")
+            if os.name == "nt":
+                self.invoke("--build", self.target, "--target", X64, reject=True)
+                self.invoke("--verify", "--arch", "x64", reject=True)
+                self.invoke("--build", self.target, "--arch", "x64", "--target", X64,
+                            app=self.application("Other arch", X64))
+            else:
+                self.invoke("--build", self.target, "--target", X64)
+        self.assertEqual(self.builds, [("release", TARGET), ("release", X64)])
+
+    @unittest.skipUnless(os.name == "nt", "Windows architecture is mandatory only on Windows")
+    def test_windows_release_always_requires_arch(self):
+        runtime = self.invoke("--build", self.target)
+        self.tool_calls.clear()
+        for mode in (("--verify",), ("--build", self.target), ("--ensure-release", self.target),
+                     ("--from-dir", runtime, "--source-sha", self.sha)):
+            with self.subTest(mode=mode):
+                self.invoke(*mode, "--target", ARM64, arch=False, reject=True)
+                self.assertIn("--arch", self.failure)
+        self.assertNotIn(self.cargo, self.invocations)
+
+    def test_release_package_first_link_and_reuse(self):
+        producer = self.invoke("--build", self.target, app=self.application("Producer"))
+        # The generated header authenticates the exact donor bytes, not a reserialized object.
+        manifest = producer / deploy.MANIFEST
+        manifest.write_bytes(json.dumps(json.loads(manifest.read_bytes())).encode("ascii") + b"\n")
+        copy = snapshot(producer)
+        self.tool_calls.clear()
+        self.cargo.unlink()
+        self.rustc.unlink()
+        app = self.root / "first link" / self.app.name
+        ensure = ("--ensure-release", self.target, "--stamp", self.stamp)
+        installed = self.invoke(*ensure, "--release-package", producer, app=app, build_tools=False)
+        self.assertFalse(app.exists())
+        self.assertEqual(snapshot(installed), copy)
+        self.assertEqual(snapshot(producer), copy)
+        self.assert_stamp(app)
+        executable(app, b"fixture")
+        self.invoke("--verify", app=app)
+        # A valid install takes precedence, even if the donor is no longer mounted.
+        self.stamp.unlink()
+        self.invoke(*ensure, "--release-package", self.root / "missing", app=app, build_tools=False)
+        self.assert_stamp(app)
+        last_write = self.stamp.stat().st_mtime_ns
+        self.invoke(*ensure, app=app, build_tools=False)
+        self.assertEqual(self.stamp.stat().st_mtime_ns, last_write)
+        self.assertEqual(snapshot(installed), copy)
+        self.assertEqual(set(self.invocations), {self.git}, "using a package must not invoke Cargo or rustc")
+
+    def test_invalid_release_package_never_falls_back_to_build(self):
+        ensure = ("--ensure-release", self.target, "--stamp", self.stamp)
+        old = self.invoke(*ensure)
+        original = snapshot(old)
+        self.sha = "b" * 40
+        source = self.invoke("--build", self.target, app=self.application("Producer"))
+        debug = self.invoke("--build", self.target, "--profile", "dev-small",
+                            app=self.application("Debug"), config="Debug")
+        wrong = [self.root / "missing", self.target / TARGET / "release", debug, old]
+        if os.name == "nt":
+            wrong.append(self.invoke("--build", self.target, "--arch", "x64", app=self.application("x64", X64)))
+        self.tool_calls.clear()
+        for package in wrong:
+            with self.subTest(package=package):
+                self.invoke(*ensure, "--release-package", package, reject=True)
+        self.invoke("--build", self.target, "--release-package", source, reject=True)
+        self.invoke("--verify", "--release-package", source, app=source.parent / self.app.name, reject=True)
+        # One helper with the wrong PE machine must fail even with internally consistent hashes.
+        manifest = source / deploy.MANIFEST
+        saved, helper = manifest.read_bytes(), (source / HELPER).read_bytes()
+        executable(source / HELPER, b"replacement", X64)
+        self.invoke(*ensure, "--release-package", source, reject=True)
+        if os.name == "nt":
+            changed = json.loads(saved)
+            changed["files"][HELPER] = hashlib.sha256((source / HELPER).read_bytes()).hexdigest()
+            del changed["evidence_sha256"]
+            changed["evidence_sha256"] = deploy.evidence_hash(changed)
+            manifest.write_text(json.dumps(changed), encoding="utf-8")
+            self.invoke(*ensure, "--release-package", source, reject=True)
+        self.assertEqual(snapshot(old), original)
+        manifest.write_bytes(saved)
+        (source / HELPER).write_bytes(helper)
+        self.invoke(*ensure, "--release-package", source)
+        self.assertEqual(snapshot(old), snapshot(source))
+        self.assert_stamp(self.app)
+        self.assertEqual(set(self.invocations), {self.git})
 
 
 if __name__ == "__main__":
