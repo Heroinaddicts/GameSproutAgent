@@ -53,6 +53,7 @@ private:
         QList<ConversationDelivery> deliveries;
         qint64 reviewTicket=0;
         QStringList documents;
+        bool partialReply=false;
         bool operator==(const Row&) const = default;
     };
     struct ParsedReply {

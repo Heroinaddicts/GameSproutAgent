@@ -529,6 +529,10 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeBudgetWindows.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-windows/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeBudgetWindows PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Context.NativeTurnFailure COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeTurnFailure.py" "$<TARGET_FILE:AgentAppTestHost>"
+        "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-turn-failure/$<CONFIG>")
+    set_tests_properties(Agent.Context.NativeTurnFailure PROPERTIES TIMEOUT 150)
     if(NOT AGENTAPP_TEST_MAPPED_PARENT STREQUAL "")
         add_test(NAME Agent.Context.NativeMappedRoot COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMappedRoot.py" "$<TARGET_FILE:AgentAppTestHost>"

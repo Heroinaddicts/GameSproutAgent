@@ -85,6 +85,7 @@ private:
         int activeRevision = 0;
         QJsonObject sessionWork;
         QJsonArray skillInputs;
+        QJsonObject previousTurnOutcome; // Only the immediately preceding native failure on this thread.
         bool isolatedDynamicTools = false;
         bool nativeCommands = false;
         quint64 nativeStart = 0;
@@ -162,7 +163,8 @@ private:
     void Release(AgentApp::AgentModuleApi*) noexcept override;
     void StartServer(const QString& endpoint);
     void ProcessLost(const QString& cause);
-    void Receive(const QJsonObject& message, bool replay = false);
+    enum class ReceiptSource { Live, Replay, Host };
+    void Receive(const QJsonObject& message, ReceiptSource source = ReceiptSource::Live);
     struct Resume;
     struct TopicSearch;
     void FindEarlierTopic(const std::shared_ptr<TopicSearch>& search);

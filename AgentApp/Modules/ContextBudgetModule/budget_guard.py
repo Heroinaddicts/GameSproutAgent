@@ -1,4 +1,6 @@
 """Private desktop Responses relay. Only the configured upstream can receive requests."""
+from contextlib import contextmanager
+import errno
 import http.client
 import importlib.util
 import hashlib
@@ -11,6 +13,7 @@ import re
 import secrets
 import select
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -63,6 +66,110 @@ def event(**fields):
 def connection(url, timeout=40):
     cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     return cls(url.hostname, url.port, timeout=timeout)
+
+
+class UpstreamTransportError(Exception):
+    """Only relay-owned, bounded diagnostics may cross the native turn boundary."""
+    def __init__(self, code, phase, delivery, message):
+        super().__init__(message)
+        self.code = code
+        self.phase = phase
+        self.delivery = delivery
+
+    def native_message(self):
+        return encode({"code":self.code, "phase":self.phase, "delivery":self.delivery,
+                       "message":str(self)}).decode()
+
+
+def incomplete_response():
+    return UpstreamTransportError("incomplete_response", "response", "response_started",
+                                  "模型服务响应中断，未收到完整结果，未自动重发。")
+
+
+def transient_connect_error(error):
+    if isinstance(error, ssl.SSLError):
+        return isinstance(error, (ssl.SSLEOFError, ssl.SSLZeroReturnError))
+    if not isinstance(error, OSError):
+        return False
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+    return isinstance(error, (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)) or (
+        error.errno in (errno.ETIMEDOUT, errno.ECONNRESET, errno.ECONNABORTED, errno.ENETRESET,
+                        errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EPIPE))
+
+
+def open_service(url, operation, timeout=40, *, disconnected=None, retry=None):
+    """Only an explicit connect, before HTTP headers or body, can be repeated."""
+    deadline = time.monotonic() + timeout
+    for attempt in range(2):
+        if disconnected and disconnected():
+            raise ConnectionResetError
+        client = None
+        try:
+            client = connection(url, timeout=timeout)
+            client.connect()
+            client.auto_open = False
+        except (OSError, http.client.HTTPException) as exc:
+            if client is not None:
+                client.close()
+            if disconnected and disconnected():
+                raise ConnectionResetError from None
+            timeout = deadline - time.monotonic()
+            if not attempt and retry and timeout > 0 and transient_connect_error(exc) and retry():
+                continue
+            if isinstance(exc, ssl.SSLCertVerificationError):
+                reason = "TLS 证书验证失败"
+            elif isinstance(exc, ssl.SSLError):
+                reason = "TLS 握手失败"
+            elif isinstance(exc, socket.gaierror):
+                reason = "服务地址解析失败"
+            elif isinstance(exc, TimeoutError):
+                reason = "连接超时"
+            else:
+                reason = "连接失败"
+            raise UpstreamTransportError("upstream_connect_failed", "connect", "not_sent",
+                f"模型服务在{operation}建连阶段{reason}，本次推理请求未发送。") from None
+        if disconnected and disconnected():
+            client.close()
+            raise ConnectionResetError
+        return client
+
+
+@contextmanager
+def preflight_response(url, operation, method, path, body=None, headers=None, *, connect=open_service, timeout=40):
+    client = connect(url, operation, timeout)
+    phase = "delivery"
+    try:
+        client.request(method, path, body, headers or {})
+        response = client.getresponse()
+        phase = "response"
+        yield response
+    except BudgetServiceUnavailable:
+        raise
+    except (OSError, http.client.HTTPException):
+        raise UpstreamTransportError("incomplete_response", phase, "not_sent",
+            f"模型服务在{operation}阶段通信中断，本次推理请求未发送。") from None
+    finally:
+        client.close()
+
+
+def provider_error(error, key, status=None):
+    """A provider may report its business error, never a relay delivery attestation."""
+    source = error if isinstance(error, dict) else {}
+    fields = {}
+    for name in ("type", "code"):
+        value = source.get(name)
+        if (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value)
+                and not (key and key in value)):
+            fields[name] = value
+    # Keep short plain diagnostics. Never relay structured messages, request
+    # bodies, URLs, headers or raw provider metadata as a native failure.
+    message = source.get("message")
+    if (not isinstance(message, str) or not message.strip() or len(message) > 256
+            or not message.isprintable() or key and key in message
+            or re.search(r'[^\w .,!?，。！？（）()]', message) or re.search(r'[a-zA-Z0-9_]{24}', message)):
+        message = "模型服务请求失败。" if status is None else f"模型服务请求失败（HTTP {status}）。"
+    return {**fields, "message":message}
 
 
 class LocalAdmission:
@@ -424,6 +531,36 @@ def project_text_prefix(record):
                 and isinstance(item.get("content"),list) and all(text_part(p) for p in item["content"])):
             return record
     return None
+
+
+def provider_failure_body(result, stream, key):
+    """Keep the original Responses identity, model, status and usage. Failed tools never run."""
+    safe = dict(result)
+    if safe.get("error"):
+        safe["error"] = provider_error(safe["error"], key)
+    if "output" in safe:
+        safe["output"] = [item for item in safe["output"] or [] if isinstance(item,dict)
+                          and item.get("type") in ("message","reasoning","compaction")]
+    if stream is None:
+        return encode(safe)
+    # Only pending, unflushed text can precede the terminal event. Drop tool
+    # items and argument deltas even when their item.done already arrived.
+    wire = bytearray()
+    prefix = True
+    for _, record in stream.frames:
+        if not isinstance(record, dict):
+            continue
+        if record.get("type") == "response.failed" and record.get("response") is result:
+            terminal = {k:record[k] for k in ("type","sequence_number","response_id") if k in record}
+            wire.extend(b"data: " + encode({**terminal, "response":safe}) + b"\n\n")
+            break
+        if prefix:
+            text = project_text_prefix(record)
+            if text is None:
+                prefix = False
+            else:
+                wire.extend(b"data: " + encode(text) + b"\n\n")
+    return bytes(wire)
 
 
 def coordinator_stream(response, allowed, work_args=None, required_checkpoint=False, inspect_record=None,
@@ -2627,19 +2764,14 @@ def check_budget_status(response, url, operation):
     raise ValueError(message)
 
 
-def local_capacity(url):
-    client = connection(url, timeout=5)
-    try:
-        client.request("GET", "/health")
-        response = client.getresponse()
+def local_capacity(url, connect=open_service):
+    with preflight_response(url, "窗口查询", "GET", "/health", timeout=5, connect=connect) as response:
         check_budget_status(response, url, "本机模型服务窗口查询")
         health = json.loads(response.read())
         capacity = health.get("max_context") if isinstance(health, dict) else None
         if type(capacity) is not int or capacity < 1:
             raise ValueError("本机模型服务返回的上下文窗口无效")
         return capacity
-    finally:
-        client.close()
 
 
 def budget_policy(row):
@@ -2696,10 +2828,10 @@ def ordinary_limit_hint(req, result, context):
     return paused + "此前操作可能已生效，请核对回执后继续。"
 
 
-def budget_capacity(server, window=0):
+def budget_capacity(server, window=0, connect=open_service):
     limit = getattr(server, "context_window", 0)
     if getattr(getattr(server, "counter", None), "local", False):
-        live = local_capacity(server.upstream)
+        live = local_capacity(server.upstream, connect)
         return min(live, limit) if limit else live
     if not limit and not window:
         raise ValueError("远端模型缺少已绑定的上下文窗口")
@@ -2978,29 +3110,25 @@ class Counter:
         self.worker = None
         self.lock = threading.Lock()
 
-    def count(self, req, authorization=None, disconnected=None):
+    def count(self, req, authorization=None, disconnected=None, *, connect=open_service):
         # The official DeepSeek Responses API reports usage at inference and has no count endpoint.
         if self.deepseek:
             raise CountEndpointUnavailable()
         if self.provider != "strata":
-            client = connection(self.url)
-            try:
-                # Basalt counts with the same renderer as inference, including forced-tool prefixes.
-                # Other Responses servers accept the standard count fields only.
-                body = req if self.provider == "basalt" else {
-                    key: req[key] for key in ("model","instructions","input","tools","tool_choice","reasoning","text")
-                    if key in req}
-                headers = {"Content-Type":"application/json"}
-                if authorization:
-                    headers["Authorization"] = authorization
-                client.request("POST", self.url.path.rstrip("/") + "/responses/input_tokens", encode(body), headers)
-                response = client.getresponse()
+            # Basalt counts with the same renderer as inference, including forced-tool prefixes.
+            # Other Responses servers accept the standard count fields only.
+            body = req if self.provider == "basalt" else {
+                key: req[key] for key in ("model","instructions","input","tools","tool_choice","reasoning","text")
+                if key in req}
+            headers = {"Content-Type":"application/json"}
+            if authorization:
+                headers["Authorization"] = authorization
+            path = self.url.path.rstrip("/") + "/responses/input_tokens"
+            with preflight_response(self.url, "输入计数", "POST", path, encode(body), headers, connect=connect) as response:
                 if not self.local and missing_count_endpoint(response):
                     raise CountEndpointUnavailable()
                 check_budget_status(response, self.url, "模型端 Responses 输入计数请求")
                 n = json.loads(response.read())["input_tokens"]
-            finally:
-                client.close()
         else:
             n = self.count_strata(req, disconnected)
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:
@@ -3073,7 +3201,7 @@ class Counter:
         finally:
             self.lock.release()
 
-    def count_deepseek_text(self, model, serialized, authorization):
+    def count_deepseek_text(self, model, serialized, authorization, *, connect=open_service):
         # Count a lossless projection at the selected origin. Never follow redirects or retry with another provider.
         if not self.deepseek:
             raise ValueError("该服务未配置跨协议文本计数")
@@ -3081,11 +3209,8 @@ class Counter:
         if authorization:
             headers["Authorization"] = authorization
         payload = {"model":model, "messages":[{"role":"user", "content":serialized.decode("utf-8")}]}
-        client = None
-        try:
-            client = connection(self.url)
-            client.request("POST", "/anthropic/v1/messages/count_tokens", encode(payload), headers)
-            response = client.getresponse()
+        with preflight_response(self.url, "输入估算", "POST", "/anthropic/v1/messages/count_tokens",
+                                encode(payload), headers, connect=connect) as response:
             if missing_count_endpoint(response, "/messages/count_tokens"):
                 raise CountEndpointUnavailable()
             if response.status != 200:
@@ -3094,21 +3219,15 @@ class Counter:
             length = response.length
             raw = response.read(8193)
             if len(raw) > 8192 or length is not None and len(raw) != length:
-                raise ValueError()
-            data = json.loads(raw)
+                raise BudgetServiceUnavailable(502, "同服务输入估算返回了无效的计数结果")
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                raise BudgetServiceUnavailable(502, "同服务输入估算返回了无效的计数结果") from None
             tokens = data.get("input_tokens") if isinstance(data, dict) and not data.get("error") else None
             if type(tokens) is not int or tokens < 1:
-                raise ValueError()
+                raise BudgetServiceUnavailable(502, "同服务输入估算返回了无效的计数结果")
             return tokens
-        except BudgetServiceUnavailable:
-            raise
-        except (OSError, http.client.HTTPException) as exc:
-            raise BudgetServiceUnavailable(502, "同服务输入估算连接失败或响应中断") from exc
-        except ValueError as exc:
-            raise BudgetServiceUnavailable(502, "同服务输入估算返回了无效的计数结果") from exc
-        finally:
-            if client is not None:
-                client.close()
 
     @staticmethod
     def stop_strata(worker, io_thread):
@@ -3244,6 +3363,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def fail(self, status, message, code="budget_guard", *, correction=None):
         body = encode({"error":{"message":self.diagnostic(message), "type":"invalid_request_error", "code":code}})
+        self.send_error_body(status, body, correction)
+
+    def send_error_body(self, status, body, correction=None):
         self.send_response(status)
         if correction:
             self.send_header(tool_rejection.HEADER, correction)
@@ -3252,6 +3374,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def provider_rejection(self, response, key):
+        # The HTTP status is already authoritative, even if reading the
+        # optional error details fails. Never follow a redirect or forward
+        # arbitrary HTML/SSE, headers or a provider's own correction token.
+        status = response.status
+        try:
+            raw = response.read(8193)
+            result = json.loads(raw, object_pairs_hook=unique_object) if len(raw) <= 8192 else None
+        except (ValueError, OSError, http.client.HTTPException, RecursionError):
+            result = None
+        error = provider_error(result.get("error") if isinstance(result,dict) else None, key, status)
+        safe = {"error":error}
+        self.send_error_body(status, json.dumps(safe, ensure_ascii=False).encode())
 
     def reject_unavailable_tool(self, exc):
         if getattr(self, "upstream_started", False):
@@ -3349,6 +3485,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         s = self.server
         self.endpoint = None
+        self.reconnected = False
         self.native_grant = None
         self.issued_commands = set()
         self.expected_part = None
@@ -3822,7 +3959,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("无法计量服务端外置历史，请使用完整的本地会话输入")
             if not endpoint.counter.local and any(req.get(k) for k in ("prompt", "tool_resources", "tool_results", "attachments")):
                 raise ValueError("无法计量服务端模板或外置工具资源，请使用完整的本地会话输入")
-            capacity = budget_capacity(endpoint,target)
+            capacity = budget_capacity(endpoint,target,self.connect_service)
             effective, reserve, input_limit = request_limits(policy_limits, capacity, req.get("max_output_tokens"))
             req["max_output_tokens"] = reserve
             if not (req.get("reasoning") or {}).get("effort"):
@@ -3847,6 +3984,16 @@ class Handler(BaseHTTPRequestHandler):
             if self.disconnected():
                 return
             keep_warm = self.forward(agent_id, req, count)
+        except UpstreamTransportError as exc:
+            if self.disconnected():
+                return
+            # Native HTTP and SSE diagnostics can retain only error.message.
+            # Keep one self-contained, trusted reason without transport internals.
+            message = exc.native_message()
+            if getattr(self, "upstream_started", False):
+                self.stream_failure(exc.code, message)
+            else:
+                self.send_error_body(502, encode({"error":{"message":message,"type":"server_error","code":exc.code}}))
         except (BrokenPipeError, ConnectionResetError):
             return
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, http.client.HTTPException) as exc:
@@ -3860,12 +4007,25 @@ class Handler(BaseHTTPRequestHandler):
             if ticket is not None:
                 endpoint.admission.leave(ticket, keep_warm)
 
+    def claim_reconnect(self):
+        # One extra connection across all preflights and generation. Never
+        # stack a reconnect on an already redeemed native correction.
+        limit = getattr(self.endpoint, "limits", (0,0,-1))[2]
+        if self.native_retry or not limit or getattr(self,"reconnected",False):
+            return False
+        if limit > 0 and not self.task_ledger().claim_connection_retry(task_usage.identity(self.billing_context), limit):
+            return False
+        self.reconnected = True
+        return True
+
+    def connect_service(self, url, operation, timeout=40):
+        return open_service(url, operation, timeout, disconnected=self.disconnected, retry=self.claim_reconnect)
+
     def count_input(self, req):
         if self.count_mode == "exact":
             try:
-                if getattr(self.endpoint.counter, "provider", None) == "strata":
-                    return self.endpoint.counter.count(req, self.upstream_authorization, self.disconnected)
-                return self.endpoint.counter.count(req, self.upstream_authorization)
+                return self.endpoint.counter.count(req, self.upstream_authorization, disconnected=self.disconnected,
+                                                   connect=self.connect_service)
             except CountEndpointUnavailable:
                 self.count_mode = "estimate"
         self.estimate_source = "local"
@@ -3877,7 +4037,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.disconnected():
             raise ConnectionResetError
         try:
-            tokens = self.endpoint.counter.count_deepseek_text(req["model"], serialized, self.upstream_authorization)
+            tokens = self.endpoint.counter.count_deepseek_text(req["model"], serialized, self.upstream_authorization,
+                                                               connect=self.connect_service)
         except CountEndpointUnavailable:
             return coarse
         # Different renderers on the same service. Reserve 12.5%, 256 tokens and 8 per Responses frame.
@@ -4090,8 +4251,8 @@ class Handler(BaseHTTPRequestHandler):
                 raw_size = 0
             else:
                 held = True
-        if (held or project) and not terminal:
-            raise BudgetServiceUnavailable(502, "模型推理流中断，未下发工具调用")
+        if not terminal:
+            raise incomplete_response()
         return BufferedStream(pending, frames)
 
     def forward_once(self, agent_id, req, counted_input):
@@ -4130,7 +4291,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_upstream(self, agent_id, req, counted_input, paid):
         s = self.endpoint
-        upstream = connection(s.upstream, timeout=600)
+        upstream = None
+        response = None
         done = threading.Event()
         def cancel_on_disconnect(upstream_socket):
             while not done.wait(.2):
@@ -4149,13 +4311,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.upstream_authorization:
                 headers["Authorization"] = self.upstream_authorization
             payload = encode(req)
-            if paid:
-                # A connection failure before the HTTP request is provably
-                # unsent. Once request() starts, even an exception can follow
-                # a partial send or a provider that already accepted the body.
-                upstream.connect()
-                if self.disconnected():
-                    return False
+            upstream = self.connect_service(s.upstream, "推理", timeout=600)
+            # request() may fail after a partial send. No HTTP call below this
+            # point is replayable, even if getresponse() never returns.
             self.sent = True
             upstream.request("POST", s.upstream.path.rstrip("/") + "/responses", payload, headers)
             # HTTPResponse may retain the only live fd after getresponse() handles
@@ -4167,10 +4325,9 @@ class Handler(BaseHTTPRequestHandler):
             content_type = response.getheader("Content-Type", "application/json")
             streaming = "text/event-stream" in content_type.lower()
             # Provider diagnostics can echo the Authorization header. Keep such errors out of SDK logs.
-            auth = getattr(s, "profile_authorization", None)
+            auth = self.upstream_authorization
             key = auth.removeprefix("Bearer ") if auth else ""
-            if key and key in content_type:
-                content_type = "text/event-stream" if streaming else "application/json"
+            content_type = "text/event-stream" if streaming else "application/json"
             allowed = self.coordinator_tools if 200 <= response.status < 300 else None
             verification = self.runtime_context.get("verificationOnly") is True
             governed = allowed is not None and (self.governed_stage is not None or verification)
@@ -4190,11 +4347,13 @@ class Handler(BaseHTTPRequestHandler):
                 if live:
                     body = self.ordinary_stream_tail(response, content_type, buffer_limit)
                     if response.length:
-                        raise ValueError("模型响应被截断")
+                        raise incomplete_response()
                 else:
                     body = response.read(buffer_limit+1)
-                    if len(body) > buffer_limit or length is not None and length != len(body):
-                        raise ValueError("模型响应被截断或超出验证缓冲上限")
+                    if len(body) > buffer_limit:
+                        raise ValueError("模型响应超出验证缓冲上限")
+                    if not body or length is not None and length != len(body):
+                        raise incomplete_response()
                     if streaming:
                         body = BufferedStream(body)
                     if self.stream_state:
@@ -4212,11 +4371,21 @@ class Handler(BaseHTTPRequestHandler):
                             result = {**result, "status":"incomplete"}
                         if paid:
                             self.provider_usage(req, result)
+                        if (terminal_kind == "response.failed" or
+                                not streaming and isinstance(result,dict)
+                                and (result.get("status") == "failed" or result.get("error"))):
+                            failure = provider_failure_body(result, body if streaming else None, key)
+                            self.usage(agent_id, result)
+                            if not getattr(self, "upstream_started", False):
+                                self.begin_response(response.status, content_type)
+                            self.wfile.write(failure)
+                            self.wfile.flush()
+                            return False
                         details = result.get("incomplete_details") if isinstance(result, dict) else None
                         if (isinstance(details, dict) and details.get("reason") == "max_output_tokens"
                                 and result.get("status") == "incomplete"):
                             # Check the provider's terminal status before parsing any partial tool arguments.
-                            # HTTP 502 causes the native client to replay the same paid request.
+                            # Preserve the native output-limit outcome independently of transport errors.
                             self.usage(agent_id, result)
                             amount = f"（{limit} tokens）" if limit else ""
                             evidence = self.runtime_context.get("work_state", {}).get("activity", {})
@@ -4253,8 +4422,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.fail(400, message, code="invalid_response")
                     return False
             else:
-                body = None if streaming else response.read()
-            if streaming and buffered:
+                self.provider_rejection(response, key)
+                return False
+            if streaming:
                 stream = body
                 if allowed is not None:
                     rejected_body = body
@@ -4269,13 +4439,6 @@ class Handler(BaseHTTPRequestHandler):
                                          batch_policy=self.batch_policy, verification=verification)
                 if self.disconnected():
                     return False
-            if key and not streaming and not 200 <= response.status < 300 and self.echoes_key(body, key):
-                self.fail(response.status, f"模型服务请求失败（HTTP {response.status}）")
-                return False
-            if key and body and not streaming and self.echoes_key(body, key):
-                result = json.loads(body)
-                if isinstance(result, dict) and (result.get("status") == "failed" or result.get("error")):
-                    body = encode({"status":"failed", "error":{"code":"upstream_error", "message":"模型服务请求失败"}})
             # Native sessions keep their other tools and live text streaming.
             # Inspection and command export still need an exact current registration.
             inspection_only = buffered and allowed is None
@@ -4323,32 +4486,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.begin_response(response.status, content_type)
             finished, tool = {}, False
             if streaming:
-                if not buffered:
-                    for line in response:
-                        if key and self.echoes_key(line, key):
-                            line = b'data: {"type":"error","code":"upstream_error","message":"Upstream request failed"}\n'
-                        self.wfile.write(line)
-                        self.wfile.flush()
-                    return False
-                for packet, record in stream.frames:
+                for _, record in stream.frames:
                     if not isinstance(record, dict):
                         continue
                     kind = record.get("type")
-                    if kind in ("error", "response.failed") and key and self.echoes_key(b"".join(packet), key):
-                        self.stream_failure("upstream_error", "模型服务请求失败")
-                        return False
-                    if kind in ("response.completed", "response.incomplete", "response.failed"):
+                    if kind in ("response.completed", "response.incomplete"):
                         self.usage(agent_id, record.get("response", {}))
                         if kind == "response.completed":
                             finished = record.get("response") or {}
                     elif kind == "response.output_item.done":
                         tool |= client_tool(record.get("item"))
+                    result = record.get("response", {})
+                    if kind == "error" or result.get("error"):
+                        error = provider_error(result.get("error") or record.get("error") or record, key)
+                        self.stream_failure(error.get("code","upstream_error"), error["message"])
+                        return False
                 self.wfile.write(body)
                 self.wfile.flush()
             else:
+                result = json.loads(body)
                 self.wfile.write(body)
                 if response.status == 200:
-                    result = json.loads(body)
                     self.usage(agent_id, result)
                     if result.get("status") == "completed":
                         finished = result
@@ -4361,15 +4519,21 @@ class Handler(BaseHTTPRequestHandler):
             if "rejected_body" in locals() and self.return_rejection(exc, req, rejected_body):
                 return False
             raise
+        except (OSError, http.client.HTTPException):
+            if self.disconnected():
+                return False
+            if not self.sent:
+                raise
+            if response is None:
+                raise UpstreamTransportError("upstream_delivery_unknown", "delivery", "unknown",
+                    "发送推理请求或等待响应头时连接中断，请求可能已送达，无法确认用量，未自动重发。") from None
+            raise incomplete_response() from None
         finally:
             done.set()
             if "cancel_socket" in locals():
                 cancel_socket.close()
-            upstream.close()
-
-    @staticmethod
-    def echoes_key(data, key):
-        return key.encode("ascii") in data or encode(key)[1:-1] in data
+            if upstream is not None:
+                upstream.close()
 
     def provider_usage(self, req, result):
         if self.reservation is None or not isinstance(result, dict):

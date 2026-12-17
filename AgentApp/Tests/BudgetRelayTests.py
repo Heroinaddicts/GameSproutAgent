@@ -510,7 +510,7 @@ def check_local_dispatch_history(module):
                                          "projectSessions": {"p": [{"id": "core"}]}}))
         guard.route = "/v1"
         guard.admission = module.LocalAdmission()
-        guard.counter = SimpleNamespace(local=True, count=lambda body, auth: count(body))
+        guard.counter = SimpleNamespace(local=True, count=lambda body, auth, **kwargs: count(body))
         upstream.forwarded = []
         logs = []
         module.event = lambda **record: logs.append(record)

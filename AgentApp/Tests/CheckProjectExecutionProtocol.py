@@ -212,6 +212,10 @@ if history_pages:
     # The last visible turn B must not hide the only native claim for A.
     for row in history:
         row["clientTurnId"] = "grant-" + row["id"]
+        if row["id"] in ("page-1", "page-51"):
+            # Keep the actual partial answer. The failure is an additional
+            # native turn fact, including on a page fetched after opening.
+            row.update(status="failed", error={"message": "Transport unavailable " + row["id"]})
     snapshot = json.loads((profile/"sessions.json").read_bytes())
     owner, = [s for s in snapshot["sessions"] if s["id"]=="b"]
     owner.update(unconfirmedInput="question-51",queuedSubmissionId="grant-page-51")

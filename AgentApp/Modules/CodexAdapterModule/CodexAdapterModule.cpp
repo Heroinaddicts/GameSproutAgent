@@ -8,6 +8,7 @@
 #include "IIsolatedCommand.h"
 #include "Delegation.h"
 #include "ModelServiceError.h"
+#include "NativeTurnOutcome.h"
 #include "../Shared/ContextWindowPolicy.h"
 #ifdef Q_OS_WIN
 #include "../Shared/NativeCommandEnvironment.h"
@@ -2025,6 +2026,7 @@ void CodexAdapterModule::LoadEarlierTurns(const QString& actor, const QString& t
                     if (message.role == "user" || message.role == "assistant")
                         earlier.history.append(std::move(message));
                 }
+                NativeTurnOutcome::appendFailure(earlier.history,turn);
                 observeTerminal(*trace_,TraceRef(actor,thread,id),turn);
             }
             Notify(std::move(earlier));
@@ -2128,7 +2130,7 @@ void CodexAdapterModule::DrainServerCalls() {
     while (!deferredServerCalls_.empty() && restoring_.isEmpty()) {
         auto message = std::move(deferredServerCalls_.front());
         deferredServerCalls_.pop_front();
-        Receive(message, true);
+        Receive(message, ReceiptSource::Replay);
         if (timer.nsecsElapsed() >= 4000000) {
             QTimer::singleShot(0, transport_.get(), [this] { DrainServerCalls(); });
             return;
@@ -2227,6 +2229,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             }
             // A rollout can restore events without the authoritative native outcome.
             if (terminal && !turnId.isEmpty()) {
+                NativeTurnOutcome::appendFailure(snapshot.history,turn);
                 if (state->documents.finish(snapshot.lastTurnStatus,snapshot.lastTurnError)) {
                     trace_->Observe(TraceRef(sessionId,id,turnId),"state","failed",snapshot.lastTurnError,
                                     0,{},{},turn["completedAtMs"].toInteger(-1));
@@ -2253,6 +2256,12 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             }
             current->opening = false;
             current->turnId = active;
+            // Snapshot delivery can synchronously admit another message. Only
+            // the newest native header counts, never older reconciliation pages.
+            current->previousTurnOutcome = active.isEmpty() && !state->turns.isEmpty()
+                ? NativeTurnOutcome::capture(dynamic_cast<const IAgentHistory*>(runs_),sessionId,id,
+                                             state->turns.last().toObject())
+                : QJsonObject{};
             if (!active.isEmpty() && current->nativeCommands && current->output.turnId == active) {
                 budgets_->NativeProcess(sessionId,id,active,{},true);
                 // A warm rebind resets the process set. Reattach only captures
@@ -2309,7 +2318,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
         }
         auto message = std::move(state->deferred.front());
         state->deferred.pop_front();
-        Receive(message, true);
+        Receive(message, ReceiptSource::Replay);
     }
     QTimer::singleShot(0, transport_.get(), [this,state] { RestoreBatch(state); });
 }
@@ -2822,7 +2831,7 @@ void CodexAdapterModule::Interrupt(const QString& sessionId) {
     if (it->verifying) {
         // The upstream already ended this turn. Invalidate the pending local callback.
         const QJsonObject stopped{{"id",turn},{"status","interrupted"}};
-        Receive({{"method","turn/completed"},{"params",QJsonObject{{"threadId",thread},{"turn",stopped}}}},true);
+        Receive({{"method","turn/completed"},{"params",QJsonObject{{"threadId",thread},{"turn",stopped}}}},ReceiptSource::Host);
         return;
     }
     for (const auto& call : std::as_const(nativeToolRequests_))
@@ -2862,6 +2871,7 @@ void CodexAdapterModule::NativeTurnStarted(const QString& sessionId, const QStri
         }
         if (!it->turnId.isEmpty()) return;
     }
+    it->previousTurnOutcome = {};
     it->origin = {};
     it->patchChanges.clear();
     if (it->startingTurn && it->bindingError.isEmpty() && ConfirmSpec(sessionId,*it,turnId)) {
@@ -2887,13 +2897,13 @@ void CodexAdapterModule::NativeTurnStarted(const QString& sessionId, const QStri
     BindDispatch(sessionId, turnId);
 }
 
-void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
+void CodexAdapterModule::Receive(const QJsonObject& message, ReceiptSource source) {
     const QString method = message.value("method").toString();
     if (message.contains("id") && !method.isEmpty()) {
         const auto key = NativeRpcKey(message["id"]);
         if (nativeToolRequests_.contains(key) || nativePrompts_.contains(key)) return;
     }
-    if (!replay && !method.isEmpty() && (!restoring_.isEmpty() || !deferredServerCalls_.empty())) {
+    if (source == ReceiptSource::Live && !method.isEmpty() && (!restoring_.isEmpty() || !deferredServerCalls_.empty())) {
         const auto params = message["params"].toObject();
         const auto thread = params["threadId"].toString();
         const auto state = restoring_.value(thread);
@@ -2992,7 +3002,12 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         if (turnId.isEmpty() || it->endedTurns.contains(turnId) || (!it->turnId.isEmpty() && it->turnId != turnId) ||
             (!it->spec.submission.isEmpty() && turn.value("clientTurnId").isString() &&
              turn.value("clientTurnId") != it->spec.submission)) return;
-        if (it->turnId == turnId) StopNativeCommands(sessionId,*it);
+        if (it->turnId == turnId) {
+            if (source != ReceiptSource::Host && !children_.contains(sessionId))
+                it->previousTurnOutcome = NativeTurnOutcome::capture(
+                    dynamic_cast<const IAgentHistory*>(runs_),sessionId,threadId,turn);
+            StopNativeCommands(sessionId,*it);
+        }
         ForgetNativeTools(threadId,turnId);
         if (!it->sessionWork.isEmpty() && it->bindingError.isEmpty() && !it->interrupting &&
             turn["status"] == "completed" && turn["error"].toObject().isEmpty()) {
@@ -3021,7 +3036,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
                     payload["turn"] = updated;
                     terminal["params"] = payload;
                 }
-                Receive(terminal,true);
+                Receive(terminal,ReceiptSource::Host);
             };
             auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
             if (flow) flow->FinishSessionWork(sessionId,number,it->output.scratch.directory,

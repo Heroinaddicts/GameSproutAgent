@@ -543,12 +543,29 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         check(pages && history && !pages->HasEarlierTurns("a",thread),"Wrong native history owner");
         check(chat.lastTurnId=="page-52" && chat.messages.last().text=="answer-52" &&
               execution_->Work("p").isEmpty(),"Older history affected the active session");
-        QStringList users;
-        for (const auto& m : chat.messages) if (m.role=="user") users << m.text;
+        QStringList users, failures;
+        for (const auto& m : chat.messages) {
+            if (m.role=="user") users << m.text;
+            if (m.role=="turn_failure") {
+                check(!m.text.trimmed().isEmpty(),"Empty failure reason on a restored turn");
+                failures << m.turnId;
+            }
+        }
+        const auto checkFailureCard=[&](const QString& id) {
+            const auto message=std::find_if(chat.messages.cbegin(),chat.messages.cend(),[&](const auto& m){
+                return m.turnId==id && m.role=="turn_failure";
+            });
+            const auto text=browser->toPlainText();
+            check(message!=chat.messages.cend() && text.count(QStringLiteral("本轮执行失败"))==1 &&
+                  text.contains(message->text) && text.contains(QStringLiteral("助手 · 部分回复")),
+                  "Previous failure or partial reply not displayed on its own page: "+id);
+        };
         if (!step_) {
             if (!browser->toPlainText().contains("answer-52")) return;
             check(users.size()==50 && users.first()=="question-3" && pages->HasEarlierTurns(actor,thread) &&
                   !browser->toPlainText().contains("early-report.md"),"Cold start did not stop at the native page");
+            check(failures==QStringList{"page-51"},"Cold restore lost or duplicated the recent failure");
+            checkFailureCard("page-51");
             ++step_;
         }
         if (step_==1) {
@@ -566,6 +583,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                   !pages->HasEarlierTurns(actor,thread),"Missing or duplicate earlier report card");
             check(users.size()==53 && history->Turns(actor).size()==53 && history->Turns("a").isEmpty(),
                   "Duplicate or missing turns across native pages");
+            check(failures==QStringList{"page-1","page-51"},"Earlier failures lost, repeated or reordered");
+            checkFailureCard("page-1");
             for (int n=0;n<53;++n) {
                 check(users[n]==QString("question-%1").arg(n),"User message duplicated or out of order");
                 const AgentTraceRef ref{actor,thread,QString("page-%1").arg(n),{}};
@@ -583,6 +602,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             const auto visible=browser->toPlainText();
             if (!visible.contains("answer-52")) return;
             check(visible.count("question-52")==1 && !visible.contains("early-report.md"),"Older page leaked into recent replies");
+            checkFailureCard("page-51");
             auto* tree=window->findChild<QTreeWidget*>("sessionTree");
             check(tree,"Missing session navigation");
             auto* primary=SessionTreeDriver::row(tree,actor)->child(0);
@@ -853,11 +873,22 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                 }
                 if (conversation.busy) return;
                 if (!resumedExportSent_) {
+                    QStringList users, failed;
+                    for (const auto& m : conversation.messages) {
+                        if (m.role=="user") users << m.text.trimmed();
+                        else if (m.role=="turn_failure") {
+                            check(!m.text.trimmed().isEmpty(),"Missing native turn failure reason");
+                            failed << m.turnId;
+                        }
+                    }
                     const auto layout = QStringLiteral("调整一下，拓扑图在屏幕左边，点击具体的，在右边显示策划案 \n"
                                                        "还有你这个策划案逆向的也太简单了吧，不够系统不够精细\n");
                     if (layoutCase == "retry")
                         check(conversation.lastTurnId == "old-layout-2" && !conversation.error.isEmpty() &&
-                              !conversation.messages.isEmpty() && conversation.messages.last().text.trimmed() == layout.trimmed(),
+                              users.sliced(qMax(0,int(users.size())-2))==QStringList{layout.trimmed(),layout.trimmed()} &&
+                              failed==QStringList{"unauthorized-topology","old-topology","old-layout-1","old-layout-2"} &&
+                              conversation.messages.last().role=="turn_failure" &&
+                              conversation.messages.last().turnId=="old-layout-2",
                               "Expected both failed layout requests after the topology publication");
                     else if (layoutCase == "direct")
                         check(conversation.lastTurnId == "recovered-topology-turn" && conversation.error.isEmpty(),
@@ -870,24 +901,29 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                                 check(message.text.contains(QStringLiteral("模块总览")),
                                       "An earlier document request leaked into the visible page");
                             }
-                        check(requests==1 && conversation.lastTurnId=="auto-48",
+                        check(requests==1 && conversation.lastTurnId=="auto-48" && failed==QStringList{"title-change"},
                               "Automatic turns or earlier publication became user requests");
                     } else if (replayTopology)
                         check(conversation.lastTurnId == "old-topology" && !conversation.error.isEmpty() &&
-                              !conversation.messages.isEmpty() &&
-                              conversation.messages.last().text.contains(QStringLiteral("关系拓扑图")),
+                              !users.isEmpty() && users.last().contains(QStringLiteral("关系拓扑图")) &&
+                              failed==QStringList{"unauthorized-topology","old-topology"} &&
+                              conversation.messages.last().role=="turn_failure" &&
+                              conversation.messages.last().turnId=="old-topology",
                               "Expected the failed topology correction after the published map");
                     else if (seed)
                         check(conversation.lastTurnId == "prior-1" && !conversation.error.isEmpty() &&
-                              conversation.messages.size() == 2 &&
-                              conversation.messages.last().text == QStringLiteral("刚出错了，你继续"),
+                              conversation.messages.size()==4 && users.size()==2 &&
+                              users.last()==QStringLiteral("刚出错了，你继续") &&
+                              failed==QStringList{"prior-0","prior-1"} &&
+                              conversation.messages.last().role=="turn_failure",
                               "Expected both failed turns from the saved thread");
                     else if (!refusal.isEmpty())
                         check(conversation.lastTurnId == "rejected-final" &&
                               conversation.error.contains(QStringLiteral("分段输出未完成")),
                               "An interrupted prefix and rejected final became a completed document");
                     else
-                        check(conversation.interrupted && conversation.messages.size() == 3 &&
+                        check(conversation.interrupted && conversation.messages.size()==5 && users.size()==3 &&
+                              failed==QStringList{"prior-0","prior-1"} && conversation.messages.last().role=="user" &&
                               conversation.messages.last().text == QStringLiteral("继续"),
                               "Expected the interrupted turn after restarting the host");
                     resumedExportSent_ = true;

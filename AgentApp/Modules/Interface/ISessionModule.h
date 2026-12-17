@@ -22,7 +22,7 @@ struct AgentSession {
 };
 
 struct AgentChatMessage {
-    QString role;
+    QString role; // user, assistant, or turn_failure (display-only terminal diagnostic).
     QString text;
     QString turnId;
 };

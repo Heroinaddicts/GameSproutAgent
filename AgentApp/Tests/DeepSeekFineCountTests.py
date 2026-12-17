@@ -143,7 +143,10 @@ def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=13107
             if origin_key(url) != origin_key(logical):
                 rejected.append((url.hostname, url.port))
                 raise ConnectionRefusedError("The guard requested an unexpected logical origin")
-            return LoopbackConnection(url.netloc, timeout=timeout)
+            connection = LoopbackConnection(url.netloc, timeout=timeout)
+            if hasattr(state, "configure_transport"):
+                state.configure_transport(connection)
+            return connection
 
         stack.enter_context(patch.object(socket, "getaddrinfo", side_effect=resolve))
         for lookup in ("gethostbyname", "gethostbyname_ex", "gethostbyaddr"):

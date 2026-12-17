@@ -51,7 +51,7 @@
      </widget></item>
     </layout>
    </widget></item>
-   <item><layout class="QHBoxLayout" name="sessionStatusLayout" stretch="1,0,0">
+   <item><layout class="QHBoxLayout" name="sessionStatusLayout" stretch="1,0,0,0">
     <item><widget class="QLabel" name="sessionStatus">
      <property name="wordWrap"><bool>true</bool></property>
      <property name="textFormat"><enum>Qt::PlainText</enum></property>
@@ -60,6 +60,10 @@
     <item><widget class="QPushButton" name="continueTicketButton">
      <property name="text"><string>继续原单</string></property>
      <property name="toolTip"><string>沿用当前会话的模型和权限继续原工单。使用在线模型时会产生新的 API 用量。</string></property>
+    </widget></item>
+    <item><widget class="QPushButton" name="continueTurnButton">
+     <property name="text"><string>继续任务</string></property>
+     <property name="toolTip"><string>在当前会话发送“继续”，沿用当前模型和权限。使用在线模型时会产生新的 API 用量。</string></property>
     </widget></item>
     <item><widget class="QPushButton" name="viewCommandButton">
      <property name="text"><string>查看命令</string></property>

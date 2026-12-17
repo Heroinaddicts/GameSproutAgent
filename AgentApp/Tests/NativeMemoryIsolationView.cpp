@@ -3,6 +3,11 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QApplication>
+#include <QAbstractButton>
+#include <QMainWindow>
+#include <QPlainTextEdit>
+#include <QTextBrowser>
 #include <QSet>
 #include <cstdio>
 
@@ -21,6 +26,9 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
     QString actor_;
     bool finished_ = false;
     int windowTurn_ = 0;
+    const QString failurePass_ = qEnvironmentVariable("AGENT_TURN_FAILURE_PASS");
+    int observed_ = 0;
+    bool sent_ = false;
 
     void traceWindow(const char* phase) const {
         if (!windowTurn_) return;
@@ -37,7 +45,9 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
     void LaunchFinished(AgentApp::AgentViewApi*) override {
-        if (qEnvironmentVariableIsSet("AGENT_BATCH_PROMPT")) {
+        if (!failurePass_.isEmpty()) {
+            observed_ = (failurePass_=="follow" || failurePass_=="button") ? 1 : failurePass_=="next" ? 2 : 0;
+        } else if (qEnvironmentVariableIsSet("AGENT_BATCH_PROMPT")) {
             turns_ = {{"a", "provider-a", qEnvironmentVariable("AGENT_BATCH_PROMPT")}};
         } else if (qEnvironmentVariableIsSet("AGENT_WINDOW_TEST")) {
             windowTurn_ = 1;
@@ -75,8 +85,83 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
         finished_ = true;
         QCoreApplication::exit(code);
     }
+    void checkFailure() {
+        // Real native turns, with only the provider replaced by a loopback server.
+        const auto prompts = qEnvironmentVariable("AGENT_TURN_PROMPTS").split('|');
+        if (prompts.size()!=3 || timer_.elapsed()>20000)
+            return stop("Failure replay stalled at turn "+QString::number(observed_),2);
+        const auto id = sessions_->ActiveSessionId("a");
+        if (id.isEmpty()) return;
+        const auto chat = sessions_->Conversation(id);
+        if (chat.busy) return;
+        const int count=observed_+int(sent_);
+        const bool recover=failurePass_=="recover";
+        if (chat.messages.size()<2*count) return;
+        if (chat.messages.size()!=2*count) return stop("Unexpected duplicate or invented message",2);
+        QSet<QString> turns;
+        for (int i=0; i<count; ++i) {
+            const auto& question=chat.messages.at(2*i);
+            const auto& response=chat.messages.at(2*i+1);
+            if (question.role!="user" || question.text!=prompts[i] || question.turnId.isEmpty() ||
+                response.turnId!=question.turnId || turns.contains(question.turnId))
+                return stop("Failure replay changed the user or turn binding",2);
+            turns.insert(question.turnId);
+            if (i==0 && !recover) {
+                if (response.role!="turn_failure" || response.text.trimmed().isEmpty() || response.text.size()>512 ||
+                    response.text.contains("private-canary") || response.text.contains("127.0.0.1"))
+                    return stop("Failure lost, unsafe or attributed to the assistant",2);
+            } else if (response.role!="assistant" || response.text!="ack-"+prompts[i])
+                return stop("Follow-up did not succeed",2);
+        }
+        if (count) {
+            const bool failed=count==1 && !recover;
+            if (chat.lastTurnId!=chat.messages.last().turnId || failed != !chat.error.isEmpty())
+                return stop("Latest turn state does not match its history",2);
+            QTextBrowser* transcript=nullptr;
+            for (auto* top : QApplication::topLevelWidgets())
+                if (auto* w=qobject_cast<QMainWindow*>(top)) transcript=w->findChild<QTextBrowser*>("messageHistory");
+            if (!transcript || !transcript->isVisible()) return;
+            const auto text=transcript->toPlainText();
+            const auto title=QStringLiteral("本轮执行失败");
+            if (!text.contains(chat.messages[1].text) || (count>1 && !text.contains(chat.messages.last().text))) return;
+            if (text.count(title)!=(recover ? 0 : 1) || !text.contains(prompts[0]) ||
+                (!recover && text.indexOf(title)<text.indexOf(prompts[0])) ||
+                (count>1 && text.indexOf(title)>text.indexOf(prompts[1])) || text.contains("private-canary") ||
+                text.contains("previous_turn_outcome"))
+                return stop("Failure missing, misplaced or leaked transport data",2);
+            if (failurePass_=="button") {
+                auto* button=transcript->window()->findChild<QAbstractButton*>("continueTurnButton");
+                auto* input=transcript->window()->findChild<QPlainTextEdit*>("messageInput");
+                if (!button || !input || button->isVisible()!=failed)
+                    return stop("Continue action does not reflect the latest failed turn",2);
+                if (failed) {
+                    if (!button->isEnabled() || button->text()!=QStringLiteral("继续任务") || !input->toPlainText().isEmpty())
+                        return stop("Continue action unavailable after restoring failure",2);
+                    const auto draft=QStringLiteral("fixture-draft");
+                    input->setPlainText(draft);
+                    if (button->isVisible() || button->isEnabled()) return stop("Continue offered over a draft",2);
+                    button->click();
+                    if (input->toPlainText()!=draft || sessions_->Conversation(id).busy)
+                        return stop("Continue overwrote or sent the draft",2);
+                    input->clear();
+                    if (!button->isVisible() || !button->isEnabled()) return stop("Continue stayed disabled",2);
+                    button->click();
+                    sent_=true;
+                    timer_.restart();
+                    return;
+                }
+            }
+        }
+        if (sent_ && (failurePass_!="warm" || count==2)) return stop("Verified native failure history",0);
+        observed_=count;
+        QString error;
+        if (!sessions_->Send(id,prompts[count],error)) return stop("Failed to submit isolated prompt",2);
+        sent_=true;
+        timer_.restart();
+    }
     void Update(AgentApp::AgentViewApi*) override {
         if (finished_) return;
+        if (!failurePass_.isEmpty()) return checkFailure();
         const auto& turn = turns_.first();
         // Only a new native item or its first terminal receipt counts as
         // progress. Status refreshes and polling the same command do not.

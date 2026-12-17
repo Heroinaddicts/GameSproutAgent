@@ -269,10 +269,10 @@ void CodexAdapterModule::CheckQueueStart(const QString& actor,quint64 request,in
                 if (item["type"] != "userMessage" && item["type"] != "agentMessage") continue;
                 const bool finished = turn["status"] != "inProgress" || item["completedAtMs"].isDouble();
                 Receive({{"method",finished ? "item/completed" : "item/started"},{"params",QJsonObject{
-                    {"threadId",thread},{"turnId",turn["id"]},{"item",item}}}},true);
+                    {"threadId",thread},{"turnId",turn["id"]},{"item",item}}}},ReceiptSource::Replay);
             }
             if (turn["status"] != "inProgress")
-                Receive({{"method","turn/completed"},{"params",QJsonObject{{"threadId",thread},{"turn",turn}}}},true);
+                Receive({{"method","turn/completed"},{"params",QJsonObject{{"threadId",thread},{"turn",turn}}}},ReceiptSource::Replay);
             return;
         }
         // Missing or unrelated history is not proof of failure. Leave admission

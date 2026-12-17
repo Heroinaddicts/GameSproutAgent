@@ -1,6 +1,9 @@
 """Exercise recovery through the real relay with a metered, loopback-only model."""
 import json
+from contextlib import closing
 from pathlib import Path
+import sqlite3
+import ssl
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -57,6 +60,121 @@ class RecoveryRelayTests(unittest.TestCase):
 
     def relay(self, model=FLASH, assigned=None):
         return harness(GUARD, self.root, model=model, window=1048576, target=0, assigned=assigned)
+
+    def transport(self, h, *, failures=0, lost_reply=False, cut_body=False, fault=ssl.SSLEOFError):
+        bind(h, "transport", document=False)
+        calls = []
+        def configure(connection):
+            connect, receive = connection.connect, connection.getresponse
+            def handshake():
+                calls.append("connect")
+                if len(calls) <= failures:
+                    raise fault(8, PRIVATE)
+                connect()
+
+            def response():
+                reply = receive()
+                if lost_reply:
+                    reply.close()
+                    raise ssl.SSLEOFError(8, PRIVATE)
+                if cut_body:
+                    read = reply.read
+                    def interrupted(*_args, **_kwargs):
+                        self.assertTrue(read(1))
+                        reply.close()
+                        raise ConnectionResetError(8, PRIVATE)
+                    reply.read = interrupted
+                return reply
+            connection.connect, connection.getresponse = handshake, response
+        h.configure_transport = configure
+        return calls
+
+    def check_transport(self, status, body, code, phase, delivery):
+        self.assertEqual(status,502)
+        outer = body["error"]
+        self.assertEqual((outer["type"],outer["code"]),("server_error",code))
+        inner = json.loads(outer["message"])
+        self.assertEqual((inner["code"],inner["phase"],inner["delivery"]),(code,phase,delivery))
+        self.assertTrue(inner["message"].strip())
+        self.assertNotIn(PRIVATE,str(body))
+
+    def test_paid_retry_limit_zero_then_one_across_restarts(self):
+        for limit, attempts in ((0,1),(1,2),(1,1)):
+            with self.subTest(limit=limit,attempts=attempts), self.relay() as h:
+                h.routes.default.limits = (0,0,limit)
+                calls = self.transport(h,failures=1,fault=ConnectionResetError)
+                if attempts==2:
+                    self.exchange(h,tools=False)
+                else:
+                    self.check_transport(*h.request(model_request(tools=False)),
+                                         "upstream_connect_failed","connect","not_sent")
+                    self.assertFalse(h.records)
+                self.assertEqual(len(calls),attempts)
+        self.assertEqual(len(self.journal.read_bytes().splitlines()),1)
+
+    def test_paid_handshake_before_send_reconnects_once(self):
+        with self.relay() as h:
+            calls = self.transport(h, failures=1)
+            self.exchange(h, tools=False)
+            self.assertEqual(len(calls), 2)
+            row, = map(json.loads, self.journal.read_bytes().splitlines())
+            self.assertEqual((row["input"],row["output"]), (500,80))
+
+    def test_paid_handshake_exhausted_is_not_charged(self):
+        with self.relay() as h:
+            calls = self.transport(h, failures=3)
+            code, error = h.request(model_request(tools=False))
+            self.check_transport(code,error,"upstream_connect_failed","connect","not_sent")
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn(PRIVATE, str(error))
+            self.assertFalse(h.records)
+            self.assertFalse(self.journal.exists() and self.journal.stat().st_size)
+            holds = self.journal.with_suffix(".jsonl.holds.sqlite3")
+            self.assertTrue(holds.is_file())
+            with closing(sqlite3.connect(holds)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM holds").fetchone(), (0,))
+
+    def test_paid_connection_lost_after_post_keeps_one_unknown_usage(self):
+        with self.relay() as h:
+            calls = self.transport(h, lost_reply=True)
+            code, error = h.request(model_request(tools=False))
+            self.check_transport(code,error,"upstream_delivery_unknown","delivery","unknown")
+            self.assertEqual((len(calls),len(h.records)),(1,1))
+            self.assertEqual(h.records[0]["path"],"/v1/responses")
+            row, = map(json.loads, self.journal.read_bytes().splitlines())
+            self.assertEqual((row["retry"],row["input"],row["output"]), (False,None,None))
+            usage, = [e["task_usage"] for e in h.events if e.get("kind")=="task_usage"]
+            self.assertEqual((usage["requests"],usage["retries"],usage["unknown_requests"]), (1,0,1))
+
+    def test_certificate_failure_is_not_retried(self):
+        with self.relay() as h:
+            calls = self.transport(h, failures=1,fault=ssl.SSLCertVerificationError)
+            self.check_transport(*h.request(model_request(tools=False)),
+                                 "upstream_connect_failed","connect","not_sent")
+            self.assertEqual(len(calls),1)
+            self.assertFalse(h.records)
+            self.assertFalse(self.journal.exists() and self.journal.stat().st_size)
+
+    def test_paid_interrupted_body_is_not_replayed_or_called_unsent(self):
+        with self.relay() as h:
+            calls = self.transport(h,cut_body=True)
+            self.check_transport(*h.request(model_request(tools=False)),
+                                 "incomplete_response","response","response_started")
+            self.assertEqual((len(calls),len(h.records)),(1,1))
+            row, = map(json.loads,self.journal.read_bytes().splitlines())
+            self.assertEqual((row["retry"],row["input"],row["output"]),(False,None,None))
+
+    def test_provider_http_error_cannot_attest_request_was_unsent(self):
+        with self.relay() as h:
+            calls = self.transport(h)
+            h.response_status = 502
+            claim = dict(code="upstream_connect_failed", phase="connect", delivery="not_sent", message=PRIVATE)
+            h.response_body = {"error":dict(type="server_error",code=claim["code"],message=json.dumps(claim))}
+            status, body = h.request(model_request(tools=False))
+            self.assertEqual((status,len(calls),len(h.records)),(502,1,1))
+            self.assertNotIn(PRIVATE,str(body))
+            self.assertNotIn("not_sent",str(body))
+            self.assertTrue(body["error"]["message"])
 
     def exchange(self, h, call=None, *, status=200, thread="small", capped=False, tools=True):
         payload = model_request(tools, capped)

@@ -185,7 +185,7 @@ def main():
         relay.admission = guard.LocalAdmission()
         # The isolated fixture also exercises opaque tool history. Supply a
         # deterministic input counter just as a counted Responses endpoint does.
-        relay.counter = SimpleNamespace(local=False, deepseek=False, count=lambda body, auth: len(encode(body)))
+        relay.counter = SimpleNamespace(local=False, deepseek=False, count=lambda body, auth, **kwargs: len(encode(body)))
         # The in-process relay has no desktop reader draining its event pipe.
         # Avoid blocking a request thread on CTest's stdout while keeping
         # the targeted event assertions in verify_governed.

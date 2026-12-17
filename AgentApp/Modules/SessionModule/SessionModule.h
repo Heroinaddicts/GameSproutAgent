@@ -22,7 +22,8 @@ private:
     struct State {
         struct RestoredTurn { QString status, error; };
         AgentConversation chat;
-        QHash<QString, qsizetype> messagePositions;
+        // A host diagnostic and a native item can have the same qualified ID.
+        QHash<QPair<QString,QString>, qsizetype> messagePositions; // role, item ID
         QHash<QString, qsizetype> humanTurnEnds;
         QHash<QString, QStringList> attemptedRecipients;
         QString queuedText;

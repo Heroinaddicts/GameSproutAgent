@@ -305,6 +305,23 @@ class Ledger:
             return db.execute("SELECT 1 FROM consumed_corrections WHERE turn=? AND proposal=?",
                               (turn,proposal)).fetchone() is not None
 
+    def _retry_count(self, db, key):
+        # A reconnect consumes a task retry slot, but is never an inference
+        # receipt. Serialize both kinds of admission with the existing holds.
+        db.execute("""CREATE TABLE IF NOT EXISTS connection_retries (
+                      task TEXT PRIMARY KEY, used INTEGER NOT NULL CHECK(used>0)) WITHOUT ROWID""")
+        row = db.execute("SELECT used FROM connection_retries WHERE task=?", (key,)).fetchone()
+        pending = db.execute("SELECT count(*) FROM holds WHERE task=? AND retry=1", (key,)).fetchone()[0]
+        return self.tasks.get(key,{}).get("retries",0) + pending + (row[0] if row else 0)
+
+    def claim_connection_retry(self, key, limit):
+        with self._transaction() as db:
+            if self._retry_count(db, key) >= limit:
+                return False
+            db.execute("""INSERT INTO connection_retries VALUES (?,1)
+                          ON CONFLICT(task) DO UPDATE SET used=used+1""", (key,))
+            return True
+
     def correction_available(self, turn, billing, retry_limit):
         """Read-only hint for progress streaming. Issuance and reserve remain authoritative."""
         if retry_limit == 0:
@@ -316,8 +333,7 @@ class Ledger:
                 return False
             if retry_limit < 0:
                 return True
-            held = db.execute("SELECT count(*) FROM holds WHERE task=? AND retry=1", (billing,)).fetchone()[0]
-            return self.tasks.get(billing,{}).get("retries",0) + held < retry_limit
+            return self._retry_count(db, billing) < retry_limit
 
     def issue_correction(self, turn, billing, receipt, proposal):
         """Claim the turn before publishing the one-use response header."""
@@ -355,7 +371,7 @@ class Ledger:
                     message += " 存在用量未知的请求，预留额度或重试次数尚未释放。"
                     raise BudgetRejected(message, totals)
                 raise BudgetRejected(message)
-            if retry and retries >= 0 and t["retries"] + sum(e["retry"] for e in own) >= retries:
+            if retry and retries >= 0 and self._retry_count(db, key) >= retries:
                 reject("本任务自动重试次数已达上限，已停止重试。")
             if task_limit and t["cost_nano_cny"] + t["held"] + sum(e["amount"] for e in own) + amount > task_limit * FEN:
                 reject("按输入未命中缓存和最大输出预留后将超过任务预算，未发送推理请求。")

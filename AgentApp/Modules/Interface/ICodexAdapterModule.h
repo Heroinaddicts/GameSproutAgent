@@ -13,7 +13,7 @@ enum class CodexInputKind { User, Collaboration };
 
 struct CodexChatMessage {
     QString id;
-    QString role;  // user 或 assistant
+    QString role;  // user、assistant、内部 dispatch_attempt，或仅展示的 turn_failure（id = turnId + "/turn_failure"）。
     QString text;
 };
 

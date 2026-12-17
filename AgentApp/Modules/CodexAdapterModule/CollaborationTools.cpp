@@ -3,6 +3,7 @@
 #include "IIsolatedCommand.h"
 #include "CodexAdapterModule.h"
 #include "CodexApprovalPolicy.h"
+#include "NativeTurnOutcome.h"
 #include "../Shared/SessionDirectories.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/TaskIntent.h"
@@ -591,7 +592,20 @@ QJsonObject CodexAdapterModule::SessionContext(const QString& ownerId, const QSt
         assignment["execution_os"] = "Linux";
         assignment["shell"] = "/bin/sh";
     }
-    QJsonObject context{{"gamesprout_session", QJsonObject{{"kind", "application"}, {"value", json(assignment)}}}};
+    // Application context is replaced on submission, but an older developer
+    // message can still be visible in history. Explicitly invalidate its scope.
+    QJsonObject context;
+    assignment["failure_for_submission"] = QJsonValue::Null;
+    const auto queued = nativeQueue_.constFind(ownerId);
+    if (live != sessions_.cend() && !live->resume && queued != nativeQueue_.cend() && !queued->request &&
+        queued->thread == live->threadId && live->previousTurnOutcome.value("thread_id") == live->threadId &&
+        NativeTurnOutcome::validIdentity(queued->id)) {
+        auto outcome = live->previousTurnOutcome;
+        outcome["applies_to_client_turn_id"] = queued->id;
+        assignment["failure_for_submission"] = queued->id;
+        context["previous_turn_outcome"] = QJsonObject{{"kind","application"},{"value",json(outcome)}};
+    }
+    context["gamesprout_session"] = QJsonObject{{"kind","application"},{"value",json(assignment)}};
     if (!includeInbox) return context;
     QStringList refs;
     for (const auto& r : collaboration_->Requests(owner.projectId, owner.id)) {

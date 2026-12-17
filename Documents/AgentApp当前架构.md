@@ -56,6 +56,9 @@ flowchart TD
 每个提交、执行和自动纠正都只有一个发起方。GameSproutCodex 提供线程、工具调度、压缩和持久化。AgentApp 通过 App Server 取回事实，补充项目范围、业务身份和用户验收。参见[七阶段去重验收](../openspec/changes/transfer-agentapp-runtime-to-codex/verification-gs-native-7.md)、[原生能力移交](../openspec/changes/transfer-agentapp-runtime-to-codex/verification.md)及[前期接入记录](../openspec/changes/use-gamesproutcodex-native-runtime/verification.md)。
 
 - **会话历史**　[原生历史读取](../AgentApp/Modules/CodexAdapterModule/NativeHistory.cpp)恢复时排除内嵌回合，按每页 50 轮取回合头，逐轮按页读取条目。对话、文件卡片和执行回放共享游标。翻页不发起推理。待核工单可独立补查旧回合终态，存在未确认的宿主事件时可跨页核对唯一性。缺少证据时不重发。原生历史和工单查询均不另建 SQLite 镜像。
+- **失败回合**　GameSproutCodex 的回合终态决定本轮是否完成。一次工具失败可以在本轮内纠正，已有成功回执也不能证明整轮完成。[会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)和[协议适配器](../AgentApp/Modules/CodexAdapterModule/CodexAdapterModule.cpp)将已确认的失败按回合投影为一条只供显示的 `turn_failure`。首屏、实时通知和历史翻页共用回合标识。发送下一条消息只清除当前状态栏。部分答复保留在原处，正文中的文件名不能充当发布凭证。
+- **失败后追问**　同一线程的下一轮通过原生 `additionalContext` 获得 `previous_turn_outcome`。宿主只提供能从终态和回执核实的事实。未知原因、尚未确认的操作和已完成的工作要分开，错误正文和工具输出不作为开发者指令。翻阅以前的失败回合不会改变当前回合的依据。
+- **手动继续**　普通会话的最新一轮确认失败且可以发送时，工作台提供“继续任务”。有草稿、正在执行、查看历史页或有工单待处理时隐藏。点击时重新核对当前会话、线程和回合，按当前模型和权限发送一条“继续”。工单仍使用原有的工单恢复入口。
 - **身份与审批**　按会话、线程、回合、调用四项归并工具事实。同一回合的重复通知只处理一次。命令审批由内核发起，工作台按原生请求展示、回应和结束，重试按独立请求核对。
 - **Windows 本机命令**　[适配层](../AgentApp/Modules/CodexAdapterModule/CollaborationTools.cpp)按本轮身份、完全访问权限、工作目录、任务范围和内核确认的 PowerShell 路径决定是否授权。GameSproutCodex 提供 `exec_command`、`write_stdin`、进程编号、命令回执和中断。[中继](../AgentApp/Modules/ContextBudgetModule/budget_guard.py)取内核声明与本轮授权的交集，转发调用前复核绑定。轮询只能引用本轮内核已登记的进程。已退出的进程仅允许读取尾部输出，撤权后不能继续使用旧编号。
 - **工具纠正**　中继在下发调用前核对完整响应、工具声明、当前授权和调用身份。本轮不同进程的空轮询可一起交给内核，实际执行顺序和回执归并由内核负责。对可验证为尚未执行的分组错误，沿用 GameSproutCodex 的一次性纠正协议。纠正期间保留已有进程和回执，不自动重放命令。进程退出后只允许读取尾部，授权代次或进程集合变化时旧凭据失效。撤权、取消、断流或预算限制均不得借纠正绕过。命令本身的非零退出码随原生工具结果返回。
@@ -80,6 +83,16 @@ flowchart TD
 排队的请求会在准入前复核当前策略。如果宿主无法发布变更，预算模块暂停旧中继，后续绑定时重试发布。策略发布和模型服务可用性是两个独立的检查点。
 
 [费用台账](../AgentApp/Modules/ContextBudgetModule/task_usage.py)在付费请求或设有限额的请求发出前，为每次尝试独立登记任务、日期、预留金额和重试标记。同一数据目录的中继通过 SQLite 事务串行核对准入，网络请求在事务外进行。可确认未发出的请求释放预留。收到回执后先同步写入 `provider-usage.jsonl`，再提交预留变更。若进程中断，下次准入从流水尾部按尝试标识核对，未确认用量继续占额。界面分列已计价金额和未确认预留，二者不可混作服务商账单。备份或恢复费用记录时需一起保存流水与对应的 `.holds.sqlite3` 数据库。
+
+### 模型连接与失败处理
+
+一次普通推理从查询窗口、计数到连接模型服务，共享一次额外建连机会。[中继](../AgentApp/Modules/ContextBudgetModule/budget_guard.py)只在当前 HTTP 请求尚未发送且连接异常可能恢复时使用这次机会。重连沿用原截止时间，取消、证书校验失败和已核销的工具纠正请求不会触发重连。用户设置的重试上限为 0 时禁用重连，正数上限由[任务台账](../AgentApp/Modules/ContextBudgetModule/task_usage.py)与原生工具纠正共同核对。建连本身不生成推理费用回执。
+
+进入 HTTP 发送阶段后，中继不能保证服务商没有处理请求。发送结果不明时保留未核实占额，收到部分响应时不执行残缺调用。普通提供商保持关闭整次请求及流的自动重放。GameSproutCodex 继续负责原生推理循环、回合终态、工具执行和一次性纠正。
+
+中继用 `phase` 描述故障发生阶段，`delivery` 说明最后一次推理请求是否送达。预检失败时即使已收到计数服务的响应，推理请求也可能尚未发送。[回合结果](../AgentApp/Modules/CodexAdapterModule/NativeTurnOutcome.h)只读取结构化事实，不能由模型服务的自由文本推断费用、允许重放或确认任务成功。
+
+离线验收使用 `Agent.Context.NativeTurnFailure` 检查冷启动、输入草稿和手动继续。[回放脚本](../AgentApp/Tests/CheckNativeTurnFailure.py)的 `--rollout` 只读取失败回合的工具分批和逐项成败，用隔离样本和本机回环服务替换项目文件与在线模型。默认验证重启后追问，`--warm` 验证同一进程立即追问，`--recover` 验证仅断开一次后在原回合完成。每条路径都核对工具回执，避免重复执行。
 
 ### 会话、工单与回合
 

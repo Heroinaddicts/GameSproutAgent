@@ -65,6 +65,24 @@ class UsageRecovery(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_reconnect_and_native_correction_share_the_persisted_limit(self):
+        path = self.root / "provider-usage.jsonl"
+        fresh = lambda: guard.task_usage.Ledger(path)
+        # A paid native correction exhausts the task's one slot even in a new relay.
+        attempt(self.root,0,limits=(0,0,1),retry=True,settle=True)
+        row, = map(json.loads, path.read_bytes().splitlines())
+        self.assertTrue(row["retry"])
+        self.assertFalse(fresh().claim_connection_retry(row["task"],1))
+        # Conversely, an unsent reconnect has no charge, but also consumes
+        # the task's retry admission. Test both the hint and actual reserve.
+        other = "a1"*32
+        self.assertTrue(fresh().claim_connection_retry(other,1))
+        self.assertFalse(fresh().correction_available(bytes(32),other,1))
+        with self.assertRaises(guard.task_usage.BudgetRejected):
+            fresh().reserve(other,REQUEST["model"],(0,0,1),True,100,500,AT)
+        self.assertTrue(fresh().correction_available(bytes(32),other,2))
+        self.assertEqual(len(path.read_bytes().splitlines()),1)
+
     def test_one_correction_per_turn_across_cold_relays(self):
         path = self.root / "provider-usage.jsonl"
         turn = bytes.fromhex("ab"*32)

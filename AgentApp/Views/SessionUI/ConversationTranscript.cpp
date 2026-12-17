@@ -286,6 +286,11 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     QHash<qsizetype,const SessionDispatchReceipt*> after;
     for (const auto& receipt : receipts)
         if (!receipt.tickets.isEmpty() || !receipt.unconfirmedRecipients.isEmpty()) after.insert(receipt.afterMessage,&receipt);
+    // The current session error clears on send. A failed turn's partial reply
+    // must still be distinct from a final answer on later pages and redraws.
+    QSet<QString> failedTurns;
+    for (const auto& message : chat.messages)
+        if (message.role=="turn_failure" && !message.turnId.isEmpty()) failedTurns.insert(message.turnId);
     QList<Row> next;
     QHash<QString,QList<ConversationDelivery>> byRequest;
     QSet<qint64> resultTickets;
@@ -368,12 +373,13 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         const bool fold=!stream && (final.role=="user" || (final.role=="assistant" && receipt)) &&
                         (final.text.size()>260 || final.text.count('\n')>7);
         next.append({final.role, final.turnId, final.text, {},{}, fold,stream});
+        next.last().partialReply=final.role=="assistant" && failedTurns.contains(final.turnId);
         if (blockedTicket && final.role == "assistant" && final.turnId == chat.lastTurnId && !stream)
             next.last().blockedTicket = blockedTicket;
         // A host-dispatched turn has no matching human input. Its reports belong
         // to the versioned result card, not the live files mentioned in prose.
         const bool latestReply=chat.lastTurnId.isEmpty() ? last+1==chat.messages.size() : final.turnId==chat.lastTurnId;
-        if (final.role=="assistant" && !stream && hasRequest && final.turnId==requestTurn &&
+        if (final.role=="assistant" && !stream && !next.last().partialReply && hasRequest && final.turnId==requestTurn &&
             !receipt && !byRequest.contains(requestTurn) && !next.last().blockedTicket &&
             !(latestReply && (chat.interrupted || !chat.error.isEmpty())) && !session.isEmpty() && !projectRoot.isEmpty()) {
             // Cache both hits and misses by turn, even when paging changes
@@ -792,7 +798,20 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
         c.movePosition(QTextCursor::End);
         return;
     }
+    if (row.role=="turn_failure") {
+        BeginCard(c,Qt::AlignLeft,QWIDGETSIZE_MAX,QColor("#fff3ee"),QColor("#e3b4a3"));
+        c.insertText(QStringLiteral("本轮执行失败"),ink(QColor("#973921"),true));
+        QTextBlockFormat reason;
+        reason.setTopMargin(4);
+        reason.setLineHeight(135,QTextBlockFormat::ProportionalHeight);
+        c.insertBlock(reason,ink(QColor("#592e24")));
+        // A diagnostic is selectable plain text, never Markdown or a ticket action.
+        c.insertText(row.text.trimmed().isEmpty() ? QStringLiteral("未收到具体失败原因。") : row.text);
+        c.movePosition(QTextCursor::End);
+        return;
+    }
     const auto speaker=row.blockedTicket ? QStringLiteral("助手 · 历史回复　工单 #%1 当前已受阻").arg(row.blockedTicket)
+                      : row.partialReply ? QStringLiteral("助手 · 部分回复")
                       : user ? QStringLiteral("你") : row.role=="assistant" ? QStringLiteral("助手") : QStringLiteral("系统");
     const auto shown=row.folded && !expanded ? preview(row.text) : row.text;
     auto bodyFont=document()->defaultFont();
@@ -821,7 +840,8 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     if (!row.streaming) LinkTicketMentions(start,c.position(),i);
     if (row.folded) {
         c.insertBlock();
-        link(c,expanded ? QStringLiteral("收起原文") : user ? QStringLiteral("展开完整请求") : QStringLiteral("展开完整答复"),
+        link(c,expanded ? QStringLiteral("收起原文") : user ? QStringLiteral("展开完整请求")
+                        : row.partialReply ? QStringLiteral("展开已有回复") : QStringLiteral("展开完整答复"),
              "fold:"+QString::number(i));
     }
     c.movePosition(QTextCursor::End);

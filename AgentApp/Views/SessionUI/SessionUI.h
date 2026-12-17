@@ -107,10 +107,13 @@ private:
     void RefreshUnsentList();
     void RecoverUnsent();
     void UpdateComposerActions();
+    AgentTraceRef continueTurn_, pressedTurn_;
+    bool CanContinueTurn(const AgentConversation& state) const;
+    void ContinueTurn();
     void OpenReaAnalysis();
     QPushButton* reaAnalysisButton_ = nullptr;
     ReaAnalysisDialog* reaDialog_ = nullptr;
-    void Send();
+    void Send(bool continuation = false);
     void Interrupt();
 
     class ICollaborationUI* orders_ = nullptr;

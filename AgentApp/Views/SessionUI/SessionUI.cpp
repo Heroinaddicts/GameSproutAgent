@@ -126,6 +126,10 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     ui_.budgetLayout->setStretch(2,1);
     ui_.viewCommandButton->hide();
     ui_.continueTicketButton->hide();
+    ui_.continueTurnButton->hide();
+    ui_.continueTurnButton->setEnabled(false);
+    QObject::connect(ui_.continueTurnButton, &QPushButton::pressed, panel_, [this] { pressedTurn_ = continueTurn_; });
+    QObject::connect(ui_.continueTurnButton, &QPushButton::clicked, panel_, [this] { ContinueTurn(); });
     ui_.dispatchNotice->hide();
     stack_ = new QStackedWidget;
     refreshTimer_ = new QTimer(panel_);
@@ -216,6 +220,8 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         ++reportRequest_;
         const bool composing = stack_->currentWidget() == panel_;
         if (!composing) {
+            pressedTurn_ = {};
+            ui_.continueTurnButton->setEnabled(false);
             CancelConversationLoad();
             conversationDirty_=true;
         }
@@ -358,6 +364,7 @@ void SessionUI::RefreshSelection() {
     const auto active = sessions_->ActiveSessionId(projectId);
     if (reaDialog_ && (reaDialog_->projectId()!=projectId || displayedSession_!=active)) reaDialog_->reject();
     if (displayedSession_ != active) {
+        continueTurn_ = pressedTurn_ = {};
         if (skillSuggestions_) skillSuggestions_->SetOwner({});
         ++selectionEpoch_;
         ++reportRequest_;
@@ -788,6 +795,7 @@ void SessionUI::LoadEarlierConversation() {
     const auto state=sessions_->Conversation(session);
     loadingBefore_=state.messages.isEmpty() ? QString{} : state.messages.first().turnId;
     loadingConversation_=true;
+    UpdateComposerActions();
     olderRequests_->setEnabled(false);
     historyNotice_->setText(QStringLiteral("正在读取更早的对话…"));
     historyNotice_->show();
@@ -916,6 +924,7 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
         }
     }
     DisplayTranscript(thread,state,blockedTicket);
+    continueTurn_ = {};
     QString status = sessionErrorText(state.error);
     recoverable_ = selected && dispatchRecovery_ ? dispatchRecovery_->RecoverableDispatch(displayedSession_)
                                                   : AgentCollaborationWork{};
@@ -932,6 +941,9 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
         status = (recoverable_.kind == "review" ? QStringLiteral("工单 #%1 已交付，等待验收。%2") :
                                                  QStringLiteral("工单 #%1 上次未交付。%2"))
                      .arg(recoverable_.number).arg(failureSummary(status));
+    } else if (!thread.isEmpty() && CanContinueTurn(state)) {
+        continueTurn_ = {displayedSession_,thread,state.lastTurnId,{}};
+        status = QStringLiteral("可在下方发送补充说明。");
     } else if (status.isEmpty()) {
         if (state.busy) {
             const auto wait = AgentPresentation::executionWait(state.executionPhase);
@@ -1081,8 +1093,48 @@ void SessionUI::UpdateComposerActions() {
     const auto draft = ui_.messageInput->toPlainText();
     ui_.sendButton->setEnabled(canSend_ && !draft.trimmed().isEmpty());
     UpdateDispatchNotice(draft.trimmed());
+    const bool offer = canSend_ && draft.isEmpty() && !continueTurn_.sessionId.isEmpty() &&
+                       stack_->currentWidget()==panel_ && !loadingConversation_ && requestPage_==0;
+    ui_.continueTurnButton->setVisible(offer);
+    ui_.continueTurnButton->setEnabled(offer);
+    if (!offer) pressedTurn_ = {};
     if (ui_.unsentSelector->count() > 0)
         ui_.recoverUnsentButton->setText(draft.isEmpty() ? QStringLiteral("恢复到输入框") : QStringLiteral("复制原文"));
+}
+
+bool SessionUI::CanContinueTurn(const AgentConversation& state) const {
+    if (state.busy || state.queueCancelled || state.interrupted || !state.executionPhase.isEmpty() ||
+        !state.unsentText.isEmpty() || requestPage_!=0 || loadingConversation_ || state.messages.isEmpty()) return false;
+    const auto& last = state.messages.constLast();
+    if (last.role!="turn_failure" || last.turnId.isEmpty() || last.turnId!=state.lastTurnId ||
+        (!state.error.isEmpty() && turnFailureText(state.error)!=last.text)) return false;
+    if (!outgoing_.isEmpty() ||
+        sessions_->CollaborationTurn(displayedSession_,state.lastTurnId).number ||
+        !sessions_->CollaborationWork(displayedSession_).isEmpty()) return false;
+    if (execution_) {
+        for (const auto& work : execution_->Work(projects_->ActiveProjectId()))
+            if (work.owner==displayedSession_) return false;
+    }
+    // A host-only turn must never become a new ordinary user request.
+    for (auto it=state.messages.crbegin(); it!=state.messages.crend() && it->turnId==state.lastTurnId; ++it) {
+        if (it->role != "user") continue;
+        AgentModelProfile profile;
+        QString error;
+        return !models_ || models_->ResolveModelProfile(ui_.sessionModelProfile->currentData().toString(),profile,error);
+    }
+    return false;
+}
+
+void SessionUI::ContinueTurn() {
+    const auto expected = std::exchange(pressedTurn_,AgentTraceRef{});
+    if (expected.sessionId.isEmpty() || expected!=continueTurn_ || stack_->currentWidget()!=panel_ ||
+        displayedSession_!=expected.sessionId || sessions_->ActiveSessionId(projects_->ActiveProjectId())!=expected.sessionId ||
+        requestPage_!=0 || loadingConversation_ || !ui_.messageInput->toPlainText().isEmpty()) return;
+    // Re-read session, thread, terminal message and dispatch ownership at click time.
+    RefreshConversation(sessions_->Conversation(expected.sessionId));
+    if (continueTurn_!=expected || !ui_.continueTurnButton->isEnabled() || !ui_.continueTurnButton->isVisible()) return;
+    ui_.continueTurnButton->setEnabled(false);
+    Send(true);
 }
 
 void SessionUI::OpenReaAnalysis() {
@@ -1115,24 +1167,28 @@ void SessionUI::OpenReaAnalysis() {
     dialog->open();
 }
 
-void SessionUI::Send() {
+void SessionUI::Send(bool continuation) {
     if (stack_->currentWidget()!=panel_) return;
     const auto id = displayedSession_;
-    const auto text = ui_.messageInput->toPlainText();
+    const auto draft = ui_.messageInput->toPlainText();
+    if (continuation && (!draft.isEmpty() || repeatGoal_)) return;
+    const auto text = continuation ? QStringLiteral("继续") : draft;
     if (id.isEmpty() || text.trimmed().isEmpty() || !canSend_) return;
     if (repeatGoal_) {
         if (shownDispatch_.canContinue && ui_.sendButton->isEnabled()) ResumeOutgoing();
         return;
     }
     QString error;
-    const auto skills = skillSuggestions_ ? skillSuggestions_->Selected(id) : INativeSkills::Selection{};
+    const auto skills = !continuation && skillSuggestions_ ? skillSuggestions_->Selected(id) : INativeSkills::Selection{};
     if (sessions_->Send(id, text, error, skills)) {
+        if (continuation) return;
         drafts_.remove(id);
         if (displayedSession_ == id) {
             ui_.messageInput->clear();
             if (requestPage_>0 || loadingConversation_) ChangeTranscriptPage(latestRequests_);
         }
     } else if (displayedSession_ == id) {
+        if (continuation) RefreshConversation(sessions_->Conversation(id));
         ui_.sessionStatus->setText(sessionErrorText(error));
         ui_.sessionStatus->show();
     }

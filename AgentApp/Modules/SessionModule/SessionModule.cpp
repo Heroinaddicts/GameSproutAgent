@@ -1,6 +1,7 @@
 #include "SessionModule.h"
 #include "AgentStateFile.h"
 #include "IModelSettings.h"
+#include "ModelServiceError.h"
 #include "../Shared/ProjectFileAccess.h"
 #include "../Shared/ProjectSpecification.h"
 #include "../Shared/SessionDirectories.h"
@@ -738,14 +739,16 @@ void SessionModule::PutMessage(State& state, const QString& itemId, const QStrin
         if (!turn.isEmpty() && !state.attemptedRecipients[turn].contains(text)) state.attemptedRecipients[turn].append(text);
         return;
     }
-    const auto pos = state.messagePositions.constFind(itemId);
+    if (role == "turn_failure" && (turn.trimmed().isEmpty() || itemId != turn + "/turn_failure")) return;
+    const auto key = qMakePair(role,itemId);
+    const auto pos = state.messagePositions.constFind(key);
     const qsizetype index = pos == state.messagePositions.cend() ? state.chat.messages.size() : *pos;
-    if (!turn.isEmpty() && (role == "user" || state.humanTurnEnds.contains(turn)))
+    if (!turn.isEmpty() && (role == "user" || (role == "assistant" && state.humanTurnEnds.contains(turn))))
         state.humanTurnEnds[turn] = std::max(index, state.humanTurnEnds.value(turn));
     if (pos == state.messagePositions.cend()) {
-        state.messagePositions.insert(itemId,index);
+        state.messagePositions.insert(key,index);
         state.chat.messages.append({role,text,turn});
-    } else {
+    } else if (role != "turn_failure") {
         state.chat.messages[index] = {role,text,turn};
     }
 }
@@ -796,9 +799,9 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         // newer streamed item or acknowledge a pending input with the same text.
         State prefix;
         for (const auto& msg : event.history) {
-            if (msg.role != "user" && msg.role != "assistant") continue;
+            if (msg.role != "user" && msg.role != "assistant" && msg.role != "turn_failure") continue;
             const auto slash = msg.id.indexOf('/');
-            if (slash <= 0 || slash + 1 == msg.id.size() || state.messagePositions.contains(msg.id)) continue;
+            if (slash <= 0 || slash + 1 == msg.id.size() || state.messagePositions.contains({msg.role,msg.id})) continue;
             const auto turn = msg.id.left(slash);
             if (turn != state.turnId) PutMessage(prefix,msg.id,turn,msg.role,msg.text);
         }
@@ -855,7 +858,9 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         for (const auto& msg : event.history) {
             // Native message IDs are qualified by the turn in thread/start and thread/resume snapshots.
             const auto slash = msg.id.indexOf('/');
-            PutMessage(state,msg.id,slash > 0 ? msg.id.left(slash) : QString{},msg.role,msg.text);
+            const auto turn = slash > 0 ? msg.id.left(slash) : QString{};
+            if (msg.role == "turn_failure" && turn == state.turnId) continue;
+            PutMessage(state,msg.id,turn,msg.role,msg.text);
         }
         if (!confirmInput() && !state.chat.unsentText.isEmpty() && !state.chat.unsentRevision)
             ++state.chat.unsentRevision;
@@ -926,6 +931,12 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         break;
     case CodexChatEvent::Failure:
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
+        // A transport or setup failure may also carry a turn ID. Only a verified
+        // terminal failure on this thread belongs in the transcript.
+        if (event.lastTurnStatus == "failed" && !event.needsReopen && !event.threadMissing &&
+            !event.threadId.isEmpty() && event.threadId == sit->threadId &&
+            !event.turnId.trimmed().isEmpty() && event.turnId == state.chat.lastTurnId && state.lastTurnStatus.isEmpty())
+            PutMessage(state,event.turnId + "/turn_failure",event.turnId,"turn_failure",turnFailureText(event.text));
         state.lastTurnStatus = !event.turnId.isEmpty() && event.turnId == state.chat.lastTurnId
             ? event.lastTurnStatus : QString{};
         state.chat.error = event.text;
