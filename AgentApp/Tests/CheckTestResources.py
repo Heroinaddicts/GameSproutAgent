@@ -37,6 +37,8 @@ def check_plan(tests):
     }
     if "Agent.Context.NativeToolRecovery" in tests:
         groups["restart"].add("Context.NativeToolRecovery")
+        if sys.platform == "win32":
+            groups["restart"].add("Context.NativeStepRecovery")
     if sys.platform.startswith(("win", "linux")):
         groups["isolation"].add("Desktop.ProjectRequirements")
         for live in ("Desktop.LiveTicketRestart", "Desktop.LiveGoEditor"):

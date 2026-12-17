@@ -71,7 +71,7 @@ class Responses(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def native(exe, root, client, window, thread=None):
+def native(exe, root, client, window, thread=None, *, receipt_host=None, notifications=None):
     home, work, staging = root / "codex", root / "work", root / "tmp"
     for directory in (home, work, staging):
         directory.mkdir(exist_ok=True)
@@ -83,6 +83,9 @@ def native(exe, root, client, window, thread=None):
                LOCALAPPDATA=str(root), TEMP=str(staging), TMP=str(staging), TMPDIR=str(staging),
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, NO_PROXY="127.0.0.1,localhost",
                HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9")
+    if receipt_host:
+        assert receipt_host == root / "powershell.exe" and receipt_host.is_file()
+        env["CODEX_POWERSHELL_PATH"] = str(receipt_host)
     provider = ('model_providers.gamesprout={name="AgentApp",wire_api="responses",supports_websockets=false,request_max_retries=0,stream_max_retries=0,'
                 f'base_url="{client.endpoint.geturl()}"}}')
     args = [exe, "-c", 'model_provider="gamesprout"', "-c", provider, "-c", "features.plugins=false", "-c", "features.unbounded_connection_retries=false",
@@ -128,6 +131,8 @@ def native(exe, root, client, window, thread=None):
             while True:
                 message = receive(deadline)
                 method, params = message.get("method"), message.get("params", {})
+                if notifications is not None:
+                    notifications.append((method,params))
                 if method == "error":
                     errors.append(params["willRetry"])
                 if method == "thread/tokenUsage/updated" and params["threadId"] == active:
@@ -154,6 +159,14 @@ def native(exe, root, client, window, thread=None):
             params = {"model": MODEL, "modelProvider": "gamesprout", "cwd": str(work),
                       "runtimeWorkspaceRoots": [str(work)], "approvalPolicy": "never",
                       "sandbox": "read-only", "config": config}
+            if receipt_host:
+                shell = request(10, "environment/info", {"environmentId":"local"})["shell"]
+                if shell["name"] != "powershell" or not Path(shell["path"]).samefile(receipt_host):
+                    raise RuntimeError("The native kernel did not select the offline receipt fixture")
+                config.update({"features.shell_tool":True, "features.unified_exec":True,
+                               "features.unified_exec_tty":False, "allow_login_shell":False,
+                               "tools.update_plan.enabled":True})
+                params["sandbox"] = "danger-full-access"
             if thread:
                 params.update(threadId=thread, excludeTurns=True)
             opened = request(2, "thread/resume" if thread else "thread/start", params)

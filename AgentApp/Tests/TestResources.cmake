@@ -45,12 +45,13 @@ agent_test_weight(cpu Agent.Tools.ReaOfficial Agent.Tools.ReaRuntime)
 
 # Output and review recovery start 15 and 17 desktop hosts. The optional
 # native recovery matrix starts 22 independent relay and app-server pairs.
+# Step recovery also launches a fresh app-server for each case and cold resume.
 # ProvisionalRecovery runs its ten projects in one host and stays concurrent.
 agent_test_lock(restart Agent.Execution.MissingRolloutRecovery
     Agent.Commands.ApprovalWorkingDirectory Agent.Collaboration.QueuedDispatchRecovery
     Agent.Collaboration.CorruptRecovery Agent.Execution.DetachedSpecConflict
     Agent.Collaboration.OutputLimitRecovery Agent.Collaboration.ReviewRecovery
-    Agent.Context.NativeToolRecovery)
+    Agent.Context.NativeToolRecovery Agent.Context.NativeStepRecovery)
 
 # Keep a second slot free of competing work during 20,000 receipt writes,
 # projections and cleanup. Other tests still run beside it at -j3 and -j5.

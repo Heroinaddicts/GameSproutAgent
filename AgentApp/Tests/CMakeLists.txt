@@ -577,6 +577,13 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeContextOverflow.py" --exe "${test_codex_exe}"
         --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-overflow/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeOverflow PROPERTIES TIMEOUT 120)
+    if(WIN32)
+        add_test(NAME Agent.Context.NativeStepRecovery COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeStepRecovery.py" --exe "${test_codex_exe}"
+            --host "$<TARGET_FILE:AgentExecutionProtocolHost>"
+            --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-step-recovery/$<CONFIG>")
+        set_tests_properties(Agent.Context.NativeStepRecovery PROPERTIES TIMEOUT 120)
+    endif()
     add_test(NAME Agent.Collaboration.OutputLimitRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckOutputLimitRecovery.py"
         "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"

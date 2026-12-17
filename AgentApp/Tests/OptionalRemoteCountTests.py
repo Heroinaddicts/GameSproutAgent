@@ -132,7 +132,7 @@ class Relay:
 
 
 @contextmanager
-def relay(guard, root, peer, target=131072, window=131072):
+def relay(guard, root, peer, target=131072, window=131072, *, retry_limit=None):
     root = Path(root).resolve()
     policy = root / "profile" / "budget" / "sessions.json"
     policy.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +149,8 @@ def relay(guard, root, peer, target=131072, window=131072):
     env = {key: value for key, value in os.environ.items() if not key.startswith(("AGENTAPP_", "PYTHON"))}
     env.update(AGENTAPP_QWEN_BASE_URL=peer.url, AGENTAPP_RELAY_MODEL=MODEL, AGENTAPP_RELAY_CONTEXT_WINDOW=str(window),
                AGENTAPP_DATA_DIR=str(policy.parent.parent), PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    if retry_limit is not None:
+        env["AGENTAPP_RELAY_RETRY_LIMIT"] = str(retry_limit)
     client = Relay(root, policy)
     with (root / "guard.stderr").open("wb") as errors, subprocess.Popen(
             [sys.executable, "-B", "-u", str(Path(guard).resolve()), str(policy), "--parent-stdin"],
