@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSemaphore>
 #include <QTemporaryDir>
@@ -65,23 +66,29 @@ void save(const QString& path, const QJsonObject& data) {
 }
 
 #ifdef Q_OS_WIN
+HANDLE stateReader(const QString& path, bool shareDelete) {
+    const auto native = QDir::toNativeSeparators(path);
+    const auto share = FILE_SHARE_READ | FILE_SHARE_WRITE | (shareDelete ? FILE_SHARE_DELETE : 0);
+    const auto held = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()), GENERIC_READ,
+                                  share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(held != INVALID_HANDLE_VALUE,"open state reader");
+    return held;
+}
+
+bool replacementDenied(const QString& error) {
+    return error.contains(QRegularExpression(QStringLiteral("\\[stage=atomic_replace win32=[1-9][0-9]*\\]$")));
+}
+
 void sharedStateReplacement() {
     QTemporaryDir dir;
     check(dir.isValid(),"state directory");
     const auto path = dir.filePath("state.json");
-    const auto native = QDir::toNativeSeparators(path);
     const QJsonObject first{{"version",1},{"revision",1},{"text","首版\n完整内容"}};
     const QJsonObject next{{"version",1},{"revision",2},{"text","新版本"}};
     save(path,first);
     const auto original = version(path);
-    auto reader = [&](DWORD share) {
-        HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()), GENERIC_READ,
-                                    share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        check(handle != INVALID_HANDLE_VALUE,"open state reader");
-        return handle;
-    };
     {
-        const auto held = reader(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        const auto held = stateReader(path,true);
         const auto close = qScopeGuard([&]{ CloseHandle(held); });
         save(path,next);
         char bytes[1024];
@@ -92,10 +99,11 @@ void sharedStateReplacement() {
     }
     const auto committed = version(path);
     {
-        const auto held = reader(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        const auto held = stateReader(path,false);
         const auto close = qScopeGuard([&]{ CloseHandle(held); });
         QString error;
-        check(!AgentApp::StateFile::Save(path,first,error) && !error.isEmpty(),"replacement bypassed delete sharing");
+        check(!AgentApp::StateFile::Save(path,first,error) && replacementDenied(error),
+              "replacement bypassed delete sharing or failed at a different stage");
     }
     check(version(path) == committed && load(path) == next,"failed replacement changed committed state");
     const auto entries = QDir(dir.path()).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
@@ -193,6 +201,46 @@ struct TicketWriteFixture {
     }
 
     void restart() { tools.Release(nullptr); } // Clear memory and reopen receipts from the same data directory.
+
+#ifdef Q_OS_WIN
+    void outputReceiptReplacement(bool shareDelete) {
+        ProjectToolCall c{"actor","thread","turn","publish-report",root,"create_file",
+                          {{"path","@output/protocol.md"},{"content","# Report\n"}}};
+        c.outputDirectory = root + "/Output";
+        c.rootDriveIdentity = c.outputDriveIdentity = QStringLiteral("");
+        target = c.outputDirectory + "/protocol.md";
+        const auto path = receipts+"/"+receiptId(c)+".json";
+        int replies = 0;
+        bool success = false;
+        QString response;
+        execute(c,[&](bool ok,const QString& text) { ++replies; success=ok; response=text; });
+        check(tools.pool_.waitForDone(10000) && replies==0 && tools.jobs_.size()==1,"lost publication barrier");
+        const auto pending = load(path);
+        const auto proof = pending["publication"].toObject()["output"].toString();
+        const auto digest = version(path);
+        check(pending["status"]=="running" && !proof.isEmpty() && version(target)==hash("# Report\n"),
+              "missing output or worker proof before Update");
+        {
+            const auto held = stateReader(path,shareDelete);
+            const auto close = qScopeGuard([&]{ CloseHandle(held); });
+            tools.Update(nullptr);
+            check(replies==1 && success==shareDelete && !response.isEmpty() && tools.jobs_.isEmpty(),
+                  "terminal callback ignored receipt replacement outcome");
+            if (shareDelete) {
+                const auto row = load(path);
+                check(row["status"]=="completed" && !row.contains("publication") &&
+                      row["output"]==proof && response==proof,"shared reader blocked final receipt");
+            } else {
+                check(replacementDenied(response),"missing atomic replacement failure in tool response");
+                check(version(path)==digest && load(path)==pending,"failed final save lost the worker proof");
+            }
+        }
+        recover(c,proof); // Reload the durable receipt, then replay this exact native call without a worker.
+        check(version(target)==hash("# Report\n") &&
+              QDir(c.outputDirectory).entryList(QDir::Files | QDir::Hidden)==QStringList{"protocol.md"},
+              "recovery changed or duplicated the published report");
+    }
+#endif
 
     void unverifiedPublication(const ProjectToolCall& c) {
         const auto intent = version(ledger);
@@ -900,6 +948,8 @@ int main(int argc,char** argv) {
         }
 #ifdef Q_OS_WIN
         sharedStateReplacement();
+        TicketWriteFixture{}.outputReceiptReplacement(false);
+        TicketWriteFixture{}.outputReceiptReplacement(true);
 #endif
         wrongWorkspaceBinding();
         TicketWriteFixture{}.verifyReadOnlyBoundary();
