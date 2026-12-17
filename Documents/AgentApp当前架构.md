@@ -178,6 +178,8 @@ Windows 项目使用两种路径表示。[项目模块](../AgentApp/Modules/Proj
 
 更新 GameSproutCodex 时，先按[配套运行包流程](../AgentApp/Tools/Codex/README.md)构建 AgentApp Release。`AgentAppCodexRelease` 在每次 Release 构建前检查运行包。构建、预编译包导入和 CTest 共用 [deploy.py](../AgentApp/Tools/Codex/deploy.py) 的校验逻辑。标准构建目录和自定义输出目录都从 CMake 取得当前配置与宿主路径。
 
+Windows 下先确认 VS 打开的解决方案所在目录。构建、运行包安装、清单头文件和 CTest 清单均以这棵构建树为准。若从另一棵树调入正式包，必须显式指定完整包并在当前树完成校验、编译和测试。验收时核对两个宿主的目标架构、清单摘要和原生用例实际启动的程序路径。再次增量构建时检查运行包和头文件未被无故重写。
+
 Release 离线验收通过 `Agent.Tests.ReleaseRuntime` 核对实际安装，`Agent.Tests.CodexDeployment` 模拟换版和误部署，`Agent.Execution.CodexExecutable` 检查内核定位，`Agent.Tests.HostIsolation` 检查两个宿主的边界。筛选原生测试时，CTest 会把随包检查加入执行计划。保留所有用例的通过、失败与未运行记录，并核对运行包清单。仅有相同的 Git 提交号不足以确认编译配置。
 
 每轮测试保留回执、项目数据和日志，运行时插件单独清理。[CMake 宿主测试](../AgentApp/Tests/FixturePlugins.cmake)只部署所需动态库，同卷优先使用硬链接，无法链接时临时复制。宿主成功、失败或超时返回后，先移除本次部署的文件，再检查结果。[Python 宿主测试](../AgentApp/Tests/TestPluginFixture.py)在独立的临时目录中准备插件，多次启动宿主可复用这份目录，测试进程正常退出或抛出未捕获异常时清理。强制终止测试进程可能跳过清理。验收时检查运行目录是否残留动态库和调试符号，同时保留构建目录中的原始插件和测试驱动。
@@ -197,7 +199,7 @@ Release 离线验收通过 `Agent.Tests.ReleaseRuntime` 核对实际安装，`Ag
 从主仓根目录对已构建的 Release 版本执行以下命令。日常调试可另设 `$config = "Debug"`。启用 `AGENTAPP_TEST_LINUX_ISOLATION` 才会注册完整隔离测试。每次验收使用新目录，测试清单和实际运行使用相同过滤条件。若任一用例失败，先保留原始输出和现场。
 
 ```powershell
-$dir = "AgentApp/build/arm64"
+$dir = "AgentApp/build"
 $config = "Release"
 $run = Join-Path $dir ("parallel-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $run | Out-Null

@@ -5,15 +5,15 @@ AgentApp Release 只接受由 Cargo `release` 配置构建、能核对到主仓�
 ## 正常更新
 
 1. 确认主仓 HEAD 中的 `codex_source` 指针已指向要交付的 GameSproutCodex 提交。拉取主仓后，先保存子模块中已有的本地工作，再按以下命令同步。维护私有分支和合并上游见 [GameSproutCodex 维护指南](../../../codex_source/GAMESPROUT.md)。
-2. 准备 Git、Python 3.9+、仓库指定的 Rust 工具链及目标平台构建依赖。使用外部 Cargo 配置时需要 Python 3.11+ 解析 TOML。先退出正在使用待替换文件的宿主。正式宿主和部署脚本均忽略 `AGENTAPP_CODEX_EXE`。
-3. 正常构建 Release。首次安装或锁定版本变化时，构建会自动准备配套程序。已有包符合要求时只校验并复用，不重复编译 Rust。
+2. 准备 Git 和 Python 3.9+。从源码构建时还需要仓库指定的 Rust 工具链与目标平台构建依赖。使用外部 Cargo 配置时需要 Python 3.11+ 解析 TOML。先退出正在使用待替换文件的宿主。正式宿主和部署脚本均忽略 `AGENTAPP_CODEX_EXE`。
+3. 确认 VS 实际打开的解决方案目录。下文使用 `AgentApp/build/AgentApp.slnx`，选择 Release 和 ARM64，命令行使用同一构建目录。每次先验证宿主旁的正式包，匹配时直接复用，无需 Cargo 和 rustc。
 
 ```powershell
 git submodule sync -- codex_source
 git submodule update --init -- codex_source
 git submodule status -- codex_source
 
-$dir = "AgentApp/build/arm64"
+$dir = "AgentApp/build"
 cmake -S AgentApp -B $dir
 if ($LASTEXITCODE) { throw "配置失败" }
 cmake --build $dir --config Release
@@ -23,8 +23,36 @@ if ($LASTEXITCODE) { throw "Release 构建失败" }
 [构建目标](../../Launcher/CMakeLists.txt)把 `AgentAppCodexRelease` 设为宿主前置依赖。直接构建 `AgentApp`、增量构建、禁用 `BUILD_TESTING` 时仍会执行。单配置生成器在配置时指定 `-DCMAKE_BUILD_TYPE=Release`。自定义 `AGENTAPP_BIN_DIR` 时，检查使用实际输出目录。
 
 - Cargo 缓存默认在构建树的 `codex-release-target`，可用 `-DAGENTAPP_CODEX_TARGET_DIR=<独立目录>` 设置。更新时复用同一目录，避免逐版本保存整套中间文件。
-- 离线依赖已准备好时，可设置 `CARGO_NET_OFFLINE=true`。用 `-DAGENTAPP_CODEX_CARGO_CONFIG=<配置文件>` 指定本机依赖源。用 `CARGO_BUILD_TARGET` 选择 Rust 目标，交叉编译时要与宿主架构一致。Windows ARM64 参见[上游 MSVC 环境准备](../../../codex_source/.github/actions/setup-msvc-env/setup-msvc-env.ps1)。
+- Windows 上由 VS 平台决定 Rust 目标及程序的 PE 机器类型。ARM64 对应 `aarch64-pc-windows-msvc`，x64 对应 `x86_64-pc-windows-msvc`。直接调用部署脚本时，Windows Release 必须提供 `--arch`。不要调整系统 PATH、`CARGO_BUILD_TARGET` 或用户级 Cargo 配置来切换构建。
 - 缺件、文件被替换、清单缺失或格式不符时会停止，保留原目录供排查。首次切换到新流程时，把缺少构建记录的旧 `codex-runtime` 单独保留，再运行正常构建。不要给旧文件补写 Release 标签。
+
+## 配置构建工具和来源包
+
+VS 和命令行共用当前构建树的 CMake 缓存。Windows 默认使用已注册的 CPython、受控位置的 Git 和仓库下的 Rust 工具。如需更换位置，显式指定绝对路径。
+
+| CMake 选项 | 部署参数 | 用途 |
+|---|---|---|
+| `Python3_EXECUTABLE` | 调用脚本的解释器 | Python 可执行文件 |
+| `AGENTAPP_CODEX_GIT` | `--git` | 核对主仓及子模块的 Git 程序 |
+| `AGENTAPP_CODEX_CARGO` | `--cargo` | 默认使用 `build-tools/rust/toolchain/bin/cargo.exe` |
+| `AGENTAPP_CODEX_RUSTC` | `--rustc` | 默认使用同一工具链下的 `rustc.exe` |
+| `AGENTAPP_CODEX_CARGO_HOME` | `--cargo-home` | 默认使用仓库下的 `build-tools/rust/cargo` |
+| `AGENTAPP_CODEX_CARGO_CONFIG` | `--cargo-config` | 显式依赖源配置文件 |
+| `AGENTAPP_CODEX_RELEASE_PACKAGE` | `--release-package` | 完整的正式 `codex-runtime` 来源目录 |
+
+若需要安装且未指定来源包，部署脚本从锁定的源码构建。也可以在首次链接前从可信构建树调入同一提交和架构的正式包。指定的来源包不符合要求时会报错并停止。下面是一次性调入的示例，完成后清空来源选项，避免下次升级仍然指向旧包。
+
+```powershell
+$package = (Resolve-Path -LiteralPath "AgentApp/build/arm64/bin/Release/codex-runtime").Path
+cmake -S AgentApp -B $dir "-DAGENTAPP_CODEX_RELEASE_PACKAGE:PATH=$package"
+if ($LASTEXITCODE) { throw "配置来源包失败" }
+cmake --build $dir --config Release
+if ($LASTEXITCODE) { throw "首次构建失败" }
+cmake -S AgentApp -B $dir "-DAGENTAPP_CODEX_RELEASE_PACKAGE:PATH="
+if ($LASTEXITCODE) { throw "清除来源设置失败" }
+```
+
+若两个宿主同时报告缺少 `CodexManifest.h`，请在 VS 的“输出”窗口查找 `AgentAppCodexRelease` 的第一条错误。按提示核对工具、路径或来源包，再重新生成同一解决方案。清单头文件由校验成功的部署步骤生成，禁止手工创建。
 
 ## 运行包与宿主一起发布
 
@@ -37,26 +65,34 @@ Release 构建把已验证的原始清单的 SHA-256 编入宿主。在 Windows 
 执行[完整离线验收](../../../Documents/AgentApp当前架构.md#并行离线验收)，使用 `Release` 配置，核对计划、实际执行数、失败及跳过项。以下命令仅用于快速定位安装问题。
 
 ```powershell
-$app = "AgentApp/build/arm64/bin/Release/AgentApp.exe"
-python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --verify
-if ($LASTEXITCODE) { throw "运行包校验失败" }
-ctest --test-dir AgentApp/build/arm64 -C Release --no-tests=error --output-on-failure -R '^Agent\.(Tests\.(ReleaseRuntime|CodexDeployment)|Execution\.NativeHistoryContract)$'
+ctest --test-dir $dir -C Release --no-tests=error --output-on-failure -R '^Agent\.(Tests\.(ReleaseRuntime|CodexDeployment)|Execution\.NativeHistoryContract)$'
+if ($LASTEXITCODE) { throw "运行包专项验收失败" }
 ```
 
 `Agent.Tests.ReleaseRuntime` 验证安装在宿主同级的 `codex-runtime`，筛选原生测试时 CTest 也会先运行它。`Agent.Tests.CodexDeployment` 使用隔离夹具验证配置选择、换版及拒绝错包路径。`Agent.Execution.NativeHistoryContract` 通过实际配套程序验证协议。
 
 ## 单独构建或调入预编译包
 
-从已检出的锁定源码为现有宿主构建时使用 `--build`。也可加 `--target` 显式选择目标、加 `--cargo-config` 指定依赖源。脚本检查子模块状态，设置 `STABLE_GIT_COMMIT`，调用 `cargo build --locked --release`，读取 Cargo 的实际输出。单独部署 Debug 时明确指定 `--config Debug --profile dev-small`。
+以下示例从测试构建树读取 CMake 已选定的 Python。未启用测试时，直接给 `$python` 赋值为已确认的解释器绝对路径。若已配置自定义 Git 位置，单独调用时也需传入 `--git` 及对应的绝对路径。
 
 ```powershell
-python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --build AgentApp/build/arm64/codex-release-target
+$app = "$dir/bin/Release/AgentApp.exe"
+$plan = ctest --test-dir $dir -C Release -R '^Agent[.]Tests[.]ReleaseRuntime$' --show-only=json-v1 | Out-String | ConvertFrom-Json
+$check = $plan.tests | Where-Object name -eq 'Agent.Tests.ReleaseRuntime'
+if (!$check.command) { throw "未找到 Release 运行包校验命令" }
+$python = $check.command[0]
+```
+
+从已检出的锁定源码为现有宿主构建时使用 `--build`。也可加 `--target` 显式选择目标、加 `--cargo-config` 指定依赖源。脚本检查子模块状态，根据主仓锁定值向构建进程传入 `STABLE_GIT_COMMIT`，调用 `cargo build --locked --release`，读取 Cargo 的实际输出。单独部署 Debug 时明确指定 `--config Debug --profile dev-small`。
+
+```powershell
+& $python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --arch ARM64 --build AgentApp/build/codex-release-target
 ```
 
 调入预编译包时，将 `--from-dir` 指向可信构建机生成的完整 `codex-runtime`，包括原始 `manifest.json`。Release 不接受裸 Cargo 目录。手工填写 `--profile` 或 `--source-sha` 不能替代构建记录，也不能改变主仓锁定的版本。
 
 ```powershell
-python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --from-dir runtime/stage/codex-runtime
+& $python -I -B AgentApp/Tools/Codex/deploy.py --app $app --config Release --arch ARM64 --from-dir runtime/stage/codex-runtime
 ```
 
 Windows 检查 `codex.exe`、`codex-code-mode-host.exe`、`codex-exec-server.exe`、`codex-command-runner.exe`、`codex-windows-sandbox-setup.exe`，其他平台检查 `codex`。清单记录来源提交、构建配置、目标、Cargo 成功状态、每个程序所属包、优化等级、调试断言、测试标志和 SHA-256。Release 要求所有程序都以优化等级 3 构建，关闭调试断言，且为非测试产物。脚本先在同卷暂存并校验，再替换运行包。整包摘要能发现文件和记录不一致，无法认证第三方构建者的身份。
