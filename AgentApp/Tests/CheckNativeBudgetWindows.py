@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -21,6 +22,25 @@ WINDOWS = {"a": (8192, 2048), "b": (131072, 16384), "c": (1048576, 16384)}
 USAGE = {"check-a-first": (6000, 512), "check-b-first": (112000, 3500),
          "check-c-first": (310000, 100), "check-c-resume": (950000, 100)}
 WINDOW_TRACE = re.compile(rb"BudgetWindow turn=\d+ phase=(?:wait_session|select_profile|send|wait_ack|ack|failed|finished) turn_ms=\d+")
+
+
+def remove_scratch(root):
+    # Git pack files can be read-only on Windows. Normalize our own files before
+    # the single removal pass, without following junctions or changing shared files.
+    def clear_readonly(path):
+        info = path.lstat()
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return
+        if stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                clear_readonly(child)
+        elif (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+              info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+            path.chmod(stat.S_IWRITE)
+
+    if os.name == "nt":
+        clear_readonly(root)
+    shutil.rmtree(root)
 
 
 class Model(Responses):
@@ -120,7 +140,7 @@ def check(agent, driver, exe, root, peer):
     profile = root / "profile"
     home = profile / "codex"
     home.mkdir()
-    config = 'check_for_update_on_startup=false\n[analytics]\nenabled=false\n'
+    config = 'check_for_update_on_startup=false\n[analytics]\nenabled=false\n[features]\nplugins=false\n'
     projects, profiles = [], []
     for route, (window, reserve) in WINDOWS.items():
         folder = root / route
@@ -179,7 +199,15 @@ if __name__ == "__main__":
                 worker.join()
     except BaseException:
         print(f"NativeBudgetWindows evidence under scratch/{root.name}", flush=True)
-        shutil.rmtree(root / "plugins", ignore_errors=True)
+        if os.path.lexists(root / "plugins"):
+            remove_scratch(root / "plugins")
         raise
     else:
-        shutil.rmtree(root)
+        if os.name == "nt":
+            # Exercise cleanup even when the offline runtime leaves no Git objects.
+            sample = root / "readonly-fixture" / "pack.idx"
+            sample.parent.mkdir()
+            sample.write_bytes(b"fixture")
+            sample.chmod(stat.S_IREAD)
+        remove_scratch(root)
+        assert not os.path.lexists(root), root
