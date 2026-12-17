@@ -112,7 +112,9 @@ class Scratch {
     const Trace& trace;
     std::optional<CommandScratch> owned;
 public:
-    Scratch(const Trace& operation,const QString& root) : trace(operation),owned(std::in_place,root) {}
+    Scratch(const Trace& operation,const CommandScratch::Target& target) : trace(operation),owned(std::in_place,target) {
+        if (!owned->pinForExecution()) owned->cleanup();
+    }
     const CommandScratch& get() const { return *owned; }
     ~Scratch() {
         if (!trace.call || !owned->isValid()) return;

@@ -291,7 +291,8 @@ inline Result officialReceipt(const ReaOfficial::Result& result,const QString& p
 // Worker thread only. No file names, query text or other caller-supplied
 // values enter the command line, module resolution or process environment.
 template<class Stop>
-inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,const ProjectFileAccess::DriveBinding* drive) {
+inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,const ProjectFileAccess::DriveBinding* drive,
+                           const CommandScratch::Target& scratchTarget) {
     if (stop()) return stopped();
     static const auto schema = Definition()["inputSchema"].toObject();
     const auto issue = ToolArguments::Check("rea_inspect",schema,args);
@@ -342,9 +343,9 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
         if (engine.node.isEmpty()) return unavailable();
         if (!official || !verifiedCatalog(engine)["toolFamilies"].toObject().contains(view))
             return failure("REA_CATALOG_INVALID",QStringLiteral("官方工具目录与配套版本不一致，请核对安装。"));
-        ToolProcess::Scratch storage(trace,cwd);
+        ToolProcess::Scratch storage(trace,scratchTarget);
         const auto& scratch=storage.get();
-        if (!scratch.isValid()) return failure("REA_START_FAILED",QStringLiteral("无法准备分析临时目录。"));
+        if (!scratch.current()) return failure("REA_START_FAILED",QStringLiteral("无法准备分析临时目录。"));
         const auto result=ReaOfficial::runSpecial(engine.node,engine.package,*official,request,scratch,cwd,path,stop,prepare,drive);
         return officialReceipt(result,path,request,args,{},stop,trace);
     }
@@ -391,9 +392,9 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
         page["cache_hit"]=true;
         return receipt(true,page);
     }
-    ToolProcess::Scratch storage(trace,cwd);
+    ToolProcess::Scratch storage(trace,scratchTarget);
     const auto& scratch=storage.get();
-    if (!scratch.isValid()) return failure("REA_START_FAILED",QStringLiteral("无法准备分析临时目录。"));
+    if (!scratch.current()) return failure("REA_START_FAILED",QStringLiteral("无法准备分析临时目录。"));
     if (official) {
         const auto result=ReaOfficial::run(engine.node,engine.package,*official,input,request,scratch,stop,prepare);
         return officialReceipt(result,path,request,args,key,stop,trace);
@@ -474,18 +475,19 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
 }
 
 template<class Stop>
-inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop,const QString& expected = {}) {
+inline Result Execute(const QString& cwd,const QJsonObject& args,Stop stop,const QString& expected,const CommandScratch::Target& scratchTarget) {
     if (stop()) return stopped();
     ProjectEditTools::Pins pins;
     if (!ProjectEditTools::pinWorkspace(cwd,pins,true,expected))
         return failure("INVALID_WORKSPACE",QStringLiteral("本次调用绑定的项目目录已变化。"));
-    return executeBound(cwd,args,stop,pins.drive.get());
+    return executeBound(cwd,args,stop,pins.drive.get(),scratchTarget);
 }
 
 inline Result Execute(const ProjectToolCall& call,const std::atomic_bool& cancelled,
                       const ProjectFileAccess::DriveBinding* ticketDrive = nullptr) {
     const auto stop = [&] { return cancelled.load() || rpcStopped(call); };
-    if (call.ticketNumber) return executeBound(call.cwd,call.arguments,stop,ticketDrive);
-    return Execute(call.cwd,call.arguments,stop,call.rootDriveIdentity);
+    const CommandScratch::Target output{call.scratchDirectory,call.scratchDriveIdentity,call.scratchDataDirectory};
+    if (call.ticketNumber) return executeBound(call.cwd,call.arguments,stop,ticketDrive,output);
+    return Execute(call.cwd,call.arguments,stop,call.rootDriveIdentity,output);
 }
 } // namespace ReaInspect

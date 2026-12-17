@@ -17,6 +17,8 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void NativeMemory(const QJsonObject& event, const QJsonObject& row);
     bool Bind(const QString&, AgentContextRole, const QString&, QString&, const QString& reviewerModel,
               const QString& projectId, const QJsonObject& pinnedContext, const QString& modelProfileId) override;
+    void NativeProcess(const QString& actor, const QString& thread, const QString& turn,
+                       const QString& processId, bool active) override;
     ContextBudgetSnapshot Snapshot(const QString&, AgentContextRole, const QString*) const override;
     bool SetTarget(const QString&, int, QString&, AgentContextRole) override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
@@ -25,7 +27,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void Receive(const QJsonObject&);
     QJsonObject ExecutionPolicy() const;
     bool EnsureExecutionPolicy(QString& error);
-    bool Save(QString& error);
+    bool Save(QString& error, bool revoking = false);
     void Notify(const QString&);
     void CompleteStartup(const QString& error);
     void ConfigureRelay();

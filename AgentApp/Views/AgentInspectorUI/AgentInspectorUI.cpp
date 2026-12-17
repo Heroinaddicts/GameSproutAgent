@@ -220,7 +220,7 @@ void AgentInspectorUI::Refresh() {
 
                 text = QStringLiteral("状态  %1\n工具权限  %2\n\n目标\n%3\n\n派单范围\n%4")
                     .arg(AgentPresentation::state(run.status),
-                         task.spec.kind == "test" ? QStringLiteral("项目读取、Codex 原生终端（受执行策略约束）") : QStringLiteral("项目只读"),
+                         task.spec.kind == "test" ? QStringLiteral("项目只读，仅可在隔离副本中运行已有测试") : QStringLiteral("项目只读"),
                          task.spec.goal, task.spec.scope);
                 if (!task.spec.input.isEmpty()) text += QStringLiteral("\n\n输入材料\n") + task.spec.input;
                 text += QStringLiteral("\n\n完成条件\n") + task.spec.acceptance;

@@ -72,7 +72,11 @@ def check_plan(tests):
             errors.append(f"{name}: unexpected processor weight")
         if "local-qwen" in props.get("LABELS", []) and "local_qwen" not in props.get("RESOURCE_LOCK", []):
             errors.append(f"{name}: lost model lock")
-    compare("exclusive tests", {n for n, p in tests.items() if p.get("RUN_SERIAL")}, {"Agent.Desktop.UiReplay"})
+    exclusive = {"Agent.Desktop.UiReplay"}
+    if sys.platform == "win32":
+        exclusive.update({"Agent.Execution.NativeCommandBatch",
+                          "Agent.Execution.NativeCommandBatchMapped"}.intersection(tests))
+    compare("exclusive tests", {n for n, p in tests.items() if p.get("RUN_SERIAL")}, exclusive)
     if errors:
         raise ValueError("\n".join(errors))
     print(f"Checked {len(tests)} registrations, isolation={isolation}, "

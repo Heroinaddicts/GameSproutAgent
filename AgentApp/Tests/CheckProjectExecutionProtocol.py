@@ -355,8 +355,9 @@ text = log.read_text(encoding="utf-8", errors="replace")
 if result.returncode or "Verified project execution protocol" not in text:
     raise SystemExit(f"Host exit {result.returncode:#x} at {root}\n{text[-4000:]}\n{diagnostic()}")
 if trace_tools:
-    buckets = list(temporary.glob("GameSprout-AgentApp-command-scratch*"))
-    assert len(buckets) == 1 and not list(buckets[0].iterdir()), "Tool snapshots or leases left behind"
+    assert not list(temporary.glob("GameSprout-AgentApp-command-scratch*")), "Unexpected system temp fallback"
+    bucket = outputs["p"] / ".agentapp-scratch"
+    assert bucket.is_dir() and not list(bucket.iterdir()), ("Unexpected tool scratch or leases", bucket)
     operation = "command" if managed_command else "rea_official" if env.get("AGENT_REA_OFFICIAL") == "1" else "rea"
     ExecutionStages.verify(stages, operation)
 attempts = [json.loads(line) for line in (network_fixture / "relay-sockets.jsonl").read_text().splitlines()]
@@ -373,7 +374,8 @@ if use_stored_service:
 rows = [json.loads(line) for line in (root / "instruction-trace.jsonl").read_text(encoding="utf-8").splitlines()]
 for row in rows:
     if row["method"] in ("thread/start","thread/resume"):
-        assert row["shell"] is False, "Native terminal enabled for " + row["thread"]
+        # Registration survives approval changes. The relay grants execution per turn.
+        assert row["shell"] is (os.name == "nt" and not row.get("ephemeral", False)), row["thread"]
 stored = {s["id"]: s for s in json.loads((profile / "sessions.json").read_bytes())["sessions"]}
 if native_skills:
     wire = (root/"methods.log").read_text().splitlines()
@@ -801,12 +803,20 @@ for actor in instructions:
     assert facts["responsibility"] == (task["goal"] if child else session["responsibility"])
     if child:
         assert facts["session_responsibility"] == session["responsibility"]
-    assert facts["host_os"] and facts["host_kernel"] == expected_kernel and facts["shell"] == "bash", facts
+    assert facts["host_os"] and facts["host_kernel"] == expected_kernel, facts
     coordinator = role == "project_lead" and len(policy["projectSessions"][project["id"]]) > 1
     expected_policy = ("read-only", "never") if role in ("read","test") or coordinator else ("workspace-write", "on-request")
     if actor == "q-worker" and external_access:
         expected_policy = ("danger-full-access", "never")
     assert (facts["sandbox"], facts["approval_policy"]) == expected_policy, (actor, role, expected_policy)
+    if facts["native_commands"]:
+        assert os.name == "nt" and expected_policy == ("danger-full-access", "never"), facts
+        assert (facts["execution_os"], facts["shell"]) == ("Windows", "powershell"), facts
+    elif facts["project_commands"]:
+        assert not child and not coordinator and not facts["output_only"], facts
+        assert (facts["execution_os"], facts["shell"]) == ("Linux", "/bin/sh"), facts
+    else:
+        assert facts["shell"] == ("powershell" if os.name == "nt" else "bash"), facts
 guardian = registry["guardian/b"]
 assert guardian["parentAgent"] == "b" and guardian["pinnedContext"] == {
     **registry["b"]["pinnedContext"], "agent_id": "guardian/b", "agent_role": "guardian"}

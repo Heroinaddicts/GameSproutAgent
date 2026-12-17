@@ -8,6 +8,8 @@
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QHash>
+#include <QMutex>
+#include <QSet>
 #include <QThreadPool>
 #include <atomic>
 #include <memory>
@@ -47,6 +49,7 @@ private:
     void WhenReady(const QString& sessionId, std::function<void()> ready) override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
+    void RecoverNativeScratch(const QString& directory, const QString& driveIdentity) override;
 
     struct Job {
         ProjectToolRecord record;
@@ -82,6 +85,9 @@ private:
     IAgentRunModule* runs_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     QString root_;
+    QMutex recoveryMutex_;
+    QSet<QPair<QString,QString>> pendingRecovery_;
+    bool recovering_ = false;
     QThreadPool pool_;
     QList<std::shared_ptr<Job>> jobs_;
     mutable QHash<QString, QList<ProjectToolRecord>> history_;

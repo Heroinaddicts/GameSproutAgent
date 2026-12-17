@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <memory>
+#include <vector>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <io.h>
@@ -168,6 +169,43 @@ inline QString handlePath(HANDLE handle, const DriveBinding* drive) {
 }
 #endif
 
+struct DirectoryPins {
+    std::shared_ptr<const ProjectFileAccess::DriveBinding> drive;
+    std::vector<std::unique_ptr<ProjectFileAccess::Directory>> directories;
+
+    bool mapped() const { return drive && drive->mapped(); }
+    bool current() const { return !drive || drive->current(); }
+    QString lockPath(const QString& path) const { return drive ? drive->physicalPath(path) : path; }
+};
+
+inline bool pinChild(QString& directory, const QString& part, bool create, DirectoryPins& pins, bool configured = false) {
+    const auto next = QDir(directory).filePath(part);
+    if (isLink(QFileInfo(next))) return false;
+    if (create && !QFileInfo::exists(next)) {
+        if (!pins.current()) return false;
+        QDir(directory).mkdir(part);
+    }
+    pins.directories.push_back(std::make_unique<Directory>(next, pins.drive.get()));
+    const auto& physical = pins.directories.back()->resolved;
+#ifdef Q_OS_WIN
+    // A user-entered existing directory can differ in case. Keep the spelling from its handle.
+    if (physical.compare(next, configured ? Qt::CaseInsensitive : Qt::CaseSensitive) != 0) return false;
+#else
+    Q_UNUSED(configured);
+    if (physical != next) return false;
+#endif
+    if (!QFileInfo(next).isDir() || isLink(QFileInfo(next))) return false;
+    directory = physical;
+    return true;
+}
+
+inline const QString ScratchName = QStringLiteral(".agentapp-scratch");
+
+inline bool inScratch(const QString& path) {
+    return path.contains(ScratchName, Qt::CaseInsensitive) &&
+           QString(path).replace('\\', '/').split('/').contains(ScratchName, Qt::CaseInsensitive);
+}
+
 inline bool validRelative(QString path) {
     if (path.isEmpty() || path.size() > 4096) return false;
     path.replace('\\', '/');
@@ -208,6 +246,6 @@ inline bool openedWithin(const QString& root, const QFile& file, const DriveBind
     const auto resolved = QFileInfo(file.fileName()).canonicalFilePath();
 #endif
 #endif
-    return within(root, resolved);
+    return within(root, resolved) && (!inScratch(resolved) || inScratch(root));
 }
 }

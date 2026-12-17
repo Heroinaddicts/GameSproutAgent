@@ -33,7 +33,8 @@ class CodexTransport::Worker final : public QObject {
 public:
     explicit Worker(CodexTransport* owner) : owner_(owner), process_(this) {
         connect(&process_, &QProcess::started, this, [this] {
-            QMetaObject::invokeMethod(owner_, [host=owner_] {
+            QMetaObject::invokeMethod(owner_, [host=owner_,pid=process_.processId()] {
+                host->processId_ = pid;
                 if (!host->cancelled_.load()) host->started_();
             }, Qt::QueuedConnection);
         });
@@ -237,6 +238,7 @@ void CodexTransport::Drain() {
         auto [code, error] = std::move(*exit_);
         exit_.reset();
         active_ = false;
+        processId_ = 0;
         exited_(code, std::move(error));
     }
 }

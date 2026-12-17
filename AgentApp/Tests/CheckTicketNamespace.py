@@ -37,8 +37,15 @@ def run(args, root):
     real_project = root / "source"
     real_project.mkdir()
     (real_project / "marker").write_text("original")
-    script = linux_path(Path(__file__).resolve().parents[1] / "Modules/ToolRunModule/isolated_exec.py")
-    entry = (["wsl.exe", "--cd", "/", "--exec"] if os.name == "nt" else []) + ["/usr/bin/python3", "-I", script]
+    # Match the supervisor layout of a real tool invocation. All host paths belong to the fixture.
+    output = root / "external output"
+    scratch = output / ".agentapp-scratch"
+    backend = scratch / uuid.uuid4().hex / "isolated_exec.py"
+    backend.parent.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "Modules/ToolRunModule/isolated_exec.py", backend)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "Modules/Shared/DocumentLimits.def", backend.with_name("DocumentLimits.def"))
+    script = linux_path(backend)
+    entry = (["wsl.exe", "--cd", "/", "--exec"] if os.name == "nt" else []) + ["/usr/bin/python3", "-I", "-B", script]
     def command(work, snippet, extra=(), scope="Owner"):
         return [*entry, "--workspace", linux_path(work), "--writable", scope, "--cwd", "Owner",
                 *extra, "--", "/usr/bin/python3", "-c", textwrap.dedent(snippet)]
@@ -48,17 +55,13 @@ def run(args, root):
             raise AssertionError((result.returncode, result.stdout.decode(errors="replace"),
                                   result.stderr.decode(errors="replace")))
         return result.stdout.decode()
-    # Simulate an unclean supervisor exit and a concurrent session in a dedicated
-    # Linux test root. Never enumerate or clean any real ticket or command state.
-    recovery = """
-        import importlib.util, os, sys, tempfile
-        from contextlib import ExitStack
+    builders = """
+        import importlib.util, sys, tempfile
         from pathlib import Path
         spec = importlib.util.spec_from_file_location("isolated_exec", sys.argv[1])
         backend = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(backend)
-        with tempfile.TemporaryDirectory(prefix="agentapp-ns-check-") as base:
-            backend.PRIVATE = Path(base)
+        with tempfile.TemporaryDirectory(dir=Path(sys.argv[1]).parent) as base:
             # Exercise both generators even on hosts with just one toolchain.
             # A missing builder must not be resolved from the caller's PATH.
             tools = Path(base) / "tools"
@@ -74,28 +77,10 @@ def run(args, root):
                 program = tools / tool
                 program.touch(mode=0o755)
                 assert backend.cmake_builder() == (generator, str(program))
-            with ExitStack() as active:
-                live = backend.allocate_stage(active)
-                unknown = live.parent / "unrelated"
-                unknown.mkdir()
-                marker = live / "flag"
-                marker.touch()
-                child = os.fork()
-                if child == 0:
-                    with ExitStack() as lost:
-                        abandoned = backend.allocate_stage(lost)
-                        (abandoned / "link").symlink_to(unknown)
-                        os._exit(0)
-                assert os.waitpid(child, 0)[1] == 0
-                assert len(list(live.parent.iterdir())) == 3
-                with ExitStack() as new:
-                    other = backend.allocate_stage(new)
-                    assert set(live.parent.iterdir()) == {live, other, unknown} and marker.exists()
-            assert list(live.parent.iterdir()) == [unknown]
     """
-    check([*entry[:-1], "-B", "-c", textwrap.dedent(recovery), script])
+    check([*entry[:-1], "-c", textwrap.dedent(builders), script])
     guest = """
-        import errno, os, socket, subprocess, sys
+        import ctypes, errno, os, socket, subprocess, sys
         from pathlib import Path
         assert os.getuid() == 65534 and os.getgid() == 65534
         facts = dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
@@ -117,6 +102,9 @@ def run(args, root):
             assert local.family == socket.AF_UNIX
         Path('owned').write_text('owner')
         Path('/tmp/ticket-marker').write_text('private')
+        # Check the backing filesystem, not merely the guest's TEMP variable.
+        fs = (ctypes.c_long * 64)()
+        assert ctypes.CDLL(None).statfs(b"/tmp",ctypes.byref(fs)) == 0 and fs[0] == 0x01021994
         assert all(os.environ[k] == '/tmp' for k in ('TMPDIR','TMP','TEMP','AGENTAPP_SCRATCH','HOME'))
         subprocess.run([sys.executable,'-c',"import os, pathlib, tempfile;"
                         "assert tempfile.gettempdir() == os.environ['AGENTAPP_SCRATCH'] == '/tmp';"
@@ -127,17 +115,44 @@ def run(args, root):
     check(command(first, guest.replace("REAL_MARKER", repr(linux_path(real_project / "marker")))))
     assert not (first / "Owner/owned").exists() and not (first / "Owner/child-build").exists()
     assert (first / "Other/marker").read_text()=="original" and (real_project / "marker").read_text()=="original"
-    check(command(first, "from pathlib import Path; assert not Path('/tmp/ticket-marker').exists() and not Path('/tmp/child.txt').exists()"))
-    check(command(second, "from pathlib import Path; assert not Path('/tmp/ticket-marker').exists()"))
+    unrelated = scratch / "unrelated"
+    unrelated.mkdir()
+    (unrelated/"keep").write_bytes(b"unrelated")
+    # Use a separate barrier from the grandchild below. The second WSL launch
+    # must never eat into the time in which we can detect a leaked process.
+    hold = """
+        import time
+        from pathlib import Path
+        assert not Path('/tmp/ticket-marker').exists() and not Path('/tmp/child.txt').exists()
+        Path("/tmp/active").write_bytes(b"first")
+        Path("/tmp/link").symlink_to(UNRELATED)
+        print("active", flush=True)
+        time.sleep(30)
+    """.replace("UNRELATED",repr(linux_path(unrelated)))
+    with subprocess.Popen(command(first, hold, ["--watch-stdin"]), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as running:
+        assert running.stdout.readline().strip()==b"active"
+        check(command(second, """
+            import os
+            from pathlib import Path
+            assert not Path('/tmp/ticket-marker').exists()
+            assert not os.path.lexists('/tmp/link') and not Path('/tmp/active').exists()
+            Path('/tmp/active').write_bytes(b'second')
+            os._exit(0)
+        """))
+        assert running.poll() is None
+        running.stdin.close()
+        assert running.wait(timeout=8)==125
+        assert not running.stdout.read()
     check(command(first, "raise AssertionError('must never execute')", scope="Other"), 125)
     check(command(real_project, "raise AssertionError('must never execute')"), 125)
     check(command(first, "from pathlib import Path; Path('invalid').symlink_to('/tmp/ticket-marker')"))
     assert not (first / "Owner/invalid").exists()
     # Wait for the grandchild (in its own process group) to announce itself.
-    # It inherits our pipe. Even though each invocation has a fresh /tmp, we can
-    # still observe a leak directly if it prints its second message.
+    # It inherits our pipe, so a surviving process would print a second line.
     snippet = """
-        import subprocess, sys, time
+        import os, subprocess, sys, time
+        assert not os.path.lexists('/tmp/link') and not os.path.exists('/tmp/active')
         subprocess.Popen([sys.executable, '-c', "import time;print('ready',flush=True);time.sleep(2);print('survived',flush=True)"],
                          start_new_session=True)
         time.sleep(30)
@@ -148,11 +163,7 @@ def run(args, root):
         running.stdin.close()
         assert running.wait(timeout=8)==125
         assert not running.stdout.read()
-    # Reproduce Qt's per-invocation private receipt path. No repository source or real project's files are writable.
-    backend = root / "supervisor" / "isolated_exec.py"
-    backend.parent.mkdir()
-    shutil.copyfile(Path(__file__).resolve().parents[1] / "Modules/ToolRunModule/isolated_exec.py", backend)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / "Modules/Shared/DocumentLimits.def", backend.with_name("DocumentLimits.def"))
+    assert (unrelated/"keep").read_bytes()==b"unrelated"
     view = backend.parent / "workspace"
     (view / "src").mkdir(parents=True)
     (view / "src/input.txt").write_text("original")

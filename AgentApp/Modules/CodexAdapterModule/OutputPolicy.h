@@ -21,6 +21,12 @@ struct Target {
 
 enum class Role { Ordinary, Coordinator, Executor, Reviewer };
 
+// Host-owned workspace for transient files. Its use never grants publication.
+struct Scratch {
+    QString directory, driveIdentity;
+    bool bound() const { return !directory.isEmpty() && !driveIdentity.isNull(); }
+};
+
 // The selected destination and restrictions belong to one turn. This is
 // independent of both the saved prefix and the app-server connection.
 struct Policy {
@@ -40,6 +46,7 @@ struct Policy {
     QString suggestedName;
     QString taskId, sourceTurn;
     bool continuation = false;
+    Scratch scratch;
 
     bool writable(const QString& project, const QStringList& roots, AgentApprovalMode mode) const;
     void restrictToVerification();

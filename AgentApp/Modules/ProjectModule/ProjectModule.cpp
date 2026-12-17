@@ -61,6 +61,7 @@ QString outputPath(const QString& root, const QString& value, QString& error, QS
     constexpr int volumeLength = 1;
 #endif
     path = QDir::cleanPath(path);
+    if (!SessionDirectories::outsideScratch(path, error)) return {};
     const auto relative = path.mid(volumeLength);
     if (!absolute || !relative.isValidUtf16() || (!relative.isEmpty() && !TicketPaths::safeRelative(relative))) {
 #ifdef Q_OS_WIN
@@ -266,6 +267,10 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
                              row.value("initialMainModelProfileId").toString()};
         if (project.id.isEmpty() || project.name.isEmpty() || !QDir::isAbsolutePath(project.path) || ids.contains(project.id) || IsRemoved(project.id))
             return false;
+        if (!SessionDirectories::outsideScratch(project.path, error)) {
+            qCritical().noquote() << error;
+            return false;
+        }
         const auto identity = row.value("rootDriveIdentity");
         if (!identity.isUndefined()) {
             if (!identity.isString()) return false;
@@ -305,8 +310,10 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
             if (QUuid(seed.id).isNull() || childIds.contains(seed.id) || seed.assignment.name.isEmpty() ||
                 seed.assignment.responsibility.isEmpty() || seed.assignment.directories.isEmpty() ||
                 seed.assignment.directories.contains(QString())) return false;
-            for (const auto& dir : seed.assignment.directories)
-                if (!ProjectFileAccess::validRelative(dir)) return false;
+            for (auto& dir : seed.assignment.directories) {
+                dir.replace('\\', '/');
+                if (!ProjectFileAccess::validRelative(dir) || ProjectFileAccess::inScratch(dir)) return false;
+            }
             childIds.insert(seed.id);
             initialChildren_[project.id].append(seed);
         }

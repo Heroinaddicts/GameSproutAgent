@@ -18,12 +18,26 @@ struct ModeOption {
 
 const ModeOption options[] = {
     {AgentApprovalMode::Ask, "approvalModeAsk", QStringLiteral("请求批准"),
-     QStringLiteral("修改项目外文件、访问网络时询问我"), QStyle::SP_MessageBoxQuestion},
+     QStringLiteral("需要批准时，由你决定是否允许"), QStyle::SP_MessageBoxQuestion},
     {AgentApprovalMode::AutoReview, "approvalModeAutoReview", QStringLiteral("帮我批准"),
-     QStringLiteral("自动审查操作，有风险时询问我或阻止操作"), QStyle::SP_VistaShield},
+     QStringLiteral("自动审查，必要时询问你或阻止操作"), QStyle::SP_VistaShield},
     {AgentApprovalMode::FullAccess, "approvalModeFullAccess", QStringLiteral("完全访问权限"),
-     QStringLiteral("可访问互联网及当前用户有权访问的文件"), QStyle::SP_MessageBoxWarning}
+#ifdef Q_OS_WIN
+     QStringLiteral("普通会话可运行本机命令，可能删改文件或系统设置"),
+#else
+     QStringLiteral("可能删改项目外的文件、更改系统设置或访问网络"),
+#endif
+     QStyle::SP_MessageBoxWarning}
 };
+
+const QString fullAccessNotice =
+#ifdef Q_OS_WIN
+    QStringLiteral("普通会话可直接在 Windows 本机执行命令，无需 WSL。\n") +
+#endif
+    QStringLiteral("命令以当前用户权限运行，无需逐条批准。\n"
+                   "可能删除项目外的文件、更改系统设置或访问网络。\n"
+                   "项目协调、受控导出、工单、验证和临时子 Agent\n"
+                   "仍受各自的授权范围和隔离规则限制。");
 
 // Keep Qt's menu actions, keyboard navigation and accessibility while allowing a second line.
 class ApprovalMenuStyle final : public QProxyStyle {
@@ -83,6 +97,7 @@ void SessionUI::CreateApprovalMenu() {
     auto* button = ui_.approvalModeButton;
     auto* menu = new QMenu(button);
     menu->setObjectName("approvalModeMenu");
+    menu->setToolTipsVisible(true);
     auto* style = new ApprovalMenuStyle;
     style->setParent(menu);
     menu->setStyle(style);
@@ -91,9 +106,8 @@ void SessionUI::CreateApprovalMenu() {
     help->setObjectName("approvalModeHelp");
     QObject::connect(help, &QAction::triggered, panel_, [this] {
         QMessageBox::information(panel_, QStringLiteral("会话审批"),
-            QStringLiteral("选择仅对当前会话生效，保存在本机。下一次发送消息时使用所选模式。\n\n"
-                           "测试子 Agent 沿用主 Agent 本轮的模式；读取子 Agent 始终只读。\n\n"
-                           "完全访问权限允许工具以当前系统用户的权限读写文件并访问网络。"));
+            QStringLiteral("设置仅用于当前会话，从下次发送起生效，重启后仍保留。\n\n"
+                           "完全访问权限\n") + fullAccessNotice);
     });
     menu->addSeparator();
     approvalModes_ = new QActionGroup(menu);
@@ -103,7 +117,7 @@ void SessionUI::CreateApprovalMenu() {
         action->setObjectName(option.name);
         action->setCheckable(true);
         action->setData(static_cast<int>(option.mode));
-        action->setToolTip(option.description);
+        action->setToolTip(option.mode == AgentApprovalMode::FullAccess ? fullAccessNotice : option.description);
         approvalModes_->addAction(action);
     }
     QObject::connect(approvalModes_, &QActionGroup::triggered, panel_, [this](QAction* action) {

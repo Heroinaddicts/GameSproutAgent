@@ -46,7 +46,8 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                           QJsonObject&, QString&, int frozenSpecRevision) override;
     bool AdvanceSessionWork(const QString&, qint64, const QString&, const QJsonObject&, QString&) override;
     QJsonObject SessionProgress(const QString&) const override;
-    void FinishSessionWork(const QString&, qint64, std::function<bool()>, std::function<void(QString)>) override;
+    void FinishSessionWork(const QString&, qint64, const QString&, const QString&,
+                           std::function<bool()>, std::function<void(QString)>) override;
     bool SaveSessionWork(QJsonObject work, QString& error);
     QHash<QString,QJsonObject> sessionWork_;
     QHash<QString,QMap<qint64,QJsonObject>> workByProject_;

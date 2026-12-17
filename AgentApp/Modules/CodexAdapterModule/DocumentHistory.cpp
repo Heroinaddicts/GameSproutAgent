@@ -44,7 +44,8 @@ std::optional<Policy> History::plan(const QString& actor, const QString& thread,
         user && !sources.isEmpty() ? sources.last() : QString{});
     const auto& plan = document.destination;
     if (!plan.error.isEmpty()) { error = plan.error; return std::nullopt; }
-    Policy output{project.id, plan.guarded ? plan.directory : project.outputDirectory, {}};
+    Policy output{project.id, plan.directory, {}};
+    output.scratch.directory = document.verificationOnly ? project.outputDirectory : plan.directory;
     output.guarded = plan.guarded;
     output.fileName = plan.guarded ? plan.fileName : QString{};
     output.projectCommands = document.projectCommands;

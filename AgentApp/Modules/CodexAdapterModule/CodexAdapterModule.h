@@ -22,6 +22,7 @@
 #include "../Shared/BackgroundQueue.h"
 
 #include <QDeadlineTimer>
+#include <QCache>
 #include <QHash>
 #include <QMap>
 #include <QJsonObject>
@@ -33,6 +34,7 @@
 #include <optional>
 
 struct CodexApprovalPolicy;
+class NativeCommandPublisher;
 class CodexAdapterModule final : public ICodexAdapterModule, public ICodexRequirementResume, public ICodexHistoryPages, public INativeSkills {
 public:
     bool HasEarlierTurns(const QString& sessionId, const QString& threadId) const override;
@@ -84,6 +86,8 @@ private:
         QJsonObject sessionWork;
         QJsonArray skillInputs;
         bool isolatedDynamicTools = false;
+        bool nativeCommands = false;
+        quint64 nativeStart = 0;
         std::optional<DirectResume> resume;
         NativeSpecBinding spec;
         QSet<QString> endedTurns;    // Includes reconciled headers, to reject late native notifications.
@@ -212,6 +216,7 @@ private:
     AgentSession ProductSession(const QString& sessionId) const;
     bool CoordinatesProject(const QString& actor) const;
     bool CanUseTerminal(const QString& actor, const Session& session) const;
+    bool CanRunProjectCommands(const QString& actor, const Session& session) const;
     bool CanEditProject(const QString& actor, const Session& session) const;
     std::optional<DocumentOutput::Policy> ResolveOutput(const QString& actor, const Session& session, const QString& text,
                                                          CodexInputKind kind, int ticketRevision, QString& error) const;
@@ -252,8 +257,9 @@ private:
                             const QJsonObject& item, bool completed);
     void NativeOutput(const QString& sessionKey, const QString& thread, const QString& turn, const QJsonObject& params);
     void ForgetNativeTurn(const QString& thread, const QString& turn);
-    void StopNativeCommands(const QString& thread, const QString& turn, QSet<QString> items, const QString& cursor = {});
+    void StopNativeCommands(const QString& actor, Session& session);
     void FinishNativeStop(const QByteArray& key, bool terminated);
+    void RecoverNativeTerminals();
     void Notify(CodexChatEvent event);
     void Failure(const QString& sessionId, const QString& message, bool needsReopen = false, bool threadMissing = false);
 
@@ -277,12 +283,27 @@ private:
     QHash<QString, Child> children_;
     QHash<QPair<QString,QString>,DelegatingTurn> delegating_;
     QHash<QByteArray, Batch> batches_;
-    struct NativeCapture { NativeCommandItem item; QString output; bool terminated = false; };
+    struct NativeCapture {
+        NativeCommandItem item;
+        QString output, processId;
+        bool terminated = false;
+        DocumentOutput::Scratch scratch;
+        std::shared_ptr<NativeCommandPublisher> publisher;
+    };
     struct NativePrompt { QString thread, turn, id; };
-    struct NativeStop { NativeCommandItem failedItem; QString output; std::optional<int> code; };
+    struct NativeStop {
+        NativeCommandItem failedItem;
+        QString output;
+        std::optional<int> code;
+        DocumentOutput::Scratch scratch;
+    };
     QHash<QByteArray, NativeCapture> nativeItems_;
     QHash<QByteArray, NativePrompt> nativePrompts_;
     QHash<QByteArray, NativeStop> nativeStops_;
+    // A final process event can arrive after both turn completion and the
+    // stop RPC. Keep only its cleanup target, never a command or grant.
+    struct RetiredCommand { QString processId; DocumentOutput::Scratch scratch; };
+    QCache<QByteArray,RetiredCommand> retiredCommands_{128};
     quint64 connectionGeneration_ = 0;
     QJsonArray projectTools_;
     const QJsonArray& ProjectToolDefinitions() const { return projectTools_; }
@@ -317,6 +338,7 @@ private:
     QMap<qint64, QDeadlineTimer> expiredThreadStarts_;
     const IModelSettings* modelSettings_ = nullptr;
     QString localShell_;
+    QString managedPowerShell_;
     QString disconnectCause_;
     qint64 nextRequest_ = 0;
     quint64 nextStartRequest_ = 0;

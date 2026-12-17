@@ -1,7 +1,9 @@
 #pragma once
 
-#include "ProjectFileAccess.h"
+#include "TicketPaths.h"
 #include <QDebug>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
 #include <QThread>
@@ -19,23 +21,45 @@
 // tree has stopped and the host has read any receipts it needs to publish.
 class CommandScratch final {
 public:
-    explicit CommandScratch(const QString& projectRoot = {}) {
-        const QString root = scratchRoot(projectRoot, true);
+    struct Target {
+        QString directory;
+        QString driveIdentity;
+        QString dataDirectory; // Private host registry only. Never passed to a workload.
+    };
+
+    explicit CommandScratch(const Target& target) {
+        const auto registry = registryRoot(target.dataDirectory,registryPins_,true);
+        if (registry.isEmpty()) return;
+        const auto root = scratchRoot(target, pins_, true);
         if (root.isEmpty()) return;
-        ProjectFileAccess::Directory anchor(root);
-        if (anchor.resolved != root) return;
         const auto name = QUuid::createUuid().toString(QUuid::Id128);
         const auto path = QDir(root).filePath(name);
         lease_.setFileName(path + ".lease");
         if (!lease_.open(QIODevice::ReadWrite | QIODevice::NewOnly)) return;
         const auto rollback = qScopeGuard([&] {
-            if (path_.isEmpty()) lease_.remove();
+            if (!path_.isEmpty()) return;
+            if (registration_.isOpen()) registration_.remove();
+            if (pins_.current()) lease_.remove();
         });
-        if (!lock(lease_) || !makeDirectory(path)) return;
+        if (!lock(lease_) || !ProjectFileAccess::openedWithin(root,lease_,drive()) ||
+            !pins_.current() || !makeDirectory(path)) return;
         identity_ = directoryId(path);
         const auto record = stamp(name, identity_);
         if (identity_.isEmpty() || lease_.write(record) != record.size() || !lease_.flush()) {
             QDir().rmdir(path); // Empty, newly created directory only.
+            return;
+        }
+        // No command receives this path before its private registration is
+        // durable. The externally visible lease cannot authorize a deletion.
+        registration_.setFileName(QDir(registry).filePath(name + ".json"));
+        const auto bucket = directoryId(root);
+        const auto bytes = QJsonDocument(QJsonObject{{"version",1},{"directory",target.directory},
+            {"driveIdentity",target.driveIdentity},{"bucket",QString::fromLatin1(bucket)},
+            {"identity",QString::fromLatin1(identity_)}}).toJson(QJsonDocument::Compact);
+        if (bucket.isEmpty() || !pins_.current() || !registration_.open(QIODevice::ReadWrite | QIODevice::NewOnly)
+            || !lock(registration_) || !ProjectFileAccess::openedWithin(registry,registration_)
+            || registration_.write(bytes) != bytes.size() || !registration_.flush()) {
+            if (pins_.current()) removeOwned(path,identity_);
             return;
         }
         path_ = path;
@@ -49,8 +73,18 @@ public:
 
     bool isValid() const { return !path_.isEmpty(); }
     QString path() const { return path_; }
+    const ProjectFileAccess::DriveBinding* drive() const { return pins_.drive.get(); }
+    bool current() const {
+        return isValid() && pins_.current() && directoryId(path_) == identity_ &&
+               ProjectFileAccess::Directory(path_,drive()).resolved == path_;
+    }
+    bool pinForExecution() {
+        if (!isValid()) return false;
+        pin_ = std::make_unique<ProjectFileAccess::Directory>(path_,drive());
+        return pin_->resolved == path_ && current();
+    }
     QString filePath(const QString& name) const {
-        if (!isValid() || !ProjectFileAccess::validRelative(name)) return {};
+        if (!isValid() || !TicketPaths::safeRelative(name) || name == ".") return {};
         return QDir(path_).filePath(name);
     }
 
@@ -58,48 +92,111 @@ public:
     void apply(QProcessEnvironment& env) const {
         if (!isValid()) return;
         const auto native = QDir::toNativeSeparators(path_);
-        for (const auto* key : {"TEMP", "TMP", "TMPDIR", "AGENTAPP_SCRATCH"}) env.insert(key, native);
+        for (const auto* key : {"TEMP", "TMP", "TMPDIR", "GOTMPDIR", "AGENTAPP_SCRATCH", "XDG_CACHE_HOME", "DOTNET_CLI_HOME",
+                                "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"}) env.insert(key, native);
+        for (const auto* key : {"GOCACHE", "GOPATH", "GOMODCACHE", "NUGET_PACKAGES", "CARGO_HOME",
+                                "CARGO_TARGET_DIR", "GRADLE_USER_HOME",
+                                "NPM_CONFIG_CACHE", "PIP_CACHE_DIR", "PYTHONPYCACHEPREFIX", "XDG_CONFIG_HOME",
+                                "XDG_STATE_HOME", "XDG_DATA_HOME", "NUGET_HTTP_CACHE_PATH", "NUGET_PLUGINS_CACHE_PATH"})
+            env.insert(key,QDir::toNativeSeparators(filePath(QString::fromLatin1(key).toLower())));
     }
 
     bool cleanup() {
         if (!isValid()) return true;
+        pin_.reset();
         const auto root = QFileInfo(path_).absolutePath();
-        ProjectFileAccess::Directory anchor(root);
+        ProjectFileAccess::Directory anchor(root,drive());
         if (anchor.resolved != root || ProjectFileAccess::isLink(QFileInfo(root))) return false;
-        // A WSL mount or child working-directory handle can outlive its launcher briefly.
+        if (!removeReleased(path_,identity_,pins_)) return false;
+        path_.clear();
+        return lease_.remove() && registration_.remove();
+    }
+
+    static void recover(const Target& target) {
+        if (!target.directory.isEmpty()) recoverRegistry(target.dataDirectory,&target);
+    }
+
+    static void recoverRegistered(const QString& dataDirectory) {
+        recoverRegistry(dataDirectory,nullptr);
+    }
+
+private:
+    // The registry stays in the host's private local store. In particular it
+    // must never opt into the mapped-drive rules used for an output directory.
+    static QString registryRoot(const QString& data, ProjectFileAccess::DirectoryPins& pins, bool create) {
+        using namespace ProjectFileAccess;
+        auto path = QDir::fromNativeSeparators(data);
+        if (!QDir::isAbsolutePath(path) || path.startsWith("//") || QDir(path).isRoot()
+            || QDir::cleanPath(path) != path || inScratch(path) || isLink(QFileInfo(path))) return {};
+        pins.directories.push_back(std::make_unique<Directory>(path));
+        if (pins.directories.back()->resolved != path) return {};
+        const auto name = QStringLiteral("command-scratch");
+        const auto registry = QDir(path).filePath(name);
+        if (create && !QFileInfo::exists(registry)) makeDirectory(registry);
+        if (!pinChild(path,name,false,pins) || directoryId(path).isEmpty()) return {};
+        return path;
+    }
+
+    static bool absent(const QString& path) {
+#ifdef Q_OS_WIN
+        const auto name = ProjectFileAccess::nativeFileName(path);
+        return GetFileAttributesW(reinterpret_cast<LPCWSTR>(name.utf16())) == INVALID_FILE_ATTRIBUTES
+            && GetLastError() == ERROR_FILE_NOT_FOUND;
+#else
+        struct stat info{};
+        return ::lstat(QFile::encodeName(path).constData(),&info) != 0 && errno == ENOENT;
+#endif
+    }
+
+    static void recoverRegistry(const QString& data, const Target* selected) {
+        ProjectFileAccess::DirectoryPins registryPins;
+        const auto registry = registryRoot(data,registryPins,false);
+        if (registry.isEmpty()) return;
+        static const QRegularExpression validName(QStringLiteral("^[0-9a-f]{32}\\.json\\z"));
+        const auto records = QDir(registry).entryInfoList({"*.json"}, QDir::Files | QDir::NoSymLinks, QDir::Unsorted);
+        for (const auto& info : records) {
+            if (!validName.match(info.fileName()).hasMatch() || ProjectFileAccess::isLink(info)) continue;
+            QFile registration(info.absoluteFilePath());
+            if (!registration.open(QIODevice::ReadOnly) || !lock(registration) || registration.size() > 256 * 1024
+                || !ProjectFileAccess::openedWithin(registry,registration)) continue;
+            const auto record = QJsonDocument::fromJson(registration.readAll()).object();
+            if (registration.error() != QFile::NoError || record["version"] != 1 || !record["driveIdentity"].isString()) continue;
+            const Target target{record["directory"].toString(),record["driveIdentity"].toString(),data};
+            if (selected && (target.directory != selected->directory || target.driveIdentity != selected->driveIdentity)) continue;
+            const auto bucket = record["bucket"].toString().toLatin1();
+            const auto expected = record["identity"].toString().toLatin1();
+            if (expected.isEmpty() || bucket.isEmpty()) continue;
+            ProjectFileAccess::DirectoryPins pins;
+            const auto root = scratchRoot(target,pins,false);
+            if (root.isEmpty() || directoryId(root) != bucket || !pins.current()) continue;
+            const auto name = info.completeBaseName();
+            const auto path = QDir(root).filePath(name);
+            QFile lease(path + ".lease");
+            const QFileInfo leaseInfo(lease);
+            if (!leaseInfo.isFile() || ProjectFileAccess::isLink(leaseInfo) || !lease.open(QIODevice::ReadOnly)) {
+                if (absent(lease.fileName()) && absent(path) && pins.current()) registration.remove();
+                continue;
+            }
+            if (!lock(lease) || lease.size() > 256
+                || !ProjectFileAccess::openedWithin(root,lease,pins.drive.get())
+                || lease.readAll() != stamp(name,expected) || lease.error() != QFile::NoError) continue;
+            if (removeReleased(path,expected,pins) && lease.remove()) registration.remove();
+        }
+    }
+
+    // Only an exclusively held lease reaches here. Desktop/WSL descendants
+    // can release their final filesystem handles just after the owner exits.
+    static bool removeReleased(const QString& path, const QByteArray& identity,
+                               const ProjectFileAccess::DirectoryPins& pins) {
         for (const auto delay : {0u, 15u, 30u, 60u, 120u, 240u, 480u}) {
             if (delay) QThread::msleep(delay);
-            if (removeOwned(path_, identity_)) {
-                path_.clear();
-                return lease_.remove();
-            }
+            if (!pins.current()) return false;
+            if (removeOwned(path,identity)) return true;
+            if (directoryId(path) != identity) return false;
         }
         return false;
     }
 
-    // Inspect only sibling lease records. No recursive search for files by
-    // suffix, no path read from a lease, no age-based guesses about liveness.
-    static void recover() {
-        const auto root = scratchRoot({}, false);
-        if (root.isEmpty()) return;
-        ProjectFileAccess::Directory anchor(root);
-        if (anchor.resolved != root) return;
-        const auto records = QDir(root).entryInfoList({"*.lease"}, QDir::Files | QDir::NoSymLinks, QDir::Unsorted);
-        static const QRegularExpression validName(QStringLiteral("^[0-9a-f]{32}\\z"));
-        for (const auto& info : records) {
-            const auto name = info.completeBaseName();
-            if (!validName.match(name).hasMatch() || ProjectFileAccess::isLink(info)) continue;
-            QFile lease(info.absoluteFilePath());
-            if (!lease.open(QIODevice::ReadOnly) || !lock(lease) || lease.size() > 256
-                || !ProjectFileAccess::openedWithin(root, lease)) continue;
-            const auto record = lease.readAll();
-            const auto prefix = stamp(name, {});
-            if (!record.startsWith(prefix) || record.size() <= prefix.size()) continue;
-            if (removeOwned(QDir(root).filePath(name), record.mid(prefix.size()))) lease.remove();
-        }
-    }
-
-private:
     static bool makeDirectory(const QString& path) {
 #ifdef Q_OS_WIN
         return QDir().mkdir(path);
@@ -108,22 +205,20 @@ private:
 #endif
     }
 
-    static QString scratchRoot(const QString& projectRoot, bool create) {
-        const auto temp = QFileInfo(QDir::tempPath()).canonicalFilePath();
-        if (temp.isEmpty() || temp.startsWith("//") || QDir(temp).isRoot()) return {};
-        auto root = QDir(temp).filePath("GameSprout-AgentApp-command-scratch");
-#ifndef Q_OS_WIN
-        root += "-" + QString::number(::geteuid());
-#endif
-        if (!projectRoot.isEmpty()) {
-            auto project = QFileInfo(projectRoot).canonicalFilePath();
-            if (project.isEmpty()) project = QDir::cleanPath(QFileInfo(projectRoot).absoluteFilePath());
-            if (ProjectFileAccess::within(project.toCaseFolded(), root.toCaseFolded()) ||
-                ProjectFileAccess::within(root.toCaseFolded(), project.toCaseFolded())) return {};
-        }
-        if (create && !QFileInfo::exists(root)) makeDirectory(root);
-        if (ProjectFileAccess::isLink(QFileInfo(root)) || directoryId(root).isEmpty()) return {};
-        return root;
+    static QString scratchRoot(const Target& target, ProjectFileAccess::DirectoryPins& pins, bool create) {
+        using namespace ProjectFileAccess;
+        const auto output = QDir::fromNativeSeparators(target.directory);
+        if (target.driveIdentity.isNull() || output.isEmpty() || !QDir::isAbsolutePath(output) || QDir(output).isRoot() ||
+            QDir::cleanPath(output) != output || output.startsWith("//") || inScratch(output)) return {};
+        pins.drive = std::make_shared<DriveBinding>(DriveBinding::forPath(output));
+        if (!pins.drive->matches(target.driveIdentity)) return {};
+        const std::atomic_bool active{false};
+        auto parent = TicketPaths::pinConfiguredDirectory(output,pins,create ? &active : nullptr);
+        if (parent.isEmpty()) return {};
+        const auto root = QDir(parent).filePath(ScratchName);
+        if (create && !QFileInfo::exists(root) && pins.current()) makeDirectory(root);
+        if (!pinChild(parent,ScratchName,false,pins) || !pins.current() || directoryId(parent).isEmpty()) return {};
+        return parent;
     }
 
     static QByteArray stamp(const QString& name, const QByteArray& identity) {
@@ -236,7 +331,9 @@ private:
             && removeDirectory(parent, QFile::encodeName(info.fileName()).constData(), expected, data.st_dev);
     }
 #endif
+    ProjectFileAccess::DirectoryPins pins_, registryPins_;
+    std::unique_ptr<ProjectFileAccess::Directory> pin_;
     QString path_;
     QByteArray identity_;
-    QFile lease_;
+    QFile lease_, registration_;
 };

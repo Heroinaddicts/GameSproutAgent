@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import re
 import resource
-import secrets
 import select
 import shutil
 import signal
@@ -30,7 +29,7 @@ import time
 
 UID = 65534
 SAFE_PATH = "/usr/local/go/bin:/usr/bin:/bin"
-PRIVATE = Path("/var/tmp/gamesprout-agent-isolation-v1")
+MEMORY = Path("/dev/shm")
 TOOL_DIRS = ("bin", "lib", "lib64", "libexec", "include", "share", "local/go")
 EXPORT_LIMIT = 8 * 1024 * 1024
 
@@ -85,7 +84,7 @@ def ticket(args):
 
 def portable(name):
     stem = name.split(".")[0].upper()
-    return (name.casefold() != ".git" and not any(ord(c) < 32 or c in '<>:"/\\|?*' for c in name)
+    return (name.casefold() not in {".git", ".agentapp-scratch"} and not any(ord(c) < 32 or c in '<>:"/\\|?*' for c in name)
             and name.rstrip(". ") == name and stem not in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
             and not re.fullmatch(r"(COM|LPT)[1-9¹²³]", stem))
 
@@ -342,11 +341,20 @@ def inner(config):
     os.execvpe(data["command"][0], data["command"], env)
 
 
-def private_dir(path):
-    path.mkdir(mode=0o700, exist_ok=True)
-    exact_dir(path)
-    st = path.stat()
-    require(st.st_uid == 0 and st.st_mode & 0o077 == 0, "unsafe private state directory")
+def prepare_memory():
+    """Use a per-invocation tmpfs. Last namespace exit frees it even on SIGKILL."""
+    require(os.geteuid() == 0, "missing namespace launcher privileges")
+    source = globals().get("_HOST_SOURCE")
+    if source is None:
+        source = Path(__file__).read_bytes()
+    checked(libc.unshare(0x00020000), "unshare scratch mounts")  # CLONE_NEWNS
+    mount(None, "/", flags=(1 << 18) | (1 << 14))  # MS_PRIVATE | MS_REC
+    mount("tmpfs", MEMORY, "tmpfs", flags=2 | 4, data="mode=0700")
+    (MEMORY / "isolated_exec.py").write_bytes(source)
+    if "_HOST_LIMITS" in globals():
+        (MEMORY / "DocumentLimits.def").write_bytes(_HOST_LIMITS)
+    for key in ("TMPDIR", "TEMP", "TMP", "HOME", "XDG_CACHE_HOME"):
+        os.environ[key] = str(MEMORY)
 
 
 @contextmanager
@@ -359,30 +367,113 @@ def directory_lock(path, *, wait):
         os.close(descriptor)
 
 
-def allocate_stage(locks):
-    """Recover abandoned launches only under our root-owned, non-guest scratch parent."""
-    private_dir(PRIVATE)
-    scratch = PRIVATE / "commands"
-    private_dir(scratch)
-    # Serialize allocation/recovery, not execution. A separate lease lasts until
-    # all child processes have stopped and this command has removed its files.
-    with directory_lock(scratch, wait=True):
-        for directory in scratch.iterdir():
-            if not re.fullmatch("run-[a-f0-9]{32}", directory.name):
-                continue
-            try:
-                info = directory.lstat()
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
-                    continue
-                with directory_lock(directory, wait=False):
-                    shutil.rmtree(directory)
-            except (BlockingIOError, FileNotFoundError):
-                continue
-        stage = scratch / ("run-" + secrets.token_hex(16))
-        stage.mkdir(mode=0o700)
-        locks.enter_context(directory_lock(stage, wait=False))
-        locks.callback(shutil.rmtree, stage)
-        return stage
+def evidence_dir(path):
+    # The authenticated ticket directory is outside every guest mount.
+    # Its ACL is inherited on DrvFS, where Unix mode bits are synthetic.
+    path.mkdir(mode=0o700, exist_ok=True)
+    return exact_dir(path)
+
+
+def digest_file(path, destination=None):
+    digest = hashlib.sha256()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size, "invalid plugin file")
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+            if destination is not None:
+                destination.write(block)
+    return digest.hexdigest()
+
+
+def read_artifact(directory, destination=None):
+    # Only a verified plugin may enter a namespace. Never mount the host evidence directory.
+    require(re.fullmatch(r"build-[a-z0-9_]+", directory.name), "invalid plugin identity")
+    exact_dir(directory)
+    if destination is None:
+        digest = digest_file(directory / "plugin.so")
+    else:
+        destination.mkdir(mode=0o755)
+        with (destination / "plugin.so").open("xb") as plugin:
+            digest = digest_file(directory / "plugin.so", plugin)
+    proof = directory / "sha256"
+    require(ordinary(proof) and proof.stat().st_size == 64 and proof.read_bytes() == digest.encode(),
+            "invalid plugin proof")
+    return digest
+
+
+def ordinary(path):
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def transaction_stamp(slot):
+    # Bind the marker to this ticket generation and this exact publication directory.
+    token = hashlib.sha256(f"{slot.parent.name}:{slot.stat().st_ino}".encode()).hexdigest()
+    return slot / token
+
+
+def recover_publication(state):
+    """Under the exclusive ticket lock, retire only this supervisor's interrupted transaction."""
+    slot = state / "publication"
+    if not os.path.lexists(slot):
+        return
+    exact_dir(slot)
+    entries = set(slot.iterdir())
+    if entries:
+        marker = transaction_stamp(slot)
+        witness, plugin = slot / "witness.json", slot / "plugin"
+        require(marker in entries and ordinary(marker) and marker.stat().st_size == 0
+                and entries <= {marker, witness, plugin}, "unrecognized publication slot")
+        files = [witness] if witness in entries else []
+        if plugin in entries:
+            parts = set(exact_dir(plugin).iterdir())
+            require(parts <= {plugin / "plugin.so", plugin / "sha256"}, "unexpected plugin transaction contents")
+            files.extend(parts)
+        require(all(ordinary(item) for item in files), "unexpected publication link")
+        for item in files:
+            item.unlink()
+        if plugin in entries:
+            plugin.rmdir()
+        marker.unlink()
+    slot.rmdir()
+
+
+@contextmanager
+def publication(state):
+    slot = state / "publication"
+    slot.mkdir(mode=0o700)
+    transaction_stamp(slot).touch(exist_ok=False)
+    try:
+        yield slot
+    finally:
+        recover_publication(state)
+
+
+def publish_artifact(products, output):
+    # Copy across volumes, then commit atomically on the ticket volume.
+    evidence_dir(products)
+    with publication(products.parent) as slot:
+        pending = slot / "plugin"
+        pending.mkdir(mode=0o700)
+        with (pending / "plugin.so").open("xb") as plugin:
+            digest = digest_file(exact_dir(output) / "plugin.so", plugin)
+            plugin.flush()
+            os.fsync(plugin.fileno())
+        with (pending / "sha256").open("xb") as proof:
+            proof.write(digest.encode())
+        os.rename(pending, products / output.name)
+    return dict(name=output.name, sha256=digest)
+
+
+def publish_witness(path, record):
+    with publication(path.parent) as slot:
+        transaction = slot / "witness.json"
+        with transaction.open("x", encoding="utf-8") as stream:
+            json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(transaction, path)
 
 
 def candidate_version(root, *, input_files=None):
@@ -421,7 +512,7 @@ def build_key(args, work_key, workspace, modules, version, builder):
         ingredients = [work_key, args.build_revision, args.build_system, args.build_mode or "default", builder,
                        str(relative(args.cwd)), version,
                        candidate_version(modules), hashlib.sha256(imports.read_bytes()).hexdigest() if imports.exists() else None,
-                       hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                       hashlib.sha256((MEMORY / "isolated_exec.py").read_bytes()).hexdigest(),
                        hashlib.sha256(files.stdout).hexdigest(), Path("/proc/sys/kernel/random/boot_id").read_text().strip()]
         # Contents alone omit executable bits and the timestamps visible to build scripts.
         for file in sorted(workspace.rglob("*")):
@@ -439,7 +530,7 @@ def emit_build(receipt):
 
 def launch_namespace(descriptor, *, capture=False):
     runner = ["/usr/bin/unshare", "--mount", "--propagation", "private", "--net", "--uts", "--ipc",
-              "--pid", "--fork", "--kill-child=KILL", "/usr/bin/python3", "-I", str(Path(__file__).resolve()),
+              "--pid", "--fork", "--kill-child=KILL", "/usr/bin/python3", "-I", "-B", str(MEMORY / "isolated_exec.py"),
               "--inner", str(descriptor)]
     owner = os.getpid()
     def follow_owner():
@@ -457,9 +548,8 @@ class ExportFailure(Exception):
 
 
 def require_shell_command(command):
-    # The trusted host stages the exact same contract as the C++ validator
-    # beside this file, outside the guest's disposable workspace.
-    source = Path(__file__).resolve().with_name("DocumentLimits.def")
+    # Use the same contract as the host validator, outside the guest workspace.
+    source = (MEMORY if "_HOST_LIMITS" in globals() else Path(__file__).resolve().parent) / "DocumentLimits.def"
     require(source.is_file() and not source.is_symlink(), "missing host command limits")
     limits = {}
     for line in source.read_text("ascii").splitlines():
@@ -507,8 +597,8 @@ def capture_export(args, workspace, *, probe=False):
         if time.monotonic() >= deadline:
             raise ExportFailure("TIMEOUT")
     output = bytearray()
-    with ExitStack() as locks:
-        stage = Path(locks.enter_context(tempfile.TemporaryDirectory(dir="/var/tmp"))) if probe else allocate_stage(locks)
+    with tempfile.TemporaryDirectory(dir=MEMORY) as base:
+        stage = Path(base)
         jail = stage / "root"
         jail.mkdir(mode=0o755)
         descriptor = stage / "config.json"
@@ -603,14 +693,15 @@ def run(args):
     if args.watch_stdin:
         watch.register(0, select.POLLIN | select.POLLHUP | select.POLLERR)
     with ExitStack() as locks:
-        stage = allocate_stage(locks)
+        stage = MEMORY
         # Only ticket build evidence outlives a command. Neither the guest's home
         # nor its writable project mirror is ever used as a publication source.
         state = stage
         if work_key:
-            state = PRIVATE / work_key
-            private_dir(state)
+            parent = exact_dir(Path(args.live_view)) if args.live_view else workspace.parent
+            state = evidence_dir(parent / ("isolation-" + work_key))
             locks.enter_context(directory_lock(state, wait=False))
+            recover_publication(state)
         local_tmp = stage / "tmp"
         local_tmp.mkdir(mode=0o700)
         os.chown(local_tmp, UID, UID)
@@ -620,9 +711,10 @@ def run(args):
         witness = state / "last-success.json"
         products = state / "plugins"
         plugins = []
+        artifact = None
         prepare = None
         if build:
-            # Only the supervisor can write the companion receipt beside Qt's temporary script.
+            # Only the supervisor can write the companion receipt outside the guest.
             # Build output and project-controlled stdout are deliberately kept separate from it.
             inputs = {}
             version = candidate_version(workspace, input_files=inputs)
@@ -633,9 +725,15 @@ def run(args):
                 require(inputs and all(any(Path(name).is_relative_to(scope) for scope in scopes) for name in inputs),
                         "temporary test input outside assigned roots")
                 evidence["child_test"] = args.child_test
-            if key and not args.build_fresh and witness.is_file():
+            if key and not args.build_fresh and witness.is_file() and not witness.is_symlink():
                 try:
                     previous = json.loads(witness.read_bytes())
+                    if mode == "plugin" and isinstance(previous, dict) and previous.get("key") == key:
+                        artifact = previous.get("plugin")
+                        require(isinstance(artifact, dict) and isinstance(artifact.get("name"), str)
+                                and re.fullmatch(r"build-[a-z0-9_]+", artifact["name"])
+                                and read_artifact(exact_dir(products) / artifact["name"]) == artifact.get("sha256"),
+                                "missing or changed cached plugin")
                 except (OSError, ValueError):
                     previous = {}
                 if isinstance(previous, dict) and previous.get("key") == key and previous.get("original_call_id"):
@@ -665,8 +763,10 @@ def run(args):
                 mirrors[s] = stage / ("scope-" + str(i))
                 make_owner_tree(workspace / s, mirrors[s], inventory(workspace / s, hash_files=False))
             if products.exists():
-                private_dir(products)
-                plugins = [str(exact_dir(p)) for p in products.glob("build-*")]
+                for product in exact_dir(products).glob("build-*"):
+                    copy = stage / product.name
+                    read_artifact(product, copy)
+                    plugins.append(str(copy))
         # Do not let an earlier witness stand in for an interrupted execution.
         witness.unlink(missing_ok=True)
         jail = stage / "root"
@@ -697,26 +797,12 @@ def run(args):
                 evidence["source_read_only"] = True
             require(candidate_version(workspace) == version, "candidate changed during build")
             if mode == "plugin" and code == 0:
-                plugin = exact_dir(output) / "plugin.so"
-                info = plugin.lstat()
-                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0,
-                        "no ordinary Go plugin produced in the ticket artifact directory")
-                # This verified artifact is part of the build receipt. Archive
-                # just the plugin, never its sibling files or the build cache.
-                private_dir(products)
-                artifact = stage / "completed-plugin"
-                artifact.mkdir(mode=0o755)
-                shutil.copyfile(plugin, artifact / "plugin.so")
-                (artifact / "plugin.so").chmod(0o444)
-                os.rename(artifact, products / output.name)
+                artifact = publish_artifact(products, output)
                 evidence["artifact_path"] = artifacts + "/plugin.so"
             emit_build(dict(evidence, ok=code == 0, exit_code=code, artifact_dir=artifacts,
                             reused=False, original_call_id=args.build_call, evidence_kind="executed"))
             if code == 0 and key and key == build_key(args, work_key, workspace, modules, version, builder):
-                # stage and state share a filesystem and only root can write either.
-                saved = stage / "success.json"
-                saved.write_text(json.dumps(dict(key=key, original_call_id=args.build_call)), encoding="utf-8")
-                os.replace(saved, witness)
+                publish_witness(witness, dict(key=key, original_call_id=args.build_call, plugin=artifact))
         elif args.command_receipt:
             # Only the outer supervisor can reach Qt's per-invocation staging directory.
             with Path(__file__).with_name("command-result.json").open("x", encoding="utf-8") as receipt:
@@ -726,9 +812,10 @@ def run(args):
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:2] != ["--inner"]:
+            prepare_memory()
         if sys.argv[1:] == ["--probe"]:
-            require(os.geteuid() == 0, "missing namespace launcher privileges")
-            with tempfile.TemporaryDirectory(dir="/var/tmp") as empty:
+            with tempfile.TemporaryDirectory(dir=MEMORY) as empty:
                 os.chmod(empty, 0o755)
                 args = argparse.Namespace(watch_stdin=False, timeout=10, command=[])
                 sys.stdout.buffer.write(capture_export(args, Path(empty), probe=True))

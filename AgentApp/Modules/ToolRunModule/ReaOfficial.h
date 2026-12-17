@@ -208,7 +208,6 @@ public:
         const auto temp=QDir::toNativeSeparators(scratch.path());
         QProcessEnvironment env;
         scratch.apply(env);
-        for (const auto key: {"HOME","USERPROFILE","APPDATA","LOCALAPPDATA"}) env.insert(key,temp);
         env.insert("PATH",QFileInfo(node).absolutePath());
 #ifdef Q_OS_WIN
         env.insert("SystemRoot",qEnvironmentVariable("SystemRoot"));
@@ -434,7 +433,7 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         const auto path=scratch.filePath(i ? "other.bin" : "input.bin");
         QFile file(path);
         if (!file.open(QIODevice::WriteOnly|QIODevice::NewOnly) ||
-            !ProjectFileAccess::openedWithin(scratch.path(),file)) return {"REA_INPUT_FAILED",{}};
+            !ProjectFileAccess::openedWithin(scratch.path(),file,scratch.drive())) return {"REA_INPUT_FAILED",{}};
         QCryptographicHash hash(QCryptographicHash::Sha256);
         for (qsizetype pos=0;pos<bytes.size();) {
             if (stop()) return {"CANCELLED",{}};

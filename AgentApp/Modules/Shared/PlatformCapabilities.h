@@ -123,13 +123,11 @@ inline QJsonObject probe() {
 #ifdef Q_OS_WIN
     args << "--cd" << "/" << "--exec" << "/usr/bin/python3";
 #endif
-    args << "-I" << "-c" << QStringLiteral(
-        "import pathlib,runpy,sys,tempfile\n"
-        "with tempfile.TemporaryDirectory(dir='/var/tmp') as base:\n"
-        "    script=pathlib.Path(base,'isolated_exec.py')\n"
-        "    script.write_bytes(sys.stdin.buffer.read())\n"
-        "    sys.argv=[str(script),'--probe']\n"
-        "    runpy.run_path(str(script),run_name='__main__')\n");
+    args << "-I" << "-B" << "-c" << QStringLiteral(
+        "import sys\n"
+        "source=sys.stdin.buffer.read()\n"
+        "sys.argv=['isolated_exec.py','--probe']\n"
+        "exec(compile(source,sys.argv[0],'exec'),dict(__name__='__main__',__file__=sys.argv[0],_HOST_SOURCE=source))\n");
     QProcess child;
     child.setWorkingDirectory(QFileInfo(program).absolutePath());
     child.setStandardErrorFile(QProcess::nullDevice());

@@ -63,6 +63,8 @@ class Backend(BaseHTTPRequestHandler):
                 events.append({"type":"response.output_text.delta","delta":"current progress"})
             events.extend({"type":"response.output_item.done","item":item} for item in reply["output"])
             events.append({"type":"response." + reply["status"],"response":reply})
+            if getattr(state, "stream_events", None):
+                events = state.stream_events(reply)
             raw = b"".join(b"data: " + encode(e) + b"\n\n" for e in events) + b"data: [DONE]\n\n"
         self.send_response(status)
         self.send_header("Content-Type", "text/event-stream" if stream else "application/json")

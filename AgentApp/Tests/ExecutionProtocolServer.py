@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import traceback
-from NativeToolsFixture import actor_for, catalog, host_state, native_item, projected_menu
+from NativeToolsFixture import actor_for, catalog, host_state, local_shell, native_item, projected_menu
 from TicketSandboxFixture import filesystem_path
 from NativeHistoryFixture import NativeHistory, PAGES
 
@@ -1221,13 +1221,16 @@ for line in sys.stdin:
         result = dict(data=[dict(cwd=cwd,skills=skills,errors=[])])
     if method == "environment/info":
         assert p == {"environmentId": "local"}
-        result = {"shell": {"name": "bash", "path": "/fixture/bin/bash"}, "cwd": root.as_uri()}
+        result = {"shell": local_shell("bash", "/fixture/bin/bash"), "cwd": root.as_uri()}
     if method == "config/read":
         folder = Path(p["cwd"]).name
         config = ({"model_catalog_json": str(root / "user-configured.json"),
                    "model_auto_compact_token_limit": 45678} if folder == "q"
                   else {"developer_instructions": f"Fixture policy for {folder}."})
         result = {"config": config, "origins": {}}
+    if method in ("thread/start", "thread/resume"):
+        assert p["config"]["features.unified_exec"] is True
+        assert p["config"]["features.unified_exec_tty"] is False and p["config"]["allow_login_shell"] is False
     if method == "thread/start" and p.get("isolatedDynamicTools"):
         assert p["ephemeral"] is True and p["environments"] == [] and "threadId" not in p
         assert p["sandbox"] == "read-only" and p["approvalPolicy"] == "never"
@@ -1415,8 +1418,8 @@ for line in sys.stdin:
         context = p["additionalContext"]["gamesprout_session"]
         settings = p.get("collaborationMode", {}).get("settings", {})
         terminal_rules = settings.get("developer_instructions", "")
-        assert "$LASTEXITCODE" not in terminal_rules  # This execution host reports bash.
         if os.name != "nt":
+            assert "$LASTEXITCODE" not in terminal_rules
             assert "SBX_NONET_ACTIVE" not in terminal_rules
         metadata = {"runtime_roots": p["runtimeWorkspaceRoots"]}
         if requirement_dispatch:

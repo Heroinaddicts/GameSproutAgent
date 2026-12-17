@@ -25,12 +25,14 @@ def main(agent, driver, adapter, scratch):
                     ignore=shutil.ignore_patterns("*.pdb", "CodexAdapterModule.*"))
     shutil.copy2(adapter, plugins / "Logic/Module")
     shutil.copy2(driver, plugins / "Logic/View")
+    git_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    git_env.update(HOME=str(profile), USERPROFILE=str(profile), XDG_CONFIG_HOME=str(profile), GIT_TERMINAL_PROMPT="0")
     projects, sessions, selected = [], [], {}
     for pid in ("direct", "orders"):
         workspace = root / pid
         workspace.mkdir()
         if pid == "direct":
-            subprocess.run(["git", "-C", workspace, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", workspace, "init", "-q"], env=git_env, check=True)
         projects.append(dict(id=pid, name=pid, path=workspace.as_posix()))
         lead = str(uuid.uuid5(uuid.UUID("e427b384-2a44-49bb-8104-cea7f0559698"), pid))
         selected[pid] = lead
@@ -46,16 +48,18 @@ def main(agent, driver, adapter, scratch):
     write(profile / "sessions.json", dict(version=1, selected=selected, sessions=sessions))
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", AGENTAPP_DATA_DIR=str(profile),
                AGENTAPP_CODEX_EXE=str(root / "no-native-process"))
-    env.pop("GIT_TRACE", None)
     ledger = profile / "fixture-rollouts.json"
     for stage in ("create", "resume", "restore"):
         if stage == "restore":
-            # Real Git, complete stdout and exit zero, but diagnostic output on stderr.
-            env["GIT_TRACE"] = "1"
+            # The host strips GIT_* before enumeration. An unknown repository-local
+            # fsync component makes Git warn while still listing all source files.
+            project = root / "direct"
+            subprocess.run(["git", "-C", project, "config", "--local", "core.fsync", "fixtureUnknown"],
+                           env=git_env, check=True)
             probe = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-                                    "--literal-pathspecs", "-C", root / "direct", "ls-files", "-z",
-                                    "--cached", "--others", "--exclude-standard", "--"],
-                                   env=env, check=True, capture_output=True)
+                                    "--literal-pathspecs", "-C", project, "ls-files", "-z",
+                                    "--cached", "--others", "--exclude-standard", "--exclude=.agentapp-scratch/", "--"],
+                                   env=git_env, check=True, capture_output=True)
             assert probe.stderr and probe.stdout == b"main.go\0"
         result = subprocess.run([str(agent), "--plugin-dir=" + str(plugins)],
                                 env=dict(env, AGENT_REQUIREMENTS_PASS=stage), capture_output=True, timeout=65)

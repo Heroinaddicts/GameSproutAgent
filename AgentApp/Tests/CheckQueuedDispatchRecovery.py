@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from NativeHistoryFixture import NativeHistory, PAGES, UnavailableHistory, external_item
+from NativeToolsFixture import local_shell
 
 
 CWD_CASES = ("wrong-cwd", "empty-cwd", "missing-cwd")
@@ -118,7 +119,7 @@ def _serve(root, read_thread, interleave):
         if method == "environment/info":
             assert params == {"environmentId": "local"}
             shell = "zsh" if label == "reopen" else "sh"
-            result = {"shell": {"name": shell, "path": "/bin/" + shell}, "cwd": root.as_uri()}
+            result = {"shell": local_shell(shell, "/bin/" + shell), "cwd": root.as_uri()}
         elif method == "config/read":
             result = {"config": {}, "origins": {}}
         elif method in PAGES or method == "thread/read":
@@ -712,7 +713,7 @@ def main(agent, host, scratch):
     budget = read(budget_path)
     queued = budget["agents"]["worker2"]
     facts = queued["pinnedContext"]
-    assert queued["thread"] == stale and facts.get("desktop_shell", facts["shell"]) == "sh"
+    assert queued["thread"] == stale and facts.get("desktop_shell", facts["shell"]) == ("powershell" if os.name == "nt" else "sh")
     queued.pop("pinnedContext")  # A pre-upgrade v2 row with a provisional thread.
     write(budget_path, budget)
     first, = [thread for method, thread in events(original) if method == "turn/start"]
@@ -800,11 +801,18 @@ def main(agent, host, scratch):
     turn, entry = submitted_event(original, second)
     assert turn == "turn-" + second and json.loads(entry["output"])["number"] == 2
     (original / "finish-second").touch()
+    if os.name == "nt":
+        # The packaged shell cannot change names. Make stale persisted facts
+        # observable before reopening, as the sh -> zsh switch does on Unix.
+        snapshot = read(budget_path)
+        snapshot["agents"]["worker2"]["pinnedContext"].update(shell="sh", desktop_shell="sh")
+        write(budget_path, snapshot)
     state = run(agent, host, original, "reopen", "thread-resume-worker2")
     assert state[2]["phase"] == "blocked" and state[2]["turn"] == "turn-" + second, state[2]
     facts = read(budget_path)["agents"]["worker2"]["pinnedContext"]
     assert facts["isolated_work_order"] and facts["workspace_mode"] == "project"
-    assert facts["shell"] == facts["desktop_shell"] == "zsh" and facts["sandbox"] == "read-only"
+    assert facts["shell"] == facts["desktop_shell"] == ("powershell" if os.name == "nt" else "zsh")
+    assert facts["sandbox"] == "read-only" and not facts["native_commands"]
     assert Path(facts["cwd"]) == Path(facts["project_root"]) == original / "project"
     assert "/bin/sh" in facts["execution_environment"]
     assert [t for m, t in events(original) if m == "turn/start"] == starts

@@ -178,7 +178,7 @@ Result list(const QString& root, const DriveBinding* drive, const QString& path,
     const int limit = DirectoryPage.from(args, "limit");
     if (!QFileInfo(path).isDir() || !QFileInfo(path).isReadable()) return fail(QStringLiteral("路径不是可读目录。"));
     Directory dir(path, drive);
-    if (!within(root, dir.resolved)) return fail(QStringLiteral("项目目录无法访问。"));
+    if (!within(root, dir.resolved) || inScratch(dir.resolved)) return fail(QStringLiteral("项目目录无法访问。"));
     QDirIterator entries(dir.resolved, Entries);
     int skipped = 0, emitted = 0;
     QString output;
@@ -187,6 +187,7 @@ Result list(const QString& root, const DriveBinding* drive, const QString& path,
     while (entries.hasNext()) {
         if (cancel.load()) return stopped();
         const auto item = entries.nextFileInfo();
+        if (ProjectFileAccess::inScratch(item.fileName())) continue;
         if (ticketPathsOnly && (!TicketPaths::allowedName(item.fileName()) || isLink(item))) continue;
         if (skipped++ < offset) continue;
         QString row = QDir(root).relativeFilePath(item.absoluteFilePath());
@@ -247,7 +248,7 @@ Result search(const QString& root, const DriveBinding* drive, const QString& pat
         while (!pending.isEmpty() && !truncated && !cancel.load()) {
             const auto next = pending.dequeue();
             Directory directory(next, drive);
-            if (!within(root, directory.resolved) || !QFileInfo(next).isReadable()) {
+            if (!within(root, directory.resolved) || inScratch(directory.resolved) || !QFileInfo(next).isReadable()) {
                 if (next == path) return fail(QStringLiteral("项目目录无法读取。"));
                 ++ignored;
                 continue;
@@ -256,6 +257,7 @@ Result search(const QString& root, const DriveBinding* drive, const QString& pat
             while (entries.hasNext() && !truncated && !cancel.load()) {
                 if (++entriesSeen > MaxEntries || bytes >= MaxSearchBytes) { truncated = true; break; }
                 const auto item = entries.nextFileInfo();
+                if (ProjectFileAccess::inScratch(item.fileName())) continue;
                 if (ticketPathsOnly && !TicketPaths::allowedName(item.fileName())) { ++ignored; continue; }
                 if (!validRelative(item.fileName()) || isLink(item)) { ++ignored; continue; }
                 if (item.isDir()) {
@@ -331,6 +333,9 @@ Result Execute(const QString& workingDirectory, const QString& name, const QJson
     // The worker receives one trusted physical root. A textual selector must already have been resolved by the host.
     if (args.contains("root")) return reject(QStringLiteral("工作目录选择尚未解析。"));
     const auto pathArg = args.value("path");
+    if (ProjectFileAccess::inScratch(workingDirectory) || ProjectFileAccess::inScratch(pathArg.toString())
+        || ProjectFileAccess::inScratch(outputDirectory))
+        return reject(QStringLiteral("任务临时目录不能作为项目文件访问。"),"OUT_OF_SCOPE");
     if ((!outputDirectory.isEmpty() || ProjectOutputPath::isReserved(pathArg.toString())) &&
         (ticketPathsOnly || name != "create_file" || outputDirectory.isEmpty() || !pathArg.toString().startsWith(ProjectOutputPath::Prefix)))
         return reject(QStringLiteral("仅允许在已授权的输出目录中新建文件。"), "OUT_OF_SCOPE");

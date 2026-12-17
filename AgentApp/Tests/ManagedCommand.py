@@ -12,8 +12,7 @@ from NativeToolsFixture import host_state
 
 
 def scratch_root(root):
-    suffix = "" if os.name == "nt" else "-" + str(os.geteuid())
-    return root / "command-temp" / ("GameSprout-AgentApp-command-scratch" + suffix)
+    return root / "p/Output/.agentapp-scratch"
 
 
 def receipts(root):
@@ -70,11 +69,11 @@ def exercise(root, thread, turn, label, tools, tool):
         assert "delegate_tasks" not in tools
         verify_only(root, thread, turn, tools, tool, build=True, child=True)
         return
-    enabled = label == "managedCommand"
+    enabled = label in ("managedCommand", "managedChat")
     assert facts.get("project_commands", False) is enabled and not facts.get("native_commands"), facts
     assert ("run_project_command" in tools) == enabled, (label, list(tools))
 
-    forbidden = ["exec_command","shell_command","run_isolated_command","ticket_build"]
+    forbidden = ["exec_command","write_stdin","shell_command","run_isolated_command","ticket_build"]
     if not enabled:
         forbidden.append("run_project_command")
     for name in forbidden:
@@ -85,6 +84,9 @@ def exercise(root, thread, turn, label, tools, tool):
         return
     schema = tools["run_project_command"]["inputSchema"]
     assert schema["required"] == ["command"] and not schema["additionalProperties"], schema
+    assert (facts["execution_os"], facts["shell"]) == ("Linux", "/bin/sh"), facts
+    if label == "managedChat":
+        return
     invalid = [("cwd","../q"),("cwd","@output/"),("root","../q"),("path","unexpected.txt")]
     for index, (key, value) in enumerate(invalid):
         reply = tool(thread,turn,f"invalid-{index}","run_project_command",

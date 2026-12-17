@@ -13,10 +13,17 @@ inline bool samePath(const QString& left, const QString& right) {
 #endif
 }
 
+inline bool outsideScratch(const QString& path, QString& error) {
+    if (!ProjectFileAccess::inScratch(path)) return true;
+    error = QStringLiteral("不能选择 AgentApp 临时目录 %1 或其子目录。").arg(ProjectFileAccess::ScratchName);
+    return false;
+}
+
 // Compare the drive before touching any path in the selected share.
 inline bool checkRoot(const QString& path, const ProjectFileAccess::DriveBinding& drive,
                       const QString& expected, QString& error, QString* spelling = nullptr) {
     error.clear();
+    if (!outsideScratch(path, error)) return false;
     if (!drive.available()) {
         error = QStringLiteral("无法访问项目驱动器，请检查连接和映射：%1").arg(path);
         return false;
@@ -83,6 +90,7 @@ inline bool normalizeAdditional(QString& path, QString& error) {
         return false;
     }
     path = QDir::cleanPath(path);
+    if (!outsideScratch(path, error)) return false;
     const auto tail = path.mid(volume);
     if (!TicketPaths::safeRelative(tail) || !TicketPaths::allowedName(tail)) {
         error = QStringLiteral("附加工作目录不能是磁盘根目录、受保护目录或无效路径：%1").arg(path);
@@ -118,7 +126,9 @@ inline QStringList resolveChecked(const QString& projectPath, const QStringList&
         return {};
     }
     QStringList directories;
-    for (const auto& relative : relativeDirectories) {
+    for (auto relative : relativeDirectories) {
+        relative.replace('\\', '/');
+        if (!outsideScratch(relative, error)) return {};
         if (relative == ".") {
             directories.append(projectPath);
             continue;

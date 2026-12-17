@@ -118,6 +118,22 @@ add_custom_target(AgentAppCodexRelease
 add_dependencies(AgentApp AgentAppCodexRelease)
 
 if(WIN32)
+    # Codex recognises PowerShell by its basename. Keep this entry point in
+    # a private directory, never on PATH or beside the user's applications.
+    set(command_host_dir "${agent_bin}/GameSproutCommandHost")
+    add_executable(AgentAppCommandHost WindowsCommandHost.cpp WindowsCommandHost.rc)
+    target_compile_features(AgentAppCommandHost PRIVATE cxx_std_20)
+    target_compile_options(AgentAppCommandHost PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>")
+    target_link_libraries(AgentAppCommandHost PRIVATE Qt6::Core shell32 ole32 advapi32)
+    set_target_properties(AgentAppCommandHost PROPERTIES
+        OUTPUT_NAME powershell RUNTIME_OUTPUT_DIRECTORY "${command_host_dir}")
+    add_custom_target(AgentAppCommandRuntime
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${command_host_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:Qt6::Core>" "${command_host_dir}"
+        VERBATIM)
+    add_dependencies(AgentAppCommandHost AgentAppCommandRuntime)
+    add_dependencies(AgentApp AgentAppCommandHost)
+
     # Foundation stages its private libraries and matching CRT beside Foundation.dll.
     function(agent_sdk_dlls directory sources outputs)
         file(GLOB names CONFIGURE_DEPENDS LIST_DIRECTORIES false RELATIVE "${directory}" "${directory}/*.dll")

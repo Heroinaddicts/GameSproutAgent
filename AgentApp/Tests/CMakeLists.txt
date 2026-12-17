@@ -541,6 +541,25 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeOutputBatch.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-output-batch/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeOutputBatch PROPERTIES TIMEOUT 150)
+    if(WIN32)
+        add_test(NAME Agent.Execution.NativeWindowsCommand COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeWindowsCommand.py" "$<TARGET_FILE:AgentAppTestHost>"
+            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-command/$<CONFIG>")
+        set_tests_properties(Agent.Execution.NativeWindowsCommand PROPERTIES TIMEOUT 150)
+        # Windows waits at least 10 + 5 + 10 seconds for launch A, poll A and launch B.
+        # Keep competing CTest workloads off the machine while both commands run concurrently.
+        set(native_batch_command ${relay_test_python} -B "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeCommandBatch.py"
+            "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentNativeMemoryIsolationView>")
+        add_test(NAME Agent.Execution.NativeCommandBatch COMMAND ${native_batch_command}
+            --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-command-batch/$<CONFIG>")
+        set_tests_properties(Agent.Execution.NativeCommandBatch PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+        if(AGENTAPP_TEST_MAPPED_PARENT)
+            add_test(NAME Agent.Execution.NativeCommandBatchMapped COMMAND ${native_batch_command}
+                --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-command-mapped/$<CONFIG>"
+                --mapped-parent "${AGENTAPP_TEST_MAPPED_PARENT}")
+            set_tests_properties(Agent.Execution.NativeCommandBatchMapped PROPERTIES LABELS mapped-project RUN_SERIAL TRUE TIMEOUT 60)
+        endif()
+    endif()
     add_test(NAME Agent.Context.NativeToolRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeToolRecovery.py"
         --exe "${test_codex_exe}"
@@ -607,7 +626,7 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckModelSettingsRelay.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentModelSettingsRelayView>" "${CMAKE_CURRENT_BINARY_DIR}/session-model-relay/$<CONFIG>" --sessions)
     set_tests_properties(Agent.Context.SessionModelRelay PROPERTIES TIMEOUT 90)
-    foreach(case IN ITEMS ContextProjection TaskUsage UsageRecovery RecoveryMemory RecoveryPolicy RecoveryRelay ToolEvidence VerifiedLessons UnknownRecoveryRelay NativeCorrection OutputBatch ReceiptHistory)
+    foreach(case IN ITEMS ContextProjection TaskUsage UsageRecovery RecoveryMemory RecoveryPolicy RecoveryRelay ToolEvidence VerifiedLessons UnknownRecoveryRelay NativeCorrection NativeCommand OutputBatch ReceiptHistory)
         add_test(NAME Agent.Context.${case} COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/${case}Tests.py")
         set_tests_properties(Agent.Context.${case} PROPERTIES TIMEOUT 60)

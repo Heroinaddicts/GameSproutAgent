@@ -586,7 +586,8 @@ int main(int argc, char** argv) {
         if (!plan.guarded || plan.error.isEmpty() || !plan.directory.isEmpty() || !plan.fileName.isEmpty())
             expect(text, "unblocked", "blocked");
     }
-    for (const auto& text : {"只读分析测试覆盖情况，不要运行已有测试","Review test coverage. Do not run the tests."}) {
+    for (const auto& text : {"只读，说明如何运行测试", "只读分析测试覆盖情况，不要运行已有测试",
+                             "Review test coverage. Do not run the tests."}) {
         const auto plan = planFor(text);
         if (plan.verificationOnly || !plan.readOnly || plan.projectCommands || plan.destination.guarded)
             expect(text,"execution allowed","read only");
@@ -602,12 +603,19 @@ int main(int argc, char** argv) {
                               "请用原生终端执行 git status", "重启系统服务", "Build the project",
                               "Deploy the app", "git status", "Run this command in the terminal: pwd"})
         if (!planFor(text).projectCommands) expect(text, "restricted", "project command");
-    for (const auto& text : {"", "你好", "未知任务", "读一下命令行脚本", "分析构建日志", "请不要编译",
-                              "输出结果", "用脚本读取文件", "如何运行测试？", "示例：执行命令 git status",
-                              "请执行命令导出报告", "编译项目并导出报告", "查看 build/test.py", "README 中的 git status",
-                              "Help me understand the build", "Read the script", "Do not run tests", "Explain git status",
-                              "build/test.py", "Build logs", "不要执行命令，编译项目", "git status 是什么", "编译目录里有什么",
-                              "请查看命令行输出，分析测试结果", "仅做只读分析", "模板：请执行命令 git status"})
+    for (const auto& text : {"", "   ", "请不要编译", "请执行命令导出报告", "编译项目并导出报告",
+                              "Do not run tests", "不要执行命令，编译项目", "仅做只读分析"})
         if (planFor(text).projectCommands) expect(text, "project command", "restricted");
+    // Plain text remains eligible for host policy without becoming an explicit command request.
+    for (const QString& text : {"你好", "继续", "这里有什么？", "未知任务", "读一下命令行脚本", "分析构建日志",
+                                "输出结果", "用脚本读取文件", "示例：执行命令 git status", "查看 build/test.py",
+                                "README 中的 git status", "Help me understand the build", "Read the script",
+                                "如何运行测试？", "Explain git status", "build/test.py", "Build logs", "git status 是什么", "编译目录里有什么",
+                                "请查看命令行输出，分析测试结果", "模板：请执行命令 git status"}) {
+        const auto parsed = OutputIntent::detail::parse(text, OutputIntent::detail::masked(text), false);
+        const auto plan = planFor(text);
+        if (parsed.command || plan.verificationOnly || !plan.projectCommands)
+            expect(text, "explicit command, verification or restricted", "ordinary text");
+    }
     return failures == 0 ? 0 : 1;
 }

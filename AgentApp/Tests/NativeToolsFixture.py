@@ -2,8 +2,18 @@
 from functools import lru_cache
 import importlib.util
 import json
+import os
 from pathlib import Path
 import uuid
+
+
+def local_shell(unix_name, unix_path):
+    if os.name != "nt":
+        return dict(name=unix_name, path=unix_path)
+    path = Path(os.environ["CODEX_POWERSHELL_PATH"])
+    assert path.is_absolute() and path.parts[-2:] == ("GameSproutCommandHost", "powershell.exe")
+    assert path.is_file() and path.parent not in map(Path, os.environ["PATH"].split(os.pathsep))
+    return dict(name="powershell", path=str(path))
 
 
 @lru_cache(maxsize=2)
@@ -57,6 +67,7 @@ def catalog(params):
     functions = params["dynamicTools"]
     table = {t["name"]: t for t in functions}
     assert len(table) == len(functions)
+    assert not {"exec_command", "write_stdin"}.intersection(table)
     assert {"read_file", "create_file", "ticket_build", "delegate_tasks", "collaboration_request"} <= table.keys()
     assert all(t["type"] == "function" and not t.get("namespace") and t["inputSchema"] and
                not t["name"].startswith("mcp__") for t in functions)

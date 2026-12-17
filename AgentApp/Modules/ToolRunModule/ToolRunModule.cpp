@@ -26,6 +26,7 @@
 #include <QDir>
 #include <QtConcurrentRun>
 #include <algorithm>
+#include <utility>
 
 namespace {
 QString digest(const QString& value) {
@@ -159,8 +160,34 @@ bool ToolRunModule::Launch(AgentApp::AgentModuleApi*) {
     root_ = QDir(projects_->DataDirectory()).filePath("project-tool-runs");
     if (!QDir().mkpath(root_)) return false;
     // A crashed process can leave a large copy. Never enumerate it on the UI thread.
-    pool_.start([] { CommandScratch::recover(); });
+    pool_.start([data=projects_->DataDirectory()] { CommandScratch::recoverRegistered(data); });
     return true;
+}
+
+void ToolRunModule::RecoverNativeScratch(const QString& directory,const QString& driveIdentity) {
+    if (directory.isEmpty() || !projects_) return;
+    {
+        QMutexLocker guard(&recoveryMutex_);
+        pendingRecovery_.insert({directory,driveIdentity});
+        if (recovering_) return;
+        recovering_ = true;
+    }
+    pool_.start([this,data=projects_->DataDirectory()] {
+        for (;;) {
+            decltype(pendingRecovery_) batch;
+            {
+                QMutexLocker guard(&recoveryMutex_);
+                if (pendingRecovery_.isEmpty()) {
+                    recovering_ = false;
+                    return;
+                }
+                batch.swap(pendingRecovery_);
+            }
+            // Requests arriving during enumeration stay queued for the next pass.
+            for (const auto& target : std::as_const(batch))
+                CommandScratch::recover({target.first,target.second,data});
+        }
+    });
 }
 
 namespace {
@@ -407,6 +434,35 @@ QString ToolRunModule::PreviewRoot(const QString& projectId) const {
     return {};
 }
 
+namespace {
+bool bindScratch(IProjectModule& projects,AgentProject project,ProjectToolCall& call,QString& error) {
+    if (call.name != "rea_inspect" && call.name != "ticket_build" && call.name != "export_command"
+        && call.name != "run_project_command" && call.name != "run_isolated_command") return true;
+    call.scratchDataDirectory = projects.DataDirectory();
+    if (call.scratchDirectory.isEmpty()) {
+        call.scratchDirectory = project.outputDirectory;
+        call.scratchDriveIdentity = project.driveIdentityFor(call.scratchDirectory);
+    }
+    if (!call.scratchDirectory.isEmpty()) {
+        auto identity = project.driveIdentityFor(call.scratchDirectory);
+        const auto configured = project.configuredDirectoryFor(call.scratchDirectory);
+        if (identity.isNull() && !configured.isEmpty()) {
+            const auto id = project.id;
+            if (!projects.BindProjectDirectory(id,configured,project,error)) return false;
+            identity = project.driveIdentityFor(call.scratchDirectory);
+            if (identity.isNull()) return false;
+        }
+        if (identity.isNull()) return true; // Explicit per-turn output, verified by CommandScratch.
+        if (call.scratchDriveIdentity.isNull() || SessionDirectories::samePath(identity,call.scratchDriveIdentity)) {
+            call.scratchDriveIdentity = identity;
+            return true;
+        }
+    }
+    error = QStringLiteral("无法确认本次任务的输出目录或驱动器映射。");
+    return false;
+}
+}
+
 void ToolRunModule::InspectLocal(const QString& projectId,const QJsonObject& args,
                                  std::shared_ptr<std::atomic_bool> cancelled,Completion done) {
     if (!done) return;
@@ -422,6 +478,13 @@ void ToolRunModule::InspectLocal(const QString& projectId,const QJsonObject& arg
         done(false,ReaInspect::failure("REA_BUSY",QStringLiteral("已有分析正在进行，请稍后重试。")).text);
         return;
     }
+    ProjectToolCall call;
+    call.name = "rea_inspect";
+    if (!bindScratch(*projects_,project,call,error)) {
+        done(false,ReaInspect::failure("INVALID_WORKSPACE",error).text);
+        return;
+    }
+    const CommandScratch::Target target{call.scratchDirectory,call.scratchDriveIdentity,call.scratchDataDirectory};
     // A switch away and back between two Update ticks must also retire a preview.
     if (!previewWatch_) previewWatch_ = projects_->Subscribe([this] {
         for (const auto& preview : previews_)
@@ -433,10 +496,10 @@ void ToolRunModule::InspectLocal(const QString& projectId,const QJsonObject& arg
     preview->root = root;
     preview->cancelled = cancelled ? std::move(cancelled) : std::make_shared<std::atomic_bool>(false);
     preview->done = std::move(done);
-    preview->result = QtConcurrent::run(&pool_,[preview,args,identity=project.rootDriveIdentity] {
+    preview->result = QtConcurrent::run(&pool_,[preview,args,target,identity=project.rootDriveIdentity] {
         return ReaInspect::Execute(preview->root,args,[&] {
             return preview->cancelled->load() || preview->invalidated.load();
-        },identity);
+        },identity,target);
     });
     previews_.append(preview);
 }
@@ -453,7 +516,7 @@ bool ToolRunModule::BindProjectDrive(ProjectToolCall& call, QString& error) cons
         const auto owner = roster->FindSession(entry.id,call.sessionId);
         if (!owner) continue;
         if (call.ticketNumber && call.cwd == QDir(call.ticketDirectory).filePath("workspace")) {
-            if (call.rootDriveIdentity.isEmpty()) return true; // Private ticket directories never opt in.
+            if (call.rootDriveIdentity.isEmpty()) return bindScratch(*projects_,entry,call,error);
             break;
         }
         if (!ProjectFileAccess::within(entry.path,call.cwd) &&
@@ -478,7 +541,7 @@ bool ToolRunModule::BindProjectDrive(ProjectToolCall& call, QString& error) cons
                 call.outputDriveIdentity = output;
             }
         }
-        return true;
+        return bindScratch(*projects_,project,call,error);
     }
     error = QStringLiteral("无法确认工具所属的项目目录或驱动器映射。");
     return false;
@@ -541,6 +604,10 @@ void ToolRunModule::ExecuteChildTest(const ProjectToolCall& request, const Child
         (!call.rootDriveIdentity.isNull() && !SessionDirectories::samePath(call.rootDriveIdentity,project.rootDriveIdentity)) ||
         SessionDirectories::resolve(project,binding.scope,error).value(0) != task->cwd) {
         done(false,QStringLiteral("无法核对临时测试所绑定的项目与职责目录。"));
+        return;
+    }
+    if (!bindScratch(*projects_,project,call,error)) {
+        done(false,error);
         return;
     }
     call.rootDriveIdentity = project.rootDriveIdentity;

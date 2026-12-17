@@ -47,6 +47,8 @@ void CodexAdapterModule::SettingsUpdated(const QString& sessionId, const QJsonOb
     session.effectiveSettings = settings;
     if (!session.workspace.normalize(session.effectiveSettings, "sandboxPolicy", session.isolatedDynamicTools))
         session.effectiveSettings = {};
+    if (session.nativeCommands && !session.turnId.isEmpty() && !CanRunProjectCommands(sessionId,session))
+        StopNativeCommands(sessionId,session);
     auto change = policyChanges_.find(sessionId);
     if (change == policyChanges_.end()) return;
     change->confirmed = CodexApprovalPolicy::For(change->mode, terminal).Matches(session.effectiveSettings, "sandboxPolicy", session.roots);

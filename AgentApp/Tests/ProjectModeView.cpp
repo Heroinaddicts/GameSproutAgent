@@ -57,6 +57,15 @@ class ProjectModeView final : public AgentApp::IAgentView {
             check(projects_->ExecutionMode() == ProjectCollaborationMode::Serial && selector_->currentText() == QStringLiteral("串行"),
                   "Legacy project did not default to serial");
             check(workspace_.mkdir("worker-a"),"Could not create the isolated worker directory");
+            check(workspace_.mkpath("Output/.agentapp-scratch/active"),"Could not create scratch fixture");
+            for (const QString path : {"Output/.agentapp-scratch","Output/.agentapp-scratch/active"}) {
+                const auto count = sessions_->Sessions("p").size();
+                error.clear();
+                check(!sessions_->CreateChildSession("p","Hidden","Private task",path,error) &&
+                      !error.isEmpty() && sessions_->Sessions("p").size() == count,
+                      "Scratch directory became a session assignment");
+            }
+            error.clear();
             for (const QString name : {"A","B","C"})
                 check(sessions_->CreateChildSession("p",name,name,name == "A" ? "worker-a" : ".",error),error);
         }
@@ -169,7 +178,10 @@ class ProjectModeView final : public AgentApp::IAgentView {
             const auto file = data.absoluteFilePath("projects.json");
             const auto count = projects_->Projects().size();
             check(QFileInfo(file).isFile(), "Expected a regular file in the test profile");
-            for (const auto& invalid : {data.absoluteFilePath("../other"), file}) {
+            for (const auto& invalid : {data.absoluteFilePath("../other"), file,
+                                        workspace_.absoluteFilePath("Output/.agentapp-scratch"),
+                                        workspace_.absoluteFilePath("Output/.agentapp-scratch/active")}) {
+                check(QFileInfo::exists(invalid),"Expected an existing invalid target");
                 error.clear();
                 check(!projects_->OpenProject(invalid,error) && !error.isEmpty() &&
                       projects_->ActiveProjectId() == "p" && projects_->Projects().size() == count,

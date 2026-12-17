@@ -305,6 +305,20 @@ class Ledger:
             return db.execute("SELECT 1 FROM consumed_corrections WHERE turn=? AND proposal=?",
                               (turn,proposal)).fetchone() is not None
 
+    def correction_available(self, turn, billing, retry_limit):
+        """Read-only hint for progress streaming. Issuance and reserve remain authoritative."""
+        if retry_limit == 0:
+            return False
+        if not self.opened and not self.holds.exists():
+            return True
+        with self._transaction() as db:
+            if db.execute("SELECT 1 FROM consumed_corrections WHERE turn=?", (turn,)).fetchone():
+                return False
+            if retry_limit < 0:
+                return True
+            held = db.execute("SELECT count(*) FROM holds WHERE task=? AND retry=1", (billing,)).fetchone()[0]
+            return self.tasks.get(billing,{}).get("retries",0) + held < retry_limit
+
     def issue_correction(self, turn, billing, receipt, proposal):
         """Claim the turn before publishing the one-use response header."""
         with self._transaction() as db:

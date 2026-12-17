@@ -71,6 +71,7 @@ inline QString snapshot(const QString& root,const QString& target,const CommandS
             if (timer.elapsed()>15000 || manifest.size()>=MaxEntries) return "DIRECTORY_LIMIT";
             entries.next();
             const auto entry=entries.fileInfo();
+            if (ProjectFileAccess::inScratch(entry.fileName())) continue;
             const auto name=tail.isEmpty() ? entry.fileName() : tail+"/"+entry.fileName();
             const auto projectPath=target+"/"+name;
             if (!allowed(projectPath) || ProjectFileAccess::isLink(entry) || manifest.contains(name))
@@ -91,7 +92,7 @@ inline QString snapshot(const QString& root,const QString& target,const CommandS
             if (!ordinaryFile(base,from,drive)) return "OUT_OF_SCOPE";
             const auto length=from.size();
             if (length<0 || length>MaxBytes-out.bytes) return "DIRECTORY_LIMIT";
-            if (!to.open(QIODevice::WriteOnly|QIODevice::NewOnly) || !ordinaryFile(privateRoot,to))
+            if (!to.open(QIODevice::WriteOnly|QIODevice::NewOnly) || !ordinaryFile(privateRoot,to,scratch.drive()))
                 return "REA_INPUT_FAILED";
             QCryptographicHash hash(QCryptographicHash::Sha256);
             for (qint64 left=length;left>0;) {

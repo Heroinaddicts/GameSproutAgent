@@ -46,6 +46,8 @@ class Peer(Responses):
         if self.path != "/v1/responses" or not request.get("stream") or not peer.plan:
             return self.send_error(400, "Unexpected inference")
         items = peer.plan.pop(0)
+        if callable(items):
+            items = items(request)
         events = frames(*items)
         for event in (events[0], events[-1]):
             event["response"]["id"] = f"resp_{peer.stage}_{len(peer.calls)}"

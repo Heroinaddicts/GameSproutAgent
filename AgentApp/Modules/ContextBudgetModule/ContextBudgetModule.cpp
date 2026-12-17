@@ -99,6 +99,7 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
         row.remove("budgetPolicy");
         row.remove("reviewerModel");
         row.remove("reviewBinding");
+        row.remove("nativeProcesses");
         it.value() = row;
     }
     settings_ = api->GetAgentModule<IModelSettings>("ProjectModule");
@@ -356,7 +357,7 @@ bool ContextBudgetModule::EnsureExecutionPolicy(QString& error) {
     return publishedExecutionPolicy_ == ExecutionPolicy() || Save(error);
 }
 
-bool ContextBudgetModule::Save(QString& error) {
+bool ContextBudgetModule::Save(QString& error, bool revoking) {
     const auto execution = ExecutionPolicy();
     auto published = agents_;
     for (auto it = published.begin(); it != published.end(); ++it) {
@@ -381,8 +382,8 @@ bool ContextBudgetModule::Save(QString& error) {
         publishedExecutionPolicy_ = execution;
         return true;
     }
-    if (publishedExecutionPolicy_ != execution) {
-        // A failed atomic replace leaves the previous (possibly parallel) mode
+    if (revoking || publishedExecutionPolicy_ != execution) {
+        // A failed atomic replace leaves the previous mode or terminal grants
         // readable. Revoke the running listener, including tool continuations.
         publishedExecutionPolicy_ = {};
         error = QStringLiteral("无法发布模型执行策略，已暂停模型请求。") + error;
@@ -443,6 +444,7 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
                              pinnedContext.isEmpty() && modelProfileId.isEmpty();
     QString routeError;
     if (!closeReview) {
+        row.remove("nativeProcesses");
         QString parentToken;
         const auto owner = pinnedContext.value("session_id").toString();
         const bool delegated = role == AgentContextRole::Reader || role == AgentContextRole::Tester;
@@ -485,6 +487,14 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         facts["agent_id"] = id;
         facts["agent_role"] = roleName(role);
         row["pinnedContext"] = facts;
+        if (routeError.isEmpty() && facts.value("native_commands").toBool() &&
+            facts.value("session_id") == id && !projectId.isEmpty() &&
+            (role == AgentContextRole::ProjectLead || role == AgentContextRole::ComponentLead)) {
+            // Turn IDs arrive after Bind. A new binding also invalidates any
+            // in-flight command response from an otherwise identical turn.
+            row["nativeProcesses"] = QJsonObject{{"binding", QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                                                 {"turn", QString{}}, {"ids", QJsonArray{}}};
+        }
     }
     const bool taskChanged = threadChanged || previousTask != bindingTask(row);
     const bool usageChanged = taskChanged || oldToken != row.value("modelRoute");
@@ -528,10 +538,18 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
         // Publish both generations before switching the atomic binding on disk. Requests
         // that already resolved the older token may finish with their original route.
         const bool added = routes_.size() != priorRoutes.size();
-        if ((added && !PublishRoutes(error)) || !Save(error)) {
+        const bool revoke = !closeReview && prior.value(id).toObject().contains("nativeProcesses");
+        const bool routesReady = !added || PublishRoutes(error);
+        if (!routesReady || !Save(error, revoke)) {
             agents_ = prior;
+            if (revoke) {
+                auto restored = prior.value(id).toObject();
+                restored.remove("nativeProcesses");
+                agents_.insert(id, restored);
+            }
             routes_ = priorRoutes;
             if (added) { QString ignored; PublishRoutes(ignored); }
+            if (!routesReady && revoke) { QString ignored; Save(ignored, true); }
             return false;
         }
         const auto size = routes_.size();
@@ -548,6 +566,44 @@ bool ContextBudgetModule::Bind(const QString& id, AgentContextRole role, const Q
     }
     if (!routeError.isEmpty()) { error = routeError; return false; }
     return true;
+}
+
+void ContextBudgetModule::NativeProcess(const QString& actor, const QString& thread, const QString& turn,
+                                        const QString& processId, bool active) {
+    auto row = agents_.value(actor).toObject();
+    auto live = row.value("nativeProcesses").toObject();
+    const auto bound = live.value("turn").toString();
+    if (live.isEmpty() || actor.isEmpty() || thread.isEmpty() || turn.isEmpty() ||
+        row.value("thread") != thread || (!bound.isEmpty() && bound != turn)) return;
+    if (!active && processId.isEmpty()) {
+        row.remove("nativeProcesses");
+    } else {
+        auto ids = live.value("ids").toArray();
+        if (!processId.isEmpty()) {
+            bool ok = false;
+            const int id = processId.toInt(&ok);
+            if (!ok || id <= 0 || QString::number(id) != processId) return;
+            auto exited = live.value("exited").toArray();
+            if (active) {
+                if (ids.contains(id) || exited.contains(id)) return;
+                ids.append(id);
+            } else {
+                if (!ids.contains(id)) return;
+                for (qsizetype i = 0; i < ids.size(); ++i) {
+                    if (ids.at(i) == id) { ids.removeAt(i); break; }
+                }
+                // unified_exec may still have the last page to drain after exit.
+                exited.append(id);
+                live["exited"] = exited;
+            }
+        } else if (!bound.isEmpty()) return;
+        live["turn"] = turn;
+        live["ids"] = ids;
+        row["nativeProcesses"] = live;
+    }
+    agents_.insert(actor, row);
+    QString error;
+    if (!Save(error, true)) qCritical().noquote() << error;
 }
 
 ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentContextRole role, const QString* selectedProfile) const {

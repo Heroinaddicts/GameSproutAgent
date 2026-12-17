@@ -206,7 +206,10 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
         QEventLoop loop;
         bool done=false;
         QString failure;
-        workflow_->FinishSessionWork(lead_,key,[]{ return true; },[&](const QString& reason) {
+        AgentProject project;
+        require(projects_->CheckProjectRoot(direct,project,error_),error_);
+        workflow_->FinishSessionWork(lead_,key,project.outputDirectory,project.driveIdentityFor(project.outputDirectory),
+                                     []{ return true; },[&](const QString& reason) {
             failure=reason;
             done=true;
             loop.quit();

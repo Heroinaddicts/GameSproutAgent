@@ -60,7 +60,9 @@ public:
     virtual QJsonObject SessionProgress(const QString& actor) const = 0;
     virtual bool AdvanceSessionWork(const QString& actor, qint64 key, const QString& action,
                                     const QJsonObject& data, QString& error) = 0;
-    virtual void FinishSessionWork(const QString& actor, qint64 key, std::function<bool()> current,
+    // Keep the turn's output grant even if the project settings changed while it ran.
+    virtual void FinishSessionWork(const QString& actor, qint64 key, const QString& scratchDirectory,
+                                   const QString& scratchDriveIdentity, std::function<bool()> current,
                                    std::function<void(QString)> done) = 0;
 };
 

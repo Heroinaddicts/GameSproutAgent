@@ -153,7 +153,11 @@ struct TicketWriteFixture {
 
     ProjectToolCall call(QString id, QString name, QJsonObject args) const {
         args["path"] = rel;
-        return {"actor","thread","turn",id,root,name,args,1,1,ticket};
+        ProjectToolCall result{"actor","thread","turn",id,root,name,args,1,1,ticket};
+        result.scratchDirectory = root + "/Output";
+        result.scratchDriveIdentity = QStringLiteral("");
+        result.scratchDataDirectory = QFileInfo(root).absolutePath();
+        return result;
     }
 
     ProjectToolCall patch(QString id, QByteArray from, QString to) const {
@@ -350,6 +354,9 @@ struct TicketWriteFixture {
         ProjectToolCall c{"actor","thread","turn",id,root,"export_command",{{"path",path},{"command",script}}};
         if (!inputs.isUndefined()) c.arguments["inputs"] = inputs;
         c.outputDirectory = outputDirectory;
+        c.scratchDirectory = outputDirectory.isEmpty() ? root + "/Output" : outputDirectory;
+        c.scratchDriveIdentity = QStringLiteral("");
+        c.scratchDataDirectory = QFileInfo(root).absolutePath();
         const bool cancel = expectedError == "CANCELLED";
         int replies = 0;
         bool success = false;
@@ -467,6 +474,9 @@ void projectCommand() {
     const auto run = [&](QString id, QString command, QString expected, QString cwd = "Owner", bool cancel = false) {
         ProjectToolCall call{"actor","thread","turn",id,f.root,"run_project_command",
                              {{"cwd",cwd},{"command",command}}};
+        call.scratchDirectory = base + QStringLiteral("/外部 输出");
+        call.scratchDriveIdentity = QStringLiteral("");
+        call.scratchDataDirectory = base;
         call.cancelled = std::make_shared<std::atomic_bool>(false);
         QString reply;
         int count = 0;
@@ -500,6 +510,11 @@ void projectCommand() {
     run("cancel","touch /tmp/stopped; /bin/sh -c 'sleep 60' & wait","cancelled","Owner",true);
     run("next","test ! -e run-test && test ! -e /tmp/child.tmp && test ! -e /tmp/failed && test ! -e /tmp/stopped","completed");
     run("outside","echo invalid","failed","../");
+    const auto bucket = base + QStringLiteral("/外部 输出/.agentapp-scratch");
+    check(QDir().rmdir(bucket),"command did not use and release its selected output");
+    writeFile(bucket,"keep");
+    run("invalid-scratch","printf must-not-run","failed");
+    check(version(bucket)==hash("keep") && !QFileInfo::exists(f.root+"/Output"),"fell back to an untrusted scratch");
     qInfo("Verified project scratch, child writes, exit, cancellation, fresh state and scope");
 }
 
@@ -616,7 +631,11 @@ void exportCommand() {
     check(!QFileInfo::exists(base+"/escaped.md") && !QFileInfo::exists(f.root+"/@output") &&
           !QFileInfo::exists(f.root+"/Owner/new.txt") && version(out+"/report.md")==hash("# Result\n"),
           "unauthorized path or overwrite reached disk");
-    const auto entries = QDir(out).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,QDir::Name);
+    const auto flags = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
+    auto entries = QDir(out).entryList(flags,QDir::Name);
+    const QDir bucket(out + "/.agentapp-scratch");
+    check(bucket.exists() && bucket.entryList(flags).isEmpty(), "export command left scratch files");
+    entries.removeOne(".agentapp-scratch");
     check(entries==QStringList{"isolated.txt","max.bin","raw.bin","report.md"},"unexpected files after failed exports");
     qInfo("Verified isolated shell and child, host guards, raw stdout, 8 MiB boundary and failed exports");
 }
@@ -792,8 +811,11 @@ void unavailablePlatform() {
     if (isolation["requiresProbe"]==true) return; // Never start an actual supervisor in this test.
 #endif
     check(PlatformCapabilities::probe()==capabilities,"probe lost the unavailable launcher");
-    const ProjectToolCall command{"actor","thread","turn","no-launcher",fixture.root,"run_project_command",
-                                  {{"cwd","Owner"},{"command","echo unavailable"}}};
+    ProjectToolCall command{"actor","thread","turn","no-launcher",fixture.root,"run_project_command",
+                            {{"cwd","Owner"},{"command","echo unavailable"}}};
+    command.scratchDirectory = fixture.root + "/Output";
+    command.scratchDriveIdentity = QStringLiteral("");
+    command.scratchDataDirectory = QFileInfo(fixture.root).absolutePath();
     const auto row = fixture.run(command);
     check(row["status"]=="failed" && row["output"]==isolation["reason"] &&
           version(fixture.target)==hash("old"),"missing isolation did not produce a clear refusal");

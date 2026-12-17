@@ -59,6 +59,10 @@ public:
     virtual bool Bind(const QString& agentId, AgentContextRole role, const QString& threadId,
                       QString& error, const QString& reviewerModel = {}, const QString& projectId = {},
                       const QJsonObject& pinnedContext = {}, const QString& modelProfileId = {}) = 0;
+    // Only the adapter's native commandExecution lifecycle can register a live process.
+    // An empty processId with active=false closes the turn.
+    virtual void NativeProcess(const QString& actor, const QString& thread, const QString& turn,
+                               const QString& processId, bool active) {}
     // Pass the selected session profile to preview the next turn before a route is bound.
     virtual ContextBudgetSnapshot Snapshot(const QString& agentId, AgentContextRole role = AgentContextRole::ComponentLead,
                                            const QString* selectedProfile = nullptr) const = 0;

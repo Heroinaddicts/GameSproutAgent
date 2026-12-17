@@ -24,6 +24,10 @@ struct ProjectToolCall {
     bool verificationOnly = false; // Host-bound restriction, never a tool argument or an approval grant.
     QString rootDriveIdentity; // Host snapshot for the project drive. Never provided by a tool argument.
     QString outputDriveIdentity; // Null for a one-off destination with no registered drive identity.
+    // Frozen by the host for temporary work only. Never grants publication rights.
+    QString scratchDirectory;
+    QString scratchDriveIdentity;
+    QString scratchDataDirectory; // Supplied by ToolRunModule only; never in arguments or receipts.
 };
 
 struct ProjectToolRecord {
@@ -57,4 +61,6 @@ public:
     virtual void WhenReady(const QString& sessionId, std::function<void()> ready) = 0;
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
     virtual void Unsubscribe(quint64 subscription) = 0;
+    // Schedule a background lease scan after a native process tree stops.
+    virtual void RecoverNativeScratch(const QString& directory, const QString& driveIdentity) = 0;
 };

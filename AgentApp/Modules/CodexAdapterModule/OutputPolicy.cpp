@@ -195,7 +195,9 @@ QString Policy::instructions() const {
     if (partsRequired) return OutputIntent::publicationInstructions(fileName,revision);
     if (guarded) return QStringLiteral(
         "Use only published read and output tools. For export_command list only necessary files in inputs "
-        "relative to the first assigned root, or pass [] when no files are needed. If publication is unavailable, "
+        "relative to the first assigned root, or pass [] when no files are needed. For binary output, send the "
+        "finished file bytes to stdout and diagnostics to stderr. A saved script is not an executed export. "
+        "Confirm publication from the tool receipt. If publication is unavailable, "
         "report the limitation. Do not use a terminal, patch, delegate or change project files.");
     return {};
 }

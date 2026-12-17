@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 from collections import deque
-from NativeToolsFixture import actor_for, catalog, host_state, projected_menu
+from NativeToolsFixture import actor_for, catalog, host_state, local_shell, projected_menu
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import re
@@ -175,7 +175,7 @@ def native(root):
             if method == "thread/queue/start":
                 method, params = "turn/start", params["turn"]
         if method == "environment/info":
-            result = {"shell": {"name": "sh", "path": "/fixture/sh"}, "cwd": root.as_uri()}
+            result = {"shell": local_shell("sh", "/fixture/sh"), "cwd": root.as_uri()}
         elif method == "config/read":
             result = {"config": {}, "origins": {}}
         elif method in ("thread/start", "thread/resume"):

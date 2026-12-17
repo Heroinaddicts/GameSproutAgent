@@ -168,7 +168,7 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
 
 inline bool verify(const QList<CollaborationRequest>& tickets, const QString& root,
                    const QMap<qint64,QString>& directories, QString& error, QJsonObject* proof = nullptr,
-                   const QString& rootDriveIdentity = {}) {
+                   const QString& rootDriveIdentity = {}, const CommandScratch::Target& target = {}) {
     if (proof) *proof = {};
     if (tickets.isEmpty()) return true;
     const auto drive = ProjectFileAccess::DriveBinding::forPath(root);
@@ -178,7 +178,7 @@ inline bool verify(const QList<CollaborationRequest>& tickets, const QString& ro
         inputs.insert(path,digest);
         return true;
     };
-    if (!TicketBuildEvidence::scanInputs(root,true,record,error,TicketSource::Enumeration::Default,&drive)) return false;
+    if (!TicketBuildEvidence::scanInputs(root,true,record,error,TicketSource::Enumeration::Default,&drive,target)) return false;
     QList<detail::Requirement> required;
     QMap<QString,QList<QJsonObject>> witnessed;
     for (const auto& ticket : tickets)
@@ -204,12 +204,12 @@ inline bool verify(const QList<CollaborationRequest>& tickets, const QString& ro
             error.clear();
             return true;
         }
-        const auto& target = missing->target;
-        const auto location = target.contains("cwd")
-            ? QStringLiteral("system=%1, cwd=%2, ").arg(target["system"].toString(),target["cwd"].toString()) : QString{};
+        const auto& missingTarget = missing->target;
+        const auto location = missingTarget.contains("cwd")
+            ? QStringLiteral("system=%1, cwd=%2, ").arg(missingTarget["system"].toString(),missingTarget["cwd"].toString()) : QString{};
         error = QStringLiteral("当前集成版本缺少工单 #%1 对应的有效回执。请退回重验，按当前源码执行 "
                                "ticket_build(%2mode=%3, fresh=true)，成功后重新交付。")
-            .arg(missing->number).arg(location,target["mode"].toString("test"));
+            .arg(missing->number).arg(location,missingTarget["mode"].toString("test"));
     }
     return false;
 }

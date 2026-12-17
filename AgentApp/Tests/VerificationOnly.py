@@ -14,6 +14,7 @@ def seed(root):
     (base / "access_test.go").write_bytes(b'''package verify
 import ("testing"; "os")
 func TestReadOnlySource(t *testing.T) {
+    if os.TempDir() != "/tmp" || os.Getenv("AGENTAPP_SCRATCH") != "/tmp" { t.Fatal("wrong test scratch") }
     got, err := os.ReadFile("probe.txt")
     if err != nil || string(got) != "original" { t.Fatal("wrong input") }
     if os.WriteFile("probe.txt", []byte("overwritten"), 0600) == nil { t.Fatal("writable source") }

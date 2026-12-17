@@ -115,10 +115,11 @@ inline bool delivery(const QString& clause) {
     return !clause.contains(build) && clause.contains(redirect);
 }
 
-enum class Kind { Auto, As, Directory, File };
+enum class Kind { Auto, As, Directory, File, OutputDirectory };
 struct Request {
     bool guarded = false;
     bool command = false;
+    bool commandDenied = false;
     QList<std::pair<Kind, QString>> locations;
 };
 
@@ -169,9 +170,10 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
     static const auto noCommand = pattern(QStringLiteral(
         R"((?:禁止|不要|请勿|别|无需|不允许).{0,8}(?:命令|终端|执行|运行|编译|构建|部署)|)"
         R"(\b(?:do not|don't|never|without) (?:use|using|run|running|execute|executing|build|compile|deploy)\b)"));
-    if (chatOnly(shadow)) return {};
-    auto matches = clauses.globalMatch(shadow);
     Request result;
+    result.commandDenied = shadow.contains(noCommand);
+    if (chatOnly(shadow)) return result;
+    auto matches = clauses.globalMatch(shadow);
     while (matches.hasNext()) {
         const auto match = matches.next();
         const auto part = match.captured().trimmed();
@@ -189,7 +191,7 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
                 const auto start = opt.capturedEnd();
                 const auto next = nextOption.match(clause, start);
                 const auto end = next.hasMatch() ? next.capturedStart() : clause.size();
-                const auto kind = opt.hasCaptured("dir") ? Kind::Directory :
+                const auto kind = opt.hasCaptured("dir") ? Kind::OutputDirectory :
                                   opt.hasCaptured("file") ? Kind::File : Kind::Auto;
                 result.locations.append({kind, text.mid(match.capturedStart() + start, end - start).trimmed()});
             }
@@ -214,7 +216,7 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
         }
         const auto place = marker.match(clause);
         if (!place.hasMatch()) continue;
-        const auto kind = place.hasCaptured("dir") ? Kind::Directory :
+        const auto kind = place.hasCaptured("dir") ? Kind::OutputDirectory :
                           place.hasCaptured("file") ? Kind::File :
                           (place.captured().endsWith("为") || place.captured().endsWith("成") ||
                            place.captured().endsWith(" as", Qt::CaseInsensitive)) ? Kind::As : Kind::Auto;
@@ -231,7 +233,7 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
         if (value.endsWith('.') && !value.endsWith("..")) value.chop(1);
         result.locations.append({kind, value.trimmed()});
     }
-    if (shadow.contains(noCommand)) result.command = false;
+    if (result.commandDenied) result.command = false;
     result.guarded |= document && !result.command;
     return result;
 }
@@ -372,12 +374,16 @@ inline bool revisionRequest(const QString& userText, const QString& shadow, Task
 
 inline Plan destination(const detail::Request& request, const QString& projectRoot, const QString& projectDefault) {
     Plan result{request.guarded, projectDefault, {}, {}};
-    if (!result.guarded) return result;
     QString directory;
     for (const auto& [kind, value] : request.locations) {
-        if (!detail::addLocation(kind, value, projectRoot, directory, result.fileName))
-            return {true, {}, {}, QStringLiteral("无法确认唯一安全的输出位置。请指定一个绝对路径或项目相对路径，含空格的路径请加引号。")};
+        // A normal command can name its output directory. An input file,
+        // compiler -o argument or prose example cannot select its scratch.
+        if (!request.guarded && kind != detail::Kind::OutputDirectory) continue;
+        const auto type = kind == detail::Kind::OutputDirectory ? detail::Kind::Directory : kind;
+        if (!detail::addLocation(type, value, projectRoot, directory, result.fileName))
+            return {request.guarded, {}, {}, QStringLiteral("无法确认唯一安全的输出位置。请指定一个绝对路径或项目相对路径，含空格的路径请加引号。")};
     }
+    if (!request.guarded && directory.isEmpty()) return result;
     if (!directory.isEmpty()) result.directory = directory;
     if (!QDir::isAbsolutePath(result.directory) || result.directory.startsWith("//"))
         return {true, {}, {}, QStringLiteral("项目未设置有效的输出目录。")};
@@ -490,7 +496,9 @@ inline DocumentPlan planDocument(const QString& request, const QString& root, co
     const auto parsed = detail::parse(request,shadow,revise || create);
     const bool revision = revise && !parsed.command;
     const bool interactive = create && !parsed.command;
-    result.projectCommands = !parsed.guarded && parsed.command;
+    // Operation words distinguish a command from a document request. Only
+    // the host's current session and sandbox policy can grant execution.
+    result.projectCommands = !request.trimmed().isEmpty() && !result.readOnly && !parsed.guarded && !parsed.commandDenied;
     result.destination = destination(parsed,root,directory);
     const auto& plan = result.destination;
     if (!plan.guarded || !plan.error.isEmpty() || (!plan.fileName.isEmpty() && !textDocument(plan.fileName)))

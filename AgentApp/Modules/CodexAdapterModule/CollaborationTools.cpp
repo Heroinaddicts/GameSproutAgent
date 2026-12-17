@@ -446,14 +446,21 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             if (live->output.verificationOnly || child->task.spec.verificationOnly)
                 output.restrictToVerification();
         }
+        const auto role = ContextRole(actor);
+        const bool projectCommands = boundTurn && owner.id == actor && owner.threadId == thread &&
+            (role == AgentContextRole::ProjectLead || role == AgentContextRole::ComponentLead) &&
+            CanRunProjectCommands(actor,*live) && policy.Matches(live->effectiveSettings,"sandboxPolicy",roots);
+        const bool nativeCommands = projectCommands && output.scratch.bound() && !managedPowerShell_.isEmpty() &&
+            (live->startingTurn || live->nativeCommands) &&
+            owner.approvalMode == AgentApprovalMode::FullAccess && live->mode == AgentApprovalMode::FullAccess;
         const auto responsibility = child == children_.cend() ? owner.responsibility : child->task.spec.goal;
         QJsonObject facts{{"project_id",project.id},{"project_name",project.name},{"session_id",owner.id},
             {"verificationOnly",output.verificationOnly},
             {"allow_plan",boundTurn && CanUseTerminal(actor,*live)},
             {"learnableReadControls",tools_->LearnableReadControls()},
             {"output_directory",output.directory},{"output_only",output.guarded},
-            {"native_commands",false},
-            {"project_commands",output.projectCommands && !output.guarded && CanUseTerminal(actor,*live)},
+            {"native_commands",nativeCommands},
+            {"project_commands",projectCommands},
             {"output_writable",boundTurn && CanPublishOutput(actor,*live)},
             {"session_name",owner.name},{"relative_directories",QJsonArray::fromStringList(owner.relativeDirectories)},
             {"workspace_labels",QJsonArray::fromStringList(SessionDirectories::labels(owner, roots))},
@@ -463,7 +470,14 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
         output.bindParts(facts,!live->sessionWork.isEmpty(),live->isolatedWorkOrder,
                          live->documents.sources,boundTurn ? live->publication.progress() : QJsonObject{});
-        if (facts["project_commands"].toBool()) {
+        if (nativeCommands) {
+            facts["execution_os"] = "Windows";
+            facts["execution_environment"] = "exec_command runs managed Windows PowerShell in cwd on the actual host. "
+                "Put all one-off scripts, caches and temporary files in $env:AGENTAPP_SCRATCH and finish using them "
+                "in that same command. The host creates and reclaims it. Never guess the output root. "
+                "Use write_stdin only for a live session from this turn. When published, run_project_command is "
+                "an optional offline Linux /bin/sh in a disposable copy, not the Windows host.";
+        } else if (projectCommands) {
             facts["execution_os"] = "Linux";
             facts["shell"] = "/bin/sh";
             facts["execution_environment"] = "run_project_command uses a fresh private copy of one assigned root at /workspace. "
@@ -532,11 +546,11 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                 return false;
             }
         }
-        const auto role = ContextRole(actor);
         if (!budgets_->Bind(actor, role, thread, error, reviewerModel, project.id, facts, model.profileId)) return false;
         auto current = sessions_.find(actor);
         if (current != sessions_.end() && current->threadId == thread) {
             current->output = output;
+            current->nativeCommands = nativeCommands;
             if (!boundTurn) current->publication = {};
             current->reviewerRole = reviewerModel.isEmpty() ? std::nullopt : std::optional(role);
         }

@@ -199,15 +199,17 @@ bool CollaborationModule::PrepareIntegration(const CollaborationRequest& request
         tickets.append(request);
     }
     AgentProject project;
-    if (!SessionDirectories::boundProject(*projects_, request.projectId, project, error)) return false;
+    CommandScratch::Target target;
+    if (!SessionDirectories::boundProject(*projects_, request.projectId, project, error) ||
+        !TicketBuildEvidence::bindTarget(*projects_,project,target,error)) return false;
     QMap<qint64,QString> directories;
     for (const auto& ticket : tickets)
         directories.insert(ticket.number,TicketDirectory(ticket.projectId,ticket.number));
-    verify = [tickets,root=project.path,identity=project.rootDriveIdentity,directories,signing=request.number]
+    verify = [tickets,root=project.path,identity=project.rootDriveIdentity,directories,signing=request.number,target]
              (QJsonObject& proof, QString& reason) {
         if (tickets.size() == 1)
-            return IntegrationAcceptance::verify(tickets,root,directories,reason,nullptr,identity);
-        if (!IntegrationAcceptance::verify(tickets,root,directories,reason,&proof,identity)) return false;
+            return IntegrationAcceptance::verify(tickets,root,directories,reason,nullptr,identity,target);
+        if (!IntegrationAcceptance::verify(tickets,root,directories,reason,&proof,identity,target)) return false;
         QJsonArray members;
         for (const auto& ticket : tickets) {
             members.append(QJsonObject{{"number",ticket.number},{"revision",ticket.revision + (ticket.number == signing)},
@@ -354,21 +356,23 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
     // Private workspaces are already filtered by the host. Their parent repository may ignore the entire store.
     const auto writer = dynamic_cast<IWorkspaceSnapshotWriter*>(changes_);
     if (!writer) return fail(error, QStringLiteral("快照模块无法归档本工单的文件。"));
+    CommandScratch::Target target;
+    if (sourceRoot == projectRoot && !TicketBuildEvidence::bindTarget(*projects_,project,target,error)) return false;
     const auto ticket = TicketDirectory(request.projectId, request.number);
-    capture = [writer,ticket,sourceRoot,projectRoot,identity=project.rootDriveIdentity,attachments,request] {
+    capture = [writer,ticket,sourceRoot,projectRoot,identity=project.rootDriveIdentity,attachments,request,target] {
         Archive result;
         std::optional<ProjectFileAccess::DriveBinding> binding;
         if (sourceRoot == projectRoot) {
             binding.emplace(ProjectFileAccess::DriveBinding::forPath(sourceRoot));
             if (!SessionDirectories::checkRoot(sourceRoot,*binding,identity,result.error) ||
-                !TicketSource::checkIncluded(sourceRoot,attachments,result.error,&*binding)) return result;
+                !TicketSource::checkIncluded(sourceRoot,attachments,result.error,&*binding,target)) return result;
         }
         const auto* drive = binding ? &*binding : nullptr;
         const auto validate = [&](const QList<ChangeSetFile>& files, QString& reason) {
             if (files.isEmpty()) return fail(reason, QStringLiteral("交付快照中没有可核对的附件。"));
             const auto proof = request.workflow.value("build").toObject();
             return TicketBuildEvidence::validate(ticket, sourceRoot, request, files, reason,
-                proof.value("callId").toString(),proof.value("candidate_version").toString(),drive);
+                proof.value("callId").toString(),proof.value("candidate_version").toString(),drive,target);
         };
         if (!writer->CaptureWorkspace(request.projectId, sourceRoot, attachments, validate, result.id, result.error, drive))
             result.id.clear();

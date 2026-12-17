@@ -57,6 +57,12 @@ flowchart TD
 
 - **会话历史**　[原生历史读取](../AgentApp/Modules/CodexAdapterModule/NativeHistory.cpp)恢复时排除内嵌回合，按每页 50 轮取回合头，逐轮按页读取条目。对话、文件卡片和执行回放共享游标。翻页不发起推理。待核工单可独立补查旧回合终态，存在未确认的宿主事件时可跨页核对唯一性。缺少证据时不重发。原生历史和工单查询均不另建 SQLite 镜像。
 - **身份与审批**　按会话、线程、回合、调用四项归并工具事实。同一回合的重复通知只处理一次。命令审批由内核发起，工作台按原生请求展示、回应和结束，重试按独立请求核对。
+- **Windows 本机命令**　[适配层](../AgentApp/Modules/CodexAdapterModule/CollaborationTools.cpp)按本轮身份、完全访问权限、工作目录、任务范围和内核确认的 PowerShell 路径决定是否授权。GameSproutCodex 提供 `exec_command`、`write_stdin`、进程编号、命令回执和中断。[中继](../AgentApp/Modules/ContextBudgetModule/budget_guard.py)取内核声明与本轮授权的交集，转发调用前复核绑定。轮询只能引用本轮内核已登记的进程。已退出的进程仅允许读取尾部输出，撤权后不能继续使用旧编号。
+- **工具纠正**　中继在下发调用前核对完整响应、工具声明、当前授权和调用身份。本轮不同进程的空轮询可一起交给内核，实际执行顺序和回执归并由内核负责。对可验证为尚未执行的分组错误，沿用 GameSproutCodex 的一次性纠正协议。纠正期间保留已有进程和回执，不自动重放命令。进程退出后只允许读取尾部，授权代次或进程集合变化时旧凭据失效。撤权、取消、断流或预算限制均不得借纠正绕过。命令本身的非零退出码随原生工具结果返回。
+- **命令环境**　[随包入口](../AgentApp/Launcher/WindowsCommandHost.cpp)位于独立的 `GameSproutCommandHost` 目录，文件名供内核识别 PowerShell 类型，该目录不加入搜索路径。入口通过[单次本地管道](../AgentApp/Modules/Shared/NativeCommandGrant.h)取得宿主核验的输出目录和映射盘身份。内核提供的线程和调用编号仅用于关联，外部环境不能指定输出目录。真实 PowerShell 在授权成功后启动，禁用用户配置，独立构造环境，创建子进程时绑定 Windows 作业对象。完全访问使用真实工作目录，作业对象负责结束进程树，不限制文件访问。工单、验证和受控导出仍使用各自受限工具，隔离环境故障时禁止切换到本机命令。
+- **临时文件**　[CommandScratch](../AgentApp/Modules/Shared/CommandScratch.h)在受信输出目录的 `.agentapp-scratch` 下独占创建每次调用的目录和租约。后台任务按值保留原输出根和映射盘身份，清理时复查租约锁和目录身份。不能因为工作目录相同就复用另一回合的授权，也不能通过目录名猜测归属并删除旧文件。工作区枚举和工单证据排除临时区。
+- **异常回收**　宿主在私有数据目录的 `command-scratch` 登记租约元数据。命令正常结束时释放临时区并删除对应登记。中断和撤权后，宿主根据命令进程的退出通知安排后台回收。重启时检查未完成的登记，保留仍被占用、映射变化或无法验证归属的目录。切换项目输出目录不改变在途命令的清理目标。
+- **隔离执行**　Linux 和 WSL 的隔离进程在私有内存文件系统中使用 `/tmp`。最后一个进程退出时释放挂载。需要跨次核验的构建证明和插件保留在对应工单的数据目录。发布交付文件时在目标目录完成原子提交。
 - **工具**　普通线程在 `thread/start.dynamicTools` 注册项目工具，恢复时使用内核持久化的定义。受限临时任务只注册获准的子集。模型当轮看到的工具受当前权限限制。宿主收到 `item/tool/call` 后复核绑定和当轮资格，未确认会话的请求即时拒绝。项目工具无需另启 HTTP 服务。
 - **仅验证任务**　[任务授权](../AgentApp/Modules/Shared/TaskIntent.h)独立于流程模板。受限会话和测试角色只可读取授权范围并在隔离环境运行受管测试。执行新验证前标记对应目标待核。签收时核对[构建证据](../AgentApp/Modules/Shared/TicketBuildEvidence.h)、执行修订、工作区和源码版本。同一目标采用复验结果，其他未通过的目标仍须处理。
 - **检索与模型**　[回执清单](../AgentApp/Modules/ToolRunModule/TicketReceiptIndex.h)按工作区与修订定位原件。清单不能代替原件，旧清单所列证据缺失时停止使用受影响修订。模型能力由内核 [models-manager](../codex_source/codex-rs/models-manager/src/model_info.rs) 解析。宿主传递模型标识和窗口配置，保留提供商协议转换、费用准入及工单材料选择。通用历史压缩交给内核，超窗时中继返回结构化错误，不另行裁剪重发。
@@ -186,6 +192,8 @@ Release 离线验收通过 `Agent.Tests.ReleaseRuntime` 核对实际安装，`Ag
 
 [CTest 资源配置](../AgentApp/Tests/TestResources.cmake)在同一次 CTest 运行中生效。真实隔离执行、REA 运行时、密集重启各有独立的资源锁，同组互斥，不同组仍能并行。大型编译、常规与官方 REA 分析、两万条回执读写各占用两个并行槽。资源锁不跨 CTest 进程，也不限制应用中的用户会话。
 
+Windows [双命令回放](../AgentApp/Tests/CheckNativeCommandBatch.py)使用真实 GameSproutCodex 和离线响应。两次长命令首次等待各至少 10 秒，中间的一次空轮询至少 5 秒。普通和映射盘回放各自独占 CTest 执行槽，保留原有超时。用例内部必须同时观察到两个在运行的进程和两份独立租约，再检查一次纠正、退出码、命令执行次数及清理结果。
+
 [临时线程恢复测试](../AgentApp/Tests/CheckProvisionalRecovery.py)在一个离屏宿主中打开十个独立项目，逐一核对原生请求、工单、会话草稿和提交记录。需要验证跨进程持久化的用例仍实际重启宿主。恢复夹具使用请求与回执作为同步点，不能用固定休眠判断派发完成。
 
 输出上限、审查恢复和原生工具恢复都要密集启动进程，与其他重启矩阵共用 `agent_restart`。[原生工具恢复](../AgentApp/Tests/CheckNativeToolRecovery.py)保留每例独立的中继、app-server 和数据目录。案例开始、中继就绪、原生线程绑定、回合结束和进程退出时立即输出阶段、案例与全程耗时。超时后先核对最后一个阶段，再对照同一时段其他测试与整机负载，区分某一步停滞和多次冷启动累计变慢。
@@ -213,6 +221,11 @@ $tests = (Get-Content -Raw "$run/plan.json" | ConvertFrom-Json).tests
 if ($config -eq "Release") {
     foreach ($name in "Agent.Tests.ReleaseRuntime", "Agent.Tests.CodexDeployment", "Agent.Execution.CodexExecutable", "Agent.Tests.HostIsolation", "Agent.Execution.NativeHistoryContract", "Agent.Context.NativeToolRecovery") {
         if ($name -notin $tests.name) { throw "Release 验收缺少 $name" }
+    }
+    if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+        foreach ($name in "Agent.Execution.NativeWindowsCommand", "Agent.Execution.NativeCommandBatch", "Agent.Context.NativeCommand") {
+            if ($name -notin $tests.name) { throw "Windows Release 验收缺少 $name" }
+        }
     }
 }
 ctest @offline --no-tests=error -j $jobs --output-on-failure --output-junit "$run/result.xml" *> "$run/run.log"

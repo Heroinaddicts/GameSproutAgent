@@ -122,28 +122,129 @@ class _Call:
         return True
 
 
-def _selection(body, batch):
+class _Progress:
+    """An unreleased assistant/analysis prefix. It can never count as an operation."""
+
+    def __init__(self, kind):
+        self.kind = kind
+        self.added = self.done = None
+        self.fragments = {}
+        self.open_parts = set()
+        self.closed_parts = set()
+        self.closed_text = set()
+
+    @staticmethod
+    def part(part, text_kind):
+        return (isinstance(part,dict) and part.get("type") == text_kind and isinstance(part.get("text"),str)
+                and not part.keys() - {"type","text","annotations","logprobs"}
+                and not part.get("annotations") and not part.get("logprobs"))
+
+    def observe(self, event):
+        if self.done:
+            return False
+        kind = event["type"]
+        message = self.kind == "message"
+        text_kind = "output_text" if message else "reasoning_text"
+        if kind in ("response.output_item.added","response.output_item.done"):
+            item = event["item"]
+            if (event.keys() - _FRAME_FIELDS - {"item"} or item.get("type") != self.kind
+                    or not _ID.fullmatch(item["id"]) or event.get("item_id",item["id"]) != item["id"]
+                    or self.added and self.added["id"] != item["id"]):
+                return False
+            fields = {"role","phase"} if message else {"summary","encrypted_content"}
+            if (item.keys() - {"id","type","status","content"} - fields
+                    or message and (item.get("role") != "assistant" or item.get("phase") not in (None,"commentary"))
+                    or item.get("encrypted_content") is not None and not isinstance(item["encrypted_content"],str)):
+                return False
+            for field, expected in (("content",text_kind), ("summary","summary_text")):
+                parts = item.get(field,[])
+                if not isinstance(parts,list) or not all(self.part(p,expected) for p in parts):
+                    return False
+            if kind.endswith(".added"):
+                if (self.added or item.get("status") not in (None,"in_progress")
+                        or item.get("content") or item.get("summary")):
+                    return False
+                self.added = item
+            else:
+                if (self.open_parts or message and (item.get("phase") != "commentary" or not item.get("content"))
+                        or item.get("status") not in (None,"completed") or any(
+                            "".join(parts) != item[field][i]["text"] for (field,i),parts in self.fragments.items())):
+                    return False
+                self.done = item
+            return True
+        if not self.added or event.get("item_id",self.added["id"]) != self.added["id"]:
+            return False
+        stem, _, action = kind.rpartition(".")
+        summary = not message and stem in ("response.reasoning_summary_text","response.reasoning_summary_part")
+        field = "summary" if summary else "content"
+        index = field + "_index"
+        n = event.get(index,0)
+        if type(n) is not int or n < 0:
+            return False
+        extra = event.keys() - _FRAME_FIELDS - {index}
+        slot = field,n
+        if slot in self.closed_parts:
+            return False
+        if stem == ("response.reasoning_summary_part" if summary else "response.content_part"):
+            if (action not in ("added","done") or extra != {"part"}
+                    or not self.part(event["part"],"summary_text" if summary else text_kind)):
+                return False
+            text = event["part"]["text"]
+            if action == "added":
+                if text or slot in self.open_parts or slot in self.fragments:
+                    return False
+                self.open_parts.add(slot)
+                return True
+            if slot not in self.open_parts:
+                return False
+            self.open_parts.remove(slot)
+            self.closed_parts.add(slot)
+        else:
+            key = "delta" if action == "delta" else "text"
+            if (slot in self.closed_text or stem != ("response.reasoning_summary_text" if summary else "response." + text_kind)
+                    or action not in ("delta","done") or extra - {key,"logprobs","obfuscation"}
+                    or event.get("logprobs") or not isinstance(event[key],str)):
+                return False
+            text = event[key]
+            if action == "done":
+                self.closed_text.add(slot)
+        parts = self.fragments.setdefault(slot,[])
+        if action == "done" and parts:
+            return "".join(parts) == text
+        parts.append(text)
+        return True
+
+
+def _selection(body):
     result = response_id = None
     calls, finished = {}, []
+    created = False
+    indexed = implicit = fragmented = False
+    operations = 0
     for event in _events(body):
         kind = event["type"]
-        index = event.get("output_index", 0)
-        if (result is not None or event.get("error") or type(index) is not int or index < 0
-                or not batch and index != 0):
+        index = event.get("output_index", len(finished))
+        if result is not None or event.get("error") or type(index) is not int or index < 0:
             return False
         if "response" in event:
             info = event["response"]
-            if (not isinstance(info,dict) or not _ID.fullmatch(info["id"])
-                    or response_id and (kind == "response.created" or info["id"] != response_id)
+            identity = info.get("id")
+            if (identity is None and (kind == "response.completed" or "id" in info)
+                    or identity is not None and (not _ID.fullmatch(identity) or response_id and identity != response_id)
+                    or kind == "response.created" and (created or response_id)
                     or event.keys() - {"type","response","sequence_number","response_id"}
-                    or event.get("response_id",info["id"]) != info["id"]
+                    or "response_id" in event and (not identity or event["response_id"] != identity)
                     or info.get("error") is not None or info.get("incomplete_details") is not None
                     or info.keys() & {"call_id","item_id","response_id","output_text","content","item","delta","message","refusal"}
                     or isinstance(info.get("text"),str) or not isinstance(info.get("output",[]),list)):
                 return False
-            response_id = info["id"]
+            created |= kind == "response.created"
+            response_id = identity or response_id
             if kind == "response.completed":
-                if (len(finished) < (2 if batch else 1) or len(finished) != len(calls)
+                # A single slot is unambiguous. A stream with multiple slots
+                # must index every event or consist only of ordered done items.
+                if (not operations or len(finished) != len(calls)
+                        or len(finished) > 1 and implicit and (indexed or fragmented)
                         or info.get("status") != "completed" or info.get("output") != finished):
                     return False
                 result = info
@@ -151,16 +252,22 @@ def _selection(body, batch):
                   or calls or info.get("status") not in (None, "in_progress")):
                 return False
             continue
-        if batch and "output_index" not in event:
-            return False
+        indexed |= "output_index" in event
+        implicit |= "output_index" not in event
+        fragmented |= kind != "response.output_item.done"
         if "response_id" in event:
             if not _ID.fullmatch(event["response_id"]) or response_id and event["response_id"] != response_id:
                 return False
             response_id = event["response_id"]
         if index not in calls:
-            calls[index] = _Call()
+            item_type = event.get("item",{}).get("type")
+            if not operations and item_type in ("message","reasoning") and index == len(finished):
+                calls[index] = _Progress(item_type)
+            else:
+                calls[index] = _Call()
+                operations += 1
         call = calls[index]
-        if not call.observe(event):
+        if (operations and isinstance(call,_Progress)) or not call.observe(event):
             return False
         if call.done is not None:
             # Codex dispatches item.done in arrival order. The terminal snapshot
@@ -168,7 +275,7 @@ def _selection(body, batch):
             if index != len(finished):
                 return False
             finished.append(call.done)
-    return result
+    return result, operations
 
 
 def eligible(body, req, *, batch):
@@ -177,12 +284,15 @@ def eligible(body, req, *, batch):
             or not isinstance(req.get("input"), list)):
         return False
     try:
-        info = _selection(body, batch)
-        if not info:
+        selection = _selection(body)
+        if not selection:
+            return False
+        info, operations = selection
+        if not info or (operations > 1) != batch:
             return False
         upstream = {info["id"]}
         for item in info["output"]:
-            identities = [item["call_id"]]
+            identities = [item["call_id"]] if item["type"] == "function_call" else []
             if "id" in item:
                 identities.append(item["id"])
             for identity in identities:

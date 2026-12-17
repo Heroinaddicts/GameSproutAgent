@@ -43,6 +43,7 @@ bool loadDirectories(const QJsonObject& row, AgentSession& session, bool& migrat
         auto path = entry.toString();
         if (!ProjectFileAccess::validRelative(path)) return false;
         path = QDir::cleanPath(path.replace('\\', '/'));
+        if (ProjectFileAccess::inScratch(path)) return false;
         if (!directories.contains(path)) directories.append(path);
     }
     if (directories.isEmpty()) return false;

@@ -46,7 +46,8 @@ bool validWork(const QJsonObject& work) {
         && WorkflowRules::samePolicy(work["workflowSummary"].toObject(),sessionSummary(work));
 }
 
-QString verifySession(const QJsonObject& work, const QString& ticket, const AgentProject& project) {
+QString verifySession(const QJsonObject& work, const QString& ticket, const AgentProject& project,
+                      const CommandScratch::Target& target) {
     const auto& root = project.path;
     const auto drive = ProjectFileAccess::DriveBinding::forPath(root);
     QString error;
@@ -54,6 +55,9 @@ QString verifySession(const QJsonObject& work, const QString& ticket, const Agen
     const auto state = work["workflow"].toObject();
     if (state["mode"] == "explore") return {};
     if (state["stage"] != "ready") return WorkflowRules::summary(state)["next"].toString();
+    if (target.directory.isEmpty() || target.driveIdentity.isNull() ||
+        !ProjectFileAccess::DriveBinding::forPath(target.directory).matches(target.driveIdentity))
+        return QStringLiteral("无法确认本轮输出目录或驱动器映射，请核对后重新验证。");
     CollaborationRequest owner;
     owner.number = work["number"].toInteger();
     owner.projectId = work["project"].toString();
@@ -72,7 +76,7 @@ QString verifySession(const QJsonObject& work, const QString& ticket, const Agen
             !WorkflowRules::detail::sameTarget(build,checks.last().toObject()) ||
             !TicketBuildEvidence::load(ticket,root,owner,call,candidate,proof,live,error,&drive) || !live ||
             !WorkflowRules::detail::sameTarget(build,proof) ||
-            !TicketBuildEvidence::verifyInputs(root,live,proof["files"].toObject(),error,&drive))
+            !TicketBuildEvidence::verifyInputs(root,live,proof["files"].toObject(),error,&drive,target))
             return error.isEmpty() ? QStringLiteral("无法确认当前源码已通过隔离测试，请重新验证。") : error;
         return {};
     }
@@ -91,7 +95,7 @@ QString verifySession(const QJsonObject& work, const QString& ticket, const Agen
     const auto missing = WorkflowRules::canDeliver(state,committed.keys());
     if (!missing.isEmpty()) return missing;
     if (!TicketBuildEvidence::validate(ticket,root,owner,files,error,build["callId"].toString(),
-                                       build["candidate_version"].toString(),&drive))
+                                       build["candidate_version"].toString(),&drive,target))
         return error.isEmpty() ? QStringLiteral("无法复核本次任务的构建输入。") : error;
     return {};
 }
@@ -320,8 +324,10 @@ bool CollaborationModule::AdvanceSessionWork(const QString& actor, qint64 key, c
     return SaveSessionWork(work,error);
 }
 
-void CollaborationModule::FinishSessionWork(const QString& actor, qint64 key, std::function<bool()> current,
+void CollaborationModule::FinishSessionWork(const QString& actor, qint64 key, const QString& scratchDirectory,
+                                            const QString& scratchDriveIdentity, std::function<bool()> current,
                                             std::function<void(QString)> done) {
+    const CommandScratch::Target target{scratchDirectory,scratchDriveIdentity,projects_->DataDirectory()};
     const auto work = sessionWork_.value(actor);
     const auto project = work["project"].toString();
     QString root, error;
@@ -334,7 +340,7 @@ void CollaborationModule::FinishSessionWork(const QString& actor, qint64 key, st
         return;
     }
     const auto dir = TicketDirectory(project,key);
-    archives_.Post([work,source,dir] { return verifySession(work,dir,source); },
+    archives_.Post([work,source,dir,target] { return verifySession(work,dir,source,target); },
         [this,work,actor,dir,current=std::move(current),done=std::move(done)](QString reason) {
             if (!current()) return;
             if (reason.isEmpty() && WorkflowRules::verificationOnly(work["workflow"].toObject()) &&

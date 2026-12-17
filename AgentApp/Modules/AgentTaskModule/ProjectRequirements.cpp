@@ -6,6 +6,7 @@
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 #include "ISessionRoster.h"
+#include "../Shared/CommandScratch.h"
 #include "../Shared/ProjectSpecification.h"
 #include "../Shared/RequirementWorkspace.h"
 #include "../Shared/SessionDirectories.h"
@@ -30,11 +31,15 @@ QJsonObject unknown(const QString& reason) {
 struct WorkspacePlan {
     QString root;
     QString rootDriveIdentity;
+    CommandScratch::Target target;
     bool required = false;
     QList<RequirementWorkspace::Input> inputs;
 
     bool matches(const WorkspacePlan& other) const {
         if (root != other.root || !SessionDirectories::samePath(rootDriveIdentity,other.rootDriveIdentity) ||
+            !SessionDirectories::samePath(target.directory,other.target.directory) ||
+            !SessionDirectories::samePath(target.driveIdentity,other.target.driveIdentity) ||
+            !SessionDirectories::samePath(target.dataDirectory,other.target.dataDirectory) ||
             required != other.required || inputs.size() != other.inputs.size()) return false;
         for (qsizetype i = 0; i < inputs.size(); ++i) {
             const auto& a = inputs.at(i);
@@ -280,6 +285,10 @@ void AgentTaskModule::CheckWorkspace(const QString& project, const QString& id, 
         if (plan.required && !returning) {
             if (!SessionDirectories::boundProject(*projects_,project,source,error))
                 return error.isEmpty() ? QStringLiteral("无法核对当前项目的驱动器绑定。") : error;
+            const auto output = source.outputDirectory;
+            if (source.driveIdentityFor(output).isNull() &&
+                !projects_->BindProjectDirectory(project,output,source,error))
+                return error.isEmpty() ? QStringLiteral("无法核对项目输出目录的驱动器绑定。") : error;
         } else {
             for (const auto& p : projects_->Projects()) if (p.id == project) { source = p; break; }
         }
@@ -287,6 +296,13 @@ void AgentTaskModule::CheckWorkspace(const QString& project, const QString& id, 
             return QStringLiteral("项目驱动器绑定已变化，请重新核对。");
         plan.root = source.path;
         plan.rootDriveIdentity = source.rootDriveIdentity;
+        if (plan.required) {
+            plan.target = {source.outputDirectory,source.driveIdentityFor(source.outputDirectory),projects_->DataDirectory()};
+            if (plan.target.directory.isEmpty() || plan.target.driveIdentity.isNull())
+                return QStringLiteral("缺少已绑定的项目输出目录，请重新核对。");
+            if (!QDir::isAbsolutePath(plan.target.dataDirectory))
+                return QStringLiteral("无法确定工作区核对所需的私有数据目录。");
+        }
         return {};
     };
 
@@ -294,7 +310,7 @@ void AgentTaskModule::CheckWorkspace(const QString& project, const QString& id, 
     const auto error = freeze(plan,false);
     workspaceChecks_.Post([plan,error] {
         if (!error.isEmpty()) return unknown(error);
-        return RequirementWorkspace::verify(plan.root,plan.inputs,plan.rootDriveIdentity);
+        return RequirementWorkspace::verify(plan.root,plan.inputs,plan.rootDriveIdentity,plan.target);
     }, [this,project,id,expected,confirm,done=std::move(done),freeze,plan](QJsonObject result) {
         bool confirmed = false;
         if (result.value("workspaceStatus") != "unknown") {

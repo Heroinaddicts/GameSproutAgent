@@ -9,6 +9,9 @@
 #include "Delegation.h"
 #include "ModelServiceError.h"
 #include "../Shared/ContextWindowPolicy.h"
+#ifdef Q_OS_WIN
+#include "../Shared/NativeCommandEnvironment.h"
+#endif
 #include "../Shared/SessionDirectories.h"
 #include "../Shared/TaskIntent.h"
 #include "../Shared/TicketPaths.h"
@@ -177,7 +180,7 @@ QString roleInstructions(bool projectLead, bool coordinator) {
         "When you personally handle a source code or build question, inspect the workspace with list_directory, "
         "search_text and read_file. Cite the files and line numbers actually read. For broad analysis "
         "inspect key manifests, docs and source, then report coverage. "
-        "When you personally build or test, use run_project_command if published. Choose the toolchain "
+        "When you personally build or test, use the current execution environment and published tools. Choose the toolchain "
         "from project files. Wait for completion, check the exit code and requested artifact; use the "
         "actual tool error when diagnosing failures. Respect a denied command and do not retry it. "
         "For project file and command tools accepting root, the first assigned directory is the default. "
@@ -262,8 +265,7 @@ bool CodexAdapterModule::ProjectToolAllowed(const QString& actor, const Session&
     if (owner.id != actor || owner.threadId != live.threadId || owner.projectId.isEmpty() ||
         owner.projectId != live.output.projectId) return false;
     if (CoordinatesProject(actor)) return name != "ticket_workflow" && CollaborationTools::IsTool(name);
-    if (name == "run_project_command")
-        return CanUseTerminal(actor,live) && live.output.projectCommands;
+    if (name == "run_project_command") return CanRunProjectCommands(actor,live);
     if (projectEdit(name))
         return CanEditProject(actor,live) && (name != "export_command" || CanPublishOutput(actor,live));
     if (!live.sessionWork.isEmpty())
@@ -277,6 +279,13 @@ bool CodexAdapterModule::ProjectToolAllowed(const QString& actor, const Session&
 bool CodexAdapterModule::CanUseTerminal(const QString& actor, const Session& session) const {
     return !session.output.guarded && !session.output.verificationOnly && !session.isolatedWorkOrder && !CoordinatesProject(actor) &&
            !children_.contains(actor);
+}
+
+bool CodexAdapterModule::CanRunProjectCommands(const QString& actor, const Session& session) const {
+    return session.output.projectCommands && !session.output.readOnly && CanUseTerminal(actor,session) &&
+           !session.isolatedDynamicTools && session.sessionWork.isEmpty() && !session.activeTicket &&
+           !session.interrupting && !session.verifying && session.bindingError.isEmpty() &&
+           CodexApprovalPolicy::For(session.mode,true).Matches(session.effectiveSettings,"sandboxPolicy",session.roots);
 }
 
 bool CodexAdapterModule::CanEditProject(const QString& actor, const Session& session) const {
@@ -491,6 +500,8 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         return;
     }
     call.rootDriveIdentity = it->workspace.driveIdentities.first();
+    call.scratchDirectory = it->output.scratch.directory;
+    call.scratchDriveIdentity = it->output.scratch.driveIdentity;
     call.verificationOnly = it->output.verificationOnly;
     if (!dequeued && it->isolatedExecutor && workspaceQuery(call.name)) {
         auto& queue = fileQueries_[key];
@@ -653,7 +664,7 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             !CodexApprovalPolicy::For(it->mode,false).Matches(it->effectiveSettings,"sandboxPolicy",it->roots))) {
             done(false,QStringLiteral("临时验证仅可在已核验的只读范围内运行已有 Go 或 CMake 测试。")); return;
         }
-        if (command && (!CanUseTerminal(key,*it) || !it->output.projectCommands || it->output.turnId != call.turnId ||
+        if (command && (!CanRunProjectCommands(key,*it) || it->output.turnId != call.turnId ||
             it->opening || it->startingTurn || sessionByThread_.value(call.threadId) != key ||
             call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty())) {
             done(false,QStringLiteral("本轮未授权执行项目命令。")); return;
@@ -689,6 +700,7 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
                 return;
             }
             call.outputDirectory = it->output.directory;
+            if (call.outputDirectory == call.scratchDirectory) call.outputDriveIdentity = call.scratchDriveIdentity;
         }
         if (inspect) {
             // The labels above resolve to this turn's actual roots. Keep the entire
@@ -956,10 +968,13 @@ void CodexAdapterModule::Failure(const QString& sessionId, const QString& messag
 void CodexAdapterModule::ProcessLost(const QString& cause) {
     ready_ = false;
     ++connectionGeneration_;
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) StopNativeCommands(it.key(),*it);
     nativeQueue_.clear();
     CancelRestore();
     localShell_.clear();
+    managedPowerShell_.clear();
     execution_->Disconnected();
+    RecoverNativeTerminals();
     for (const auto& key : nativeStops_.keys()) FinishNativeStop(key,false);
     pending_.clear();
     expiredThreadStarts_.clear();
@@ -1006,6 +1021,17 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
     }
     auto environment = nativeEnvironment(home);
     QString pathError;
+#ifdef Q_OS_WIN
+    if (!NativeCommandEnvironment::configure(environment,pathError)) {
+        ProcessLost(QStringLiteral("无法配置受管 Windows PowerShell。") + pathError);
+        return;
+    }
+    managedPowerShell_ = QDir::fromNativeSeparators(environment.value("CODEX_POWERSHELL_PATH"));
+    if (!QDir::isAbsolutePath(managedPowerShell_)) {
+        ProcessLost(QStringLiteral("受管 Windows PowerShell 缺少有效的程序路径，请检查应用部署。"));
+        return;
+    }
+#endif
     if (!AddLocalToolPaths(environment, data, pathError)) { ProcessLost(pathError); return; }
     // 用 TOML 字符串传递 provider 的用户配置，QProcess 逐参数启动。
     const auto tomlString = [](const QString& value) {
@@ -1064,6 +1090,10 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
         opening.dynamicCalls = previous->dynamicCalls;
         opening.planVersion = previous->planVersion;
         opening.output = previous->output;
+        opening.nativeCommands = previous->nativeCommands && !previous->turnId.isEmpty() &&
+            previous->turnId == previous->output.turnId && previous->mode == mode && previous->roots == roots &&
+            !previous->interrupting;
+        if (opening.nativeCommands) opening.nativeStart = previous->nativeStart;
         opening.publication = previous->publication;
         // This is only a candidate. A warm resume must confirm the same
         // live turn and sandbox before it may reuse a direct workflow.
@@ -1116,6 +1146,12 @@ void CodexAdapterModule::EnsureNativeConnection() {
                                     error.isEmpty() ? QStringLiteral("environment/info 缺少 shell.name 或 shell.path") : error);
                                 transport_->Kill();
                                 return;
+                            }
+                            if (!managedPowerShell_.isEmpty() && (name != "powershell" ||
+                                QDir::fromNativeSeparators(shell["path"].toString()).compare(managedPowerShell_,Qt::CaseInsensitive) != 0)) {
+                                // The native runtime may silently fall back to another system shell.
+                                managedPowerShell_.clear();
+                                qWarning().noquote() << QStringLiteral("Codex 未确认随包的受管 PowerShell 路径，本次连接已禁用原生 Windows 命令。");
                             }
                             localShell_ = name;
                             ready_ = true;
@@ -1421,8 +1457,10 @@ QJsonObject CodexAdapterModule::ThreadParams(const QString& sessionId, const QJs
     const auto policy = CodexApprovalPolicy::For(session.mode,terminal);
     QJsonObject chatConfig{
         {"model_reasoning_effort", "none"},
-        // Even FullAccess must not expose an unscoped host process tree.
-        {"features.shell_tool", false}, {"features.unified_exec_tty", false}, {"features.view_image", false}, {"features.goals", false},
+        // Registration survives changes of mode. BindContext grants each turn separately.
+        {"features.shell_tool", !isChild && !managedPowerShell_.isEmpty()},
+        {"features.unified_exec", true}, {"features.unified_exec_tty", false}, {"allow_login_shell", false},
+        {"features.view_image", false}, {"features.goals", false},
         {"features.multi_agent_v2", false}, {"agents.enabled", false},
         {"web_search", "disabled"}, {"skills.bundled.enabled", false},
         {"features.tool_search", false},
@@ -1492,6 +1530,14 @@ void CodexAdapterModule::CheckWorkspace(const QString& sessionId, std::function<
         session.roots.size() == 1 && !CanUseTerminal(sessionId,session);
     const bool includeAdditional = owner.parentSessionId.isEmpty() && !session.isolatedWorkOrder && !primaryOnly;
     const bool bound = SessionDirectories::boundProject(*projects_, owner.projectId, project, error, includeAdditional);
+    auto scratch = session.output.scratch;
+    if (bound && session.startingTurn && !scratch.directory.isEmpty() && scratch.driveIdentity.isNull()) {
+        const auto configured = project.configuredDirectoryFor(scratch.directory);
+        if (!configured.isEmpty() && project.driveIdentityFor(scratch.directory).isNull() &&
+            !projects_->BindProjectDirectory(owner.projectId,configured,project,error) && error.isEmpty())
+            error = QStringLiteral("无法绑定本轮临时工作目录所在的驱动器。");
+        if (error.isEmpty()) scratch.driveIdentity = project.driveIdentityFor(scratch.directory);
+    }
     if (bound && owner.parentSessionId.isEmpty() && session.isolatedWorkOrder &&
         session.roots != QStringList{project.path} && session.roots != QStringList{project.path} + project.additionalDirectories)
         error = QStringLiteral("工单工作目录与本轮已授权的项目范围不一致。");
@@ -1508,11 +1554,20 @@ void CodexAdapterModule::CheckWorkspace(const QString& sessionId, std::function<
     // A mapped drive can take seconds to report a lost connection. Keep all
     // handles on the worker and discard replies from a previous connection.
     session.workspaceCheck = ++nextWorkspaceCheck_;
-    workspaceChecks_.Post([project, owner, includeAdditional,
-                           output=session.isolatedExecutor && !session.output.verificationOnly ? session.output.directory : QString{}] {
-        return NativeWorkspace::check(project, owner, includeAdditional, output);
+    workspaceChecks_.Post([project, owner, includeAdditional, scratch,
+                           output=session.isolatedExecutor && !session.output.verificationOnly ? session.output.directory : QString{}]() mutable {
+        auto checked = NativeWorkspace::check(project, owner, includeAdditional, output);
+        if (checked.error.isEmpty() && !scratch.directory.isEmpty() && !scratch.bound()) {
+            // An explicit destination on an unconfigured volume is a grant
+            // for this turn alone. Never persist it as a project setting.
+            const auto drive = ProjectFileAccess::DriveBinding::forPath(scratch.directory);
+            if (!drive.available()) checked.error = QStringLiteral("本轮输出目录的驱动器不可用。");
+            else scratch.driveIdentity = drive.identity();
+        }
+        return std::make_pair(std::move(checked),std::move(scratch));
     }, [this, sessionId, generation=connectionGeneration_, initial=session.opening,
-        check=session.workspaceCheck, ready=std::move(ready)](NativeWorkspace checked) {
+        check=session.workspaceCheck, ready=std::move(ready)](std::pair<NativeWorkspace,DocumentOutput::Scratch> result) {
+        auto& [checked, scratch] = result;
         auto current = sessions_.find(sessionId);
         if (!ready_ || generation != connectionGeneration_ || current == sessions_.end() ||
             current->workspaceCheck != check || !(initial ? current->opening : current->startingTurn)) return;
@@ -1520,6 +1575,7 @@ void CodexAdapterModule::CheckWorkspace(const QString& sessionId, std::function<
         if (checked.roots == current->roots && checked.current(*projects_,live) &&
             (current->workspace.roots != checked.roots || current->workspace.driveIdentities == checked.driveIdentities)) {
             current->workspace = std::move(checked);
+            current->output.scratch = std::move(scratch);
             ready();
             return;
         }
@@ -2188,6 +2244,16 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             }
             current->opening = false;
             current->turnId = active;
+            if (!active.isEmpty() && current->nativeCommands && current->output.turnId == active) {
+                budgets_->NativeProcess(sessionId,id,active,{},true);
+                // A warm rebind resets the process set. Reattach only captures
+                // still active on this connection after replaying completed items.
+                for (const auto& capture : std::as_const(nativeItems_)) {
+                    if (capture.item.sessionId == sessionId && capture.item.threadId == id && capture.item.turnId == active &&
+                        !capture.processId.isEmpty() && !capture.terminated)
+                        budgets_->NativeProcess(sessionId,id,active,capture.processId,true);
+                }
+            }
             for (const auto& [turn,call] : std::as_const(state->rejectedCalls))
                 if (turn == active) current->dynamicCalls.insert(call);
             for (const auto turn : state->turns) current->replayedTurns.insert(turn.toObject().value("id").toString());
@@ -2420,6 +2486,12 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
             return;
         }
         current->output = *output;
+        // Verification can clear the public destination without removing
+        // the project's private scratch grant. An explicit override requires
+        // the same authority as publication to that path.
+        if (!children_.contains(sessionId) && !current->output.writable(project,current->roots,mode))
+            for (const auto& entry : projects_->Projects())
+                if (entry.id == project) current->output.scratch.directory = entry.outputDirectory;
         current->publication = {};
         if (!current->output.guarded && kind == CodexInputKind::User && !children_.contains(sessionId) && !CoordinatesProject(sessionId)) {
             auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
@@ -2656,10 +2728,16 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
             instructions += it->output.instructions();
         } else if (terminal) {
             instructions += projectEditInstructions() + inspectionInstructions();
-            instructions += QStringLiteral(
-                "Use run_project_command only when published. Commands use offline Linux /bin/sh and a fresh private "
-                "copy of one assigned root. Run dependent steps together. Use /tmp for scratch files. "
-                "Commands and children cannot persist changes. Report unavailable platform tools honestly.");
+            if (it->nativeCommands) instructions += QStringLiteral(
+                "For Windows work use the published exec_command in managed Windows PowerShell, starting in cwd. "
+                "Omit shell and login. Use write_stdin only to follow a live session started in this turn. "
+                "The host allocates and reclaims a private directory for each command. Put every one-off script, "
+                "cache and temporary file in $env:AGENTAPP_SCRATCH and finish using it in that same command. "
+                "Never guess the output root. A saved script has not run. "
+                "Wait for the actual exit code, verify requested artifacts and report failures. ");
+            if (it->output.projectCommands) instructions += QStringLiteral(
+                "When published, run_project_command is optional for Linux work. It runs offline /bin/sh in a fresh "
+                "private copy of one assigned root. Use /tmp for scratch files. Changes in that copy do not persist.");
         }
         const QJsonObject settings{{"model", selected.model}, {"reasoning_effort", "none"}, {"developer_instructions", instructions}};
         params["collaborationMode"] = QJsonObject{{"mode", "default"}, {"settings", settings}};
@@ -2682,6 +2760,7 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         !execution_->Submitting(sessionId,it->threadId,it->isolatedDynamicTools) ||
         (isProductSession && !productSessions_->RecordProjectTurnSubmission(sessionId,text,params.value("queuedSubmissionId").toString())) ||
         (bindUser && !it->spec.stage(projects_->DataDirectory(),params.value("queuedSubmissionId").toString(),submittedInput,it->output.userRequest,budgetError))) {
+        StopNativeCommands(sessionId,*it);
         CloseReviewerRoute(sessionId, *it);
         it->startingTurn = false;
         execution_->Release(sessionId,{});
@@ -2690,6 +2769,13 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
     }
     it->skillInputs = {};
     it->startRequest = ++nextStartRequest_;
+#ifdef Q_OS_WIN
+    // Only a command launcher created for this submission can receive its
+    // destination, even if a later turn happens to reuse an earlier call id.
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    it->nativeStart = (quint64(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+#endif
     StartQueuedTurn(sessionId,params,
         [this, sessionId, thread=it->threadId, request=it->startRequest]
         (const QJsonObject&, const QString& error) {
@@ -2701,6 +2787,7 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
             if (error.isEmpty() || !current->startingTurn) return;
             current->spec.cancel(projects_->DataDirectory());
             current->spec = {};
+            StopNativeCommands(sessionId,*current);
             CloseReviewerRoute(sessionId,*current);
             current->startingTurn = false;
             execution_->Release(sessionId,{});
@@ -2732,10 +2819,6 @@ void CodexAdapterModule::Interrupt(const QString& sessionId) {
     for (const auto& call : std::as_const(nativeToolRequests_))
         if (call.threadId == thread && call.turnId == turn) call.cancelled->store(true);
     CancelQueuedQueries(sessionId, turn);
-    QSet<QString> commands;
-    for (const auto& capture : std::as_const(nativeItems_)) {
-        if (capture.item.threadId == thread && capture.item.turnId == turn) commands.insert(capture.item.itemId);
-    }
     Request("turn/interrupt", {{"threadId", thread}, {"turnId", turn}},
         [this, sessionId, turn](const QJsonObject&, const QString& error) {
             auto session = sessions_.find(sessionId);
@@ -2745,12 +2828,12 @@ void CodexAdapterModule::Interrupt(const QString& sessionId) {
                 ResumeDelegation(sessionId, turn);
             }
         });
+    StopNativeCommands(sessionId,*it);
     const auto child = children_.constFind(sessionId);
     const auto owner = child == children_.cend() ? sessionId : child->task.sessionId;
     if (child == children_.cend()) StopOwnedChildren(sessionId, turn);
     tools_->Cancel(owner, turn);
     approvals_->Cancel(owner, turn, false, {}, thread);
-    if (!commands.isEmpty()) StopNativeCommands(thread, turn, std::move(commands));
 }
 
 void CodexAdapterModule::NativeTurnStarted(const QString& sessionId, const QString& threadId, const QString& turnId,
@@ -2784,6 +2867,8 @@ void CodexAdapterModule::NativeTurnStarted(const QString& sessionId, const QStri
     it->turnId = turnId;
     const auto owner = ExecutionOwner(sessionId);
     const bool bound = it->bindingError.isEmpty();
+    if (bound && it->nativeCommands && it->output.turnId == turnId)
+        budgets_->NativeProcess(sessionId,threadId,turnId,{},true);
     execution_->Started(ProductSession(owner).projectId,owner,sessionId,threadId,turnId);
     if (bound) BindDirectTurn(sessionId,threadId,turnId);
     else Interrupt(sessionId);
@@ -2879,9 +2964,9 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
     const QString turnId = params.value("turnId").toString(turn.value("id").toString());
     if ((method == "turn/started" || method == "turn/completed") &&
         (turn.value("id") != turnId || (turn.contains("threadId") && turn.value("threadId") != threadId))) return;
+    if (method == "turn/completed" && !terminalTurnStatus(turn.value("status").toString())) return;
     if (QueueStarting(sessionId)) {
         if ((method != "turn/started" && method != "turn/completed") ||
-            (method == "turn/completed" && !terminalTurnStatus(turn.value("status").toString())) ||
             !AcceptQueueTurn(sessionId,threadId,turn)) return;
         // AcceptQueueTurn has already bound this exact claim via NativeTurnStarted.
         if (method == "turn/started") return;
@@ -2898,6 +2983,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
         if (turnId.isEmpty() || it->endedTurns.contains(turnId) || (!it->turnId.isEmpty() && it->turnId != turnId) ||
             (!it->spec.submission.isEmpty() && turn.value("clientTurnId").isString() &&
              turn.value("clientTurnId") != it->spec.submission)) return;
+        if (it->turnId == turnId) StopNativeCommands(sessionId,*it);
         ForgetNativeTools(threadId,turnId);
         if (!it->sessionWork.isEmpty() && it->bindingError.isEmpty() && !it->interrupting &&
             turn["status"] == "completed" && turn["error"].toObject().isEmpty()) {
@@ -2929,7 +3015,8 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
                 Receive(terminal,true);
             };
             auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
-            if (flow) flow->FinishSessionWork(sessionId,number,current,std::move(finish));
+            if (flow) flow->FinishSessionWork(sessionId,number,it->output.scratch.directory,
+                                              it->output.scratch.driveIdentity,current,std::move(finish));
             else finish(QStringLiteral("无法复核会话任务。"));
             return;
         }
@@ -3052,6 +3139,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message, bool replay) {
 
 void CodexAdapterModule::Release(AgentApp::AgentModuleApi*) noexcept {
     if (productSessions_ && sessionDirectorySubscription_) productSessions_->Unsubscribe(sessionDirectorySubscription_);
+    for (auto it = sessions_.begin(); it != sessions_.end(); ++it) StopNativeCommands(it.key(),*it);
     if (execution_) {
         execution_->SetRecoveryHandler({});
         execution_->Disconnected();
@@ -3062,10 +3150,8 @@ void CodexAdapterModule::Release(AgentApp::AgentModuleApi*) noexcept {
     nativeQueue_.clear();
     if (budgets_) budgets_->SetDisconnectHandler({});
     ready_ = false;
-    for (const auto& key : nativeStops_.keys()) FinishNativeStop(key,false);
     DisconnectChildren(QStringLiteral("客户端已关闭。"));
     for (const auto& sessionId : sessions_.keys()) approvals_->Cancel(sessionId, {}, true);
-    nativeItems_.clear();
     nativePrompts_.clear();
     listener_ = {};
     policyChanges_.clear();
@@ -3075,6 +3161,9 @@ void CodexAdapterModule::Release(AgentApp::AgentModuleApi*) noexcept {
     drafts_.waitForDone();
     workspaceChecks_.Close();
     transport_.reset();
+    RecoverNativeTerminals();
+    for (const auto& key : nativeStops_.keys()) FinishNativeStop(key,false);
+    nativeItems_.clear();
     fileQueries_.clear();
     projectTools_ = {};
     tools_ = nullptr;

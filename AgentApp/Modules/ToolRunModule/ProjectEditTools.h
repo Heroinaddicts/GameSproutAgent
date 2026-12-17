@@ -106,14 +106,9 @@ inline bool publish(const QString& staged, const QString& path, bool create, boo
 #endif
 }
 
-struct Pins {
-    std::shared_ptr<const ProjectFileAccess::DriveBinding> drive;
-    std::vector<std::unique_ptr<ProjectFileAccess::Directory>> directories;
-
-    bool mapped() const { return drive && drive->mapped(); }
-    bool current() const { return !drive || drive->current(); }
-    QString lockPath(const QString& path) const { return drive ? drive->physicalPath(path) : path; }
-};
+using Pins = ProjectFileAccess::DirectoryPins;
+using ProjectFileAccess::pinChild;
+using TicketPaths::pinConfiguredDirectory;
 
 inline bool matchesPublication(const QString& root, const QString& path, const QString& hash, int limit, const Pins& pins) {
     const QFileInfo info(path);
@@ -130,59 +125,11 @@ inline bool singleOutputName(const QString& relative) {
     return !relative.isEmpty() && !relative.contains('/') && !ProjectOutputPath::isReserved(relative);
 }
 
-inline bool pinChild(QString& directory, const QString& part, bool create, Pins& pins, bool configured = false) {
-    using namespace ProjectFileAccess;
-    const auto next = QDir(directory).filePath(part);
-    if (isLink(QFileInfo(next))) return false;
-    if (create && !QFileInfo::exists(next)) {
-        if (!pins.current()) return false;
-        QDir(directory).mkdir(part);
-    }
-    pins.directories.push_back(std::make_unique<Directory>(next, pins.drive.get()));
-    const auto& physical = pins.directories.back()->resolved;
-#ifdef Q_OS_WIN
-    // A user-entered existing directory can differ in case. Keep the spelling from its handle.
-    if (physical.compare(next, configured ? Qt::CaseInsensitive : Qt::CaseSensitive) != 0) return false;
-#else
-    Q_UNUSED(configured);
-    if (physical != next) return false;
-#endif
-    if (!QFileInfo(next).isDir() || isLink(QFileInfo(next))) return false;
-    directory = physical;
-    return true;
-}
-
-// Pin from the drive root down. Only new output files can authorize creating missing directories.
-inline QString pinConfiguredDirectory(const QString& configured, Pins& pins, const std::atomic_bool* createUnlessCancelled = nullptr,
-                                      const std::atomic_bool* rpcCancelled = nullptr) {
-    const auto path = QDir::fromNativeSeparators(configured);
-#ifdef Q_OS_WIN
-    auto current = path.left(3);
-#else
-    if (!path.startsWith('/') || path.startsWith("//")) return {};
-    auto current = QStringLiteral("/");
-#endif
-    const auto parts = path.mid(current.size());
-    if (parts == "." || !parts.isValidUtf16() || !TicketPaths::safeRelative(parts) || !TicketPaths::allowedName(parts)) return {};
-    current = current.toUpper();
-    if (!pins.drive) pins.drive = std::make_shared<ProjectFileAccess::DriveBinding>(current);
-    if (!pins.drive->covers(current)) return {};
-    if (!pins.mapped()) {
-        pins.directories.push_back(std::make_unique<ProjectFileAccess::Directory>(current));
-        if (pins.directories.back()->resolved != current) return {};
-    }
-    for (const auto& part : parts.split('/')) {
-        if ((createUnlessCancelled && createUnlessCancelled->load()) || (rpcCancelled && rpcCancelled->load())) return {};
-        if (!pinChild(current, part, createUnlessCancelled != nullptr, pins, true)) return {};
-    }
-    return current;
-}
-
 // The host supplies one resolved directory, never a selector from tool arguments.
 // Keep its handle and (for a mapped workspace) the share binding for the whole operation.
 inline bool pinWorkspace(const QString& root, Pins& pins, bool allowMapped, const QString& expected = {}) {
     using namespace ProjectFileAccess;
-    if (root.isEmpty() || !QDir::isAbsolutePath(root) || root.startsWith("//")) return false;
+    if (root.isEmpty() || !QDir::isAbsolutePath(root) || root.startsWith("//") || inScratch(root)) return false;
     if (allowMapped) {
         pins.drive = std::make_shared<DriveBinding>(DriveBinding::forPath(root));
         if (!pins.drive->available() || (!expected.isNull() && !pins.drive->matches(expected))) return false;
@@ -193,8 +140,8 @@ inline bool pinWorkspace(const QString& root, Pins& pins, bool allowMapped, cons
     return pins.directories.back()->resolved == root;
 }
 
-// Resolve the destination volume before preparing an export. This only pins
-// the drive, so a cancelled or failed command never creates output folders.
+// Resolve the destination volume before preparing an export. The scratch
+// allocator separately pins its approved output root before starting work.
 inline bool bindOutput(const QString& directory, const QString& expected, const Pins& project, Pins& destination) {
     using ProjectFileAccess::DriveBinding;
     const auto path = QDir::fromNativeSeparators(directory);

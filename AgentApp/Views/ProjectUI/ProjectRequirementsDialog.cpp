@@ -623,7 +623,7 @@ QWidget* ProjectRequirementsDialog::CapabilityPage() {
     layout->addWidget(capabilityNote_);
     queryButton_ = button("refreshPlatformCapabilities", QStringLiteral("刷新本机信息"));
     probeButton_ = button("probePlatformCapabilities", QStringLiteral("检测隔离环境"));
-    probeButton_->setToolTip(QStringLiteral("在空工作区内检测隔离和构建工具，不读取项目或调用模型。"));
+    probeButton_->setToolTip(QStringLiteral("在空工作区内检测 Linux 隔离环境和构建工具，不读取项目或调用模型。"));
     top->addWidget(queryButton_);
     top->addWidget(probeButton_);
     top->addStretch();
@@ -723,10 +723,15 @@ void ProjectRequirementsDialog::DisplayCapabilities(const QJsonObject& data) {
         return section(title + QStringLiteral("　·　") + state +
                        (backend.isEmpty() ? QString{} : QStringLiteral("　") + plain(backend)), rows);
     };
-    capabilities_->setHtml(describeCapability("files", QStringLiteral("文件操作"))
-        + describeCapability("commandIsolation", QStringLiteral("命令隔离"))
+    capabilities_->setHtml(
+#ifdef Q_OS_WIN
+        QStringLiteral("<p>WSL 用于在 Linux 隔离环境中执行命令。普通会话选择“完全访问权限”后，"
+                       "可在 Windows 本机执行命令，无需 WSL。</p>") +
+#endif
+        describeCapability("files", QStringLiteral("文件操作"))
+        + describeCapability("commandIsolation", QStringLiteral("Linux 命令隔离"))
         + describeCapability("process", QStringLiteral("进程管理"))
-        + describeCapability("toolchain", QStringLiteral("工具链"))
+        + describeCapability("toolchain", QStringLiteral("隔离环境中的工具链"))
         + describeCapability("credentials", QStringLiteral("凭据保护"))
         + describeCapability("modelDeployment", QStringLiteral("模型部署")));
 }

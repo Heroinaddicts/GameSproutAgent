@@ -83,19 +83,23 @@ inline QString repositoryRoot(const QString& source) {
 }
 
 inline bool listGitFiles(const QString& source, const QStringList& paths, QByteArray& listed, QString& error,
-                         Enumeration enumeration = Enumeration::Default) {
+                         Enumeration enumeration = Enumeration::Default,
+                         const CommandScratch::Target& target = {}) {
     // Read the working bytes, including untracked, non-ignored files. No checkout, hooks or source writes.
     QStringList args{"--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs", "-C", source,
-                     "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"};
+                     "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--exclude=" + ProjectFileAccess::ScratchName + "/", "--"};
     // The archive worker queries all attachments together, with a short timeout.
     // For unusually long batches use the same full listing as copySource instead of exceeding argv limits.
     qsizetype length = source.size();
     for (const auto& path : paths) length += path.size() + 3;
     if (length < 30000) args += paths;
-    CommandScratch scratch(source);
-    if (!scratch.isValid()) return fail(error, QStringLiteral("无法创建 Git 枚举临时目录。"));
+    CommandScratch scratch(target);
+    if (!scratch.pinForExecution()) return fail(error, QStringLiteral("无法在指定输出目录创建 Git 枚举临时区。"));
     QProcess git;
     auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto& key : environment.keys())
+        if (key.startsWith("GIT_",Qt::CaseInsensitive)) environment.remove(key);
+    environment.insert("GIT_TERMINAL_PROMPT","0");
     scratch.apply(environment);
     git.setProcessEnvironment(environment);
     git.setWorkingDirectory(scratch.path());
@@ -116,12 +120,14 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
         return fail(error,QStringLiteral("无法确认 Git 工作树枚举完整。"));
     if (failed)
         return fail(error, QStringLiteral("Git 无法枚举工作树：") + QString::fromUtf8(diagnostics).left(512));
+    if (!scratch.current()) return fail(error,QStringLiteral("Git 枚举期间临时区已变化。"));
     listed = git.readAllStandardOutput();
     return true;
 }
 
 inline bool checkIncluded(const QString& root, const QStringList& paths, QString& error,
-                          const ProjectFileAccess::DriveBinding* drive = nullptr) {
+                          const ProjectFileAccess::DriveBinding* drive = nullptr,
+                          const CommandScratch::Target& target = {}) {
     if (paths.isEmpty()) return true;
     const QFileInfo project(root);
     const ProjectFileAccess::Directory opened(root,drive);
@@ -133,7 +139,7 @@ inline bool checkIncluded(const QString& root, const QStringList& paths, QString
     }
     if (!repositoryRoot(root).isEmpty()) {
         QByteArray listed;
-        if (!listGitFiles(root,paths,listed,error)) return false;
+        if (!listGitFiles(root,paths,listed,error,Enumeration::Default,target)) return false;
         const auto names = listed.split('\0');
         const QSet<QByteArray> included(names.cbegin(),names.cend());
         for (const auto& path : paths) {
@@ -155,8 +161,9 @@ inline bool checkIncluded(const QString& root, const QStringList& paths, QString
 template<class Visitor>
 inline bool visitSource(const QString& source, const Visitor& visit, QString& error,
                         const ProjectFileAccess::DriveBinding* drive = nullptr,
-                        Enumeration enumeration = Enumeration::Default) {
-    if (source.isEmpty() || source.startsWith("//") || (drive && !drive->covers(source))
+                        Enumeration enumeration = Enumeration::Default,
+                        const CommandScratch::Target& target = {}) {
+    if (source.isEmpty() || source.startsWith("//") || ProjectFileAccess::inScratch(source) || (drive && !drive->covers(source))
         || ProjectFileAccess::isLink(QFileInfo(source)))
         return fail(error,QStringLiteral("无法确认源码目录。"));
     const ProjectFileAccess::Directory pinned(source,drive);
@@ -165,7 +172,7 @@ inline bool visitSource(const QString& source, const Visitor& visit, QString& er
     if (repository.isEmpty())
         return visitTree(source, {}, visit, error, drive, enumeration) && current(drive,error);
     QByteArray listed;
-    if (!listGitFiles(source,{},listed,error,enumeration)) return false;
+    if (!listGitFiles(source,{},listed,error,enumeration,target)) return false;
     QSet<QString> seen;
     if (listed.isEmpty() && repository != source
         && !QDir(source).isEmpty(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden))
@@ -184,12 +191,13 @@ inline bool visitSource(const QString& source, const Visitor& visit, QString& er
 }
 
 inline bool copySource(const QString& source, const QString& destination, QString& error,
-                       const ProjectFileAccess::DriveBinding* drive = nullptr) {
+                       const ProjectFileAccess::DriveBinding* drive = nullptr,
+                       const CommandScratch::Target& target = {}) {
     return visitSource(source, [&](const QString& path, bool directory) {
         if (!directory) return copyFile(source, destination, path, error, {}, drive);
         return QDir(destination).mkpath(path.isEmpty() ? "." : path)
             || fail(error, QStringLiteral("无法建立独立目录：") + path);
-    }, error, drive);
+    }, error, drive, Enumeration::Default, target);
 }
 
 #ifndef Q_OS_WIN

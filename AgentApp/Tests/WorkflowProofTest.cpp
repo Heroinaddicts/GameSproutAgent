@@ -20,11 +20,20 @@ void writeFile(const QString& path, const QByteArray& bytes) {
     check(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.flush(),"write fixture");
 }
 
+void isolateParent(const QString& base) {
+    // TEMP may be under an ignored build directory. Preserve the non-Git
+    // fixture elsewhere and keep the later, separate source repository.
+    if (!TicketSource::repositoryRoot(base).isEmpty())
+        check(QProcess::execute("git",{"-C",base,"init","-q"}) == 0,"isolate fixture from parent Git rules");
+}
+
 void testProof() {
     QTemporaryDir temp;
     check(temp.isValid(),"temporary directory");
     const auto base = QFileInfo(temp.path()).canonicalFilePath();
+    isolateParent(base);
     const auto root = base + "/source", ticket = base + "/ticket";
+    const CommandScratch::Target target{root + "/Output",QStringLiteral(""),base};
     check(QDir().mkpath(root+"/Owner") && QDir().mkpath(root+"/Common") && QDir().mkpath(ticket),"directories");
     const QString path = "Owner/file.go", dep = "Common/lib.go";
     writeFile(root+"/"+path,"source");
@@ -54,9 +63,9 @@ void testProof() {
         {"candidate_version",version},{"original_call_id",call.callId},{"reused",false},{"evidence_kind","executed"}};
     const auto valid = [&] {
         error.clear();
-        return TicketBuildEvidence::validate(ticket,root,request,files,error,call.callId,version);
+        return TicketBuildEvidence::validate(ticket,root,request,files,error,call.callId,version,nullptr,target);
     };
-    const auto ordinary = [&] { return TicketBuildEvidence::validate(ticket,root,request,files,error); };
+    const auto ordinary = [&] { return TicketBuildEvidence::validate(ticket,root,request,files,error,{},{},nullptr,target); };
     check(ordinary() && !valid(),"only a required proof rejects missing evidence");
     auto reused = receipt;
     reused["reused"] = true;
@@ -77,9 +86,9 @@ void testProof() {
               !ordinary() && !valid() && !error.isEmpty(),"Foreign identity authenticated a build receipt");
     }
     check(AgentApp::StateFile::Save(ticket+"/identity.json",identity,error) && valid(),"Restored build binding");
-    check(!TicketBuildEvidence::validate(ticket,root,request,files,error,"other"),"wrong call");
-    check(!TicketBuildEvidence::validate(ticket,root,request,files,error,call.callId,sha("other")),"wrong candidate");
-    check(!TicketBuildEvidence::validate(ticket,root,request,{},error,call.callId),"missing attachments");
+    check(!TicketBuildEvidence::validate(ticket,root,request,files,error,"other",{},nullptr,target),"wrong call");
+    check(!TicketBuildEvidence::validate(ticket,root,request,files,error,call.callId,sha("other"),nullptr,target),"wrong candidate");
+    check(!TicketBuildEvidence::validate(ticket,root,request,{},error,call.callId,{},nullptr,target),"missing attachments");
     ++request.revision;
     check(!valid(),"wrong revision");
     --request.revision;
@@ -94,21 +103,28 @@ void testProof() {
     check(valid(),"restored input and protected file");
 
     // A tracked file remains visible even if it now matches an ignore rule.
-    for (const auto key : {"GIT_DIR","GIT_COMMON_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY"}) qunsetenv(key);
     check(QProcess::execute("git",{"-C",root,"init","-q"}) == 0,"git init");
     const QByteArray ignore = "ignored.go\nCommon/lib.go\n";
     writeFile(root+"/.gitignore",ignore);
     writeFile(root+"/ignored.go","ignored");
     check(QProcess::execute("git",{"-C",root,"add","-f","--",dep}) == 0,"git add");
     inputs.insert(".gitignore",sha(ignore));
+    CommandScratch concurrent(target);
+    check(concurrent.isValid(),"concurrent scratch");
+    writeFile(concurrent.filePath("private.go"),"exclude");
     check(TicketBuildEvidence::record(call,receipt,inputs,error) && valid(),"Git-filtered proof");
+    QByteArray listed;
+    error.clear();
+    check(!TicketSource::listGitFiles(root,{},listed,error,TicketSource::Enumeration::Default,{}) && !error.isEmpty(),
+          "Git enumeration used an implicit scratch directory");
     writeFile(root+"/ignored.go","modified");
     check(valid(),"ignored file");
     writeFile(root+"/new.go","added");
     check(!valid() && error.contains("new.go"),"new untracked source");
     check(QFile::remove(root+"/new.go") && valid(),"remove new source");
     const auto snapshot = base + "/snapshot";
-    check(TicketSource::copySource(root,snapshot,error) && QFileInfo::exists(snapshot+"/"+dep)
+    check(TicketSource::copySource(root,snapshot,error,nullptr,target) && QFileInfo::exists(snapshot+"/"+dep)
+          && !QFileInfo::exists(snapshot+"/Output/.agentapp-scratch") && QFileInfo::exists(concurrent.filePath("private.go"))
           && !QFileInfo::exists(snapshot+"/ignored.go") && !QFileInfo::exists(snapshot+"/.env"),"staging filters");
     identity["workspaceId"] = QUuid::createUuid().toString();
     check(AgentApp::StateFile::Save(ticket+"/identity.json",identity,error) && !valid(),"replaced workspace");
@@ -118,7 +134,9 @@ void testIntegration() {
     QTemporaryDir temp;
     check(temp.isValid(),"temporary integration project");
     const auto base = QFileInfo(temp.path()).canonicalFilePath();
+    isolateParent(base);
     const auto root = base + "/project";
+    const CommandScratch::Target target{base + "/external output",QStringLiteral(""),base};
     check(QDir().mkpath(root + "/Other"),"project directory");
     QMap<qint64,CollaborationRequest> records;
     QMap<qint64,QString> directories;
@@ -143,7 +161,7 @@ void testIntegration() {
     const auto group = [&] { return IntegrationAcceptance::group(records,records[1]); };
     const auto verify = [&] {
         error.clear();
-        return IntegrationAcceptance::verify(group(),root,directories,error);
+        return IntegrationAcceptance::verify(group(),root,directories,error,nullptr,QStringLiteral(""),target);
     };
     records[2].status = "accepted";
     check(group().isEmpty(),"pending peer is not the final review");
@@ -292,6 +310,7 @@ int main(int argc, char** argv) {
         check(ToolArguments::Check("ticket_build",schema,args).isEmpty(),"test schema");
         args["fresh"] = "true";
         check(!ToolArguments::Check("ticket_build",schema,args).isEmpty(),"non-boolean fresh");
+        for (const auto key : {"GIT_DIR","GIT_COMMON_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY"}) qunsetenv(key);
         testProof();
         testIntegration();
         qInfo() << "Verified fresh build identity, source filters, dependency changes and delivery bytes.";
