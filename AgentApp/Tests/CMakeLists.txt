@@ -314,10 +314,14 @@ if(relay_test_python)
     set_tests_properties(Agent.Collaboration.CorruptRecovery PROPERTIES TIMEOUT 120 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_fixture(AgentUiReplayView UiReplayView.cpp ui-replay ZUiReplayView)
     target_link_libraries(AgentUiReplayView PRIVATE Qt6::Widgets)
+    if(MSVC)
+        target_compile_options(AgentUiReplayView PRIVATE /utf-8)
+    endif()
     set_property(TARGET AgentUiReplayView PROPERTY FOLDER "View/Tests")
     add_test(NAME Agent.Desktop.UiReplay COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckUiReplay.py" "$<TARGET_FILE:AgentAppTestHost>"
-        "$<TARGET_FILE:AgentUiReplayView>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
+        "$<TARGET_FILE:AgentUiReplayView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        500 "${CMAKE_CURRENT_BINARY_DIR}/ui-replay-evidence/$<CONFIG>")
     set_tests_properties(Agent.Desktop.UiReplay PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
     set_target_properties(AgentExecutionProtocolHost PROPERTIES FOLDER "Module/Tests")
     add_fixture(AgentSessionModelRoutingView SessionModelRoutingView.cpp session-model-routing-driver ZSessionModelRoutingView)

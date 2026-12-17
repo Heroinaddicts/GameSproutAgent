@@ -47,7 +47,7 @@ flowchart TD
 | [ToolRunModule](../AgentApp/Modules/ToolRunModule) | 工具参数和授权复核、文件与隔离命令执行、回执 | 缓存结果不能证明已重新执行 |
 | [ChangeSetModule](../AgentApp/Modules/ChangeSetModule) | 交付文件快照 | 快照通过验收后，磁盘上的源码仍可能继续变化 |
 
-工作台由 ProjectUI、HierarchyUI、SessionUI、AgentInspectorUI、CollaborationUI、ApprovalUI、ConsoleUI 组成。主会话和职责会话可使用不同配置，窗口跟随各自选定的模型。临时子任务还有单独的预算限制。GameSproutCodex 负责原生线程、推理循环、历史和工具事件。AgentApp 负责业务授权和交付。参见[内核复用审计](GameSproutCodex能力审计-2026-12-15.md)。
+工作台由 ProjectUI、HierarchyUI、SessionUI、AgentInspectorUI、CollaborationUI、ApprovalUI 组成。主会话和职责会话可使用不同配置，窗口跟随各自选定的模型。临时子任务还有单独的预算限制。GameSproutCodex 负责原生线程、推理循环、历史和工具事件。AgentApp 负责业务授权和交付。参见[内核复用审计](GameSproutCodex能力审计-2026-12-15.md)。
 
 ## 跨模块约定
 
@@ -202,7 +202,7 @@ Windows [双命令回放](../AgentApp/Tests/CheckNativeCommandBatch.py)使用真
 
 [界面负载回放](../AgentApp/Tests/UiReplayView.cpp)独占这一轮 CTest 的执行槽。切到 Agent 页并确认时间线、详情栏均可见后开始统计 10 毫秒心跳。报告中的 `p95_ms` 和 `max_ms` 包含事件涌入、核对、切会话和中断。宿主的 `update_us` 还包含此前的启动更新，不能直接据它判定回放心跳延迟。
 
-[命令控制台](../AgentApp/Views/ConsoleUI/ConsoleUI.cpp)对滚动时反复绘制的单行标签最多缓存 64 条显示文本。行号相同时仍核对原文、字体和可用宽度，窄列交给 Qt 原生布局。列表数据保留原标签，详情显示完整命令与输出。离屏回放会核对当前选中记录、标签和详情是否一致。
+[执行过程](../AgentApp/Views/SessionUI/TraceWorkspace.cpp)在每条命令下分区展示命令和结果。开始事件提供命令和工作目录，结束事件提供状态、可选的退出码和输出正文。实时输出复用 ApprovalModule 接收的原生增量，按会话、实际线程、轮次和调用编号匹配。回放停在命令开始时，不能提前显示完成后的结果。离屏测试在界面显示增量后才允许模拟服务继续发送，分别核对运行中和结束后的画面。
 
 从主仓根目录对已构建的 Release 版本执行以下命令。日常调试可另设 `$config = "Debug"`。启用 `AGENTAPP_TEST_LINUX_ISOLATION` 才会注册完整隔离测试。每次验收使用新目录，测试清单和实际运行使用相同过滤条件。若任一用例失败，先保留原始输出和现场。
 

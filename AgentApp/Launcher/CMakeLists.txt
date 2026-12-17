@@ -167,8 +167,11 @@ if(WIN32)
             "$<TARGET_FILE:Qt6::QOffscreenIntegrationPlugin>" "${agent_bin}/platforms"
         VERBATIM)
 endif()
+# The host discovers every shared library in Logic/View. An incremental
+# build must retire the former dock together with the executable.
 add_custom_command(TARGET AgentApp POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${agent_bin}/Logic/Module" "${agent_bin}/Logic/View"
+    COMMAND "${CMAKE_COMMAND}" -E rm -f "${agent_bin}/Logic/View/ConsoleUI${CMAKE_SHARED_MODULE_SUFFIX}"
     VERBATIM)
 
 if(BUILD_TESTING)

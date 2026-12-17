@@ -820,7 +820,16 @@ void CodexAdapterModule::TraceItem(const AgentTraceRef& ref, const QJsonObject& 
     } else if (type == "commandExecution" || type == "fileChange") {
         if (!completed) {
             auto target=AgentToolTarget(item);
-            if (type=="fileChange") {
+            if (type=="commandExecution") {
+                auto command = item["command"].toString();
+                if (command.size() > DocumentLimits::CommandUnits) {
+                    command.truncate(DocumentLimits::CommandUnits);
+                    if (command.back().isHighSurrogate()) command.chop(1);
+                    target["commandTruncated"] = true;
+                }
+                target["command"] = command;
+                target["cwd"] = item["cwd"].toString();
+            } else {
                 const auto changes=item["changes"].toArray();
                 if (!changes.isEmpty()) target["path"]=changes.first().toObject()["path"].toString().left(1024);
                 target["fileCount"]=changes.size();
@@ -828,21 +837,21 @@ void CodexAdapterModule::TraceItem(const AgentTraceRef& ref, const QJsonObject& 
             trace_->Observe(ref,"tool-start",id,type,0,{},{},eventMs,target);
             return;
         }
-        QStringList details;
-        if (type == "commandExecution") {
-            details << item["command"].toString();
-            if (item["exitCode"].isDouble()) details << QStringLiteral("退出码 %1").arg(item["exitCode"].toInt());
-            details << item["aggregatedOutput"].toString();
-        } else {
-            details << QStringLiteral("修改文件");
-            for (const auto value : item["changes"].toArray())
-                details << value.toObject()["path"].toString();
-        }
         const auto status=item["status"].toString();
+        const bool failed=status=="failed" || status=="declined" || item["exitCode"].toInt()!=0;
+        const auto outcome = failed ? "error" : status=="completed" ? "ok" : "";
+        if (type == "commandExecution") {
+            QJsonObject target{{"status",status}};
+            if (item["exitCode"].isDouble()) target["exitCode"] = item["exitCode"];
+            trace_->Observe(ref,"tool-result",id,item["aggregatedOutput"].toString(),0,{},outcome,eventMs,target);
+            return;
+        }
+        QStringList details{QStringLiteral("修改文件")};
+        for (const auto value : item["changes"].toArray())
+            details << value.toObject()["path"].toString();
         details << status;
         details.removeAll(QString{});
-        const bool failed=status=="failed" || status=="declined" || item["exitCode"].toInt()!=0;
-        trace_->Observe(ref,"tool-result",id,details.join('\n'),0,{},failed ? "error" : status=="completed" ? "ok" : "",eventMs);
+        trace_->Observe(ref,"tool-result",id,details.join('\n'),0,{},outcome,eventMs);
     }
 }
 

@@ -2,6 +2,7 @@
 #include "IAgentHistory.h"
 #include "ICollaborationModule.h"
 #include "TracePresentation.h"
+#include "CommandPresentation.h"
 #include <QStringList>
 #include <QWidget>
 #include <functional>
@@ -11,15 +12,18 @@ class QLabel;
 class QPushButton;
 class QSlider;
 class QTextBrowser;
+class QTextTable;
 class ICodexHistoryPages;
 
 class TraceWorkspace final : public QWidget {
 public:
-    explicit TraceWorkspace(ICodexHistoryPages* nativePages);
+    TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule& approvals);
+    void RevealCommand(const QString& callId);
     void Deactivate();
     void Invalidate(const AgentTraceRef& ref);
     void RefreshAvailability();
-    void Display(IAgentHistory& history, const AgentTraceRef& actor, const QString& project, const QString& session, const QList<CollaborationRequest>& orders = {});
+    void Display(IAgentHistory& history, const AgentTraceRef& actor, const QString& project, const QString& session,
+                 const AgentRunRecord& child, const QList<CollaborationRequest>& orders = {});
     std::function<void(qint64)> openTicket;
     std::function<void(const AgentTraceRef&)> chooseRound;
     std::function<void(const QString&, const QString&, std::function<void(const QString&)>)> loadEarlier;
@@ -28,16 +32,21 @@ public:
 private:
     struct Row {
         QString time, icon, title, tag, text, html;
+        CommandPresentation::Details command;
         qint64 toggle = 0;
         bool expanded = false, note = false, markdown = false;
         bool operator==(const Row&) const = default;
     };
     void PaintTimeline(bool scrollToLatest = true);
     void ShowPage(QList<Row> rows, bool scrollToLatest);
+    void IndexCommands(const AgentRunRecord& child);
     void RefreshTurns();
     void EarlierTurns();
     IAgentHistory* history_ = nullptr;
     ICodexHistoryPages* nativePages_;
+    IApprovalModule& approvals_;
+    QHash<QString,ProjectCommandRecord> commands_;
+    QStringList recordOrder_, unpaired_;
     QStringList beforeTurns_;
     QSet<QString> pageTurns_;
     QString firstTurn_;
@@ -49,7 +58,7 @@ private:
     int projectedThrough_ = -2, lastAnswer_ = -1;
     TracePresentation::Overview overview_;
     QList<int> visible_;
-    QHash<QString,int> starts_;
+    QHash<QString,int> starts_, results_;
     QString actorName_, actorStatus_;
     QList<CollaborationRequest> orders_;
     QSet<qint64> expanded_;
@@ -58,6 +67,8 @@ private:
     qint64 pageAnchor_ = 0;
     bool followLatest_ = true;
     QList<Row> shown_;
+    QList<QTextTable*> commandTables_;
+    QString copyPrefix_;
     QPushButton *older_, *newer_, *latest_;
     QPushButton *earlierTurns_, *laterTurns_;
     QLabel *crumb_, *title_, *badge_, *subtitle_, *clock_, *count_;

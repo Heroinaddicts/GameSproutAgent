@@ -1,5 +1,4 @@
 #include "SessionUI.h"
-#include "IConsoleUI.h"
 #include "ICodexAdapterModule.h"
 #include "ICollaborationUI.h"
 #include <QTimer>
@@ -134,7 +133,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] { FlushVisiblePage(); });
     stack_->addWidget(panel_);
     nativePages_=api->GetAgentModule<ICodexHistoryPages>("CodexAdapterModule");
-    tracePage_ = new TraceWorkspace(nativePages_);
+    tracePage_ = new TraceWorkspace(nativePages_, *approvals_);
     tracePage_->loadEarlier=[this](const QString& session,const QString& thread,HistoryDone done) {
         LoadHistoryPage(session,thread,std::move(done));
     };
@@ -142,6 +141,17 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     auto* tree = api->GetAgentView<IWorkspaceTree>("HierarchyUI");
     detail_ = api->GetAgentView<IAgentTracePage>("AgentInspectorUI");
     tracePage_->chooseRound = [tree](const auto& ref){ if(tree) tree->SelectRound(ref); };
+    ui_.viewCommandButton->setToolTip(QStringLiteral("在主 Agent 的执行过程中查看本轮命令和结果"));
+    QObject::connect(ui_.viewCommandButton, &QPushButton::clicked, panel_, [this,tree] {
+        if (!tree || commandCallId_.isEmpty() || commandRef_.sessionId != displayedSession_ ||
+            stack_->currentWidget() != panel_) return;
+        const auto ref = commandRef_;
+        const auto call = commandCallId_;
+        if (sessions_->Conversation(ref.sessionId).lastTurnId != ref.parentTurnId) return;
+        // Follow the current main agent, including turns with only restored command records.
+        tree->SelectRound({ref.sessionId,{},{},{}});
+        if (stack_->currentWidget() == tracePage_ && inspecting_ == ref) tracePage_->RevealCommand(call);
+    });
     tracePage_->replay = [this](const auto& ref,qint64 cut){ if(detail_) detail_->Replay(ref,cut); };
     ui_.messageHistory->openReplyDocument = [this](const QString& path, const QString& action) {
         if (stack_->currentWidget()!=panel_ || displayedSession_.isEmpty()) return;
@@ -246,8 +256,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     return true;
 }
 
-bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
-    if (!AgentGetView(api, console_, ConsoleUI)) return false;
+bool SessionUI::Launch(AgentApp::AgentViewApi*) {
     ReloadModelProfiles();
     if (models_) {
         modelSubscription_ = models_->SubscribeModelSettings([this] {
@@ -256,9 +265,6 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
         });
         if (!modelSubscription_) return false;
     }
-    QObject::connect(ui_.viewCommandButton, &QPushButton::clicked, panel_, [this] {
-        if (!commandRequestId_.isEmpty()) console_->ShowCommand(displayedSession_, commandRequestId_);
-    });
     QObject::connect(ui_.dispatchChoice, &QComboBox::activated, panel_, [this](int index) {
         chosenTicket_ = ui_.dispatchChoice->itemData(index).toLongLong();
         UpdateComposerActions();
@@ -295,6 +301,11 @@ bool SessionUI::Launch(AgentApp::AgentViewApi* api) {
     approvalSubscription_ = approvals_->Subscribe([this](const QString& id) {
         if (id != displayedSession_) return;
         commandsDirty_=true;
+        // Output deltas update the approval record without appending trace events.
+        if (id == inspecting_.sessionId && stack_->currentWidget() == tracePage_) {
+            traceDirty_ = true;
+            if (!refreshTimer_->isActive()) refreshTimer_->start(120);
+        }
         QueueConversation();
     });
     if (!approvalSubscription_) return false;
@@ -368,9 +379,9 @@ void SessionUI::RefreshSelection() {
         lastGoal_.clear();
         deliveries_.clear();
         RefreshDeliveries();
-        RefreshCommandStatus(sessions_->Conversation(active).lastTurnId);
         RefreshActiveTools();
-        commandsDirty_=toolsDirty_=false;
+        commandsDirty_=true;
+        toolsDirty_=false;
         ui_.messageInput->setPlainText(drafts_.value(active));
         ui_.messageInput->moveCursor(QTextCursor::End);
         RefreshUnsentList();
@@ -889,12 +900,13 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     }
     conversationDirty_=false;
     const bool selected = !displayedSession_.isEmpty();
-    if (commandTurn_ != state.lastTurnId || commandsDirty_) RefreshCommandStatus(state.lastTurnId);
-    if (toolsDirty_) RefreshActiveTools();
-    commandsDirty_=toolsDirty_=false;
     QString thread;
     for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId()))
         if (session.id==displayedSession_) { thread=session.threadId; break; }
+    if (commandRef_.parentTurnId != state.lastTurnId || commandRef_.parentThreadId != thread || commandsDirty_)
+        RefreshCommandStatus(thread,state.lastTurnId);
+    if (toolsDirty_) RefreshActiveTools();
+    commandsDirty_=toolsDirty_=false;
     RefreshOutgoing(state);
     qint64 blockedTicket = 0;
     for (const auto& order : outgoing_) {
@@ -952,7 +964,7 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     }
     ui_.sessionStatus->setText(status);
     ui_.sessionStatus->setVisible(!status.isEmpty());
-    ui_.viewCommandButton->setVisible(selected && !state.busy && !commandRequestId_.isEmpty());
+    ui_.viewCommandButton->setVisible(selected && !commandCallId_.isEmpty());
     ui_.messageInput->setEnabled(selected);
     reaAnalysisButton_->setEnabled(selected);
     const bool queued = state.executionPhase == "queued";
@@ -968,18 +980,12 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     UpdateComposerActions();
 }
 
-void SessionUI::RefreshCommandStatus(const QString& turnId) {
-    commandTurn_ = turnId;
+void SessionUI::RefreshCommandStatus(const QString& thread, const QString& turnId) {
+    commandRef_ = {displayedSession_,thread,turnId,{}};
     commandActivity_.clear();
     commandSummary_.clear();
-    commandRequestId_.clear();
-    if (turnId.isEmpty() || displayedSession_.isEmpty()) return;
-
-    QString thread;
-    for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId())) {
-        if (session.id == displayedSession_) { thread = session.threadId; break; }
-    }
-    if (thread.isEmpty()) return;
+    commandCallId_.clear();
+    if (displayedSession_.isEmpty() || thread.isEmpty() || turnId.isEmpty()) return;
     const auto records=approvals_->Records(displayedSession_);
     commandActivity_ = CommandPresentation::activity(records,thread,turnId);
 
@@ -988,18 +994,18 @@ void SessionUI::RefreshCommandStatus(const QString& turnId) {
     const ProjectCommandRecord* latestNonzero = nullptr;
     const ProjectCommandRecord* last = nullptr;
     for (const auto& r : records) {
-        if (r.threadId != thread || r.turnId != turnId) continue;
+        if (r.sessionId != displayedSession_ || r.threadId != thread || r.turnId != turnId) continue;
         last=&r;
-        // A network checkpoint can share a terminal item. Its exit code confirms execution.
-        if (r.kind != "command" && !(r.kind == "network" && r.exitCode)) continue;
+        if (!CommandPresentation::isCommand(r)) continue;
         latestCommand = &r;
         if (!r.exitCode) continue;
         ++executed;
         if (*r.exitCode != 0) { ++nonzero; latestNonzero = &r; }
     }
     if (!last) return;
-    const auto* detail = latestNonzero ? latestNonzero : latestCommand;
-    if (detail) commandRequestId_ = detail->requestId;
+    const auto* detail = latestCommand && latestCommand->status == "running" ? latestCommand
+                        : latestNonzero ? latestNonzero : latestCommand;
+    if (detail) commandCallId_ = detail->callId;
     if (executed) {
         commandSummary_ = QStringLiteral("执行 %1 条命令").arg(executed);
         if (nonzero)
@@ -1160,7 +1166,9 @@ void SessionUI::RefreshTrace() {
     for(const auto& s:sessions_->Sessions(pid)) if(s.id==inspecting_.sessionId) session=s.name;
     // The collaboration subscription already refreshed this session's records.
     // Trace deltas must not query the full ticket ledger again.
-    tracePage_->Display(*history_,inspecting_,project,session,
+    const auto child = inspecting_.taskId.isEmpty() ? AgentRunRecord{} :
+        SessionActivity::capture(*tasks_, *runs_, inspecting_).runFor(inspecting_.taskId);
+    tracePage_->Display(*history_,inspecting_,project,session,child,
         inspecting_.sessionId==displayedSession_ ? conversationOrders_ : QList<CollaborationRequest>{});
 }
 void SessionUI::ShowBoard(bool board) {
@@ -1209,7 +1217,6 @@ void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
     else if (stack_) delete stack_;
     else delete panel_;
     mounted_ = false;
-    console_ = nullptr;
     canSend_ = false;
     panel_ = nullptr;
     projects_ = nullptr;

@@ -203,6 +203,12 @@ if history_pages:
         dict(type="agentMessage", phase="commentary", id="note", text=f"progress-{i}"),
         dict(type="agentMessage", id="answer", text=f"answer-{i}" if i else f"Report: `{report}`")])
         for i in (*range(4), *range(3,53))]  # turn 3 overlaps the two header pages
+    # Only available through the native earlier page. No live command ledger
+    # is seeded, and the output must remain literal even when it looks like HTML.
+    history[0]["items"].insert(-1, dict(
+        type="commandExecution", id="early-command", command="git diff --exit-code -- sample.txt",
+        cwd=str(root / "p"), status="failed", exitCode=1,
+        aggregatedOutput="-old <line>\n+new & final"))
     # The last visible turn B must not hide the only native claim for A.
     for row in history:
         row["clientTurnId"] = "grant-" + row["id"]

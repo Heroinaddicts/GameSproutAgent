@@ -37,6 +37,7 @@ private:
         AgentTraceRef actor;
         qint64 cutoff = -1, ticket = 0;
         QString status, activity, call, stamp, evidence;
+        AgentTraceEvent commandStart, commandResult;
         qsizetype calls = 0, receipts = 0;
         bool pending = false, hasResult = false;
     };

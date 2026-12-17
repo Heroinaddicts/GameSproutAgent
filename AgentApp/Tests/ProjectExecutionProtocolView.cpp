@@ -25,6 +25,7 @@
 #include <QMainWindow>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QSlider>
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <algorithm>
@@ -611,6 +612,34 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         if (!timeline->toPlainText().contains("early-report.md")) return;
         check(picker->currentData()=="page-0" && !timeline->toPlainText().contains("answer-52") &&
               users.size()==53 && chat.lastTurnId=="page-52" && !chat.busy,"Earlier replay changed the active conversation");
+        const auto events=history->Timeline({actor,thread,"page-0",{}});
+        int start=-1, result=-1;
+        for (int i=0; i<events.size(); ++i) {
+            if (events[i].itemId!="early-command") continue;
+            if (events[i].kind=="tool-start") start=i;
+            if (events[i].kind=="tool-result") result=i;
+        }
+        const QString command="git diff --exit-code -- sample.txt", output="-old <line>\n+new & final";
+        const auto code=QStringLiteral("退出码 1");
+        check(start>=0 && result>start && events[start].toolTarget["command"]==command &&
+              events[result].text==output && events[result].toolTarget["status"]=="failed" &&
+              events[result].toolTarget["exitCode"].toInt(-1)==1,"Missing structured native command on earlier page");
+        for (const auto& r : approvals_->Records(actor))
+            check(r.turnId!="page-0","Viewing earlier history created a live command");
+        auto* replay=window->findChild<QSlider*>("traceReplay");
+        check(replay && replay->maximum()==events.size()-1,"Missing command replay cursor");
+        const auto complete=timeline->toPlainText();
+        check(complete.count(command)==1 && complete.count(output)==1 && complete.indexOf(command)<complete.indexOf(output)
+              && complete.contains(code),"Earlier command, multiline output or exit code missing");
+        replay->setValue(start);
+        const auto before=timeline->toPlainText();
+        check(before.contains(command) && !before.contains("old <line>") && !before.contains("new & final") &&
+              !before.contains(code) && !before.contains("early-report.md"),"Replay revealed a later result at command start");
+        replay->setValue(result);
+        check(timeline->toPlainText().contains(output) && timeline->toPlainText().contains(code) &&
+              !timeline->toPlainText().contains("early-report.md"),"Command result not visible at the receipt");
+        replay->setValue(replay->maximum());
+        check(timeline->toPlainText()==complete,"Returning to latest changed earlier command evidence");
         std::puts("Verified project execution protocol");
         step_=-1;
         QApplication::quit();

@@ -3,12 +3,10 @@
 
 #include <QAbstractButton>
 #include <QApplication>
-#include <QDockWidget>
 #include <QLabel>
-#include <QListWidget>
 #include <QMainWindow>
-#include <QPlainTextEdit>
 #include <QTextBrowser>
+#include <QTextTable>
 #include <cstdio>
 #include <stdexcept>
 
@@ -46,19 +44,29 @@ class CommandOutcomeView final : public AgentApp::IAgentView {
               "Incorrect turn summary: " + status);
         check(widget<QTextBrowser>("messageHistory")->toPlainText().contains("Analysis is complete."),
               "Completed reply missing");
-        auto* records = widget<QListWidget>("commandList");
-        const auto success = records->findItems("report", Qt::MatchContains);
-        check(success.size() == 1, "Missing successful command");
-        records->setCurrentItem(success.first());
-        auto* output = widget<QPlainTextEdit>("commandOutput");
-        check(output->toPlainText().contains("REPORT_CREATED"), "Could not select a different command");
-        auto* dock = widget<QDockWidget>("ConsoleUI");
-        dock->hide();
+        for (auto key : {"ConsoleUI","commandList","commandOutput"})
+            check(!window_->findChild<QWidget*>(key),"Unexpected bottom command panel");
         auto* button = widget<QAbstractButton>("viewCommandButton");
-        check(!button->isHidden(), "Command details missing");
+        check(button->isVisibleTo(window_) && button->isEnabled(), "Command details missing");
         button->click();
-        check(!dock->isHidden() && records->currentItem() && records->currentItem()->text().contains("inspect-files")
-              && output->toPlainText().contains("RESULT_FROM_INSPECTION"), "Did not reveal the exact nonzero command");
+        auto* timeline=widget<QTextBrowser>("agentTimeline");
+        const auto text=timeline->toPlainText();
+        check(timeline->isVisibleTo(window_) && !text.contains("OLD_TURN") && !text.contains("CHILD_ERROR"),
+              "Command navigation opened another turn or actor");
+        const auto card=[&](const QString& command,const QString& output,int code) {
+            const auto wasRun=timeline->document()->find(command,0,QTextDocument::FindCaseSensitively);
+            const auto result=timeline->document()->find(output);
+            auto* table=wasRun.currentTable();
+            check(table && table==result.currentTable() && wasRun.position()<result.position() &&
+                  text.count(command)==1 && text.count(output)==1 &&
+                  timeline->document()->find(QStringLiteral("退出码 %1").arg(code)).currentTable()==table,
+                  "Mismatched inline command, output or exit code: "+command);
+            return table;
+        };
+        auto* failed=card("inspect-files","RESULT_FROM_INSPECTION",1);
+        auto* succeeded=card("report","REPORT_CREATED",0);
+        check(failed!=succeeded && timeline->textCursor().currentTable()==failed,
+              "Did not reveal the exact nonzero command");
     }
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
@@ -85,6 +93,9 @@ class CommandOutcomeView final : public AgentApp::IAgentView {
         check(sessions_->SelectSession("p", "failed-session", error), error);
         check(widget<QLabel>("sessionStatus")->text().contains("RESTORED_SERVER_FAILURE") &&
               widget<QAbstractButton>("viewCommandButton")->isHidden(), "Failed turn lost its own error or reused another command");
+        auto* timeline=widget<QTextBrowser>("agentTimeline");
+        check(!timeline->isVisibleTo(window_) || !timeline->toPlainText().contains("RESULT_FROM_INSPECTION"),
+              "Previous command remained visible after switching sessions");
         check(sessions_->SelectSession("p", main, error), error);
         verifyOutcome();
         std::puts("Verified command outcomes");

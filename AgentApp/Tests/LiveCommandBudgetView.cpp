@@ -20,6 +20,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QTextBrowser>
 #include <QTreeWidget>
 #include <algorithm>
 #include <stdexcept>
@@ -76,6 +77,16 @@ class LiveCommandBudgetView final : public IAgentView {
         auto* tree = widget<QTreeWidget>("sessionTree");
         tree->setCurrentItem(SessionTreeDriver::row(tree, id));
         check(sessions_->ActiveSessionId(project_) == id, "Wrong selected session");
+    }
+    QTextBrowser* openTimeline(const QString& id) {
+        auto* tree=widget<QTreeWidget>("sessionTree");
+        auto* item=SessionTreeDriver::row(tree,id)->child(0);
+        check(item,"Missing primary agent");
+        tree->setCurrentItem(item);
+        tree->itemClicked(item,0);
+        auto* timeline=widget<QTextBrowser>("agentTimeline");
+        check(timeline->isVisibleTo(window_) && sessions_->ActiveSessionId(project_)==id,"Wrong command timeline");
+        return timeline;
     }
     QString getSession(const QString& name) const {
         for (const auto& row : sessions_->Sessions(project_)) if (row.name == name) return row.id;
@@ -165,9 +176,8 @@ class LiveCommandBudgetView final : public IAgentView {
             selectSession(other);
             check(widget<QListWidget>("approvalList")->count() == 0 && !widget<QPushButton>("approveCommandButton")->isEnabled(),
                   "Approval UI leaked a pending request into another session");
-            auto* console = widget<QListWidget>("commandList");
-            for (int i = 0; i < console->count(); ++i)
-                check(console->item(i)->data(Qt::UserRole).toString() != r.requestId, "Command console mixed two sessions");
+            check(!openTimeline(other)->toPlainText().contains(scripts_[attempt_]),
+                  "Command timeline mixed two sessions");
             selectSession(session());
             selectRecord("approvalList", promptId_);
             delay_.restart();
@@ -199,8 +209,19 @@ class LiveCommandBudgetView final : public IAgentView {
         if (index == 0) {
             check(exists("allowed.count") && r.exitCode && *r.exitCode == 0 && r.output.contains(expected_),
                   "Missing real output or exit code for the approved command");
-            selectRecord("commandList", r.requestId);
-            check(widget<QPlainTextEdit>("commandOutput")->toPlainText().contains(expected_), "Console did not display stdout/stderr");
+            auto* timeline=openTimeline(id);
+            auto* picker=widget<QComboBox>("workbenchTurn");
+            const auto at=picker->findData(r.turnId);
+            check(at>=0,"Approved command turn missing");
+            picker->setCurrentIndex(at);
+            check(QMetaObject::invokeMethod(picker,"activated",Qt::DirectConnection,Q_ARG(int,at)),
+                  "Cannot select approved command turn");
+            const auto command=timeline->document()->find(scripts_[index]);
+            const auto result=timeline->document()->find(expected_,command);
+            check(command.currentTable() && result.currentTable()==command.currentTable() &&
+                  timeline->toPlainText().contains(QStringLiteral("退出码 0")),
+                  "Timeline did not show the approved command with its own output");
+            selectSession(id);
             const auto state = sessions_->Conversation(editor_);
             bool returnedToModel = false;
             for (const auto& m : state.messages) returnedToModel |= m.role == "assistant" && m.text.contains(expected_);
@@ -265,7 +286,7 @@ class LiveCommandBudgetView final : public IAgentView {
         QSaveFile report(run_ + (resume_ ? "/resume.json" : "/fresh.json"));
         const auto bytes = QJsonDocument(result).toJson();
         check(report.open(QIODevice::WriteOnly) && report.write(bytes) == bytes.size() && report.commit(), "Cannot save result");
-        window_->grab().save(run_ + (resume_ ? "/restored.png" : "/console.png"));
+        window_->grab().save(run_ + (resume_ ? "/restored.png" : "/conversation.png"));
         std::printf("B2 acceptance passed: %lld ms\n", static_cast<long long>(elapsed_.elapsed()));
         phase_ = Phase::Done;
         window_->close();
