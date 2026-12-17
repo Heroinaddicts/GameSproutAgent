@@ -27,6 +27,7 @@ public:
                  qint64 blockedTicket = 0, const QList<ConversationDelivery>& deliveries = {},
                  const QString& projectRoot = {}, const QHash<QString,QStringList>& publishedFiles = {});
     void InvalidateThinking(const AgentTraceRef& actor);
+    std::function<void(const AgentTraceRef&)> openTrace;
     std::function<void(qint64,QString)> openTicket;
     std::function<void(const ConversationDelivery&, const QString&)> openReport;
     std::function<void(const QString&,const QString&)> openReplyDocument;
@@ -82,7 +83,7 @@ private:
     void BeginCard(QTextCursor& cursor, Qt::Alignment side, int width, const QColor& fill, const QColor& border);
     void DrawRow(QTextCursor& cursor,qsizetype index);
     void Redraw(qsizetype first,bool rebuild,bool follow);
-    QString session_, thread_, projectRoot_;
+    QString session_, thread_, projectRoot_, tracePrefix_;
     QHash<QString,ParsedReply> parsedReplies_;
     QHash<QString,DocumentLink> documentLinks_;
     QList<Row> rows_;

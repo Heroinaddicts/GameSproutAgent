@@ -6,6 +6,7 @@
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 #include <QFileInfo>
+#include <QFontMetricsF>
 #include <QRegularExpression>
 
 namespace CommandPresentation {
@@ -68,6 +69,16 @@ struct Details {
         return label;
     }
 };
+
+// Collapse whitespace only for a single-line label. Copy and disclosure use
+// the original command, including its launcher and line breaks.
+inline QString summary(const Details& command, const QFontMetricsF& font, int pixels,
+                       Qt::TextElideMode elide = Qt::ElideRight) {
+    auto text = command.command.mid(command.scriptOffset).simplified();
+    if (text.isEmpty()) text = QStringLiteral("未记录命令内容");
+    if (command.commandTruncated) text += QChar(0x2026);
+    return font.elidedText(text, elide, qMax(0,pixels));
+}
 
 // The caller pairs events by native item ID within one actor's selected prefix.
 // Approval records include live deltas and can retain more than the bounded trace.

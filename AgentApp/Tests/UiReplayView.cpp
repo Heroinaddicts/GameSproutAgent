@@ -3,13 +3,21 @@
 #include "ISessionModule.h"
 #include "IAgentHistory.h"
 #include "IApprovalModule.h"
+#include <QAbstractTextDocumentLayout>
 #include <QApplication>
+#include <QComboBox>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QLabel>
 #include <QMainWindow>
 #include <QPixmap>
+#include <QPushButton>
+#include <QScrollBar>
 #include <QSlider>
+#include <QTextBlock>
 #include <QTextBrowser>
+#include <QTextLayout>
+#include <QTextTable>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
@@ -18,6 +26,22 @@
 namespace {
 void check(bool ok, const QString& reason) {
     if (!ok) throw std::runtime_error(reason.toStdString());
+}
+
+void toggleCard(QTextBrowser* timeline, const QString& prefix, const QString& href, const QString& label={}) {
+    const auto command=timeline->document()->find(prefix);
+    check(!command.isNull() && command.currentTable(),"missing command: "+prefix);
+    for (auto b=command.currentTable()->firstCursorPosition().block(); b.isValid(); b=b.next()) {
+        if (QTextCursor(b).currentTable()!=command.currentTable()) break;
+        for (auto i=b.begin(); !i.atEnd(); ++i) {
+            auto fragment=i.fragment();
+            if (fragment.charFormat().anchorHref()!=href) continue;
+            check(label.isEmpty() || fragment.text().contains(label),"wrong disclosure label for "+href);
+            timeline->anchorClicked(QUrl(href));
+            return;
+        }
+    }
+    check(false,"missing disclosure on command card: "+href);
 }
 
 class UiReplayView final : public AgentApp::IAgentView {
@@ -29,10 +53,11 @@ class UiReplayView final : public AgentApp::IAgentView {
     QTimer heart_;
     QElapsedTimer clock_, total_;
     QList<qint64> gaps_;
-    QString id_, other_;
+    QString id_, other_, inlineTurn_, firstElapsed_;
     const QString root_ = qEnvironmentVariable("AGENT_PROTOCOL_DIR");
     const int count_ = qEnvironmentVariableIntValue("AGENT_UI_REPLAY");
-    enum { Setup, Start, Flood, Drain, Interrupt, Finish, OpenTrace, FirstDelta, SecondDelta, Complete } phase_ = Setup;
+    enum { Setup, Start, Flood, Drain, Interrupt, Finish, OpenTrace, FirstDelta, SecondDelta, Complete,
+           OpenPair, Pair, ClockTick, History, Locate, Single, Cleared, End, Chat, Prior } phase_ = Setup;
     qint64 settled_ = 0;
     qint64 interruptedAt_ = 0;
 
@@ -57,6 +82,13 @@ class UiReplayView final : public AgentApp::IAgentView {
         tree->setCurrentItem(item);
         tree->itemClicked(item,0);
         check(window_->findChild<QTextBrowser*>("agentTimeline")->isVisible(),"timeline hidden");
+    }
+    void acknowledge(const QString& name) const {
+        QFile marker(root_+"/"+name);
+        check(marker.open(QIODevice::NewOnly|QIODevice::WriteOnly),"cannot acknowledge "+name);
+    }
+    void capture(const QString& name) const {
+        check(window_->grab().save(root_+"/inline-"+name+".png"),"cannot capture "+name);
     }
     void verify(const QString& session, const QString& label, int n) {
         const auto turns = history_->Turns(session);
@@ -86,19 +118,20 @@ class UiReplayView final : public AgentApp::IAgentView {
             const auto last=std::find_if(rows.cbegin(),rows.cend(),[&](const auto& r){return r.callId==receipt.itemId;});
             check(last!=rows.cend() && last->turnId==turns.first().root.parentTurnId,"missing latest command record");
             const auto command=last->command.join(' ').trimmed();
+            const QString prefix="inspect "+receipt.itemId;
+            const auto key=QString::number(events[2*n-1].sequence);
             auto text=timeline->toPlainText();
-            check(!command.isEmpty() && text.count(command)==1 && !text.contains("peer-20-item-"),
+            check(command.startsWith(prefix) && text.count(prefix)==1 && !text.contains("peer-20-item-"),
                   "timeline lost, duplicated or mixed the last command");
-            if (!text.mid(text.indexOf(command)).contains(last->output.trimmed())) {
-                const auto at=timeline->document()->find(command);
-                const auto expand=timeline->document()->find(QStringLiteral("展开全文"),at);
-                const auto href=expand.charFormat().anchorHref();
-                check(!expand.isNull() && expand.currentTable()==at.currentTable() &&
-                      href=="event:"+QString::number(events[2*n-1].sequence),"missing expansion for the last command");
-                timeline->anchorClicked(QUrl(href));
-                text=timeline->toPlainText();
-            }
-            check(text.contains(command) && text.mid(text.indexOf(command)).contains(last->output.trimmed()),
+            check(!text.contains(command) && !text.mid(text.indexOf(prefix)).contains(last->output.trimmed()),
+                  "long command or output was not collapsed");
+            toggleCard(timeline,prefix,"event:"+key);
+            text=timeline->toPlainText();
+            check(!text.contains(command) && text.mid(text.indexOf(prefix)).contains(last->output.trimmed()),
+                  "expanding the output also changed the command");
+            toggleCard(timeline,prefix,"command:"+key,QStringLiteral("展开命令"));
+            text=timeline->toPlainText();
+            check(text.count(command)==1 && text.mid(text.indexOf(command)).contains(last->output.trimmed()),
                   "timeline elided the command or its output");
         }
     }
@@ -111,16 +144,20 @@ class UiReplayView final : public AgentApp::IAgentView {
         if (row==rows.cend()) return;
         if (phase_==OpenTrace) {
             openTrace();
+            window_->findChild<QTextBrowser*>("agentTimeline")->setMaximumWidth(440);
             phase_=FirstDelta;
+            return;
         }
         auto* timeline=window_->findChild<QTextBrowser*>("agentTimeline");
         const auto text=timeline->toPlainText();
-        const QString command="cmake --build build --config Release", first="Compiling engine.cpp",
+        const QString command="cmake --build", first="Compiling engine.cpp",
                       second="Linking sample.exe", final="Build complete.", silent="git diff --check";
-        const auto original=QStringLiteral(R"("C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command )")+command;
+        const auto original=row->command.join(' ');
         if (!text.contains(first)) return;
-        check(row->command.join(' ')==original && text.contains("PowerShell") &&
-              !text.contains("pwsh.exe") && !text.contains("-NoProfile") && !text.contains("-Command"),
+        check(original.startsWith(QStringLiteral(R"("C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command cmake --build build --config Release)")+'\n') &&
+              original.size()>1000 && original.endsWith("end-of-script\"") && text.contains("PowerShell") &&
+              !text.contains("pwsh.exe") && !text.contains("-NoProfile") && !text.contains("-Command") &&
+              !text.contains("end-of-script"),
               "PowerShell launcher was lost or shown instead of the script");
         check(timeline->isVisible() && text.count(command)==1 && text.count(first)==1 &&
               text.indexOf(command)<text.indexOf(first) && !text.contains("peer-20-item-") &&
@@ -133,9 +170,24 @@ class UiReplayView final : public AgentApp::IAgentView {
             if (!initial && !text.contains(second)) return;
             check(text.count(second)==(initial ? 0 : 1) && (initial || text.indexOf(first)<text.indexOf(second)),
                   "incorrect incremental command output");
-            if (!initial) check(window_->grab().save(root_+"/inline-running.png"),"cannot capture live command");
-            QFile marker(root_+(initial ? "/inline-delta-0" : "/inline-delta-1"));
-            check(marker.open(QIODevice::NewOnly|QIODevice::WriteOnly),"cannot acknowledge visible command delta");
+            if (initial) {
+                const auto at=timeline->document()->find(command);
+                check(!at.isNull() && timeline->viewport()->width()<=440 && at.block().layout()->lineCount()==1 &&
+                      !timeline->horizontalScrollBar()->maximum(),"command wrapped or overflowed in a narrow timeline");
+                capture("collapsed");
+                const auto events=history_->Timeline({id_,row->threadId,turn,{}});
+                check(events.size()==2 && events[1].itemId==row->callId,"missing live command start");
+                const auto link="command:"+QString::number(events[1].sequence);
+                toggleCard(timeline,command,link,QStringLiteral("展开命令"));
+                const auto expanded=timeline->toPlainText();
+                check(expanded.count(original)==1 && expanded.count(first)==1 && !expanded.contains(second),
+                      "expanding live command changed the script or its output");
+                timeline->verticalScrollBar()->setValue(0);
+                capture("expanded");
+                toggleCard(timeline,command,link,QStringLiteral("收起命令"));
+                check(timeline->toPlainText()==text,"collapsing live command changed the first result");
+            } else capture("running");
+            acknowledge(initial ? "inline-delta-0" : "inline-delta-1");
             phase_=initial ? SecondDelta : Complete;
             return;
         }
@@ -148,30 +200,175 @@ class UiReplayView final : public AgentApp::IAgentView {
         check(events.size()==7 && events[2].text==row->output && events[4].kind=="tool-result" &&
               events[4].itemId=="inline-item-1" && events[4].text.isEmpty() &&
               events[4].toolTarget["exitCode"].toInt(-1)==0,"empty output lost its native result");
-        const auto toggle=[&](const QString& label) {
-            const auto script=timeline->document()->find(command);
-            const auto link=timeline->document()->find(label,script);
-            const auto href=link.charFormat().anchorHref();
-            check(!link.isNull() && link.currentTable()==script.currentTable() &&
-                  href=="event:"+QString::number(events[1].sequence),"missing PowerShell disclosure link");
-            timeline->anchorClicked(QUrl(href));
-        };
-        toggle(QStringLiteral("展开全文"));
+        const auto link="command:"+QString::number(events[1].sequence);
+        toggleCard(timeline,command,link,QStringLiteral("展开命令"));
         const auto expanded=timeline->toPlainText();
         check(expanded.count(original)==1 && expanded.contains(row->output),"expanded command lost its exact wrapper or output");
-        toggle(QStringLiteral("收起"));
+        toggleCard(timeline,command,link,QStringLiteral("收起命令"));
         check(timeline->toPlainText()==text,"collapsing the launcher changed the command timeline");
-        check(window_->grab().save(root_+"/inline-complete.png"),"cannot capture completed commands");
+        capture("complete");
         auto* replay=window_->findChild<QSlider*>("traceReplay");
         check(replay && replay->maximum()==events.size()-1,"incorrect replay range");
         replay->setValue(1);
         const auto start=timeline->toPlainText();
-        check(start.contains(command) && !start.contains(first) && !start.contains(final) &&
+        auto* running=window_->findChild<QWidget*>("traceRunningCommands");
+        check(running && !running->isVisible() && start.contains(command) && !start.contains(first) && !start.contains(final) &&
               !start.contains(QStringLiteral("退出码")) && !start.contains(silent),"live ledger leaked past the replay cursor");
         replay->setValue(replay->maximum());
         check(timeline->toPlainText()==text,"command trace changed after replay");
         std::puts("UI_INLINE verified");
-        qApp->quit();
+        timeline->setMaximumWidth(QWIDGETSIZE_MAX);
+        inlineTurn_=turn;
+        QString error;
+        check(sessions_->Send(id_,"parallel",error),error);
+        phase_=OpenPair;
+        total_.restart();
+    }
+    void verifyPair(const QString& turn, bool busy) {
+        check(total_.elapsed()<15000,"parallel command stalled at phase "+QString::number(phase_));
+        const QString first="parallel-build", second="parallel-test";
+        if (phase_==OpenPair) {
+            const auto records=approvals_->Records(id_);
+            if (std::none_of(records.cbegin(),records.cend(),[&](const auto& r){
+                    return r.turnId==turn && r.callId==second && r.status=="running";
+                })) return;
+            openTrace();
+            phase_=Pair;
+            return;
+        }
+        auto* timeline=window_->findChild<QTextBrowser*>("agentTimeline");
+        auto* bar=window_->findChild<QWidget*>("traceRunningCommands");
+        auto* selector=window_->findChild<QComboBox*>("traceRunningSelector");
+        auto* locate=window_->findChild<QPushButton*>("traceLocateCommand");
+        auto* elapsed=window_->findChild<QLabel*>("traceRunningElapsed");
+        auto* output=window_->findChild<QLabel*>("traceRunningOutput");
+        auto* rounds=window_->findChild<QComboBox*>("workbenchTurn");
+        auto* latest=window_->findChild<QPushButton*>("traceLatest");
+        check(bar && selector && locate && elapsed && output && rounds && latest && !timeline->isAncestorOf(bar),
+              "missing fixed running command controls");
+        const auto activate=[](QComboBox* box,const QString& key) {
+            const int index=box->findData(key);
+            check(index>=0,"missing selection "+key);
+            box->setCurrentIndex(index);
+            check(QMetaObject::invokeMethod(box,"activated",Qt::DirectConnection,Q_ARG(int,index)),
+                  "cannot activate "+key);
+        };
+        const QString a="cmake --build engine", b="ctest --test-dir core";
+        const auto text=timeline->toPlainText();
+        if (phase_==ClockTick) {
+            if (elapsed->text()==firstElapsed_) return;
+            check(busy && elapsed->isVisible() && !elapsed->text().isEmpty() && output->isVisible() &&
+                  selector->currentData()==second && output->text().contains("80%") &&
+                  !output->text().contains("5%") && !output->text().contains("40%"),
+                  "running time or selected progress did not advance independently of new events");
+            capture("pinned");
+            activate(rounds,inlineTurn_);
+            phase_=History;
+        } else if (phase_==History) {
+            if (!text.contains("verified inline")) return;
+            check(!bar->isVisible() && !text.contains(b) && !text.contains(a),"active commands leaked into another turn");
+            activate(rounds,turn);
+            phase_=Locate;
+        } else if (phase_==Pair || phase_==Locate) {
+            if (!text.contains("Checking core 80%")) return;
+            check(busy && bar->isVisible() && selector->isVisible() && locate->isVisible() &&
+                  selector->count()==2 && selector->findData(first)>=0 && selector->findData(second)>=0 &&
+                  selector->itemText(selector->findData(first)).contains("cmake") &&
+                  selector->itemText(selector->findData(second)).contains("ctest") &&
+                  text.contains(b) && !text.contains(a) && text.contains("Inspecting module 24 of 24"),
+                  "parallel commands were lost or duplicated across pages");
+            auto* scroll=timeline->verticalScrollBar();
+            const auto fixed=bar->mapTo(window_,QPoint());
+            scroll->setValue(0);
+            check(scroll->maximum()>0 && fixed==bar->mapTo(window_,QPoint()),"running bar scrolled with timeline");
+            scroll->setValue(scroll->maximum());
+            check(bar->isVisible() && fixed==bar->mapTo(window_,QPoint()) &&
+                  window_->rect().contains(QRect(fixed,bar->size())),"running bar outside visible workspace");
+            if (phase_==Pair) {
+                activate(selector,second);
+                firstElapsed_=elapsed->text();
+                check(elapsed->isVisible() && !firstElapsed_.isEmpty(),"missing running time");
+                phase_=ClockTick;
+                return;
+            }
+            activate(selector,first);
+            check(selector->currentData()==first && output->isVisible() && output->text().contains("40%") &&
+                  !output->text().contains("10%") && !output->text().contains("80%") &&
+                  timeline->toPlainText().contains("Compiling engine") && !timeline->toPlainText().contains(b) &&
+                  timeline->viewport()->rect().intersects(timeline->cursorRect(timeline->document()->find(a))),
+                  "selecting the older running command did not reveal it");
+            latest->click();
+            check(timeline->toPlainText().contains(b) && !timeline->toPlainText().contains(a),
+                  "could not return to latest while both commands were running");
+            acknowledge("parallel-pair");
+            phase_=Single;
+        } else if (phase_==Single) {
+            if (!text.contains("Core test failed")) return;
+            check(busy && text.contains(QStringLiteral("退出码 17")) && bar->isVisible() &&
+                  selector->count()==1 && selector->currentData()==first && locate->isVisible() && locate->isEnabled(),
+                  "failed command stayed pinned or removed the still-running peer");
+            locate->click();
+            check(timeline->toPlainText().contains(a) && timeline->toPlainText().contains("Compiling engine") &&
+                  !timeline->toPlainText().contains("Core test failed") && !timeline->toPlainText().contains("Engine built") &&
+                  timeline->viewport()->rect().intersects(timeline->cursorRect(timeline->document()->find(a))),
+                  "locate action lost the still-running command");
+            acknowledge("parallel-single");
+            phase_=Cleared;
+        } else if (phase_==Cleared) {
+            if (!text.contains("Engine built")) return;
+            check(busy && !bar->isVisible() && text.count(a)==1 && text.count("Engine built")==1 &&
+                  text.contains(QStringLiteral("退出码 0")) && !text.contains(QStringLiteral("退出码 17")),
+                  "completed commands remained pinned or results crossed cards");
+            latest->click();
+            acknowledge("parallel-cleared");
+            phase_=End;
+        } else if (phase_==End && !busy && text.contains("verified parallel")) {
+            check(!bar->isVisible() && text.count("Core test failed")==1 && !text.contains("Engine built"),
+                  "terminal turn revived the running bar or mixed results");
+            std::puts("UI_PINNED verified");
+            auto* tree=window_->findChild<QTreeWidget*>("sessionTree");
+            auto* row=SessionTreeDriver::row(tree,id_);
+            tree->setCurrentItem(row);
+            tree->itemClicked(row,0);
+            phase_=Chat;
+        } else if (phase_==Chat) {
+            auto* messages=window_->findChild<QTextBrowser*>("messageHistory");
+            if (!messages->isVisible() || !messages->toPlainText().contains("verified parallel")) return;
+            const auto entry=[&](const QString& prompt, bool anchor=false) {
+                auto at=messages->document()->find(prompt,0,QTextDocument::FindWholeWords);
+                while (!at.isNull() && at.block().text().trimmed()!=prompt)
+                    at=messages->document()->find(prompt,at,QTextDocument::FindWholeWords);
+                auto* card=at.currentTable();
+                check(card,"missing user card for "+prompt);
+                QString href;
+                for (auto b=card->firstCursorPosition().block(); b.isValid() && QTextCursor(b).currentTable()==card; b=b.next())
+                    for (auto i=b.begin(); !i.atEnd(); ++i) {
+                        const auto f=i.fragment();
+                        if (!f.charFormat().anchorHref().startsWith("trace:")) continue;
+                        check(href.isEmpty() && f.text().contains(QStringLiteral("查看执行过程")),"invalid trace link");
+                        href=f.charFormat().anchorHref();
+                    }
+                check(!href.isEmpty(),"user request has no execution history: "+prompt);
+                if (anchor) {
+                    const auto top=messages->document()->documentLayout()->frameBoundingRect(card).top();
+                    messages->verticalScrollBar()->setValue(int(top)-8);
+                }
+                return href;
+            };
+            const auto earlier=entry("inline",true);
+            check(earlier!=entry("parallel"),"different requests share the same trace link");
+            capture("history");
+            messages->anchorClicked(QUrl(earlier));
+            phase_=Prior;
+        } else if (phase_==Prior) {
+            if (!timeline->isVisible()) return;
+            check(!busy && turn!=inlineTurn_ && rounds->currentData()==inlineTurn_ && !bar->isVisible() &&
+                  text.contains("verified inline") && text.contains("Build complete.") &&
+                  !text.contains("verified parallel") && !text.contains("Core test failed"),
+                  "conversation link did not open the selected earlier Agent turn");
+            std::puts("UI_HISTORY verified");
+            qApp->quit();
+        }
     }
     void Update(AgentApp::AgentViewApi*) override {
         QString error;
@@ -238,6 +435,8 @@ class UiReplayView final : public AgentApp::IAgentView {
             total_.restart();
             check(sessions_->Send(id_, "inline", error), error);
             phase_=OpenTrace;
+        } else if (phase_>=OpenPair) {
+            verifyPair(chat.lastTurnId,chat.busy);
         } else if (phase_>=OpenTrace) {
             verifyInline(chat.lastTurnId,chat.busy);
         }

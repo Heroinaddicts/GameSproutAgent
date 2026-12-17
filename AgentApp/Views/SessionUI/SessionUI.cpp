@@ -145,6 +145,23 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     auto* tree = api->GetAgentView<IWorkspaceTree>("HierarchyUI");
     detail_ = api->GetAgentView<IAgentTracePage>("AgentInspectorUI");
     tracePage_->chooseRound = [tree](const auto& ref){ if(tree) tree->SelectRound(ref); };
+    ui_.messageHistory->openTrace = [this,tree](const AgentTraceRef& ref) {
+        const auto project=projects_->ActiveProjectId();
+        if (stack_->currentWidget()!=panel_ || loadingConversation_ || ref.sessionId!=displayedSession_ ||
+            sessions_->ActiveSessionId(project)!=ref.sessionId || ref.parentThreadId!=transcriptThread_) return;
+        const auto members=sessions_->Sessions(project);
+        const bool bound=std::any_of(members.cbegin(),members.cend(),[&](const AgentSession& s) {
+            return s.id==ref.sessionId && s.threadId==ref.parentThreadId;
+        });
+        // Resolve only the clicked turn. Never substitute the latest round.
+        const auto turn=history_->FindTurn(ref);
+        if (tree && bound && turn && turn->root==ref && !history_->DisplayTimeline(ref).isEmpty()) {
+            tree->SelectRound(ref);
+            if (stack_->currentWidget()==tracePage_ && inspecting_==ref) return;
+        }
+        historyNotice_->setText(QStringLiteral("本轮暂无可查看的执行记录。"));
+        historyNotice_->show();
+    };
     ui_.viewCommandButton->setToolTip(QStringLiteral("在主 Agent 的执行过程中查看本轮命令和结果"));
     QObject::connect(ui_.viewCommandButton, &QPushButton::clicked, panel_, [this,tree] {
         if (!tree || commandCallId_.isEmpty() || commandRef_.sessionId != displayedSession_ ||

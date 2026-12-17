@@ -60,11 +60,13 @@ void prepareReplyMarkdown(QTextDocument* document,int start,int end) {
             format.setNonBreakableLines(false);
             QTextCursor(block).setBlockFormat(format);
         }
-        // Only the transcript may create replydoc: actions. Keep Markdown captions.
+        // Only the transcript may create document or replay actions. Keep captions.
         for (auto it=block.begin(); !it.atEnd(); ++it) {
             const auto fragment=it.fragment();
             const auto href=fragment.charFormat().anchorHref();
-            if (href.isEmpty() || QUrl(href).scheme()!="replydoc") continue;
+            if (href.isEmpty()) continue;
+            const auto scheme=QUrl(href).scheme();
+            if (scheme!="replydoc" && scheme!="trace") continue;
             const auto begin=qMax(start,fragment.position());
             const auto finish=qMin(end,fragment.position()+fragment.length());
             if (finish>begin) ranges.append({begin,finish});
@@ -91,6 +93,17 @@ ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(p
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     connect(this,&QTextBrowser::anchorClicked,this,[this](const QUrl& url) {
+        if (url.scheme()=="trace") {
+            const auto href=url.toString(QUrl::FullyEncoded);
+            if (!openTrace || tracePrefix_.isEmpty() || !href.startsWith(tracePrefix_)) return;
+            bool ok=false;
+            const auto index=href.mid(tracePrefix_.size()).toInt(&ok);
+            if (!ok || index<0 || index>=rows_.size() || href!=tracePrefix_+QString::number(index)) return;
+            const auto& row=rows_.at(index);
+            if (row.role=="user" && !row.turn.isEmpty() && !session_.isEmpty() && !thread_.isEmpty())
+                openTrace({session_,thread_,row.turn,{}});
+            return;
+        }
         if (url.scheme()=="replydoc") {
             const auto item=documentLinks_.value(url.toString(QUrl::FullyEncoded));
             if (openReplyDocument && !item.path.isEmpty()) openReplyDocument(item.path,item.action);
@@ -483,6 +496,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
 void ConversationTranscript::Redraw(qsizetype first,bool rebuild,bool follow) {
     const auto previous=verticalScrollBar()->value();
     if (rebuild) { documentLinks_.clear(); cards_.clear(); clear(); SetMargins(); rowStarts_.clear(); first=0; }
+    if (!first) tracePrefix_="trace:"+QUuid::createUuid().toString(QUuid::Id128)+'/';
     QTextCursor cursor(document());
     cursor.movePosition(QTextCursor::End);
     cursor.beginEditBlock();
@@ -817,13 +831,19 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     auto bodyFont=document()->defaultFont();
     bodyFont.setPointSizeF(11.5);
     const QFontMetrics measure(bodyFont,viewport());
-    int preferred=qMax(96, measure.horizontalAdvance(speaker)+32);
+    const auto traceLabel = user && !session_.isEmpty() && !thread_.isEmpty() && !row.turn.isEmpty()
+                          ? QStringLiteral("查看执行过程") : QString{};
+    int preferred=qMax(96, measure.horizontalAdvance(traceLabel.isEmpty() ? speaker : speaker+"   "+traceLabel)+32);
     if (row.streaming) preferred=QWIDGETSIZE_MAX;
     else for (const auto& line : shown.split(u'\n'))
         preferred=qMax(preferred,measure.horizontalAdvance(line)+32);
     BeginCard(c,user ? Qt::AlignRight : Qt::AlignLeft,preferred,
               user ? QColor("#eaf4ed") : QColor("#f7f7f4"),user ? QColor("#c5dccb") : QColor("#dddeda"));
     c.insertText(speaker,ink(user ? QColor("#36594f") : QColor("#176749"),true));
+    if (!traceLabel.isEmpty()) {
+        c.insertText("   ",ink(QColor("#36594f")));
+        link(c,traceLabel,tracePrefix_+QString::number(i));
+    }
     c.insertBlock();
     QTextBlockFormat body;
     body.setTopMargin(4); body.setBottomMargin(4);

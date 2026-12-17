@@ -31,6 +31,7 @@ private:
     void Replay(const AgentTraceRef&,qint64) override;
     qint64 cutoff_ = -1;
     QString previousHtml_;
+    int commandWidth_ = 0;
     IAgentHistory* history_ = nullptr;
     AgentTraceRef inspecting_;
     struct TraceSummary {

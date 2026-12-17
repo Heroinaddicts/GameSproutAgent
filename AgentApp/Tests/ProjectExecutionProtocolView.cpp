@@ -28,6 +28,7 @@
 #include <QSlider>
 #include <QTextBlock>
 #include <QTextBrowser>
+#include <QUrl>
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
@@ -603,6 +604,25 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             if (!visible.contains("answer-52")) return;
             check(visible.count("question-52")==1 && !visible.contains("early-report.md"),"Older page leaked into recent replies");
             checkFailureCard("page-51");
+            const auto question=browser->document()->find("question-51");
+            const auto link=browser->document()->find(QStringLiteral("查看执行过程"),question,QTextDocument::FindBackward);
+            const auto href=link.charFormat().anchorHref();
+            check(question.currentTable() && question.currentTable()==link.currentTable() && href.startsWith("trace:"),
+                  "Missing trace link on the restored earlier request");
+            ++step_;
+            browser->anchorClicked(QUrl(href));
+            return;
+        }
+        auto* picker=window->findChild<QComboBox*>("workbenchTurn");
+        auto* previous=window->findChild<QPushButton*>("traceEarlierTurns");
+        auto* timeline=window->findChild<QTextBrowser*>("agentTimeline");
+        auto* running=window->findChild<QWidget*>("traceRunningCommands");
+        check(picker && previous && timeline && running,"Missing native replay controls");
+        if (step_==3) {
+            if (!timeline->isVisibleTo(window)) return;
+            check(picker->currentData()=="page-51" && timeline->toPlainText().contains("answer-51") &&
+                  !timeline->toPlainText().contains("answer-52") && !running->isVisible(),
+                  "Restored user link selected the latest turn or reported a running command");
             auto* tree=window->findChild<QTreeWidget*>("sessionTree");
             check(tree,"Missing session navigation");
             auto* primary=SessionTreeDriver::row(tree,actor)->child(0);
@@ -612,11 +632,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             tree->itemClicked(primary,0);
             return;
         }
-        auto* picker=window->findChild<QComboBox*>("workbenchTurn");
-        auto* previous=window->findChild<QPushButton*>("traceEarlierTurns");
-        auto* timeline=window->findChild<QTextBrowser*>("agentTimeline");
-        check(picker && previous && timeline,"Missing native replay controls");
-        if (step_==3) {
+        if (step_==4) {
             if (!picker->isVisibleTo(window)) return;
             if (picker->findData("page-0")<0) {
                 if (previous->isVisibleTo(window) && previous->isEnabled()) previous->click();
@@ -648,12 +664,26 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(r.turnId!="page-0","Viewing earlier history created a live command");
         auto* replay=window->findChild<QSlider*>("traceReplay");
         check(replay && replay->maximum()==events.size()-1,"Missing command replay cursor");
+        const auto disclose=[&](const QString& label) {
+            const auto action=timeline->document()->find(label);
+            const auto href=action.charFormat().anchorHref();
+            check(!action.isNull() && href=="command:"+QString::number(events[start].sequence),
+                  "History command disclosure bound to another event");
+            timeline->anchorClicked(QUrl(href));
+        };
         const auto complete=timeline->toPlainText();
-        check(complete.count(command)==1 && complete.count(output)==1 && complete.indexOf(command)<complete.indexOf(output)
-              && complete.contains(code),"Earlier command, multiline output or exit code missing");
+        check(complete.count("git diff")==1 && complete.count(output)==1 && complete.contains(code),
+              "Missing historical summary or result");
+        disclose(QStringLiteral("展开命令"));
+        const auto full=timeline->toPlainText();
+        check(full.count(command)==1 && full.count(output)==1 && full.indexOf(command)<full.indexOf(output)
+              && full.contains(code),"Earlier command, multiline output or exit code missing");
+        disclose(QStringLiteral("收起命令"));
+        check(timeline->toPlainText()==complete,"Folding earlier command changed the output");
         replay->setValue(start);
+        disclose(QStringLiteral("展开命令"));
         const auto before=timeline->toPlainText();
-        check(before.contains(command) && !before.contains("old <line>") && !before.contains("new & final") &&
+        check(!running->isVisible() && before.contains(command) && !before.contains("old <line>") && !before.contains("new & final") &&
               !before.contains(code) && !before.contains("early-report.md"),"Replay revealed a later result at command start");
         replay->setValue(result);
         check(timeline->toPlainText().contains(output) && timeline->toPlainText().contains(code) &&

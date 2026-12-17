@@ -135,22 +135,45 @@ class TraceRoundsView final : public AgentApp::IAgentView {
         require(text.indexOf(QStringLiteral("第二轮，请作为"))<text.indexOf("published-summary-pair") &&
                 text.indexOf("published-summary-pair")<text.indexOf("Checked pair"),"Wrong Thinking placement");
         QStringList links;
+        QSet<QString> traceLinks;
         QRectF user,assistant;
         auto* doc=transcript->document();
         for (auto* f : doc->rootFrame()->childFrames()) {
             auto* table=qobject_cast<QTextTable*>(f);
             if (!table) continue;
             const auto cell=table->cellAt(0,table->columns()-1);
-            const auto header=cell.firstCursorPosition().block().text();
+            const auto header=cell.firstCursorPosition().block();
+            QString speaker,trace;
+            for (auto it=header.begin();!it.atEnd();++it) {
+                const auto fragment=it.fragment();
+                const auto format=fragment.charFormat();
+                if (!format.isAnchor()) speaker+=fragment.text();
+                else if (format.anchorHref().startsWith("trace:")) {
+                    require(trace.isEmpty() && fragment.text()==QStringLiteral("查看执行过程"),
+                            "Invalid or duplicate execution link on a message");
+                    trace=format.anchorHref();
+                }
+            }
             const QRectF rect(transcript->cursorRect(cell.firstCursorPosition()).topLeft(),
                               QSizeF(table->format().columnWidthConstraints().last().rawValue(),10));
-            if (header==QStringLiteral("你")) user=rect;
-            if (header==QStringLiteral("助手")) assistant=rect;
+            if (speaker.trimmed()==QStringLiteral("你")) {
+                bool valid=false;
+                const int row=trace.section('/',-1).toInt(&valid);
+                require(trace.indexOf('/')>QStringLiteral("trace:").size() && valid && row>=0 &&
+                        !traceLinks.contains(trace),
+                        "Missing or reused execution link on a user message");
+                traceLinks.insert(trace);
+                user=rect;
+            } else {
+                require(trace.isEmpty(),"Execution link attached to a non-user message");
+                if (speaker==QStringLiteral("助手")) assistant=rect;
+            }
             for (auto it=table->cellAt(0,0).firstCursorPosition().block().begin();!it.atEnd();++it) {
                 const auto href=it.fragment().charFormat().anchorHref();
                 if (href.startsWith("thinking:") && !links.contains(href)) links<<href;
             }
         }
+        require(traceLinks.size()==2,"Expected a distinct execution link on each of the two user requests");
         require(!user.isEmpty() && !assistant.isEmpty() && user.left()>assistant.left()+8 &&
                 user.right()>assistant.right()+8,"User and assistant bubbles do not occupy opposite sides");
         require(links.size()==2,"Missing Thinking disclosures");

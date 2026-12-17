@@ -7,6 +7,7 @@
 #include "IContextBudgetModule.h"
 #include "ProjectToolPresentation.h"
 #include "../../Modules/Shared/SessionActivity.h"
+#include <QAbstractTextDocumentLayout>
 #include <QDockWidget>
 #include <QScrollBar>
 #include <QDateTime>
@@ -49,8 +50,13 @@ bool AgentInspectorUI::Initialize(AgentApp::AgentViewApi* api) {
     ui_.inspectorLayout->insertLayout(1,identity);
     ui_.agentDetails->setStyleSheet("background:#f7f8f3;border:0;");
     ui_.agentDetails->document()->setDocumentMargin(0);
+    ui_.agentDetails->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     dock_ = api->AddDock("AgentInspectorUI", panel_, AgentApp::AgentDockArea::Right);
     if (!dock_) return false;
+    QObject::connect(ui_.agentDetails->document()->documentLayout(),&QAbstractTextDocumentLayout::documentSizeChanged,
+        panel_,[this] {
+            if (dock_->isVisible() && commandWidth_ && commandWidth_!=ui_.agentDetails->viewport()->width()) Refresh();
+        },Qt::QueuedConnection);
     Hide();
     QObject::connect(dock_, &QDockWidget::visibilityChanged, panel_, [this](bool visible) {
         if (visible) Refresh();
@@ -254,6 +260,7 @@ void AgentInspectorUI::Refresh() {
     ui_.agentTitle->setText(title);
     for(QWidget* w : QList<QWidget*>{ui_.agentWindowLabel,ui_.agentWindow,ui_.reviewWindowLabel,ui_.reviewWindow}) w->hide();
     QString html;
+    commandWidth_=0;
     const auto block=[](const QString& heading, const QString& body) {
         return "<p style='margin-top:14px;margin-bottom:7px;font-size:14px;color:#213b2d'><b>"+heading+"</b></p>"+body;
     };
@@ -274,7 +281,7 @@ void AgentInspectorUI::Refresh() {
             const auto* start = summary_.commandStart.sequence ? &summary_.commandStart : nullptr;
             const auto* result = summary_.commandResult.sequence ? &summary_.commandResult : nullptr;
             const auto& id = start ? start->itemId : result->itemId;
-            const auto records = approvals_->Records(sessionId_);
+            const auto records = cutoff_<0 ? approvals_->Records(sessionId_) : QList<ProjectCommandRecord>{};
             const auto found = std::find_if(records.crbegin(),records.crend(),[&](const auto& row) {
                 return row.callId==id && CommandPresentation::belongsTo(row,inspecting_,child);
             });
@@ -283,8 +290,10 @@ void AgentInspectorUI::Refresh() {
             if (!result && TracePresentation::ended(summary_.status) && command.state=="running")
                 command.state="unknown";
             call = (command.scriptOffset ? QStringLiteral("PowerShell 命令 · ") : QStringLiteral("命令 · ")) + command.label();
-            if (!command.command.isEmpty()) call += '\n' + command.command.mid(command.scriptOffset,320);
-            if (command.command.size()-command.scriptOffset>320 || command.commandTruncated) call += QStringLiteral("…");
+            commandWidth_=ui_.agentDetails->viewport()->width();
+            const QFontMetricsF metrics(ui_.agentDetails->document()->defaultFont(),ui_.agentDetails->viewport());
+            if (!command.command.isEmpty())
+                call += '\n' + CommandPresentation::summary(command,metrics,commandWidth_-12);
             if (!command.output.isEmpty()) {
                 const bool clipped = command.output.size()>480 || command.outputTruncated;
                 evidence = plain(command.output.left(480)) + (clipped ? QStringLiteral("…") : QString{});

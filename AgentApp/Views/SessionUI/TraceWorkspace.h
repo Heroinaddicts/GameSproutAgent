@@ -8,11 +8,13 @@
 #include <functional>
 
 class QComboBox;
+class QFrame;
 class QLabel;
 class QPushButton;
 class QSlider;
 class QTextBrowser;
 class QTextTable;
+class QTimer;
 class ICodexHistoryPages;
 
 class TraceWorkspace final : public QWidget {
@@ -34,19 +36,28 @@ private:
         QString time, icon, title, tag, text, html;
         CommandPresentation::Details command;
         qint64 toggle = 0;
-        bool expanded = false, note = false, markdown = false;
+        bool expanded = false, commandExpanded = false, note = false, markdown = false;
         bool operator==(const Row&) const = default;
     };
     void PaintTimeline(bool scrollToLatest = true);
     void ShowPage(QList<Row> rows, bool scrollToLatest);
     void IndexCommands(const AgentRunRecord& child);
+    bool eventFilter(QObject* watched,QEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    void FitCommands();
+    void UpdateCount();
+    void RefreshRunning();
+    void RefreshRunningDetails();
+    void RefreshElapsed();
+    void LocateRunning();
     void RefreshTurns();
     void EarlierTurns();
     IAgentHistory* history_ = nullptr;
     ICodexHistoryPages* nativePages_;
     IApprovalModule& approvals_;
     QHash<QString,ProjectCommandRecord> commands_;
-    QStringList recordOrder_, unpaired_;
+    QStringList recordOrder_, unpaired_, commandStarts_;
     QStringList beforeTurns_;
     QSet<QString> pageTurns_;
     QString firstTurn_;
@@ -62,6 +73,14 @@ private:
     QString actorName_, actorStatus_;
     QList<CollaborationRequest> orders_;
     QSet<qint64> expanded_;
+    QSet<QString> openCommands_, openOutputs_;
+    QFrame* runningBar_;
+    QComboBox* runningSelector_;
+    QLabel *runningCount_, *runningElapsed_, *runningOutput_;
+    QTimer* runningClock_;
+    qint64 runningSince_ = 0;
+    bool fittingPending_ = false;
+    int headerWidth_ = 0;
     // Pages are presentation-only. The replay cursor still addresses the full turn.
     int pageStart_ = 0, pageEnd_ = 0, visibleCount_ = 0;
     qint64 pageAnchor_ = 0;

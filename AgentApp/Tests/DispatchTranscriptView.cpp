@@ -241,22 +241,43 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
                 if (!table) continue;
                 const auto cell=table->cellAt(0,table->columns()-1);
                 const auto cursor=cell.firstCursorPosition();
-                const auto header=cursor.block().text();
+                const auto header=cursor.block();
+                QString speaker,trace;
+                bool thinking=false;
+                for (auto it=header.begin();!it.atEnd();++it) {
+                    const auto fragment=it.fragment();
+                    const auto style=fragment.charFormat();
+                    if (!style.isAnchor()) speaker+=fragment.text();
+                    else if (style.anchorHref().startsWith("trace:")) {
+                        check(trace.isEmpty() && fragment.text()==QStringLiteral("查看执行过程"),
+                              "Invalid execution link on transcript card");
+                        trace=style.anchorHref();
+                    } else if (style.anchorHref().startsWith("thinking:") &&
+                               fragment.text().trimmed()==QStringLiteral("Thinking · 思考摘要")) {
+                        thinking=true;
+                    }
+                }
+                speaker=speaker.trimmed();
+                check(trace.isEmpty() || speaker==QStringLiteral("你"),"Execution link on a non-user card");
                 const auto format=table->format();
                 const int left=transcript_->cursorRect(cursor).left()-qRound(format.cellPadding());
                 const int width=qRound(format.columnWidthConstraints().last().rawValue());
                 const int rightGap=viewport-left-width;
                 check(left>=0 && rightGap>=-1,"Card extends outside viewport");
-                if (header==QStringLiteral("你")) {
+                if (speaker==QStringLiteral("你")) {
+                    bool valid=false;
+                    const int row=trace.section('/',-1).toInt(&valid);
+                    check(trace.indexOf('/')>QStringLiteral("trace:").size() && valid && row>=0,
+                          "User card missing its execution link");
                     ++users;
                     // A right-aligned message has a spacer and a bubble spanning the full usable lane.
                     laneWidth=qRound(layout->frameBoundingRect(table).width());
                     maxUserWidth=qMax(maxUserWidth,width);
                     check(rightGap<16 && left>16,"User bubble lost its right edge");
-                } else if (header==QStringLiteral("助手")) {
+                } else if (speaker==QStringLiteral("助手")) {
                     ++assistants;
                     check(left<12 && rightGap>16,"Assistant bubble lost its left edge");
-                } else if (header.contains(QStringLiteral("思考摘要"))) {
+                } else if (thinking) {
                     thinkingWidths.append(qRound(layout->frameBoundingRect(table).width()));
                     check(left<12,"Thinking card lost its left alignment");
                 }

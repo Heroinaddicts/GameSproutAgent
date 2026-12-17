@@ -1,6 +1,9 @@
 #include "TraceCommandCard.h"
+#include <QAbstractTextDocumentLayout>
 #include <QTextCursor>
+#include <QTextDocument>
 #include <QTextTable>
+#include <QtMath>
 
 namespace {
 QTextCharFormat ink(const char* color, bool bold = false) {
@@ -12,7 +15,7 @@ QTextCharFormat ink(const char* color, bool bold = false) {
 
 void link(QTextCursor& c, const QString& title, const QString& href, const char* color) {
     auto f = ink(color);
-    c.insertText(QStringLiteral("    "), f);
+    c.insertText(QStringLiteral("  "), f);
     f.setAnchor(true);
     f.setAnchorHref(href);
     f.setFontUnderline(true);
@@ -71,7 +74,7 @@ void styleCell(QTextTableCell cell, const char* color) {
 
 namespace TraceCommandCard {
 QTextTable* insert(QTextCursor& cursor, const CommandPresentation::Details& command, const QString& time,
-                   const QString& copyLink, qint64 event, bool expanded) {
+                   const QString& copyLink, qint64 event, int width, bool commandExpanded, bool resultExpanded) {
     QTextTableFormat card;
     card.setWidth(QTextLength(QTextLength::PercentageLength,100));
     card.setCellSpacing(0);
@@ -82,25 +85,48 @@ QTextTable* insert(QTextCursor& cursor, const CommandPresentation::Details& comm
     auto* table = cursor.insertTable(2,1,card);
     styleCell(table->cellAt(0,0),"#203d34");
     styleCell(table->cellAt(1,0),"#f2f7f3");
-    auto c = table->cellAt(0,0).firstCursorPosition();
+    updateHeader(*table,command,time,copyLink,event,width,commandExpanded);
+    updateResult(*table,command,event,resultExpanded);
+    cursor.movePosition(QTextCursor::End);
+    return table;
+}
+
+void updateHeader(QTextTable& table, const CommandPresentation::Details& command, const QString& time,
+                  const QString& copyLink, qint64 event, int width, bool expanded) {
+    const auto cell = table.cellAt(0,0);
+    auto c = cell.firstCursorPosition();
+    c.setPosition(cell.lastCursorPosition().position(),QTextCursor::KeepAnchor);
+    if (c.hasSelection()) c.removeSelectedText();
     c.setBlockFormat(QTextBlockFormat{});
-    c.insertText(QStringLiteral("命令"),ink("#ffffff",true));
     auto secondary = ink("#bed4c8");
-    secondary.setFontPointSize(9);
-    if (command.scriptOffset) c.insertText(QStringLiteral("    PowerShell"),secondary);
-    c.insertText("    "+time,secondary);
-    if (!command.command.isEmpty() && !command.commandTruncated)
-        link(c,QStringLiteral("复制命令"),copyLink,"#b8f0ce");
-    if (command.commandTruncated) c.insertText(QStringLiteral("    命令记录已截断"),secondary);
-    const auto script = expanded ? command.command : command.command.mid(command.scriptOffset);
-    code(c,script.isEmpty() ? QStringLiteral("未记录命令内容") : preview(script,expanded),"#f4faf5");
+    const auto* doc = c.document();
+    const QFontMetricsF metrics(doc->defaultFont(),doc->documentLayout()->paintDevice());
+    // Reserve the cell padding, borders and actions in the actual document font.
+    const int available = qMax(0,width-34);
+    const bool canCopy = !command.command.isEmpty() && !command.commandTruncated;
+    const auto toggle = expanded ? QStringLiteral("收起命令") : QStringLiteral("展开命令");
+    const auto copy = available<245 ? QStringLiteral("复制") : QStringLiteral("复制命令");
+    const auto actions = QStringLiteral("  ")+toggle+(canCopy ? QStringLiteral("  ")+copy : QString{});
+    int room = available-qCeil(metrics.horizontalAdvance(actions));
+    const auto kind = command.scriptOffset ? QStringLiteral("PowerShell  ") : QStringLiteral("命令  ");
+    if (room>metrics.horizontalAdvance(kind)+72) {
+        c.insertText(kind,secondary);
+        room-=qCeil(metrics.horizontalAdvance(kind));
+    }
+    if (room>metrics.horizontalAdvance(time+"  ")+(expanded ? 0 : 380)) {
+        c.insertText(time+"  ",secondary);
+        room-=qCeil(metrics.horizontalAdvance(time+"  "));
+    }
+    if (!expanded) c.insertText(CommandPresentation::summary(command,metrics,room),ink("#f4faf5"));
+    link(c,toggle,"command:"+QString::number(event),"#b8f0ce");
+    if (canCopy) link(c,copy,copyLink,"#b8f0ce");
+    if (!expanded) return;
+    if (command.commandTruncated) c.insertText(QStringLiteral("  命令记录已截断"),secondary);
+    code(c,command.command.isEmpty() ? QStringLiteral("未记录命令内容") : command.command,"#f4faf5");
     if (!command.directory.isEmpty()) {
         c.insertBlock(QTextBlockFormat{},secondary);
         c.insertText(QStringLiteral("工作目录  ") + command.directory,secondary);
     }
-    updateResult(*table,command,event,expanded);
-    cursor.movePosition(QTextCursor::End);
-    return table;
 }
 
 void updateResult(QTextTable& table, const CommandPresentation::Details& command, qint64 event, bool expanded) {
@@ -114,7 +140,7 @@ void updateResult(QTextTable& table, const CommandPresentation::Details& command
     c.insertText(command.label(),ink(failed ? "#9b402b" : "#22694b",true));
     bool collapsed = false;
     const auto output = expanded ? command.output : compactOutput(command.output,collapsed);
-    if (expanded || command.scriptOffset || longText(command.command) || longText(output) || collapsed)
+    if (expanded || longText(output) || collapsed)
         link(c,expanded ? QStringLiteral("收起") : QStringLiteral("展开全文"),
              "event:"+QString::number(event),"#196449");
     if (command.outputTruncated) c.insertText(QStringLiteral("    输出记录已截断"),ink("#8b5428"));

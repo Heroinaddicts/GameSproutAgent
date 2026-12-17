@@ -2,12 +2,44 @@
 import time
 
 
+def parallel_commands(root, envelope, send, wait):
+    """Leave a command on the previous page while a later one finishes first."""
+    def emit(method, **fields):
+        send({"method":method, "params":{**envelope, **fields}})
+
+    def start(key, command, output):
+        item = {"id":key, "type":"commandExecution", "cwd":str(root / "project"), "command":command}
+        emit("item/started", item={**item, "status":"inProgress"})
+        emit("item/commandExecution/outputDelta", itemId=key, delta=output)
+        return item
+
+    first = start("parallel-build", "cmake --build engine", "Compiling engine 10%\rCompiling engine 40%")
+    for i in range(24):
+        emit("item/completed", item={"id":f"note-{i}", "type":"agentMessage", "phase":"commentary",
+                                     "text":f"Inspecting module {i+1} of 24"})
+    second = start("parallel-test", "ctest --test-dir core", "Checking core 5%\rChecking core 80%")
+    wait("parallel-pair")
+    emit("item/completed", item={**second, "status":"failed", "exitCode":17,
+                                 "aggregatedOutput":"Checking core\nCore test failed"})
+    wait("parallel-single")
+    emit("item/completed", item={**first, "status":"completed", "exitCode":0,
+                                 "aggregatedOutput":"Compiling engine\nEngine built"})
+    wait("parallel-cleared")
+
+
 def emit_commands(thread, turn, label, root, send, wait, stop):
     wait("ready")
     live = label == "inline"
-    total = 2 if live else 60 if label == "interrupt" else int(label.split("-")[1])
     output = "return value // 数据库连接、任务完成回调及网络线程\n" * 35
     envelope = {"threadId": thread, "turnId": turn}
+    if label in ("inline","parallel"):
+        send({"method": "item/completed", "params": {**envelope, "item": {
+            "id":"user-"+turn, "type":"userMessage", "content":[{"type":"text","text":label}]}}})
+    if label == "parallel":
+        parallel_commands(root, envelope, send, wait)
+        total = 0
+    else:
+        total = 2 if live else 60 if label == "interrupt" else int(label.split("-")[1])
     for index in range(total):
         if stop.is_set():
             return
@@ -19,7 +51,9 @@ def emit_commands(thread, turn, label, root, send, wait, stop):
             # A distinct, untimed turn. The server cannot complete the command
             # until the visible timeline acknowledges each cumulative update.
             command["command"] = (
-                r'"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command cmake --build build --config Release',
+                r'"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command cmake --build build --config Release'
+                + "\n" + "\n".join(f'Write-Output "Checking build artifacts in component {i}"' for i in range(24))
+                + '\nWrite-Output "end-of-script"',
                 "git diff --check",
             )[index]
             parts = ("Compiling engine.cpp\n", "Linking sample.exe\n") if index == 0 else ()

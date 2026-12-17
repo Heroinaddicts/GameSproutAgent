@@ -14,6 +14,7 @@
 #include <QLabel>
 #include <QPointer>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSlider>
@@ -23,6 +24,8 @@
 #include <QTextImageFormat>
 #include <QTextBrowser>
 #include <QTextTable>
+#include <QTimer>
+#include <QtMath>
 #include <QUuid>
 #include <algorithm>
 #include <utility>
@@ -36,6 +39,14 @@ QLabel* label(const char* name) {
     return value;
 }
 QString clockTime(qint64 ms) { return ms>0 ? QDateTime::fromMSecsSinceEpoch(ms).toString("HH:mm:ss") : QStringLiteral("时间未记录"); }
+QString latestOutput(QStringView text) {
+    // Terminal progress often replaces a line with CR instead of appending LF.
+    const auto newline=[](QChar c) { return c=='\r' || c=='\n' || c==QChar::LineSeparator || c==QChar::ParagraphSeparator; };
+    while (!text.isEmpty() && text.back().isSpace()) text.chop(1);
+    qsizetype start=text.size();
+    while (start>0 && !newline(text.at(start-1))) --start;
+    return text.mid(start).toString();
+}
 } // namespace
 
 TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule& approvals)
@@ -71,7 +82,8 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
     rounds_->setObjectName("workbenchTurn");
     rounds_->setAccessibleName(QStringLiteral("执行轮次"));
     rounds_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    rounds_->setMinimumContentsLength(11);
+    rounds_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    rounds_->setMaximumWidth(245);
     earlierTurns_ = new QPushButton(QStringLiteral("更早"));
     laterTurns_ = new QPushButton(QStringLiteral("更近"));
     earlierTurns_->setObjectName("traceEarlierTurns");
@@ -79,7 +91,7 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
     earlierTurns_->setToolTip(QStringLiteral("加载更早的执行轮次"));
     laterTurns_->setToolTip(QStringLiteral("返回较新的轮次列表"));
     tools->addWidget(earlierTurns_);
-    tools->addWidget(rounds_);
+    tools->addWidget(rounds_,1);
     tools->addWidget(laterTurns_);
     connect(earlierTurns_, &QPushButton::clicked, this, &TraceWorkspace::EarlierTurns);
     connect(laterTurns_, &QPushButton::clicked, this, [this] {
@@ -93,7 +105,8 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
     tools->addWidget(new QLabel(QStringLiteral("回放")));
     cursor_ = new QSlider(Qt::Horizontal);
     cursor_->setObjectName("traceReplay");
-    cursor_->setFixedWidth(78);
+    cursor_->setMinimumWidth(36);
+    cursor_->setMaximumWidth(78);
     cursor_->setAccessibleName(QStringLiteral("回放到所选事件"));
     tools->addWidget(cursor_);
     clock_ = label("muted");
@@ -111,12 +124,15 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
     column->addWidget(divider);
     auto* heading = new QHBoxLayout;
     heading->setContentsMargins(32, 17, 30, 2);
+    heading->setSpacing(7);
     auto* caption = label("sectionTitle");
     caption->setText(QStringLiteral("执行过程"));
     heading->addWidget(caption);
-    heading->addStretch();
     count_ = label("muted");
-    heading->addWidget(count_);
+    count_->setAlignment(Qt::AlignRight|Qt::AlignVCenter);
+    count_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    count_->installEventFilter(this);
+    heading->addWidget(count_,1);
     auto pageButton = [heading](const char* name, const QString& text) {
         auto* button = new QPushButton(text);
         button->setObjectName(name);
@@ -163,9 +179,16 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
         }
         const auto n=url.path().toLongLong();
         if (url.scheme()=="ticket" && openTicket && n>0) { openTicket(n); return; }
-        if (url.scheme()!="event" || !n || std::none_of(shown_.cbegin(),shown_.cend(),
-            [n](const Row& row){ return row.toggle==n; })) return;
-        if (!expanded_.remove(n)) expanded_.insert(n);
+        if ((url.scheme()!="event" && url.scheme()!="command") || !n) return;
+        const auto row=std::find_if(shown_.cbegin(),shown_.cend(),[n](const Row& r){ return r.toggle==n; });
+        if (row==shown_.cend()) return;
+        if (!row->command.id.isEmpty()) {
+            auto& open = url.scheme()=="command" ? openCommands_ : openOutputs_;
+            if (!open.remove(row->command.id)) open.insert(row->command.id);
+        } else {
+            if (url.scheme()!="event") return;
+            if (!expanded_.remove(n)) expanded_.insert(n);
+        }
         PaintTimeline(false);
     });
     timeline_->document()->setDefaultStyleSheet("p { margin-top:4px; margin-bottom:7px }");
@@ -173,9 +196,56 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
     timeline_->document()->setDocumentMargin(0);
     auto* body = new QVBoxLayout;
     body->setContentsMargins(29, 8, 26, 4);
-    body->addWidget(timeline_);
+    body->setSpacing(9);
+    runningBar_=new QFrame;
+    runningBar_->setObjectName("traceRunningCommands");
+    runningBar_->setStyleSheet("QFrame#traceRunningCommands {background:#edf6ee;border:1px solid #c8dece;border-radius:6px;}");
+    auto* active=new QVBoxLayout(runningBar_);
+    active->setContentsMargins(10,6,8,8);
+    active->setSpacing(6);
+    auto* running=new QHBoxLayout;
+    running->setSpacing(8);
+    active->addLayout(running);
+    runningCount_=new QLabel;
+    runningCount_->setStyleSheet("color:#196449;font-weight:600;");
+    running->addWidget(runningCount_);
+    runningSelector_=new QComboBox;
+    runningSelector_->setObjectName("traceRunningSelector");
+    runningSelector_->setAccessibleName(QStringLiteral("正在执行的命令"));
+    runningSelector_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    runningSelector_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    runningSelector_->setMaxVisibleItems(8);
+    running->addWidget(runningSelector_,1);
+    auto* locate=new QPushButton(QStringLiteral("定位"));
+    locate->setObjectName("traceLocateCommand");
+    locate->setToolTip(QStringLiteral("跳到所选命令及实时结果"));
+    running->addWidget(locate);
+    connect(locate,&QPushButton::clicked,this,&TraceWorkspace::LocateRunning);
+    connect(runningSelector_,&QComboBox::activated,this,&TraceWorkspace::LocateRunning);
+    auto* progress=new QHBoxLayout;
+    progress->setSpacing(10);
+    runningElapsed_=label("traceRunningElapsed");
+    runningElapsed_->setStyleSheet("color:#486757;border-right:1px solid #b7cebe;padding-right:10px;");
+    runningElapsed_->setToolTip(QStringLiteral("从收到本条命令的执行开始记录起计时"));
+    runningOutput_=label("traceRunningOutput");
+    runningOutput_->setAccessibleName(QStringLiteral("最新命令输出"));
+    runningOutput_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    progress->addWidget(runningElapsed_);
+    progress->addWidget(runningOutput_,1);
+    active->addLayout(progress);
+    runningClock_=new QTimer(this);
+    runningClock_->setInterval(1000);
+    connect(runningClock_,&QTimer::timeout,this,&TraceWorkspace::RefreshElapsed);
+    connect(runningSelector_,&QComboBox::currentIndexChanged,this,&TraceWorkspace::RefreshRunningDetails);
+    runningBar_->hide();
+    body->addWidget(runningBar_);
+    body->addWidget(timeline_,1);
+    timeline_->viewport()->installEventFilter(this);
+    runningSelector_->installEventFilter(this);
+    runningOutput_->installEventFilter(this);
     column->addLayout(body, 1);
     auto* footer = label("readonlyFooter");
+    footer->setWordWrap(true);
     footer->setText(QStringLiteral("执行记录 · 只读     点击左侧会话名称可继续对话。"));
     column->addWidget(footer);
     connect(rounds_, &QComboBox::activated, this, [this](int index) {
@@ -193,6 +263,8 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
     connect(cursor_, &QSlider::valueChanged, this, [this] {
         followLatest_ = true;
         expanded_.clear();
+        openCommands_.clear();
+        openOutputs_.clear();
         PaintTimeline();
     });
 }
@@ -202,6 +274,9 @@ void TraceWorkspace::Deactivate() {
     awaitingEarlier_=false;
     turnsDirty_=true;
     turnNotice_->hide();
+    runningBar_->hide();
+    runningSelector_->clear();
+    runningClock_->stop();
 }
 
 void TraceWorkspace::Invalidate(const AgentTraceRef& ref) {
@@ -294,9 +369,152 @@ void TraceWorkspace::IndexCommands(const AgentRunRecord& child) {
     const auto records = approvals_.Records(actor_.sessionId);
     for (const auto& r : records) {
         if (!CommandPresentation::belongsTo(r,actor_,child)) continue;
+        if (!commands_.contains(r.callId)) recordOrder_.append(r.callId);
         commands_.insert(r.callId,r);
-        recordOrder_.append(r.callId);
     }
+}
+
+bool TraceWorkspace::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type()==QEvent::Resize && !fittingPending_) {
+        const auto* resize=static_cast<QResizeEvent*>(event);
+        if (resize->size().width()!=resize->oldSize().width()) {
+            // Let scrollbars and layouts settle before measuring both controls.
+            fittingPending_=true;
+            QTimer::singleShot(0,this,[this] {
+                fittingPending_=false;
+                if (isVisible()) FitCommands();
+            });
+        }
+    }
+    return QWidget::eventFilter(watched,event);
+}
+
+void TraceWorkspace::FitCommands() {
+    UpdateCount();
+    RefreshRunning();
+    const int width=timeline_->viewport()->width();
+    if (width==headerWidth_) return;
+    headerWidth_=width;
+    auto* scroll=timeline_->verticalScrollBar();
+    const auto previous=scroll->value();
+    const bool bottom=followLatest_ && previous==scroll->maximum();
+    QTextCursor edit(timeline_->document());
+    edit.beginEditBlock();
+    for (int i=0;i<shown_.size();++i) {
+        const auto& row=shown_.at(i);
+        if (auto* table=commandTables_.value(i); table && !row.commandExpanded)
+            TraceCommandCard::updateHeader(*table,row.command,row.time,
+                "copy-command:"+copyPrefix_+QString::number(i),row.toggle,width,false);
+    }
+    edit.endEditBlock();
+    scroll->setValue(bottom ? scroll->maximum() : previous);
+}
+
+void TraceWorkspace::UpdateCount() {
+    const auto current=events_.isEmpty() ? 0 : cursor_->value()+1;
+    auto text=QStringLiteral("%1 / %2 条事件").arg(current).arg(events_.size());
+    if (visibleCount_>PageSize) {
+        const auto range=QStringLiteral("%1–%2").arg(pageStart_+1).arg(pageEnd_);
+        text+=QStringLiteral("　显示第 %1 项").arg(range);
+        count_->setToolTip(text);
+        const auto metrics=count_->fontMetrics();
+        if (metrics.horizontalAdvance(text)>count_->width())
+            text=QStringLiteral("%1/%2 · %3 项").arg(current).arg(events_.size()).arg(range);
+        if (metrics.horizontalAdvance(text)>count_->width()) text=range;
+    } else count_->setToolTip({});
+    count_->setText(text);
+}
+
+void TraceWorkspace::RefreshRunning() {
+    // Page navigation never changes the replay boundary. Only the live edge
+    // may consult active records; an earlier prefix may have unfinished starts.
+    const bool live=cursor_->value()==cursor_->maximum() &&
+        (actorStatus_.isEmpty() || actorStatus_=="running" || actorStatus_=="waiting_approval") &&
+        (overview_.status.isEmpty() || overview_.status=="running" || overview_.status=="waiting_approval");
+    if (runningBar_->isHidden() && !runningSelector_->count() &&
+        (!live || (commandStarts_.isEmpty() && unpaired_.isEmpty()))) return;
+    const auto selected=runningSelector_->currentData().toString();
+    const QSignalBlocker block(runningSelector_);
+    const QFontMetricsF metrics(runningSelector_->font(),runningSelector_);
+    int count=0;
+    const auto add=[&](const QString& id,const AgentTraceEvent* start) {
+        const auto it=commands_.constFind(id);
+        const auto* record=it==commands_.cend() ? nullptr : &it.value();
+        if (record && (record->status!="running" || record->nativeFinal || record->exitCode)) return;
+        if (!record && actorStatus_.isEmpty() && overview_.status.isEmpty()) return;
+        const auto command=CommandPresentation::details(start,nullptr,record,true);
+        const auto prefix=QStringLiteral("%1 · ").arg(count+1);
+        const int room=runningSelector_->width()-42-qCeil(metrics.horizontalAdvance(prefix));
+        const auto text=prefix+CommandPresentation::summary(command,metrics,room,Qt::ElideMiddle);
+        if (count==runningSelector_->count()) runningSelector_->addItem(text,id);
+        else {
+            if (runningSelector_->itemData(count).toString()!=id) runningSelector_->setItemData(count,id);
+            if (runningSelector_->itemText(count)!=text) runningSelector_->setItemText(count,text);
+        }
+        ++count;
+    };
+    if (live) {
+        for (const auto& id : std::as_const(commandStarts_)) add(id,&events_.at(starts_.value(id)));
+        for (const auto& id : std::as_const(unpaired_)) add(id,nullptr);
+    }
+    while (runningSelector_->count()>count) runningSelector_->removeItem(runningSelector_->count()-1);
+    runningCount_->setText(QStringLiteral("正在执行 (%1)").arg(count));
+    if (count) runningSelector_->setCurrentIndex(qMax(0,runningSelector_->findData(selected)));
+    else runningSelector_->hidePopup();
+    runningBar_->setVisible(count>0);
+    RefreshRunningDetails();
+}
+
+void TraceWorkspace::hideEvent(QHideEvent* event) {
+    runningClock_->stop();
+    QWidget::hideEvent(event);
+}
+
+void TraceWorkspace::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    RefreshRunningDetails();
+}
+
+void TraceWorkspace::RefreshRunningDetails() {
+    const auto id=runningSelector_->currentData().toString();
+    if (id.isEmpty() || runningBar_->isHidden()) {
+        runningClock_->stop();
+        runningSince_=0;
+        runningElapsed_->clear();
+        runningOutput_->clear();
+        return;
+    }
+    // Record creation can precede approval. Only the actual command start
+    // provides a timestamp; a ledger-only command may still have output.
+    const auto start=starts_.value(id,-1);
+    runningSince_=start<0 ? 0 : events_.at(start).observedMs;
+    RefreshElapsed();
+    const auto command=commands_.constFind(id);
+    const auto line=command==commands_.cend() ? QString{} : latestOutput(command->output);
+    runningOutput_->setText(line.isEmpty() ? QStringLiteral("暂无输出") :
+        runningOutput_->fontMetrics().elidedText(line,Qt::ElideMiddle,qMax(0,runningOutput_->width()-4)));
+}
+
+void TraceWorkspace::RefreshElapsed() {
+    const auto now=QDateTime::currentMSecsSinceEpoch();
+    if (!runningBar_->isVisible() || runningSince_<=0 || runningSince_>now) {
+        runningClock_->stop();
+        runningElapsed_->clear();
+        runningElapsed_->hide();
+        return;
+    }
+    const auto seconds=(now-runningSince_)/1000;
+    const auto two=[](qint64 value) { return QString::number(value).rightJustified(2,'0'); };
+    auto elapsed=two(seconds/60%60)+':'+two(seconds%60);
+    if (seconds>=3600) elapsed=two(seconds/3600)+':'+elapsed;
+    runningElapsed_->setText(QStringLiteral("已运行 ")+elapsed);
+    runningElapsed_->show();
+    if (!runningClock_->isActive()) runningClock_->start();
+}
+
+void TraceWorkspace::LocateRunning() {
+    if (runningBar_->isVisible() && cursor_->value()==cursor_->maximum())
+        RevealCommand(runningSelector_->currentData().toString());
 }
 
 void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, const QString& project,
@@ -311,6 +529,9 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
         awaitingEarlier_=false;
         turnNotice_->hide();
         expanded_.clear();
+        openCommands_.clear();
+        openOutputs_.clear();
+        runningSelector_->clear();
         shown_.clear();
         followLatest_ = true;
     }
@@ -368,14 +589,15 @@ void TraceWorkspace::RevealCommand(const QString& callId) {
     const auto extra = unpaired_.indexOf(callId);
     if (extra>=0) index = int(visible_.size()+extra);
     if (index<0) return;
-    followLatest_ = index >= visibleCount_-PageSize;
-    pageEnd_ = followLatest_ ? visibleCount_ : index+PageSize;
+    followLatest_ = index >= visibleCount_-PageSize && runningSelector_->findData(callId)<0;
+    pageEnd_ = qMin(visibleCount_,index+PageSize);
     PaintTimeline(false);
     for (int i=0; i<shown_.size(); ++i) {
         auto* table = commandTables_.value(i);
         if (!table || shown_.at(i).command.id!=callId) continue;
         timeline_->setTextCursor(table->cellAt(0,0).firstCursorPosition());
-        timeline_->ensureCursorVisible();
+        auto* scroll=timeline_->verticalScrollBar();
+        scroll->setValue(scroll->value()+timeline_->cursorRect().top()-10);
         timeline_->setFocus();
         break;
     }
@@ -391,6 +613,7 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
         starts_.clear();
         results_.clear();
         visible_.clear();
+        commandStarts_.clear();
         lastAnswer_=-1;
         // Index the selected prefix once. Paging or expanding a receipt uses
         // its original call even when the start is outside the displayed page.
@@ -407,6 +630,8 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
                 if (start>=0 && events_.at(start).text=="commandExecution") continue;
             }
             if (e.kind=="tool-start" && e.text!="commandExecution" && results_.contains(e.itemId)) continue;
+            if (e.kind=="tool-start" && e.text=="commandExecution" && !e.itemId.isEmpty() &&
+                starts_.value(e.itemId)==i && !results_.contains(e.itemId)) commandStarts_.append(e.itemId);
             if (e.kind=="state" && !actor_.taskId.isEmpty() &&
                 (e.itemId=="queued" || e.itemId=="starting" || e.itemId=="running")) continue;
             if (e.kind=="answer") lastAnswer_=i;
@@ -424,6 +649,7 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
     unpaired_.clear();
     if (cut<0) for (const auto& id : std::as_const(recordOrder_))
         if (!starts_.contains(id) && !results_.contains(id)) unpaired_.append(id);
+    RefreshRunning();
     const auto& view=overview_;
     badge_->setText(TracePresentation::state(cut<0 ? actorStatus_ : view.status));
     clock_->setText(last < 0 ? QStringLiteral("—") : clockTime(events_[last].observedMs));
@@ -435,16 +661,14 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
     if (view.ticket) html+=QStringLiteral("<p><a href='ticket:%1'>查看工单 #%1</a></p>").arg(view.ticket);
     if (!html.isEmpty()) rows.emplaceBack().html=std::move(html);
     visibleCount_=int(visible_.size()+unpaired_.size());
-    pageEnd_=followLatest_ ? visibleCount_ : qMin(pageEnd_,visibleCount_);
+    pageEnd_=followLatest_ || visibleCount_<=PageSize ? visibleCount_ : qMin(pageEnd_,visibleCount_);
     pageStart_=qMax(0,pageEnd_-PageSize);
     const bool paged=visibleCount_>PageSize;
     for (auto* button : {older_,newer_,latest_}) button->setVisible(paged);
     older_->setEnabled(pageStart_>0);
     newer_->setEnabled(pageEnd_<visibleCount_);
     latest_->setEnabled(!followLatest_);
-    auto count=QStringLiteral("%1 / %2 条事件").arg(last+1).arg(events_.size());
-    if (paged) count+=QStringLiteral("　显示第 %1–%2 项").arg(pageStart_+1).arg(pageEnd_);
-    count_->setText(count);
+    UpdateCount();
     for (int row = pageStart_; row < pageEnd_; ++row) {
         if (row>=visible_.size()) {
             const auto extra = row-visible_.size();
@@ -453,7 +677,8 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
             line.time = clockTime(record.startedMs);
             line.command = CommandPresentation::details(nullptr,nullptr,&record,true);
             line.toggle = -1-extra; // Local presentation only, never a trace sequence.
-            line.expanded = expanded_.contains(line.toggle);
+            line.commandExpanded = openCommands_.contains(line.command.id);
+            line.expanded = openOutputs_.contains(line.command.id);
             continue;
         }
         const int i = visible_.at(row);
@@ -462,17 +687,18 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
         const bool evidence = e.kind == "tool-result";
         if ((e.kind=="tool-start" && e.text=="commandExecution") ||
             (evidence && !starts_.contains(e.itemId) &&
-             (e.toolTarget.contains("status") || commands_.contains(e.itemId)))) {
+             (e.toolTarget.contains("status") || (cut<0 && commands_.contains(e.itemId))))) {
             const auto record = commands_.constFind(e.itemId);
             const auto result = results_.value(e.itemId,-1);
             auto& line = rows.emplaceBack();
             line.command = CommandPresentation::details(evidence ? nullptr : &e,
-                result<0 ? nullptr : &events_.at(result),record==commands_.cend() ? nullptr : &record.value(),cut<0);
+                result<0 ? nullptr : &events_.at(result),cut>=0 || record==commands_.cend() ? nullptr : &record.value(),cut<0);
             if (result<0 && TracePresentation::ended(view.status) && line.command.state=="running")
                 line.command.state = "unknown";
             line.time = clockTime(e.observedMs);
             line.toggle = e.sequence;
-            line.expanded = expanded_.contains(e.sequence);
+            line.commandExpanded = openCommands_.contains(line.command.id);
+            line.expanded = openOutputs_.contains(line.command.id);
             continue;
         }
         const auto start = evidence ? events_.value(starts_.value(e.itemId,-1)) : AgentTraceEvent{};
@@ -560,21 +786,25 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
     auto* document = timeline_->document();
     // Streaming output changes neither the command nor its position. Preserve
     // selection and layout in the rest of the page, including other live cards.
-    bool resultsOnly = rows.size()==shown_.size();
-    for (int i=0; resultsOnly && i<rows.size(); ++i) {
+    bool cardsOnly = rows.size()==shown_.size();
+    for (int i=0; cardsOnly && i<rows.size(); ++i) {
         const auto& a = shown_.at(i);
         const auto& b = rows.at(i);
         if (a==b) continue;
-        resultsOnly = commandTables_.value(i) && a.command.id==b.command.id && a.toggle==b.toggle &&
-            a.time==b.time && a.expanded==b.expanded && a.command.command==b.command.command &&
+        cardsOnly = commandTables_.value(i) && a.command.id==b.command.id && a.toggle==b.toggle &&
+            a.time==b.time && a.command.scriptOffset==b.command.scriptOffset && a.command.command==b.command.command &&
             a.command.directory==b.command.directory && a.command.commandTruncated==b.command.commandTruncated;
     }
-    if (resultsOnly) {
+    if (cardsOnly) {
         QTextCursor edit(document);
         edit.beginEditBlock();
         for (int i=0; i<rows.size(); ++i) {
             const auto& row = rows.at(i);
-            if (row!=shown_.at(i))
+            const auto& old=shown_.at(i);
+            if (row.commandExpanded!=old.commandExpanded)
+                TraceCommandCard::updateHeader(*commandTables_.at(i),row.command,row.time,
+                    "copy-command:"+copyPrefix_+QString::number(i),row.toggle,headerWidth_,row.commandExpanded);
+            if (row.expanded!=old.expanded || row.command!=old.command)
                 TraceCommandCard::updateResult(*commandTables_.at(i),row.command,row.toggle,row.expanded);
         }
         edit.endEditBlock();
@@ -589,6 +819,7 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
     // Keep the previous viewport width while replacing a page. Laying out the
     // empty document first can hide the scrollbar and wrap the page twice.
     if (!append) {
+        headerWidth_=timeline_->viewport()->width();
         document->setLayoutEnabled(false);
         commandTables_.clear();
         copyPrefix_=QUuid::createUuid().toString(QUuid::Id128)+'/';
@@ -615,7 +846,7 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
             block.setLineHeight(7,QTextBlockFormat::FixedHeight);
             cursor.setBlockFormat(block);
             commandTables_[i]=TraceCommandCard::insert(cursor,row.command,row.time,
-                "copy-command:"+copyPrefix_+QString::number(i),row.toggle,row.expanded);
+                "copy-command:"+copyPrefix_+QString::number(i),row.toggle,headerWidth_,row.commandExpanded,row.expanded);
             cursor.setBlockFormat(block);
             continue;
         }

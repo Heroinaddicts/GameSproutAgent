@@ -25,11 +25,13 @@ with tempfile.TemporaryDirectory(prefix="ui-replay-") as work:
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out = result.stdout.decode("utf8", errors="replace")
     print(out[-2500:])
-    if result.returncode or "UI_REPLAY events=" not in out or "UI_INLINE verified" not in out:
+    if result.returncode or any(marker not in out for marker in
+                                ("UI_REPLAY events=", "UI_INLINE verified", "UI_PINNED verified", "UI_HISTORY verified")):
         raise SystemExit("Replay failed")
     if len(sys.argv) > 5:
         evidence = Path(sys.argv[5])
         evidence.mkdir(parents=True, exist_ok=True)
-        for name in ("inline-running.png", "inline-complete.png"):
+        for name in ("inline-running.png", "inline-complete.png", "inline-collapsed.png",
+                     "inline-expanded.png", "inline-pinned.png", "inline-history.png"):
             shutil.copy2(root / name, evidence / name)
         print("Inline command screenshots", evidence)
