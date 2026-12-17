@@ -3,6 +3,7 @@
 #include "ReaViews.h"
 #include "ToolReceiptPresentation.h"
 #include "../../Modules/Shared/ProjectOutputPath.h"
+#include "../../Modules/Shared/SessionDirectories.h"
 #include "../../Modules/Shared/TicketPaths.h"
 
 #include <QCheckBox>
@@ -65,9 +66,8 @@ void ReaAnalysisDialog::populateViews() {
     if (!official) view_->setCurrentIndex(view_->findData("overview"));
 }
 
-ReaAnalysisDialog::ReaAnalysisDialog(const QString& projectId, const QString& projectPath,
-                                     IReaPreview* preview, QWidget* parent)
-    : QDialog(parent), projectId_(projectId), preview_(preview) {
+ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* preview, QWidget* parent)
+    : QDialog(parent), projectId_(project.id), rootDriveIdentity_(project.rootDriveIdentity), preview_(preview) {
     setObjectName("reaAnalysisDialog");
     setWindowTitle(QStringLiteral("REA 分析"));
     auto* layout = new QVBoxLayout(this);
@@ -401,11 +401,8 @@ ReaAnalysisDialog::ReaAnalysisDialog(const QString& projectId, const QString& pr
     connect(inventory, &QPushButton::clicked, this, [openDirectory] { openDirectory("inventory"); });
     resize(QSize(920, 610).boundedTo(screen()->availableGeometry().size() - QSize(40, 80)));
 
-    const auto local = QDir::fromNativeSeparators(projectPath);
-    if (QDir::isAbsolutePath(local) && !local.startsWith("//") && !local.startsWith(':') &&
-        !ProjectFileAccess::isLink(QFileInfo(local))) root_ = QFileInfo(local).canonicalFilePath();
-    if (root_.isEmpty() || root_.startsWith("//") || !QFileInfo(root_).isDir()) {
-        root_.clear();
+    QString rootError;
+    if (!SessionDirectories::checkRoot(project, rootError)) {
         updateView();
         catalog->setEnabled(false);
         inventory->setEnabled(false);
@@ -416,10 +413,11 @@ ReaAnalysisDialog::ReaAnalysisDialog(const QString& projectId, const QString& pr
         path_->setEnabled(false);
         query_->setEnabled(false);
         view_->setEnabled(false);
-        error_->setText(QStringLiteral("当前项目的本地目录不可用，请重新选择项目。"));
+        error_->setText(rootError);
         error_->show();
         return;
     }
+    root_ = project.path;
     auto* files = new QFileSystemModel(tree);
     files->setReadOnly(true);
     files->setOptions(QFileSystemModel::DontWatchForChanges | QFileSystemModel::DontResolveSymlinks |
@@ -466,7 +464,7 @@ bool ReaAnalysisDialog::eventFilter(QObject* watched, QEvent* event) {
     return QDialog::eventFilter(watched,event);
 }
 
-QString ReaAnalysisDialog::projectTarget(QLineEdit* input, bool directory) {
+QString ReaAnalysisDialog::projectTarget(QLineEdit* input, const ProjectFileAccess::DriveBinding& drive, bool directory) {
     auto relative = QDir::fromNativeSeparators(input->text());
     if (QDir::isAbsolutePath(relative) && !relative.startsWith("//"))
         relative = QDir(root_).relativeFilePath(relative);
@@ -474,9 +472,17 @@ QString ReaAnalysisDialog::projectTarget(QLineEdit* input, bool directory) {
     const bool allowed = relative!="." && TicketPaths::safeRelative(relative) && allowedName(relative);
     const auto path = allowed ? ProjectFileAccess::resolve(root_, relative) : QString{};
     const QFileInfo info(path);
-    const auto canonical = path.isEmpty() ? QString{} : info.canonicalFilePath();
-    if (canonical.isEmpty() || canonical==root_ || !ProjectFileAccess::within(root_,canonical) ||
-        !(directory ? info.isDir() : info.isFile()) || !info.isReadable()) {
+    bool verified = false;
+    if (!path.isEmpty() && path != root_ && ProjectFileAccess::within(root_, path) && info.isReadable()) {
+        if (directory && info.isDir()) {
+            const ProjectFileAccess::Directory opened(path, &drive);
+            verified = SessionDirectories::samePath(opened.resolved, path);
+        } else if (!directory && info.isFile()) {
+            QFile file(path);
+            verified = file.open(QIODevice::ReadOnly) && ProjectFileAccess::openedWithin(root_, file, &drive);
+        }
+    }
+    if (!verified) {
         const auto target = directory ? QStringLiteral("子目录") : input==other_ ? QStringLiteral("对比文件") :
             ReaViews::needsOther(view_->currentData().toString()) ? QStringLiteral("基准文件") : QStringLiteral("文件");
         error_->setText(QStringLiteral("请选择当前项目内可读取的%1。不能使用项目根目录、链接、受限路径或项目外路径。").arg(target));
@@ -493,11 +499,18 @@ QJsonObject ReaAnalysisDialog::arguments() {
     const auto id = view_->currentData().toString();
     QJsonObject args{{"view",id}};
     if (!ReaViews::needsFile(id)) return args;
-    const auto path = projectTarget(path_,ReaViews::needsDirectory(id));
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(root_);
+    QString error;
+    if (!SessionDirectories::checkRoot(root_, drive, rootDriveIdentity_, error)) {
+        error_->setText(error);
+        error_->show();
+        return {};
+    }
+    const auto path = projectTarget(path_, drive, ReaViews::needsDirectory(id));
     if (path.isEmpty()) return {};
     args["path"] = path;
     if (ReaViews::needsOther(id)) {
-        const auto other = projectTarget(other_);
+        const auto other = projectTarget(other_, drive);
         if (other.isEmpty()) return {};
         args["other"] = other;
     }

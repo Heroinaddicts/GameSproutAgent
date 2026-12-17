@@ -16,6 +16,7 @@
 #include "CollaborationPresentation.h"
 #include "SessionDirectoryPresentation.h"
 #include "../../Modules/Shared/SessionActivity.h"
+#include "../../Modules/Shared/SessionDirectories.h"
 
 #include <QDockWidget>
 #include <QPainter>
@@ -872,10 +873,17 @@ QString HierarchyUI::RelativeDirectory(const QString& directory) const {
 }
 
 QString HierarchyUI::BrowseDirectory(const QString& initial) const {
-    const QDir root(projectPath_);
-    const auto candidate = root.filePath(initial.trimmed());
+    AgentProject project;
+    QString error;
+    if (!projects_->CheckProjectRoot(displayedProject_, project, error)) {
+        assignment_.assignmentError->setText(error);
+        assignment_.assignmentError->show();
+        return {};
+    }
+    const auto candidate = ProjectFileAccess::resolve(project.path, RelativeDirectory(initial));
     const auto chosen = QFileDialog::getExistingDirectory(assignmentDialog_, QStringLiteral("选择负责的项目目录"),
-        QDir(candidate).exists() ? candidate : root.path());
+        !candidate.isEmpty() && QFileInfo(candidate).isDir() ? candidate : project.path,
+        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
     return RelativeDirectory(chosen);
 }
 

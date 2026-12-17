@@ -19,6 +19,7 @@
 #include "ReplyDocuments.h"
 #include "../../Modules/Shared/ProjectOutputPath.h"
 #include "../../Modules/Shared/SessionActivity.h"
+#include "../../Modules/Shared/SessionDirectories.h"
 #include "ReaAnalysisDialog.h"
 #include "SkillSuggestions.h"
 #include "IReaPreview.h"
@@ -150,7 +151,13 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
                    owner==displayedSession_ && project==projects_->ActiveProjectId() &&
                    owner==sessions_->ActiveSessionId(project);
         };
-        if (current()) HandleReplyDocument(panel_, path, action, summaries_, current);
+        if (!current()) return;
+        const auto active = projects_->ActiveProjectId();
+        for (const auto& project : projects_->Projects()) {
+            if (project.id != active) continue;
+            HandleReplyDocument(panel_, project, path, action, summaries_, current);
+            break;
+        }
     };
     collaboration_ = api->GetAgentModule<ICollaborationModule>("CollaborationModule");
     changes_ = api->GetAgentModule<IChangeSetModule>("ChangeSetModule");
@@ -1077,10 +1084,14 @@ void SessionUI::OpenReaAnalysis() {
     const auto owner = displayedSession_;
     if (reaDialog_ || stack_->currentWidget()!=panel_ || project.isEmpty() || owner.isEmpty() ||
         owner!=sessions_->ActiveSessionId(project) || !ui_.messageInput->isEnabled()) return;
-    QString root;
-    for (const auto& entry : projects_->Projects())
-        if (entry.id==project) { root=entry.path; break; }
-    auto* dialog = new ReaAnalysisDialog(project, root, dynamic_cast<IReaPreview*>(tools_), panel_);
+    AgentProject selected;
+    QString error;
+    if (!SessionDirectories::boundProject(*projects_, project, selected, error)) {
+        ui_.sessionStatus->setText(sessionErrorText(error));
+        ui_.sessionStatus->show();
+        return;
+    }
+    auto* dialog = new ReaAnalysisDialog(selected, dynamic_cast<IReaPreview*>(tools_), panel_);
     reaDialog_ = dialog;
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     QObject::connect(dialog, &QDialog::finished, panel_, [this, dialog, project, owner](int result) {

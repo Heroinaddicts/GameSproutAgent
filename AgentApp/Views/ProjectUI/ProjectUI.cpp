@@ -35,7 +35,7 @@ bool ProjectUI::Initialize(AgentApp::AgentViewApi* api) {
     QObject::connect(ui_.projectPathEdit, &QLineEdit::returnPressed, panel_, [this] { OpenProject(); });
     QObject::connect(ui_.browseProjectButton, &QPushButton::clicked, panel_, [this] {
         const auto path = QFileDialog::getExistingDirectory(panel_, QStringLiteral("选择项目工作区"),
-                                                            ui_.projectPathEdit->text());
+            ui_.projectPathEdit->text(), QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
         if (!path.isEmpty()) {
             ui_.projectPathEdit->setText(QDir::toNativeSeparators(path));
             OpenProject();

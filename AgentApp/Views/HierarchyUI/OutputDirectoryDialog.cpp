@@ -19,17 +19,20 @@ struct DirectoryResult {
     std::shared_ptr<ProjectFileAccess::Directory> folder;
 };
 
-DirectoryResult checkDirectory(const QString& path) {
+DirectoryResult checkDirectory(const QString& path, const AgentProject& project) {
     const auto root = path.left(path.indexOf('/') + 1);
     if (root.isEmpty()) return {QStringLiteral("请输入有效的目录路径。")};
-    const ProjectFileAccess::DriveBinding drive(root);
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(path);
     if (!drive.available()) return {QStringLiteral("无法访问此磁盘。请检查盘符或网络驱动器连接。")};
+    const auto expected = project.driveIdentityFor(path);
+    if (!expected.isNull() && !drive.matches(expected))
+        return {QStringLiteral("目录所在驱动器的映射已变化，请恢复原映射后再打开目录。")};
     const auto resolved = path == root ? root : ProjectFileAccess::resolve(root, path.mid(root.size()));
     if (resolved.isEmpty())
         return {QStringLiteral("目录尚不存在、不可访问或路径含链接。首次输出时会创建缺失的目录。")};
     // Hold the directory while handing it to the desktop. Never launch a file or a typed URL.
     auto folder = std::make_shared<ProjectFileAccess::Directory>(resolved, &drive);
-    if (folder->resolved.compare(path, Qt::CaseInsensitive) != 0 || !QFileInfo(folder->resolved).isDir())
+    if (folder->resolved.compare(path, Qt::CaseInsensitive) != 0 || !QFileInfo(folder->resolved).isDir() || !drive.current())
         return {QStringLiteral("请确认路径指向可访问的目录。")};
     return {{}, folder};
 }
@@ -119,12 +122,12 @@ OutputDirectoryDialog::OutputDirectoryDialog(const AgentProject& project, Mode m
         field->edit->setFocus();
         error->hide();
     });
-    connect(open, &QPushButton::clicked, this, [this, &directoryChecks, field, error, open, clearCheck] {
+    connect(open, &QPushButton::clicked, this, [this, &directoryChecks, field, error, open, clearCheck, project] {
         const auto path = field->LocalPath();
         error->hide();
         open->setEnabled(false);
         open->setText(QStringLiteral("检查中…"));
-        directoryChecks.Post([path] { return checkDirectory(path); },
+        directoryChecks.Post([path, project] { return checkDirectory(path, project); },
             [dialog = QPointer<OutputDirectoryDialog>(this), revision = revision_, error, clearCheck](const DirectoryResult& result) {
                 if (!dialog || !dialog->isVisible() || revision != dialog->revision_) return;
                 clearCheck();

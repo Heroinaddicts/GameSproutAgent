@@ -1,6 +1,7 @@
 #include "ReplyDocumentActions.h"
 #include "DeliveryReportDialog.h"
 #include "IChangeSetModule.h"
+#include "IProjectModule.h"
 #include "ReplyDocuments.h"
 #include "../../Modules/Shared/BackgroundQueue.h"
 #include "../../Modules/Shared/ProjectFileAccess.h"
@@ -28,14 +29,17 @@ struct DocumentResult {
 #endif
 };
 
-DocumentResult inspectDocument(const QString& absolutePath, const QString& action) {
+DocumentResult inspectDocument(const AgentProject& project, const QString& absolutePath, const QString& action) {
     const auto path = QDir::fromNativeSeparators(absolutePath);
     const auto root = path.left(path.indexOf('/') + 1);
     if (root.isEmpty() || !QDir::isAbsolutePath(path))
         return {QStringLiteral("请使用文件的完整路径。")};
-    const ProjectFileAccess::DriveBinding drive(root);
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(path);
     if (!drive.available())
         return {QStringLiteral("驱动器不可用，请检查盘符或网络驱动器的连接。")};
+    const auto expected = project.driveIdentityFor(path);
+    if (!expected.isNull() && !drive.matches(expected))
+        return {QStringLiteral("文件所在驱动器的映射已变化，请恢复原映射后再访问文件。")};
     const auto relative = path.mid(root.size());
     if (action == "folder") {
         // A folder can represent several documents. Keep it in place until the UI opens it.
@@ -44,7 +48,7 @@ DocumentResult inspectDocument(const QString& absolutePath, const QString& actio
         if (directory.isEmpty() || !QFileInfo(directory).isDir() || ProjectFileAccess::isLink(QFileInfo(directory)))
             return {QStringLiteral("文件夹不存在、路径含链接或无法访问。请确认目录位置。")};
         auto folder = std::make_shared<ProjectFileAccess::Directory>(directory, &drive);
-        if (folder->resolved.compare(directory, Qt::CaseInsensitive) != 0)
+        if (folder->resolved.compare(directory, Qt::CaseInsensitive) != 0 || !drive.current())
             return {QStringLiteral("无法打开所在文件夹，请检查目录位置和权限。")};
         return {{}, std::move(folder)};
     }
@@ -65,7 +69,7 @@ DocumentResult inspectDocument(const QString& absolutePath, const QString& actio
             return {QStringLiteral("无法访问文件，请检查文件是否被占用或没有访问权限。")};
         std::shared_ptr<void> keep(handle, CloseHandle);
         if (ProjectFileAccess::handlePath(handle, &drive).compare(path, Qt::CaseInsensitive) != 0 ||
-            ProjectFileAccess::isLink(QFileInfo(resolved)))
+            ProjectFileAccess::isLink(QFileInfo(resolved)) || !drive.current())
             return {QStringLiteral("文件路径已变化，请重新确认位置。")};
         return {{}, {}, {}, std::move(keep)};
     }
@@ -75,7 +79,7 @@ DocumentResult inspectDocument(const QString& absolutePath, const QString& actio
         return {QStringLiteral("无法读取文件，请检查访问权限。")};
 #ifdef Q_OS_WIN
     const auto opened = ProjectFileAccess::handlePath(reinterpret_cast<HANDLE>(_get_osfhandle(input.handle())), &drive);
-    if (opened.compare(path, Qt::CaseInsensitive) != 0)
+    if (opened.compare(path, Qt::CaseInsensitive) != 0 || !drive.current())
 #else
     if (!ProjectFileAccess::openedWithin(path, input))
 #endif
@@ -105,7 +109,7 @@ void showError(QWidget* parent, const QString& message, const QString& path) {
 }
 }
 
-void HandleReplyDocument(QWidget* parent, const QString& absolutePath, const QString& action,
+void HandleReplyDocument(QWidget* parent, const AgentProject& project, const QString& absolutePath, const QString& action,
                          AgentApp::BackgroundQueue& queue, std::function<bool()> current) {
     if (!parent || !current || !current() || !IsLocalReplyDocument(absolutePath)) return;
     const auto nativePath = QDir::toNativeSeparators(absolutePath);
@@ -115,7 +119,7 @@ void HandleReplyDocument(QWidget* parent, const QString& absolutePath, const QSt
         return;
     }
     if (action != "preview" && action != "folder" && action != "open") return;
-    queue.Post([nativePath, action] { return inspectDocument(nativePath, action); },
+    queue.Post([project, nativePath, action] { return inspectDocument(project, nativePath, action); },
         [panel = QPointer<QWidget>(parent), current = std::move(current), nativePath, action](const DocumentResult& result) {
             if (!panel || !current()) return;
             if (!result.error.isEmpty()) {

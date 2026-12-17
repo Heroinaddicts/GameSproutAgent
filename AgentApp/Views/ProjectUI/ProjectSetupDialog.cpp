@@ -3,6 +3,7 @@
 #include "DirectoryPicker.h"
 #include "ModelProfileChoice.h"
 #include "OutputDirectoryField.h"
+#include "../../Modules/Shared/SessionDirectories.h"
 
 #include <QDir>
 #include <QFileDialog>
@@ -175,7 +176,8 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     connect(create, &QPushButton::clicked, this, [this, create, cancel]{ Save(create, cancel); });
     connect(add, &QPushButton::clicked, this, [this]{ AddChild(); });
     connect(browse, &QPushButton::clicked, this, [this] {
-        const auto path = QFileDialog::getExistingDirectory(this, QStringLiteral("选择项目根目录"), root_->text());
+        const auto path = QFileDialog::getExistingDirectory(this, QStringLiteral("选择项目根目录"), root_->text(),
+            QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
         if (!path.isEmpty()) root_->setText(QDir::toNativeSeparators(path));
     });
     connect(name_, &QLineEdit::textChanged, error_, &QWidget::hide);
@@ -183,20 +185,22 @@ ProjectSetupDialog::ProjectSetupDialog(IProjectSetup& projects, const IModelSett
     connect(output_->edit, &QLineEdit::textChanged, error_, &QWidget::hide);
     connect(root_, &QLineEdit::textChanged, this, [this](const QString& text) {
         output_->SetRoot(text);
-        const QFileInfo info(QDir::fromNativeSeparators(text.trimmed()));
-        const QString canonical = info.canonicalFilePath();
+        const auto path = QDir::fromNativeSeparators(text.trimmed());
+        // Keep the selected drive letter. Do not query a share on every keystroke.
+        const auto scope = QDir::isAbsolutePath(path) && !path.startsWith("//") && !path.startsWith(':') &&
+                           !path.split('/').contains("..") ? QDir::cleanPath(path) : QString{};
         QString suggestion;
         if (!text.trimmed().isEmpty()) {
-            const QDir dir(QDir::cleanPath(info.filePath()));
+            const QDir dir(QDir::cleanPath(path));
             suggestion = dir.isRoot() ? QDir::toNativeSeparators(dir.absolutePath()) : dir.dirName();
         }
         if (name_->text().isEmpty() || name_->text() == suggestedName_) name_->setText(suggestion);
         suggestedName_ = suggestion;
-        mainScope_->setText(info.isAbsolute() && info.isDir() ? QStringLiteral("默认在项目根目录工作 · 创建时自动生成") : QStringLiteral("创建时自动生成"));
-        mainScope_->setToolTip(canonical);
+        mainScope_->setText(!scope.isEmpty() ? QStringLiteral("默认在项目根目录工作 · 创建时自动生成") : QStringLiteral("创建时自动生成"));
+        mainScope_->setToolTip(QDir::toNativeSeparators(scope));
         error_->hide();
-        if (canonical != scopeRoot_) {
-            scopeRoot_ = canonical;
+        if (scope != scopeRoot_) {
+            scopeRoot_ = scope;
             for (auto* card : cards_) card->SetDirectories({});
         }
     });
@@ -224,14 +228,15 @@ void ProjectSetupDialog::AddChild() {
 }
 
 void ProjectSetupDialog::ChooseDirectories(ChildSetupCard* card) {
-    const QFileInfo root(root_->text().trimmed());
-    if (!root.isAbsolute() || !root.isDir()) {
-        error_->setText(QStringLiteral("请先选择已存在的项目根目录。"));
+    const auto drive = ProjectFileAccess::DriveBinding::forPath(scopeRoot_);
+    QString error, root;
+    if (!drive.available() || !SessionDirectories::checkRoot(scopeRoot_, drive, drive.identity(), error, &root)) {
+        error_->setText(error.isEmpty() ? QStringLiteral("请先选择可访问的项目根目录。") : error);
         error_->show();
         root_->setFocus();
         return;
     }
-    auto* picker = new DirectoryPicker(root.canonicalFilePath(), card->directories, this);
+    auto* picker = new DirectoryPicker(root, card->directories, this);
     picker->setAttribute(Qt::WA_DeleteOnClose);
     connect(picker, &QDialog::accepted, card, [card, picker] { card->SetDirectories(picker->directories); });
     picker->open();

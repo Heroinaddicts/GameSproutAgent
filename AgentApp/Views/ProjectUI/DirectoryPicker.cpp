@@ -14,6 +14,7 @@ class DirectoryModel final : public QFileSystemModel {
 public:
     DirectoryModel(const QString& root, QStringList& checked, QObject* parent)
         : QFileSystemModel(parent), root_(root), checked_(checked) {
+        setOption(QFileSystemModel::DontResolveSymlinks);
         setFilter(QDir::AllDirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks);
     }
     Qt::ItemFlags flags(const QModelIndex& index) const override {
@@ -58,8 +59,11 @@ DirectoryPicker::DirectoryPicker(const QString& root, const QStringList& initial
     auto* tree = new QTreeView;
     tree->setObjectName("scopeTree");
     auto* model = new DirectoryModel(root, directories, tree);
-    tree->setModel(model);
-    tree->setRootIndex(model->setRootPath(root));
+    const auto index = model->setRootPath(root);
+    if (index.isValid()) {
+        tree->setModel(model);
+        tree->setRootIndex(index);
+    }
     for (int i = 1; i < model->columnCount(); ++i) tree->hideColumn(i);
     tree->setHeaderHidden(true);
     tree->setUniformRowHeights(true);
