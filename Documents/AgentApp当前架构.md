@@ -61,7 +61,7 @@ flowchart TD
 - **手动继续**　普通会话的最新一轮确认失败且可以发送时，工作台提供“继续任务”。有草稿、正在执行、查看历史页或有工单待处理时隐藏。点击时重新核对当前会话、线程和回合，按当前模型和权限发送一条“继续”。工单仍使用原有的工单恢复入口。
 - **身份与审批**　按会话、线程、回合、调用四项归并工具事实。同一回合的重复通知只处理一次。命令审批由内核发起，工作台按原生请求展示、回应和结束，重试按独立请求核对。
 - **Windows 本机命令**　[适配层](../AgentApp/Modules/CodexAdapterModule/CollaborationTools.cpp)按本轮身份、完全访问权限、工作目录、任务范围和内核确认的 PowerShell 路径决定是否授权。GameSproutCodex 提供 `exec_command`、`write_stdin`、进程编号、命令回执和中断。[中继](../AgentApp/Modules/ContextBudgetModule/budget_guard.py)取内核声明与本轮授权的交集，转发调用前复核绑定。轮询只能引用本轮内核已登记的进程。已退出的进程仅允许读取尾部输出，撤权后不能继续使用旧编号。
-- **工具纠正**　中继在下发调用前核对完整响应、工具声明、当前授权和调用身份。本轮不同进程的空轮询可一起交给内核，实际执行顺序和回执归并由内核负责。对可验证为尚未执行的分组错误，沿用 GameSproutCodex 的一次性纠正协议。纠正期间保留已有进程和回执，不自动重放命令。进程退出后只允许读取尾部，授权代次或进程集合变化时旧凭据失效。撤权、取消、断流或预算限制均不得借纠正绕过。命令本身的非零退出码随原生工具结果返回。
+- **工具纠正**　中继在下发调用前核对完整响应、工具声明、当前授权和调用身份。本轮不同进程的空轮询可一起交给内核，实际执行顺序和回执归并由内核负责。终端操作与其他受管工具混批时，逐项检查本轮声明、嵌套参数和授权范围。只有各项可单独提交、整批尚未放行且仅分组不当时，才请 GameSproutCodex 纠正一次。中继不拆批代执行，诊断分组只记工具名和次数。纠正期间保留已有进程和回执，不自动重放命令。进程退出后只允许读取尾部，授权代次或进程集合变化时旧凭据失效。撤权、取消、断流或预算限制均不得借纠正绕过。命令本身的非零退出码随原生工具结果返回。
 - **命令环境**　[随包入口](../AgentApp/Launcher/WindowsCommandHost.cpp)位于独立的 `GameSproutCommandHost` 目录，文件名供内核识别 PowerShell 类型，该目录不加入搜索路径。入口通过[单次本地管道](../AgentApp/Modules/Shared/NativeCommandGrant.h)取得宿主核验的输出目录和映射盘身份。内核提供的线程和调用编号仅用于关联，外部环境不能指定输出目录。真实 PowerShell 在授权成功后启动，禁用用户配置，独立构造环境，创建子进程时绑定 Windows 作业对象。完全访问使用真实工作目录，作业对象负责结束进程树，不限制文件访问。工单、验证和受控导出仍使用各自受限工具，隔离环境故障时禁止切换到本机命令。
 - **临时文件**　[CommandScratch](../AgentApp/Modules/Shared/CommandScratch.h)在受信输出目录的 `.agentapp-scratch` 下独占创建每次调用的目录和租约。后台任务按值保留原输出根和映射盘身份，清理时复查租约锁和目录身份。不能因为工作目录相同就复用另一回合的授权，也不能通过目录名猜测归属并删除旧文件。工作区枚举和工单证据排除临时区。
 - **异常回收**　宿主在私有数据目录的 `command-scratch` 登记租约元数据。命令正常结束时释放临时区并删除对应登记。中断和撤权后，宿主根据命令进程的退出通知安排后台回收。重启时检查未完成的登记，保留仍被占用、映射变化或无法验证归属的目录。切换项目输出目录不改变在途命令的清理目标。
@@ -69,6 +69,7 @@ flowchart TD
 - **工具**　普通线程在 `thread/start.dynamicTools` 注册项目工具，恢复时使用内核持久化的定义。受限临时任务只注册获准的子集。模型当轮看到的工具受当前权限限制。宿主收到 `item/tool/call` 后复核绑定和当轮资格，未确认会话的请求即时拒绝。项目工具无需另启 HTTP 服务。
 - **仅验证任务**　[任务授权](../AgentApp/Modules/Shared/TaskIntent.h)独立于流程模板。受限会话和测试角色只可读取授权范围并在隔离环境运行受管测试。执行新验证前标记对应目标待核。签收时核对[构建证据](../AgentApp/Modules/Shared/TicketBuildEvidence.h)、执行修订、工作区和源码版本。同一目标采用复验结果，其他未通过的目标仍须处理。
 - **检索与模型**　[回执清单](../AgentApp/Modules/ToolRunModule/TicketReceiptIndex.h)按工作区与修订定位原件。清单不能代替原件，旧清单所列证据缺失时停止使用受影响修订。模型能力由内核 [models-manager](../codex_source/codex-rs/models-manager/src/model_info.rs) 解析。宿主传递模型标识和窗口配置，保留提供商协议转换、费用准入及工单材料选择。通用历史压缩交给内核，超窗时中继返回结构化错误，不另行裁剪重发。
+- **超窗恢复**　[原生回合](../codex_source/codex-rs/core/src/session/turn.rs)收到结构化超窗拒绝时，单独标记当前窗口已满，保留服务累计用量。普通请求本步尚无输出、有可压缩历史且未被取消或抢占时，启用自动摘要的内核可先压缩再继续当前步骤一次。原有工具回执参与摘要，已执行命令不由宿主重发。压缩未成功或同一步再次超窗时停止。用户后续继续任务时，内核在接入新输入前检查窗口，重启后同样按原生线程恢复。
 - **排队与取消**　项目决定执行资格、并发和让位。[普通会话输入](../AgentApp/Modules/CodexAdapterModule/NativeQueue.cpp)在确认内核手动模式后进入线程队列。取得执行位后重读条目，核对线程、条目与消息标识，再由内核取出并启动一次。在线确认和冷恢复都用 `queuedSubmissionId` 对应原生 `clientTurnId`。失联后旧准入失效，恢复时不可自动重提。工单回执仍按原生工具输出传递。
 - **技能与计划**　自由文本由内核解析。主会话和职责会话可用 `$` 查询当前目录的[原生技能](../AgentApp/Modules/CodexAdapterModule/NativeSkills.cpp)。显式选择绑定技能路径和范围，提交时重新核对身份、目录和启用状态。计划进度来自 `turn/plan/updated`。宿主不扫描技能文件或拼接技能正文。
 - **临时审阅**　[受限子任务](../AgentApp/Modules/CodexAdapterModule/NativeReview.cpp)通过实验字段 `isolatedParent` 绑定活动父线程和回合。内核负责单回合限制和随父回合关闭。宿主核对角色、工作目录和实际回执，在线程关闭或失联时归还执行位。正式工单、费用准入、审批、让位和验收仍归宿主。
@@ -107,6 +108,12 @@ flowchart TD
 会话树、会话页状态和 Agent 详情都通过 [SessionActivity](../AgentApp/Modules/Shared/SessionActivity.h) 按会话、父线程、父回合选取任务，通过任务 ID 关联运行记录。子 Agent 的回合 ID 与父回合不同。某个任务尚无执行记录时，视图仍能展示任务。快照只使用内存台账，界面刷新后重新获取，不保存另一份任务状态。
 
 时间线保留完整事件序列，按页显示合并后的工具回执。新事件到达时，跟随最新记录的页面随之更新，正在回看的旧页保持原位置。时间线只追加内容时复用已有文本块，整页替换和详情更新时先写完文档再排版。
+
+[命令卡片](../AgentApp/Views/SessionUI/TraceCommandCard.cpp)默认用一行显示命令摘要。展开命令可查看原文和工作目录，结果单独展开，复制命令使用原始记录。[执行过程](../AgentApp/Views/SessionUI/TraceWorkspace.cpp)在滚动区上方列出当前 Agent、本轮仍在执行的命令。用户翻页后仍可按调用标识定位到原卡片。命令结束后自动移出列表，历史回放期间隐藏实时入口。
+
+运行栏显示选中命令的最新输出。命令自行报告的百分比或计数随输出更新，没有进度数据时不推算完成比例。可见的计时器依据命令开始事件显示已用时间，缺少开始时间时省略计时。
+
+[对话记录](../AgentApp/Views/SessionUI/ConversationTranscript.cpp)在已绑定回合的用户消息旁提供“查看执行过程”。点击时按会话、线程和回合核对已有记录，打开对应的主 Agent 时间线。记录缺失时显示提示，始终保留原会话和草稿。临时子 Agent 重启后可查看的内容取决于留存的任务状态和回执。
 
 ### 工作区与证据
 
@@ -217,6 +224,10 @@ Windows [双命令回放](../AgentApp/Tests/CheckNativeCommandBatch.py)使用真
 
 [执行过程](../AgentApp/Views/SessionUI/TraceWorkspace.cpp)在每条命令下分区展示命令和结果。开始事件提供命令和工作目录，结束事件提供状态、可选的退出码和输出正文。实时输出复用 ApprovalModule 接收的原生增量，按会话、实际线程、轮次和调用编号匹配。回放停在命令开始时，不能提前显示完成后的结果。离屏测试在界面显示增量后才允许模拟服务继续发送，分别核对运行中和结束后的画面。
 
+Windows 的 `Agent.Context.NativeStepRecovery` 使用配套内核、真实中继、本机模拟服务和不会解释命令的测试宿主，检查超窗后同轮继续、再次超窗、原进程及重启后继续、空摘要拒绝、混批纠正和越权拦截。核对命令实际执行次数、回执配对、压缩前后的原始问题与用量变化。中继不能证明合法的宿主专属操作混批时，整批拒绝且不发放纠正凭据。
+
+日常回归使用合成数据。复核事故时可给[回放脚本](../AgentApp/Tests/CheckNativeStepRecovery.py)的 CTest 命令附加 `--main-rollout`、`--worker-rollout`、`--sessions` 和 `--usage` 四个本机文件参数。[证据提取](../AgentApp/Tests/StepRecoveryFacts.py)只读核对原生回合、任务身份、用量和窗口配置。未写入原生记录的完整请求估算取自事故现场。缺失的混批参数用已授权的终端和计划调用重建。模型响应和命令输出由本机模拟，禁止把历史命令交给解释器执行。
+
 从主仓根目录对已构建的 Release 版本执行以下命令。日常调试可另设 `$config = "Debug"`。启用 `AGENTAPP_TEST_LINUX_ISOLATION` 才会注册完整隔离测试。每次验收使用新目录，测试清单和实际运行使用相同过滤条件。若任一用例失败，先保留原始输出和现场。
 
 ```powershell
@@ -236,7 +247,7 @@ if ($config -eq "Release") {
         if ($name -notin $tests.name) { throw "Release 验收缺少 $name" }
     }
     if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
-        foreach ($name in "Agent.Execution.NativeWindowsCommand", "Agent.Execution.NativeCommandBatch", "Agent.Context.NativeCommand") {
+        foreach ($name in "Agent.Execution.NativeWindowsCommand", "Agent.Execution.NativeCommandBatch", "Agent.Context.NativeCommand", "Agent.Context.NativeStepRecovery") {
             if ($name -notin $tests.name) { throw "Windows Release 验收缺少 $name" }
         }
     }
