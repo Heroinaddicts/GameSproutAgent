@@ -1,4 +1,5 @@
 """Private desktop Responses relay. Only the configured upstream can receive requests."""
+import collections
 from contextlib import contextmanager
 import errno
 import http.client
@@ -6,6 +7,7 @@ import importlib.util
 import hashlib
 import io
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
@@ -276,6 +278,7 @@ def client_tool(item):
 
 
 NATIVE_COMMANDS = frozenset({"exec_command", "write_stdin"})
+NATIVE_PLANNING = frozenset({"update_plan"})
 SHELL_TOOLS = NATIVE_COMMANDS | {"local_shell", "shell", "shell_command"}
 
 
@@ -870,16 +873,20 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             if not check_native or not batch_policy or batch_policy.stage != "project":
                 raise ToolSelectionError("本轮未绑定原生终端权限。")
             check_native(native, finished_calls)
+        publications = set()
         for item in calls:
+            call_id = item["call_id"]
+            args = finished_calls[call_id]
             if verification:
-                check_verification_action(item,finished_calls[item["call_id"]],batch_policy)
+                check_verification_action(item,args,batch_policy)
             if output_context is not None:
                 if bind_document_path(item, output_context):
-                    if expected_part is not None and finished_calls[item["call_id"]].get("part") != expected_part:
+                    if expected_part is not None and args.get("part") != expected_part:
                         raise SectionFieldsError(f"分段序号与已确认进度不符，下一段应为 {expected_part}，本次未写入。")
-                    bound[item["call_id"]] = item["arguments"]
-                else:
-                    check_output_action(item, output_context)
+                    bound[call_id] = item["arguments"]
+                    publications.add(call_id)
+                elif check_output_action(item, output_context, args):
+                    publications.add(call_id)
             if check_action:
                 check_action(item)
         if len(calls) > 1:
@@ -887,7 +894,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                 raise BatchError("受管隔离测试须单独调用并等待回执。")
             if not batch_policy:
                 raise BatchError("本轮仅可提交一个工具调用，请等待回执")
-            batch_policy.check(calls, finished_calls, output_context)
+            batch_policy.check(calls, finished_calls, output_context, publications)
     if not bound:
         return body
     return bound_argument_stream(body, bound, argument_streams) if streaming else encode(completed)
@@ -1466,21 +1473,51 @@ SHARED_READS = {
 PROJECT_READS = frozenset(SHARED_READS) | {PROJECT_INSPECTION}
 
 
-def check_batch_fields(args, schema):
-    """Check the published argument contract before classifying a grouping error."""
-    fields = schema.get("properties",{})
-    if (set(schema.get("required",())) - args.keys()
-            or schema.get("additionalProperties") is False and args.keys() - fields):
-        raise ToolSelectionError("工具参数与本轮声明不一致")
-    types = {"integer":int, "string":str, "boolean":bool, "array":list}
-    for key, value in args.items():
-        spec = fields.get(key,{})
-        expected = types.get(spec.get("type"))
-        if (expected and type(value) is not expected or "enum" in spec and value not in spec["enum"]
-                or type(value) is int and not spec.get("minimum",value) <= value <= spec.get("maximum",value)
-                or isinstance(value,str) and not spec.get("minLength",0) <= len(value) <= spec.get("maxLength",len(value))):
-            raise ToolSelectionError("工具参数超出本轮允许范围")
-    return fields
+def batch_value(value, spec, closed):
+    """Validate the published schema subset, including nested plan rows."""
+    if not isinstance(spec, dict):
+        return False
+    kind = spec.get("type")
+    if closed and (not kind or spec.keys() - {
+            "type","description","title","default","x-host-page","properties","required","additionalProperties",
+            "items","minItems","maxItems","uniqueItems","enum","const","minimum","maximum",
+            "exclusiveMinimum","exclusiveMaximum","minLength","maxLength","pattern"}):
+        return False
+    if kind and type(value) not in {"object":(dict,), "array":(list,), "string":(str,), "integer":(int,),
+                                    "number":(int,float), "boolean":(bool,)}.get(kind,()):
+        return False
+    if "enum" in spec and not any(type(value) is type(v) and value == v for v in spec["enum"]):
+        return False
+    if "const" in spec and (type(value) is not type(spec["const"]) or value != spec["const"]):
+        return False
+    if isinstance(value,dict):
+        fields = spec.get("properties",{})
+        return ((not closed or fields) and set(spec.get("required",())) <= value.keys()
+                and (not closed and spec.get("additionalProperties") is not False or value.keys() <= fields.keys())
+                and all(batch_value(v,fields[k],closed) for k,v in value.items() if k in fields))
+    if isinstance(value,list):
+        return ((not closed or "items" in spec)
+                and spec.get("minItems",0) <= len(value) <= spec.get("maxItems",len(value))
+                and (not spec.get("uniqueItems") or len({json.dumps(v,sort_keys=True) for v in value}) == len(value))
+                and all(batch_value(v,spec.get("items",{}),closed) for v in value))
+    if isinstance(value,str):
+        return (spec.get("minLength",0) <= len(value) <= spec.get("maxLength",len(value))
+                and (not closed or not re.search(r"[\x00\ud800-\udfff]",value))
+                and (not closed or "pattern" not in spec or re.search(spec["pattern"],value) is not None))
+    if type(value) in (int,float):
+        return (math.isfinite(value) and spec.get("minimum",value) <= value <= spec.get("maximum",value)
+                and spec.get("exclusiveMinimum",-math.inf) < value < spec.get("exclusiveMaximum",math.inf))
+    return type(value) is bool
+
+
+def check_batch_fields(args, schema, *, closed=False):
+    """A correction needs affirmative proof from the current menu, never a guessed schema."""
+    try:
+        if batch_value(args,schema,closed):
+            return schema.get("properties",{})
+    except (AttributeError, TypeError, ValueError, OverflowError, RecursionError, re.error):
+        pass
+    raise ToolSelectionError("工具参数与本轮声明不一致")
 
 
 def project_query(name, args, context, fields):
@@ -1547,6 +1584,23 @@ def project_query(name, args, context, fields):
     return args
 
 
+def check_project_peer(name, args, schema, context, publication):
+    # Dynamic schemas can lose host-only constraints. A menu entry alone
+    # cannot prove the validity of a write, delegation or workflow transition.
+    if not publication and name not in PROJECT_READS and name not in NATIVE_PLANNING:
+        raise BatchError("该操作需要宿主单独核验，不能与终端混批。本批未执行。")
+    fields = check_batch_fields(args, schema, closed=True)
+    if name in PROJECT_READS:
+        project_query(name, args, context, fields)
+
+
+def terminal_guidance(names):
+    rule = "Never mix terminal calls with any other tool. Submit one call and wait for its receipt."
+    if "write_stdin" in names:
+        rule += " Only empty write_stdin polls for distinct session_id values returned this turn may be grouped."
+    return rule
+
+
 class BatchPolicy:
     """One menu-bound grouping decision. Execution order belongs to native Codex."""
 
@@ -1562,42 +1616,50 @@ class BatchPolicy:
     def guidance(self):
         if not self.functions:
             return "Respond without tools."
-        if self.stage == "project" and ("","write_stdin") in self.functions:
-            return ("Only group empty write_stdin polls for distinct process IDs returned this turn. "
-                    "Send other terminal calls individually and wait for each receipt.")
+        names = {name for _,name in self.functions}
+        if self.stage == "project" and names & NATIVE_COMMANDS:
+            return terminal_guidance(names)
         if not self.queries:
             return "Return at most one tool call and wait for its receipt."
         return (f"Group up to {MAX_INSPECTION_CALLS} distinct, independent read-only queries from "
                 f"({', '.join(sorted(self.queries))}). Wait for results before dependent steps. "
                 "Send each other tool call alone and wait for its receipt.")
 
-    def check(self, calls, arguments, context):
+    def check_project(self, calls, arguments, context, publications):
+        names = collections.Counter(item["name"] for item in calls)
+        if not names.keys() & NATIVE_COMMANDS:
+            # Native project collaboration retains its own grouping rules.
+            if any(i["name"] == "create_file" and {"part","final"} & arguments[i["call_id"]].keys() for i in calls):
+                raise BatchError("分段写入须单独提交，请等待当前段的回执。")
+            return
+        # validate_governed checked the entire stream, live native handles and
+        # output restrictions. No grouping decision until every peer is proven.
+        for item in calls:
+            name = item["name"]
+            tool = self.functions.get((item.get("namespace",""),name))
+            if not tool:
+                raise UnavailableToolError()
+            args = arguments[item["call_id"]]
+            if name not in NATIVE_COMMANDS:
+                check_project_peer(name,args,tool.get("parameters"),context,item["call_id"] in publications)
+            elif name == "write_stdin" and args.get("chars"):
+                raise BatchError("进程中断必须单独提交，本批未执行，未自动纠正。")
+        if (names["write_stdin"] == len(calls)
+                and len({arguments[i["call_id"]]["session_id"] for i in calls}) == len(calls)):
+            return
+        error = CorrectableBatch("只有本轮不同进程的空轮询可以合并，其他终端操作须单独请求。本批未执行。")
+        error.tool_counts = dict(names)
+        raise error
+
+    def check(self, calls, arguments, context, publications):
+        if self.stage == "project":
+            return self.check_project(calls, arguments, context, publications)
         output = self.stage == "output"
-        terminal = self.stage == "project" and any(i["name"] in NATIVE_COMMANDS for i in calls)
-        polls = set()
         queries = set()
         reads = 0
         for item in calls:
             name = item["name"]
             args = arguments[item["call_id"]]
-            if terminal:
-                # All terminal items have passed the same live grant check. A
-                # mixed proposal still needs independent proof for every peer.
-                if name in NATIVE_COMMANDS:
-                    if name == "write_stdin":
-                        if args.get("chars"):
-                            raise BatchError("进程中断必须单独提交，本批未执行，未自动纠正。")
-                        polls.add(args["session_id"])
-                elif name in PROJECT_READS:
-                    fields = check_batch_fields(args,self.functions[("",name)].get("parameters",{}))
-                    project_query(name,args,context,fields)
-                else:
-                    raise BatchError("终端与其他受管操作不能混批，本批未执行。")
-                continue
-            if self.stage == "project":
-                if name == "create_file" and ("part" in args or "final" in args):
-                    raise BatchError("分段写入须单独提交，请等待当前段的回执。")
-                continue  # Native project collaboration retains its own grouping rules.
             if output:
                 key = item.get("namespace",""), item["name"]
                 if key not in self.functions or name not in PROJECT_READS | OUTPUT_TOOLS:
@@ -1613,10 +1675,6 @@ class BatchPolicy:
                 if page:
                     args = {**args, "start_line":page[0], "line_count":page[1]}
             queries.add((name,json.dumps(args,sort_keys=True)))
-        if terminal and len(polls) != len(calls):
-            raise CorrectableBatch("只有本轮不同进程的空轮询可以合并，其他终端操作须单独请求。本批未执行。")
-        if self.stage == "project":
-            return
         # Only a protected output batch of otherwise legal calls can use the
         # native no-execution receipt. No automatic replay or partial release.
         error = CorrectableBatch if output and len(calls) - reads <= 1 else BatchError
@@ -1845,7 +1903,7 @@ def bind_ordinary_guard(req, context, *, child_test=False, native=None):
             allowed = allowed | {"export_command"}
     if (stage == "project" and context.get("allow_plan") is True and not context.get("verificationOnly")
             and not context.get("output_only") and context.get("agent_role") in ("project_lead","component_lead")):
-        allowed = allowed | {"update_plan"}
+        allowed = allowed | NATIVE_PLANNING
     if child_test:
         allowed = allowed | {"ticket_build"}
         req["parallel_tool_calls"] = False
@@ -1949,9 +2007,10 @@ def check_export_command(args):
 
 
 def check_output_action(item, context, args=None):
+    """Only a validated publication can attest to a peer in a terminal batch."""
     name = item["name"]
     if name not in OUTPUT_TOOLS:
-        return
+        return False
     if args is None:
         args = json.loads(item["arguments"])
     path = args.get("path")
@@ -1982,7 +2041,7 @@ def check_output_action(item, context, args=None):
             fields.update(("part","final"))
         if not path.startswith("@output/"):
             if not segmented and not context.get("output_only"):
-                return  # A regular project edit on a non-export turn.
+                return False  # A regular project edit on a non-export turn.
             raise ToolSelectionError("导出只能在 @output/ 下新建文档")
         draft = context.get("output_draft")
         if draft is not None and (not segmented or not isinstance(draft,dict) or draft.get("path") != path):
@@ -1995,6 +2054,7 @@ def check_output_action(item, context, args=None):
         raise ToolSelectionError("本轮没有发布文件的权限")
     check_output_name(path, context.get("output_filename"),
                       segmented or name == "export_command" or context.get("output_only"))
+    return True
 
 
 def inspection_name(name, namespace=""):
@@ -2239,7 +2299,7 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
         req["input"] = [dict(i, tools=[]) if isinstance(i,dict) and
                         i.get("type") in ("additional_tools","tool_search_output") else i for i in req["input"]]
     if not primary or context.get("allow_plan") is not True:
-        omit_ticket_tools(req,{"update_plan"})
+        omit_ticket_tools(req,NATIVE_PLANNING)
     bind_inspection(req, context, directory, direct_flow is not None)
     if direct_flow is None and not context.get("isolated_work_order"):
         omit_ticket_tools(req,TICKET_TOOLS - {"ticket_build"} if child_test else TICKET_TOOLS)
@@ -2357,13 +2417,12 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
     if primary and is_execution_turn(request_turn(req)) and ordinary_guard(context) != "output":
         available = available_project_tools(req)
         hints = []
+        if available & NATIVE_COMMANDS:
+            hints.append(terminal_guidance(available))
         if "exec_command" in available:
             hints.append("Use exec_command alone to run native Windows PowerShell without a login profile or TTY. "
-                         "Wait for its actual execution receipt. Saving a script does not execute it. "
+                         "Saving a script does not execute it. "
                          "Command-line exports require export_command, never a native shell.")
-        if "write_stdin" in available:
-            hints.append("Poll with empty chars to collect remaining output. "
-                         "Only batch empty write_stdin polls for distinct session_id values returned this turn.")
         if "create_file" in available:
             hints.append("Use create_file for a new project file." +
                          (" Project files require complete content in one call." if output_parts_enabled(context)
@@ -3478,7 +3537,8 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             return False
         event(kind="tool_validation", agent=self.correction_key[0][0], requestId=self.receipt,
-              stage=self.governed_stage, decision="调用未执行，交由原生线程核对本轮工具和参数", released=False)
+              stage=self.governed_stage, decision="调用未执行，交由原生线程核对本轮工具和参数", released=False,
+              toolCounts=getattr(exc,"tool_counts",{}))
         self.fail(422, "本轮工具请求未执行，允许原生回合纠正一次。", "tool_rejected", correction=token)
         return True
 
@@ -4164,7 +4224,7 @@ class Handler(BaseHTTPRequestHandler):
                     detail = ("文档段落过长" if exc.reason == "section_size" else "文档段落未通过格式或顺序校验")
                     detail += "，未发布文件。" + ordinary_limit_hint(req, {}, self.runtime_context)
                 event(kind="tool_validation", agent=agent_id, requestId=self.receipt, stage=stage,
-                      decision=detail, released=False)
+                      decision=detail, released=False, toolCounts=getattr(exc,"tool_counts",{}))
                 self.fail(400, f"本轮工具调用未执行，已停止追加请求。{detail}",
                           code=getattr(exc, "code", "budget_guard"))
                 return False

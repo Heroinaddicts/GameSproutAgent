@@ -21,6 +21,14 @@ EXEC = declaration("exec_command", "cmd", cmd="string", workdir="string", yield_
                    sandbox_permissions="string")
 POLL = declaration("write_stdin", "session_id", session_id="number", chars="string", yield_time_ms="number")
 READ = declaration("read_file", "path", path="string")
+PLAN = dict(type="function",name="update_plan",parameters={
+    "type":"object", "required":["plan"], "additionalProperties":False,
+    "properties":{"explanation":{"type":"string"}, "plan":{"type":"array","items":{
+        "type":"object", "required":["step","status"], "additionalProperties":False,
+        "properties":{"step":{"type":"string"},
+                      "status":{"type":"string","enum":["pending","in_progress","completed"]}}}}}})
+DOCUMENT = declaration("create_file", "path", path="string", content="string")
+EXPORT = declaration("export_command", "path", path="string", command="string")
 COMMAND = call("exec_command", "spawn", cmd="Write-Output fixture", yield_time_ms=100)
 TOOLS = [EXEC, POLL, READ, dict(type="function", name="run_project_command")]
 WINDOWS = dict(host_kernel="winnt", shell="powershell", sandbox="danger-full-access", approval_policy="never",
@@ -137,6 +145,86 @@ class NativeCommandTests(RelayFixture):
             self.assertIsNone(self.responses.token)
             self.assertEqual(self.peer.paths[before:],["/v1/responses/input_tokens","/v1/responses"])
             self.assertNotIn(b"response.output_item",wire)
+
+    def test_terminal_and_plan_are_correctable_once_without_releasing_either(self):
+        self.bind(allow_plan=True)
+        plan = call("update_plan","plan",plan=[{"step":"private-step","status":"in_progress"}])
+        payload = request(tools=[*TOOLS,PLAN])
+        self.peer.wire = packets(*frames(COMMAND,plan))
+        status, first = self.send(payload)
+        self.assertEqual(status,422,first)
+        token = self.responses.token
+        self.assertEqual(json.loads(first)["error"]["code"],"tool_rejected")
+        self.assertNotIn(b"response.output_item",first)
+        self.assertNotIn(b"private-step",first)
+        self.assertNotIn(b"call_spawn",first)
+        self.peer.wire = packets(*frames(plan))
+        status, fixed = self.send(payload,token)
+        self.assertEqual(status,200,fixed)
+        self.assertIsNone(self.responses.token)
+        self.assertIn(b"call_plan",fixed)
+        self.assertNotIn(b"call_spawn",fixed)
+        self.denied(payload,receipt=token)
+        self.assertEqual(self.peer.paths,["/v1/responses/input_tokens","/v1/responses"]*2)
+        rows = self.relay.policy.with_name("provider-usage.jsonl").read_bytes().splitlines()
+        self.assertEqual([json.loads(row)["retry"] for row in rows],[False,True])
+
+    def test_malformed_or_unpublished_plan_is_not_a_grouping_error(self):
+        self.bind(allow_plan=True)
+        for fields in ({}, {"plan":"bad"}, {"plan":[{"step":"a","status":"bogus"}]},
+                       {"plan":[{"step":"a","status":"pending","extra":False}]}):
+            with self.subTest(fields=fields):
+                self.propose(COMMAND,call("update_plan","invalid",**fields),tools=[*TOOLS,PLAN],deny=True)
+        self.bind(allow_plan=False)
+        plan = call("update_plan","foreign",plan=[{"step":"a","status":"pending"}])
+        menu = self.propose(COMMAND,plan,tools=[*TOOLS,PLAN],deny=True)
+        self.assertNotIn("update_plan",menu)
+
+    def test_host_only_permissions_cannot_be_proven_by_a_dynamic_schema(self):
+        self.bind(output_writable=True,output_directory="C:/fixture/output")
+        registry = json.loads(self.relay.policy.read_bytes())
+        registry["projectSessions"]["p"].append(dict(id="peer",role="component",name="Peer"))
+        self.relay.policy.write_bytes(encode(registry))
+        task = dict(kind="read",title="Review",goal="Inspect",scope=".",input="Read",acceptance="Report")
+        delegate = declaration("delegate_tasks","tasks",tasks="array")
+        delegate["parameters"]["properties"]["tasks"]["items"] = dict(
+            type="object", required=list(task), properties={key:dict(type="string") for key in task})
+        collaborate = declaration("collaboration_request","action",action="string",peer="string",
+                                  title="string",acceptance="string")
+        isolated = declaration("run_project_command","command",command="string")
+        # Every tool is published, with valid fields and a listed recipient.
+        # Actual file, delegation and command authority still belongs to the host.
+        for tool, args in (
+                (DOCUMENT, dict(path="src/new.txt",content="fixture-content")),
+                (collaborate, dict(action="create",peer="peer",title="Review",acceptance="Report findings")),
+                (delegate, dict(tasks=[task])), (isolated, dict(command="printf sample"))):
+            name = tool["name"]
+            with self.subTest(tool=name):
+                menu = self.propose(COMMAND,call(name,"host",**args),tools=[EXEC,tool],deny=True)
+                self.assertTrue({"exec_command",name} <= menu.keys())
+                self.assertIsNone(self.responses.token)
+                if name == "collaboration_request":
+                    self.assertEqual(menu[name]["parameters"]["properties"]["peer"]["enum"],["peer"])
+
+    def test_only_validated_publications_may_correct_a_mixed_terminal_batch(self):
+        for tool, path, args in ((DOCUMENT,"@output/report.txt",dict(content="fixture-content")),
+                                 (EXPORT,"report.txt",dict(command="printf sample"))):
+            name = tool["name"]
+            with self.subTest(tool=name):
+                self.bind(turn=name,output_writable=True,output_directory="C:/fixture/output")
+                tools = [EXEC, tool]
+                self.peer.wire = packets(*frames(COMMAND,call(name,"publish",path=path,**args)))
+                before = len(self.peer.paths)
+                status, wire = self.send(request(name,tools=tools))
+                self.assertEqual(status,422,wire)
+                self.assertIsNotNone(self.responses.token)
+                self.assertEqual(self.peer.paths[before:],["/v1/responses/input_tokens","/v1/responses"])
+                for marker in (b"response.output_item",b"call_spawn",b"call_publish",b"report.txt"):
+                    self.assertNotIn(marker,wire)
+                self.bind(output_writable=True,output_directory="C:/fixture/output")
+                bad = call(name,"invalid",path="../report.txt" if tool is EXPORT else "@output/../report.txt",**args)
+                self.propose(COMMAND,bad,tools=tools,deny=True)
+                self.assertIsNone(self.responses.token)
 
     def test_ambiguous_progress_cannot_authorize_correction(self):
         read = call("read_file","read",path="sample.txt")
