@@ -194,6 +194,44 @@ struct TicketWriteFixture {
 
     void restart() { tools.Release(nullptr); } // Clear memory and reopen receipts from the same data directory.
 
+    void unverifiedPublication(const ProjectToolCall& c) {
+        const auto intent = version(ledger);
+        int replies = 0;
+        QString response;
+        tools.Schedule(c,[&](bool ok,const QString& text) {
+            ++replies;
+            check(!ok,"unverified publication reported success");
+            response = text;
+        },[this](const std::atomic_bool&) { return ProjectEditTools::unverified(rel); });
+        check(tools.pool_.waitForDone(10000),"unverified worker did not finish");
+        tools.Update(nullptr);
+        const auto row = load(receipts+"/"+receiptId(c)+".json");
+        check(replies==1 && row["status"]=="unknown" && row["output"]==response &&
+              output(row)["code"]=="WRITE_OUTCOME_UNKNOWN" && !output(row).contains("draft_id"),
+              "uncertain publication became a retryable failure");
+        const auto unresolved = [&] {
+            const auto result = inspect("ticket_get_changes");
+            check(result["ok"]==false && result["code"]=="READ_FAILED" && version(ledger)==intent,
+                  "unreadable target settled the pending write");
+        };
+#ifdef Q_OS_WIN
+        {
+            const auto native = QDir::toNativeSeparators(target);
+            const auto held = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()),GENERIC_READ,0,
+                                          nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            check(held!=INVALID_HANDLE_VALUE,"could not hold the published file exclusively");
+            const auto close = qScopeGuard([&]{ CloseHandle(held); });
+            unresolved();
+        }
+#endif
+        QDir project(root);
+        check(project.rename("Owner","Offline") && !QFileInfo::exists(target),"could not hide parent directory");
+        unresolved();
+        check(project.rename("Offline","Owner"),"could not restore parent directory");
+        recover(c); // Reopening the same call must replay only the unknown receipt, without a draft.
+        check(version(ledger)==intent,"call replay consumed the pending write");
+    }
+
     void verifyReadOnlyBoundary() {
         QString error;
         check(tools.PrepareReceipts("demo","actor",1,1,error),"cannot initialize receipt manifest");
@@ -587,12 +625,16 @@ void failedWriteAndRecovery() {
     // Simulate interruption on each side of rename with the very same on-disk intent.
     for (bool published : {false,true}) {
         save(f.ledger,f.interrupted);
-        if (published) writeFile(f.target,"third");
+        if (published) {
+            writeFile(f.target,"third");
+            f.unverifiedPublication(f.patch("lost-readback","changed","third"));
+        }
         f.restart();
         const QByteArray actual = published ? "third" : "changed";
         f.checkChange("modified",actual);
         const auto recovered = load(f.ledger);
-        check(!recovered.contains("pending") && recovered["files"].toObject()[f.rel].toObject()["committed"]==hash(actual),
+        check(version(f.target)==hash(actual) && !recovered.contains("pending") &&
+              recovered["files"].toObject()[f.rel].toObject()["committed"]==hash(actual),
               "restart did not settle the durable intent");
     }
     writeFile(f.target,"external");

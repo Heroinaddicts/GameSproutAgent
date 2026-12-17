@@ -281,6 +281,10 @@ elseif(WIN32)
     endif()
 endif()
 set(test_codex_exe "$<TARGET_FILE_DIR:AgentApp>/codex-runtime/codex${CMAKE_EXECUTABLE_SUFFIX}")
+set(AGENTAPP_TEST_MAPPED_PARENT "" CACHE STRING "Opt in to SMB project tests under an existing mapped drive directory")
+if(NOT AGENTAPP_TEST_MAPPED_PARENT STREQUAL "" AND (NOT WIN32 OR NOT relay_test_python))
+    message(FATAL_ERROR "Mapped project tests require Windows and a Python interpreter")
+endif()
 if(relay_test_python)
     add_test(NAME Agent.Tests.HostIsolation COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckHostIsolation.py" "$<TARGET_FILE:AgentApp>" "$<TARGET_FILE:AgentAppTestHost>")
@@ -379,6 +383,29 @@ if(relay_test_python)
     add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
+    if(NOT AGENTAPP_TEST_MAPPED_PARENT STREQUAL "")
+        # Do not canonicalize the selected drive letter into its backing UNC.
+        set(mapped_protocol_command ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckMappedRoot.py" "$<TARGET_FILE:AgentAppTestHost>"
+            "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
+        add_test(NAME Agent.Execution.MappedRoot COMMAND ${mapped_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/mapped-root/$<CONFIG>" --mapped-parent "${AGENTAPP_TEST_MAPPED_PARENT}")
+        add_test(NAME Agent.Execution.MappedAdditionalIdentity COMMAND ${mapped_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/mapped-extra/$<CONFIG>" --mapped-parent "${AGENTAPP_TEST_MAPPED_PARENT}" --extra-identity)
+        foreach(view IN ITEMS Setup Session)
+            set(script "CheckProjectSetup.cmake")
+            if(view STREQUAL "Session")
+                set(script "CheckProjectSessions.cmake")
+            endif()
+            add_test(NAME Agent.Desktop.MappedProject${view} COMMAND ${relay_test_python} -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/MappedProjectFixture.py" "${AGENTAPP_TEST_MAPPED_PARENT}"
+                "${CMAKE_CURRENT_BINARY_DIR}/mapped-${view}/$<CONFIG>" "${CMAKE_COMMAND}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/${script}" "$<TARGET_FILE:AgentAppTestHost>"
+                "$<TARGET_FILE:AgentProject${view}View>")
+        endforeach()
+        set_tests_properties(Agent.Execution.MappedRoot Agent.Execution.MappedAdditionalIdentity Agent.Desktop.MappedProjectSetup
+            Agent.Desktop.MappedProjectSession PROPERTIES LABELS mapped-project TIMEOUT 180)
+    endif()
     add_test(NAME Agent.Workflow.RequirementContext COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/requirement-context/$<CONFIG>")
     set_tests_properties(Agent.Workflow.RequirementContext PROPERTIES TIMEOUT 120
@@ -493,6 +520,13 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeBudgetWindows.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-windows/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeBudgetWindows PROPERTIES TIMEOUT 120)
+    if(NOT AGENTAPP_TEST_MAPPED_PARENT STREQUAL "")
+        add_test(NAME Agent.Context.NativeMappedRoot COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMappedRoot.py" "$<TARGET_FILE:AgentAppTestHost>"
+            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-mapped/$<CONFIG>"
+            --mapped-root "${AGENTAPP_TEST_MAPPED_PARENT}")
+        set_tests_properties(Agent.Context.NativeMappedRoot PROPERTIES LABELS mapped-project TIMEOUT 120)
+    endif()
     add_test(NAME Agent.Context.NativeHostRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeMemoryIsolation.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --exercise-tools

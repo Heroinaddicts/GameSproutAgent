@@ -1,6 +1,7 @@
 #include "IProjectModule.h"
 #include "IProjectSetup.h"
 #include "ISessionModule.h"
+#include "../Modules/Shared/ProjectFileAccess.h"
 #include "SessionTreeDriver.h"
 #include <QAction>
 #include <QApplication>
@@ -91,7 +92,7 @@ void removeDirectory(QWidget* form, int index) {
 }
 QDir externalBase(const QDir& work) {
     auto base = QDir::fromNativeSeparators(qEnvironmentVariable("AGENTAPP_TEST_MAPPED_OUTPUT"));
-    if (base.isEmpty()) base = work.canonicalPath();
+    if (base.isEmpty()) base = work.absolutePath();
 #ifdef Q_OS_WIN
     else {
         const auto root = QDir::toNativeSeparators(base.left(3));
@@ -108,6 +109,7 @@ class ProjectSetupView final : public AgentApp::IAgentView {
     QMainWindow* window_ = nullptr;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
+    const QDir run_{QFileInfo(qApp->property("agentapp.dataDirectory").toString()).absolutePath()};
     const QDir root_{qEnvironmentVariable("AGENT_SETUP_WORK")};
     const QString pass_ = qEnvironmentVariable("AGENT_SETUP_PASS");
     QString external_, local_, secondary_, removable_;
@@ -123,8 +125,8 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         if (pass_ != "create") return;
         // All BeforeInitialize hooks run before ProjectModule takes the profile lock.
         // Copy Qt's real record for this PID and executable, without a live owner.
-        const auto marker = root_.filePath("profile/client.lock");
-        const auto source = root_.filePath("previous.lock");
+        const auto marker = run_.filePath("profile/client.lock");
+        const auto source = run_.filePath("previous.lock");
         QLockFile previous(source);
         require(previous.tryLock(0) && QFile::copy(source, marker), "cannot seed stale profile lock");
         qint64 pid = 0;
@@ -159,15 +161,17 @@ class ProjectSetupView final : public AgentApp::IAgentView {
     void LaunchFinished(AgentApp::AgentViewApi*) override {
         const auto base = externalBase(root_);
         external_ = base.filePath(QStringLiteral("外部交付 %1/报告 数据").arg(root_.dirName()));
-        secondary_ = base.filePath(QStringLiteral("agent-setup-%1").arg(root_.dirName()));
-        const QDir work(root_.canonicalPath());
+        // On a mapped project keep one additional directory on the local fixture volume.
+        const auto secondaryBase = root_.path() == run_.path() ? base : run_;
+        secondary_ = secondaryBase.filePath(QStringLiteral("agent-setup-%1").arg(root_.dirName()));
+        const QDir work(root_.absolutePath());
         local_ = work.filePath(QStringLiteral("共享 资源"));
         removable_ = work.filePath(QStringLiteral("旧版 资料"));
         if (pass_ == "create") {
 #ifdef Q_OS_WIN
             checkProfileExclusion();
 #endif
-            require(work.mkdir(local_) && work.mkdir(removable_) && base.mkdir(secondary_), "cannot prepare workspaces");
+            require(work.mkdir(local_) && work.mkdir(removable_) && secondaryBase.mkdir(secondary_), "cannot prepare workspaces");
             QFile marker(QDir(removable_).filePath("keep.txt"));
             require(marker.open(QIODevice::WriteOnly | QIODevice::NewOnly) && marker.write("keep") == 4, "marker write failed");
         }
@@ -226,7 +230,7 @@ class ProjectSetupView final : public AgentApp::IAgentView {
                 projects_->Projects().size() == 1, "invalid input partially applied or wrong feedback");
     }
     void checkProjects(const QString& first, const QString& second, const QString& firstDirectory) const {
-        QFile file(root_.filePath("profile/projects.json"));
+        QFile file(run_.filePath("profile/projects.json"));
         require(file.open(QIODevice::ReadOnly), "cannot read saved projects");
         const auto rows = QJsonDocument::fromJson(file.readAll()).object()["projects"].toArray();
         const auto projects = projects_->Projects();
@@ -245,6 +249,14 @@ class ProjectSetupView final : public AgentApp::IAgentView {
                     QDir::fromNativeSeparators(project.outputDirectory) == expected, "wrong project output directory");
             const auto row = rows[i].toObject();
             const auto directories = i == 0 ? QStringList{firstDirectory} : QStringList{local_, secondary_};
+            require(project.path == root_.filePath(i == 0 ? "Empty" : "Engine"),
+                    "Project root lost the selected drive or directory spelling");
+            if (run_.path() != root_.path()) {
+                const auto drive = ProjectFileAccess::DriveBinding::forPath(project.path);
+                require(drive.available() && drive.mapped() && !drive.identity().isEmpty() &&
+                        project.rootDriveIdentity == drive.identity() && row["rootDriveIdentity"] == drive.identity(),
+                        "Mapped root identity missing or changed during project edit or restart");
+            }
             require(project.additionalDirectories == directories &&
                     row["additionalDirectories"].toArray() == QJsonArray::fromStringList(directories),
                     "workspace list changed in memory or projects.json");
@@ -326,7 +338,7 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         rejected(QStringLiteral("输出目录"));
         output->setText(relative_);
         require(!error->isVisible(), "stale output error after correction");
-        require(form->grab().save(root_.filePath("project-edit.png")), "editor capture failed");
+        require(form->grab().save(run_.filePath("project-edit.png")), "editor capture failed");
         saveForm(form, "saveProject");
         const auto after = projects_->Projects().first();
         require((!form || !form->isVisible()) && after.id == before.id && after.path == before.path && after.name == renamed_ &&
@@ -435,16 +447,28 @@ class ProjectSetupView final : public AgentApp::IAgentView {
             require(tree->fontMetrics().horizontalAdvance(s.name) <= labelWidth, "child session name truncated");
             ids.append(s.id);
         }
-        QFile evidence(root_.filePath("identity"));
+        QFile evidence(run_.filePath("identity"));
         if (restore) {
             require(evidence.open(QIODevice::ReadOnly) && evidence.readAll() == ids.join('\n').toUtf8(), "restart changed IDs");
         } else {
             require(evidence.open(QIODevice::WriteOnly) && evidence.write(ids.join('\n').toUtf8()) > 0, "identity write failed");
-            require(window_->grab().save(root_.filePath("project-tree.png")), "tree capture failed");
+            require(window_->grab().save(run_.filePath("project-tree.png")), "tree capture failed");
         }
         verifyOutputs(tree, main->parent());
-        if (pass_ == "reset" && !qEnvironmentVariableIsEmpty("AGENTAPP_TEST_MAPPED_OUTPUT"))
-            require(QDir().rmdir(secondary_), "cannot remove empty mapped workspace fixture");
+        const auto saved = projects_->Projects().last();
+        for (const auto& directory : QStringList{secondary_, saved.outputDirectory}) {
+            const auto drive = ProjectFileAccess::DriveBinding::forPath(directory);
+            const auto identity = saved.driveIdentityFor(directory);
+            const auto child = saved.driveIdentityFor(QDir(directory).filePath("report.md"));
+            require(!identity.isNull() && drive.matches(identity) && !child.isNull() && child == identity,
+                    "A configured directory or its document lost the drive binding");
+        }
+        if (run_.path() != root_.path()) {
+            require(saved.driveIdentityFor(secondary_).isEmpty() && saved.driveIdentityFor(secondary_ + "-other").isNull(),
+                    "Local directory binding was lost or applied to an unrelated sibling");
+        }
+        if (pass_ == "reset" && (run_.path() != root_.path() || !qEnvironmentVariableIsEmpty("AGENTAPP_TEST_MAPPED_OUTPUT")))
+            require(QDir().rmdir(secondary_), "cannot remove empty workspace fixture");
         std::puts("Verified project setup, additional workspaces and independent output directories");
         step_ = 99;
         window_->close();
@@ -508,7 +532,7 @@ class ProjectSetupView final : public AgentApp::IAgentView {
             control<QLineEdit>(dialog_, "projectOutputDirectory")->setText(root_.filePath("not-a-directory"));
             invalid(QStringLiteral("输出目录"));
             control<QLineEdit>(dialog_, "projectOutputDirectory")->setText(QDir::toNativeSeparators(external_));
-            require(dialog_->grab().save(root_.filePath("project-setup.png")), "form capture failed");
+            require(dialog_->grab().save(run_.filePath("project-setup.png")), "form capture failed");
             submit();
             require(!dialog_ || !dialog_->isVisible(), "complete setup rejected");
             break;

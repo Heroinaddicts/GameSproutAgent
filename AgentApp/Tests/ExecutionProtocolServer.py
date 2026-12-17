@@ -34,6 +34,7 @@ elif scripted_turns:
     from CheckOutputLimitRecovery import exercise_turn
 
 root = Path(os.environ["AGENT_PROTOCOL_DIR"])
+mapped_phase = (root / "mapped-phase").read_text(encoding="ascii") if (root / "mapped-phase").is_file() else ""
 from NativeQueueFixture import NativeQueue, UnavailableQueue
 history = NativeHistory(root)
 sys.stdin.reconfigure(encoding="utf-8")
@@ -874,7 +875,12 @@ def dispatch_specification(thread, turn, label):
 def execute(thread, turn, label):
     try:
         mark("started-" + label)
-        if requirement_dispatch:
+        if mapped_phase:
+            from CheckMappedRoot import exercise
+            send({"id":"ready-" + turn,"method":"fixture/barrier","params":{}})
+            wait("ready-" + turn)
+            exercise(root, thread, turn, label, tool, trace_prompts[turn]["items"])
+        elif requirement_dispatch:
             dispatch_specification(thread, turn, label)
         elif verification_direct or (verification_ticket and label == "order"):
             from VerificationOnly import exercise
@@ -1122,6 +1128,8 @@ def execute(thread, turn, label):
             snapshot.write_text(json.dumps(replay),encoding="utf-8")
         send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":answer}})
         send({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":"completed"}}})
+        if mapped_phase:
+            mark("done-" + label)
     except Exception as exc:
         if not stop[turn].is_set():
             with (root / "protocol-failure").open("a", encoding="utf-8") as errors:
@@ -1143,7 +1151,7 @@ for line in sys.stdin:
         elif spec_phase == "seed" and req["id"] == "seed-barrier":
             assert req["error"]["code"] == -32601
             mark("seed-in-progress")
-        elif ((scripted_turns or requirement_dispatch or verification_ticket or os.getenv("AGENT_TRACE_PROTOCOL") or os.getenv("AGENT_DIRECT_WORKFLOW") or output_prompts)
+        elif ((scripted_turns or mapped_phase or requirement_dispatch or verification_ticket or os.getenv("AGENT_TRACE_PROTOCOL") or os.getenv("AGENT_DIRECT_WORKFLOW") or output_prompts)
                 and str(req["id"]).startswith(("done-", "ready-"))):
             assert req["error"]["code"] == -32601
             mark(req["id"])
@@ -1266,6 +1274,7 @@ for line in sys.stdin:
         else:
             assert "dynamicTools" not in p
         trace_instructions(method, thread=thread, model=p.get("model"), cwd=p["cwd"], has_base="baseInstructions" in p,
+                           runtime_roots=p["runtimeWorkspaceRoots"],
                            developer=p.get("developerInstructions"), catalog=p["config"].get("model_catalog_json"),
                            window=p["config"].get("model_context_window"),
                            compact=p["config"].get("model_auto_compact_token_limit"),
@@ -1275,7 +1284,7 @@ for line in sys.stdin:
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
         result = {"thread":{"id":thread,"turns":[]},"cwd":p["cwd"],"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
-        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns or ((output_prompts or spec_phase or verification_direct or history_pages) and method == "thread/resume"):
+        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns or ((mapped_phase or output_prompts or spec_phase or verification_direct or history_pages) and method == "thread/resume"):
             snapshot = root / (thread + ".json")
             if snapshot.is_file():
                 result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
@@ -1317,6 +1326,8 @@ for line in sys.stdin:
         continue
     if method == "turn/start" and not scripted_turns:
         turn = "seed-turn" if os.getenv("AGENT_OUTPUT_SEED") else "turn-" + str(next(numbers))
+        if mapped_phase:
+            turn = mapped_phase + "-" + turn
         if verification_direct:
             turn = "verify-restart" if os.getenv("AGENT_VERIFY_RESUME") else "verify-first"
         if replay_topology:
@@ -1407,7 +1418,7 @@ for line in sys.stdin:
         assert "$LASTEXITCODE" not in terminal_rules  # This execution host reports bash.
         if os.name != "nt":
             assert "SBX_NONET_ACTIVE" not in terminal_rules
-        metadata = {}
+        metadata = {"runtime_roots": p["runtimeWorkspaceRoots"]}
         if requirement_dispatch:
             registry = host_state(root / "profile", "budget/sessions.json")
             owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
@@ -1453,7 +1464,7 @@ for line in sys.stdin:
                 metadata.update(spec=facts.get("project_spec"), resume=facts.get("requirement_resume"),
                                 prompt=p["input"][0]["text"])
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories":
-                metadata.update(runtime_roots=p["runtimeWorkspaceRoots"], policy=p["sandboxPolicy"])
+                metadata.update(policy=p["sandboxPolicy"])
         trace_instructions(method, thread=thread, model=p.get("model"), mode_model=settings.get("model"),
                            context=json.loads(context["value"]), automatic="toolOutput" in p, **metadata)
         turns[thread] = turn
@@ -1510,6 +1521,13 @@ for line in sys.stdin:
                                            items=[user_item])
         if requirement_dispatch:
             label = metadata["stage"]
+        if mapped_phase:
+            from NativeHistoryFixture import external_item
+            item = (external_item(p["toolOutput"], "event-" + turn) if "toolOutput" in p else
+                    dict(type="userMessage", id="user-" + turn, content=p["input"]))
+            trace_prompts[turn] = dict(result["turn"], status="completed", startedAtMs=time.time_ns() // 1_000_000,
+                                       items=[item])
+            send({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item}})
         threading.Thread(target=execute,args=(thread,turn,label),daemon=True).start()
     elif method == "turn/interrupt":
         thread = p["threadId"]

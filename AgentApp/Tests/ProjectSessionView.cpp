@@ -2,6 +2,7 @@
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
 #include "SessionTreeDriver.h"
+#include "../Modules/Shared/SessionDirectories.h"
 
 #include <QApplication>
 #include <QComboBox>
@@ -9,6 +10,7 @@
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QKeyEvent>
 #include <QLabel>
@@ -29,8 +31,9 @@ class ProjectSessionView final : public AgentApp::IAgentView {
     IToolRunModule* tools_ = nullptr;
     QMainWindow* window_ = nullptr;
     QElapsedTimer timer_;
-    const QDir run_{qEnvironmentVariable("AGENT_ASSIGN_ROOT")};
-    const QString workspace_ = run_.filePath("GameSprout");
+    const QDir run_{QFileInfo(qApp->property("agentapp.dataDirectory").toString()).absolutePath()};
+    const QDir base_{qEnvironmentVariable("AGENT_ASSIGN_ROOT")};
+    const QString workspace_ = base_.filePath("GameSprout");
     const QString pass_ = qEnvironmentVariable("AGENT_ASSIGN_PASS");
     const bool restore_ = pass_ == "restore" || pass_ == "defaults";
     const bool live_ = qEnvironmentVariableIntValue("AGENT_ASSIGN_LIVE") == 1;
@@ -151,6 +154,15 @@ class ProjectSessionView final : public AgentApp::IAgentView {
         widget<QLineEdit>("projectPathEdit")->setText(workspace_);
         widget<QPushButton>("openProjectButton")->click();
         project_ = projects_->ActiveProjectId();
+        const auto projects = projects_->Projects();
+        check(!projects.isEmpty() && projects.first().id == project_ && projects.first().path == workspace_,
+              "Opening or restoring changed the logical project root");
+        if (run_.path() != base_.path()) {
+            const auto& project = projects.first();
+            const auto drive = ProjectFileAccess::DriveBinding::forPath(workspace_);
+            check(drive.available() && drive.mapped() && !drive.identity().isEmpty() &&
+                  project.rootDriveIdentity == drive.identity(), "Lost mapped project binding");
+        }
         auto rows = sessions_->Sessions(project_);
         check(!rows.isEmpty() && rows.first().parentSessionId.isEmpty() && rows.first().relativeDirectory == ".", "Missing project coordinator");
         main_ = rows.first().id;
@@ -226,7 +238,7 @@ class ProjectSessionView final : public AgentApp::IAgentView {
             check(!sessions_->Send(runtime_,"cwd probe",error) && !error.isEmpty(), "Missing directory silently fell back to root");
             check(QDir(workspace_).rename("MovedRuntime","GameSproutRuntime"),"Cannot restore fixture");
             configure();
-            check(projects_->OpenProject(run_.filePath("other"),error),error);
+            check(projects_->OpenProject(base_.filePath("other"),error),error);
             const auto other = sessions_->Sessions(projects_->ActiveProjectId());
             check(other.size()==1 && other.first().parentSessionId.isEmpty() && other.first().id!=main_,"Projects shared a coordinator");
             check(projects_->SelectProject(project_,error) && sessions_->ActiveSessionId(project_)==runtime_,"Switching project lost selection");
@@ -235,6 +247,15 @@ class ProjectSessionView final : public AgentApp::IAgentView {
     }
     void finish() {
         check(find(runtime_).relativeDirectory=="GameSproutRuntime/Api" && find(runtime_).responsibility==runtimeDuty_, "Lost configured assignment");
+        const auto project = projects_->Projects().first();
+        QString error;
+        for (const auto& session : sessions_->Sessions(project_)) {
+            const auto roots = SessionDirectories::workspace(project, session, error);
+            QStringList expected;
+            for (const auto& dir : session.relativeDirectories)
+                expected.append(QDir::cleanPath(QDir(workspace_).filePath(dir)));
+            check(!roots.isEmpty() && roots == expected, "Wrong logical session workspace: " + error);
+        }
         if (!restore_) {
             QSaveFile f(run_.filePath("identities.json"));
             const auto bytes=QJsonDocument(graph()).toJson();

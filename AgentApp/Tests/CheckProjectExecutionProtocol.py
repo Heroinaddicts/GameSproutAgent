@@ -84,6 +84,10 @@ for pid in ("p","q"):
     projects.append({"id":pid,"name":"Project " + pid.upper(),"path":work.as_posix()})
     if pid == "q":  # Project p uses the default output folder.
         projects[-1]["outputDirectory"] = outputs[pid].as_posix()
+panel_extra = root / "panel-extra" if model_case == "strata" else None
+if panel_extra:
+    panel_extra.mkdir()
+    projects[0]["additionalDirectories"] = [panel_extra.as_posix()]
 (root / "p/Common").mkdir()
 (root / "p/Service").mkdir()
 if verification_direct or verification_ticket or managed_command:
@@ -537,6 +541,21 @@ if os.getenv("AGENT_DIRECT_WORKFLOW"):
     assert len({t["binding"]["number"] for t in turns[:5]}) == 3
     raise SystemExit(0)
 projects_by_id = {p["id"]: p for p in projects}
+if panel_extra:
+    # The panel creates #1 before the lead has spoken. Both thread creation
+    # and its first review must exclude the ordinary lead's additional root.
+    lead, = [s for s in stored.values() if s["projectId"] == "p" and not s["parentSessionId"]]
+    lead_rows = [r for r in rows if r["thread"] == lead["threadId"]]
+    opened = lead_rows[0]
+    review, = [r for r in lead_rows if r.get("automatic")]
+    order, = [r for r in rows if r["thread"] == stored["a"]["threadId"] and r.get("automatic")]
+    assert opened["method"] == "thread/start" and rows.index(order) < rows.index(opened)
+    assert next(r for r in lead_rows if r["method"] == "turn/start") is review
+    for event in (opened, review):
+        assert list(map(Path, event["runtime_roots"])) == [root / "p"], event
+    assert list(map(Path, order["runtime_roots"])) == [root / "p/Service", root / "p/Common"]
+    ordinary = [r for r in lead_rows if r.get("automatic") is False]
+    assert ordinary and all(list(map(Path, r["runtime_roots"])) == [root / "p", panel_extra] for r in ordinary)
 if output_routing:
     routed = [r for r in rows if "output_case" in r]
     receipts = {r["id"]: r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
@@ -728,6 +747,8 @@ for row in rows:
         assert state["workspace_mode"] == "project" and list(map(Path, state["workspace_roots"])) == roots, (actor,state)
     else:
         assert not state.get("isolated_work_order")
+        if panel_extra and actor == lead["id"]:
+            roots.append(panel_extra)
         assert [Path(path) for path in state["workspace_roots"]] == roots, (actor, state)
     assert state["role"] == ("component" if session.get("parentSessionId") else "project_main"), (actor, state)
     assert "component_assignments" not in state, "A stale dispatch directory was copied into turn history"
@@ -759,6 +780,8 @@ for actor in instructions:
     project = projects_by_id[session["projectId"]]
     task = json.loads((profile / "agent-tasks" / (actor + ".json")).read_bytes()) if child else {}
     roots = [Path(project["path"], directory).resolve() for directory in session["relativeDirectories"]]
+    if panel_extra and actor == lead["id"]:
+        roots.append(panel_extra)
     role = task["kind"] if child else ("component_lead" if session["parentSessionId"] else "project_lead")
     if child:
         run = json.loads((profile / "agent-runs" / ("run-"+actor+".json")).read_bytes())

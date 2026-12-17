@@ -136,6 +136,10 @@ flowchart TD
 
 ## 工作区与平台
 
+Windows 项目使用两种路径表示。[项目模块](../AgentApp/Modules/ProjectModule/ProjectModule.cpp)保留用户选择的盘符路径，用于工作区、会话和工具参数。`rootDriveIdentity` 记录该盘符实际对应的共享根。另一个卷上的附加目录和输出目录通过 `directoryDriveIdentities` 记录各自的绑定。`driveIdentityFor` 只查询卷身份，访问范围仍由会话、工单或输出授权决定。加载项目列表时只读本机配置，打开工作区时再校验。没有绑定记录的项目在宿主首次验证成功后保存身份，后台任务只核对授权时取得的身份。
+
+[DriveBinding](../AgentApp/Modules/Shared/ProjectFileAccess.h)按卷根句柄建立映射。打开文件或目录后，只有位于该共享根内的句柄路径才能换回盘符路径。随后还要核对项目边界、职责子目录及文件目标。[会话目录](../AgentApp/Modules/Shared/SessionDirectories.h)、工单的真实工作区、交付快照的来源和验收时读取的项目源码共用此约定。私有工单账本、快照存储和应用运行组件继续使用自身的目录校验。
+
 [工作区访问协调](../AgentApp/Modules/Shared/WorkspaceAccess.h)按规范化路径持有系统范围锁。协作账本、写入目标和交付快照各自保护所需范围，同目录的无关文件可并行处理。同一账户下使用该机制的宿主进程彼此协调。外部编辑器和其他机器仍需靠文件版本复核发现变化，发生冲突时重新读取和处理，宿主不自动合并内容。
 
 [平台能力](../AgentApp/Modules/Shared/PlatformCapabilities.h)区分不启动进程的查询和实际隔离探测。启动程序存在仅说明具备探测入口。查询不会访问模型服务，隔离命令仍须在运行时校验工作目录、权限和工具链。
@@ -228,6 +232,26 @@ if ($LASTEXITCODE) { throw "资源调度核对失败" }
 排查工具超时时可为测试宿主单独设置 `AGENTAPP_TOOL_TRACE=1`。标准错误里用 `(pid, call)` 关联同一次调用，查看 `phase`、`event`、阶段时长 `elapsed_ms` 和剩余预算 `remaining_ms`。多个阶段可以共用同一个截止时间，不能把各阶段预算相加。工具追踪默认关闭，记录中不含命令、文件名或工具输出正文。
 
 受管命令的 `command_run` 记录宿主等待监督进程的结果。若隔离环境内部先触发超时，宿主可能只收到非零退出码。还要核对工具回执和监督器诊断。取消测试等待本次子进程的标准输出，再核对同一次调用的取消、进程退出、租约释放及回执。
+
+## 在 Windows 上验证真实映射盘
+
+用 CMake 配置项 `AGENTAPP_TEST_MAPPED_PARENT` 显式指定一个当前账户可写的映射盘目录。该配置只用于测试注册，留空时常规离线用例不依赖网络盘。测试使用独立的随机子目录，退出时核对目录身份并清理。测试宿主、会话配置、插件和原生运行组件均保留在本机。下面假定 `$dir` 指向已配置的本机构建树，并已在 Z 盘准备好专用空目录。
+
+```powershell
+cmake -S AgentApp -B $dir "-DAGENTAPP_TEST_MAPPED_PARENT:STRING=Z:/AgentAppTests"
+if ($LASTEXITCODE) { throw "映射盘测试配置失败" }
+try {
+    cmake --build $dir --config Release --parallel 5
+    if ($LASTEXITCODE) { throw "构建失败" }
+    ctest --test-dir $dir -C Release -L mapped-project --no-tests=error --output-on-failure
+    if ($LASTEXITCODE) { throw "映射盘测试失败" }
+} finally {
+    cmake -S AgentApp -B $dir "-DAGENTAPP_TEST_MAPPED_PARENT:STRING="
+    if ($LASTEXITCODE) { throw "未能清除映射盘测试配置" }
+}
+```
+
+[项目创建与会话夹具](../AgentApp/Tests/MappedProjectFixture.py)覆盖离屏创建、修改和恢复。[工单协议回放](../AgentApp/Tests/CheckMappedRoot.py)从只有盘符路径的项目开始，核对文件实际内容、交付快照、签收和重启后的记录。改挂场景只替换测试配置中的预期共享身份，禁止更改系统的盘符映射。[原生线程测试](../AgentApp/Tests/CheckNativeMappedRoot.py)使用随包 GameSproutCodex 和本机回环接口，验证两次启动读取到不同的文件内容。
 
 ## 离线验证入口
 

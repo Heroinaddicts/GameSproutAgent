@@ -2,6 +2,7 @@
 #include "IAgentHistory.h"
 #include "IAgentTaskModule.h"
 #include "IApprovalModule.h"
+#include "IChangeSetModule.h"
 #include "ICodexAdapterModule.h"
 #include "ICollaborationModule.h"
 #include "IProjectExecutionModule.h"
@@ -44,6 +45,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     ICodexAdapterModule* adapter_ = nullptr;
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
+    IChangeSetModule* changes_ = nullptr;
+    QByteArray mappedPhase_;
     QDir run_{qEnvironmentVariable("AGENT_PROTOCOL_DIR")};
     QElapsedTimer clock_;
     QString main_, firstChild_, secondChild_, phaseError_;
@@ -57,6 +60,11 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     bool interruptSent_ = false;
     bool updatingRoots_ = false;
     bool Initialize(AgentApp::AgentViewApi* api) override {
+        QFile phase(run_.filePath("mapped-phase"));
+        if (phase.exists()) {
+            if (!phase.open(QIODevice::ReadOnly) || !AgentGetModule(api,changes_,ChangeSetModule)) return false;
+            mappedPhase_ = phase.readAll();
+        }
         receipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
         return receipts_ && AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
                AgentGetModule(api,execution_,ProjectExecutionModule) &&
@@ -68,7 +76,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     void LaunchFinished(AgentApp::AgentViewApi*) override {
         for (const auto& s : sessions_->Sessions("p")) if (s.parentSessionId.isEmpty()) main_ = s.id;
         check(!main_.isEmpty(), "No project coordinator");
-        if (qEnvironmentVariableIsSet("AGENT_SPEC_PHASE") || qEnvironmentVariableIsSet("AGENT_TICKET_INTEGRITY") ||
+        if (changes_ || qEnvironmentVariableIsSet("AGENT_SPEC_PHASE") || qEnvironmentVariableIsSet("AGENT_TICKET_INTEGRITY") ||
             qEnvironmentVariable("AGENT_PROTOCOL_CASE")=="native-skills") {
             clock_.start();
             return;
@@ -243,6 +251,93 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                        "Resumed first dispatch lost its original turn or revision");
         }
         std::puts("Verified project execution protocol");
+        step_ = -1;
+        QApplication::quit();
+    }
+    void mappedProject() {
+        QString error;
+        if (mappedPhase_ == "extra-setup" || mappedPhase_ == "extra-mismatch") {
+            const auto chat = sessions_->Conversation(main_);
+            if (updatingRoots_ || chat.busy || !execution_->Work({}).isEmpty()) return;
+            const auto project = projects_->Projects().first();
+            if (mappedPhase_ == "extra-setup") {
+                check(chat.error.isEmpty(),chat.error);
+                if (step_ == 0) {
+                    auto* setup = dynamic_cast<IProjectSetup*>(projects_);
+                    QFile path(run_.filePath("mapped-extra"));
+                    check(setup && path.open(QIODevice::ReadOnly),"Missing additional directory");
+                    ProjectSetup edit{project.path,project.name,{}, {},project.outputDirectory};
+                    edit.additionalDirectories.append(QString::fromUtf8(path.readAll()));
+                    updatingRoots_ = true;
+                    setup->SubmitProject("p",edit,qApp,[this](const QString& reason) {
+                        updatingRoots_ = false;
+                        phaseError_ = reason;
+                        if (reason.isEmpty()) ++step_;
+                    });
+                    return;
+                }
+                if (step_ == 1) {
+                    send(main_,"mapped-extra");
+                    ++step_;
+                    return;
+                }
+                if (!file("done-mapped-extra")) return;
+            } else {
+                AgentProject checked;
+                check(project.additionalDirectories.size()==1 && projects_->CheckProjectRoot("p",checked,error),
+                      "The local project itself must remain accessible");
+                const auto extra = project.additionalDirectories.first();
+                check(!project.driveIdentityFor(extra).isEmpty() && QDir::fromNativeSeparators(chat.error).contains(extra),
+                      "Restoring an additional directory on a changed share did not report the rejected path");
+            }
+        } else if (mappedPhase_ == "mismatch") {
+            AgentProject ignored;
+            check(!projects_->CheckProjectRoot("p",ignored,error) && !error.isEmpty(),"Accepted a changed share");
+            QString snapshot;
+            error.clear();
+            check(!changes_->Capture("p",{"Service/parcel.txt"},snapshot,error) && snapshot.isEmpty() && !error.isEmpty(),
+                  "Captured a snapshot on the wrong share");
+            for (const auto& id : QStringList{main_,"a"}) {
+                error.clear();
+                check(!sessions_->Send(id,"wrong-share",error) && !error.isEmpty(),"Submitted on a changed share");
+            }
+            check(execution_->Work({}).isEmpty(),"Changed share acquired execution");
+        } else {
+            const bool first = mappedPhase_ == "first";
+            check(first || mappedPhase_ == "restart","Invalid mapped project phase");
+            const QStringList actors = first ? QStringList{"a","b",main_} : QStringList{"a",main_};
+            const QStringList prompts = first ? QStringList{"mapped-component","mapped-output","mapped-assign"}
+                                              : QStringList{"mapped-reopen","mapped-history"};
+            for (const auto& id : actors) {
+                const auto chat = sessions_->Conversation(id);
+                check(chat.error.isEmpty(),chat.error);
+                if (chat.busy) return;
+            }
+            if (!execution_->Work({}).isEmpty()) return;
+            if (step_ && !file("done-" + prompts.at(step_-1))) return;
+            if (step_ < actors.size()) {
+                send(actors.at(step_),prompts.at(step_));
+                ++step_;
+                return;
+            }
+            if (first && !file("done-review")) return;
+            const auto orders = collaboration_->Requests("p",main_);
+            check(orders.size()==1 && orders.first().status=="signed" && orders.first().history.size()==4,
+                  "Mapped delivery was lost or replayed");
+            const auto files = changes_->Files("p",orders.first().history.at(2).snapshotId,error);
+            check(error.isEmpty() && files.size()==1 && files.first().path=="Service/parcel.txt" &&
+                  files.first().content=="parcel approved\n","Signed snapshot does not match the mapped edit");
+            QString snapshot;
+            check(!changes_->Capture("p",{"../outside.txt"},snapshot,error) && snapshot.isEmpty() && !error.isEmpty(),
+                  "Snapshot escaped the project");
+            check(changes_->Capture("p",{files.first().path},snapshot,error) &&
+                  snapshot==orders.first().history.at(2).snapshotId,"Live project differs from the signed snapshot");
+            const auto project = projects_->Projects().first();
+            const auto unc = project.rootDriveIdentity + project.path.mid(2);
+            check(unc.startsWith("//") && !projects_->OpenProject(unc,error) && !error.isEmpty() &&
+                  projects_->Projects().size()==1,"Raw share path opened as a project");
+        }
+        std::puts("Verified mapped project");
         step_ = -1;
         QApplication::quit();
     }
@@ -704,6 +799,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             }
             check(false,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
         }
+        if (changes_) { mappedProject(); return; }
         if (qEnvironmentVariableIsSet("AGENT_TICKET_INTEGRITY")) { captureDelivery(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-review") { nativeReview(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-skills") { nativeSkills(); return; }

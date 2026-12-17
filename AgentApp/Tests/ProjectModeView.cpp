@@ -9,6 +9,7 @@
 #include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QLabel>
 #include <QMainWindow>
@@ -160,8 +161,22 @@ class ProjectModeView final : public AgentApp::IAgentView {
                   sessions_->Conversation(a_).lastTurnId == disconnectedTurn_,
                   "A temporary resume failure admitted a duplicate or lost the original turn");
             choose(ProjectCollaborationMode::Parallel);
-            const auto other = QDir(projects_->DataDirectory()).absoluteFilePath("../other");
-            check(QDir().mkpath(other) && projects_->OpenProject(other,error),error);
+            const QDir data(projects_->DataDirectory());
+            auto parent = data;
+            check(parent.cdUp(), "Cannot locate fixture parent");
+            const auto other = parent.absoluteFilePath("other");
+            check(parent.mkpath("other"), "Cannot create second project");
+            const auto file = data.absoluteFilePath("projects.json");
+            const auto count = projects_->Projects().size();
+            check(QFileInfo(file).isFile(), "Expected a regular file in the test profile");
+            for (const auto& invalid : {data.absoluteFilePath("../other"), file}) {
+                error.clear();
+                check(!projects_->OpenProject(invalid,error) && !error.isEmpty() &&
+                      projects_->ActiveProjectId() == "p" && projects_->Projects().size() == count,
+                      "Invalid project root changed the project list or selection");
+            }
+            error.clear();
+            check(projects_->OpenProject(other,error),error);
             otherProject_ = projects_->ActiveProjectId();
             check(projects_->ExecutionMode() == ProjectCollaborationMode::Parallel &&
                   selector_->currentText() == QStringLiteral("并行"),"New project inherited a different project's setting");

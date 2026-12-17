@@ -37,6 +37,11 @@ def actor_for(profile, params):
     project, = [p for p in projects if roots[0].is_relative_to(Path(p["path"]).resolve())]
     matches = [s for s in sessions if s["projectId"] == project["id"] and
                [Path(project["path"],d).resolve() for d in s.get("relativeDirectories") or ["."]] == roots]
+    if not matches and project.get("additionalDirectories"):
+        # A normal main thread can also open the project's explicitly configured roots.
+        expected = [Path(project["path"]).resolve(), *(Path(d).resolve() for d in project["additionalDirectories"])]
+        if roots == expected:
+            matches = [s for s in sessions if s["projectId"] == project["id"] and not s.get("parentSessionId")]
     if not matches and not any(s["projectId"] == project["id"] for s in sessions):
         return str(uuid.uuid5(uuid.UUID("e427b384-2a44-49bb-8104-cea7f0559698"), project["id"]))
     if len(matches) > 1:
