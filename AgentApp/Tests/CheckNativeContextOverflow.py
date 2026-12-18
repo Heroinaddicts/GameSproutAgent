@@ -72,7 +72,7 @@ class Responses(BaseHTTPRequestHandler):
 
 @contextmanager
 def native(exe, root, client, window, thread=None, *, receipt_host=None, notifications=None,
-           dynamic_tools=(), on_tool=None):
+           dynamic_tools=(), on_tool=None, prior_items=()):
     home, work, staging = root / "codex", root / "work", root / "tmp"
     for directory in (home, work, staging):
         directory.mkdir(exist_ok=True)
@@ -169,6 +169,11 @@ def native(exe, root, client, window, thread=None, *, receipt_host=None, notific
             config = {"features.shell_tool": False, "agents.enabled": False, "web_search": "disabled",
                       "model_context_window": window, "model_auto_compact_token_limit": window * 9 // 10,
                       "model_reasoning_effort": "none", "features.tool_search": False}
+            if prior_items:
+                # Only the archival control needs lossless tool history. One
+                # token per input byte is a conservative bound, including UTF-8.
+                config["tool_output_token_limit"] = max(len(item["output"].encode()) for item in prior_items
+                                                        if item["type"] == "function_call_output")
             # Native provider resolution must honor the requested window without a generated catalog.
             assert "model_catalog_json" not in config
             params = {"model": MODEL, "modelProvider": "gamesprout", "cwd": str(work),
@@ -192,6 +197,11 @@ def native(exe, root, client, window, thread=None, *, receipt_host=None, notific
             assert opened["modelProvider"] == "gamesprout" and (not thread or thread == active)
             if thread:
                 assert opened["thread"]["turns"] == []
+            if prior_items:
+                # Load only closed response pairs on an idle, isolated thread.
+                # No turn is started and none of the historical tools is executed.
+                injected = request(11, "thread/inject_items", {"threadId":active, "items":list(prior_items)})
+                assert injected == {}
             registry = json.loads(client.policy.read_bytes())
             entry = registry["agents"][AGENT]
             entry.update(thread=active, target=window,

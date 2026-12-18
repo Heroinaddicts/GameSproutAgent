@@ -483,8 +483,8 @@ class DispatchDeliveryView final : public AgentApp::IAgentView {
         if ((pass_ == "restore-external" && step_ == 2) || (pass_ == "replay" && step_ == 3)) {
             if (!receipt(worker_, "call_deliver5", "deliver", "delivered", 5) ||
                 !receipt(main_, "call_sign5", "sign", "ok", 5)) return;
-            // Six independent inspections, six mixed workspace calls, then two reads.
-            require(!overlappingCalls_ && batchStarts_.size() == (pass_ == "replay" ? 14 : 0),
+            // Two initial reads, six corrected inspections, six mixed calls, then two reads.
+            require(!overlappingCalls_ && batchStarts_.size() == (pass_ == "replay" ? 16 : 0),
                     "Workspace calls overlapped, went missing or restarted during recovery");
             verifySigned(5);
             return finish();

@@ -151,11 +151,22 @@ def respond(peer, facts, body, step):
 
     if step.endswith("5"):
         assert ticket["number"] == 5 and ticket["phase"] == "running"
-        if step in ("inspect5", "batch5", "read5", "deliver5"):
+        if step in ("arguments5", "inspect5", "batch5", "read5", "deliver5"):
             assert (ticket["kind"], ticket["revision"]) == ("execute", 2)
             assert facts["workspace_mode"] == "project" and not facts["output_only"]
             assert not facts["work_state"].get("resumed_from")
+            if step == "arguments5":
+                assert {"rea_inspect", "ticket_find_files"} <= menu.keys()
+                return [call("rea_inspect", "unpaired", path=REFERENCE, view="compare"),
+                        call("ticket_find_files", "independent", path="Samples", pattern="entry.txt")]
             if step == "inspect5":
+                # No corrective output until the native client has delivered both
+                # the real validation failure and the independent query result.
+                rejected = result(body, "unpaired")
+                assert rejected["ok"] is False and rejected["code"] == "INVALID_ARGUMENT"
+                sibling = result(body, "independent")
+                assert sibling["ok"] and sibling["matches"] == [SAMPLE]
+                peer.parameter_receipt = rejected
                 assert {"rea_inspect", "ticket_find_files", "ticket_list_directory"} <= menu.keys()
                 # All six operations use existing inputs, independent of arrival order.
                 calls = [call("rea_inspect", "inspect", path=REFERENCE, view="overview"),
@@ -430,24 +441,27 @@ def exercise(agent, driver, root, peer, projection):
     assert delivery["snapshot"] == peer.snapshot and delivery["paths"] == [REPORT]
     assert (project / REPORT).read_bytes() == CONTENT.encode()
     run("replay", "create4", "assigned4", "write4", "deliver4", "open4", "sign4",
-        "create5", "assigned5", "inspect5", "batch5", "read5", "deliver5", "open5", "sign5")
+        "create5", "assigned5", "arguments5", "inspect5", "batch5", "read5", "deliver5", "open5", "sign5")
     verify_signed(root, 5)
     mixed = read(profile / "collaborations/5.json")
     assert mixed["responder"] == signed["responder"] and mixed["events"][2]["paths"] == [INDEX]
 
     def batch_receipts():
-        ids = ("write5", "catalogue", "sample", "csv", "root", "samples", "missing", "index")
+        ids = ("unpaired", "independent", "write5", "catalogue", "sample", "csv", "root", "samples", "missing", "index")
         records = (read(p) for p in (profile / "project-tool-runs").glob("*/*.json"))
         rows = [r for r in records if r.get("ticketNumber") == 5]
         expected = {"call_" + key for key in ids} | peer.inspection_calls.keys()
-        assert len(rows) == len(expected) == 14 and {r["id"] for r in rows} == expected
+        assert len(rows) == len(expected) == 16 and {r["id"] for r in rows} == expected
         identity, = {(r["session"], r["thread"], r["turn"], r["workspaceId"]) for r in rows}
         assert all(identity) and identity[0] == mixed["responder"]
         assert all(r["ticketRevision"] == 2 and Path(r["cwd"]) == project for r in rows)
         for r in rows:
             if r["id"] in peer.inspection_calls:
                 assert (r["name"], r["args"]) == peer.inspection_calls[r["id"]], r["id"]
-            success = r["id"] != "call_missing"
+            if r["id"] == "call_unpaired":
+                assert r["args"] == dict(path=REFERENCE, view="compare")
+                assert json.loads(r["output"]) == peer.parameter_receipt
+            success = r["id"] not in ("call_missing", "call_unpaired")
             assert r["status"] == ("completed" if success else "failed")
             assert json.loads(r["output"])["ok"] is success
         return {r["id"]: r for r in rows}
