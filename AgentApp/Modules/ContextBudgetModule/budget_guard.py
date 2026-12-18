@@ -288,7 +288,16 @@ class ToolSelectionError(ValueError):
 
 
 class CorrectableSelection(ToolSelectionError):
-    """Selection/shape only. Grants, paths and ambiguous execution remain terminal."""
+    """Selection/shape only. Scope violations and ambiguous execution remain terminal."""
+
+
+class OutputTargetError(CorrectableSelection):
+    """A valid single filename, but the tool spelling or bound name is wrong."""
+    reason = "output_target"
+
+    def __init__(self, tool):
+        self.tool_counts = {tool: 1}
+        super().__init__("输出文件须使用本轮授权的文件名和工具路径格式，未发布文件。")
 
 
 class SectionFieldsError(CorrectableSelection):
@@ -385,7 +394,7 @@ def check_checkpoint_arguments(args, fields):
 
 
 def check_coordinator_output(items, allowed, terminal=True, work_args=None, required_checkpoint=False,
-                             checkpoint_calls=None, inspection_only=False):
+                             checkpoint_calls=None, inspection_only=False, defer_export=False):
     completed_call = False
     if required_checkpoint and checkpoint_calls is None:
         checkpoint_calls = set()
@@ -428,11 +437,13 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
                 if name == PROJECT_INSPECTION:
                     check_inspection_arguments(args)
                 if name == "export_command":
-                    check_export_command(args)
+                    check_export_command(args, defer_target=defer_export)
                 if work_args and (args != work_args or not all(type(v) is int for v in args.values())):
                     raise ToolSelectionError("工单首次读取的编号或交付版本与原生事件不符")
                 completed_call = True
             continue
+        if name in OUTPUT_TOOLS:
+            raise UnavailableToolError()
         raise UnregisteredToolError()
     return completed_call
 
@@ -567,7 +578,7 @@ def provider_failure_body(result, stream, key):
 
 
 def coordinator_stream(response, allowed, work_args=None, required_checkpoint=False, inspect_record=None,
-                       inspection_only=False):
+                       inspection_only=False, defer_export=False):
     called = False
     checkpoint_calls = set()
     ended = False
@@ -590,14 +601,14 @@ def coordinator_stream(response, allowed, work_args=None, required_checkpoint=Fa
                     raise ValueError("工具调用已截断，未提交给执行器")
                 called |= check_coordinator_output([record["item"]], allowed,
                     record.get("type") == "response.output_item.done", work_args, required_checkpoint,
-                    checkpoint_calls, inspection_only)
+                    checkpoint_calls, inspection_only, defer_export)
             # Strata's prefill heartbeat includes the current output snapshot.
             # The open tool's name is known, but its JSON arguments can still be a prefix.
             provisional = record.get("type") in ("response.created", "response.in_progress", "response.queued")
             for item in (record.get("response") or {}).get("output") or []:
                 finished = not provisional or item.get("status") == "completed"
                 called |= check_coordinator_output([item], allowed, finished, work_args, required_checkpoint,
-                                                   checkpoint_calls, inspection_only)
+                                                   checkpoint_calls, inspection_only, defer_export)
             if (work_args or required_checkpoint) and not called and record.get("type") == "response.completed":
                 raise ToolSelectionError("模型缺少宿主要求的工单工具调用")
             if inspect_record and not terminal_error:
@@ -841,7 +852,8 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
 
     if streaming:
         try:
-            for _ in coordinator_stream(body, allowed, required_checkpoint=required_checkpoint, inspect_record=inspect):
+            for _ in coordinator_stream(body, allowed, required_checkpoint=required_checkpoint, inspect_record=inspect,
+                                        defer_export=output_context is not None):
                 pass
         except ToolSelectionError:
             # An item or heartbeat can expose bad arguments before a connection drops.
@@ -857,7 +869,8 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
         if result.get("status") != "completed":
             snapshot(result)
             return body
-        called = check_coordinator_output(result.get("output") or [],allowed,required_checkpoint=required_checkpoint)
+        called = check_coordinator_output(result.get("output") or [],allowed,required_checkpoint=required_checkpoint,
+                                          defer_export=output_context is not None)
         if required_checkpoint and not called:
             raise ToolSelectionError("模型缺少宿主要求的工单工具调用")
         snapshot(result)
@@ -885,7 +898,8 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                         raise SectionFieldsError(f"分段序号与已确认进度不符，下一段应为 {expected_part}，本次未写入。")
                     bound[call_id] = item["arguments"]
                     publications.add(call_id)
-                elif check_output_action(item, output_context, args):
+                elif check_output_action(item, output_context, args,
+                                         menu=batch_policy.functions if batch_policy and len(calls) == 1 else None):
                     publications.add(call_id)
             if check_action:
                 check_action(item)
@@ -2025,24 +2039,41 @@ def valid_project_path(path):
 
 
 def check_output_name(path, filename=None, bare=True):
-    if not valid_project_path(path) or bare and "/" in path or filename and filename != path:
+    if (not valid_project_path(path) or re.search(r"[\ud800-\udfff]",path)
+            or bare and "/" in path or filename and filename != path):
         raise ToolSelectionError("输出文件必须匹配本轮授权的目录和文件名")
 
 
-def check_export_command(args):
+def correction_path(path):
+    """Conservative proof for a new sampling only. Host path checks still apply to each new call."""
+    if not valid_project_path(path) or not valid_text(path,4096):
+        return False
+    for part in path.casefold().split("/"):
+        if (not valid_text(part,255) or part.startswith(".")
+                or re.match(r"^(con|prn|aux|nul|conin\$|conout\$|clock\$|(com|lpt)[0-9¹²³])\s*(\.|$)",part)
+                or part in {"_netrc","credentials","credentials.json","id_rsa","id_ed25519","id_ecdsa",
+                            "node_modules","__pycache__"}
+                or part.endswith((".key",".pem",".pfx",".p12",".jks"))):
+            return False
+    return True
+
+
+def check_export_command(args, *, defer_target=False):
     command = args.get("command")
-    if ("path" not in args or args.keys() - {"path","command","inputs"} or not isinstance(command, str) or not command.strip()
-            or "\x00" in command or len(command.encode("utf-16-le")) > 2*DOC["CommandUnits"]):
+    if ("path" not in args or args.keys() - {"path","command","inputs"}
+            or not valid_text(command,DOC["CommandUnits"]) or not command.strip()):
         raise ToolSelectionError("命令导出需要文件名 path 和有效的 command，可选填 inputs")
-    check_output_name(args["path"])
     inputs = args.get("inputs", [])
     if inputs != ["."] and (not isinstance(inputs,list) or len(inputs) > DOC["ExportInputs"]
                             or not all(valid_project_path(path) for path in inputs)
                             or len(set(inputs)) != len(inputs)):
         raise ToolSelectionError(f"inputs 只能是最多 {DOC['ExportInputs']} 个不重复的项目相对文件路径或单独的 [\".\"]")
+    # Only the full governed response has a trusted publication context.
+    if not defer_target:
+        check_output_name(args["path"])
 
 
-def check_output_action(item, context, args=None):
+def check_output_action(item, context, args=None, *, menu=None):
     """Only a validated publication can attest to a peer in a terminal batch."""
     name = item["name"]
     if name not in OUTPUT_TOOLS:
@@ -2052,15 +2083,52 @@ def check_output_action(item, context, args=None):
     path = args.get("path")
     if not isinstance(path, str):
         raise ToolSelectionError("输出工具缺少文件路径")
+    segmented = name == "create_file" and ("part" in args or "final" in args)
+    prefixed = path.startswith("@output/")
+    if name == "create_file" and not prefixed and not segmented and not context.get("output_only"):
+        return False  # A regular project edit. Never reinterpret it as a publication.
+    if not can_publish(context):
+        raise ToolSelectionError("当前会话没有输出目录写入权限，请检查项目输出目录和会话权限。未发布文件")
+    if "root" in args or "cwd" in args:
+        raise ToolSelectionError("输出工具不能另选工作目录，未发布文件。")
+    filename = context.get("output_filename")
+    leaf = path.removeprefix("@output/")
+    check_output_name(leaf, bare=segmented or name == "export_command" or context.get("output_only") or bool(filename))
+    mismatch = prefixed != (name == "create_file") or bool(filename and filename != leaf)
+    try:
+        check_output_fields(name, args, context, segmented, leaf)
+    except CorrectableSelection:
+        if mismatch or not correction_path(leaf):
+            raise ToolSelectionError("输出文件名和其他参数同时不符合本轮要求，未发布文件。") from None
+        raise
+    if mismatch:
+        # Only a single original proposal with one target-selection error is
+        # eligible. Never substitute the host path into it or execute it.
+        schema = (menu or {}).get(("",name),{}).get("parameters",{})
+        draft = context.get("output_draft")
+        if (item.get("namespace") or "path" not in schema.get("properties",{})
+                or not correction_path(leaf)
+                or filename and (not correction_path(filename) or "/" in filename)
+                or draft is not None and (not segmented or type(draft.get("next_part")) is not int
+                                          or draft["next_part"] != args["part"])
+                or any(p != "." and not correction_path(p) for p in args.get("inputs",()))):
+            raise ToolSelectionError("输出文件必须匹配本轮授权的目录和文件名")
+        check_batch_fields({k:v for k,v in args.items() if k != "path"},
+                           dict(schema, required=[k for k in schema.get("required",()) if k != "path"]),
+                           closed=True)
+        if not segmented and len(encode(args)) > DOC["CallBytes"]:
+            raise ToolSelectionError("输出工具请求超过单次上限，未发布文件。")
+        raise OutputTargetError(name)
+    return True
+
+
+def check_output_fields(name, args, context, segmented, leaf):
     if output_parts_required(context) and (name != "create_file" or not {"part","final"} <= args.keys()):
         raise SectionFieldsError("本轮文档须使用 create_file 分段写入，并提供 part、final 和 content")
-    segmented = name == "create_file" and ("part" in args or "final" in args)
     if name == "create_file":
         fields = {"path","content","public_note"}
         if segmented:
             if not output_parts_enabled(context):
-                if not can_publish(context):
-                    raise ToolSelectionError("当前会话没有输出目录写入权限，请检查项目输出目录和会话权限。未发布文件")
                 raise WriteModeError("本次写入方式与当前任务不匹配，未发布文件，未自动重试。")
             part, final, content = args.get("part"), args.get("final"), args.get("content")
             if (type(part) is not int or not 1 <= part <= OUTPUT_PARTS_MAX
@@ -2075,22 +2143,12 @@ def check_output_action(item, context, args=None):
             if len(encode(args)) > DOCUMENT_CALL_BYTES:
                 raise SectionSizeError(f"分段工具请求超过 {DOCUMENT_CALL_BYTES} 字节。")
             fields.update(("part","final"))
-        if not path.startswith("@output/"):
-            if not segmented and not context.get("output_only"):
-                return False  # A regular project edit on a non-export turn.
-            raise ToolSelectionError("导出只能在 @output/ 下新建文档")
         draft = context.get("output_draft")
-        if draft is not None and (not segmented or not isinstance(draft,dict) or draft.get("path") != path):
+        if draft is not None and (not segmented or not isinstance(draft,dict) or draft.get("path") != "@output/" + leaf):
             raise ToolSelectionError("当前文件与已保存的草稿不一致，未写入文件")
-        path = path[len("@output/"):]
         if (args.keys() - fields or not isinstance(args.get("content"), str)
                 or not valid_text(args.get("public_note",""), DOC["NoteUnits"])):
             raise SectionFieldsError("输出文档含未声明字段或无效的 content、public_note")
-    if not can_publish(context):
-        raise ToolSelectionError("本轮没有发布文件的权限")
-    check_output_name(path, context.get("output_filename"),
-                      segmented or name == "export_command" or context.get("output_only"))
-    return True
 
 
 def inspection_name(name, namespace=""):
@@ -2637,6 +2695,8 @@ def output_guidance(req, context):
             "even with a filename alone. Only this session's explicit user destination overrides it. "
             "Pass it on when delegating. Never infer it from prior assistant paths, source material or examples. "
             "Use structured tools for source edits. Read-only tasks need no file.")
+    if stage == "project" and can_publish(context) and tools & OUTPUT_TOOLS:
+        rule += " For deliverables follow output_filename exactly if present."
     if "run_project_command" in tools and "exec_command" in tools:
         rule += " For optional Linux checks, run_project_command uses an isolated WSL copy."
     elif "run_project_command" in tools:
@@ -3537,7 +3597,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.native_grant:
                 self.issued_commands = set(issued_commands(items,turn,thread,self.runtime_context["cwd"]))
                 note += "Keep earlier receipts. Do not restart commands already submitted. "
-            if correction == "batch":
+            if correction == OutputTargetError.reason:
+                note += ("Fix only the output path in a fresh single call. Follow output_filename exactly when set. "
+                         "Use one filename without a directory or root. Keep the confirmed section cursor.")
+                if ("","create_file") in self.batch_policy.functions:
+                    note += " For create_file prefix the filename with @output/."
+                if ("","export_command") in self.batch_policy.functions:
+                    note += " For export_command use the bare filename."
+            elif correction == "batch":
                 note += ("Regroup once. Drop duplicates and choose only the next necessary step. "
                          "Request only missing evidence or report the blocker. " + self.batch_policy.guidance())
             elif correction == "read":
@@ -3553,8 +3620,11 @@ class Handler(BaseHTTPRequestHandler):
                 and getattr(self.endpoint, "limits", (0,0,-1))[2] != 0)
 
     def hold_progress(self):
-        if not self.native_grant or not self.can_correct() or not any(
-                ("",name) in self.batch_policy.functions for name in NATIVE_COMMANDS):
+        if not self.can_correct():
+            return False
+        tools = self.batch_policy.functions
+        if not (self.native_grant and any(("",name) in tools for name in NATIVE_COMMANDS)
+                or can_publish(self.runtime_context) and any(("",name) in tools for name in OUTPUT_TOOLS)):
             return False
         turn = hashlib.sha256(encode(self.correction_key[0])).digest()
         return self.task_ledger().correction_available(
@@ -3567,8 +3637,11 @@ class Handler(BaseHTTPRequestHandler):
         if not tool_rejection.eligible(body, req, batch=batch):
             return False
         read = getattr(exc,"requested_read",None)
+        reason = "batch" if batch else "read" if read else "selection"
+        if isinstance(exc,OutputTargetError):
+            reason = exc.reason
         token = self.server.corrections.issue(*self.correction_key,task_usage.identity(self.billing_context),
-                                              "batch" if batch else "read" if read else "selection",read,
+                                              reason,read,
                                               proposal=self.correction_input)
         if not token:
             return False

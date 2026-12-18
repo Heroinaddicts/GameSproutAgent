@@ -84,11 +84,11 @@ def publication_receipt(request, publication):
                and item.get("call_id") == publication["call_id"]]
     text = output if isinstance(output, str) else output[-1]["text"]
     receipt = json.loads(text[text.index("{"):])
-    assert receipt["ok"] is True and receipt["path"] == TARGET, receipt
+    assert receipt["ok"] is True and receipt["path"] == json.loads(publication["arguments"])["path"], receipt
     return Path(receipt["output_path"])
 
 
-def exercise(agent, driver, exe, root, peer, repeat):
+def exercise(agent, driver, exe, root, peer, scenario):
     command, env = prepare_driver(agent, driver, exe, root)
     project, profile = root / "a", root / "profile"
     home = profile / "codex"
@@ -130,8 +130,9 @@ def exercise(agent, driver, exe, root, peer, repeat):
                 return [i for i in body["input"] if i.get("type") in ("function_call","function_call_output")]
             assert calls(corrected) == calls(first)
             assert first["tools"] == corrected["tools"]
+            guidance = "export_command" if stage == "target" else "read_file"
             assert any(i.get("role")=="developer" and i not in first["input"] and
-                       "read_file" in str(i) for i in corrected["input"]), "Missing correction guidance"
+                       guidance in str(i) for i in corrected["input"]), "Missing correction guidance"
         session, = json.loads((profile / "sessions.json").read_bytes())["sessions"]
         for body in requests:
             assert prompt in str(body["input"]), (stage, body["input"][-1])
@@ -140,6 +141,9 @@ def exercise(agent, driver, exe, root, peer, repeat):
             assert facts["output_only"] and facts["output_parts"] and "output_parts_required" not in facts, facts
             menu = {tool["name"] for tool in body["tools"] if tool["type"]=="function" and not tool.get("namespace")}
             assert {"read_file", "create_file"} <= menu and not menu.intersection({"edit_file", "run_project_command"}), menu
+            if stage == "target":
+                assert "export_command" in menu and facts["output_writable"] is True, facts
+                assert facts["output_filename"] == "核验.txt" and Path(facts["output_directory"]) == project / "Output", facts
         for _, body in peer.calls:
             assert "never-publish" not in str(body) and "rejected.md" not in str(body)
             for item in body["input"]:
@@ -149,7 +153,33 @@ def exercise(agent, driver, exe, root, peer, repeat):
         assert session["threadId"] and session["projectId"] == "a"
         return requests, (session["id"], session["threadId"])
 
-    if repeat:
+    if scenario == "target":
+        prompt = "请把项目文件列表导出为 核验.txt。"
+        target = "@output/核验.txt"
+        content = "\n".join(sorted(CONTENTS)) + "\n"
+        rejected = call("export_command", "bad_target", path=target, command="echo not-run", inputs=[])
+        publication = call("create_file", "report", path=target, content=content)
+        requests, identity = run("target", prompt, [[rejected], [publication], answer("target", prompt)])
+        check_usage(profile, [False, True, False])
+        for _, body in peer.calls:
+            assert rejected["call_id"] not in str(body) and "echo not-run" not in str(body)
+        first, corrected, final = requests
+        assert not any(i.get("call_id") for body in (first, corrected) for i in body["input"])
+        assert [(i["type"],i["call_id"]) for i in final["input"] if i.get("call_id")] == [
+            ("function_call",publication["call_id"]), ("function_call_output",publication["call_id"])]
+        report = project / "Output/核验.txt"
+        assert publication_receipt(final, publication) == report
+        row, = records(profile)
+        assert row["id"] == publication["call_id"] and row["name"] == publication["name"], row
+        assert row["status"] == "completed" and row["turn"] and (row["session"],row["thread"]) == identity, row
+        assert row["args"] == json.loads(publication["arguments"]), row
+        assert Path(json.loads(row["output"])["output_path"]) == report
+        assert report.read_bytes() == content.encode()
+        assert {p for p in project.rglob("*") if p.is_file()} == {report, *(project / name for name in CONTENTS)}
+        assert all((project / name).read_bytes() == value.encode() for name, value in CONTENTS.items())
+        return
+
+    if scenario == "repeat":
         run("repeat", PROMPT, [mixed("first"), mixed("again")], failure=True)
         check_usage(profile, [False, True])
         assert not records(profile) and not (project / "Output").exists()
@@ -201,15 +231,15 @@ if __name__ == "__main__":
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            for repeat in (False, True):
-                prefix = "repeat-" if repeat else "resume-"
+            for scenario in ("resume", "repeat", "target"):
+                prefix = scenario + "-"
                 if args.keep:
                     root = Path(tempfile.mkdtemp(prefix=prefix, dir=args.scratch.resolve()))
                     print(root, flush=True)
-                    exercise(args.agent.resolve(), args.driver.resolve(), exe.resolve(), root, server, repeat)
+                    exercise(args.agent.resolve(), args.driver.resolve(), exe.resolve(), root, server, scenario)
                 else:
                     with tempfile.TemporaryDirectory(prefix=prefix, dir=args.scratch.resolve()) as directory:
-                        exercise(args.agent.resolve(), args.driver.resolve(), exe.resolve(), Path(directory), server, repeat)
+                        exercise(args.agent.resolve(), args.driver.resolve(), exe.resolve(), Path(directory), server, scenario)
         finally:
             server.shutdown()
             worker.join()

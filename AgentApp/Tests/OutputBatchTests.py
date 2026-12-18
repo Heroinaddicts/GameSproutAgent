@@ -137,6 +137,75 @@ class OutputBatchTests(RelayFixture):
                 self.assertEqual(json.loads(record["item"]["arguments"])["path"],"@output/report.md")
         self.assertEqual(self.peer.paths.count("/v1/responses"),2)
 
+    def correct_output_path(self, name, rejected, accepted, **arguments):
+        bad = call(name, "rejected_path", path=rejected, **arguments)
+        good = call(name, "correct_path", path=accepted, **arguments)
+        receipt = self.rejection([bad], "destination")
+        status, wire = self.propose([good], "destination", receipt=receipt)
+        self.assertEqual(status, 200, wire)
+        self.assertEqual(wire, packets(*frames(good)))
+        self.assertNotIn(b"call_rejected_path", self.peer.requests[-1])
+        self.denied(request("destination", [USER], tools=TOOLS, parallel_tool_calls=False), receipt=receipt)
+        rows = self.relay.policy.with_name("provider-usage.jsonl").read_bytes().splitlines()
+        self.assertEqual([json.loads(row)["retry"] for row in rows], [False, True])
+
+    def test_document_missing_output_prefix_can_be_corrected(self):
+        self.correct_output_path("create_file", "report.md", "@output/report.md", content="private report")
+
+    def test_export_expects_a_bare_filename(self):
+        self.correct_output_path("export_command", "@output/report.md", "report.md", command="printf report")
+
+    def test_document_must_use_the_authorized_filename(self):
+        self.publish(output_filename="report.md")
+        self.correct_output_path("create_file", "@output/other.md", "@output/report.md", content="private report")
+
+    def test_export_must_use_the_authorized_filename(self):
+        self.publish(output_filename="report.md")
+        self.correct_output_path("export_command", "other.md", "report.md", command="printf report")
+
+    def test_output_path_correction_stops_on_a_second_mistake(self):
+        bad = call("create_file", "reject1", path="report.md", content="private report")
+        receipt = self.rejection([bad], "wrong-again")
+        self.stopped([call("create_file", "reject2", path="report.md", content="private report")],
+                     "wrong-again", receipt=receipt)
+        self.assertEqual(self.peer.paths.count("/v1/responses"), 2)
+
+    def test_only_authorized_bare_names_are_correctable(self):
+        for i, path in enumerate(("/tmp/file.md", "C:/other/file.md", "../file.md", "sub/file.md",
+                                  "@output/../file.md", "@output/other/file.md")):
+            with self.subTest(path=path):
+                self.stopped([call("create_file","denied",path=path,content="private report")],f"path-{i}")
+                self.stopped([call("export_command","denied",path=path,command="printf report")],f"export-{i}")
+        bad = call("create_file","missing",path="report.md",content="private report")
+        self.stopped([bad],"no-stream",stream=False)
+        self.stopped([bad],"no-terminal",raw=packets(*frames(bad)[:-1]))
+        self.peer.wire = packets(*frames(bad))
+        status, _ = self.send(request(items=[USER], tools=TOOLS, client_metadata={}))
+        self.assertEqual(status,400)
+        self.publish(output_writable=False, output_parts=False)
+        self.stopped([bad],"permission")
+
+    def test_project_creation_keeps_its_relative_path(self):
+        self.publish(output_only=False, sandbox="workspace-write")
+        for i, path in enumerate(("notes.md","src/example.cpp")):
+            item = call("create_file","source",path=path,content="original")
+            status, wire = self.propose([item],f"source-{i}")
+            self.assertEqual(status,200,wire)
+            # The ordinary stream projects response.created before forwarding it.
+            # Codex dispatches item.done, so verify both execution and history.
+            events = [record for _, record in guard.response_packets(wire) if isinstance(record,dict)]
+            self.assertEqual([event["type"] for event in events],
+                             ["response.created","response.output_item.done","response.completed"])
+            created, done, completed = events
+            self.assertEqual(created["response"], {"id":completed["response"]["id"],"output":[]})
+            self.assertEqual(done["output_index"], 0)
+            self.assertEqual(completed["response"]["status"], "completed")
+            self.assertEqual(completed["response"]["output"], [done["item"]])
+            actual = done["item"]
+            self.assertEqual({k:v for k,v in actual.items() if k != "arguments"},
+                             {k:v for k,v in item.items() if k != "arguments"})
+            self.assertEqual(json.loads(actual["arguments"]), {"path":path,"content":"original"})
+
     def test_second_batch_rejection_stops_and_cannot_be_replayed(self):
         receipt = self.rejection(READS, "repeat")
         self.stopped(REPEATED, "repeat", receipt=receipt)
