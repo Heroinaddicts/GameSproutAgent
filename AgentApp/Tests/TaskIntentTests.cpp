@@ -13,7 +13,8 @@
 int main(int argc, char** argv) {
     // The offline replay passes only original user requests by pipe. Do not
     // echo their contents or write an input fixture to disk.
-    if (argc == 2 && QByteArray(argv[1]) == "--document-intent") {
+    const bool replayDraft = argc == 2 && QByteArray(argv[1]) == "--replay-output-intent";
+    if (replayDraft || (argc == 2 && QByteArray(argv[1]) == "--document-intent")) {
         QFile input;
         if (!input.open(stdin, QIODevice::ReadOnly)) return 2;
         const auto data = QJsonDocument::fromJson(input.readAll()).object();
@@ -23,9 +24,18 @@ int main(int argc, char** argv) {
         for (qsizetype i = 1; i < messages.size(); ++i)
             if (!TaskIntent::continuation(messages[i].toString())) return 3;
         const auto output = QDir::fromNativeSeparators(data["directory"].toString());
+        if (replayDraft && (data.size() != 2 || original.trimmed().isEmpty() || !QDir::isAbsolutePath(output)))
+            return 2;
         const auto previous = data["previous"].toString();
         const auto doc = OutputIntent::planDocument(original,QDir::currentPath(),output,previous);
         const auto& plan = doc.destination;
+        if (replayDraft) {
+            if (!plan.error.isEmpty() || QDir::cleanPath(plan.directory) != QDir::cleanPath(output)) return 4;
+            if (!plan.fileName.isEmpty() || !doc.suggestedName.isEmpty() || doc.hostBound || doc.revision) return 5;
+            if (!doc.readOnly || doc.projectCommands || doc.verificationOnly || plan.guarded) return 6;
+            std::puts("read-only project-output no-filename");
+            return 0;
+        }
         if (!plan.error.isEmpty() || !plan.guarded || QDir::cleanPath(plan.directory) != QDir::cleanPath(output) ||
             (!plan.fileName.isEmpty() && plan.fileName != data["filename"].toString())) return 4;
         if (!doc.partsRequired) return 5;
@@ -498,6 +508,30 @@ int main(int argc, char** argv) {
     parts("请生成完整的策划案", "成果.docx", false);
     parts("请生成完整的策划案，只在聊天里显示", {}, false);
     output("请用命令把项目文件列表导出为 清单.txt。", true, configured, "清单.txt");
+    // A progress report can describe many prior deliveries without selecting a new one.
+    const auto history = QStringLiteral(
+        "上一轮已导出了设备清单。校验结果已保存到 项目输出目录的 汇总.md、差异.csv 以及 归档 目录中的附表。"
+        "附件列表为空不能据此断定其他材料不存在。");
+    output(history, false, configured);
+    output("请核对已存在的记录，说明哪些文件不存在。", false, configured);
+    output("昨天已将报告保存到 Archive/old.md。请检查其中的统计数字。", false, configured);
+    output(history + "本次请生成一份报告。", true, configured);
+    output("生成一份详细 HTML 报告，存在 D:/Evidence/a.txt。", true, configured);
+    output("生成一份详细 HTML 报告，存在 Logs/err.log 等文件。", true, configured);
+    output("已导出到 Archive/old.csv。请读取 Input/source.csv，导出报告。", true, configured);
+    output("请查看已保存到 Archive/old.md 的资料，另存到 Reports/new.md。", true, project + "/Reports", "new.md");
+    output(history + "本次请导出到“" + temp.filePath("新 目录/核对.csv") + "”。",
+           true, temp.filePath("新 目录"), "核对.csv");
+    for (const auto& text : {history + "只读，核对材料，列出证据缺口。",
+                             QStringLiteral("请只读检查现有文件，标明不存在的条目，不修改项目。")}) {
+        output(text,false,configured);
+        const auto plan = planFor(text,true);
+        if (!plan.readOnly || plan.projectCommands || plan.verificationOnly || plan.hostBound ||
+            plan.revision || !plan.suggestedName.isEmpty() || plan.destination.guarded ||
+            !plan.destination.fileName.isEmpty() || !plan.destination.error.isEmpty() ||
+            plan.destination.directory != configured)
+            expect(text,"unexpected grant or destination","read only, project output");
+    }
     output("请把报告保存到 Common/报告.md。", true, project + "/Common", "报告.md");
     output("请导出摘要。", true, configured);
     output("请用命令行导出项目文件清单", true, configured);
@@ -528,6 +562,7 @@ int main(int argc, char** argv) {
     for (const auto& text : {
              "分析项目并生成一份报告", "制作项目文档", "请帮我写一份周报", "用命令行导出图片",
              "保存结果", "分析代码并保存成文档", "导出为 CSV", "请导出日志到默认输出目录",
+             "导出报告到指定目录", "导出报告到",
              "导出为中文分析报告", "保存为一份项目文档", "导出为CSV格式", "输出到用户指定的输出目录",
              "请将数据导出为一份季度统计表", "Export as a Chinese analysis report",
              "请导出一份报告，输入文件名为 Original/data.csv", "制作文档，模板：保存到 Other/path.md",
@@ -580,7 +615,7 @@ int main(int argc, char** argv) {
              "导出到 https://example.invalid/report.md", "导出到 \\\\host\\share\\file.csv",
              "导出到 C:relative.txt", "导出到 ~/reports", "保存到 $HOME/reports",
              "导出到 A/x.md 或 B/x.md", "导出到 A/a.txt，保存到 B/b.txt", "保存到“未闭合.txt",
-             "导出报告到指定目录", "导出报告到", "Save the report to a.md or b.md", "Export --output=../a.txt",
+             "Save the report to a.md or b.md", "Export --output=../a.txt",
              "export --input in.csv -o a.csv --output b.csv", "export --output --format csv"}) {
         const auto plan = planFor(text).destination;
         if (!plan.guarded || plan.error.isEmpty() || !plan.directory.isEmpty() || !plan.fileName.isEmpty())

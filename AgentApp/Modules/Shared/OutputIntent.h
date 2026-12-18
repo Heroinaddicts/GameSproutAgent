@@ -31,6 +31,16 @@ inline QString masked(const QString& text) {
         const auto match = matches.next();
         result.replace(match.capturedStart(), match.capturedLength(), QString(match.capturedLength(), QChar(0xe000)));
     }
+    // A completed action and its destination are references. Keep the rest
+    // of the clause available for a new delivery, with original offsets.
+    static const auto completed = pattern(QStringLiteral(
+        R"((?:(?:[已曾]经?(?:[把将][^并，。；,;\r\n]{1,48}?)?|上次|之前)(?:导出|保存|另存|写入|输出|生成|制作|创建)了?|)"
+        R"((?:导出|保存|另存|写入|输出|生成|制作|创建)了)(?:[ \t]*[到至为成在][ \t]*[^\s，。；,;并]+)?)"));
+    auto actions = completed.globalMatch(result);
+    while (actions.hasNext()) {
+        const auto action = actions.next();
+        result.replace(action.capturedStart(), action.capturedLength(), QString(action.capturedLength(), QChar(' ')));
+    }
     return result;
 }
 
@@ -103,7 +113,7 @@ inline bool delivery(const QString& clause) {
     if (clause.contains(design) && !clause.contains(noDesign)) return true;
     static const auto output = pattern(QStringLiteral(
         R"(导出(?!表(?!格)|符号|函数|项(?!目)|的)|保存(?!的|过的)|另存|存放到|写入(?:文件|输出目录|\s*[/\\.\x{e000}]|\s*[a-z]:)|(?:结果|报告|清单|数据|摘要|文档)写入|)"
-        R"((?:生成|制作|创建|撰写|整理|写|给我|提供|出具|编制|做|输出).{0,20}(?:报告|文档|清单|周报|表格|图表|图片|压缩包|幻灯片|演示文稿|[.](?:txt|md|csv|pdf|json|xlsx?|docx?|pptx?)\b|pdf|ppt|excel|csv|json)|)"
+        R"((?:生成|制作|创建|撰写|整理|写|给我|提供|出具|编制|做|输出(?!目录|文件夹|文件名|路径|位置)).{0,20}(?:报告|文档|清单|周报|表格|图表|图片|压缩包|幻灯片|演示文稿|[.](?:txt|md|csv|pdf|json|xlsx?|docx?|pptx?)\b|pdf|ppt|excel|csv|json)|)"
         R"((?:生成|制作|创建|输出)(?:一个|一份)?(?:文本|数据|日志|结果|csv|json)?文件|)"
         R"(输出(?:到|至|为|在)|(?:写|放|存)(?:到|入|至)(?:文件|目录|[ /\\.\x{e000}]|[a-z]:)|)"
         R"((?<![/\\.-])\b(?:export(?!\s+\w+=)|save)\b(?![/\\]|\.\w)|\b(?:write|create|prepare|make|produce|generate|draft|give me)\b.{0,32}\b(?:reports?|documents?|files?|spreadsheets?|charts?|images?|slides?|presentations?|pdf|csv|docx|xlsx)\b)"));
@@ -115,7 +125,7 @@ inline bool delivery(const QString& clause) {
     return !clause.contains(build) && clause.contains(redirect);
 }
 
-enum class Kind { Auto, As, Directory, File, OutputDirectory };
+enum class Kind { Auto, Directory, File, OutputDirectory };
 struct Request {
     bool guarded = false;
     bool command = false;
@@ -159,11 +169,18 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
         R"(在\s*(?<target>\x{e000}+|[^\s\x{e000}]*[/\\][^\s\x{e000}]*?)\s*(?:目录|文件夹)?[下中里]?\s*(?:生成|制作|保存|导出|创建))"));
     static const auto marker = pattern(QStringLiteral(
         R"((?<dir>(?:输出|保存|导出|目标)(?:文件夹|目录)(?:为|是|设为|[:：=]|\s+)|\b(?:output|destination) (?:directory|folder)(?: is|[:=]|\s+))|)"
-        R"((?<file>(?:(?:^|\s|输出|导出)文件名(?:称)?|命名|输出文件)(?:为|是|叫|[:：=]|\s+)|(?:^|\boutput )file ?name(?: is|[:=]|\s+)|\b(?:named|called)\s+)|)"
-        R"((?:输出|保存|导出|目标)(?:文件)?(?:路径|位置)(?:为|是|设为|[:：=]|\s+)|\boutput path(?: is|[:=]|\s+)|)"
-        R"((?:^|\s)>>?\s*|写入(?:到|至)?|)"
-        R"((?:导出|另存|保存|生成|制作|输出|存放)(?:[^，。；\r\n/\\\x{e000}]{0,18}?)(?:到|至|为|成|在)|(?:放|存|写)(?:到|入|至|在)|)"
-        R"(\b(?:save|export|write|generate|make|create|prepare|output|put|store)\b.{0,96}?\b(?:to|into|as|in)(?=\s|$))"));
+        R"((?<file>(?:(?:^\s*|输出|导出)文件名(?:称)?|命名|输出文件)(?:为|是|叫|[:：=]|\s+)|(?:^\s*|\boutput )file ?name(?: is|[:=]|\s+)|\b(?:named|called)\s+)|)"
+        R"((?<path>(?:输出|保存|导出|目标)(?:文件)?(?:路径|位置)(?:为|是|设为|[:：=]|\s+)|\boutput path(?: is|[:=]|\s+))|)"
+        R"((?<redirect>(?:^|\s)>>?\s*)|)"
+        R"((?<placement>写入(?:到|至)?|(?:存放|保存|放|写)(?:到|至|在)|放入|存到|存入|存至|\b(?:put|store)\b.{0,96}?\b(?:into|in)(?=\s|$))|)"
+        R"((?:导出|另存|保存|生成|制作|输出|存放)(?:[^，。；\r\n/\\\x{e000}]{0,18}?)(?:到|至|为|成)|)"
+        R"(\b(?:save|export|write|generate|make|create|prepare|output)\b.{0,96}?\b(?:to|into|as|in)(?=\s|$))"));
+    // Free prose has no destination by default. Require the argument itself
+    // to start with a path, file name or quote. Keep malformed path syntax
+    // for validation rather than silently substituting the project default.
+    static const auto pathArgument = pattern(QStringLiteral(
+        R"rx(^(?:["“‘'\x60.$%~]|[a-z]:|@output\b|\S*[/\\]|\S+\.[a-z0-9]{1,16}(?=$|[\s、])))rx"));
+    static const auto identifier = pattern(QStringLiteral(R"(^[\p{L}\p{N}_-]+$)"));
     static const auto clauses = pattern(QStringLiteral(R"([^，。；,;\r\n！!]+)"));
     static const auto example = pattern(QStringLiteral(
         R"((?:例如|比如|示例|样例|模板|转述|引用|原文|他提到|\b(?:for example|example|template|quoted text)\b)\s*[:：]|^(?:转述|引用|原文|示例|模板|他说|她说|the example|the template))"));
@@ -198,7 +215,7 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
             continue;
         }
         const auto prefix = beforeVerb.match(clause);
-        if (prefix.hasMatch()) {
+        if (requested && prefix.hasMatch()) {
             result.locations.append({Kind::Directory, text.mid(match.capturedStart() + prefix.capturedStart("target"),
                                                                prefix.capturedLength("target"))});
         }
@@ -217,20 +234,16 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
         const auto place = marker.match(clause);
         if (!place.hasMatch()) continue;
         const auto kind = place.hasCaptured("dir") ? Kind::OutputDirectory :
-                          place.hasCaptured("file") ? Kind::File :
-                          (place.captured().endsWith("为") || place.captured().endsWith("成") ||
-                           place.captured().endsWith(" as", Qt::CaseInsensitive)) ? Kind::As : Kind::Auto;
+                          place.hasCaptured("file") ? Kind::File : Kind::Auto;
         const auto offset = match.capturedStart() + place.capturedEnd();
         auto value = text.mid(offset, match.capturedEnd() - offset).trimmed();
-        // Ambiguous placement verbs can also express layout or purpose. Require
-        // a path-shaped argument; explicit output labels still go through addLocation.
-        static const auto placement = pattern(QStringLiteral(
-            R"(^(?:放|put\b|(?:create|make|generate|prepare)\b.+ (?:to|in)$))"));
-        static const auto pathArgument = pattern(QStringLiteral(
-            R"rx(^["“‘'\x60]|[/\\:]|\.[a-z0-9]{1,16}[.]?$|(?:目录|文件夹)$)rx"));
-        if (document && kind == Kind::Auto && place.captured().contains(placement) &&
-            !value.contains(pathArgument)) continue;
-        if (value.endsWith('.') && !value.endsWith("..")) value.chop(1);
+        if (value.size() > 1 && value.endsWith('.') && !value.endsWith("..")) value.chop(1);
+        const bool field = kind != Kind::Auto || place.hasCaptured("path");
+        // A path in another clause cannot select the output simply because
+        // the message as a whole requests a document.
+        if (!requested && !field && !place.hasCaptured("placement") && !place.hasCaptured("redirect")) continue;
+        if (!place.hasCaptured("redirect") && !value.contains(pathArgument) &&
+            !(field && value.contains(identifier))) continue;
         result.locations.append({kind, value.trimmed()});
     }
     if (result.commandDenied) result.command = false;
@@ -254,15 +267,7 @@ inline bool validDirectory(const QString& directory) {
 }
 
 inline bool addLocation(Kind kind, QString value, const QString& root, QString& directory, QString& file) {
-    static const auto generic = pattern(QStringLiteral(
-        R"(^(?:(?:用户指定的?|项目设置的?|项目的?|配置的?|默认的?)?(?:输出目录|默认目录|文件夹)|(?:一份|一个)?(?:报告|文档|文件)|)"
-        R"((?:the |an? )?(?:default (?:output )?(?:directory|folder)|report|document|file)|)"
-        R"((?:an? )?(?:csv|json|markdown|html?|pdf|word|excel|txt|png|xlsx?|docx?|pptx?)\s*(?:格式|文件|文档|format|file)?)$)"));
-    if ((kind == Kind::Auto || kind == Kind::As) && value.contains(generic)) return true;
     if (value.isEmpty()) return false;
-    // "Export as a Chinese report" specifies content, not a subdirectory.
-    static const auto description = pattern(QStringLiteral(R"(^[\p{L}\p{N} _-]+$)"));
-    if (kind == Kind::As && value.contains(description)) return true;
     const QString opens = QStringLiteral("\"'“‘\x60");
     const QString closes = QStringLiteral("\"'”’\x60");
     const auto quote = opens.indexOf(value.front());
@@ -276,14 +281,10 @@ inline bool addLocation(Kind kind, QString value, const QString& root, QString& 
         }
         value = value.mid(1, end - 1);
     } else {
-        static const auto vague = pattern(QStringLiteral(
-            R"(\s|[“”‘’'\x60]|(?:桌面|下载目录|指定目录|指定位置|指定路径|另一个目录|当前目录|自定义目录|其他目录|任意目录|那里|这里)$|)"
-            R"(^(?:desktop|downloads|somewhere|here|there|指定|其他|该目录)$|(?:或|以及|并且|还是|、))"));
-        if (value.contains(vague)) return false;
+        static const auto ambiguous = pattern(QStringLiteral(R"rx(\s|["“”‘’'\x60、]|或|以及|并且|还是)rx"));
+        if (value.contains(ambiguous)) return false;
     }
     value.replace('\\', '/');
-    if (kind == Kind::As && !value.contains('/') && !value.contains('.') && value.contains(description))
-        return true;
     if (value.isEmpty() || value != value.trimmed() || !value.isValidUtf16() || value.startsWith("//") ||
         value.contains('$') || value.contains('%') || value.startsWith('~') || value.contains(QChar(0x60)) ||
         value.contains(';') || value.contains('&') || value.contains('|') || value.split('/').contains("..") ||
@@ -489,6 +490,10 @@ inline DocumentPlan planDocument(const QString& request, const QString& root, co
     result.verificationOnly = TaskIntent::verificationOnly(request);
     if (result.verificationOnly) {
         result.readOnly = true;
+        return result;
+    }
+    if (result.readOnly) {
+        result.destination.directory = directory;
         return result;
     }
     const bool revise = textDocument(previous) && revisionRequest(request,shadow,goal);
