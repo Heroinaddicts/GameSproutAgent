@@ -4,6 +4,7 @@
 #include "TracePresentation.h"
 #include "CommandPresentation.h"
 #include <QStringList>
+#include <QTextCursor>
 #include <QWidget>
 #include <functional>
 
@@ -12,7 +13,7 @@ class QFrame;
 class QLabel;
 class QPushButton;
 class QSlider;
-class QTextBrowser;
+class FollowTextBrowser;
 class QTextTable;
 class QTimer;
 class ICodexHistoryPages;
@@ -35,7 +36,7 @@ private:
     struct Row {
         QString time, icon, title, tag, text, html;
         CommandPresentation::Details command;
-        qint64 toggle = 0;
+        qint64 sequence = 0, toggle = 0;
         bool expanded = false, commandExpanded = false, note = false, markdown = false;
         bool operator==(const Row&) const = default;
     };
@@ -84,8 +85,8 @@ private:
     // Pages are presentation-only. The replay cursor still addresses the full turn.
     int pageStart_ = 0, pageEnd_ = 0, visibleCount_ = 0;
     qint64 pageAnchor_ = 0;
-    bool followLatest_ = true;
     QList<Row> shown_;
+    QList<QTextCursor> rowStarts_;
     QList<QTextTable*> commandTables_;
     QString copyPrefix_;
     QPushButton *older_, *newer_, *latest_;
@@ -93,5 +94,5 @@ private:
     QLabel *crumb_, *title_, *badge_, *subtitle_, *clock_, *count_;
     QComboBox* rounds_;
     QSlider* cursor_;
-    QTextBrowser* timeline_;
+    FollowTextBrowser* timeline_;
 };

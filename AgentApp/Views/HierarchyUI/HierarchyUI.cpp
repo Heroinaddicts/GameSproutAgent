@@ -66,7 +66,7 @@ public:
         const auto label = index.data().toString().simplified();
         const auto scope = index.data(Qt::UserRole + 4);
         if (index.parent().isValid() && scope.isValid() && label == scope.toString()) return QStringLiteral("待命");
-        if (label == QStringLiteral("本轮已结束")) return QStringLiteral("已结束");
+        if (label == QStringLiteral("本轮已结束")) return QStringLiteral("本轮结束");
         if (label == AgentPresentation::executionWait("queued") || label == AgentPresentation::executionWait("reacquiring"))
             return QStringLiteral("排队");
         if (label == AgentPresentation::executionWait("yielded")) return QStringLiteral("等子任务");

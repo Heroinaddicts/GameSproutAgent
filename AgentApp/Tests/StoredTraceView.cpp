@@ -17,6 +17,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QJsonDocument>
+#include <QKeyEvent>
 #include <QHash>
 #include <QImage>
 #include <QLabel>
@@ -951,6 +952,23 @@ class StoredTraceView final : public AgentApp::IAgentView {
         expect(rows.mid(rows.size()-pageSize));
         older->click();
         expect(rows.mid(0,6));
+        latest->click();
+        const auto reading=rows.mid(rows.size()-pageSize);
+        expect(reading);
+        auto* scroll=browser->verticalScrollBar();
+        check(scroll->maximum()>0 && scroll->value()==scroll->maximum(),"Timeline has no scrollable tail");
+        QKeyEvent up(QEvent::KeyPress,Qt::Key_PageUp,Qt::NoModifier);
+        QCoreApplication::sendEvent(browser,&up);
+        const int offset=scroll->value();
+        check(offset<scroll->maximum(),"Page Up did not leave the live timeline tail");
+        advance(2);
+        expect(reading);
+        check(scroll->value()==offset && latest->isEnabled(),"New progress displaced the timeline being read");
+        latest->click();
+        expect(rows.mid(rows.size()-pageSize));
+        advance(1);
+        expect(rows.mid(rows.size()-pageSize));
+        check(scroll->value()==scroll->maximum(),"Following new progress did not return to the timeline tail");
         check(nav_->OpenSession(project,original.sessionId),"Cannot return to the replayed session");
         nav_->SelectRound(original);
         check(browser->toPlainText().contains("page-marker-64.") && !browser->toPlainText().contains("live-row-") &&

@@ -1,4 +1,5 @@
 #include "TraceWorkspace.h"
+#include "FollowTextBrowser.h"
 #include "TraceCommandCard.h"
 #include "AgentPresentation.h"
 #include "TracePresentation.h"
@@ -144,24 +145,29 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
     newer_ = pageButton("traceNewer", QStringLiteral("下一页"));
     latest_ = pageButton("traceLatest", QStringLiteral("跟随最新"));
     connect(older_, &QPushButton::clicked, this, [this] {
-        followLatest_ = false;
+        timeline_->PauseFollowing();
         pageEnd_ = pageStart_;
         PaintTimeline(false);
-        timeline_->verticalScrollBar()->setValue(0);
+        timeline_->Position(0);
     });
     connect(newer_, &QPushButton::clicked, this, [this] {
         pageEnd_ += PageSize;
-        followLatest_ = pageEnd_ >= visibleCount_;
-        PaintTimeline();
-        timeline_->verticalScrollBar()->setValue(0);
+        timeline_->PauseFollowing();
+        PaintTimeline(false);
+        timeline_->Position(0);
+        if (pageEnd_==visibleCount_ && !timeline_->verticalScrollBar()->maximum()) timeline_->FollowEnd();
     });
     connect(latest_, &QPushButton::clicked, this, [this] {
-        followLatest_ = true;
+        timeline_->FollowEnd();
         PaintTimeline();
-        timeline_->verticalScrollBar()->setValue(timeline_->verticalScrollBar()->maximum());
     });
     column->addLayout(heading);
-    timeline_ = new QTextBrowser;
+    timeline_ = new FollowTextBrowser;
+    timeline_->onLatestPage=[this] { return pageEnd_==visibleCount_; };
+    timeline_->followChanged=[this](bool follow) {
+        latest_->setEnabled(!follow);
+        latest_->setVisible(visibleCount_>PageSize || !follow);
+    };
     timeline_->setObjectName("agentTimeline");
     timeline_->setOpenLinks(false);
     timeline_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
@@ -261,7 +267,7 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
                          {}});
     });
     connect(cursor_, &QSlider::valueChanged, this, [this] {
-        followLatest_ = true;
+        timeline_->FollowEnd();
         expanded_.clear();
         openCommands_.clear();
         openOutputs_.clear();
@@ -397,7 +403,8 @@ void TraceWorkspace::FitCommands() {
     headerWidth_=width;
     auto* scroll=timeline_->verticalScrollBar();
     const auto previous=scroll->value();
-    const bool bottom=followLatest_ && previous==scroll->maximum();
+    const auto guard=timeline_->AdjustLayout();
+    const bool bottom=timeline_->Following() && previous==scroll->maximum();
     QTextCursor edit(timeline_->document());
     edit.beginEditBlock();
     for (int i=0;i<shown_.size();++i) {
@@ -533,7 +540,8 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
         openOutputs_.clear();
         runningSelector_->clear();
         shown_.clear();
-        followLatest_ = true;
+        rowStarts_.clear();
+        timeline_->FollowEnd();
     }
     history_ = &history;
     actor_ = ref;
@@ -543,7 +551,7 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
     crumb_->setText(QStringList{project, session, kind}.join(QStringLiteral("    ›    ")));
     const auto cutoff = !follow && cursor_->value()<events_.size() ? events_.at(cursor_->value()).sequence : -1;
     if (changed || timelineDirty_) {
-        pageAnchor_=!followLatest_ && pageStart_<visible_.size() ? events_.at(visible_.at(pageStart_)).sequence : 0;
+        pageAnchor_=!timeline_->Following() && pageStart_<visible_.size() ? events_.at(visible_.at(pageStart_)).sequence : 0;
         timelineDirty_=false;
         projectedThrough_=-2;
         actorName_=kind;
@@ -569,9 +577,9 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
         cursor_->setEnabled(events_.size() > 1);
     }
     PaintTimeline();
-    if (changed) {
-        auto* scroll = timeline_->verticalScrollBar();
-        scroll->setValue(TracePresentation::ended(actorStatus_) ? 0 : scroll->maximum());
+    if (changed && TracePresentation::ended(actorStatus_)) {
+        timeline_->PauseFollowing();
+        timeline_->Position(0);
     }
 }
 
@@ -589,12 +597,13 @@ void TraceWorkspace::RevealCommand(const QString& callId) {
     const auto extra = unpaired_.indexOf(callId);
     if (extra>=0) index = int(visible_.size()+extra);
     if (index<0) return;
-    followLatest_ = index >= visibleCount_-PageSize && runningSelector_->findData(callId)<0;
+    timeline_->PauseFollowing();
     pageEnd_ = qMin(visibleCount_,index+PageSize);
     PaintTimeline(false);
     for (int i=0; i<shown_.size(); ++i) {
         auto* table = commandTables_.value(i);
         if (!table || shown_.at(i).command.id!=callId) continue;
+        const auto guard=timeline_->AdjustLayout();
         timeline_->setTextCursor(table->cellAt(0,0).firstCursorPosition());
         auto* scroll=timeline_->verticalScrollBar();
         scroll->setValue(scroll->value()+timeline_->cursorRect().top()-10);
@@ -661,13 +670,14 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
     if (view.ticket) html+=QStringLiteral("<p><a href='ticket:%1'>查看工单 #%1</a></p>").arg(view.ticket);
     if (!html.isEmpty()) rows.emplaceBack().html=std::move(html);
     visibleCount_=int(visible_.size()+unpaired_.size());
-    pageEnd_=followLatest_ || visibleCount_<=PageSize ? visibleCount_ : qMin(pageEnd_,visibleCount_);
+    pageEnd_=timeline_->Following() || visibleCount_<=PageSize ? visibleCount_ : qMin(pageEnd_,visibleCount_);
     pageStart_=qMax(0,pageEnd_-PageSize);
     const bool paged=visibleCount_>PageSize;
-    for (auto* button : {older_,newer_,latest_}) button->setVisible(paged);
+    for (auto* button : {older_,newer_}) button->setVisible(paged);
     older_->setEnabled(pageStart_>0);
     newer_->setEnabled(pageEnd_<visibleCount_);
-    latest_->setEnabled(!followLatest_);
+    latest_->setVisible(paged || !timeline_->Following());
+    latest_->setEnabled(!timeline_->Following());
     UpdateCount();
     for (int row = pageStart_; row < pageEnd_; ++row) {
         if (row>=visible_.size()) {
@@ -730,7 +740,7 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
                 e.outcome=="delivered" ? QStringLiteral(" · 交付成功") : e.outcome=="ok" ? QStringLiteral(" · 已完成") : QStringLiteral(" · 已返回"));
             icon = "terminal";
         } else if (e.kind == "answer") {
-            name = i==lastAnswer_ && view.status=="completed" ? QStringLiteral("最终答复") : QStringLiteral("Agent 消息");
+            name = i==lastAnswer_ && view.status=="completed" ? QStringLiteral("本轮答复") : QStringLiteral("Agent 消息");
             icon = "session";
         } else if (e.kind == "receipt") {
             name = QStringLiteral("子任务回执");
@@ -738,6 +748,7 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
         } else
             name = e.kind;
         auto& line=rows.emplaceBack();
+        line.sequence=e.sequence;
         line.time=clockTime(e.observedMs);
         line.title=name;
         line.icon=icon;
@@ -780,10 +791,36 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
 
 void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
     if (shown_==rows) return;
+    const auto guard=timeline_->AdjustLayout();
     auto* scroll=timeline_->verticalScrollBar();
     const int pos=scroll->value();
-    const bool bottom=scrollToLatest && followLatest_ && !shown_.isEmpty() && pos==scroll->maximum();
+    const bool bottom=scrollToLatest && timeline_->Following();
     auto* document = timeline_->document();
+    // A command above the reader can grow even on a pinned page. Match the
+    // first visible row across page edits by command ID or event sequence.
+    qsizetype anchor=-1;
+    int y=0;
+    if (!timeline_->Following() && pos>0 && !rowStarts_.isEmpty()) {
+        const auto at=timeline_->cursorForPosition(QPoint(timeline_->viewport()->width()/2,1)).position();
+        for (auto i=rowStarts_.size();i>0;--i) {
+            const auto& start=rowStarts_.at(i-1);
+            if (start.position()>at) continue;
+            const auto& old=shown_.at(i-1);
+            const auto match=std::find_if(rows.cbegin(),rows.cend(),[&](const Row& row) {
+                return old.command.id.isEmpty() ? old.sequence && row.sequence==old.sequence
+                                                : row.command.id==old.command.id;
+            });
+            if (match!=rows.cend()) {
+                anchor=match-rows.cbegin();
+                y=timeline_->cursorRect(start).top();
+            }
+            break;
+        }
+    }
+    const auto restore=[&] {
+        if (anchor>=0) scroll->setValue(scroll->value()+timeline_->cursorRect(rowStarts_.at(anchor)).top()-y);
+        else scroll->setValue(bottom ? scroll->maximum() : pos);
+    };
     // Streaming output changes neither the command nor its position. Preserve
     // selection and layout in the rest of the page, including other live cards.
     bool cardsOnly = rows.size()==shown_.size();
@@ -809,7 +846,7 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
         }
         edit.endEditBlock();
         shown_=std::move(rows);
-        scroll->setValue(bottom ? scroll->maximum() : pos);
+        restore();
         return;
     }
     // Appends keep all existing blocks. A changed receipt or a shifted page
@@ -822,6 +859,7 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
         headerWidth_=timeline_->viewport()->width();
         document->setLayoutEnabled(false);
         commandTables_.clear();
+        rowStarts_.clear();
         copyPrefix_=QUuid::createUuid().toString(QUuid::Id128)+'/';
         timeline_->clear();
     }
@@ -843,6 +881,8 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
         commandTables_[i] = nullptr;
         if (!row.command.id.isEmpty()) {
             if (!cursor.block().text().isEmpty()) cursor.insertBlock();
+            rowStarts_.append(cursor);
+            rowStarts_.last().setKeepPositionOnInsert(true);
             block.setLineHeight(7,QTextBlockFormat::FixedHeight);
             cursor.setBlockFormat(block);
             commandTables_[i]=TraceCommandCard::insert(cursor,row.command,row.time,
@@ -855,6 +895,8 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
         if (row.note) block.setBackground(QColor("#eef5ea"));
         if (i && rows.at(i-1).command.id.isEmpty()) cursor.insertBlock(block,QTextCharFormat{});
         else cursor.setBlockFormat(block);
+        rowStarts_.append(cursor);
+        rowStarts_.last().setKeepPositionOnInsert(true);
         if (!row.title.isEmpty()) {
             cursor.insertText(row.time+"   ",time);
             QTextImageFormat icon;
@@ -888,5 +930,5 @@ void TraceWorkspace::ShowPage(QList<Row> rows, bool scrollToLatest) {
     cursor.endEditBlock();
     if (!append) document->setLayoutEnabled(true);
     shown_=std::move(rows);
-    scroll->setValue(bottom ? scroll->maximum() : pos);
+    restore();
 }

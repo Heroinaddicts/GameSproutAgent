@@ -4,22 +4,27 @@
 #include "IAgentTaskModule.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
+#include <QAbstractScrollArea>
 #include <QApplication>
 #include <QComboBox>
 #include <QGraphicsView>
 #include <QSlider>
 #include <QScrollBar>
 #include <QDir>
+#include <QDockWidget>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLineEdit>
 #include <QLabel>
 #include <QMainWindow>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QTextBrowser>
 #include <QTextBlock>
@@ -34,7 +39,10 @@ void require(bool condition, const QString& message) {
     if (!condition) throw std::runtime_error(message.toUtf8().constData());
 }
 class TraceRoundsView final : public AgentApp::IAgentView {
-    enum Phase { Open, First, Second, Done } phase_ = Open;
+    enum Phase { Open, First, Second, Dragging, Done } phase_ = Open;
+    QPoint dragEnd_;
+    int beforeDrag_ = 0;
+    bool updating_ = false;
     QMainWindow* window_ = nullptr;
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
@@ -187,6 +195,81 @@ class TraceRoundsView final : public AgentApp::IAgentView {
         transcript->verticalScrollBar()->setValue(transcript->verticalScrollBar()->maximum());
         require(window_->grab().save(root_+(restore_?"/restored-chat.png":"/fresh-chat.png")),"Chat capture failed");
     }
+    void layout() {
+        QCoreApplication::sendPostedEvents(window_,QEvent::MetaCall);
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::LayoutRequest);
+    }
+    void mouse(QEvent::Type type,QPoint pos,Qt::MouseButton button,Qt::MouseButtons down) {
+        QMouseEvent event(type,QPointF(pos),QPointF(window_->mapToGlobal(pos)),button,down,Qt::NoModifier);
+        event.ignore();
+        QCoreApplication::sendEvent(window_,&event);
+        require(event.isAccepted(),QString("Inspector divider rejected mouse event %1 at (%2,%3)")
+                .arg(int(type)).arg(pos.x()).arg(pos.y()));
+    }
+    void beginLayoutCheck() {
+        auto* left=widget<QDockWidget>("HierarchyUI");
+        auto* middle=window_->centralWidget();
+        auto* right=widget<QDockWidget>("AgentInspectorUI");
+        window_->resize(2048,1050);
+        layout();
+        require(window_->grab().save(root_+"/execution-wide.png"),"Wide execution capture failed");
+        const auto near=[this](int width,int percent) {
+            return qAbs(100*width-percent*window_->width())<=window_->width();
+        };
+        require(window_->width()==2048 && near(left->width(),15) && near(middle->width(),48) && near(right->width(),37),
+                QString("Unexpected execution widths %1 / %2 / %3 of %4")
+                    .arg(left->width()).arg(middle->width()).arg(right->width()).arg(window_->width()));
+        window_->resize(1120,768);
+        layout();
+        require(window_->width()==1120 && left->width()>=left->minimumWidth() && right->width()>=right->minimumWidth() &&
+                middle->width()*3>=window_->width(),"Narrow window squeezed the execution panes");
+        for (auto name : {"sessionTree","agentTimeline","workbenchTurn","traceReplay","agentDetails"}) {
+            auto* item=widget<QWidget>(name);
+            if (auto* area=qobject_cast<QAbstractScrollArea*>(item)) item=area->viewport();
+            require(item->isVisibleTo(window_) && !item->visibleRegion().isEmpty() &&
+                    window_->rect().contains(QRect(item->mapTo(window_,QPoint()),item->size())),
+                    QString("Narrow execution control clipped: ")+name);
+        }
+        window_->resize(2048,1050);
+        layout();
+        beforeDrag_=right->width();
+        const QPoint start((middle->geometry().right()+right->x()+1)/2,right->geometry().center().y());
+        require(window_->isSeparator(start),QString("No divider at (%1,%2), middle ends at %3, inspector starts at %4")
+                .arg(start.x()).arg(start.y()).arg(middle->geometry().right()).arg(right->x()));
+        dragEnd_=start+QPoint(100,0);
+        mouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+        mouse(QEvent::MouseMove,dragEnd_,Qt::NoButton,Qt::LeftButton);
+        // Leave the button held across the host frame.
+        phase_=Dragging;
+    }
+    int finishLayoutCheck() {
+        auto* middle=window_->centralWidget();
+        auto* right=widget<QDockWidget>("AgentInspectorUI");
+        // A pending host tick can precede Qt's zero timer for the separator.
+        // Dispatch pending events once, without waiting for any width change.
+        const int onEntry=right->width();
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        const int held=right->width();
+        mouse(QEvent::MouseButtonRelease,dragEnd_,Qt::LeftButton,Qt::NoButton);
+        layout();
+        const int adjusted=right->width();
+        require(held<beforeDrag_-50 && adjusted<beforeDrag_-50,
+                QString("Inspector divider did not move (before %1, next frame %2, held %3, released %4)")
+                    .arg(beforeDrag_).arg(onEntry).arg(held).arg(adjusted));
+        window_->resize(1120,768);
+        layout();
+        require(window_->width()==1120 && right->width()<adjusted,"Narrow window did not constrain the adjusted inspector");
+        window_->resize(2048,1050);
+        layout();
+        require(window_->width()==2048 && qAbs(right->width()-adjusted)<=1,
+                QString("Resizing reset the adjusted inspector (%1 -> %2)").arg(adjusted).arg(right->width()));
+        auto* tree=widget<QTreeWidget>("sessionTree");
+        tree->setCurrentItem(SessionTreeDriver::row(tree,sid_));
+        layout();
+        require(!right->isVisibleTo(window_) && widget<QTextBrowser>("messageHistory")->isVisibleTo(window_) &&
+                middle->geometry().right()==window_->contentsRect().right(),"Conversation retained empty inspector space");
+        return adjusted;
+    }
     void verify() {
         const auto turns = history_->Turns(sid_);
         require(turns.size() == 2, "Expected exactly two parent turns");
@@ -194,10 +277,22 @@ class TraceRoundsView final : public AgentApp::IAgentView {
         require(history_->Agents(one).size() == 1 && history_->Agents(two).size() == 3,
                 "Incorrect dynamic delegation counts");
         const auto first = marker("first"), left = marker("left"), right = marker("right");
-        if (qEnvironmentVariableIsSet("AGENT_TRACE_PROTOCOL")) verifyConversation();
-        else window_->grab().save(root_+(restore_?"/restored-chat.png":"/fresh-chat.png"));
-        inspect(one, first, {left, right});
+        int adjusted=0;
+        if (phase_==Dragging) {
+            adjusted=finishLayoutCheck();
+        } else {
+            const bool offline=qEnvironmentVariableIsSet("AGENT_TRACE_PROTOCOL");
+            if (offline) verifyConversation();
+            else window_->grab().save(root_+(restore_?"/restored-chat.png":"/fresh-chat.png"));
+            inspect(one, first, {left, right});
+            if (!restore_ && offline) return beginLayoutCheck();
+        }
         inspect(two, QStringLiteral("子任务回执"), {first});
+        if (adjusted) {
+            layout();
+            require(qAbs(widget<QDockWidget>("AgentInspectorUI")->width()-adjusted)<=1,
+                    "Opening another round reset the manually adjusted inspector");
+        }
         QSet<QString> childMarkers;
         QJsonArray report;
         QJsonObject proof;
@@ -333,8 +428,19 @@ class TraceRoundsView final : public AgentApp::IAgentView {
             if ((window_ = qobject_cast<QMainWindow*>(w))) break;
     }
     void Update(AgentApp::AgentViewApi*) override {
+        if (phase_ == Done || updating_) return;
+        QScopedValueRollback<bool> guard(updating_,true);
+        try {
+            advance();
+        } catch (const std::exception& error) {
+            phase_ = Done;
+            std::fprintf(stderr, "TraceRounds %s failed: %s\n", restore_ ? "restored" : "fresh", error.what());
+            std::fflush(stderr);
+            QApplication::exit(1);
+        }
+    }
+    void advance() {
         require(window_ && elapsed_.elapsed() < 480000, "Two-round acceptance timed out");
-        if (phase_ == Done) return;
         if (qEnvironmentVariableIsSet("AGENT_TRACE_PROTOCOL")) {
             QFile failure(root_ + "/protocol-failure");
             if (failure.open(QIODevice::ReadOnly))
