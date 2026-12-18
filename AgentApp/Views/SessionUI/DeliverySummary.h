@@ -1,9 +1,11 @@
 #pragma once
 
 #include "IChangeSetModule.h"
+#include <QHash>
 
 struct DeliverySummary {
     QString conclusions, verification;
+    QHash<QString, QString> outputPaths;
     bool operator==(const DeliverySummary&) const = default;
 };
 

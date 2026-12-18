@@ -15,6 +15,7 @@
 
 #include <QHash>
 #include <QStringList>
+#include <optional>
 
 class IProjectModule;
 class IProjectExecutionModule;
@@ -60,12 +61,13 @@ private:
     void RefreshWorkflow();
     void ReloadModelProfiles();
     void ShowModelProfile(const QString& id);
-    bool CanChangeModel(const AgentConversation& state) const;
+    bool CanChangeModel(const AgentConversation& state, const QList<AgentCollaborationWork>& ownedWork) const;
     void RefreshDeliveries();
-    void DisplayTranscript(const QString& thread, const AgentConversation& state, qint64 blockedTicket);
+    void DisplayTranscript(const QString& thread, const AgentConversation& state);
     using HistoryDone = std::function<void(const QString&)>;
     void LoadHistoryPage(const QString& session, const QString& thread, HistoryDone done);
     void ChangeTranscriptPage(QPushButton* button);
+    void ShowLatestConversation();
     void LoadEarlierConversation();
     void CancelConversationLoad();
     ICodexHistoryPages* nativePages_ = nullptr;
@@ -85,14 +87,15 @@ private:
     quint64 selectionEpoch_=0, reportRequest_=0;
     QList<ConversationDelivery> deliveries_;
     QList<CollaborationRequest> conversationOrders_;
-    void RefreshOutgoing(const AgentConversation& state);
+    void RefreshOutgoing();
     void UpdateDispatchNotice(const QString& draft);
     void ResumeOutgoing();
     QList<AgentOutgoingDispatch> outgoing_;
     AgentOutgoingDispatch shownDispatch_;
-    QString lastGoal_;
+    bool outgoingDirty_ = true;
+    QSet<qint64> blockedTickets_;
     qint64 chosenTicket_ = 0;
-    bool repeatGoal_ = false;
+    bool duplicateDraft_ = false;
     QSet<qint64> ticketNumbers_;
     void CreateApprovalMenu();
     void ShowApprovalMode(AgentApprovalMode mode);
@@ -108,7 +111,7 @@ private:
     void RecoverUnsent();
     void UpdateComposerActions();
     AgentTraceRef continueTurn_, pressedTurn_;
-    bool CanContinueTurn(const AgentConversation& state) const;
+    bool CanContinueTurn(const AgentConversation& state, const QList<AgentCollaborationWork>& ownedWork) const;
     void ContinueTurn();
     void OpenReaAnalysis();
     QPushButton* reaAnalysisButton_ = nullptr;
@@ -127,6 +130,7 @@ private:
     ISessionDispatchReceipts* dispatchReceipts_ = nullptr;
     ISessionDispatchRecovery* dispatchRecovery_ = nullptr;
     AgentCollaborationWork recoverable_;
+    std::optional<AgentCollaborationWork> pressedDispatch_;
     IToolRunModule* tools_ = nullptr;
     IApprovalModule* approvals_ = nullptr;
     QLabel* conversationCrumb_ = nullptr;

@@ -226,7 +226,8 @@ inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& resul
     if (verb == "rea_inspect")
         return reaResult(start.toolTarget, body, result.outcome=="error", compact,
                          result.toolTarget.value("receiptTruncated").toBool());
-    const bool create = verb == "create_file", edit = verb == "edit_file", stage = verb == "ticket_stage_text";
+    const bool create = verb == "create_file" || verb == "ticket_create_file";
+    const bool edit = verb == "edit_file", stage = verb == "ticket_stage_text";
     const bool exportCommand = verb == "export_command";
     if (verb.startsWith("ticket_")) verb.remove(0, 7);
     const bool read = verb == "read_file", directory = verb == "list_directory";

@@ -29,7 +29,8 @@ public:
         row->addWidget(edit, 1);
         row->addWidget(browse);
         addLayout(row);
-        auto* hint = new QLabel(QStringLiteral("留空使用项目下的 Output。相对路径以项目根目录为准，会话中指定的位置优先。")
+        auto* hint = new QLabel(QStringLiteral("留空使用项目下的 Output。相对路径以项目根目录为准，普通会话中指定的位置优先。"
+                                             "主、子会话和获授权的工单可在此新建输出文件。")
 #ifdef Q_OS_WIN
             + QStringLiteral("支持已映射的网络驱动器。")
 #endif

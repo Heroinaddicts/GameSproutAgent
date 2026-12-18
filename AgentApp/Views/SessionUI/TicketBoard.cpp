@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QPainter>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QStackedWidget>
 #include <QTextBrowser>
 #include <QTimer>
@@ -29,6 +30,23 @@ QString route(const QString& p, const QString& s, qint64 n) {
     return url.toString(QUrl::FullyEncoded).toHtmlEscaped();
 }
 } // namespace
+
+DispatchBlockerText dispatchBlockerText(const AgentCollaborationWork& work) {
+    if (work.phase != "blocked" || work.kind != "execute" || work.userStopped) return {};
+    if (!work.continueBlockReason.isEmpty()) {
+        const auto title = work.blockerCode == "delivery_scope_unavailable"
+            ? QStringLiteral("当前无法继续 · 上次交付范围未授权") : QStringLiteral("当前无法继续");
+        return {title, work.continueBlockReason, true};
+    }
+    if (work.blockerCode == "delivery_scope_unavailable")
+        return {QStringLiteral("交付范围未授权"), QStringLiteral("请发单方核对项目输出目录和接单会话的职责范围，按原单限制调整交付位置。")};
+    if (work.blockerCode == "missing_receipt")
+        return {QStringLiteral("缺少交付回执"), QStringLiteral("发单方仍在等待交付，请执行方核对工单记录，确认缺失后补交。")};
+    if (work.blockerCode == "execution_failed")
+        return {QStringLiteral("执行失败"), QStringLiteral("发单方仍在等待本次交付，请先在执行会话核对已有结果。")};
+    return {};
+}
+
 TicketBoard::TicketBoard(IProjectModule& projects, ISessionModule& sessions, ICollaborationModule& tickets)
     : projects_(projects), sessions_(sessions), tickets_(tickets) {
     setObjectName("boardPage");
@@ -97,6 +115,30 @@ TicketBoard::TicketBoard(IProjectModule& projects, ISessionModule& sessions, ICo
             navigate(q.queryItemValue("project"), q.queryItemValue("session"), q.queryItemValue("number").toLongLong());
     });
 }
+
+TicketBoard::Blockers TicketBoard::BlockedExecutions(const QString& owner) const {
+    Blockers result;
+    for (const auto& work : sessions_.CollaborationWork(owner)) {
+        if (work.kind != "execute" || work.phase != "blocked") continue;
+        const auto issue = dispatchBlockerText(work);
+        const auto text = issue.current ? issue.cause + QStringLiteral(" · ") + issue.guidance
+                        : issue.cause.isEmpty() ? CollaborationPresentation::workLabel(work)
+                        : QStringLiteral("受阻 · ") + issue.cause;
+        result.insert({work.number, work.revision}, text);
+    }
+    return result;
+}
+
+void TicketBoard::WorkChanged(const QString& owner, bool busy) {
+    // A worker can stop without changing the ticket revision. Ignore streaming
+    // updates and sessions that have no execution on the visible board.
+    const auto shown = displayedBlockers_.constFind(owner);
+    if (shown == displayedBlockers_.cend() || (busy && (shown->isEmpty() || busyOwners_.contains(owner)))) return;
+    if (*shown != BlockedExecutions(owner)) Refresh();
+    if (busy) busyOwners_.insert(owner);
+    else busyOwners_.remove(owner);
+}
+
 void TicketBoard::Refresh() {
     const auto project = projects_.ActiveProjectId(), sid = sessions_.ActiveSessionId(project);
     const auto rows = sessions_.Sessions(project);
@@ -113,8 +155,17 @@ void TicketBoard::Refresh() {
     crumb_->setText(map ? projectName + QStringLiteral("    ›    工单关系")
                         : QStringLiteral("工作区    ›    全部项目"));
     title_->setText(map ? names.value(sid, QStringLiteral("会话关系图")) : QStringLiteral("工单看板"));
+    displayedBlockers_.clear();
+    busyOwners_.clear();
+    const auto blocker = [this](const CollaborationRequest& ticket) -> QString {
+        if (ticket.status != "accepted" && ticket.status != "returned") return {};
+        const auto& owner = ticket.responderId;
+        if (!displayedBlockers_.contains(owner)) displayedBlockers_.insert(owner, BlockedExecutions(owner));
+        return displayedBlockers_.value(owner).value({ticket.number, ticket.revision});
+    };
     if (!map) {
         QStringList lanes[4];
+        bool paused = false;
         for (const auto& p : projects_.Projects())
             for (const auto& s : sessions_.Sessions(p.id))
                 for (const auto& t : tickets_.Requests(p.id, s.id))
@@ -123,22 +174,32 @@ void TicketBoard::Refresh() {
                                    : t.status == "delivered"                           ? 2
                                    : (t.status == "signed" || t.status == "withdrawn") ? 3
                                                                                        : 1;
-                        auto status = CollaborationPresentation::state(t.status);
-                        const auto progress = WorkflowPresentation::progress(t);
-                        if (!progress.isEmpty()) status += QStringLiteral(" · ") + progress;
+                        auto status = blocker(t);
+                        if (status.isEmpty()) {
+                            status = CollaborationPresentation::state(t.status);
+                            const auto progress = WorkflowPresentation::progress(t);
+                            if (!progress.isEmpty()) status += QStringLiteral(" · ") + progress;
+                        } else paused = true;
                         lanes[lane] << "<p><a style='color:#196448' href='" + route(p.id, s.id, t.number) + "'>#" +
                                            QString::number(t.number) + "　" + esc(t.title) + "</a><br>" + esc(p.name) +
                                            " / " + esc(s.name) + "<br>" +
                                            esc(status) + "</p>";
                     }
         QString html = "<table width='100%' cellspacing='8' cellpadding='12'><tr>";
-        const QStringList heads = {QStringLiteral("待接单"), QStringLiteral("执行中"), QStringLiteral("待验收"),
-                                   QStringLiteral("已结束")};
+        const QStringList heads = {QStringLiteral("待接单"), paused ? QStringLiteral("执行中 / 受阻") : QStringLiteral("执行中"),
+                                   QStringLiteral("待签收"), QStringLiteral("已签收 / 已撤回")};
         for (int i = 0; i < 4; ++i)
             html += "<td width='25%' valign='top' bgcolor='#edf3e9'><b>" + heads[i] + "　" +
                     QString::number(lanes[i].size()) + "</b>" +
                     (lanes[i].isEmpty() ? QStringLiteral("<p>暂无工单</p>") : lanes[i].join("")) + "</td>";
-        list_->setHtml(html + "</tr></table>");
+        html+="</tr></table>";
+        if (html==lanesHtml_) return;
+        const auto x=list_->horizontalScrollBar()->value();
+        const auto y=list_->verticalScrollBar()->value();
+        lanesHtml_=html;
+        list_->setHtml(lanesHtml_);
+        list_->horizontalScrollBar()->setValue(x);
+        list_->verticalScrollBar()->setValue(y);
         return;
     }
     auto* scene = map_->scene();
@@ -211,14 +272,15 @@ void TicketBoard::Refresh() {
         QString info = s.responsibility;
         if (!req.isEmpty()) {
             const auto& t = req.last();
-            info =
-                "#" + QString::number(t.number) + " · " + t.title + " · " + CollaborationPresentation::state(t.status);
+            const auto issue = blocker(t);
+            info = "#" + QString::number(t.number) + " · " +
+                   (issue.isEmpty() ? t.title + " · " + CollaborationPresentation::state(t.status) : issue + " · " + t.title);
             if (t.requesterId != s.id) info += QStringLiteral(" · 来自 ") + names.value(t.requesterId);
         }
         auto* brief = new QLabel;
         brief->setTextFormat(Qt::PlainText);
         brief->setText(brief->fontMetrics().elidedText(info, Qt::ElideRight, 204));
-        brief->setToolTip(info);
+        brief->setToolTip(QStringLiteral("<qt>%1</qt>").arg(esc(info)));
         c->addWidget(brief);
         connect(open, &QPushButton::clicked, this, [this, project, id = s.id] {
             QTimer::singleShot(0, this, [this, project, id] {

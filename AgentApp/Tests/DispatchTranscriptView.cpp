@@ -1,5 +1,7 @@
 #include "DispatchFixtureAdapter.h"
+#include "IAgentHistory.h"
 #include "ICollaborationModule.h"
+#include "IProjectSetup.h"
 #include "ISessionModule.h"
 
 #include <QApplication>
@@ -22,6 +24,8 @@
 #include <QThread>
 #include <QMainWindow>
 #include <QTextBrowser>
+#include <QWheelEvent>
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 
@@ -33,8 +37,10 @@ void check(bool ok, const QString& error) {
 class DispatchTranscriptView final : public AgentApp::IAgentView {
     DispatchFixtureAdapter* adapter_ = nullptr;
     ISessionModule* sessions_ = nullptr;
+    IProjectModule* projects_ = nullptr;
     ISessionDispatchReceipts* receipts_ = nullptr;
     ICollaborationModule* collaboration_ = nullptr;
+    IAgentTraceWriter* writer_ = nullptr;
     QMainWindow* window_ = nullptr;
     QTextBrowser* transcript_ = nullptr;
     QString main_, implementation_, tests_;
@@ -43,11 +49,14 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
     const QString goal_ = "Share the Log API snapshot and independent results.";
     QElapsedTimer timer_;
     int step_ = 0;
+    QString pendingText_, stream_, reading_;
+    int readingY_=0, width_=0;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         adapter_ = api->GetAgentModule<DispatchFixtureAdapter>("CodexAdapterModule");
+        writer_=dynamic_cast<IAgentTraceWriter*>(api->GetAgentModule<IAgentHistory>("AgentRunModule"));
         receipts_ = api->GetAgentModule<ISessionDispatchReceipts>("SessionModule");
-        return adapter_ && receipts_ && AgentGetModule(api,sessions_,SessionModule) &&
+        return adapter_ && receipts_ && AgentGetModule(api,projects_,ProjectModule) && AgentGetModule(api,sessions_,SessionModule) &&
                AgentGetModule(api,collaboration_,CollaborationModule);
     }
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
@@ -65,8 +74,9 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
             return;
         }
         if (pass_ == "receipts") {
-            for (const QString name : {"Implementation","Tests"})
-                check(sessions_->CreateChildSession("p",name,name,".",error),error);
+            check(sessions_->CreateChildSession("p","Implementation","Implementation",".",error),error);
+            // The fixture's original output directory is outside this worker's assignment.
+            check(sessions_->CreateChildSession("p","Tests","Tests","GFoundation",error),error);
         }
         for (const auto& session : sessions_->Sessions("p")) {
             if (session.parentSessionId.isEmpty()) main_ = session.id;
@@ -334,6 +344,338 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
         check(transcript_->toPlainText().contains(QStringLiteral("答复末尾标记")),"Lost original final reply");
         verifyRecordCard(false);
     }
+    void sendFromHistory() {
+        window_->resize(1024,768);
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::LayoutRequest);
+        auto* input=window_->findChild<QPlainTextEdit*>("messageInput");
+        auto* send=window_->findChild<QPushButton*>("sendButton");
+        check(input && send && input->isVisible() && send->isVisible(),"Missing conversation composer");
+        input->setPlainText(longRequest_.repeated(3)+QStringLiteral("新请求尾部"));
+        auto* bar=transcript_->verticalScrollBar();
+        bar->setSliderDown(true);
+        bar->setSliderPosition(bar->maximum()/2);
+        bar->setSliderDown(false);
+        check(bar->value()>0 && bar->value()<bar->maximum() && send->isEnabled(),
+              "Expected a scrollable dispatch conversation before sending");
+        send->click();
+        check(input->toPlainText().isEmpty(),"Composer did not submit the new message");
+        pendingText_=QStringLiteral("新请求尾部");
+    }
+    void checkTail(const QString& marker) const {
+        auto* layout=transcript_->document()->documentLayout();
+        layout->documentSize();
+        const auto cursor=transcript_->document()->find(marker);
+        auto* bar=transcript_->verticalScrollBar();
+        check(!cursor.isNull() && bar->maximum()>0 && bar->value()==bar->maximum() &&
+              transcript_->viewport()->rect().contains(transcript_->cursorRect(cursor).center()),
+              QStringLiteral("Conversation missed %1 after layout (scroll %2/%3)")
+                  .arg(marker).arg(bar->value()).arg(bar->maximum()));
+    }
+    void captureScroll(const QString& suffix) const {
+        const auto stem=qEnvironmentVariable("ARCHIVE_CAPTURE");
+        if (!stem.isEmpty()) check(window_->grab().save(stem+suffix),"Cannot capture conversation scroll");
+    }
+    void checkReading() const {
+        auto* bar=transcript_->verticalScrollBar();
+        const auto cursor=transcript_->document()->find(reading_);
+        const auto rect=transcript_->cursorRect(cursor);
+        check(!cursor.isNull() && bar->value()<bar->maximum() &&
+              transcript_->viewport()->rect().contains(rect.center()) && qAbs(rect.top()-readingY_)<=rect.height(),
+              QStringLiteral("Reading anchor moved from y=%1 to %2 (scroll %3/%4)")
+                  .arg(readingY_).arg(rect.top()).arg(bar->value()).arg(bar->maximum()));
+    }
+    void checkBoardScroll() const {
+        auto* board=window_->findChild<QPushButton*>("workbenchBoard");
+        auto* tickets=window_->findChild<QPushButton*>("ticketsTab");
+        auto* lanes=window_->findChild<QTextBrowser*>("ticketLanes");
+        check(board && tickets && lanes,"Missing ticket board controls");
+        board->click();
+        tickets->click();
+        // Keep the two real receipts and make the lanes scrollable on any screen.
+        lanes->setFixedHeight(90);
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::LayoutRequest);
+        const auto text=lanes->toPlainText();
+        check(lanes->isVisible() && text.contains("#1") && text.contains("#2"),"Missing dispatch lanes");
+        auto* bar=lanes->verticalScrollBar();
+        bar->setValue(bar->maximum()/2);
+        const int previous=bar->value();
+        check(previous>0,"Ticket lanes did not overflow");
+        tickets->click();
+        check(lanes->toPlainText()==text && bar->value()==previous,"Board refresh lost the ticket reading position");
+    }
+    void verifyBlockers() {
+        const auto goal=QStringLiteral("请在默认输出目录生成一份校对清单。");
+        auto* home=window_->findChild<QPushButton*>("workbenchHome");
+        auto* board=window_->findChild<QPushButton*>("workbenchBoard");
+        auto* lanes=window_->findChild<QTextBrowser*>("ticketLanes");
+        check(home && board && lanes,"Missing workbench navigation");
+        QString error;
+        if (step_==13) {
+            home->click();
+            check(sessions_->Send(main_,goal,error),error);
+            ++step_;
+            return;
+        }
+        if (step_==14) {
+            const auto chat=sessions_->Conversation(main_);
+            if (!chat.canInterrupt) return;
+            CollaborationRequest ticket;
+            check(collaboration_->Create("p",main_,tests_,QStringLiteral("整理清单"),goal,{},"check-list",ticket,error,
+                                         0,0,{"thread-"+main_,chat.lastTurnId,goal},0),error);
+            adapter_->Complete(main_,QStringLiteral("已派出校对任务。"));
+            ++step_;
+            return;
+        }
+        const auto work=sessions_->CollaborationWork(tests_);
+        if (work.isEmpty()) return;
+        check(work.size()==1,"More than one assignment for the same request");
+        const auto& job=work.first();
+        const auto turns=adapter_->Turns(tests_).size();
+        if (job.phase=="running" && sessions_->Conversation(tests_).canInterrupt) {
+            if (step_==16) {
+                check(turns<=2,"A missing receipt triggered repeated execution");
+                adapter_->Complete(tests_,QStringLiteral("正在整理清单。"));
+            } else if (step_==17) {
+                board->click();
+                check(lanes->isVisible() && !lanes->toPlainText().contains(QStringLiteral("缺少交付回执")),
+                      "Resumed work retained its stale blocker");
+                adapter_->FailTurn(tests_,QStringLiteral("模拟中断, url: https://example.invalid/?token=hidden-fixture"));
+                ++step_;
+            } else check(false,"Unexpected worker execution");
+            return;
+        }
+        if (job.phase!="blocked") return;
+        const auto cause=step_==15 ? QStringLiteral("交付范围未授权") :
+                         step_==16 ? QStringLiteral("缺少交付回执") : QStringLiteral("执行失败");
+        // On failure the board was already open. The ticket revision did not change.
+        if (step_!=18) board->click();
+        check(lanes->isVisible() && lanes->toPlainText().count(cause)==1,"Missing or duplicated blocker in ticket lanes");
+        home->click();
+        check(adapter_->Turns(tests_).size()==turns,"Viewing a blocker started another turn");
+        auto* title=window_->findChild<QLabel*>("dispatchTitle");
+        auto* reason=window_->findChild<QLabel*>("dispatchReason");
+        auto* resume=window_->findChild<QPushButton*>("resumePeerButton");
+        auto* notice=window_->findChild<QWidget*>("dispatchNotice");
+        check(notice && notice->isVisible() && title && reason && resume && title->text().contains(cause) &&
+              title->text().contains("Tests") && title->text().contains("#"+QString::number(job.number)) &&
+              !reason->text().isEmpty() && !reason->text().contains("hidden-fixture") &&
+              !notice->toolTip().contains("hidden-fixture"),"Incorrect coordinator notice for "+job.blockerCode);
+        if (step_==15) {
+            check(job.blockerCode=="delivery_scope_unavailable" && !turns && !resume->isVisible() &&
+                  !job.continueBlockReason.isEmpty() &&
+                  reason->text().contains(QStringLiteral("输出目录")),"Unavailable destination offered retry");
+            auto* setup=dynamic_cast<IProjectSetup*>(projects_);
+            check(setup && setup->SetOutputDirectory("p","GFoundation",error),error);
+        } else if (step_==16) {
+            check(job.blockerCode=="missing_receipt" && reason->text().contains(QStringLiteral("核对")),
+                  "A text-only reply looked delivered");
+            // The same completed turn is still missing its receipt, but the
+            // current output grant can change while the requester reads it.
+            auto* setup=dynamic_cast<IProjectSetup*>(projects_);
+            auto* recovery=dynamic_cast<ISessionDispatchRecovery*>(sessions_);
+            check(setup && recovery && job.continueBlockReason.isEmpty() && resume->isVisible(),
+                  "A missing receipt with a valid output grant was not recoverable");
+            board->click();
+            check(lanes->isVisible() && setup->SetOutputDirectory("p",{},error),
+                  "Cannot restore the original out-of-scope output");
+            const auto owner=sessions_->CollaborationWork(tests_);
+            const auto outgoing=recovery->OutgoingDispatches(main_);
+            const auto match=std::find_if(outgoing.cbegin(),outgoing.cend(),[&](const auto& row) {
+                return row.owner==tests_ && row.work.number==job.number;
+            });
+            check(owner.size()==1 && match!=outgoing.cend() && !match->canContinue &&
+                  owner.first()==job && match->work==job && owner.first().detail==job.detail &&
+                  owner.first().blockerCode==job.blockerCode,"A live refusal replaced the historical failure");
+            const auto current=owner.first().continueBlockReason;
+            check(!current.isEmpty() && current!=job.detail && match->work.continueBlockReason==current,
+                  "Requester and worker disagree about the current admission reason");
+            check(lanes->isVisible() && lanes->toPlainText().count(current)==1,
+                  "Open board missed the new output restriction");
+            home->click();
+            check(!resume->isVisible() && reason->text()==current,"Missing current admission reason");
+            check(!recovery->ContinueDispatch(main_,job,error) && error==current,
+                  "An exact request lost its current scope denial");
+            auto stale=job;
+            ++stale.revision;
+            check(!recovery->ContinueDispatch(main_,stale,error) && !error.isEmpty() && !error.contains(current) &&
+                  !recovery->ContinueDispatch(implementation_,job,error) && !error.isEmpty() && !error.contains(current),
+                  "Stale or unrelated requester learned the current refusal");
+            board->click();
+            check(setup->SetOutputDirectory("p","GFoundation",error),error);
+            check(lanes->isVisible() && !lanes->toPlainText().contains(current) && lanes->toPlainText().count(cause)==1,
+                  "Open board did not restore the original blocker after the grant changed");
+            home->click();
+            const auto restored=sessions_->CollaborationWork(tests_);
+            check(restored.size()==1 && restored.first()==job && restored.first().continueBlockReason.isEmpty() &&
+                  !reason->text().contains(current) && adapter_->Turns(tests_).size()==turns,
+                  "Changing the output grant resumed work or retained the obsolete refusal");
+        } else {
+            check(step_==18 && job.blockerCode=="execution_failed" && reason->text().contains(QStringLiteral("模拟中断")),
+                  "Execution failure lost its safe explanation");
+            std::puts("Verified automatic collaboration restore-receipts");
+            step_=-1;
+            window_->close();
+            return;
+        }
+        check(resume->isVisible() && resume->isEnabled(),"Host-authorized recovery unavailable");
+        resume->click();
+        ++step_;
+    }
+    void verifyScroll() {
+        // Wait for the named content, then cross the queued layout boundary once.
+        // Never wait for or repair the scroll position under test.
+        if (!pendingText_.isEmpty()) {
+            if (transcript_->document()->find(pendingText_).isNull()) return;
+            pendingText_.clear();
+            QCoreApplication::sendPostedEvents(nullptr,QEvent::LayoutRequest);
+            return;
+        }
+        auto* latest=window_->findChild<QPushButton*>("conversationLatest");
+        auto* bar=transcript_->verticalScrollBar();
+        auto* view=transcript_->viewport();
+        check(latest,"Missing latest conversation button");
+        switch (step_) {
+        case 1: {
+            const auto chat=sessions_->Conversation(main_);
+            check(writer_ && chat.canInterrupt,"No live conversation for progress");
+            checkTail(QStringLiteral("新请求尾部"));
+            pendingText_=QStringLiteral("取证进展尾部");
+            writer_->Observe({main_,"thread-"+main_,chat.lastTurnId,{}},"progress","collect",pendingText_);
+            break;
+        }
+        case 2:
+            checkTail(QStringLiteral("取证进展尾部"));
+            for (int n=1; n<=48; ++n)
+                stream_+=QStringLiteral("核对记录 %1 · 已检查本项交付证据。\n").arg(n);
+            pendingText_=QStringLiteral("首段回复尾部");
+            stream_+=pendingText_;
+            adapter_->StreamAssistant(main_,stream_);
+            break;
+        case 3:
+            checkTail(QStringLiteral("首段回复尾部"));
+            width_=view->width();
+            window_->resize(1420,720);
+            break;
+        case 4: {
+            check(view->width()!=width_,"Following did not exercise viewport reflow");
+            checkTail(QStringLiteral("首段回复尾部"));
+            pendingText_=QStringLiteral("排队增量尾部");
+            stream_+="\n"+QStringLiteral("正在补充交付说明。\n").repeated(12)+pendingText_;
+            adapter_->StreamAssistant(main_,stream_);
+            // Leave the tail before the queued conversation refresh is delivered.
+            const auto p=view->rect().center();
+            const int before=bar->value(), maximum=bar->maximum();
+            QWheelEvent up(QPointF(p),QPointF(view->mapToGlobal(p)),{},QPoint(0,360),
+                           Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+            QCoreApplication::sendEvent(view,&up);
+            // A cursor hit on the card margin or a wrapped block need not identify
+            // a visible line. Track the unique marker nearest the viewport centre.
+            int distance=view->height();
+            for (int n=1; n<=48; ++n) {
+                const auto marker=QStringLiteral("核对记录 %1 ·").arg(n);
+                const auto cursor=transcript_->document()->find(marker);
+                if (cursor.isNull()) continue;
+                const auto rect=transcript_->cursorRect(cursor);
+                const int offset=qAbs(rect.center().y()-p.y());
+                if (!view->rect().contains(rect.center()) || offset>=distance) continue;
+                distance=offset;
+                reading_=marker;
+                readingY_=rect.top();
+            }
+            auto hit=transcript_->cursorForPosition(p);
+            hit.select(QTextCursor::LineUnderCursor);
+            check(bar->value()<before && bar->value()<bar->maximum() && !reading_.isEmpty(),
+                  QStringLiteral("Wheel did not move into earlier response lines (scroll %1/%2 -> %3/%4, "
+                                 "viewport %5x%6, accepted %7, anchor '%8' y=%9, centre '%10')")
+                      .arg(before).arg(maximum).arg(bar->value()).arg(bar->maximum())
+                      .arg(view->width()).arg(view->height()).arg(up.isAccepted())
+                      .arg(reading_).arg(readingY_).arg(hit.selectedText().left(60)));
+            break;
+        }
+        case 5:
+            checkReading();
+            check(latest->isVisible() && latest->isEnabled(),"Latest-page reader cannot resume following");
+            captureScroll(".reading.png");
+            window_->resize(1024,768);
+            pendingText_=QStringLiteral("重排后增量尾部");
+            stream_+="\n"+pendingText_;
+            adapter_->StreamAssistant(main_,stream_);
+            break;
+        case 6:
+            checkReading();
+            check(view->width()==width_,"Reading did not exercise viewport reflow");
+            latest->click();
+            break;
+        case 7: {
+            checkTail(QStringLiteral("重排后增量尾部"));
+            check(!latest->isVisible(),"Latest action stayed visible at the tail");
+            QKeyEvent up(QEvent::KeyPress,Qt::Key_PageUp,Qt::NoModifier);
+            QCoreApplication::sendEvent(transcript_,&up);
+            check(bar->value()<bar->maximum(),"Page Up failed to leave the conversation tail");
+            bar->setSliderDown(true);
+            bar->setSliderPosition(bar->maximum());
+            bar->setSliderDown(false);
+            pendingText_=QStringLiteral("手动回底后增量尾部");
+            stream_+="\n"+QStringLiteral("复核已完成。\n").repeated(8)+pendingText_;
+            adapter_->StreamAssistant(main_,stream_);
+            break;
+        }
+        case 8:
+            checkTail(QStringLiteral("手动回底后增量尾部"));
+            pendingText_=QStringLiteral("最终回复尾部");
+            adapter_->Complete(main_,stream_+"\n\n"+pendingText_);
+            break;
+        case 9: {
+            checkTail(QStringLiteral("最终回复尾部"));
+            check(!sessions_->Conversation(main_).busy && transcript_->toPlainText().count("首段回复尾部")==1,
+                  "Streamed reply was duplicated or failed to settle");
+            captureScroll(".tail.png");
+            window_->resize(1420,720);
+            QString error;
+            check(sessions_->Send(main_,QStringLiteral("请逐项说明校对结果。"),error),error);
+            break;
+        }
+        case 10:
+            if (!sessions_->Conversation(main_).canInterrupt) return;
+            stream_.clear();
+            for (int n=1; n<=151; ++n)
+                stream_+=QStringLiteral("校对条目 %1 · 结论符合预期。\n").arg(n);
+            pendingText_=QStringLiteral("逐项校对尾部");
+            stream_+=pendingText_;
+            adapter_->StreamAssistant(main_,stream_);
+            break;
+        case 11: {
+            checkTail(QStringLiteral("逐项校对尾部"));
+            reading_=QStringLiteral("校对条目 76 ·");
+            const auto cursor=transcript_->document()->find(reading_);
+            check(!cursor.isNull() && cursor.currentTable(),"Missing streamed review card");
+            width_=qRound(transcript_->document()->documentLayout()->frameBoundingRect(cursor.currentTable()).width());
+            bar->setSliderDown(true);
+            bar->setSliderPosition(bar->value()+transcript_->cursorRect(cursor).center().y()-view->height()/2);
+            bar->setSliderDown(false);
+            check(bar->value()>0 && bar->value()<bar->maximum() && view->rect().contains(transcript_->cursorRect(cursor).center()),
+                  "Did not reach the middle of the streaming review");
+            // Markdown joins the short lines into a single long paragraph on completion.
+            pendingText_=QStringLiteral("全部校对完成");
+            adapter_->Complete(main_,stream_+"\n\n**"+pendingText_+"**");
+            break;
+        }
+        case 12: {
+            const auto cursor=transcript_->document()->find(reading_);
+            check(!sessions_->Conversation(main_).busy && !cursor.isNull() && cursor.currentTable() &&
+                  !transcript_->toPlainText().contains("**全部校对完成**"),"Review did not finish rendering as Markdown");
+            const auto width=transcript_->document()->documentLayout()->frameBoundingRect(cursor.currentTable()).width();
+            const auto point=transcript_->cursorRect(cursor).center();
+            check(view->rect().contains(point) && bar->value()<bar->maximum() && width*3>=width_*2,
+                  QStringLiteral("Markdown displaced the middle review line or narrowed the card (y=%1/%2, width %3 -> %4)")
+                      .arg(point.y()).arg(view->height()).arg(width_).arg(width));
+            checkBoardScroll();
+            ++step_;
+            return;
+        }
+        }
+        ++step_;
+    }
     void Update(AgentApp::AgentViewApi*) override {
         if (step_ < 0) return;
         check(timer_.elapsed() < 15000,QStringLiteral("Dispatch transcript timed out at step %1").arg(step_));
@@ -371,6 +713,8 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
             return;
         }
         if (pass_ == "restore-receipts" && receipts_->DispatchReceipts(main_).isEmpty()) return;
+        if (pass_ == "restore-receipts" && step_>=13) return verifyBlockers();
+        if (pass_ == "restore-receipts" && step_>0) return verifyScroll();
         verifyLayout();
         verify();
         check(sessions_->SelectSession("p",tests_,error),error);
@@ -378,6 +722,11 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
               "Another session inherited the project's receipts");
         check(sessions_->SelectSession("p",main_,error),error);
         verify();
+        if (pass_=="restore-receipts") {
+            step_=1;
+            sendFromHistory();
+            return;
+        }
         std::printf("Verified automatic collaboration %s\n",pass_.toUtf8().constData());
         step_ = -1;
         window_->close();

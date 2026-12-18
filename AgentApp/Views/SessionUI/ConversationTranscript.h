@@ -2,10 +2,10 @@
 #include "IAgentHistory.h"
 #include "ISessionModule.h"
 #include "DeliverySummary.h"
+#include "FollowTextBrowser.h"
 #include <QHash>
 #include <QPointer>
 #include <QSet>
-#include <QTextBrowser>
 #include <QTextTable>
 #include <functional>
 
@@ -16,15 +16,18 @@ struct ConversationDelivery {
     QStringList paths;
     DeliverySummary summary;
     QString inlineNote, workflow;
+    bool blocked = false;
+    QString outputOwner;
+    int executionRevision = 0;
     bool operator==(const ConversationDelivery&) const = default;
 };
 
-class ConversationTranscript final : public QTextBrowser {
+class ConversationTranscript final : public FollowTextBrowser {
 public:
     explicit ConversationTranscript(QWidget* parent=nullptr);
     void Display(const QString& session, const QString& thread, const AgentConversation& chat,
                  const QList<SessionDispatchReceipt>& receipts, const QSet<qint64>& ticketNumbers, const IAgentHistory& history,
-                 qint64 blockedTicket = 0, const QList<ConversationDelivery>& deliveries = {},
+                 const QSet<qint64>& blockedTickets = {}, const QList<ConversationDelivery>& deliveries = {},
                  const QString& projectRoot = {}, const QHash<QString,QStringList>& publishedFiles = {});
     void InvalidateThinking(const AgentTraceRef& actor);
     std::function<void(const AgentTraceRef&)> openTrace;
@@ -33,7 +36,7 @@ public:
     std::function<void(const QString&,const QString&)> openReplyDocument;
 
 protected:
-    void resizeEvent(QResizeEvent* event) override;
+    void FitContents() override;
     void paintEvent(QPaintEvent* event) override;
 
 private:
@@ -50,7 +53,7 @@ private:
         bool folded=false, streaming=false;
         QList<Update> updates;
         bool openByDefault=false;
-        qint64 blockedTicket=0;
+        QStringList blockedTickets;
         QList<ConversationDelivery> deliveries;
         qint64 reviewTicket=0;
         QStringList documents;
@@ -82,7 +85,7 @@ private:
     void FitCard(const Card& card);
     void BeginCard(QTextCursor& cursor, Qt::Alignment side, int width, const QColor& fill, const QColor& border);
     void DrawRow(QTextCursor& cursor,qsizetype index);
-    void Redraw(qsizetype first,bool rebuild,bool follow);
+    void Redraw(qsizetype first,bool rebuild);
     QString session_, thread_, projectRoot_, tracePrefix_;
     QHash<QString,ParsedReply> parsedReplies_;
     QHash<QString,DocumentLink> documentLinks_;

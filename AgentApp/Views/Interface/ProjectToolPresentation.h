@@ -58,6 +58,8 @@ inline QString action(const QString& name, const QJsonObject& args) {
                                                   : QStringLiteral("暂存第 %1 段").arg(part);
         return label(action,path.mid(outputPrefix.size()));
     }
+    if ((name=="ticket_create_file" || name=="ticket_stage_text") && path.startsWith(outputPrefix))
+        path = QStringLiteral("输出目录/") + path.mid(outputPrefix.size());
     if (verb=="create_file") return label(QStringLiteral("创建文件"),path);
     if (name=="edit_file" || verb=="apply_patch") return label(QStringLiteral("修改文件"),path);
     if (name=="ticket_stage_text") return label(QStringLiteral("暂存草稿"),path);

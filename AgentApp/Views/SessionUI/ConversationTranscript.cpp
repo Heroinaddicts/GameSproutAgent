@@ -51,9 +51,17 @@ QString key(const QString& role,const QString& turn,qsizetype index) {
     return role + (turn.isEmpty() ? "/row/"+QString::number(index) : "/turn/"+turn);
 }
 
-void prepareReplyMarkdown(QTextDocument* document,int start,int end) {
+void prepareReplyMarkdown(QTextDocument* document,int start,int end,const QFontMetrics& measure,
+                          qsizetype longestSourceLine,int& preferred) {
     QList<QPair<int,int>> ranges;
     for (auto block=document->findBlock(start); block.isValid() && block.position()<end; block=block.next()) {
+        // Soft breaks can form a paragraph wider than any source line. Keep
+        // the original sizing for short answers, lists and tables.
+        if (block.length()-1>longestSourceLine && preferred<QWIDGETSIZE_MAX) {
+            // Avoid shaping a very long paragraph just for sizing.
+            if (block.length()>512) preferred=QWIDGETSIZE_MAX;
+            else preferred=qMax(preferred,measure.horizontalAdvance(block.text())+32);
+        }
         // Qt marks fenced code as unbreakable. Let long lines wrap in narrow bubbles.
         auto format=block.blockFormat();
         if (format.hasProperty(QTextFormat::BlockCodeLanguage) && format.nonBreakableLines()) {
@@ -85,9 +93,25 @@ void prepareReplyMarkdown(QTextDocument* document,int start,int end) {
     }
 }
 
+// A streamed line may end up in the middle of a Markdown paragraph. Only
+// trust a unique match inside this reply, excluding its speaker heading.
+int replyLinePosition(const QTextTable& table,const QString& line) {
+    const auto cell=table.cellAt(0,0);
+    const int end=cell.lastCursorPosition().position();
+    int result=-1;
+    for (auto block=cell.firstCursorPosition().block().next(); block.isValid() && block.position()<end; block=block.next()) {
+        const auto text=block.text();
+        const auto offset=text.indexOf(line);
+        if (offset<0) continue;
+        if (result>=0 || text.indexOf(line,offset+1)>=0) return -1;
+        result=block.position()+int(offset+line.size()/2);
+    }
+    return result;
 }
 
-ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(parent) {
+}
+
+ConversationTranscript::ConversationTranscript(QWidget* parent) : FollowTextBrowser(parent) {
     setOpenLinks(false);
     setOpenExternalLinks(false);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -147,24 +171,25 @@ ConversationTranscript::ConversationTranscript(QWidget* parent) : QTextBrowser(p
             const auto id=key(row.role,row.turn,index);
             if (!toggledFolds_.remove(id)) toggledFolds_.insert(id);
         } else return;
+        const bool wasFollowing=Following();
+        PauseFollowing();
+        const auto guard=AdjustLayout();
         auto rowY=[&] {
             QTextCursor cursor(document());
             cursor.setPosition(rowStarts_[index]);
             return cursorRect(cursor).top();
         };
         const int desiredY=qMax(0,rowY());
-        if (row.role!="thinking" || !RefreshThinking(index)) Redraw(0,true,false);
+        if (row.role!="thinking" || !RefreshThinking(index)) Redraw(0,true);
         verticalScrollBar()->setValue(verticalScrollBar()->value()+rowY()-desiredY);
+        if (wasFollowing && verticalScrollBar()->value()==verticalScrollBar()->maximum()) FollowEnd();
     });
 }
-void ConversationTranscript::resizeEvent(QResizeEvent* event) {
-    const bool atEnd=verticalScrollBar()->value()==verticalScrollBar()->maximum();
-    QTextBrowser::resizeEvent(event);
+void ConversationTranscript::FitContents() {
     QTextCursor layout(document());
     layout.beginEditBlock();
     for (const auto& card : cards_) FitCard(card);
     layout.endEditBlock();
-    if (atEnd) verticalScrollBar()->setValue(verticalScrollBar()->maximum());
 }
 void ConversationTranscript::SetMargins() {
     auto* root=document()->rootFrame();
@@ -275,12 +300,16 @@ void ConversationTranscript::InvalidateThinking(const AgentTraceRef& ref) {
 
 void ConversationTranscript::Display(const QString& session,const QString& thread,const AgentConversation& chat,
                                      const QList<SessionDispatchReceipt>& receipts,const QSet<qint64>& ticketNumbers,
-                                     const IAgentHistory& history, qint64 blockedTicket, const QList<ConversationDelivery>& deliveries,
+                                     const IAgentHistory& history, const QSet<qint64>& blockedTickets,
+                                     const QList<ConversationDelivery>& deliveries,
                                      const QString& projectRoot, const QHash<QString,QStringList>& publishedFiles) {
     const bool switched=session_!=session || thread_!=thread || projectRoot_!=projectRoot;
     const bool reuse=!switched && ticketNumbers_==ticketNumbers;
     ticketNumbers_=ticketNumbers;
     if (switched) {
+        // The first acknowledgement may assign a thread to an already open
+        // session. It must not override scrolling since submission.
+        if (session_!=session || projectRoot_!=projectRoot || !thread_.isEmpty()) FollowEnd();
         session_=session;
         thread_=thread;
         projectRoot_=projectRoot;
@@ -309,7 +338,9 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     QSet<qint64> resultTickets;
     for (const auto& delivery : deliveries) {
         if (delivery.thread!=thread || delivery.turn.isEmpty()) continue;
-        byRequest[delivery.turn].append(delivery);
+        auto& group = byRequest[delivery.turn];
+        group.append(delivery);
+        group.last().blocked = blockedTickets.contains(delivery.number);
         resultTickets.insert(delivery.number);
     }
     // Keep the result at the end of its human request, after any automatic review messages.
@@ -387,13 +418,18 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
                         (final.text.size()>260 || final.text.count('\n')>7);
         next.append({final.role, final.turnId, final.text, {},{}, fold,stream});
         next.last().partialReply=final.role=="assistant" && failedTurns.contains(final.turnId);
-        if (blockedTicket && final.role == "assistant" && final.turnId == chat.lastTurnId && !stream)
-            next.last().blockedTicket = blockedTicket;
+        // The host binds both creation and reopening receipts to their actual
+        // thread and turn. Never attach a blocked order to a newer reply.
+        if (!stream && final.role == "assistant" && !blockedTickets.isEmpty()) {
+            for (const auto& ticket : confirmed.value(final.turnId))
+                if (blockedTickets.contains(ticket.number))
+                    next.last().blockedTickets.append(QStringLiteral("#%1").arg(ticket.number));
+        }
         // A host-dispatched turn has no matching human input. Its reports belong
         // to the versioned result card, not the live files mentioned in prose.
         const bool latestReply=chat.lastTurnId.isEmpty() ? last+1==chat.messages.size() : final.turnId==chat.lastTurnId;
         if (final.role=="assistant" && !stream && !next.last().partialReply && hasRequest && final.turnId==requestTurn &&
-            !receipt && !byRequest.contains(requestTurn) && !next.last().blockedTicket &&
+            !receipt && !byRequest.contains(requestTurn) && next.last().blockedTickets.isEmpty() &&
             !(latestReply && (chat.interrupted || !chat.error.isEmpty())) && !session.isEmpty() && !projectRoot.isEmpty()) {
             // Cache both hits and misses by turn, even when paging changes
             // message positions. Replaced replies still have to match the text.
@@ -433,19 +469,19 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     }
     finishRequest();
 
-    const bool follow=switched || verticalScrollBar()->value()>=verticalScrollBar()->maximum()-2;
     qsizetype common=0;
     if (reuse) {
         while (common<rows_.size() && common<next.size() && rows_[common]==next[common]) ++common;
         if (common==rows_.size() && common==next.size()) return;
     }
+    const auto guard=AdjustLayout();
     const bool delta=reuse && common+1==rows_.size() && next.size()==rows_.size() &&
                      !cards_.isEmpty() && cards_.last().table && rows_.last().streaming && next.last().streaming && next.last().turn==rows_.last().turn &&
                      next.last().text.startsWith(rows_.last().text);
     if (delta) {
         auto cursor=cards_.last().table->cellAt(0,0).lastCursorPosition();
         cursor.insertText(next.last().text.mid(rows_.last().text.size()));
-        if (follow) verticalScrollBar()->setValue(verticalScrollBar()->maximum());
+        if (Following()) verticalScrollBar()->setValue(verticalScrollBar()->maximum());
     }
     const bool updatingCard=reuse && common<rows_.size() && rows_.size()==next.size() &&
                             rows_.at(common).role=="thinking" && next.at(common).role=="thinking" &&
@@ -455,14 +491,19 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     // latest page advances. A raw scrollbar offset would jump by a whole card.
     qsizetype anchor=-1;
     int anchorY=0;
+    qsizetype replyRow=-1;
+    QString readingLine;
+    int readingY=0;
     const auto rowTop=[this](qsizetype index) {
         QTextCursor cursor(document());
         cursor.setPosition(rowStarts_.at(index));
         return cursorRect(cursor).top();
     };
-    if (!follow && !switched && !delta && !rowStarts_.isEmpty()) {
-        const auto position=cursorForPosition(QPoint(1,1)).position();
-        const auto top=std::upper_bound(rowStarts_.cbegin(),rowStarts_.cend(),position)-rowStarts_.cbegin()-1;
+    if (!Following() && !switched && !delta && !rowStarts_.isEmpty()) {
+        const auto rowAt=[this](int position) {
+            return std::upper_bound(rowStarts_.cbegin(),rowStarts_.cend(),position)-rowStarts_.cbegin()-1;
+        };
+        const auto top=rowAt(cursorForPosition(QPoint(viewport()->width()/2,1)).position());
         if (top>=0 && top<rows_.size() && !rows_.at(top).turn.isEmpty()) {
             const auto& old=rows_.at(top);
             const auto it=std::find_if(next.cbegin(),next.cend(),[&](const auto& row) {
@@ -473,8 +514,37 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
                 anchorY=rowTop(top);
             }
         }
+        // The card top alone cannot preserve a reader's place across the
+        // plain-text to Markdown reflow. Keep one visible line for this redraw.
+        auto reading=cursorForPosition(viewport()->rect().center());
+        const auto middle=rowAt(reading.position());
+        if (middle>=0 && middle<rows_.size() && rows_.at(middle).streaming && !rows_.at(middle).turn.isEmpty()) {
+            const auto& old=rows_.at(middle);
+            const auto it=std::find_if(next.cbegin(),next.cend(),[&](const auto& row) {
+                return !row.streaming && row.role==old.role && row.turn==old.turn;
+            });
+            const auto* table=reading.currentTable();
+            if (it!=next.cend() && table && reading.block()!=table->cellAt(0,0).firstCursorPosition().block()) {
+                readingY=cursorRect(reading).top();
+                reading.select(QTextCursor::LineUnderCursor);
+                readingLine=reading.selectedText().trimmed().left(96);
+                replyRow=it-next.cbegin();
+            }
+        }
     }
     const auto restoreAnchor=[&] {
+        if (!readingLine.isEmpty()) {
+            const auto card=std::find_if(cards_.crbegin(),cards_.crend(),[&](const auto& item){return item.row==replyRow;});
+            if (card!=cards_.crend() && card->table) {
+                const int position=replyLinePosition(*card->table,readingLine);
+                if (position>=0) {
+                    QTextCursor cursor(document());
+                    cursor.setPosition(position);
+                    verticalScrollBar()->setValue(verticalScrollBar()->value()+cursorRect(cursor).top()-readingY);
+                    return;
+                }
+            }
+        }
         if (anchor>=0 && anchor<rowStarts_.size())
             verticalScrollBar()->setValue(verticalScrollBar()->value()+rowTop(anchor)-anchorY);
     };
@@ -482,18 +552,18 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         rows_[common]=next.at(common);
         const auto previous=verticalScrollBar()->value();
         if (RefreshThinking(common)) {
-            verticalScrollBar()->setValue(follow ? verticalScrollBar()->maximum() : previous);
+            verticalScrollBar()->setValue(Following() ? verticalScrollBar()->maximum() : previous);
             restoreAnchor();
             return;
         }
     }
     const bool rebuild=!reuse || common<rows_.size();
     rows_=std::move(next);
-    if (!delta) Redraw(common,rebuild,follow);
+    if (!delta) Redraw(common,rebuild);
     restoreAnchor();
 }
 
-void ConversationTranscript::Redraw(qsizetype first,bool rebuild,bool follow) {
+void ConversationTranscript::Redraw(qsizetype first,bool rebuild) {
     const auto previous=verticalScrollBar()->value();
     if (rebuild) { documentLinks_.clear(); cards_.clear(); clear(); SetMargins(); rowStarts_.clear(); first=0; }
     if (!first) tracePrefix_="trace:"+QUuid::createUuid().toString(QUuid::Id128)+'/';
@@ -502,7 +572,7 @@ void ConversationTranscript::Redraw(qsizetype first,bool rebuild,bool follow) {
     cursor.beginEditBlock();
     for (auto i=first;i<rows_.size();++i) DrawRow(cursor,i);
     cursor.endEditBlock();
-    verticalScrollBar()->setValue(follow ? verticalScrollBar()->maximum() : previous);
+    verticalScrollBar()->setValue(Following() ? verticalScrollBar()->maximum() : previous);
 }
 
 void ConversationTranscript::LinkTicketMentions(int start,int end,qsizetype row) {
@@ -621,7 +691,7 @@ void ConversationTranscript::WriteResults(QTextCursor& c,qsizetype index) {
     auto title=green;
     title.setFontPointSize(QFontInfo(document()->defaultFont()).pointSizeF()+2);
     c.insertText(QStringLiteral("任务结果"),title);
-    c.insertText(QStringLiteral("    已签收 %1/%2").arg(signedCount).arg(deliveries.size()),muted);
+    c.insertText(QStringLiteral("    工单已签收 %1/%2　目标验收见“项目需求”").arg(signedCount).arg(deliveries.size()),muted);
     QTextBlockFormat heading;
     heading.setTopMargin(10);
     QTextBlockFormat body;
@@ -631,7 +701,11 @@ void ConversationTranscript::WriteResults(QTextCursor& c,qsizetype index) {
         c.insertBlock(heading,green);
         link(c,QStringLiteral("工单 #%1").arg(d.number),QStringLiteral("order:%1/%2").arg(index).arg(d.number));
         c.insertText(QStringLiteral("  %1").arg(d.title),green);
-        c.insertText(QStringLiteral("    ")+CollaborationPresentation::state(d.status),muted);
+        const auto status = d.status == "signed" ? QStringLiteral("本单已签收")
+                          : d.status == "delivered" ? QStringLiteral("已交付 · 待签收")
+                          : CollaborationPresentation::state(d.status);
+        c.insertText(QStringLiteral("    ")+status,muted);
+        if (d.blocked) c.insertText(QStringLiteral(" · 执行受阻"),ink(QColor("#994218"),true));
         if (!d.workflow.isEmpty()) c.insertText(QStringLiteral(" · ")+d.workflow,muted);
         if (!d.version) continue;
         if (d.status=="returned" || d.status=="withdrawn") {
@@ -655,9 +729,11 @@ void ConversationTranscript::WriteResults(QTextCursor& c,qsizetype index) {
             const auto& path=d.paths[n];
             const auto markdown=path.endsWith(".md",Qt::CaseInsensitive) || path.endsWith(".markdown",Qt::CaseInsensitive);
             c.insertBlock(body,prose);
-            link(c,(markdown ? QStringLiteral("打开报告") : QStringLiteral("打开附件"))+QStringLiteral("  ·  ")+path,
+            const auto location = d.summary.outputPaths.value(path);
+            link(c,(markdown ? QStringLiteral("打开报告") : QStringLiteral("打开附件"))+QStringLiteral("  ·  ")+
+                     (location.isEmpty() ? path : location),
                  QStringLiteral("report:%1/%2/%3").arg(d.number).arg(d.version).arg(n));
-            c.insertText(QStringLiteral("    R%1").arg(d.version),muted);
+            c.insertText((location.isEmpty() ? QStringLiteral("    R%1") : QStringLiteral("    快照 R%1")).arg(d.version),muted);
         }
         if (!d.inlineNote.isEmpty()) {
             c.insertBlock(body,prose);
@@ -824,9 +900,10 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
         c.movePosition(QTextCursor::End);
         return;
     }
-    const auto speaker=row.blockedTicket ? QStringLiteral("助手 · 历史回复　工单 #%1 当前已受阻").arg(row.blockedTicket)
-                      : row.partialReply ? QStringLiteral("助手 · 部分回复")
-                      : user ? QStringLiteral("你") : row.role=="assistant" ? QStringLiteral("助手") : QStringLiteral("系统");
+    auto speaker = user ? QStringLiteral("你") : row.role=="assistant" ? QStringLiteral("助手") : QStringLiteral("系统");
+    if (row.partialReply) speaker += QStringLiteral(" · 部分回复");
+    if (!row.blockedTickets.isEmpty())
+        speaker += QStringLiteral(" · 历史回复　工单 %1 当前已受阻").arg(row.blockedTickets.join("、"));
     const auto shown=row.folded && !expanded ? preview(row.text) : row.text;
     auto bodyFont=document()->defaultFont();
     bodyFont.setPointSizeF(11.5);
@@ -834,9 +911,12 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     const auto traceLabel = user && !session_.isEmpty() && !thread_.isEmpty() && !row.turn.isEmpty()
                           ? QStringLiteral("查看执行过程") : QString{};
     int preferred=qMax(96, measure.horizontalAdvance(traceLabel.isEmpty() ? speaker : speaker+"   "+traceLabel)+32);
+    qsizetype longestSourceLine=0;
     if (row.streaming) preferred=QWIDGETSIZE_MAX;
-    else for (const auto& line : shown.split(u'\n'))
+    else for (const auto& line : shown.split(u'\n')) {
+        longestSourceLine=qMax(longestSourceLine,line.size());
         preferred=qMax(preferred,measure.horizontalAdvance(line)+32);
+    }
     BeginCard(c,user ? Qt::AlignRight : Qt::AlignLeft,preferred,
               user ? QColor("#eaf4ed") : QColor("#f7f7f4"),user ? QColor("#c5dccb") : QColor("#dddeda"));
     c.insertText(speaker,ink(user ? QColor("#36594f") : QColor("#176749"),true));
@@ -855,7 +935,12 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
     const int start=c.position();
     if (row.role=="assistant" && !row.streaming && (!row.folded || expanded)) {
         c.insertMarkdown(shown,QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub)|QTextDocument::MarkdownNoHTML);
-        prepareReplyMarkdown(document(),start,c.position());
+        prepareReplyMarkdown(document(),start,c.position(),measure,longestSourceLine,preferred);
+        auto& card=cards_.last();
+        if (preferred>card.preferredWidth) {
+            card.preferredWidth=preferred;
+            FitCard(card);
+        }
     } else c.insertText(shown);
     if (!row.streaming) LinkTicketMentions(start,c.position(),i);
     if (row.folded) {

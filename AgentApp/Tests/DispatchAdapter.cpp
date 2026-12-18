@@ -150,6 +150,13 @@ class DispatchAdapter final : public DispatchFixtureAdapter, public ICodexRequir
     void Complete(const QString& session, const QString& summary) override {
         Finish(session, summary, "completed");
     }
+    void StreamAssistant(const QString& session,const QString& text) override {
+        const auto turn=Turns(session).last().toObject();
+        const auto id=turn["id"].toString();
+        if (id.isEmpty() || turn.contains("answer")) throw std::runtime_error("Expected a running turn");
+        // Each update replaces the same item. Finish persists the final snapshot.
+        listener_({CodexChatEvent::AssistantMessage,session,"thread-"+session,id,id+"/output",text});
+    }
     void AddAssistantReply(const QString& session,const QString& text) override {
         auto turns=Turns(session);
         auto turn=turns.last().toObject();

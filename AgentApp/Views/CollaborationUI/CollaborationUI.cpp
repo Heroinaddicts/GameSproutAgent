@@ -18,18 +18,29 @@
 namespace P = CollaborationPresentation;
 namespace {
 struct WorkProgress { QString owner,label,detail; };
+QString progressOwner(const CollaborationRequest& request) {
+    const bool atRequester=request.status=="delivered" || request.status=="signed" || request.status=="withdrawn";
+    return atRequester ? request.requesterId : request.responderId;
+}
 WorkProgress progressFor(const CollaborationRequest& request,const ISessionModule& sessions) {
     if (WorkflowPresentation::requesterAction(request, request.requesterId) == "resume")
         return {request.requesterId, QStringLiteral("等待复核解锁"), {}};
-    const bool atRequester=request.status=="delivered" || request.status=="signed" || request.status=="withdrawn";
     WorkProgress p;
-    p.owner=atRequester ? request.requesterId : request.responderId;
+    p.owner=progressOwner(request);
     const auto work=sessions.CollaborationWork(p.owner);
     p.label=request.status=="open" ? QStringLiteral("已派单") : P::requestState(request,work);
     QStringList details;
-    for (const auto& w : work)
-        if (w.number==request.number && w.revision==request.revision && (w.phase=="blocked" || w.phase=="waiting") && !w.detail.isEmpty())
+    for (const auto& w : work) {
+        if (w.number!=request.number || w.revision!=request.revision) continue;
+        if (w.phase=="blocked" && !w.userStopped && !w.continueBlockReason.isEmpty()) {
+            p.label=QStringLiteral("当前无法继续 · ")+P::state(request.status);
+            details.append(w.continueBlockReason);
+            const auto previous=sessionErrorText(w.detail);
+            if (!previous.isEmpty() && previous!=w.continueBlockReason)
+                details.append(QStringLiteral("上次执行 · ")+previous);
+        } else if ((w.phase=="blocked" || w.phase=="waiting") && !w.detail.isEmpty())
             details.append(w.phase=="blocked" ? sessionErrorText(w.detail) : w.detail);
+    }
     p.detail=details.join('\n');
     return p;
 }
@@ -84,17 +95,24 @@ bool CollaborationUI::Initialize(AgentApp::AgentViewApi* api) {
 }
 
 bool CollaborationUI::Launch(AgentApp::AgentViewApi*) {
-    projectSub_ = projects_->Subscribe([this] { Refresh(); });
-    sessionSub_ = sessions_->Subscribe([this](const QString& id) {
-        if (id.isEmpty()) { Refresh(); return; }
+    const auto refreshContext = [this] {
+        Refresh();
+        if (card_ && card_->isVisible()) {
+            const auto p=progressFor(card_->Record(),*sessions_);
+            card_->SetProgress(p.label,p.detail);
+        }
+    };
+    projectSub_ = projects_->Subscribe(refreshContext);
+    sessionSub_ = sessions_->Subscribe([this,refreshContext](const QString& id) {
+        if (id.isEmpty()) { refreshContext(); return; }
         const auto* r = Current();
-        if (r && (id == r->requesterId || id == r->responderId)) ShowProgress();
+        if (r && id==progressOwner(*r)) ShowProgress();
         if (card_ && card_->isVisible()) {
             if (sessions_->ActiveSessionId(projectId_)!=actorId_) { card_->reject(); return; }
-            for (const auto& order : records_) if (order.number==card_->Number() && (id==order.requesterId || id==order.responderId)) {
+            const auto& order=card_->Record();
+            if (id==progressOwner(order)) {
                 const auto p=progressFor(order,*sessions_);
                 card_->SetProgress(p.label,p.detail);
-                break;
             }
         }
     });
