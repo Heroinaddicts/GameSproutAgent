@@ -58,32 +58,88 @@ inline QJsonObject cause(const QJsonObject& error) {
     return result;
 }
 
-// A live completion may carry no items. Conversely a queue probe may have
-// restored only chat rows. Count receipts by native item ID across both views.
-inline QJsonObject capture(const IAgentHistory* history, const QString& session, const QString& thread,
-                           const QJsonObject& turn) {
+// The kernel preserves an HTTP 400 InvalidRequest body intact, including in
+// persisted TurnError. Only the relay can attest to a complete, withheld step.
+// A provider code, an incomplete stream or a rendered error is not that proof.
+inline CodexRecovery recoveryKind(const QJsonObject& error) {
+    if (error.value("codexErrorInfo") != "other" || !error.value("misalignment").toObject().isEmpty())
+        return CodexRecovery::None;
+    const auto envelope = QJsonDocument::fromJson(error.value("message").toString().toUtf8()).object();
+    const auto fields = envelope.value("error").toObject();
+    if (envelope.size() != 1 || fields.value("phase") != "response" ||
+        fields.value("delivery") != "response_complete" || fields.value("tools_released") != false)
+        return CodexRecovery::None;
+    const auto code = fields.value("code");
+    if (code == "max_output_tokens") return CodexRecovery::OutputLimit;
+    if (code == "empty_output") return CodexRecovery::NoUsableOutput;
+    return CodexRecovery::None;
+}
+
+struct Evidence {
+    QJsonObject context;
+    CodexRecovery recovery = CodexRecovery::None;
+};
+
+// A live completion normally contains only the last assistant message. Match
+// issued RPCs with the host's actual callbacks. On cold restore the full native
+// items themselves must carry the receipts; a cached trace cannot replace them.
+inline Evidence capture(const IAgentHistory* history, const QString& session, const QString& thread,
+                        const QJsonObject& turn, const QSet<QString>* issued = nullptr) {
     const auto id = turn.value("id").toString();
-    if (turn.value("status") != "failed" || !validIdentity(id) || !validIdentity(thread) ||
+    if (session.isEmpty() || turn.value("status") != "failed" || !validIdentity(id) || !validIdentity(thread) ||
         (turn.contains("threadId") && turn.value("threadId") != thread)) return {};
-    QSet<QString> started, receipts;
+    const auto error = turn.value("error").toObject();
+    const auto kind = recoveryKind(error);
+    QSet<QString> started, receipts, confirmed;
+    bool consistent = true;
     if (history) {
         const auto events = history->Timeline({session,thread,id,{}});
         for (const auto& event : events) {
-            if (!event.taskId.isEmpty() || event.itemId.isEmpty()) continue;
+            if (!event.taskId.isEmpty()) continue;
+            if (event.kind == "answer" && !event.text.trimmed().isEmpty()) consistent = false;
+            if (event.kind != "tool-start" && event.kind != "tool-result") continue;
+            if (!validIdentity(event.itemId)) consistent = false;
             if (event.kind == "tool-start") started.insert(event.itemId);
-            if (event.kind == "tool-result") receipts.insert(event.itemId);
+            else {
+                receipts.insert(event.itemId);
+                if (event.outcome != "ok" && event.outcome != "delivered") consistent = false;
+                else if (issued) confirmed.insert(event.itemId);
+            }
         }
     }
+    QSet<QString> nativeIds;
     for (const auto value : turn.value("items").toArray()) {
         const auto item = value.toObject();
         const auto itemId = item.value("id").toString();
-        if (itemId.isEmpty() || (!NativeHistory::ProjectCall(item) &&
-            item.value("type") != "commandExecution" && item.value("type") != "fileChange")) continue;
+        const auto type = item.value("type");
+        if (itemId.isEmpty() || nativeIds.contains(itemId) ||
+            (item.contains("turnId") && item.value("turnId") != id) ||
+            (item.contains("threadId") && item.value("threadId") != thread)) consistent = false;
+        nativeIds.insert(itemId);
+        if (type == "agentMessage" && item.value("phase") != "commentary" &&
+            !item.value("text").toString().trimmed().isEmpty()) consistent = false;
+        if (type != "dynamicToolCall" && type != "commandExecution" && type != "fileChange") {
+            if (item.contains("status") && item.value("status") != "completed") consistent = false;
+            continue;
+        }
         started.insert(itemId);
         const auto status = item.value("status");
         if (status == "completed" || status == "failed" || status == "declined") receipts.insert(itemId);
+        QString body;
+        if (!validIdentity(itemId) || !NativeHistory::ProjectResult(item,body)) consistent = false;
+        else if (!issued) confirmed.insert(itemId);
     }
-    auto outcome = cause(turn.value("error").toObject());
+    auto outcome = cause(error);
+    if (kind != CodexRecovery::None) {
+        outcome["phase"] = "response";
+        outcome["delivery"] = "response_complete";
+        outcome["code"] = kind == CodexRecovery::OutputLimit ? "max_output_tokens" : "empty_output";
+        outcome["reason"] = kind == CodexRecovery::OutputLimit
+            ? QStringLiteral("最后一次回复达到输出上限，未下发该次回复中的操作。")
+            : QStringLiteral("最后一次回复没有可用输出，未下发该次回复中的操作。");
+    }
+    const bool verified = consistent && !confirmed.isEmpty() && started == confirmed &&
+                          receipts == confirmed && (!issued || *issued == confirmed);
     outcome["status"] = "failed";
     outcome["thread_id"] = thread;
     outcome["turn_id"] = id;
@@ -92,7 +148,7 @@ inline QJsonObject capture(const IAgentHistory* history, const QString& session,
     outcome["task_completion"] = "unconfirmed";
     outcome["scope"] = QStringLiteral("仅用于紧接的这一轮，须与最新 gamesprout_session 的 failure_for_submission 一致。"
         "上轮失败，回执数不代表成功数。先核对已有回执和实际状态，勿重复已执行的操作，勿声称未确认的工作已完成。");
-    return outcome;
+    return {outcome,verified ? kind : CodexRecovery::None};
 }
 
 } // namespace NativeTurnOutcome

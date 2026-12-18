@@ -44,6 +44,7 @@ DOC = projection.DOC
 project_request = projection.project_request
 
 ticket_module = sibling("ticket_context")
+reserved_output = ticket_module.reserved_output
 effective_read_page = ticket_module.effective_read_page
 read_state_bytes = ticket_module.read_state_bytes
 verification_only = ticket_module.verification_only
@@ -394,7 +395,7 @@ def check_checkpoint_arguments(args, fields):
 
 
 def check_coordinator_output(items, allowed, terminal=True, work_args=None, required_checkpoint=False,
-                             checkpoint_calls=None, inspection_only=False, defer_export=False):
+                             checkpoint_calls=None, inspection_only=False, defer_export=False, ticket_context=None):
     completed_call = False
     if required_checkpoint and checkpoint_calls is None:
         checkpoint_calls = set()
@@ -405,9 +406,9 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
         if kind in ("message", "reasoning", "compaction"):
             continue
         name = item.get("name", "")
-        if not isinstance(item.get("namespace",""), str) or not isinstance(name,str):
+        if (item.get("namespace") is not None and not isinstance(item["namespace"],str)) or not isinstance(name,str):
             raise ToolSelectionError("工具调用身份无效。")
-        namespace = item.get("namespace","")
+        namespace = item.get("namespace") or ""
         if (name in SHELL_TOOLS or kind in ("local_shell_call", "shell_call")) and (
                 kind != "function_call" or name not in NATIVE_COMMANDS or namespace or ("",name) not in allowed):
             raise UnavailableToolError()
@@ -434,7 +435,8 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
                     raise error("工具调用参数不是有效 JSON") from None
                 if item.get("status") in ("incomplete", "in_progress") or not isinstance(args, dict):
                     raise error("工具调用参数不完整，未提交给执行器")
-                if name == PROJECT_INSPECTION:
+                check_output_namespace(name,args,ticket_context)
+                if name in INSPECT_TOOLS:
                     check_inspection_arguments(args)
                 if name == "export_command":
                     check_export_command(args, defer_target=defer_export)
@@ -547,6 +549,85 @@ def project_text_prefix(record):
     return None
 
 
+def terminal_evidence(result, stream, allowed):
+    """Classify a fully buffered final reply. This is never permission to resend it."""
+    status = result.get("status")
+    capped = status == "incomplete" and result.get("incomplete_details") == {"reason":"max_output_tokens"}
+    output = result.get("output")
+    if (not capped and (status != "completed" or result.get("incomplete_details") is not None)
+            or not isinstance(output,list) or result.get("error") is not None or result.get("refusal")
+            or result.get("output_text") or result.get("content") or result.get("message")):
+        return None
+    for item in output:
+        if (not isinstance(item,dict) or item.get("error") is not None or item.get("refusal")
+                or item.get("status","completed") not in (("completed","incomplete","in_progress") if capped else ("completed",))):
+            return None
+        kind = item.get("type")
+        if kind == "reasoning":
+            continue
+        if kind == "function_call" and capped:
+            # The final argument may stop mid-string. Never parse or release a
+            # prefix, or turn a forbidden selection into recovery evidence.
+            if (not allowed or item.get("namespace") not in (None,"") or not isinstance(item.get("name"),str)
+                    or ("",item["name"]) not in allowed):
+                return None
+            continue
+        if kind != "message" or item.get("role") != "assistant" or not isinstance(item.get("content"),list):
+            return None
+        for part in item["content"]:
+            if (not isinstance(part,dict) or part.get("type") != "output_text"
+                    or not isinstance(part.get("text"),str) or not capped and part["text"].strip()):
+                return None
+    if stream is not None:
+        # Only inspect the original frames. An error, second terminal, mismatched
+        # item, refusal or missing end marker defeats this local attestation.
+        ended = False
+        identity = result.get("id")
+        added, done = set(), set()
+        try:
+            for event in tool_rejection.strict_events(stream):
+                kind = event["type"]
+                info = event.get("response",{})
+                if (ended or event.get("error") is not None or info.get("error") is not None
+                        or event.get("refusal") or info.get("refusal")
+                        or any(v is not None and v != identity for v in (event.get("response_id"),info.get("id")))):
+                    return None
+                if kind == "response." + status:
+                    if info != result:
+                        return None
+                    ended = True
+                elif kind in ("response.created","response.queued","response.in_progress"):
+                    if info.get("output") or info.get("status") not in (None,"in_progress","queued"):
+                        return None
+                elif kind in ("response.output_item.added","response.output_item.done"):
+                    part = event["item"]
+                    index = event.get("output_index",0)
+                    if (type(index) is not int or not 0 <= index < len(output)
+                            or index in done or kind.endswith(".added") and index in added
+                            or part.get("refusal") or part.get("error") is not None
+                            or any(k in part and part[k] != output[index].get(k) for k in
+                                   ("id","type","role","name","namespace","call_id"))
+                            or part.get("content") and part["content"] != output[index].get("content")
+                            or kind.endswith(".done") and part != output[index]):
+                        return None
+                    (added if kind.endswith(".added") else done).add(index)
+                elif kind.startswith("response.function_call_arguments."):
+                    if not capped or not any(i["type"] == "function_call" and i.get("id") == event.get("item_id") for i in output):
+                        return None
+                elif kind.startswith(("response.output_text.","response.content_part.")):
+                    part = event.get("part",{})
+                    if (part.get("type","output_text") != "output_text" or not capped and
+                            (event.get("text") or event.get("delta") or part.get("text") or "").strip()):
+                        return None
+                elif not kind.startswith("response.reasoning_"):
+                    return None
+        except (AttributeError,KeyError,TypeError,ValueError):
+            return None
+        if not ended:
+            return None
+    return "max_output_tokens" if capped else "empty_output"
+
+
 def provider_failure_body(result, stream, key):
     """Keep the original Responses identity, model, status and usage. Failed tools never run."""
     safe = dict(result)
@@ -578,7 +659,7 @@ def provider_failure_body(result, stream, key):
 
 
 def coordinator_stream(response, allowed, work_args=None, required_checkpoint=False, inspect_record=None,
-                       inspection_only=False, defer_export=False):
+                       inspection_only=False, defer_export=False, ticket_context=None):
     called = False
     checkpoint_calls = set()
     ended = False
@@ -601,14 +682,14 @@ def coordinator_stream(response, allowed, work_args=None, required_checkpoint=Fa
                     raise ValueError("工具调用已截断，未提交给执行器")
                 called |= check_coordinator_output([record["item"]], allowed,
                     record.get("type") == "response.output_item.done", work_args, required_checkpoint,
-                    checkpoint_calls, inspection_only, defer_export)
+                    checkpoint_calls, inspection_only, defer_export, ticket_context)
             # Strata's prefill heartbeat includes the current output snapshot.
             # The open tool's name is known, but its JSON arguments can still be a prefix.
             provisional = record.get("type") in ("response.created", "response.in_progress", "response.queued")
             for item in (record.get("response") or {}).get("output") or []:
                 finished = not provisional or item.get("status") == "completed"
                 called |= check_coordinator_output([item], allowed, finished, work_args, required_checkpoint,
-                                                   checkpoint_calls, inspection_only, defer_export)
+                                                   checkpoint_calls, inspection_only, defer_export, ticket_context)
             if (work_args or required_checkpoint) and not called and record.get("type") == "response.completed":
                 raise ToolSelectionError("模型缺少宿主要求的工单工具调用")
             if inspect_record and not terminal_error:
@@ -647,10 +728,10 @@ def require_completed_stream(body):
 
 MAX_GOVERNED_RESPONSE = 2 * 1024 * 1024
 BUFFER_TOKEN_BLOCK = 4096
-FILE_DISCOVERY = frozenset({"ticket_find_files", "ticket_list_directory", "ticket_search_text"})
-FILE_QUERIES = FILE_DISCOVERY | {"ticket_read_file"}
-# Static inspection stays separate from ticket file-query batches.
-PROJECT_INSPECTION = "rea_inspect"
+FILE_QUERIES = ticket_module.FILE_QUERIES
+FILE_DISCOVERY = FILE_QUERIES - {"ticket_read_file"}
+INSPECT_TOOLS = ticket_module.INSPECT_TOOLS
+BUILD_TOOLS = ticket_module.BUILD_TOOLS
 OFFICIAL_REA_TOOLS = (
     "inspect_managed_native_boundaries",
     "recover_protobuf_descriptors",
@@ -695,14 +776,16 @@ INSPECTION_VIEWS = OFFICIAL_REA_TOOLS + ("overview", "strings", "imports", "expo
                     "assembly", "types", "references", "fields", "resources", "il", "compare", "wasm",
                     "archive", "packages", "catalog", "inventory")
 INSPECTION_FIELDS = {"path", "other", "view", "query", "method", "offset", "limit", "public_note"}
-TICKET_QUERIES = FILE_QUERIES | {"ticket_read_draft", PROJECT_INSPECTION}
-MAX_INSPECTION_CALLS = 8
+TICKET_QUERIES = ticket_module.DISCOVERY_TOOLS | {"ticket_read_draft"}
+MAX_INSPECTION_CALLS = DOC["WorkspaceBatch"]
 
 
 def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_fields, allow_text_terminal=False,
                       check_action=None, batch_policy=None, output_context=None, expected_part=None, verification=False,
-                      check_native=None):
+                      check_native=None, ticket_context=None, check_workspace=None):
     """Validate the final snapshot and every earlier executable item before publishing any tool bytes."""
+    if batch_policy and batch_policy.ticket:
+        ticket_context = batch_policy.ticket
     identities, finished_calls, done_items = {}, {}, {}
     item_ids, indexes, final_arguments = {}, {}, set()
     argument_streams = {}
@@ -722,7 +805,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             raise ToolSelectionError("模型工具调用缺少调用标识")
         if index is not None and (type(index) is not int or index < 0 or indexes.setdefault(key,index) != index):
             raise ToolSelectionError("模型流式工具项位置不一致")
-        if "id" in item:
+        if item.get("id") is not None:
             ident = item["id"]
             if not isinstance(ident, str) or not ident or item_ids.setdefault(ident,key) != key:
                 raise ToolSelectionError("模型流式工具项标识不一致")
@@ -734,8 +817,6 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             if key in finished_calls and not same_arguments(finished_calls[key],args):
                 raise ToolSelectionError("模型在已完成的工具调用上修改了参数")
             finished_calls[key] = args
-            if name[1] == "ticket_checkpoint":
-                check_checkpoint_arguments(args, checkpoint_fields[name])
 
     def snapshot(result, expected_status=None):
         nonlocal completed
@@ -760,16 +841,21 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
         if len(ids) != len(set(ids)) or set(ids) != identities.keys():
             raise ToolSelectionError("工具调用与最终结果不一致")
         native = any(i.get("name") in NATIVE_COMMANDS for i in calls)
-        if native or len(calls) > 1:
+        if calls and batch_policy and (batch_policy.ticket or native):
+            if not set(ids).union(item_ids).isdisjoint(batch_policy.used_ids()):
+                raise ToolSelectionError("本轮调用标识已经使用，未重复提交。")
+        if native or len(calls) > 1 or calls and batch_policy and batch_policy.corrected:
             # Native Codex dispatches item.done, not the terminal snapshot. Never
             # release a prefix, reorder a batch or synthesize missing items.
-            if streaming and list(done_items.values()) != calls:
+            if streaming and (len(done_items) != len(calls) or any(
+                    not tool_rejection.same_completed_call(done,snapshot_call)
+                    for done,snapshot_call in zip(done_items.values(),calls))):
                 raise ToolSelectionError("工具完成事件缺失，或与最终调用、参数及顺序不一致")
             if (result.get("error") or result.get("incomplete_details")
-                    or any(i.get("status","completed") != "completed" or i.get("error")
+                    or any(i.get("status") not in (None,"completed") or i.get("error")
                            or i.get("incomplete_details") for i in calls)
                     or len(set(item_ids.values())) != len(item_ids)
-                    or any(i.get("id") in identities and i["id"] != i["call_id"] for i in calls)):
+                    or any(ident in identities and ident != owner for ident,owner in item_ids.items())):
                 raise ToolSelectionError("工具调用不完整或标识不一致")
         for key,parts in argument_streams.values():
             if parts is not None:
@@ -805,7 +891,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             observe(item,final,record.get("output_index"))
             if client_tool(item):
                 key = item["call_id"]
-                if (key in done_items or "item_id" in record and record["item_id"] != item.get("id")
+                if (key in done_items or record.get("item_id") is not None and record["item_id"] != item.get("id")
                         or "call_id" in record and record["call_id"] != key):
                     raise ToolSelectionError("工具调用重复或流事件标识不一致")
                 if final:
@@ -824,7 +910,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                     index is not None and (type(index) is not int or indexes.setdefault(key,index) != index)
                     or "call_id" in record and record["call_id"] != key
                     or "name" in record and record["name"] != identities[key][1]
-                    or "namespace" in record and record["namespace"] != identities[key][0]):
+                    or record.get("namespace") is not None and record["namespace"] != identities[key][0]):
                 raise ToolSelectionError("工具参数与调用标识或顺序不一致")
             if kind.endswith(".delta"):
                 if not isinstance(record.get("delta"),str):
@@ -853,7 +939,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
     if streaming:
         try:
             for _ in coordinator_stream(body, allowed, required_checkpoint=required_checkpoint, inspect_record=inspect,
-                                        defer_export=output_context is not None):
+                                        defer_export=output_context is not None, ticket_context=ticket_context):
                 pass
         except ToolSelectionError:
             # An item or heartbeat can expose bad arguments before a connection drops.
@@ -870,7 +956,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             snapshot(result)
             return body
         called = check_coordinator_output(result.get("output") or [],allowed,required_checkpoint=required_checkpoint,
-                                          defer_export=output_context is not None)
+                                          defer_export=output_context is not None, ticket_context=ticket_context)
         if required_checkpoint and not called:
             raise ToolSelectionError("模型缺少宿主要求的工单工具调用")
         snapshot(result)
@@ -890,6 +976,18 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
         for item in calls:
             call_id = item["call_id"]
             args = finished_calls[call_id]
+            if item["name"] == "ticket_checkpoint":
+                try:
+                    check_checkpoint_arguments(args, checkpoint_fields[identities[call_id]])
+                except CheckpointArgumentError:
+                    if len(calls) == 1:
+                        raise
+                    # The single-decision diagnostic can echo an action value.
+                    # A rejected batch records only verified menu names.
+                    error = BatchError("本批检查点参数不符合当前菜单。")
+                    if batch_policy:
+                        error.tool_counts = batch_policy.counts(calls)
+                    raise error from None
             if verification:
                 check_verification_action(item,args,batch_policy)
             if output_context is not None:
@@ -903,12 +1001,29 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                     publications.add(call_id)
             if check_action:
                 check_action(item)
+        if calls and check_workspace:
+            check_workspace()
+        if len(calls) == 1 and batch_policy and batch_policy.corrected:
+            # The discarded batch confers no execution rights. Validate a fresh
+            # selection on the current menu, including ordinary standalone tools.
+            item = calls[0]
+            batch_policy.ticket_proposal(item,finished_calls[item["call_id"]],standalone=True)
+        elif (len(calls) == 1 and ticket_context and ticket_context.get("work_state",{}).get("workflow")
+              and calls[0]["name"] in INSPECT_TOOLS):
+            # Only the scope is a dispatch condition for a normal inspection.
+            # The host owns view-specific parameter errors and their receipts.
+            item = calls[0]
+            check_ticket_scope(finished_calls[item["call_id"]],{},ticket_context,item["name"])
         if len(calls) > 1:
-            if verification and any(i["name"] == "ticket_build" for i in calls):
-                raise BatchError("受管隔离测试须单独调用并等待回执。")
             if not batch_policy:
                 raise BatchError("本轮仅可提交一个工具调用，请等待回执")
-            batch_policy.check(calls, finished_calls, output_context, publications)
+            try:
+                if verification and any(i["name"] in BUILD_TOOLS for i in calls):
+                    raise BatchError("受管隔离测试须单独调用并等待回执。")
+                batch_policy.check(calls, finished_calls, output_context, publications)
+            except ToolSelectionError as exc:
+                exc.tool_counts = batch_policy.counts(calls)
+                raise
     if not bound:
         return body
     return bound_argument_stream(body, bound, argument_streams) if streaming else encode(completed)
@@ -1033,10 +1148,13 @@ class NativeCorrections:
                     raise ValueError("本轮原请求已被拒绝，不可无凭据重复推理。")
                 self.entries.pop(key,None)
                 return None
-            if (not row or not receipt or not secrets.compare_digest(receipt,row[1])
-                    or binding != row[2] or not billing):
+            if not row or not secrets.compare_digest(receipt,row[1]):
                 raise ValueError("原生纠正缺少有效的本轮回执或授权已变更，未追加推理请求。")
+            # A genuine receipt is spent even if its original binding changed.
+            # The durable turn claim already prevents issuing a replacement.
             del self.entries[key]
+            if binding != row[2] or not billing:
+                raise ValueError("原生纠正的本轮授权已变更，未追加推理请求。")
             if not self.ledger.consume_correction(turn,billing,receipt,proposal):
                 raise ValueError("本轮纠正资格已使用或费用归属无效，未追加推理请求。")
             return row[3]
@@ -1169,12 +1287,9 @@ def host_inbox_response(model, binding, tool, arguments, stream):
     return host_response(model,suffix,[item],stream,events)
 
 
-TICKET_TOOLS = frozenset({
-    "ticket_workflow",
-    "ticket_list_directory", "ticket_find_files", "ticket_search_text", "ticket_read_file",
-    "ticket_create_file", "ticket_apply_patch", "ticket_stage_text", "ticket_read_draft", "ticket_get_changes", "ticket_build", "run_isolated_command", "ticket_checkpoint",
-})
-WORK_TOOLS = TICKET_TOOLS | {PROJECT_INSPECTION}
+WORK_TOOLS = frozenset(ticket_module.TICKET_TOOLS) | {"ticket_workflow"}
+TICKET_ONLY = WORK_TOOLS - INSPECT_TOOLS
+TICKET_GROUPS = {k:group for k,(_,group) in ticket_module.TICKET_TOOLS.items()}
 
 
 def declared_functions(groups):
@@ -1187,6 +1302,7 @@ def delivery_parameters(params, ticket):
     """Intersect the published action and optional ticket selectors with this assignment."""
     props = params.get("properties", {})
     fields = dict(props)
+    fields.pop("delivery_contract", None)  # Only the requester sets this on creation.
     for key, value in (("action", "deliver"), ("number", ticket["number"]), ("revision", ticket["revision"])):
         if key not in props and key != "action":
             continue
@@ -1220,7 +1336,7 @@ def workflow_menu(req, workflow, control):
                      or control.get("stage") == "act" and control["decision"]["next"] != "inspect")):
         # A workflow transition may discard the older checkpoint below. That
         # must not re-enable inspection in a restricted round.
-        denied = denied | {PROJECT_INSPECTION}
+        denied |= INSPECT_TOOLS
     omit_ticket_tools(req, denied | (set() if steps else {"ticket_workflow"}))
     for _, tool in declared_functions(req.get("tools")):
         name = tool["name"]
@@ -1232,9 +1348,9 @@ def workflow_menu(req, workflow, control):
                 raise ValueError("流程操作与当前原生工具声明不匹配。")
         if name == "ticket_checkpoint" and "next" in fields:
             choices = fields["next"].get("enum", [])
-            if "ticket_apply_patch" in denied:
+            if ticket_module.EDIT_TOOLS <= denied:
                 choices = [value for value in choices if value != "change"]
-            if "ticket_build" in denied and "run_isolated_command" in denied:
+            if ticket_module.PROCESS_TOOLS <= denied:
                 choices = [value for value in choices if value != "verify"]
             fields["next"]["enum"] = choices
     if not workflow.get("verificationOnly"):
@@ -1246,8 +1362,8 @@ def workflow_menu(req, workflow, control):
     # The file replay detector is still active in the normal execution menu.
     next_step = ((control or {}).get("decision") or {}).get("next")
     if (workflow["requires_action"]
-            or next_step == "change" and "ticket_apply_patch" in denied
-            or next_step == "verify" and "ticket_build" in denied):
+            or next_step == "change" and ticket_module.EDIT_TOOLS <= denied
+            or next_step == "verify" and BUILD_TOOLS <= denied):
         return None
     return control
 
@@ -1257,7 +1373,7 @@ def bind_ticket_export(req, context):
     ticket = context["work_state"]["ticket"]
     allowed = TICKET_QUERIES | {"ticket_get_changes", "ticket_workflow", "ticket_checkpoint"}
     active = ticket.get("phase") in ("starting", "running")
-    if active and context.get("workspace_mode") == "project" and context.get("ticket_output_directory"):
+    if active and context.get("workspace_mode") == "project" and ticket_output_prefix(context):
         allowed |= {"ticket_create_file", "ticket_stage_text"}
     omit_ticket_tools(req, WORK_TOOLS - allowed)
     published = available_project_tools(req)
@@ -1284,10 +1400,10 @@ def bind_ticket_export(req, context):
                 tool["parameters"] = params
 
 
-def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(), parallel_requested=False):
+def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=()):
     """Select only registered capabilities. No checkpoint authorizes applying or delivering a change."""
-    menus = {"inspect":TICKET_QUERIES, "change":{"ticket_apply_patch", "ticket_create_file", "ticket_stage_text","ticket_workflow"},
-             "verify":{"ticket_get_changes", "ticket_build", "run_isolated_command","ticket_workflow"},
+    menus = {"inspect":TICKET_QUERIES, "change":ticket_module.CHANGE_TOOLS | {"ticket_workflow"},
+             "verify":ticket_module.PROCESS_TOOLS | {"ticket_get_changes","ticket_workflow"},
              "report":{"collaboration_request"}}
     active = (control or {}).get("stage")
     allowed = {"ticket_checkpoint"} if active == "checkpoint" else (
@@ -1298,7 +1414,7 @@ def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(),
     if active == "recovery_review":
         allowed = {"collaboration_request","ticket_checkpoint"}
     if active == "read_stall":
-        allowed = FILE_QUERIES | {PROJECT_INSPECTION, "collaboration_request", "ticket_checkpoint"}
+        allowed = ticket_module.DISCOVERY_TOOLS | {"collaboration_request", "ticket_checkpoint"}
         if req.get("tool_choice") == "none":
             allowed = set()
         current_names = {name for _, name in current_tools}
@@ -1311,7 +1427,7 @@ def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(),
         if control.get("allow_replan"):
             allowed = allowed | {"ticket_checkpoint"}
     if req.get("tool_choice") == "none" or (control or {}).get("allow_inspection") is False:
-        allowed = allowed - {PROJECT_INSPECTION}
+        allowed -= INSPECT_TOOLS
     published = []
     published_names = set()
     checkpoint_options = []
@@ -1344,7 +1460,6 @@ def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(),
     if active in ("checkpoint", "act") and not published:
         raise ValueError("当前工单缺少下一步所需的已注册工具，请重新打开使用新版插件的 AgentApp。")
     req["tools"] = published
-    req["parallel_tool_calls"] = parallel_requested and active == "act" and control["decision"]["next"] == "inspect"
     if active == "recovery_review":
         req["tool_choice"] = "auto"
         guidance = ("This is a recovered assignment with substantial verified evidence. Decide on the deliverable now. "
@@ -1407,12 +1522,15 @@ def apply_lookup_control(req, control, drafts=(), ticket=None, current_tools=(),
     req["instructions"] = previous + "\n" + guidance
 
 
-def restrict_project_tools(req, inbox=None, isolated_executor=False, direct_tools=None):
+COORDINATION_TOOLS = frozenset({"collaboration_inbox","collaboration_request"})
+
+
+def restrict_project_tools(req, inbox=None, isolated_executor=False, direct_tools=None, *, coordinator=False):
     """Intersect this request’s native dynamicTools with the host grants."""
     if direct_tools is not None:
         allowed = direct_tools
     else:
-        allowed = {"collaboration_inbox"} if inbox else {"collaboration_inbox", "collaboration_request"}
+        allowed = {"collaboration_inbox"} if inbox else set(COORDINATION_TOOLS)
         if isolated_executor and not inbox:
             allowed.update(WORK_TOOLS)
     advertised = set()
@@ -1458,14 +1576,14 @@ def restrict_project_tools(req, inbox=None, isolated_executor=False, direct_tool
             raise ValueError("工单首次推理需要唯一的 collaboration_inbox 函数")
         req["tool_choice"] = "required"  # Strata emits the function name when exactly one tool is declared.
         return
-    first = direct_tools is None and not isolated_executor and starts_user_turn(req)
+    first = (direct_tools is None or coordinator) and not isolated_executor and starts_user_turn(req)
     if first and not advertised:
         raise ValueError("项目主会话尚未注册派单或收件函数，无法开始此回合")
     if first or choice is not None:
         req["tool_choice"] = "required" if first else choice
 
 
-def omit_ticket_tools(req, names=TICKET_TOOLS):
+def omit_ticket_tools(req, names):
     req["tools"] = [t for t in req.get("tools") or () if t.get("name") not in names]
 
 
@@ -1484,7 +1602,7 @@ SHARED_READS = {
     "list_directory": {"path","offset","limit","public_note"},
     "search_text": {"path","query","limit","public_note"},
 }
-PROJECT_READS = frozenset(SHARED_READS) | {PROJECT_INSPECTION}
+PROJECT_READS = frozenset(SHARED_READS) | INSPECT_TOOLS
 
 
 def batch_value(value, spec, closed):
@@ -1553,7 +1671,7 @@ def project_query(name, args, context, fields):
     for key, spec in fields.items():
         if "default" in spec and key != "public_note":
             args.setdefault(key, spec["default"])
-    if name == PROJECT_INSPECTION:
+    if name in INSPECT_TOOLS:
         # check_inspection_arguments already checked the view and its path pair.
         args.setdefault("view","overview")
         if "method" in args:
@@ -1577,12 +1695,12 @@ def project_query(name, args, context, fields):
             if not query or len(query.encode("utf-16-le")) > 1024 or re.search(r"[\r\n]",query):
                 raise ToolSelectionError("批量搜索需要有效的单行查询文本")
         args.setdefault("path",".")
-    if name in ("list_directory",PROJECT_INSPECTION):
+    if name == "list_directory" or name in INSPECT_TOOLS:
         args.setdefault("offset",0)
     if name != "read_file":
         # ToolArguments::PageSize caps are not schema maxima. Requests over
         # these sizes are valid and map to the same host page.
-        default,cap = {"list_directory":(80,200),"search_text":(30,100),PROJECT_INSPECTION:(20,64)}[name]
+        default,cap = (20,64) if name in INSPECT_TOOLS else {"list_directory":(80,200),"search_text":(30,100)}[name]
         args["limit"] = min(args.get("limit",default),cap)
     if "query" in args:
         args["query"] = args["query"].casefold()
@@ -1608,27 +1726,74 @@ def check_project_peer(name, args, schema, context, publication):
         project_query(name, args, context, fields)
 
 
-def check_ticket_query(name, args, schema):
-    """Check an individually permitted lookup before offering regrouping, never dispatch it."""
-    fields = check_batch_fields(args, schema, closed=True)
+def ticket_arguments(name, args, fields, context):
+    """Validate common input and compare equivalent pages, independently of the grouping grant."""
+    if ("root" in args or not valid_text(args.get("public_note",""),DOC["NoteUnits"])
+            or len(encode(args)) > DOC["CallBytes"]):
+        raise BatchError("工单操作未通过当前参数核验。")
+    check_output_namespace(name,args,context)
+    for key in ("path","other","cwd"):
+        if key == "path" and reserved_output(args.get(key)):
+            continue  # The ticket output grant is separate from the project roots.
+        if key in args and args[key] != "." and not valid_project_path(args[key]):
+            raise BatchError("工单操作需要工作区内的相对路径。")
     # TicketFileTools reuses the project readers without a root selector.
-    if "root" in args or any(k in args and args[k] != "." and not valid_project_path(args[k])
-                             for k in ("path","other")):
-        raise ToolSelectionError("工单查询需要工作区内的相对路径。")
-    reader = name.removeprefix("ticket_")
+    reader = name if name in INSPECT_TOOLS else name.removeprefix("ticket_")
     if reader in PROJECT_READS:
-        project_query(reader,args,{},fields)
-        return
-    if name == "ticket_find_files":
+        return project_query(reader,args,{},fields)
+    args = dict(args)
+    args.pop("public_note",None)
+    for key,spec in fields.items():
+        if "default" in spec and key != "public_note":
+            args.setdefault(key,spec["default"])
+    if "pattern" in fields:
         # The ticket-only wildcard is a basename, not another path.
         pattern = args.get("pattern")
         pattern = pattern.removeprefix("**/") if isinstance(pattern,str) else ""
         limit = args.get("limit",1)
-        if (not pattern or not valid_text(pattern,255) or "/" in pattern or "\\" in pattern
-                or type(limit) is not int or limit < 1 or not valid_text(args.get("public_note",""),DOC["NoteUnits"])):
-            raise ToolSelectionError("工单文件查询参数无效。")
-        return
-    raise BatchError("该工单查询需要宿主单独核验，本批未执行。")
+        if not pattern or not valid_text(pattern,255) or "/" in pattern or "\\" in pattern or type(limit) is not int or limit < 1:
+            raise BatchError("工单文件查询参数无效。")
+        args.update(pattern=pattern.casefold(),path=args.get("path","."))
+    return args
+
+
+def check_ticket_scope(args, fields, context, name):
+    """Check scope before mixed dispatch, regrouping or a fresh replacement."""
+    roots = context.get("relative_directories")
+    file_query = name in FILE_QUERIES
+    if "cwd" in fields and "cwd" not in args:
+        if not isinstance(roots,list) or not roots:
+            raise BatchError("未绑定本轮工作目录。")
+        args = dict(args,cwd=roots[0])
+    for key in ("path","other","cwd"):
+        if key not in args:
+            continue
+        path = args[key]
+        if key == "path" and reserved_output(path):
+            continue  # Already validated by ticket_arguments. Keep the draft checks below.
+        if not (path == "." and (file_query or key == "cwd")) and not correction_path(
+                path, query=file_query or name in INSPECT_TOOLS):
+            raise BatchError("工单操作需要授权范围内的相对路径。")
+        # The isolated workspace mounts the project root for reading. Starting
+        # there grants no write access beyond the assigned directories.
+        if not file_query or key == "cwd":
+            if not isinstance(roots,list) or not any(root == "." or correction_path(root) and (
+                    key == "cwd" and path in (".",root) or name in INSPECT_TOOLS and path == root
+                    or path.startswith(root + "/")) for root in roots):
+                raise BatchError("无法核实本批操作的职责目录。")
+    if "command" in fields and (not valid_text(args.get("command"),DOC["CommandUnits"])
+                                or not args["command"].strip()):
+        raise BatchError("隔离命令参数无效。")
+    state = context["work_state"]
+    creation = {"content","draft_id"} <= fields.keys()
+    if creation and (("content" in args) == ("draft_id" in args)
+                     or state.get("pending_count") or any(e.get("path","").casefold() == args.get("path","").casefold()
+                                                          for e in state.get("edits",()))):
+        raise BatchError("无法确认新建文件参数或已有执行结果。")
+    if "draft_id" in args and not any(
+            d.get("draft_id") and d["draft_id"] == args["draft_id"] and d.get("path") == args.get("path")
+            and (not creation or d.get("kind") == "file") for d in state.get("saved_drafts",())):
+        raise BatchError("无法核实本轮草稿身份。")
 
 
 def terminal_guidance(names):
@@ -1641,26 +1806,153 @@ def terminal_guidance(names):
 class BatchPolicy:
     """One menu-bound grouping decision. Execution order belongs to native Codex."""
 
-    def __init__(self, stage, req, ticket_reads=False, ticket_inspection=False):
+    def __init__(self, stage, req, ticket_reads=False, ticket_context=None, ticket_policy=None):
         self.stage = stage
         menu = set(available_project_functions(req))
         names = {name for _,name in menu}
-        reads = PROJECT_READS if stage == "output" else FILE_QUERIES if ticket_reads else set()
-        self.queries = names & reads
-        # Independent lookup capabilities can be regrouped even on a serial
-        # menu. This never adds a tool to the batch that can actually run.
-        self.ticket_lookups = names & ticket_module.DISCOVERY_TOOLS if ticket_inspection else set()
         self.functions = {(ns,t["name"]):t for ns,t in declared_functions(req.get("tools"))
                           if (ns,t["name"]) in menu}
+        self.ticket = ticket_context
+        self.ticket_grants = {}
+        self.queries = names & PROJECT_READS if stage == "output" else set()
+        self.serial = set()
+        if self.ticket and isinstance(ticket_policy,dict):
+            # These grants only narrow the final, revision-bound menu. Missing,
+            # exclusive and unknown values do not authorize even a regroup.
+            state = self.ticket["work_state"]
+            workflow = state["workflow"]
+            assignment = state.get("ticket")
+            for name in names.intersection(workflow["allowed_tools"]):
+                schema = self.functions.get(("",name),{}).get("parameters")
+                if not isinstance(schema,dict) or schema.get("type") != "object" or not schema.get("properties"):
+                    continue
+                grant = ticket_policy.get(name)
+                ceiling = TICKET_GROUPS.get(name)
+                if stage == "direct" and not state.get("workspace_id") and ceiling != "query":
+                    continue
+                if (grant == ceiling and ceiling in ("query","serial","single")
+                        or grant == "single" and ceiling in ("query","serial")):
+                    self.ticket_grants[name] = grant
+            if ticket_reads:
+                self.queries = {name for name,grant in self.ticket_grants.items() if grant == "query"}
+            # Only the active execution workspace provides a host queue. An
+            # ordinary turn, a forced transition or a review cannot borrow it.
+            running = (stage == "execute" and self.ticket.get("isolated_executor") is True
+                       and self.ticket.get("isolated_work_order") is True and assignment
+                       and assignment["kind"] == "execute" and assignment["phase"] == "running"
+                       and assignment["revision"] == workflow["revision"])
+            direct = stage == "direct" and not assignment and workflow["revision"] == 1
+            if (self.queries and (running or direct) and self.ticket.get("relative_directories")
+                    and not self.ticket.get("output_only") and not verification_only(self.ticket,workflow)
+                    and not workflow["requires_action"] and not workflow.get("completed")
+                    and state.get("workspace_id")
+                    and not state.get("superseded") and not state.get("terminal_receipt") and not state.get("pending_count")):
+                self.serial = {name for name,grant in self.ticket_grants.items() if grant == "serial"}
+        self.regroup = False
+        self.corrected = False
+        self.ticket_history = None
+        self.evidence = {}
+
+    def counts(self, calls):
+        return dict(collections.Counter(i["name"] for i in calls
+                    if (i.get("namespace") or "",i["name"]) in self.functions))
+
+    def turn_items(self):
+        if not self.ticket_history:
+            return
+        items,turn,thread = self.ticket_history
+        start,_ = ticket_boundary(items,turn,thread)
+        for index,item in enumerate(items):
+            origin = item.get("internal_chat_message_metadata_passthrough") or {}
+            source = origin.get("thread_id")
+            owner = origin.get("turn_id")
+            if isinstance(source,str) and source and source != thread:
+                continue
+            # Explicit native ownership survives a steer within the same turn.
+            # Without it, keep every identity from the last known boundary.
+            if (owner == turn["turn_id"] if isinstance(owner,str) and owner else index >= (start or 0)):
+                yield item
+
+    def identity_history(self):
+        # No provider projection, aliases from earlier turns or private tool
+        # payloads. Keep receipt IDs even after native history compaction.
+        for item in self.turn_items():
+            yield {k:item[k] for k in ("id","call_id","item_id","response_id") if k in item}
+        for key in self.evidence.get("submitted",{}):
+            yield {"call_id":key}
+
+    def used_ids(self):
+        return {value for item in self.identity_history() for value in item.values() if isinstance(value,str)}
+
+    def check_process(self, name, args):
+        # Match both native history and current-turn receipts retained through
+        # compaction. Changing the call ID or spelling out cwd is not progress.
+        roots = self.ticket.get("relative_directories")
+        def effective(key):
+            operation,cwd,digest = key
+            return operation,roots[0] if cwd is None and roots else cwd,digest
+        target = effective(ticket_module.process_key(name,args))
+        submitted = self.evidence.get("submitted",{})
+        verified = {key for key,value in submitted.items() if value and effective(value) == target}
+        matches = verified.copy()
+        for item in self.turn_items():
+            if item.get("type") != "function_call" or item.get("name") != name or item.get("namespace"):
+                continue
+            try:
+                previous = json.loads(item["arguments"],object_pairs_hook=unique_object)
+                if not isinstance(previous,dict):
+                    raise ValueError()
+                if effective(ticket_module.process_key(name,previous)) == target:
+                    matches.add(item["call_id"])
+            except (KeyError,TypeError,ValueError,RecursionError):
+                raise BatchError("无法核对本轮已有工单操作。") from None
+        if not matches:
+            return
+        if matches == verified and verified <= self.evidence.get("rebuild",set()):
+            workspace,path,version = self.evidence["changed_source"]
+            if ticket_module.current_file_version(workspace,path) == version:
+                return
+        raise BatchError("本轮已提交该操作，不能重复执行。")
+
+    def ticket_proposal(self, item, args, *, standalone=False):
+        name = item["name"]
+        tool = self.functions.get((item.get("namespace") or "",name))
+        if not tool:
+            raise UnavailableToolError()
+        if not standalone:
+            grant = self.ticket_grants.get(name)
+            if not grant or self.ticket.get("verificationOnly") and grant != "query":
+                raise BatchError("本批包含未获分组或重选权限的工单操作。")
+        fields = check_batch_fields(args,tool.get("parameters"),closed=True)
+        if name not in WORK_TOOLS:
+            return args
+        if name not in self.ticket["work_state"]["workflow"]["allowed_tools"]:
+            raise BatchError("工单操作不在本轮授权范围内。")
+        normalized = ticket_arguments(name,args,fields,self.ticket)
+        check_ticket_scope(args,fields,self.ticket,name)
+        if name in ticket_module.PROCESS_TOOLS:
+            self.check_process(name,args)
+        if (name in ticket_module.EDIT_TOOLS and TICKET_GROUPS[name] == "serial"
+                and args.get("path","").casefold() in self.evidence.get("written",())):
+            raise BatchError("本轮已经写入该目标，不能重复提交。")
+        return normalized
 
     def guidance(self):
         if not self.functions:
             return "Respond without tools."
+        if self.regroup:
+            return "Submit at most one authorized tool call and wait for its receipt. Never repeat an executed action."
         names = {name for _,name in self.functions}
         if self.stage == "project" and names & NATIVE_COMMANDS:
             return terminal_guidance(names)
         if not self.queries:
             return "Return at most one tool call and wait for its receipt."
+        if self.serial:
+            return (f"Group at most {MAX_INSPECTION_CALLS} calls total: distinct, independent read-only queries "
+                    f"({', '.join(sorted(self.queries))}) plus at most one independent workspace operation "
+                    f"({', '.join(sorted(self.serial))}). Never rely on execution order. "
+                    "Read and edit the same path in separate steps. Wait for receipts before dependent steps. "
+                    "Send each other tool alone.")
         return (f"Group up to {MAX_INSPECTION_CALLS} distinct, independent read-only queries from "
                 f"({', '.join(sorted(self.queries))}). Wait for results before dependent steps. "
                 "Send each other tool call alone and wait for its receipt.")
@@ -1676,7 +1968,7 @@ class BatchPolicy:
         # output restrictions. No grouping decision until every peer is proven.
         for item in calls:
             name = item["name"]
-            tool = self.functions.get((item.get("namespace",""),name))
+            tool = self.functions.get((item.get("namespace") or "",name))
             if not tool:
                 raise UnavailableToolError()
             args = arguments[item["call_id"]]
@@ -1687,60 +1979,71 @@ class BatchPolicy:
         if (names["write_stdin"] == len(calls)
                 and len({arguments[i["call_id"]]["session_id"] for i in calls}) == len(calls)):
             return
-        error = CorrectableBatch("只有本轮不同进程的空轮询可以合并，其他终端操作须单独请求。本批未执行。")
-        error.tool_counts = dict(names)
-        raise error
+        raise CorrectableBatch("只有本轮不同进程的空轮询可以合并，其他终端操作须单独请求。本批未执行。")
 
     def check(self, calls, arguments, context, publications):
         if self.stage == "project":
             return self.check_project(calls, arguments, context, publications)
         output = self.stage == "output"
-        ticket_queries = all(i["name"] in self.ticket_lookups for i in calls)
+        if output and (context or {}).get("dispatch_only"):
+            if all(item["name"] in COORDINATION_TOOLS for item in calls):
+                return  # Keep native coordination batches intact.
+            raise BatchError("协调会话须单独提交文档或分段，不能与派单和收件合批。")
+        if self.regroup:
+            raise BatchError("工单分组纠正时只能选择一个操作，等待真实回执。")
         queries = set()
-        reads = 0
+        read_paths, edit_paths = set(), set()
+        reads = serial = 0
         for item in calls:
             name = item["name"]
             args = arguments[item["call_id"]]
             if output:
-                key = item.get("namespace",""), item["name"]
+                key = item.get("namespace") or "", item["name"]
                 if key not in self.functions or name not in PROJECT_READS | OUTPUT_TOOLS:
                     raise ToolSelectionError("批量调用包含当前菜单未开放的工具")
                 fields = check_batch_fields(args, self.functions[key].get("parameters",{}))
-            elif ticket_queries:
-                tool = self.functions.get((item.get("namespace",""),name))
-                if not tool:
-                    raise UnavailableToolError()
-                check_ticket_query(name,args,tool.get("parameters"))
+            elif self.ticket:
+                args = self.ticket_proposal(item,args)
+                if name in self.serial:
+                    serial += 1
+                if name in ticket_module.EDIT_TOOLS and "path" in args:
+                    edit_paths.add(args["path"].casefold())
+                if name in self.queries:
+                    read_paths.update(args[k].casefold() for k in ("path","other") if k in args)
             if name not in self.queries:
                 continue
             reads += 1
             if output:
                 args = project_query(name, args, context, fields)
-            elif name == "ticket_read_file":
-                page = effective_read_page(args)
-                if page:
-                    args = {**args, "start_line":page[0], "line_count":page[1]}
             queries.add((name,json.dumps(args,sort_keys=True)))
-        if reads != len(calls):
+        if self.serial and (serial > 1 or reads + serial != len(calls)):
+            reason = "独立查询至多可附带一项获准的工作区操作，其他操作须单独提交。"
+        elif not self.serial and reads != len(calls):
             reason = "仅互异且独立的只读查询可以成批提交，其他操作须单独调用并等待回执。"
-        elif reads > MAX_INSPECTION_CALLS:
-            reason = f"每次最多提交 {MAX_INSPECTION_CALLS} 个独立的只读查询。"
+        elif len(calls) > MAX_INSPECTION_CALLS:
+            reason = f"每批最多提交 {MAX_INSPECTION_CALLS} 个操作。"
         elif reads != len(queries):
             reason = "同一批包含重复查询，请合并重复项。"
+        elif read_paths & edit_paths:
+            reason = "读取与编辑指向同一目标，请等待前一项的回执后再继续。"
         else:
             return
-        if not ticket_queries and not (output and len(calls) - reads <= 1):
+        if not self.ticket and not (output and len(calls) - reads <= 1):
             raise BatchError(reason)
-        error = CorrectableBatch(reason)
-        error.tool_counts = dict(collections.Counter(i["name"] for i in calls))
-        raise error
+        raise CorrectableBatch(reason)
 
 
 def ordinary_guard(context):
-    # Only the authenticated per-turn binding chooses this mode. Workflow,
-    # dispatch and review sessions keep their existing, narrower menus.
-    if (context.get("isolated_work_order") or context.get("session_work") or context.get("dispatch_only")
+    # Only the authenticated per-turn binding chooses this mode. A coordinator
+    # may use the output validator without inheriting ordinary project tools.
+    if (context.get("isolated_work_order") or context.get("session_work")
             or context.get("opening_work_inbox") or context.get("work_state", {}).get("workflow")):
+        return None
+    if context.get("dispatch_only"):
+        if (context.get("agent_role") == "project_lead" and context.get("callable_sessions")
+                and context.get("output_only") is True and context.get("output_create_only") is True
+                and can_publish(context) and not context.get("isolated_executor") and not context.get("work_state")):
+            return "output"
         return None
     if context.get("output_only") is True and not context.get("verificationOnly"):
         return "output"
@@ -1754,6 +2057,10 @@ def can_publish(context):
     return (not context.get("verificationOnly") and context.get("output_writable") is True and bool(context.get("output_directory"))
             and context.get("agent_role") in ("project_lead", "component_lead")
             and bool(context.get("agent_id")) and context["agent_id"] == context.get("session_id"))
+
+
+def can_export_command(context):
+    return can_publish(context) and not context.get("output_create_only")
 
 
 def output_parts_enabled(context):
@@ -1852,19 +2159,15 @@ def native_command_key(args, cwd):
     return ntpath.normcase(cwd if path == "." else path), args["cmd"].strip()
 
 
-def issued_commands(items, turn, thread, cwd):
+def issued_commands(turn_items, cwd):
     """For a correction only, never reissue a command already present in this turn.
 
     A missing result is not evidence that the earlier command failed to start.
     Never parse command text or process handles from the output.
     """
-    start, _ = ticket_boundary(items, turn, thread)
-    for item in items[start or 0:]:
+    for item in turn_items:
         if (item.get("type") != "function_call" or item.get("name") != "exec_command"
                 or item.get("namespace") not in ("",None)):
-            continue
-        origin = item.get("internal_chat_message_metadata_passthrough") or {}
-        if origin.get("turn_id", turn["turn_id"]) != turn["turn_id"]:
             continue
         args = json.loads(item["arguments"], object_pairs_hook=unique_object)
         if (not isinstance(args,dict) or not isinstance(args.get("cmd"),str)
@@ -1943,19 +2246,22 @@ def bind_ordinary_guard(req, context, *, child_test=False, native=None):
     if context.get("agent_role") not in ("read", "test", "project_lead", "component_lead"):
         allowed = set()
     if stage == "output":
-        if can_publish(context):
-            allowed = allowed | ({"create_file"} if output_parts_required(context) else OUTPUT_TOOLS)
+        if context.get("dispatch_only"):
+            allowed = COORDINATION_TOOLS | {"create_file"}
+        elif can_publish(context):
+            allowed = allowed | (OUTPUT_TOOLS if can_export_command(context) and not output_parts_required(context)
+                                 else {"create_file"})
     elif not context.get("verificationOnly") and context.get("agent_role") in ("project_lead", "component_lead"):
         allowed = allowed | {"collaboration_request", "collaboration_inbox", "delegate_tasks"}
         if context.get("sandbox") != "read-only":
             allowed = allowed | PROJECT_WRITES
-        if can_publish(context):
+        if can_export_command(context):
             allowed = allowed | {"export_command"}
     if (stage == "project" and context.get("allow_plan") is True and not context.get("verificationOnly")
             and not context.get("output_only") and context.get("agent_role") in ("project_lead","component_lead")):
         allowed = allowed | NATIVE_PLANNING
     if child_test:
-        allowed = allowed | {"ticket_build"}
+        allowed = allowed | BUILD_TOOLS
         req["parallel_tool_calls"] = False
     if (stage == "project" and not context.get("verificationOnly") and context.get("project_commands") is True
             and context.get("agent_role") in ("project_lead", "component_lead", "test")):
@@ -1963,7 +2269,7 @@ def bind_ordinary_guard(req, context, *, child_test=False, native=None):
     if native and stage == "project" and context.get("native_commands") is True and not context.get("verificationOnly"):
         req["tools"] = [decl for t in req.get("tools") or () if (decl := native_declaration(t, native))]
         allowed = allowed | NATIVE_COMMANDS
-    restrict_project_tools(req, direct_tools=allowed)
+    restrict_project_tools(req, direct_tools=allowed, coordinator=bool(context.get("dispatch_only")))
     # The provider flag applies to the entire menu. Keep the native preference
     # for read-only menus, but never invite parallel publication.
     published = available_project_tools(req)
@@ -2044,12 +2350,72 @@ def check_output_name(path, filename=None, bare=True):
         raise ToolSelectionError("输出文件必须匹配本轮授权的目录和文件名")
 
 
-def correction_path(path):
-    """Conservative proof for a new sampling only. Host path checks still apply to each new call."""
+def ticket_output_prefix(context):
+    """A ticket grant is independent of ordinary create_file access and of the native shell sandbox."""
+    prefix = context.get("ticket_output_directory")
+    if not reserved_output(prefix):
+        return prefix if prefix == "." or valid_project_path(prefix) else None
+    state = context.get("work_state",{})
+    ticket = state.get("ticket",{})
+    directory = context.get("output_directory")
+    if (not isinstance(directory,str) or not (ntpath.isabs(directory) or os.path.isabs(directory))
+            or context.get("workspace_mode") != "project" or context.get("isolated_work_order") is not True
+            or context.get("isolated_executor") is not True or context.get("agent_role") != "component_lead"
+            or not context.get("agent_id") or context["agent_id"] != context.get("session_id")
+            or context.get("verificationOnly") or state.get("workflow",{}).get("verificationOnly")
+            or not state.get("workspace_id") or state.get("superseded") or state.get("terminal_receipt")
+            or ticket.get("kind") != "execute" or ticket.get("phase") not in ("starting","running")
+            or state.get("workflow",{}).get("revision") != ticket.get("revision")):
+        return None
+    if prefix == "@output" or prefix.startswith("@output/") and correction_path(prefix[len("@output/"):]):
+        return prefix
+    return None
+
+
+def check_output_namespace(name, args, context=None):
+    """Validate the addressing mode, never infer ownership from model history or a file on disk."""
+    delivery = name == "collaboration_request" and args.get("action") == "deliver"
+    if delivery:
+        paths = args.get("paths",[])
+        if not isinstance(paths,list):
+            raise ToolSelectionError("交付附件需要相对路径列表。")
+    elif name in WORK_TOOLS or name in PROJECT_READS or name in PROJECT_WRITES:
+        paths = [args[k] for k in ("path","other","cwd") if k in args]
+    else:
+        return
+    if reserved_output(args.get("root")):
+        raise ToolSelectionError("不能用输出目录替代工作区根目录。")
+    for path in paths:
+        if not reserved_output(path):
+            if (delivery and (not isinstance(path,str) or not path)
+                    or isinstance(path,str) and (ntpath.splitdrive(path)[0] or path.startswith(("/","\\"))
+                    or ".." in path.replace("\\","/").split("/"))):
+                raise ToolSelectionError("文件操作需要授权范围内的相对路径。")
+            continue
+        if name == "create_file" and path.startswith("@output/"):
+            continue  # The ordinary publication guard checks the complete request.
+        prefix = ticket_output_prefix(context or {})
+        if (not reserved_output(prefix) or not path.startswith(prefix+"/")
+                or not correction_path(path[len("@output/"):]) or "root" in args or "cwd" in args or "other" in args
+                or not delivery and name not in ("ticket_create_file","ticket_stage_text")
+                or name == "ticket_stage_text" and args.get("kind") != "file"
+                or delivery and args.get("path_base","project") not in ("session","project")
+                or context.get("output_filename") and path != prefix+"/"+context["output_filename"]):
+            raise ToolSelectionError("项目外输出仅允许在本轮已绑定目录新建文件，或提交当前工单的交付附件。")
+        if delivery and any(k in args and (type(args[k]) is not int or args[k] != context["work_state"]["ticket"][k])
+                            for k in ("number","revision")):
+            raise ToolSelectionError("输出附件只能交付给当前工单和修订。")
+
+
+def correction_path(path, *, query=False):
+    """Mirror TicketPaths exclusions for reads. Keep stricter write and publishing checks."""
     if not valid_project_path(path) or not valid_text(path,4096):
         return False
     for part in path.casefold().split("/"):
-        if (not valid_text(part,255) or part.startswith(".")
+        if (not valid_text(part,255) or part.startswith(".") and (
+                not query or part.startswith(".env.") or part in {
+                    ".agentapp-scratch",".git",".hg",".svn",".ssh",".gnupg",".aws",".azure",".kube",".docker",
+                    ".codex",".codex_diy",".git-credentials",".netrc",".npmrc",".pypirc",".env",".credentials"})
                 or re.match(r"^(con|prn|aux|nul|conin\$|conout\$|clock\$|(com|lpt)[0-9¹²³])\s*(\.|$)",part)
                 or part in {"_netrc","credentials","credentials.json","id_rsa","id_ed25519","id_ecdsa",
                             "node_modules","__pycache__"}
@@ -2087,7 +2453,7 @@ def check_output_action(item, context, args=None, *, menu=None):
     prefixed = path.startswith("@output/")
     if name == "create_file" and not prefixed and not segmented and not context.get("output_only"):
         return False  # A regular project edit. Never reinterpret it as a publication.
-    if not can_publish(context):
+    if not can_publish(context) or name == "export_command" and not can_export_command(context):
         raise ToolSelectionError("当前会话没有输出目录写入权限，请检查项目输出目录和会话权限。未发布文件")
     if "root" in args or "cwd" in args:
         raise ToolSelectionError("输出工具不能另选工作目录，未发布文件。")
@@ -2152,18 +2518,21 @@ def check_output_fields(name, args, context, segmented, leaf):
 
 
 def inspection_name(name, namespace=""):
+    # Reserved aliases are filtered out. Only a registered bare name can
+    # appear in the usable menu.
     return namespace in ("rea", "mcp__rea") or (isinstance(name, str) and (
-        name.rsplit("__", 1)[-1].startswith("rea_") or name.startswith("mcp__rea__")))
+        name.rsplit("__", 1)[-1] in INSPECT_TOOLS or name.rsplit("__", 1)[-1].startswith("rea_")
+        or name.startswith("mcp__rea__")))
 
 
 def check_inspection_arguments(args):
     # The tool runner resolves the path against its bound workspace and
     # validates the file. Never accept a caller-selected root or target URL.
     if args.keys() - INSPECTION_FIELDS:
-        raise ToolSelectionError("rea_inspect 仅接受 path、other、view、query、method、offset、limit、public_note")
+        raise ToolSelectionError("静态查阅参数超出本轮工具声明。")
     view = args.get("view", "overview")
     if view not in INSPECTION_VIEWS:
-        raise ToolSelectionError("rea_inspect 未开放此视图，请用 view=catalog 查询本地视图，或用 view=inventory、query=available: 查询可调用的官方工具")
+        raise ToolSelectionError("静态查阅视图不在本轮可用范围内。")
     paired = view in ("compare", "compare_artifacts", "compare_managed_members")
     fields = () if view in ("catalog", "inventory", "inspect_analysis_settings") else ("path", "other") if paired else ("path",)
     if set(fields) != args.keys() & {"path", "other"}:
@@ -2172,13 +2541,13 @@ def check_inspection_arguments(args):
         path = args[field]
         if (not isinstance(path, str) or not path.strip() or path == "." or path.startswith(("/", "\\"))
                 or ":" in path or "\x00" in path or ".." in path.replace("\\", "/").split("/")):
-            raise ToolSelectionError("rea_inspect 需要项目内的相对文件路径")
+            raise ToolSelectionError("静态查阅需要项目内的相对文件路径。")
     # The host validates method, offset and limit. Let it return a recoverable
     # tool receipt instead of interrupting the stream or repeating inference.
     for field, limit in (("query", 128), ("public_note", DOC["NoteUnits"])):
         value = args.get(field, "")
         if not valid_text(value, limit):
-            raise ToolSelectionError(f"rea_inspect 的 {field} 须为不超过 {limit} 个 UTF-16 单元的文本")
+            raise ToolSelectionError(f"静态查阅的 {field} 须为不超过 {limit} 个 UTF-16 单元的文本")
 
 
 def bind_inspection(req, context, directory, direct):
@@ -2206,14 +2575,14 @@ def bind_inspection(req, context, directory, direct):
                and is_execution_turn(request_turn(req))
                and choice != "none" and not (isinstance(choice,dict) and choice.get("mode") == "none")
                and (not isolated or role == "component_lead" and context.get("isolated_executor") is True))
-    selected = False
+    selected = set()
     kept = []
     for tool in req.get("tools") or ():
         name = tool.get("name")
-        if not inspection_name(name):
+        if not inspection_name(name,tool.get("namespace")):
             kept.append(tool)
             continue
-        if (not enabled or tool.get("type") != "function" or name != PROJECT_INSPECTION
+        if (not enabled or tool.get("type") != "function" or name not in INSPECT_TOOLS
                 or tool.get("namespace") not in ("",None)):
             continue
         params = tool.get("parameters")
@@ -2222,11 +2591,11 @@ def bind_inspection(req, context, directory, direct):
         fields = params.get("properties")
         if not isinstance(fields,dict) or "path" not in fields or fields.keys() - INSPECTION_FIELDS:
             continue
-        selected = True
+        selected.add(name)
         kept.append(tool)
     req["tools"] = kept
     if targets and any(inspection_name(t.get("name"), t.get("namespace")) and
-                       (not selected or t.get("name") != PROJECT_INSPECTION or t.get("namespace") not in ("",None))
+                       (t.get("name") not in selected or t.get("namespace") not in ("",None))
                        for t in targets):
         raise ValueError("当前回合未开放所选的项目静态查阅工具")
 
@@ -2270,8 +2639,17 @@ def session_workflow(root, context, project, actor, thread):
     return {**flow,"verificationOnly":True} if verify else flow
 
 
-VERIFICATION_TOOLS = PROJECT_READS | TICKET_QUERIES | {
-    "ticket_build","ticket_get_changes","ticket_checkpoint","collaboration_inbox","collaboration_request"}
+def direct_workspace(root, context, thread, turn, workflow):
+    """Session work uses the same host receipts, without a dispatch ticket or ticket permissions."""
+    progress, evidence = ticket_module.tool_progress(
+        ticket_module.io_path(root),context["project_id"],context["agent_id"],thread,
+        context["session_work"]["number"],workflow["revision"],context.get("relative_directories",[]),[],
+        active_turn=turn,verification=workflow["verificationOnly"],output_context=context)
+    return dict(progress,workflow=workflow), evidence
+
+
+VERIFICATION_TOOLS = PROJECT_READS | TICKET_QUERIES | BUILD_TOOLS | {
+    "ticket_get_changes","ticket_checkpoint","collaboration_inbox","collaboration_request"}
 
 
 def verification_menu(req,context):
@@ -2296,11 +2674,11 @@ def verification_menu(req,context):
         req["tools"] = []
     for _, tool in declared_functions(req["tools"]):
         name = tool["name"]
-        if name not in ("ticket_build","ticket_checkpoint","collaboration_request"):
+        if name not in BUILD_TOOLS and name not in ("ticket_checkpoint","collaboration_request"):
             continue
         params = tool.setdefault("parameters",{"type":"object"})
         fields = params.setdefault("properties",{})
-        if name == "ticket_build":
+        if name in BUILD_TOOLS:
             for field, choices in (("system",("go","cmake")), ("mode",("test",))):
                 spec = fields.setdefault(field,{})
                 options = [v for v in choices if v in spec.get("enum",choices) and spec.get("const",v) == v]
@@ -2331,16 +2709,16 @@ def check_verification_action(item,args,policy):
     name = item["name"]
     if name not in VERIFICATION_TOOLS:
         raise ToolSelectionError("验证任务不允许修改、发布文件或执行任意命令。")
-    if name in ("ticket_build","collaboration_request") and policy:
+    if (name in BUILD_TOOLS or name == "collaboration_request") and policy:
         registration = policy.functions.get((item.get("namespace") or "",item["name"]))
         if not registration:
             raise ToolSelectionError("验证任务没有开放该操作。")
         schema = registration.get("parameters",{})
-        if name == "ticket_build":
+        if name in BUILD_TOOLS:
             check_batch_fields(args,schema)
         elif args.get("action") not in schema.get("properties",{}).get("action",{}).get("enum",()):
             raise ToolSelectionError("验证任务不能变更其他工单状态。")
-    if name == "ticket_build" and (args.get("mode") != "test" or args.get("system") not in ("go","cmake")
+    if name in BUILD_TOOLS and (args.get("mode") != "test" or args.get("system") not in ("go","cmake")
             or args.get("cwd") != "." and not valid_project_path(args.get("cwd"))
             or "fresh" in args and type(args["fresh"]) is not bool
             or args.keys() - {"mode","system","cwd","fresh","public_note"}):
@@ -2365,9 +2743,8 @@ def bind_direct_tools(req, flow):
         allowed &= VERIFICATION_TOOLS
     restrict_project_tools(req, direct_tools=allowed)
     workflow_menu(req, flow, None)
-    req["parallel_tool_calls"] = False
     req["instructions"] = (req.get("instructions") or "") + (
-        "\nWork directly on the user's request in this session. Use only the published tools, one call at a time. "
+        "\nWork directly on the user's request in this session. Use only the published tools. "
         "Answer the user directly with the results and any missing evidence. No dispatch or delivery is required.")
 
 
@@ -2396,7 +2773,7 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
         omit_ticket_tools(req,NATIVE_PLANNING)
     bind_inspection(req, context, directory, direct_flow is not None)
     if direct_flow is None and not context.get("isolated_work_order"):
-        omit_ticket_tools(req,TICKET_TOOLS - {"ticket_build"} if child_test else TICKET_TOOLS)
+        omit_ticket_tools(req,TICKET_ONLY - BUILD_TOOLS if child_test else TICKET_ONLY)
     # A model's native patch tool can overwrite an existing file without a
     # version check. Use the same edit contract for every AgentApp role.
     excluded = {"apply_patch"} if primary or role in ("read", "test") else set()
@@ -2413,7 +2790,7 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
         excluded.update(PROJECT_WRITES)
     if context.get("output_only") is True and can_publish(context):
         excluded.discard("create_file")
-    if not can_publish(context):
+    if not can_export_command(context):
         excluded.add("export_command")
     omit_ticket_tools(req, excluded)
     choice = req.get("tool_choice")
@@ -2450,18 +2827,22 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
         inbox = first_dispatch_inbox(req, context)
         isolated = context.get("isolated_work_order") is True
         executor = isolated and context.get("isolated_executor") is True and role == "component_lead"
-        if isolated or inbox or role == "project_lead" and peers:
-            restrict_project_tools(req, inbox, executor)
         if inbox:
             context["opening_work_inbox"] = inbox
         if role == "project_lead" and peers:
             context["dispatch_only"] = True
+            turn = request_turn(req)
+            if not is_execution_turn(turn) or turn.get("thread_source") not in (None,"user"):
+                context["output_writable"] = False
+            finish = ("Once all required tickets exist, avoid duplicate dispatches. "
+                      if ordinary_guard(context) == "output" else
+                      "Finish the turn once all required tickets exist. ")
             context["coordination"] = (
                 "For project work, dispatch each independent responsibility (including independently requested tests) "
                 "to its configured owner using collaboration_request(action=create). When the user restricts the "
                 "request to read-only analysis, keep every dependent assignment read-only as well. "
                 "A successful tool receipt with "
-                "the ticket number proves dispatch. Finish the turn once all required tickets exist. On a review event "
+                "the ticket number proves dispatch. " + finish + "On a review event "
                 "inspect the exact delivery snapshot with collaboration_inbox, then sign or return it."
             )
             if not isolated:
@@ -2469,6 +2850,8 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
                     " When concrete feedback concerns a signed delivery, inspect the original ticket and use "
                     "action=reopen with its signed revision, delivery_version and the observed defect."
                 )
+        if isolated or inbox or (context.get("dispatch_only") and ordinary_guard(context) != "output"):
+            restrict_project_tools(req, inbox, executor)
     bind_ordinary_guard(req, context, child_test=child_test, native=native)
     if context.get("native_commands") and not (available_project_tools(req) & NATIVE_COMMANDS):
         context["native_commands"] = False
@@ -2508,6 +2891,8 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
         if isinstance(action.get("enum"), list):
             action["enum"] = [value for value in action["enum"] if (value != "create" or candidates)
                               and (value not in ("reopen","sync","archive","resume") or not context.get("isolated_work_order"))]
+            if "create" not in action["enum"]:
+                fields.pop("delivery_contract", None)
     if primary and is_execution_turn(request_turn(req)) and ordinary_guard(context) != "output":
         available = available_project_tools(req)
         hints = []
@@ -2661,9 +3046,13 @@ def output_guidance(req, context):
                     "Only successful stdout bytes are published, including binary. Send diagnostics to stderr.")
     if stage == "output":
         rule = ("This is a protected export. Use only this turn's published tools. "
-                "The host has bound output_directory for this request. "
-                "Never use host paths, native commands, patches or delegation. "
-                "Gather any missing evidence before publishing. Publish each file or section alone.")
+                "The host has bound output_directory for this request. ")
+        if context.get("dispatch_only"):
+            rule += ("Keep dispatching independent work to its owners. You can prepare the requested document "
+                     "directly from available evidence. Never use host paths, commands or patches. ")
+        else:
+            rule += "Never use host paths, native commands, patches or delegation. "
+        rule += "Gather any missing evidence before publishing. Publish each file or section alone."
         required = output_parts_required(context)
         bound = document_target(context)
         if not bound:
@@ -2711,7 +3100,19 @@ def output_guidance(req, context):
             rule += " Use the bound output_filename if present. Do not run commands, build or patch."
             if "ticket_stage_text" in tools:
                 rule += " Stage only kind=file."
-        if context.get("ticket_output_directory"):
+        prefix = ticket_output_prefix(context)
+        if reserved_output(prefix):
+            rule += (" Use the exact ticket_output_directory prefix (@output/ paths are relative to the configured "
+                     "output root). Preserve the authorized subdirectory and any output_filename. "
+                     "Never use absolute paths or root. This grants no external reads, patches or overwrites.")
+            if "ticket_create_file" in tools:
+                rule += " Create a new text file with ticket_create_file and verify its output_path receipt."
+                if "ticket_stage_text" in tools:
+                    rule += " Use ticket_stage_text only with kind=file, then commit its draft_id at the same path."
+            if "collaboration_request" in tools:
+                rule += (" Deliver only files created by this revision. Use their identical @output/ paths in paths "
+                         "with path_base=project. An output receipt is not a build or acceptance receipt.")
+        elif prefix:
             if "ticket_create_file" in tools:
                 rule += (" For default output use ticket_output_directory as the project-relative prefix. "
                          "For '.' use only the filename.")
@@ -2721,6 +3122,8 @@ def output_guidance(req, context):
             rule += " The default output directory is outside the authorized workspace."
     elif context.get("dispatch_only") or context.get("sandbox") == "read-only" or context.get("agent_role") in ("read","test"):
         rule += " This location grants no write access."
+    elif context.get("output_create_only"):
+        rule += " Only structured creation is authorized for external output. Do not export via commands."
     else:
         rule += command_rule if "export_command" in tools else (
             " Command-line exports require export_command. If unavailable, never substitute a shell command.")
@@ -2731,7 +3134,8 @@ def output_guidance(req, context):
 def runtime_part(context):
     # Local accounting identifiers must not affect the provider's prefix.
     facts = json.dumps({k: v for k, v in context.items()
-                        if k not in ("task_id", "output_path_only", "output_document_revision", "output_document_sources")},
+                        if k not in ("task_id", "output_path_only", "output_document_revision", "output_document_sources",
+                                     "output_create_only")},
                        ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     facts = facts.replace("<", "\\u003c").replace(">", "\\u003e")
     return {"type": "input_text", "text": "<agent_runtime_context>\n" + facts + "\n</agent_runtime_context>"}
@@ -3503,6 +3907,8 @@ class ModelRoutes:
 class Handler(BaseHTTPRequestHandler):
     # Close each completed downstream request so EOF also terminates the SSE body.
     protocol_version = "HTTP/1.0"
+    output_recovery = None
+    execution_request = False
 
     def log_message(self, *args):
         pass
@@ -3516,9 +3922,13 @@ class Handler(BaseHTTPRequestHandler):
             return "模型服务的诊断包含认证信息，详情已省略"
         return text
 
-    def fail(self, status, message, code="budget_guard", *, correction=None):
-        body = encode({"error":{"message":self.diagnostic(message), "type":"invalid_request_error", "code":code}})
-        self.send_error_body(status, body, correction)
+    def fail(self, status, message, code="budget_guard", *, correction=None, response_complete=False):
+        error = {"message":self.diagnostic(message), "type":"invalid_request_error", "code":code}
+        if response_complete:
+            # These fields are local facts about this one response. Provider
+            # failures pass through provider_error's separate field allowlist.
+            error.update(phase="response",delivery="response_complete",tools_released=False)
+        self.send_error_body(status, encode({"error":error}), correction)
 
     def send_error_body(self, status, body, correction=None):
         self.send_response(status)
@@ -3545,6 +3955,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error_body(status, json.dumps(safe, ensure_ascii=False).encode())
 
     def reject_unavailable_tool(self, exc):
+        if getattr(exc,"blocked",None):
+            event(kind="tool_validation", agent=self.meter_agent, requestId=self.receipt,
+                  stage=self.governed_stage, decision=str(exc), released=False,
+                  toolCounts={}, rejectionReason=exc.blocked)
         if getattr(self, "upstream_started", False):
             self.stream_failure(exc.code, str(exc))
         else:
@@ -3561,10 +3975,17 @@ class Handler(BaseHTTPRequestHandler):
         meta = req.get("client_metadata") or {}
         turn_id = turn.get("turn_id")
         key = (agent, thread, turn_id if isinstance(turn_id, str) else None)
-        if (binding is None or req.get("stream") is not True or not isinstance(turn_id, str) or not turn_id
-                or turn.get("request_kind") != "turn" or turn.get("thread_id") != thread
-                or meta.get("thread_id", thread) != thread or meta.get("turn_id", turn_id) != turn_id
-                or not isinstance(items, list) or self.opening_work_inbox):
+        bound = (binding is not None and isinstance(turn_id, str) and turn_id.strip()
+                 and turn.get("request_kind") == "turn" and turn.get("thread_id") == thread
+                 and meta.get("thread_id", thread) == thread and meta.get("turn_id", turn_id) == turn_id
+                 and isinstance(items, list) and not self.opening_work_inbox)
+        # Dispatch identity and history are needed for JSON as well as SSE.
+        # Only an unopened native stream can receive a correction token.
+        if bound:
+            self.batch_policy.ticket_history = items,turn,thread
+        else:
+            self.batch_policy.serial.clear()
+        if not bound or req.get("stream") is not True:
             if self.correction_receipt:
                 raise ValueError("拒绝回执缺少原生回合绑定，未追加推理请求。")
             return
@@ -3586,16 +4007,17 @@ class Handler(BaseHTTPRequestHandler):
             menu = [native_declaration(t, {"ids":[], "exited":handles}) if t.get("name") == "write_stdin"
                     else t for t in menu]
         digest = hashlib.sha256(json.dumps([billing, binding, self.correction_input.hex(), menu, req.get("tool_choice"),
-                                            sorted(self.batch_policy.queries)], sort_keys=True,
+                                            sorted(self.batch_policy.queries), sorted(self.batch_policy.serial)], sort_keys=True,
                                            separators=(",", ":")).encode()).digest()
         self.correction_key = key, digest
         correction = self.server.corrections.consume(key, digest, billing, self.correction_receipt,
                                                       proposal=self.correction_input)
         self.native_retry = bool(correction)
         if self.native_retry:
+            self.batch_policy.corrected = self.batch_policy.ticket is not None
             note = "The previous tool proposal was rejected before execution. No calls in it ran. "
             if self.native_grant:
-                self.issued_commands = set(issued_commands(items,turn,thread,self.runtime_context["cwd"]))
+                self.issued_commands = set(issued_commands(self.batch_policy.turn_items(),self.runtime_context["cwd"]))
                 note += "Keep earlier receipts. Do not restart commands already submitted. "
             if correction == OutputTargetError.reason:
                 note += ("Fix only the output path in a fresh single call. Follow output_filename exactly when set. "
@@ -3605,6 +4027,11 @@ class Handler(BaseHTTPRequestHandler):
                 if ("","export_command") in self.batch_policy.functions:
                     note += " For export_command use the bare filename."
             elif correction == "batch":
+                # Authenticate the original menu first. Narrow scheduling only on
+                # the authenticated native correction, never on later samples.
+                if self.batch_policy.ticket:
+                    self.batch_policy.regroup = True
+                    req["parallel_tool_calls"] = False
                 note += ("Regroup once. Drop duplicates and choose only the next necessary step. "
                          "Request only missing evidence or report the blocker. " + self.batch_policy.guidance())
             elif correction == "read":
@@ -3615,12 +4042,19 @@ class Handler(BaseHTTPRequestHandler):
                          "or report the blocker. Do not retry the rejected operation.")
             req["input"] = [*req["input"], {"type":"message", "role":"developer", "content":note}]
 
-    def can_correct(self):
-        return (self.correction_key and not self.native_retry and not getattr(self,"upstream_started",False)
-                and getattr(self.endpoint, "limits", (0,0,-1))[2] != 0)
+    def correction_blocker(self):
+        if getattr(self,"upstream_started",False):
+            return "response_started"
+        if not self.correction_key:
+            return "missing_turn_binding"
+        if self.native_retry:
+            return "already_corrected"
+        if getattr(self.endpoint, "limits", (0,0,-1))[2] == 0:
+            return "retry_disabled"
+        return ""
 
     def hold_progress(self):
-        if not self.can_correct():
+        if self.correction_blocker():
             return False
         tools = self.batch_policy.functions
         if not (self.native_grant and any(("",name) in tools for name in NATIVE_COMMANDS)
@@ -3631,10 +4065,14 @@ class Handler(BaseHTTPRequestHandler):
             turn, task_usage.identity(self.billing_context), getattr(self.endpoint,"limits",(0,0,-1))[2])
 
     def return_rejection(self, exc, req, body):
-        if not isinstance(exc, CorrectableSelection) or not self.can_correct() or self.disconnected():
+        if not isinstance(exc, CorrectableSelection):
             return False
         batch = isinstance(exc, CorrectableBatch)
-        if not tool_rejection.eligible(body, req, batch=batch):
+        exc.blocked = self.correction_blocker()
+        if not exc.blocked:
+            evidence = {"stream":req.get("stream"),"input":list(self.batch_policy.identity_history())}
+            exc.blocked = tool_rejection.rejection_reason(body,evidence,batch=batch)
+        if exc.blocked or self.disconnected():
             return False
         read = getattr(exc,"requested_read",None)
         reason = "batch" if batch else "read" if read else "selection"
@@ -3644,6 +4082,7 @@ class Handler(BaseHTTPRequestHandler):
                                               reason,read,
                                               proposal=self.correction_input)
         if not token:
+            exc.blocked = "correction_unavailable"
             return False
         event(kind="tool_validation", agent=self.correction_key[0][0], requestId=self.receipt,
               stage=self.governed_stage, decision="调用未执行，交由原生线程核对本轮工具和参数", released=False,
@@ -3660,6 +4099,7 @@ class Handler(BaseHTTPRequestHandler):
         self.expected_part = None
         self.correction_key = None
         self.native_retry = False
+        self.output_recovery = None
         self.failed_invocation = None
         self.route_meta = {}
         ticket, project_ticket, keep_warm = None, None, False
@@ -3688,6 +4128,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(409, "后台记忆任务未绑定独立的项目、路由和费用额度，未发送请求。")
             guardian = (self.headers.get("x-openai-subagent") == "guardian"
                         or isinstance(meta, dict) and meta.get("x-openai-subagent") == "guardian")
+            self.execution_request = not guardian and is_execution_turn(native_turn)
             if guardian:
                 owner = self.headers.get("x-codex-parent-thread-id")
                 if (not thread or not owner or thread == owner or self.headers.get("session-id") != owner
@@ -3804,7 +4245,12 @@ class Handler(BaseHTTPRequestHandler):
                           and not context.get("isolated_work_order") and "session_work" not in context)
             context = dict(context)
             context.pop("billing_ticket", None)
+            if context.get("agent_role") == "project_lead" and (parent_agent or self.billing_ticket):
+                context["output_writable"] = False
             controls = context.pop("learnableReadControls", {})
+            # Keep the grant on the signed host row only, never in evidence,
+            # model input or provider counting requests.
+            ticket_policy = context.pop("ticket_call_policy", None)
             if not guardian and verification_only(context,self.billing_context):
                 context["verificationOnly"] = True
             if guardian:
@@ -3838,8 +4284,7 @@ class Handler(BaseHTTPRequestHandler):
                     and not any(self.headers.get(k) or meta.get(k) for k in ("x-openai-subagent","x-codex-parent-thread-id"))):
                 native = native_binding(current_registry,agent_id,thread,turn_id)
                 if native and native["binding"] == (row.get("nativeProcesses") or {}).get("binding"):
-                    used = {i["call_id"] for i in raw_items if isinstance(i,dict) and isinstance(i.get("call_id"),str)}
-                    self.native_grant = (agent_id, thread, turn_id, current, used)
+                    self.native_grant = (agent_id, thread, turn_id, current)
                 else:
                     native = None
             context = bind_session_tools(req, context, current_registry.get("projectSessions", {}), direct_flow,
@@ -3848,8 +4293,13 @@ class Handler(BaseHTTPRequestHandler):
             trace = dict(self.route_meta)
             deepseek = getattr(getattr(endpoint, "counter", None), "deepseek", False)
             parallel_requested = req.get("parallel_tool_calls") is True
+            ticket_reads = False
             self.governed_stage = ordinary_guard(context)
             self.work_args = None
+            self.workspace_binding = None
+            workspace_context = None
+            workspace = None
+            ticket_evidence = {}
             self.checkpoint_fields = {}
             scoped = direct_flow is not None or context.get("isolated_work_order")
             turn = native_turn if scoped else {}
@@ -3858,6 +4308,14 @@ class Handler(BaseHTTPRequestHandler):
                 # Session binding already drained cached tool declarations from the native history.
                 req["tools"] = []
                 req.pop("tool_choice", None)
+            elif direct_flow is not None:
+                self.governed_stage = "direct"
+                direct_args = s.policy.parent.parent,row["pinnedContext"],thread,turn_id
+                progress, ticket_evidence = direct_workspace(*direct_args,direct_flow)
+                self.workspace_binding = row,direct_args
+                workspace_context = dict(context,work_state=progress)
+                workspace = progress.get("workspace_id")
+                ticket_reads = True
             elif (context.get("isolated_work_order") and context.get("isolated_executor")
                     and context.get("agent_role") == "component_lead" and not guardian):
                 self.governed_stage = "execute"
@@ -3875,7 +4333,7 @@ class Handler(BaseHTTPRequestHandler):
                 requested_read = None
                 if hasattr(s, "corrections") and self.correction_receipt:
                     requested_read = s.corrections.requested_read((agent_id,thread,native_turn.get("turn_id")),self.correction_receipt)
-                state, _ = s.ticket_context(*work_args, requested_read) if requested_read else s.ticket_context(*work_args)
+                state, ticket_evidence = s.ticket_context(*work_args, requested_read) if requested_read else s.ticket_context(*work_args)
                 if not state and (boundary or turn.get("request_kind") == "compaction" and start is not None
                                   and start < len(items)-1):
                     raise ValueError("工单上下文与本机调度记录的会话、回合或修订不匹配。")
@@ -3893,6 +4351,22 @@ class Handler(BaseHTTPRequestHandler):
                         receipt = state.get("terminal_receipt")
                     if not state.get("terminal_receipt") and not state.get("superseded"):
                         validated_summary(state.get("workflow"),state["ticket"]["revision"])
+                        if execution_turn and not guardian and "output_limit_recovery" in state:
+                            # work_context matched the persisted dispatch job, assignment
+                            # and original recovery turn. Never infer this from a prompt.
+                            work = state["ticket"]
+                            if (work.get("phase") not in ("starting","running")
+                                    or turn.get("thread_id",thread) != thread or not turn.get("turn_id")
+                                    or (meta or {}).get("thread_id",thread) != thread
+                                    or (meta or {}).get("turn_id",turn["turn_id"]) != turn["turn_id"]
+                                    or not isinstance(items,list) or not items):
+                                raise ValueError("无法核实自动接续的工单和原生回合，未发送推理请求。")
+                            # Routing, menus and generation settings can change without
+                            # any new input. They do not advance the recovered turn.
+                            history = hashlib.sha256(json.dumps(current_items or items,ensure_ascii=False,
+                                                               sort_keys=True,separators=(",",":")).encode()).digest()
+                            self.output_recovery = (work["kind"],work["revision"],state.get("resumed_from"),
+                                                    thread,turn["turn_id"],history)
                     if req.get("previous_response_id") or req.get("conversation"):
                         raise ValueError("工单需要完整原生输入，以核对会话范围并恢复工具回执。")
                     items = req["input"] = ticket_input(items, start)
@@ -3906,6 +4380,8 @@ class Handler(BaseHTTPRequestHandler):
                                 "\nThe host closed this work revision. Finish this turn with a brief acknowledgement of its recorded status.")
                     elif state["ticket"]["kind"] == "execute" and execution_turn and not guardian:
                         if not context.get("opening_work_inbox") and self.governed_stage == "execute":
+                            self.workspace_binding = row,(*work_args,requested_read) if requested_read else work_args
+                            workspace_context = context
                             workflow = state.get("workflow")
                             if context.get("verificationOnly"):
                                 workflow = {**workflow,"verificationOnly":True}
@@ -3914,8 +4390,15 @@ class Handler(BaseHTTPRequestHandler):
                                 bind_ticket_export(req, context)
                             drafts = [] if context.get("output_only") or context.get("verificationOnly") else state.get("saved_drafts", [])
                             current_tools = registered.intersection((ns, tool["name"]) for ns, tool in declared_functions(req.get("tools")))
-                            apply_lookup_control(req, control, drafts, state["ticket"], current_tools, parallel_requested or deepseek)
+                            apply_lookup_control(req, control, drafts, state["ticket"], current_tools)
                             phase = (control or {}).get("stage")
+                            # The authenticated execution workspace binds regrouping
+                            # independently of which phases refresh repeated reads.
+                            if (phase in (None,"execute","read_stall","act")
+                                    and state["ticket"].get("phase") == "running"
+                                    and isinstance(state.get("workspace_id"),str) and state["workspace_id"].strip()):
+                                workspace = state["workspace_id"]
+                                ticket_reads = phase != "act" or control["decision"]["next"] == "inspect"
                             if state.get("resumed_from") and state.get("activity", {}).get("completed_lookups"):
                                 req["instructions"] = (req.get("instructions") or "") + (
                                     "\nResume this revision from work_state.reads and recent_discovery_pages. "
@@ -3934,7 +4417,8 @@ class Handler(BaseHTTPRequestHandler):
                                 if control["stage"] in ("act", "checkpoint", "read_stall", "recovery_review"):
                                     self.governed_stage = control["stage"]
                         req["instructions"] = (req.get("instructions") or "") + (
-                            "\nDeliver the title and acceptance criteria of work_state.ticket. The original user request is background. "
+                            "\nDeliver the title and acceptance criteria of work_state.ticket. Honor its delivery_contract when present. "
+                            "A successful intermediate action alone does not satisfy the assignment. The original user request is background. "
                             "In the delivery note, use short '本次结论' and '验证与限制' sections (or their equivalents in the requested language). "
                             "Give the concrete findings, checks run this revision, and any untested scope. Label historical evidence. "
                             "Sibling assignments have their own owners. Read their directories when needed for an interface or dependency. "
@@ -3956,6 +4440,8 @@ class Handler(BaseHTTPRequestHandler):
                         trace["workContext"].update(siblingAssignmentCount=state.get("sibling_count",0),
                             recentLookupScopes=state["activity"]["scope_counts"])
             assigned = context.get("work_state", {}).get("ticket", {})
+            if reserved_output(context.get("ticket_output_directory")) and not ticket_output_prefix(context):
+                context.pop("ticket_output_directory",None)
             if context.get("isolated_work_order") and (assigned.get("kind") != "execute"
                     or assigned.get("phase") not in ("running", "starting")):
                 omit_ticket_tools(req, WORK_TOOLS)
@@ -4039,7 +4525,7 @@ class Handler(BaseHTTPRequestHandler):
             self.runtime_context = context
             if context.get("work_state", {}).get("output_limit_recovery"):
                 req["instructions"] = (req.get("instructions") or "") + (
-                    "\nThe previous generation reached its output limit. Continue this ticket from its recorded "
+                    "\nThe previous reply stopped without a usable result. Continue this ticket from its recorded "
                     "receipts. Public progress notes describe earlier observations or intentions, not verified results. "
                     "Compare the acceptance criteria with the recorded edits, builds and source evidence. "
                     "Check only an outstanding criterion. Never reconstruct truncated tool arguments. "
@@ -4068,18 +4554,16 @@ class Handler(BaseHTTPRequestHandler):
                 req["instructions"] = (req.get("instructions") or "") + (
                     "\nUse the host's latest work_state supplement as evidence only. The initial assignment and permissions remain authoritative. "
                     "Numbered source pairs are [line number, exact text] except lines listed in truncated_lines. "
-                    "Prefer a recursive file inventory over listing each directory. Group independent file reads when permitted.")
+                    "Prefer a recursive file inventory over listing each directory.")
                 split_work_state(req["input"], self.runtime_frame, context)
             # Preserve ticket grants. For protected output, sectioning controls writes
             # only. The native scheduling flag is not an authorization boundary.
-            ticket_reads = ((self.governed_stage == "act" and req.get("parallel_tool_calls") is True)
-                            or (deepseek and self.governed_stage in ("execute", "read_stall")))
             batch_stage = "project" if verification and context.get("dispatch_only") else self.governed_stage
-            # work_args is set only for a live executor's inspection phases.
-            workspace = context.get("work_state",{}).get("workspace_id") if self.work_args else None
-            self.batch_policy = BatchPolicy(batch_stage, req, ticket_reads, ticket_inspection=bool(workspace))
-            if self.governed_stage in ("output","act","execute","read_stall") and is_execution_turn(native_turn):
-                req["instructions"] = (req.get("instructions") or "") + "\n" + self.batch_policy.guidance()
+            self.batch_policy = BatchPolicy(batch_stage, req, ticket_reads, workspace_context,
+                                              ticket_policy if workspace or batch_stage == "direct" else None)
+            self.batch_policy.evidence = ticket_evidence
+            if self.governed_stage in ("execute","read_stall","act","direct"):
+                req["parallel_tool_calls"] = parallel_requested and bool(self.batch_policy.queries)
             # Never learn from a title, compaction, reviewer, host shortcut or a
             # cached tool declaration. The final binding is authoritative.
             stage = self.governed_stage
@@ -4100,7 +4584,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.bind_correction(req, raw_items, agent_id, thread, native_turn,
                                      [project, profile_id, origin, req.get("model"), stage,
                                       self.binding_task, token, policy_limits, ticket_info.get("number"),
-                                      ticket_info.get("revision"), workspace, row.get("pinnedContext")])
+                                      ticket_info.get("revision"), workspace, row.get("pinnedContext"),
+                                      context.get("work_state",{}).get("workflow")])
                 # Observe the host ledger against the original call pairs. Only the current
                 # authorized menu may contribute advice, before the request is counted.
                 evidence_context = {**context, "learnableReadControls":controls}
@@ -4122,6 +4607,8 @@ class Handler(BaseHTTPRequestHandler):
                     trace.update(recovery="native_correction", recoveryFormatPassed=False)
             else:
                 self.bind_correction(req, raw_items, agent_id, thread, native_turn, None)
+            if self.governed_stage in ("output","act","execute","read_stall","direct") and is_execution_turn(native_turn):
+                req["instructions"] = (req.get("instructions") or "") + "\n" + self.batch_policy.guidance()
             # A memory RPC may have been pending when the native turn was
             # interrupted. Never start a capacity probe or send evidence after EOF.
             if self.disconnected():
@@ -4230,9 +4717,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def check_native_actions(self, calls, arguments):
         """Check every terminal item against a single fresh host snapshot before grouping."""
-        if not self.native_grant:
+        if not self.native_grant or not self.batch_policy.ticket_history:
             raise ToolSelectionError("本轮未授权原生终端操作。")
-        actor, thread, turn_id, row, used = self.native_grant
+        actor, thread, turn_id, row = self.native_grant
         try:
             latest = read_host_json(self.server.policy)
             live = native_binding(latest, actor, thread, turn_id)
@@ -4244,8 +4731,6 @@ class Handler(BaseHTTPRequestHandler):
                        ("project","role","pinnedContext","modelRoute","modelProfileId"))):
             raise ToolSelectionError("原生终端授权已变更，本次操作未执行。")
         for item in calls:
-            if item["call_id"] in used:
-                raise ToolSelectionError("原生终端调用标识已使用，未执行重复操作。")
             args = arguments[item["call_id"]]
             schema = self.batch_policy.functions[("",item["name"])]["parameters"]
             check_batch_fields(args,schema)
@@ -4266,13 +4751,44 @@ class Handler(BaseHTTPRequestHandler):
                         args.get("chars") or args["session_id"] not in state.get("exited",[])):
                     raise ToolSelectionError("未找到本回合允许此次操作的原生进程。")
 
+    def check_workspace(self):
+        """Recheck the queue's assignment after buffering, before releasing any item."""
+        context = self.batch_policy.ticket
+        state = context["work_state"]
+        row,args = self.workspace_binding
+        try:
+            registry = read_host_json(self.server.policy)
+            current = registry["agents"][context["agent_id"]]
+            if "modelRouteError" in current or any(current.get(k) != row.get(k) for k in
+                    ("thread","project","role","parentAgent","pinnedContext","budgetPolicy","modelRoute","modelProfileId")):
+                raise ValueError()
+            if self.governed_stage == "direct":
+                root,facts,thread,_ = args
+                workflow = session_workflow(root,facts,context["project_id"],context["agent_id"],thread)
+                fresh, evidence = direct_workspace(*args,workflow)
+            else:
+                fresh, evidence = self.server.ticket_context(*args)
+            if (not fresh or evidence != self.batch_policy.evidence
+                    or any(fresh.get(k) != state.get(k) for k in
+                           ("ticket","workflow","workspace_id","pending_count","edits","saved_drafts"))
+                    or fresh.get("terminal_receipt") or fresh.get("superseded")
+                    or fresh.get("activity",{}).get("lookup_control") != state.get("activity",{}).get("lookup_control")):
+                raise ValueError()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise BatchError("工单或工作区授权已变更，无法放行本批操作。") from None
+
     def check_ticket_action(self, item):
         name = item["name"]
         export = self.runtime_context.get("output_only") is True and not self.runtime_context.get("verificationOnly")
         if export and name in ("ticket_create_file","ticket_stage_text"):
             args = json.loads(item["arguments"])
             path = args.get("path")
-            prefix = self.runtime_context.get("ticket_output_directory")
+            prefix = ticket_output_prefix(self.runtime_context)
+            if reserved_output(path):
+                # The original item and snapshot were both checked before this
+                # point. External grants include subdirectories of the bound prefix.
+                check_output_namespace(name,args,self.runtime_context)
+                return
             if (not isinstance(path, str) or (path.rpartition("/")[0] or ".") != prefix
                     or path.startswith(("/", "./")) or "root" in args
                     or name == "ticket_stage_text" and args.get("kind") != "file"):
@@ -4331,11 +4847,17 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             if isinstance(exc, ToolSelectionError):
                 detail = self.diagnostic(exc)
+                counts = getattr(exc,"tool_counts",{})
+                blocked = getattr(exc,"blocked","")
+                if counts and self.batch_policy.ticket:
+                    if blocked:
+                        detail += f" 未获原生重选资格（{blocked}）。"
+                    detail += " 本批工具：" + "、".join(f"{name}×{counts[name]}" for name in sorted(counts))
                 if stage == "output" and exc.reason in ("section_fields", "section_size"):
                     detail = ("文档段落过长" if exc.reason == "section_size" else "文档段落未通过格式或顺序校验")
                     detail += "，未发布文件。" + ordinary_limit_hint(req, {}, self.runtime_context)
                 event(kind="tool_validation", agent=agent_id, requestId=self.receipt, stage=stage,
-                      decision=detail, released=False, toolCounts=getattr(exc,"tool_counts",{}))
+                      decision=detail, released=False, toolCounts=counts, rejectionReason=blocked)
                 self.fail(400, f"本轮工具调用未执行，已停止追加请求。{detail}",
                           code=getattr(exc, "code", "budget_guard"))
                 return False
@@ -4434,7 +4956,7 @@ class Handler(BaseHTTPRequestHandler):
         limits = getattr(s, "limits", (0, 0, -1))
         self.sent = False
         self.reservation = None
-        if paid or limits != (0, 0, -1):
+        if paid or limits != (0, 0, -1) or self.output_recovery:
             ledger = self.task_ledger()
             model = req.get("model") if paid else None
             self.meter_model = model if model in task_usage.RATES else "other"
@@ -4442,7 +4964,8 @@ class Handler(BaseHTTPRequestHandler):
             key = task_usage.identity(self.billing_context)
             try:
                 self.reservation = ledger.reserve(key, self.meter_model, limits, self.native_retry,
-                                                  counted_input, req["max_output_tokens"], self.attempt_time)
+                                                  counted_input, req["max_output_tokens"], self.attempt_time,
+                                                  recovery=self.output_recovery)
             except task_usage.BudgetRejected as exc:
                 if exc.totals is not None:
                     self.report_task_usage(exc.totals)
@@ -4531,12 +5054,14 @@ class Handler(BaseHTTPRequestHandler):
                         for _, record in response_packets(body):
                             self.stream_state.observe(record)
                 if body:
+                    evidence = None
                     if streaming:
                         results = ((packet["type"], packet["response"]) for _, packet in response_packets(body)
                                    if isinstance(packet, dict) and "response" in packet and packet.get("type") in
                                    ("response.completed", "response.incomplete", "response.failed"))
                     else:
-                        results = ((None, json.loads(body)),)
+                        results = ((None,json.loads(body,object_pairs_hook=unique_object,
+                                                    parse_constant=tool_rejection.invalid_constant)),)
                     for terminal_kind, result in results:
                         if terminal_kind == "response.incomplete" and "status" not in result:
                             result = {**result, "status":"incomplete"}
@@ -4552,6 +5077,10 @@ class Handler(BaseHTTPRequestHandler):
                             self.wfile.write(failure)
                             self.wfile.flush()
                             return False
+                        if (self.execution_request and not getattr(self, "upstream_started", False)
+                                and not (self.stream_state and self.stream_state.invalid)
+                                and response.status == 200 and isinstance(result,dict)):
+                            evidence = terminal_evidence(result,body if streaming else None,allowed)
                         details = result.get("incomplete_details") if isinstance(result, dict) else None
                         if (isinstance(details, dict) and details.get("reason") == "max_output_tokens"
                                 and result.get("status") == "incomplete"):
@@ -4559,7 +5088,7 @@ class Handler(BaseHTTPRequestHandler):
                             # Preserve the native output-limit outcome independently of transport errors.
                             self.usage(agent_id, result)
                             amount = f"（{limit} tokens）" if limit else ""
-                            evidence = self.runtime_context.get("work_state", {}).get("activity", {})
+                            activity = self.runtime_context.get("work_state", {}).get("activity", {})
                             detail = ""
                             usage = result.get("usage")
                             if isinstance(usage, dict) and all(type(usage.get(k)) is int for k in ("input_tokens","output_tokens")):
@@ -4568,8 +5097,8 @@ class Handler(BaseHTTPRequestHandler):
                                 reasoning = breakdown.get("reasoning_tokens") if isinstance(breakdown,dict) else None
                                 if type(reasoning) is int and 0 <= reasoning <= usage["output_tokens"]:
                                     detail += f"其中推理占用 {reasoning} 个输出 tokens。"
-                            if "completed_lookups" in evidence:
-                                detail += f"本单已完成 {evidence['completed_lookups']} 次查询。"
+                            if "completed_lookups" in activity:
+                                detail += f"本单已完成 {activity['completed_lookups']} 次查询。"
                             if not ticket:
                                 detail += ordinary_limit_hint(req, result, self.runtime_context)
                             message = f"本次模型回复达到单次输出上限{amount}。{detail}"
@@ -4583,7 +5112,8 @@ class Handler(BaseHTTPRequestHandler):
                                 self.wfile.write(b"data: " + encode({"type":"response.incomplete","response":terminal}) + b"\n\n")
                                 self.wfile.flush()
                             else:
-                                self.fail(400, message, code="max_output_tokens")
+                                self.fail(400, message, code="max_output_tokens",
+                                          response_complete=evidence == "max_output_tokens")
                             return False
                 if self.stream_state and self.stream_state.invalid:
                     message = "模型返回的流式增量缺少对应的输出项，已停止本轮，未下发工具调用。"
@@ -4604,8 +5134,10 @@ class Handler(BaseHTTPRequestHandler):
                 body = validate_governed(body,streaming,allowed,self.governed_stage == "checkpoint",self.checkpoint_fields,
                                          allow_text_terminal=ordinary or self.governed_stage in ("execute", "read_stall"),
                                          output_context=self.runtime_context if ordinary else None,
+                                         ticket_context=None if ordinary else self.runtime_context,
                                          expected_part=self.expected_part,
                                          check_action=None if ordinary else self.check_ticket_action,
+                                         check_workspace=self.check_workspace if self.workspace_binding else None,
                                          check_native=self.check_native_actions,
                                          batch_policy=self.batch_policy, verification=verification)
                 if self.disconnected():
@@ -4614,7 +5146,7 @@ class Handler(BaseHTTPRequestHandler):
             # Inspection and command export still need an exact current registration.
             inspection_only = buffered and allowed is None
             if inspection_only:
-                guarded = available_project_tools(req) & {PROJECT_INSPECTION, "export_command"}
+                guarded = available_project_tools(req) & (INSPECT_TOOLS | {"export_command"})
                 allowed = {("", name) for name in guarded}
             isolated = self.runtime_context.get("isolated_work_order")
             direct = not isolated and "workflow" in self.runtime_context.get("work_state", {})
@@ -4642,6 +5174,13 @@ class Handler(BaseHTTPRequestHandler):
                         # Completed invalid tools must never trigger a new paid HTTP attempt.
                         self.fail(400, self.diagnostic(exc),code="invalid_tool_call")
                     return False
+            # Required tools and workflow restrictions take precedence over
+            # an empty answer. A host-only end_turn bypasses generation entirely.
+            if body and evidence == "empty_output" and self.native_stream:
+                self.usage(agent_id, result)
+                self.fail(400, "模型已结束本次回复，未返回可用内容或工具调用。", code=evidence,
+                          response_complete=True)
+                return False
             if buffered and getattr(self, "failed_invocation", None):
                 # Diagnosis must not replay an already executed failure as a fresh proposal.
                 # Inspect the same buffered bytes, including calls in a batch, before release.

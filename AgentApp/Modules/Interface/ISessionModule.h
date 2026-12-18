@@ -50,9 +50,12 @@ struct AgentCollaborationWork {
     int revision = 0;
     QString kind, phase, turnId, detail; // execute/review; queued/starting/running/waiting/blocked
     bool userStopped = false;
+    QString blockerCode; // Host decision for this exact blocked revision, empty while active.
+    QString continueBlockReason; // Live display only. Never persisted or used as the request identity.
     bool operator==(const AgentCollaborationWork& other) const {
         return number == other.number && revision == other.revision && kind == other.kind &&
-               phase == other.phase && turnId == other.turnId && detail == other.detail && userStopped == other.userStopped;
+               phase == other.phase && turnId == other.turnId && detail == other.detail &&
+               userStopped == other.userStopped && blockerCode == other.blockerCode;
     }
 };
 

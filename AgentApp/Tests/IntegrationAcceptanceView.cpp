@@ -189,7 +189,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         reject("New failure with the same native call ID was mistaken for a replay");
     }
 
-    void requirement(const QString& turn, bool complete) const {
+    void requirement(const QString& turn, bool signedGroup) const {
         const auto impl = current(turn,"impl"), tests = current(turn,"tests");
         int matches = 0;
         const auto items = RequirementChecks::page(*requirements_,"p")["items"].toArray();
@@ -198,15 +198,30 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             if (row["turnId"] != turn) continue;
             ++matches;
             const auto tickets = row["tickets"].toArray();
+            const auto criteria = row["specCriteria"].toArray();
+            const auto pass = qEnvironmentVariable("AGENT_TEST_ACCEPTANCE_PASS");
+            const bool awaiting = signedGroup && (turn == "reports" ? pass == "deliver" : pass == "retest");
             check(row["sessionId"] == lead_ && row["threadId"] == "lead-thread" &&
                   tickets.size() == 2 && tickets.contains(impl.number) && tickets.contains(tests.number) &&
-                  row["canResume"] == false && row["needsConfirmation"] == false,
+                  row["canResume"] == false && row["needsConfirmation"] == awaiting,
                   "Incorrect requirement membership for " + turn);
-            check((row["status"] == "completed") == complete,
+            check((row["status"] == "completed") == (signedGroup && !awaiting) &&
+                  (!awaiting || row["status"] == "verifying"),
                   "Unexpected integration state for " + turn + ": " + row["reason"].toString());
-            if (!complete) {
+            if (signedGroup) {
+                check(criteria.size() == 3 && criteria.contains(impl.origin.userRequest) &&
+                      RequirementChecks::includes(criteria,impl.acceptance),
+                      "Signed group lost its user goal or acceptance terms");
+                if (awaiting && turn == "reports") {
+                    QString error;
+                    check(requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),
+                                                         criteria,error),error);
+                    check(rowFor(turn)["status"] == "completed","Explicit report confirmation was lost");
+                }
+            } else {
                 QString error;
-                check(!requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),error)
+                check(!requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),
+                                                      row["specCriteria"].toArray(),error)
                       && !error.isEmpty(),"Manual confirmation bypassed independent verification");
             }
         }
@@ -440,7 +455,8 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         };
         verify("current");
         if (confirm) {
-            check(!requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),error_)
+            check(!requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),
+                                                  row["specCriteria"].toArray(),error_)
                   && !error_.isEmpty(),"Synchronous confirmation bypassed source verification");
             auto stale = row;
             stale["candidateId"] = row["candidateId"].toString()+"-old";
@@ -463,6 +479,54 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
               after["needsConfirmation"] == row["needsConfirmation"],"Checking the workspace rewrote history");
         verify("current",confirm);
         check(rowFor(turn)["status"] == "completed","Current candidate was not accepted");
+    }
+
+    void contractedDelivery(bool create) {
+        const QString turn="file-contract";
+        const QJsonObject contract{{"files",QJsonArray{source_}},{"verification","none"}};
+        const CollaborationOrigin origin{"lead-thread",turn,"Provide the current public version."};
+        if (create) {
+            CollaborationRequest ticket;
+            const auto issue = [&](const QJsonObject& value) {
+                return collab_->Create("p",lead_,"impl","Share the version number","Attach the version file",{},
+                                       "file-contract-create",ticket,error_,0,0,origin,1,value);
+            };
+            check(issue(contract),error_);
+            check(ticket.workflow["mode"] == "standard" && ticket.workflow["deliveryContract"] == contract,
+                  "Standard ticket lost its frozen files");
+            check(!issue({{"files",QJsonArray{"Implementation/report.md"}},{"verification","none"}}) &&
+                  !error_.isEmpty(),"Duplicate creation replaced the frozen contract");
+            ticket = current(turn,"impl");
+            check(collab_->Apply("p","impl",ticket.number,1,"accept",{}, {},operation(ticket,"accept"),ticket,error_),error_);
+            const QString wrong="Implementation/report.md";
+            write(wrong,"Report only");
+            for (const auto& paths : {QStringList{},QStringList{wrong}}) {
+                CollaborationRequest rejected;
+                error_.clear();
+                check(!workspace_->DeliverWorkspace("p","impl",ticket.number,2,"Completed",paths,
+                       paths.isEmpty() ? "missing-file" : "wrong-file",rejected,error_) && !error_.isEmpty(),
+                      "Text or an unrelated report replaced the required attachment");
+                const auto pending=current(turn,"impl");
+                check(pending.status=="accepted" && pending.revision==2 && !pending.deliveryVersion &&
+                      pending.workflow["deliveryContract"]==contract,"Failed delivery consumed the ticket");
+            }
+            check(QFile::remove(root_+"/"+wrong),"Could not remove the decoy report");
+            check(sign(deliver(ticket,{source_})),error_);
+            const auto row=rowFor(turn);
+            const auto criteria=row["specCriteria"].toArray();
+            check(row["status"]=="verifying" && row["needsConfirmation"]==true &&
+                  criteria.contains(origin.userRequest) && RequirementChecks::includes(criteria,ticket.acceptance),
+                  "Signing a file bypassed the original goal");
+            check(requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),
+                                                 criteria,error_),error_);
+        }
+        const auto signedTicket=current(turn,"impl");
+        const auto goal=rowFor(turn);
+        check(signedTicket.workflow["deliveryContract"]==contract && signedTicket.revision==4 &&
+              signedTicket.status=="signed" && signedTicket.deliveryVersion==1 &&
+              signedTicket.history.at(2).paths==QStringList{source_} && !signedTicket.history.at(2).snapshotId.isEmpty() &&
+              goal["status"]=="completed" && goal["needsConfirmation"]==false,
+              "Lost the accepted attachment, contract or confirmed goal");
     }
 
     void singleDelivery() {
@@ -551,9 +615,12 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             if (pass == "retest") singleDelivery();
             else workspaceCycle("single",current("single","impl"),false);
             RequirementChecks::workspace(*requirements_,"p",rowFor("reports"),"not_applicable");
-            workspaceCycle("standard",current("standard","tests"),false);
-            for (const auto& turn : QStringList{"spec","debug"})
-                RequirementChecks::workspace(*requirements_,"p",rowFor(turn),"current");
+            workspaceCycle("standard",current("standard","tests"),pass == "retest");
+            for (const auto& turn : QStringList{"spec","debug"}) {
+                RequirementChecks::workspace(*requirements_,"p",rowFor(turn),"current",pass == "retest");
+                check(rowFor(turn)["status"] == "completed","Missing confirmed integration result");
+            }
+            contractedDelivery(pass == "retest");
         }
         std::puts("Verified integration acceptance");
         QCoreApplication::quit();

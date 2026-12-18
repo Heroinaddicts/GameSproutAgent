@@ -14,6 +14,12 @@ inline void require(bool ok,const QString& reason) {
     if (!ok) throw std::runtime_error(reason.toStdString());
 }
 
+inline bool includes(const QJsonArray& criteria,const QString& text) {
+    for (const auto& item:criteria)
+        if (item.toString().contains(text)) return true;
+    return false;
+}
+
 inline QJsonObject page(const IProjectRequirements& api,const QString& project,int offset=0,int limit=20) {
     QString error;
     QJsonObject result;
@@ -52,7 +58,8 @@ inline void workspace(IProjectRequirements& api,const QString& project,const QJs
     const auto candidate=row["candidateId"].toString();
     require(!candidate.isEmpty() && row["workspaceRequired"].toBool()==(expected!="not_applicable"),
             "Missing candidate or wrong workspace requirement");
-    api.CheckWorkspace(project,row["id"].toString(),candidate,confirm,[reply](const QJsonObject& result) {
+    const auto criteria=confirm ? row["specCriteria"].toArray() : QJsonArray{};
+    api.CheckWorkspace(project,row["id"].toString(),candidate,criteria,confirm,[reply](const QJsonObject& result) {
         ++reply->calls;
         reply->mainThread=QThread::currentThread()==QCoreApplication::instance()->thread();
         reply->value=result;

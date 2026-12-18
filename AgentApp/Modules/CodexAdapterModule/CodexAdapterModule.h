@@ -76,6 +76,7 @@ private:
         int nativeWindow = 0;
         std::optional<AgentContextRole> reviewerRole;
         QSet<QString> dynamicCalls;
+        QSet<QString> unsettledCalls; // Native starts without a confirmed successful completion.
         quint64 planVersion = 0;
         QJsonObject effectiveSettings;
         QJsonObject pendingModelResume;
@@ -207,10 +208,10 @@ private:
     void TraceItem(const AgentTraceRef&, const QJsonObject&, bool completed, qint64 eventMs=-1);
     IToolRunModule::Completion TraceTool(const ProjectToolCall&, IToolRunModule::Completion, qint64 number, int revision = 0,
                                          qint64 startedMs = -1, qint64 completedMs = -1);
-    struct FileQuery { ProjectToolCall call; IToolRunModule::Completion reply; };
-    QHash<QString, QList<FileQuery>> fileQueries_;
-    void StartNextQuery(const QString& session);
-    void CancelQueuedQueries(const QString& session, const QString& turn = {}, const QString& callId = {});
+    struct WorkspaceCall { ProjectToolCall call; IToolRunModule::Completion reply; bool serial; };
+    QHash<QString, QList<WorkspaceCall>> workspaceCalls_;
+    void StartNextWorkspaceCall(const QString& session);
+    void CancelQueuedWorkspaceCalls(const QString& session, const QString& turn, const QString& callId = {});
     void DispatchTool(ProjectToolCall call, IToolRunModule::Completion done, bool dequeued = false);
     std::optional<ProjectToolCall> ActiveWorkspaceOperation(const QString& owner) const;
     void Collaborate(const ProjectToolCall& call, IToolRunModule::Completion done);
@@ -219,10 +220,10 @@ private:
     bool CoordinatesProject(const QString& actor) const;
     bool CanUseTerminal(const QString& actor, const Session& session) const;
     bool CanRunProjectCommands(const QString& actor, const Session& session) const;
-    bool CanEditProject(const QString& actor, const Session& session) const;
+    bool CanUseProjectWrite(const QString& actor, const Session& session, const QString& name) const;
     std::optional<DocumentOutput::Policy> ResolveOutput(const QString& actor, const Session& session, const QString& text,
                                                          CodexInputKind kind, int ticketRevision, QString& error) const;
-    bool CanPublishOutput(const QString& actor, const Session& session) const;
+    bool CanPublishOutput(const QString& actor, const Session& session, bool command = false) const;
     bool OutputToolAllowed(const QString& actor, const Session& session, const QString& name) const;
     bool PrepareOutputPublication(ProjectToolCall& call, const DocumentOutput::Target& target,
                                   IToolRunModule::Completion& done);

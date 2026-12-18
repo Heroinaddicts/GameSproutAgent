@@ -820,7 +820,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
     }
     case CodexChatEvent::RestoredTurnResult:
         if (state.opening && !event.turnId.isEmpty() && !sit->threadId.isEmpty() && event.threadId == sit->threadId)
-            state.restoredTurnResults.insert(event.turnId, {event.lastTurnStatus, event.lastTurnError});
+            state.restoredTurnResults.insert(event.turnId, {event.lastTurnStatus, event.lastTurnError, event.recovery});
         return;
     case CodexChatEvent::Snapshot: {
         if (event.threadId.isEmpty()) return;

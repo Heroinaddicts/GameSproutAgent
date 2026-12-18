@@ -9,7 +9,7 @@
 namespace IntegrationAcceptance {
 inline bool developer(const CollaborationRequest& ticket) {
     const auto mode = ticket.workflow.value("mode");
-    return mode == "change" || mode == "debug" || mode == "spec";
+    return mode == "change" || mode == "debug" || mode == "spec" || WorkflowRules::requiresBuild(ticket.workflow);
 }
 
 // Delivery and signature each advance the journal after the actual run.
@@ -100,7 +100,7 @@ namespace detail {
 struct Requirement {
     qint64 number;
     QJsonObject target;
-    bool independent = false;
+    bool sameTicket = false;
 };
 
 inline bool covers(const QJsonObject& actual, const QJsonObject& target) {
@@ -115,7 +115,10 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
                     QMap<QString,QList<QJsonObject>>& witnessed) {
     const auto& workflow = ticket.workflow;
     const auto build = workflow.value("build").toObject();
-    if (developer(ticket)) required.append({ticket.number,build});
+    // Retain the obligation even if the manifest or execution journal is lost.
+    // Another developer can cover ordinary integration targets, never a contract.
+    const bool contracted = WorkflowRules::requiresBuild(workflow);
+    if (developer(ticket)) required.append({ticket.number,build,contracted});
     const auto checks = workflow.value("integrationChecks").toArray();
     const bool independent = WorkflowRules::verificationOnly(workflow);
     if (independent) {
@@ -127,7 +130,7 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
     } else {
         for (const auto& value : checks) {
             const auto check = value.toObject();
-            if (check["mode"] == "test") required.append({ticket.number,check});
+            if (check["mode"] == "test") required.append({ticket.number,check,contracted});
         }
     }
     for (const auto& value : workflow.value("items").toArray()) {
@@ -135,7 +138,7 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
         if (item["check"] == "test") {
             auto target = item["verification"].toObject();
             target["mode"] = "test";
-            required.append({ticket.number,target});
+            required.append({ticket.number,target,contracted});
         }
     }
 
@@ -168,9 +171,11 @@ inline void collect(const CollaborationRequest& ticket, const QString& directory
 
 inline bool verify(const QList<CollaborationRequest>& tickets, const QString& root,
                    const QMap<qint64,QString>& directories, QString& error, QJsonObject* proof = nullptr,
-                   const QString& rootDriveIdentity = {}, const CommandScratch::Target& target = {}) {
+                   const QString& rootDriveIdentity = {}, const CommandScratch::Target& target = {},
+                   const QJsonObject& deliveryHashes = {}) {
     if (proof) *proof = {};
-    if (tickets.isEmpty()) return true;
+    if (tickets.isEmpty()) return deliveryHashes.isEmpty() ||
+        TicketSource::fail(error,QStringLiteral("找不到交付快照所属的工单，无法核验。"));
     const auto drive = ProjectFileAccess::DriveBinding::forPath(root);
     if (!SessionDirectories::checkRoot(root,drive,rootDriveIdentity,error)) return false;
     QJsonObject inputs;
@@ -178,20 +183,29 @@ inline bool verify(const QList<CollaborationRequest>& tickets, const QString& ro
         inputs.insert(path,digest);
         return true;
     };
-    if (!TicketBuildEvidence::scanInputs(root,true,record,error,TicketSource::Enumeration::Default,&drive,target)) return false;
+    const auto contracted = std::any_of(tickets.cbegin(),tickets.cend(),[](const auto& ticket) {
+        return WorkflowRules::requiresBuild(ticket.workflow);
+    });
+    const auto enumeration = contracted ? TicketSource::Enumeration::RequireComplete : TicketSource::Enumeration::Default;
+    if (!TicketBuildEvidence::scanInputs(root,true,record,error,enumeration,&drive,target)) return false;
+    for (auto it = deliveryHashes.constBegin(); it != deliveryHashes.constEnd(); ++it)
+        if (inputs.value(it.key()) != it.value())
+            return TicketSource::fail(error,QStringLiteral("当前源码与待签收的交付快照不符，请重新验证：") + it.key());
     QList<detail::Requirement> required;
     QMap<QString,QList<QJsonObject>> witnessed;
     for (const auto& ticket : tickets)
         detail::collect(ticket,directories.value(ticket.number),root,drive,inputs,required,witnessed);
     if (!drive.current())
         return TicketSource::fail(error,QStringLiteral("项目驱动器映射在集成核验期间已变化，请恢复原映射后重新核验。"));
+    if (contracted && witnessed.isEmpty())
+        return TicketSource::fail(error,QStringLiteral("当前候选缺少交付约定所需的本修订实际执行证明，请退回重新验证。"));
     // Do not combine evidence from distinct candidate versions.
     if (witnessed.isEmpty()) witnessed.insert(QString{},QList<QJsonObject>{});
     for (auto it = witnessed.cbegin(); it != witnessed.cend(); ++it) {
         const auto& checks = it.value();
         const auto missing = std::find_if(required.cbegin(),required.cend(),[&](const auto& obligation) {
             return std::none_of(checks.cbegin(),checks.cend(),[&](const auto& check) {
-                return (!obligation.independent || check["ticket"].toInteger() == obligation.number)
+                return (!obligation.sameTicket || check["ticket"].toInteger() == obligation.number)
                     && detail::covers(check,obligation.target);
             });
         });

@@ -9,7 +9,8 @@ def load_document_limits(module=__file__):
     path = Path(module).with_name("DocumentLimits.def")
     if not path.is_file() and path.parent.name == "ContextBudgetModule":
         path = path.parent.parent / "Shared" / path.name
-    fields = {"MaxParts","PartUnits","DocumentUnits","CallBytes","PartCallBytes","NoteUnits","CommandUnits","ExportInputs"}
+    fields = {"MaxParts","PartUnits","DocumentUnits","CallBytes","PartCallBytes","NoteUnits","CommandUnits",
+              "ExportInputs","WorkspaceBatch"}
     limits = {}
     for line in path.read_text(encoding="ascii").splitlines():
         pair = re.fullmatch(r"DOCUMENT_LIMIT\(([A-Za-z]+), *([1-9][0-9]{0,8})\)",line)

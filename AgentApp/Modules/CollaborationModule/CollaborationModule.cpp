@@ -1,13 +1,16 @@
 #include "CollaborationModule.h"
+#include "../Shared/DeliveryContract.h"
 #include "../Shared/IntegrationAcceptance.h"
 #include "../Shared/ProjectSpecification.h"
 #include "../Shared/WorkflowRules.h"
 #include "../Shared/TaskIntent.h"
+#include "../Shared/TicketDeliveryScope.h"
 #include "AgentStateFile.h"
 #include "IAgentTaskModule.h"
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
 #include "ISessionRoster.h"
+#include "IToolRunModule.h"
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
@@ -128,6 +131,7 @@ bool CollaborationModule::DecodeRecord(const QJsonObject& object, CollaborationR
             return false;
         if (status.isEmpty() || e.operationId.isEmpty() || e.createdMs <= 0 ||
             !validDetail(e.action,e.note,e.paths) || e.snapshotId.isEmpty() != e.paths.isEmpty()) return false;
+        if (e.action == "deliver" && !DeliveryContract::check(request.workflow,e.paths).isEmpty()) return false;
         e.revision = request.revision + 1;
         e.deliveryVersion = request.deliveryVersion + (e.action == "deliver");
         appendEvent(request,std::move(e),status);
@@ -139,6 +143,7 @@ bool CollaborationModule::DecodeRecord(const QJsonObject& object, CollaborationR
 
 bool CollaborationModule::Initialize(AgentApp::AgentModuleApi* api) {
     roster_ = api->GetAgentModule<ISessionRoster>("SessionModule");
+    tools_ = api->GetAgentModule<IToolRunModule>("ToolRunModule");
     return roster_ && AgentGetModule(api,projects_,ProjectModule) &&
         AgentGetModule(api,tasks_,AgentTaskModule) && AgentGetModule(api,changes_,ChangeSetModule);
 }
@@ -180,6 +185,9 @@ bool CollaborationModule::CoordinatorOwnsTurn(const QString& projectId, const QS
 }
 
 bool CollaborationModule::Save(const CollaborationRequest& request, QString& error, const QJsonObject& repairTurn) {
+    const auto prior = records_.constFind(request.number);
+    if (prior != records_.cend() && prior->workflow.value("deliveryContract") != request.workflow.value("deliveryContract"))
+        return reject(error,QStringLiteral("工单的交付要求已在派单时固定，不能变更。"));
     const auto path = QDir(directory_).filePath(QString::number(request.number) + ".json");
     if (!records_.contains(request.number) && QFileInfo::exists(path))
         return reject(error,QStringLiteral("工单 #%1 已有本地文件，请重启核对工单记录。").arg(request.number));
@@ -210,9 +218,13 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                                 const QString& title, const QString& acceptance, const QString& taskId,
                                 const QString& operationId, CollaborationRequest& result, QString& error,
                                 qint64 parentNumber, int parentRevision, const CollaborationOrigin& origin,
-                                int frozenSpecRevision) {
+                                int frozenSpecRevision, const QJsonObject& deliveryContract) {
     error.clear();
     if (frozenSpecRevision < -1) return reject(error,QStringLiteral("提交时绑定的项目规格修订无效。"));
+    if (!deliveryContract.isEmpty()) {
+        error = DeliveryContract::validate(deliveryContract);
+        if (!error.isEmpty()) return false;
+    }
     auto [workflowMode,verificationOnly] = TaskIntent::assignment(origin.userRequest,title,acceptance);
     const auto sourceTicket = records_.constFind(parentNumber);
     if (sourceTicket != records_.cend()) verificationOnly |= WorkflowRules::verificationOnly(sourceTicket->workflow);
@@ -245,6 +257,12 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     if (isolatedOperations_.contains({requesterId,operationId}))
         return reject(error,QStringLiteral("此操作涉及已隔离的工单，请先恢复工单记录。"));
     const qint64 prior = operations_.value(requesterId).value(operationId);
+    const auto existing = [&](const CollaborationRequest& request) {
+        if (request.workflow.value("deliveryContract").toObject() != deliveryContract)
+            return reject(error,QStringLiteral("重复派单的交付要求与原单不一致，请核对原工单。"));
+        result = request;
+        return true;
+    };
     if (prior) {
         const auto& request = records_.constFind(prior).value();
         if (request.history.first().operationId != operationId || request.requesterId != requesterId ||
@@ -253,8 +271,7 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
             request.parentNumber != parentNumber || request.parentRevision != parentRevision || request.origin != origin ||
             request.workflow.value("mode") != workflowMode || WorkflowRules::verificationOnly(request.workflow) != verificationOnly)
             return reject(error,QStringLiteral("此操作标识已用于不同的协作操作。"));
-        result = request;
-        return true;
+        return existing(request);
     }
     if (fromCoordinator) {
         if (isolatedAssignments_.contains({projectId,requesterId,origin.threadId,origin.turnId,responderId}))
@@ -275,10 +292,7 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                 original = candidate;
             }
         }
-        if (original) {
-            result = records_.constFind(original).value();
-            return true;
-        }
+        if (original) return existing(records_.constFind(original).value());
         // A provider can retry the same assignment with a new call ID and different wording.
         // Keep the one durable receipt per owner for this human request, including terminal receipts.
         const auto root = originRoots_.value({projectId,requesterId,origin.threadId,origin.turnId});
@@ -290,10 +304,7 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                 return reject(error,QStringLiteral("当前回合与已登记的用户需求原文不符。"));
             if (priorRequest.workflow.value("specRevision") != records_.constFind(root)->workflow.value("specRevision"))
                 return reject(error,QStringLiteral("同一用户回合的工单规格修订不一致。"));
-            if (priorRequest.responderId == responderId) {
-                result = priorRequest;
-                return true;
-            }
+            if (priorRequest.responderId == responderId) return existing(priorRequest);
         }
     }
     if (parentNumber || parentRevision) {
@@ -304,7 +315,7 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
         if (parent->workflow.value("stage") == "escalated")
             return reject(error,QStringLiteral("调试工单等待发起方复核，不能派发新的依赖。"));
         if (!WorkflowRules::verificationOnly(parent->workflow) && workflowMode != "explore" &&
-            !WorkflowRules::checkTool(parent->workflow,"ticket_apply_patch").isEmpty())
+            !WorkflowRules::canDelegateEdits(parent->workflow))
             return reject(error,QStringLiteral("当前阶段只允许派生只读调研工单。"));
         // A caller can serve a separate task while waiting. Only reject recursion
         // into the same assignment, not a distinct request to an earlier participant.
@@ -316,6 +327,15 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     }
     if (lastNumber_ == std::numeric_limits<qint64>::max())
         return reject(error,QStringLiteral("协作编号已用尽。"));
+    if (!deliveryContract.isEmpty()) {
+        if (verificationOnly || workflowMode == "explore")
+            return reject(error,QStringLiteral("只读或仅验证任务不能承接文件交付要求。"));
+        for (const auto& path : deliveryContract.value("files").toArray())
+            if (!ProjectOutputPath::isReserved(path.toString()) &&
+                !TicketPaths::inScope(responder->relativeDirectories,path.toString()))
+                return reject(error,QStringLiteral("指定交付文件不在接单会话的职责目录内。"));
+        workflow["deliveryContract"] = deliveryContract;
+    }
     const QStringList turn{projectId,requesterId,origin.threadId,origin.turnId};
     const auto source = parentNumber ? parentNumber : originRoots_.value(turn);
     int revision = frozenSpecRevision;
@@ -337,6 +357,11 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
         return reject(error,QStringLiteral("无法确认原始用户回合提交时的项目规格修订，未创建工单。"));
     AgentProject project;
     if (!projects_->CheckProjectRoot(projectId, project, error)) return false;
+    for (const auto& file : deliveryContract.value("files").toArray()) {
+        if (ProjectOutputPath::isReserved(file.toString()) &&
+            (project.outputDirectory.isEmpty() || ProjectFileAccess::within(project.path,project.outputDirectory)))
+            return reject(error,QStringLiteral("此交付约定需要项目已配置的外部输出目录。"));
+    }
     QJsonObject spec;
     if (!AgentApp::ProjectSpecification::Load(*projects_,projectId,spec,error,revision)) return false;
     workflow["specRevision"] = spec.value("revision");
@@ -402,6 +427,10 @@ void CollaborationModule::DeliverAsync(const QString& project, const QString& ac
         // Recheck actor, operation identity, revision and dependencies after I/O.
         CollaborationRequest saved;
         QString reason;
+        if (!CurrentOutput(project,number,archive,reason)) {
+            reply(false,{},reason);
+            return;
+        }
         const bool committed=ApplyAction(project,actor,number,revision,"deliver",note,paths,operation,
                                          saved,reason,true,0,{},nullptr,archive.id);
         reply(committed,saved,reason);
@@ -518,16 +547,50 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
         return reject(error,QStringLiteral("项目主会话不能接单或交付执行结果。"));
     // Scoped deliveries check the root together with the actor's directories
     // in PrepareWorkspace. Manual reports and post-archive commits skip it.
-    const bool scoped = fromWorkOrder || found->workflow.value("mode") != "standard";
+    const bool output = DeliveryContract::hasOutput(paths);
+    const bool scoped = fromWorkOrder || output || found->workflow.value("mode") != "standard" || found->workflow.contains("deliveryContract");
     if (action == "accept" || action == "sign" || (action == "deliver" && (!scoped || !captured.isEmpty()))) {
         AgentProject project;
         if (!projects_->CheckProjectRoot(projectId, project, error)) return false;
     }
     if (action == "sign" && found->workflow.value("mode") != "standard" && note.trimmed().isEmpty())
         return reject(error,QStringLiteral("请说明核对了哪些验收条件和证据，再签收本次交付。"));
+    QJsonObject deliveryHashes;
+    if (action == "sign" && (found->workflow.contains("deliveryContract") ||
+                             DeliveryContract::hasOutput(found->history.constLast().paths))) {
+        const auto& delivery = found->history.constLast();
+        if (delivery.action != "deliver" || delivery.actorId != found->responderId ||
+            delivery.revision != expectedRevision || delivery.deliveryVersion != found->deliveryVersion ||
+            delivery.snapshotId.isEmpty())
+            return reject(error,QStringLiteral("找不到当前交付版本的附件快照，不能签收。"));
+        error = WorkflowRules::canDeliver(found->workflow,delivery.paths);
+        if (!error.isEmpty()) return false;
+        // Resolve the snapshot on the host, including at commit after an async source scan.
+        const auto files = changes_->Files(found->projectId,delivery.snapshotId,error);
+        if (!error.isEmpty()) return false;
+        error = DeliveryContract::checkSnapshot(found->workflow,delivery.paths,files);
+        if (!error.isEmpty()) return false;
+        if (!checked && WorkflowRules::requiresBuild(found->workflow))
+            for (const auto& file : files)
+                if (!ProjectOutputPath::isReserved(file.path)) deliveryHashes.insert(file.path,file.sha256);
+    }
     if ((action == "sign" || (action == "deliver" && found->workflow.value("verificationOnly").toBool()))
         && !VerificationReady(*found,error)) return false;
     if (action == "deliver") {
+        // Both the initial request and the post-archive commit pass here.
+        // A repeated operation was already answered from its immutable receipt.
+        AgentProject source;
+        TicketDeliveryScope::Target target;
+        if (!SessionDirectories::boundProject(*projects_,projectId,source,error) ||
+            !TicketDeliveryScope::check(records_,*found,source,actor->relativeDirectories,error,roster_,&paths,&target)) return false;
+        if (output) {
+            if (source.outputDirectory.isEmpty() || ProjectFileAccess::within(source.path,source.outputDirectory) ||
+                !ProjectOutputPath::isReserved(target.prefix))
+                return reject(error,QStringLiteral("未获准使用项目外部输出目录。"));
+            for (const auto& path : paths)
+                if (ProjectOutputPath::isReserved(path) && !target.matches(path))
+                    return reject(error,QStringLiteral("附件超出本工单获准的输出范围。"));
+        }
         if (WorkflowRules::verificationOnly(found->workflow) && !paths.isEmpty())
             return reject(error,QStringLiteral("验证工单仅可交付测试结果，不能发布文件。"));
         const auto missing = WorkflowRules::canDeliver(found->workflow,paths);
@@ -544,7 +607,7 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
     if (checked) proof = *checked;
     else if (action == "sign" || (action == "deliver" && WorkflowRules::verificationOnly(found->workflow))) {
         Verification verify;
-        if (!PrepareIntegration(*found,verify,error)) return false;
+        if (!PrepareIntegration(*found,deliveryHashes,verify,error)) return false;
         if (verify && pending) { *pending=std::move(verify); return true; }
         if (verify && !verify(proof,error)) return false;
     }
@@ -585,6 +648,7 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
             if (capture) {
                 auto archive=capture();
                 if (archive.id.isEmpty()) return reject(error,archive.error);
+                if (!CurrentOutput(projectId,number,archive,error)) return false;
                 event.snapshotId=archive.id;
             }
         }

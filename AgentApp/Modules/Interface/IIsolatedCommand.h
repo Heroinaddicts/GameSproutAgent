@@ -1,22 +1,50 @@
 #pragma once
 
 #include "IToolRunModule.h"
+#include "../Shared/TicketCapabilities.h"
 
 // Only the dispatch adapter supplies a candidate root, ownership and ticket identity.
 class IIsolatedCommand {
 public:
-    // The exact set that budget_guard.FILE_QUERIES can admit as a batch.
-    static bool IsFileQuery(const QString& name) {
-        return name == "ticket_list_directory" || name == "ticket_find_files" || name == "ticket_search_text"
-            || name == "ticket_read_file";
+    static QJsonObject TicketCapabilities() {
+        static const auto capabilities = [] {
+            using ::TicketCapabilities::Group;
+            QJsonObject result;
+            for (const auto& tool : ::TicketCapabilities::tools) {
+                const auto name = tool.name.toString();
+                switch (tool.group) {
+                case Group::Query:     result.insert(name, "query"); break;
+                case Group::Serial:    result.insert(name, "serial"); break;
+                case Group::Single:    result.insert(name, "single"); break;
+                case Group::Exclusive: result.insert(name, "exclusive"); break;
+                }
+            }
+            return result;
+        }();
+        return capabilities;
     }
+    static bool IsInspection(const QString& name) { return ::TicketCapabilities::isInspection(name); }
+    static bool IsQuery(const QString& name) { return ::TicketCapabilities::isQuery(name); }
+    static bool IsFileQuery(const QString& name) { return ::TicketCapabilities::isFileQuery(name); }
     static bool IsFileTool(const QString& name) {
-        return IsFileQuery(name) || name == "ticket_create_file" || name == "ticket_apply_patch"
-            || name == "ticket_stage_text" || name == "ticket_read_draft" || name == "ticket_get_changes" || name == "ticket_checkpoint";
+        const auto kind = ::TicketCapabilities::handler(name);
+        return kind == ::TicketCapabilities::Handler::File || ::TicketCapabilities::isFileWrite(kind);
     }
+    static bool IsFileWrite(const QString& name) {
+        return ::TicketCapabilities::isFileWrite(::TicketCapabilities::handler(name));
+    }
+    static bool IsFileEdit(const QString& name) {
+        return ::TicketCapabilities::handler(name) == ::TicketCapabilities::Handler::Edit;
+    }
+    static bool IsProcessTool(const QString& name) {
+        return ::TicketCapabilities::isProcess(::TicketCapabilities::handler(name));
+    }
+    // IsTool means declared for a ticket, including shared project inspections.
+    // Use IsTicketOnly to exclude workspace-only handlers on the ordinary route.
     static bool IsTool(const QString& name) {
-        return name == "run_isolated_command" || name == "ticket_build" || IsFileTool(name);
+        return ::TicketCapabilities::lookup(name) != nullptr;
     }
+    static bool IsTicketOnly(const QString& name) { return ::TicketCapabilities::isTicketOnly(name); }
     virtual ~IIsolatedCommand() = default;
     // After PrepareWorkspace and before binding the relay, including a new revision with no tools yet.
     virtual bool PrepareReceipts(const QString& projectId, const QString& sessionId, qint64 number,

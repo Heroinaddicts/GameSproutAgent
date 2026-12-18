@@ -53,8 +53,8 @@ QString statusText(const QJsonObject& item) {
     const auto status = item["status"].toString();
     if (status == "active") return QStringLiteral("进行中");
     if (status == "blocked") return QStringLiteral("受阻");
-    if (status == "verifying") return item["needsConfirmation"].toBool() ? QStringLiteral("待确认") : QStringLiteral("待验证");
-    if (status == "completed") return QStringLiteral("已完成");
+    if (status == "verifying") return item["needsConfirmation"].toBool() ? QStringLiteral("目标待验 · 待确认") : QStringLiteral("目标待验");
+    if (status == "completed") return QStringLiteral("目标验收通过");
     return QStringLiteral("状态未确认");
 }
 
@@ -206,6 +206,7 @@ QWidget* ProjectRequirementsDialog::TrackingPage() {
     checks_->setAccessibleName(QStringLiteral("逐条核对验收条件"));
     checks_->setWordWrap(true);
     checks_->setTextElideMode(Qt::ElideNone);
+    checks_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     checks_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     checks_->setMaximumHeight(140);
     layout->addWidget(checks_);
@@ -284,7 +285,7 @@ void ProjectRequirementsDialog::LoadPage(int offset, bool automatic) {
         prior == items_.at(selected).toObject()) {
         if (automatic) return;
         if (prior["workspaceRequired"].toBool() && !prior["candidateId"].toString().isEmpty()) {
-            if (recheck_->isEnabled()) CheckWorkspace(prior, false);
+            if (recheck_->isEnabled()) CheckWorkspace(prior);
             return;
         }
     }
@@ -335,10 +336,10 @@ void ProjectRequirementsDialog::ShowRequirement(const QJsonObject& confirmed) {
         else if (!required) message(notice_, QStringLiteral("请核对本次交付的证据，逐条勾选已满足的验收条件。"));
     } else if (item["canResume"].toBool()) {
         resume_->setEnabled(recovery_ != nullptr);
-        message(notice_, recovery_ ? QStringLiteral("重启后不会自动续发。继续执行会向原会话提交请求，可能调用模型。")
+        message(notice_, recovery_ ? QStringLiteral("继续执行会向原会话提交请求，可能调用模型。")
                                    : QStringLiteral("当前宿主未提供任务恢复服务。"), !recovery_);
     } else if (!item["tickets"].toArray().isEmpty() && item["status"] != "completed") {
-        message(notice_, QStringLiteral("工单的继续操作请在原会话中办理。"));
+        message(notice_, QStringLiteral("请在原会话按工单号查看进度。允许继续时，可选择“继续原单”。"));
     } else if (item["number"].toInteger()>0 && item["status"]=="blocked") {
         const auto reason=item["reason"].toString();
         resume_->setToolTip(reason.toHtmlEscaped());
@@ -355,11 +356,12 @@ void ProjectRequirementsDialog::ShowRequirement(const QJsonObject& confirmed) {
     } else if (confirmed["confirmed"].toBool() && confirmed["candidateId"] == item["candidateId"]) {
         DisplayWorkspace(item, confirmed);
     } else {
-        CheckWorkspace(item, false);
+        CheckWorkspace(item);
     }
 }
 
-void ProjectRequirementsDialog::CheckWorkspace(const QJsonObject& item, bool confirm) {
+void ProjectRequirementsDialog::CheckWorkspace(const QJsonObject& item, const QJsonArray& checkedCriteria) {
+    const bool confirm = !checkedCriteria.isEmpty();
     const auto generation = ++workspaceGeneration_;
     const auto id = item["id"].toString();
     const auto candidate = item["candidateId"].toString();
@@ -373,7 +375,7 @@ void ProjectRequirementsDialog::CheckWorkspace(const QJsonObject& item, bool con
     // Re-selecting this candidate waits for the user's existing confirmation.
     if (pending) return;
     if (confirm) pendingConfirmations_.insert({id, candidate});
-    requirements_.CheckWorkspace(projectId_, id, candidate, confirm,
+    requirements_.CheckWorkspace(projectId_, id, candidate, checkedCriteria, confirm,
         [self = QPointer<ProjectRequirementsDialog>(this), generation, id, candidate, confirm](const QJsonObject& result) {
             if (!self) return;
             if (confirm) {
@@ -462,11 +464,19 @@ void ProjectRequirementsDialog::Confirm() {
     const int row = list_->currentRow();
     if (!confirm_->isEnabled() || row < 0 || row >= items_.size()) return;
     const auto item = items_.at(row).toObject();
-    if (!HasCriteria(item)) return;
-    for (int i = 0; i < checks_->count(); ++i)
-        if (checks_->item(i)->checkState() != Qt::Checked) return;
+    if (!checks_->isEnabled() || !HasCriteria(item)) return;
+    const auto criteria = item["specCriteria"].toArray();
+    QJsonArray checked;
+    for (int i = 0; i < checks_->count(); ++i) {
+        const auto* check = checks_->item(i);
+        if (check->checkState() != Qt::Checked || check->text() != criteria.at(i).toString()) {
+            message(notice_, QStringLiteral("请按当前验收条件逐项核对后再确认。"), true);
+            return;
+        }
+        checked.append(criteria.at(i));
+    }
     if (item["workspaceRequired"].toBool(true)) {
-        CheckWorkspace(item, true);
+        CheckWorkspace(item, checked);
         return;
     }
     confirm_->setEnabled(false);
@@ -474,7 +484,7 @@ void ProjectRequirementsDialog::Confirm() {
     QString error;
     // Send exactly the identity the user reviewed, never a refreshed candidate.
     const bool accepted = requirements_.ConfirmCriteria(projectId_, item["id"].toString(),
-                                                        item["candidateId"].toString(), error);
+                                                        item["candidateId"].toString(), checked, error);
     LoadPage(offset_);
     if (!accepted) message(notice_, error.isEmpty() ? QStringLiteral("验收条件未能确认，请重新核对。") : error, true);
 }

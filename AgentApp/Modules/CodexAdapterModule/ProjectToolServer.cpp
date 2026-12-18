@@ -1,5 +1,6 @@
 #include "CodexAdapterModule.h"
 #include "CollaborationTools.h"
+#include "IIsolatedCommand.h"
 #include <QJsonDocument>
 #include <QPointer>
 #include <algorithm>
@@ -78,7 +79,7 @@ void CodexAdapterModule::NativeToolCall(const QJsonValue& id, const QJsonObject&
     if (bytes > limit) {
         auto error = QStringLiteral("请求正文为 %1 字节，含 JSON 转义和元数据最多 %2 字节。未执行工具，请缩小请求。")
                          .arg(bytes).arg(limit);
-        if ((name == "ticket_create_file" || name == "ticket_apply_patch" || name == "ticket_stage_text") &&
+        if (IIsolatedCommand::IsFileWrite(name) &&
             ProjectToolAllowed(actor,*live,"ticket_stage_text"))
             error += QStringLiteral("用 ticket_stage_text 分段保存正文，最后用 draft_id 提交。");
         ReplyNativeTool(id,false,error);
@@ -90,16 +91,23 @@ void CodexAdapterModule::NativeToolCall(const QJsonValue& id, const QJsonObject&
     }
 
     const auto key = NativeRpcKey(id);
+    const auto generation = connectionGeneration_;
     const auto owner = ExecutionOwner(actor);
     const bool child = live->isolatedDynamicTools;
+    // Freeze the host binding before waiting for cold receipts or the workspace queue.
+    if (live->isolatedExecutor && IIsolatedCommand::IsTool(name)) {
+        call.ticketNumber = live->activeTicket;
+        call.ticketRevision = live->activeRevision;
+    }
     // Keep the original child identity here. DispatchTool assigns the product
     // session only to the executor's copy of the call.
     if (child) nativeChildren_.find(actor)->calls.insert(callId,name);
     call.cancelled = std::make_shared<std::atomic_bool>(false);
     nativeToolRequests_.insert(key,call);
-    auto reply = [this,key,id,child,cancelled=call.cancelled,transport=QPointer<CodexTransport>(transport_.get())]
+    auto reply = [this,key,id,child,cancelled=call.cancelled,generation,
+                  transport=QPointer<CodexTransport>(transport_.get())]
                  (bool ok, const QString& text) {
-        if (!transport || !ready_) return;
+        if (!transport || !ready_ || generation != connectionGeneration_) return;
         const auto pending = nativeToolRequests_.constFind(key);
         if (pending == nativeToolRequests_.cend() || pending->cancelled != cancelled) return;
         const auto request = nativeToolRequests_.take(key);
@@ -117,8 +125,9 @@ void CodexAdapterModule::NativeToolCall(const QJsonValue& id, const QJsonObject&
         DispatchTool(std::move(call),std::move(reply));
         return;
     }
-    tools_->WhenReady(owner,[this,call=std::move(call),reply=std::move(reply)]() mutable {
+    tools_->WhenReady(owner,[this,generation,call=std::move(call),reply=std::move(reply)]() mutable {
         if (call.cancelled->load()) return reply(false,QStringLiteral("调用已取消，未执行项目操作。"));
+        if (generation != connectionGeneration_) return;
         DispatchTool(std::move(call),std::move(reply));
     });
 }
@@ -130,7 +139,7 @@ void CodexAdapterModule::ResolveNativeTool(const QJsonObject& params) {
     const auto call = nativeToolRequests_.take(key);
     call.cancelled->store(true);
     if (call.name == "delegate_tasks") StopBatch(call);
-    else CancelQueuedQueries(call.sessionId,call.turnId,call.callId);
+    else CancelQueuedWorkspaceCalls(call.sessionId,call.turnId,call.callId);
 }
 
 void CodexAdapterModule::ForgetNativeTools(const QString& thread, const QString& turn) {

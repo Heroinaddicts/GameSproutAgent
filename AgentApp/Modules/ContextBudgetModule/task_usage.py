@@ -160,6 +160,11 @@ class Ledger:
         row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='consumed_corrections'").fetchone()
         if not row or row[0] != self._CORRECTION_SCHEMA:
             raise ValueError("纠正资格索引无效")
+        # One durable resumption per source turn. This is a claim linked to
+        # the original hold, not a second charge or a second journal.
+        db.execute("""CREATE TABLE IF NOT EXISTS output_recoveries (
+            source BLOB PRIMARY KEY, target BLOB NOT NULL, proposal BLOB NOT NULL,
+            attempt TEXT NOT NULL UNIQUE, completed INTEGER NOT NULL CHECK(completed IN (0,1))) WITHOUT ROWID""")
 
     @contextmanager
     def _transaction(self, *, starting=None, finishing=None):
@@ -236,6 +241,7 @@ class Ledger:
                                          (row["attempt_id"],row["task"],row["time_unix"],row["retry"],row["model"]))
                     if deleted.rowcount != 1:
                         raise ValueError("费用回执与预留不一致")
+                    self._settle_recovery(db,row)
             self.offset = journal.tell()
             self.stamp = stamp
         if self.offset != checkpoint:
@@ -352,7 +358,33 @@ class Ledger:
                                  WHERE redeemed=0 AND turn=? AND billing=? AND receipt=? AND proposal=?""",
                               (turn,bytes.fromhex(billing),receipt,proposal)).rowcount == 1
 
-    def reserve(self, key, model, limits, retry, inputs, outputs, now=None):
+    @staticmethod
+    def _settle_recovery(db,row):
+        if row["retry"] and row.get("status") == "completed":
+            db.execute("UPDATE output_recoveries SET completed=1 WHERE attempt=?", (row["attempt_id"],))
+
+    @staticmethod
+    def _claim_recovery(db,key,recovery,token,retry):
+        kind,revision,source,thread,turn,proposal = recovery
+        if (kind not in ("execute","review") or type(revision) is not int or revision <= 0
+                or not all(isinstance(v,str) and v.strip() for v in (source,thread,turn)) or source == turn
+                or not isinstance(proposal,bytes) or len(proposal) != 32):
+            raise BudgetRejected("自动接续的工单或回合绑定无效，未发送推理请求。")
+        origin = hashlib.sha256(json.dumps([key,source]).encode()).digest()
+        target = hashlib.sha256(json.dumps([kind,revision,thread,turn]).encode()).digest()
+        claim = db.execute("SELECT target,proposal,completed FROM output_recoveries WHERE source=?",(origin,)).fetchone()
+        if claim:
+            if claim["target"] != target or not claim["completed"] or not retry and claim["proposal"] == proposal:
+                raise BudgetRejected("自动接续已提交或尚未核实，未重复发送推理请求。")
+            # Later tool-result rounds in the same native turn are ordinary
+            # inferences. A redeemed native correction keeps its own retry bit.
+            return retry
+        if retry:
+            raise BudgetRejected("无法核实原自动接续请求，未发送纠正。")
+        db.execute("INSERT INTO output_recoveries VALUES (?,?,?,?,0)",(origin,target,proposal,token))
+        return True
+
+    def reserve(self, key, model, limits, retry, inputs, outputs, now=None, *, recovery=None):
         task_limit, daily_limit, retries = limits
         now = int(time.time()) if now is None else now
         bucket = day(now)
@@ -362,6 +394,8 @@ class Ledger:
         amount = price(model, now, inputs, 0, outputs) or 0
         token = secrets.token_hex(16)
         with self._transaction(starting=token) as db:
+            if recovery is not None:
+                retry = self._claim_recovery(db,key,recovery,token,retry)
             t = self.tasks[key]
             pending = db.execute("SELECT * FROM holds").fetchall()
             own = [entry for entry in pending if entry["task"] == key]
@@ -389,6 +423,7 @@ class Ledger:
             key, at, retry, amount, model = hold
             db.execute("DELETE FROM holds WHERE attempt=?", (token,))
             if row is None:
+                db.execute("DELETE FROM output_recoveries WHERE attempt=?", (token,))
                 return
             row = dict(row, attempt_id=token, model=model, time_unix=at, task=key, retry=bool(retry))
             if row["input"] is None or row["cached"] is not None and row["cached"] > row["input"]:
@@ -413,6 +448,7 @@ class Ledger:
             info = self.path.stat()
             self.stamp = (info.st_ino,info.st_mtime_ns)
             self._checkpoint(db)
+            self._settle_recovery(db,row)
             self._add(row)
             pending = db.execute("SELECT * FROM holds")
             return self._snapshot(key, day(at), pending)

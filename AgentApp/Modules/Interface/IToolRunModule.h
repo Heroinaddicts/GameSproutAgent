@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AgentLauncherApi.h"
+#include "../Shared/TicketCapabilities.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
@@ -45,7 +46,8 @@ public:
     // Project reads may be admitted under a read-only grant. The worker still
     // resolves the selected root and checks each path against that grant.
     static bool IsProjectRead(const QString& name) {
-        return name == "read_file" || name == "list_directory" || name == "search_text" || name == "rea_inspect";
+        return name == "read_file" || name == "list_directory" || name == "search_text"
+            || TicketCapabilities::isInspection(name);
     }
     virtual QJsonArray Definitions() const = 0;
     // Private field roles, keyed by tool and argument. Never grants access to a tool.

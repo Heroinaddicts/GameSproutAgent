@@ -110,9 +110,10 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     // by ProjectModule even when no agent binding changed across a restart.
     if (!Save(error)) { qCritical().noquote() << error; return false; }
     const QDir scripts(QStringLiteral(":/gamesprout/budget"));
-    const auto bundles = scripts.entryList({QStringLiteral("*.py"), QStringLiteral("DocumentLimits.def")}, QDir::Files);
+    const auto bundles = scripts.entryList({QStringLiteral("*.py"), QStringLiteral("*.def")}, QDir::Files);
     if (!bundles.contains(QStringLiteral("budget_guard.py")) ||
-        !bundles.contains(QStringLiteral("DocumentLimits.def"))) return false;
+        !bundles.contains(QStringLiteral("DocumentLimits.def")) ||
+        !bundles.contains(QStringLiteral("TicketTools.def"))) return false;
     for (const QString& name : bundles) {
         QFile resource(scripts.filePath(name));
         if (!resource.open(QIODevice::ReadOnly)) return false;

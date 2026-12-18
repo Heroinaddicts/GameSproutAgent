@@ -1,5 +1,6 @@
 #include "AgentTaskModule.h"
 #include "AgentStateFile.h"
+#include "IChangeSetModule.h"
 #include "ICollaborationModule.h"
 #include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
@@ -39,6 +40,7 @@ QJsonObject encode(const AgentTaskRecord& r) {
 
 bool AgentTaskModule::Initialize(AgentApp::AgentModuleApi* api) {
     collaboration_ = api->GetAgentModule<ICollaborationModule>("CollaborationModule");
+    changes_ = api->GetAgentModule<IChangeSetModule>("ChangeSetModule");
     roster_ = api->GetAgentModule<ISessionRoster>("SessionModule");
     execution_ = api->GetAgentModule<IProjectExecutionModule>("ProjectExecutionModule");
     return AgentGetModule(api, projects_, ProjectModule);
@@ -170,6 +172,7 @@ void AgentTaskModule::Release(AgentApp::AgentModuleApi*) noexcept {
     factsSubscription_ = 0;
     requirements_.clear();
     collaboration_ = nullptr;
+    changes_ = nullptr;
     roster_ = nullptr;
     execution_ = nullptr;
     listeners_.clear();

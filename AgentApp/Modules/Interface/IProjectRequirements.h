@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
 #include <functional>
@@ -17,6 +18,8 @@ public:
     // Mixed groups identify each verifier in evidence. Never use this projection
     // to authorize tools: each execution has its own frozen workflow restriction.
     // status, needsConfirmation and candidateId describe historical acceptance.
+    // specCriteria is the ordered list to confirm, including the original user
+    // goal and active assignments when bound to a native turn.
     // workspaceRequired indicates that current source inputs must be checked
     // separately. Pass the displayed candidateId back unchanged.
     // Status is active, blocked, verifying or completed. The human-readable reason
@@ -31,12 +34,15 @@ public:
                              QJsonObject& item, QString& error) const = 0;
     // Host thread only. The callback receives workspaceStatus (current, changed,
     // unknown or not_applicable), workspaceReason, candidateId and confirmed.
-    // confirm requests a fresh check and confirmation of all frozen criteria.
+    // Pass an empty array for previews. A confirmation requires the complete
+    // specCriteria array in its original order and a fresh workspace check.
     virtual void CheckWorkspace(const QString& projectId, const QString& requirementId,
-                                const QString& expectedCandidate, bool confirm, WorkspaceCallback done) = 0;
-    // Synchronous confirmation is only available without source requirements.
+                                const QString& expectedCandidate, const QJsonArray& checkedCriteria,
+                                bool confirm, WorkspaceCallback done) = 0;
+    // The same criteria check applies. Only available without source requirements.
     virtual bool ConfirmCriteria(const QString& projectId, const QString& requirementId,
-                                 const QString& expectedCandidate, QString& error) = 0;
+                                 const QString& expectedCandidate, const QJsonArray& checkedCriteria,
+                                 QString& error) = 0;
     // A project without a saved specification has revision zero.
     virtual bool ProjectSpec(const QString& projectId, QJsonObject& spec, QString& error) const = 0;
     virtual bool SaveProjectSpec(const QString& projectId, int expectedRevision, const QJsonObject& values,

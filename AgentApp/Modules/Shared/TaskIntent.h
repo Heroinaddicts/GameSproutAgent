@@ -24,12 +24,33 @@ inline bool documentRewrite(const QString& text) {
     return directive.hasMatch() && !directive.captured("action").contains(nonEdit);
 }
 
-inline bool projectDirective(const QString& text) {
+inline QString unquoted(QString text) {
+    static const QRegularExpression quoted(QStringLiteral(R"rx(\x60{3}[\s\S]*?\x60{3}|"[^"]*"|“[^”]*”|‘[^’]*’|「[^」]*」|'[^']*'|\x60[^\x60]*\x60)rx"));
+    return text.replace(quoted,QStringLiteral(" "));
+}
+
+inline bool projectDirective(const QString& text, bool executionOnly = false) {
     static const QRegularExpression action(QStringLiteral(
-        R"((?:^|[，,。;；！!\n]|并且?|然后|接着|同时|另请|还要|再)\s*(?:请你?|帮我|先|再|实际|直接|立即|重新|顺便|\s)*)"
-        R"((?:开发|实现|重构|接入|修复|调试|排查|编译|构建|部署|(?:修改|调整|添加|新增|更新|编写|优化|编辑)[^，,。;；]{0,20}(?:代码|源码|程序|应用|插件|控件|按钮|组件|功能|接口|模块|测试))|)"
-        R"((?:^|[,;.!]\s+|\b(?:then|also) |\band (?=\w+ (?:the|a|an|our|this) ))(?:please )?(?:implement|develop|refactor|debug|fix|repair|build|compile|deploy|run|execute)\b)"));
-    return text.contains(action);
+        R"((?:^|[，,。;；！!\n]|(?<joined>并且?|然后|接着|同时|另请|还要|再))(?:请你?|帮我|必须(?:由你)?|务必|先|再|实际|直接|立即|重新|顺便|\s)*)"
+        R"((?:(?<compiler>(?:调用|使用)(?:系统|本地|指定的?)?编译器)(?=编译|构建|[、，,。;；！!\s]|$)|(?<build>编译(?!器)|构建|运行|执行)|)"
+        R"(开发|实现|重构|接入|修复|调试|排查|部署|(?:修改|调整|添加|新增|更新|编写|优化|编辑)[^，,。;；]{0,20}(?:代码|源码|程序|应用|插件|控件|按钮|组件|功能|接口|模块|测试))|)"
+        R"((?:^|[,;.!]\s+|(?<joinedEn>\b(?:then|also) |\band (?=\w+ (?:the|a|an|our|this) )))(?:please )?(?:implement|develop|refactor|debug|fix|repair|deploy|(?<run>build|rebuild|compile|run|execute))\b)"));
+    const auto instruction = unquoted(text);
+    if (!executionOnly) return instruction.contains(action);
+    // A mention of a compiler, a build log or a question is not a request to run it.
+    static const QRegularExpression target(QStringLiteral(
+        R"(\G\s*(?:(?:并运行)?(?:已有|现有|当前|这个|该|生成的|编译好的|\d+\s*(?:个|组|份)[^，,。；;！!？?\n]{0,48})?)"
+        R"((?:工程|项目|解决方案|方案|程序|应用|可执行文件|代码|样例|示例)(?=\s*(?:[，,。；;！!]|并|然后|再|$))|)"
+        R"((?:and run )?(?:the |this |existing |current |generated )*(?:project|solution|application|program|executable|binary|code)(?=\s*(?:[.,;!]|and\b|then\b|with\b|using\b|$))))"));
+    auto matches = action.globalMatch(instruction);
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        // A conjunction can still be governed by an earlier negation.
+        if (match.hasCaptured("joined") || match.hasCaptured("joinedEn")) continue;
+        if (match.hasCaptured("compiler") || ((match.hasCaptured("build") || match.hasCaptured("run")) &&
+            target.match(instruction,match.capturedEnd()).hasMatch())) return true;
+    }
+    return false;
 }
 
 // Recognize the tool, a read operation and a binary target independently. Paths
@@ -49,11 +70,10 @@ inline Goal reaIntent(const QString& text) {
         R"(\.(?:exe|dll|bin|elf|so|dylib|sys|obj|lib|wasm|zip|nupkg|vsix)\b|二进制|可执行文件|动态库|静态分析|导[入出]表|字符串|)"
         R"(程序集|中间语言|官方工具|已接入的分析视图|可用视图|能力目录|官方目录|工具目录|压缩包|\b(?:binary|binaries|executable|static analysis|pe|elf|mach-o|imports|exports|strings|il|cil|msil|catalog|inventory|available views|managed assembly)\b)"));
     if (!text.contains(read) || !text.contains(binary)) return Goal::Unknown;
-    static const QRegularExpression quoted(QStringLiteral(R"rx("[^"]*"|“[^”]*”|'[^']*'|\x60[^\x60]*\x60)rx"));
     static const QRegularExpression development(QStringLiteral(
         R"(接入|集成|实现|开发(?!版)|新增|增加|添加|重构|修改|(?:^请?(?:帮我)?|再|然后|并)(?:修复|解决)|)"
         R"(\b(?:implement|develop|integrate|refactor|modify|add|(?:^(?:please )?|and |then )(?:fix|repair))\b)"));
-    return QString(text).remove(quoted).contains(development) ? Goal::Unknown : Goal::ReadOnly;
+    return unquoted(text).contains(development) ? Goal::Unknown : Goal::ReadOnly;
 }
 
 // A test name inside a prohibition cannot grant execution, even when a
@@ -77,6 +97,17 @@ inline Goal testDirective(const QString& text) {
 inline Goal detect(const QString& input, const QString& acceptance = {}) {
     auto text = (acceptance.isEmpty() ? input : input + QLatin1Char(' ') + acceptance).simplified().toLower();
     if (text.isEmpty()) return Goal::Unknown;
+
+    // Remove only the restriction whose object is the input. Keep every
+    // independent prohibition for the global checks below.
+    static const QRegularExpression inputProtection(QStringLiteral(
+        R"((?:(只读输入(?:文件|数据|材料)?(?:[为是：:=\s][^，,。；;！!？?\n]*)?[，,]\s*)(?:禁止|不得|不允许|不要|请勿|不)(?:修改|改动|更改|编辑)|)"
+        R"((?:禁止|不得|不允许|不要|请勿|不)(?:修改|改动|更改|编辑)(?:任何|所有|全部)?输入(?:文件|数据|材料)?|)"
+        R"(输入(?:文件|数据|材料)?(?:必须|应当|须)?(?:保持|为)?只读|)"
+        R"(\b(?:do not|don't|never|without) (?:chang(?:e|ing)|modif(?:y|ying)|edit(?:ing)?) (?:the |any )?inputs?(?: files?)?|)"
+        R"(\b(?:read[ -]only inputs?(?: files?)?|inputs?(?: files?)? (?:must (?:remain|be) )?read[ -]only))(?=\s*[,，.。;；!！]|$))"));
+    const bool protectedInputs = text.contains(inputProtection);
+    if (protectedInputs) text.replace(inputProtection,QStringLiteral("\\1 "));
 
     static const QRegularExpression readOnly(QStringLiteral(
         R"(只读(?:调研|分析|检查|查看|探索|审查|模式|操作|[，。 ,]|$)|(?:只|仅|先)(?:需|做|进行)?(?:分析|调研|调查|查看|看看|排查|检查|研究|探索|审查|定位)|)"
@@ -103,7 +134,16 @@ inline Goal detect(const QString& input, const QString& acceptance = {}) {
     if (test == Goal::ReadOnly) return test;
     const bool checking = test == Goal::Verify;
     if (text.contains(noEdit)) return checking ? Goal::Verify : Goal::ReadOnly;
+    if (protectedInputs) {
+        if (checking) return Goal::Verify;
+        if (!projectDirective(input.toLower(),true)) return Goal::ReadOnly;
+    }
     if (scoped && !checking && !projectDirective(text)) return Goal::ReadOnly;
+    // The prohibition governs every item in a coordinated list. Do this
+    // after the restriction checks and only for positive intent detection.
+    static const QRegularExpression deniedList(QStringLiteral(
+        R"((?:禁止|不得|不允许|不要|请勿|严禁)[^，,。；;！？!?\n、]+、[^，,。；;！？!?\n]+)"));
+    text.remove(deniedList);
     if (checking) {
         // The object being verified is not a request to make the change.
         static const QRegularExpression subject(QStringLiteral(
@@ -157,13 +197,17 @@ inline Goal detect(const QString& input, const QString& acceptance = {}) {
         R"(\b(?:change|update|create|write|edit) (?:the |a |an |new )*(?:api|code|function|class|feature|module|component|plugin|tests?|unit tests?|ui|button)\b)"));
     static const QRegularExpression editSource(QStringLiteral(
         R"(更新|编辑|创建|写入|新建|改写|编写|补充|开发|写完|写(?:一个|两个)|\b(?:change|write|create|edit|update|patch)\b)"));
-    const bool changes = text.contains(implement) || (code && text.contains(editSource));
+    const auto instruction = unquoted(text);
+    const bool changes = instruction.contains(implement) || (code && instruction.contains(editSource));
     static const QRegularExpression complex(QStringLiteral(
         R"(复杂|多项|多模块|跨模块|多个(?:功能|需求|模块)|以下.{0,5}[两二三四五六七八九\d]项|1[.、)].{1,200}2[.、)]|)"
         R"(\b(?:complex|multiple (?:features|requirements|modules)|multi[ -](?:step|module|part)|cross[ -]module)\b)"));
     if (changes) return text.contains(complex) ? Goal::Spec : Goal::Change;
     if (checking) return Goal::Verify;
     if (text.contains(investigate)) {
+        // Analysis can describe what to do with a build's results. Explicit
+        // read-only instructions and managed verification took priority above.
+        if (!text.contains(question) && projectDirective(input.toLower(),true)) return Goal::Ordinary;
         // A separate save/export instruction needs a writable document workflow.
         // Reporting findings in chat or inspecting an export feature stays read-only.
         static const QRegularExpression saveDocument(QStringLiteral(

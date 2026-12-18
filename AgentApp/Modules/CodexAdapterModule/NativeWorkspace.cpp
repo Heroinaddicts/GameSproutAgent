@@ -1,5 +1,5 @@
 #include "NativeWorkspace.h"
-#include "OutputPolicy.h"
+#include "../Shared/TicketOutputScope.h"
 #include "../Shared/SessionDirectories.h"
 
 #include <QJsonArray>
@@ -42,10 +42,25 @@ NativeWorkspace NativeWorkspace::check(const AgentProject& project, const AgentS
             if (!(drive.covers(root) ? check(drive) : check(DriveBinding::forPath(root)))) return result;
         }
     }
-    if (!ticketOutput.isEmpty())
-        result.ticketPrefix = DocumentOutput::ticketOutputDirectory(project.path, ticketOutput, owner.relativeDirectories, drive);
+    if (!ticketOutput.isEmpty()) {
+        if (ProjectFileAccess::within(project.path,ticketOutput)) {
+            result.ticketPrefix = DocumentOutput::ticketOutputDirectory(project.path,ticketOutput,owner.relativeDirectories,
+                                                                        drive,project.outputDirectory);
+        } else {
+            // Match the saved volume before inspecting any output path. Never append it to roots.
+            const auto expected = project.driveIdentityFor(project.outputDirectory);
+            if (!expected.isNull())
+                result.ticketPrefix = DocumentOutput::detail::externalPrefix(project.path,ticketOutput,owner.relativeDirectories,
+                                                                              drive,project.outputDirectory,&expected);
+        }
+    }
     if (!drive.current()) result.error = QStringLiteral("项目驱动器的映射已变化，请恢复原映射后再使用。");
     return result;
+}
+
+bool NativeWorkspace::grantsExternalOutput(const QString& directory) const {
+    return !directory.isEmpty() && ProjectOutputPath::isReserved(ticketPrefix) &&
+           directory == project.outputDirectory + ticketPrefix.mid(ProjectOutputPath::Prefix.size() - 1);
 }
 
 bool NativeWorkspace::current(const IProjectModule& projects, const AgentSession& owner) const {
@@ -54,6 +69,7 @@ bool NativeWorkspace::current(const IProjectModule& projects, const AgentSession
     for (const auto& live : projects.Projects()) {
         if (live.id != project.id) continue;
         if (live.path != project.path || live.rootDriveIdentity != project.rootDriveIdentity ||
+            (ProjectOutputPath::isReserved(ticketPrefix) && live.outputDirectory != project.outputDirectory) ||
             live.additionalDirectories != project.additionalDirectories) return false;
         // First publication can bind a previously unused output volume. It
         // cannot remove or change any grant already used for this workspace.

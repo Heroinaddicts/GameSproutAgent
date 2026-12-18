@@ -1,6 +1,7 @@
 #include "TaskReceipt.h"
 #include "ModelServiceError.h"
 #include "ReaViews.h"
+#include "../Shared/TicketCapabilities.h"
 #include "../Shared/WorkflowRules.h"
 #include <QJsonDocument>
 #include <algorithm>
@@ -126,7 +127,7 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
     // Keep direct file evidence ahead of directory and search context in a bounded receipt.
     for (const bool preferRead : {true,false}) {
         for (auto it = tools.crbegin(); it != tools.crend(); ++it) {
-            const bool inspect = it->call.name == "rea_inspect";
+            const bool inspect = TicketCapabilities::isInspection(it->call.name);
             const bool fileRead = it->call.name == "read_file" || inspect;
             if (thread.isEmpty() || turn.isEmpty() || it->call.threadId != thread || it->call.turnId != turn ||
                 fileRead != preferRead || it->call.name == "run_project_command" || it->call.name == "ticket_build") continue;

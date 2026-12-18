@@ -4,6 +4,8 @@
 #include "CodexAdapterModule.h"
 #include "CodexApprovalPolicy.h"
 #include "NativeTurnOutcome.h"
+#include "../Shared/DeliveryContract.h"
+#include "../Shared/ProjectOutputPath.h"
 #include "../Shared/SessionDirectories.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/TaskIntent.h"
@@ -16,6 +18,20 @@
 
 namespace {
 constexpr int pageSize = 8;
+
+// Grouping metadata only. The relay still intersects with the current menu,
+// and each actual call must pass the normal host authorization checks.
+QJsonObject ticketCallPolicy(const QJsonArray& registered) {
+    const auto declared = IIsolatedCommand::TicketCapabilities();
+    QJsonObject policy;
+    for (const auto& tool : registered) {
+        const auto name = tool.toObject().value("name").toString();
+        if (!declared.contains(name) && !CollaborationTools::IsTool(name)) continue;
+        policy.insert(name, declared.value(name).toString(QStringLiteral("exclusive")));
+    }
+    return policy;
+}
+
 QJsonObject schema(const QString& name, const QString& description, const QJsonObject& fields, QJsonArray required = {}) {
     return {{"name",name},{"description",description},
             {"inputSchema",QJsonObject{{"type","object"},{"properties",fields},
@@ -33,7 +49,7 @@ bool allowed(const QJsonObject& args, const QStringList& names) {
 
 QStringList requestFields(const QString& action) {
     QStringList names{"action","number","revision"};
-    if (action == "create") names = {"action","peer","title","acceptance","task_id"};
+    if (action == "create") names = {"action","peer","title","acceptance","task_id","delivery_contract"};
     else if (action == "deliver") names.append({"note","paths","path_base","root"});
     else if (action == "reopen") names.append({"delivery_version","note"});
     else if (action == "return" || action == "sign" || action == "withdraw" || action == "resume") names.append("note");
@@ -79,9 +95,20 @@ bool attachmentPaths(const QJsonObject& args, const QStringList& directories, QS
             return false;
         }
         // Validate before normalizing. Do not collapse parent hops or choose a base by probing files.
-        path.replace('\\','/');
-        path = QDir::cleanPath(path);
-        if (useSession && directory != ".") path.prepend(directory + '/');
+        const auto normalized = QDir::cleanPath(QString(path).replace('\\','/'));
+        if (ProjectOutputPath::isReserved(normalized)) {
+            if (args.contains("root") || DeliveryContract::outputFile(path).isEmpty()) {
+                error = QStringLiteral("输出附件须使用回执中的完整 @output/ 相对路径，不能另选 root。");
+                return false;
+            }
+        } else {
+            path = normalized;
+            if (useSession && directory != ".") path.prepend(directory + '/');
+            if (ProjectOutputPath::isReserved(path)) {
+                error = QStringLiteral("不能将职责目录用作输出路径前缀。");
+                return false;
+            }
+        }
         paths.append(path);
     }
     return true;
@@ -96,9 +123,11 @@ QJsonObject sessionAssignment(const AgentSession& session) {
 }
 
 QJsonObject summary(const CollaborationRequest& r) {
-    return {{"number",r.number},{"revision",r.revision},{"delivery_version",r.deliveryVersion},
+    QJsonObject row{{"number",r.number},{"revision",r.revision},{"delivery_version",r.deliveryVersion},
             {"workflow",r.workflow.value("mode")},{"stage",r.workflow.value("stage")},
             {"status",r.status},{"title",r.title},{"requester",r.requesterId},{"responder",r.responderId}};
+    row.insert("delivery_contract",r.workflow.value("deliveryContract"));
+    return row;
 }
 
 QJsonObject inboxSummary(const CollaborationRequest& r, const ISessionModule& sessions) {
@@ -111,6 +140,10 @@ QJsonObject inboxSummary(const CollaborationRequest& r, const ISessionModule& se
         if (work.number != r.number || work.revision != r.revision || work.kind != (review ? "review" : "execute")) continue;
         row["execution_kind"] = work.kind;
         row["execution_phase"] = work.userStopped ? QStringLiteral("stopped") : work.phase;
+        if (!review && !work.userStopped && work.phase == "blocked" && !work.blockerCode.isEmpty()) {
+            row["execution_blocker"] = QJsonObject{{"code",work.blockerCode},
+                {"message",QStringLiteral("执行受阻。请核对执行方可用工具、写入范围与交付要求，在原工单协调，避免重复派单。")}};
+        }
         break;
     }
     return row;
@@ -146,11 +179,12 @@ QJsonObject details(const CollaborationRequest& r, int offset, const ISessionMod
     return row;
 }
 
-void formatDelivery(qint64 number, const CollaborationEvent& event, const QList<ChangeSetFile>& files,
+void formatDelivery(qint64 number, const QJsonValue& contract, const CollaborationEvent& event, const QList<ChangeSetFile>& files,
                     const QString& path, int offset, const IToolRunModule::Completion& done) {
     const int version = event.deliveryVersion;
     QJsonObject result{{"number",number},{"delivery_version",version},{"snapshot",event.snapshotId},
                        {"note",event.note}};
+    result.insert("delivery_contract",contract);
     QJsonArray manifest;
     for (const auto& file : files) {
         QJsonObject entry{{"path",file.path},{"bytes",file.content.size()},{"sha256",file.sha256}};
@@ -194,11 +228,12 @@ void readDelivery(IChangeSetModule* changes, const CollaborationRequest& request
         return e.action == "deliver" && e.deliveryVersion == version;
     });
     if (event == request.history.cend()) { done(false,QStringLiteral("找不到该版本的交付。")); return; }
-    if (event->snapshotId.isEmpty()) { formatDelivery(request.number,*event,{},path,offset,done); return; }
+    const auto contract = request.workflow.value("deliveryContract");
+    if (event->snapshotId.isEmpty()) { formatDelivery(request.number,contract,*event,{},path,offset,done); return; }
     changes->ReadAsync(request.projectId,event->snapshotId,
-        [number=request.number,event=*event,path,offset,done=std::move(done)](const auto& files, const QString& error) {
+        [number=request.number,contract,event=*event,path,offset,done=std::move(done)](const auto& files, const QString& error) {
             if (!error.isEmpty()) { done(false,error); return; }
-            formatDelivery(number,event,files,path,offset,done);
+            formatDelivery(number,contract,event,files,path,offset,done);
         });
 }
 }
@@ -224,15 +259,18 @@ QJsonArray CollaborationTools::Definitions() {
                "List project sessions with their role, responsibility and ordered project-relative working directories. "
                "The session and peers entries are the source of truth for configured responsibility and relative_directories. "
                "Use them to answer questions about project assignments. Also lists your incoming and outgoing requests. "
-               "status=accepted only acknowledges receipt. Only execution_phase=running confirms active work. "
-               "Report blocked or stopped work as paused; do not create a duplicate ticket. "
+               "status=accepted acknowledges receipt only. Check execution_phase for progress and execution_blocker "
+               "for constraints. Resolve them on the original ticket. Do not dispatch a duplicate. "
                "A host gamesprout_collaboration_event arrives as tool output JSON with kind, number, revision, requester, "
                "responder and delivery_version. On kind=execute read inbox(number) for your assignment and acceptance criteria. "
                "original_user_request is the user's original goal for context; implement your assigned part. "
                "On kind=review read inbox(number, delivery_version) to inspect the exact delivery. If reconcile or dependencies "
                "is present, check the recorded deliveries and prior work before continuing. "
+               "Recheck the frozen delivery_contract and every goal criterion on resumption and review. "
+               "A successful step alone does not establish delivery. "
                "offset paginates summaries or events in groups of 8. With number and delivery_version list the immutable "
-               "delivered files; copy its exact project-relative path to read archived UTF-8 text (next_offset in bytes) or binary metadata. "
+               "delivered files. Copy the exact listed path, including @output/ where present, to read archived UTF-8 text "
+               "(next_offset in bytes) or binary metadata. "
                "Reading does not sign or accept work.",
                {{"number",positive},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}},
                 {"delivery_version",positive},{"path",str}}),
@@ -242,6 +280,8 @@ QJsonArray CollaborationTools::Definitions() {
                "that peer's team uses its own project tools. Check the inbox for an existing request for this goal. "
                "To create, send action=create, peer, title and verifiable acceptance criteria. The host determines the caller "
                "and selects the workflow from the requested work and acceptance criteria. "
+               "For required file deliverables set delivery_contract at creation only. Attach every required file. "
+               "A note or report cannot substitute for a required file or verification. "
                "Use sign with a note after reading the delivered attachments. Only the requester can resume an escalated "
                "debug ticket with a decision in note, or sync then archive a signed specification. "
                "The host returns the ticket number and queues the recipient. When the remaining work depends "
@@ -253,7 +293,8 @@ QJsonArray CollaborationTools::Definitions() {
                "Explicit values must match that event. Outside an assigned event use the latest number and revision from the inbox. "
                "Responder delivers with a note; paths default to the first session directory. For another assigned directory, "
                "supply its exact relative_directories label in root and paths relative to that directory. "
-               "Set path_base=project only when providing paths from the project root, e.g. Runtime/api.h. "
+               "Set path_base=project for project-relative paths such as Runtime/api.h and for @output/ attachments. "
+               "Keep @output/ attachment paths exactly as issued by the ticket tool, without root or a session prefix. "
                "Requester verifies the exact delivered version, then signs or returns with a specific reason. "
                "In an ordinary requester turn, if evidence identifies a defect in a signed delivery, call reopen "
                "on the original ticket with number, latest signed revision, delivery_version and note describing "
@@ -263,6 +304,14 @@ QJsonArray CollaborationTools::Definitions() {
                 {"number",positive},{"revision",positive},{"delivery_version",positive},
                 {"peer",QJsonObject{{"type","string"},{"description","Use the ID of the selected entry in agent_runtime_context.callable_sessions."}}},
                 {"title",str},{"acceptance",str},
+                {"delivery_contract",QJsonObject{{"type","object"},{"additionalProperties",false},
+                    {"required",QJsonArray{"files","verification"}},
+                    {"properties",QJsonObject{
+                        {"files",QJsonObject{{"type","array"},{"minItems",1},{"maxItems",DeliveryContract::MaxFiles},{"items",str},
+                            {"description","Exact required project-relative paths or authorized @output/ files. External files require verification=none."}}},
+                        {"verification",QJsonObject{{"type","string"},{"enum",QJsonArray{"none","build","test"}},
+                            {"description","Require fresh successful verification on the delivered candidate. Test also satisfies build. Cached results do not count."}}}
+                    }}}},
                 {"task_id",QJsonObject{{"type","string"},{"description","Optional existing local task ID owned by the caller. Omit for ordinary session dispatch."}}},
                 {"note",str},{"root",str},{"paths",QJsonObject{{"type","array"},{"items",str}}},
                 {"path_base",QJsonObject{{"type","string"},{"enum",QJsonArray{"session","project"}}}}}, {"action"})
@@ -469,6 +518,8 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             {"shell",localShell_},{"cwd",roots.first()},
             {"workspace_roots",QJsonArray::fromStringList(roots)},{"responsibility",responsibility},
             {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
+        if (facts.value("output_writable").toBool() && !CanPublishOutput(actor,*live,true))
+            facts["output_create_only"] = true;
         output.bindParts(facts,!live->sessionWork.isEmpty(),live->isolatedWorkOrder,
                          live->documents.sources,boundTurn ? live->publication.progress() : QJsonObject{});
         if (nativeCommands) {
@@ -515,18 +566,41 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             facts["desktop_shell"] = localShell_;
             const auto* workspaces=dynamic_cast<const IDispatchWorkspace*>(collaboration_);
             if (live->isolatedExecutor && workspaces && workspaces->UsesProjectDirectory(project.id,live->activeTicket)) {
-                facts["execution_environment"] = "Structured file tools read and write the real project, using paths relative to project_root. "
-                    "Builds see read-only sources. Shell commands use /bin/sh in isolated Linux. Writable copies "
-                    "of the assigned directories and /tmp are discarded on exit. Use structured tools to persist edits.";
+                facts["execution_environment"] = "Published structured file tools use paths relative to project_root. "
+                    "Authorized edits change the real project. Builds see read-only sources. Each run_isolated_command "
+                    "uses a fresh Linux /bin/sh. Its writable copies and /tmp are discarded on exit. "
+                    "Commands cannot persist edits or deliver files.";
                 facts["project_root"] = project.path;
                 facts["workspace_mode"] = "project";
-                if (!output.verificationOnly && !output.directory.isEmpty() && output.directory == live->output.directory)
-                    output.ticketPrefix = live->workspace.ticketPrefix;
+                const auto& prefix = live->workspace.ticketPrefix;
+                if (boundTurn && !prefix.isEmpty() && !output.verificationOnly && !output.readOnly &&
+                    !output.directory.isEmpty() && output.directory == live->output.directory &&
+                    owner.id == actor && owner.threadId == thread && live->activeRevision > 0) {
+                    // The directory is usable only when this executor's current workflow can create a file.
+                    QJsonObject permissions;
+                    if (!live->sessionWork.isEmpty() && !ProjectOutputPath::isReserved(prefix) &&
+                        live->sessionWork.value("number").toInteger() == live->activeTicket) {
+                        if (const auto* flow = dynamic_cast<const ISessionWorkflow*>(collaboration_))
+                            permissions = flow->SessionProgress(actor);
+                    } else if (facts.value("isolated_executor").toBool() && facts.contains("billing_ticket") &&
+                               (!ProjectOutputPath::isReserved(prefix) || live->workspace.grantsExternalOutput(output.directory))) {
+                        for (const auto& ticket : collaboration_->Requests(project.id,actor)) {
+                            if (ticket.projectId != project.id || ticket.responderId != actor ||
+                                ticket.number != live->activeTicket || ticket.revision != live->activeRevision) continue;
+                            permissions = WorkflowRules::ticketSummary(ticket.workflow,ticket.revision,ticket.status);
+                            break;
+                        }
+                    }
+                    if (permissions.value("allowed_tools").toArray().contains(QStringLiteral("ticket_create_file")))
+                        output.ticketPrefix = prefix;
+                }
                 if (!output.ticketPrefix.isEmpty()) facts["ticket_output_directory"] = output.ticketPrefix;
             } else {
                 facts["execution_os"] = "Linux";
                 facts["execution_environment"] = live->isolatedExecutor
-                    ? "Private ticket snapshot. File tools use paths relative to /workspace. Commands run in isolated Linux."
+                    ? "Private ticket snapshot. Published structured file tools use paths relative to /workspace. "
+                      "Each run_isolated_command uses a fresh Linux /bin/sh. Command writes are disposable. "
+                      "Use authorized structured edits for lasting changes."
                     : "Review the exact immutable delivery with collaboration_inbox.";
                 facts["cwd"] = QStringLiteral("/workspace/") + owner.relativeDirectories.value(0);
                 QStringList guestRoots;
@@ -546,6 +620,11 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                 if (error.isEmpty()) error = QStringLiteral("无法核对本轮工作区的受管工具回执。");
                 return false;
             }
+            // Only the executor with a prepared receipt ledger may group workspace calls.
+            if (facts.value("isolated_executor").toBool() ||
+                (owner.id == actor && live->activeRevision == 1 &&
+                 live->sessionWork.value("number").toInteger() == live->activeTicket && live->activeTicket > 0))
+                facts["ticket_call_policy"] = ticketCallPolicy(ProjectToolDefinitions());
         }
         if (!budgets_->Bind(actor, role, thread, error, reviewerModel, project.id, facts, model.profileId)) return false;
         auto current = sessions_.find(actor);
@@ -759,6 +838,21 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
     CollaborationRequest result;
     bool ok = false;
     if (action == "create") {
+        const auto contract = a.value("delivery_contract").toObject();
+        if (a.contains("delivery_contract")) {
+            if (contract.isEmpty()) {
+                done(false,QStringLiteral("delivery_contract 必须是包含 files 和 verification 的非空对象。"));
+                return;
+            }
+            error = DeliveryContract::validate(contract);
+            if (!error.isEmpty()) { done(false,error); return; }
+            if (live->output.verificationOnly ||
+                (WorkflowRules::requiresBuild(QJsonObject{{"deliveryContract",contract}}) &&
+                 !live->output.allowsTool(DocumentOutput::Role::Executor,"ticket_build",false))) {
+                done(false,QStringLiteral("当前授权无法同时满足文件交付与验证要求，未派单。请先核对交付和验证权限。"));
+                return;
+            }
+        }
         QString peerId;
         const auto peer = a["peer"].toString().trimmed();
         for (const auto& s : productSessions_->Sessions(owner.projectId)) {
@@ -778,7 +872,7 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         const auto before = collaboration_->Requests(owner.projectId,owner.id);
         ok = collaboration_->Create(owner.projectId,owner.id,peerId,a["title"].toString(),a["acceptance"].toString(),
                                     a["task_id"].toString(),operation,result,error,
-                                    live->dispatch.number,live->dispatch.revision,origin,frozenSpecRevision);
+                                    live->dispatch.number,live->dispatch.revision,origin,frozenSpecRevision,contract);
         if (ok) {
             auto receipt = inboxSummary(result, *productSessions_);
             receipt["acceptance"] = result.acceptance;
@@ -801,6 +895,17 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         }
         QStringList paths;
         if (action == "deliver" && !attachmentPaths(a,owner.relativeDirectories,paths,error)) { done(false,error); return; }
+        bool external = false;
+        for (const auto& path : paths) {
+            if (!ProjectOutputPath::isReserved(path)) continue;
+            external = true;
+            if (!boundHere || !live->isolatedExecutor || !live->sessionWork.isEmpty() ||
+                live->activeTicket != number || live->activeRevision != revision ||
+                !live->workspace.grantsExternalOutput(live->output.directory) || !live->output.acceptsExternalFile(path)) {
+                done(false,QStringLiteral("该附件不在本轮执行工单绑定的输出范围内。请核对工单修订及创建回执。"));
+                return;
+            }
+        }
         if (action == "deliver" || action == "sign") {
             auto* workspace = dynamic_cast<IDispatchWorkspace*>(collaboration_);
             if (ActiveWorkspaceOperation(owner.id)) {
@@ -810,14 +915,15 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
                 done(false,QStringLiteral("当前会话无法执行本工单的交付或验收。")); return;
             }
             live->deliveryPending = true;
-            auto current = [this,owner,turn=call.turnId,generation=connectionGeneration_,cancelled=call.cancelled] {
+            auto current = [this,owner,turn=call.turnId,generation=connectionGeneration_,cancelled=call.cancelled,external] {
                 if (cancelled && cancelled->load()) return false;
                 const auto active = sessions_.constFind(owner.id);
                 if (!ready_ || connectionGeneration_ != generation || active == sessions_.cend() ||
                     active->threadId != owner.threadId || active->turnId != turn || active->interrupting ||
                     !active->deliveryPending || ActiveWorkspaceOperation(owner.id)) return false;
                 const auto assignment = ProductSession(owner.id);
-                return assignment.projectId == owner.projectId && assignment.relativeDirectories == owner.relativeDirectories;
+                return assignment.projectId == owner.projectId && assignment.relativeDirectories == owner.relativeDirectories &&
+                       (!external || active->workspace.current(*projects_,assignment));
             };
             auto reply = [this,actor=owner.id,thread=owner.threadId,generation=connectionGeneration_,
                                     done=std::move(done)](bool saved,const CollaborationRequest& receipt,const QString& reason) {

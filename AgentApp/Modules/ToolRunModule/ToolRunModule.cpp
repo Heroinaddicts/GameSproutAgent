@@ -16,6 +16,7 @@
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/SessionDirectories.h"
 #include "../Shared/TicketBuildEvidence.h"
+#include "../Shared/TicketDeliveryScope.h"
 #include "../Shared/TicketPaths.h"
 #include "../Shared/WorkflowRules.h"
 #include "../Shared/WorkspaceBinding.h"
@@ -41,12 +42,8 @@ bool sameCall(const ProjectToolCall& a, const ProjectToolCall& b) {
     return a.sessionId == b.sessionId && a.threadId == b.threadId && a.turnId == b.turnId && a.callId == b.callId;
 }
 
-bool ticketEdit(const QString& name) {
-    return name == "ticket_create_file" || name == "ticket_apply_patch";
-}
-
 bool fileEdit(const QString& name) {
-    return ticketEdit(name) || ProjectReadTools::IsEditTool(name) || name == "export_command";
+    return IIsolatedCommand::IsFileEdit(name) || ProjectReadTools::IsEditTool(name) || name == "export_command";
 }
 
 bool requestsOutput(const ProjectToolCall& c) {
@@ -69,9 +66,19 @@ bool outputCreation(const ProjectToolCall& c) {
     return c.name == "export_command" && ProjectEditTools::singleOutputName(ProjectOutputPath::relative(path));
 }
 
+bool ticketPublication(const ProjectToolCall& call) {
+    return call.name == "ticket_create_file" && TicketFileTools::outputRequest(call);
+}
+
+QString receiptSummary(const ProjectToolRecord& record, const QString& output) {
+    // The delivery verifier consumes this bounded JSON, including long output paths.
+    if (record.status == "completed" && ticketPublication(record.call)) return output;
+    return output.left(1000);
+}
+
 void denyOutput(const ProjectToolCall& call, const IToolRunModule::Completion& done) {
     if (done) done(false,ProjectEditTools::error("OUT_OF_SCOPE",
-        QStringLiteral("仅允许普通会话用 create_file 或 export_command 在本轮已授权的 @output/ 目录新建文件，不可同时指定 root。"),
+        QStringLiteral("仅可在本轮授权的 @output/ 目录新建文件，不可指定其他根目录或修改已有文件。"),
         call.arguments.value("path").toString()).text);
 }
 
@@ -101,14 +108,15 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
         || !TicketPaths::safeRelative(rel) || !TicketPaths::allowedName(rel) || rel=="."
         || c.cwd.isEmpty() || ProjectFileAccess::isLink(QFileInfo(c.cwd))) return false;
     ProjectEditTools::Pins projectPins, outputPins;
-    if (ticketEdit(c.name)) {
+    const bool external = ticketPublication(c);
+    if (IIsolatedCommand::IsFileEdit(c.name)) {
         TicketFileTools::Binding binding;
         if (r.workspaceId.isEmpty() || c.ticketNumber<=0 || c.ticketRevision<=0
             || !binding.load(c,QString::number(c.ticketNumber))
             || binding.identity["workspaceId"]!=r.workspaceId) return false;
         QStringList writable;
         for (const auto& dir : binding.identity["writableDirectories"].toArray()) writable.append(dir.toString());
-        if (!TicketPaths::inScope(writable,rel)
+        if ((external ? binding.identity["projectRoot"] != c.cwd : !TicketPaths::inScope(writable,rel))
             || !ProjectEditTools::pinWorkspace(c.cwd,projectPins,binding.identity.contains("projectRoot"),
                 binding.identity.value("rootDriveIdentity").toString(QStringLiteral("")))) return false;
     } else if (c.ticketNumber || c.ticketRevision || !c.ticketDirectory.isEmpty()
@@ -116,7 +124,7 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
     auto root = c.cwd;
     auto fileName = rel;
     if (requestsOutput(c)) {
-        if (!outputCreation(c)) return false;
+        if (!external && !outputCreation(c)) return false;
         fileName = ProjectOutputPath::relative(rel);
         if (fileName.isEmpty()) return false;
         if (!ProjectEditTools::bindOutput(c.outputDirectory,c.outputDriveIdentity,projectPins,outputPins)) return false;
@@ -124,7 +132,7 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
         if (root.isEmpty()) return false;
     }
     const auto& pins = requestsOutput(c) ? outputPins : projectPins;
-    if (!ticketEdit(c.name) && (!pins.drive || !pins.drive->matches(destination))) return false;
+    if ((external || !IIsolatedCommand::IsFileEdit(c.name)) && (!pins.drive || !pins.drive->matches(destination))) return false;
     const auto path = ProjectFileAccess::resolve(root,fileName);
     if (!c.outputDirectory.isEmpty() && response["output_path"]!=path) return false;
     constexpr int maxBytes = 8 * 1024 * 1024;
@@ -220,10 +228,23 @@ const ToolCatalog& catalog() {
         for (const auto& def : ProjectReadTools::Definitions(true)) result.add(def.toObject());
         result.add(IsolatedCommand::ProjectCommandDefinition());
         result.add(IsolatedCommand::ExportDefinition());
-        result.add(ReaInspect::Definition());
-        result.add(IsolatedCommand::Definition());
-        result.add(TicketBuildTool::Definition());
-        for (const auto& def : TicketFileTools::Definitions()) result.add(def.toObject());
+        // Never register an undeclared alias or route a schema to a different executor.
+        using TicketCapabilities::Handler;
+        auto pending = IIsolatedCommand::TicketCapabilities();
+        const auto addTicket = [&](const QJsonObject& def, Handler expected) {
+            const auto name = def.value("name").toString();
+            if (!pending.contains(name)) return;
+            if (expected == Handler::File ? !IIsolatedCommand::IsFileTool(name)
+                                          : TicketCapabilities::handler(name) != expected) return;
+            pending.remove(name);
+            result.add(def);
+        };
+        // Both routes share this one inspection schema. Only ticket calls bind a workspace.
+        addTicket(ReaInspect::Definition(),Handler::Inspect);
+        addTicket(IsolatedCommand::Definition(),Handler::Process);
+        addTicket(TicketBuildTool::Definition(),Handler::Build);
+        for (const auto& def : TicketFileTools::Definitions()) addTicket(def.toObject(),Handler::File);
+        Q_ASSERT(pending.isEmpty());
         return result;
     }();
     return tools;
@@ -276,6 +297,8 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
     }
     if (r.status=="running" && details.contains("publication"))
         row["publication"] = details["publication"];
+    if (r.status == "completed" && ticketPublication(c))
+        row["publicationId"] = publicationId(r,output,c.outputDriveIdentity);
     if (!c.outputDirectory.isEmpty()) row["outputDirectory"] = c.outputDirectory;
     if (!c.rootDriveIdentity.isNull()) row["rootDriveIdentity"] = c.rootDriveIdentity;
     if (!c.outputDriveIdentity.isNull()) row["outputDriveIdentity"] = c.outputDriveIdentity;
@@ -290,7 +313,7 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
         row["workspaceId"] = r.workspaceId;
         if (!c.ticketDirectory.isEmpty()) row["ticketDirectory"] = c.ticketDirectory;
         if (!r.importsVersion.isEmpty()) row["importsVersion"] = r.importsVersion;
-        if (c.name == "run_isolated_command" && details.value("workspaceChanged").isBool())
+        if (::TicketCapabilities::handler(c.name) == ::TicketCapabilities::Handler::Process && details.value("workspaceChanged").isBool())
             row["workspaceChanged"] = details.value("workspaceChanged");
     }
     // Hash exactly the bytes committed by SaveBytes, including whitespace and
@@ -383,6 +406,12 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
         ProjectToolRecord record{call, json["status"].toString(), json["summary"].toString(),
                                  json["startedMs"].toInteger(), json["workspaceId"].toString(), json["importsVersion"].toString()};
         record.childTest = json["childTest"].toObject();
+        if (record.status == "completed" && call.ticketNumber && requestsOutput(call) && fileEdit(call.name)
+            && (!ticketPublication(call) || json["output"] != record.summary ||
+                json["publicationId"] != publicationId(record,record.summary,call.outputDriveIdentity))) {
+            record.status = "unknown";
+            record.summary = QStringLiteral("无法核实原工单的输出回执。");
+        }
         if (record.status == "running") {
             QString output;
             if (fileEdit(call.name)) {
@@ -402,7 +431,7 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
                 record.status = "cancelled";
                 output = QStringLiteral("上次运行在工具完成前结束");
             }
-            record.summary = output.left(1000);
+            record.summary = receiptSummary(record,output);
             if (!Save(record, output, error, {}, {}, &bytes)) {
                 qWarning().noquote() << error;
                 if (fileEdit(call.name)) {
@@ -436,8 +465,6 @@ QString ToolRunModule::PreviewRoot(const QString& projectId) const {
 
 namespace {
 bool bindScratch(IProjectModule& projects,AgentProject project,ProjectToolCall& call,QString& error) {
-    if (call.name != "rea_inspect" && call.name != "ticket_build" && call.name != "export_command"
-        && call.name != "run_project_command" && call.name != "run_isolated_command") return true;
     call.scratchDataDirectory = projects.DataDirectory();
     if (call.scratchDirectory.isEmpty()) {
         call.scratchDirectory = project.outputDirectory;
@@ -479,7 +506,6 @@ void ToolRunModule::InspectLocal(const QString& projectId,const QJsonObject& arg
         return;
     }
     ProjectToolCall call;
-    call.name = "rea_inspect";
     if (!bindScratch(*projects_,project,call,error)) {
         done(false,ReaInspect::failure("INVALID_WORKSPACE",error).text);
         return;
@@ -507,6 +533,8 @@ void ToolRunModule::InspectLocal(const QString& projectId,const QJsonObject& arg
 // Freeze registered drive identities before scheduling. An explicit output
 // destination outside the registered volumes is pinned for this operation.
 bool ToolRunModule::BindProjectDrive(ProjectToolCall& call, QString& error) const {
+    const bool needsScratch = IIsolatedCommand::IsInspection(call.name) || IIsolatedCommand::IsProcessTool(call.name)
+        || call.name == "export_command" || call.name == "run_project_command";
     const auto* roster = dynamic_cast<const ISessionRoster*>(sessions_);
     if (!roster || call.cwd.isEmpty() || QDir::cleanPath(call.cwd) != call.cwd || call.cwd.startsWith("//")) {
         error = QStringLiteral("无法确认项目工作目录。");
@@ -516,7 +544,7 @@ bool ToolRunModule::BindProjectDrive(ProjectToolCall& call, QString& error) cons
         const auto owner = roster->FindSession(entry.id,call.sessionId);
         if (!owner) continue;
         if (call.ticketNumber && call.cwd == QDir(call.ticketDirectory).filePath("workspace")) {
-            if (call.rootDriveIdentity.isEmpty()) return bindScratch(*projects_,entry,call,error);
+            if (call.rootDriveIdentity.isEmpty()) return !needsScratch || bindScratch(*projects_,entry,call,error);
             break;
         }
         if (!ProjectFileAccess::within(entry.path,call.cwd) &&
@@ -541,7 +569,7 @@ bool ToolRunModule::BindProjectDrive(ProjectToolCall& call, QString& error) cons
                 call.outputDriveIdentity = output;
             }
         }
-        return bindScratch(*projects_,project,call,error);
+        return !needsScratch || bindScratch(*projects_,project,call,error);
     }
     error = QStringLiteral("无法确认工具所属的项目目录或驱动器映射。");
     return false;
@@ -550,7 +578,7 @@ bool ToolRunModule::BindProjectDrive(ProjectToolCall& call, QString& error) cons
 void ToolRunModule::Execute(const ProjectToolCall& request, Completion completion) {
     auto call = request;
     // Check before root is consumed and before an old receipt can be replayed.
-    if (call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty()) {
+    if (call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty() || IIsolatedCommand::IsTicketOnly(call.name)) {
         if (completion) completion(false,QStringLiteral("工单工具必须通过已绑定的工单工作区执行。"));
         return;
     }
@@ -566,7 +594,7 @@ void ToolRunModule::Execute(const ProjectToolCall& request, Completion completio
         if (call.name=="export_command") return IsolatedCommand::Export(call,flag);
         if (call.name=="run_project_command")
             return IsolatedCommand::Execute(call, {"."}, {}, flag);
-        if (call.name=="rea_inspect") return ReaInspect::Execute(call,flag);
+        if (IIsolatedCommand::IsInspection(call.name)) return ReaInspect::Execute(call,flag);
         auto args = call.arguments;
         args.remove("root");
         return ProjectReadTools::Execute(call.cwd, call.name, args, flag, false, call.outputDirectory,
@@ -578,7 +606,8 @@ void ToolRunModule::ExecuteChildTest(const ProjectToolCall& request, const Child
     auto call = request;
     if (!done) return;
     const auto* roster = dynamic_cast<const ISessionRoster*>(sessions_);
-    if (!roster || !tasks_ || !runs_ || !projects_ || !call.verificationOnly || call.name != "ticket_build" ||
+    if (!roster || !tasks_ || !runs_ || !projects_ || !call.verificationOnly ||
+        ::TicketCapabilities::handler(call.name) != ::TicketCapabilities::Handler::Build ||
         !TicketBuildTool::IsTest(call.arguments) || call.ticketNumber || call.ticketRevision ||
         !call.ticketDirectory.isEmpty() || requestsOutput(call) || binding.scope.isEmpty() ||
         binding.projectId.isEmpty() || binding.taskId.isEmpty() || binding.runId.isEmpty())
@@ -620,8 +649,53 @@ void ToolRunModule::ExecuteChildTest(const ProjectToolCall& request, const Child
     },identity);
 }
 
+void ToolRunModule::ScheduleTicketOutput(ProjectToolCall call, const QStringList& writable, const AgentProject& project,
+                                         const AgentCollaborationWork& turn, const QMap<qint64,CollaborationRequest>& ledger,
+                                         const ISessionRoster& roster, Completion completion) {
+    const auto order = ledger.constFind(call.ticketNumber);
+    const auto owner = roster.FindSession(project.id,call.sessionId);
+    const auto drive = project.driveIdentityFor(project.outputDirectory);
+    if (!TicketFileTools::outputRequest(call) || order == ledger.cend() || order->number != call.ticketNumber
+        || order->projectId != project.id || order->responderId != call.sessionId || order->revision != call.ticketRevision
+        || order->workflow.value("verificationOnly") != false || !WorkflowRules::checkTool(order->workflow,call.name).isEmpty()
+        || !owner || owner->threadId != call.threadId || owner->relativeDirectories != writable
+        || turn.kind != "execute" || turn.phase != "running" || turn.userStopped || turn.turnId != call.turnId
+        || turn.number != call.ticketNumber || turn.revision != call.ticketRevision
+        || call.ticketDirectory != WorkspaceBinding::ticket(QFileInfo(root_).absolutePath(),project.id,call.ticketNumber)
+        || call.cwd != project.path || call.outputDirectory != project.outputDirectory
+        || project.rootDriveIdentity.isNull() || drive.isNull()
+        || (!call.rootDriveIdentity.isNull() && !SessionDirectories::samePath(call.rootDriveIdentity,project.rootDriveIdentity))
+        || !SessionDirectories::samePath(call.outputDriveIdentity,drive))
+        return denyOutput(call,completion);
+    call.rootDriveIdentity = project.rootDriveIdentity;
+    call.outputDriveIdentity = drive;
+    const auto path = call.arguments.value("path").toString();
+    const QStringList paths{path};
+    TicketDeliveryScope::Target target;
+    QString error;
+    if (!TicketDeliveryScope::check(ledger,*order,project,writable,error,&roster,&paths,&target)) {
+        completion(false,ProjectEditTools::error("OUT_OF_SCOPE",error,path).text);
+        return;
+    }
+    const auto ticket = QString::number(call.ticketNumber);
+    TicketFileTools::Binding binding;
+    if (!ProjectOutputPath::isReserved(target.prefix) || !target.matches(path)
+        || !binding.load(call,ticket,&writable) || binding.identity["projectId"] != project.id
+        || binding.identity["projectRoot"] != project.path)
+        return denyOutput(call,completion);
+    const TicketFileTools::OutputGrant grant(binding.identity["workspaceId"].toString());
+    const auto receipts = Directory(call.sessionId);
+    Schedule(call,std::move(completion),[call,writable,ticket,receipts,grant](const std::atomic_bool& flag) {
+        return TicketFileTools::Execute(call,writable,ticket,flag,{},receipts,&grant);
+    },{},grant.workspaceId);
+}
+
 void ToolRunModule::ExecuteIsolated(const ProjectToolCall& request, const QStringList& writable, const QString& ticket, Completion completion) {
     if (!completion) return;
+    if (!IIsolatedCommand::IsTool(request.name)) {
+        completion(false,QStringLiteral("未注册的工单工具。"));
+        return;
+    }
     if (request.ticketNumber < 1 || request.ticketRevision < 1 || ticket != QString::number(request.ticketNumber)
         || request.ticketDirectory.isEmpty()) {
         completion(false,QStringLiteral("隔离工具缺少当前任务的工单号、修订或工作区。"));
@@ -637,7 +711,8 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& request, const QStrin
             completion(false,QStringLiteral("无法核对当前任务的执行授权。"));
             return;
         }
-        const auto work = ledger->DispatchSnapshot().value(call.ticketNumber);
+        const auto dispatch = ledger->DispatchSnapshot();
+        const auto work = dispatch.value(call.ticketNumber);
         if (work.number) {
             if (work.responderId != call.sessionId || work.revision != call.ticketRevision ||
                 (work.status != "accepted" && work.status != "returned") ||
@@ -646,6 +721,21 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& request, const QStrin
                 return;
             }
             workflow = work.workflow;
+            if (requestsOutput(call)) {
+                const auto* roster = dynamic_cast<const ISessionRoster*>(sessions_);
+                AgentProject project;
+                QString error;
+                if (!roster || !TicketFileTools::outputRequest(call) ||
+                    !SessionDirectories::boundProject(*projects_,work.projectId,project,error))
+                    return denyOutput(call,completion);
+                const auto identity = sessions_->CollaborationTurn(call.sessionId,call.turnId);
+                if (identity.number != work.number || identity.revision != work.revision || identity.kind != "execute"
+                    || identity.turnId != call.turnId) return denyOutput(call,completion);
+                for (const auto& turn : sessions_->CollaborationWork(call.sessionId))
+                    if (turn.number == work.number && turn.turnId == call.turnId)
+                        return ScheduleTicketOutput(call,writable,project,turn,dispatch,*roster,std::move(completion));
+                return denyOutput(call,completion);
+            }
         } else {
             workflow = direct->SessionProgress(call.sessionId);
             if (call.ticketRevision != 1 || workflow.isEmpty() || workflow["completed"].toBool()) {
@@ -662,7 +752,7 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& request, const QStrin
     if (call.verificationOnly) {
         workflow["verificationOnly"] = true;
         if (!WorkflowRules::checkTool(workflow,call.name).isEmpty() ||
-            (call.name == "ticket_build" && !TicketBuildTool::IsTest(call.arguments)) ||
+            (::TicketCapabilities::handler(call.name) == ::TicketCapabilities::Handler::Build && !TicketBuildTool::IsTest(call.arguments)) ||
             (call.name == "ticket_checkpoint" && call.arguments["next"] == "change"))
             return denyVerification(completion);
     }
@@ -686,18 +776,19 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& request, const QStrin
         }
     }
     const auto receiptDirectory = Directory(call.sessionId);
-    Schedule(call, std::move(completion), [call,writable,ticket,readReceipts,receiptDirectory](const std::atomic_bool& flag) {
-        if (call.name=="rea_inspect" || IIsolatedCommand::IsFileTool(call.name))
-            return TicketFileTools::Execute(call, writable, ticket, flag, readReceipts, receiptDirectory);
-        return IsolatedCommand::Execute(call, writable, ticket, flag);
+    const bool contracted = WorkflowRules::requiresBuild(workflow);
+    Schedule(call, std::move(completion), [call,writable,ticket,readReceipts,receiptDirectory,contracted](const std::atomic_bool& flag) {
+        if (IIsolatedCommand::IsProcessTool(call.name))
+            return IsolatedCommand::Execute(call, writable, ticket, flag, nullptr, contracted);
+        return TicketFileTools::Execute(call, writable, ticket, flag, readReceipts, receiptDirectory);
     });
 }
 
 void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
                             std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation,
-                            const QJsonObject& childTest) {
+                            const QJsonObject& childTest, const QString& expectedWorkspace) {
     if (!completion) return;
-    if (call.name=="rea_inspect" && ReaInspect::rpcStopped(call)) {
+    if (IIsolatedCommand::IsInspection(call.name) && ReaInspect::rpcStopped(call)) {
         completion(false,ReaInspect::stopped().text);
         return;
     }
@@ -715,6 +806,7 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
             r.call.outputDriveIdentity != call.outputDriveIdentity ||
             r.call.outputDriveIdentity.isNull() != call.outputDriveIdentity.isNull() ||
             r.call.verificationOnly != call.verificationOnly || r.childTest != childTest ||
+            (!expectedWorkspace.isEmpty() && r.workspaceId != expectedWorkspace) ||
             r.call.ticketNumber != call.ticketNumber || r.call.ticketRevision != call.ticketRevision) {
             completion(false, QStringLiteral("重复调用的参数与原记录不符"));
             return;
@@ -742,7 +834,34 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
             completion(false, r.status != "completed" && !r.summary.isEmpty() ? r.summary : QStringLiteral("无法恢复已执行的工具结果"));
             return;
         }
-        if (call.verificationOnly && call.name == "ticket_build" && r.status == "completed") {
+        if (!expectedWorkspace.isEmpty() && r.status == "completed") {
+            if (prior["workspaceId"] != expectedWorkspace || prior["args"] != call.arguments ||
+                prior["output"] != r.summary || prior["summary"] != r.summary) {
+                completion(false,QStringLiteral("原工单输出记录已变化，不能复用。"));
+                return;
+            }
+            if (ticketPublication(call)) {
+                // Recheck the exact published bytes on a worker. Never execute the
+                // creation again or turn a changed file into a failed-write draft.
+                auto job = std::make_shared<Job>();
+                job->record = r;
+                job->record.call = call;
+                job->replay = true;
+                job->callbacks.append(std::move(completion));
+                job->cancelled = std::make_shared<std::atomic_bool>(false);
+                const QJsonObject proof{{"id",prior["publicationId"]},{"output",r.summary},{"drive",call.outputDriveIdentity}};
+                job->result = QtConcurrent::run(&pool_,[record=job->record,proof,stop=job->cancelled] {
+                    if (!stop->load() && confirmedPublication(record,proof))
+                        return ProjectReadTools::Result{true,record.summary};
+                    return ProjectEditTools::error("OUTPUT_CHANGED",QStringLiteral("无法核实原交付文件，未重复写入。"),
+                                                   record.call.arguments["path"].toString());
+                });
+                jobs_.append(job);
+                return;
+            }
+        }
+        if (call.verificationOnly && ::TicketCapabilities::handler(call.name) == ::TicketCapabilities::Handler::Build
+            && r.status == "completed") {
             const auto proof = QJsonDocument::fromJson(prior["output"].toString().toUtf8()).object();
             if (prior["verificationOnly"] != true || proof["source_read_only"] != true ||
                 (!childTest.isEmpty() && (prior["childTest"] != childTest || prior["input_files"].toObject().isEmpty())) ||
@@ -759,6 +878,8 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
     job->record = {call, "running", {}, QDateTime::currentMSecsSinceEpoch()};
     job->record.childTest = childTest;
     captureWorkspace(job->record);
+    if (!expectedWorkspace.isEmpty() && job->record.workspaceId != expectedWorkspace)
+        return denyOutput(call,completion);
     QString error;
     if (!Save(job->record, {}, error)) {
         job->record.status = "failed";
@@ -771,8 +892,11 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
     job->callbacks.append(std::move(completion));
     // Native serverRequest/resolved may cancel just one parallel read. Its
     // worker must see the signal without cancelling the entire parent turn.
-    // Ticket aliases use the same reader. REA observes both flags independently.
-    const bool read = (IsProjectRead(call.name) && call.name != "rea_inspect") || IIsolatedCommand::IsFileQuery(call.name);
+    // File workers consume one flag regardless of scheduling group. Inspections
+    // observe both flags independently.
+    const auto kind = ::TicketCapabilities::handler(call.name);
+    const bool read = kind == ::TicketCapabilities::Handler::File
+        || (IsProjectRead(call.name) && !::TicketCapabilities::isInspection(kind));
     job->cancelled = (read || (call.name == "create_file" && !call.outputDirectory.isEmpty())) && call.cancelled
         ? call.cancelled : std::make_shared<std::atomic_bool>(false);
     records.append(job->record);
@@ -804,15 +928,25 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     auto& r = job->record;
     const auto& call = r.call;
     const auto result = job->result.result();
+    if (job->replay) {
+        jobs_.removeOne(job);
+        const bool cancelled = job->cancelled->load() || (call.cancelled && call.cancelled->load());
+        if (!shuttingDown)
+            for (const auto& done : job->callbacks)
+                done(!cancelled && result.success,cancelled ? QStringLiteral("已取消工单输出核验。") : result.text);
+        return;
+    }
     const bool edit = fileEdit(call.name);
     QString output;
     QJsonObject details;
     bool success = false;
     // File tools check cancellation immediately before publishing. A later stop
     // (including Release before the next Update) cannot turn a saved edit into a draft.
-    const bool inspection = call.name=="rea_inspect";
-    const bool rpcCancelled = (inspection || edit || call.name=="run_project_command" ||
-        call.name=="run_isolated_command" || call.name=="ticket_build") && call.cancelled && call.cancelled->load();
+    const auto kind = ::TicketCapabilities::handler(call.name);
+    const bool inspection = ::TicketCapabilities::isInspection(kind);
+    const bool rpcCancelled = (inspection || edit || (kind == ::TicketCapabilities::Handler::Stage && !call.outputDirectory.isEmpty())
+        || call.name=="run_project_command" ||
+        ::TicketCapabilities::isProcess(kind)) && call.cancelled && call.cancelled->load();
     if (edit && result.publicationUnverified) {
         r.status = "unknown";
         output = result.text;
@@ -829,7 +963,7 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
         r.status = success ? "completed" : "failed";
     }
     const auto bodyField = call.name == "ticket_create_file" ? "content" : "new_text";
-    if (!success && !result.publicationUnverified && !r.workspaceId.isEmpty() && ticketEdit(call.name)
+    if (!success && !result.publicationUnverified && !r.workspaceId.isEmpty() && IIsolatedCommand::IsFileEdit(call.name)
         && call.arguments[bodyField].isString()) {
         auto failure = QJsonDocument::fromJson(output.toUtf8()).object();
         if (failure.isEmpty()) failure["message"] = output;
@@ -838,14 +972,14 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
         failure["recovery"] = "The host retained your exact text. Use this draft_id instead of retyping it, with the current path and expected_version.";
         output = QString::fromUtf8(QJsonDocument(failure).toJson(QJsonDocument::Compact));
     }
-    r.summary = output.left(1000);
+    r.summary = receiptSummary(r,output);
     QString error;
     if (!Save(r, output, error, details, result.page)) {
         qWarning().noquote() << error;
         success = false;
         r.status = "failed";
         r.summary = output = error;
-    } else if (success && call.verificationOnly && call.ticketNumber > 0 && call.name == "ticket_build" &&
+    } else if (success && call.verificationOnly && call.ticketNumber > 0 && kind == ::TicketCapabilities::Handler::Build &&
                !TicketBuildEvidence::setPending(call,r.workspaceId,false,error)) {
         // The new result cannot cover another execution's interrupted test.
         success = false;

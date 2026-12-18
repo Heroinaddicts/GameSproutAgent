@@ -16,5 +16,6 @@ QJsonObject ProjectCommandDefinition();
 QJsonObject ExportDefinition();
 ProjectReadTools::Result Export(const ProjectToolCall& call, const std::atomic_bool& cancelled);
 ProjectReadTools::Result Execute(const ProjectToolCall& call, const QStringList& writable, const QString& ticket,
-                                 const std::atomic_bool& cancelled, const ChildTestGrant* child = nullptr);
+                                 const std::atomic_bool& cancelled, const ChildTestGrant* child = nullptr,
+                                 bool contracted = false);
 }

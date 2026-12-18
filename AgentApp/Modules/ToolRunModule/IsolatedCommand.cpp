@@ -1,4 +1,5 @@
 #include "IsolatedCommand.h"
+#include "../Shared/TicketCapabilities.h"
 #include "ProjectEditTools.h"
 #include "ToolProcess.h"
 #include "../Shared/DocumentLimits.h"
@@ -497,14 +498,15 @@ QJsonObject IsolatedCommand::ProjectCommandDefinition() {
 }
 
 Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& writable, const QString& ticket,
-                                const std::atomic_bool& cancelled, const ChildTestGrant* child) {
+                                const std::atomic_bool& cancelled, const ChildTestGrant* child, bool contracted) {
     const auto stop = [&] { return cancelled.load() || (call.cancelled && call.cancelled->load()); };
     if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
     const bool project = call.name == "run_project_command";
-    const bool build = call.name == "ticket_build";
+    const auto kind = TicketCapabilities::handler(call.name);
+    const bool build = kind == TicketCapabilities::Handler::Build;
     if (call.verificationOnly && (!build || !TicketBuildTool::IsTest(call.arguments)))
         return {false,QStringLiteral("验证任务仅可在隔离副本上运行已有 Go 或 CMake 测试。")};
-    if (!project && !build && call.name != "run_isolated_command") return {false,QStringLiteral("未注册的隔离命令。")};
+    if (!project && !TicketCapabilities::isProcess(kind)) return {false,QStringLiteral("未注册的隔离命令。")};
     static const auto buildSchema = TicketBuildTool::Definition()["inputSchema"].toObject();
     static const auto shellSchema = Definition()["inputSchema"].toObject();
     const auto rejectArguments = [](const QString& message) -> Result {
@@ -515,7 +517,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     if (!invalid.isEmpty()) return rejectArguments(invalid);
     const auto system = call.arguments.value("system").toString();
     const auto mode = call.arguments.value("mode").toString("default");
-    const bool fresh = mode == "test" || call.arguments.value("fresh").toBool();
+    const bool fresh = contracted || mode == "test" || call.arguments.value("fresh").toBool();
     const auto command = call.arguments.value("command").toString();
     const auto cwd = call.arguments.value("cwd").toString(project ? QStringLiteral(".") : writable.value(0));
     if (project && (!ticket.isEmpty() || call.ticketNumber || call.ticketRevision || !call.ticketDirectory.isEmpty()))
@@ -606,6 +608,10 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
         if (!TicketBuildEvidence::setPending(call,binding.identity["workspaceId"].toString(),true,error))
             return {false,error};
+    } else if (build && contracted) {
+        QString error;
+        if (stop()) return {false,QStringLiteral("隔离命令已取消。")};
+        if (!TicketBuildEvidence::beginExecution(call,binding.identity,error)) return {false,error};
     }
     QProcess process;
     prepare.finish();

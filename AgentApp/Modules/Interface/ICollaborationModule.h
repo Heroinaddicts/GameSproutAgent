@@ -100,7 +100,8 @@ public:
                         const QString& title, const QString& acceptance, const QString& taskId,
                         const QString& operationId, CollaborationRequest& result, QString& error,
                         qint64 parentNumber = 0, int parentRevision = 0,
-                        const CollaborationOrigin& origin = {}, int frozenSpecRevision = -1) = 0;
+                        const CollaborationOrigin& origin = {}, int frozenSpecRevision = -1,
+                        const QJsonObject& deliveryContract = {}) = 0;
     // A workflow transition never consumes a dispatch revision or moves a ticket between actors.
     virtual bool AdvanceWorkflow(const QString& projectId, const QString& actorId, qint64 number, int revision,
                                  const QString& action, const QJsonObject& data, CollaborationRequest& result,

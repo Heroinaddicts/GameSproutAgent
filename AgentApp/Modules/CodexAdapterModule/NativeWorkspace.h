@@ -18,6 +18,7 @@ struct NativeWorkspace {
     static NativeWorkspace check(const AgentProject& project, const AgentSession& owner, bool includeAdditional,
                                  const QString& ticketOutput = {});
     bool current(const IProjectModule& projects, const AgentSession& owner) const;
+    bool grantsExternalOutput(const QString& directory) const;
     bool mapped() const { return !aliases_.isEmpty(); }
     QString logical(const QString& path, bool allowChild = false) const;
     bool normalize(QJsonObject& settings, const QString& sandboxKey, bool isolated) const;

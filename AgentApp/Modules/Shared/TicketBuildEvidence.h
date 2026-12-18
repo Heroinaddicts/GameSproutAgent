@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AgentStateFile.h"
+#include "DeliveryContract.h"
 #include "IChangeSetModule.h"
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
@@ -92,6 +93,21 @@ inline bool setPending(const ProjectToolCall& call, const QString& workspace, bo
     return AgentApp::StateFile::Save(file,{{"workspaceId",workspace},{"revision",call.ticketRevision},{"pending",pending}},error);
 }
 
+// Contracted deliveries consume the latest execution of this revision. Retire
+// its old manifest before launching a replacement, including across host loss
+// before the new result can reach the workflow journal.
+inline bool beginExecution(const ProjectToolCall& call, const QJsonObject& startedBinding, QString& error) {
+    const auto target = path(call.ticketDirectory,call.ticketRevision);
+    QJsonObject binding;
+    if (call.ticketRevision < 1 || call.callId.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty()
+        || ProjectFileAccess::isLink(QFileInfo(target))
+        || !identity(call.ticketDirectory,call.cwd,call.sessionId,call.ticketNumber,binding,error)
+        || binding != startedBinding)
+        return TicketSource::fail(error,QStringLiteral("无法核对本次交付验证的工作区。"));
+    return AgentApp::StateFile::Save(target,{{"workspaceId",binding["workspaceId"]},
+        {"revision",call.ticketRevision},{"callId",call.callId},{"pending",true}},error);
+}
+
 // Called only after the host has authenticated the supervisor receipt, never on
 // model-supplied arguments or on a project program's stdout.
 inline bool record(const ProjectToolCall& call, const QJsonObject& receipt, const QJsonObject& files, QString& error,
@@ -112,8 +128,11 @@ inline bool record(const ProjectToolCall& call, const QJsonObject& receipt, cons
     const auto target = path(call.ticketDirectory, call.ticketRevision);
     if (ProjectFileAccess::isLink(QFileInfo(target)))
         return TicketSource::fail(error, QStringLiteral("工单构建清单路径无效。"));
+    const auto execution = call.threadId.isEmpty() || call.turnId.isEmpty() ? QString{}
+        : WorkflowRules::detail::fingerprint({call.sessionId,call.threadId,call.turnId,call.callId});
     return AgentApp::StateFile::Save(target, {{"workspaceId",binding["workspaceId"]}, {"root",call.cwd},
         {"revision",call.ticketRevision}, {"callId",call.callId},
+        {"execution",execution},
         {"system",receipt["system"]}, {"mode",receipt["mode"]}, {"cwd",receipt["cwd"]},
         {"source_read_only",receipt["source_read_only"]},
         {"reused",receipt["reused"]}, {"originalCallId",receipt["original_call_id"]}, {"evidenceKind",receipt["evidence_kind"]},
@@ -194,6 +213,40 @@ inline bool verifyInputs(const QString& root, bool live, const QJsonObject& inpu
     return compareInputs(root,live,inputs,error,TicketSource::Enumeration::Default,drive,target) == InputStatus::Current;
 }
 
+// The inventory covers the whole project even when the selected build runs
+// in just one subdirectory. Bind the actual execution separately.
+inline bool verifyExecution(const CollaborationRequest& request, const QJsonObject& evidence, QString& error) {
+    const auto& workflow = request.workflow;
+    const auto contract = workflow.value("deliveryContract").toObject();
+    const auto build = workflow.value("build").toObject();
+    const auto call = build.value("callId").toString();
+    const auto checks = workflow.value("integrationChecks").toArray();
+    const auto last = checks.isEmpty() ? QJsonObject{} : checks.last().toObject();
+    const auto key = WorkflowRules::detail::executionKey(last,call);
+    const auto seen = workflow.value("verificationReceipts").toObject().value(key).toArray();
+    if (!WorkflowRules::detail::fresh(build,call,true) || !WorkflowRules::detail::sameTarget(build,evidence)
+        || !WorkflowRules::detail::sameTarget(build,last) || last["revision"].toInt() != request.revision
+        || evidence["callId"] != call || evidence["candidate"] != build["candidate_version"]
+        || last["callId"] != call || last["candidate_version"] != build["candidate_version"]
+        || key.isEmpty() || !digest(evidence["execution"].toString()) || last["_host_execution"] != evidence["execution"]
+        || seen.size() != 1
+        || seen.first() != WorkflowRules::detail::testObservation(build,request.revision,call,0))
+        return TicketSource::fail(error,QStringLiteral("交付缺少与本次修订、目标和候选一致的实际执行证明。"));
+    // The supervised test runner disables reuse and fails an empty suite or
+    // a suite with no passing case. A plain command cannot issue this proof.
+    if ((contract["verification"] == "test" && build["mode"] != "test")
+        || (build["mode"] == "test" && (build["source_read_only"] != true || evidence["source_read_only"] != true)))
+        return TicketSource::fail(error,QStringLiteral("交付需要本次候选的只读隔离测试通过证明。"));
+    const auto cwd = build["cwd"].toString();
+    if (!cwd.isValidUtf16() || !TicketPaths::safeRelative(cwd) || !TicketPaths::allowedName(cwd)
+        || ProjectOutputPath::isReserved(cwd))
+        return TicketSource::fail(error,QStringLiteral("无法核实交付验证目录。"));
+    for (const auto& file : contract["files"].toArray())
+        if (cwd != "." && !file.toString().startsWith(cwd + '/'))
+            return TicketSource::fail(error,QStringLiteral("验证目标目录未覆盖约定的交付文件：") + file.toString());
+    return true;
+}
+
 inline bool load(const QString& ticket, const QString& root, const CollaborationRequest& request,
                  const QString& requiredCallId, const QString& requiredCandidate,
                  QJsonObject& evidence, bool& live, QString& error,
@@ -201,7 +254,8 @@ inline bool load(const QString& ticket, const QString& root, const Collaboration
     evidence = {};
     live = false;
     // Reports and other deliveries without a successful build have no build claim.
-    const bool required = !requiredCallId.isEmpty() || !requiredCandidate.isEmpty();
+    const bool contracted = WorkflowRules::requiresBuild(request.workflow);
+    const bool required = contracted || !requiredCallId.isEmpty() || !requiredCandidate.isEmpty();
     const QFileInfo proof(path(ticket, request.revision));
     if (ProjectFileAccess::isLink(proof))
         return TicketSource::fail(error, QStringLiteral("工单构建清单路径无效。"));
@@ -229,17 +283,33 @@ inline bool load(const QString& ticket, const QString& root, const Collaboration
     if (WorkflowRules::verificationOnly(request.workflow) && (!live || evidence["mode"] != "test"
         || evidence["source_read_only"] != true || evidence["reused"] != false || evidence["evidenceKind"] != "executed"))
         return TicketSource::fail(error, QStringLiteral("本次验证缺少只读隔离测试证明，请重新验证。"));
-    return true;
+    return !contracted || verifyExecution(request,evidence,error);
 }
 
 inline bool validate(const QString& ticket, const QString& root, const CollaborationRequest& request,
                      const QList<ChangeSetFile>& files, QString& error, const QString& requiredCallId = {},
                      const QString& requiredCandidate = {}, const ProjectFileAccess::DriveBinding* drive = nullptr,
                      const CommandScratch::Target& target = {}) {
+    auto call = requiredCallId, candidate = requiredCandidate;
+    const bool contracted = WorkflowRules::requiresBuild(request.workflow);
+    if (request.workflow.contains("deliveryContract")) {
+        QStringList paths;
+        for (const auto& file : files) paths.append(file.path);
+        error = DeliveryContract::checkSnapshot(request.workflow,paths,files);
+        if (!error.isEmpty()) return false;
+        if (contracted) {
+            const auto build = request.workflow.value("build").toObject();
+            call = build["callId"].toString();
+            candidate = build["candidate_version"].toString();
+            if (call.isEmpty() || !digest(candidate) || (!requiredCallId.isEmpty() && requiredCallId != call)
+                || (!requiredCandidate.isEmpty() && requiredCandidate != candidate))
+                return TicketSource::fail(error,QStringLiteral("缺少交付约定所需的本次构建或测试回执。"));
+        }
+    }
     QJsonObject evidence;
     bool live = false;
-    if (!load(ticket,root,request,requiredCallId,requiredCandidate,evidence,live,error,drive)) return false;
-    const bool required = !requiredCallId.isEmpty() || !requiredCandidate.isEmpty();
+    if (!load(ticket,root,request,call,candidate,evidence,live,error,drive)) return false;
+    const bool required = !call.isEmpty() || !candidate.isEmpty();
     if (WorkflowRules::verificationOnly(request.workflow)) {
         if (!required || !files.isEmpty())
             return TicketSource::fail(error, QStringLiteral("验证任务只接受本次测试回执，不能交付文件。"));
@@ -255,6 +325,7 @@ inline bool validate(const QString& ticket, const QString& root, const Collabora
         if (!digest(file.sha256) || inputs[file.path] != file.sha256)
             return TicketSource::fail(error, QStringLiteral("此附件与上次成功构建的文件版本不一致，请重新构建：") + file.path);
     }
-    return !required || verifyInputs(root,live,inputs,error,drive,target);
+    return !required || compareInputs(root,live,inputs,error,contracted ? TicketSource::Enumeration::RequireComplete
+        : TicketSource::Enumeration::Default,drive,target) == InputStatus::Current;
 }
 } // namespace TicketBuildEvidence

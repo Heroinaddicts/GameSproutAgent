@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DeliveryContract.h"
+#include "TicketCapabilities.h"
 #include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -16,8 +18,18 @@ inline bool verificationOnly(const QJsonObject& state) {
     return state["verificationOnly"].toBool();
 }
 
+inline bool requiresBuild(const QJsonObject& state) {
+    const auto requirement = state["deliveryContract"].toObject()["verification"].toString();
+    return requirement == "build" || requirement == "test";
+}
+
 inline bool validStage(const QJsonObject& state) {
     const auto mode = state["mode"], stage = state["stage"];
+    if (state.contains("deliveryContract")) {
+        const auto contract = state["deliveryContract"].toObject();
+        if (contract.isEmpty() || !DeliveryContract::validate(contract).isEmpty() ||
+            verificationOnly(state) || mode == "explore") return false;
+    }
     if (mode == "standard") return stage == "work" || (verificationOnly(state) && stage == "ready");
     if (verificationOnly(state)) return false;
     if (mode == "explore") return stage == "explore";
@@ -318,21 +330,23 @@ inline QString advance(QJsonObject& state, const QString& action, const QJsonObj
 }
 
 inline QString checkTool(const QJsonObject& state, const QString& tool) {
+    using TicketCapabilities::Handler;
     const auto mode = state["mode"], stage = state["stage"];
-    if (state.contains("allowed_tools") && !state["allowed_tools"].toArray().contains(tool))
+    const auto kind = TicketCapabilities::handler(tool);
+    const bool read = kind == Handler::File || TicketCapabilities::isInspection(kind) ||
+                      tool == "collaboration_inbox" || tool == "collaboration_request";
+    const bool write = TicketCapabilities::isFileWrite(kind);
+    const bool shell = kind == Handler::Process, build = kind == Handler::Build;
+    const bool known = read || write || shell || build || tool == "ticket_workflow";
+    if (!known || (state.contains("allowed_tools") && !state["allowed_tools"].toArray().contains(tool)))
         return QStringLiteral("当前工作流未授权此工具。");
-    const bool shell = tool == "run_isolated_command", build = tool == "ticket_build";
     if (verificationOnly(state)) {
         // The executor must also check the build arguments and isolate the source.
-        if ((build && mode != "explore") || tool == "rea_inspect" || tool == "ticket_list_directory" ||
-            tool == "ticket_find_files" || tool == "ticket_search_text" || tool == "ticket_read_file" ||
-            tool == "ticket_read_draft" || tool == "ticket_get_changes" || tool == "ticket_checkpoint" ||
-            tool == "collaboration_inbox" || tool == "collaboration_request") return {};
+        if (read || (build && mode != "explore")) return {};
         return QStringLiteral("验证任务只允许读取和在隔离副本运行已有测试，不能执行任意命令、修改或发布文件。");
     }
     if (!validStage(state)) return QStringLiteral("工作流阶段无效。");
-    const bool write = tool == "ticket_apply_patch" || tool == "ticket_create_file" || tool == "ticket_stage_text";
-    if (mode == "standard" || mode == "change" || (!write && !shell && !build)) return {};
+    if (mode == "standard" || mode == "change" || read || tool == "ticket_workflow") return {};
     if (mode == "explore") return QStringLiteral("探索只读，请查阅项目后交付分析。");
     if (mode == "spec") {
         if (stage == "implement" || stage == "verify" || stage == "ready") return {};
@@ -347,22 +361,35 @@ inline QString checkTool(const QJsonObject& state, const QString& tool) {
     return QStringLiteral("工作流无效。");
 }
 
+// A writable child receives the edit capability as a whole. A restricted
+// parent must not delegate edits it cannot perform itself.
+inline bool canDelegateEdits(const QJsonObject& state) {
+    bool declared = false;
+    for (const auto& tool : TicketCapabilities::tools) {
+        if (tool.handler != TicketCapabilities::Handler::Edit) continue;
+        if (!checkTool(state,tool.name.toString()).isEmpty()) return false;
+        declared = true;
+    }
+    return declared;
+}
+
 // The host binds each result to this ticket and revision and de-duplicates call IDs.
 inline void observe(QJsonObject& state, const QString& tool, const QString& callId, bool ok,
                     const QJsonObject& receipt) {
     const auto mode = state.value("mode");
-    if (mode == "standard" || mode == "explore" || !checkTool(state,tool).isEmpty()) return;
-    if (tool == "ticket_apply_patch" || tool == "ticket_create_file") {
+    if ((mode == "standard" && !requiresBuild(state)) || mode == "explore" || !checkTool(state,tool).isEmpty()) return;
+    const auto kind = TicketCapabilities::handler(tool);
+    if (kind == TicketCapabilities::Handler::Edit) {
         if (!ok || receipt["status"] == "unchanged") return;
         detail::invalidate(state);
         if (mode == "debug") state["stage"] = "retest";
         return;
     }
-    if (tool == "run_isolated_command") {
+    if (kind == TicketCapabilities::Handler::Process) {
         if (receipt["workspaceChanged"] != false) detail::invalidate(state);
         return;
     }
-    if (tool != "ticket_build") return;
+    if (kind != TicketCapabilities::Handler::Build) return;
     if (!detail::fresh(receipt,callId,ok)) {
         detail::invalidate(state);
         return;
@@ -377,6 +404,7 @@ inline void observe(QJsonObject& state, const QString& tool, const QString& call
         detail::invalidate(state);
     if (!ok) return;
     state["build"] = proof;
+    if (mode == "standard") return; // Keep the standard work stage, with evidence for its contract.
     if (mode == "spec") {
         auto items = state.value("items").toArray();
         for (qsizetype i = 0; i < items.size(); ++i) {
@@ -426,9 +454,9 @@ namespace detail {
 // delivery always supplies it, including when the list is empty.
 inline QString deliveryCheck(const QJsonObject& state, const QStringList* paths) {
     const auto mode = state["mode"];
-    if (mode == "standard" || (mode == "explore" && (!paths || paths->isEmpty()))) return {};
+    if ((mode == "standard" && !requiresBuild(state)) || (mode == "explore" && (!paths || paths->isEmpty()))) return {};
     if (mode == "explore") return QStringLiteral("探索只交付分析，不附带文件。");
-    if (mode != "change" && mode != "debug" && mode != "spec") return QStringLiteral("工作流无效。");
+    if (mode != "standard" && mode != "change" && mode != "debug" && mode != "spec") return QStringLiteral("工作流无效。");
     if (state["stage"] == "escalated") return QStringLiteral("请主程先复核三次修复失败的原因。");
     if (paths) {
         if (paths->isEmpty()) return QStringLiteral("请附上本次修改的文件。");
@@ -438,6 +466,10 @@ inline QString deliveryCheck(const QJsonObject& state, const QStringList* paths)
     const auto build = state["build"].toObject();
     if (!detail::fresh(build,build["callId"].toString(),true))
         return QStringLiteral("需要最近一次修改后实际执行且成功的 ticket_build。");
+    if (requiresBuild(state) && ((state["deliveryContract"].toObject()["verification"] == "test" && build["mode"] != "test") ||
+                                 (build["mode"] == "test" && build["source_read_only"] != true)))
+        return QStringLiteral("交付约定需要本次候选的隔离测试通过证明，请使用 mode=test 重新验证。");
+    if (mode == "standard") return {};
     if (mode == "debug") {
         const auto failure = state["failure"].toObject();
         if (!detail::fresh(failure,failure["callId"].toString(),false) || !detail::sameTarget(build,failure)
@@ -463,6 +495,8 @@ inline QString canDeliverWorkflow(const QJsonObject& state) {
 }
 
 inline QString canDeliver(const QJsonObject& state, const QStringList& paths) {
+    const auto missing = DeliveryContract::check(state,paths);
+    if (!missing.isEmpty()) return missing;
     return detail::deliveryCheck(state,&paths);
 }
 
@@ -579,15 +613,13 @@ inline QJsonObject summary(const QJsonObject& state, int revision = 1, bool dire
         for (const auto& action : actions)
             if (action != "resume" && action != "archive") steps.append(action);
     }
-    for (const auto* name : {"ticket_workflow","ticket_list_directory","ticket_find_files","ticket_search_text",
-                             "ticket_read_file","ticket_create_file","ticket_apply_patch","ticket_stage_text",
-                             "ticket_read_draft","ticket_get_changes","ticket_build","run_isolated_command",
-                             "ticket_checkpoint","rea_inspect"}) {
-        const auto tool = QString::fromLatin1(name);
-        const bool permit = active && !(direct && tool == "ticket_checkpoint") &&
-            (tool != "ticket_workflow" || !steps.isEmpty()) && checkTool(state,tool).isEmpty();
+    const auto publish = [&](const QString& tool, bool applicable) {
+        const bool permit = active && applicable && checkTool(state,tool).isEmpty();
         (permit ? allowed : denied).append(tool);
-    }
+    };
+    publish(QStringLiteral("ticket_workflow"),!steps.isEmpty());
+    for (const auto& tool : TicketCapabilities::tools)
+        publish(tool.name.toString(), !direct || tool.name != u"ticket_checkpoint");
     out["next"] = next;
     out["actions"] = active ? actions : QJsonArray{};
     out["workflow_actions"] = steps;
@@ -601,6 +633,14 @@ inline QJsonObject summary(const QJsonObject& state, int revision = 1, bool dire
 
 inline QJsonObject ticketSummary(const QJsonObject& state, int revision, const QString& status) {
     auto out = summary(state,revision,false,status == "accepted" || status == "returned");
+    if (state.contains("deliveryContract")) out["delivery_contract"] = state["deliveryContract"];
+    if ((status == "accepted" || status == "returned") && requiresBuild(state) &&
+        (state["mode"] == "standard" || state["stage"] == "ready")) {
+        if (const auto reason = canDeliverWorkflow(state); !reason.isEmpty()) {
+            out["missing"] = QJsonArray{reason};
+            out["next"] = reason;
+        }
+    }
     if (status == "delivered") {
         out["next"] = QStringLiteral("复核本次交付的依据和验收条件，逐个打开附件，再说明签收或退回理由。");
         if (state.contains("items")) out["items"] = state.value("items");
@@ -612,7 +652,7 @@ inline QJsonObject ticketSummary(const QJsonObject& state, int revision, const Q
 
 // Validate the grant independently of localized guidance or presentation details.
 inline bool samePolicy(const QJsonObject& saved, const QJsonObject& current) {
-    for (const auto* key : {"revision","mode","stage","completed","verificationOnly","actions",
+    for (const auto* key : {"revision","mode","stage","completed","verificationOnly","delivery_contract","actions",
                             "workflow_actions","requires_action","allowed_tools","denied_tools"})
         if (saved[key] != current[key]) return false;
     return true;

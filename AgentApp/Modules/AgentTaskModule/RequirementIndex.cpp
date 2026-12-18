@@ -39,7 +39,7 @@ bool RequirementIndex::Build(const ICollaborationFacts& facts, const QString& pr
             byTurn.insert(source, groups.size());
         }
         groups.append(RequirementGroup{identity({"work",project,actor,thread,number}), actor, thread, turn,
-                                        title, work["createdMs"].toInteger(), work, {}});
+                                        title, work["createdMs"].toInteger(), work, {}, {}});
     }
 
     // Numbering is monotonic but the provider's project index need not be ordered.
@@ -69,10 +69,15 @@ bool RequirementIndex::Build(const ICollaborationFacts& facts, const QString& pr
                 const auto title = manual ? ticket.title : origin.userRequest;
                 if (title.trimmed().isEmpty()) return invalid();
                 groups.append(RequirementGroup{id, ticket.requesterId, origin.threadId, origin.turnId, title,
-                                               ticket.history.first().createdMs, {}, {}});
+                                               ticket.history.first().createdMs, {}, {}, {}});
             }
         }
-        groups[group].tickets.append(ticket);
+        // Match the sign gate: withdrawing a parent excludes its branch, even
+        // when an individual child had already been signed.
+        auto& target = groups[group];
+        if (ticket.status == "withdrawn" || target.withdrawn.contains(ticket.parentNumber))
+            target.withdrawn.insert(ticket.number);
+        target.tickets.append(ticket);
         parents.insert(ticket.number, Parent{group, ticket.responderId, ticket.revision});
     }
     std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) {

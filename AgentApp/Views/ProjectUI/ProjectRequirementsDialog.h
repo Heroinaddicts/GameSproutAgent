@@ -37,7 +37,7 @@ private:
     void resizeEvent(QResizeEvent* event) override;
     void LoadPage(int offset, bool automatic = false);
     void ShowRequirement(const QJsonObject& confirmed = {});
-    void CheckWorkspace(const QJsonObject& item, bool confirm);
+    void CheckWorkspace(const QJsonObject& item, const QJsonArray& checkedCriteria = {});
     void SyncConfirmation(const QString& id, const QJsonObject& result);
     void DisplayWorkspace(const QJsonObject& item, const QJsonObject& result, bool confirmationFailed = false);
     bool HasCriteria(const QJsonObject& item) const;

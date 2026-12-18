@@ -2,6 +2,7 @@
 from collections import OrderedDict, deque
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -9,8 +10,31 @@ import stat
 import threading
 
 
-DISCOVERY_TOOLS = {"ticket_find_files", "ticket_list_directory", "ticket_search_text", "ticket_read_file", "rea_inspect"}
-EDIT_TOOLS = {"ticket_create_file", "ticket_apply_patch"}
+def load_ticket_tools():
+    path = Path(__file__).with_name("TicketTools.def")
+    if not path.is_file() and path.parent.name == "ContextBudgetModule":
+        path = path.parent.parent / "Shared" / path.name
+    tools = {}
+    for line in path.read_text(encoding="ascii").splitlines():
+        entry = re.fullmatch(r"TICKET_TOOL\(([a-z][a-z0-9_]*), *(File|Inspect|Edit|Process|Stage|Build), *(Query|Serial|Single|Exclusive)\)",line)
+        if (not entry or entry[1] in tools or entry[3] == "Query" and entry[2] not in ("File","Inspect")
+                or entry[3] == "Serial" and entry[2] == "Stage"):
+            raise ValueError("工单工具定义无效")
+        tools[entry[1]] = entry[2],entry[3].lower()
+    if not tools:
+        raise ValueError("缺少工单工具定义")
+    return tools
+
+
+TICKET_TOOLS = load_ticket_tools()
+FILE_QUERIES = frozenset(k for k,v in TICKET_TOOLS.items() if v == ("File","query"))
+INSPECT_TOOLS = frozenset(k for k,(handler,_) in TICKET_TOOLS.items() if handler == "Inspect")
+DISCOVERY_TOOLS = FILE_QUERIES | INSPECT_TOOLS
+EDIT_TOOLS = frozenset(k for k,(handler,_) in TICKET_TOOLS.items() if handler == "Edit")
+CHANGE_TOOLS = frozenset(k for k,(handler,_) in TICKET_TOOLS.items() if handler in ("Edit","Stage"))
+COMMAND_TOOLS = frozenset(k for k,(handler,_) in TICKET_TOOLS.items() if handler == "Process")
+BUILD_TOOLS = frozenset(k for k,(handler,_) in TICKET_TOOLS.items() if handler == "Build")
+PROCESS_TOOLS = COMMAND_TOOLS | BUILD_TOOLS
 REVIEW_INTERVAL = 16
 
 
@@ -46,6 +70,19 @@ def io_path(path):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def process_key(name, arguments):
+    """Compare the same operation in a native call and in a host receipt, without retaining the command."""
+    values = dict(arguments)
+    values.pop("public_note",None)
+    cwd = values.pop("cwd",None)
+    if isinstance(values.get("command"),str):
+        values["command"] = values["command"].strip()
+    if name in BUILD_TOOLS:
+        values.setdefault("mode","default")
+        values.setdefault("fresh",False)
+    return name,cwd,digest(json.dumps(values,sort_keys=True,allow_nan=False).encode())
 
 
 if os.name == "nt":
@@ -217,6 +254,14 @@ def receipt_rows(profile, directory, identity):
     return rows if HeaderIndex.stamp(path) == stamp else None
 
 
+def reserved_output(path):
+    """Recognize aliases for denial only. Never normalize them into a grant."""
+    if not isinstance(path,str):
+        return False
+    return any(value.partition("\\")[0].rstrip(" .").casefold() == "@output"
+               for value in (path.replace("/","\\"),ntpath.normpath(path)))
+
+
 def receipt_header(path, file_stamp, expected=None):
     # QSaveFile atomically replaces running receipts. Cache only their headers.
     try:
@@ -235,15 +280,30 @@ def receipt_header(path, file_stamp, expected=None):
     h = {k:row.get(k) for k in ("session", "thread", "turn", "ticketNumber", "ticketRevision", "cwd", "name",
                                 "startedMs", "status", "importsVersion", "workspaceId")}
     h["call_id"] = call_id
+    if not isinstance(h["name"],str):
+        return None
     h["receipt_path"] = path
     arguments = row.get("args", {})
-    # The installation index does not observe or change any project file.
-    # Keep its receipt in tool history, outside the work-order progress ledger.
-    if h["name"] == "rea_inspect" and arguments.get("view") in ("catalog", "inventory", "inspect_analysis_settings"):
-        return {}
+    # An inspection without a file has no project observation. Its native
+    # identity still belongs to the turn, even after history compaction.
+    if h["name"] in INSPECT_TOOLS and "path" not in arguments:
+        return dict(h,identity_only=True)
     h["path"] = arguments.get("path", "")
     if not isinstance(h["path"], str):
         return None
+    if reserved_output(h["path"]):
+        # This namespace is never a source path, even when the project
+        # contains a directory with the same spelling.
+        relative = h["path"].removeprefix("@output/")
+        if (relative == h["path"] or reserved_output(relative) or "\\" in relative or ":" in relative
+                or any(not part or part.endswith(("."," ")) for part in relative.split("/"))
+                or "root" in arguments or "cwd" in arguments
+                or not (h["name"] == "ticket_create_file" or
+                        h["name"] == "ticket_stage_text" and arguments.get("kind") == "file")
+                or not isinstance(row.get("outputDirectory"),str) or not row["outputDirectory"]
+                or not isinstance(row.get("outputDriveIdentity"),str)):
+            return {}
+        h["output_root"] = row["outputDirectory"]
     if row.get("status") in ("failed","cancelled") and h["name"] in EDIT_TOOLS and isinstance(arguments,dict):
         field = "content" if h["name"] == "ticket_create_file" else "new_text"
         text = arguments.get(field)
@@ -254,18 +314,31 @@ def receipt_header(path, file_stamp, expected=None):
                 h["draft"].update({k:arguments[k] for k in ("start_line","end_line","expected_version") if k in arguments})
     h["used_draft"] = arguments.get("draft_id")
     h["operation"] = digest(json.dumps([h["name"], arguments], sort_keys=True).encode())
+    if h["name"] in PROCESS_TOOLS:
+        h["process"] = process_key(h["name"],arguments)
     output = row.get("output", "")
-    if h["name"] == "run_isolated_command" and type(row.get("workspaceChanged")) is bool:
+    if h["name"] in COMMAND_TOOLS and type(row.get("workspaceChanged")) is bool:
         h["workspace_changed"] = row["workspaceChanged"]
         if not row["workspaceChanged"] and isinstance(output, str):
             h["observation"] = digest(output.encode())
-    if isinstance(h["name"], str) and (h["name"].startswith("ticket_") or h["name"] == "rea_inspect") and output:
+    if h["name"] in TICKET_TOOLS and h["name"] not in COMMAND_TOOLS and output:
         try:
-            payload = json.loads(output)
+            payload = json.loads(output, object_pairs_hook=unique_fields)
         except (TypeError, ValueError):
             payload = {}
         if isinstance(payload, dict):
-            if h["name"] == "rea_inspect":
+            if (h["name"] in EDIT_TOOLS and payload.get("ok") is True and payload.get("path") == h["path"]
+                    and payload.get("status") in ("added","modified") and isinstance(payload.get("version"),str)
+                    and re.fullmatch("[0-9a-f]{64}",payload["version"]) and payload.get("base_version") != payload["version"]):
+                h["committed_edit"] = True
+            if "output_root" in h and h["name"] == "ticket_create_file" and h["status"] == "completed":
+                if (payload.get("ok") is not True or payload.get("path") != h["path"] or output != row.get("summary")
+                        or payload.get("output_path") != h["output_root"] + h["path"][len("@output"):]
+                        or not all(isinstance(v,str) and re.fullmatch("[0-9a-f]{64}",v)
+                                   for v in (row.get("publicationId"),payload.get("version")))):
+                    return {}
+                h["output_path"] = payload["output_path"]
+            if h["name"] in INSPECT_TOOLS:
                 # Count an inspection as a lookup only. Never promote binary strings
                 # into source excerpts, workflow proof or a new instruction.
                 h["result"] = {"ok":payload.get("ok") is True}
@@ -308,7 +381,7 @@ def receipt_header(path, file_stamp, expected=None):
                                                    "reused", "original_call_id", "source_read_only") if k in payload}
             if row.get("status") == "failed":
                 h["failure"] = failure_evidence(payload)
-                if h["name"] == "ticket_build" and payload.get("kind") == "build":
+                if h["name"] in BUILD_TOOLS and payload.get("kind") == "build":
                     h["diagnostics"] = build_diagnostics(payload)
             if h["name"] in DISCOVERY_TOOLS:
                 h["observation"] = payload.get("version") or digest(output.encode())
@@ -343,6 +416,8 @@ def merge_ranges(ranges):
 
 def current_file_version(workspace, relative):
     # Only confirm the hash. All forwarded text comes from an actual completed tool read.
+    if reserved_output(relative):
+        return None
     parts = relative.split("/")
     if any(p in ("", ".", "..") or ":" in p or "\\" in p for p in parts):
         return None
@@ -491,15 +566,15 @@ def lookup_control(rows, verified_reads=(), active_turn=None):
             prepared = True
         else:
             attempted = True
-        observed_command = name == "run_isolated_command" and row.get("workspace_changed") is False
-        if name in EDIT_TOOLS or name == "ticket_build" or name == "run_isolated_command" and not observed_command:
+        observed_command = name in COMMAND_TOOLS and row.get("workspace_changed") is False
+        if name in EDIT_TOOLS or name in PROCESS_TOOLS and not observed_command:
             # Even a failed build/patch returns new diagnostics. A shell may change any file.
             recent.clear()
             observations = 0
             repeated_queries = shell_observations = 0
             repeated_reads = 0
             decision, empty_inspections = None, 0
-            if name == "run_isolated_command":
+            if name in COMMAND_TOOLS:
                 coverage.clear()
                 observed.clear()
             elif name in EDIT_TOOLS and body.get("status") in ("added", "modified"):
@@ -648,7 +723,7 @@ def previous_read_evidence(sources, workspace, turn, budget):
 
 def tool_progress(profile, project, actor, thread, number, revision, assigned, siblings,
                   requested_read=None, active_turn=None, previous_turn=None, recovery_bytes=0,
-                  review_recovery=False, verification=False):
+                  review_recovery=False, verification=False, output_context=None):
     ticket_dir = profile / "workspaces" / digest(project.encode()) / "tickets" / str(number)
     identity = state_file(ticket_dir / "identity.json")
     workspace = io_path(identity["projectRoot"]) if identity.get("projectRoot") else ticket_dir / "workspace"
@@ -663,12 +738,26 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         result["receipt_evidence_unavailable"] = True
         return result, {}
     rows = []
+    submitted = {}
     for row in selected:
+        if "output_root" in row:
+            ctx = output_context or {}
+            prefix = ctx.get("ticket_output_directory")
+            if (verification or not identity.get("projectRoot") or ctx.get("workspace_mode") != "project"
+                    or ctx.get("isolated_executor") is not True
+                    or not isinstance(prefix,str) or not (prefix == "@output" or prefix.startswith("@output/"))
+                    or not row["path"].startswith(prefix+"/")
+                    or row["output_root"] + prefix[len("@output"):] != ctx.get("output_directory")
+                    or ctx.get("output_filename") and row["path"] != prefix+"/"+ctx["output_filename"]):
+                continue
         if ((row.get("session"), row.get("thread"), row.get("ticketNumber"), row.get("ticketRevision"), row.get("workspaceId")) ==
                 (actor, thread, number, revision, identity["workspaceId"])
                 and all(type(row[k]) is int for k in ("ticketNumber","ticketRevision","startedMs"))
                 and isinstance(row.get("cwd"),str) and Path(row["cwd"]).is_absolute() and io_path(row["cwd"]) == workspace):
-            rows.append(row)
+            if active_turn and row["turn"] == active_turn:
+                submitted[row["call_id"]] = row.get("process")
+            if not row.get("identity_only"):
+                rows.append(row)
     rows.sort(key=lambda r:(r["startedMs"], r["call_id"]))
     edits, recent_reads, pending = {}, {}, {}
     lookups = {}
@@ -683,6 +772,10 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
     drafts = {}
     previous_sources = {}
     previous_root = None
+    # Private dispatch evidence, never part of work_state. A compacted native
+    # input may no longer contain the earlier calls from this very turn.
+    builds, written = {}, set()
+    change = None
     for row in rows:
         key, name, status, path = (row[k] for k in ("call_id","name","status","path"))
         if row.get("draft"):
@@ -701,10 +794,19 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             src = previous_sources.setdefault((path,version), {"path":path,"version":version,"pages":[]})
             src["pages"].append(row)
         current_generation = not imported.get("pending") and row["importsVersion"] == imports_version
-        shell_may_change = name == "run_isolated_command" and row.get("workspace_changed") is not False
+        if active_turn and row["turn"] == active_turn:
+            if (current_generation and status in ("completed","failed") and name in BUILD_TOOLS
+                    and body.get("kind") == "build"
+                    and type(body.get("exit_code")) is int):
+                builds[key] = row["startedMs"]
+            if status == "completed" and name in EDIT_TOOLS and body.get("ok") is True:
+                written.add(path.casefold())
+                if current_generation and row.get("committed_edit") and "output_root" not in row:
+                    change = row["startedMs"],path,body["version"]
+        shell_may_change = name in COMMAND_TOOLS and row.get("workspace_changed") is not False
         mutation = shell_may_change or name in EDIT_TOOLS and (
             status != "failed" and body.get("status") != "unchanged")
-        if result["last_build"] and (mutation or name == "run_isolated_command"):
+        if result["last_build"] and (mutation or name in COMMAND_TOOLS):
             result["last_build"]["current"] = False
         if shell_may_change:
             recent_reads.clear()
@@ -715,7 +817,8 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         if status == "unknown" and name in EDIT_TOOLS and path:
             # The process died between staging and the final receipt. The file
             # may already be updated. Do not offer an earlier draft for replay.
-            pending[("write",path)] = {**entry,"outcome":"read_current_file_before_retry"}
+            pending[("write",path)] = {**entry,"outcome":"confirm_before_retry" if "output_root" in row
+                                       else "read_current_file_before_retry"}
             if path in edits:
                 edits[path]["current"] = False
             drafts.pop(path,None)
@@ -742,6 +845,10 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             if body.get("status") != "unchanged":
                 edits.pop(path,None)
                 edits[path] = {**entry,"version":body.get("version"),"change":body.get("status"),"current":True}
+                if "output_path" in row:
+                    # A creation receipt proves the recorded save, not the
+                    # current bytes. The host checks those again at delivery.
+                    edits[path].update(output_path=row["output_path"],current=False)
                 recent_reads.pop(path,None)
         elif name == "ticket_read_file" and status == "completed" and path and body.get("ok") is True:
             # Numbered source reads can survive an unrelated, completed import:
@@ -760,7 +867,7 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             recent_reads[path] = {**entry, "version":body.get("version"), "pages":pages}
             if path in edits:
                 edits[path]["current"] = edits[path]["version"] == body.get("version")
-        elif name == "ticket_build" and body.get("kind") == "build" and type(body.get("exit_code")) is int:
+        elif name in BUILD_TOOLS and body.get("kind") == "build" and type(body.get("exit_code")) is int:
             result["last_build"] = {**entry,"exit_code":body["exit_code"], "candidate_version":body.get("candidate_version"),
                                     "current": not identity.get("projectRoot") and bool(body.get("candidate_version")) and row["importsVersion"] == imports_version}
             result["last_build"]["mode"] = body.get("mode","default")
@@ -907,14 +1014,20 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         # One green build may be an intermediate step. Distinct green candidates for
         # the same target while another owner waits warrant an explicit handoff decision.
         target = tuple(build.get(k) for k in ("system","cwd","mode"))
-        versions = {b["candidate_version"] for row in rows if row["name"] == "ticket_build"
+        versions = {b["candidate_version"] for row in rows if row["name"] in BUILD_TOOLS
                     and row["status"] == "completed" and (b := row.get("result", {})).get("candidate_version")
                     and b.get("exit_code") == 0 and not b.get("reused")
                     and (b.get("system"),b.get("cwd"),b.get("mode","default")) == target}
         if len(versions) > 1:
             result["activity"]["lookup_control"] = {"stage":"checkpoint", "trigger":"handoff",
                 "build_call_id":build["call_id"], "waiting_for_slot":waiting[:16], "allow_inspection":True}
-    return result, {}
+    private = {"submitted":submitted,"written":written}
+    if builds and change and not pending:
+        when,path,version = change
+        if edits.get(path,{}).get("current"):
+            private["rebuild"] = {key for key,started in builds.items() if started < when}
+            private["changed_source"] = workspace,path,version
+    return result, private
 
 
 def sibling_header(path, stamp, expected=None):
@@ -1083,6 +1196,14 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
         verification = verification_only(context,ticket.get("workflow"),workflow)
         if len(events) == rev:
             if isinstance(workflow, dict):
+                if "delivery_contract" in workflow:
+                    # Publish it once, with the assignment it governs. Never take
+                    # a contract from a tool proposal or a different revision.
+                    workflow = dict(workflow)
+                    if (type(workflow.get("revision")) is not int or workflow["revision"] != rev
+                            or not isinstance(workflow["delivery_contract"],dict)):
+                        raise ValueError("无法核实本修订的交付要求。")
+                    assignment["delivery_contract"] = workflow.pop("delivery_contract")
                 state["workflow"] = workflow
             if verification:
                 state["workflow"] = {**(workflow or {}),"verificationOnly":True}
@@ -1105,16 +1226,17 @@ def work_context(profile, context, thread, turn, boundary, items=(), requested_r
             state["delivery"] = {"snapshot":delivery.get("snapshot"), "files":delivery.get("paths",[]),
                                  "submitted_by":delivery.get("actor"), "note":delivery.get("note"),
                                  "version":sum(e["action"]=="deliver" for e in exact)}
+        private = {}
         if kind == "execute" and len(events) == rev:
             siblings = sibling_assignments(profile,ticket,context,jobs,excluded)
             if siblings:
                 state["sibling_assignments"] = siblings[:16]
                 state["sibling_count"] = len(siblings)
-            progress, _ = tool_progress(profile,project,actor,thread,number,rev,context.get("relative_directories",[]),
+            progress, private = tool_progress(profile,project,actor,thread,number,rev,context.get("relative_directories",[]),
                                              siblings,requested_read,active_turn=job.get("turn") or turn,
                                              previous_turn=job.get("resumedFrom"), recovery_bytes=context.get("_recovery_bytes",8192),
                                              review_recovery=len(set(job.get("continuedTurns",[])))>=2,
-                                             verification=verification)
+                                             verification=verification,output_context=context)
             state.update(progress)
-        return state, {}
+        return state, private
     return None, {}

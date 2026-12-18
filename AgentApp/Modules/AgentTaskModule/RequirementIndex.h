@@ -2,6 +2,7 @@
 
 #include "ICollaborationModule.h"
 #include <QHash>
+#include <QSet>
 
 // A projection of authoritative facts. No separate lifecycle or dispatch state.
 struct RequirementGroup {
@@ -9,6 +10,7 @@ struct RequirementGroup {
     qint64 createdMs = 0;
     QJsonObject work;
     QList<CollaborationRequest> tickets;
+    QSet<qint64> withdrawn;
 };
 
 struct RequirementIndex {

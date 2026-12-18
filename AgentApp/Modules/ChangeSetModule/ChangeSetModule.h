@@ -13,7 +13,7 @@ class ChangeSetModule final : public IChangeSetModule, public IWorkspaceSnapshot
     bool Capture(const QString& projectId, const QStringList& paths, QString& snapshotId, QString& error) override;
     bool CaptureWorkspace(const QString& projectId, const QString& rootPath, const QStringList& paths,
                           const Validator& validate, QString& snapshotId, QString& error,
-                          const ProjectFileAccess::DriveBinding* drive) override;
+                          const ProjectFileAccess::DriveBinding* drive, const PublishedOutput* output) override;
     QList<ChangeSetFile> Files(const QString& projectId, const QString& snapshotId, QString& error) const override;
     void ReadAsync(const QString& projectId, const QString& id, ReadReply reply) override;
     struct Verified { QByteArray bytes; QList<ChangeSetFile> files; };

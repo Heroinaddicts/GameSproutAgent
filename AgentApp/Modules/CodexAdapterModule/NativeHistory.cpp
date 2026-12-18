@@ -1,5 +1,6 @@
 #include "NativeHistory.h"
 #include "NativeSpecBinding.h"
+#include "NativeTurnOutcome.h"
 #include <QCryptographicHash>
 #include <QHash>
 #include <QSet>
@@ -50,7 +51,7 @@ struct Reader : std::enable_shared_from_this<Reader> {
     QString thread, receipt, queuedSubmissionId;
     Page page;
     qsizetype index = 0;
-    enum class Load { Visible, Headers, Submission } load = Load::Visible;
+    enum class Load { Visible, Headers, Submission, Evidence } load = Load::Visible;
     QHash<QString, QJsonArray> items;
     QHash<QString, QSet<QString>> itemIds;
     QSet<QString> cursors, reconcile, visitedHeaders, visible;
@@ -107,6 +108,12 @@ struct Reader : std::enable_shared_from_this<Reader> {
             }
             if (headersOnly) {
                 if (!self->reconcile.isEmpty() && !next.isEmpty()) return self->list(next,true);
+                if (self->load == Load::Visible) {
+                    self->index = 0;
+                    self->wholeThread = false;
+                    self->load = Load::Evidence;
+                    return self->evidence();
+                }
                 return self->done(std::move(page),{});
             }
             page.earlier = next;
@@ -127,6 +134,20 @@ struct Reader : std::enable_shared_from_this<Reader> {
         });
     }
 
+    // An older pending dispatch normally needs only its terminal header.
+    // A potential continuation additionally needs the exact turn's receipts.
+    // Keep those items out of the display page and the submission lookup.
+    void evidence() {
+        while (index < page.reconciled.size()) {
+            const auto turn = page.reconciled.at(index).toObject();
+            if (turn.value("status") == "failed" &&
+                NativeTurnOutcome::recoveryKind(turn.value("error").toObject()) != CodexRecovery::None)
+                return itemsPage({});
+            ++index;
+        }
+        done(std::move(page),{});
+    }
+
     void observeReceipt(const QString& turn, const QJsonObject& item) {
         if (receipt.isEmpty() || ambiguous) return;
         const auto output = CollaborationEnvelope(item).toUtf8();
@@ -142,7 +163,8 @@ struct Reader : std::enable_shared_from_this<Reader> {
         // A pending host envelope is the only exception to the display page
         // boundary. If there are older turns, prove uniqueness across the
         // thread before accepting the candidate; never import the older items.
-        const auto id = wholeThread ? QString{} : page.turns.at(index).toObject().value("id").toString();
+        const auto& turns = load == Load::Evidence ? page.reconciled : page.turns;
+        const auto id = wholeThread ? QString{} : turns.at(index).toObject().value("id").toString();
         QJsonObject params{{"threadId",thread},{"sortDirection","asc"},{"limit",100}};
         if (!wholeThread) params["turnId"] = id;
         if (!cursor.isEmpty()) params["cursor"] = cursor;
@@ -161,10 +183,10 @@ struct Reader : std::enable_shared_from_this<Reader> {
                     item.value("type").toString().isEmpty() ||
                     (row.contains("threadId") && row.value("threadId") != self->thread) ||
                     (item.contains("turnId") && item.value("turnId") != turn)) return self->fail();
-                self->observeReceipt(turn,item);
+                if (self->load != Load::Evidence) self->observeReceipt(turn,item);
                 // During an audit the single native stream also supplies the
                 // visible page. Older items never enter the display projection.
-                if (!self->visible.contains(turn)) {
+                if (self->load != Load::Evidence && !self->visible.contains(turn)) {
                     if (self->page.earlier.isEmpty()) return self->fail();
                     continue;
                 }
@@ -180,6 +202,12 @@ struct Reader : std::enable_shared_from_this<Reader> {
             }
             self->cursors.clear();
             auto& page = self->page;
+            if (self->load == Load::Evidence) {
+                auto turn = page.reconciled.at(self->index).toObject();
+                turn["items"] = self->items.take(id);
+                page.reconciled[self->index++] = turn;
+                return self->evidence();
+            }
             if (self->load == Load::Visible && !self->wholeThread && ++self->index < page.turns.size())
                 return self->itemsPage({});
             for (qsizetype i = 0; i < page.turns.size(); ++i) {

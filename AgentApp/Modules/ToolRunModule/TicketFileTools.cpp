@@ -1,4 +1,5 @@
 #include "TicketFileTools.h"
+#include "IIsolatedCommand.h"
 #include "ProjectEditTools.h"
 #include "ReaInspect.h"
 #include "ToolArguments.h"
@@ -19,8 +20,18 @@
 #include <QStringConverter>
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 
 namespace TicketFileTools {
+bool outputRequest(const ProjectToolCall& call) {
+    const auto& args = call.arguments;
+    const auto relative = ProjectOutputPath::relative(args.value("path").toString());
+    return !call.verificationOnly && call.ticketNumber > 0 && call.ticketRevision > 0
+        && !call.ticketDirectory.isEmpty() && !call.outputDirectory.isEmpty() && !call.outputDriveIdentity.isNull()
+        && !args.contains("root") && !args.contains("cwd") && !relative.isEmpty() && !ProjectOutputPath::isReserved(relative)
+        && (call.name == "ticket_create_file" || (call.name == "ticket_stage_text" && args["kind"] == "file"));
+}
+
 #ifdef AGENT_TEST_TICKET_WRITES
 void beforePublish(QFileDevice& staged);
 #endif
@@ -614,13 +625,15 @@ QJsonArray Definitions() {
     QJsonArray defs;
     for (const auto& entry: ProjectReadTools::Definitions()) {
         auto def=entry.toObject();
+        const auto name="ticket_"+def["name"].toString();
+        if (TicketCapabilities::handler(name) != TicketCapabilities::Handler::File) continue;
         auto schema=def["inputSchema"].toObject(), props=schema["properties"].toObject();
         props.remove("root");
         def["description"]=def["description"].toString()+" Paths are relative to the bound project workspace.";
         props["path"]=QJsonObject{{"type","string"},{"description","Project-relative path in the ticket workspace."}};
         schema["properties"]=props;
         def["inputSchema"]=schema;
-        def["name"]="ticket_"+def["name"].toString();
+        def["name"]=name;
         defs.append(def);
     }
     const QJsonObject str{{"type","string"}};
@@ -631,9 +644,12 @@ QJsonArray Definitions() {
         "Delivery and sign-off require separate authorized calls.",
         {{"next",QJsonObject{{"type","string"},{"enum",QJsonArray{"inspect","change","verify","report"}}}},
          {"reason",QJsonObject{{"type","string"},{"minLength",1},{"maxLength",500}}}},{"next","reason"}));
+    auto findLimit = FindPage.schema();
+    findLimit["default"] = FindPage.defaultSize;
+    findLimit["maximum"] = FindPage.cap;
     defs.append(definition("ticket_find_files","Recursively find files under path by basename wildcard, e.g. *.go or **/*.go. "
         "If truncated, narrow path or pattern.",
-        {{"pattern",str},{"path",str},{"limit",FindPage.schema()}},{"pattern"}));
+        {{"pattern",str},{"path",str},{"limit",findLimit}},{"pattern"}));
     defs.append(definition("ticket_stage_text",QStringLiteral("Save one ordered chunk in this ticket without changing project files. "
         "Use up to 4096 characters per call (32768 UTF-8 bytes max, entire JSON request <=%1 bytes). "
         "Omit previous_id for the first part. For each next part pass the last returned draft_id as previous_id. "
@@ -673,6 +689,12 @@ static bool loadDraft(const ProjectToolCall& call, const Workspace& ws, const QS
     return !file.isEmpty() && AgentApp::StateFile::Load(file,row,failure)
         && row["session"] == call.sessionId && row["workspaceId"] == ws.id
         && row["ticketNumber"].toInteger() == call.ticketNumber && row["ticketRevision"].toInt() == call.ticketRevision
+        && row.value("outputDirectory").toString() == call.outputDirectory
+        && (call.outputDirectory.isEmpty() || (row["outputDriveIdentity"] == call.outputDriveIdentity
+            && row["rootDriveIdentity"] == call.rootDriveIdentity
+            && row["thread"] == call.threadId && row["ticketDirectory"] == call.ticketDirectory
+            && row["cwd"] == call.cwd && row["verificationOnly"] == false
+            && sha((call.threadId + QChar(0) + row["turn"].toString() + QChar(0) + row["id"].toString()).toUtf8()) == id))
         && row["args"].toObject()["path"] == call.arguments["path"];
 }
 
@@ -734,14 +756,17 @@ static bool assembleDraft(const ProjectToolCall& call, const Workspace& ws, cons
 }
 
 Result Execute(const ProjectToolCall& call,const QStringList& writable,const QString& ticket,
-               const std::atomic_bool& cancel,const QStringList& readReceipts,const QString& receiptDirectory) {
+               const std::atomic_bool& cancel,const QStringList& readReceipts,const QString& receiptDirectory,
+               const OutputGrant* grant) {
     if (call.verificationOnly && (!WorkflowRules::checkTool({{"verificationOnly",true}},call.name).isEmpty()
         || (call.name=="ticket_checkpoint" && call.arguments["next"]=="change")))
         return error("OUT_OF_SCOPE",QStringLiteral("验证任务不允许修改文件或暂存草稿。"));
-    if (!call.outputDirectory.isEmpty() || ProjectOutputPath::isReserved(call.arguments.value("path").toString()))
-        return error("OUT_OF_SCOPE","Ticket tools cannot use @output/.",call.arguments.value("path").toString());
+    const bool output = !call.outputDirectory.isEmpty() || !call.outputDriveIdentity.isNull()
+        || ProjectOutputPath::isReserved(call.arguments.value("path").toString());
+    if (grant ? !outputRequest(call) : output)
+        return error("OUT_OF_SCOPE","No ticket output grant for this operation.",call.arguments.value("path").toString());
     Workspace ws;
-    if (call.name=="rea_inspect") {
+    if (IIsolatedCommand::IsInspection(call.name)) {
         if (call.ticketNumber<=0 || call.ticketRevision<=0 || call.ticketDirectory.isEmpty() || !bind(call,writable,ticket,ws))
             return ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("无法确认本次分析所属的工单、工作区或接单会话。"));
         for (const auto field : {"path","other"}) {
@@ -753,6 +778,7 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
         }
         return ReaInspect::Execute(call,cancel,ws.drive());
     }
+    if (!IIsolatedCommand::IsFileTool(call.name)) return error("UNKNOWN_TOOL","Unknown file tool.");
     if (!bind(call,writable,ticket,ws)) return error("INVALID_WORKSPACE","Ticket workspace, owner or scope no longer matches.");
     const auto& args=call.arguments;
     const auto name=call.name;
@@ -761,21 +787,34 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
     static const auto defs=Definitions();
     const auto entry=std::find_if(defs.begin(),defs.end(),[&](const auto& def){ return def.toObject()["name"]==name; });
     if (entry==defs.end()) return error("UNKNOWN_TOOL","Unknown file tool.");
-    const auto invalid = ToolArguments::Check(name,(*entry).toObject()["inputSchema"].toObject(),args);
+    // The menu advertises the effective page. Direct readers also accept larger
+    // integral requests and cap them, without coercing invalid values.
+    auto checked = args;
+    if (name == "ticket_find_files") {
+        const auto limit = args.value("limit").toDouble();
+        if (limit > FindPage.cap && std::isfinite(limit) && std::trunc(limit) == limit)
+            checked["limit"] = FindPage.from(args,"limit");
+    }
+    const auto invalid = ToolArguments::Check(name,(*entry).toObject()["inputSchema"].toObject(),checked);
     if (!invalid.isEmpty()) return error("INVALID_ARGUMENT",invalid);
     if (!TicketPaths::safeRelative(rel) || !TicketPaths::allowedName(rel))
         return error("OUT_OF_SCOPE","Path must be a valid project-relative path.",rel);
+    ProjectEditTools::Pins destination;
+    if (grant && (ws.liveLedger.isEmpty() || ws.id != grant->workspaceId || ws.id.isEmpty()
+        || !ProjectEditTools::bindOutput(call.outputDirectory,call.outputDriveIdentity,ws.pins,destination)))
+        return error("INVALID_WORKSPACE","Ticket output binding changed.",rel);
+    const bool inScope = grant || TicketPaths::inScope(writable,rel);
     auto edit = args;
     bool wholeDraft = false;
     if (name == "ticket_stage_text") {
-        if (receiptDirectory.isEmpty() || rel == "." || !TicketPaths::inScope(writable,rel))
+        if (receiptDirectory.isEmpty() || rel == "." || !inScope)
             return error("OUT_OF_SCOPE","Stage only text for files in the assigned directories.",rel);
         return stageText(call,ws,receiptDirectory);
     }
     if (args.contains("draft_id")) {
         const auto id=args["draft_id"].toString();
         QJsonObject row;
-        if (!TicketPaths::inScope(writable,rel) || !loadDraft(call,ws,receiptDirectory,id,row))
+        if (!inScope || !loadDraft(call,ws,receiptDirectory,id,row))
             return error("INVALID_DRAFT","Expected a draft from this ticket revision and path.",rel);
         const auto original=row["args"].toObject();
         const bool staged = row["name"] == "ticket_stage_text";
@@ -809,8 +848,14 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
         edit.remove("draft_id");
         edit[field]=text;
     }
+    if (grant) {
+        if (name != "ticket_create_file" || edit.size() != 2 || !edit["content"].isString())
+            return error("INVALID_ARGUMENT","Supply the new output file's content or a complete file draft.",rel);
+        return ProjectEditTools::execute(ws.root,name,edit,cancel,MaxFileBytes,std::move(ws.pins),
+                                         call.outputDirectory,nullptr,call.cancelled.get(),std::move(destination));
+    }
     WorkspaceAccess ledger, target;
-    if (name=="ticket_create_file" || name=="ticket_apply_patch") {
+    if (IIsolatedCommand::IsFileEdit(name)) {
         if (rel=="." || !TicketPaths::inScope(writable,rel))
             return error("OUT_OF_SCOPE","Path is outside this ticket's writable directories.",rel);
         ws.rpcCancelled = call.cancelled.get();

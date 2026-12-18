@@ -25,6 +25,7 @@
 #include <QMainWindow>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScrollBar>
 #include <QSlider>
 #include <QTextBlock>
 #include <QTextBrowser>
@@ -52,6 +53,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     QDir run_{qEnvironmentVariable("AGENT_PROTOCOL_DIR")};
     QElapsedTimer clock_;
     QString main_, firstChild_, secondChild_, phaseError_;
+    QString coordinatorThread_;
     QSet<QString> observed_;
     QString firstApproval_;
     quint64 subscription_ = 0;
@@ -84,7 +86,17 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             return;
         }
         if (qEnvironmentVariableIsSet("AGENT_DIRECT_WORKFLOW")) {
-            check(sessions_->Sessions("p").size() == 1,"Unexpected peer");
+            if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "coordinator-output") {
+                QString error;
+                if (sessions_->Sessions("p").size() == 1)
+                    check(sessions_->CreateChildSession("p","Service","Maintain parcel rules","Service",error),error);
+                const auto members = sessions_->Sessions("p");
+                check(std::any_of(members.cbegin(),members.cend(),[this](const AgentSession& member) {
+                    return member.parentSessionId == main_ && !member.responsibility.isEmpty() &&
+                           !member.relativeDirectories.isEmpty();
+                }),"Missing configured coordinator peer");
+                check(sessions_->SelectSession("p",main_,error),error);
+            } else check(sessions_->Sessions("p").size() == 1,"Unexpected peer");
             clock_.start();
             return;
         }
@@ -356,9 +368,20 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             QSet<int> revisions;
             for (const auto& value : rows) {
                 const auto row = value.toObject();
-                check(row["status"] == "completed" && row["tickets"].toArray().size() == 1,
+                const auto criteria = row["specCriteria"].toArray();
+                const auto frozen = row["specRevision"].toInt(-1);
+                check(row["status"] == "verifying" && row["needsConfirmation"] == true &&
+                      row["tickets"].toArray().size() == 1 && criteria.contains("spec-request-"+QString::number(frozen)) &&
+                      RequirementChecks::includes(criteria,"Report the first line"),
                       "Signed report lost its original requirement");
-                revisions.insert(row["specRevision"].toInt(-1));
+                const auto id = row["id"].toString();
+                QString error;
+                QJsonObject confirmed;
+                check(requirements->ConfirmCriteria("p",id,row["candidateId"].toString(),criteria,error) &&
+                      requirements->Requirement("p",id,confirmed,error) && confirmed["status"] == "completed" &&
+                      confirmed["needsConfirmation"] == false && confirmed["specRevision"] == frozen,
+                      "Confirmed report lost its frozen revision: "+error);
+                revisions.insert(frozen);
             }
             check(revisions == QSet<int>{0,1},"First dispatch adopted the new specification");
             std::puts("Verified project execution protocol");
@@ -537,8 +560,10 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
               "A confirmed earlier submission became unsent or replaced the latest displayed turn");
         const auto browser=window->findChild<QTextBrowser*>("messageHistory");
         const auto older=window->findChild<QPushButton*>("conversationOlder");
+        const auto newer=window->findChild<QPushButton*>("conversationNewer");
         const auto latest=window->findChild<QPushButton*>("conversationLatest");
-        check(browser && older && latest,"Missing conversation paging controls");
+        check(browser && older && newer && latest,"Missing conversation paging controls");
+        auto* scroll=browser->verticalScrollBar();
         auto* pages=dynamic_cast<ICodexHistoryPages*>(adapter_);
         auto* history=dynamic_cast<IAgentHistory*>(runs_);
         check(pages && history && !pages->HasEarlierTurns("a",thread),"Wrong native history owner");
@@ -586,6 +611,14 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                   "Duplicate or missing turns across native pages");
             check(failures==QStringList{"page-1","page-51"},"Earlier failures lost, repeated or reordered");
             checkFailureCard("page-1");
+            check(newer->isVisibleTo(window) && scroll->value()==scroll->maximum(),
+                  "Earlier conversation did not open at its newest edge");
+            newer->click();
+            check(scroll->maximum()>0 && scroll->value()==0 && !browser->toPlainText().contains("early-report.md") &&
+                  older->isVisibleTo(window) && latest->isVisibleTo(window),"Newer page skipped its first message");
+            older->click();
+            check(browser->toPlainText().contains("early-report.md") && scroll->value()==scroll->maximum(),
+                  "Local backtracking missed the oldest report page");
             for (int n=0;n<53;++n) {
                 check(users[n]==QString("question-%1").arg(n),"User message duplicated or out of order");
                 const AgentTraceRef ref{actor,thread,QString("page-%1").arg(n),{}};
@@ -603,6 +636,9 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             const auto visible=browser->toPlainText();
             if (!visible.contains("answer-52")) return;
             check(visible.count("question-52")==1 && !visible.contains("early-report.md"),"Older page leaked into recent replies");
+            check(scroll->maximum()>0 && scroll->value()==scroll->maximum() && !latest->isVisibleTo(window) &&
+                  browser->viewport()->rect().contains(browser->cursorRect(browser->document()->find("answer-52")).center()),
+                  "Returning to latest did not reveal the final restored reply");
             checkFailureCard("page-51");
             const auto question=browser->document()->find("question-51");
             const auto link=browser->document()->find(QStringLiteral("查看执行过程"),question,QTextDocument::FindBackward);
@@ -747,6 +783,48 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             return;
         }
         if (conversation.busy || !execution_->Work("p").isEmpty()) return;
+        if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "coordinator-output") {
+            static const QStringList prompts{QStringLiteral("你好"),QStringLiteral("请导出摘要到 brief.md。")};
+            check(conversation.error.isEmpty(),conversation.error);
+            check(collaboration_->Requests("p",main_).isEmpty(),"Direct publication dispatched a ticket");
+            const auto* history = dynamic_cast<const IAgentHistory*>(runs_);
+            check(history,"Missing coordinator history");
+            const auto turns = history->Turns(main_);
+            const auto owner = sessions_->Sessions("p").first();
+            QList<AgentChatMessage> inputs;
+            for (const auto& message : conversation.messages) {
+                check(message.role != "turn_failure","Coordinator turn failed");
+                if (message.role == "user") inputs.append(message);
+            }
+            const auto counts = QStringLiteral("step=%1 turns=%2 userMessages=%3 messages=%4 lastTurn=%5")
+                .arg(step_).arg(turns.size()).arg(inputs.size()).arg(conversation.messages.size())
+                .arg(!conversation.lastTurnId.isEmpty());
+            check(turns.size() == step_,"Unexpected coordinator execution count: " + counts);
+            check(inputs.size() == step_,"Missing or duplicated native userMessage: " + counts);
+            QSet<QString> ids;
+            for (int i = 0; i < step_; ++i) {
+                const auto& ref = turns.at(i).root;
+                const auto row = counts + QStringLiteral(" input=%1").arg(i+1);
+                check(inputs.at(i).text == prompts.at(i),"Wrong coordinator input text: " + row);
+                check(ref.sessionId == main_ && ref.parentThreadId == owner.threadId &&
+                      !ref.parentTurnId.isEmpty() && !ids.contains(ref.parentTurnId),
+                      "Foreign or duplicate coordinator turn: " + row);
+                check(inputs.at(i).turnId == ref.parentTurnId,"Input bound to the wrong coordinator turn: " + row);
+                ids.insert(ref.parentTurnId);
+            }
+            if (step_) {
+                check(owner.id == main_ && !owner.threadId.isEmpty() &&
+                      turns.last().root.parentTurnId == conversation.lastTurnId,
+                      "Coordinator lost its native turn: " + counts);
+                if (step_ == 1) coordinatorThread_ = owner.threadId;
+                else check(owner.threadId == coordinatorThread_,"Publication switched the coordinator thread");
+            }
+            if (step_ < prompts.size()) return send(main_,prompts.at(step_++));
+            std::puts("Verified project execution protocol");
+            step_ = -1;
+            QApplication::quit();
+            return;
+        }
         if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "requirements") return requirementContext();
         if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "additional-directories") {
             check(conversation.error.isEmpty(), conversation.error);

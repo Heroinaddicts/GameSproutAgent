@@ -10,6 +10,7 @@
 #include <functional>
 
 enum class CodexInputKind { User, Collaboration };
+enum class CodexRecovery { None, OutputLimit, NoUsableOutput };
 
 struct CodexChatMessage {
     QString id;
@@ -38,6 +39,9 @@ struct CodexChatEvent {
     QString clientTurnId; // Native queued submission for TurnStarted or the snapshot's lastTurnId.
     QHash<QString,QString> confirmedTurns; // Snapshot only. Unique submission -> turn claims on this page.
     bool threadMissing = false; // Failure only. Both native history and live metadata confirmed absence for threadId.
+    // Evidence for the scheduler, never a retry instruction. Failure / RestoredTurnResult
+    // refer to turnId, Snapshot to lastTurnId. A missing or uncertain outcome grants nothing.
+    CodexRecovery recovery = CodexRecovery::None;
 };
 
 class ICodexAdapterModule : public AgentApp::IAgentModule {

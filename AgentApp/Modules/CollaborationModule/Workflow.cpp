@@ -90,13 +90,19 @@ bool CollaborationModule::ObserveWorkflow(const QString& project, const QString&
         return reject(error,QStringLiteral("工具结果不属于当前执行修订，未更新验证状态。"));
     const auto prior = direct ? local["workflow"].toObject() : found->workflow;
     const bool verification = WorkflowRules::verificationOnly(prior);
-    if (verification && tool != "ticket_build")
+    const auto handler = TicketCapabilities::handler(tool);
+    const bool build = handler == TicketCapabilities::Handler::Build;
+    if (verification && !build)
         return reject(error,QStringLiteral("验证任务仅接受受管测试回执。"));
-    if (prior.value("mode") == "explore" || (prior.value("mode") == "standard" && tool != "ticket_build"))
+    if (handler == TicketCapabilities::Handler::Unknown)
+        return reject(error,QStringLiteral("未登记的工具不能更新验证状态。"));
+    if ((!TicketCapabilities::isProcess(handler) && handler != TicketCapabilities::Handler::Edit) ||
+        prior.value("mode") == "explore" ||
+        (prior.value("mode") == "standard" && !WorkflowRules::requiresBuild(prior) && !build))
         return true;
     auto state = prior;
     bool consistent = true;
-    if (tool == "ticket_build") {
+    if (build) {
         consistent = IntegrationAcceptance::observe(state,revision,callId,ok,receipt);
     } else {
         using WorkflowRules::detail::Observation;

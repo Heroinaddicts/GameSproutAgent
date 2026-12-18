@@ -8,6 +8,7 @@
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QHash>
+#include <QMap>
 #include <QMutex>
 #include <QSet>
 #include <QThreadPool>
@@ -19,6 +20,10 @@ class ICollaborationModule;
 class IAgentTaskModule;
 class IAgentRunModule;
 class ISessionModule;
+class ISessionRoster;
+struct AgentProject;
+struct AgentCollaborationWork;
+struct CollaborationRequest;
 
 class ToolRunModule final : public IToolRunModule, public IIsolatedCommand, public IReaPreview {
 private:
@@ -40,9 +45,12 @@ private:
                       std::shared_ptr<std::atomic_bool> cancelled, Completion done) override;
     QString PreviewRoot(const QString& projectId) const;
     bool BindProjectDrive(ProjectToolCall& call, QString& error) const;
+    void ScheduleTicketOutput(ProjectToolCall call, const QStringList& writable, const AgentProject& project,
+                              const AgentCollaborationWork& turn, const QMap<qint64,CollaborationRequest>& ledger,
+                              const ISessionRoster& roster, Completion completion);
     void Schedule(const ProjectToolCall& call, Completion completion,
                   std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation,
-                  const QJsonObject& childTest = {});
+                  const QJsonObject& childTest = {}, const QString& expectedWorkspace = {});
     void Cancel(const QString& sessionId, const QString& turnId) override;
     QList<ProjectToolRecord> Records(const QString& sessionId) const override;
     QList<ProjectToolRecord> DisplayRecords(const QString& sessionId) override;
@@ -56,6 +64,7 @@ private:
         std::shared_ptr<std::atomic_bool> cancelled;
         QFuture<ProjectReadTools::Result> result;
         QList<Completion> callbacks;
+        bool replay = false;
     };
     struct Preview {
         QString projectId, root;

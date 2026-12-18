@@ -20,7 +20,10 @@ class SessionModule final : public ISessionModule, public ISessionDispatchReceip
                             public ISessionRoster, public IRequirementResume {
 private:
     struct State {
-        struct RestoredTurn { QString status, error; };
+        struct RestoredTurn {
+            QString status, error;
+            CodexRecovery recovery = CodexRecovery::None;
+        };
         AgentConversation chat;
         // A host diagnostic and a native item can have the same qualified ID.
         QHash<QPair<QString,QString>, qsizetype> messagePositions; // role, item ID
@@ -134,7 +137,9 @@ private:
     };
     bool MatchesRequest(const Dispatch& job, const CollaborationRequest& request) const;
     bool AwaitingWorkflowReview(const Dispatch& job) const;
-    bool CanContinue(const Dispatch& job) const;
+    bool CanContinue(const Dispatch& job, QString* refusal = nullptr) const;
+    AgentCollaborationWork OwnerContinuation(const QString& owner, const Dispatch* checked = nullptr) const;
+    bool CheckDeliveryScope(const Dispatch& job, QString& error) const;
     struct Continuation {
         qint64 number = 0;
         int revision = 0;
@@ -142,7 +147,7 @@ private:
         bool requireTerminal = false;
     };
     void ReadContinuation();
-    void ReadContinuation(qint64 number);
+    void ReadContinuation(qint64 number, bool checkedNow = false);
     bool MatchesContinuation(const Dispatch& job) const;
     struct GuardianGrant {
         qint64 number = 0;
@@ -172,12 +177,13 @@ private:
     void DispatchEvent(const CodexChatEvent& event, bool clearedProvisionalThread = false);
     void PrepareExecution(const AgentSession& session, qint64 dispatchNumber);
     bool RecordProjectTurnSubmission(const QString& owner,const QString& text,const QString& queuedSubmissionId) override;
-    void FinishDispatch(Dispatch& job, const QString& status, const QString& error);
+    void FinishDispatch(Dispatch& job, const QString& status, const QString& error,
+                        CodexRecovery recovery = CodexRecovery::None);
     QString DispatchEnvelope(const Dispatch& job) const;
     QString PendingCollaborationReceipt(const QString& sessionId) const override;
     QStringList PendingCollaborationTurns(const QString& sessionId, const QString& threadId) const override;
     static QString ActiveDispatchDetail(const Dispatch& job);
-    static void Block(Dispatch& job, const QString& reason);
+    static void Block(Dispatch& job, const QString& reason, const QString& code = QStringLiteral("dispatch_failed"));
     static void CancelAdmission(Dispatch& job);
 
     IProjectModule* projects_ = nullptr;

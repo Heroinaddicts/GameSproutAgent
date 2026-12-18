@@ -42,13 +42,15 @@ inline QString version(const QByteArray& bytes) {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 }
 
-// Require a writable regular file with no other directory entries, including hard links.
+// Publication recovery only reads. Both it and editing require an exact
+// regular file with no other directory entries, including hard links.
 inline bool load(const QString& root, const QString& path, int limit, QByteArray& bytes,
-                 const ProjectFileAccess::DriveBinding* drive) {
+                 const ProjectFileAccess::DriveBinding* drive, bool forEdit = true) {
     const QFileInfo info(path);
     QFile file(path);
-    if (!info.isFile() || !info.isWritable() || ProjectFileAccess::isLink(info)
-        || !file.open(QIODevice::ReadWrite | QIODevice::ExistingOnly) || !ProjectFileAccess::openedWithin(root, file, drive)
+    const auto mode = forEdit ? QIODevice::ReadWrite | QIODevice::ExistingOnly : QIODevice::ReadOnly;
+    if (path.isEmpty() || !info.isFile() || (forEdit && !info.isWritable()) || ProjectFileAccess::isLink(info)
+        || !file.open(mode) || !ProjectFileAccess::openedWithin(root, file, drive)
         || file.size() > limit) return false;
 #ifdef Q_OS_WIN
     BY_HANDLE_FILE_INFORMATION metadata{};
@@ -58,7 +60,7 @@ inline bool load(const QString& root, const QString& path, int limit, QByteArray
 #else
     struct stat metadata{};
     if (::fstat(file.handle(), &metadata) || !S_ISREG(metadata.st_mode) || metadata.st_nlink != 1
-        || !(metadata.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH))) return false;
+        || (forEdit && !(metadata.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH)))) return false;
 #endif
     bytes = file.read(limit + 1);
     return file.error() == QFile::NoError && bytes.size() <= limit && bytes.size() == file.size();
@@ -111,14 +113,8 @@ using ProjectFileAccess::pinChild;
 using TicketPaths::pinConfiguredDirectory;
 
 inline bool matchesPublication(const QString& root, const QString& path, const QString& hash, int limit, const Pins& pins) {
-    const QFileInfo info(path);
-    QFile file(path);
-    if (path.isEmpty() || !info.isFile() || ProjectFileAccess::isLink(info)
-        || !file.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(root, file, pins.drive.get())
-        || file.size() > limit) return false;
-    const auto bytes = file.read(limit + 1);
-    return file.error() == QFile::NoError && bytes.size() <= limit && bytes.size() == file.size()
-        && version(bytes) == hash;
+    QByteArray bytes;
+    return load(root,path,limit,bytes,pins.drive.get(),false) && version(bytes) == hash && pins.current();
 }
 
 inline bool singleOutputName(const QString& relative) {
@@ -156,7 +152,8 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
                       const QByteArray* commandOutput = nullptr, const std::atomic_bool* rpcCancelled = nullptr,
                       Pins destination = {}) {
     using namespace ProjectFileAccess;
-    const bool create = name == "create_file" || name == "export_command";
+    const bool ticketOutput = name == "ticket_create_file";
+    const bool create = name == "create_file" || name == "export_command" || ticketOutput;
     const auto cancelledNow = [&] { return cancelled.load() || (rpcCancelled && rpcCancelled->load()); };
     const auto requested = args["path"].toString();
     const bool exporting = !outputDirectory.isEmpty();
@@ -172,6 +169,7 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
         if (!exporting || !singleOutputName(rel) || !commandOutput || commandOutput->isEmpty() || commandOutput->size() > limit)
             return reject("INVALID_OUTPUT", "Expected a complete, non-empty export up to 8 MiB.");
     } else if (commandOutput) return invalid();
+    if (ticketOutput && !exporting) return invalid();
     if (exporting) {
         if (!create || args.contains("root") || rel.isEmpty()) return invalid();
     } else if (ProjectOutputPath::isReserved(rel) || rel == "." || !TicketPaths::safeRelative(rel)
@@ -179,7 +177,7 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
     static const QRegularExpression sha(QStringLiteral("\\A[a-f0-9]{64}\\z"));
     auto before = args["old_text"].toString();
     auto after = args[create ? "content" : "new_text"].toString();
-    if (exporting && !commandOutput && after.size() > DocumentLimits::DocumentUnits)
+    if (exporting && !ticketOutput && !commandOutput && after.size() > DocumentLimits::DocumentUnits)
         return reject("INVALID_ARGUMENT", QStringLiteral("文档最多 %1 个 UTF-16 单元。").arg(DocumentLimits::DocumentUnits));
     if ((!create && !sha.match(previous).hasMatch()) || before.size() > limit || after.size() > limit
         || !DocumentLimits::validText(before) || !DocumentLimits::validText(after))

@@ -8,10 +8,12 @@
 #include <memory>
 
 class ICollaborationModule;
+class IChangeSetModule;
 class IProjectExecutionModule;
 class IProjectModule;
 class ISessionRoster;
 struct RequirementIndex;
+struct RequirementGroup;
 
 class AgentTaskModule final : public IAgentTaskModule, public IProjectRequirements, public IAgentTaskRecovery {
 private:
@@ -28,14 +30,16 @@ private:
 
     bool RequirementPage(const QString&, int, int, QJsonObject&, QString&) const override;
     bool Requirement(const QString&, const QString&, QJsonObject&, QString&) const override;
-    void CheckWorkspace(const QString&, const QString&, const QString&, bool, WorkspaceCallback) override;
-    bool ConfirmCriteria(const QString&, const QString&, const QString&, QString&) override;
+    void CheckWorkspace(const QString&, const QString&, const QString&, const QJsonArray&, bool, WorkspaceCallback) override;
+    bool ConfirmCriteria(const QString&, const QString&, const QString&, const QJsonArray&, QString&) override;
     bool ProjectSpec(const QString&, QJsonObject&, QString&) const override;
     bool SaveProjectSpec(const QString&, int, const QJsonObject&, QJsonObject&, QString&) override;
     std::shared_ptr<const RequirementIndex> Requirements(const QString&, QString&) const;
+    std::shared_ptr<const RequirementGroup> FindRequirement(const QString&, const QString&, QString&) const;
     AgentApp::BackgroundQueue workspaceChecks_;
     QHash<QStringList,QList<WorkspaceCallback>> workspacePreviews_;
     ICollaborationModule* collaboration_ = nullptr;
+    IChangeSetModule* changes_ = nullptr;
     ISessionRoster* roster_ = nullptr;
     IProjectExecutionModule* execution_ = nullptr;
     quint64 factsSubscription_ = 0;

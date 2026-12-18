@@ -96,7 +96,7 @@ inline bool interactive(const QString& shadow, TaskIntent::detail::Goal goal) {
            !text.contains(conflict) && documentAllowed(text);
 }
 
-inline bool delivery(const QString& clause) {
+inline bool outputFeature(const QString& clause) {
     // Keep destination names out of feature detection. "导出表" and "导出项"
     // are binary metadata, but "导出表格" and "导出项目清单" request files.
     static const auto feature = pattern(QStringLiteral(
@@ -104,7 +104,11 @@ inline bool delivery(const QString& clause) {
         R"((?:新增|添加|实现|开发|修改|修复|重构|排查|优化).{0,20}(?:保存|导出|输出)|)"
         R"(\b(?:implement|develop|add|fix|debug|refactor|modify)\b.{0,32}\b(?:export|save|output)\b|)"
         R"(\b(?:export|save|output) (?:feature|button|logic|functionality|function|api|module|menu|error|bug|code)\b)"));
-    if (clause.contains(feature)) return false;
+    return clause.contains(feature);
+}
+
+inline bool delivery(const QString& clause) {
+    if (outputFeature(clause)) return false;
     static const auto design = pattern(QStringLiteral(
         R"((?:^|然后|接着|再|并|请|帮我|给我|我要你|我需要你|麻烦你|要求你)\s*(?:出(?!错|现)|写|撰写|做|给我|准备|生成|提供|制作|整理|输出|创建|我(?:想要|需要)一份))"
         R"((?!示例|例子|现有|已有).{0,36}?(?:策划案|策划书|(?:html?|网页|markdown)\s*方案)(?!的|中|里|有|和|模板))"));
@@ -117,7 +121,15 @@ inline bool delivery(const QString& clause) {
         R"((?:生成|制作|创建|输出)(?:一个|一份)?(?:文本|数据|日志|结果|csv|json)?文件|)"
         R"(输出(?:到|至|为|在)|(?:写|放|存)(?:到|入|至)(?:文件|目录|[ /\\.\x{e000}]|[a-z]:)|)"
         R"((?<![/\\.-])\b(?:export(?!\s+\w+=)|save)\b(?![/\\]|\.\w)|\b(?:write|create|prepare|make|produce|generate|draft|give me)\b.{0,32}\b(?:reports?|documents?|files?|spreadsheets?|charts?|images?|slides?|presentations?|pdf|csv|docx|xlsx)\b)"));
-    if (clause.contains(output)) return true;
+    // A quantified or inspected artifact is a noun. Keep any separate
+    // publication verb, explicit format or destination in the same clause.
+    static const auto artifact = pattern(QStringLiteral(
+        R"(((?:全部|所有|已有|现有|(?:检查|核对|校验|查看|对比|比较)(?:[\p{L}\p{N}_-]+、)*)\s*)(?:生成|输出)文件(?=[、和与及的]))"));
+    static const auto textLimit = pattern(QStringLiteral(
+        R"((?:限制|控制|保持)\s*输出(?:在|为|到|至)\s*(?:约|至多|不超过)?\s*)"
+        R"([0-9零一二两三四五六七八九十百千万几多]+\s*(?:行|个?字|段|条)(?:以内|以下|左右|内)?$)"));
+    auto actions = QString(clause).replace(artifact, QStringLiteral("\\1文件"));
+    if (actions.remove(textLimit).contains(output)) return true;
     static const auto build = pattern(QStringLiteral(
         R"(编译|构建|\b(?:build|compile|gcc|clang|g\+\+|cmake|rustc|link)\b)"));
     static const auto redirect = pattern(QStringLiteral(
@@ -130,6 +142,8 @@ struct Request {
     bool guarded = false;
     bool command = false;
     bool commandDenied = false;
+    bool usesDefaultDirectory = false;
+    bool outsideProject = false;
     QList<std::pair<Kind, QString>> locations;
 };
 
@@ -167,8 +181,27 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
         R"(\.(?:txt|md|csv|pdf|docx?|pptx?|xlsx?|json|zip|png|jpe?g|svg)["”’'\x60]?$)"));
     static const auto beforeVerb = pattern(QStringLiteral(
         R"(在\s*(?<target>\x{e000}+|[^\s\x{e000}]*[/\\][^\s\x{e000}]*?)\s*(?:目录|文件夹)?[下中里]?\s*(?:生成|制作|保存|导出|创建))"));
+    // A directory label can follow a placement verb. Its value starts after
+    // the label, even when a quote is adjacent to it. Keep the original offsets.
+    static const auto directoryLabel = pattern(QStringLiteral(
+        R"((?<![/\\])(?:(?:输出|保存|导出|交付|目标)(?:文件夹|目录)|\b(?:output|destination|delivery) (?:directory|folder)\b))"));
+    static const auto placementConstraint = pattern(QStringLiteral(
+        R"((?:[仅只](?:能|可|许|准|允许)?|必须|务必|限)(?:位于|[在于到至向])|\b(?:only|must be) (?:in|under|inside|within|to)\b)"));
+    static const auto outside = pattern(QStringLiteral(
+        R"((?:项目|工程|工作区)根?(?:目录|文件夹|路径)?[以之]?外|\boutside (?:of )?(?:the )?(?:project|workspace)\b)"));
+    // A project-wide write prohibition applies across clauses, independently
+    // of the destination value. A restriction on one file does not imply it.
+    static const auto preserveRoot = pattern(QStringLiteral(
+        R"((?:项目|工程|工作区)(?:根目录|目录|根|文件夹)(?:[及和与](?:其|其中)?(?:所有|全部)?(?:文件|内容))?)"
+        R"((?:必须|应当?|需|须)?(?:保持(?:原状|不变)|只读)|)"
+        R"((?:禁止|严禁|不得|不允许|不要|请勿)(?:改动|修改|写入|更改)(?:项目|工程|工作区)(?:根目录|目录|根|文件夹)?\s*$|)"
+        R"(\b(?:project|workspace)(?: root| directory)? (?:must )?(?:remain|stay|be) (?:untouched|unchanged|read[ -]only)\b)"));
+    static const auto separator = pattern(QStringLiteral(
+        R"(\G(?:\s*(?:设为|为|是|[:：=]|\bis\b)\s*|\s+|(?=\x{e000}|[a-z]:[/\\])))"));
+    static const auto directoryEnd = pattern(QStringLiteral(
+        R"((?:\s+|(?<=\x{e000}))(?:下|内|中|里)\s*(?:（[^（）]*）|\([^()]*\))?\s*$|)"
+        R"((?<=\x{e000})\s*[下内中里]?\s*(?=写入|生成|制作|保存|导出|创建|交付))"));
     static const auto marker = pattern(QStringLiteral(
-        R"((?<dir>(?:输出|保存|导出|目标)(?:文件夹|目录)(?:为|是|设为|[:：=]|\s+)|\b(?:output|destination) (?:directory|folder)(?: is|[:=]|\s+))|)"
         R"((?<file>(?:(?:^\s*|输出|导出)文件名(?:称)?|命名|输出文件)(?:为|是|叫|[:：=]|\s+)|(?:^\s*|\boutput )file ?name(?: is|[:=]|\s+)|\b(?:named|called)\s+)|)"
         R"((?<path>(?:输出|保存|导出|目标)(?:文件)?(?:路径|位置)(?:为|是|设为|[:：=]|\s+)|\boutput path(?: is|[:=]|\s+))|)"
         R"((?<redirect>(?:^|\s)>>?\s*)|)"
@@ -187,14 +220,23 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
     static const auto noCommand = pattern(QStringLiteral(
         R"((?:禁止|不要|请勿|别|无需|不允许).{0,8}(?:命令|终端|执行|运行|编译|构建|部署)|)"
         R"(\b(?:do not|don't|never|without) (?:use|using|run|running|execute|executing|build|compile|deploy)\b)"));
+    // Only a complete, narrowly scoped restriction can be removed. Keep all
+    // independent command bans, including ambiguous prohibitions on reruns.
+    static const auto scopedRestriction = pattern(QStringLiteral(
+        R"((?:禁止|不要|请勿|别|无需|不允许)\s*(?:(?:变更|更改|修改|调整|设置)脚本执行策略|)"
+        R"((?:使用|用)?脚本执行策略(?:变更|更改|修改|调整|设置)|)"
+        R"((?:重复|反复|多次)(?:发起|提交|启动|调用|执行|运行)?(?:相同的?|同样的?|同一[个项条次]?)(?:命令|编译|构建|部署))(?=\s*(?:[，。；,;！!]|$)))"));
     Request result;
-    result.commandDenied = shadow.contains(noCommand);
+    result.commandDenied = QString(shadow).remove(scopedRestriction).contains(noCommand);
     if (chatOnly(shadow)) return result;
+    bool preserveProject = false;
     auto matches = clauses.globalMatch(shadow);
     while (matches.hasNext()) {
         const auto match = matches.next();
         const auto part = match.captured().trimmed();
-        if (part.isEmpty() || nonInstruction(part) || part.contains(example)) continue;
+        if (part.isEmpty() || part.contains(example)) continue;
+        preserveProject |= part.contains(preserveRoot);
+        if (nonInstruction(part)) continue;
         result.command |= operation(part);
         const auto requested = delivery(part);
         result.guarded |= requested;
@@ -214,6 +256,37 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
             }
             continue;
         }
+        const auto place = marker.match(clause);
+        const auto label = directoryLabel.match(clause);
+        if (label.hasMatch()) {
+            if (outputFeature(part)) continue;
+            const bool external = part.contains(outside);
+            const bool directed = requested || place.hasCaptured("placement") ||
+                                  clause.left(label.capturedStart()).contains(placementConstraint);
+            const auto delimiter = separator.match(clause,label.capturedEnd());
+            if (delimiter.hasMatch()) {
+                const auto start = delimiter.capturedEnd();
+                const auto suffix = directoryEnd.match(clause,start);
+                const auto end = suffix.hasMatch() ? suffix.capturedStart() : clause.size();
+                auto value = text.mid(match.capturedStart() + start,end - start).trimmed();
+                if (value.size() > 1 && value.endsWith('.') && !value.endsWith("..")) value.chop(1);
+                // A bare identifier needs a field or an actual destination
+                // instruction. A noun following a feature name is neither.
+                const bool field = clause.left(label.capturedStart()).trimmed().isEmpty() ||
+                                   (directed && !delimiter.captured().trimmed().isEmpty());
+                if (value.contains(pathArgument) || (field && value.contains(identifier))) {
+                    result.outsideProject |= external;
+                    result.locations.append({Kind::OutputDirectory,value});
+                    continue;
+                }
+            }
+            // A reference to the bound directory can constrain a ticket
+            // without choosing a new destination or granting file access.
+            if (directed) {
+                result.usesDefaultDirectory = true;
+                result.outsideProject |= external;
+            }
+        }
         const auto prefix = beforeVerb.match(clause);
         if (requested && prefix.hasMatch()) {
             result.locations.append({Kind::Directory, text.mid(match.capturedStart() + prefix.capturedStart("target"),
@@ -231,10 +304,8 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
                 continue;
             }
         }
-        const auto place = marker.match(clause);
         if (!place.hasMatch()) continue;
-        const auto kind = place.hasCaptured("dir") ? Kind::OutputDirectory :
-                          place.hasCaptured("file") ? Kind::File : Kind::Auto;
+        const auto kind = place.hasCaptured("file") ? Kind::File : Kind::Auto;
         const auto offset = match.capturedStart() + place.capturedEnd();
         auto value = text.mid(offset, match.capturedEnd() - offset).trimmed();
         if (value.size() > 1 && value.endsWith('.') && !value.endsWith("..")) value.chop(1);
@@ -248,6 +319,8 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
     }
     if (result.commandDenied) result.command = false;
     result.guarded |= document && !result.command;
+    if (preserveProject && (result.guarded || result.usesDefaultDirectory || !result.locations.isEmpty()))
+        result.outsideProject = true;
     return result;
 }
 
@@ -384,8 +457,18 @@ inline Plan destination(const detail::Request& request, const QString& projectRo
         if (!detail::addLocation(type, value, projectRoot, directory, result.fileName))
             return {request.guarded, {}, {}, QStringLiteral("无法确认唯一安全的输出位置。请指定一个绝对路径或项目相对路径，含空格的路径请加引号。")};
     }
-    if (!request.guarded && directory.isEmpty()) return result;
     if (!directory.isEmpty()) result.directory = directory;
+    // A configured default may change. An explicit placement constraint
+    // still applies when the same ticket is checked against the new default.
+    if (request.outsideProject) {
+#ifdef Q_OS_WIN
+        const bool inside = ProjectFileAccess::within(projectRoot.toCaseFolded(),result.directory.toCaseFolded());
+#else
+        const bool inside = ProjectFileAccess::within(projectRoot,result.directory);
+#endif
+        if (inside) return {request.guarded, {}, {}, QStringLiteral("此任务要求在项目外输出，请核对输出目录。")};
+    }
+    if (!request.guarded && directory.isEmpty()) return result;
     if (!QDir::isAbsolutePath(result.directory) || result.directory.startsWith("//"))
         return {true, {}, {}, QStringLiteral("项目未设置有效的输出目录。")};
     return result;

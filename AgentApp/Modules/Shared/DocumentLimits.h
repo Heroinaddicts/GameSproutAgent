@@ -11,7 +11,7 @@ namespace DocumentLimits {
 static_assert(MaxParts > 0 && PartUnits > 0 && DocumentUnits >= PartUnits);
 static_assert(DocumentUnits <= MaxParts * PartUnits);
 static_assert(CallBytes > 0 && PartCallBytes >= CallBytes && PartCallBytes >= 6 * PartUnits);
-static_assert(NoteUnits > 0 && CommandUnits > 0 && ExportInputs > 0);
+static_assert(NoteUnits > 0 && CommandUnits > 0 && ExportInputs > 0 && WorkspaceBatch > 0);
 
 inline bool validText(QStringView text) {
     if (!text.isValidUtf16()) return false;

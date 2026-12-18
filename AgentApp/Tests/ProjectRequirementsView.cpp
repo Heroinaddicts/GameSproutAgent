@@ -172,16 +172,25 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
                 item["criteria"].toArray().contains("First revision acceptance") &&
                 !item["criteria"].toArray().contains("Second revision acceptance"),
                 "Machine completion skipped the frozen acceptance criteria");
-        require(!requirements_->ConfirmCriteria(direct,id,candidate+"-changed",error_) && !error_.isEmpty() &&
-                !requirements_->ConfirmCriteria(orders,id,candidate,error_) && !error_.isEmpty() &&
+        const auto criteria=item["specCriteria"].toArray();
+        require(criteria.size()>=3 && criteria.contains("First revision acceptance") &&
+                criteria.contains("Keep line breaks") &&
+                RequirementChecks::includes(criteria,"Inventory the public data first"),
+                "Confirmation lost the original goal or frozen criteria");
+        auto partial=criteria;
+        partial.removeLast();
+        auto reordered=criteria;
+        reordered.prepend(reordered.takeAt(1));
+        require(!requirements_->ConfirmCriteria(direct,id,candidate,partial,error_) && !error_.isEmpty() &&
+                !requirements_->ConfirmCriteria(direct,id,candidate,reordered,error_) && !error_.isEmpty() &&
+                !requirements_->ConfirmCriteria(direct,id,candidate+"-changed",criteria,error_) && !error_.isEmpty() &&
+                !requirements_->ConfirmCriteria(orders,id,candidate,criteria,error_) && !error_.isEmpty() &&
                 directWork("first")["needsConfirmation"]==true,"Wrong candidate or project confirmed");
         auto* dialog=openRequirements();
         select(dialog,item);
         auto* button=control<QPushButton>(dialog,"confirmRequirementCriteria");
         auto* checks=control<QListWidget>(dialog,"requirementCriteriaChecks");
-        const auto criteria=item["specCriteria"].toArray();
-        require(criteria==values("First revision")["criteria"].toArray() &&
-                checks->count()==criteria.size() && checks->count()>=2 && button->isVisible(),
+        require(checks->count()==criteria.size() && button->isVisible(),
                 "Confirmation did not present every acceptance criterion");
         for (int i=0;i<checks->count();++i) {
             auto* box=checks->item(i);
@@ -243,8 +252,14 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
             require(refresh->isEnabled() && status->text().contains(expected),"Unexpected workspace label "+status->text());
         };
         const auto accept=[&] {
-            require(checks->isEnabled() && checks->count()==2,"Current source did not expose both criteria");
-            for (int i=0;i<checks->count();++i) checks->item(i)->setCheckState(Qt::Checked);
+            const auto criteria=row["specCriteria"].toArray();
+            require(checks->isEnabled() && checks->count()==criteria.size() && criteria.size()>=3 &&
+                    criteria.contains("Second revision acceptance") && criteria.contains("Keep line breaks"),
+                    "Current source did not expose the original goal and both criteria");
+            for (int i=0;i<checks->count();++i) {
+                require(checks->item(i)->text()==criteria.at(i).toString(),"Wrong criterion for selected source");
+                checks->item(i)->setCheckState(Qt::Checked);
+            }
             require(confirm->isEnabled(),"Cannot confirm current source");
         };
         select(dialog,row);
@@ -312,7 +327,9 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
                 const auto tickets=row["tickets"].toArray();
                 const auto id=row["id"].toString();
                 require(!ids.contains(id) && row["sessionId"]==owner_ && row["specRevision"]==1 &&
-                        row["status"]=="completed" && row["canResume"]==false &&
+                        row["status"]=="verifying" && row["needsConfirmation"]==true && row["canResume"]==false &&
+                        row["specCriteria"].toArray().contains("Report the inventory") &&
+                        RequirementChecks::includes(row["specCriteria"].toArray(),"Return the count") &&
                         tickets.size()==1 && expected.remove(tickets.first().toInteger()),"Duplicate or foreign ticket");
                 ids.insert(id);
                 ordered.append(id);
@@ -413,7 +430,8 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
                 "Same-thread work lost a frozen revision or claimed unsupported completion");
         const auto id=pending["id"].toString();
         require(first["needsConfirmation"]==false && pending["needsConfirmation"]==false &&
-                !requirements_->ConfirmCriteria(direct,id,pending["candidateId"].toString(),error_) && !error_.isEmpty(),
+                !requirements_->ConfirmCriteria(direct,id,pending["candidateId"].toString(),
+                                                pending["specCriteria"].toArray(),error_) && !error_.isEmpty(),
                 "Manual confirmation bypassed missing build evidence");
         require(!resume_->ResumeRequirement(direct,first["id"].toString(),error_) &&
                 !resume_->ResumeRequirement(orders,id,error_),"Completed or foreign requirement resumed");

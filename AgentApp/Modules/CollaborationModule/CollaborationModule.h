@@ -13,6 +13,7 @@ class ISessionRoster;
 class IProjectModule;
 class IAgentTaskModule;
 class IChangeSetModule;
+class IToolRunModule;
 
 class CollaborationModule final : public ICollaborationModule, public IDispatchWorkspace, public ICoordinatorDeliveryRepair,
                                   public IDispatchLedger, public IWorkflowJournal, public ISessionWorkflow, public ICollaborationRecovery,
@@ -37,7 +38,7 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     bool Create(const QString& projectId, const QString& requesterId, const QString& responderId, const QString& title,
                 const QString& acceptance, const QString& taskId, const QString& operationId,
                 CollaborationRequest& result, QString& error, qint64 parentNumber, int parentRevision,
-                const CollaborationOrigin& origin, int frozenSpecRevision) override;
+                const CollaborationOrigin& origin, int frozenSpecRevision, const QJsonObject& deliveryContract) override;
     bool AdvanceWorkflow(const QString&, const QString&, qint64, int, const QString&, const QJsonObject&,
                          CollaborationRequest&, QString&) override;
     bool ObserveWorkflow(const QString&, const QString&, qint64, int, const QString&, const QString&, bool,
@@ -84,7 +85,10 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                      const QString& action, const QString& note, const QString& operation,
                      std::function<bool()> stillCurrent, DeliveryReply reply);
     using Verification = std::function<bool(QJsonObject&,QString&)>;
-    struct Archive { QString id, error; };
+    struct Archive {
+        QString id, error;
+        QString projectRoot, projectDrive, outputRoot, outputDrive, workspaceId;
+    };
     using Capture = std::function<Archive()>;
     AgentApp::BackgroundQueue archives_;
     bool ApplyAction(const QString& projectId, const QString& actorId, qint64 number, int revision, const QString& action,
@@ -98,13 +102,16 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     bool VerificationReady(const CollaborationRequest& ticket, QString& error) const;
     bool CaptureDelivery(const CollaborationRequest& request, const QStringList& paths, bool fromWorkOrder,
                          Capture& capture, QString& error);
+    bool CurrentOutput(const QString& project, qint64 number, const Archive& archive, QString& error) const;
     bool Save(const CollaborationRequest& request, QString& error, const QJsonObject& repairTurn = {});
-    bool PrepareIntegration(const CollaborationRequest& request, Verification& verify, QString& error) const;
+    bool PrepareIntegration(const CollaborationRequest& request, const QJsonObject& deliveryHashes,
+                            Verification& verify, QString& error) const;
     void Notify(const QString& projectId, qint64 number);
     IProjectModule* projects_ = nullptr;
     const ISessionRoster* roster_ = nullptr;
     IAgentTaskModule* tasks_ = nullptr;
     IChangeSetModule* changes_ = nullptr;
+    const IToolRunModule* tools_ = nullptr;
     QString directory_;
     QStringList recoveryWarnings_;
     QSet<qint64> quarantined_;

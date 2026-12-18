@@ -3,14 +3,18 @@
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
 #include "ISessionRoster.h"
+#include "IToolRunModule.h"
+#include "../Shared/DeliveryContract.h"
 #include "../Shared/IntegrationAcceptance.h"
 #include "../Shared/SessionDirectories.h"
 #include "../Shared/TicketBuildEvidence.h"
+#include "../Shared/TicketDeliveryScope.h"
 #include "../Shared/TicketSource.h"
 #include "../Shared/WorkspaceBinding.h"
 
 #include <QCryptographicHash>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <QSet>
@@ -41,6 +45,47 @@ using TicketSource::guestReadable;
 using TicketPaths::allowedName;
 using TicketPaths::safeRelative;
 using TicketPaths::inScope;
+
+bool publishedFiles(const IToolRunModule* tools, const CollaborationRequest& request, const QString& ticket,
+                    const AgentProject& project, const QStringList& paths,
+                    IWorkspaceSnapshotWriter::PublishedOutput& output, QString& workspaceId, QString& error) {
+    output.directory = project.outputDirectory;
+    output.driveIdentity = project.driveIdentityFor(output.directory);
+    QJsonObject binding;
+    if (!tools || output.directory.isEmpty() || output.driveIdentity.isNull() ||
+        !TicketBuildEvidence::identity(ticket,project.path,request.responderId,request.number,binding,error) ||
+        binding["projectRoot"] != project.path || binding["projectId"] != project.id ||
+        !SessionDirectories::samePath(binding["rootDriveIdentity"].toString(),project.rootDriveIdentity))
+        return fail(error,QStringLiteral("缺少有效的工单工作区或已绑定的外部输出目录。"));
+    workspaceId = binding["workspaceId"].toString();
+    if (workspaceId.isEmpty()) return fail(error,QStringLiteral("无法核对本次发布的工作区身份。"));
+    // A staged draft has no publication authority. Its final creation has the
+    // same receipt as a file created from inline text.
+    for (const auto& record : tools->Records(request.responderId)) {
+        const auto& call = record.call;
+        if (record.status != "completed" || call.name != "ticket_create_file" || call.verificationOnly ||
+            call.sessionId != request.responderId || call.threadId.isEmpty() || call.turnId.isEmpty() || call.callId.isEmpty() ||
+            call.ticketNumber != request.number || call.ticketRevision != request.revision ||
+            call.ticketDirectory != ticket || record.workspaceId != workspaceId || call.cwd != project.path ||
+            !SessionDirectories::samePath(call.rootDriveIdentity,project.rootDriveIdentity) ||
+            call.outputDirectory != output.directory || call.outputDriveIdentity.isNull() ||
+            !SessionDirectories::samePath(call.outputDriveIdentity,output.driveIdentity)) continue;
+        const auto name = call.arguments.value("path").toString();
+        const auto relative = DeliveryContract::outputFile(name);
+        if (relative.isEmpty() || !paths.contains(name)) continue;
+        const auto summary = QJsonDocument::fromJson(record.summary.toUtf8()).object();
+        const auto version = summary.value("version").toString();
+        if (summary["ok"] != true || summary["path"] != name || !TicketBuildEvidence::digest(version) ||
+            !SessionDirectories::samePath(summary["output_path"].toString(),QDir(output.directory).filePath(relative))) continue;
+        if (output.versions.contains(name) && output.versions.value(name) != version)
+            return fail(error,QStringLiteral("该附件存在冲突的发布版本，请核对后重新交付。"));
+        output.versions.insert(name,version);
+    }
+    for (const auto& path : paths)
+        if (ProjectOutputPath::isReserved(path) && !output.versions.contains(path))
+            return fail(error,QStringLiteral("此附件缺少接单方在本工单当前修订的成功发布回执：") + path);
+    return true;
+}
 
 bool ensureStore(const QString& data, const QString& store, QString& error) {
     ProjectFileAccess::Directory opened(data);
@@ -188,14 +233,15 @@ QString CollaborationModule::TicketDirectory(const QString& project, qint64 numb
     return WorkspaceBinding::ticket(projects_->DataDirectory(),project,number);
 }
 
-bool CollaborationModule::PrepareIntegration(const CollaborationRequest& request, Verification& verify, QString& error) const {
+bool CollaborationModule::PrepareIntegration(const CollaborationRequest& request, const QJsonObject& deliveryHashes,
+                                             Verification& verify, QString& error) const {
     verify = {};
     QList<CollaborationRequest> tickets;
     if (request.status == "delivered") tickets = IntegrationAcceptance::group(records_,request);
     if (tickets.isEmpty()) {
         // Even before any implementation delivery, an independent test must
         // match the live source manifest. A plain report has no such obligation.
-        if (!WorkflowRules::verificationOnly(request.workflow)) return true;
+        if (!WorkflowRules::verificationOnly(request.workflow) && !WorkflowRules::requiresBuild(request.workflow)) return true;
         tickets.append(request);
     }
     AgentProject project;
@@ -205,11 +251,11 @@ bool CollaborationModule::PrepareIntegration(const CollaborationRequest& request
     QMap<qint64,QString> directories;
     for (const auto& ticket : tickets)
         directories.insert(ticket.number,TicketDirectory(ticket.projectId,ticket.number));
-    verify = [tickets,root=project.path,identity=project.rootDriveIdentity,directories,signing=request.number,target]
+    verify = [tickets,root=project.path,identity=project.rootDriveIdentity,directories,signing=request.number,target,deliveryHashes]
              (QJsonObject& proof, QString& reason) {
-        if (tickets.size() == 1)
-            return IntegrationAcceptance::verify(tickets,root,directories,reason,nullptr,identity,target);
-        if (!IntegrationAcceptance::verify(tickets,root,directories,reason,&proof,identity,target)) return false;
+        if (!IntegrationAcceptance::verify(tickets,root,directories,reason,tickets.size() > 1 ? &proof : nullptr,
+                                           identity,target,deliveryHashes)) return false;
+        if (tickets.size() == 1) return true;
         QJsonArray members;
         for (const auto& ticket : tickets) {
             members.append(QJsonObject{{"number",ticket.number},{"revision",ticket.revision + (ticket.number == signing)},
@@ -256,6 +302,7 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     const auto& directories = session->relativeDirectories;
     AgentProject project;
     if (!SessionDirectories::boundProject(*projects_, projectId, project, error)) return false;
+    if (!direct && !TicketDeliveryScope::check(records_,*request,project,directories,error,roster_)) return false;
     const auto& projectRoot = project.path;
     const auto data = projects_->DataDirectory();
     const auto store = WorkspaceBinding::store(data,projectId);
@@ -314,6 +361,7 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
                 const auto files = changes_->Files(projectId,e->snapshotId,error);
                 if (!error.isEmpty()) return false;
                 for (const auto& file : files) {
+                    if (ProjectOutputPath::isReserved(file.path)) continue;
                     if (imports.contains(file.path) && imports.value(file.path).sha256 != file.sha256)
                         return fail(error,QStringLiteral("两个关联工单交付了不同版本的同一文件：") + file.path);
                     imports[file.path] = file;
@@ -325,6 +373,25 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     if (!copyDeliveryFiles(baseline, work, QDir(ticket).filePath("imports.json"), imports, error)) return false;
     root = work;
     writableDirectories = directories;
+    return true;
+}
+
+bool CollaborationModule::CurrentOutput(const QString& projectId, qint64 number, const Archive& archive, QString& error) const {
+    if (archive.outputRoot.isEmpty()) return true;
+    AgentProject project;
+    QJsonObject binding;
+    if (!SessionDirectories::boundProject(*projects_,projectId,project,error) ||
+        project.path != archive.projectRoot || project.outputDirectory != archive.outputRoot ||
+        !SessionDirectories::samePath(project.rootDriveIdentity,archive.projectDrive) ||
+        project.driveIdentityFor(archive.outputRoot).isNull() ||
+        !SessionDirectories::samePath(project.driveIdentityFor(archive.outputRoot),archive.outputDrive) ||
+        !ProjectFileAccess::DriveBinding::forPath(archive.outputRoot).matches(archive.outputDrive) ||
+        !WorkspaceBinding::load(TicketDirectory(projectId,number),binding,error) ||
+        binding["workspaceId"] != archive.workspaceId || binding["projectId"] != projectId ||
+        binding["projectRoot"] != archive.projectRoot || binding["number"].toInteger() != number ||
+        !SessionDirectories::samePath(binding["rootDriveIdentity"].toString(),archive.projectDrive) ||
+        binding["actorId"] != records_.value(number).responderId)
+        return fail(error,QStringLiteral("归档期间项目、工单工作区或输出目录绑定已变化，未提交交付。"));
     return true;
 }
 
@@ -341,7 +408,7 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
     if (projectRoot.isEmpty() || sourceRoot.isEmpty()) return fail(error, QStringLiteral("项目不存在。"));
 
     // Reject excluded files before Capture can persist their names or contents.
-    QStringList attachments;
+    QStringList attachments, sources;
     for (auto path : paths) {
         // Manual delivery accepts native separators and explicit current-directory components.
         // Validate before normalizing so a parent hop cannot disappear.
@@ -349,8 +416,12 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
             path = QDir::cleanPath(path.replace('\\', '/'));
         if (!safeRelative(path) || !allowedName(path) || path == ".")
             return fail(error, QStringLiteral("交付附件路径无效或属于受保护文件。"));
-        if (fromWorkOrder && !inScope(dirs, path))
+        if (ProjectOutputPath::isReserved(path)) {
+            if (!fromWorkOrder || sourceRoot != projectRoot || DeliveryContract::outputFile(path).isEmpty())
+                return fail(error,QStringLiteral("无法核对外部输出的工单工作区或附件路径。"));
+        } else if (fromWorkOrder && !inScope(dirs, path))
             return fail(error, QStringLiteral("此附件不属于接单会话的职责目录：") + path);
+        else sources.append(path);
         attachments.append(path);
     }
     // Private workspaces are already filtered by the host. Their parent repository may ignore the entire store.
@@ -359,22 +430,53 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
     CommandScratch::Target target;
     if (sourceRoot == projectRoot && !TicketBuildEvidence::bindTarget(*projects_,project,target,error)) return false;
     const auto ticket = TicketDirectory(request.projectId, request.number);
-    capture = [writer,ticket,sourceRoot,projectRoot,identity=project.rootDriveIdentity,attachments,request,target] {
+    IWorkspaceSnapshotWriter::PublishedOutput output;
+    QString workspaceId;
+    if (DeliveryContract::hasOutput(attachments) &&
+        !publishedFiles(tools_,request,ticket,project,attachments,output,workspaceId,error)) return false;
+    capture = [writer,ticket,sourceRoot,projectRoot,identity=project.rootDriveIdentity,attachments,sources,
+               request,target,output,workspaceId] {
         Archive result;
+        if (!output.versions.isEmpty()) {
+            result.projectRoot = projectRoot;
+            result.projectDrive = identity;
+            result.outputRoot = output.directory;
+            result.outputDrive = output.driveIdentity;
+            result.workspaceId = workspaceId;
+        }
         std::optional<ProjectFileAccess::DriveBinding> binding;
         if (sourceRoot == projectRoot) {
             binding.emplace(ProjectFileAccess::DriveBinding::forPath(sourceRoot));
             if (!SessionDirectories::checkRoot(sourceRoot,*binding,identity,result.error) ||
-                !TicketSource::checkIncluded(sourceRoot,attachments,result.error,&*binding,target)) return result;
+                (!sources.isEmpty() && !TicketSource::checkIncluded(sourceRoot,sources,result.error,&*binding,target))) return result;
         }
         const auto* drive = binding ? &*binding : nullptr;
         const auto validate = [&](const QList<ChangeSetFile>& files, QString& reason) {
             if (files.isEmpty()) return fail(reason, QStringLiteral("交付快照中没有可核对的附件。"));
             const auto proof = request.workflow.value("build").toObject();
-            return TicketBuildEvidence::validate(ticket, sourceRoot, request, files, reason,
+            auto execution = request;
+            QList<ChangeSetFile> sourceFiles;
+            if (!output.versions.isEmpty()) {
+                reason = DeliveryContract::checkSnapshot(request.workflow,attachments,files);
+                if (!reason.isEmpty()) return false;
+                for (const auto& file : files)
+                    if (!ProjectOutputPath::isReserved(file.path)) sourceFiles.append(file);
+                if (sourceFiles.isEmpty()) {
+                    if (!proof.isEmpty() || IntegrationAcceptance::developer(request) || WorkflowRules::verificationOnly(request.workflow))
+                        return fail(reason,QStringLiteral("外部输出不能替代本工单要求验证的项目源码。"));
+                    return true;
+                }
+                // A files-only contract was checked against the entire archive
+                // above. Its output names cannot be obligations on the source
+                // subset. Preserve every build/test obligation and receipt.
+                if (!WorkflowRules::requiresBuild(execution.workflow))
+                    execution.workflow.remove("deliveryContract");
+            }
+            return TicketBuildEvidence::validate(ticket, sourceRoot, execution, output.versions.isEmpty() ? files : sourceFiles, reason,
                 proof.value("callId").toString(),proof.value("candidate_version").toString(),drive,target);
         };
-        if (!writer->CaptureWorkspace(request.projectId, sourceRoot, attachments, validate, result.id, result.error, drive))
+        if (!writer->CaptureWorkspace(request.projectId,sourceRoot,attachments,validate,result.id,result.error,
+                                      drive,output.versions.isEmpty() ? nullptr : &output))
             result.id.clear();
         return result;
     };

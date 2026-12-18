@@ -66,11 +66,21 @@ inline QJsonObject verify(const QString& root, const QList<Input>& inputs, const
         const auto files = evidence.value("files").toObject();
         if (files.isEmpty() || (!expected.isEmpty() && files != expected))
             return unknown(QStringLiteral("已验收候选的构建输入清单为空或互相矛盾。"));
-        // Only direct work supplies a workflow here. Recheck its delivery
-        // criteria against the authenticated input paths on the worker.
-        if (!ticket.workflow.isEmpty() && (!WorkflowRules::canDeliver(ticket.workflow,files.keys()).isEmpty()
-            || ticket.workflow.value("build").toObject() != check))
+        if (WorkflowRules::requiresBuild(ticket.workflow)) {
+            // load() authenticated the contracted build and its execution key.
+            // The project input manifest can include many more files than the delivery.
+            if (!WorkflowRules::validStage(ticket.workflow) ||
+                (full && ticket.workflow.value("build").toObject() != check) ||
+                (!full && evidence["executionKey"] != WorkflowRules::detail::executionKey(check,call)))
+                return unknown(QStringLiteral("工单 %1 的交付约定与本次执行证明不一致。").arg(ticket.number));
+            const auto contract = ticket.workflow.value("deliveryContract").toObject();
+            for (const auto& file : contract.value("files").toArray())
+                if (!files.contains(file.toString()))
+                    return unknown(QStringLiteral("工单 %1 的构建输入未覆盖约定的交付文件。").arg(ticket.number));
+        } else if (!ticket.workflow.isEmpty() && (!WorkflowRules::canDeliver(ticket.workflow,files.keys()).isEmpty()
+            || ticket.workflow.value("build").toObject() != check)) {
             return unknown(QStringLiteral("直接任务的构建证据与验收条件不一致。"));
+        }
         expected = files;
     }
 
