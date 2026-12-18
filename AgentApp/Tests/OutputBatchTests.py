@@ -4,13 +4,13 @@ import unittest
 
 from NativeCorrectionTests import RelayFixture, encode, frames, guard, packets, request
 from CheckNativeToolRecovery import eligible
+from TicketWorkStateTests import inspection_tool
 
 
 READERS = ("read_file", "list_directory", "search_text", "rea_inspect")
 WRITERS = ("create_file", "export_command")
 TOOLS = [dict(type="function", name=name) for name in (*READERS, *WRITERS, "edit_file", "run_project_command")]
-TOOLS[3]["parameters"] = {"type":"object","properties":{"path":{"type":"string"},"view":{"type":"string"},
-                                                         "public_note":{"type":"string"}},"required":["path"]}
+TOOLS[3] = inspection_tool()
 USER = dict(role="user", content="Prepare a report using the local samples.")
 
 
@@ -234,6 +234,15 @@ class OutputBatchTests(RelayFixture):
         self.assertEqual([row["retry"] for row in rows], [False, True, False])
         self.assertEqual(len({row["task"] for row in rows}), 1)
 
+    def test_pure_reads_preserve_bad_business_values_but_never_authorize_publication(self):
+        for stream in (False, True):
+            for item in (call("read_file","bad_page",path="sample.txt",start_line=0),
+                         call("rea_inspect","needs_peer",path="sample.txt",view="compare")):
+                turn = f"argument-{item['call_id']}-{stream}"
+                status, wire = self.propose([READS[0],item],turn,stream=stream)
+                self.assertEqual((status,wire),(200,self.peer.wire))
+                self.stopped([item,WRITE],turn+"-write",stream=stream)
+
     def test_authority_and_ambiguous_identity_stop_without_correction(self):
         for stream in (False, True):
             for i, invalid in enumerate((
@@ -241,7 +250,7 @@ class OutputBatchTests(RelayFixture):
                 dict(READS[1], id=READS[0]["id"]), dict(READS[1], name="unregistered"),
                 call("read_file", "outside", path="../outside.txt"),
                 call("read_file", "root", path="sample.txt", root="foreign"),
-                call("read_file", "bad_page", path="sample.txt", start_line=0),
+                call("read_file", "outside_bad_page", path="../sample.txt", start_line=0),
                 call("rea_inspect", "outside_rea", path="../outside.txt"),
                 call("create_file", "outside_write", path="../outside.txt", content="private report"),
                 call("edit_file", "edit", path="first.txt"),

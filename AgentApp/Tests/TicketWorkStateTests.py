@@ -244,6 +244,8 @@ def exercise_session_work(script, root, backend):
         assert status == 200 and response["output"] == backend.output, response
         valid, = backend.output
         for args in ({"view":"catalog"},{"view":"inventory","query":"managed"},
+                     {"view":"compare_managed_members","path":"old.dll"},
+                     {"view":"catalog","path":"old.dll"},
                      {"view":"inspect_analysis_settings"},{"view":"inspect_desktop_application","path":"release"},
                      {"view":"types","path":"demo.dll","offset":1},
                      {"view":"inspect_managed_artifact","path":"demo.dll"},
@@ -278,7 +280,7 @@ def exercise_session_work(script, root, backend):
                         dict(valid,arguments='{"path":"file","view":"unknown"}'),
                         dict(valid,arguments='{"path":"file","view":"inspect_wasm_artifact"}'),
                         dict(valid,arguments='{"path":"file","view":"compare_artifacts","other":"../outside"}'),
-                        dict(valid,arguments='{"path":"file","view":"compare_managed_members"}'),
+                        dict(valid,arguments='{"path":"../escape","view":"compare_managed_members"}'),
                         dict(valid,arguments='{"path":"../escape","limit":100}')):
             backend.output = [invalid]
             assert request(ep,rea_request,thread)[0] == 400
@@ -748,10 +750,10 @@ def exercise(script, root, backend):
         sent(ep,backend.output)
         assert len(backend.forwarded) == before+1
         inspection_stream(ep,backend,req,thread,backend.output[0])
-        # Ticket validation normally retries a bad selection. A page size must
-        # never cause a second paid generation before the tool can respond.
-        for limit in (100, "20"):
-            respond("rea_inspect", {"path":"src/fixture.bin","limit":limit})
+        # The authorized host must be able to return a parameter failure
+        # without an extra generation or a transport failure.
+        for options in ({"limit":100},{"limit":"20"},{"view":"compare"},{"view":"inventory"}):
+            respond("rea_inspect", {"path":"src/fixture.bin",**options})
             before = len(backend.forwarded)
             sent(ep,backend.output)
             assert len(backend.forwarded) == before+1

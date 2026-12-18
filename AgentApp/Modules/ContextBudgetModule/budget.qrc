@@ -3,6 +3,7 @@
         <file>budget_guard.py</file>
         <file alias="DocumentLimits.def">../Shared/DocumentLimits.def</file>
         <file alias="TicketTools.def">../Shared/TicketTools.def</file>
+        <file alias="ReaViewInputs.def">../Shared/ReaViewInputs.def</file>
         <file>strata_count.py</file>
         <file>ticket_context.py</file>
         <file>context_projection.py</file>

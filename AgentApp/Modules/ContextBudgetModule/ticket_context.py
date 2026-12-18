@@ -10,12 +10,16 @@ import stat
 import threading
 
 
-def load_ticket_tools():
-    path = Path(__file__).with_name("TicketTools.def")
+def declaration_lines(name):
+    path = Path(__file__).with_name(name)
     if not path.is_file() and path.parent.name == "ContextBudgetModule":
         path = path.parent.parent / "Shared" / path.name
+    return path.read_text(encoding="ascii").splitlines()
+
+
+def load_ticket_tools():
     tools = {}
-    for line in path.read_text(encoding="ascii").splitlines():
+    for line in declaration_lines("TicketTools.def"):
         entry = re.fullmatch(r"TICKET_TOOL\(([a-z][a-z0-9_]*), *(File|Inspect|Edit|Process|Stage|Build), *(Query|Serial|Single|Exclusive)\)",line)
         if (not entry or entry[1] in tools or entry[3] == "Query" and entry[2] not in ("File","Inspect")
                 or entry[3] == "Serial" and entry[2] == "Stage"):
@@ -24,6 +28,19 @@ def load_ticket_tools():
     if not tools:
         raise ValueError("缺少工单工具定义")
     return tools
+
+
+def load_view_inputs():
+    """Exceptions to the host's one-path, no-method contract. Never grants a view."""
+    inputs = {}
+    for line in declaration_lines("ReaViewInputs.def"):
+        entry = re.fullmatch(r"REA_VIEW_INPUT\(([a-z][a-z0-9_]*), *([012]), *(true|false)\)",line)
+        if not entry or entry[1] in inputs:
+            raise ValueError("静态查阅输入定义无效")
+        inputs[entry[1]] = int(entry[2]), entry[3] == "true"
+    if not inputs:
+        raise ValueError("缺少静态查阅输入定义")
+    return inputs
 
 
 TICKET_TOOLS = load_ticket_tools()

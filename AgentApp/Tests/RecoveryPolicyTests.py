@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Modules" / "Contex
 import budget_guard as guard
 from NativeCorrectionTests import request as proposal, CALL, packets, frames
 from ContextProjectionTests import MAP, document, request, user
-from BudgetRelayTests import TICKET_DEFINITIONS, WORK_TOOLS, ticket_call_policy, workflow_summary
+from BudgetRelayTests import TICKET_DEFINITIONS, VIEW_INPUTS, WORK_TOOLS, ticket_call_policy, workflow_summary
 from CoordinatorOutputTests import ticket_declarations
 
 
@@ -202,6 +202,11 @@ class TicketGroupingTests(unittest.TestCase):
                 shutil.copyfile(source/entry.text,root/entry.get("alias",entry.text))
             spec = root/TICKET_DEFINITIONS.name
             self.assertEqual(spec.read_bytes(),TICKET_DEFINITIONS.read_bytes())
+            shapes = root/VIEW_INPUTS.name
+            self.assertEqual(shapes.read_bytes(),VIEW_INPUTS.read_bytes())
+            view = "fixture_delta"
+            shapes.write_text(shapes.read_text(encoding="ascii").rstrip() +
+                              f"\nREA_VIEW_INPUT({view}, 2, false)\n", encoding="ascii")
             with spec.open("a",encoding="ascii") as out:
                 for extra,(handler,group) in additions.items():
                     out.write(f"TICKET_TOOL({extra}, {handler}, {group})\n")
@@ -231,6 +236,19 @@ class TicketGroupingTests(unittest.TestCase):
                     self.validate(pair,dict(grants,**{extra:"query"}),"reject",deployed)
                 if handler == "Inspect":
                     self.validate((extra,"ticket_create_file"),grants,expected,deployed)
+                    if group == "Query":
+                        # A deployed shape never authorizes a view. Once granted
+                        # by this menu, an incomplete pair may only accompany reads.
+                        schema = self.tools[extra]["parameters"]["properties"]["view"]
+                        mixed = (extra,"ticket_create_file")
+                        with patch.dict(self.args[extra],view=view):
+                            self.validate(pair,grants,"reject",deployed)
+                            with patch.dict(schema,enum=[*schema["enum"],view]):
+                                for stream in (False,True):
+                                    self.validate(pair,grants,"forward",deployed,stream=stream)
+                                    self.validate(mixed,grants,"reject",deployed,stream=stream)
+                                    with patch.dict(self.args[extra],other="src/fixture.dat"):
+                                        self.validate(mixed,grants,"forward",deployed,stream=stream)
                     with patch.dict(self.args[extra],view="compare",other="src/reference.dat"):
                         self.validate(pair,grants,expected,deployed)
                         for field in ("path","other"):

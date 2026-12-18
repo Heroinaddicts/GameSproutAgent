@@ -30,6 +30,18 @@ CHECKPOINT_TOOL = {
 
 
 TICKET_DEFINITIONS = Path(__file__).resolve().parents[1] / "Modules" / "Shared" / "TicketTools.def"
+VIEW_INPUTS = TICKET_DEFINITIONS.with_name("ReaViewInputs.def")
+
+
+def view_inputs():
+    """Only exceptions to the default single-input shape live in this file."""
+    shapes = {}
+    for line in VIEW_INPUTS.read_text(encoding="ascii").splitlines():
+        row = re.fullmatch(r"REA_VIEW_INPUT\(([a-z][a-z0-9_]*), *([012]), *(true|false)\)", line)
+        if not row or row[1] in shapes:
+            raise ValueError("Missing or ambiguous view input declaration")
+        shapes[row[1]] = int(row[2]), row[3] == "true"
+    return shapes
 
 
 def ticket_call_policy(source=TICKET_DEFINITIONS):

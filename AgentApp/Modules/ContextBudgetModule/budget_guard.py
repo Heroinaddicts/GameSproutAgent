@@ -437,7 +437,7 @@ def check_coordinator_output(items, allowed, terminal=True, work_args=None, requ
                     raise error("工具调用参数不完整，未提交给执行器")
                 check_output_namespace(name,args,ticket_context)
                 if name in INSPECT_TOOLS:
-                    check_inspection_arguments(args)
+                    check_inspection_arguments(args,allowed[(namespace,name)]["parameters"])
                 if name == "export_command":
                     check_export_command(args, defer_target=defer_export)
                 if work_args and (args != work_args or not all(type(v) is int for v in args.values())):
@@ -731,50 +731,8 @@ BUFFER_TOKEN_BLOCK = 4096
 FILE_QUERIES = ticket_module.FILE_QUERIES
 FILE_DISCOVERY = FILE_QUERIES - {"ticket_read_file"}
 INSPECT_TOOLS = ticket_module.INSPECT_TOOLS
+VIEW_INPUTS = ticket_module.load_view_inputs()
 BUILD_TOOLS = ticket_module.BUILD_TOOLS
-OFFICIAL_REA_TOOLS = (
-    "inspect_managed_native_boundaries",
-    "recover_protobuf_descriptors",
-    "inspect_uniffi_library",
-    "inspect_apple_ips",
-    "inspect_devicetree",
-    "inspect_v8_code_cache",
-    "inspect_desktop_application",
-    "inspect_oci_image_layout",
-    "inspect_analysis_settings",
-    "inspect_artifact",
-    "compare_artifacts",
-    "inspect_managed_artifact",
-    "inspect_managed_members",
-    "inventory_managed_features",
-    "compare_managed_members",
-    "inspect_pe_imports",
-    "inspect_native_exports",
-    "inspect_pe_resources",
-    "inspect_pe_certificates",
-    "inspect_elf_notes",
-    "inspect_elf_dependencies",
-    "inspect_dwarf_units",
-    "inspect_rust_binary",
-    "inspect_go_binary",
-    "inspect_model_artifact",
-    "inspect_gpu_code_objects",
-    "inspect_maven_gradle_metadata",
-    "inspect_deb_package",
-    "inspect_nuget_nupkg",
-    "inspect_vsix_package",
-    "inspect_api_contract",
-    "inspect_apk_signature",
-    "inspect_python_pyc",
-    "inspect_baml",
-    "inspect_labview_artifact",
-    "inspect_il2cpp_metadata",
-    "inspect_elf_debug_link",
-    "inspect_erlang_beam",
-)
-INSPECTION_VIEWS = OFFICIAL_REA_TOOLS + ("overview", "strings", "imports", "exports", "sections", "pe_resources", "elf_notes",
-                    "assembly", "types", "references", "fields", "resources", "il", "compare", "wasm",
-                    "archive", "packages", "catalog", "inventory")
 INSPECTION_FIELDS = {"path", "other", "view", "query", "method", "offset", "limit", "public_note"}
 TICKET_QUERIES = ticket_module.DISCOVERY_TOOLS | {"ticket_read_draft"}
 MAX_INSPECTION_CALLS = DOC["WorkspaceBatch"]
@@ -786,6 +744,8 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
     """Validate the final snapshot and every earlier executable item before publishing any tool bytes."""
     if batch_policy and batch_policy.ticket:
         ticket_context = batch_policy.ticket
+    if batch_policy:
+        allowed = {key:tool for key,tool in batch_policy.functions.items() if key in allowed}
     identities, finished_calls, done_items = {}, {}, {}
     item_ids, indexes, final_arguments = {}, {}, set()
     argument_streams = {}
@@ -973,9 +933,19 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                 raise ToolSelectionError("本轮未绑定原生终端权限。")
             check_native(native, finished_calls)
         publications = set()
+        single = len(calls) == 1
         for item in calls:
             call_id = item["call_id"]
             args = finished_calls[call_id]
+            if single and batch_policy:
+                # Check scope before any proposal can earn a correction.
+                # A replacement must still satisfy its complete contract.
+                read = item["name"] in ticket_module.DISCOVERY_TOOLS
+                if batch_policy.ticket and (read or batch_policy.corrected):
+                    batch_policy.ticket_proposal(item,args,standalone=True,
+                                                 read_only=read and not batch_policy.corrected)
+                elif item["name"] in PROJECT_READS:
+                    batch_policy.project_read(item,args,output_context or {})
             if item["name"] == "ticket_checkpoint":
                 try:
                     check_checkpoint_arguments(args, checkpoint_fields[identities[call_id]])
@@ -1003,17 +973,6 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                 check_action(item)
         if calls and check_workspace:
             check_workspace()
-        if len(calls) == 1 and batch_policy and batch_policy.corrected:
-            # The discarded batch confers no execution rights. Validate a fresh
-            # selection on the current menu, including ordinary standalone tools.
-            item = calls[0]
-            batch_policy.ticket_proposal(item,finished_calls[item["call_id"]],standalone=True)
-        elif (len(calls) == 1 and ticket_context and ticket_context.get("work_state",{}).get("workflow")
-              and calls[0]["name"] in INSPECT_TOOLS):
-            # Only the scope is a dispatch condition for a normal inspection.
-            # The host owns view-specific parameter errors and their receipts.
-            item = calls[0]
-            check_ticket_scope(finished_calls[item["call_id"]],{},ticket_context,item["name"])
         if len(calls) > 1:
             if not batch_policy:
                 raise BatchError("本轮仅可提交一个工具调用，请等待回执")
@@ -1633,7 +1592,8 @@ def batch_value(value, spec, closed):
                 and (not spec.get("uniqueItems") or len({json.dumps(v,sort_keys=True) for v in value}) == len(value))
                 and all(batch_value(v,spec.get("items",{}),closed) for v in value))
     if isinstance(value,str):
-        return (spec.get("minLength",0) <= len(value) <= spec.get("maxLength",len(value))
+        units = len(value.encode("utf-16-le")) // 2
+        return (spec.get("minLength",0) <= units <= spec.get("maxLength",units)
                 and (not closed or not re.search(r"[\x00\ud800-\udfff]",value))
                 and (not closed or "pattern" not in spec or re.search(spec["pattern"],value) is not None))
     if type(value) in (int,float):
@@ -1652,32 +1612,43 @@ def check_batch_fields(args, schema, *, closed=False):
     raise ToolSelectionError("工具参数与本轮声明不一致")
 
 
-def project_query(name, args, context, fields):
-    """Compare effective pages even for name-only registrations. The tool host
-    resolves roots and checks filesystem permissions. Never open a model path here.
+def read_fields(args, schema):
+    """A receipt can explain a bad value, never confer an undeclared capability."""
+    if not isinstance(schema,dict):
+        raise ToolSelectionError("缺少本轮读取声明。")
+    fields = schema.get("properties",{})
+    if (not isinstance(fields,dict) or "properties" in schema and args.keys() - fields.keys()
+            or len(encode(args)) > DOC["CallBytes"]):
+        raise ToolSelectionError("读取请求超出本轮工具声明或参数上限。")
+    return fields
+
+
+def project_query(name, args, context, fields, *, strict=True):
+    """Compare effective pages on a copy. Only independent reads may rely
+    on host receipts for bad business parameters. Never change the call.
     """
     args = dict(args)
     if name in SHARED_READS and args.keys() - SHARED_READS[name] - {"root"}:
         raise ToolSelectionError("批量读取含未声明的参数")
-    for key, value in args.items():
-        if key in ("offset","limit","start_line","line_count"):
-            if type(value) is not int or value < (0 if key == "offset" else 1):
-                raise ToolSelectionError("批量读取的页码或数量无效")
-        elif not isinstance(value, str) or "\0" in value:
-            raise ToolSelectionError("批量读取的文本参数无效")
+    if strict:
+        for key, value in args.items():
+            if key in ("offset","limit","start_line","line_count"):
+                if type(value) is not int or value < (0 if key == "offset" else 1):
+                    raise ToolSelectionError("批量读取的页码或数量无效")
+            elif not isinstance(value, str) or "\0" in value:
+                raise ToolSelectionError("批量读取的文本参数无效")
+        if name in INSPECT_TOOLS:
+            check_inspection_shape(args,fields)
     note = args.pop("public_note","")
-    if name in SHARED_READS and not valid_text(note, DOC["NoteUnits"]):
+    if strict and name in SHARED_READS and not valid_text(note, DOC["NoteUnits"]):
         raise ToolSelectionError("批量读取的说明过长")
     for key, spec in fields.items():
         if "default" in spec and key != "public_note":
             args.setdefault(key, spec["default"])
     if name in INSPECT_TOOLS:
-        # check_inspection_arguments already checked the view and its path pair.
-        args.setdefault("view","overview")
-        if "method" in args:
-            if args["view"] != "il" or not re.fullmatch(r"0x06[0-9a-fA-F]{6}",args["method"]):
-                raise ToolSelectionError("批量读取的方法标识无效")
+        if isinstance(args.get("method"),str):
             args["method"] = args["method"].lower()
+            args["query"] = ""  # The host selects a method directly instead of filtering its name.
         args.setdefault("query","")
     else:
         labels = context.get("workspace_labels",context.get("relative_directories")) or []
@@ -1687,25 +1658,33 @@ def project_query(name, args, context, fields):
             args.setdefault("root",labels[0])
         if name == "read_file":
             page = effective_read_page(args)
-            if not args.get("path") or not page:
+            if strict and (not args.get("path") or not page):
                 raise ToolSelectionError("批量读取需要文件路径和有效起始行")
-            args["start_line"],args["line_count"] = page
-        if name == "search_text":
+            if page:
+                args["start_line"],args["line_count"] = page
+        if strict and name == "search_text":
             query = args.get("query","")
             if not query or len(query.encode("utf-16-le")) > 1024 or re.search(r"[\r\n]",query):
                 raise ToolSelectionError("批量搜索需要有效的单行查询文本")
-        args.setdefault("path",".")
+        if name != "read_file":
+            args.setdefault("path",".")
     if name == "list_directory" or name in INSPECT_TOOLS:
         args.setdefault("offset",0)
+        if type(args["offset"]) is float and args["offset"].is_integer():
+            args["offset"] = int(args["offset"])
     if name != "read_file":
         # ToolArguments::PageSize caps are not schema maxima. Requests over
         # these sizes are valid and map to the same host page.
         default,cap = (20,64) if name in INSPECT_TOOLS else {"list_directory":(80,200),"search_text":(30,100)}[name]
-        args["limit"] = min(args.get("limit",default),cap)
-    if "query" in args:
+        limit = args.setdefault("limit",default)
+        if type(limit) is int or type(limit) is float and limit.is_integer():
+            args["limit"] = min(int(limit),cap)
+    if isinstance(args.get("query"),str):
         args["query"] = args["query"].casefold()
     for key in ("path","other"):
         if key in args:
+            if not isinstance(args[key],str):
+                raise ToolSelectionError("批量查询需要项目内相对路径")
             path = args[key].replace("\\","/")
             if not path or path.startswith("/") or ".." in path.split("/"):
                 raise ToolSelectionError("批量查询需要项目内相对路径")
@@ -1726,9 +1705,9 @@ def check_project_peer(name, args, schema, context, publication):
         project_query(name, args, context, fields)
 
 
-def ticket_arguments(name, args, fields, context):
+def ticket_arguments(name, args, fields, context, *, strict=True):
     """Validate common input and compare equivalent pages, independently of the grouping grant."""
-    if ("root" in args or not valid_text(args.get("public_note",""),DOC["NoteUnits"])
+    if ("root" in args or strict and not valid_text(args.get("public_note",""),DOC["NoteUnits"])
             or len(encode(args)) > DOC["CallBytes"]):
         raise BatchError("工单操作未通过当前参数核验。")
     check_output_namespace(name,args,context)
@@ -1740,7 +1719,7 @@ def ticket_arguments(name, args, fields, context):
     # TicketFileTools reuses the project readers without a root selector.
     reader = name if name in INSPECT_TOOLS else name.removeprefix("ticket_")
     if reader in PROJECT_READS:
-        return project_query(reader,args,{},fields)
+        return project_query(reader,args,{},fields,strict=strict)
     args = dict(args)
     args.pop("public_note",None)
     for key,spec in fields.items():
@@ -1749,11 +1728,17 @@ def ticket_arguments(name, args, fields, context):
     if "pattern" in fields:
         # The ticket-only wildcard is a basename, not another path.
         pattern = args.get("pattern")
-        pattern = pattern.removeprefix("**/") if isinstance(pattern,str) else ""
+        if isinstance(pattern,str):
+            pattern = pattern.removeprefix("**/")
+            if "/" in pattern or "\\" in pattern:
+                raise BatchError("工单文件查询参数无效。")
+            args["pattern"] = pattern.casefold()
         limit = args.get("limit",1)
-        if not pattern or not valid_text(pattern,255) or "/" in pattern or "\\" in pattern or type(limit) is not int or limit < 1:
+        if strict and (not pattern or not valid_text(pattern,255) or type(limit) is not int or limit < 1):
             raise BatchError("工单文件查询参数无效。")
-        args.update(pattern=pattern.casefold(),path=args.get("path","."))
+        if type(limit) is int or type(limit) is float and limit.is_integer():
+            args["limit"] = min(int(limit),fields.get("limit",{}).get("maximum",limit))
+        args.setdefault("path",".")
     return args
 
 
@@ -1914,7 +1899,15 @@ class BatchPolicy:
                 return
         raise BatchError("本轮已提交该操作，不能重复执行。")
 
-    def ticket_proposal(self, item, args, *, standalone=False):
+    def project_read(self, item, args, context, *, strict=False):
+        tool = self.functions.get((item.get("namespace") or "",item["name"]))
+        if not tool:
+            raise UnavailableToolError()
+        schema = tool.get("parameters",{})
+        fields = check_batch_fields(args,schema,closed=item["name"] in INSPECT_TOOLS) if strict else read_fields(args,schema)
+        return project_query(item["name"],args,context,fields,strict=strict)
+
+    def ticket_proposal(self, item, args, *, standalone=False, read_only=False):
         name = item["name"]
         tool = self.functions.get((item.get("namespace") or "",name))
         if not tool:
@@ -1923,12 +1916,13 @@ class BatchPolicy:
             grant = self.ticket_grants.get(name)
             if not grant or self.ticket.get("verificationOnly") and grant != "query":
                 raise BatchError("本批包含未获分组或重选权限的工单操作。")
-        fields = check_batch_fields(args,tool.get("parameters"),closed=True)
+        fields = (read_fields(args,tool.get("parameters",{})) if read_only
+                  else check_batch_fields(args,tool.get("parameters"),closed=True))
         if name not in WORK_TOOLS:
             return args
         if name not in self.ticket["work_state"]["workflow"]["allowed_tools"]:
             raise BatchError("工单操作不在本轮授权范围内。")
-        normalized = ticket_arguments(name,args,fields,self.ticket)
+        normalized = ticket_arguments(name,args,fields,self.ticket,strict=not read_only)
         check_ticket_scope(args,fields,self.ticket,name)
         if name in ticket_module.PROCESS_TOOLS:
             self.check_process(name,args)
@@ -1963,6 +1957,10 @@ class BatchPolicy:
             # Native project collaboration retains its own grouping rules.
             if any(i["name"] == "create_file" and {"part","final"} & arguments[i["call_id"]].keys() for i in calls):
                 raise BatchError("分段写入须单独提交，请等待当前段的回执。")
+            mixed = not names.keys() <= PROJECT_READS
+            for item in calls:
+                if item["name"] in PROJECT_READS:
+                    self.project_read(item,arguments[item["call_id"]],context or {},strict=mixed)
             return
         # validate_governed checked the entire stream, live native handles and
         # output restrictions. No grouping decision until every peer is proven.
@@ -1991,6 +1989,18 @@ class BatchPolicy:
             raise BatchError("协调会话须单独提交文档或分段，不能与派单和收件合批。")
         if self.regroup:
             raise BatchError("工单分组纠正时只能选择一个操作，等待真实回执。")
+        # An independent read may fail with its own native receipt. A mixed
+        # proposal or a candidate for regrouping still needs strict proof for
+        # every item. Do not catch authorization failures or split the batch.
+        if len(calls) <= MAX_INSPECTION_CALLS and all(i["name"] in self.queries for i in calls):
+            pages = set()
+            for item in calls:
+                args = arguments[item["call_id"]]
+                page = (self.project_read(item,args,context or {}) if output
+                        else self.ticket_proposal(item,args,read_only=True))
+                pages.add((item["name"],json.dumps(page,sort_keys=True)))
+            if len(pages) == len(calls):
+                return
         queries = set()
         read_paths, edit_paths = set(), set()
         reads = serial = 0
@@ -2001,7 +2011,7 @@ class BatchPolicy:
                 key = item.get("namespace") or "", item["name"]
                 if key not in self.functions or name not in PROJECT_READS | OUTPUT_TOOLS:
                     raise ToolSelectionError("批量调用包含当前菜单未开放的工具")
-                fields = check_batch_fields(args, self.functions[key].get("parameters",{}))
+                fields = check_batch_fields(args, self.functions[key].get("parameters",{}),closed=name in INSPECT_TOOLS)
             elif self.ticket:
                 args = self.ticket_proposal(item,args)
                 if name in self.serial:
@@ -2525,29 +2535,30 @@ def inspection_name(name, namespace=""):
         or name.startswith("mcp__rea__")))
 
 
-def check_inspection_arguments(args):
-    # The tool runner resolves the path against its bound workspace and
-    # validates the file. Never accept a caller-selected root or target URL.
-    if args.keys() - INSPECTION_FIELDS:
+def check_inspection_arguments(args, schema):
+    # Check every supplied target, even when it is extraneous for this view.
+    # An authorized read gets its own native tool receipt for business errors.
+    fields = read_fields(args,schema)
+    if args.keys() - fields.keys() or args.keys() - INSPECTION_FIELDS:
         raise ToolSelectionError("静态查阅参数超出本轮工具声明。")
-    view = args.get("view", "overview")
-    if view not in INSPECTION_VIEWS:
+    view = fields.get("view",{})
+    if "view" in args and (not isinstance(view,dict) or not isinstance(view.get("enum"),list)
+                           or not isinstance(args["view"],str) or args["view"] not in view["enum"]):
         raise ToolSelectionError("静态查阅视图不在本轮可用范围内。")
-    paired = view in ("compare", "compare_artifacts", "compare_managed_members")
-    fields = () if view in ("catalog", "inventory", "inspect_analysis_settings") else ("path", "other") if paired else ("path",)
-    if set(fields) != args.keys() & {"path", "other"}:
-        raise ToolSelectionError("工具清单和运行参数无需路径，对比需要 path 和 other，其他视图需要 path")
-    for field in fields:
-        path = args[field]
-        if (not isinstance(path, str) or not path.strip() or path == "." or path.startswith(("/", "\\"))
-                or ":" in path or "\x00" in path or ".." in path.replace("\\", "/").split("/")):
+    for field in ("path","other"):
+        if field in args and not correction_path(args[field],query=True):
             raise ToolSelectionError("静态查阅需要项目内的相对文件路径。")
-    # The host validates method, offset and limit. Let it return a recoverable
-    # tool receipt instead of interrupting the stream or repeating inference.
-    for field, limit in (("query", 128), ("public_note", DOC["NoteUnits"])):
-        value = args.get(field, "")
-        if not valid_text(value, limit):
-            raise ToolSelectionError(f"静态查阅的 {field} 须为不超过 {limit} 个 UTF-16 单元的文本")
+
+
+def check_inspection_shape(args, fields):
+    # A mixed proposal or a regroup may not rely on a failed read to
+    # prevent a separate operation from executing.
+    view = args.get("view",fields.get("view",{}).get("default"))
+    count, method = VIEW_INPUTS.get(view,(1,False))
+    paths = ("path","other")
+    if (set(paths[:count]) != args.keys() & set(paths)
+            or "method" in args and (not method or not fields["method"].get("pattern"))):
+        raise ToolSelectionError("静态查阅参数不符合本轮声明，不能与其他操作一起提交。")
 
 
 def bind_inspection(req, context, directory, direct):
@@ -4457,10 +4468,10 @@ class Handler(BaseHTTPRequestHandler):
                     req.pop("tool_choice",None)
             self.coordinator_tools = None
             if verification or context.get("dispatch_only") or context.get("opening_work_inbox") or scoped or self.governed_stage:
-                self.coordinator_tools = set()
+                self.coordinator_tools = {}
                 for namespace, tool in declared_functions(req.get("tools")):
                     key = namespace, tool["name"]
-                    self.coordinator_tools.add(key)
+                    self.coordinator_tools[key] = tool
                     if tool["name"] == "ticket_checkpoint":
                         self.checkpoint_fields[key] = tool.get("parameters", {}).get("properties", {})
             path = (projection.confirmed_path(req, context) if output_parts_required(context)
@@ -5147,7 +5158,7 @@ class Handler(BaseHTTPRequestHandler):
             inspection_only = buffered and allowed is None
             if inspection_only:
                 guarded = available_project_tools(req) & (INSPECT_TOOLS | {"export_command"})
-                allowed = {("", name) for name in guarded}
+                allowed = {key:tool for key,tool in self.batch_policy.functions.items() if key[1] in guarded}
             isolated = self.runtime_context.get("isolated_work_order")
             direct = not isolated and "workflow" in self.runtime_context.get("work_state", {})
             scoped = buffered and not governed and not inspection_only and (direct or isolated)

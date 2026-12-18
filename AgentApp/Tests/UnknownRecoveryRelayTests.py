@@ -13,6 +13,7 @@ from ContextProjectionTests import HEADER, request, user
 from DeepSeekFineCountTests import harness
 from RecoveryRelayTests import FLASH, GUARD, bind, reply
 from RecoveryMemoryTests import MemoryPeer
+from budget_guard import DOC
 
 
 DIAGNOSIS = "AgentApp diagnosis"
@@ -66,6 +67,7 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
         payload["client_metadata"]["x-codex-turn-metadata"] = json.dumps(dict(turn_id=self.turn, request_kind="turn"))
         schema = dict(type="object", required=["path"], additionalProperties=False, properties=dict(
             path=dict(type="string"), start_line=dict(type="integer", minimum=1),
+            public_note=dict(type="string", maxLength=DOC["NoteUnits"]),
             line_count=dict(type="integer", minimum=1, maximum=max_count)))
         tool = dict(type="function", name="read_file", parameters=schema)
         payload.update(model=FLASH, tools=[tool])

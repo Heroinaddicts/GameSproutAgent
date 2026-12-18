@@ -14,6 +14,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from BudgetRelayTests import workflow_summary, agent_facts, encode, read_facts, request, ticket_call_policy
+from TicketWorkStateTests import inspection_tool
 
 
 ORIGIN = "https://api.deepseek.com/v1"
@@ -208,8 +209,7 @@ def check_output_parts(guard, root, projection):
         {"name":"create_file","type":"function","parameters":{"type":"object",
          "properties":{"path":{"type":"string"},"content":{"type":"string"},"part":{},"final":{}},
          "required":["path","content","part","final"]}},
-        {"name":"rea_inspect","type":"function","parameters":{"type":"object",
-         "properties":{"path":{"type":"string"}}}}]
+        inspection_tool()]
     history = [{"role":"user","content":"我要你出完整的策划案，用html格式。"}]
     for index in range(10):
         query = {"path":"demo.dll","view":"il","offset":index*10}

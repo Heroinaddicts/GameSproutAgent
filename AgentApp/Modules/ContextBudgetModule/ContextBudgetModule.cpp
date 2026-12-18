@@ -113,6 +113,7 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     const auto bundles = scripts.entryList({QStringLiteral("*.py"), QStringLiteral("*.def")}, QDir::Files);
     if (!bundles.contains(QStringLiteral("budget_guard.py")) ||
         !bundles.contains(QStringLiteral("DocumentLimits.def")) ||
+        !bundles.contains(QStringLiteral("ReaViewInputs.def")) ||
         !bundles.contains(QStringLiteral("TicketTools.def"))) return false;
     for (const QString& name : bundles) {
         QFile resource(scripts.filePath(name));
