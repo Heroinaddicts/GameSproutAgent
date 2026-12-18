@@ -127,6 +127,10 @@ flowchart TD
 
 [输出策略](../AgentApp/Modules/CodexAdapterModule/OutputPolicy.cpp)确定本回合可用的发布方式和目标。[历史恢复](../AgentApp/Modules/CodexAdapterModule/DocumentHistory.cpp)从过往事件重建文档记录。[文档交付](../AgentApp/Modules/CodexAdapterModule/DocumentDelivery.cpp)管理分段进度、草稿读写顺序和发布回执。协议适配器负责收发请求、核对回合与权限、转交工具。正式发布仍需工具执行成功。用户看见的文件卡片指向实际交付结果。模型文字、部分草稿和失败回执都不能使工单自动签收。
 
+[本轮输出位置](../AgentApp/Modules/Shared/OutputIntent.h)从当前项目设置开始。列举历史产物、引用输入文件和描述核验结果都不能替换本轮目录。用户明确给出的目录只作用于当前任务，单独指定文件名时沿用项目目录设置。模型的工具参数不能扩大这个范围。实际创建文件前，宿主仍须核对会话权限、目标目录、文件名和已有草稿。
+
+排查发送前被拦截的只读回顾消息时，可以将原文和项目输出目录以 JSON 对象 `{"messages":["原文"],"directory":"绝对路径"}` 通过标准输入交给 `AgentTaskIntentTests --replay-output-intent`。该检查要求保持只读、沿用项目输出目录、没有指定文件或修订对象。原文只用于本机验收，不写进测试夹具。工具纠正和实际发布另由 `Agent.Context.OutputBatch`、`Agent.Context.NativeOutputBatch` 覆盖。
+
 ### 报告任务怎样使用多个工具
 
 受保护的输出任务在收集资料时可以一次提交最多八个不同的只读查询。可用范围取自当轮已授权的工具，输出文件是否分段不改变这个范围。中继先检查完整回复，再将原始调用交给 GameSproutCodex。内核调度原生动态工具，宿主按调用编号逐条返回结果。文件发布和命令导出仍须各自单独提交。[文档限制](../AgentApp/Modules/Shared/DocumentLimits.def)供工具声明、宿主执行与中继共同读取。
