@@ -1,0 +1,7 @@
+REA_VIEW_INPUT(catalog, 0, false)
+REA_VIEW_INPUT(inventory, 0, false)
+REA_VIEW_INPUT(inspect_analysis_settings, 0, false)
+REA_VIEW_INPUT(compare, 2, false)
+REA_VIEW_INPUT(compare_artifacts, 2, false)
+REA_VIEW_INPUT(compare_managed_members, 2, false)
+REA_VIEW_INPUT(il, 1, true)

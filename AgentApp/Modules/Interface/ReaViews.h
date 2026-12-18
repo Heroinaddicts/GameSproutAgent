@@ -2,6 +2,7 @@
 
 #include <QList>
 #include <QString>
+#include <QStringView>
 
 // The workbench, MCP declaration and receipts use the same public view IDs.
 // A catalog entry is metadata only. It never supplies executable code.
@@ -84,9 +85,29 @@ inline const Entry* officialEntry(const QString& id) {
     return nullptr;
 }
 
-inline bool needsOther(const QString& id) {
-    return id=="compare" || id=="compare_artifacts" || id=="compare_managed_members";
+// Shape only. The active schema, not these exceptions, grants access to a view.
+struct InputShape {
+    int paths = 1;
+    bool allowMethod = false;
+    bool needsFile() const { return paths > 0; }
+    bool needsOther() const { return paths == 2; }
+};
+
+inline InputShape inputs(QStringView id) {
+    struct Rule { QStringView name; InputShape shape; };
+    static constexpr Rule exceptions[] = {
+#define REA_VIEW_INPUT(name, count, allow) {u"" #name, {count, allow}},
+#include "../Shared/ReaViewInputs.def"
+#undef REA_VIEW_INPUT
+    };
+    for (const auto& rule : exceptions)
+        if (rule.name == id) return rule.shape;
+    return {};
 }
+
+// Directory inspections use the same project-relative path field as a single file.
+inline bool needsFile(const QString& id) { return inputs(id).needsFile(); }
+inline bool needsOther(const QString& id) { return inputs(id).needsOther(); }
 
 inline QString label(const QString& id) {
     if (const auto* entry=officialEntry(id)) return entry->label;
@@ -95,9 +116,5 @@ inline QString label(const QString& id) {
 }
 inline bool needsDirectory(const QString& id) {
     return id=="inspect_desktop_application" || id=="inspect_oci_image_layout";
-}
-// Directory inspections use the same project-relative path field as a single file.
-inline bool needsFile(const QString& id) {
-    return id!="catalog" && id!="inventory" && id!="inspect_analysis_settings";
 }
 } // namespace ReaViews

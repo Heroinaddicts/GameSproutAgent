@@ -659,7 +659,7 @@ QJsonArray Definitions() {
          {"kind",QJsonObject{{"type","string"},{"enum",QJsonArray{"more","file","replacement"}}}}},
         {"path","text","kind"}));
     defs.append(definition("ticket_read_draft","Read staged or failed text from this ticket revision. Offset counts UTF-16 units.",
-        {{"path",str},{"draft_id",str},{"offset",QJsonObject{{"type","integer"},{"minimum",0}}}},{"path","draft_id"}));
+        {{"path",str},{"draft_id",str},{"offset",QJsonObject{{"type","integer"},{"minimum",0},{"maximum",MaxFileBytes}}}},{"path","draft_id"}));
     defs.append(definition("ticket_create_file",QStringLiteral("Create a missing UTF-8 text file in an assigned directory. Provide exactly one of complete content or a saved full-file draft_id. An existing file is never overwritten. For large content use ticket_stage_text first (entire JSON request <=%1 bytes, file <=8 MiB).").arg(DocumentLimits::CallBytes),
         {{"path",str},{"content",str},{"draft_id",str}},{"path"}));
     const QJsonObject lineNumber{{"type","integer"},{"minimum",1}};
@@ -893,6 +893,7 @@ Result Execute(const ProjectToolCall& call,const QStringList& writable,const QSt
         if (pattern.isEmpty() || pattern.size()>255 || pattern.contains('/') || pattern.contains('\\') || !QFileInfo(path).isDir())
             return error("INVALID_ARGUMENT","Use a basename glob such as *.go, and supply the directory in path.",rel);
         const auto matcher=QRegularExpression::fromWildcard(pattern,Qt::CaseInsensitive);
+        if (!matcher.isValid()) return error("INVALID_ARGUMENT","Expected a valid basename wildcard.",rel);
         QJsonArray matches;
         bool stopped=false;
         int seen=0;

@@ -19,6 +19,7 @@
 #include <QJsonDocument>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QStringList>
 #include <memory>
 
 namespace ReaInspect {
@@ -27,21 +28,32 @@ constexpr int MaxBytes = ReaInput::MaxBytes;
 constexpr int OutputBytes = 64 * 1024;
 constexpr int TimeoutMs = 15000;
 constexpr ToolArguments::PageSize ResultPage{20,64};
-inline const QString MethodPattern = QStringLiteral("^0x06[0-9a-fA-F]{6}$");
 
 inline QJsonObject Definition() {
     auto limit = ResultPage.schema();
     limit["default"] = ResultPage.defaultSize;
     QJsonArray views;
-    for (const auto& view : ReaViews::all()) views.append(view.id);
-    for (const auto& view : ReaViews::official()) views.append(view.id);
+    QStringList noPath, pairs, methods, directories;
+    const auto append = [&](const QList<ReaViews::Entry>& entries) {
+        for (const auto& view : entries) {
+            views.append(view.id);
+            const auto shape = ReaViews::inputs(view.id);
+            if (!shape.needsFile()) noPath.append(view.id);
+            if (shape.needsOther()) pairs.append(view.id);
+            if (shape.allowMethod) methods.append(view.id);
+            if (ReaViews::needsDirectory(view.id)) directories.append(view.id);
+        }
+    };
+    append(ReaViews::all());
+    append(ReaViews::official());
     const QJsonObject properties{
-        {"path",QJsonObject{{"type","string"},{"description","Omit for catalog, inventory, inspect_analysis_settings. For inspect_desktop_application or inspect_oci_image_layout use a subdirectory (512 entries, 32 MiB total). Otherwise use a file up to 32 MiB. Project-relative, no links."}}},
-        {"other",QJsonObject{{"type","string"},{"description","Required only for compare, compare_artifacts and compare_managed_members. Project-relative newer file."}}},
+        {"path",QJsonObject{{"type","string"},{"description",QStringLiteral("Omit for %1. For %2 use a subdirectory (512 entries, 32 MiB total). Otherwise use a file up to 32 MiB. Project-relative, no links.")
+            .arg(noPath.join(", "),directories.join(" or "))}}},
+        {"other",QJsonObject{{"type","string"},{"description",QStringLiteral("Required only for %1. Project-relative newer file.").arg(pairs.join(", "))}}},
         {"view",QJsonObject{{"type","string"},{"enum",views},{"default","overview"}}},
         {"query",QJsonObject{{"type","string"},{"maxLength",128},{"description","Case-insensitive literal substring. In il view filters Type::Method names only."}}},
-        {"method",QJsonObject{{"type","string"},{"pattern",MethodPattern},
-            {"description","Only for il. Omit to list methods. Pass a MethodDef token from that list, e.g. 0x06000001, to see instructions."}}},
+        {"method",QJsonObject{{"type","string"},{"pattern","^0x06[0-9a-fA-F]{6}$"},{"maxLength",10},
+            {"description",QStringLiteral("Only for %1. Omit to list methods. Pass a MethodDef token from that list, e.g. 0x06000001, to see instructions.").arg(methods.join(", "))}}},
         {"offset",QJsonObject{{"type","integer"},{"minimum",0},{"maximum",MaxBytes},
             {"description","Zero-based result row, not byte address. Use next_offset to continue the same list or method."}}},
         {"limit",limit}
@@ -308,20 +320,24 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
                            const CommandScratch::Target& scratchTarget) {
     if (stop()) return stopped();
     static const auto definition = Definition();
-    const auto issue = ToolArguments::Check(definition["name"].toString(),definition["inputSchema"].toObject(),args);
+    static const auto schema = definition["inputSchema"].toObject();
+    static const auto fields = schema["properties"].toObject();
+    const auto issue = ToolArguments::Check(definition["name"].toString(),schema,args);
     if (!issue.isEmpty()) return failure("INVALID_ARGUMENT",issue.left(512));
-    const auto path = args["path"].toString(), view = args["view"].toString("overview");
+    const auto path = args["path"].toString();
+    const auto view = args["view"].toString(fields["view"].toObject()["default"].toString());
     const auto query = args["query"].toString();
     const int limit = ResultPage.from(args,"limit");
-    if (query.size()>128 || query.contains(QChar::Null) || !query.isValidUtf16())
-        return failure("INVALID_ARGUMENT",QStringLiteral("query 只接受最长 128 字符的普通文本。"));
-    if (ReaViews::needsFile(view)!=args.contains("path") || ReaViews::needsOther(view)!=args.contains("other"))
-        return failure("INVALID_ARGUMENT",QStringLiteral("工具清单和运行参数无需路径。对比需要 path 和 other，其他视图需要 path。"));
-    if (view!="il" && args.contains("method"))
-        return failure("INVALID_ARGUMENT",QStringLiteral("只有 IL 视图支持 method。"));
-    static const QRegularExpression token(MethodPattern);
+    const auto shape = ReaViews::inputs(view);
+    if (shape.needsFile()!=args.contains("path") || shape.needsOther()!=args.contains("other"))
+        return failure("INVALID_ARGUMENT",!shape.needsFile() ? QStringLiteral("此视图请省略 path 和 other。")
+            : shape.needsOther() ? QStringLiteral("此视图需要同时提供 path 和 other。")
+                                 : QStringLiteral("此视图需要 path，请省略 other。"));
+    if (!shape.allowMethod && args.contains("method"))
+        return failure("INVALID_ARGUMENT",QStringLiteral("此视图不支持 method，请省略该字段。"));
+    static const QRegularExpression token(fields["method"].toObject()["pattern"].toString());
     const auto method = args["method"].toString();
-    if (args.contains("method") && (method.size()!=10 || !token.match(method).hasMatch()))
+    if (args.contains("method") && !token.match(method).hasMatch())
         return failure("INVALID_ARGUMENT",QStringLiteral("method 需要方法列表中的 MethodDef 标识，如 0x06000001。按名称筛选时请省略 method 并使用 query。"));
     for (const auto field : {"path","other"}) {
         if (!args.contains(field)) continue;

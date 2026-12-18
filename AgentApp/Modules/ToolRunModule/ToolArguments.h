@@ -47,6 +47,17 @@ inline QString Check(const QString& name, const QJsonObject& schema, const QJson
         const auto spec = properties.value(it.key()).toObject();
         const auto type = spec["type"].toString();
         const auto& value = it.value();
+        if (type == "string" && value.isString()) {
+            const auto text = value.toString();
+            if (!text.isValidUtf16() || text.contains(QChar::Null)) {
+                issues.append(QStringLiteral("字段 %1 必须是有效文本且不能含 NUL").arg(it.key()));
+                continue;
+            }
+            if (spec.contains("minLength") && text.size() < spec["minLength"].toInt())
+                issues.append(QStringLiteral("字段 %1 至少需要 %2 个 UTF-16 单元").arg(it.key()).arg(spec["minLength"].toInt()));
+            if (spec.contains("maxLength") && text.size() > spec["maxLength"].toInt())
+                issues.append(QStringLiteral("字段 %1 最多允许 %2 个 UTF-16 单元").arg(it.key()).arg(spec["maxLength"].toInt()));
+        }
         if ((type == "string" && !value.isString()) ||
             (type == "boolean" && !value.isBool()) ||
             (type == "integer" && (!value.isDouble() || !std::isfinite(value.toDouble()) || std::trunc(value.toDouble()) != value.toDouble()))) {
