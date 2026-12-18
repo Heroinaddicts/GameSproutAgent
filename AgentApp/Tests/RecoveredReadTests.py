@@ -6,7 +6,7 @@ import tempfile
 import threading
 from http.server import ThreadingHTTPServer
 
-from BudgetRelayTests import Backend, CHECKPOINT_TOOL, agent_facts, read_facts, request
+from BudgetRelayTests import Backend, CHECKPOINT_TOOL, agent_facts, read_facts, request, ticket_call_policy
 from TicketWorkStateTests import ReceiptManifest, digest, fixture_path, relay_process, save
 
 
@@ -77,7 +77,8 @@ class RecoveredReadFixture:
                        "title": "Inventory ledger declarations", "acceptance": "Locate the declared accounts.",
                        "events": [{"action": "create"}, {"action": "accept"}]}
         facts = dict(agent_facts(self.actor, self.project), agent_role="component_lead", session_id=self.actor,
-                     relative_directories=["src"], isolated_executor=True, isolated_work_order=True)
+                     relative_directories=["src"], isolated_executor=True, isolated_work_order=True,
+                     ticket_call_policy=ticket_call_policy())
         save(root / "budget/policy.json", {"version": 2, "executionPolicy": {"version": 1, "mode": "serial"},
              "agents": {self.actor: {"thread": self.thread, "project": self.project,
              "target": 65536, "pinnedContext": facts}}, "projectSessions": {self.project: [{"id": self.actor}]}})

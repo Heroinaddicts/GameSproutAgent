@@ -71,7 +71,8 @@ class Responses(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def native(exe, root, client, window, thread=None, *, receipt_host=None, notifications=None):
+def native(exe, root, client, window, thread=None, *, receipt_host=None, notifications=None,
+           dynamic_tools=(), on_tool=None):
     home, work, staging = root / "codex", root / "work", root / "tmp"
     for directory in (home, work, staging):
         directory.mkdir(exist_ok=True)
@@ -124,8 +125,15 @@ def native(exe, root, client, window, thread=None, *, receipt_host=None, notific
             assert "result" in message, message
             return message["result"]
 
-        def turn(prompt, number=3):
-            result = request(number, "turn/start", {"threadId": active, "input": [{"type": "text", "text": prompt}]})
+        def turn(prompt=None, number=3, *, dispatch=None):
+            assert (prompt is None) != (dispatch is None)
+            params = {"threadId": active, "input": []}
+            if dispatch is None:
+                params["input"].append({"type": "text", "text": prompt})
+            else:
+                params["turnTrigger"] = "gamesprout_collaboration_event"
+                params["toolOutput"] = dict(name=params["turnTrigger"], output=json.dumps(dispatch))
+            result = request(number, "turn/start", params)
             deadline = time.monotonic() + 15
             compacted, errors, windows = False, [], []
             while True:
@@ -133,6 +141,13 @@ def native(exe, root, client, window, thread=None, *, receipt_host=None, notific
                 method, params = message.get("method"), message.get("params", {})
                 if notifications is not None:
                     notifications.append((method,params))
+                if method == "item/tool/call":
+                    assert on_tool is not None and params["threadId"] == active and params["turnId"] == result["turn"]["id"]
+                    success, output = on_tool(params)
+                    assert type(success) is bool
+                    send({"id": message["id"], "result": {"success": success, "contentItems": [
+                        {"type": "inputText", "text": json.dumps(output)}]}})
+                    continue
                 if method == "error":
                     errors.append(params["willRetry"])
                 if method == "thread/tokenUsage/updated" and params["threadId"] == active:
@@ -159,6 +174,9 @@ def native(exe, root, client, window, thread=None, *, receipt_host=None, notific
             params = {"model": MODEL, "modelProvider": "gamesprout", "cwd": str(work),
                       "runtimeWorkspaceRoots": [str(work)], "approvalPolicy": "never",
                       "sandbox": "read-only", "config": config}
+            if dynamic_tools:
+                assert not thread and on_tool is not None
+                params["dynamicTools"] = list(dynamic_tools)
             if receipt_host:
                 shell = request(10, "environment/info", {"environmentId":"local"})["shell"]
                 if shell["name"] != "powershell" or not Path(shell["path"]).samefile(receipt_host):

@@ -82,14 +82,24 @@ class OutputBatchTests(RelayFixture):
         self.assertNotIn(self.responses.token.encode(),wire)
         return self.responses.token
 
+    def test_changed_menu_or_route_spends_the_original_receipt(self):
+        narrowed = [t for t in TOOLS if t["name"] != "search_text"]
+        receipt = self.rejection([READS[0], WRITE], "menu")
+        self.denied(request("menu", [USER], tools=narrowed, parallel_tool_calls=False),receipt=receipt)
+        self.denied(request("menu", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
+
+        receipt = self.rejection([READS[0], WRITE], "route")
+        original = request("route", [USER], tools=TOOLS, parallel_tool_calls=False)
+        self.publish(route="second")
+        self.denied(original,receipt=receipt)
+        self.publish()
+        self.denied(original,receipt=receipt)
+        self.assertEqual(self.peer.paths.count("/v1/responses"), 2)
+        self.assertFalse(any(e.get("recovery") == "native_correction" for e in self.events))
+
     def test_native_correction_releases_only_corrected_queries(self):
         receipt = self.rejection([READS[0], WRITE], "correct")
         self.denied(request("other", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
-        narrowed = [t for t in TOOLS if t["name"] != "search_text"]
-        self.denied(request("correct", [USER], tools=narrowed, parallel_tool_calls=False),receipt=receipt)
-        self.publish(route="second")
-        self.denied(request("correct", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
-        self.publish()
         status, wire = self.propose(READS[:2], "correct", receipt=receipt)
         self.assertEqual(status, 200, wire)
         self.assertEqual(wire, self.peer.wire)

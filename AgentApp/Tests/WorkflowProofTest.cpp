@@ -27,6 +27,142 @@ void isolateParent(const QString& base) {
         check(QProcess::execute("git",{"-C",base,"init","-q"}) == 0,"isolate fixture from parent Git rules");
 }
 
+void testDeliveryContract(ProjectToolCall call, CollaborationRequest request, QList<ChangeSetFile> files,
+                          const QJsonObject& inputs, const CommandScratch::Target& target) {
+    const auto& root = call.cwd;
+    const auto& ticket = call.ticketDirectory;
+    const auto path = files.first().path;
+    const QJsonObject contract{{"files",QJsonArray{path}},{"verification","test"}};
+    check(DeliveryContract::validate(contract).isEmpty(),"valid exact file contract");
+    for (const auto& names : {QJsonArray{}, QJsonArray{path,path.toUpper()}, QJsonArray{path,path+"/child"},
+                              QJsonArray{"./file"}, QJsonArray{"../file"}, QJsonArray{"C:/file"},
+                              QJsonArray{"@output/file"}, QJsonArray{"a/.env"}, QJsonArray{"nul.txt"},
+                              QJsonArray{"*.go"}, QJsonArray{42}}) {
+        check(!DeliveryContract::validate({{"files",names},{"verification","test"}}).isEmpty(),"invalid delivery paths");
+    }
+    check(!DeliveryContract::validate({{"files",QJsonArray{path}},{"verification","run"}}).isEmpty(),"unknown verification");
+    call.threadId = "thread";
+    call.turnId = "first";
+    call.callId = "same-id";
+    // The supervisor includes directories in the candidate identity. Its
+    // private input map only contains files.
+    const QJsonArray inventory{QJsonArray{"Common",QJsonValue::Null},
+        QJsonArray{"Common/lib.go",inputs["Common/lib.go"]},QJsonArray{"Owner",QJsonValue::Null},
+        QJsonArray{path,inputs[path]}};
+    const auto candidate = sha(QJsonDocument(inventory).toJson(QJsonDocument::Compact));
+    const QJsonObject passed{{"kind","build"},{"system","go"},{"mode","test"},{"cwd","Owner"},
+        {"ok",true},{"exit_code",0},{"source_read_only",true},{"candidate_version",candidate},
+        {"original_call_id",call.callId},{"reused",false},{"evidence_kind","executed"}};
+    QString error;
+    const auto observe = [&](QJsonObject receipt, const QString& verification) {
+        auto flow = WorkflowRules::initial("standard");
+        flow["deliveryContract"] = QJsonObject{{"files",QJsonArray{path}},{"verification",verification}};
+        receipt["_host_execution"] = WorkflowRules::detail::fingerprint(
+            {call.sessionId,call.threadId,call.turnId,call.callId});
+        check(IntegrationAcceptance::observe(flow,request.revision,call.callId,true,receipt),"contract observation");
+        WorkflowRules::observe(flow,call.name,call.callId,true,receipt);
+        request.workflow = flow;
+    };
+    const auto save = [&](const QJsonObject& receipt) {
+        check(TicketBuildEvidence::record(call,receipt,inputs,error),"write supervisor manifest");
+    };
+    const auto valid = [&] {
+        error.clear();
+        return TicketBuildEvidence::validate(ticket,root,request,files,error,{},{},nullptr,target);
+    };
+    const auto signable = [&](const QString& hash) {
+        auto delivered = request;
+        delivered.status = "delivered";
+        ++delivered.revision;
+        return IntegrationAcceptance::verify({delivered},root,{{request.number,ticket}},error,nullptr,
+                                              QStringLiteral(""),target,{{path,hash}});
+    };
+    observe(passed,"test");
+    check(!valid(),"workflow claim with no matching manifest");
+    save(passed);
+    check(valid(),"supervised test with matching inputs");
+    check(signable(files.first().sha256) && !signable(sha("other")),"signed snapshot must match tested bytes");
+    const auto flow = request.workflow;
+    check(DeliveryContract::checkSnapshot(flow,{path},files).isEmpty(),"signed exact bytes");
+    check(!DeliveryContract::checkSnapshot(flow,{path,"extra"},files).isEmpty(),"incomplete archive");
+    check(!DeliveryContract::check(flow,{path.toUpper()}).isEmpty(),"different case is not the exact promised file");
+    auto missing = flow;
+    missing["deliveryContract"] = QJsonObject{{"files",QJsonArray{path,"Owner/other.go"}},{"verification","test"}};
+    request.workflow = missing;
+    check(!valid(),"missing contracted attachment");
+    request.workflow = flow;
+    const auto bytes = files.first().content;
+    files.first().content = "changed";
+    check(!valid() && !DeliveryContract::checkSnapshot(flow,{path},files).isEmpty(),"content does not match digest");
+    files.first().content = bytes;
+    ++request.number;
+    check(!valid(),"foreign ticket proof");
+    --request.number;
+    ++request.revision;
+    check(!valid(),"wrong execution revision");
+    --request.revision;
+    request.workflow.remove("verificationReceipts");
+    check(!valid(),"missing execution observation");
+    request.workflow = flow;
+    auto noIdentity = call;
+    noIdentity.turnId.clear();
+    check(TicketBuildEvidence::record(noIdentity,passed,inputs,error) && !valid(),"incomplete execution identity");
+    call.turnId = "second";
+    save(passed);
+    check(!valid() && !signable(files.first().sha256),"same raw call ID in another turn");
+    observe(passed,"build");
+    check(valid(),"test satisfies a build contract");
+    auto build = passed;
+    build["mode"] = "default";
+    build.remove("source_read_only");
+    save(build);
+    observe(build,"test");
+    check(!valid(),"plain build cannot satisfy test");
+    observe(build,"build");
+    check(valid() && signable(files.first().sha256),"actual build satisfies a build contract");
+    observe(passed,"test");
+    check(!valid(),"manifest and observed target differ");
+    auto different = passed;
+    different["candidate_version"] = sha("unrelated inventory");
+    save(different);
+    check(!valid(),"manifest and workflow candidates differ");
+    auto failed = passed;
+    failed["exit_code"] = 1;
+    failed["ok"] = false;
+    check(!TicketBuildEvidence::record(call,failed,inputs,error),"failed test minted proof");
+    auto command = passed;
+    command["kind"] = "command";
+    check(!TicketBuildEvidence::record(call,command,inputs,error),"command minted test proof");
+    auto other = passed;
+    other["cwd"] = "Common";
+    save(other);
+    observe(other,"test");
+    check(!valid(),"sibling test cannot prove delivery despite whole-project inventory");
+    observe(passed,"test");
+    auto cached = passed;
+    cached["reused"] = true;
+    cached["evidence_kind"] = "prior_success";
+    save(cached);
+    check(!valid(),"cached success");
+    auto unproven = passed;
+    unproven.remove("source_read_only");
+    save(unproven);
+    check(!valid(),"missing read-only execution proof");
+    save(passed);
+    writeFile(root+"/Common/lib.go","different");
+    check(!valid() && !signable(files.first().sha256),"current dependency differs from the validated input");
+    writeFile(root+"/Common/lib.go","library");
+    check(valid(),"restored inputs");
+    QJsonObject binding;
+    call.turnId = "interrupted";
+    check(WorkspaceBinding::load(ticket,binding,error) && TicketBuildEvidence::beginExecution(call,binding,error)
+          && !valid(),"loss after launch must not leave the previous proof usable");
+    save(passed);
+    check(!valid(),"later result without journal settlement");
+    observe(passed,"test");
+    check(valid(),"newly settled execution restores delivery eligibility");
+}
+
 void testProof() {
     QTemporaryDir temp;
     check(temp.isValid(),"temporary directory");
@@ -101,6 +237,7 @@ void testProof() {
     writeFile(root+"/"+dep,"library");
     writeFile(root+"/.env","still excluded");
     check(valid(),"restored input and protected file");
+    testDeliveryContract(call,request,files,inputs,target);
 
     // A tracked file remains visible even if it now matches an ignore rule.
     check(QProcess::execute("git",{"-C",root,"init","-q"}) == 0,"git init");

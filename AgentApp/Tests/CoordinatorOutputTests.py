@@ -6,6 +6,7 @@ import select
 import sys
 import tempfile
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from BudgetRelayTests import workflow_summary, agent_facts, encode
+from BudgetRelayTests import workflow_summary, agent_facts, encode, ticket_call_policy
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -212,6 +213,8 @@ def verify_isolation(relay, backend):
     registry["agents"]["component"] = {"target":0,"project":"project","thread":"child"}
     for isolated, executor in ((True, True), (True, False), (False, False)):
         registry["agents"]["component"]["pinnedContext"] = {**component,"isolated_work_order":isolated,"isolated_executor":executor}
+        if executor:
+            registry["agents"]["component"]["pinnedContext"]["ticket_call_policy"] = ticket_call_policy()
         relay.policy.write_bytes(encode(registry))
         if isolated:
             state = {"ticket":dict(number=1,revision=2,kind="execute" if executor else "review",phase="running"),
@@ -391,6 +394,23 @@ def verify_exports(relay, backend):
     send([call("create_file",path="@output/报告.md",content="report")],True)
     facts.pop("output_filename")
     facts["output_directory"] = "D:/exports"
+    for role in ("project_lead","component_lead"):
+        member = {"id":facts["session_id"],"role":"project_main" if role=="project_lead" else "component"}
+        with patch.dict(registry["projectSessions"],project=[member]), patch.dict(
+                facts,agent_role=role,output_create_only=True):
+            for protected in (True,False):
+                facts.update(output_only=protected,sandbox="read-only" if protected else "workspace-write")
+                for stream in (False,True):
+                    sent = send([document],stream)
+                    names = {t["name"] for t in sent["tools"]}
+                    assert "create_file" in names and "export_command" not in names
+                    assert "output_create_only" not in str(sent)
+                    send([cli],stream,fail=True)
+                for invalid in (call("read_file",path="@output/private.txt"),
+                                call("create_file",path="@OUTPUT/other.txt",content="ignored")):
+                    send([invalid],fail=True)
+                with patch.dict(facts,output_writable=False):
+                    send([document],fail=True)
     send([call("export_command",path="摘要.txt",command="printf sample")])
     send([call("export_command",path="nested/摘要.txt",command="ignored")],fail=True)
     send([call("create_file",path="@output/nested/摘要.txt",content="ignored")],fail=True)
@@ -521,36 +541,118 @@ def verify_exports(relay, backend):
     facts["agent_role"] = "project_lead"
     send([managed])
     registry["projectSessions"]["project"].append({"id":"lead"})
+    # A coordinator's own protected document does not grant a project reader,
+    # editor or command channel. Publishing remains separate from dispatch.
+    coordinator = [*tools,fn("collaboration_inbox")]
+    dispatch = dict(call("collaboration_request",action="create",peer="lead",title="Check",
+                         acceptance="Return findings"),call_id="dispatch")
+    inbox = dict(call("collaboration_inbox",number=2),call_id="inspect")
+    collaboration = {"collaboration_inbox","collaboration_request"}
+    def lead(items, stream=False, **opts):
+        return send(items,stream,definitions=coordinator,**opts)
+    with patch.dict(facts,output_only=True,output_create_only=True,output_writable=True,
+                    output_directory="E:/configured",output_filename="清单.txt",sandbox="read-only"):
+        for stream in (False,True):
+            for items in ([document],[dispatch],[inbox],[dispatch,inbox]):
+                published = lead(items,stream,input=[{"role":"user","content":"Prepare a document."}])
+                assert {t["name"] for t in published["tools"]} == collaboration | {"create_file"}
+                assert published["tool_choice"] == "required"
+                schema = next(t["parameters"] for t in published["tools"] if t["name"]=="create_file")
+                assert "root" not in schema["properties"] and "pattern" in schema["properties"]["path"]
+                assert "@output/" in published["instructions"] and "patches or delegation" not in published["instructions"]
+            for bad in (cli,managed,call("read_file",path="demo"),call("edit_file",path="demo"),
+                        call("create_file",path="demo.txt",content="x"),
+                        call("create_file",path="@output/other.txt",content="x"),
+                        call("create_file",path="@output/清单.txt",content="x",root=".")):
+                lead([bad],stream,fail=True)
+            lead([dispatch,document],stream,fail=True)
+            with patch.dict(facts,output_parts=True,output_parts_required=True):
+                part = call("create_file",path="@output/清单.txt",part=1,final=False,content="section")
+                lead([part],stream)
+                lead([document],stream,fail=True)
+                lead([call("create_file",path="@output/清单.txt",part=0,final=False,content="x")],stream,fail=True)
+            for key in ("output_only","output_create_only","output_writable"):
+                with patch.dict(facts,{key:False}):
+                    menu = lead([dispatch],stream)["tools"]
+                    assert {t["name"] for t in menu} == collaboration
+                    lead([document],stream,fail=True)
+            with patch.dict(facts,verificationOnly=True):
+                lead([document],stream,fail=True)
+            for turn in (dict(request_kind="compaction"),dict(request_kind="turn",thread_source="subagent")):
+                lead([document],stream,fail=True,client_metadata={"x-codex-turn-metadata":json.dumps(turn)})
     facts["agent_role"] = "component_lead"
     actor["pinnedContext"] = normal
     relay.policy.write_bytes(encode(registry))
 
 
+def ticket_declarations(guard):
+    """Native declarations before workflow and current-round menu restrictions."""
+    from TicketWorkStateTests import inspection_tool
+
+    def ticket_tool(name, required, **fields):
+        fields["public_note"] = dict(type="string",maxLength=guard.DOC["NoteUnits"])
+        return dict(type="function",name=name,parameters=dict(type="object",properties=fields,
+                    required=required,additionalProperties=False))
+    string = dict(type="string")
+    positive = dict(type="integer",minimum=1)
+    definitions = [
+        ticket_tool("ticket_read_file",["path"],path=string,start_line=dict(positive,maximum=8*1024*1024),
+                    line_count={**positive,"x-host-page":"quantity"}),
+        ticket_tool("ticket_find_files",["pattern"],path=string,pattern=string,
+                    limit=dict(positive,default=100,maximum=200)),
+        ticket_tool("ticket_search_text",["query"],path=string,query=string,limit=positive),
+        ticket_tool("ticket_list_directory",[],path=string,offset=dict(type="integer",minimum=0,maximum=2**31-201),
+                    limit=positive),
+        ticket_tool("ticket_checkpoint",["next","reason"],next=dict(string,enum=["inspect","change","verify","report"]),
+                    reason=dict(string,minLength=1,maxLength=500)),
+        ticket_tool("ticket_create_file",["path"],path=string,content=string,draft_id=string),
+        ticket_tool("ticket_apply_patch",["path","expected_version"],path=string,expected_version=string,
+                    start_line=positive,end_line=positive,old_text=string,new_text=string,draft_id=string),
+        ticket_tool("ticket_get_changes",[],path=string,offset=dict(type="integer",minimum=0),
+                    limit=dict(positive,maximum=100)),
+        ticket_tool("ticket_build",["system","cwd"],system=dict(string,enum=["go","cmake"]),cwd=string,
+                    fresh=dict(type="boolean"),mode=dict(string,enum=["default","plugin","test"])),
+        ticket_tool("run_isolated_command",["command"],cwd=string,
+                    command=dict(string,minLength=1,maxLength=guard.DOC["CommandUnits"])),
+        ticket_tool("ticket_read_draft",["path","draft_id"],path=string,draft_id=string,
+                    offset=dict(type="integer",minimum=0)),
+        ticket_tool("ticket_stage_text",["path","text","kind"],path=string,text=string,previous_id=string,
+                    kind=dict(string,enum=["more","file","replacement"])),
+        ticket_tool("collaboration_request",["action"],action=dict(string,enum=[
+                    "create","deliver","return","sign","reopen","withdraw","ack","resume","sync","archive"]),
+                    number=positive,revision=positive,delivery_version=positive,peer=string,title=string,acceptance=string,
+                    task_id=string,note=string,root=string,paths=dict(type="array",items=string),
+                    path_base=dict(string,enum=["session","project"])),
+        inspection_tool(),
+    ]
+    return {tool["name"]:tool for tool in definitions}
+
+
 def verify_governed(relay, backend, guard):
     reg = json.loads(relay.policy.read_bytes())
-    reg["agents"]["component"]["pinnedContext"].update(isolated_work_order=True,isolated_executor=True)
+    reg["agents"]["component"]["pinnedContext"].update(isolated_work_order=True,isolated_executor=True,
+                                                       ticket_call_policy=ticket_call_policy())
     relay.policy.write_bytes(encode(reg))
-    choices = ["change","inspect","verify","report"]
-    check = {"type":"function","name":"ticket_checkpoint","parameters":{
-        "type":"object","properties":{"next":{"type":"string","enum":choices},
-                                      "reason":{"type":"string","minLength":1,"maxLength":500},
-                                      "public_note":{"type":"string","maxLength":240}},
-        "required":["next","reason"],"additionalProperties":False}}
-    specs = [check, *({"type":"function","name":"ticket_"+tool} for tool in (
-        "apply_patch","read_file","search_text","get_changes","build","find_files","list_directory","read_draft"))]
-    specs.append({"type":"function","name":"collaboration_request"})
+    declared = ticket_declarations(guard)
+    check = declared["ticket_checkpoint"]
+    choices = check["parameters"]["properties"]["next"]["enum"]
+    specs = [check, *(declared[name] for name in (
+        "ticket_apply_patch","ticket_read_file","ticket_search_text","ticket_get_changes","ticket_build",
+        "ticket_find_files","ticket_list_directory","ticket_read_draft","collaboration_request"))]
     control = {"stage":"act","decision":{"next":"change"}}
     ticket = {"number":1,"revision":2,"kind":"execute","phase":"running"}
-    relay.ticket_context = lambda *unused: ({"ticket":ticket,"workflow":workflow_summary(ticket["revision"]),"activity":{"lookup_control":control,"scope_counts":{}}},{})
+    relay.ticket_context = lambda *unused: ({"ticket":ticket,"workflow":workflow_summary(ticket["revision"]),
+        "workspace_id":"bound-workspace","activity":{"lookup_control":control,"scope_counts":{}}},{})
     req = {"model":"local","input":[{"type":"compaction","encrypted_content":"restored"}],
            "tools":specs}
     def call(name, marker, args=None):
         return {"type":"function_call","name":name,"call_id":marker,
                 "status":"completed","arguments":json.dumps(args or {})}
-    good = call("ticket_apply_patch","published-once")
+    good = call("ticket_apply_patch","published-once",dict(path="src/rate.cpp",expected_version="a"*64,
+                                                         old_text="v1",new_text="v2"))
     hidden = call("ticket_apply_patch","invalid-attempt-must-never-escape")
     wrong = {**good,"name":"run_isolated_command","namespace":"unrelated","call_id":"forbidden-marker"}
-    checkpoint = call("ticket_checkpoint","decision",{"next":"inspect","reason":"Locate the declaration."})
+    checkpoint = call("ticket_checkpoint","private-checkpoint-id",{"next":"inspect","reason":"Locate the declaration."})
     def reply(items, stream=True, usage=None):
         result = {"status":"completed","output":items}
         if usage is not None:
@@ -588,10 +690,7 @@ def verify_governed(relay, backend, guard):
         return data
     backend.response_code = 200
     facts = reg["agents"]["component"]["pinnedContext"]
-    export_tools = [*specs,{"type":"function","name":"ticket_create_file"},
-                    {"type":"function","name":"run_isolated_command"},
-                    {"type":"function","name":"ticket_stage_text","parameters":{"type":"object","properties":{
-                        "kind":{"type":"string","enum":["file","more","replacement"]}}}}]
+    export_tools = [*specs,declared["ticket_create_file"],declared["run_isolated_command"],declared["ticket_stage_text"]]
     guarded = dict(output_only=True,native_commands=False,output_writable=False,
                    output_directory="D:/project/reports",output_filename="report.md")
     with patch.dict(facts,guarded), patch.dict(control,{},clear=True), patch.dict(
@@ -621,6 +720,46 @@ def verify_governed(relay, backend, guard):
                             call("ticket_create_file","forbidden-marker",dict(path="other/report.md",content="ok")),
                             call("collaboration_request","forbidden-marker",dict(action="create"))):
                 exercise([reply([invalid],streaming)]*2,400)
+        # The protected ticket uses its own grant even though ordinary output
+        # is disabled. Test the exact namespace, descendants and owner scope.
+        facts.update(output_directory="E:/configured/sub",ticket_output_directory="@output/sub")
+        relay.policy.write_bytes(encode(reg))
+        path = "@output/sub/report.md"
+        def publication(path, **extra):
+            return call("ticket_create_file","publish",dict(path=path,content="result",**extra))
+        def delivery(path, **extra):
+            return call("collaboration_request","deliver",dict(action="deliver",paths=[path],
+                                                               path_base="project",**extra))
+        for stream in (False,True):
+            for item in (publication(path),call("ticket_stage_text","stage",dict(stage,path=path)),delivery(path)):
+                exercise([reply([item],stream)],200)
+                assert "@output/" in backend.received["instructions"]
+                assert "E:/configured" not in backend.received["instructions"]
+            for invalid in (publication("@output/subtle/report.md"),publication("@output/sub/../report.md"),
+                            publication("@OUTPUT/sub/report.md"),publication("E:/configured/sub/report.md"),
+                            publication(path,root="."),publication("@output/sub/other.md"),
+                            delivery("@output/report.md"),delivery(path,root="."),
+                            call("ticket_read_file","read-output",dict(path=path)),
+                            call("ticket_stage_text","patch-output",dict(stage,path=path,kind="replacement"))):
+                exercise([reply([invalid],stream)]*2,400)
+        for change in (dict(workspace_mode="private"),dict(ticket_output_directory=None),
+                       dict(ticket_output_directory="@output/.."),dict(output_directory=""),
+                       dict(verificationOnly=True)):
+            with patch.dict(facts,change):
+                relay.policy.write_bytes(encode(reg))
+                exercise([reply([publication(path)])]*2,400)
+        with patch.dict(facts, ticket_output_directory="@output",output_directory="E:/configured",output_filename=""):
+            relay.policy.write_bytes(encode(reg))
+            exercise([reply([publication(path)])],200)
+            exercise([reply([delivery(path)])],200)
+        with patch.dict(facts,output_only=False):
+            relay.policy.write_bytes(encode(reg))
+            exercise([reply([publication(path)])],200)
+            exercise([reply([delivery(path,revision=3)])],400)
+            exercise([reply([delivery(path,number=2)])],400)
+            exercise([reply([dict(good,arguments=json.dumps(dict(path=path,new_text="overwrite")))])],400)
+            exercise([reply([call("ticket_read_file","read-output",dict(path=path))])],400)
+            exercise([reply([publication("src/internal.txt")])],200)
     relay.policy.write_bytes(encode(reg))
     for stream in (True,False):
         exercise([reply([good],stream)],200)
@@ -692,7 +831,7 @@ def verify_governed(relay, backend, guard):
         exercise([reply([voluntary],stream)] * 2, 200)
         offered, = backend.attempts
         assert offered.get("tool_choice","auto") == "auto"
-        assert check in offered["tools"] and offered["parallel_tool_calls"] is False
+        assert check in offered["tools"] and offered["parallel_tool_calls"] is True
         for args in ({"next":"report","reason":" "}, {"next":"deliver","reason":"Report ready."},
                      {"next":"report","reason":"Report ready.","action":"deliver"}):
             invalid = call("ticket_checkpoint","invalid-attempt-must-never-escape",args)
@@ -757,16 +896,15 @@ def verify_governed(relay, backend, guard):
     for stream in (False,True):
         exercise([reply([read],stream)],200)
         published, = backend.attempts
-        assert published["parallel_tool_calls"] is False
-        assert "at most one tool call" in published["instructions"].lower(), published["instructions"]
+        assert published["parallel_tool_calls"] is True
+        assert f'{guard.DOC["WorkspaceBatch"]} distinct, independent read-only queries' in published["instructions"], published["instructions"]
         for partial in (partial_text, partial_read):
             err = exercise([capped_reply(partial,stream), reply([read],stream)],400)
             assert json.loads(err)["error"]["code"] == "max_output_tokens"
-        exercise([reply(pair,stream),reply([read],stream)],400)
-        exercise([reply(pair,stream)] * 2,400)
+        exercise([reply(pair,stream),reply([read],stream)],200)
+        exercise([reply(pair,stream)] * 2,200)
 
-    # DeepSeek ignores parallel_tool_calls. A batch of safe reads must reach the native
-    # runner even when the client executes them serially. A write never rides with a read.
+    # The provider cannot grant access to an exclusive operation by grouping it with a read.
     with patch.object(relay.counter, "deepseek", True):
         reg["agents"]["component"]["budgetPolicy"] = dict(window=131072,reserve=16384,margin=8)
         relay.policy.write_bytes(encode(reg))
@@ -796,22 +934,20 @@ def verify_governed(relay, backend, guard):
                 assert "error" in json.loads(rejected) and "output" not in json.loads(rejected)
             assert all((r["input"],r["cached"],r["output"]) == (600,256,27) for r in rows)
 
-    # A native, fully identified turn can regroup private read-only proposals once.
+    # A native, fully identified turn can regroup a private proposal once.
     # The original, unbound cases above must continue to terminate after one request.
-    from CheckNativeToolRecovery import frames, packets
-    def query(name, field="path"):
-        return dict(type="function", name=name, parameters=dict(type="object",required=[field],
-                    properties={field:{"type":"string"}},additionalProperties=False))
-    tools = [query("ticket_read_file"),query("rea_inspect"),query("ticket_find_files","pattern"),
-             *(s for s in specs if s["name"] not in ("ticket_read_file","ticket_find_files"))]
+    from CheckNativeToolRecovery import USAGE, frames, packets
+    tools = [*specs,declared["rea_inspect"]]
     inspect = call("rea_inspect","inspect-private",{"path":"src/sample.dll"})
     state = dict(ticket=ticket,workflow=workflow_summary(ticket["revision"]),workspace_id="bound-workspace")
-    def native(turn, items, expected, receipt=None, cut=False):
+    def native(turn, items, expected, receipt=None, cut=False, *, menu=tools, stream=True, snapshot=None):
         meta = dict(request_kind="turn",thread_id="child",turn_id=turn)
         events = frames(*items)
-        wire = packets(*(events[:-1] if cut else events))
-        with patch.dict(req,tools=tools,client_metadata={"x-codex-turn-metadata":json.dumps(meta)}):
-            c = send([("text/event-stream",wire)],receipt)
+        if snapshot is not None:
+            events[-1]["response"]["output"] = snapshot
+        wire = packets(*(events[:-1] if cut else events)) if stream else encode(events[-1]["response"])
+        with patch.dict(req,tools=menu,client_metadata={"x-codex-turn-metadata":json.dumps(meta)}):
+            c = send([("text/event-stream" if stream else "application/json",wire)],receipt)
             try:
                 response = c.getresponse()
                 data = response.read()
@@ -819,44 +955,332 @@ def verify_governed(relay, backend, guard):
             finally:
                 c.close()
         assert response.status == expected and bool(token) == (expected == 422), (turn,response.status,data[:300])
+        if not receipt or expected in (200,422):
+            assert len(backend.attempts)==1 and not backend.planned
+            assert "ticket_call_policy" not in str(backend.received)
         if expected == 200:
             assert data == wire
         else:
-            assert not any(marker in data for marker in (b"response.output_item",b"inspect-private",b"src/"))
+            assert not any(marker in data for marker in (b"response.output_item",b"inspect-private",b"src/",b"private-proposal"))
+            if expected == 422:
+                assert json.loads(data)["error"]["code"] == "tool_rejected" and token.encode() not in data
         return token
     with patch.object(relay,"ticket_context",return_value=(state,{})), patch.object(relay.counter,"deepseek",True):
+        assert "relative_directories" not in facts
+        native("missing-rea-scope",[read,inspect],400)
+        facts["relative_directories"] = ["src"]
+        relay.policy.write_bytes(encode(reg))
         before = len(journal.read_bytes().splitlines())
-        token = native("regroup",[read,inspect],422)
+        native("read-inspection",[read,inspect],200)
         assert len(backend.attempts)==1 and {"ticket_read_file","rea_inspect"} <= {t["name"] for t in backend.received["tools"]}
+        first, = map(json.loads,journal.read_bytes().splitlines()[before:])
+        assert first["retry"] is False and first["ticket"] == ticket["number"]
+        # Optional native metadata and equivalent JSON spellings may differ.
+        # Neither representation may replace a call, change order or alias an ID.
+        detailed = dict(inspect,id="detail-item",namespace=None,
+                        arguments=json.dumps(json.loads(inspect["arguments"]),indent=2))
+        abbreviated = dict(inspect,id=None,status=None)
+        native("optional-fields",[detailed,read],200,snapshot=[abbreviated,read])
+        native("changed-item",[detailed,read],400,snapshot=[dict(inspect,id="different-item"),read])
+        native("changed-arguments",[detailed,read],400,snapshot=[dict(inspect,arguments='{"path":"src/b.dll"}'),read])
+        native("changed-order",[detailed,read],400,snapshot=[read,abbreviated])
+        native("alias-in-done",[dict(detailed,id=read["call_id"]),read],400,snapshot=[abbreviated,read])
+        native("alias-before-regroup",[dict(detailed,id=checkpoint["call_id"]),checkpoint],400,
+               snapshot=[abbreviated,checkpoint])
+        native("regroup-optional",[detailed,checkpoint],422,snapshot=[abbreviated,checkpoint])
+        before = len(journal.read_bytes().splitlines())
+        token = native("regroup",[checkpoint,inspect],422)
         native("regroup",[read],200,token)
         assert len(backend.attempts)==1 and "Regroup once" in str(backend.received["input"])
         rows = list(map(json.loads,journal.read_bytes().splitlines()[before:]))
         assert [r["retry"] for r in rows] == [False,True] and rows[0]["task"] == rows[1]["task"]
         native("regroup",[read],400,token)
         assert not backend.attempts
-        token = native("again",[inspect,read],422)
+        token = native("again",[inspect,checkpoint],422)
         native("again",[inspect,read],400,token)
-        for i, peer in enumerate((good, checkpoint, call("ticket_build","build",{"system":"go"}),
+        for i, peer in enumerate((dict(good,arguments="{}"), call("ticket_checkpoint","bad-choice",dict(next="deliver",reason="Report ready.")),
+                                  call("ticket_build","build",{"system":"go"}),
                                   call("collaboration_request","deliver",{"action":"deliver"}), wrong,
                                   call("ticket_read_file","escape",{"path":"../outside"}),
+                                  call("rea_inspect","sibling",dict(path="src2/sample.dll")),
+                                  call("rea_inspect","compare",dict(view="compare",path="src/a.dll",other="src2/b.dll")),
                                   dict(inspect,call_id=read["call_id"]))):
             native(f"invalid-{i}",[read,peer],400)
         native("spoof",[inspect,call("ticket_read_file","outside",{"path":"../outside"})],400)
         native("pattern",[inspect,call("ticket_find_files","bad-glob",{"pattern":"../*"})],400)
+        find = call("ticket_find_files","implicit-limit",dict(pattern="*.cpp",path="src"))
+        same = call("ticket_find_files","explicit-limit",dict(pattern="**/*.cpp",path="src",limit=100))
+        token = native("equivalent-pages",[find,same],422)
+        native("equivalent-pages",[dict(find,call_id="one-page")],200,token)
+        native("distinct-pages",[find,call(find["name"],"larger-page",dict(pattern="*.cpp",path="src",limit=200))],200)
+        # A standalone patch needs host evidence. It cannot earn a regroup token.
+        native("standalone-patch",[good],200)
+        native("exclusive-patch",[read,good],400)
+        assert declared["ticket_apply_patch"] in backend.received["tools"]
+        conflicting = dict(json.loads(good["arguments"]),start_line=2,end_line=3)
+        native("conflicting-patch",[read,call(good["name"],"two-edit-modes",conflicting)],400)
         native("cut",[read,inspect],400,cut=True)
         with patch.object(relay,"limits",(0,0,0),create=True):
-            native("zero",[inspect,read],400)
-        with patch.object(relay.counter,"deepseek",False):
-            token = native("serial",[read,call("ticket_find_files","find",{"pattern":"*.cpp"})],422)
-            assert backend.received["parallel_tool_calls"] is False
-            native("serial",[read],200,token)
+            native("zero",[inspect,read],200)
+            native("zero-standalone",[inspect,checkpoint],400)
+        with patch.object(relay.counter,"deepseek",False), patch.dict(req,parallel_tool_calls=False):
+            native("serial",[read,call("ticket_find_files","find",{"pattern":"*.cpp"})],200)
             assert backend.received["parallel_tool_calls"] is False
         with patch.dict(state,workspace_id=""):
             native("unbound",[inspect,read],400)
-        token = native("workspace",[read,inspect],422)
+        token = native("workspace",[checkpoint,inspect],422)
         with patch.dict(state,workspace_id="replaced"):
             native("workspace",[read],400,token)
             assert not backend.attempts
+        native("workspace",[read],400,token)
+        assert not backend.attempts
+
+        menu = [declared[name] for name in ("ticket_read_file","ticket_create_file","ticket_get_changes",
+                                            "ticket_build","ticket_checkpoint")]
+        # The same decision is optional only when this turn actually offers it.
+        def activity(stage, **fields):
+            progress = guard.ticket_module.lookup_progress([],facts["relative_directories"],[])
+            return dict(progress,lookup_control=dict(stage=stage,**fields))
+        with patch.dict(state,activity=activity("execute",allow_inspection=True)):
+            token = native("voluntary",[read,checkpoint],422,menu=menu)
+            assert check in backend.received["tools"] and backend.received.get("tool_choice","auto")=="auto"
+            native("voluntary",[dict(checkpoint,call_id="chosen-checkpoint")],200,token,menu=menu)
+        with patch.dict(state,activity=activity("execute",allow_inspection=False)):
+            native("hidden-choice",[read,checkpoint],400,menu=menu)
+            choice, = [t for t in backend.received["tools"] if t["name"]=="ticket_checkpoint"]
+            assert "inspect" not in choice["parameters"]["properties"]["next"]["enum"]
+        with patch.dict(state,activity=activity("checkpoint",allow_inspection=True)):
+            native("mandatory",[read,checkpoint],400,menu=menu)
+            assert backend.received["tool_choice"]=="required" and backend.received["tools"]==[check]
+        # A change decision permits a preparatory read and a replan. After a
+        # read stall, only transitions backed by this turn's tools remain.
+        decision = dict(name="ticket_checkpoint",status="completed",call_id="plan-change",decision={"next":"change"})
+        changing = guard.ticket_module.lookup_progress([decision],facts["relative_directories"],[])
+        stalled = activity("read_stall",consecutive_repeats=2)
+        replan = call("ticket_checkpoint","switch",dict(next="verify",reason="Check the current candidate."))
+        for turn, progress, options in (("act-change",changing,choices),("read-stall",stalled,["change","verify"])):
+            with patch.dict(state,activity=progress):
+                token = native(turn,[read,replan],422,menu=menu)
+                offered = {t["name"]:t for t in backend.received["tools"]}
+                expected = {"ticket_read_file","ticket_checkpoint"}
+                if turn=="act-change":
+                    expected.add("ticket_create_file")
+                assert set(offered)==expected and backend.received["tool_choice"]=="auto"
+                assert offered["ticket_checkpoint"]["parameters"]["properties"]["next"]["enum"]==options
+                native(turn,[dict(replan,call_id="chosen-verify")],200,token,menu=menu)
+        create = call("ticket_create_file","proposed-create",dict(path="src/new.txt",content="private-proposal"))
+        changes = call("ticket_get_changes","review-changes",dict(path="src/rate.cpp"))
+        menu.extend(declared[name] for name in ("ticket_find_files","ticket_list_directory",
+                                                "ticket_search_text","run_isolated_command","rea_inspect"))
+        # The host can serialize one operation with independent queries. A
+        # checkpoint still needs its own selection even in the same menu.
+        build = call("ticket_build","single-build",dict(system="cmake",cwd="src"))
+        native("ordinary-build",[build],200,menu=menu)
+        build_menu = backend.received["tools"]
+        assert any(t["name"]==build["name"] for t in build_menu)
+        native("mixed-build",[read,build],200,menu=menu)
+        token = native("choose-build",[checkpoint,build],422,menu=menu)
+        native("choose-build",[dict(build,call_id="chosen-build")],200,token,menu=menu)
+        shell = call("run_isolated_command","proposed-command",dict(command="printf private-proposal",cwd="src"))
+        lookups = [call("ticket_find_files",f"find-{i}",dict(pattern=pattern,path="src"))
+                   for i,pattern in enumerate(("*.h","*.cpp","*.md"))]
+        lookups += [call("ticket_list_directory",f"list-{i}",dict(path=path))
+                    for i,path in enumerate(("src","src/include"))]
+        native("independent-lookups",lookups,200,menu=menu)
+        history = []
+        for n in range(9):
+            previous = call("ticket_read_file",f"prior-{n}",dict(path=f"src/previous-{n}.txt"))
+            previous["id"] = f"existing-item-{n}"
+            history.extend([previous,dict(type="function_call_output",call_id=previous["call_id"],output=f"excerpt {n}")])
+        def check_history():
+            assert [(i["type"],i["call_id"]) for i in backend.received["input"] if "call_id" in i] == [
+                (i["type"],i["call_id"]) for i in history]
+        del facts["relative_directories"]
+        relay.policy.write_bytes(encode(reg))
+        native("missing-scope",[read,create],400,menu=menu)
+        for turn, proposed, scope in (("read-create",[read,create],"."),
+                                      ("command-first",[shell,*lookups],"."),
+                                      ("command-last",[*lookups,shell],"src"),
+                                      ("inspection-first",[inspect,*lookups],"."),
+                                      ("inspection-last",[*lookups,inspect],"src"),
+                                      ("changes-read",[changes,read],"src")):
+            facts["relative_directories"] = [scope]
+            relay.policy.write_bytes(encode(reg))
+            proposed = [dict(item,id=f"item-{n}") for n,item in enumerate(proposed)]
+            for stream in (False,True):
+                before = len(journal.read_bytes().splitlines())
+                # The unpriced provider only journals when a limit is active.
+                # Disable retries on both routes and require a single settlement.
+                with patch.dict(req,input=[*req["input"],*history],parallel_tool_calls=False), \
+                        patch.object(relay,"limits",(0,0,0),create=True), \
+                        patch.object(relay.counter,"deepseek",stream):
+                    native(f"{turn}-{stream}",proposed,200,menu=menu,stream=stream)
+                    check_history()
+                    assert backend.received["parallel_tool_calls"] is False
+                    rule = backend.received["instructions"].splitlines()[-1]
+                    assert f"{guard.DOC['WorkspaceBatch']} calls total" in rule and all(item["name"] in rule for item in proposed),rule
+                    assert "ticket_checkpoint" not in rule and "ticket_apply_patch" not in rule
+                row, = map(json.loads,journal.read_bytes().splitlines()[before:])
+                assert row["retry"] is False and row["ticket"] == ticket["number"]
+                assert (row["input"],row["output"]) == (USAGE["input_tokens"],USAGE["output_tokens"])
+        for turn, proposed, scope, chosen in (
+                ("choose-create",[checkpoint,create],".",dict(create,call_id="selected-create")),
+                ("choose-command",[shell,*lookups,checkpoint],".",dict(shell,call_id="selected-command")),
+                ("choose-read",[build,shell],"src",dict(read,call_id="selected-read")),
+                ("changes-create",[changes,create],"src",dict(build,call_id="selected-build"))):
+            facts["relative_directories"] = [scope]
+            relay.policy.write_bytes(encode(reg))
+            before = len(journal.read_bytes().splitlines())
+            with patch.dict(req,input=[*req["input"],*history]):
+                with patch.object(guard,"event",wraps=guard.event) as events:
+                    token = native(turn,proposed,422,menu=menu)
+                check_history()
+                counts = Counter(item["name"] for item in proposed)
+                assert counts.keys() <= {t["name"] for t in backend.received["tools"]}
+                rejected, = [e.kwargs for e in events.call_args_list if e.kwargs.get("kind")=="tool_validation"]
+                assert rejected["released"] is False and rejected["stage"]=="execute"
+                assert rejected["toolCounts"] == counts
+                private = ["src/","private-proposal","*.cpp",token,*(i["call_id"] for i in proposed)]
+                assert not any(value in str(rejected) for value in private)
+                native(turn,[chosen],200,token,menu=menu)
+                check_history()
+                assert "Regroup once" in str(backend.received["input"])
+                assert backend.received["tools"]==build_menu
+                assert backend.received["parallel_tool_calls"] is False
+                if turn=="choose-create":
+                    native(turn,[chosen],400,token,menu=menu)
+                    assert not backend.attempts
+            rows = list(map(json.loads,journal.read_bytes().splitlines()[before:]))
+            assert [r["retry"] for r in rows]==[False,True] and rows[0]["task"]==rows[1]["task"]
+            assert rows[0]["request_id"]==rejected["requestId"]!=rows[1]["request_id"]
+            assert all(r["ticket"]==ticket["number"] for r in rows)
+            assert all((r["input"],r["output"])==(USAGE["input_tokens"],USAGE["output_tokens"]) for r in rows)
+
+        # Leave the narrower src grant active for the authorization boundaries.
+        native("two-operations-json",[shell,build],400,menu=menu,stream=False)
+        for index, proposal in enumerate(([shell,*lookups],[inspect],[inspect,*lookups],lookups,[shell])):
+            with patch.object(relay,"ticket_context",side_effect=[(state,{}),(dict(state,workspace_id="other"),{})]):
+                native(f"workspace-revoked-{index}",proposal,400,menu=menu)
+        token = native("revoked-correction",[checkpoint,inspect],422,menu=menu)
+        with patch.object(relay,"ticket_context",side_effect=[(state,{}),(dict(state,superseded=True),{})]):
+            native("revoked-correction",[inspect],400,token,menu=menu)
+            assert len(backend.attempts)==1
+        compare = call(inspect["name"],"paired",dict(view="compare",path="src/a.dll",other="src/New.txt"))
+        for index, proposal in enumerate(([compare,create],[create,compare])):
+            native(f"paired-dependency-{index}",proposal,422,menu=menu)
+        outside = call(inspect["name"],"outside-inspection",dict(path="src2/x.dll"))
+        native("standalone-outside",[outside],400,menu=menu)
+        native("query-outside",[*lookups,outside],400,menu=menu)
+        wrong_root = call(inspect["name"],"paired-outside",dict(view="compare",path="src/a.dll",other="SRC/New.txt"))
+        native("paired-wrong-root",[wrong_root,create],400,menu=menu)
+        with patch.dict(state,workflow=workflow_summary(2,denied_tools=[inspect["name"]])):
+            native("hidden-inspection",[inspect,*lookups],400,menu=menu)
+            assert inspect["name"] not in {t["name"] for t in backend.received["tools"]}
+        with patch.dict(facts["ticket_call_policy"],{inspect["name"]:"single"}):
+            relay.policy.write_bytes(encode(reg))
+            native("narrowed-inspection",[inspect,*lookups],422,menu=menu)
+        relay.policy.write_bytes(encode(reg))
+        native("outside-scope",[read,call(create["name"],"sibling",dict(path="src2/new.txt",content="x"))],400,menu=menu)
+        # Reporting a blocker without a call is also a valid final response.
+        blocker = dict(text,status="completed",content=[dict(type="output_text",text="Missing the source specification. No files were changed.")])
+        regroup = [read,checkpoint]
+        token = native("report-blocker",regroup,422,menu=menu)
+        native("report-blocker",[blocker],200,token,menu=menu)
+        assert backend.received["parallel_tool_calls"] is False
+        assert backend.received.get("tool_choice","auto")=="auto"
+        guidance = str(backend.received["input"])
+        assert "Regroup once" in guidance and "report the blocker" in guidance and "at most one" in guidance
+        # A legal read pair on a fresh turn is still not a single corrected action.
+        sibling_pair = [read,call(read["name"],"sibling-read",dict(path="src2/rate.cpp"))]
+        native("ordinary-pair",sibling_pair,200,menu=menu)
+        for turn, retry in (("still-batched",sibling_pair),("mixed-again",[shell,*lookups])):
+            token = native(turn,[*lookups,shell,checkpoint],422,menu=menu)
+            native(turn,retry,400,token,menu=menu)
+            assert len(backend.attempts)==1
+            if turn=="mixed-again":
+                native(turn,[read],400,token,menu=menu)
+                assert not backend.attempts
+        with patch.object(relay,"limits",(0,0,0),create=True):
+            native("no-retry",regroup,400,menu=menu)
+            native("no-retry-needed",[read,create],200,menu=menu)
+        with patch.dict(state,workspace_id=""):
+            native("no-workspace",[read,create],400,menu=menu)
+        token = native("expired",regroup,422,menu=menu)
+        with patch.object(relay.corrections,"TTL",0):
+            native("expired",[read],400,token,menu=menu)
+            assert not backend.attempts
+        token = native("revised",regroup,422,menu=menu)
+        with patch.dict(state,ticket=dict(ticket,revision=3),workflow=workflow_summary(3)):
+            native("revised",[read],400,token,menu=menu)
+            assert not backend.attempts
+        token = native("policy-change",[checkpoint,shell],422,menu=menu)
+        with patch.dict(facts["ticket_call_policy"],run_isolated_command="exclusive"):
+            relay.policy.write_bytes(encode(reg))
+            native("policy-change",[read],400,token,menu=menu)
+            assert not backend.attempts
+            native("exclusive",[read,shell],400,menu=menu)
+        relay.policy.write_bytes(encode(reg))
+        native("policy-change",[read],400,token,menu=menu)
+        assert not backend.attempts
+        with patch.dict(req,input=[*req["input"],*history]):
+            reported = dict(shell,call_id=history[0]["call_id"])
+            native("prior-call",[read,reported],400,menu=menu)
+            for turn, replacement in (
+                    ("reused-call",reported),
+                    ("reused-item",dict(shell,id=history[0]["id"],call_id="new-call")),
+                    ("empty-command",call(shell["name"],"empty",{})),
+                    ("outside-cwd",call(shell["name"],"outside",dict(command="pwd",cwd="src2")))):
+                token = native(turn,[checkpoint,shell],422,menu=menu)
+                native(turn,[replacement],400,token,menu=menu)
+                assert len(backend.attempts)==1 and not backend.planned
+        prior = call(shell["name"],"executed",dict(command="pwd"))
+        receipt = dict(type="function_call_output",call_id=prior["call_id"],output="done")
+        renamed = call(shell["name"],"another-id",dict(command="pwd",cwd="src",public_note="Review the result."))
+        with patch.dict(req,input=[*req["input"],prior,receipt]):
+            native("already-executed",[read,renamed],400,menu=menu)
+            native("already-executed-json",[renamed,*lookups],400,menu=menu,stream=False)
+            token = native("executed-retry",[checkpoint,shell],422,menu=menu)
+            native("executed-retry",[renamed],400,token,menu=menu)
+            assert len(backend.attempts)==1
+            invalid_choice = dict(checkpoint,arguments=json.dumps(dict(next="inspect",reason=" ")))
+            token = native("selection-retry",[invalid_choice],422,menu=menu)
+            native("selection-retry",[renamed],400,token,menu=menu)
+            assert len(backend.attempts)==1
+        origin = dict(thread_id="child",turn_id="earlier")
+        with patch.dict(req,input=[*req["input"],dict(prior,internal_chat_message_metadata_passthrough=origin),receipt]):
+            native("later",[read,renamed],200,menu=menu)
+        # Compaction can hide the original call. Only a later host-confirmed
+        # source edit with the same live hash can invalidate a build receipt.
+        submitted = {item["call_id"]:guard.ticket_module.process_key(item["name"],json.loads(item["arguments"]))
+                     for item in (prior,build)}
+        evidence = dict(submitted=submitted)
+        repeat = dict(build,call_id="rebuilt")
+        with patch.object(relay,"ticket_context",return_value=(state,evidence)):
+            native("same-source",[repeat,find],400,menu=menu)
+            source = relay.policy.parent / "candidate.txt"
+            source.write_bytes(b"new candidate")
+            evidence.update(rebuild={build["call_id"]},changed_source=(
+                source.parent,source.name,guard.ticket_module.digest(source.read_bytes())))
+            native("changed-source",[repeat,find],200,menu=menu)
+            native("command-still-used",[renamed,find],400,menu=menu)
+            source.write_bytes(b"unconfirmed")
+            native("source-mismatch",[repeat,find],400,menu=menu)
+        with patch.dict(state,workflow=workflow_summary(2,denied_tools=["ticket_create_file"])):
+            native("denied",[read,create],400,menu=menu)
+            assert "ticket_create_file" not in {t["name"] for t in backend.received["tools"]}
+        native("undeclared",[read,create],400,menu=[menu[0]])
+        native("no-schema",[read,create],400,menu=[menu[0],dict(type="function",name=create["name"])])
+        native("partial",[read,create],400,cut=True,menu=menu)
+        for n, args in enumerate((dict(path="../out",content="x"),dict(path="@output/out",content="x"),
+                                  dict(path="src/new",content=42),dict(path="src/new",content="x",root="other"),
+                                  dict(content="x"),dict(path="src/new"))):
+            native(f"bad-create-{n}",[read,call(create["name"],"bad-create",args)],400,menu=menu)
+        with patch.dict(state,workflow=workflow_summary(2,verificationOnly=True)):
+            test = call("ticket_build","test-only",dict(system="go",cwd="src",mode="test"))
+            native("test-only",[test],200,menu=menu)
+            native("mixed-test",[read,test],400,menu=menu)
+        del facts["relative_directories"]
+        relay.policy.write_bytes(encode(reg))
 
     for provider in ("deepseek", "basalt"):
         with patch.multiple(relay.counter, deepseek=provider == "deepseek", provider=provider, create=True):
@@ -866,7 +1290,8 @@ def verify_governed(relay, backend, guard):
                        search, {"type":"function_call_output","call_id":search["call_id"],"output":"second evidence"}]
             samples = []
             for count in (1,2):
-                state = {"ticket":ticket,"workflow":workflow_summary(ticket["revision"]),"activity":{"scope_counts":{},"completed_lookups":count}}
+                state = {"ticket":ticket,"workflow":workflow_summary(ticket["revision"]),"workspace_id":"bound-workspace",
+                         "activity":{"scope_counts":{},"completed_lookups":count}}
                 with patch.object(relay,"ticket_context",return_value=(state,{})), patch.dict(req,input=history[:2*count]):
                     exercise([reply([search])],200)
                     sent = backend.attempts[0]["input"]
@@ -922,7 +1347,7 @@ def verify_governed(relay, backend, guard):
             assert "error" in json.loads(result) and b'"type":"function_call"' not in result, result
         exercise([reply([invalid_lead,hidden],stream),reply(batch,stream)],400)
         with patch.dict(req,parallel_tool_calls=False):
-            exercise([reply(pair,stream),reply([read],stream)],400)
+            exercise([reply(pair,stream),reply([read],stream)],200)
             assert backend.attempts[0]["parallel_tool_calls"] is False
         exercise([capped_reply(partial_read,stream)],400)
     # Pause after a complete first read. Its bytes must stay buffered while a later item can invalidate the batch.

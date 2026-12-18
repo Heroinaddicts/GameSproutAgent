@@ -114,7 +114,169 @@ class RelayFixture(unittest.TestCase):
         self.assertEqual(self.peer.paths, before, "An ineligible request reached counting or inference")
 
 
+class CorrectionProofTests(unittest.TestCase):
+    def proof(self, events, expected="", *, batch=False, items=None):
+        body = guard.BufferedStream(packets(*events))
+        before = encode([e for _, e in body.frames])
+        payload = request(items=items)
+        reason = guard.tool_rejection.rejection_reason(body, payload, batch=batch)
+        self.assertEqual(reason, expected)
+        self.assertEqual(guard.tool_rejection.eligible(body, payload, batch=batch), not expected)
+        self.assertEqual(encode([e for _, e in body.frames]), before)
+        self.assertEqual(bytes(body), packets(*events))
+
+    def test_optional_metadata_keeps_every_operation_and_observed_identity(self):
+        calls = [dict(CALL, name=f"operation_{i}", id=f"item_{i}", call_id=f"call_{i}",
+                      arguments=json.dumps({"page": i, "enabled": True})) for i in range(6)]
+        begin, *done, end = frames(*calls)
+        final = []
+        for index, item in enumerate(calls):
+            done[index]["obfuscation"] = "benign"
+            snapshot = dict(item, namespace="", encrypted_content=None,
+                            arguments=json.dumps({"enabled": True, "page": index},separators=(",",":")))
+            snapshot.pop("status")
+            if index % 2:
+                snapshot.pop("id")
+            else:
+                done[index]["item"] = dict(item, id=None)
+            self.assertTrue(guard.tool_rejection.same_completed_call(done[index]["item"], snapshot))
+            final.append(snapshot)
+        end["response"]["output"] = final
+        wire = [begin, *done, end]
+        self.proof(wire, batch=True)
+        self.proof(wire, "batch_mismatch")
+        for item in calls:
+            for collision in (dict(type="function_call_output", call_id=item["call_id"]),
+                              dict(type="item_reference", id=item["id"])):
+                self.proof(wire, "history_conflict", batch=True, items=[USER, collision])
+        self.proof([begin, *done[:-1], end], "incomplete_output", batch=True)
+        self.proof([begin, done[1], done[0], *done[2:], end], "output_order_conflict", batch=True)
+        final[1]["id"] = "conflicting_id"
+        self.assertFalse(guard.tool_rejection.same_completed_call(done[1]["item"], final[1]))
+        self.proof(wire, "item_id_conflict", batch=True)
+
+    def test_same_completed_call_validates_even_identical_copies(self):
+        same = guard.tool_rejection.same_completed_call
+        self.assertTrue(same(CALL, CALL))
+        for change in (dict(type="message"), dict(name=""), dict(call_id=""), dict(id=""),
+                       dict(status="in_progress"), dict(status="failed"),
+                       dict(arguments="[]"), dict(arguments='{"a":0,"a":0}'), dict(arguments='{"a":NaN}'),
+                       dict(error={"code":"blocked"})):
+            with self.subTest(fields=list(change)):
+                broken = dict(CALL, **change)
+                self.assertFalse(same(broken, broken))
+        self.assertFalse(same(CALL, dict(CALL, id="different")))
+        self.assertFalse(same(CALL, dict(CALL, arguments="{}")))
+        self.assertFalse(same(CALL, dict(CALL, status="incomplete")))
+
+    def test_matching_registered_namespace_and_metadata_are_preserved_only_for_dispatch(self):
+        same = guard.tool_rejection.same_completed_call
+        registered = dict(CALL, namespace="catalog", internal_chat_message_metadata_passthrough={"turn_id":"t"})
+        self.assertTrue(same(registered, dict(registered)))
+        self.assertTrue(same(registered, dict(registered, encrypted_content=None)))
+        self.assertFalse(same(registered, dict(registered, namespace="other")))
+        self.assertFalse(same(registered, dict(registered, internal_chat_message_metadata_passthrough=None)))
+        self.assertFalse(same(dict(registered, metadata={"index":1}), dict(registered, metadata={"index":True})))
+        self.proof(frames(registered), "unsupported_call_fields")
+        alias = dict(CALL, id=CALL["call_id"])
+        self.assertTrue(same(alias, dict(alias)))
+        self.proof(frames(alias), "duplicate_identity")
+
+    def test_argument_fragments_and_terminal_must_describe_one_call(self):
+        call = dict(CALL, arguments='{"value":true}')
+        begin, done, end = frames(call)
+        added = dict(type="response.output_item.added", output_index=0,
+                     item=dict(call, arguments="", status="in_progress", namespace=None))
+        ref = dict(output_index=0, item_id=call["id"], call_id=call["call_id"])
+        delta = dict(type="response.function_call_arguments.delta", delta=call["arguments"], **ref)
+        args = dict(type="response.function_call_arguments.done", arguments=call["arguments"], **ref)
+        self.proof([begin, added, delta, args, done, end])
+        self.proof([begin, added, delta, done, end], "incomplete_arguments")
+        self.proof([begin, added, dict(delta, item_id="foreign"), args, done, end], "item_id_conflict")
+        self.proof([begin, added, delta, dict(args, call_id="foreign"), done, end], "call_id_conflict")
+        self.proof([begin, added, delta, dict(args, arguments='{"value":1}'), done, end], "argument_conflict")
+        self.proof([begin, done], "missing_terminal")
+        self.proof([begin, done, end, end], "trailing_event")
+        self.proof([begin, dict(done, response_id="other"), end], "response_id_conflict")
+        self.proof([begin, dict(done, sequence_number=1), end], "partial_sequence")
+        self.proof([begin, dict(done, item=dict(call, status="incomplete")), end], "incomplete_item")
+        self.proof([begin, dict(done, item=dict(call, arguments='{"secret":1,"secret":2}')), end],
+                   "duplicate_argument_field")
+        for field, value, code in (("arguments",'{"value":1}',"argument_conflict"),
+                                  ("name","different","name_conflict"), ("call_id","other","call_id_conflict")):
+            altered = dict(end, response=dict(end["response"], output=[dict(call, **{field:value})]))
+            self.assertFalse(guard.tool_rejection.same_completed_call(call, altered["response"]["output"][0]))
+            self.proof([begin, done, altered], code)
+        precise = dict(call, arguments='{"value":1.0000000000000001}')
+        begin, done, end = frames(precise)
+        self.proof([begin, dict(done, item=dict(precise, arguments='{"value":1.0}')), end], "argument_conflict")
+        self.proof([begin, dict(done, item=dict(precise, arguments='{"value":1e999}')), end], "invalid_arguments")
+
+    def test_only_the_bound_turn_and_its_retained_receipts_reserve_ids(self):
+        policy = guard.BatchPolicy("project", request())
+        turn = dict(thread_id=THREAD, turn_id="current", request_kind="turn")
+        old = dict(CALL, internal_chat_message_metadata_passthrough=dict(thread_id=THREAD, turn_id="earlier"))
+        items = [USER, old]
+        policy.ticket_history = items, turn, THREAD
+        wire = frames(CALL)
+        self.proof(wire, items=list(policy.identity_history()))
+        for current in (dict(call_id=CALL["call_id"]), dict(item_id=CALL["id"]),
+                        dict(response_id=wire[0]["response"]["id"])):
+            items.append(current)
+            self.proof(wire, "history_conflict", items=list(policy.identity_history()))
+            items.pop()
+        policy.evidence = {"submitted": {CALL["call_id"]: None}}
+        self.proof(wire, "history_conflict", items=list(policy.identity_history()))
+
+    def test_only_withheld_progress_can_precede_calls(self):
+        note = dict(ANSWER, phase="commentary")
+        begin, text, done, end = frames(note, CALL)
+        part = dict(note["content"][0], annotations=[], logprobs=None)
+        end["response"]["output"] = [dict(note, content=[part]), CALL]
+        self.proof([begin, text, done, end])
+        self.proof([begin, dict(text, item=ANSWER), done, end], "invalid_progress")
+        self.proof([begin, text, done, dict(end, response=dict(end["response"], status="incomplete"))],
+                   "incomplete_response")
+        part["text"] = "different"
+        self.proof([begin, text, done, end], "progress_conflict")
+        reasoning = dict(type="reasoning", summary=[], content=None)
+        begin, text, done, end = frames(reasoning, CALL)
+        end["response"]["output"] = [dict(reasoning, id="reasoning_id", content=[]), CALL]
+        self.proof([begin, text, done, end])
+        self.proof([begin, text, done, end], "history_conflict", items=[dict(id="reasoning_id")])
+        self.proof(frames(CALL,dict(CALL,id="different")), "duplicate_identity", batch=True)
+
+
 class NativeCorrectionTests(RelayFixture):
+    def test_withheld_response_proof_requires_an_unambiguous_terminal(self):
+        for code in ("empty_output", "max_output_tokens"):
+            with self.subTest(code=code):
+                begin, end = frames()
+                if code == "max_output_tokens":
+                    end["type"] = "response.incomplete"
+                    end["response"].update(status="incomplete", incomplete_details={"reason": code})
+                self.peer.wire = packets(begin, end)
+                before = len(self.peer.paths)
+                status, raw = self.send(request(code))
+                self.assertEqual(status, 400, raw)
+                self.assertEqual(self.peer.paths[before:], ["/v1/responses/input_tokens", "/v1/responses"])
+                error = json.loads(raw)["error"]
+                self.assertEqual((error["code"], error["phase"], error["delivery"]),
+                                 (code, "response", "response_complete"))
+                self.assertIs(error["tools_released"], False)
+                self.assertNotIn(b"output_item", raw)
+
+                # Neither a provider refusal nor a partial or conflicting stream
+                # is host evidence that a new work-order turn may be started.
+                result = json.loads(encode(end["response"]))
+                for events in ((begin,), (begin, end, end), (begin, dict(type="error"), end),
+                               (dict(begin, response={"id": "other"}), end)):
+                    self.assertIsNone(guard.terminal_evidence(
+                        result, guard.BufferedStream(packets(*events)), set()))
+                for denial in (dict(refusal="declined"), dict(error={"code":code}),
+                               dict(output=[dict(CALL, status="incomplete")])):
+                    self.assertIsNone(guard.terminal_evidence(dict(result, **denial), None, set()))
+
     def rejected(self, turn="turn-1"):
         self.peer.item = CALL
         status, wire = self.send(request(turn))
@@ -125,6 +287,20 @@ class NativeCorrectionTests(RelayFixture):
             self.assertNotIn(value.encode(),wire)
         self.peer.item = ANSWER
         return self.responses.token
+
+    def test_optional_wire_metadata_allows_one_native_correction(self):
+        begin, done, end = frames(CALL)
+        done["obfuscation"] = "padding"
+        snapshot = dict(CALL, namespace="", encrypted_content=None)
+        snapshot.pop("status")
+        end["response"]["output"] = [snapshot]
+        self.peer.wire = packets(begin, done, end)
+        receipt = self.rejected("optional-metadata")
+        self.peer.wire = None
+        payload = request("optional-metadata")
+        self.assertEqual(self.send(payload, receipt)[0], 200)
+        self.denied(payload, receipt=receipt)
+        self.assertEqual(self.peer.paths, ["/v1/responses/input_tokens", "/v1/responses"] * 2)
 
     def test_concurrent_one_use_and_normal_new_turn(self):
         receipt = self.rejected()
@@ -158,19 +334,32 @@ class NativeCorrectionTests(RelayFixture):
     def test_receipt_requires_original_turn_and_binding(self):
         receipt = self.rejected()
         self.denied(request())
-        for payload in (request("other-turn"), request(stream=False),request(client_metadata={}),
-                        request(items=[USER,dict(role="user",content="altered")]),
-                        request(max_output_tokens=100), request(instructions="altered"),request(temperature=0.7),
-                        request(tools=[TOOL, dict(TOOL,name="list_directory")]),
-                        request(tools=[dict(TOOL, parameters={"type":"object","required":["path"]})])):
+        for payload in (request("other-turn"), request(stream=False),request(client_metadata={})):
             self.denied(payload,receipt=receipt)
         for altered in (receipt[:63], "X"*64, "0"*64, receipt+","+receipt):
             self.denied(request(),receipt=altered)
-        for changes in (dict(sandbox="workspace-write"), dict(task_id="different-task"), dict(route="second")):
+        # Each changed binding must be challenged with a live receipt. Returning
+        # to the original request cannot revive a genuine token already presented.
+        for i, overrides in enumerate((
+                dict(items=[USER,dict(role="user",content="altered")]),
+                dict(max_output_tokens=100), dict(instructions="altered"), dict(temperature=0.7),
+                dict(tools=[TOOL, dict(TOOL,name="list_directory")]),
+                dict(tools=[dict(TOOL, parameters={"type":"object","required":["path"]})]))):
+            turn = f"changed-request-{i}"
+            receipt = self.rejected(turn)
+            self.denied(request(turn,**overrides),receipt=receipt)
+            self.denied(request(turn),receipt=receipt)
+        for i, changes in enumerate((dict(sandbox="workspace-write"), dict(task_id="different-task"), dict(route="second"))):
+            turn = f"changed-host-{i}"
+            receipt = self.rejected(turn)
             self.publish(**changes)
-            self.denied(request(),receipt=receipt)
-        self.publish()
-        self.assertEqual(self.send(request(),receipt)[0], 200)
+            self.denied(request(turn),receipt=receipt)
+            self.publish()
+            self.denied(request(turn),receipt=receipt)
+        fresh = self.rejected("new-turn")
+        self.denied(request("new-turn"),receipt=receipt)
+        self.assertEqual(self.send(request("new-turn"),fresh)[0],200)
+        self.denied(request("new-turn"),receipt=fresh)
 
     def test_restart_rejects_unconsumed_header_and_allows_independent_turn(self):
         receipt = self.rejected()

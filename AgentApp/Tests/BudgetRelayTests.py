@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import select
 import socket
 import struct
@@ -28,9 +29,22 @@ CHECKPOINT_TOOL = {
                        "public_note": {"type": "string", "maxLength": 240}}}}
 
 
-WORK_TOOLS = {"ticket_list_directory","ticket_find_files","ticket_search_text","ticket_read_file",
-              "ticket_read_draft","ticket_get_changes","ticket_create_file","ticket_apply_patch","ticket_stage_text",
-              "ticket_build","ticket_workflow","ticket_checkpoint","run_isolated_command","rea_inspect"}
+TICKET_DEFINITIONS = Path(__file__).resolve().parents[1] / "Modules" / "Shared" / "TicketTools.def"
+
+
+def ticket_call_policy(source=TICKET_DEFINITIONS):
+    """Host grants come from the same declarations as the isolated executor."""
+    grants = dict(ticket_workflow="exclusive",
+                  collaboration_request="exclusive", collaboration_inbox="exclusive")
+    for line in source.read_text(encoding="ascii").splitlines():
+        macro = re.fullmatch(r"TICKET_TOOL\(([a-z][a-z0-9_]*), *(File|Inspect|Edit|Process|Stage|Build), *(Query|Serial|Single|Exclusive)\)", line)
+        if not macro or macro[1] in grants:
+            raise ValueError(f"Invalid or duplicate ticket tool in {source.name}")
+        grants[macro[1]] = macro[3].lower()
+    return grants
+
+
+WORK_TOOLS = ticket_call_policy().keys() - {"collaboration_request","collaboration_inbox"}
 
 
 def workflow_summary(revision, mode="standard", stage="work", actions=(), denied_tools=(), *,
@@ -538,7 +552,8 @@ def check_local_dispatch_history(module):
 
             # Compaction can name the current execution turn but cannot choose its next action.
             registry = json.loads(guard.policy.read_bytes())
-            registry["agents"]["core"]["pinnedContext"].update(isolated_work_order=True, isolated_executor=True)
+            registry["agents"]["core"]["pinnedContext"].update(
+                isolated_work_order=True, isolated_executor=True, ticket_call_policy=ticket_call_policy())
             guard.policy.write_bytes(encode(registry))
             activity = {"scope_counts": {}}
             guard.ticket_context = lambda *unused: ({"ticket": task, "activity": activity, "workflow":workflow_summary(task["revision"])}, {})

@@ -14,13 +14,26 @@ int main(int argc, char** argv) {
     // The offline replay passes only original user requests by pipe. Do not
     // echo their contents or write an input fixture to disk.
     const bool replayDraft = argc == 2 && QByteArray(argv[1]) == "--replay-output-intent";
-    if (replayDraft || (argc == 2 && QByteArray(argv[1]) == "--document-intent")) {
+    const bool replayBuild = argc == 2 && QByteArray(argv[1]) == "--replay-build-intent";
+    if (replayBuild || replayDraft || (argc == 2 && QByteArray(argv[1]) == "--document-intent")) {
         QFile input;
         if (!input.open(stdin, QIODevice::ReadOnly)) return 2;
         const auto data = QJsonDocument::fromJson(input.readAll()).object();
         const auto messages = data["messages"].toArray();
         if (messages.isEmpty()) return 2;
         const auto original = messages.first().toString();
+        if (replayBuild) {
+            if (data.size() != 1 || messages.size() != 1 || original.trimmed().isEmpty()) return 2;
+            const auto doc = OutputIntent::planDocument(original, QDir::currentPath(), QDir::current().filePath("Output"), {});
+            const auto parsed = OutputIntent::detail::parse(original, OutputIntent::detail::masked(original), false);
+            const QJsonObject decision{{"workflow",doc.workflow},{"project_commands",doc.projectCommands},
+                                       {"readOnly",doc.readOnly},{"verificationOnly",doc.verificationOnly},
+                                       {"guarded",doc.destination.guarded},{"commandDenied",parsed.commandDenied},
+                                       {"destinationError",!doc.destination.error.isEmpty()}};
+            std::puts(QJsonDocument(decision).toJson(QJsonDocument::Compact).constData());
+            return doc.workflow == "standard" && doc.projectCommands && !doc.readOnly && !doc.verificationOnly &&
+                   !doc.destination.guarded && !parsed.commandDenied && doc.destination.error.isEmpty() ? 0 : 4;
+        }
         for (qsizetype i = 1; i < messages.size(); ++i)
             if (!TaskIntent::continuation(messages[i].toString())) return 3;
         const auto output = QDir::fromNativeSeparators(data["directory"].toString());
@@ -99,6 +112,11 @@ int main(int argc, char** argv) {
         {"梳理当前项目的调用链和现有实现", "explore"},
         {"Inspect the project and trace the request.", "explore"},
         {"只分析如何修复崩溃，不要修改文件。", "explore"},
+        {"分析已有工程的编译流程，列出只读输入和生成的文件。", "explore"},
+        {"分析“请实际编译已有工程”这条指令的含义。", "explore"},
+        {"分析构建日志，示例：请实际编译现有工程。", "explore"},
+        {"不要编译已有工程，分析上次的结果。", "explore"},
+        {"Analyze the previous build log. Do not compile the project.", "explore"},
         {"先分析编译失败的原因", "explore"},
         {"先分析为什么崩溃，然后修复", "debug"},
         {"先排查再修复 Service 编译失败，不要修改其他文件", "debug"},
@@ -209,6 +227,8 @@ int main(int argc, char** argv) {
         {"修复编译错误", "主模块", "交付结果", "debug"},
         {"按规格实现搜索", "实现搜索框", "构建通过", "spec"},
         {"实现搜索并测试", "独立验证", "运行已有测试并报告退出码", "standard"},
+        {{}, "实际编译现有工程并运行程序", "禁止修改输入文件，保留退出码。", "standard"},
+        {"只读分析现有工程", "编译项目", "仅保护输入文件", "explore"},
         {"修复解析错误", "Run existing tests", "Verify the fix", "standard"},
         {"实现查询接口", "编写单元测试", "运行测试", "change"},
         {"实现查询接口", "调研调用方", "列出依赖", "explore"},
@@ -533,8 +553,35 @@ int main(int argc, char** argv) {
             expect(text,"unexpected grant or destination","read only, project output");
     }
     output("请把报告保存到 Common/报告.md。", true, project + "/Common", "报告.md");
+    for (const QString& text : {"修复输出目录为空时崩溃", "Fix output directory selection", "排查输出目录设置"}) {
+        const auto request = OutputIntent::detail::parse(text, OutputIntent::detail::masked(text), false);
+        if (request.usesDefaultDirectory || request.outsideProject || !request.locations.isEmpty())
+            expect(text, "destination constraint", "settings only");
+        output(text, false, configured);
+    }
+    auto checkBoundDirectory = [&](const QString& text, bool outsideOnly) {
+        const auto request = OutputIntent::detail::parse(text, OutputIntent::detail::masked(text), false);
+        if (!request.usesDefaultDirectory || !request.locations.isEmpty() || request.outsideProject != outsideOnly)
+            expect(text, "missing or overridden destination", "bound output directory");
+        const auto external = OutputIntent::destination(request, project, configured);
+        expect(text, external.error, {});
+        expect(text, external.directory, configured);
+        expect(text, external.fileName, {});
+        const auto local = OutputIntent::destination(request, project, project + "/Output");
+        if (!outsideOnly) {
+            expect(text, local.error, {});
+            expect(text, local.directory, project + "/Output");
+        } else if (local.error.isEmpty() || !local.directory.isEmpty()) {
+            expect(text, "project write permitted", "outside project only");
+        }
+    };
+    checkBoundDirectory("请将结果保存到项目输出目录。", false);
+    checkBoundDirectory("仅可在配置的默认输出目录落盘。项目根目录及所有文件须保持原状。", true);
     output("请导出摘要。", true, configured);
     output("请用命令行导出项目文件清单", true, configured);
+    output("请编译现有方案并运行程序，另行导出编译报告，文件名为 results.md。", true, configured, "results.md");
+    output("编译现有项目，控制输出在 30 行以内，另将结果输出到 Common/summary.txt。",
+           true, project + "/Common", "summary.txt");
     output("导出接口文档", true, configured);
     output("导出表格", true, configured);
     output("我要你出完整的策划案，用html格式，方便我能看懂你整理出来成果，你可以把我当作一个策划", true, configured);
@@ -621,13 +668,56 @@ int main(int argc, char** argv) {
         if (!plan.guarded || plan.error.isEmpty() || !plan.directory.isEmpty() || !plan.fileName.isEmpty())
             expect(text, "unblocked", "blocked");
     }
+    // Protected inputs and commentary about analysis do not cancel an explicit build.
+    for (const QString& text : {
+             "请实际编译已有工程，分析结果。",
+             "请实际编译 3 个本地控制台样例，保留退出码，不展开长分析。",
+             "Compile the existing project and analyze the results.",
+             "请实际调用编译器编译已有方案并保留退出码。只读输入为现有工程，禁止改动任何输入，日志和临时文件只准在指定输出目录。",
+             "禁止修改输入文件。请重新构建现有工程并运行生成的程序。",
+             "Build the existing project and run the executable. Keep the input files read-only."}) {
+        const auto plan = planFor(text);
+        expect(text, plan.workflow, "standard");
+        if (!plan.projectCommands || plan.readOnly || plan.verificationOnly)
+            expect(text, "restricted", "ordinary build");
+        output(text, false, configured);
+    }
+    // Build artifacts and the script execution policy describe constraints on a command.
+    for (const QString& text : {
+             "编译现有项目，全部生成文件、日志和临时内容只能放在工作目录内。",
+             "构建项目后核对输出文件和中间目录的唯一性。",
+             "请编译现有方案，核对项目对应标记、输出文件和中间目录的唯一性。",
+             "请运行生成的程序，控制输出在几十行。",
+             "构建现有项目，控制输出在 30 行以内。",
+             "请实际编译一次现有工程。不要重复发起相同编译。",
+             "请编译并运行现有程序。不要变更脚本执行策略。",
+             "请用 Windows 终端实际编译并运行现有方案，全部生成文件、日志和临时内容只能放在这里。"
+             "核对输出文件和中间目录。不要用脚本执行策略变更。"}) {
+        const auto parsed = OutputIntent::detail::parse(text, OutputIntent::detail::masked(text), false);
+        if (parsed.commandDenied) expect(text, "command denied", "execution permitted");
+        if (!planFor(text).projectCommands) expect(text, "restricted", "project command");
+        output(text, false, configured);
+    }
+    for (const QString& text : {"禁止执行命令。", "不要发起编译。",
+                                "不要重复发起相同编译。禁止执行终端命令。"}) {
+        const auto parsed = OutputIntent::detail::parse(text, OutputIntent::detail::masked(text), false);
+        if (!parsed.commandDenied || parsed.command || planFor(text).projectCommands)
+            expect(text, "command permitted", "explicit execution ban");
+    }
     for (const auto& text : {"只读，说明如何运行测试", "只读分析测试覆盖情况，不要运行已有测试",
+                             "只分析如何编译已有工程。", "先分析现有工程的构建流程，再编译项目。",
+                             "全局只读，实际编译现有项目，分析结果。",
+                             "只读模式，编译现有工程。", "只读模式，运行已有测试。",
+                             "只分析如何编译现有工程，禁止改动任何输入。",
+                             "编译现有工程，禁止修改任何文件。",
                              "Review test coverage. Do not run the tests."}) {
         const auto plan = planFor(text);
         if (plan.verificationOnly || !plan.readOnly || plan.projectCommands || plan.destination.guarded)
             expect(text,"execution allowed","read only");
     }
-    for (const auto& text : {"请运行已有测试","执行 ctest","Run the tests","运行已有测试，禁止修改代码","只运行已有测试，验证修复结果"}) {
+    for (const auto& text : {"请运行已有测试","执行 ctest","Run the tests","运行已有测试，禁止修改代码","只运行已有测试，验证修复结果",
+                             "请运行已有测试，分析测试结果。",
+                             "请运行已有测试，禁止修改任何输入文件。","Run the existing tests with read-only inputs."}) {
         const auto plan = planFor(text);
         if (!plan.verificationOnly || !plan.readOnly || plan.projectCommands || plan.destination.guarded)
             expect(text,"unrestricted or missing verification","managed test only");
@@ -639,6 +729,11 @@ int main(int argc, char** argv) {
                               "Deploy the app", "git status", "Run this command in the terminal: pwd"})
         if (!planFor(text).projectCommands) expect(text, "restricted", "project command");
     for (const auto& text : {"", "   ", "请不要编译", "请执行命令导出报告", "编译项目并导出报告",
+                              "不要编译已有工程，分析上次的结果。", "请编译已有工程，分析结果。禁止执行命令。",
+                              "只读输入为现有工程，禁止执行命令。请编译现有工程。",
+                              "请编译已有方案。禁止改动任何输入，禁止执行命令。",
+                              "编译现有项目，禁止使用终端。不要变更脚本执行策略。",
+                              "请构建现有工程。不要执行脚本。",
                               "Do not run tests", "不要执行命令，编译项目", "仅做只读分析"})
         if (planFor(text).projectCommands) expect(text, "project command", "restricted");
     // Plain text remains eligible for host policy without becoming an explicit command request.

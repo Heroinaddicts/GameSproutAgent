@@ -11,6 +11,7 @@ import traceback
 import uuid
 
 from CheckQueuedDispatchRecovery import jobs, read, seed, write
+from NativeToolsFixture import native_item
 
 
 NATIVE_LIMIT = "Incomplete response returned, reason: max_output_tokens"
@@ -24,17 +25,30 @@ REPORT = "proof.txt contains the assigned verification message."
 RELAY_LIMIT = ("unexpected status 400 Bad Request: " + json.dumps({"error": RELAY_ERROR}, ensure_ascii=False)
                + ", url: http://127.0.0.1/v1/responses")
 
+def terminal(code, **changes):
+    fields = dict(type="invalid_request_error", code=code, message="No further response.",
+                  phase="response", delivery="response_complete", tools_released=False)
+    fields.update(changes)
+    return json.dumps({"error": fields})
+
+
 # (ticket, kind, dynamic action before the model stops, native terminal error)
-LIMIT = (1, "execute", None, NATIVE_LIMIT)
+LIMIT = (1, "execute", None, terminal("max_output_tokens"))
+EMPTY = (1, "execute", None, terminal("empty_output"))
 DELIVER = (1, "execute", "deliver", "")
-REVIEW_LIMIT = (1, "review", None, NATIVE_LIMIT)
+REVIEW_LIMIT = (1, "review", None, LIMIT[-1])
 SIGN = (1, "review", "sign", "")
 REVIEW_GUARDS = ("review-unknown", "review-stopped", "review-version", "review-completed")
 REVIEW_CASES = ("review-503", "review-timeout", "review-dependency", *REVIEW_GUARDS)
 INITIAL = {
     "native": (LIMIT, DELIVER, SIGN),
-    "relay": ((1, "execute", None, RELAY_LIMIT), DELIVER, SIGN),
-    "already-delivered": ((1, "execute", "deliver", NATIVE_LIMIT), (1, "review", "sign", NATIVE_LIMIT)),
+    "relay": (EMPTY, DELIVER, SIGN),
+    "cold": (EMPTY,),
+    "cold-missing": (EMPTY,),
+    "prose": ((1, "execute", None, NATIVE_LIMIT),),
+    "diagnostic": ((1, "execute", None, RELAY_LIMIT),),
+    "released": ((1, "execute", None, terminal("max_output_tokens", tools_released=True)),),
+    "already-delivered": ((1, "execute", "deliver", LIMIT[-1]), (1, "review", "sign", LIMIT[-1])),
     "twice": (LIMIT, LIMIT),
     "lost-terminal": (LIMIT, LIMIT),
     "closed-during-recovery": (LIMIT, (1, "execute", None, "")),
@@ -57,6 +71,9 @@ def steps(case, phase):
     if phase in ("reopen", "after-sign"):
         # This unrelated owner confirms startup dispatch ran in the same serial project.
         return [(2, "execute", None, "Fixture sentinel completed with a terminal failure")]
+    if phase == "restore":
+        assert case == "cold"
+        return DELIVER, SIGN
     assert phase == "manual"
     if case == "review-dependency":
         return (2, "review", "sign", ""), DELIVER, SIGN
@@ -78,13 +95,19 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
         with trace.open("a", encoding="utf-8") as output:
             print(json.dumps({"turn": turn, "thread": thread, "actor": actor, "phase": phase, **event}), file=output)
         send({"method": "turn/started", "params": {"threadId": thread, "turn": started}})
-        # HTTP tools run on a separate transport. Wait for Qt to consume the turn/start event.
+        # Wait for the host to bind the turn before issuing dynamic calls.
         send({"id": "ready-" + turn, "method": "fixture/barrier", "params": {}})
         wait("ready-" + turn)
         ticket = {"number": event["number"], "revision": event["revision"]}
 
+        receipts = []
+
         def call(name, arguments, *, expect_error=False):
-            return tool_result(thread, turn, "call-" + uuid.uuid4().hex, name, arguments, expect_error=expect_error)
+            identity = "call-" + uuid.uuid4().hex
+            result = tool_result(thread, turn, identity, name, arguments, expect_error=expect_error)
+            text = result if expect_error else json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            receipts.append(native_item(identity, name, arguments, text, not expect_error))
+            return result
 
         order = call("collaboration_inbox", {"number": ticket["number"]})
         assert (order["revision"], order["execution_kind"], order["execution_phase"]) == (
@@ -116,13 +139,16 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
                 assert receipt["revision"] == 3 and receipt["status"] == "delivered", receipt
         result = dict(started, status="failed" if error else "completed")
         if error:
-            result["error"] = {"message": error}
+            result["error"] = {"message": error, "codexErrorInfo": "other"}
         recovery_interrupted = (case, phase, ordinal) == ("closed-during-recovery", "initial", 1)
         if recovery_interrupted:
             result["status"] = "interrupted"
         snapshot = root / (thread + ".json")
-        write(snapshot, read(snapshot, []) + [result])
-        if (case, phase, ordinal) != ("lost-terminal", "initial", 1) and not recovery_interrupted:
+        # The live notification omits tool items. On restart only the actual
+        # persisted calls, with their original IDs and results, can prove progress.
+        write(snapshot, read(snapshot, []) + [dict(result, items=[] if case == "cold-missing" else receipts)])
+        lost = phase == "initial" and (case in ("cold", "cold-missing") or (case == "lost-terminal" and ordinal == 1))
+        if not lost and not recovery_interrupted:
             send({"method": "turn/completed", "params": {"threadId": thread, "turn": result}})
         # Wait until AgentApp consumes all preceding notifications before killing the desktop.
         send({"id": "done-" + turn, "method": "fixture/barrier", "params": {}})
@@ -270,6 +296,11 @@ def check_case(agent, host, root, case):
     sentinel = root / "profile/collaborations/2.json"
     sentinel.rename(root / "sentinel.json")
     initial = run(agent, host, root, case, "initial")
+    if case in ("cold", "cold-missing"):
+        job = jobs(root)[1]
+        assert job["phase"] == "running" and job["turn"] == initial[0]["turn"] and not job["resumedFrom"]
+        if case == "cold":
+            initial.extend(run(agent, host, root, case, "restore"))
     assert len({row["event_id"] for row in initial}) == len({row["turn"] for row in initial}) == len(initial)
     previous = None
     for row in initial:
@@ -281,15 +312,15 @@ def check_case(agent, host, root, case):
         else:
             assert not row.get("resumed_from"), row
         previous = row
-    if case in ("native", "relay", "already-delivered"):
+    if case in ("native", "relay", "already-delivered", "cold"):
         verify_signed(root)
         return
     job, last = jobs(root)[1], initial[-1]
-    phase = "running" if case in ("lost-terminal", "closed-during-recovery") else "blocked"
+    phase = "running" if case in ("lost-terminal", "closed-during-recovery", "cold-missing") else "blocked"
     assert (job["phase"], job["turn"], job["revision"]) == (phase, last["turn"], last["revision"]), job
     actions = [e["action"] for e in read(root / "profile/collaborations/1.json")["events"]]
     assert actions == (["create", "accept", "deliver"] if last["kind"] == "review" else ["create", "accept"])
-    if case in ("other", "payment", "payment-review"):
+    if case in ("other", "payment", "payment-review", "prose", "diagnostic", "released", "cold-missing"):
         assert not job.get("outputLimitRecoveryTurn") and not job["resumedFrom"], job
     else:
         assert job["outputLimitRecoveryTurn"] == job["resumedFrom"] == initial[-2]["turn"], job

@@ -1,5 +1,6 @@
-"""Exercise rejected calls via the bundled app-server, real relay and loopback Responses."""
+"""Exercise native ticket batches and rejected calls via the bundled app-server and loopback Responses."""
 import argparse
+from collections import Counter
 import http.client
 import json
 import os
@@ -15,6 +16,9 @@ from urllib.parse import urlsplit
 
 from CheckNativeContextOverflow import LARGE, Responses, ThreadingHTTPServer, native
 from OptionalRemoteCountTests import AGENT, MODEL, Relay, encode
+from TicketSandboxFixture import filesystem_path, native_path
+from TicketWorkStateTests import ReceiptManifest, digest, fixture_path, inspection_tool, save
+from TicketBatchFacts import extract
 
 
 APP = Path(__file__).resolve().parents[1]
@@ -22,7 +26,7 @@ MODULE = APP / "Modules/ContextBudgetModule"
 sys.path.insert(0, str(MODULE))
 import budget_guard as guard_module
 import tool_rejection
-from BudgetRelayTests import workflow_summary
+from BudgetRelayTests import ticket_call_policy, workflow_summary
 
 
 PRIVATE = "fixture-only-rejected-parameter"
@@ -34,6 +38,271 @@ CALL = dict(type="function_call", name=UNKNOWN, status="completed", id="fc_bad",
             arguments=json.dumps({"path": PRIVATE}))
 ANSWER = dict(type="message", id="msg_reply", role="assistant", status="completed",
               content=[dict(type="output_text", text="fixture recovered")])
+INCIDENTS = {"ticket_inbox_command": Counter(run_isolated_command=1,ticket_find_files=3,ticket_list_directory=2),
+             "ticket_inbox_inspect": Counter(rea_inspect=1,ticket_find_files=3,ticket_list_directory=2)}
+BATCHES = {"ticket_batch_144": (1, 4, 4), "ticket_batch_18": (1, 8),
+           "ticket_batch_command": (1, 4, 4), "ticket_batch_conflict": (1, 4, 4),
+           **dict.fromkeys(INCIDENTS, ()), "ticket_inbox_failure": ()}
+
+# As in CheckOptionalCountUsage, keep the logical provider and the actual
+# relay policy. Only the physical transport is routed to the loopback peer.
+LOOPBACK = """
+import http.client, runpy, socket, sys
+target = ("127.0.0.1", int(sys.argv.pop(1)))
+def offline(event, args):
+    if event == "socket.connect" and args[1] != target:
+        raise PermissionError("unexpected connection")
+    if event in ("socket.getaddrinfo", "socket.gethostbyname") and args[0] != target[0]:
+        raise PermissionError("unexpected lookup")
+sys.addaudithook(offline)
+socket.getfqdn = lambda *args: "localhost"
+class FixtureHTTPSConnection(http.client.HTTPConnection):
+    default_port = 443
+    def connect(self):
+        if (self.host, self.port) != ("api.deepseek.com", 443) or self._tunnel_host:
+            raise ConnectionRefusedError("unexpected origin")
+        self.sock = socket.create_connection(target, self.timeout)
+http.client.HTTPSConnection = FixtureHTTPSConnection
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+class TicketBatch:
+    """Real native dispatch to a minimal offline host operating only on a fresh workspace."""
+
+    PROBE = "from pathlib import Path; print(Path('source-0.txt').read_text().strip())"
+
+    def __init__(self, profile, case):
+        self.manifest = ReceiptManifest(profile, "fixture", AGENT, 1, 2, "fixture-snapshot")
+        private = self.manifest.path.parent
+        save(private / "identity.json", dict(projectId="fixture", actorId=AGENT, number=1, workspaceId="fixture-snapshot"))
+        self.workspace = private / "workspace"
+        fixture_path(self.workspace).mkdir()
+        self.runs = profile / "project-tool-runs" / digest(AGENT.encode())
+        self.results = {}
+        self.failed = set()
+        self.inbox_id = None
+        self.dispatch = None
+        self.ticket = profile / "collaborations/1.json"
+        if not BATCHES[case]:
+            self.dispatch = dict(version=1,event_id="fixture",project="fixture",number=1,revision=2,
+                                 kind="execute",requester="parent",responder=AGENT,delivery_version=0)
+        prefix = []
+        text = dict(type="string")
+
+        def tool(name, required, **fields):
+            schema = dict(type="object", properties=dict(public_note=dict(type="string",
+                          maxLength=guard_module.DOC["NoteUnits"]), **fields), required=required, additionalProperties=False)
+            return dict(name=name, description=name, inputSchema=schema)
+
+        page = dict(type="integer", minimum=1)
+        self.tools = [tool("ticket_read_file", ["path"], path=text,
+                           start_line=dict(type="integer", minimum=1, maximum=8*1024*1024), line_count=page)]
+        if self.dispatch:
+            self.tools.append(tool("collaboration_inbox", [], number=dict(type="integer",minimum=1)))
+
+        def call(name, key, **args):
+            return dict(type="function_call", status="completed", id="fc_" + key, name=name,
+                        call_id="call_" + key, arguments=json.dumps(args))
+
+        for i in range(10):
+            path = f"source-{i}.txt"
+            fixture_path(self.workspace / path).write_bytes(f"evidence-{i}\n".encode())
+            prefix.append(call("ticket_read_file", str(i), path=path))
+        read = prefix.pop()
+        create = call("ticket_create_file", "create", path="result.txt", content="fixture-result")
+        if self.dispatch:
+            prefix.clear()
+        if not self.dispatch and case != "ticket_batch_command":
+            self.tools.append(tool("ticket_create_file", ["path"], path=text, content=text, draft_id=text))
+        if self.dispatch or case in ("ticket_batch_command", "ticket_batch_conflict"):
+            fixture_path(self.workspace / "docs").mkdir()
+            self.tools.extend([
+                tool("ticket_find_files", ["pattern"], path=text, pattern=text, limit=dict(page,default=100,maximum=200)),
+                tool("ticket_list_directory", [], path=text, limit=page,
+                     offset=dict(type="integer", minimum=0, maximum=2**31-201))])
+            mixed = [*(call("ticket_find_files", f"find_{i}", path=".", pattern=pattern)
+                       for i, pattern in enumerate(("source-*.txt", "*.md", "*.json"))),
+                     call("ticket_list_directory", "root", path="."),
+                     call("ticket_list_directory", "docs", path="docs")]
+            if case in ("ticket_inbox_inspect","ticket_inbox_failure"):
+                from ReaInspection import sample
+                spec = inspection_tool()
+                self.tools.append(dict(name=spec["name"],description="Inspect data",inputSchema=spec["parameters"]))
+                # Only synthetic PE data. No installed program or library is opened or loaded.
+                self.sample = sample()
+                fixture_path(self.workspace / "docs/sample.dll").write_bytes(self.sample)
+                path = "docs/missing.dll" if case == "ticket_inbox_failure" else "docs/sample.dll"
+                mixed.insert(2,call(spec["name"],"inspect",path=path))
+            else:
+                self.tools.append(tool("run_isolated_command", ["command"], cwd=text,
+                                       command=dict(type="string",minLength=1,maxLength=guard_module.DOC["CommandUnits"])))
+                mixed.insert(0,call("run_isolated_command","command",cwd=".",command=f'python -I -B -c "{self.PROBE}"'))
+            if case in INCIDENTS:
+                assert Counter(item["name"] for item in mixed) == INCIDENTS[case]
+        else:
+            mixed = [read, create] if case == "ticket_batch_144" else [create, read]
+        self.proposals = []
+        for size in BATCHES[case]:
+            start = sum(map(len, self.proposals))
+            self.proposals.append(prefix[start:start+size])
+        assert sum(BATCHES[case]) == len(prefix) == (0 if self.dispatch else 9)
+        self.rejected = None
+        if case == "ticket_batch_conflict":
+            # Two workspace operations cannot share the grant. Nothing from this
+            # proposal may execute, including any of the five valid queries.
+            self.rejected = len(self.proposals)
+            self.proposals.append([*mixed, create])
+            mixed = [dict(create, id="fc_selected", call_id="call_selected")]
+        self.proposals.append(mixed)
+        follow = [read] if case == "ticket_inbox_failure" else []
+        if follow:
+            self.proposals.append(follow)
+        self.proposals.append([ANSWER])
+        self.expected = {item["call_id"]: item for item in [*prefix, *mixed, *follow]}
+        assert len(self.expected) == len(prefix) + len(mixed) + len(follow)
+
+    def receive_inbox(self, params):
+        assert self.dispatch and not self.results and self.inbox_id is None
+        args = params["arguments"]
+        assert args == {"number":self.dispatch["number"]}
+        ticket = json.loads(self.ticket.read_bytes())
+        assert all(ticket[k] == self.dispatch[k] for k in ("project","requester","responder","number"))
+        assert len(ticket["events"]) == self.dispatch["revision"] and ticket["events"][-1]["action"] == "accept"
+        binding = [ticket["project"],AGENT,params["threadId"],self.dispatch["event_id"],len(ticket["events"]),args]
+        key = "call_" + digest(json.dumps(binding,separators=(",",":")).encode())[:32]
+        assert params["callId"] == key
+        self.inbox_id = key
+        self.expected = {key:dict(name=params["tool"],arguments=json.dumps(args)),**self.expected}
+        result = {k:ticket[k] for k in ("number","requester","responder","title","acceptance")}
+        result.update(status="accepted",revision=len(ticket["events"]),execution_kind="execute",execution_phase="running")
+        self.results[key] = result
+        return True,result
+
+    def execute(self, params):
+        key, name, args = params["callId"], params["tool"], params["arguments"]
+        if name == "collaboration_inbox":
+            return self.receive_inbox(params)
+        assert not self.dispatch or self.inbox_id
+        assert key in self.expected and key not in self.results, ("unexpected or repeated native dispatch", key)
+        item = self.expected[key]
+        assert (name, args) == (item["name"], json.loads(item["arguments"]))
+        path = fixture_path(self.workspace / args.get("path", "."))
+        if name == "ticket_read_file":
+            data = path.read_bytes()
+            result = dict(ok=True, path=args["path"], version=digest(data), next_line=0,
+                          lines=[dict(number=1, text=data.decode().strip(), truncated=False)])
+        elif name == "ticket_find_files":
+            result = dict(ok=True, path=args["path"], matches=sorted(p.name for p in path.glob(args["pattern"])),
+                          truncated=False)
+            assert len(result["matches"]) == (10 if key == "call_find_0" else 0)
+        elif name == "ticket_list_directory":
+            entries = [dict(path=p.name, type="directory" if p.is_dir() else "file") for p in sorted(path.iterdir())]
+            assert len(entries) == (11 if key == "call_root" else int(hasattr(self,"sample")))
+            result = dict(ok=True, path=args["path"], entries=entries, next_offset=-1, truncated=False)
+        elif name == "rea_inspect":
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                self.failed.add(key)
+                result = dict(ok=False,code="NOT_FOUND",path=args["path"])
+            else:
+                assert data == self.sample
+                result = dict(ok=True,view="overview",path=args["path"],bytes=len(data),sha256=digest(data))
+        elif name == "run_isolated_command":
+            # No shell or model-supplied command is evaluated. Run only the
+            # exact fixture probe under this test's interpreter in its own cwd.
+            child = subprocess.run([sys.executable, "-I", "-B", "-c", self.PROBE], cwd=path,
+                                   capture_output=True, text=True, check=True,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            assert child.stdout.strip() == "evidence-0" and not child.stderr
+            result = dict(ok=True, exit_code=child.returncode, stdout=child.stdout)
+        else:
+            assert name == "ticket_create_file"
+            with path.open("xb") as output:
+                output.write(args["content"].encode())
+            result = dict(ok=True, status="added", path=args["path"], version=digest(path.read_bytes()))
+        self.results[key] = result
+        row = dict(session=AGENT, thread=params["threadId"], turn=params["turnId"], id=key, name=name,
+                   args=args, ticketNumber=1, ticketRevision=2, workspaceId="fixture-snapshot",
+                   cwd=str(self.workspace), importsVersion=digest(b""), startedMs=len(self.results),
+                   status="failed" if key in self.failed else "completed", output=json.dumps(result))
+        if name == "run_isolated_command":
+            row["workspaceChanged"] = False
+        receipt = self.runs / (digest("\0".join(row[k] for k in ("thread", "turn", "id")).encode()) + ".json")
+        save(receipt, row)
+        self.manifest.add(receipt)
+        return key not in self.failed,result
+
+    def check_history(self, request, keys, *, provider):
+        records = request["input"]
+        if self.dispatch and not provider:
+            event, = [i for i in records if guard_module.collaboration_event(i)]
+            assert json.loads(event["output"]) == self.dispatch
+            records = [i for i in records if i is not event]
+        calls = [item for item in records if item.get("type") == "function_call"]
+        outputs = [item for item in records if item.get("type") == "function_call_output"]
+        assert [item["call_id"] for item in calls] == keys
+        assert [item["call_id"] for item in outputs] == keys
+        for key, call, receipt in zip(keys, calls, outputs):
+            original = self.expected[key]
+            assert call["name"] == original["name"] and json.loads(call["arguments"]) == json.loads(original["arguments"])
+            # The relay may append a separate work-state part to the last tool output.
+            output = receipt["output"]
+            actual = json.loads(output if isinstance(output, str) else output[0]["text"])
+            expected = self.results[key]
+            if provider and "lines" in expected and "observed_range" in actual:
+                expected = dict(expected, lines=[[1, expected["lines"][0]["text"]]],
+                                observed_range=[1, 1], truncated_lines=[])
+            assert actual == expected, (key, actual, expected)
+
+    def check_delivery(self, peer, checked, notices, thread, turn):
+        assert self.results.keys() == self.expected.keys()
+        # The host inbox is native tool history, not a billed inference or a workspace operation.
+        inbox = int(bool(self.dispatch))
+        assert len(self.manifest.entries) == len(self.expected) - inbox
+        assert len(checked) == len(self.proposals) + inbox
+        keys = []
+        if self.dispatch:
+            assert self.inbox_id and checked[0]["hostTool"] == "collaboration_inbox"
+            self.check_history(peer.native[0], [], provider=False)
+        for step, proposal in enumerate(self.proposals):
+            native_request, upstream = peer.native[step+inbox], peer.inferences[step]
+            native_keys = [self.inbox_id,*keys] if inbox else keys
+            self.check_history(native_request, native_keys, provider=False)
+            self.check_history(upstream, keys, provider=True)
+            if inbox:
+                # Host receipts are projected as data, never as a fictitious provider call.
+                receipt, = [i["output"] for i in native_request["input"] if i.get("type") == "function_call_output"
+                            and i.get("call_id") == self.inbox_id]
+                assert sum(part.get("text","").endswith(json.dumps(receipt,ensure_ascii=False))
+                           for item in upstream["input"] if item.get("role") == "user"
+                           for part in item["content"] if isinstance(part,dict)) == 1
+            row = checked[step+inbox]
+            assert (row["number"], row["revision"], row["kind"]) == (1, 2, "execute")
+            lookups = sum(self.expected[k]["name"] in guard_module.ticket_module.DISCOVERY_TOOLS
+                          for k in keys if k not in self.failed)
+            assert row["recentLookupScopes"]["assigned"] == lookups, (step, row)
+            if step != self.rejected:
+                keys.extend(item["call_id"] for item in proposal if item["type"] == "function_call")
+        if inbox:
+            keys.insert(0,self.inbox_id)
+        assert keys == list(self.expected)
+        # The native scheduler can start independent lookups in any order.
+        for event, status in (("item/started", "inProgress"), ("item/completed", "completed")):
+            tools = [p for kind,p in notices if kind == event and p["item"]["type"] == "dynamicToolCall"]
+            assert sorted(p["item"]["id"] for p in tools) == sorted(keys), (event, len(tools))
+            for p in tools:
+                item = p["item"]
+                original = self.expected[item["id"]]
+                failed = item["id"] in self.failed and event == "item/completed"
+                assert (p["threadId"], p["turnId"], item["status"]) == (thread, turn, "failed" if failed else status)
+                assert item["tool"] == original["name"] and item["arguments"] == json.loads(original["arguments"])
+                if event == "item/completed":
+                    assert item["success"] is (not failed)
+                    content, = item["contentItems"]
+                    assert json.loads(content["text"]) == self.results[item["id"]]
 
 
 def packets(*events):
@@ -131,12 +400,31 @@ class Peer(Responses):
                 conn.close()
             return
         assert not headers
+        assert b'"ticket_call_policy"' not in raw
         if self.path == "/v1/responses/input_tokens":
             return self.reply(encode(dict(input_tokens=300)))
         if self.path != "/v1/responses":
             return self.send_error(404)
         peer.inferences.append(request)
         n = len(peer.inferences)
+        if getattr(peer, "batch", None):
+            if n > len(peer.batch.proposals):
+                return self.send_error(400, "unexpected extra generation")
+            events = frames(*peer.batch.proposals[n-1])
+            if ((peer.case == "inbox_inspect" and n == 1)
+                    or (peer.case == "batch_conflict" and n-1 == peer.batch.rejected)):
+                # Only the terminal snapshot changes. Keep the actual item.done calls intact.
+                snapshot = []
+                for original in events[-1]["response"]["output"]:
+                    item = original.copy()
+                    item.pop("id")
+                    args = json.loads(item["arguments"])
+                    item["arguments"] = json.dumps(dict(reversed(args.items())),separators=(",",":"))
+                    snapshot.append(item)
+                events[-1]["response"]["output"] = snapshot
+            for event in (events[0], events[-1]):
+                event["response"]["id"] = f"resp_step_{n}"
+            return self.reply(packets(*events), "text/event-stream")
         if n > 2:
             return self.send_error(400, "unexpected extra generation")
         if peer.case == "spoof":
@@ -194,11 +482,17 @@ def check_case(exe, guard, root, peer, case, run_start):
     peer.case, peer.native, peer.inferences = case.removeprefix("ticket_"), [], []
     peer.downstream, peer.receipts, peer.request_headers, peer.codes = [], [], [], []
     peer.profile = root / "profile"
+    peer.batch = TicketBatch(peer.profile, case) if case in BATCHES else None
     policy = peer.profile / "budget/sessions.json"
     policy.parent.mkdir(parents=True)
     role = "project_lead" if case == "main" else "component_lead"
     facts = dict(agent_id=AGENT, session_id=AGENT, agent_role=role, project_id="fixture", task_id="local-test",
                  host_os="fixture", shell="fixture", isolated_work_order=peer.ticket, isolated_executor=peer.ticket)
+    if peer.ticket:
+        grants = ticket_call_policy()
+        registered = peer.batch.tools if peer.batch else ()
+        facts.update(relative_directories=["."],
+                     ticket_call_policy={t["name"]:grants[t["name"]] for t in registered})
     row = dict(role=role, target=LARGE, budgetPolicy=dict(window=LARGE,reserve=4096,margin=8), thread="starting", project="fixture", pinnedContext=facts)
     policy.write_bytes(encode(dict(version=2, agents={AGENT:row}, projectSessions={"fixture":[dict(id=AGENT)]})))
     env = {k:v for k,v in os.environ.items() if k.upper() in ("PATH","SYSTEMROOT","WINDIR","TEMP","TMP")}
@@ -206,7 +500,11 @@ def check_case(exe, guard, root, peer, case, run_start):
                AGENTAPP_DATA_DIR=str(peer.profile), AGENTAPP_RELAY_RETRY_LIMIT="0" if peer.case == "zero" else "1",
                PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
     relay = Relay(root, policy)
-    with subprocess.Popen([sys.executable, "-B", "-u", str(guard), str(policy), "--parent-stdin"], cwd=root,
+    command = [sys.executable, "-B", "-u"]
+    if peer.batch:
+        command.extend(["-I", "-c", LOOPBACK, str(peer.server_port)])
+        env["AGENTAPP_QWEN_BASE_URL"] = "https://api.deepseek.com/v1"
+    with subprocess.Popen([*command, str(guard), str(policy), "--parent-stdin"], cwd=root,
                           env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as proc:
         reader = threading.Thread(target=relay.read_events, args=(proc.stdout,), daemon=True)
@@ -219,10 +517,16 @@ def check_case(exe, guard, root, peer, case, run_start):
             progress("relay_ready")
             peer.observer = peer.endpoint.path if case != "unmanaged" else "/observer"
             client = SimpleNamespace(policy=policy, endpoint=urlsplit(f"http://127.0.0.1:{peer.server_port}{peer.observer}"))
-            with native(exe, root, client, LARGE) as (thread, turn, version):
+            notices = []
+            tools = dict(dynamic_tools=peer.batch.tools, on_tool=peer.batch.execute, notifications=notices) if peer.batch else {}
+            with native(exe, root, client, LARGE, **tools) as (thread, turn, version):
                 progress("native_bound")
                 # native.turn bounds the wait for turn/completed to 15 seconds.
-                result, compacted, errors = turn("Handle a rejected fixture selection")
+                if peer.batch and peer.batch.dispatch:
+                    result, compacted, errors = turn(dispatch=peer.batch.dispatch)
+                else:
+                    result, compacted, errors = turn("Inspect the fixture workspace" if peer.batch else
+                                                     "Handle a rejected fixture selection")
                 progress("turn_completed")
         finally:
             proc.stdin.close()
@@ -235,25 +539,34 @@ def check_case(exe, guard, root, peer, case, run_start):
             reader.join(timeout=2)
             assert not reader.is_alive() and proc.returncode == 0
             progress("exit")
-    success = case in ("main", "component", "ticket")
-    expected = 2 if success or peer.case == "repeat" else 1
-    assert len(peer.inferences) == len(peer.native) == expected, (case, result, len(peer.native), len(peer.inferences))
+    success = case in ("main", "component", "ticket") or bool(peer.batch)
+    expected = len(peer.batch.proposals) if peer.batch else (2 if success or peer.case == "repeat" else 1)
+    expected_native = expected + int(bool(peer.batch and peer.batch.dispatch))
+    assert (len(peer.inferences),len(peer.native)) == (expected,expected_native), (
+        case, result["status"], peer.codes, len(peer.inferences), len(peer.native))
     assert not compacted and not any(errors)
     for req in peer.native:
         meta = json.loads(req["client_metadata"]["x-codex-turn-metadata"])
         assert (meta["request_kind"], meta["thread_id"], meta["turn_id"]) == ("turn", thread, result["id"])
-    if expected == 2:
-        issued = peer.receipts[0]
-        assert peer.codes[0] == 422 and re.fullmatch(r"[0-9a-f]{64}",issued)
-        assert peer.request_headers == [[], [issued]] and peer.receipts[1] is None
-        assert json.loads(peer.downstream[0])["error"]["code"] == "tool_rejected"
-        assert peer.native[0]["input"] == peer.native[1]["input"]
-        assert issued not in str((peer.downstream,peer.native,peer.inferences,result,relay.events))
-        assert "previous tool proposal was rejected" in str(peer.inferences[1]["input"])
-        assert any(e.get("recovery") == "native_correction" for e in relay.events)
+    if expected == 2 or peer.batch:
+        index = peer.batch.rejected if peer.batch else 0
+        if index is None:
+            assert peer.codes == [200]*expected_native, peer.codes
+            assert peer.receipts == [None]*expected_native and peer.request_headers == [[]]*expected_native
+            assert not any(e.get("recovery") == "native_correction" for e in relay.events)
+        else:
+            issued = peer.receipts[index]
+            assert peer.codes[index] == 422 and re.fullmatch(r"[0-9a-f]{64}",issued)
+            assert peer.request_headers == [[issued] if n == index+1 else [] for n in range(expected)]
+            assert peer.receipts == [issued if n == index else None for n in range(expected)]
+            assert json.loads(peer.downstream[index])["error"]["code"] == "tool_rejected"
+            assert peer.native[index]["input"] == peer.native[index+1]["input"]
+            assert issued not in str((peer.downstream,peer.native,peer.inferences,result,relay.events))
+            assert "previous tool proposal was rejected" in str(peer.inferences[index+1]["input"])
+            assert any(e.get("recovery") == "native_correction" for e in relay.events)
         rows = [json.loads(line) for line in (policy.parent / "provider-usage.jsonl").read_bytes().splitlines()]
-        assert [r["retry"] for r in rows] == [False, True]
-        assert rows[0]["task"] == rows[1]["task"] and rows[0]["request_id"] != rows[1]["request_id"]
+        assert [r["retry"] for r in rows] == [index is not None and n == index+1 for n in range(expected)]
+        assert len({r["task"] for r in rows}) == 1 and len({r["request_id"] for r in rows}) == expected
         assert all((r["input"], r["output"]) == (300, 22) for r in rows)
     else:
         assert peer.request_headers == [[]]
@@ -263,6 +576,7 @@ def check_case(exe, guard, root, peer, case, run_start):
             assert peer.receipts == [None], peer.case
     if peer.ticket:
         assert any(row.get("workContext", {}).get("number") == 1 for row in relay.events)
+        assert "ticket_call_policy" not in str(peer.inferences)
     if case == "orphan_delta":
         downstream, = peer.downstream
         assert ORPHAN.encode() not in downstream and b"tool_rejected" not in downstream
@@ -277,6 +591,36 @@ def check_case(exe, guard, root, peer, case, run_start):
     for data in (peer.downstream, peer.native, peer.inferences, relay.events, result):
         assert all(value not in str(data) for value in (PRIVATE, KEY, "call_again", "fc_bad"))
     assert UNKNOWN not in str(peer.native)
+    if peer.batch:
+        batch = peer.batch
+        rejected = [e for e in relay.events if e["kind"] == "tool_validation"]
+        if batch.rejected is None:
+            assert not rejected
+        else:
+            assert peer.codes == [200]*batch.rejected + [422,200,200], peer.codes
+            rejection, = rejected
+            assert rejection["stage"] == "execute" and rejection["released"] is False
+            assert rejection["toolCounts"] == {"run_isolated_command": 1, "ticket_find_files": 3,
+                                                "ticket_list_directory": 2, "ticket_create_file": 1}
+            for item in batch.proposals[batch.rejected]:
+                key = item["call_id"]
+                assert key.encode() not in b"".join(peer.downstream)
+                assert key not in str((peer.native, peer.inferences, result))
+            assert batch.PROBE not in str((peer.downstream, peer.native, peer.inferences, notices, result))
+        checked = [e["workContext"] for e in relay.events if e["kind"] == "checked"]
+        batch.check_delivery(peer, checked, notices, thread, result["id"])
+        output = fixture_path(batch.workspace / "result.txt")
+        if batch.dispatch:
+            assert not output.exists()
+            assert batch.failed == ({"call_inspect"} if case == "ticket_inbox_failure" else set())
+            assert len(batch.results) == (8 if batch.failed else 7)
+            if batch.failed:
+                assert batch.results["call_9"]["lines"][0]["text"] == "evidence-9"
+        elif case == "ticket_batch_command":
+            assert not output.exists()
+            assert len(batch.results) == 15 and batch.results["call_command"]["exit_code"] == 0
+        else:
+            assert output.read_bytes() == b"fixture-result"
     assert all(i["type"] == "agentMessage" for i in result["items"])
     if success:
         assert result["status"] == "completed" and result["items"][-1]["text"] == "fixture recovered", result
@@ -291,26 +635,39 @@ if __name__ == "__main__":
     cases = ("main", "component", "ticket", "repeat", "zero", "truncated", "mixed", "identity",
              "released", "orphan_delta", "conflicting_event", "duplicate_field",
              "capped", "permission", "spoof", "unmanaged", "cancelled", "ticket_mixed",
-             "ticket_repeat", "ticket_malformed", "ticket_duplicate", "ticket_zero")
+             "ticket_repeat", "ticket_malformed", "ticket_duplicate", "ticket_zero", *BATCHES)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--exe", type=Path)
     parser.add_argument("--relay", type=Path, default=MODULE / "budget_guard.py")
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--case", choices=cases, help="Run one native regression in isolation")
+    parser.add_argument("--incident", action="append", nargs=2, metavar=("ROLLOUT","TURN_ID"),
+                        help="Repeat for two exact turns. Replay only their verified group shapes.")
+    parser.add_argument("--facts-only", action="store_true", help="Validate local incidents without starting any process")
     args = parser.parse_args()
-    if not args.exe.is_file():
+    if args.incident:
+        if args.case:
+            parser.error("Select either --case or incident evidence")
+        cases = extract([(Path(path),turn) for path,turn in args.incident], INCIDENTS)
+        if args.facts_only:
+            raise SystemExit(0)
+    elif args.facts_only:
+        parser.error("--facts-only requires two --incident pairs")
+    if not args.exe or not args.exe.is_file():
         parser.error("Set --exe to the bundled Codex binary")
-    if args.scratch:
-        args.scratch.mkdir(parents=True, exist_ok=True)
+    # Cleanup traverses two SHA256 path components. Keep the extended
+    # Windows path for Python, and ordinary paths for the relay and Codex.
+    scratch = filesystem_path((args.scratch or Path(tempfile.gettempdir())).resolve())
+    scratch.mkdir(parents=True, exist_ok=True)
     check_frames()
-    with tempfile.TemporaryDirectory(dir=args.scratch) as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
         assert server.server_port not in (8081, 8082)
         server.url = f"http://127.0.0.1:{server.server_port}/v1"
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             for case in ((args.case,) if args.case else cases):
-                check_case(args.exe.resolve(), args.relay.resolve(), Path(tmp).resolve() / case, server, case, run_start)
+                check_case(args.exe.resolve(), args.relay.resolve(), native_path(tmp) / case, server, case, run_start)
         finally:
             server.shutdown()
             worker.join()

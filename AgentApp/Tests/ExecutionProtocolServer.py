@@ -1,4 +1,5 @@
 """Controlled stdio app-server for the project execution test. All dynamic calls target the actual Qt host."""
+import hashlib
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 import itertools
@@ -800,6 +801,70 @@ print('ISOLATED_WRITE_PROBE_OK')
                                                "delivery":receipt, "note":note}))
 
 
+def check_external_creation(thread, turn, project, *, create_only):
+    projects = host_state(root / "profile", "projects.json")["projects"]
+    configured, = [Path(row["outputDirectory"]) for row in projects if row["id"] == project]
+    listed = menu(thread, turn)
+    assert "create_file" in listed and ("export_command" in listed) == (not create_only), listed.keys()
+    path = "@output/external.md"
+    text = "# 外部报告\n"
+    published = tool_result(thread, turn, "external-report", "create_file", {"path":path, "content":text})
+    assert published["ok"] and published["path"] == path and Path(published["output_path"]) == configured / "external.md", published
+    assert published["version"] == hashlib.sha256(text.encode()).hexdigest(), published
+    for index, args in enumerate((
+            {"path":path}, {"path":"@output/../restricted.md"}, {"path":"@OUTPUT/restricted.md"},
+            {"path":"./@output/restricted.md"}, {"path":"@output/restricted.md", "root":"."},
+            {"path":(configured / "restricted.md").as_posix()})):
+        tool_result(thread, turn, f"deny-output-{index}", "create_file", {**args, "content":"denied"}, expect_error=True)
+    tool_result(thread, turn, "deny-output-read", "read_file", {"path":path}, expect_error=True)
+    tool_result(thread, turn, "deny-output-edit", "edit_file",
+                {"path":path, "expected_version":published["version"], "old_text":text, "new_text":"denied"}, expect_error=True)
+    if create_only:
+        tool_result(thread, turn, "deny-output-command", "export_command",
+                    {"path":"restricted.md", "command":"printf denied", "inputs":[]}, expect_error=True)
+    assert (configured / "external.md").read_bytes() == text.encode()
+    assert not (configured / "restricted.md").exists() and not (configured.parent / "restricted.md").exists()
+
+
+def check_coordinator_publication(thread, turn, publish):
+    registry = host_state(root / "profile", "budget/sessions.json")
+    owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
+    facts = owner["pinnedContext"]
+    assert owner["role"] == "project_lead" and len(registry["projectSessions"]["p"]) > 1
+    assert facts["output_only"] is publish and facts["output_writable"] is publish
+    assert facts.get("output_create_only", False) is publish and not facts["verificationOnly"]
+    assert not facts["native_commands"] and not facts["project_commands"] and not facts.get("isolated_work_order")
+    assert facts["sandbox"] == "read-only" and facts["approval_policy"] == "never"
+    assert set(menu(thread, turn)) == {"collaboration_request", "collaboration_inbox"} | ({"create_file"} if publish else set())
+    path = "@output/brief.md"
+    target = root / "lead reports/brief.md"
+    assert not target.exists()
+    if not publish:
+        tool_result(thread, turn, "no-export", "create_file", dict(path=path, content="denied"), expect_error=True)
+        assert not target.exists()
+        return
+    assert facts["output_filename"] == target.name and facts["output_parts"]
+    assert Path(facts["output_directory"]) == target.parent
+    for index, bad in enumerate((dict(path="brief.md"), dict(path=path, root="."),
+                                 dict(path="@output/other.md"), dict(path="@output/../brief.md"),
+                                 dict(path=target.as_posix()))):
+        tool_result(thread, turn, f"bad-file-{index}", "create_file",
+                    dict(**bad, part=1, final=True, content="denied"), expect_error=True)
+    for name, args in (("edit_file", dict(path="proof.txt", old_text="proof", new_text="denied")),
+                       ("export_command", dict(path="brief.md", command="printf denied", inputs=[])),
+                       ("ticket_create_file", dict(path=path, content="denied")),
+                       ("collaboration_request", dict(action="sign", number=1, revision=3, note="denied"))):
+        tool_result(thread, turn, "forbidden-" + name, name, args, expect_error=True)
+    first = tool_result(thread, turn, "brief-section", "create_file",
+                        dict(path=path, part=1, final=False, content="# 摘要\n"))
+    assert first["staged"] and first["next_part"] == 2 and not target.exists(), first
+    result = tool_result(thread, turn, "brief-final", "create_file",
+                         dict(path=path, part=2, final=True, content="已核对。\n"))
+    assert result["ok"] and result["path"] == path and Path(result["output_path"]) == target
+    assert result["version"] == hashlib.sha256(target.read_bytes()).hexdigest()
+    assert not (target.parent / "other.md").exists() and not (root / "brief.md").exists()
+
+
 def check_directories(thread, turn):
     registry = host_state(root / "profile", "budget/sessions.json")
     owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
@@ -807,6 +872,10 @@ def check_directories(thread, turn):
     roots = context["workspace_roots"]
     assert context["relative_directories"] == ["."]
     assert context.get("workspace_labels", ["."]) == [".", *roots[1:]]
+    if len(roots) == 3:
+        assert owner["role"] == "project_lead" and context["output_create_only"]
+        assert context["output_directory"] not in roots
+        check_external_creation(thread, turn, "p", create_only=True)
     primary = tool(thread, turn, turn + "-default", "read_file", {"path":"proof.txt"})
     assert primary["success"] and "proof.txt:1: proof from fixture p" in primary["contentItems"][0]["text"], primary
     for path, expected in ((root / "extra", "first"), (Path(os.environ["AGENT_SECOND_ROOT"]), "second")):
@@ -918,7 +987,9 @@ def execute(thread, turn, label):
                 mark("resume-direct-turn")
                 wait("ready-direct-resume")
                 assert binding and direct_binding() == binding, "Lost active task binding after resume"
-            if os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories":
+            if os.getenv("AGENT_DIRECT_WORKFLOW") == "coordinator-output":
+                check_coordinator_publication(thread, turn, label == "leadExport")
+            elif os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories":
                 check_directories(thread, turn)
             elif os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command":
                 from ManagedCommand import exercise
@@ -1089,14 +1160,11 @@ def execute(thread, turn, label):
                 check_file_permissions(thread, turn, writable=True)
                 tool_result(thread, turn, "project-source", "create_file",
                             {"root":"Common", "path":"protocol.md", "content":"project source\n"})
-            if label == "parallelB" and policies[thread]["type"] == "dangerFullAccess":
-                published = tool_result(thread, turn, "external-report", "create_file",
-                                        {"path":"@output/external.md", "content":"# 外部报告\n"})
-                projects = host_state(root / "profile", "projects.json")["projects"]
-                configured, = [Path(row["outputDirectory"]) for row in projects if row["id"] == "q"]
-                assert published["ok"] and Path(published["output_path"]) == configured / "external.md", published
-            elif label in ("holdA", "parallelB"):
-                # A's two assigned roots exclude p/Output. Q's configured folder is outside the project.
+            if label == "parallelB":
+                assert policies[thread]["type"] in ("dangerFullAccess", "workspaceWrite"), policies[thread]
+                check_external_creation(thread, turn, "q", create_only=policies[thread]["type"] == "workspaceWrite")
+            elif label == "holdA":
+                # The default project-internal output remains outside A's two assigned roots.
                 assert policies[thread]["type"] == "workspaceWrite", policies[thread]
                 tool_result(thread, turn, "restricted-output", "create_file",
                             {"path":"@output/restricted.md", "content":"denied"}, expect_error=True)
@@ -1461,6 +1529,9 @@ for line in sys.stdin:
             registry = host_state(root / "profile", "budget/sessions.json")
             owner, = [a for a in registry["agents"].values() if a.get("thread") == thread]
             metadata["binding"] = owner["pinnedContext"].get("session_work")
+            if os.getenv("AGENT_DIRECT_WORKFLOW") == "coordinator-output":
+                assert p["sandboxPolicy"]["type"] == "readOnly" and p["approvalPolicy"] == "never"
+                metadata["publishing"] = owner["pinnedContext"]["output_writable"]
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements":
                 facts = owner["pinnedContext"]
                 assert not any(marker in terminal_rules for marker in ("QA_FIRST","QA_SECOND","QA_FOREIGN"))
@@ -1489,7 +1560,12 @@ for line in sys.stdin:
                     "ticket_build", "mode=test", "do not write", "collaboration_request")), terminal_rules
             elif label == "order":
                 assert all(part in terminal_rules.lower() for part in (
-                    "menu includes ticket_checkpoint", "proactively", "call it alone", "successful receipt binds")), terminal_rules
+                    "menu includes ticket_checkpoint", "proactively", "host may require it",
+                    "published next action", "concrete reason", "successful receipt binds",
+                    "wait for that receipt", "next round's menu")), terminal_rules
+                assert all(part in terminal_rules.lower() for part in (
+                    "current menu's grouping rules", "make decisions separately",
+                    "wait for receipts before dependent calls")), terminal_rules
             else:
                 assert "ticket_checkpoint" not in terminal_rules and all(part in terminal_rules for part in (
                     "collaboration_inbox", "delivery", "sign", "return")), terminal_rules
@@ -1503,6 +1579,13 @@ for line in sys.stdin:
                          "任务：reader":"managedReader"}[prompt.splitlines()[0]]
             elif os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements" and metadata.get("resume"):
                 label = "directResumeSelected"
+            elif os.getenv("AGENT_DIRECT_WORKFLOW") == "coordinator-output":
+                label = {"你好":"leadChat", "请导出摘要到 brief.md。":"leadExport"}[prompt]
+                # The queue claim confirms admission. The native item supplies the visible user message.
+                assert queued and result["turn"]["clientTurnId"] and p["clientUserMessageId"]
+                user_item = dict(type="userMessage", id="user-" + turn,
+                                 clientId=p["clientUserMessageId"], content=p["input"])
+                send(dict(method="item/completed", params=dict(threadId=thread, turnId=turn, item=user_item)))
             elif os.getenv("AGENT_DIRECT_WORKFLOW"):
                 label = {"只分析 Service 目录，不修改文件。":"directRead",
                          "只读分析 Service/sample data.bin，使用 REA，禁止修改文件。":"directRead",

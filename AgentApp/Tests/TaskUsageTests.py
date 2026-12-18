@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from DeepSeekFineCountTests import harness
-from BudgetRelayTests import encode, read_facts, request
+from BudgetRelayTests import encode, read_facts, request, ticket_call_policy
 MODULE = Path(__file__).resolve().parents[1] / "Modules" / "ContextBudgetModule"
 sys.path.insert(0, str(MODULE))
 import budget_guard
@@ -92,6 +92,106 @@ class UsageTests(unittest.TestCase):
             Ledger(self.path).reserve("a", FLASH, (1,0,0), False, 6000, 500, OFF)
         with self.assertRaisesRegex(BudgetRejected, "无法估算"):
             ledger.reserve("a", "unknown", (0,1,0), False, 6000, 500, OFF)
+
+    def test_output_recovery_uses_one_task_retry_and_requires_new_input(self):
+        ledger = Ledger(self.path)
+        source = ("execute",2,"origin","thread","next",b"a"*32)
+        def reserve(*, proposal=source, retry=False, limit=1):
+            return ledger.reserve("task",FLASH,(0,0,limit),retry,6000,500,OFF,recovery=proposal)
+        with self.assertRaises(BudgetRejected):
+            reserve(limit=0)
+        first = reserve()
+        ledger.finish(first,None)  # No POST. Both the hold and recovery claim must disappear.
+        first = reserve()
+        advanced = (*source[:-1],b"b"*32)
+        ledger = Ledger(self.path)
+        with self.assertRaises(BudgetRejected):
+            reserve(proposal=advanced)
+        self.assertFalse(ledger.claim_connection_retry("task",1))
+        ledger.finish(first,dict(row(OFF),status="completed"))
+        ledger = Ledger(self.path)
+        for proposal in (source,(*source[:-2],"swapped",b"b"*32),("execute",3,*advanced[2:])):
+            with self.assertRaises(BudgetRejected):
+                reserve(proposal=proposal,limit=-1)
+        with self.assertRaises(BudgetRejected):
+            reserve(retry=True)
+        next_call = reserve(proposal=advanced)
+        totals = ledger.finish(next_call,dict(row(OFF),status="completed"))
+        self.assertEqual((totals["requests"],totals["retries"]),(2,1))
+        correction = reserve(retry=True,limit=2)
+        ledger.finish(correction,dict(row(OFF),status="completed"))
+        records = list(map(json.loads,self.path.read_bytes().splitlines()))
+        self.assertEqual([r["retry"] for r in records],[True,False,True])
+
+    def test_only_complete_unreleased_responses_attest_recovery(self):
+        with harness(MODULE / "budget_guard.py", self.root, model=FLASH, target=0, assigned="execute") as h:
+            req = dict(model=FLASH, input=[{"role":"user","content":"Continue."}],
+                       client_metadata={"x-codex-turn-metadata":json.dumps(
+                           dict(request_kind="turn",thread_id="small",turn_id="current"))})
+            proof = dict(phase="response",delivery="response_complete",tools_released=False)
+            for streaming in (False,True):
+                for code in ("max_output_tokens","empty_output"):
+                    h.response_body.update(status="completed",output=[],incomplete_details=None)
+                    if code == "max_output_tokens":
+                        h.response_body.update(status="incomplete",incomplete_details={"reason":code})
+                    before = len(h.records)
+                    status, response = h.request(dict(req,stream=streaming))
+                    self.assertEqual((status,len(h.records)-before),(400,1),response)
+                    self.assertEqual(response["error"]["code"],code)
+                    self.assertEqual({k:response["error"][k] for k in proof},proof)
+            history = list(map(json.loads,(h.root/"provider-usage.jsonl").read_bytes().splitlines()))
+            self.assertEqual([r["retry"] for r in history],[False]*4)
+            # A provider error is not a relay attestation, even with the same code.
+            # This HTTP failure is returned before the unknown usage gets settled.
+            h.response_status = 400
+            h.response_body = {"error":dict(proof,code="empty_output",message="declined")}
+            settled = Event()
+            class Events(list):
+                def append(self, event):
+                    super().append(event)
+                    if event.get("kind") == "task_usage":
+                        settled.set()
+            h.events = Events(h.events)
+            status, response = h.request(req)
+            self.assertTrue(settled.wait(5))
+            self.assertEqual(status,400)
+            self.assertFalse(proof.keys() & response["error"].keys())
+            self.assertEqual(len(h.records),5)
+            history = list(map(json.loads,(h.root/"provider-usage.jsonl").read_bytes().splitlines()))
+            self.assertEqual([r["retry"] for r in history],[False]*5)
+            self.assertIsNone(history[-1]["status"])
+
+    def test_refusal_partial_stream_and_contradictory_snapshots_never_attest(self):
+        final = dict(status="completed",id="safe",output=[])
+        end = dict(type="response.completed",response=final)
+        refusal = dict(type="message",role="assistant",content=[{"type":"refusal","refusal":"declined"}])
+        for result in (dict(final,output=[refusal]),dict(final,error={"code":"empty_output"}),
+                       dict(final,status="incomplete",incomplete_details={"reason":"content_filter"})):
+            self.assertIsNone(budget_guard.terminal_evidence(result,None,set()))
+        for events in ([], [end,end], [dict(type="response.created",response={"id":"other"}),end],
+                       [dict(type="response.output_item.done",item=refusal),end],
+                       [dict(type="response.failed",response=final),end]):
+            wire = budget_guard.BufferedStream(b"".join(b"data: "+encode(e)+b"\n\n" for e in events))
+            self.assertIsNone(budget_guard.terminal_evidence(final,wire,set()))
+
+    def test_concurrent_output_recovery_never_reopens_unknown_attempt(self):
+        source = ("review",3,"prior","thread","current",b"p"*32)
+        def reserve(_):
+            try:
+                return Ledger(self.path).reserve("task",FLASH,(0,0,-1),False,6000,500,OFF,recovery=source)
+            except BudgetRejected:
+                return None
+        with ThreadPoolExecutor(2) as pool:
+            attempted = list(pool.map(reserve,range(2)))
+        token, = [v for v in attempted if v]
+        ledger = Ledger(self.path)
+        totals = ledger.finish(token,dict(row(OFF,None),status=None))
+        self.assertEqual((totals["retries"],totals["unknown_requests"]),(1,1))
+        self.assertIsNone(reserve(0))
+        with self.assertRaises(BudgetRejected):
+            Ledger(self.path).reserve("task",FLASH,(0,0,-1),False,6000,500,OFF,
+                                      recovery=(*source[:-1],b"q"*32))
+        self.assertEqual(len(self.path.read_bytes().splitlines()),1)
 
     def test_partial_receipt_does_not_lower_the_hold_or_claim_confirmed_spending(self):
         ledger = Ledger(self.path)
@@ -670,14 +770,16 @@ class FamilyUsageTests(unittest.TestCase):
         self.assertEqual(self.review()[0], 200)
         self.assertEqual(self.events("task_usage")[-1]["task_usage"]["requests"], 1)
         del context["session_work"]
-        context.update(billing_ticket=12, isolated_work_order=True, isolated_executor=True)
+        context.update(billing_ticket=12, isolated_work_order=True, isolated_executor=True,
+                       ticket_call_policy=ticket_call_policy())
         self.assertEqual(self.review()[0], 200)
         snapshot = self.events("task_usage")[-1]
         self.assertEqual((snapshot["agent"], snapshot["bindingTask"], snapshot["task_usage"]["requests"]),
                          ("component", "ticket:12", 1))
         for row in self.h.records:
             facts = read_facts(row["body"]["input"][0])
-            self.assertFalse(set(facts) & {"billing_ticket","session_work","isolated_work_order","isolated_executor"})
+            self.assertFalse(set(facts) & {"billing_ticket","session_work","isolated_work_order","isolated_executor",
+                                           "ticket_call_policy"})
 
     def test_ticket_scope_is_shared_only_inside_the_bound_session(self):
         self.parent["pinnedContext"].pop("task_id")

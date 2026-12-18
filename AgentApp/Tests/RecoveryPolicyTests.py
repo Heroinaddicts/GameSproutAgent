@@ -3,15 +3,332 @@ import hashlib
 import tempfile
 import copy
 import json
+import shutil
 import sys
 import unittest
+from itertools import permutations
+from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
+from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Modules" / "ContextBudgetModule"))
 import budget_guard as guard
 from NativeCorrectionTests import request as proposal, CALL, packets, frames
 from ContextProjectionTests import MAP, document, request, user
+from BudgetRelayTests import TICKET_DEFINITIONS, WORK_TOOLS, ticket_call_policy, workflow_summary
+from CoordinatorOutputTests import ticket_declarations
+
+
+class TicketGroupingTests(unittest.TestCase):
+    """Exercise the relay validator across host grants without starting a server per pair."""
+    def setUp(self):
+        self.grants = ticket_call_policy()
+        self.tools = ticket_declarations(guard)
+        workflow = workflow_summary(2)
+        self.context = dict(relative_directories=["src"],isolated_work_order=True,isolated_executor=True,
+                            work_state=dict(ticket=dict(number=1,revision=2,kind="execute",phase="running"),
+                                            workspace_id="bound",workflow=workflow))
+        self.args = {
+            "ticket_list_directory":dict(path="src/include"), "ticket_find_files":dict(pattern="*.cpp",path="src"),
+            "ticket_search_text":dict(query="example"), "ticket_read_file":dict(path="src/sample.cpp"),
+            "ticket_checkpoint":dict(next="inspect",reason="Check the declaration."),
+            "ticket_get_changes":dict(path="src/sample.cpp"),
+            "ticket_create_file":dict(path="src/new.txt",content="sample"),
+            "ticket_apply_patch":dict(path="src/sample.cpp",expected_version="a"*64,old_text="old",new_text="new"),
+            "ticket_build":dict(system="go",cwd="src"), "run_isolated_command":dict(command="pwd",cwd="src"),
+            "rea_inspect":dict(path="src/example.dll"),
+            "ticket_stage_text":dict(path="src/new.txt",kind="file",text="sample"),
+            "ticket_read_draft":dict(path="src/new.txt",draft_id="saved"),
+            "collaboration_request":dict(action="deliver",number=1,revision=2,note="Completed review."),
+        }
+        self.assertEqual(guard.WORK_TOOLS,WORK_TOOLS)
+        self.assertEqual(set(self.args),set(self.tools))
+        self.assertEqual({k for k,v in self.grants.items() if v!="exclusive"} - self.tools.keys(),set())
+
+    def validate(self, names, policy, expected, module=guard, *, arguments=None, stream=True, history=None,
+                 evidence=None, workspace=None):
+        req = dict(stream=stream,input=history or [],tools=list(self.tools.values()))
+        batch = module.BatchPolicy("execute",req,ticket_reads=True,ticket_context=self.context,ticket_policy=policy)
+        if history:
+            batch.ticket_history = (history,dict(turn_id="running"),"thread")
+        if evidence is not None:
+            batch.evidence = evidence
+        if workspace:
+            workspace.batch_policy = batch
+        fields = {("","ticket_checkpoint"):self.tools["ticket_checkpoint"]["parameters"]["properties"]}
+        calls = [dict(type="function_call",status="completed",name=name,
+                      arguments=json.dumps(self.args[name] if arguments is None else arguments[index]),
+                      call_id=f"proposal-{index}") for index,name in enumerate(names)]
+        events = frames(*calls)
+        wire = module.BufferedStream(packets(*events)) if stream else json.dumps(events[-1]["response"]).encode()
+        def check():
+            return module.validate_governed(wire,stream,set(batch.functions),False,fields,
+                                            batch_policy=batch,ticket_context=self.context,
+                                            check_workspace=(lambda: module.Handler.check_workspace(workspace)) if workspace else None)
+        if expected=="forward":
+            self.assertEqual(check(),wire)
+        elif expected=="regroup":
+            with self.assertRaises(module.CorrectableBatch):
+                check()
+            self.assertEqual(module.tool_rejection.eligible(wire,req,batch=True),stream)
+        else:
+            with self.assertRaises(module.ToolSelectionError) as error:
+                check()
+            self.assertNotIsInstance(error.exception,module.CorrectableSelection)
+
+    @staticmethod
+    def five_queries():
+        return [("ticket_find_files",dict(pattern=pattern,path="src")) for pattern in ("*.cpp","*.h","*.md")] + [
+            ("ticket_list_directory",dict(path=path)) for path in ("src","src/include")]
+
+    def test_scoped_inspection_with_five_queries_forwards_unchanged(self):
+        calls = [("rea_inspect",dict(path="src/example.dll")),*self.five_queries()]
+        for ordered in permutations(calls):
+            names, arguments = zip(*ordered)
+            self.validate(names,self.grants,"forward",arguments=arguments)
+        names, arguments = zip(*calls)
+        self.validate(names,self.grants,"forward",arguments=arguments,stream=False)
+
+    def test_query_group_does_not_extend_inspection_permissions(self):
+        inspect,read,create = "rea_inspect","ticket_read_file","ticket_create_file"
+        self.validate((inspect,create),self.grants,"forward")
+        # Ordinary file queries may see siblings. The same grouping grant does
+        # not extend the inspection handler's scope to the other component.
+        outside = "sibling/example.dll"
+        self.args[read] = dict(path=outside)
+        self.validate((read,inspect),self.grants,"forward")
+        self.args[inspect] = dict(path=outside)
+        self.validate((inspect,read),self.grants,"reject")
+        self.args[inspect] = dict(path="src/example.dll")
+        self.validate((inspect,read),{read:"query"},"reject")
+        self.context["work_state"]["workflow"] = workflow_summary(2,denied_tools=[inspect])
+        self.validate((inspect,read),self.grants,"reject")
+
+    def test_workspace_operation_with_five_queries_forwards_unchanged(self):
+        calls = [("run_isolated_command",dict(command="pwd",cwd="src")),*self.five_queries()]
+        for stream in (True,False):
+            for ordered in (calls,calls[1:]+calls[:1]):
+                with self.subTest(stream=stream,first=ordered[0][0]):
+                    names, arguments = zip(*ordered)
+                    self.validate(names,self.grants,"forward",arguments=arguments,stream=stream)
+
+    def test_create_and_read_same_file_require_regrouping(self):
+        create = ("ticket_create_file",dict(path="src/new.txt",content="new"))
+        for path in ("src/new.txt","SRC/New.TXT"):
+            read = ("ticket_read_file",dict(path=path))
+            for pair in ((create,read),(read,create)):
+                names, arguments = zip(*pair)
+                with self.subTest(path=path,first=names[0]):
+                    self.validate(names,self.grants,"regroup",arguments=arguments)
+
+    def test_project_root_command_does_not_expand_write_scope(self):
+        self.context["relative_directories"] = ["Service","Common"]
+        read = dict(path="Common/input.txt")
+        self.validate(("run_isolated_command","ticket_read_file"),self.grants,"forward",
+                      arguments=[dict(command="pwd",cwd="."),read])
+        for path,expected in (("Service/new.txt","forward"),("new.txt","reject"),("Service2/new.txt","reject")):
+            with self.subTest(path=path):
+                self.validate(("ticket_create_file","ticket_read_file"),self.grants,expected,
+                              arguments=[dict(path=path,content="new"),read])
+
+    def test_query_distinguishes_dotfiles_from_protected_paths(self):
+        for path,expected in (("src/.gitignore","forward"),("src/.git/config","reject"),("src/.env.local","reject")):
+            with self.subTest(path=path):
+                self.validate(("ticket_read_file","ticket_create_file"),self.grants,expected,
+                              arguments=[dict(path=path),self.args["ticket_create_file"]])
+
+    def test_serial_limit_counts_the_operation_and_deduplicates_queries(self):
+        command,read = "run_isolated_command","ticket_read_file"
+        limit = guard.DOC["WorkspaceBatch"]
+        self.assertEqual(limit,8)
+        queries = [dict(path=f"src/input-{i}.txt") for i in range(limit)]
+        for args,expected in ((queries[:-1],"forward"),(queries,"regroup"),
+                              ([queries[0],dict(queries[0],public_note="Same input")],"regroup")):
+            with self.subTest(size=len(args)+1):
+                self.validate([command]+[read]*len(args),self.grants,expected,
+                              arguments=[self.args[command],*args])
+
+    def test_serial_cannot_replay_or_escape_the_bound_workspace(self):
+        read,command,create = "ticket_read_file","run_isolated_command","ticket_create_file"
+        history = [dict(type="function_call",call_id="earlier",name=command,arguments='{"command":"pwd"}'),
+                   dict(type="function_call_output",call_id="earlier",output="completed")]
+        self.validate((read,command),self.grants,"reject",history=history)
+        with patch.dict(self.context["work_state"],edits=[dict(path=self.args[create]["path"])]):
+            self.validate((read,create),self.grants,"reject")
+        with patch.dict(self.context,verificationOnly=True):
+            self.validate((read,"ticket_build"),self.grants,"reject")
+        with patch.dict(self.context,relative_directories=["other"]):
+            self.validate((read,create),self.grants,"reject")
+            self.validate((read,command),self.grants,"reject")
+
+    def test_only_a_live_execute_assignment_grants_serial_grouping(self):
+        req = dict(tools=list(self.tools.values()))
+        state = self.context["work_state"]
+        def serial():
+            return guard.BatchPolicy("execute",req,ticket_reads=True,ticket_context=self.context,
+                                     ticket_policy=self.grants).serial
+        self.assertEqual(serial(),{name for name,group in self.grants.items() if group == "serial"})
+        self.assertTrue({"ticket_build","ticket_create_file","ticket_get_changes","run_isolated_command"} <= serial())
+        for target,changes in ((state,dict(workspace_id="")), (state,dict(superseded=True)),
+                               (state["ticket"],dict(kind="review")), (state["ticket"],dict(phase="blocked")),
+                               (state["ticket"],dict(revision=3)), (state["workflow"],dict(requires_action=True)),
+                               (self.context,dict(isolated_executor=False)), (self.context,dict(verificationOnly=True))):
+            with self.subTest(changes=changes), patch.dict(target,changes):
+                self.assertFalse(serial())
+
+    def test_deployed_single_requires_both_definition_and_grant(self):
+        build,process = "ticket_sample_alpha","ticket_sample_beta"
+        additions = {"ticket_sample_measurement":("File","Single"),"ticket_sample_capture":("File","Serial"),
+                     "ticket_sample_probe":("Inspect","Query"),"ticket_sample_review":("Inspect","Single"),
+                     build:("Build","Serial"),process:("Process","Serial")}
+        templates = {"Inspect":"rea_inspect","Build":"ticket_build","Process":"run_isolated_command"}
+        for extra,(handler,_) in additions.items():
+            if handler in templates:
+                template = templates[handler]
+                self.tools[extra] = dict(self.tools[template],name=extra)
+                self.args[extra] = self.args[template].copy()
+            else:
+                self.tools[extra] = dict(type="function",name=extra,parameters=dict(type="object",required=["index"],
+                                         properties=dict(index=dict(type="integer",minimum=1)),additionalProperties=False))
+                self.args[extra] = dict(index=1)
+        req = dict(tools=list(self.tools.values()))
+        guard.restrict_project_tools(req,isolated_executor=True)
+        self.assertTrue(additions.keys().isdisjoint(tool["name"] for tool in req["tools"]))
+        source = Path(guard.__file__).parent
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for entry in ElementTree.parse(source/"budget.qrc").iter("file"):
+                shutil.copyfile(source/entry.text,root/entry.get("alias",entry.text))
+            spec = root/TICKET_DEFINITIONS.name
+            self.assertEqual(spec.read_bytes(),TICKET_DEFINITIONS.read_bytes())
+            with spec.open("a",encoding="ascii") as out:
+                for extra,(handler,group) in additions.items():
+                    out.write(f"TICKET_TOOL({extra}, {handler}, {group})\n")
+            with patch.object(guard,"__file__",str(root/"budget_guard.py")):
+                deployed = guard.sibling("budget_guard")
+            grants = ticket_call_policy(spec)
+            self.assertEqual(deployed.WORK_TOOLS,WORK_TOOLS | additions.keys())
+            with patch("BudgetRelayTests.WORK_TOOLS",grants.keys()-{"collaboration_inbox","collaboration_request"}):
+                workflow = deployed.validated_summary(workflow_summary(2),2)
+            self.context["work_state"]["workflow"] = workflow
+            req = dict(tools=list(self.tools.values()))
+            deployed.restrict_project_tools(req,isolated_executor=True)
+            deployed.workflow_menu(req,workflow,None)
+            self.tools = {tool["name"]:tool for tool in req["tools"]}
+            for extra,(handler,group) in additions.items():
+                self.assertIn(extra,self.tools)
+                pair = ("ticket_read_file",extra)
+                self.validate(pair,self.grants,"reject",deployed)
+                expected = "regroup" if group=="Single" else "forward"
+                for ordered in (pair,pair[::-1]):
+                    self.validate(ordered,grants,expected,deployed)
+                if handler in ("Build","Process"):
+                    with patch.dict(self.args[extra],cwd="sibling"):
+                        self.validate(pair,grants,"reject",deployed)
+                    with patch.dict(self.context,verificationOnly=True):
+                        self.validate(pair,grants,"reject",deployed)
+                    self.validate(pair,dict(grants,**{extra:"query"}),"reject",deployed)
+                if handler == "Inspect":
+                    self.validate((extra,"ticket_create_file"),grants,expected,deployed)
+                    with patch.dict(self.args[extra],view="compare",other="src/reference.dat"):
+                        self.validate(pair,grants,expected,deployed)
+                        for field in ("path","other"):
+                            with patch.dict(self.args[extra],{field:"sibling/sample.dat"}):
+                                self.validate(pair,grants,"reject",deployed)
+                    with patch.dict(self.context,relative_directories=[]):
+                        self.validate(pair,grants,"reject",deployed)
+                    with patch.dict(workflow,allowed_tools=[name for name in workflow["allowed_tools"] if name!=extra]):
+                        self.validate(pair,grants,"reject",deployed)
+            self.validate((build,process),grants,"regroup",deployed)
+            self.verify_deployed_process_evidence(root,deployed,grants,build,process)
+
+    def verify_deployed_process_evidence(self, root, module, grants, build, process):
+        from TicketWorkStateTests import ReceiptManifest, digest, save
+
+        manifest = ReceiptManifest(root,"project","actor",1,2,"bound")
+        directory = manifest.path.parent
+        save(directory/"identity.json",dict(projectId="project",actorId="actor",number=1,workspaceId="bound"))
+        ticket = module.ticket_module
+        ticket.io_path(directory/"workspace"/"src").mkdir(parents=True)
+        def record(key,name,output,**facts):
+            path = root/"project-tool-runs"/digest(b"actor")/(digest(f"thread\0running\0{key}".encode())+".json")
+            save(path,dict(session="actor",thread="thread",turn="running",id=key,name=name,args=self.args[name],
+                           ticketNumber=1,ticketRevision=2,workspaceId="bound",cwd=str(directory/"workspace"),
+                           importsVersion=digest(b""),startedMs=len(manifest.entries)+1,status="completed",
+                           output=json.dumps(output),**facts))
+            manifest.add(path)
+
+        def progress():
+            state,evidence = ticket.tool_progress(ticket.io_path(root),"project","actor","thread",1,2,["src"],[],
+                                                  active_turn="running")
+            state.update(ticket=self.context["work_state"]["ticket"],workflow=self.context["work_state"]["workflow"])
+            return state,evidence
+
+        record("first",build,dict(kind="build",system="go",cwd="src",exit_code=0,candidate_version="a"*64,reused=False))
+        before,proof = progress()
+        self.assertEqual(before["last_build"]["tool"],build)
+        self.assertTrue(before["last_build"]["current"])
+        self.context.update(agent_id="actor",work_state=before)
+        row = dict(thread="thread",project="project",role="component_lead",
+                   budgetPolicy=dict(window=131072,reserve=4096,margin=8),
+                   pinnedContext=dict(agent_id="actor",ticket_call_policy=grants,relative_directories=["src"]))
+        policy = root/"sessions.json"
+        save(policy,dict(agents=dict(actor=row)))
+        handler = SimpleNamespace(server=SimpleNamespace(policy=policy,ticket_context=progress),
+                                  workspace_binding=(row,()),governed_stage="execute")
+        read = "ticket_read_file"
+        # Even after native history has been compacted, spelling out defaults
+        # and changing the call ID must not authorize a second execution.
+        with patch.dict(self.args[build],fresh=False,mode="default"):
+            self.validate((read,build),grants,"reject",module,evidence=proof)
+        self.validate((read,process),grants,"forward",module,evidence=proof,workspace=handler)
+        record("later",process,dict(exit_code=0),workspaceChanged=True)
+        after,updated = progress()
+        self.assertFalse(after["last_build"]["current"])
+        self.assertEqual(set(updated["submitted"]),{"first","later"})
+        # An intervening receipt invalidates a previously admitted response.
+        self.validate((read,process),grants,"reject",module,evidence=proof,workspace=handler)
+        self.context["work_state"] = after
+        with patch.dict(self.args[process],command="  pwd  ",public_note="Check again"):
+            self.validate((read,process),grants,"reject",module,evidence=updated)
+
+    def test_ordered_menu_pairs(self):
+        for names in permutations(self.tools,2):
+            kinds = [self.grants[name] for name in names]
+            if "exclusive" in kinds:
+                expected = "reject"
+            elif "single" in kinds or kinds.count("serial") > 1:
+                expected = "regroup"
+            else:
+                expected = "forward"
+            with self.subTest(names=names,expected=expected):
+                self.validate(names,self.grants,expected)
+
+    def test_only_explicit_host_grants_can_authorize_grouping(self):
+        first, second = "ticket_find_files","ticket_list_directory"
+        missing = self.grants.copy()
+        del missing[second]
+        for policy in (None,[],missing,{first:"query",second:"unknown"},{first:"query",second:True}):
+            with self.subTest(policy=policy):
+                self.validate((first,second),policy,"reject")
+        self.validate((first,second),dict(self.grants,**{second:"single"}),"regroup")
+        for single in ("run_isolated_command","ticket_build","ticket_get_changes","ticket_create_file",
+                       "ticket_checkpoint"):
+            with self.subTest(single=single):
+                self.validate((first,single),dict(self.grants,**{single:"query"}),"reject")
+        for name in ("ticket_checkpoint","rea_inspect","ticket_apply_patch"):
+            self.validate((first,name),dict(self.grants,**{name:"serial"}),"reject")
+        self.context["work_state"]["workflow"] = workflow_summary(2,denied_tools=[second])
+        self.validate((first,second),self.grants,"reject")
+
+    def test_invalid_single_arguments_do_not_earn_a_correction(self):
+        command = "run_isolated_command"
+        for args in ({},dict(command=" "),dict(command=42),dict(command="pwd",cwd="../src"),
+                     dict(command="pwd",cwd="src2"),dict(command="pwd",shell="unbound")):
+            with self.subTest(args=args):
+                self.args[command] = args
+                self.validate(("ticket_read_file",command),self.grants,"reject")
 
 
 class RecoveryPolicyTests(unittest.TestCase):
@@ -38,7 +355,8 @@ class RecoveryPolicyTests(unittest.TestCase):
             valid = source.read_text(encoding="ascii")
             spec.write_text(valid,encoding="ascii")
             self.assertEqual(guard.load_document_limits(),guard.DOC)
-            for invalid in (valid.split("\n",1)[1], valid + valid, valid + "\nDOCUMENT_LIMIT(Other, 1)",
+            no_batch = "\n".join(line for line in valid.splitlines() if "WorkspaceBatch" not in line)
+            for invalid in (no_batch, valid.split("\n",1)[1], valid + valid, valid + "\nDOCUMENT_LIMIT(Other, 1)",
                             valid.replace("MaxParts, 64","MaxParts, 0")):
                 spec.write_text(invalid,encoding="ascii")
                 with self.assertRaises(ValueError):
@@ -99,6 +417,16 @@ class RecoveryPolicyTests(unittest.TestCase):
                 store.consume(key,binding,billing,wrong,proposal=bytes(32))
         with self.assertRaises(ValueError):
             store.consume(key,b"other",billing,receipt,proposal=bytes(32))
+        self.assertIsNone(store.requested_read(key,receipt))
+        with self.assertRaises(ValueError):
+            store.consume(key,binding,billing,receipt,proposal=bytes(32))
+        self.assertFalse(store.issue(key,binding,billing,"read",proposal=bytes(32)))
+
+        key = ("actor","thread","fresh-turn")
+        fresh = store.issue(key,binding,billing,"read",requested_read=target,proposal=bytes(32))
+        self.assertNotEqual(fresh,token)
+        receipt = hashlib.sha256(bytes.fromhex(fresh)).digest()
+        self.assertEqual(store.requested_read(key,receipt),target)
         self.assertEqual(store.consume(key,binding,billing,receipt,proposal=bytes(32)),"read")
         self.assertIsNone(store.requested_read(key,receipt))
         with self.assertRaises(ValueError):

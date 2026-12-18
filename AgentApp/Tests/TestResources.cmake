@@ -51,6 +51,7 @@ agent_test_lock(restart Agent.Execution.MissingRolloutRecovery
     Agent.Commands.ApprovalWorkingDirectory Agent.Collaboration.QueuedDispatchRecovery
     Agent.Collaboration.CorruptRecovery Agent.Execution.DetachedSpecConflict
     Agent.Collaboration.OutputLimitRecovery Agent.Collaboration.ReviewRecovery
+    Agent.Collaboration.DispatchDelivery
     Agent.Context.NativeToolRecovery Agent.Context.NativeStepRecovery)
 
 # Keep a second slot free of competing work during 20,000 receipt writes,

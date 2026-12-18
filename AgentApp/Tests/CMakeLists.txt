@@ -392,6 +392,10 @@ if(relay_test_python)
     add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
+    add_test(NAME Agent.Execution.CoordinatorPublication COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/coordinator-publication/$<CONFIG>")
+    set_tests_properties(Agent.Execution.CoordinatorPublication PROPERTIES TIMEOUT 120
+        ENVIRONMENT "AGENT_DIRECT_WORKFLOW=coordinator-output")
     if(NOT AGENTAPP_TEST_MAPPED_PARENT STREQUAL "")
         # Do not canonicalize the selected drive letter into its backing UNC.
         set(mapped_protocol_command ${relay_test_python} -B
@@ -529,6 +533,15 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeBudgetWindows.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-windows/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeBudgetWindows PROPERTIES TIMEOUT 120)
+    # The native delivery round trip needs the product adapter and a dedicated view.
+    add_fixture(AgentDispatchDeliveryView DispatchDeliveryView.cpp dispatch-delivery-driver ZDispatchDeliveryView)
+    target_link_libraries(AgentDispatchDeliveryView PRIVATE Qt6::Core)
+    target_compile_options(AgentDispatchDeliveryView PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    set_property(TARGET AgentDispatchDeliveryView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Collaboration.DispatchDelivery COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckDispatchDelivery.py" "$<TARGET_FILE:AgentAppTestHost>"
+        "$<TARGET_FILE:AgentDispatchDeliveryView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/dispatch-delivery/$<CONFIG>")
+    set_tests_properties(Agent.Collaboration.DispatchDelivery PROPERTIES TIMEOUT 180)
     add_test(NAME Agent.Context.NativeTurnFailure COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeTurnFailure.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-turn-failure/$<CONFIG>")
@@ -877,7 +890,7 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
     set_tests_properties(Agent.Tests.ReleaseRuntime PROPERTIES FIXTURES_SETUP agent_release_runtime TIMEOUT 60)
     get_property(registered_tests DIRECTORY PROPERTY TESTS)
     foreach(name IN LISTS registered_tests)
-        if(name MATCHES "^Agent[.](Execution[.]Native|Context[.]Native|Desktop[.]Live)")
+        if(name MATCHES "^Agent[.](Execution[.]Native|Context[.]Native|Desktop[.]Live|Collaboration[.]DispatchDelivery$)")
             set_property(TEST "${name}" APPEND PROPERTY FIXTURES_REQUIRED "$<$<CONFIG:Release>:agent_release_runtime>")
         endif()
     endforeach()

@@ -107,6 +107,17 @@ class NativeCommandTests(RelayFixture):
         self.propose(COMMAND, deny=True, history=[{"role":"user","content":"Here"},COMMAND,
             dict(type="function_call_output",call_id=COMMAND["call_id"],output="previous result")])
 
+    def test_native_identity_follows_the_authenticated_turn(self):
+        receipt = dict(type="function_call_output",call_id=COMMAND["call_id"],output="previous result")
+        for turn, denied in (("earlier-turn",False),("turn-1",True)):
+            origin = dict(turn_id=turn)
+            history = [dict(role="user",content="Review the sample"),
+                       *(dict(item,internal_chat_message_metadata_passthrough=origin) for item in (COMMAND,receipt))]
+            with self.subTest(turn=turn):
+                self.propose(COMMAND,deny=denied,history=history)
+        self.propose(COMMAND,deny=True,history=[receipt])
+        self.propose(dict(COMMAND,call_id="another-call"),deny=True,history=[COMMAND,receipt])
+
     def test_rejected_native_batch_stays_private_and_retry_is_bounded(self):
         read = call("read_file","read",path="sample.txt")
         payload = request(tools=TOOLS)

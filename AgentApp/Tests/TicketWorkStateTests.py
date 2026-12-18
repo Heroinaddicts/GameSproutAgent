@@ -12,7 +12,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from BudgetRelayTests import workflow_summary, Backend, agent_facts, count, encode, read_facts, request
+from BudgetRelayTests import workflow_summary, Backend, agent_facts, count, encode, read_facts, request, ticket_call_policy
 
 
 def fixture_path(path):
@@ -164,10 +164,12 @@ def exercise_session_work(script, root, backend):
     binding = {"id":"c2037002-9238-41de-98ff-7050dd7765bd","number":71}
     state_file = root/"session-work"/(binding["id"]+".json")
     facts = dict(agent_facts(actor,"demo"), agent_role="project_lead", session_id=actor,
-                 session_work=binding, sandbox="read-only")
+                 session_work=binding, sandbox="read-only",relative_directories=["."],
+                 ticket_call_policy=ticket_call_policy())
     record = dict(binding,version=1,actor=actor,thread=thread,project="demo",workflow={"private":"DO-NOT-INJECT"})
     def bind(peers=False, owner_role="project_main", **changes):
-        owner = {"id":actor,"role":owner_role,"relative_directories":["."]}
+        owner = {"id":actor,"role":owner_role,
+                 "relative_directories":changes.get("relative_directories",facts["relative_directories"])}
         members = [owner] + ([{"id":"other","role":"component","relative_directories":["src"]}] if peers else [])
         save(root/"budget/policy.json", {"version":2,"executionPolicy":{"version":1,"mode":"serial"},
              "projectSessions":{"demo":members},
@@ -202,7 +204,7 @@ def exercise_session_work(script, root, backend):
             assert sent["input"][1:4] == [*previous,prompt] and "DO-NOT-INJECT" not in str(sent)
             runtime = read_facts(sent["input"][0])
             assert runtime["work_state"] == {"workflow":flow} and "session_work" not in runtime
-            assert binding["id"] not in str(sent)
+            assert binding["id"] not in str(sent) and "ticket_call_policy" not in str(sent)
             return {t["name"]:t for t in sent["tools"]}
 
         writes = ["ticket_create_file","ticket_apply_patch","ticket_stage_text"]
@@ -280,6 +282,64 @@ def exercise_session_work(script, root, backend):
                         dict(valid,arguments='{"path":"../escape","limit":100}')):
             backend.output = [invalid]
             assert request(ep,rea_request,thread)[0] == 400
+        # Direct work uses its own workflow, not a fabricated dispatch ticket.
+        # A registered inspection and five independent file queries preserve
+        # their order and identities in both Responses representations.
+        from CheckNativeToolRecovery import frames as response_frames, packets, guard_module
+        from CoordinatorOutputTests import ticket_declarations
+        declarations = ticket_declarations(guard_module)
+        batch_request = dict(payload,tools=[declarations[n] for n in (
+            "rea_inspect","ticket_find_files","ticket_list_directory",shell)],
+            parallel_tool_calls=False,client_metadata={"x-codex-turn-metadata":json.dumps(
+                dict(request_kind="turn",thread_id=thread,turn_id="direct-batch"))})
+        queries = [dict(read,name="ticket_find_files",call_id=f"find-{i}",
+                        arguments=json.dumps(dict(path="src",pattern=glob)))
+                   for i,glob in enumerate(("*.h","*.cpp","*.txt"))]
+        queries += [dict(read,name="ticket_list_directory",call_id=f"list-{i}",
+                         arguments=json.dumps(dict(path=path)))
+                    for i,path in enumerate(("src","src/include"))]
+        backend.output = [valid,*queries]
+        before = len(backend.forwarded)
+        status, response = request(ep,batch_request,thread)
+        assert status == 200 and response["output"] == backend.output and len(backend.forwarded)==before+1, response
+        sent = backend.forwarded[-1]
+        assert sent["parallel_tool_calls"] is False and "ticket_call_policy" not in str(sent)
+        assert "ticket" not in read_facts(sent["input"][0])["work_state"]
+        backend.stream_body = packets(*response_frames(*queries,valid))
+        connection = http.client.HTTPConnection(ep.hostname,ep.port,timeout=5)
+        try:
+            connection.request("POST",ep.path+"/responses",encode(dict(batch_request,stream=True)),
+                               {"Content-Type":"application/json","thread-id":thread})
+            result = connection.getresponse()
+            body = result.read()
+            assert result.status == 200 and body == backend.stream_body, (result.status,body)
+            assert len(backend.forwarded)==before+2
+        finally:
+            connection.close()
+            del backend.stream_body
+        bind(relative_directories=["src"])
+        for proposal in ([valid],[*queries,valid]):
+            backend.output = proposal
+            assert request(ep,batch_request,thread)[0] == 400
+        bind(ticket_call_policy={})
+        assert request(ep,batch_request,thread)[0] == 400
+        bind()
+        command = dict(read,name=shell,call_id="direct-command",arguments=json.dumps(dict(command="pwd",cwd=".")))
+        backend.output = [command,*queries]
+        assert request(ep,batch_request,thread)[0] == 400  # Explore denies commands.
+        backend.output = answer
+        assert shell in publish("standard","work",request_body=batch_request)
+        backend.output = [command,*queries]
+        assert request(ep,batch_request,thread)[0] == 400  # No execution evidence yet.
+        manifest = ReceiptManifest(root,"demo",actor,binding["number"],1,"direct-bound")
+        save(manifest.path.parent/"identity.json",dict(version=1,actorId=actor,projectId="demo",
+             number=binding["number"],workspaceId="direct-bound",writableDirectories=["."]))
+        status, response = request(ep,batch_request,thread)
+        assert status == 200 and response["output"] == backend.output, response
+        backend.output = [queries[0],dict(command,call_id="new-id")]
+        replay = dict(batch_request,input=[*payload["input"],command,
+            dict(type="function_call_output",call_id=command["call_id"],output="completed")])
+        assert request(ep,replay,thread)[0] == 400
         backend.output = answer
         denied = [*writes,shell,"ticket_build","rea_inspect"]
         assert set(publish("explore","explore",denied=denied,request_body=rea_request)) == {"ticket_read_file"}
@@ -426,7 +486,8 @@ def exercise(script, root, backend):
     private = root/"workspaces"/digest(b"demo")/"tickets/1"
     actor, thread = "implementation", "component-thread"
     facts = dict(agent_facts(actor,"demo"), agent_role="component_lead", session_id=actor, relative_directories=["src"], sandbox="read-only",
-                 isolated_work_order=True, isolated_executor=True, output_directory="F:/external/exports")
+                 isolated_work_order=True, isolated_executor=True, ticket_call_policy=ticket_call_policy(),
+                 output_directory="F:/external/exports")
     members = [{"id":"lead","name":"Lead","role":"project_main","relative_directories":["."]},
                {"id":actor,"name":"core","role":"component","relative_directories":["src"]},
                {"id":"tests","name":"Quality","role":"component","relative_directories":["spec","fixtures"]}]
@@ -516,6 +577,7 @@ def exercise(script, root, backend):
         assert request(ep,continuation,thread)[0]==200 and len(backend.forwarded)==before+1
         assert "reply from the registered native tool" in str(backend.forwarded[-1]["input"])
         state, inputs = sent(ep)
+        assert "ticket_call_policy" not in str(backend.forwarded[-1])
         assert state["ticket"]["acceptance"]=="expect 9" and state["resumed_from"]=="old"
         assert state["background"]=={"original_user_request":origin["userRequest"]}
         assert "original_request" not in state["ticket"]
@@ -716,6 +778,35 @@ def exercise(script, root, backend):
         assert request(ep, dict(req, tools=original_tools), thread)[0] == 200
         output_rules = backend.forwarded[-1]["instructions"]
         assert "path_base=project" in output_rules and "ticket_output_directory" not in output_rules
+        # The same revision can refer to an external creation by its logical
+        # path. The recorded receipt is not evidence of a current project file.
+        identity_file = private/"identity.json"
+        identity = json.loads(fixture_path(identity_file).read_bytes())
+        save(identity_file,dict(identity,projectRoot=str(private/"workspace")))
+        pinned.update(workspace_mode="project",project_root=str(private/"workspace"),
+                      output_directory="F:/external/exports/sub",ticket_output_directory="@output/sub")
+        save(policy_path,policy)
+        external = "@output/sub/result.txt"
+        target = "F:/external/exports/sub/result.txt"
+        publication = dict(ok=True,status="added",path=external,output_path=target,version=digest(b"report"))
+        for k,changes in (("valid-output",{}),("wrong-path",dict(path="@output/sub/other.txt")),
+                          ("wrong-destination",dict(output_path="F:/different/result.txt")),
+                          ("missing-digest",dict(version=""))):
+            record = dict(publication,**changes)
+            receipt(k,"ticket_create_file",23,record,args=dict(path=external,content="report"),
+                    outputDirectory="F:/external/exports",outputDriveIdentity="private-drive",
+                    publicationId=digest(k.encode()),summary=json.dumps(record))
+        published, visible = sent(ep)
+        matches = [e for e in published["edits"] if e["path"]==external]
+        assert len(matches)==1 and matches[0]["call_id"]=="valid-output" and matches[0]["output_path"]==target
+        assert matches[0]["version"]==publication["version"] and not matches[0]["current"]
+        assert "private-drive" not in str(visible) and "@output/" in backend.forwarded[-1]["instructions"]
+        pinned["output_directory"]="F:/different/sub"
+        save(policy_path,policy)
+        assert target not in str(sent(ep)[1])
+        save(identity_file,identity)
+        pinned.pop("workspace_mode")
+        pinned.pop("project_root")
         pinned.pop("ticket_output_directory")
         pinned["output_directory"] = facts["output_directory"]
         save(policy_path,policy)
@@ -753,7 +844,15 @@ def exercise(script, root, backend):
             assert after_menu["activity"]["lookup_control"]["decision"]["next"] == "inspect"
             assert not any(p["call_id"].startswith("view-") for p in after_menu["pending"])
             assert not (after_menu.get("last_failure") or {}).get("call_id", "").startswith("view-")
+            assert f"view-{i}-" not in str(after_menu)
             assert {f["name"] for f in backend.forwarded[-1]["tools"]} == {"ticket_read_file","ticket_read_draft","ticket_list_directory","ticket_checkpoint","rea_inspect"}
+            # Compaction omitted the original native pair. Even a non-file
+            # receipt reserves its call identity privately for this turn.
+            respond("rea_inspect",{"view":"inventory"})
+            backend.output[0]["call_id"] = f"view-{i}-completed"
+            status, failure = request(ep,req,thread)
+            assert status == 400 and "output" not in failure and f"view-{i}-" not in str(failure), failure
+            respond()
             directory(i+1,path,offset)
         def rejected_checkpoint(*diagnostics):
             attempts = len(backend.forwarded)

@@ -2,6 +2,8 @@
 #include "TicketFileTools.h"
 #include "AgentStateFile.h"
 #include "ProjectEditTools.h"
+#include "../Modules/Shared/TicketDeliveryScope.h"
+#include "../Modules/Shared/WorkflowRules.h"
 #include "../Modules/Shared/TicketSource.h"
 #include "../Modules/Shared/PlatformCapabilities.h"
 
@@ -282,6 +284,157 @@ struct TicketWriteFixture {
         check(project.rename("Offline","Owner"),"could not restore parent directory");
         recover(c); // Reopening the same call must replay only the unknown receipt, without a draft.
         check(version(ledger)==intent,"call replay consumed the pending write");
+    }
+
+    void ticketOutput() {
+        struct Roster final : ISessionRoster {
+            std::optional<SessionRosterEntry> FindSession(const QString& project, const QString& actor) const override {
+                if (project == "demo" && actor == "actor") return SessionRosterEntry{"lead","thread",{"Owner"}};
+                if (project == "demo" && actor == "lead") return SessionRosterEntry{{},"lead-thread",{"."}};
+                return std::nullopt;
+            }
+        } roster;
+        AgentProject project;
+        project.id = "demo";
+        project.path = root;
+        project.rootDriveIdentity = QStringLiteral("");
+        project.outputDirectory = QFileInfo(root).absolutePath() + "/ticket output";
+        const auto directory = project.outputDirectory;
+        QMap<qint64,CollaborationRequest> records;
+        auto& order = records[1];
+        order.number = order.revision = 1;
+        order.status = "accepted";
+        order.projectId = project.id;
+        order.requesterId = "lead";
+        order.responderId = "actor";
+        order.origin = {"lead-thread","lead-turn","Complete the assigned work."};
+        order.title = "Assigned work";
+        order.workflow = WorkflowRules::initial("standard");
+        AgentCollaborationWork turn{1,1,"execute","running","turn",{}};
+        auto create = call("publish","ticket_create_file",{{"content","result"}});
+        const auto name = QStringLiteral("@output/sub/result.txt");
+        create.arguments["path"] = name;
+        create.outputDirectory = directory;
+        create.outputDriveIdentity = QStringLiteral("");
+        const auto invoke = [&](const ProjectToolCall& c, bool allowed, bool expected, bool lateStop = false) {
+            int count = 0;
+            QString result;
+            tools.ScheduleTicketOutput(c,{"Owner"},project,turn,records,roster,[&](bool ok,const QString& text) {
+                check(ok == expected && !text.isEmpty(),"unexpected ticket output result");
+                result = text;
+                ++count;
+            });
+            if (!allowed) check(count == 1 && tools.jobs_.isEmpty(),"unauthorized publication scheduled");
+            check(tools.pool_.waitForDone(10000),"output worker did not finish");
+            if (lateStop) tools.Cancel(c.sessionId,c.turnId);
+            tools.Update(nullptr);
+            check(count == 1,"missing output reply");
+            return QJsonDocument::fromJson(result.toUtf8()).object();
+        };
+        const auto deny = [&](const ProjectToolCall& c) { invoke(c,false,false); };
+        int replies = 0;
+        execute(create,[&](bool ok,const QString&) { if (!ok) ++replies; });
+        check(replies == 1 && tools.jobs_.isEmpty(),"unbound output fields granted write");
+        check(!TicketFileTools::Execute(create,{"Owner"},"1",std::atomic_bool(false)).success,
+              "unbound file worker accepted external path");
+        for (const auto& path : QStringList{"@OUTPUT/file", "@output/../escape", "@output\\file",
+                                           "@output/@output/x","@output/.env",directory + "/raw"}) {
+            auto other = create;
+            other.arguments["path"] = path;
+            deny(other);
+        }
+        for (const auto& tool : QStringList{"ticket_apply_patch","ticket_read_file","ticket_read_draft","ticket_get_changes"}) {
+            auto other = create;
+            other.name = tool;
+            deny(other);
+        }
+        auto forged = create;
+        forged.outputDirectory += "/other";
+        deny(forged);
+        forged = create;
+        forged.outputDriveIdentity = "//wrong/share";
+        deny(forged);
+        forged = create;
+        forged.threadId = "other";
+        deny(forged);
+        forged = create;
+        forged.verificationOnly = true;
+        deny(forged);
+        turn.kind = "review";
+        deny(create);
+        turn.kind = "execute";
+        turn.phase = "blocked";
+        deny(create);
+        turn.phase = "running";
+        ++order.revision;
+        deny(create);
+        --order.revision;
+        auto stopped = create;
+        stopped.callId = "early";
+        stopped.cancelled = std::make_shared<std::atomic_bool>(true);
+        invoke(stopped,true,false);
+        check(!QFileInfo::exists(directory),"cancelled or rejected output created a directory");
+        auto stage = create;
+        stage.callId = "stage";
+        stage.name = "ticket_stage_text";
+        stage.arguments = {{"path",name},{"kind","replacement"},{"text","report\n"}};
+        deny(stage);
+        stage.arguments["kind"] = "file";
+        const auto draft = invoke(stage,true,true)["draft_id"].toString();
+        check(draft == receiptId(stage) && !QFileInfo::exists(directory),"staging wrote a file or lost its draft");
+        create.arguments = {{"path",name},{"draft_id",draft}};
+        auto redirected = create;
+        redirected.callId = "redirected";
+        redirected.outputDirectory = project.outputDirectory = directory + "-new";
+        check(invoke(redirected,true,false)["code"] == "INVALID_DRAFT" && !QFileInfo::exists(project.outputDirectory),
+              "staged content followed a changed output directory");
+        project.outputDirectory = directory;
+        const auto path = directory + "/sub/result.txt";
+        const auto saved = invoke(create,true,true,true);
+        check(saved["ok"] == true && saved["path"] == name && saved["output_path"] == path
+              && saved["version"] == hash("report\n") && version(path) == hash("report\n"),"invalid output receipt");
+        check(!QFileInfo::exists(root+"/@output") && !QFileInfo::exists(ledger),"output changed source workspace");
+        const auto receipt = receipts + "/" + receiptId(create) + ".json";
+        const auto before = version(receipt);
+        restart();
+        check(invoke(create,true,true) == saved && version(receipt) == before,"lost output on replay");
+        project.outputDirectory = directory + "-revoked";
+        deny(create);
+        project.outputDirectory = directory;
+        auto collision = create;
+        collision.callId = "other-create";
+        collision.arguments = {{"path",name},{"content","replacement"}};
+        check(invoke(collision,true,false)["code"] == "ALREADY_EXISTS" && version(path) == hash("report\n"),
+              "existing output overwritten");
+        writeFile(path,"external change");
+        check(invoke(create,true,false)["code"] == "OUTPUT_CHANGED" && version(path) == hash("external change")
+              && version(receipt) == before,"stale replay changed publication or its receipt");
+
+        // Lose the host between atomic publication and Update. A workspace
+        // restricted to Owner must still recover its distinct @output grant.
+        const auto deep = (QString(110,'d') + '/').repeated(4);
+        auto lost = create;
+        lost.callId = "lost";
+        lost.arguments = {{"path","@output/" + deep + "out.txt"},{"content","published"}};
+        restart();
+        {
+            ToolRunModule process;
+            process.root_ = tools.root_;
+            process.ScheduleTicketOutput(lost,{"Owner"},project,turn,records,roster,
+                                         [](bool,const QString&) { qFatal("unexpected callback before Update"); });
+            check(process.pool_.waitForDone(10000) && process.jobs_.size() == 1
+                  && process.jobs_.first()->result.result().success,"lost external publication");
+        }
+        const auto recovered = invoke(lost,true,true);
+        const auto row = load(receipts + "/" + receiptId(lost) + ".json");
+        check(row["status"] == "completed" && row["summary"].toString().size() > 1000 && row["summary"] == row["output"]
+              && output(row) == recovered && recovered["version"] == hash("published")
+              && recovered["output_path"] == directory + "/" + deep + "out.txt","truncated or missing external proof");
+        auto changed = row;
+        changed["summary"] = QStringLiteral("{}");
+        save(receipts + "/" + receiptId(lost) + ".json",changed);
+        restart();
+        invoke(lost,false,false);
     }
 
     void verifyReadOnlyBoundary() {
@@ -974,6 +1127,7 @@ int main(int argc,char** argv) {
         TicketWriteFixture{}.outputReceiptReplacement(true);
 #endif
         wrongWorkspaceBinding();
+        TicketWriteFixture{}.ticketOutput();
         TicketWriteFixture{}.verifyReadOnlyBoundary();
         unavailablePlatform();
         concurrentEdits(false);

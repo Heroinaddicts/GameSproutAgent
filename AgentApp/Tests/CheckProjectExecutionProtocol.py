@@ -34,6 +34,7 @@ verification_ticket = os.getenv("AGENT_PROTOCOL_CASE") == "verification-ticket"
 native_skills = os.getenv("AGENT_PROTOCOL_CASE") == "native-skills"
 history_pages = os.getenv("AGENT_PROTOCOL_CASE") == "history-pages"
 additional_directories = os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories"
+coordinator_output = os.getenv("AGENT_DIRECT_WORKFLOW") == "coordinator-output"
 direct_resume = os.getenv("AGENT_DIRECT_WORKFLOW") == "resume"
 requirement_context = os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements"
 requirement_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-dispatch"
@@ -42,11 +43,11 @@ rea_case = os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
 rea_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch"
 trace_tools = managed_command or os.getenv("AGENT_DIRECT_WORKFLOW") == "rea-runtime"
 if (native_skills or managed_command or verification_direct or verification_ticket or history_pages or rea_case or rea_dispatch or direct_resume or additional_directories
-        or requirement_context or requirement_dispatch or requirement_recovery):
+        or requirement_context or requirement_dispatch or requirement_recovery or coordinator_output):
     scratch.mkdir(parents=True, exist_ok=True)
     # Python must also delete deeply nested tool receipts on Windows. Keep
     # ordinary native paths for the host, Qt and WSL.
-    tool_fixture = managed_command or rea_case or rea_dispatch
+    tool_fixture = managed_command or rea_case or rea_dispatch or coordinator_output
     fixture = tempfile.TemporaryDirectory(dir=filesystem_path(scratch) if tool_fixture else scratch)
     root = native_path(fixture.name) if tool_fixture else Path(fixture.name)
     plugins = root / "plugins"
@@ -55,6 +56,8 @@ else:
     plugins = temporary_plugins(root)
 profile = root / "profile"
 outputs = {"p": root / "p/Output", "q": root / "external reports"}
+if additional_directories or coordinator_output:
+    outputs["p"] = root / "lead reports"
 external_access = model_case == "strata"  # Exercise both policies for q with the same external folder.
 mapped_parent = os.getenv("AGENTAPP_TEST_MAPPED_OUTPUT") if model_case in ("strata","remote") or additional_directories else None
 if mapped_parent:
@@ -82,7 +85,7 @@ for pid in ("p","q"):
     work.mkdir()
     (work / "proof.txt").write_text(f"proof from fixture {pid}", encoding="utf-8")
     projects.append({"id":pid,"name":"Project " + pid.upper(),"path":work.as_posix()})
-    if pid == "q":  # Project p uses the default output folder.
+    if pid == "q" or additional_directories or coordinator_output:
         projects[-1]["outputDirectory"] = outputs[pid].as_posix()
 panel_extra = root / "panel-extra" if model_case == "strata" else None
 if panel_extra:
@@ -477,6 +480,19 @@ if requirement_dispatch:
     fixture.cleanup()
     print("Verified queued specification binding through first dispatch, execution and review")
     raise SystemExit(0)
+if coordinator_output:
+    main, = [s for s in stored.values() if s["projectId"] == "p" and not s["parentSessionId"]]
+    assert any(s["parentSessionId"] == main["id"] for s in stored.values())
+    turns = [r for r in rows if r["method"] == "turn/start"]
+    assert [r["publishing"] for r in turns] == [False, True], turns
+    assert all(r["thread"] == main["threadId"] and not r["automatic"] and not r["binding"] and
+               list(map(Path,r["runtime_roots"])) == [root / "p"] for r in turns), turns
+    assert (outputs["p"] / "brief.md").read_bytes() == "# 摘要\n已核对。\n".encode()
+    assert not (root / "p/brief.md").exists() and not (root / "p/@output").exists()
+    assert not list((profile / "collaborations").glob("*.json"))
+    fixture.cleanup()
+    print("Verified scoped direct publication by a coordinator with an assigned peer")
+    raise SystemExit(0)
 if os.getenv("AGENT_DIRECT_WORKFLOW"):
     main, = [s for s in stored.values() if s["projectId"] == "p"]
     if requirement_context:
@@ -511,6 +527,8 @@ if os.getenv("AGENT_DIRECT_WORKFLOW"):
             assert row["context"]["relative_directories"] == ["."]
             assert not row["binding"]
         assert (second / "新增 文件.txt").read_bytes() == b"from lead"
+        assert (outputs["p"] / "external.md").read_bytes() == "# 外部报告\n".encode()
+        assert not any((directory / "external.md").exists() for directory in (second, root / "p", root / "extra"))
         assert not (root / "p/新增 文件.txt").exists()
         settings = json.loads((profile / "projects.json").read_bytes())["projects"][0]
         assert not settings.get("additionalDirectories")
@@ -835,11 +853,9 @@ if os.getenv("AGENT_PROTOCOL_CASE") != "native-review":
     assert (outputs["p"] / "protocol.md").read_bytes() == "# 项目输出\n".encode("utf-8")
     assert (root / "p/Common/protocol.md").read_bytes() == b"project source\n"
     assert not (outputs["p"] / "restricted.md").exists() and not (outputs["q"] / "restricted.md").exists()
-    if external_access:
-        assert (outputs["q"] / "external.md").read_bytes() == "# 外部报告\n".encode("utf-8")
-        assert not any((folder / "external.md").exists() for folder in (root / "q", root / "q/Output", outputs["p"]))
-    else:
-        assert not outputs["q"].exists()
+    assert stored["q-worker"]["parentSessionId"]
+    assert (outputs["q"] / "external.md").read_bytes() == "# 外部报告\n".encode("utf-8")
+    assert not any((folder / "external.md").exists() for folder in (root / "q", root / "q/Output", outputs["p"]))
     if mapped_parent:
         mapped_fixture.cleanup()
         assert not Path(mapped_fixture.name).exists()

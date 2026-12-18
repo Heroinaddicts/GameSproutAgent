@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from BudgetRelayTests import workflow_summary, agent_facts, encode, read_facts, request
+from BudgetRelayTests import workflow_summary, agent_facts, encode, read_facts, request, ticket_call_policy
 
 
 ORIGIN = "https://api.deepseek.com/v1"
@@ -159,6 +159,8 @@ def harness(guard, root, origin=ORIGIN, model=MODEL, target=131072, window=13107
         facts = {**agent_facts("component", "fixture"), "agent_role": "component_lead", "session_id": "component"}
         if assigned:
             facts.update(isolated_work_order=True, isolated_executor=assigned == "execute")
+            if facts["isolated_executor"]:
+                facts["ticket_call_policy"] = ticket_call_policy()
             relay.ticket_context = lambda *args: ({"ticket":{"number":6,"revision":2,"kind":assigned,"phase":"running"},"workflow":workflow_summary(2,executing=assigned=="execute")}, {})
         published = min(window, target or window)
         reserve = min(published//4,16384 if origin == ORIGIN and published >= 65536 else 4096)

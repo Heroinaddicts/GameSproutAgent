@@ -29,7 +29,7 @@ def check_plan(tests):
         "restart": {"Execution.MissingRolloutRecovery", "Commands.ApprovalWorkingDirectory",
                     "Collaboration.QueuedDispatchRecovery", "Collaboration.CorruptRecovery",
                     "Execution.DetachedSpecConflict", "Collaboration.OutputLimitRecovery",
-                    "Collaboration.ReviewRecovery"},
+                    "Collaboration.ReviewRecovery", "Collaboration.DispatchDelivery"},
         "rea": {"Tools.ReaOfficial", "Tools.ReaRuntime", "Tools.ReaDispatch", "Desktop.ReaPreviewRuntime"},
         "isolation": set(),
         "disk": {"Context.ReceiptHistory"},
