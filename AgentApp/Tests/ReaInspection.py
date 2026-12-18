@@ -153,7 +153,16 @@ def configure_runtime(root, env, real, agent=None):
             raise AssertionError("Configured AGENTAPP_REA_ROOT lacks Node or the REA package")
         print("Optional local REA runtime is not installed")
         raise SystemExit(77)
-    if not configured and agent and runtime.parent.parent in agent.resolve().parents:
+    if os.name == "nt" and env.get("AGENT_DIRECT_WORKFLOW") == "rea-runtime":
+        # Both ReaRuntime and ReaOfficial must accept the launcher's spelling.
+        # Keep the supplied path (including any links) for the host to validate.
+        spelling = str(runtime.absolute())
+        canonical = str(runtime.resolve())
+        if spelling == canonical:
+            spelling = "".join(c.swapcase() if c.isascii() else c for c in spelling)
+        assert spelling != canonical and runtime.samefile(spelling)
+        env["AGENTAPP_REA_ROOT"] = spelling
+    elif not configured and agent and runtime.parent.parent in agent.resolve().parents:
         env.pop("AGENTAPP_REA_ROOT", None)
         print("Testing AgentApp runtime/rea discovery without AGENTAPP_REA_ROOT", flush=True)
     else:
@@ -348,6 +357,14 @@ def exercise(root, thread, turn, tools, tool_result):
         assert TAIL in snippet and snippet in LONG_LINE and len(snippet) <= 240, result
     else:
         reject("missing", {"path":SAMPLE}, "REA_UNAVAILABLE")
+        # A package-shaped project directory cannot replace the missing host runtime.
+        decoy = root / "p/runtime/rea"
+        package = decoy / "node_modules/rea-agents"
+        (package / "scripts").mkdir(parents=True)
+        (decoy / ("node.exe" if os.name == "nt" else "node")).touch()
+        (package / "scripts/rea.mjs").touch()
+        (package / "package.json").write_text('{"name":"rea-agents","version":"7.1.0"}', encoding="utf-8")
+        reject("project-runtime", {"view":"inventory"}, "REA_UNAVAILABLE")
     assert outside.read_bytes() == b"OtherProjectSample" and (root / "p" / SAMPLE).read_bytes() == sample()
     assert (root / "p" / MANAGED).read_bytes() == managed_sample()
 

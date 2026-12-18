@@ -93,6 +93,18 @@ inline Runtime runtime(const QString& project) {
     }
     if (root.isEmpty() || !QDir::isAbsolutePath(root) || root.startsWith("//") || root.contains('*')) return {};
     root = QDir::cleanPath(root);
+#ifdef Q_OS_WIN
+    // The launcher can preserve different casing from the filesystem. Pin each
+    // local component and use its handle spelling for all strict package checks.
+    const auto volume = ProjectFileAccess::DriveBinding::forPath(root);
+    if (!volume.available() || volume.mapped()) return {};
+    ProjectFileAccess::DirectoryPins pins;
+    auto resolved = root.left(3).toUpper();
+    for (const auto& part : root.mid(3).split('/')) {
+        if (!ProjectFileAccess::pinChild(resolved,part,false,pins,true)) return {};
+    }
+    root = resolved;
+#endif
     if (insideProject(project,root) || QFileInfo(root).canonicalFilePath()!=root || ProjectFileAccess::isLink(QFileInfo(root)))
         return {};
 #ifdef Q_OS_WIN
