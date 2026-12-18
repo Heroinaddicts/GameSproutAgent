@@ -1594,6 +1594,29 @@ def check_project_peer(name, args, schema, context, publication):
         project_query(name, args, context, fields)
 
 
+def check_ticket_query(name, args, schema):
+    """Check an individually permitted lookup before offering regrouping, never dispatch it."""
+    fields = check_batch_fields(args, schema, closed=True)
+    # TicketFileTools reuses the project readers without a root selector.
+    if "root" in args or any(k in args and args[k] != "." and not valid_project_path(args[k])
+                             for k in ("path","other")):
+        raise ToolSelectionError("工单查询需要工作区内的相对路径。")
+    reader = name.removeprefix("ticket_")
+    if reader in PROJECT_READS:
+        project_query(reader,args,{},fields)
+        return
+    if name == "ticket_find_files":
+        # The ticket-only wildcard is a basename, not another path.
+        pattern = args.get("pattern")
+        pattern = pattern.removeprefix("**/") if isinstance(pattern,str) else ""
+        limit = args.get("limit",1)
+        if (not pattern or not valid_text(pattern,255) or "/" in pattern or "\\" in pattern
+                or type(limit) is not int or limit < 1 or not valid_text(args.get("public_note",""),DOC["NoteUnits"])):
+            raise ToolSelectionError("工单文件查询参数无效。")
+        return
+    raise BatchError("该工单查询需要宿主单独核验，本批未执行。")
+
+
 def terminal_guidance(names):
     rule = "Never mix terminal calls with any other tool. Submit one call and wait for its receipt."
     if "write_stdin" in names:
@@ -1604,12 +1627,15 @@ def terminal_guidance(names):
 class BatchPolicy:
     """One menu-bound grouping decision. Execution order belongs to native Codex."""
 
-    def __init__(self, stage, req, ticket_reads=False):
+    def __init__(self, stage, req, ticket_reads=False, ticket_inspection=False):
         self.stage = stage
         menu = set(available_project_functions(req))
         names = {name for _,name in menu}
         reads = PROJECT_READS if stage == "output" else FILE_QUERIES if ticket_reads else set()
         self.queries = names & reads
+        # Independent lookup capabilities can be regrouped even on a serial
+        # menu. This never adds a tool to the batch that can actually run.
+        self.ticket_lookups = names & ticket_module.DISCOVERY_TOOLS if ticket_inspection else set()
         self.functions = {(ns,t["name"]):t for ns,t in declared_functions(req.get("tools"))
                           if (ns,t["name"]) in menu}
 
@@ -1655,6 +1681,7 @@ class BatchPolicy:
         if self.stage == "project":
             return self.check_project(calls, arguments, context, publications)
         output = self.stage == "output"
+        ticket_queries = all(i["name"] in self.ticket_lookups for i in calls)
         queries = set()
         reads = 0
         for item in calls:
@@ -1665,6 +1692,11 @@ class BatchPolicy:
                 if key not in self.functions or name not in PROJECT_READS | OUTPUT_TOOLS:
                     raise ToolSelectionError("批量调用包含当前菜单未开放的工具")
                 fields = check_batch_fields(args, self.functions[key].get("parameters",{}))
+            elif ticket_queries:
+                tool = self.functions.get((item.get("namespace",""),name))
+                if not tool:
+                    raise UnavailableToolError()
+                check_ticket_query(name,args,tool.get("parameters"))
             if name not in self.queries:
                 continue
             reads += 1
@@ -1675,15 +1707,19 @@ class BatchPolicy:
                 if page:
                     args = {**args, "start_line":page[0], "line_count":page[1]}
             queries.add((name,json.dumps(args,sort_keys=True)))
-        # Only a protected output batch of otherwise legal calls can use the
-        # native no-execution receipt. No automatic replay or partial release.
-        error = CorrectableBatch if output and len(calls) - reads <= 1 else BatchError
         if reads != len(calls):
-            raise error("仅互异且独立的只读查询可以成批提交，其他操作须单独调用并等待回执。")
-        if reads > MAX_INSPECTION_CALLS:
-            raise error(f"每次最多提交 {MAX_INSPECTION_CALLS} 个独立的只读查询。")
-        if reads != len(queries):
-            raise error("同一批包含重复查询，请合并重复项。")
+            reason = "仅互异且独立的只读查询可以成批提交，其他操作须单独调用并等待回执。"
+        elif reads > MAX_INSPECTION_CALLS:
+            reason = f"每次最多提交 {MAX_INSPECTION_CALLS} 个独立的只读查询。"
+        elif reads != len(queries):
+            reason = "同一批包含重复查询，请合并重复项。"
+        else:
+            return
+        if not ticket_queries and not (output and len(calls) - reads <= 1):
+            raise BatchError(reason)
+        error = CorrectableBatch(reason)
+        error.tool_counts = dict(collections.Counter(i["name"] for i in calls))
+        raise error
 
 
 def ordinary_guard(context):
@@ -3966,7 +4002,9 @@ class Handler(BaseHTTPRequestHandler):
             ticket_reads = ((self.governed_stage == "act" and req.get("parallel_tool_calls") is True)
                             or (deepseek and self.governed_stage in ("execute", "read_stall")))
             batch_stage = "project" if verification and context.get("dispatch_only") else self.governed_stage
-            self.batch_policy = BatchPolicy(batch_stage, req, ticket_reads)
+            # work_args is set only for a live executor's inspection phases.
+            workspace = context.get("work_state",{}).get("workspace_id") if self.work_args else None
+            self.batch_policy = BatchPolicy(batch_stage, req, ticket_reads, ticket_inspection=bool(workspace))
             if self.governed_stage in ("output","act","execute","read_stall") and is_execution_turn(native_turn):
                 req["instructions"] = (req.get("instructions") or "") + "\n" + self.batch_policy.guidance()
             # Never learn from a title, compaction, reviewer, host shortcut or a
@@ -3989,7 +4027,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.bind_correction(req, raw_items, agent_id, thread, native_turn,
                                      [project, profile_id, origin, req.get("model"), stage,
                                       self.binding_task, token, policy_limits, ticket_info.get("number"),
-                                      ticket_info.get("revision"), row.get("pinnedContext")])
+                                      ticket_info.get("revision"), workspace, row.get("pinnedContext")])
                 # Observe the host ledger against the original call pairs. Only the current
                 # authorized menu may contribute advice, before the request is counted.
                 evidence_context = {**context, "learnableReadControls":controls}

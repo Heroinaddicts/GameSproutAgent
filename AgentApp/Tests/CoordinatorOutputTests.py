@@ -563,11 +563,14 @@ def verify_governed(relay, backend, guard):
                 body += event({"type":"response.output_item."+phase,"item":item})
         return "text/event-stream",body+event({"type":"response.completed","response":result})+b"data: [DONE]\n\n"
     # No native authorization is present. A second scripted response is a trap for hidden retries.
-    def send(planned):
+    def send(planned, receipt=None):
         backend.planned, backend.attempts = list(planned), []
         c = http.client.HTTPConnection("127.0.0.1",relay.server_port,timeout=5)
+        headers = {"Content-Type":"application/json","thread-id":"child"}
+        if receipt:
+            headers[guard.tool_rejection.HEADER] = receipt
         c.request("POST",relay.route+"/responses",encode({**req,"stream":planned[0][0]=="text/event-stream"}),
-                  {"Content-Type":"application/json","thread-id":"child"})
+                  headers)
         return c
     def exercise(planned, status):
         c = send(planned)
@@ -792,6 +795,69 @@ def verify_governed(relay, backend, guard):
                 rejected = exercise([reply([read,good],stream,usage), reply([read],stream,usage)],400)
                 assert "error" in json.loads(rejected) and "output" not in json.loads(rejected)
             assert all((r["input"],r["cached"],r["output"]) == (600,256,27) for r in rows)
+
+    # A native, fully identified turn can regroup private read-only proposals once.
+    # The original, unbound cases above must continue to terminate after one request.
+    from CheckNativeToolRecovery import frames, packets
+    def query(name, field="path"):
+        return dict(type="function", name=name, parameters=dict(type="object",required=[field],
+                    properties={field:{"type":"string"}},additionalProperties=False))
+    tools = [query("ticket_read_file"),query("rea_inspect"),query("ticket_find_files","pattern"),
+             *(s for s in specs if s["name"] not in ("ticket_read_file","ticket_find_files"))]
+    inspect = call("rea_inspect","inspect-private",{"path":"src/sample.dll"})
+    state = dict(ticket=ticket,workflow=workflow_summary(ticket["revision"]),workspace_id="bound-workspace")
+    def native(turn, items, expected, receipt=None, cut=False):
+        meta = dict(request_kind="turn",thread_id="child",turn_id=turn)
+        events = frames(*items)
+        wire = packets(*(events[:-1] if cut else events))
+        with patch.dict(req,tools=tools,client_metadata={"x-codex-turn-metadata":json.dumps(meta)}):
+            c = send([("text/event-stream",wire)],receipt)
+            try:
+                response = c.getresponse()
+                data = response.read()
+                token = response.getheader(guard.tool_rejection.HEADER)
+            finally:
+                c.close()
+        assert response.status == expected and bool(token) == (expected == 422), (turn,response.status,data[:300])
+        if expected == 200:
+            assert data == wire
+        else:
+            assert not any(marker in data for marker in (b"response.output_item",b"inspect-private",b"src/"))
+        return token
+    with patch.object(relay,"ticket_context",return_value=(state,{})), patch.object(relay.counter,"deepseek",True):
+        before = len(journal.read_bytes().splitlines())
+        token = native("regroup",[read,inspect],422)
+        assert len(backend.attempts)==1 and {"ticket_read_file","rea_inspect"} <= {t["name"] for t in backend.received["tools"]}
+        native("regroup",[read],200,token)
+        assert len(backend.attempts)==1 and "Regroup once" in str(backend.received["input"])
+        rows = list(map(json.loads,journal.read_bytes().splitlines()[before:]))
+        assert [r["retry"] for r in rows] == [False,True] and rows[0]["task"] == rows[1]["task"]
+        native("regroup",[read],400,token)
+        assert not backend.attempts
+        token = native("again",[inspect,read],422)
+        native("again",[inspect,read],400,token)
+        for i, peer in enumerate((good, checkpoint, call("ticket_build","build",{"system":"go"}),
+                                  call("collaboration_request","deliver",{"action":"deliver"}), wrong,
+                                  call("ticket_read_file","escape",{"path":"../outside"}),
+                                  dict(inspect,call_id=read["call_id"]))):
+            native(f"invalid-{i}",[read,peer],400)
+        native("spoof",[inspect,call("ticket_read_file","outside",{"path":"../outside"})],400)
+        native("pattern",[inspect,call("ticket_find_files","bad-glob",{"pattern":"../*"})],400)
+        native("cut",[read,inspect],400,cut=True)
+        with patch.object(relay,"limits",(0,0,0),create=True):
+            native("zero",[inspect,read],400)
+        with patch.object(relay.counter,"deepseek",False):
+            token = native("serial",[read,call("ticket_find_files","find",{"pattern":"*.cpp"})],422)
+            assert backend.received["parallel_tool_calls"] is False
+            native("serial",[read],200,token)
+            assert backend.received["parallel_tool_calls"] is False
+        with patch.dict(state,workspace_id=""):
+            native("unbound",[inspect,read],400)
+        token = native("workspace",[read,inspect],422)
+        with patch.dict(state,workspace_id="replaced"):
+            native("workspace",[read],400,token)
+            assert not backend.attempts
+
     for provider in ("deepseek", "basalt"):
         with patch.multiple(relay.counter, deepseek=provider == "deepseek", provider=provider, create=True):
             # Host activity changes every round. The history before the latest receipt
