@@ -21,14 +21,20 @@ bool pending(const AgentTraceEvent& e) {
     return e.taskId.isEmpty() && e.kind=="state" && (e.itemId=="unknown" || e.itemId=="disconnected");
 }
 
-// Merge only the two observations of the same main-agent call. In particular
-// an error cannot be upgraded by a success-shaped body from an unsuccessful call.
-void mergeTicket(AgentTraceEvent& event,const AgentTraceEvent& other) {
-    if (other.ticket<=0 || (event.ticket && event.ticket!=other.ticket) ||
+// The live callback and the native page can observe the same call. A failed
+// receipt must keep its own body and exit metadata, even outside a ticket.
+void mergeObservation(AgentTraceEvent& event,const AgentTraceEvent& other) {
+    if ((event.ticket && event.ticket!=other.ticket) ||
         (!event.action.isEmpty() && event.action!=other.action)) return;
+    if (event.kind=="tool-result" && other.outcome=="error" && event.outcome!="error") {
+        event.outcome=other.outcome;
+        event.text=other.text;
+        event.toolTarget=other.toolTarget;
+    }
+    if (other.ticket<=0) return;
     event.ticket=other.ticket;
     event.action=other.action;
-    if (event.outcome.isEmpty() || other.outcome=="error" ||
+    if (event.outcome.isEmpty() ||
         (event.outcome=="ok" && other.outcome=="delivered")) event.outcome=other.outcome;
     if (event.kind=="tool-start" && !event.action.isEmpty() && event.action!="create")
         event.toolTarget["number"]=event.ticket;
@@ -111,7 +117,8 @@ void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, con
         if (last>=0 && terminal(t.events.at(last).itemId)) {
             if (!terminal(item)) return;
             const auto& e=t.events.at(last);
-            const bool correct=e.itemId!=item || (e.text==item && bounded!=item);
+            const bool correct=e.itemId!=item ||
+                ((e.text.isEmpty() || e.text==item) && !bounded.isEmpty() && bounded!=item);
             auto end=t.events.size()-1;
             while (end>last && !t.events.at(end).taskId.isEmpty()) --end;
             if (!correct && end==last) return;
@@ -131,10 +138,10 @@ void AgentHistoryStore::Observe(const AgentTraceRef& a, const QString& kind, con
         const auto& e=t.events.at(last);
         if (kind=="state" ? e.itemId==item : kind!="summary-delta" || e.text.startsWith(bounded)) {
             // A native item may be delivered before the matching host receipt.
-            // Enrich that same event, retaining its original position and text.
-            if (ticket>0 && a.taskId.isEmpty()) {
+            // Enrich that same event, retaining its original position.
+            if (a.taskId.isEmpty() && (ticket>0 || (kind=="tool-result" && outcome=="error"))) {
                 auto merged=e;
-                mergeTicket(merged,{0,0,{},kind,item,{},ticket,action,outcome,metadata});
+                mergeObservation(merged,{0,0,{},kind,item,bounded,ticket,action,outcome,metadata});
                 if (merged!=e) {
                     t.events[last]=std::move(merged);
                     Commit(t,a,true);
@@ -289,9 +296,13 @@ QList<AgentTraceNode> AgentHistoryStore::Agents(const AgentTraceRef& a, qint64 t
         auto& node = nodes[index];
         if (e.kind == "state") {
             node.status = e.itemId;
-            if (e.text == e.itemId) continue;
+            node.activity = e.text == e.itemId ? QString{} : e.text;
+        } else if (!terminal(node.status) && node.status!="cancelled" &&
+                   node.status!="unknown" && node.status!="disconnected") {
+            // Child receipts and late tool events still belong on the timeline.
+            // They cannot stand in for the owning turn's failure or pending state.
+            node.activity = e.text;
         }
-        node.activity = e.text;
     }
     return nodes;
 }

@@ -208,6 +208,53 @@ struct TicketWriteFixture {
 
     void restart() { tools.Release(nullptr); } // Clear memory and reopen receipts from the same data directory.
 
+    void ordinaryOutputReceipt() {
+        const auto relative = (QString(110,'d') + '/').repeated(4) + "report.md";
+        const auto name = "@output/" + relative;
+        ProjectToolCall c{"actor","thread","turn","publish",root,"create_file",
+                          {{"path",name},{"content","complete"}}};
+        c.outputDirectory = QFileInfo(root).absolutePath() + "/output";
+        c.rootDriveIdentity = c.outputDriveIdentity = QStringLiteral("");
+        const auto path = c.outputDirectory + "/" + relative;
+        const auto receipt = receipts + "/" + receiptId(c) + ".json";
+        const auto row = run(c,Stop::After);
+        check(row["status"] == "completed" && row["summary"].toString().size() > 1000 &&
+              row["summary"] == row["output"] && output(row)["output_path"] == path &&
+              output(row)["version"] == hash("complete") && version(path) == hash("complete"),
+              "ordinary output receipt truncated or lost after late cancellation");
+        const auto original = version(receipt);
+        restartAndReplay(c,row);
+        const auto deny = [&](const ProjectToolCall& request) {
+            int rejected = 0;
+            execute(request,[&](bool ok,const QString& error) { if (!ok && !error.isEmpty()) ++rejected; });
+            check(rejected == 1 && tools.jobs_.isEmpty(),"mismatched output replayed or rescheduled");
+        };
+        auto redirected = c;
+        redirected.outputDirectory += "-changed";
+        deny(redirected);
+        auto revoked = c;
+        revoked.outputDirectory.clear();
+        revoked.outputDriveIdentity = QString{};
+        deny(revoked);
+        auto next = c;
+        next.turnId = "next";
+        next.arguments["content"] = "replacement";
+        const auto rejected = run(next);
+        check(rejected["status"] == "failed" && output(rejected)["code"] == "ALREADY_EXISTS" &&
+              !QFileInfo::exists(redirected.outputDirectory) && version(receipt) == original &&
+              version(path) == hash("complete"),"continuation replaced a published file or its receipt");
+
+        // Both fields agree but the original publication did not produce them.
+        auto changed = row;
+        changed["summary"] = QStringLiteral("{}");
+        changed["output"] = QStringLiteral("{}");
+        save(receipt,changed);
+        deny(c);
+        restart();
+        deny(c);
+        check(version(path) == hash("complete") && load(receipt) == changed,"replay rewrote damaged evidence");
+    }
+
 #ifdef Q_OS_WIN
     void outputReceiptReplacement(bool shareDelete) {
         ProjectToolCall c{"actor","thread","turn","publish-report",root,"create_file",
@@ -1126,6 +1173,7 @@ int main(int argc,char** argv) {
         TicketWriteFixture{}.outputReceiptReplacement(false);
         TicketWriteFixture{}.outputReceiptReplacement(true);
 #endif
+        TicketWriteFixture{}.ordinaryOutputReceipt();
         wrongWorkspaceBinding();
         TicketWriteFixture{}.ticketOutput();
         TicketWriteFixture{}.verifyReadOnlyBoundary();

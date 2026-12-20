@@ -70,9 +70,15 @@ bool ticketPublication(const ProjectToolCall& call) {
     return call.name == "ticket_create_file" && TicketFileTools::outputRequest(call);
 }
 
+bool outputPublication(const ProjectToolCall& call) {
+    return outputCreation(call) || ticketPublication(call);
+}
+
 QString receiptSummary(const ProjectToolRecord& record, const QString& output) {
-    // The delivery verifier consumes this bounded JSON, including long output paths.
-    if (record.status == "completed" && ticketPublication(record.call)) return output;
+    // Progress and publication receipts contain metadata only. Keep the JSON
+    // intact even when the path alone exceeds the normal display preview.
+    if (record.status == "completed" && (outputPublication(record.call) ||
+        ::TicketCapabilities::handler(record.call.name) == ::TicketCapabilities::Handler::Stage)) return output;
     return output.left(1000);
 }
 
@@ -94,6 +100,12 @@ QString publicationId(const ProjectToolRecord& r, const QString& output, const Q
         binding.append(QJsonArray{c.rootDriveIdentity,destination});
     return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(binding).toJson(QJsonDocument::Compact),
                                                       QCryptographicHash::Sha256).toHex());
+}
+
+bool validPublicationReceipt(const ProjectToolRecord& r, const QJsonObject& row) {
+    return outputPublication(r.call) && row["args"] == r.call.arguments &&
+           row["output"] == r.summary && row["summary"] == r.summary &&
+           row["publicationId"] == publicationId(r,r.summary,r.call.outputDriveIdentity);
 }
 
 bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) {
@@ -297,7 +309,7 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
     }
     if (r.status=="running" && details.contains("publication"))
         row["publication"] = details["publication"];
-    if (r.status == "completed" && ticketPublication(c))
+    if (r.status == "completed" && outputPublication(c))
         row["publicationId"] = publicationId(r,output,c.outputDriveIdentity);
     if (!c.outputDirectory.isEmpty()) row["outputDirectory"] = c.outputDirectory;
     if (!c.rootDriveIdentity.isNull()) row["rootDriveIdentity"] = c.rootDriveIdentity;
@@ -406,11 +418,10 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
         ProjectToolRecord record{call, json["status"].toString(), json["summary"].toString(),
                                  json["startedMs"].toInteger(), json["workspaceId"].toString(), json["importsVersion"].toString()};
         record.childTest = json["childTest"].toObject();
-        if (record.status == "completed" && call.ticketNumber && requestsOutput(call) && fileEdit(call.name)
-            && (!ticketPublication(call) || json["output"] != record.summary ||
-                json["publicationId"] != publicationId(record,record.summary,call.outputDriveIdentity))) {
+        if (record.status == "completed" && requestsOutput(call) && fileEdit(call.name)
+            && !validPublicationReceipt(record,json)) {
             record.status = "unknown";
-            record.summary = QStringLiteral("无法核实原工单的输出回执。");
+            record.summary = QStringLiteral("无法核实原输出回执。");
         }
         if (record.status == "running") {
             QString output;
@@ -832,6 +843,10 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
             || prior.value("outputDriveIdentity").toString()!=call.outputDriveIdentity
             || prior.contains("outputDriveIdentity") != !call.outputDriveIdentity.isNull() || !prior.contains("output")) {
             completion(false, r.status != "completed" && !r.summary.isEmpty() ? r.summary : QStringLiteral("无法恢复已执行的工具结果"));
+            return;
+        }
+        if (r.status == "completed" && outputCreation(call) && !validPublicationReceipt(r,prior)) {
+            completion(false,QStringLiteral("原输出记录已变化，不能复用。"));
             return;
         }
         if (!expectedWorkspace.isEmpty() && r.status == "completed") {

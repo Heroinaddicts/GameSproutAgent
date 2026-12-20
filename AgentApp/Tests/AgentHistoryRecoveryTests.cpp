@@ -60,6 +60,70 @@ void checkProgress() {
 
 }
 
+void checkFailureProjection() {
+    AgentHistoryStore store;
+    const AgentTraceRef root{"session","thread","turn",{}};
+    auto child=root;
+    child.taskId="child";
+    const auto success=[&] {
+        store.Observe(root,"tool-result","call","initial result",0,{},"ok",1030,
+                      {{"status","completed"},{"exitCode",0}});
+    };
+    const auto reject=[&] {
+        store.Observe(root,"tool-result","call","rejected",0,{},"error",1040,
+                      {{"status","failed"},{"exitCode",1}});
+    };
+    store.Observe(root,"state","running","running",0,{},{},1000);
+    store.Observe(root,"progress","note","working",0,{},{},1010);
+    store.Observe(root,"tool-start","call","operation",0,{},{},1020);
+    success();
+    store.Observe(root,"state","failed","failed",0,{},{},1050);
+    check(store.Agents(root,4).first().status=="running" &&
+          store.Agents(root,-1).first().status=="failed" && store.Agents(root,-1).first().activity.isEmpty(),
+          "A preceding tool result became the failure reason");
+    store.Observe(root,"state","failed","turn rejected",0,{},{},1050);
+    store.Observe(child,"tool-result","call","child result",0,{},"ok",1060);
+    store.Observe(root,"receipt","child","child completed",0,{},{},1070);
+    reject();
+    success();
+    const auto rows=store.Timeline(root,-1);
+    check(rows.size()==6 && rows.at(1).kind=="progress" && rows.at(3).sequence==4 &&
+          rows.at(3).outcome=="error" && rows.at(3).text=="rejected" &&
+          rows.at(3).toolTarget.value("exitCode").toInt()==1 && rows.last().kind=="receipt" &&
+          store.Timeline(child,-1).first().outcome=="ok","Conflicting receipts mixed outcomes or actors");
+    const auto main=store.Agents(root,-1).first();
+    check(main.status=="failed" && main.activity=="turn rejected","A late child receipt hid the turn error");
+
+    // Detached reconciliation may see only the terminal header first.
+    store.ResetHistory();
+    store.Observe(root,"state","failed",{},0,{},{},1050);
+    store.Observe(root,"state","running","running",0,{},{},1000);
+    store.Observe(root,"progress","note","working",0,{},{},1010);
+    success();
+    store.Observe(root,"state","failed","turn rejected",0,{},{},1050);
+    const auto replay=store.Timeline(root,-1);
+    check(replay.size()==4 && replay.last().itemId=="failed" && replay.last().text=="turn rejected" &&
+          store.Agents(root,-1).first().activity=="turn rejected","Restored failure detail was lost");
+
+    store.ResetHistory();
+    store.Observe(root,"state","unknown","pending");
+    store.Observe(root,"receipt","child","child completed");
+    check(store.Agents(root,-1).first().activity=="pending","Unconfirmed turn appeared to have a result");
+    store.Observe(root,"state","running","running");
+    reject();
+    store.Observe(root,"tool-result","delivery","signed",7,"deliver","delivered");
+    store.Observe(root,"tool-result","delivery","unrelated",8,"deliver","error");
+    store.Observe(root,"tool-result","delivery","unbound",0,"deliver","error");
+    check(store.Timeline(root,-1).last().outcome=="delivered","A foreign ticket changed the receipt");
+    store.Observe(root,"tool-result","delivery","denied",7,"deliver","error");
+    store.Observe(root,"tool-result","delivery","signed",7,"deliver","delivered");
+    const auto delivery=store.Timeline(root,-1).last();
+    check(delivery.outcome=="error" && delivery.text=="denied" && delivery.ticket==7,
+          "A reloaded rejection kept the success body");
+    store.Observe(root,"state","completed","completed");
+    check(store.Agents(root,-1).first().status=="completed","A failed tool decided the whole turn");
+}
+
 void checkTurnIndex() {
     AgentHistoryStore store;
     const auto add = [&](const QString& session,int number) {
@@ -96,6 +160,7 @@ int main(int argc, char** argv) {
     checkStream();
     checkTurnIndex();
     checkProgress();
+    checkFailureProjection();
     AgentHistoryStore history;
     auto ref = [&](const QString& turn) { return AgentTraceRef{"worker",thread,turn,{}}; };
     auto child=ref("order");
