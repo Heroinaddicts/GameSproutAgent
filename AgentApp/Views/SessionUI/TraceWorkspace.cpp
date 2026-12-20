@@ -60,6 +60,8 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
     head->setContentsMargins(32, 17, 30, 12);
     head->setSpacing(7);
     crumb_ = label("muted");
+    crumb_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    crumb_->installEventFilter(this);
     head->addWidget(crumb_);
     auto* titles = new QHBoxLayout;
     title_ = label("traceTitle");
@@ -381,6 +383,10 @@ void TraceWorkspace::IndexCommands(const AgentRunRecord& child) {
 }
 
 bool TraceWorkspace::eventFilter(QObject* watched, QEvent* event) {
+    if (watched==crumb_) {
+        if (event->type()==QEvent::Resize) FitBreadcrumb();
+        return QWidget::eventFilter(watched,event);
+    }
     if (event->type()==QEvent::Resize && !fittingPending_) {
         const auto* resize=static_cast<QResizeEvent*>(event);
         if (resize->size().width()!=resize->oldSize().width()) {
@@ -393,6 +399,17 @@ bool TraceWorkspace::eventFilter(QObject* watched, QEvent* event) {
         }
     }
     return QWidget::eventFilter(watched,event);
+}
+
+void TraceWorkspace::FitBreadcrumb() {
+    const auto full=breadcrumb_.join(QStringLiteral("    ›    "));
+    const auto metrics=crumb_->fontMetrics();
+    const int available=crumb_->contentsRect().width();
+    auto text=full;
+    if (metrics.horizontalAdvance(text)>available)
+        text=metrics.elidedText(breadcrumb_.join(QStringLiteral(" › ")),Qt::ElideMiddle,available);
+    crumb_->setText(text);
+    crumb_->setToolTip(text==full ? QString{} : full.toHtmlEscaped());
 }
 
 void TraceWorkspace::FitCommands() {
@@ -548,7 +565,11 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
     IndexCommands(child);
     if (changed || turnsDirty_) RefreshTurns();
     const auto kind = ref.taskId.isEmpty() ? QStringLiteral("主 Agent") : QStringLiteral("子 Agent");
-    crumb_->setText(QStringList{project, session, kind}.join(QStringLiteral("    ›    ")));
+    const QStringList breadcrumb{project,session,kind};
+    if (breadcrumb_!=breadcrumb) {
+        breadcrumb_=breadcrumb;
+        FitBreadcrumb();
+    }
     const auto cutoff = !follow && cursor_->value()<events_.size() ? events_.at(cursor_->value()).sequence : -1;
     if (changed || timelineDirty_) {
         pageAnchor_=!timeline_->Following() && pageStart_<visible_.size() ? events_.at(visible_.at(pageStart_)).sequence : 0;

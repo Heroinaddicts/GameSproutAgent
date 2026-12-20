@@ -37,7 +37,6 @@ private:
     IAgentHistory* history_ = nullptr;
     IAgentTracePage *centralTrace_=nullptr, *detailTrace_=nullptr;
     AgentTraceRef pinnedTurn_, openTrace_;
-    quint64 traceSubscription_=0;
     void RefreshTree();
     void RefreshProject(const AgentProject&, const QString& activeSession);
     void ConfirmRemoval(const AgentProject& project);

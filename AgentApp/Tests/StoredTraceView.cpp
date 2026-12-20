@@ -1030,6 +1030,9 @@ class StoredTraceView final : public AgentApp::IAgentView {
         if (!payment)
             check(calls==(reference ? 8 : 3) && outputs==calls && failed>=0 && delivered>failed,"wrong number or order of calls and receipts");
         check(nav_->OpenSession(pid,ref.sessionId),"cannot select session");
+        const auto* sessionRow=SessionTreeDriver::row(widget<QTreeWidget>("sessionTree"),ref.sessionId);
+        check(sessionRow && sessionRow->childCount(),"Missing live agent row");
+        const auto liveState=sessionRow->child(0)->text(1);
         nav_->SelectRound(ref);
         auto* browser=widget<QTextBrowser>("agentTimeline");
         auto* details=widget<QTextBrowser>("agentDetails");
@@ -1045,8 +1048,9 @@ class StoredTraceView final : public AgentApp::IAgentView {
         if (payment) {
             const auto cause=QStringLiteral("余额不足（HTTP 402）");
             const auto detail=details->toPlainText();
-            auto* row=SessionTreeDriver::row(widget<QTreeWidget>("sessionTree"),ref.sessionId);
-            const auto tooltip=row->child(0)->toolTip(0);
+            const auto tooltip=sessionRow->child(0)->toolTip(0);
+            check(sessionRow->child(0)->text(1)==liveState && tooltip.contains(QStringLiteral("回放")),
+                  "Historical payment failure replaced or obscured the live session state");
             check(tooltip.contains(cause) && !tooltip.contains("private-route"), "Replay tree tooltip lost the failure or exposed its URL");
             for (auto* view : {browser, details}) {
                 QTextCursor cursor(view->document());

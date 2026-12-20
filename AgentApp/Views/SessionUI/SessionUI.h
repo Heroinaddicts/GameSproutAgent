@@ -104,6 +104,11 @@ private:
     AgentContextRole displayedRole_ = AgentContextRole::ComponentLead;
     quint64 budgetSubscription_ = 0;
     void RefreshConversation(const AgentConversation& state);
+    void RefreshStatusTime();
+    QTimer* statusClock_ = nullptr;
+    QHash<QString,qint64> waitingSince_;
+    qint64 statusSince_ = 0;
+    QString busyStatus_, lastReceipt_;
     void RefreshActiveTools();
     void RefreshCommandStatus(const QString& thread, const QString& turnId);
     void RememberUnsent(const QString& sessionId, const AgentConversation& state);
@@ -147,7 +152,7 @@ private:
     quint64 projectSubscription_ = 0;
     quint64 sessionSubscription_ = 0;
     quint64 toolSubscription_ = 0;
-    QHash<QString, QString> activeToolActions_;
+    QHash<QPair<QString,QString>, QString> activeToolActions_;
     QHash<QString,QHash<QString,QStringList>> publishedByThread_;
     QString displayedSession_, projectRoot_;
     QHash<QString, QString> drafts_;

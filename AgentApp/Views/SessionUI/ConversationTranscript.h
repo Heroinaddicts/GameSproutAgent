@@ -30,6 +30,11 @@ public:
                  const QSet<qint64>& blockedTickets = {}, const QList<ConversationDelivery>& deliveries = {},
                  const QString& projectRoot = {}, const QHash<QString,QStringList>& publishedFiles = {});
     void InvalidateThinking(const AgentTraceRef& actor);
+    struct TurnProgress {
+        QString currentTool, lastReceipt;
+        bool processingReceipt=false, answering=false;
+    };
+    TurnProgress ProgressFor(const AgentTraceRef& turn, const IAgentHistory& history);
     std::function<void(const AgentTraceRef&)> openTrace;
     std::function<void(qint64,QString)> openTicket;
     std::function<void(const ConversationDelivery&, const QString&)> openReport;
@@ -94,6 +99,8 @@ private:
     QList<int> rowStarts_;
     QList<Card> cards_;
     QHash<QString,QList<Update>> thinking_;
+    AgentTraceRef progressTurn_;
+    TurnProgress progress_;
     QHash<QString,qint64> reviewTickets_;
     QHash<QString,bool> thinkingOpen_;
     QHash<QString,qsizetype> thinkingPageEnd_;

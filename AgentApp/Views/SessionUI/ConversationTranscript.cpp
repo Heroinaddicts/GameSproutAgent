@@ -1,6 +1,8 @@
 #include "ConversationTranscript.h"
 #include "CollaborationPresentation.h"
 #include "ReplyDocuments.h"
+#include "ToolReceiptPresentation.h"
+#include "TracePresentation.h"
 #include <QAbstractTextDocumentLayout>
 #include <QDateTime>
 #include <QDir>
@@ -24,6 +26,24 @@
 
 namespace {
 constexpr qsizetype ProgressPageSize=12;
+QString receiptProgress(const AgentTraceEvent& start, const AgentTraceEvent& result) {
+    const auto action = TracePresentation::toolAction(start).simplified();
+    if (result.outcome=="error") return QStringLiteral("失败 · ") + action;
+    // A request to stage a part is not proof that it was saved. Match the
+    // structured acknowledgement to the original call before reporting it.
+    const int part=start.toolTarget.value("part").toInt();
+    if (part>0 && part<=DocumentLimits::MaxParts && start.toolTarget.value("final")==false && result.outcome=="ok") {
+        const auto body=ToolReceiptPresentation::receiptBody(start,result);
+        const auto receipt=QJsonDocument::fromJson(body.toUtf8()).object();
+        const auto path=start.toolTarget.value("path").toString();
+        if (!path.isEmpty() && receipt["path"]==path && receipt["ok"]==true && receipt["staged"]==true &&
+            receipt["part"].toInt()==part && receipt["next_part"].toInt()==part+1)
+            return QStringLiteral("第 %1 段已暂存 · ").arg(part) + path.section('/',-1).simplified();
+        return QStringLiteral("分段回执待核对");
+    }
+    return QStringLiteral("已返回 · ") + action;
+}
+
 QTextCharFormat ink(const QColor& color,bool bold=false) {
     QTextCharFormat style;
     style.setForeground(color);
@@ -292,10 +312,47 @@ QList<ConversationTranscript::Update> ConversationTranscript::PublicUpdates(cons
 }
 
 void ConversationTranscript::InvalidateThinking(const AgentTraceRef& ref) {
+    if (ref==progressTurn_) progressTurn_={};
     if (ref.sessionId==session_ && ref.parentThreadId==thread_ && ref.taskId.isEmpty()) {
         thinking_.remove(ref.parentTurnId);
         reviewTickets_.remove(ref.parentTurnId);
     }
+}
+
+ConversationTranscript::TurnProgress ConversationTranscript::ProgressFor(const AgentTraceRef& turn,
+                                                                       const IAgentHistory& history) {
+    if (turn.sessionId!=session_ || turn.parentThreadId!=thread_ || turn.parentTurnId.isEmpty() ||
+        !turn.taskId.isEmpty()) return {};
+    if (turn==progressTurn_) return progress_;
+    progressTurn_=turn;
+    progress_={};
+    // Share one main-actor projection with Thinking. Never put tool bodies
+    // in a message, or keep the full timeline between display refreshes.
+    const auto events=history.DisplayTimeline(turn);
+    thinking_.insert(turn.parentTurnId,PublicUpdates(events));
+    QHash<QString,const AgentTraceEvent*> pending;
+    const AgentTraceEvent *lastStart=nullptr, *lastResult=nullptr;
+    for (const auto& e : events) {
+        if (e.kind=="tool-start") pending.insert(e.itemId,&e);
+        else if (e.kind=="tool-result") {
+            lastStart=pending.take(e.itemId);
+            lastResult=&e;
+        } else if (e.kind=="receipt") {
+            lastStart=nullptr;
+            lastResult=&e;
+        }
+    }
+    const AgentTraceEvent* current=nullptr;
+    for (const auto* start : std::as_const(pending))
+        if (!current || current->sequence<start->sequence) current=start;
+    if (current) progress_.currentTool=TracePresentation::toolAction(*current).simplified();
+    if (lastResult) {
+        progress_.processingReceipt=lastResult==&events.constLast();
+        if (lastStart) progress_.lastReceipt=receiptProgress(*lastStart,*lastResult);
+        else if (lastResult->kind=="receipt") progress_.lastReceipt=QStringLiteral("已收到子任务回执");
+    }
+    progress_.answering=!events.isEmpty() && events.constLast().kind=="answer";
+    return progress_;
 }
 
 void ConversationTranscript::Display(const QString& session,const QString& thread,const AgentConversation& chat,
@@ -316,6 +373,8 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         parsedReplies_.clear();
         toggledFolds_.clear();
         thinking_.clear();
+        progressTurn_={};
+        progress_={};
         thinkingOpen_.clear();
         thinkingPageEnd_.clear();
         reviewTickets_.clear();
@@ -447,7 +506,9 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         }
         if (final.role=="user" && !final.turnId.isEmpty() && !attached.contains(final.turnId)) {
             attached.insert(final.turnId);
-            if (!thinking_.contains(final.turnId))
+            if (chat.busy && chat.canInterrupt && chat.lastTurnId==final.turnId)
+                ProgressFor({session,thread,final.turnId,{}},history);
+            else if (!thinking_.contains(final.turnId))
                 thinking_.insert(final.turnId,PublicUpdates(history.DisplayTimeline({session,thread,final.turnId,{}})));
             auto updates=thinking_.value(final.turnId);
             for (const auto& ticket : confirmed.value(final.turnId)) {

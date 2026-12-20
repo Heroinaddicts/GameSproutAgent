@@ -510,10 +510,11 @@ AgentConversation SessionModule::Conversation(const QString& sessionId) const {
         for (const auto& work : execution_->Work(sessions_.value(sessionId).projectId)) {
             if (work.actor != sessionId) continue;
             result.executionPhase = work.phase;
-            if (work.phase == "queued") result.waitingGoal = it->unconfirmedText.simplified().left(200);
             break;
         }
     }
+    if (it->turnId.isEmpty() && (result.busy || result.executionPhase == "queued"))
+        result.waitingGoal = it->unconfirmedText.simplified().left(200);
     return result;
 }
 
@@ -676,6 +677,7 @@ bool SessionModule::InterruptTurn(const QString& sessionId, QString& error, bool
     }
     const auto turnId = it->turnId;
     it->chat.canInterrupt = false;
+    it->chat.stopping = true;
     if (userRequested && !turnId.isEmpty()) {
         for (auto& job : dispatches_) {
             if (job.owner != sessionId || job.work.turnId != turnId || job.work.phase != "running") continue;
@@ -847,9 +849,10 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.messagePositions.clear();
         state.humanTurnEnds.clear();
         state.attemptedRecipients.clear();
+        if (event.turnId.isEmpty() || state.turnId != event.turnId) state.chat.stopping = false;
         state.turnId = event.turnId;
         state.chat.busy = !state.turnId.isEmpty();
-        state.chat.canInterrupt = state.chat.busy;
+        state.chat.canInterrupt = state.chat.busy && !state.chat.stopping;
         state.chat.lastTurnId = state.turnId.isEmpty() ? event.lastTurnId : state.turnId;
         state.lastTurnStatus = state.turnId.isEmpty() ? event.lastTurnStatus : QString{};
         state.chat.interrupted = event.lastTurnStatus == QStringLiteral("interrupted");
@@ -890,6 +893,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         PreserveUnconfirmed(state);
         state.chat.busy = false;
         state.chat.canInterrupt = false;
+        state.chat.stopping = false;
         state.chat.queueCancelled = true;
         state.chat.error.clear();
         Save(state.chat.error);
@@ -906,13 +910,14 @@ void SessionModule::Handle(const CodexChatEvent& event) {
     case CodexChatEvent::TurnStarted:
         if (!confirmInput() && submitting_.contains(event.sessionId) &&
             provisionalThreads_.remove(event.sessionId)) Save(state.chat.error);
+        if (state.turnId != event.turnId) state.chat.stopping = false;
         state.turnId = event.turnId;
         state.chat.queueCancelled = false;
         state.chat.lastTurnId = event.turnId;
         state.lastTurnStatus.clear();
         state.chat.interrupted = false;
         state.chat.busy = true;
-        state.chat.canInterrupt = true;
+        state.chat.canInterrupt = !state.chat.stopping;
         break;
     case CodexChatEvent::TurnFinished:
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
@@ -920,6 +925,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         if (!event.turnId.isEmpty() && event.turnId == state.chat.lastTurnId) state.lastTurnStatus = event.text;
         state.chat.busy = false;
         state.chat.canInterrupt = false;
+        state.chat.stopping = false;
         state.chat.interrupted = event.text == QStringLiteral("interrupted");
         state.turnId.clear();
         break;
@@ -928,6 +934,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.chat.error = event.text;
         state.chat.busy = true;
         state.chat.canInterrupt = true;
+        state.chat.stopping = false;
         break;
     case CodexChatEvent::Failure:
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
@@ -942,6 +949,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         state.chat.error = event.text;
         state.chat.busy = false;
         state.chat.canInterrupt = false;
+        state.chat.stopping = false;
         if (state.opening && event.needsReopen && event.threadMissing && state.turnId.isEmpty() && event.turnId.isEmpty() &&
             !event.threadId.trimmed().isEmpty() && event.threadId == sit->threadId &&
             provisionalThreads_.contains(event.sessionId)) {

@@ -86,6 +86,7 @@ struct AgentConversation {
     QString executionPhase; // Project-wide scheduling phase for this session's primary agent.
     QString waitingGoal;    // Locally submitted input while the turn is waiting for admission.
     bool queueCancelled = false;
+    bool stopping = false;  // An interrupt is pending for the active native turn.
 };
 
 // Explicit user action on a current direct task. Dispatch recovery stays ticket-scoped.

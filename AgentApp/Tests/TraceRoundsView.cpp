@@ -19,6 +19,7 @@
 #include <QJsonDocument>
 #include <QLineEdit>
 #include <QLabel>
+#include <QLayout>
 #include <QMainWindow>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
@@ -221,8 +222,29 @@ class TraceRoundsView final : public AgentApp::IAgentView {
                     .arg(left->width()).arg(middle->width()).arg(right->width()).arg(window_->width()));
         window_->resize(1120,768);
         layout();
+        if (window_->width()!=1120) {
+            const auto widths=[](auto&& self, QLayout* layout) -> QString {
+                QStringList parts;
+                for (int i=0;i<layout->count();++i) {
+                    auto* item=layout->itemAt(i);
+                    const auto width=item->minimumSize().width();
+                    if (!width) continue;
+                    auto* w=item->widget();
+                    const auto name=w ? w->objectName() : QString{};
+                    const auto line=(name.isEmpty() ? QString::number(i) : name)+"="+QString::number(width);
+                    parts.append(item->layout() ? line+"("+self(self,item->layout())+")" : line);
+                }
+                return parts.join(' ');
+            };
+            std::fprintf(stderr,"Replay minimum widths: %s\n",qPrintable(widths(widths,widget<QWidget>("traceWorkspace")->layout())));
+        }
         require(window_->width()==1120 && left->width()>=left->minimumWidth() && right->width()>=right->minimumWidth() &&
-                middle->width()*3>=window_->width(),"Narrow window squeezed the execution panes");
+                middle->width()*3>=window_->width(),
+                QString("Narrow window squeezed the execution panes: window %1, widths %2 / %3 / %4, minima %5 / %6 / %7, chat %8, trace %9")
+                    .arg(window_->width()).arg(left->width()).arg(middle->width()).arg(right->width())
+                    .arg(left->minimumWidth()).arg(middle->minimumSizeHint().width()).arg(right->minimumWidth())
+                    .arg(widget<QWidget>("SessionUIPanel")->minimumSizeHint().width())
+                    .arg(widget<QWidget>("traceWorkspace")->minimumSizeHint().width()));
         for (auto name : {"sessionTree","agentTimeline","workbenchTurn","traceReplay","agentDetails"}) {
             auto* item=widget<QWidget>(name);
             if (auto* area=qobject_cast<QAbstractScrollArea*>(item)) item=area->viewport();
@@ -266,6 +288,8 @@ class TraceRoundsView final : public AgentApp::IAgentView {
         auto* tree=widget<QTreeWidget>("sessionTree");
         tree->setCurrentItem(SessionTreeDriver::row(tree,sid_));
         layout();
+        require(SessionTreeDriver::row(tree,sid_)->child(0)->childCount()==2,
+                "Leaving the first replay did not restore the latest turn's children");
         require(!right->isVisibleTo(window_) && widget<QTextBrowser>("messageHistory")->isVisibleTo(window_) &&
                 middle->geometry().right()==window_->contentsRect().right(),"Conversation retained empty inspector space");
         return adjusted;
@@ -474,6 +498,9 @@ class TraceRoundsView final : public AgentApp::IAgentView {
             if (phase_==First && qEnvironmentVariableIsSet("AGENT_TRACE_PROTOCOL")) {
                 const auto text=widget<QTextBrowser>("messageHistory")->toPlainText();
                 if (text.contains("Checked first")) {
+                    const auto status=widget<QLabel>("sessionStatus")->text();
+                    require(status.contains("first.txt") && status.contains(QStringLiteral("已用时")) &&
+                            !status.contains("PRIVATE-FIXTURE"), "Instant tool receipt lost before the end of the turn");
                     auto* transcript=widget<QTextBrowser>("messageHistory");
                     auto hit=transcript->document()->find("Checked first");
                     require(hit.currentTable() && hit.currentTable()->cellAt(0,0).firstCursorPosition().block().text()==QStringLiteral("助手"),
@@ -486,6 +513,9 @@ class TraceRoundsView final : public AgentApp::IAgentView {
                     const bool completed=text.contains("published-summary-first");
                     QFile marker(root_+(completed?"/qt-saw-live-summary":"/qt-saw-live-delta"));
                     if (!marker.exists()) {
+                        const auto status=widget<QLabel>("sessionStatus")->text();
+                        require(status.contains(QStringLiteral("等待模型响应")) && status.contains(QStringLiteral("已用时")),
+                                "Model wait or elapsed time missing during public progress");
                         require(marker.open(QIODevice::WriteOnly),"Could not acknowledge live Thinking");
                         if (completed) require(window_->grab().save(root_+"/live-thinking.png"),"Cannot capture live Thinking");
                     }
@@ -506,6 +536,26 @@ class TraceRoundsView final : public AgentApp::IAgentView {
                 "这次派单和两个子任务的 read_file 均在工具参数 public_note "
                 "写一句简短的公开操作说明。把此要求写进两个任务目标。验收是返回各自文件唯一一行的完整内容。主 Agent "
                 "不自行读取这两个文件。收到两个回执后报告结果。"));
+            if (qEnvironmentVariableIsSet("AGENT_TRACE_PROTOCOL")) {
+                auto* tree=widget<QTreeWidget>("sessionTree");
+                auto* session=SessionTreeDriver::row(tree,sid_);
+                auto* primary=session->child(0);
+                tree->setCurrentItem(primary);
+                auto* picker=widget<QComboBox>("workbenchTurn");
+                const auto previous=history_->Turns(sid_).first().root.parentTurnId;
+                const int index=picker->findData(previous);
+                require(index>=0,"Prior round unavailable during the new request");
+                picker->setCurrentIndex(index);
+                QMetaObject::invokeMethod(picker,"activated",Qt::DirectConnection,Q_ARG(int,index));
+                const auto live=[&] {
+                    return primary->text(0).contains(QStringLiteral("第二轮")) &&
+                           !primary->text(1).contains(QStringLiteral("本轮已结束"));
+                };
+                require(live() && picker->currentData()==previous && primary->childCount()==0,
+                        "Historical selection replaced the current goal or active status");
+                tree->setCurrentItem(session);
+                require(live(),"Leaving a replay restored a stale goal or terminal status");
+            }
             phase_ = Second;
         } else
             verify();

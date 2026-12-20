@@ -47,6 +47,8 @@ private:
     void hideEvent(QHideEvent* event) override;
     void showEvent(QShowEvent* event) override;
     void FitCommands();
+    void FitBreadcrumb();
+    QStringList breadcrumb_;
     void UpdateCount();
     void RefreshRunning();
     void RefreshRunningDetails();

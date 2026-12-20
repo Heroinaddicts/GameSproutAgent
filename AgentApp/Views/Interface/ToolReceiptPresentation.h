@@ -217,11 +217,16 @@ inline QString commandExportFailure(const QString& code, int exitCode) {
     return reasons.value(code, QStringLiteral("命令行导出失败。"));
 }
 
-inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& result, bool compact = false) {
+inline QString receiptBody(const AgentTraceEvent& start, const AgentTraceEvent& result) {
     QString body = result.text;
     const auto line = body.indexOf('\n');
     if (line >= 0 && (body.left(line) == start.text + " ✓" || body.left(line) == start.text + " ×"))
         body.remove(0, line + 1);
+    return body;
+}
+
+inline QString render(const AgentTraceEvent& start, const AgentTraceEvent& result, bool compact = false) {
+    auto body = receiptBody(start, result);
     QString verb = start.text;
     if (verb == "rea_inspect")
         return reaResult(start.toolTarget, body, result.outcome=="error", compact,

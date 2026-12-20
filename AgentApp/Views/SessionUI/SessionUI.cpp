@@ -179,6 +179,9 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     refreshTimer_ = new QTimer(panel_);
     refreshTimer_->setSingleShot(true);
     QObject::connect(refreshTimer_, &QTimer::timeout, panel_, [this] { FlushVisiblePage(); });
+    statusClock_ = new QTimer(panel_);
+    statusClock_->setInterval(1000);
+    QObject::connect(statusClock_, &QTimer::timeout, panel_, [this] { RefreshStatusTime(); });
     stack_->addWidget(panel_);
     nativePages_=api->GetAgentModule<ICodexHistoryPages>("CodexAdapterModule");
     tracePage_ = new TraceWorkspace(nativePages_, *approvals_);
@@ -281,6 +284,7 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         ++reportRequest_;
         const bool composing = stack_->currentWidget() == panel_;
         if (!composing) {
+            statusClock_->stop();
             pressedTurn_ = {};
             ui_.continueTurnButton->setEnabled(false);
             CancelConversationLoad();
@@ -406,6 +410,9 @@ bool SessionUI::Launch(AgentApp::AgentViewApi*) {
             return;
         }
         const auto state = sessions_->Conversation(id);
+        if (state.busy && !state.canInterrupt && !state.stopping) {
+            if (!waitingSince_.contains(id)) waitingSince_.insert(id,QDateTime::currentMSecsSinceEpoch());
+        } else waitingSince_.remove(id);
         RememberUnsent(id, state);
         if (board_ && stack_->currentWidget()==board_) board_->WorkChanged(id, state.busy);
         if (id == displayedSession_) {
@@ -1060,6 +1067,24 @@ void SessionUI::DisplayTranscript(const QString& thread, const AgentConversation
                                 visible,projectRoot_,publishedByThread_.value(thread));
 }
 
+void SessionUI::RefreshStatusTime() {
+    // The clock never refreshes the transcript, reads history, or moves focus.
+    if (!statusClock_->isActive() || stack_->currentWidget()!=panel_) return;
+    const auto seconds=qMax<qint64>(0,QDateTime::currentMSecsSinceEpoch()-statusSince_)/1000;
+    const auto two=[](qint64 value) { return QString::number(value).rightJustified(2,'0'); };
+    auto elapsed=two(seconds/60%60)+':'+two(seconds%60);
+    if (seconds>=3600) elapsed=two(seconds/3600)+':'+elapsed;
+    const auto suffix=QStringLiteral(" · 已用时 ")+elapsed;
+    const auto metrics=ui_.sessionStatus->fontMetrics();
+    const int width=panel_->contentsRect().width()-ui_.conversationLayout->contentsMargins().left()
+                    -ui_.conversationLayout->contentsMargins().right()
+                    -(ui_.viewCommandButton->isHidden() ? 0 : ui_.viewCommandButton->sizeHint().width()+12);
+    auto text=metrics.elidedText(busyStatus_,Qt::ElideMiddle,qMax(120,width-metrics.horizontalAdvance(suffix)))+suffix;
+    if (!lastReceipt_.isEmpty())
+        text+='\n'+metrics.elidedText(QStringLiteral("上步：")+lastReceipt_,Qt::ElideRight,qMax(120,width));
+    if (ui_.sessionStatus->text()!=text) ui_.sessionStatus->setText(text);
+}
+
 void SessionUI::RefreshConversation(const AgentConversation& state) {
     if (stack_->currentWidget()!=panel_) {
         conversationDirty_=true;
@@ -1070,14 +1095,19 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     QString thread;
     for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId()))
         if (session.id==displayedSession_) { thread=session.threadId; break; }
-    if (commandRef_.parentTurnId != state.lastTurnId || commandRef_.parentThreadId != thread || commandsDirty_)
-        RefreshCommandStatus(thread,state.lastTurnId);
+    // During admission lastTurnId can still refer to the preceding, finished turn.
+    const bool live=state.busy && (state.canInterrupt || state.stopping) && !state.lastTurnId.isEmpty();
+    const auto commandTurn=(state.busy && !live) || state.queueCancelled ? QString{} : state.lastTurnId;
+    if (commandRef_.parentTurnId != commandTurn || commandRef_.parentThreadId != thread || commandsDirty_)
+        RefreshCommandStatus(thread,commandTurn);
     if (toolsDirty_) RefreshActiveTools();
     commandsDirty_=toolsDirty_=false;
     RefreshOutgoing();
     DisplayTranscript(thread,state);
     continueTurn_ = {};
     QString status = sessionErrorText(state.error);
+    qint64 startedMs=0;
+    lastReceipt_.clear();
     // Share the host projection with both composer guards. A denied order is
     // absent from RecoverableDispatch and can still have a live explanation.
     const auto ownedWork = selected && !state.busy ? sessions_->CollaborationWork(displayedSession_)
@@ -1090,6 +1120,33 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
     if (!selected) {
         status = projects_->ActiveProjectId().isEmpty() ? QStringLiteral("请先打开项目工作区。")
                                                         : QStringLiteral("请在左侧新建或选择会话。");
+    } else if (state.busy && (status.isEmpty() || state.stopping)) {
+        const AgentTraceRef ref{displayedSession_,thread,state.lastTurnId,{}};
+        ConversationTranscript::TurnProgress progress;
+        if (live) {
+            if (const auto turn=history_->FindTurn(ref)) startedMs=turn->startedMs;
+            progress=ui_.messageHistory->ProgressFor(ref,*history_);
+            lastReceipt_=progress.lastReceipt;
+        } else startedMs=waitingSince_.value(displayedSession_);
+        const auto wait=AgentPresentation::executionWait(state.executionPhase);
+        const auto tool=activeToolActions_.value({thread,state.lastTurnId},progress.currentTool);
+        if (state.stopping) status=QStringLiteral("正在停止，等待本轮结束");
+        else if (!wait.isEmpty()) status=state.waitingGoal.isEmpty() ? wait : wait+" · "+state.waitingGoal;
+        else if (!live) status=QStringLiteral("正在准备会话");
+        else if (!commandActivity_.isEmpty()) status=commandActivity_;
+        else if (!tool.isEmpty()) status=QStringLiteral("正在")+tool;
+        else {
+            const auto snapshot=SessionActivity::capture(*tasks_,*runs_,ref);
+            int children=0;
+            for (const auto& task : snapshot.tasks)
+                if (AgentPresentation::active(snapshot.runFor(task.id).status)) ++children;
+            if (children) status=AgentPresentation::mainState(state,children);
+            else if (progress.answering || (!state.messages.isEmpty() &&
+                     state.messages.constLast().turnId==state.lastTurnId && state.messages.constLast().role=="assistant"))
+                status=QStringLiteral("正在接收回复");
+            else if (progress.processingReceipt) status=QStringLiteral("处理回执，等待模型响应");
+            else status=QStringLiteral("等待模型响应");
+        }
     } else if (recoverable_.number) {
         ui_.continueTicketButton->setText(QStringLiteral("继续原单 #%1").arg(recoverable_.number));
         if (!recoverable_.detail.isEmpty()) status = sessionErrorText(recoverable_.detail);
@@ -1101,33 +1158,16 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
         continueTurn_ = {displayedSession_,thread,state.lastTurnId,{}};
         status = QStringLiteral("可在下方发送补充说明。");
     } else if (status.isEmpty()) {
-        if (state.busy) {
-            const auto wait = AgentPresentation::executionWait(state.executionPhase);
-            const auto action = activeToolActions_.value(state.lastTurnId);
-            if (!wait.isEmpty()) status = state.waitingGoal.isEmpty() ? wait : wait + " · " + state.waitingGoal;
-            else if (!commandActivity_.isEmpty()) status = commandActivity_;
-            else if (!action.isEmpty()) status = QStringLiteral("正在%1").arg(action);
-        } else if (state.queueCancelled) {
+        if (state.queueCancelled) {
             status = QStringLiteral("已取消排队，本次请求尚未送达模型");
         }
-        if (status.isEmpty() && (state.busy || !state.lastTurnId.isEmpty())) {
+        if (status.isEmpty() && !state.lastTurnId.isEmpty()) {
             const auto snapshot = SessionActivity::capture(*tasks_, *runs_, {displayedSession_, thread, state.lastTurnId, {}});
-            if (state.busy) {
-                if (snapshot.tasks.isEmpty()) {
-                    status = state.canInterrupt ? QStringLiteral("正在等待助手回复…") : QStringLiteral("正在处理会话…");
-                } else {
-                    int activeChildren = 0;
-                    for (const auto& task : snapshot.tasks)
-                        if (AgentPresentation::active(snapshot.runFor(task.id).status)) ++activeChildren;
-                    status = AgentPresentation::mainState(state, activeChildren);
-                }
-            } else {
-                if (state.interrupted) status = QStringLiteral("本轮已停止");
-                else if (!snapshot.tasks.isEmpty())
-                    status = QStringLiteral("本轮已结束 · %1 个子任务，详情见会话树").arg(snapshot.tasks.size());
-                else if (!commandSummary_.isEmpty()) status = QStringLiteral("本轮已结束");
-                if (!commandSummary_.isEmpty()) status += QStringLiteral(" · ") + commandSummary_;
-            }
+            if (state.interrupted) status = QStringLiteral("本轮已停止");
+            else if (!snapshot.tasks.isEmpty())
+                status = QStringLiteral("本轮已结束 · %1 个子任务，详情见会话树").arg(snapshot.tasks.size());
+            else if (!commandSummary_.isEmpty()) status = QStringLiteral("本轮已结束");
+            if (!commandSummary_.isEmpty()) status += QStringLiteral(" · ") + commandSummary_;
         }
     }
     QStringList denials;
@@ -1149,9 +1189,20 @@ void SessionUI::RefreshConversation(const AgentConversation& state) {
         if (denials.size() > 1) status += QStringLiteral("（另有 %1 单，悬停查看）").arg(denials.size() - 1);
         status += extra;
     }
-    ui_.sessionStatus->setText(status);
-    ui_.sessionStatus->setVisible(!status.isEmpty());
     ui_.viewCommandButton->setVisible(selected && !commandCallId_.isEmpty());
+    if (startedMs>0 && startedMs<=QDateTime::currentMSecsSinceEpoch()) {
+        busyStatus_=status.simplified();
+        statusSince_=startedMs;
+        const auto detail=lastReceipt_.isEmpty() ? busyStatus_ : busyStatus_+'\n'+lastReceipt_;
+        ui_.sessionStatus->setToolTip("<qt>"+detail.toHtmlEscaped().replace('\n',"<br>")+"</qt>");
+        if (!statusClock_->isActive()) statusClock_->start();
+        RefreshStatusTime();
+    } else {
+        statusClock_->stop();
+        if (!lastReceipt_.isEmpty()) status+=QStringLiteral("\n上步：")+lastReceipt_;
+        ui_.sessionStatus->setText(status);
+    }
+    ui_.sessionStatus->setVisible(!status.isEmpty());
     ui_.messageInput->setEnabled(selected);
     reaAnalysisButton_->setEnabled(selected);
     const bool queued = state.executionPhase == "queued";
@@ -1211,8 +1262,8 @@ void SessionUI::RefreshActiveTools() {
     if (displayedSession_.isEmpty()) return;
     const auto records = tools_->DisplayRecords(displayedSession_);
     for (const auto& record : records) {
-        if (record.status == "running")
-            activeToolActions_.insert(record.call.turnId, ProjectToolPresentation::action(record.call));
+        if (record.status == "running" && record.call.sessionId == displayedSession_)
+            activeToolActions_.insert({record.call.threadId,record.call.turnId}, ProjectToolPresentation::action(record.call));
         // Only completed publications have an output binding. Use the original
         // turn's destination even if the project output directory has changed.
         const auto& call=record.call;
@@ -1374,6 +1425,7 @@ void SessionUI::Interrupt() {
     if (stack_->currentWidget()!=panel_) return;
     QString error;
     if (!sessions_->Interrupt(displayedSession_, error)) {
+        statusClock_->stop();
         ui_.sessionStatus->setText(sessionErrorText(error));
         ui_.sessionStatus->show();
     }
@@ -1420,6 +1472,7 @@ void SessionUI::Show() { if (stack_) stack_->show(); }
 void SessionUI::Hide() { if (stack_) stack_->hide(); }
 
 void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
+    if (statusClock_) statusClock_->stop();
     if (skillSuggestions_) skillSuggestions_->SetOwner({});
     skillSuggestions_ = nullptr;
     if (reaDialog_) reaDialog_->reject();
