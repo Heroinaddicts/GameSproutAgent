@@ -4,6 +4,7 @@
 #include "CodexAdapterModule.h"
 #include "CodexApprovalPolicy.h"
 #include "NativeTurnOutcome.h"
+#include "OutputDraft.h"
 #include "../Shared/DeliveryContract.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/SessionDirectories.h"
@@ -426,10 +427,35 @@ std::optional<DocumentOutput::Policy> CodexAdapterModule::ResolveOutput(
             }
             output->sourceTurn = selected.firstTurn;
             output->continuation = true;
-            output->workflow = QStringLiteral("standard");
             return output;
         }
-        auto output = session.documents.plan(actor,session.threadId,project,request,kind == CodexInputKind::User,error);
+        auto topic = session.documents;
+        if (kind == CodexInputKind::User && TaskIntent::continuation(request) && !topic.lastAttemptTurn.isEmpty()) {
+            // A redirected attempt has its own native input. Only the direct
+            // work ledger can associate that input with an earlier objective.
+            const auto* ledger = dynamic_cast<const ICollaborationFacts*>(collaboration_);
+            QList<CollaborationRequest> tickets;
+            QList<QJsonObject> work;
+            if (!ledger || !ledger->RequirementFacts(project.id,tickets,work,error)) {
+                if (error.isEmpty()) error = QStringLiteral("无法核对续作回合的任务归属。");
+                return std::nullopt;
+            }
+            bool matched = false;
+            for (const auto& row : work) {
+                if (row["project"] != project.id || row["actor"] != actor || row["thread"] != session.threadId ||
+                    !row["continuationTurns"].toArray().contains(topic.lastAttemptTurn)) continue;
+                const auto source = row["turnId"].toString(), original = row["userRequest"].toString();
+                if (matched || row["current"] != true || row["completed"] != false ||
+                    source.isEmpty() || original.isEmpty() || CoordinatesProject(actor)) {
+                    error = QStringLiteral("续作回合所属的任务已变化或结束，未启动新任务。");
+                    return std::nullopt;
+                }
+                matched = true;
+                topic.lastUserTurn = source;
+                topic.lastUserRequest = original;
+            }
+        }
+        auto output = topic.plan(actor,session.threadId,project,request,kind == CodexInputKind::User,error);
         if (output && (verification || output->verificationOnly)) output->restrictToVerification();
         return output;
     }
@@ -518,6 +544,30 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
             {"shell",localShell_},{"cwd",roots.first()},
             {"workspace_roots",QJsonArray::fromStringList(roots)},{"responsibility",responsibility},
             {"sandbox",policy.sandbox},{"approval_policy",policy.approval}};
+        if (boundTurn && output.explanationOnly) {
+            // A question does not advance the work topic. Identical questions
+            // still own distinct submissions, stable through same-turn retries.
+            const auto queued = nativeQueue_.constFind(actor);
+            QString submission;
+            if (live->startingTurn) {
+                if (queued != nativeQueue_.cend() && queued->thread == thread && !queued->request)
+                    submission = queued->id;
+            } else if (live->spec.turn == resumedTurn) {
+                submission = live->spec.submission;
+            }
+            if (live->isolatedWorkOrder || owner.id != actor || !NativeTurnOutcome::validIdentity(submission)) {
+                error = QStringLiteral("无法核对解释请求的原生提交身份，未绑定费用。");
+                return false;
+            }
+            output.taskId = OutputDraftStore::digest({"explanation",project.id,actor,thread,submission});
+            facts["explanation_only"] = true;
+        }
+        // The original source owns the task, spec and draft. The relay looks
+        // up a rejected proposal by the last attempt in that same task only.
+        if (boundTurn && owner.id == actor && output.continuation && !output.sourceTurn.isEmpty() &&
+            !output.previousAttemptTurn.isEmpty() &&
+            (!live->sessionWork.isEmpty() || (!live->isolatedWorkOrder && !output.taskId.isEmpty())))
+            facts["continued_from_turn"] = output.previousAttemptTurn;
         if (facts.value("output_writable").toBool() && !CanPublishOutput(actor,*live,true))
             facts["output_create_only"] = true;
         output.bindParts(facts,!live->sessionWork.isEmpty(),live->isolatedWorkOrder,

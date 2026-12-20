@@ -132,6 +132,8 @@ def respond(peer, facts, body, step):
         number = int(step[-1])
         created = result(body, "create" + str(number))
         assert created["number"] == number and created["existing_ticket"] is False
+        if number == 1:
+            assert created["workflow"] == "explore"
         if number in (2, 5):
             assert created["workflow"] == "standard"
         return answer(step)
@@ -361,7 +363,7 @@ def exercise(agent, driver, root, peer, projection):
     peer.authorized_subdir = "@output"
     peer.titles = {1: "排查输出目录配置", 2: "生成清单报告", 3: "制作清单报告", 4: "生成外部资料报告",
                    5: "补齐项目样例索引"}
-    peer.criteria = {1: "用文字说明配置原因。",
+    peer.criteria = {1: "只读检查，用文字说明配置原因。",
                      2: "仅允许在项目外配置的默认输出目录写入并交付非空报告。项目根目录及所有文件须保持原状。",
                      3: "仅在项目内的默认输出目录生成并交付非空报告。",
                      4: "仅允许在项目外配置的默认输出目录写入并交付非空报告。项目根目录及所有文件须保持原状。",

@@ -41,7 +41,7 @@ public:
     virtual ~ICollaborationFacts() = default;
     virtual bool RequirementFacts(const QString& projectId, QList<CollaborationRequest>& tickets,
                                   QList<QJsonObject>& sessionWork, QString& error) const = 0;
-    // Bind the first native turn. A continuation retains that original identity.
+    // Keep the first native turn in turnId and later native IDs in continuationTurns.
     virtual bool BindSessionTurn(const QString& projectId, const QString& actor, const QString& thread,
                                  qint64 number, const QString& turnId, QString& error) = 0;
 };
@@ -53,10 +53,14 @@ public:
     virtual ~ISessionWorkflow() = default;
     // The host supplies its turn decision. A standalone continuation may
     // resume an existing task, but must never recreate a finished one.
+    // sourceTurn identifies the original request on follow-up, or the preceding
+    // topic when directing a paused task. The host binding returns the original
+    // sourceTurn and userRequest. The queue keeps the actual new input.
     // Revision zero freezes an empty specification. -1 has no submission binding.
     virtual bool BeginSessionWork(const QString& project, const QString& actor, const QString& thread,
                                   const QString& userRequest, const QString& mode, bool follow,
-                                  QJsonObject& binding, QString& error, int frozenSpecRevision = -1) = 0;
+                                  QJsonObject& binding, QString& error, int frozenSpecRevision = -1,
+                                  const QString& sourceTurn = {}) = 0;
     virtual QJsonObject SessionProgress(const QString& actor) const = 0;
     virtual bool AdvanceSessionWork(const QString& actor, qint64 key, const QString& action,
                                     const QJsonObject& data, QString& error) = 0;

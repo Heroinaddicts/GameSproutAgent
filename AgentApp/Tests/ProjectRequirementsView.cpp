@@ -21,6 +21,7 @@
 #include <QTabWidget>
 #include <QTextBrowser>
 #include <QTimer>
+#include <algorithm>
 #include <cstdio>
 
 namespace {
@@ -106,6 +107,10 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
         auto first=spec(direct);
         require(first.take("revision")==1 && first==values("First revision"),"Editor dropped criteria or plan");
         finish(begin("explore","first"),true);
+        QJsonObject closed;
+        require(!workflow_->BeginSessionWork(direct,lead_,thread_,"Inventory the public data first","standard",true,closed,error_,-1,"first")
+                && closed.isEmpty() && !error_.isEmpty() && workflow_->SessionProgress(lead_)["completed"] == true,
+                "Completed read-only work became an unrestricted continuation");
         text->setPlainText("Unsaved local draft");
         save(direct,1,"Second revision");
         require(button->isEnabled(),"Dirty specification could not be submitted");
@@ -383,6 +388,46 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
         }
         throw std::runtime_error(("Missing direct work "+turn).toStdString());
     }
+    void redirectedDebug() {
+        auto* journal=dynamic_cast<IWorkflowJournal*>(collaboration_);
+        require(journal,"Missing direct journal");
+        const auto number=begin("debug","paused");
+        const auto original=QStringLiteral("Inventory the public data paused");
+        QJsonObject binding;
+        require(workflow_->BeginSessionWork(direct,lead_,thread_,original,"debug",true,binding,error_,1,"paused")
+                && facts_->BindSessionTurn(direct,lead_,thread_,number,"attempt",error_),error_);
+        for (int i=0;i<=3;++i) {
+            const auto id=QString::number(i);
+            if (i) {
+                require(workflow_->AdvanceSessionWork(lead_,number,"compare",
+                    {{"reference","expected"},{"difference","actual"}},error_),error_);
+                require(workflow_->AdvanceSessionWork(lead_,number,"hypothesize",
+                    {{"cause","range"},{"experiment","adjust bound"}},error_),error_);
+                require(journal->ObserveWorkflow(direct,lead_,number,1,"ticket_apply_patch","edit"+id,true,
+                    {{"status","modified"}},error_),error_);
+            }
+            const QJsonObject proof{{"kind","build"},{"system","go"},{"mode","test"},{"cwd","."},
+                {"ok",false},{"exit_code",1},{"candidate_version",QString(64,id.front())},
+                {"original_call_id",id},{"reused",false},{"evidence_kind","executed"}};
+            require(journal->ObserveWorkflow(direct,lead_,number,1,"ticket_build",id,false,proof,error_),error_);
+        }
+        require(workflow_->SessionProgress(lead_)["stage"]=="escalated" &&
+                !workflow_->BeginSessionWork(direct,lead_,thread_,original,"debug",true,binding,error_,1,"paused"),
+                "A bare continuation bypassed the debug pause");
+        const auto direction=QStringLiteral("继续排查配置");
+        require(workflow_->BeginSessionWork(direct,lead_,thread_,direction,"standard",false,binding,error_,1,"other")
+                && binding.isEmpty(),"An unrelated topic resumed the paused task");
+        require(workflow_->BeginSessionWork(direct,lead_,thread_,direction,"standard",false,binding,error_,1,"attempt"),error_);
+        require(binding["number"].toInteger()==number && binding["sourceTurn"]=="paused" &&
+                binding["userRequest"]==original,"A new direction replaced the original objective");
+        require(facts_->BindSessionTurn(direct,lead_,thread_,number,"redirect",error_) &&
+                facts_->BindSessionTurn(direct,lead_,thread_,number,"redirect",error_),error_);
+        require(workflow_->BeginSessionWork(direct,lead_,thread_,original,"debug",true,binding,error_,1,"paused"),error_);
+        const auto progress=workflow_->SessionProgress(lead_);
+        require(progress["mode"]=="debug" && progress["stage"]=="compare" && progress["specRevision"]==2 &&
+                binding["number"].toInteger()==number,"Follow-up escaped the original debug task");
+        require(facts_->BindSessionTurn(direct,lead_,thread_,number,"after-redirect",error_),error_);
+    }
     void create() {
         require(spec(direct)["revision"]==0 && spec(orders)["revision"]==0,"Non-empty initial specification");
         save(orders,0,"Separate project");
@@ -394,7 +439,18 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
             finish(number,true);
             require(directWork(turn)["needsConfirmation"]==true,"Valid direct proof not eligible for review");
         }
-        finish(begin("change","pending"),false);
+        redirectedDebug();
+        const auto pending = begin("change","pending");
+        finish(pending,false);
+        for (const auto& turn : QStringList{"continued-1","continued-2"}) {
+            QJsonObject continued;
+            require(workflow_->BeginSessionWork(direct,lead_,thread_,"Inventory the public data pending","change",
+                                                true,continued,error_,1,"pending"),error_);
+            require(continued["number"].toInteger()==pending && workflow_->SessionProgress(lead_)["specRevision"]==2,
+                    "A warm continuation lost its direct work or accepted a different specification");
+            require(facts_->BindSessionTurn(direct,lead_,thread_,pending,turn,error_),error_);
+            finish(pending,false);
+        }
         confirmFirst();
         verifySourceDialog();
         history();
@@ -407,6 +463,14 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
         thread_="thread-"+lead_;
         const auto stage=qEnvironmentVariable("AGENT_REQUIREMENTS_PASS");
         if (stage=="create") create();
+        QList<CollaborationRequest> tickets;
+        QList<QJsonObject> tasks;
+        require(facts_->RequirementFacts(direct,tickets,tasks,error_),error_);
+        const QJsonArray attempts{"attempt","redirect","after-redirect"};
+        require(std::any_of(tasks.cbegin(),tasks.cend(),[&](const auto& row) {
+            return row["turnId"]=="paused" && row["continuationTurns"].toArray()==attempts &&
+                   row["workflow"].toObject()["mode"]=="debug";
+        }),"Redirected turns were duplicated or lost their original task");
         const auto saved=spec(direct);
         QJsonObject rejected;
         require(saved["revision"]==2 && saved["text"]=="Second revision" && spec(orders)["text"]=="Separate project" &&
@@ -437,6 +501,15 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
                 !resume_->ResumeRequirement(orders,id,error_),"Completed or foreign requirement resumed");
         if (stage=="resume") {
             require(pending["canResume"]==true && adapter_->Turns(lead_).isEmpty(),"Restart lost or restarted current work");
+            QJsonObject binding;
+            for (const auto& source : QStringList{QString{},"first","not-bound"})
+                require(!workflow_->BeginSessionWork(direct,lead_,thread_,"Inventory the public data pending","change",true,binding,error_,1,source)
+                        && binding.isEmpty() && !error_.isEmpty(),"Continuation took another turn's direct work");
+            require(!workflow_->BeginSessionWork(direct,lead_,thread_,"Different goal","change",true,binding,error_,1,"pending")
+                    && binding.isEmpty() && !error_.isEmpty(),"Continuation silently replaced the original goal");
+            require(workflow_->BeginSessionWork(direct,lead_,thread_,"Ordinary message","standard",true,binding,error_,1,"ordinary")
+                    && binding.isEmpty() && workflow_->SessionProgress(lead_).isEmpty(),
+                    "An unrelated ordinary turn inherited the pending direct task");
             auto* dialog=openRequirements();
             select(dialog,pending);
             auto* resume=control<QPushButton>(dialog,"resumeRequirement");
@@ -455,6 +528,9 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
                     turns.first().toObject()["number"]==pending["number"],"Resume lost its selected ID or work key");
             adapter_->Complete(lead_,"More work needed");
             require(directWork("pending")["id"]==id,"Continuation changed the first native turn");
+            require(workflow_->BeginSessionWork(direct,lead_,thread_,"Inventory the public data pending","change",true,binding,error_,1,"pending")
+                    && binding["number"]==pending["number"] && workflow_->SessionProgress(lead_)["specRevision"]==2,
+                    "Repeated continuation changed the work key or frozen specification");
             begin("change","replacement");
         }
         if (stage!="create") {

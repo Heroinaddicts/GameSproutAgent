@@ -204,7 +204,7 @@ CodexChatMessage chatMessage(const QString& turn, const QJsonObject& item) {
             if (part.toObject().value("type") == "text")
                 message.text += part.toObject().value("text").toString();
         }
-    } else if (type == "agentMessage") {
+    } else if (type == "agentMessage" && item.value("phase") != "commentary") {
         message.role = "assistant";
         message.text = item.value("text").toString();
     } else if (NativeHistory::ProjectCall(item) && item["tool"] == "collaboration_request"
@@ -270,7 +270,8 @@ bool CodexAdapterModule::ProjectToolAllowed(const QString& actor, const Session&
 }
 
 bool CodexAdapterModule::CanUseTerminal(const QString& actor, const Session& session) const {
-    return !session.output.guarded && !session.output.verificationOnly && !session.isolatedWorkOrder && !CoordinatesProject(actor) &&
+    return !session.output.readOnly && !session.output.guarded && !session.output.verificationOnly &&
+           !session.isolatedWorkOrder && !CoordinatesProject(actor) &&
            !children_.contains(actor);
 }
 
@@ -282,7 +283,7 @@ bool CodexAdapterModule::CanRunProjectCommands(const QString& actor, const Sessi
 }
 
 bool CodexAdapterModule::CanUseProjectWrite(const QString& actor, const Session& session, const QString& name) const {
-    if (children_.contains(actor) || session.output.verificationOnly || session.isolatedWorkOrder ||
+    if (children_.contains(actor) || session.output.readOnly || session.output.verificationOnly || session.isolatedWorkOrder ||
         session.turnId.isEmpty() ||
         session.opening || session.startingTurn || session.interrupting || policyChanges_.contains(actor) ||
         sessionByThread_.value(session.threadId) != actor || session.roots.isEmpty()) return false;
@@ -314,6 +315,7 @@ bool CodexAdapterModule::CanPublishOutput(const QString& actor, const Session& s
 }
 
 bool CodexAdapterModule::OutputToolAllowed(const QString& actor, const Session& session, const QString& name) const {
+    if (session.output.explanationOnly) return false;
     if (name == "ticket_build") {
         const auto child = children_.constFind(actor);
         if (child != children_.cend())
@@ -1157,6 +1159,7 @@ void CodexAdapterModule::Open(const QString& sessionId, const QStringList& roots
         opening.pendingModelResume = previous->pendingModelResume;
         opening.reviewerRole = previous->reviewerRole;
         opening.dynamicCalls = previous->dynamicCalls;
+        opening.commentary = previous->commentary;
         opening.unsettledCalls = previous->unsettledCalls;
         opening.planVersion = previous->planVersion;
         opening.output = previous->output;
@@ -1733,6 +1736,7 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
             const auto history = thread["turns"].toArray();
             QString activeWorkTurn, resumedTurn;
             bool running = false;
+            bool explaining = false;
             // A ticket can be signed while its model turn is still streaming.
             // Retain isolation on that tail even when the scheduler queue is empty.
             for (const auto& value : history) {
@@ -1748,10 +1752,17 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
                     it->activeRevision = work.revision;
                     it->isolatedExecutor = work.kind == "execute";
                     activeWorkTurn = turn["id"].toString();
+                } else if (!isChild && !it->isolatedWorkOrder) {
+                    for (const auto& entry : turn["items"].toArray()) {
+                        const auto item = entry.toObject();
+                        if (item["type"] == "userMessage" && TaskIntent::explanationOnly(chatMessage(resumedTurn,item).text))
+                            explaining = true;
+                    }
                 }
             }
             if (!running || it->output.turnId != resumedTurn) {
                 it->dynamicCalls.clear();
+                it->commentary.clear();
                 it->unsettledCalls.clear();
                 it->planVersion = 0;
             }
@@ -1776,7 +1787,7 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
             // next Send still has to confirm its requested policy before turn/start.
             const bool retainedReadOnly = params.contains("threadId") && readOnly.Matches(result,"sandbox",it->roots)
                 && (running || threadExecutionSnapshot(thread,id).idle);
-            const auto effectivePolicy = it->isolatedWorkOrder || retainedReadOnly ? readOnly : policy;
+            const auto effectivePolicy = it->isolatedWorkOrder || explaining || retainedReadOnly ? readOnly : policy;
             it->spec = {ProductSession(ExecutionOwner(sessionId)).projectId,sessionId,id};
             if (params.contains("threadId") && !history.isEmpty() &&
                 !RestoreSpec(sessionId,*it,history,resumedTurn,budgetError)) {
@@ -1785,6 +1796,10 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
             }
             if (running) {
                 const auto owner = ProductSession(ExecutionOwner(sessionId));
+                if (explaining && !it->spec.matchesTurn(history.last().toObject())) {
+                    Failure(sessionId,QStringLiteral("恢复的解释请求与原生提交身份不匹配。"),true);
+                    return;
+                }
                 if (it->output.projectId != owner.projectId || it->output.turnId != resumedTurn || resumedTurn.isEmpty()) {
                     // Recover the ticket's restrictions, never a destination from today's project settings.
                     // A valid manually created ticket has no coordinator origin and uses ordinary ticket tools.
@@ -1803,7 +1818,9 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
                     const bool verification = it->output.verificationOnly;
                     it->output = {owner.projectId, {}, resumedTurn};
                     it->publication = {};
-                    it->output.guarded = it->output.readOnly = restrictWrites;
+                    it->output.explanationOnly = explaining;
+                    it->output.readOnly = restrictWrites;
+                    it->output.guarded = restrictWrites && !explaining;
                     if (verification) it->output.restrictToVerification();
                 }
             }
@@ -2173,10 +2190,9 @@ void CodexAdapterModule::FindEarlierTopic(const std::shared_ptr<TopicSearch>& se
             replay.finish(status,detail);
         }
         older.sources = replay.sources;
+        older.missingSource = replay.missingSource();
         search->topic.prepend(older,search->actor,search->thread);
-        const bool complete = !search->topic.lastUserTurn.isEmpty() &&
-                              (!search->topic.sources.isEmpty() || !replay.missingSource());
-        if (complete || page.earlier.isEmpty())
+        if (!search->topic.incomplete() || page.earlier.isEmpty())
             return search->done(search->topic,{});
         search->cursor = page.earlier;
         FindEarlierTopic(search);
@@ -2267,6 +2283,12 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             if (state->itemIndex < state->items.size()) {
                 const auto item = state->items.at(state->itemIndex++).toObject();
                 state->documents.observe(item);
+                if (!terminal && item["type"] == "agentMessage" && item["phase"] == "commentary" &&
+                    !item["completedAtMs"].isDouble() && !item["id"].toString().isEmpty()) {
+                    auto live = sessions_.find(sessionId);
+                    if (live != sessions_.end() && live->threadId == id && live->output.turnId == turnId)
+                        live->commentary.insert(item["id"].toString(),item["text"].toString());
+                }
                 if (!terminal && item["type"] == "dynamicToolCall") {
                     auto live = sessions_.find(sessionId);
                     if (live != sessions_.end() && live->threadId == id) {
@@ -2287,7 +2309,8 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
                     auto current = sessions_.find(sessionId);
                     if (current != sessions_.end() && current->threadId == id) {
                         state->documents.user(current->documents,sessionId,id,turnId,message.text);
-                        if (snapshot.lastTurnStatus == "inProgress" && current->origin.turnId != turnId)
+                        if (snapshot.lastTurnStatus == "inProgress" && !current->output.explanationOnly &&
+                            current->origin.turnId != turnId)
                             current->origin = {id,turnId,current->documents.lastUserRequest};
                     }
                 }
@@ -2357,8 +2380,8 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             current->endedTurns.unite(execution.ended);
             if (state->documents.hasTopic() || current->documents.lastUserTurn.isEmpty()) {
                 current->documents.sources = state->documents.sources;
-                current->documents.topicCursor = (!state->documents.hasTopic() || state->documents.missingSource())
-                    ? current->earlier : QString{};
+                current->documents.missingSource = state->documents.missingSource();
+                current->documents.topicCursor = current->documents.incomplete() ? current->earlier : QString{};
             }
             // A cold coordinator keeps the read-only fence. Restore only the
             // source needed for create, after checking both the native input
@@ -2586,16 +2609,21 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
         // Verification can clear the public destination without removing
         // the project's private scratch grant. An explicit override requires
         // the same authority as publication to that path.
-        if (!children_.contains(sessionId) && !current->output.writable(project,current->roots,mode))
+        if (!children_.contains(sessionId) && !current->output.explanationOnly &&
+            !current->output.writable(project,current->roots,mode))
             for (const auto& entry : projects_->Projects())
                 if (entry.id == project) current->output.scratch.directory = entry.outputDirectory;
         current->publication = {};
-        if (!current->output.guarded && kind == CodexInputKind::User && !children_.contains(sessionId) && !CoordinatesProject(sessionId)) {
+        if (!current->output.guarded && !current->output.explanationOnly && kind == CodexInputKind::User &&
+            !children_.contains(sessionId) && !CoordinatesProject(sessionId)) {
             auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
             QString error;
             QJsonObject binding;
-            if (!flow || !flow->BeginSessionWork(project,sessionId,thread,text,
-                                                 output->workflow,output->continuation,binding,error,frozenSpecRevision) ||
+            // A standalone continuation identifies its original work. For a
+            // new direction only the ledger can recognize a paused attempt.
+            if (!flow || !flow->BeginSessionWork(project,sessionId,thread,output->userRequest,
+                                                 output->workflow,output->continuation,binding,error,frozenSpecRevision,
+                                                 output->continuation ? output->sourceTurn : current->documents.lastAttemptTurn) ||
                 (current->resume && binding.value("number").toInteger() != current->resume->number)) {
                 current->startingTurn = false;
                 execution_->Release(sessionId,{});
@@ -2603,7 +2631,26 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
                 return;
             }
             if (!binding.isEmpty()) {
-                current->sessionWork = binding;
+                // A new direction can resume an existing workflow. Keep its
+                // original user request local, never in the relay's work key.
+                const auto source = binding.value("sourceTurn").toString();
+                const auto original = binding.value("userRequest").toString();
+                if (original.isEmpty() || (source.isEmpty() && original != output->userRequest) || (output->continuation &&
+                    (source.isEmpty() || source != output->sourceTurn || original != output->userRequest))) {
+                    current->startingTurn = false;
+                    execution_->Release(sessionId,{});
+                    Failure(sessionId,QStringLiteral("无法核对直接任务的原请求和回合。"));
+                    return;
+                }
+                if (!source.isEmpty()) {
+                    current->output.sourceTurn = source;
+                    current->output.userRequest = original;
+                    current->output.continuation = true;
+                    if (!output->continuation ||
+                        (source == current->documents.lastUserTurn && original == current->documents.lastUserRequest))
+                        current->output.previousAttemptTurn = current->documents.lastAttemptTurn;
+                }
+                current->sessionWork = {{"id",binding.value("id")},{"number",binding.value("number")}};
                 current->activeTicket = binding["number"].toInteger();
                 current->activeRevision = 1;
                 current->isolatedWorkOrder = current->isolatedExecutor = true;
@@ -2749,9 +2796,16 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         // pin their model and sealed tool set at creation.
         params["model"] = selected.model;
         params["runtimeWorkspaceRoots"] = QJsonArray::fromStringList(it->roots);
-        params["additionalContext"] = SessionContext(sessionId,it->roots,it->sessionWork.isEmpty());
+        params["additionalContext"] = SessionContext(sessionId,it->roots,it->sessionWork.isEmpty() && !it->output.explanationOnly);
     }
-    if (it->output.verificationOnly && it->isolatedExecutor) {
+    if (it->output.explanationOnly) {
+        const auto instructions = QStringLiteral(
+            "Answer the user's question in text using the conversation and confirmed receipts. "
+            "Distinguish completed actions from unfinished or unknown results. "
+            "Do not resume work, issue tools, delegate, or publish anything in this turn.");
+        params["collaborationMode"] = QJsonObject{{"mode","default"},{"settings",QJsonObject{
+            {"model",selected.model},{"reasoning_effort","none"},{"developer_instructions",instructions}}}};
+    } else if (it->output.verificationOnly && it->isolatedExecutor) {
         auto instructions = inspectionInstructions() + QStringLiteral(
             " Verify only. Read project files using the published ticket tools. Run existing tests only "
             "via ticket_build(mode=test, fresh=true) in the managed isolated copy. Do not write files, "
@@ -2972,12 +3026,13 @@ void CodexAdapterModule::NativeTurnStarted(const QString& sessionId, const QStri
     it->patchChanges.clear();
     if (it->startingTurn && it->bindingError.isEmpty() && ConfirmSpec(sessionId,*it,turnId)) {
         if (it->documents.start(it->output,turnId)) DiscardDraft(sessionId);
-        if (!it->output.userRequest.isEmpty())
+        if (!it->output.explanationOnly && !it->output.userRequest.isEmpty())
             it->origin = {threadId,turnId,it->output.userRequest};
     }
     it->startingTurn = false;
     it->interrupting = false;
     it->dynamicCalls.clear();
+    it->commentary.clear();
     it->unsettledCalls.clear();
     it->planVersion = 0;
     it->turnId = turnId;
@@ -3156,6 +3211,11 @@ void CodexAdapterModule::Receive(const QJsonObject& message, ReceiptSource sourc
             it->isolatedWorkOrder = it->isolatedExecutor = false;
         }
         const auto prefix=turnId+"/summary/";
+        // A stopped stream may have delivered progress without item/completed.
+        const auto commentary = std::exchange(it->commentary, {});
+        for (auto entry = commentary.cbegin(); entry != commentary.cend(); ++entry)
+            if (!entry.value().isEmpty())
+                trace_->Observe(TraceRef(sessionId,threadId,turnId),"progress",entry.key(),entry.value());
         for (const auto& key : it->streaming.keys()) if (key.startsWith(prefix)) {
             trace_->Observe(TraceRef(sessionId,threadId,turnId),"summary-delta",key.mid(prefix.size()),it->streaming.take(key));
         }
@@ -3227,13 +3287,35 @@ void CodexAdapterModule::Receive(const QJsonObject& message, ReceiptSource sourc
             trace_->Observe(TraceRef(sessionId,threadId,turnId),"summary-delta",id,text);
     } else if (method == "item/agentMessage/delta") {
         if (turnId.isEmpty() || turnId != it->turnId) return;
-        const QString id = turnId + "/" + params.value("itemId").toString();
+        const auto itemId = params.value("itemId").toString();
+        if (itemId.isEmpty()) return;
+        auto progress = it->commentary.find(itemId);
+        if (progress != it->commentary.end()) {
+            progress.value() += params.value("delta").toString();
+            return;
+        }
+        const QString id = turnId + "/" + itemId;
         auto& text = it->streaming[id];
         text += params.value("delta").toString();
         Notify({CodexChatEvent::AssistantMessage, sessionId, threadId, turnId, id, text});
     } else if (method == "item/started" || method == "item/completed") {
-        const auto raw = params.value("item").toObject();
+        auto raw = params.value("item").toObject();
         if (turnId == it->turnId && !turnId.isEmpty()) {
+            if (raw.value("type") == "agentMessage") {
+                const auto id = raw.value("id").toString();
+                if (id.isEmpty()) return;
+                const auto phase = raw.value("phase").toString();
+                if (method == "item/started" && phase == "commentary") {
+                    it->commentary.insert(id,raw.value("text").toString());
+                    return;
+                }
+                if (method == "item/completed" && it->commentary.contains(id)) {
+                    const auto buffered = it->commentary.take(id);
+                    if (phase.isEmpty()) raw["phase"] = "commentary";
+                    if (raw.value("text").toString().isEmpty())
+                        raw["text"] = buffered;
+                }
+            }
             if (raw["type"] == "dynamicToolCall") {
                 const auto call = raw["id"].toString();
                 QString text;
@@ -3265,7 +3347,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message, ReceiptSource sourc
         if (item.role == "dispatch_attempt") {
             Notify({CodexChatEvent::DispatchAttempt, sessionId, threadId, turnId, item.id, item.text});
         } else if (item.role == "user") {
-            if (!turnId.isEmpty() && it->turnId == turnId && it->origin.turnId != turnId && !item.text.isEmpty())
+            if (!it->output.explanationOnly && it->origin.turnId != turnId && !item.text.isEmpty())
                 it->origin = {threadId,turnId,item.text};
             Notify({CodexChatEvent::UserMessage, sessionId, threadId, turnId, item.id, item.text});
         } else if (item.role == "assistant" && !item.text.isEmpty()) {

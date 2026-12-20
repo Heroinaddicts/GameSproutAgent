@@ -9,9 +9,12 @@ namespace DocumentOutput {
 // Topic continuity is separate from the grant and the saved prefix.
 struct History {
     QString lastUserRequest, lastUserTurn, lastTaskId;
+    QString lastAttemptTurn; // Includes explicit continuations, never an intervening question.
     QStringList sources;
     // A private continuation for topic recovery. Paging the UI never advances it.
     QString topicCursor;
+    bool missingPredecessor = false, missingSource = false;
+    bool incomplete() const { return lastUserTurn.isEmpty() || missingPredecessor || missingSource; }
     bool needsTopic(const QString& request) const;
     void prepend(const History& older, const QString& actor, const QString& thread);
 

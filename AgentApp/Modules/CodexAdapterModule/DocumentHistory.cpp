@@ -16,26 +16,42 @@ void notePublished(QStringList& sources, const QString& file) {
 } // namespace
 
 bool History::needsTopic(const QString& request) const {
-    return !topicCursor.isEmpty() && (TaskIntent::continuation(request) ||
-                                      OutputIntent::mayUsePriorDocument(request));
+    return !topicCursor.isEmpty() && !TaskIntent::explanationOnly(request) &&
+           (TaskIntent::continuation(request) ||
+            ((missingSource || lastUserTurn.isEmpty()) && OutputIntent::mayUsePriorDocument(request)));
 }
 
 void History::prepend(const History& older, const QString& actor, const QString& thread) {
-    if (sources.isEmpty()) sources = older.sources;
+    if (lastAttemptTurn.isEmpty()) lastAttemptTurn = older.lastAttemptTurn;
+    // Looking up the predecessor for billing never imports an unrelated document.
+    if (missingSource) {
+        sources = older.sources;
+        missingSource = older.missingSource;
+    }
     if (older.lastUserTurn.isEmpty() || older.lastUserTurn == lastUserTurn) return;
     if (lastUserTurn.isEmpty()) {
         lastUserRequest = older.lastUserRequest;
         lastUserTurn = older.lastUserTurn;
         lastTaskId = older.lastTaskId;
-    } else if (lastTaskId == OutputDraftStore::taskId(actor,thread,{},lastUserRequest)) {
+        missingPredecessor = older.missingPredecessor;
+    } else if (missingPredecessor) {
         // The topic was the first user request in the newer page. Keep its
         // identity and text, completing only its predecessor-dependent key.
         lastTaskId = OutputDraftStore::taskId(actor,thread,older.lastUserTurn,lastUserRequest);
+        missingPredecessor = false;
     }
 }
 
 std::optional<Policy> History::plan(const QString& actor, const QString& thread, const AgentProject& project,
                                     const QString& text, bool user, QString& error) const {
+    if (user && TaskIntent::explanationOnly(text)) {
+        // Bind the actual question to its own native submission. It cannot
+        // replace the topic or supply new instructions for unfinished work.
+        Policy answer{project.id,project.outputDirectory,{}};
+        answer.userRequest = text;
+        answer.explanationOnly = answer.readOnly = true;
+        return answer;
+    }
     const bool continuation = user && TaskIntent::continuation(text);
     const auto& request = continuation && !lastUserRequest.isEmpty() ? lastUserRequest : text;
     // A correction is a new deliverable. Only an explicit "continue" may
@@ -51,7 +67,7 @@ std::optional<Policy> History::plan(const QString& actor, const QString& thread,
     output.projectCommands = document.projectCommands;
     output.readOnly = document.readOnly;
     output.verificationOnly = document.verificationOnly;
-    output.workflow = continuation ? QStringLiteral("standard") : document.workflow;
+    output.workflow = document.workflow;
     if (user) {
         output.userRequest = request;
         output.hostBound = document.hostBound;
@@ -62,7 +78,10 @@ std::optional<Policy> History::plan(const QString& actor, const QString& thread,
         output.pathOnly = document.pathOnly;
         output.usesPriorDocument = document.usesPriorDocument();
         const bool follow = output.continuation && !lastUserTurn.isEmpty();
-        if (follow) output.sourceTurn = lastUserTurn;
+        if (follow) {
+            output.sourceTurn = lastUserTurn;
+            output.previousAttemptTurn = lastAttemptTurn;
+        }
         output.taskId = follow ? lastTaskId :
             OutputDraftStore::taskId(actor,thread,lastUserTurn,request);
     }
@@ -71,12 +90,14 @@ std::optional<Policy> History::plan(const QString& actor, const QString& thread,
 
 bool History::start(Policy& output, const QString& turn) {
     output.turnId = turn;
-    if (output.userRequest.isEmpty()) return false;
+    if (output.explanationOnly || output.userRequest.isEmpty()) return false;
     topicCursor.clear();
+    missingPredecessor = missingSource = false;
     if (output.sourceTurn.isEmpty()) output.sourceTurn = turn;
     lastUserRequest = output.userRequest;
     if (!output.usesPriorDocument && !output.continuation) sources.clear();
     lastUserTurn = output.sourceTurn;
+    lastAttemptTurn = turn;
     lastTaskId = output.taskId;
     return !output.continuation;
 }
@@ -100,7 +121,9 @@ void Replay::begin() {
 
 void Replay::user(History& history, const QString& actor, const QString& thread,
                   const QString& turn, const QString& text) {
+    if (TaskIntent::explanationOnly(text)) return;
     userTurn = true;
+    history.lastAttemptTurn = turn;
     if (TaskIntent::continuation(text)) {
         // An interrupted/failed turn can still leave a durable
         // staged prefix. Only a successful publication closes it.
@@ -115,6 +138,7 @@ void Replay::user(History& history, const QString& actor, const QString& thread,
             sources.clear();
         history.lastUserRequest = text;
         history.lastUserTurn = turn;
+        history.missingPredecessor = precedingUserTurn.isEmpty();
         history.lastTaskId = OutputDraftStore::taskId(actor,thread,precedingUserTurn,text);
         precedingUserTurn = turn;
     }

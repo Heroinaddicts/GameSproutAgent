@@ -9,6 +9,7 @@
 #include "../Shared/WorkflowRules.h"
 #include <QDateTime>
 #include <QRandomGenerator>
+#include <QSet>
 #include <QUuid>
 #include <algorithm>
 
@@ -37,6 +38,16 @@ QJsonObject sessionSummary(const QJsonObject& work) {
 bool validWork(const QJsonObject& work) {
     const auto project = work["project"].toString(), actor = work["actor"].toString(), thread = work["thread"].toString();
     const auto workflow = work["workflow"].toObject();
+    if (work.contains("continuationTurns")) {
+        const auto first = work["turnId"].toString();
+        if (first.trimmed().isEmpty() || !work["continuationTurns"].isArray()) return false;
+        QSet<QString> seen{first};
+        for (const auto& value : work["continuationTurns"].toArray()) {
+            const auto turn = value.toString();
+            if (turn.trimmed().isEmpty() || seen.contains(turn)) return false;
+            seen.insert(turn);
+        }
+    }
     return !project.isEmpty() && !actor.isEmpty() && !thread.isEmpty() && work["id"] == slot(project,actor,thread)
         && work["number"].toInteger() > 0 && !work["userRequest"].toString().trimmed().isEmpty()
         && work["completed"].isBool() && workflow["specRevision"].toInt(-1) >= 0
@@ -128,8 +139,12 @@ void CollaborationModule::IndexSessionWork(const QJsonObject& work, bool current
     if (current) currentWork_.insert(work["id"].toString(),number);
     if (turn.isEmpty()) return;
     // Archived work can still be the source of a first assignment after a restart.
-    auto& owner = directByTurn_[{project,work["actor"].toString(),work["thread"].toString(),turn}];
-    owner = !owner || owner == number ? number : -1;
+    const auto index = [&](const QString& nativeTurn) {
+        auto& owner = directByTurn_[{project,work["actor"].toString(),work["thread"].toString(),nativeTurn}];
+        owner = !owner || owner == number ? number : -1;
+    };
+    index(turn);
+    for (const auto& value : work["continuationTurns"].toArray()) index(value.toString());
 }
 
 bool CollaborationModule::RequirementFacts(const QString& project, QList<CollaborationRequest>& tickets,
@@ -168,9 +183,9 @@ bool CollaborationModule::BindSessionTurn(const QString& project, const QString&
         error = QStringLiteral("当前回合与会话任务的项目、会话、线程或工作编号不匹配。");
         return false;
     }
-    if (!work.value("turnId").toString().isEmpty()) return true;
     const QStringList origin{project,actor,thread,turnId};
     const auto existing = directByTurn_.value(origin);
+    if (existing == number) return true;
     if (existing && existing != number) {
         error = QStringLiteral("当前回合已关联其他会话任务。");
         return false;
@@ -181,7 +196,12 @@ bool CollaborationModule::BindSessionTurn(const QString& project, const QString&
         error = QStringLiteral("当前回合已派出的工单与会话任务来源或规格修订不一致。");
         return false;
     }
-    work["turnId"] = turnId;
+    if (work.value("turnId").toString().isEmpty()) work["turnId"] = turnId;
+    else {
+        auto turns = work.value("continuationTurns").toArray();
+        turns.append(turnId);
+        work["continuationTurns"] = turns;
+    }
     return SaveSessionWork(work,error);
 }
 
@@ -230,7 +250,8 @@ bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
 
 bool CollaborationModule::BeginSessionWork(const QString& project, const QString& actor, const QString& thread,
                                             const QString& request, const QString& mode, bool follow,
-                                            QJsonObject& binding, QString& error, int frozenSpecRevision) {
+                                            QJsonObject& binding, QString& error, int frozenSpecRevision,
+                                            const QString& sourceTurn) {
     binding = {};
     error.clear();
     if (frozenSpecRevision < -1) {
@@ -243,31 +264,52 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
         return false;
     }
     const auto id = slot(project,actor,thread);
-    const bool verification = TaskIntent::verificationOnly(request);
+    const bool verification = mode != "explore" && TaskIntent::verificationOnly(request);
+    const auto current = currentWork_.value(id);
+    const auto source = directByTurn_.value({project,actor,thread,sourceTurn});
+    // A follow-up after an ordinary turn must not pick up an older direct task
+    // just because that task still occupies the thread's resumable slot.
+    if (follow && (sourceTurn.trimmed().isEmpty() || source < 0 || (source && source != current) ||
+                   (!source && (mode != "standard" || verification)))) {
+        error = QStringLiteral("无法核对原始回合与当前任务的绑定，请从需求中选择要继续的任务。");
+        return false;
+    }
+    if (TaskIntent::explanationOnly(request)) {
+        error = QStringLiteral("解释性追问不应启动或替换执行任务。");
+        return false;
+    }
     QJsonObject work;
-    // A short follow-up must retain the original task and its actual receipts,
-    // including after a process restart. A fresh request gets a new workspace key.
-    const bool redirect = !follow && request.trimmed().startsWith(QStringLiteral("继续"));
-    if (follow || (redirect && mode != "explore")) {
+    // Only a paused debug workflow accepts a new direction in place of a
+    // standalone continuation. Other instructions start their own task.
+    const bool redirect = !follow && !verification && (mode == "standard" || mode == "debug") &&
+        current && source == current &&
+        request.trimmed().startsWith(QStringLiteral("继续")) &&
+        workByProject_.value(project).value(current)["workflow"].toObject()["stage"] == "escalated";
+    if ((follow && source) || redirect) {
         const auto path = QDir(projects_->DataDirectory()).filePath("session-work/" + id + ".json");
         if (!AgentApp::StateFile::Load(path,work,error)) return false;
-        if (work.isEmpty() && currentWork_.contains(id)) {
-            error = QStringLiteral("原任务记录缺失，无法确认提交时的项目规格修订。");
-            return false;
-        }
-        if (!work.isEmpty() && (!validWork(work) || work["id"] != id || work["actor"] != actor ||
-            work["project"] != project || work["thread"] != thread || work["number"].toInteger() != currentWork_.value(id))) {
+        // StateFile adds its own version on disk. Compare the actual goal,
+        // authorization and evidence against the live slot, not the envelope.
+        const auto indexed = workByProject_.value(project).value(current);
+        if (!validWork(work) || work["id"] != id || work["actor"] != actor ||
+            work["project"] != project || work["thread"] != thread || work["number"].toInteger() != current ||
+            work.value("userRequest") != indexed["userRequest"] || work.value("workflow") != indexed["workflow"] ||
+            work.value("completed") != indexed["completed"] || work.value("turnId") != indexed["turnId"] ||
+            work.value("continuationTurns") != indexed["continuationTurns"] ||
+            (work["turnId"] != sourceTurn && !work.value("continuationTurns").toArray().contains(sourceTurn)) ||
+            (follow && work["userRequest"] != request)) {
             error = QStringLiteral("原任务与当前项目或会话不匹配，未复用记录。");
             return false;
         }
-        if (work.value("completed").toBool()) work = {};
+        if (work.value("completed").toBool()) {
+            error = QStringLiteral("原任务已完成，请明确提出新的任务。");
+            return false;
+        }
         auto state = work.value("workflow").toObject();
-        if (!work.isEmpty() && verification && !WorkflowRules::verificationOnly(state)) {
-            if (follow) {
-                error = QStringLiteral("继续的会话任务与当前验证权限不一致，请单独发起验证。");
-                return false;
-            }
-            work = {};
+        if (follow && ((verification && !WorkflowRules::verificationOnly(state)) ||
+                       (mode != "standard" && mode != state["mode"]))) {
+            error = QStringLiteral("继续的会话任务与原工作流权限不一致，未执行。");
+            return false;
         } else if (state["stage"] == "escalated") {
             if (follow) {
                 error = QStringLiteral("三次修复未通过，已暂停。请用“继续”并补充新的排查方向。");
@@ -276,7 +318,7 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
             error = WorkflowRules::advance(state,"resume",{{"reason",request.trimmed().mid(2).trimmed()}});
             if (!error.isEmpty()) return false;
             work["workflow"] = state;
-        } else if (redirect && !WorkflowRules::verificationOnly(state) && mode != "standard" && mode != state["mode"]) work = {};
+        }
     }
     if (work.isEmpty() && (follow || (!verification && mode == "standard"))) {
         if (sessionWork_.remove(actor)) Notify(project,0);
@@ -305,7 +347,8 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
                 {"workflow",workflow},{"completed",false}};
     }
     if (!SaveSessionWork(work,error)) return false;
-    binding = {{"number",work["number"]},{"id",id}};
+    binding = {{"number",work["number"]},{"id",id},{"sourceTurn",work.value("turnId").toString()},
+               {"userRequest",work.value("userRequest")}};
     return true;
 }
 

@@ -105,6 +105,8 @@ private:
         DocumentOutput::Publication publication;
         DocumentOutput::History documents;
         QHash<QString, QString> streaming;
+        // Agent message deltas carry an item ID but no phase.
+        QHash<QString, QString> commentary;
         QHash<QString, QJsonArray> patchChanges;
         DispatchToolScope dispatch;
         CollaborationOrigin origin;

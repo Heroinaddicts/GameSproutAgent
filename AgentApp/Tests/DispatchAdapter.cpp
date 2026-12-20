@@ -2,6 +2,7 @@
 #include "INativeSkills.h"
 #include "ICollaborationModule.h"
 #include "IProjectModule.h"
+#include "IProjectRequirements.h"
 #include <QCoreApplication>
 #include <QVariant>
 #include <QFile>
@@ -18,6 +19,7 @@ class DispatchAdapter final : public DispatchFixtureAdapter, public ICodexRequir
     QSet<QString> failResume_;
     QHash<QString,int> resumes_;
     IProjectModule* projects_ = nullptr;
+    IProjectRequirements* requirements_ = nullptr;
     ISessionWorkflow* workflow_ = nullptr;
     ICollaborationFacts* facts_ = nullptr;
     Listener listener_;
@@ -35,7 +37,8 @@ class DispatchAdapter final : public DispatchFixtureAdapter, public ICodexRequir
         if (!qEnvironmentVariableIsSet("AGENT_REQUIREMENTS_PASS")) return true;
         workflow_ = api->GetAgentModule<ISessionWorkflow>("CollaborationModule");
         facts_ = api->GetAgentModule<ICollaborationFacts>("CollaborationModule");
-        return workflow_ && facts_ && AgentGetModule(api,projects_,ProjectModule);
+        requirements_ = api->GetAgentModule<IProjectRequirements>("AgentTaskModule");
+        return workflow_ && facts_ && requirements_ && AgentGetModule(api,projects_,ProjectModule);
     }
     void Release(AgentApp::AgentModuleApi*) override { listener_ = {}; }
     void SetListener(Listener listener) override { listener_ = std::move(listener); }
@@ -131,9 +134,22 @@ class DispatchAdapter final : public DispatchFixtureAdapter, public ICodexRequir
         QJsonObject turn{{"id",id},{"roots",QJsonArray::fromStringList(roots)},{"approval",static_cast<int>(mode)}};
         if (!requirement.isEmpty()) {
             QString error;
-            QJsonObject binding;
+            QJsonObject binding, selected;
             const auto project = projects_->ActiveProjectId(), thread = "thread-" + session;
-            if (!workflow_->BeginSessionWork(project,session,thread,text,"standard",true,binding,error) ||
+            QList<CollaborationRequest> tickets;
+            QList<QJsonObject> rows;
+            if (!requirements_->Requirement(project,requirement,selected,error) ||
+                !facts_->RequirementFacts(project,tickets,rows,error))
+                throw std::runtime_error(("Cannot read selected work: "+error).toStdString());
+            QJsonObject work;
+            for (const auto& row : rows)
+                if (row["number"] == selected["number"] && row["turnId"] == selected["turnId"] &&
+                    row["actor"] == session && row["thread"] == thread && row["current"] == true) work = row;
+            if (work.isEmpty() ||
+                !workflow_->BeginSessionWork(project,session,thread,work["userRequest"].toString(),
+                                              work["workflow"].toObject()["mode"].toString(),true,binding,error,-1,
+                                              selected["turnId"].toString()) ||
+                binding["number"] != selected["number"] ||
                 !facts_->BindSessionTurn(project,session,thread,binding["number"].toInteger(),id,error))
                 throw std::runtime_error(("Cannot bind resumed fixture turn: "+error).toStdString());
             turn["requirementId"] = requirement;

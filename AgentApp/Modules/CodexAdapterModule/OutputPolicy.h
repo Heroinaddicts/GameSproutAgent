@@ -30,6 +30,7 @@ struct Policy {
     QString fileName, ticketPrefix, userRequest;
     bool guarded = false;
     bool readOnly = false;
+    bool explanationOnly = false;
     bool verificationOnly = false;
     bool projectCommands = false;
     bool parts = false;
@@ -40,7 +41,7 @@ struct Policy {
     bool usesPriorDocument = false;
     QString workflow;
     QString suggestedName;
-    QString taskId, sourceTurn;
+    QString taskId, sourceTurn, previousAttemptTurn;
     bool continuation = false;
     Scratch scratch;
 
