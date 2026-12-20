@@ -31,9 +31,10 @@ void CollaborationModule::PrepareCandidate(CollaborationRequest& delivery) const
     for (const auto& prior : delivery.workflow.value("verificationTickets").toArray())
         if (!records_.contains(prior.toInteger())) checks.append(prior);
     for (const auto number : groups_.value(roots_.value(delivery.number))) {
+        if (withdrawn_.contains(number)) continue;
         const auto& peer = records_.constFind(number).value();
         sequence = std::max(sequence,peer.workflow.value("candidateSequence").toInt());
-        if (peer.status != "withdrawn" && peer.workflow.value("verificationOnly").toBool())
+        if (peer.workflow.value("verificationOnly").toBool())
             checks.append(number);
     }
     delivery.workflow["candidateSequence"] = sequence + 1;
@@ -43,6 +44,7 @@ void CollaborationModule::PrepareCandidate(CollaborationRequest& delivery) const
 const CollaborationRequest* CollaborationModule::LatestDelivery(const QList<qint64>& members) const {
     const CollaborationRequest* latest = nullptr;
     for (const auto number : members) {
+        if (withdrawn_.contains(number)) continue;
         const auto& peer = records_.constFind(number).value();
         if ((peer.status == "delivered" || peer.status == "signed") && IntegrationAcceptance::developer(peer)
             && (!latest || peer.workflow.value("candidateSequence").toInt() > latest->workflow.value("candidateSequence").toInt()))
@@ -63,7 +65,7 @@ void CollaborationModule::LaunchFinished(AgentApp::AgentModuleApi*) {
         // A later return or withdrawal must not revive a superseded candidate.
         const auto sequence = latest->workflow.value("candidateSequence").toInt();
         if (std::any_of(members.cbegin(),members.cend(),[&](qint64 number) {
-            return records_.constFind(number)->workflow.value("candidateSequence").toInt() > sequence;
+            return !withdrawn_.contains(number) && records_.constFind(number)->workflow.value("candidateSequence").toInt() > sequence;
         })) continue;
         // Saving a peer may detach the ledger from a reader's snapshot.
         const auto delivery = *latest;
@@ -79,6 +81,7 @@ bool CollaborationModule::VerificationReady(const CollaborationRequest& ticket, 
     // peers. Missing and quarantined records are absent from the group index.
     if (ticket.status == "delivered") {
         for (const auto owner : members) {
+            if (withdrawn_.contains(owner)) continue;
             const auto& delivery = records_.constFind(owner).value();
             if ((delivery.status != "delivered" && delivery.status != "signed") ||
                 !IntegrationAcceptance::developer(delivery)) continue;
@@ -91,8 +94,8 @@ bool CollaborationModule::VerificationReady(const CollaborationRequest& ticket, 
                 const auto number = id.toInteger();
                 const auto peer = records_.constFind(number);
                 if (peer != records_.cend() && peer->projectId == ticket.projectId && roots_.value(number) == root &&
-                    peer->workflow.value("verificationOnly").toBool() && peer->status != "withdrawn") continue;
-                error = QStringLiteral("工单 #%1 登记的独立验证单 #%2 缺失、已撤回或归属不符，无法签收。")
+                    peer->workflow.value("verificationOnly").toBool()) continue;
+                error = QStringLiteral("工单 #%1 登记的独立验证单 #%2 缺失或归属不符，无法签收。")
                             .arg(owner).arg(number);
                 return false;
             }
@@ -118,21 +121,21 @@ bool CollaborationModule::VerificationReady(const CollaborationRequest& ticket, 
         if (!checks.isEmpty() && tested(ticket,checks.last().toObject()["candidate_version"].toString(),directory,error))
             return true;
         if (!error.isEmpty()) return false;
-        error = QStringLiteral("工单 #%1 的独立测试尚未全部通过。请在同一候选版本上逐项执行 ticket_build(mode=test, fresh=true)。")
-                    .arg(ticket.number);
+        error = QStringLiteral("工单 #%1 的独立测试尚未全部通过。请在同一候选版本上%2。")
+                    .arg(ticket.number).arg(WorkflowRules::verificationInstruction(ticket.workflow));
         return false;
     }
     const auto version = candidate(*latest);
     for (const auto number : members) {
+        if (withdrawn_.contains(number)) continue;
         const auto& peer = records_.constFind(number).value();
         if (!peer.workflow.value("verificationOnly").toBool() || (independent && number != ticket.number)) continue;
-        if (peer.status == "withdrawn" && !latest->workflow.value("verificationTickets").toArray().contains(number)) continue;
         if (peer.responderId != latest->responderId && (independent || peer.status == "signed") &&
             tested(peer,version,TicketDirectory(peer.projectId,peer.number),error))
             continue;
         if (!error.isEmpty()) return false;
-        error = QStringLiteral("当前集成版本仍需工单 #%1 独立复验。请用 ticket_build(mode=test, fresh=true) 通过后交付并签收验证单。")
-                    .arg(number);
+        error = QStringLiteral("当前集成版本仍需工单 #%1 独立复验。请%2，通过后交付并签收验证单。")
+                    .arg(number).arg(WorkflowRules::verificationInstruction(peer.workflow));
         return false;
     }
     return true;
@@ -144,7 +147,7 @@ void CollaborationModule::ScheduleRevalidation(const CollaborationRequest& deliv
     if (!root || version.isEmpty()) return;
     for (const auto& value : delivery.workflow.value("verificationTickets").toArray()) {
         auto peer = records_.value(value.toInteger());
-        if (peer.projectId != delivery.projectId || roots_.value(peer.number) != root ||
+        if (withdrawn_.contains(peer.number) || peer.projectId != delivery.projectId || roots_.value(peer.number) != root ||
             !peer.workflow.value("verificationOnly").toBool() || peer.responderId == delivery.responderId ||
             !InProject(peer.projectId,peer.requesterId) || !InProject(peer.projectId,peer.responderId)) continue;
         const bool signedOff = peer.status == "signed";
@@ -170,8 +173,8 @@ void CollaborationModule::ScheduleRevalidation(const CollaborationRequest& deliv
         } else {
             const auto operation = QStringLiteral("integration:%1:%2:%3:%4")
                 .arg(delivery.number).arg(delivery.revision).arg(peer.number).arg(peer.revision);
-            const auto note = QStringLiteral("工单 #%1 的交付 R%2 需要独立复验。请对当前源码执行 ticket_build(mode=test, fresh=true)，通过后重新交付。")
-                .arg(delivery.number).arg(delivery.deliveryVersion);
+            const auto note = QStringLiteral("工单 #%1 的交付 R%2 需要独立复验。请在当前源码上%3，通过后重新交付。")
+                .arg(delivery.number).arg(delivery.deliveryVersion).arg(WorkflowRules::verificationInstruction(peer.workflow));
             CollaborationRequest result;
             ApplyAction(peer.projectId,peer.requesterId,peer.number,peer.revision,signedOff ? "reopen" : "return",
                         note,{},operation,result,error,false,signedOff ? peer.deliveryVersion : 0,{},nullptr,{},nullptr,nullptr,next);

@@ -62,6 +62,9 @@ public:
                                   QJsonObject& binding, QString& error, int frozenSpecRevision = -1,
                                   const QString& sourceTurn = {}) = 0;
     virtual QJsonObject SessionProgress(const QString& actor) const = 0;
+    // Native completion and business acceptance are independent, per attempt.
+    virtual QString AcceptanceFailure(const QString& project, const QString& actor,
+                                      const QString& thread, const QString& turn) const = 0;
     virtual bool AdvanceSessionWork(const QString& actor, qint64 key, const QString& action,
                                     const QJsonObject& data, QString& error) = 0;
     // Keep the turn's output grant even if the project settings changed while it ran.
@@ -93,7 +96,9 @@ public:
     virtual ~ICollaborationRecovery() = default;
     virtual QStringList RecoveryWarnings() const = 0;
     virtual bool IsQuarantined(qint64 number) const = 0;
-    virtual bool HasUnreadableTickets() const = 0;
+    // Empty filters request the broader scope. Unknown ownership blocks all relevant roots.
+    virtual bool HasUnreadableTickets(const QString& projectId, const QString& requesterId,
+                                      const QString& threadId, const QString& turnId, qint64 rootNumber) const = 0;
 };
 
 class ICollaborationModule : public AgentApp::IAgentModule {

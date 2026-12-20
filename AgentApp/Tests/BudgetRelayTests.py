@@ -678,7 +678,9 @@ def check_local_counters(module, relay):
                 def count_line():
                     req = json.loads(child_input.getvalue().splitlines()[-1])
                     return encode({"input_tokens": count(req)}) + b"\n"
-                child = SimpleNamespace(stdin=child_input, stdout=SimpleNamespace(readline=count_line),
+                child_output = io.BytesIO()
+                child_output.readline = count_line
+                child = SimpleNamespace(stdin=child_input, stdout=child_output,
                                         poll=lambda: None, wait=lambda timeout: 0)
                 ready, stop = queue.Queue(), threading.Event()
                 checked = []
@@ -746,6 +748,11 @@ def check_local_counters(module, relay):
                         stop.set()
                         service.join(timeout=5)
                         assert not service.is_alive()
+                        if provider=="strata":
+                            assert child_input.closed and child_output.closed, "tokenizer pipes leaked"
+                        else:
+                            child_input.close()
+                            child_output.close()
         finally:
             backend.shutdown()
             worker.join(timeout=5)

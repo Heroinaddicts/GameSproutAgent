@@ -4,6 +4,7 @@
 #include "../../Modules/Shared/PlatformCapabilities.h"
 
 #include <QCoreApplication>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QLabel>
@@ -27,7 +28,7 @@
 namespace {
 constexpr int pageSize = 20;
 
-QLabel* label(const char* name, const QString& text = {}) {
+QLabel* makeLabel(const char* name, const QString& text = {}) {
     auto* value = new QLabel;
     value->setObjectName(name);
     value->setTextFormat(Qt::PlainText);
@@ -167,7 +168,7 @@ QWidget* ProjectRequirementsDialog::TrackingPage() {
     auto* page = new QWidget;
     auto* layout = new QVBoxLayout(page);
     auto* top = new QHBoxLayout;
-    pageLabel_ = label("requirementPage");
+    pageLabel_ = makeLabel("requirementPage");
     previous_ = button("previousRequirements", QStringLiteral("上一页"));
     next_ = button("nextRequirements", QStringLiteral("下一页"));
     auto* refresh = button("refreshRequirements", QStringLiteral("刷新"));
@@ -194,7 +195,7 @@ QWidget* ProjectRequirementsDialog::TrackingPage() {
     panes_->setSizes({285, 615});
     layout->addWidget(panes_, 1);
     auto* workspaceRow = new QHBoxLayout;
-    workspace_ = label("requirementWorkspaceStatus");
+    workspace_ = makeLabel("requirementWorkspaceStatus");
     workspace_->setAccessibleName(QStringLiteral("本次工作区核对"));
     recheck_ = button("recheckRequirementWorkspace", QStringLiteral("重新核对"));
     recheck_->setToolTip(QStringLiteral("重新读取所选需求，核对当前工作区与验收时的构建输入是否一致。"));
@@ -211,7 +212,7 @@ QWidget* ProjectRequirementsDialog::TrackingPage() {
     checks_->setMaximumHeight(140);
     layout->addWidget(checks_);
     auto* footer = new QHBoxLayout;
-    notice_ = label("requirementNotice");
+    notice_ = makeLabel("requirementNotice");
     resume_ = button("resumeRequirement", QStringLiteral("继续执行"));
     resume_->setEnabled(false);
     confirm_ = button("confirmRequirementCriteria", QStringLiteral("确认验收条件"));
@@ -523,7 +524,7 @@ void ProjectRequirementsDialog::Resume() {
 QWidget* ProjectRequirementsDialog::SpecPage() {
     auto* page = new QWidget;
     auto* layout = new QVBoxLayout(page);
-    revisionLabel_ = label("projectSpecRevision");
+    revisionLabel_ = makeLabel("projectSpecRevision");
     layout->addWidget(revisionLabel_);
     auto field = [this, layout](const char* name, const QString& caption, const QString& hint, int stretch) {
         auto* editor = new QPlainTextEdit;
@@ -531,7 +532,7 @@ QWidget* ProjectRequirementsDialog::SpecPage() {
         editor->setAccessibleName(caption);
         editor->setPlaceholderText(hint);
         editor->setTabChangesFocus(true);
-        auto* heading = label("specFieldLabel", caption);
+        auto* heading = makeLabel("specFieldLabel", caption);
         heading->setBuddy(editor);
         layout->addWidget(heading);
         layout->addWidget(editor, stretch);
@@ -546,7 +547,7 @@ QWidget* ProjectRequirementsDialog::SpecPage() {
                       QStringLiteral("填写的条件将在自动验证通过后由你逐条确认"), 2);
     plan_ = field("projectSpecPlan", QStringLiteral("执行计划 · 每行一步"), QStringLiteral("按顺序列出工作步骤"), 2);
     auto* actions = new QHBoxLayout;
-    specNotice_ = label("projectSpecNotice");
+    specNotice_ = makeLabel("projectSpecNotice");
     reload_ = button("reloadProjectSpec", QStringLiteral("重新载入"));
     save_ = button("saveProjectSpec", QStringLiteral("保存规格"));
     actions->addWidget(specNotice_, 1);
@@ -629,7 +630,7 @@ QWidget* ProjectRequirementsDialog::CapabilityPage() {
     auto* page = new QWidget;
     auto* layout = new QVBoxLayout(page);
     auto* top = new QHBoxLayout;
-    capabilityNote_ = label("capabilitiesNote");
+    capabilityNote_ = makeLabel("capabilitiesNote");
     layout->addWidget(capabilityNote_);
     queryButton_ = button("refreshPlatformCapabilities", QStringLiteral("刷新本机信息"));
     probeButton_ = button("probePlatformCapabilities", QStringLiteral("检测隔离环境"));
@@ -670,13 +671,29 @@ void ProjectRequirementsDialog::ProbeCapabilities() {
     message(capabilityNote_, QStringLiteral("正在检测隔离环境和工具链，可能需要约 30 秒…"));
     DisplayCapabilities(PlatformCapabilities::query());
 
-    // The helper owns the blocking check. The dialog owns all UI callbacks,
-    // while Qt can reap a killed child after the dialog has already gone.
+    // The helper must outlive the dialog while its isolation host shuts down.
     auto* job = new QProcess(QCoreApplication::instance());
     probe_ = job;
     const auto bin = QCoreApplication::applicationDirPath();
     job->setWorkingDirectory(bin);
+#ifdef Q_OS_MACOS
+    const QFileInfo helper(bin + QStringLiteral("/AgentPlatformProbe"));
+    if (!helper.isFile() || !helper.isExecutable() || helper.isSymLink()) {
+        StopProbe();
+        message(capabilityNote_, QStringLiteral("检测程序缺失或路径异常，请检查应用安装是否完整。"), true);
+        return;
+    }
+    QProcessEnvironment env;
+    env.insert(QStringLiteral("LANG"), QStringLiteral("en_US.UTF-8"));
+    job->setProcessEnvironment(env);
+    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, job, [job] {
+        if (job->state() == QProcess::NotRunning) return;
+        job->closeWriteChannel();
+        job->waitForFinished(6000);
+    });
+#else
     job->setStandardInputFile(QProcess::nullDevice());
+#endif
     job->setStandardErrorFile(QProcess::nullDevice());
     connect(job, &QProcess::finished, job, &QObject::deleteLater);
     connect(job, &QProcess::errorOccurred, this, [this, job](QProcess::ProcessError error) {
@@ -696,11 +713,13 @@ void ProjectRequirementsDialog::ProbeCapabilities() {
         DisplayCapabilities(data);
         message(capabilityNote_, QStringLiteral("检测结束。实际运行时仍会检查隔离权限和项目依赖。"));
     });
-    job->start(bin + QStringLiteral("/AgentPlatformProbe")
-#ifdef Q_OS_WIN
-               + QStringLiteral(".exe")
+#ifdef Q_OS_MACOS
+    job->start(helper.absoluteFilePath(), {QStringLiteral("--watch-owner")});
+#elif defined(Q_OS_WIN)
+    job->start(bin + QStringLiteral("/AgentPlatformProbe.exe"));
+#else
+    job->start(bin + QStringLiteral("/AgentPlatformProbe"));
 #endif
-    );
 }
 
 void ProjectRequirementsDialog::StopProbe() {
@@ -708,7 +727,11 @@ void ProjectRequirementsDialog::StopProbe() {
     auto* job = std::exchange(probe_, nullptr);
     job->disconnect(this);
     if (job->state() == QProcess::NotRunning) job->deleteLater();
+#ifdef Q_OS_MACOS
+    else job->closeWriteChannel();
+#else
     else job->kill();
+#endif
     probeProgress_->hide();
     probeButton_->setEnabled(true);
     queryButton_->setEnabled(true);

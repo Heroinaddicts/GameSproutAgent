@@ -18,6 +18,14 @@ set(isolation_source "${agentapp_root}/Modules/ToolRunModule")
 qt6_add_resources(AgentPlatformProbe "platform_probe"
     PREFIX "/gamesprout/isolation" BASE "${isolation_source}"
     FILES "${isolation_source}/isolated_exec.py")
+if(APPLE)
+    qt6_add_resources(AgentPlatformProbe "platform_limits"
+        PREFIX "/gamesprout/isolation" BASE "${agentapp_root}/Modules/Shared"
+        FILES "${agentapp_root}/Modules/Shared/DocumentLimits.def")
+    if(TARGET AgentIsolationHost)
+        add_dependencies(AgentPlatformProbe AgentIsolationHost)
+    endif()
+endif()
 if(MSVC)
     target_compile_options(AgentPlatformProbe PRIVATE /utf-8)
 endif()

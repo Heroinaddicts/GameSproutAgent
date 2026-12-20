@@ -1,7 +1,6 @@
 #include "DocumentHistory.h"
 #include "NativeHistory.h"
 #include "IProjectModule.h"
-#include "OutputDraft.h"
 #include "../Shared/OutputIntent.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/TaskIntent.h"
@@ -21,9 +20,8 @@ bool History::needsTopic(const QString& request) const {
             ((missingSource || lastUserTurn.isEmpty()) && OutputIntent::mayUsePriorDocument(request)));
 }
 
-void History::prepend(const History& older, const QString& actor, const QString& thread) {
+void History::prepend(const History& older) {
     if (lastAttemptTurn.isEmpty()) lastAttemptTurn = older.lastAttemptTurn;
-    // Looking up the predecessor for billing never imports an unrelated document.
     if (missingSource) {
         sources = older.sources;
         missingSource = older.missingSource;
@@ -32,17 +30,10 @@ void History::prepend(const History& older, const QString& actor, const QString&
     if (lastUserTurn.isEmpty()) {
         lastUserRequest = older.lastUserRequest;
         lastUserTurn = older.lastUserTurn;
-        lastTaskId = older.lastTaskId;
-        missingPredecessor = older.missingPredecessor;
-    } else if (missingPredecessor) {
-        // The topic was the first user request in the newer page. Keep its
-        // identity and text, completing only its predecessor-dependent key.
-        lastTaskId = OutputDraftStore::taskId(actor,thread,older.lastUserTurn,lastUserRequest);
-        missingPredecessor = false;
     }
 }
 
-std::optional<Policy> History::plan(const QString& actor, const QString& thread, const AgentProject& project,
+std::optional<Policy> History::plan(const AgentProject& project,
                                     const QString& text, bool user, QString& error) const {
     if (user && TaskIntent::explanationOnly(text)) {
         // Bind the actual question to its own native submission. It cannot
@@ -82,8 +73,6 @@ std::optional<Policy> History::plan(const QString& actor, const QString& thread,
             output.sourceTurn = lastUserTurn;
             output.previousAttemptTurn = lastAttemptTurn;
         }
-        output.taskId = follow ? lastTaskId :
-            OutputDraftStore::taskId(actor,thread,lastUserTurn,request);
     }
     return output;
 }
@@ -92,13 +81,12 @@ bool History::start(Policy& output, const QString& turn) {
     output.turnId = turn;
     if (output.explanationOnly || output.userRequest.isEmpty()) return false;
     topicCursor.clear();
-    missingPredecessor = missingSource = false;
+    missingSource = false;
     if (output.sourceTurn.isEmpty()) output.sourceTurn = turn;
     lastUserRequest = output.userRequest;
     if (!output.usesPriorDocument && !output.continuation) sources.clear();
     lastUserTurn = output.sourceTurn;
     lastAttemptTurn = turn;
-    lastTaskId = output.taskId;
     return !output.continuation;
 }
 
@@ -119,8 +107,7 @@ void Replay::begin() {
     turnDocument.clear();
 }
 
-void Replay::user(History& history, const QString& actor, const QString& thread,
-                  const QString& turn, const QString& text) {
+void Replay::user(History& history, const QString& turn, const QString& text) {
     if (TaskIntent::explanationOnly(text)) return;
     userTurn = true;
     history.lastAttemptTurn = turn;
@@ -138,8 +125,6 @@ void Replay::user(History& history, const QString& actor, const QString& thread,
             sources.clear();
         history.lastUserRequest = text;
         history.lastUserTurn = turn;
-        history.missingPredecessor = precedingUserTurn.isEmpty();
-        history.lastTaskId = OutputDraftStore::taskId(actor,thread,precedingUserTurn,text);
         precedingUserTurn = turn;
     }
 }

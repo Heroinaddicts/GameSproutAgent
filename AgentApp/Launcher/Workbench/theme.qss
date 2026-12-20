@@ -1,4 +1,4 @@
-QWidget { color:#20342c; font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; font-size:14px; }
+QWidget { color:#20342c; font-family:"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif; font-size:14px; }
 QMainWindow, QDialog, QMessageBox, QWidget#SessionUIPanel, QStackedWidget#SessionUI, QWidget#traceWorkspace, QWidget#boardPage { background:#fffefa; }
 QMainWindow::separator { background:#d9e1d7; width:1px; height:1px; }
 QWidget#workbar, QWidget#workbar QLabel, QWidget#workbar QPushButton, QWidget#workbar QToolButton { background:#182d27; color:#e8efe7; border:0; }

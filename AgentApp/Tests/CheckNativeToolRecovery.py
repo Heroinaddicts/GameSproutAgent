@@ -79,8 +79,9 @@ class TicketBatch:
     def __init__(self, profile, case):
         self.manifest = ReceiptManifest(profile, "fixture", AGENT, 1, 2, "fixture-snapshot")
         private = self.manifest.path.parent
-        save(private / "identity.json", dict(projectId="fixture", actorId=AGENT, number=1, workspaceId="fixture-snapshot"))
-        self.workspace = private / "workspace"
+        self.workspace = profile / "fixture-project"
+        save(private / "identity.json", dict(projectId="fixture", actorId=AGENT, number=1, workspaceId="fixture-snapshot",
+                                             projectRoot=str(self.workspace)))
         fixture_path(self.workspace).mkdir()
         self.runs = profile / "project-tool-runs" / digest(AGENT.encode())
         self.results = {}
@@ -229,7 +230,7 @@ class TicketBatch:
         self.results[key] = result
         row = dict(session=AGENT, thread=params["threadId"], turn=params["turnId"], id=key, name=name,
                    args=args, ticketNumber=1, ticketRevision=2, workspaceId="fixture-snapshot",
-                   cwd=str(self.workspace), importsVersion=digest(b""), startedMs=len(self.results),
+                   cwd=str(self.workspace), ticketDirectory=str(self.manifest.path.parent), startedMs=len(self.results),
                    status="failed" if key in self.failed else "completed", output=json.dumps(result))
         if name == "run_isolated_command":
             row["workspaceChanged"] = False
@@ -382,7 +383,7 @@ class Peer(Responses):
                            eventId="fixture", turn=request["client_metadata"]["turn_id"])
                 (peer.profile / "collaborations").mkdir()
                 (peer.profile / "collaborations/1.json").write_bytes(encode(ticket))
-                (peer.profile / "collaboration-dispatch.json").write_bytes(encode(dict(jobs=[job])))
+                (peer.profile / "collaboration-dispatch.json").write_bytes(encode(dict(version=1, turns=[], jobs=[job])))
             conn = http.client.HTTPConnection("127.0.0.1", peer.endpoint.port, timeout=10)
             try:
                 conn.request("POST", peer.endpoint.path + "/responses", raw, dict(self.headers))
@@ -443,6 +444,10 @@ class Peer(Responses):
             events = frames(ANSWER)
         elif peer.case == "truncated":
             events.pop()
+        elif peer.case == "missing_done":
+            item = events.pop(1)
+            assert item["type"]=="response.output_item.done"
+            assert events[-1]["type"]=="response.completed" and events[-1]["response"]["output"]==(item["item"],)
         elif peer.case == "mixed":
             events = frames(CALL, dict(CALL, name="read_file", call_id="call_read", id="fc_read"))
         elif peer.case == "identity":
@@ -589,7 +594,10 @@ def check_case(exe, guard, root, peer, case, run_start):
         assert rejection["executed"] is False and rejection["released"] is False
         assert any(method == "turn/completed" for method, _ in notices)
         assert not any(method == "item/tool/call" for method, _ in notices)
-    if case == "orphan_delta":
+    if case in ("orphan_delta","missing_done"):
+        assert not any(method=="item/tool/call" for method, _ in notices),notices
+        assert not any(e.get("recovery")=="native_correction" for e in relay.events)
+        assert not list((peer.profile/"project-tool-runs").glob("*/*.json"))
         downstream, = peer.downstream
         assert ORPHAN.encode() not in downstream and b"tool_rejected" not in downstream
         assert errors == [False] and result["error"]["message"] and not result["items"], result
@@ -651,7 +659,7 @@ def check_case(exe, guard, root, peer, case, run_start):
 
 if __name__ == "__main__":
     run_start = monotonic_ns()
-    cases = ("main", "component", "ticket", "repeat", "zero", "truncated", "mixed", "identity",
+    cases = ("main", "component", "ticket", "repeat", "zero", "truncated", "missing_done", "mixed", "identity",
              "released", "orphan_delta", "conflicting_event", "duplicate_field",
              "capped", "permission", "spoof", "unmanaged", "cancelled", "ticket_mixed",
              "ticket_repeat", "ticket_malformed", "ticket_duplicate", "ticket_zero", *BATCHES)

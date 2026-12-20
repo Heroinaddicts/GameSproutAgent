@@ -20,7 +20,7 @@ function(agent_test_weight category)
     endforeach()
 endfunction()
 
-if(AGENTAPP_TEST_LINUX_ISOLATION)
+if(AGENTAPP_TEST_LINUX_ISOLATION OR APPLE)
     # VerificationOnly gains AGENT_VERIFY_GO and ProjectProtocol gains
     # AGENT_VERIFY_ISOLATED_EXEC only in this configuration. DirectResume stops
     # after readback. OutputRouting rejects invalid export requests before exec.
@@ -29,10 +29,11 @@ if(AGENTAPP_TEST_LINUX_ISOLATION)
         Agent.Execution.TicketNamespace Agent.Execution.ProjectProtocol
         Agent.Execution.ManagedCommand Agent.Collaboration.BuiltDeliveryInputs
         Agent.Workflow.Direct Agent.Workflow.debug Agent.Workflow.spec
-        Agent.Workflow.VerificationOnly Agent.Workflow.VerificationTicket)
+        Agent.Workflow.VerificationOnly Agent.Workflow.VerificationTicket
+        Agent.Workflow.Acceptance.edits Agent.Workflow.Acceptance.tests)
     agent_test_weight(cpu Agent.Execution.TicketNamespace Agent.Execution.ProjectProtocol Agent.Workflow.Direct)
 endif()
-if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The platform page starts AgentPlatformProbe even in the default build.
     # These live checks also use TicketSandboxFixture.guest_command directly.
     agent_test_lock(isolation Agent.Desktop.ProjectRequirements
@@ -46,7 +47,7 @@ agent_test_weight(cpu Agent.Tools.ReaOfficial Agent.Tools.ReaRuntime)
 # Output and review recovery start 15 and 17 desktop hosts. The optional
 # native recovery matrix starts 22 independent relay and app-server pairs.
 # Step recovery also launches a fresh app-server for each case and cold resume.
-# ProvisionalRecovery runs its ten projects in one host and stays concurrent.
+# ProvisionalRecovery adds a warm and cold queued-input check to its shared batch.
 agent_test_lock(restart Agent.Execution.MissingRolloutRecovery
     Agent.Commands.ApprovalWorkingDirectory Agent.Collaboration.QueuedDispatchRecovery
     Agent.Collaboration.CorruptRecovery Agent.Execution.DetachedSpecConflict
@@ -56,4 +57,4 @@ agent_test_lock(restart Agent.Execution.MissingRolloutRecovery
 
 # Keep a second slot free of competing work during 20,000 receipt writes,
 # projections and cleanup. Other tests still run beside it at -j3 and -j5.
-agent_test_weight(disk Agent.Context.ReceiptHistory)
+agent_test_weight(disk Agent.Context.ReceiptHistory Agent.Context.BudgetScale)

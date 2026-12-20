@@ -22,7 +22,8 @@ private:
     QList<AgentRunRecord> Records(const QString& sessionId) const override;
     QStringList TaskRecoveryWarnings() const override;
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
-    void Unsubscribe(quint64 token) override { listeners_.remove(token); }
+    quint64 SubscribeTerminal(std::function<void(const AgentRunRecord&)> listener) override;
+    void Unsubscribe(quint64 token) override { listeners_.remove(token); terminalListeners_.remove(token); }
 
     bool Load();
     void RecordHistory(const AgentRunRecord&, const AgentTaskRecord&, bool first);
@@ -35,5 +36,6 @@ private:
     QHash<QString, QList<QString>> sessionRuns_;
     mutable QHash<QString, QList<AgentRunRecord>> orderedRuns_;
     QHash<quint64, std::function<void(const QString&)>> listeners_;
+    QHash<quint64, std::function<void(const AgentRunRecord&)>> terminalListeners_;
     quint64 nextToken_ = 0;
 };

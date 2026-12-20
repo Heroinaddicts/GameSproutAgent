@@ -64,7 +64,7 @@ private:
     QPushButton* previous_ = nullptr;
     QPushButton* next_ = nullptr;
     QLabel* page_ = nullptr;
-    QString method_;
+    QString method_, assemblySha256_;
     QList<int> listOffsets_{0}, instructionOffsets_{0};
     int nextOffset_ = -1;
     QTextBrowser* result_ = nullptr;

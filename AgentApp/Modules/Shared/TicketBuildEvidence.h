@@ -39,7 +39,7 @@ inline QString path(const QString& ticket, int revision) {
 inline bool identity(const QString& ticket, const QString& root, const QString& actor,
                      qint64 number, QJsonObject& binding, QString& error) {
     if (!WorkspaceBinding::load(ticket,binding,error)) return false;
-    if (root.isEmpty() || (binding.contains("projectRoot") && binding["projectRoot"] != root)
+    if (root.isEmpty() || binding["projectRoot"] != root
         || binding["actorId"] != actor || binding["number"].toInteger() != number)
         return TicketSource::fail(error, QStringLiteral("无法核对本次构建所属的工单工作区。"));
     return true;
@@ -75,7 +75,48 @@ inline bool settled(const QString& ticket, int revision, QString& error) {
     return pending.isEmpty() || TicketSource::fail(error,QStringLiteral("当前修订仍有未通过或中断的测试，请重新验证。"));
 }
 
-inline bool setPending(const ProjectToolCall& call, const QString& workspace, bool starting, QString& error) {
+inline QString testTarget(const ProjectToolCall& call) {
+    return WorkflowRules::detail::fingerprint({call.arguments["system"],call.arguments["mode"],call.arguments["cwd"]});
+}
+
+inline QString executionId(const ProjectToolCall& call) {
+    return WorkflowRules::detail::fingerprint({call.sessionId,call.threadId,call.turnId,call.callId});
+}
+
+// Hold the caller's write reservation from the previous snapshot through
+// the one-byte grant. Once the pipe accepts the byte, a later transport
+// error cannot prove that the guest did not execute.
+inline bool publishPending(const ProjectToolCall& call, const QString& file, const QJsonObject& binding,
+                           QJsonObject marker, QString& error, const std::function<bool()>& grant) {
+    if (!grant) return AgentApp::StateFile::Save(file,marker,error);
+    const auto read = [&](QByteArray& bytes) {
+        QFile input(file);
+        if (ProjectFileAccess::isLink(QFileInfo(input)) || !input.open(QIODevice::ReadOnly)
+            || !ProjectFileAccess::openedWithin(call.ticketDirectory,input)) return false;
+        bytes = input.readAll();
+        return input.error() == QFile::NoError;
+    };
+    QByteArray previous;
+    const bool existed = QFileInfo::exists(file);
+    if (existed && !read(previous))
+        return TicketSource::fail(error,QStringLiteral("无法保存执行前的验证依据，未放行。"));
+    marker["version"] = 1;
+    const auto pending = QJsonDocument(marker).toJson(QJsonDocument::Indented);
+    if (!AgentApp::StateFile::SaveBytes(file,pending,error)) return false;
+    if (grant()) return true;
+
+    QByteArray current;
+    QJsonObject bound;
+    if (!WorkspaceBinding::load(call.ticketDirectory,bound,error) || bound != binding
+        || !read(current) || current != pending
+        || !(existed ? AgentApp::StateFile::SaveBytes(file,previous,error) : QFile::remove(file)))
+        return TicketSource::fail(error,QStringLiteral("命令未放行，原验证依据无法安全恢复，请核对工单。"));
+    error.clear();
+    return false;
+}
+
+inline bool setPending(const ProjectToolCall& call, const QString& workspace, bool starting, QString& error,
+                       const std::function<bool()>& grant = {}) {
     const auto file = barrierPath(call.ticketDirectory,call.ticketRevision);
     WorkspaceAccess lock;
     QJsonObject binding, pending;
@@ -85,27 +126,30 @@ inline bool setPending(const ProjectToolCall& call, const QString& workspace, bo
         !identity(call.ticketDirectory,call.cwd,call.sessionId,call.ticketNumber,binding,error) ||
         binding["workspaceId"] != workspace || !pendingTargets(call.ticketDirectory,call.ticketRevision,workspace,pending,error))
         return TicketSource::fail(error,QStringLiteral("无法安全更新本次验证的执行状态。"));
-    const auto target = WorkflowRules::detail::fingerprint({call.arguments["system"],call.arguments["mode"],call.arguments["cwd"]});
-    const auto execution = WorkflowRules::detail::fingerprint({call.sessionId,call.threadId,call.turnId,call.callId});
+    const auto target = testTarget(call);
+    const auto execution = executionId(call);
     if (starting) pending[target] = execution;
     else if (pending.value(target) == execution) pending.remove(target);
     else return TicketSource::fail(error,QStringLiteral("测试执行身份已变化，未确认过期结果。"));
-    return AgentApp::StateFile::Save(file,{{"workspaceId",workspace},{"revision",call.ticketRevision},{"pending",pending}},error);
+    return publishPending(call,file,binding,{{"workspaceId",workspace},{"revision",call.ticketRevision},{"pending",pending}},
+                          error,grant);
 }
 
 // Contracted deliveries consume the latest execution of this revision. Retire
 // its old manifest before launching a replacement, including across host loss
 // before the new result can reach the workflow journal.
-inline bool beginExecution(const ProjectToolCall& call, const QJsonObject& startedBinding, QString& error) {
+inline bool beginExecution(const ProjectToolCall& call, const QJsonObject& startedBinding, QString& error,
+                           const std::function<bool()>& grant = {}) {
     const auto target = path(call.ticketDirectory,call.ticketRevision);
+    WorkspaceAccess lock;
     QJsonObject binding;
     if (call.ticketRevision < 1 || call.callId.isEmpty() || call.threadId.isEmpty() || call.turnId.isEmpty()
-        || ProjectFileAccess::isLink(QFileInfo(target))
+        || !lock.acquire(target,WorkspaceAccess::Write) || ProjectFileAccess::isLink(QFileInfo(target))
         || !identity(call.ticketDirectory,call.cwd,call.sessionId,call.ticketNumber,binding,error)
         || binding != startedBinding)
         return TicketSource::fail(error,QStringLiteral("无法核对本次交付验证的工作区。"));
-    return AgentApp::StateFile::Save(target,{{"workspaceId",binding["workspaceId"]},
-        {"revision",call.ticketRevision},{"callId",call.callId},{"pending",true}},error);
+    return publishPending(call,target,binding,{{"workspaceId",binding["workspaceId"]},
+        {"revision",call.ticketRevision},{"callId",call.callId},{"pending",true}},error,grant);
 }
 
 // Called only after the host has authenticated the supervisor receipt, never on
@@ -119,23 +163,25 @@ inline bool record(const ProjectToolCall& call, const QJsonObject& receipt, cons
     if (call.verificationOnly && (receipt["source_read_only"] != true || receipt["mode"] != "test"
         || !WorkflowRules::detail::fresh(receipt,call.callId,true)))
         return TicketSource::fail(error, QStringLiteral("缺少本次隔离只读测试的执行证明。"));
+    if (receipt["mode"] == "plugin" && !digest(receipt["plugin_sha256"].toString()))
+        return TicketSource::fail(error,QStringLiteral("构建回执缺少可核验的插件摘要。"));
     QJsonObject binding;
     if (!identity(call.ticketDirectory, call.cwd, call.sessionId, call.ticketNumber, binding, error)) return false;
-    if (call.verificationOnly && !binding.contains("projectRoot"))
-        return TicketSource::fail(error, QStringLiteral("无法确认只读测试的真实项目来源。"));
     if (!startedBinding.isEmpty() && binding != startedBinding)
         return TicketSource::fail(error, QStringLiteral("构建期间工单工作区身份已变化，请重新验证。"));
     const auto target = path(call.ticketDirectory, call.ticketRevision);
-    if (ProjectFileAccess::isLink(QFileInfo(target)))
-        return TicketSource::fail(error, QStringLiteral("工单构建清单路径无效。"));
+    WorkspaceAccess lock;
+    if (!lock.acquire(target,WorkspaceAccess::Write) || ProjectFileAccess::isLink(QFileInfo(target)))
+        return TicketSource::fail(error, QStringLiteral("无法安全更新工单构建清单。"));
     const auto execution = call.threadId.isEmpty() || call.turnId.isEmpty() ? QString{}
-        : WorkflowRules::detail::fingerprint({call.sessionId,call.threadId,call.turnId,call.callId});
+        : executionId(call);
     return AgentApp::StateFile::Save(target, {{"workspaceId",binding["workspaceId"]}, {"root",call.cwd},
         {"revision",call.ticketRevision}, {"callId",call.callId},
         {"execution",execution},
         {"system",receipt["system"]}, {"mode",receipt["mode"]}, {"cwd",receipt["cwd"]},
         {"source_read_only",receipt["source_read_only"]},
         {"reused",receipt["reused"]}, {"originalCallId",receipt["original_call_id"]}, {"evidenceKind",receipt["evidence_kind"]},
+        {"pluginSha256",receipt["plugin_sha256"]},
         {"candidate",receipt["candidate_version"]}, {"files",files}}, error);
 }
 
@@ -275,12 +321,12 @@ inline bool load(const QString& ticket, const QString& root, const Collaboration
         || evidence["reused"] != false || evidence["evidenceKind"] != "executed" || evidence["originalCallId"] != requiredCallId
         || (!requiredCandidate.isEmpty() && evidence["candidate"] != requiredCandidate)))
         return TicketSource::fail(error, QStringLiteral("缺少与当前候选版本一致的实际执行回执，请重新验证。"));
-    live = binding.contains("projectRoot");
+    live = true;
     const auto expected = binding.value("rootDriveIdentity").toString();
-    if (live && (drive ? !drive->covers(root) || !drive->matches(expected) || !drive->current()
-                       : !expected.isEmpty() || root.startsWith("//") || ProjectFileAccess::Directory(root).resolved != root))
+    if (drive ? !drive->covers(root) || !drive->matches(expected) || !drive->current()
+              : !expected.isEmpty() || root.startsWith("//") || ProjectFileAccess::Directory(root).resolved != root)
         return TicketSource::fail(error,QStringLiteral("项目驱动器映射已变化，无法核对本次构建。"));
-    if (WorkflowRules::verificationOnly(request.workflow) && (!live || evidence["mode"] != "test"
+    if (WorkflowRules::verificationOnly(request.workflow) && (evidence["mode"] != "test"
         || evidence["source_read_only"] != true || evidence["reused"] != false || evidence["evidenceKind"] != "executed"))
         return TicketSource::fail(error, QStringLiteral("本次验证缺少只读隔离测试证明，请重新验证。"));
     return !contracted || verifyExecution(request,evidence,error);

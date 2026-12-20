@@ -15,11 +15,14 @@ bool reject(QString& error) {
     return false;
 }
 
-QString path(const QString& root, const NativeSpecBinding& key, const QString& turn, bool create = false) {
+QString path(const QString& root, const NativeSpecBinding& key, const QString& turn, bool create = false,
+             const QString& conflict = {}) {
     if (!QDir::isAbsolutePath(root) || key.project.isEmpty() || key.actor.isEmpty() || key.thread.isEmpty()) return {};
     const QDir dir(QDir(root).filePath("native-spec-bindings"));
     if (ProjectFileAccess::isLink(QFileInfo(dir.path())) || (create && !dir.mkpath("."))) return {};
-    const auto identity = QJsonDocument(QJsonArray{key.project,key.actor,key.thread,turn}).toJson(QJsonDocument::Compact);
+    QJsonArray parts{key.project,key.actor,key.thread,turn};
+    if (!conflict.isEmpty()) parts.append(conflict);
+    const auto identity = QJsonDocument(parts).toJson(QJsonDocument::Compact);
     const auto file = dir.filePath(QString::fromLatin1(QCryptographicHash::hash(identity,QCryptographicHash::Sha256).toHex()) + ".json");
     const QFileInfo info(file);
     if (ProjectFileAccess::isLink(info) || (info.exists() && (!info.isFile() || info.size() > 16384))) return {};
@@ -43,7 +46,7 @@ struct PageClaims {
     }
 };
 
-// Match only native headers in this page. Repeated claims stay invalid even
+// Match only audited native headers. Repeated claims stay invalid even
 // when a later header looks valid or contains the same user message.
 PageClaims claimsFor(const QString& thread, const QJsonArray& turns) {
     PageClaims claims;
@@ -80,6 +83,21 @@ bool NativeSpecBinding::stage(const QString& root, const QString& queuedSubmissi
     if (file.isEmpty() || revision < 0 || request.isEmpty() || queuedSubmissionId.trimmed().isEmpty() ||
         queuedSubmissionId.size() > 512 || input.isEmpty() || input.first().toObject()["type"] != "text")
         return reject(error);
+    // A detached idle check may free the execution slot while leaving an
+    // ambiguous submission unresolved. Preserve it before reusing the slot.
+    const auto archived = path(root,*this,{},false,queuedSubmissionId);
+    NativeSpecBinding prior{project,actor,thread};
+    if (archived.isEmpty() || QFileInfo::exists(archived) || !prior.read(root,{},error)) return reject(error);
+    if (!prior.submission.isEmpty()) {
+        const auto archive = path(root,prior,{},false,prior.submission);
+        auto conflict = record(prior);
+        conflict["conflict"] = true;
+        QJsonObject existing;
+        if (prior.submission == queuedSubmissionId || archive.isEmpty() ||
+            !AgentApp::StateFile::Load(archive,existing,error) ||
+            (!existing.isEmpty() && existing != conflict)) return reject(error);
+        if (existing.isEmpty() && !AgentApp::StateFile::Save(archive,conflict,error)) return false;
+    }
     submission = queuedSubmissionId;
     turn.clear();
     requestHash = digest(request);

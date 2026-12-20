@@ -276,14 +276,16 @@ class TicketGroupingTests(unittest.TestCase):
 
         manifest = ReceiptManifest(root,"project","actor",1,2,"bound")
         directory = manifest.path.parent
-        save(directory/"identity.json",dict(projectId="project",actorId="actor",number=1,workspaceId="bound"))
+        workspace = root/"current-source"
+        save(directory/"identity.json",dict(projectId="project",actorId="actor",number=1,workspaceId="bound",
+                                             projectRoot=str(workspace)))
         ticket = module.ticket_module
-        ticket.io_path(directory/"workspace"/"src").mkdir(parents=True)
+        ticket.io_path(workspace/"src").mkdir(parents=True)
         def record(key,name,output,**facts):
             path = root/"project-tool-runs"/digest(b"actor")/(digest(f"thread\0running\0{key}".encode())+".json")
             save(path,dict(session="actor",thread="thread",turn="running",id=key,name=name,args=self.args[name],
-                           ticketNumber=1,ticketRevision=2,workspaceId="bound",cwd=str(directory/"workspace"),
-                           importsVersion=digest(b""),startedMs=len(manifest.entries)+1,status="completed",
+                           ticketNumber=1,ticketRevision=2,workspaceId="bound",cwd=str(workspace),
+                           ticketDirectory=str(directory),startedMs=len(manifest.entries)+1,status="completed",
                            output=json.dumps(output),**facts))
             manifest.add(path)
 

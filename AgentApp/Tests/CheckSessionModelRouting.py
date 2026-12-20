@@ -62,7 +62,8 @@ def seed_running_ticket(root, profile):
                "received": True, "paths": [], "createdMs": i}
               for i, (action, actor) in enumerate((("create", main), ("accept", owner)), 1)]
     save(orders / "1.json", {"version": 1, "number": 1, "project": "p", "requester": main, "responder": owner,
-                             "title": "Route test", "acceptance": "Check tools", "events": events})
+                             "title": "Route test", "acceptance": "Check tools", "events": events,
+                             "workflow":dict(mode="standard",stage="work",specRevision=0,verificationOnly=False)})
     ticket = profile / "workspaces" / hashlib.sha256(b"p").hexdigest() / "tickets" / "1"
     ticket.mkdir(parents=True)
     save(ticket / "identity.json", dict(version=1, workspaceId=str(uuid.uuid4()), projectId="p", actorId=owner,
@@ -144,6 +145,7 @@ def native(root):
     url = urlsplit(endpoint)
     assert url.hostname == "127.0.0.1" and url.port not in json.loads(os.environ["AGENT_ROUTE_UPSTREAM_PORTS"])
     phase = os.environ["AGENT_SESSION_ROUTE_PHASE"]
+    recovery = os.getenv("AGENT_ROUTE_FAILURE")
     routes = {}
     catalogs = {}
     from NativeQueueFixture import NativeQueue, UnavailableQueue
@@ -214,6 +216,11 @@ def native(root):
                       "cwd": params["cwd"], "sandbox": sandbox, "approvalPolicy": params["approvalPolicy"],
                       "approvalsReviewer": params["approvalsReviewer"]}
             if method == "thread/resume":
+                if recovery:
+                    assert turns[-1]["status"] == "failed" and turns[-1]["error"]["message"]=="fixture-native-failed"
+                    status = "active" if recovery=="active" else "systemError"
+                    result["thread"]["status"] = dict(type=status,activeFlags=[])
+                    trace("resume-status",thread=thread,status=status,terminal=turns[-1]["status"])
                 native_history.resume(params, result["thread"])
         elif method in PAGES:
             thread = params["threadId"]
@@ -246,11 +253,30 @@ def native(root):
                   mode_model=params.get("collaborationMode", {}).get("settings", {}).get("model"))
             live = host_state(root / "profile", "budget/sessions.json")["agents"]
             bound, = [r for r in live.values() if r.get("thread") == thread]
-            window = 1048576 if prompt in ("child-first", "child-resumed") else 98304
+            window = 1048576 if prompt in ("child-first", "child-resumed") or (
+                recovery and recovery!="same" and prompt!="first request") else 98304
             assert not bound.get("modelRouteError") and bound["budgetPolicy"] == dict(
                 window=window,reserve=4096,margin=8), (prompt,bound.get("budgetPolicy"))
             notify("turn/started", threadId=thread, turn=result["turn"])
             definitions = catalogs[thread]
+            if recovery:
+                # Route a real request through the deployed relay before reporting
+                # the native outcome. Keep the failed turn in the authoritative store.
+                response = request(endpoint, model, thread, prompt, [])
+                snapshot = root/(thread+".json")
+                items = [dict(type="userMessage",id="user-"+turn,content=[dict(type="text",text=prompt)])]
+                if prompt=="first request":
+                    finished = dict(result["turn"],status="failed",items=items,
+                                    error=dict(message="fixture-native-failed",codexErrorInfo=None,additionalDetails=None))
+                else:
+                    reply = response["output"][0]["content"][0]["text"]
+                    items.append(dict(type="agentMessage",id="answer-"+turn,text=reply))
+                    finished = dict(result["turn"],status="completed",items=items)
+                for item in items:
+                    notify("item/completed",threadId=thread,turnId=turn,item=item)
+                save(snapshot,[*json.loads(snapshot.read_bytes()),finished])
+                notify("turn/completed",threadId=thread,turn=finished)
+                continue
             verify_project_edits(root, prompt, params, turn, definitions, notify)
             assert EDIT_TOOLS | {"ticket_create_file"} <= definitions.keys()
             tools = [{"type":"function", "name":name, "parameters":d["inputSchema"]}
@@ -279,7 +305,7 @@ def native(root):
             notify("turn/completed", threadId=thread, turn=finished)
 
 
-def exercise(agent, driver, host, root, servers):
+def exercise(agent, driver, host, root, servers, recovery=None):
     profile, project = root / "profile", root / "project"
     profile.mkdir()
     project.mkdir()
@@ -312,7 +338,7 @@ def exercise(agent, driver, host, root, servers):
         server.input_tokens = 71 if label == "a" else 200000
         server.expected_authorization = ["Bearer " + env[key_var]]
         server.prefix, server.receipts, server.reply_text = "/" + label + "/v1", [], "answer from " + label.upper()
-        server.response_output = lambda body, current=server: model_output(current, body)
+        server.response_output = None if recovery else lambda body, current=server: model_output(current, body)
         profiles.append({"id": "service-" + label, "name": "Service " + label, "model": SHARED_MODEL,
                          "baseUrl": f"http://127.0.0.1:{server.server_port}{server.prefix}",
                          "contextWindow": 98304 if label == "a" else 1048576})
@@ -340,7 +366,9 @@ if Path(sys.argv[0]).name == "budget_guard.py":
                AGENT_PROTOCOL_DIR=str(root), AGENT_ROUTE_UPSTREAM_PORTS=json.dumps(ports),
                QT_QPA_PLATFORM="offscreen", AGENT_TEST_RELAY_HOOK=str(root / "sitecustomize.py"), PYTHONDONTWRITEBYTECODE="1")
     exits = {}
-    for phase in ("first", "resume"):
+    if recovery:
+        env["AGENT_ROUTE_FAILURE"] = recovery
+    for phase in (("first","resume") if not recovery or recovery=="restart" else ("first",)):
         child = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
                                env={**env, "AGENT_SESSION_ROUTE_PHASE": phase}, capture_output=True, timeout=48)
         log = child.stdout + child.stderr
@@ -356,7 +384,7 @@ if Path(sys.argv[0]).name == "budget_guard.py":
                 trace = trace.replace(env["AGENT_FIXTURE_SESSION_KEY_" + key].encode(), b"[redacted]")
             raise AssertionError((phase, child.returncode, root, (log + trace)[-3500:].decode(errors="replace")))
 
-        if phase == "first":
+        if phase == "first" and not recovery:
             states = json.loads((profile / "budget/sessions.json").read_bytes())["agents"]
             windows = {row["modelProfileId"]: row["usage"] for row in states.values() if row.get("usage")}
             policies = {row["modelProfileId"]: row["budgetPolicy"] for row in states.values() if row.get("usage")}
@@ -370,6 +398,31 @@ if Path(sys.argv[0]).name == "budget_guard.py":
     assert (root / "guard-audited").exists() and not (root / "blocked-upstream").exists(), root
     rows = [json.loads(line) for line in (root / "native.jsonl").read_bytes().splitlines()]
     turns = [r for r in rows if r["method"] == "turn/start"]
+    if recovery:
+        prompts = ["first request"] if recovery=="active" else ["first request","请说明上一轮失败的原因"]
+        assert [r["prompt"] for r in turns]==prompts and len({r["thread"] for r in turns})==1, rows
+        status = [r for r in rows if r["method"]=="resume-status"]
+        if recovery=="same":
+            assert not status, status
+        else:
+            assert status and all(r["terminal"]=="failed" and r["status"]==(
+                "active" if recovery=="active" else "systemError") for r in status), rows
+            if recovery=="restart":
+                assert turns[-1]["phase"]=="resume" and all(r["phase"]=="resume" for r in status),rows
+        audit = [json.loads(line) for line in (root/"peer-queue.jsonl").read_bytes().splitlines()]
+        added, started, deleted = [[r["id"] for r in audit if r["method"]=="thread/queue/"+op]
+                                   for op in ("add","start","delete")]
+        assert len(set(added))==len(added)==2 and started==added[:len(prompts)] and deleted==added[len(prompts):],audit
+        assert all(r["thread"]==turns[0]["thread"] for r in audit),audit
+        assert json.loads((root/"peer-queue.json").read_bytes())=={}
+        expected = [prompts,[]] if recovery in ("same","active") else [prompts[:1],prompts[1:]]
+        for server, sent in zip(servers, expected):
+            calls = [r for r in server.receipts if r["path"]==server.prefix+"/responses"]
+            assert len(calls)==len(sent) and all(r["auth_matches"] for r in server.receipts),server.receipts
+            for receipt,prompt in zip(calls,sent):
+                assert prompt in str(receipt["input"]),receipt
+        print("C1",recovery,"native starts",len(turns),"provider calls",[len(p) for p in expected],flush=True)
+        return
     assert [r["prompt"] for r in turns] == ["main-first", "child-first", "main-again", "child-resumed", "child-default"], turns
     assert all(r["model"] == SHARED_MODEL and r["mode_model"] in (None, SHARED_MODEL) for r in turns)
     main, component = turns[0]["thread"], turns[1]["thread"]
@@ -423,7 +476,9 @@ if __name__ == "__main__":
             (root / "native-error.log").write_text(traceback.format_exc(), encoding="utf-8")
             raise
     else:
-        agent, driver, host, scratch = (Path(arg).resolve() for arg in sys.argv[1:])
+        agent, driver, host, scratch = (Path(arg).resolve() for arg in sys.argv[1:5])
+        recovery = sys.argv[5] if len(sys.argv)>5 else None
+        assert recovery in (None,"same","switch","restart","active")
         scratch.mkdir(parents=True, exist_ok=True)
         root = Path(tempfile.mkdtemp(prefix="session-route-", dir=scratch))
         print("Session routing fixture:", root, flush=True)
@@ -431,7 +486,7 @@ if __name__ == "__main__":
             for server in (a, b):
                 threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                exercise(agent, driver, host, root, (a, b))
+                exercise(agent, driver, host, root, (a, b),recovery)
             finally:
                 a.shutdown()
                 b.shutdown()

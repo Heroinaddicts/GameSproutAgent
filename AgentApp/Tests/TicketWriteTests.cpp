@@ -253,6 +253,21 @@ struct TicketWriteFixture {
         restart();
         deny(c);
         check(version(path) == hash("complete") && load(receipt) == changed,"replay rewrote damaged evidence");
+        for (const auto& bytes : {QByteArray("{"), QByteArray(), QByteArray(R"({"version":999})")}) {
+            writeFile(receipt,bytes);
+            restart();
+            int replies = 0;
+            execute(c,[&](bool ok,const QString& text) {
+                const auto body = QJsonDocument::fromJson(text.toUtf8()).object();
+                check(!ok && body["code"]=="RECEIPT_UNVERIFIED","damaged original lacks refusal evidence");
+                ++replies;
+            });
+            const auto history = tools.Records(c.sessionId);
+            check(replies==1 && tools.jobs_.isEmpty() && !history.isEmpty() &&
+                  history.last().call.callId==c.callId && history.last().status=="unknown" &&
+                  version(receipt)==hash(bytes) && version(path)==hash("complete"),
+                  "damaged original was changed, retried or treated as a known outcome");
+        }
     }
 
 #ifdef Q_OS_WIN
@@ -333,7 +348,7 @@ struct TicketWriteFixture {
         check(version(ledger)==intent,"call replay consumed the pending write");
     }
 
-    void ticketOutput() {
+    void ticketOutput(bool chinese = false) {
         struct Roster final : ISessionRoster {
             std::optional<SessionRosterEntry> FindSession(const QString& project, const QString& actor) const override {
                 if (project == "demo" && actor == "actor") return SessionRosterEntry{"lead","thread",{"Owner"}};
@@ -363,17 +378,36 @@ struct TicketWriteFixture {
         create.arguments["path"] = name;
         create.outputDirectory = directory;
         create.outputDriveIdentity = QStringLiteral("");
-        const auto invoke = [&](const ProjectToolCall& c, bool allowed, bool expected, bool lateStop = false) {
+        const auto invoke = [&](const ProjectToolCall& c, bool allowed, bool expected, Stop stop = Stop::None) {
+            QSemaphore held, resume;
+            if (stop==Stop::Before) {
+                tools.pool_.setMaxThreadCount(1);
+                tools.pool_.start([&] {
+                    held.release();
+                    if (!resume.tryAcquire(1,10000)) qFatal("early cancellation barrier timed out");
+                });
+                check(held.tryAcquire(1,10000),"could not hold the replay worker");
+            }
             int count = 0;
             QString result;
             tools.ScheduleTicketOutput(c,{"Owner"},project,turn,records,roster,[&](bool ok,const QString& text) {
-                check(ok == expected && !text.isEmpty(),"unexpected ticket output result");
+                if (ok != expected || text.isEmpty()) {
+                    const auto code = QJsonDocument::fromJson(text.toUtf8()).object()["code"].toString();
+                    throw std::runtime_error(QStringLiteral("Unexpected output result call=%1 chinese=%2 expected=%3 actual=%4 code=%5")
+                                             .arg(c.callId).arg(chinese).arg(expected).arg(ok).arg(code).toStdString());
+                }
+                if (stop==Stop::Before || (c.callId=="publish" && c.cancelled && c.cancelled->load()))
+                    check(text==QStringLiteral("已取消工单输出核验。"),"cancelled recheck changed the publication verdict");
                 result = text;
                 ++count;
             });
             if (!allowed) check(count == 1 && tools.jobs_.isEmpty(),"unauthorized publication scheduled");
+            if (stop==Stop::Before) {
+                tools.Cancel(c.sessionId,c.turnId);
+                resume.release();
+            }
             check(tools.pool_.waitForDone(10000),"output worker did not finish");
-            if (lateStop) tools.Cancel(c.sessionId,c.turnId);
+            if (stop==Stop::After) tools.Cancel(c.sessionId,c.turnId);
             tools.Update(nullptr);
             check(count == 1,"missing output reply");
             return QJsonDocument::fromJson(result.toUtf8()).object();
@@ -426,7 +460,30 @@ struct TicketWriteFixture {
         stage.name = "ticket_stage_text";
         stage.arguments = {{"path",name},{"kind","replacement"},{"text","report\n"}};
         deny(stage);
+        auto prefix = stage;
+        prefix.callId = "stage-prefix";
+        prefix.arguments["kind"] = "more";
+        const auto first = chinese ? QStringLiteral("第一段中文内容\n").repeated(150) : QStringLiteral("first part\n");
+        const auto last = chinese ? QStringLiteral("第二段中文结尾\n").repeated(150) : QStringLiteral("report\n");
+        const auto combined = (first + last).toUtf8();
+        prefix.arguments["text"] = first;
+        const auto partial = invoke(prefix,true,true)["draft_id"].toString();
+        check(partial == receiptId(prefix) && !QFileInfo::exists(directory),"unfinished draft published early");
+        restart();
+        auto premature = create;
+        premature.callId = "premature";
+        premature.arguments = {{"path",name},{"draft_id",partial}};
+        check(invoke(premature,true,false)["code"]=="INCOMPLETE_DRAFT" && !QFileInfo::exists(directory),
+              "unfinished draft accepted as a complete file");
+        restart();
+        stage.arguments["text"] = last;
+        stage.arguments["previous_id"] = partial;
         stage.arguments["kind"] = "file";
+        auto otherPath = stage;
+        otherPath.callId = "different-path";
+        otherPath.arguments["path"] = "@output/sub/other.txt";
+        check(invoke(otherPath,true,false)["code"]=="INVALID_DRAFT" && !QFileInfo::exists(directory),
+              "unfinished draft extended at a different path");
         const auto draft = invoke(stage,true,true)["draft_id"].toString();
         check(draft == receiptId(stage) && !QFileInfo::exists(directory),"staging wrote a file or lost its draft");
         create.arguments = {{"path",name},{"draft_id",draft}};
@@ -437,21 +494,47 @@ struct TicketWriteFixture {
               "staged content followed a changed output directory");
         project.outputDirectory = directory;
         const auto path = directory + "/sub/result.txt";
-        const auto saved = invoke(create,true,true,true);
-        check(saved["ok"] == true && saved["path"] == name && saved["output_path"] == path
-              && saved["version"] == hash("report\n") && version(path) == hash("report\n"),"invalid output receipt");
-        check(!QFileInfo::exists(root+"/@output") && !QFileInfo::exists(ledger),"output changed source workspace");
+        restart();
+        check(!QFileInfo::exists(directory),"rejected output left files in the authorized directory");
+        if (chinese) {
+            // Lose the completion callback after the only successful publication.
+            ToolRunModule process;
+            process.root_ = tools.root_;
+            process.ScheduleTicketOutput(create,{"Owner"},project,turn,records,roster,
+                                         [](bool,const QString&) { qFatal("unexpected callback before Update"); });
+            check(process.pool_.waitForDone(10000) && process.jobs_.size()==1
+                  && process.jobs_.first()->result.result().success && version(path)==hash(combined),
+                  "interrupted output did not publish the authorized Chinese draft");
+        }
         const auto receipt = receipts + "/" + receiptId(create) + ".json";
+        if (chinese) {
+            check(load(receipt)["status"]=="running","interruption did not precede the host completion");
+        }
+        // A late stop cannot reverse a completed write or a successful recovery check.
+        const auto saved = invoke(create,true,true,Stop::After);
+        check(saved["ok"] == true && saved["path"] == name && saved["output_path"] == path
+              && saved["version"] == hash(combined) && version(path) == hash(combined),"invalid output receipt");
+        check(!QFileInfo::exists(root+"/@output") && !QFileInfo::exists(ledger),"output changed source workspace");
         const auto before = version(receipt);
         restart();
+        auto preCancelled = create;
+        preCancelled.cancelled = std::make_shared<std::atomic_bool>(true);
+        invoke(preCancelled,true,false);
+        check(version(receipt)==before && version(path)==hash(combined),"pre-cancelled recheck changed the publication");
+        invoke(create,true,false,Stop::Before);
+        check(version(receipt)==before && load(receipt)["status"]=="completed" && version(path)==hash(combined),
+              "cancelled recheck lost the existing publication");
+        restart();
         check(invoke(create,true,true) == saved && version(receipt) == before,"lost output on replay");
+        check(QDir(directory+"/sub").entryList(QDir::Files|QDir::Hidden)==QStringList{"result.txt"}
+              && version(path)==hash(combined),"replay duplicated or changed the published draft");
         project.outputDirectory = directory + "-revoked";
         deny(create);
         project.outputDirectory = directory;
         auto collision = create;
         collision.callId = "other-create";
         collision.arguments = {{"path",name},{"content","replacement"}};
-        check(invoke(collision,true,false)["code"] == "ALREADY_EXISTS" && version(path) == hash("report\n"),
+        check(invoke(collision,true,false)["code"] == "ALREADY_EXISTS" && version(path) == hash(combined),
               "existing output overwritten");
         writeFile(path,"external change");
         check(invoke(create,true,false)["code"] == "OUTPUT_CHANGED" && version(path) == hash("external change")
@@ -482,6 +565,64 @@ struct TicketWriteFixture {
         save(receipts + "/" + receiptId(lost) + ".json",changed);
         restart();
         invoke(lost,false,false);
+    }
+
+    void failedInitialIndex(bool cold) {
+        const auto c = patch("not-admitted","old","updated");
+        const auto manifest=ticket+"/receipts-1.json", original=receipts+"/"+receiptId(c)+".json";
+        QString error;
+        check(tools.PrepareReceipts("demo","actor",1,1,error),"cannot create initial index");
+        check(QFile::rename(manifest,manifest+".saved") && QDir().mkdir(manifest),"cannot block initial index");
+        int replies=0;
+        execute(c,[&](bool ok,const QString& why){ if (!ok && !why.isEmpty()) ++replies; });
+        check(replies==1 && tools.jobs_.isEmpty() && version(target)==hash("old") &&
+              !QFileInfo::exists(ledger),"initial index failure admitted a write");
+        check(QDir().rmdir(manifest) && QFile::rename(manifest+".saved",manifest),"cannot restore initial index");
+        if (cold) restart();
+        check(tools.PrepareReceipts("demo","actor",1,1,error),"index remains unavailable after initial failure");
+        const auto refs=load(manifest)["items"].toArray();
+        if (QFileInfo::exists(original)) {
+            check(load(original)["status"]=="failed" && refs.size()==1 &&
+                  refs.first().toObject()["id"]==receiptId(c) && refs.first().toObject()["sha256"]==version(original),
+                  "initial admission failure recovered as a running or unknown action");
+        } else check(refs.isEmpty(),"index referenced a nonexistent intent");
+        for (const auto& record : tools.Records(c.sessionId))
+            check(record.status=="failed","unexecuted action blocks later work");
+        auto retry=patch("explicit-retry","old","updated");
+        retry.turnId="next-turn";
+        check(run(retry)["status"]=="completed" && version(target)==hash("updated"),
+              "new turn could not retry a rejected edit");
+    }
+
+    void failedTerminalIndex() {
+        const auto c = patch("index-unavailable","old","updated");
+        const auto manifest = ticket+"/receipts-1.json", original = receipts+"/"+receiptId(c)+".json";
+        int replies = 0;
+        QString result;
+        execute(c,[&](bool ok,const QString& text){
+            check(ok,"index-only failure overturned a completed write");
+            result = text;
+            ++replies;
+        });
+        check(tools.pool_.waitForDone(10000) && replies==0 && version(target)==hash("updated") &&
+              load(original)["status"]=="running","worker failed before index fault injection");
+        check(QFile::rename(manifest,manifest+".saved") && QDir().mkdir(manifest),"cannot block terminal index");
+        tools.Update(nullptr);
+        const auto row = load(original);
+        const auto terminal = version(original);
+        check(replies==1 && row["status"]=="completed" && row["output"]==result &&
+              output(row)["version"]==hash("updated") && QFileInfo(manifest).isDir(),
+              "terminal original or corresponding callback lost with index failure");
+        check(QDir().rmdir(manifest) && QFile::rename(manifest+".saved",manifest),"cannot unblock index");
+        const auto stale = load(manifest)["items"].toArray();
+        check(stale.size()==1 && stale.first().toObject()["sha256"]!=terminal,"index failure not reproduced");
+        restartAndReplay(c,row);
+        QString error;
+        check(tools.PrepareReceipts("demo","actor",1,1,error),"terminal index repair failed");
+        const auto refs = load(manifest)["items"].toArray();
+        check(refs.size()==1 && refs.first().toObject()["id"]==receiptId(c) &&
+              refs.first().toObject()["sha256"]==terminal && version(original)==terminal &&
+              version(target)==hash("updated"),"repair changed the write or failed to restore the original digest");
     }
 
     void verifyReadOnlyBoundary() {
@@ -1176,6 +1317,9 @@ int main(int argc,char** argv) {
         TicketWriteFixture{}.ordinaryOutputReceipt();
         wrongWorkspaceBinding();
         TicketWriteFixture{}.ticketOutput();
+        TicketWriteFixture{}.ticketOutput(true);
+        TicketWriteFixture{}.failedTerminalIndex();
+        for (bool cold : {false,true}) TicketWriteFixture{}.failedInitialIndex(cold);
         TicketWriteFixture{}.verifyReadOnlyBoundary();
         unavailablePlatform();
         concurrentEdits(false);

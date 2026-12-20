@@ -194,9 +194,9 @@ def check_restart(agent, host, root):
 def main(agent, host):
     scratch = tempfile.TemporaryDirectory(prefix="agent-quarantine-")
     try:
-        check_graph(agent, host, Path(scratch.name) / "graph")
-        check_waiting(agent, host, Path(scratch.name) / "waiting")
-        check_restart(agent, host, Path(scratch.name) / "restart")
+        check_graph(agent, host, Path(scratch.name).resolve() / "graph")
+        check_waiting(agent, host, Path(scratch.name).resolve() / "waiting")
+        check_restart(agent, host, Path(scratch.name).resolve() / "restart")
     finally:
         # After a simulated crash the relay exits on EOF. Windows keeps its
         # working directory locked until the last subprocess handle closes.

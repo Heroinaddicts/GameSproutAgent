@@ -5,6 +5,16 @@
 #include "TicketPaths.h"
 
 namespace SessionDirectories {
+// Match the representation returned by QFile::decodeName on Darwin without
+// conflating distinct names on case-sensitive volumes.
+inline QString normalizedPath(const QString& path) {
+#ifdef Q_OS_MACOS
+    return path.normalized(QString::NormalizationForm_C);
+#else
+    return path;
+#endif
+}
+
 inline bool samePath(const QString& left, const QString& right) {
 #ifdef Q_OS_WIN
     return left.compare(right, Qt::CaseInsensitive) == 0;
@@ -37,7 +47,14 @@ inline bool checkRoot(const QString& path, const ProjectFileAccess::DriveBinding
     if (tail.isEmpty() || !ProjectFileAccess::resolve(volume, tail).isEmpty()) {
         const ProjectFileAccess::Directory root(path, &drive);
         const QFileInfo info(path);
-        if (samePath(root.resolved, path) && info.isDir() && !ProjectFileAccess::isLink(info)) {
+        bool matches = samePath(root.resolved,path);
+#ifdef Q_OS_MACOS
+        // Only the initial selection may adopt a different spelling. Opening
+        // that entry succeeded and every component was checked for links.
+        if (spelling && !root.resolved.isEmpty() && root.current())
+            matches = root.resolved.compare(normalizedPath(path),Qt::CaseInsensitive) == 0;
+#endif
+        if (matches && info.isDir() && !ProjectFileAccess::isLink(info)) {
             if (spelling) *spelling = root.resolved;
             return true;
         }
@@ -75,7 +92,7 @@ inline bool boundProject(IProjectModule& projects, const QString& id, AgentProje
 // Loading the project registry must never wait for a disconnected network drive.
 // Use the same lexical rules on load, edit and before opening the workspace.
 inline bool normalizeAdditional(QString& path, QString& error) {
-    path = QDir::fromNativeSeparators(path.trimmed());
+    path = normalizedPath(QDir::fromNativeSeparators(path.trimmed()));
 #ifdef Q_OS_WIN
     const bool absolute = path.size() >= 3 && path.at(0).isLetter() && path.at(0).unicode() <= 127
         && path.mid(1, 2) == ":/";
@@ -127,6 +144,7 @@ inline QStringList resolveChecked(const QString& projectPath, const QStringList&
     }
     QStringList directories;
     for (auto relative : relativeDirectories) {
+        relative = normalizedPath(relative);
         relative.replace('\\', '/');
         if (!outsideScratch(relative, error)) return {};
         if (relative == ".") {

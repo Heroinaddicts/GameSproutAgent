@@ -4,7 +4,6 @@
 #include "CodexAdapterModule.h"
 #include "CodexApprovalPolicy.h"
 #include "NativeTurnOutcome.h"
-#include "OutputDraft.h"
 #include "../Shared/DeliveryContract.h"
 #include "../Shared/ProjectOutputPath.h"
 #include "../Shared/SessionDirectories.h"
@@ -419,7 +418,7 @@ std::optional<DocumentOutput::Policy> CodexAdapterModule::ResolveOutput(
             // A different user message may have followed the interrupted work.
             // Never let that message supply a destination or a workflow on resume.
             const auto& selected = *session.resume;
-            auto output = DocumentOutput::History{}.plan(actor,session.threadId,project,selected.request,true,error);
+            auto output = DocumentOutput::History{}.plan(project,selected.request,true,error);
             if (!output) return std::nullopt;
             if (selected.project != project.id || output->guarded) {
                 error = QStringLiteral("原任务不属于当前项目的直接开发流程，未执行。");
@@ -446,16 +445,18 @@ std::optional<DocumentOutput::Policy> CodexAdapterModule::ResolveOutput(
                     !row["continuationTurns"].toArray().contains(topic.lastAttemptTurn)) continue;
                 const auto source = row["turnId"].toString(), original = row["userRequest"].toString();
                 if (matched || row["current"] != true || row["completed"] != false ||
-                    source.isEmpty() || original.isEmpty() || CoordinatesProject(actor)) {
+                    source.isEmpty() || original.isEmpty() || row["handedOff"] == true) {
                     error = QStringLiteral("续作回合所属的任务已变化或结束，未启动新任务。");
                     return std::nullopt;
                 }
                 matched = true;
+                // A newly appointed coordinator retains the original objective
+                // and task ID. Only the coordinator's dispatch tools are granted.
                 topic.lastUserTurn = source;
                 topic.lastUserRequest = original;
             }
         }
-        auto output = topic.plan(actor,session.threadId,project,request,kind == CodexInputKind::User,error);
+        auto output = topic.plan(project,request,kind == CodexInputKind::User,error);
         if (output && (verification || output->verificationOnly)) output->restrictToVerification();
         return output;
     }
@@ -526,7 +527,7 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
         const bool projectCommands = boundTurn && owner.id == actor && owner.threadId == thread &&
             (role == AgentContextRole::ProjectLead || role == AgentContextRole::ComponentLead) &&
             CanRunProjectCommands(actor,*live) && policy.Matches(live->effectiveSettings,"sandboxPolicy",roots);
-        const bool nativeCommands = projectCommands && output.scratch.bound() && !managedPowerShell_.isEmpty() &&
+        const bool nativeCommands = projectCommands && output.scratch.bound() && !managedShell_.isEmpty() &&
             (live->startingTurn || live->nativeCommands) &&
             owner.approvalMode == AgentApprovalMode::FullAccess && live->mode == AgentApprovalMode::FullAccess;
         const auto responsibility = child == children_.cend() ? owner.responsibility : child->task.spec.goal;
@@ -559,8 +560,11 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
                 error = QStringLiteral("无法核对解释请求的原生提交身份，未绑定费用。");
                 return false;
             }
-            output.taskId = OutputDraftStore::digest({"explanation",project.id,actor,thread,submission});
             facts["explanation_only"] = true;
+        }
+        if (boundTurn && !live->isolatedWorkOrder && actor == owner.id && output.taskId.isEmpty()) {
+            error = QStringLiteral("本次任务缺少持久化身份，未绑定费用。");
+            return false;
         }
         // The original source owns the task, spec and draft. The relay looks
         // up a rejected proposal by the last attempt in that same task only.
@@ -573,12 +577,19 @@ bool CodexAdapterModule::BindContext(const QString& actor, const QString& thread
         output.bindParts(facts,!live->sessionWork.isEmpty(),live->isolatedWorkOrder,
                          live->documents.sources,boundTurn ? live->publication.progress() : QJsonObject{});
         if (nativeCommands) {
+#ifdef Q_OS_MACOS
+            facts["execution_os"] = "macOS";
+            facts["execution_environment"] = "exec_command runs /bin/zsh in cwd on this Mac without a login shell or TTY. "
+                "Use write_stdin only for a live session from this turn. Remove temporary files before exiting. "
+                "When published, run_project_command runs offline Linux /bin/sh in a disposable copy.";
+#else
             facts["execution_os"] = "Windows";
             facts["execution_environment"] = "exec_command runs managed Windows PowerShell in cwd on the actual host. "
                 "Put all one-off scripts, caches and temporary files in $env:AGENTAPP_SCRATCH and finish using them "
                 "in that same command. The host creates and reclaims it. Never guess the output root. "
                 "Use write_stdin only for a live session from this turn. When published, run_project_command is "
                 "an optional offline Linux /bin/sh in a disposable copy, not the Windows host.";
+#endif
         } else if (projectCommands) {
             facts["execution_os"] = "Linux";
             facts["shell"] = "/bin/sh";

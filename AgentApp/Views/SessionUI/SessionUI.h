@@ -14,6 +14,7 @@
 #include "../../Modules/Shared/BackgroundQueue.h"
 
 #include <QHash>
+#include <QPointer>
 #include <QStringList>
 #include <optional>
 
@@ -26,6 +27,8 @@ class IAgentTaskModule;
 class QActionGroup;
 class ReaAnalysisDialog;
 class SkillSuggestions;
+class InputComposition;
+class QDialog;
 class QTimer;
 
 class SessionUI final : public ISessionUI, public IAgentTracePage, public IWorkbenchNavigation {
@@ -47,10 +50,13 @@ private:
     void QueueConversation();
     void FlushVisiblePage();
     QTimer* refreshTimer_ = nullptr;
+    QPointer<QDialog> recordDialog_;
+    bool openingRecord_ = false;
     bool traceDirty_=false, conversationDirty_=false, commandsDirty_=false, toolsDirty_=false;
     quint64 traceSubscription_ = 0;
     QStackedWidget* stack_ = nullptr;
     SkillSuggestions* skillSuggestions_ = nullptr;
+    InputComposition* composition_ = nullptr;
     TraceWorkspace* tracePage_ = nullptr;
     TicketBoard* board_ = nullptr;
     IAgentTracePage* detail_ = nullptr;
@@ -86,6 +92,7 @@ private:
     AgentApp::BackgroundQueue summaries_;
     quint64 selectionEpoch_=0, reportRequest_=0;
     QList<ConversationDelivery> deliveries_;
+    QHash<QPair<QString,QString>,QList<qsizetype>> deliveriesByTurn_;
     QList<CollaborationRequest> conversationOrders_;
     void RefreshOutgoing();
     void UpdateDispatchNotice(const QString& draft);
@@ -111,8 +118,7 @@ private:
     QString busyStatus_, lastReceipt_;
     void RefreshActiveTools();
     void RefreshCommandStatus(const QString& thread, const QString& turnId);
-    void RememberUnsent(const QString& sessionId, const AgentConversation& state);
-    void RefreshUnsentList();
+    void RefreshUnsentList(const QList<AgentDraft>& drafts);
     void RecoverUnsent();
     void UpdateComposerActions();
     AgentTraceRef continueTurn_, pressedTurn_;
@@ -156,6 +162,5 @@ private:
     QHash<QString,QHash<QString,QStringList>> publishedByThread_;
     QString displayedSession_, projectRoot_;
     QHash<QString, QString> drafts_;
-    QHash<QString, QStringList> unsent_;
-    QHash<QString, quint64> seenUnsentRevision_;
+    QString pressedDraftId_;
 };

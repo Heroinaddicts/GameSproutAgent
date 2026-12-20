@@ -1,4 +1,5 @@
 #include "ProjectUI.h"
+#include "InputComposition.h"
 #include "IModelSettings.h"
 #include "ModelSettingsDialog.h"
 #include "IProjectModule.h"
@@ -15,7 +16,9 @@
 #include <QComboBox>
 #include <QHash>
 #include <QHBoxLayout>
+#include <QMainWindow>
 #include <QPushButton>
+#include <QStatusBar>
 #include <QStringList>
 #include <QVBoxLayout>
 
@@ -27,6 +30,7 @@ bool ProjectUI::Initialize(AgentApp::AgentViewApi* api) {
     sessions_ = api->GetAgentModule<ISessionModule>("SessionModule");
     panel_ = new QWidget;
     ui_.setupUi(panel_);
+    new InputComposition(ui_.projectPathEdit);
     dock_ = api->AddDock("ProjectUI", panel_, AgentApp::AgentDockArea::Left);
     if (!dock_) return false;
     dock_->hide();
@@ -93,7 +97,12 @@ QWidget* ProjectUI::ExecutionControl(QWidget* parent) {
     caption->addWidget(recheck_, 0, Qt::AlignCenter);
     layout->addLayout(caption);
     if (execution_) {
-        QObject::connect(recheck_, &QPushButton::clicked, bar, [this] { execution_->Recheck(); });
+        QObject::connect(recheck_, &QPushButton::clicked, bar, [this] {
+            const auto result = execution_->Recheck();
+            RefreshExecution();
+            if (auto* window = qobject_cast<QMainWindow*>(recheck_->window()))
+                window->statusBar()->showMessage(result, 8000);
+        });
     }
     mode_ = new QComboBox(bar);
     mode_->setObjectName("globalExecutionMode");
@@ -120,13 +129,19 @@ void ProjectUI::RefreshExecution() {
         : displayedProject_.isEmpty() ? QStringLiteral("请先选择项目")
         : QStringLiteral("查看需求、验收条件和执行证据，修订项目规格"));
     mode_->setCurrentIndex(projects_->ExecutionMode() == ProjectCollaborationMode::Parallel ? 1 : 0);
-    int active = 0, queued = 0;
+    using Recovery = ProjectExecutionWork::Recovery;
+    int active = 0, queued = 0, reconcile = 0, saving = 0, confirming = 0;
     QList<ProjectExecutionWork> recovering;
     if (execution_) {
         for (const auto& work : execution_->Work({})) {
+            if (work.recovery != Recovery::None) {
+                recovering.append(work);
+                if (work.recovery == Recovery::Reconcile) ++reconcile;
+                if (work.recovery == Recovery::Save) ++saving;
+                if (work.recovery == Recovery::AwaitingConfirmation) ++confirming;
+            }
             if (work.phase == "queued" || work.phase == "reacquiring") ++queued;
             else if (work.phase == "starting" || work.phase == "running") ++active;
-            else if (work.phase == "recovering") recovering.append(work);
         }
     }
     const bool serial = projects_->ExecutionMode() == ProjectCollaborationMode::Serial;
@@ -136,17 +151,29 @@ void ProjectUI::RefreshExecution() {
     QStringList details;
     if (!recovering.isEmpty()) {
         label += QStringLiteral("\n待核对 %1").arg(recovering.size());
-        details << QStringLiteral("以下回合仍保留执行位置，等待核对原线程状态或保存核对结果。");
         QHash<QString, QString> names;
         for (const auto& project : projects_->Projects()) names.insert(project.id, project.name);
         for (const auto& work : recovering) {
             const auto turn = work.turnId.isEmpty() ? QStringLiteral("待确认") : work.turnId;
-            details << QStringLiteral("项目 %1 · 线程 %2 · 回合 %3")
-                           .arg(names.value(work.projectId, work.projectId), work.threadId, turn);
+            QString reason;
+            switch (work.recovery) {
+            case Recovery::AwaitingConfirmation: reason = QStringLiteral("原连接在线，等待提交确认，暂不可重试"); break;
+            case Recovery::Reconcile: reason = QStringLiteral("可重新核对原线程"); break;
+            case Recovery::Save: reason = QStringLiteral("已核对，可重试保存结果"); break;
+            case Recovery::Unavailable: reason = QStringLiteral("核对服务不可用，暂不可重试"); break;
+            case Recovery::None: break;
+            }
+            details << QStringLiteral("项目 %1 · 线程 %2 · 回合 %3 · %4")
+                           .arg(names.value(work.projectId, work.projectId), work.threadId, turn, reason);
         }
     }
     counts_->setText(label);
     const auto description = details.join('\n');
+    counts_->setToolTip(description.toHtmlEscaped().replace('\n', "<br>"));
+    recheck_->setEnabled(reconcile || saving);
+    recheck_->setText(reconcile && saving ? QStringLiteral("核对并保存") :
+        reconcile ? QStringLiteral("重新核对") : saving ? QStringLiteral("重试保存") :
+        confirming == recovering.size() ? QStringLiteral("等待确认") : QStringLiteral("核对服务不可用"));
     recheck_->setAccessibleDescription(description);
     recheck_->setToolTip(description.toHtmlEscaped().replace('\n', "<br>"));
     recheck_->setVisible(!recovering.isEmpty());

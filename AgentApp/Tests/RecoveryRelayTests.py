@@ -318,7 +318,7 @@ class RecoveryRelayTests(unittest.TestCase):
             self.assertIn("任务预算", str(response))
             self.assertFalse([r for r in h.records if r["path"].endswith("/responses")])
             self.assertFalse([e for e in h.events if e["kind"] in ("recovery", "task_usage")])
-            self.assertFalse(self.journal.exists())
+            self.assertEqual(self.journal.read_bytes(), b"")
             self.assertFalse(self.memory.exists())
 
     def test_incomplete_stream_does_not_release_or_retry_the_partial_tool(self):

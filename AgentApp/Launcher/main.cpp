@@ -7,6 +7,9 @@
 #endif
 #ifdef AGENTAPP_CODEX_RELEASE
 #include <CodexManifest.h>
+#ifndef AGENTAPP_TEST_HOST
+#include "../Modules/CodexAdapterModule/CodexExecutable.h"
+#endif
 #endif
 
 #include <QApplication>
@@ -23,7 +26,13 @@
 #include <exception>
 #include <filesystem>
 #include <optional>
+#include <string_view>
 #include <utility>
+
+#if defined(AGENTAPP_MAC_BUNDLE) && !defined(AGENTAPP_TEST_HOST)
+#include <libproc.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -34,6 +43,75 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 
 void requestStop(int) noexcept {
     stopRequested.store(true, std::memory_order_relaxed);
+}
+
+#if defined(AGENTAPP_MAC_BUNDLE) && !defined(AGENTAPP_TEST_HOST)
+// Platform selection happens inside QApplication's constructor. qt.conf sets
+// defaults but does not exclude additional environment and command-line paths.
+bool prepareBundleQt(int argc, char** argv) {
+    for (const auto* key : {"QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QT_QPA_PLATFORMTHEME",
+                            "QT_QPA_GENERIC_PLUGINS", "QT_STYLE_OVERRIDE", "QT_IM_MODULE", "QT_IM_MODULES"})
+        qunsetenv(key);
+    if (!qputenv("QT_QPA_PLATFORM","cocoa")) return false;
+    bool verify = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view option(argv[i]);
+        if (option.starts_with("--verify-codex-runtime")) verify = true;
+        if (option.starts_with("--")) option.remove_prefix(1);
+        option = option.substr(0,option.find('='));
+        if (option == "-platform" || option == "-platformpluginpath" || option == "-platformtheme" ||
+            option == "-plugin" || option == "-plugin-dir" || option == "-style" ||
+            option == "-stylesheet" || option == "-qmljsdebugger") {
+            std::fputs("AgentApp: the bundle does not accept external Qt plugins or platform options.\n",stderr);
+            return false;
+        }
+    }
+    if (verify) {
+        QCoreApplication::setLibraryPaths({});
+        return true;
+    }
+    char executable[PROC_PIDPATHINFO_MAXSIZE]{};
+    if (proc_pidpath(::getpid(),executable,sizeof(executable)) <= 0) return false;
+    const auto bin = QFileInfo(QFile::decodeName(executable)).canonicalPath();
+    const auto root = QDir::cleanPath(bin + "/../PlugIns");
+    const QFileInfo cocoa(root + "/platforms/libqcocoa.dylib");
+    if (!bin.endsWith("/Contents/MacOS") || !cocoa.isFile() ||
+        cocoa.canonicalFilePath() != cocoa.absoluteFilePath()) {
+        std::fputs("AgentApp: missing or redirected bundle Cocoa platform plugin.\n",stderr);
+        return false;
+    }
+    QCoreApplication::setLibraryPaths({root});
+    return true;
+}
+#endif
+
+// Validate only the installed runtime beside this executable. Run before
+// QApplication, Foundation, plugin discovery and any access to a profile.
+std::optional<int> verifyRuntime(int argc, char** argv) {
+    constexpr std::string_view option = "--verify-codex-runtime";
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view argument(argv[i]);
+        if (!argument.starts_with(option)) continue;
+        if (argc != 2 || argument != option) {
+            std::fputs("AgentApp: --verify-codex-runtime takes no paths or other arguments.\n", stderr);
+            return EXIT_FAILURE;
+        }
+#if defined(AGENTAPP_CODEX_RELEASE) && !defined(AGENTAPP_TEST_HOST)
+        QCoreApplication application(argc, argv);
+        QString error;
+        const auto anchor = QByteArrayLiteral(AGENTAPP_CODEX_MANIFEST_SHA256);
+        if (!CodexExecutable::verify(QCoreApplication::applicationDirPath(), anchor, error)) {
+            std::fprintf(stderr, "AgentApp: %s\n", error.toUtf8().constData());
+            return EXIT_FAILURE;
+        }
+        std::printf("AgentApp: verified codex-runtime manifest SHA-256 %s\n", anchor.constData());
+        return EXIT_SUCCESS;
+#else
+        std::fputs("AgentApp: --verify-codex-runtime requires the Release production host.\n", stderr);
+        return EXIT_FAILURE;
+#endif
+    }
+    return std::nullopt;
 }
 
 bool selectPluginRoot(std::filesystem::path& directory) {
@@ -189,6 +267,10 @@ int launch(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(AGENTAPP_MAC_BUNDLE) && !defined(AGENTAPP_TEST_HOST)
+    if (!prepareBundleQt(argc,argv)) return EXIT_FAILURE;
+#endif
+    if (const auto result = verifyRuntime(argc, argv)) return *result;
     trace::mark("main", "begin");
     // Report completion only after QApplication and the plugin libraries have shut down.
     return trace::finish("main", launch(argc, argv));

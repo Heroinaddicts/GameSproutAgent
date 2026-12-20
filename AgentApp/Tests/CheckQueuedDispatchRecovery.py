@@ -271,7 +271,8 @@ def seed(root):
                    "paths": [], "createdMs": 2 * number + index}
                   for index, (action, actor) in enumerate([("create", main), ("accept", owner)])]
         write(orders / f"{number}.json", {"version": 1, "number": number, "project": "p", "requester": main,
-              "responder": owner, "title": f"Ticket {number}", "acceptance": "Return result", "events": events})
+              "responder": owner, "title": f"Ticket {number}", "acceptance": "Return result", "events": events,
+              "workflow":dict(mode="standard",stage="work",specRevision=0,verificationOnly=False)})
 
 
 def jobs(root):
@@ -435,7 +436,8 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
     index_path = root / "profile/sessions.json"
     index = read(index_path)
     worker = next(row for row in index["sessions"] if row["id"] == "worker2")
-    worker.update(threadId=current, provisional=True, unconfirmedInput=draft)
+    drafts = [dict(id=str(uuid.uuid4()), threadId=current, submissionId="", text=draft, skills=[])]
+    worker.update(threadId=current, provisional=True, drafts=drafts)
     write(index_path, index)
     budget_path = root / "profile/budget/sessions.json"
     budget = read(budget_path)
@@ -464,7 +466,7 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
         assert state[2]["phase"] == "blocked" and not state[2]["turn"], state[2]
         assert [t for m, t in events(ambiguous) if m == "turn/start"] == [first]
         saved = next(row for row in read(ambiguous / "profile/sessions.json")["sessions"] if row["id"] == "worker2")
-        assert saved["threadId"] == current and saved["unconfirmedInput"] == draft
+        assert saved["threadId"] == current and saved["drafts"] == drafts
 
     history = root.with_name("replacement-with-history")
     shutil.copytree(root, history)
@@ -476,7 +478,7 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
     assert state[2]["phase"] == "blocked" and not state[2]["turn"], state[2]
     assert [t for m, t in events(history) if m == "turn/start"] == [first]
     saved = next(row for row in read(history / "profile/sessions.json")["sessions"] if row["id"] == "worker2")
-    assert saved["threadId"] == current and saved["unconfirmedInput"] == draft
+    assert saved["threadId"] == current and saved["drafts"] == drafts
     assert read(history / (current + ".json")) == turn
 
     # An ordinary start must not silently reopen a blocked ticket.
@@ -496,7 +498,7 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
     message = entry["output"]
     assert json.loads(message)["number"] == 2 and draft not in message
     saved = next(row for row in read(index_path)["sessions"] if row["id"] == "worker2")
-    assert saved["threadId"] == second and saved["unconfirmedInput"] == draft
+    assert saved["threadId"] == second and saved["drafts"] == drafts
     run(agent, host, root, "still-running", "thread-resume-worker2", continue_ticket=2)
     assert [t for m, t in events(root) if m == "turn/start"] == starts
     (root / "finish-second").touch()
@@ -713,7 +715,11 @@ def main(agent, host, scratch):
     budget = read(budget_path)
     queued = budget["agents"]["worker2"]
     facts = queued["pinnedContext"]
-    assert queued["thread"] == stale and facts.get("desktop_shell", facts["shell"]) == ("powershell" if os.name == "nt" else "sh")
+    initial_shell = "powershell" if os.name=="nt" else "zsh" if sys.platform=="darwin" else "sh"
+    assert queued["thread"] == stale and facts.get("desktop_shell", facts["shell"]) == initial_shell
+    if sys.platform=="darwin":
+        assert facts["host_kernel"]=="darwin" and facts["shell"]=="zsh",facts
+        assert not facts.get("native_commands") and "execution_os" not in facts,facts
     queued.pop("pinnedContext")  # A pre-upgrade v2 row with a provisional thread.
     write(budget_path, budget)
     first, = [thread for method, thread in events(original) if method == "turn/start"]
@@ -801,7 +807,7 @@ def main(agent, host, scratch):
     turn, entry = submitted_event(original, second)
     assert turn == "turn-" + second and json.loads(entry["output"])["number"] == 2
     (original / "finish-second").touch()
-    if os.name == "nt":
+    if os.name == "nt" or sys.platform=="darwin":
         # The packaged shell cannot change names. Make stale persisted facts
         # observable before reopening, as the sh -> zsh switch does on Unix.
         snapshot = read(budget_path)
@@ -815,6 +821,8 @@ def main(agent, host, scratch):
     assert facts["sandbox"] == "read-only" and not facts["native_commands"]
     assert Path(facts["cwd"]) == Path(facts["project_root"]) == original / "project"
     assert "/bin/sh" in facts["execution_environment"]
+    if sys.platform=="darwin":
+        assert facts["host_kernel"]=="darwin" and "Linux /bin/sh" in facts["execution_environment"]
     assert [t for m, t in events(original) if m == "turn/start"] == starts
     state = run(agent, host, ambiguous, "unconfirmed", "thread-resume-worker1", "thread-queue-list-worker2")
     assert all(job["phase"] == "blocked" for job in state.values()), state

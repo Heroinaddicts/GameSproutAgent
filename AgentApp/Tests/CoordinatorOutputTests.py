@@ -85,18 +85,27 @@ def verify(relay, backend):
     calls = [{"type": "function_call", "name": dispatch, "arguments": "{}", "call_id": "registered"},
              {"type": "function_call", "name": inbox, "arguments": "{}", "call_id": "registered-flat"}]
 
-    def post(output, stream, allowed, only_completed=False, in_progress=None):
+    def post(output, stream, allowed, only_completed=False, in_progress=None, damage=None):
         result = {"status": "completed", "output": output}
+        if damage:
+            result["usage"] = {"input_tokens":311,"output_tokens":17}
         if stream:
             body = b": heartbeat\r\n\r\n"
             if in_progress is not None:
                 body += event({"type": "response.in_progress",
                                "response": {"status": "in_progress", "output": in_progress}})
             if not only_completed:
-                for item in output:
-                    for name in ("response.output_item.added", "response.output_item.done"):
-                        body += event({"type": name, "item": item}, multiline=True)
-            body += event({"type": "response.completed", "response": result}, multiline=True) + b"data: [DONE]\r\n\r\n"
+                for index,item in enumerate(output):
+                    body += event({"type":"response.output_item.added","item":item,"output_index":index},multiline=True)
+                    done = event({"type":"response.output_item.done","item":item,"output_index":index},multiline=True)
+                    if damage not in ("missing","late"):
+                        body += done
+                    if damage=="duplicate":
+                        body += done
+            body += event({"type": "response.completed", "response": result}, multiline=True)
+            if damage=="late":
+                body += done
+            body += b"data: [DONE]\r\n\r\n"
         else:
             body = encode(result)
         backend.reply = ("text/event-stream" if stream else "application/json", body)
@@ -117,6 +126,18 @@ def verify(relay, backend):
             assert response.status == 400 and json.loads(received)["error"]["message"], (output,response.status,received.decode())
             assert b"forbidden-marker" not in received and b"response.completed" not in received
             assert b"response.output_item" not in received and b"response.in_progress" not in received
+
+    journal = relay.policy.parent/"provider-usage.jsonl"
+    with patch.object(relay,"limits",(0,0,1),create=True):
+        for args in (dict(action="create",peer="component",title="Read fixture",acceptance="Report"),
+                     dict(action="sign",number=1,revision=3)):
+            item = dict(calls[0],id="fc-"+args["action"],call_id="call-"+args["action"],
+                        status="completed",arguments=json.dumps(args))
+            for damage in ("ok","missing","duplicate","late"):
+                before = len(journal.read_bytes().splitlines()) if journal.exists() else 0
+                post([item],True,damage=="ok",damage=damage)
+                row, = map(json.loads,journal.read_bytes().splitlines()[before:])
+                assert (row["input"],row["output"],row["retry"])==(311,17,False),row
 
     forbidden = [
         {"type": "function_call", "namespace": "functions", "name": "exec_command"},
@@ -152,14 +173,23 @@ def main():
     from ticket_context import digest, receipt_header, lookup_control
     with tempfile.TemporaryDirectory() as scratch:
         repeated = []
+        project = Path(scratch).resolve()/"project"
+        project.mkdir()
+        ticket = project.parent/"workspaces"/digest(b"demo")/"tickets"/"1"
+        ticket.mkdir(parents=True)
+        (ticket/"identity.json").write_bytes(encode(dict(projectRoot=str(project),projectId="demo",number=1,
+            actorId="reader",version=1,workspaceId="ws",writableDirectories=["src"])))
         for i in range(4):
             identity = ["thread","turn",str(i)]
             path = Path(scratch, digest("\0".join(identity).encode()) + ".json")
             args = {"path":"src/Calculator.dll","view":"types"}
             result = dict(args, ok=True, items=["Calculator"], cache_hit=i>0)
             path.write_bytes(encode(dict(thread="thread", turn="turn", id=str(i), status="completed",
-                name="rea_inspect", args=args, output=json.dumps(result))))
-            repeated.append(receipt_header(path, i))
+                name="rea_inspect", args=args, output=json.dumps(result),ticketDirectory=str(ticket),
+                cwd=str(project),session="reader",ticketNumber=1,ticketRevision=2,workspaceId="ws",startedMs=i+1)))
+            row = receipt_header(path,i)
+            assert row and row["workspaceId"]=="ws" and row["ticketNumber"]==1
+            repeated.append(row)
         assert len({r["observation"] for r in repeated}) == 1
         assert lookup_control(repeated, (), "turn")["stage"] == "checkpoint"
     with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as backend, \
@@ -182,24 +212,26 @@ def main():
         # the targeted event assertions in verify_governed.
         with patch.object(guard,"event",lambda **fields: None), running(backend), running(relay):
             verify(relay, backend)
-            verify_isolation(relay, backend)
+            verify_isolation(relay, backend, guard)
             verify_exports(relay, backend)
             verify_governed(relay, backend, guard)
         print("PASS: coordinator, isolated work, protected export and ordinary project JSON/SSE menus")
 
 
-def verify_isolation(relay, backend):
+def verify_isolation(relay, backend, guard):
     schema = lambda name: {"type": "function", "name": name}
     ns = ""
     workspace = ["run_isolated_command", "ticket_list_directory", "ticket_find_files", "ticket_search_text",
                  "ticket_read_file", "ticket_create_file", "ticket_apply_patch", "ticket_get_changes", "ticket_build"]
-    workspace_definitions = [schema(name) for name in workspace]
+    process = {"ticket_build":{"system":"cmake","cwd":"."},"run_isolated_command":{"command":"pwd"}}
+    declared = ticket_declarations(guard)
+    workspace_definitions = [declared[name] if name in process else schema(name) for name in workspace]
     definitions = [*workspace_definitions,schema("delegate_tasks"),schema("collaboration_inbox"),
                    schema("run_project_command"),
                    {"type":"function","name":"exec_command"}, {"type":"custom","name":"apply_patch"}]
     registry = json.loads(relay.policy.read_bytes())
     component = {**agent_facts("component","project"),"session_id":"component","agent_role":"component_lead",
-                 "project_commands":True}
+                 "project_commands":True,"relative_directories":["."]}
     registry["agents"]["component"] = {"target":0,"project":"project","thread":"child"}
     for isolated, executor in ((True, True), (True, False), (False, False)):
         registry["agents"]["component"]["pinnedContext"] = {**component,"isolated_work_order":isolated,"isolated_executor":executor}
@@ -218,6 +250,8 @@ def verify_isolation(relay, backend):
         for namespace, tool, allowed, status in probes:
             backend.response_code = status
             output = {"type":"function_call","name":tool,"namespace":namespace,"call_id":"id","arguments":"{}"}
+            if tool in process:
+                output["arguments"] = json.dumps(process[tool])
             if tool == "run_project_command":
                 output["arguments"] = '{"command":"pwd"}'
             body = encode({"status":"completed","output":[output]})
@@ -426,7 +460,7 @@ def verify_exports(relay, backend):
         if paths == 2:
             args["other"] = "src/new.bin"
         if method:
-            args["method"] = "0x06000001"
+            args.update(method="0x06000001",expected_sha256="a"*64)
         sent = send([call(registration["name"],**args)])
         assert registration in sent["tools"]
     for stream in (False,True):
@@ -444,8 +478,11 @@ def verify_exports(relay, backend):
                       call("rea_inspect",path="a.dll",view="inspect_managed_artifact"),
                       call("rea_inspect",path="a.dll",view="compare_managed_members",other="b.dll"),
                       call("rea_inspect",path="demo.dll",view="il",query="Calculator"),
-                      call("rea_inspect",path="demo.dll",view="il",method="0x06000002",offset=4,limit=20)):
+                      call("rea_inspect",path="demo.dll",view="il",method="0x06000002",expected_sha256="a"*64,offset=4,limit=20)):
             send([valid],stream)
+        for invalid in (dict(method="0x06000002"),dict(expected_sha256="a"*64),
+                        *(dict(method="0x06000002",expected_sha256=sha) for sha in ("A"*64,"a"*63,"a"*65,None))):
+            send([call("rea_inspect",path="demo.dll",view="il",**invalid)],stream,fail=True)
         send([call("rea_inspect",path="demo.dll",view="il",command="ignored")],stream,fail=True)
         send([call("rea_inspect",path="../outside",limit=100)],stream,fail=True)
         send([call("rea_inspect",path="a.dll",view="compare",other="../outside")],stream,fail=True)
@@ -642,6 +679,7 @@ def ticket_declarations(guard):
 
 def verify_governed(relay, backend, guard):
     reg = json.loads(relay.policy.read_bytes())
+    reg["agents"]["component"]["pinnedContext"].pop("relative_directories")
     reg["agents"]["component"]["pinnedContext"].update(isolated_work_order=True,isolated_executor=True,
                                                        ticket_call_policy=ticket_call_policy())
     relay.policy.write_bytes(encode(reg))
@@ -721,13 +759,14 @@ def verify_governed(relay, backend, guard):
         facts.update(workspace_mode="project",ticket_output_directory="reports")
         published = menu()
         assert disallowed.isdisjoint(published) and "ticket_create_file" in published
-        assert published["ticket_stage_text"]["parameters"]["properties"]["kind"]["enum"] == ["file"]
+        assert published["ticket_stage_text"]["parameters"]["properties"]["kind"]["enum"] == ["more","file"]
         assert published["collaboration_request"]["parameters"]["properties"]["action"]["enum"] == ["deliver"]
         stage = {"kind":"file","path":"reports/report.md","text":"summary"}
         for streaming in (False,True):
+            exercise([reply([call("ticket_stage_text","part",dict(stage,kind="more",text="第一段"))],streaming)],200)
             exercise([reply([call("ticket_stage_text","staged",stage)],streaming)],200)
             exercise([reply([call("ticket_create_file","saved",dict(path=stage["path"],content="ok"))],streaming)],200)
-            for invalid in (hidden,call("ticket_stage_text","forbidden-marker",dict(stage,kind="more")),
+            for invalid in (hidden,call("ticket_stage_text","forbidden-marker",dict(stage,kind="replacement")),
                             call("ticket_create_file","forbidden-marker",dict(path="reports/other.md",content="ok")),
                             call("ticket_create_file","forbidden-marker",dict(path="other/report.md",content="ok")),
                             call("collaboration_request","forbidden-marker",dict(action="create"))):
@@ -743,7 +782,8 @@ def verify_governed(relay, backend, guard):
             return call("collaboration_request","deliver",dict(action="deliver",paths=[path],
                                                                path_base="project",**extra))
         for stream in (False,True):
-            for item in (publication(path),call("ticket_stage_text","stage",dict(stage,path=path)),delivery(path)):
+            for item in (publication(path),call("ticket_stage_text","stage",dict(stage,path=path)),
+                         call("ticket_stage_text","chunk",dict(stage,path=path,kind="more")),delivery(path)):
                 exercise([reply([item],stream)],200)
                 assert "@output/" in backend.received["instructions"]
                 assert "E:/configured" not in backend.received["instructions"]
@@ -952,11 +992,14 @@ def verify_governed(relay, backend, guard):
     tools = [*specs,declared["rea_inspect"]]
     inspect = call("rea_inspect","inspect-private",{"path":"src/sample.dll"})
     state = dict(ticket=ticket,workflow=workflow_summary(ticket["revision"]),workspace_id="bound-workspace")
-    def native(turn, items, expected, receipt=None, cut=False, *, menu=tools, stream=True, snapshot=None):
+    def native(turn, items, expected, receipt=None, cut=False, *, menu=tools, stream=True, snapshot=None,
+               transform=None):
         meta = dict(request_kind="turn",thread_id="child",turn_id=turn)
         events = frames(*items)
         if snapshot is not None:
             events[-1]["response"]["output"] = snapshot
+        if transform:
+            events = transform(events)
         wire = packets(*(events[:-1] if cut else events)) if stream else encode(events[-1]["response"])
         with patch.dict(req,tools=menu,client_metadata={"x-codex-turn-metadata":json.dumps(meta)}):
             c = send([("text/event-stream" if stream else "application/json",wire)],receipt)
@@ -1220,6 +1263,27 @@ def verify_governed(relay, backend, guard):
         # A legal read pair on a fresh turn is still not a single corrected action.
         sibling_pair = [read,call(read["name"],"sibling-read",dict(path="src2/rate.cpp"))]
         native("ordinary-pair",sibling_pair,200,menu=menu)
+        # Keep the authorized menu fixed. Regrouping and reselecting after
+        # an out-of-scope proposal must consume exactly the same one-shot grant.
+        escaped = call(read["name"],"outside-project",dict(path="../outside"))
+        for reason, rejected in (("group",regroup),("scope",[escaped])):
+            for count, replacement in ((0,[blocker]),(1,[find]),(2,lookups[:2]),(6,[shell,*lookups])):
+                turn = f"single-selection-{reason}-{count}"
+                token = native(turn,rejected,422,menu=menu)
+                native(turn,replacement,200 if count <= 1 else 400,token,menu=menu)
+                assert len(backend.attempts)==1
+                native(turn,[find],400,token,menu=menu)
+                assert not backend.attempts
+        # The final snapshot is not an executable tool event. A response with
+        # usage must still be billed exactly once even when dispatch is denied.
+        for damage, transform in (("missing",lambda events: [events[0],events[-1]]),
+                                  ("duplicate",lambda events: [events[0],events[1],*events[1:]]),
+                                  ("late",lambda events: [events[0],events[-1],*events[1:-1]])):
+            for items in ([read],[shell],lookups[:2]):
+                before = len(journal.read_bytes().splitlines())
+                native(f"done-{damage}-{items[0]['name']}",items,400,menu=menu,transform=transform)
+                row, = map(json.loads,journal.read_bytes().splitlines()[before:])
+                assert (row["input"],row["output"],row["retry"]) == (USAGE["input_tokens"],USAGE["output_tokens"],False)
         for turn, retry in (("still-batched",sibling_pair),("mixed-again",[shell,*lookups])):
             token = native(turn,[*lookups,shell,checkpoint],422,menu=menu)
             native(turn,retry,400,token,menu=menu)
@@ -1264,6 +1328,8 @@ def verify_governed(relay, backend, guard):
         receipt = dict(type="function_call_output",call_id=prior["call_id"],output="done")
         renamed = call(shell["name"],"another-id",dict(command="pwd",cwd="src",public_note="Review the result."))
         with patch.dict(req,input=[*req["input"],prior,receipt]):
+            for stream in (False,True):
+                native(f"repeated-single-command-{stream}",[renamed],400,menu=menu,stream=stream)
             native("already-executed",[read,renamed],400,menu=menu)
             native("already-executed-json",[renamed,*lookups],400,menu=menu,stream=False)
             token = native("executed-retry",[checkpoint,shell],422,menu=menu)
@@ -1273,6 +1339,13 @@ def verify_governed(relay, backend, guard):
             token = native("selection-retry",[invalid_choice],422,menu=menu)
             native("selection-retry",[renamed],400,token,menu=menu)
             assert len(backend.attempts)==1
+        previous_build = call("ticket_build","prior-build",dict(system="cmake",cwd="src",fresh=True))
+        with patch.dict(req,input=[*req["input"],previous_build,dict(receipt,call_id="prior-build")]):
+            for stream in (False,True):
+                for fresh in ({},{"fresh":True}):
+                    repeat = call("ticket_build","another-build",dict(system="cmake",cwd="src",**fresh))
+                    for items in ([repeat],[repeat,find]):
+                        native(f"repeat-build-{stream}-{len(fresh)}-{len(items)}",items,400,menu=menu,stream=stream)
         origin = dict(thread_id="child",turn_id="earlier")
         with patch.dict(req,input=[*req["input"],dict(prior,internal_chat_message_metadata_passthrough=origin),receipt]):
             native("later",[read,renamed],200,menu=menu)

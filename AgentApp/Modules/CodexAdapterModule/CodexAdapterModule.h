@@ -85,7 +85,7 @@ private:
         qint64 activeTicket = 0;
         int activeRevision = 0;
         QJsonObject sessionWork;
-        QJsonArray skillInputs;
+        INativeSkills::Selection skillChoices;
         QJsonObject previousTurnOutcome; // Only the immediately preceding native failure on this thread.
         bool isolatedDynamicTools = false;
         bool nativeCommands = false;
@@ -180,6 +180,8 @@ private:
     CodexChatMessage TraceNativeItem(const QString& actor, const QString& thread, const QString& turn,
                                      const QJsonObject& item, bool terminal, const DispatchToolScope& scope);
     void Restore(const QString& sessionId, const QJsonObject& thread);
+    QString AppendTurnOutcome(QVector<CodexChatMessage>& history, const QString& actor,
+                              const QString& thread, const QJsonObject& turn) const;
     void RestoreBatch(const std::shared_ptr<Resume>& state);
     NativeHistory::Request HistoryRequest(std::function<bool()> current, int timeoutMs = 30000);
     void FinishRestore(const std::shared_ptr<Resume>& state);
@@ -198,9 +200,10 @@ private:
     bool ResolveModel(const QString& actor, ModelSelection& model, QString& error) const;
     void PrepareTurn(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind);
     QString ExecutionOwner(const QString& actor) const;
-    void RecoverExecution(const ProjectExecutionWork& work);
+    QSet<QString> PendingClaims(const QString& actor, const QString& thread) const;
+    bool RecoverExecution(const ProjectExecutionWork& work);
     AgentContextRole ContextRole(const QString& agentId) const;
-    void StartTurn(const QString& sessionId, const QString& text, CodexInputKind kind);
+    void StartTurn(const QString& sessionId, const QString& text, CodexInputKind kind, const QJsonArray& skills = {});
     void CloseReviewerRoute(const QString& sessionId, const Session& session);
     void ApplyTurnPolicy(const QString& sessionId, const QString& text, AgentApprovalMode mode, CodexInputKind kind);
     void SettingsUpdated(const QString& sessionId, const QJsonObject& settings);
@@ -343,7 +346,7 @@ private:
     QMap<qint64, QDeadlineTimer> expiredThreadStarts_;
     const IModelSettings* modelSettings_ = nullptr;
     QString localShell_;
-    QString managedPowerShell_;
+    QString managedShell_;
     QString disconnectCause_;
     qint64 nextRequest_ = 0;
     quint64 nextStartRequest_ = 0;

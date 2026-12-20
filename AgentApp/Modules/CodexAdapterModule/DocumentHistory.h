@@ -8,18 +8,17 @@ struct AgentProject;
 namespace DocumentOutput {
 // Topic continuity is separate from the grant and the saved prefix.
 struct History {
-    QString lastUserRequest, lastUserTurn, lastTaskId;
+    QString lastUserRequest, lastUserTurn;
     QString lastAttemptTurn; // Includes explicit continuations, never an intervening question.
     QStringList sources;
     // A private continuation for topic recovery. Paging the UI never advances it.
     QString topicCursor;
-    bool missingPredecessor = false, missingSource = false;
-    bool incomplete() const { return lastUserTurn.isEmpty() || missingPredecessor || missingSource; }
+    bool missingSource = false;
+    bool incomplete() const { return lastUserTurn.isEmpty() || missingSource; }
     bool needsTopic(const QString& request) const;
-    void prepend(const History& older, const QString& actor, const QString& thread);
+    void prepend(const History& older);
 
-    std::optional<Policy> plan(const QString& actor, const QString& thread, const AgentProject& project,
-                               const QString& text, bool user, QString& error) const;
+    std::optional<Policy> plan(const AgentProject& project, const QString& text, bool user, QString& error) const;
     // Returns true only when a submitted turn supersedes the saved prefix.
     bool start(Policy& output, const QString& turn);
     void published(const QString& file);
@@ -35,7 +34,7 @@ public:
     QStringList sources;
 
     void begin();
-    void user(History& history, const QString& actor, const QString& thread, const QString& turn, const QString& text);
+    void user(History& history, const QString& turn, const QString& text);
     void observe(const QJsonObject& item);
     bool finish(QString& status, QString& error);
     bool hasTopic() const { return !precedingUserTurn.isEmpty(); }

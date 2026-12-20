@@ -53,17 +53,17 @@ def exact_dir(path):
 
 def ticket(args):
     workspace = exact_dir(Path(args.workspace))
-    parent = workspace.parent
-    live = bool(args.live_view)
-    if live:
-        require(parent == Path(__file__).resolve().parent, "expected a private verification view")
-        parent = exact_dir(Path(args.live_view))
+    require(args.live_view and workspace.parent == Path(__file__).resolve().parent,
+            "expected a private ticket view beside the supervisor")
+    parent = exact_dir(Path(args.live_view))
     require(workspace.name == "workspace" and parent.parent.name == "tickets"
             and parent.parent.parent.parent.name == "workspaces", "private ticket workspace required")
     manifest = parent / "identity.json"
     require(manifest.is_file() and not manifest.is_symlink(), "missing ticket identity")
     identity = json.loads(manifest.read_bytes())
-    require(bool(identity.get("projectRoot")) == live, "workspace mode mismatch")
+    require(isinstance(identity.get("projectRoot"), str) and identity["projectRoot"]
+            and "group" not in identity and isinstance(identity.get("workspaceId"), str) and identity["workspaceId"],
+            "invalid project workspace binding")
     number = str(identity["number"])
     project = identity["projectId"]
     require(identity.get("version") == 1 and identity.get("actorId") and number.isdecimal()
@@ -76,9 +76,7 @@ def ticket(args):
     scopes = sorted((s for s in scopes if not any(p in scopes for p in s.parents)), key=str)
     for s in [*scopes, relative(args.cwd)]:
         exact_dir(workspace / s)
-    stamp = manifest.stat()
-    generation = identity.get("workspaceId") or (str(stamp.st_ino) + ":" + str(stamp.st_ctime_ns))
-    key = [str(parent if live else workspace), project, identity["actorId"], number, generation]
+    key = [str(parent), project, identity["actorId"], number, identity["workspaceId"]]
     return workspace, scopes, hashlib.sha256(json.dumps(key).encode()).hexdigest(), parent.parents[3]
 
 
@@ -388,7 +386,7 @@ def digest_file(path, destination=None):
 
 def read_artifact(directory, destination=None):
     # Only a verified plugin may enter a namespace. Never mount the host evidence directory.
-    require(re.fullmatch(r"build-[a-z0-9_]+", directory.name), "invalid plugin identity")
+    require(re.fullmatch(r"build-[a-f0-9]{64}", directory.name), "invalid plugin identity")
     exact_dir(directory)
     if destination is None:
         digest = digest_file(directory / "plugin.so")
@@ -397,7 +395,8 @@ def read_artifact(directory, destination=None):
         with (destination / "plugin.so").open("xb") as plugin:
             digest = digest_file(directory / "plugin.so", plugin)
     proof = directory / "sha256"
-    require(ordinary(proof) and proof.stat().st_size == 64 and proof.read_bytes() == digest.encode(),
+    require(directory.name == "build-" + digest and ordinary(proof) and proof.stat().st_size == 64
+            and proof.read_bytes() == digest.encode(),
             "invalid plugin proof")
     return digest
 
@@ -462,8 +461,98 @@ def publish_artifact(products, output):
             os.fsync(plugin.fileno())
         with (pending / "sha256").open("xb") as proof:
             proof.write(digest.encode())
-        os.rename(pending, products / output.name)
-    return dict(name=output.name, sha256=digest)
+        # Equal plugin bytes share a verified object, even on a fresh build.
+        # The per-execution receipt remains distinct from this storage key.
+        destination = products / ("build-" + digest)
+        if os.path.lexists(destination):
+            require(read_artifact(destination) == digest, "conflicting plugin bytes")
+            os.utime(destination, follow_symlinks=False)
+        else:
+            os.rename(pending, destination)
+    return dict(name=destination.name, sha256=digest)
+
+
+def retire_artifacts(state, max_age=7 * 24 * 3600):
+    """Run under the generation lock. Missing ownership evidence is not permission to delete."""
+    products = state / "plugins"
+    if not products.exists():
+        return
+    try:
+        ticket = exact_dir(state).parent
+        witness = state / "last-success.json"
+        keep = set()
+        manifest = ticket / "identity.json"
+        if not ordinary(manifest):
+            return
+        identity = json.loads(manifest.read_bytes())
+        if not isinstance(identity, dict) or not identity.get("workspaceId") or not identity.get("projectRoot"):
+            return
+        # A pre-grant marker is not a plugin claim. Ignore only the exact
+        # shape written by beginExecution and only after a proven later build.
+        # Neither the marker nor a verification barrier is modified here.
+        latest_pending = latest_success = 0
+        for proof in ticket.glob("build-inputs-*.json"):
+            if not ordinary(proof):
+                return
+            record = json.loads(proof.read_bytes())
+            if not isinstance(record, dict):
+                return
+            revision = record.get("revision")
+            if (type(record.get("version")) is not int or record["version"] != 1
+                    or type(revision) is not int or not 0 < revision <= 2147483647
+                    or proof.name != f"build-inputs-{revision}.json"
+                    or record.get("workspaceId") != identity["workspaceId"]
+                    or not isinstance(record.get("callId"), str) or not record["callId"].strip()):
+                return
+            if "pending" in record:
+                if record["pending"] is not True or len(record) != 5:
+                    return
+                latest_pending = max(latest_pending, revision)
+                continue
+            mode, system, files = record.get("mode"), record.get("system"), record.get("files")
+            if (record.get("root") != identity["projectRoot"] or system not in {"cmake", "go"}
+                    or mode not in {"test", "default", "plugin"} or (mode == "plugin" and system != "go")
+                    or not isinstance(files, dict) or not files
+                    or not all(all(part and portable(part) for part in name.split("/"))
+                               and re.fullmatch("[0-9a-f]{64}", sha) for name, sha in files.items())
+                    or record.get("candidate") != manifest_digest(sorted(files.items()))):
+                return
+            if mode == "plugin":
+                sha = record["pluginSha256"]
+                if not re.fullmatch("[0-9a-f]{64}", sha):
+                    return
+                keep.add("build-" + sha)
+            elif "pluginSha256" in record:
+                return
+            latest_success = max(latest_success, revision)
+        if latest_pending and latest_pending >= latest_success:
+            return
+        if os.path.lexists(witness):
+            if not ordinary(witness):
+                return
+            cached = json.loads(witness.read_bytes())
+            if not isinstance(cached, dict) or "pending" in cached:
+                return
+            plugin = cached["plugin"]
+            if plugin is not None:
+                sha = plugin["sha256"]
+                if not re.fullmatch("[0-9a-f]{64}", sha) or plugin["name"] != "build-" + sha:
+                    return
+                keep.add(plugin["name"])
+        cutoff = time.time() - max_age
+        for entry in exact_dir(products).iterdir():
+            if (entry.name in keep or not re.fullmatch(r"build-[0-9a-f]{64}",entry.name)
+                    or entry.lstat().st_mtime >= cutoff):
+                continue
+            if (set(exact_dir(entry).iterdir()) != {entry / "plugin.so", entry / "sha256"}
+                    or entry.name != "build-" + read_artifact(entry)):
+                continue
+            # Reuse the crash-recoverable publication slot for retirement.
+            with publication(state) as slot:
+                os.rename(entry,slot / "plugin")
+    except (KeyError, TypeError, ValueError, OSError, RecursionError):
+        # Preserve unrecognized or unreadable evidence for inspection.
+        return
 
 
 def publish_witness(path, record):
@@ -476,14 +565,20 @@ def publish_witness(path, record):
         os.replace(transaction, path)
 
 
+def manifest_digest(manifest):
+    return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
+
+
 def candidate_version(root, *, input_files=None):
-    manifest = [(p.as_posix(), digest.hex() if digest is not None else None)
-                for p, digest in sorted(inventory(root).items())]
+    # Role-specific empty directories are created when mounting the view.
+    # Only files are evidence shared by development, verification and signoff.
+    manifest = sorted((p.as_posix(), digest.hex()) for p, digest in inventory(root).items()
+                      if digest is not None)
     if input_files is not None:
         # Keep the exact input bytes' digests alongside the private build receipt.
         # Both fresh and cached successes must refer to this same inventory.
-        input_files.update((path, digest) for path, digest in manifest if digest is not None)
-    return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
+        input_files.update(manifest)
+    return manifest_digest(manifest)
 
 
 def cmake_builder():
@@ -503,17 +598,25 @@ def build_key(args, work_key, workspace, modules, version, builder):
     if not args.build_revision or args.build_revision < 1 or not args.build_call or not args.build_owner:
         return None
     try:
-        # The guest can read these toolchain directories, but can never modify them.
-        # ctime and inode also change for a replacement with preserved size and mtime.
-        roots = [str(Path("/usr") / part) for part in TOOL_DIRS if (Path("/usr") / part).is_dir()]
-        files = subprocess.run(["/usr/bin/find", "-H", *roots, "-xdev", "-printf", r"%p\0%D:%i:%m:%s:%C@\0"],
-                               capture_output=True, check=True, timeout=10)
-        imports = workspace.parent / "imports.json"
+        if "_HOST_GUEST_ID" in globals():
+            # A new VM boots per call. Its immutable kernel and initramfs were
+            # verified by the host, never supplied via a command environment.
+            guest = globals()["_HOST_GUEST_ID"]
+            require(isinstance(guest, str) and re.fullmatch(r"[a-f0-9]{64}", guest), "invalid guest identity")
+            runtime = ["image", guest]
+        else:
+            # On a persistent Linux host, replacements with preserved size
+            # and mtime still change the inode or ctime.
+            roots = [str(Path("/usr") / part) for part in TOOL_DIRS if (Path("/usr") / part).is_dir()]
+            files = subprocess.run(["/usr/bin/find", "-H", *roots, "-xdev", "-printf", r"%p\0%D:%i:%m:%s:%C@\0"],
+                                   capture_output=True, check=True, timeout=10)
+            runtime = ["host", hashlib.sha256(files.stdout).hexdigest(),
+                       Path("/proc/sys/kernel/random/boot_id").read_text().strip()]
         ingredients = [work_key, args.build_revision, args.build_system, args.build_mode or "default", builder,
                        str(relative(args.cwd)), version,
-                       candidate_version(modules), hashlib.sha256(imports.read_bytes()).hexdigest() if imports.exists() else None,
+                       candidate_version(modules),
                        hashlib.sha256((MEMORY / "isolated_exec.py").read_bytes()).hexdigest(),
-                       hashlib.sha256(files.stdout).hexdigest(), Path("/proc/sys/kernel/random/boot_id").read_text().strip()]
+                       runtime]
         # Contents alone omit executable bits and the timestamps visible to build scripts.
         for file in sorted(workspace.rglob("*")):
             info = file.stat()
@@ -636,8 +739,59 @@ def capture_export(args, workspace, *, probe=False):
     return output
 
 
+def authorize_execution(args):
+    # Before the shell or any project code can produce stdout. The owner
+    # records its test barrier here, after all workspace and tool checks.
+    if not args.await_owner:
+        return
+    require(args.watch_stdin, "execution grant requires a live owner")
+    sys.stdout.buffer.write(b"AGENTAPP_READY\n")
+    sys.stdout.buffer.flush()
+    require(select.select([0], [], [], 15)[0] and os.read(0, 1) == b"G",
+            "execution grant denied")
+
+
+def normalize_guest_names(workspace):
+    """Restore Qt's NFC spelling on the private Linux copy before any project code runs."""
+    import unicodedata
+
+    # Neither a shared mount nor a native Linux workspace is a rename target.
+    root = exact_dir(Path(workspace))
+    require(Path(__file__).parent == Path("/agent/run") and root == Path("/agent/run/workspace"),
+            "unexpected guest workspace")
+
+    def visit(directory):
+        original = directory.stat()
+        changed = False
+        seen = set()
+        for path in list(directory.iterdir()):
+            info = path.lstat()
+            require(stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1),
+                    "invalid guest workspace entry")
+            name = unicodedata.normalize("NFC", path.name)
+            key = name.casefold()
+            require(portable(name) and key not in seen, "ambiguous guest workspace entry")
+            seen.add(key)
+            if name != path.name:
+                target = directory / name
+                require(not os.path.lexists(target), "conflicting guest workspace names")
+                path.rename(target)
+                path = target
+                changed = True
+            if stat.S_ISDIR(info.st_mode):
+                visit(path)
+        if changed:
+            os.utime(directory, ns=(original.st_atime_ns, original.st_mtime_ns), follow_symlinks=False)
+
+    visit(root)
+
+
 def run(args):
     require(os.geteuid() == 0, "a trusted Linux namespace launcher with mount privileges is required")
+    if "_HOST_GUEST_ID" in globals():
+        require(isinstance(_HOST_GUEST_ID, str) and re.fullmatch(r"[a-f0-9]{64}", _HOST_GUEST_ID),
+                "invalid guest identity")
+        normalize_guest_names(args.workspace)
     build = args.build_system
     require(args.build_mode is None or build == "go" or (build == "cmake" and args.build_mode == "test"),
             "unsupported mode for this build system")
@@ -698,10 +852,11 @@ def run(args):
         # nor its writable project mirror is ever used as a publication source.
         state = stage
         if work_key:
-            parent = exact_dir(Path(args.live_view)) if args.live_view else workspace.parent
+            parent = exact_dir(Path(args.live_view))
             state = evidence_dir(parent / ("isolation-" + work_key))
             locks.enter_context(directory_lock(state, wait=False))
             recover_publication(state)
+            retire_artifacts(state)
         local_tmp = stage / "tmp"
         local_tmp.mkdir(mode=0o700)
         os.chown(local_tmp, UID, UID)
@@ -731,13 +886,16 @@ def run(args):
                     if mode == "plugin" and isinstance(previous, dict) and previous.get("key") == key:
                         artifact = previous.get("plugin")
                         require(isinstance(artifact, dict) and isinstance(artifact.get("name"), str)
-                                and re.fullmatch(r"build-[a-z0-9_]+", artifact["name"])
+                                and re.fullmatch(r"build-[a-f0-9]{64}", artifact["name"])
                                 and read_artifact(exact_dir(products) / artifact["name"]) == artifact.get("sha256"),
                                 "missing or changed cached plugin")
                 except (OSError, ValueError):
                     previous = {}
                 if isinstance(previous, dict) and previous.get("key") == key and previous.get("original_call_id"):
                     require(not args.watch_stdin or not watch.poll(0), "execution owner disconnected")
+                    if artifact:
+                        evidence["plugin_sha256"] = artifact["sha256"]
+                    authorize_execution(args)
                     emit_build(dict(evidence, ok=True, exit_code=0, reused=True, evidence_kind="prior_success",
                                     original_call_id=previous["original_call_id"]))
                     return 0
@@ -767,8 +925,6 @@ def run(args):
                     copy = stage / product.name
                     read_artifact(product, copy)
                     plugins.append(str(copy))
-        # Do not let an earlier witness stand in for an interrupted execution.
-        witness.unlink(missing_ok=True)
         jail = stage / "root"
         jail.mkdir(mode=0o755)
         descriptor = stage / "config.json"
@@ -776,20 +932,35 @@ def run(args):
                                               mirrors={str(s):str(p) for s,p in mirrors.items()}, temp=str(local_tmp),
                                               cwd=str(relative(args.cwd)), command=command, test=mode == "test", prepare=prepare)))
         require(not args.watch_stdin or not watch.poll(0), "execution owner disconnected")
+        authorize_execution(args)
+        # Keep the last durable success until this execution is authorized.
+        witness.unlink(missing_ok=True)
         # If Windows/Qt disappears, the independent guest timeout and owner
         # pipe stop the namespace init and all descendants (including daemons).
         process = launch_namespace(descriptor)
         deadline = time.monotonic() + args.timeout
+        timed_out = False
         try:
             while process.poll() is None:
                 require(not args.watch_stdin or not watch.poll(0), "execution owner disconnected")
-                require(time.monotonic() < deadline, "isolated command timed out")
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
                 time.sleep(0.04)
         finally:
             if process.poll() is None:
                 process.kill()
                 process.wait()
         require(not args.watch_stdin or not watch.poll(0), "execution owner disconnected")
+        # An actual program can also exit 124. Only the private supervisor
+        # receipt can attest a timeout after the namespace was stopped.
+        if timed_out:
+            if build:
+                emit_build(dict(kind="build", ok=False, exit_code=124, code="TIMEOUT"))
+            elif args.command_receipt:
+                with Path(__file__).with_name("command-result.json").open("x", encoding="utf-8") as receipt:
+                    json.dump(dict(exit_code=124, code="TIMEOUT", workspaceChanged=False), receipt)
+            return 124
         code = process.returncode if process.returncode >= 0 else 128 - process.returncode
         if build:
             if mode == "test":
@@ -798,6 +969,8 @@ def run(args):
             require(candidate_version(workspace) == version, "candidate changed during build")
             if mode == "plugin" and code == 0:
                 artifact = publish_artifact(products, output)
+                artifacts = "/tmp/" + artifact["name"]
+                evidence["plugin_sha256"] = artifact["sha256"]
                 evidence["artifact_path"] = artifacts + "/plugin.so"
             emit_build(dict(evidence, ok=code == 0, exit_code=code, artifact_dir=artifacts,
                             reused=False, original_call_id=args.build_call, evidence_kind="executed"))
@@ -833,6 +1006,7 @@ if __name__ == "__main__":
             parser.add_argument("--export-receipt", action="store_true")
             parser.add_argument("--writable", action="append")
             parser.add_argument("--cwd", default=".")
+            parser.add_argument("--await-owner", action="store_true")
             parser.add_argument("--ticket")
             parser.add_argument("--watch-stdin", action="store_true")
             parser.add_argument("--command-receipt", action="store_true")

@@ -23,6 +23,7 @@ private:
     bool Launch(AgentApp::AgentViewApi* api) override;
     void Release(AgentApp::AgentViewApi* api) noexcept override;
     void Refresh();
+    void RefreshRecipients();
     void ShowDetails();
     void ShowProgress();
     void ShowDelivery();

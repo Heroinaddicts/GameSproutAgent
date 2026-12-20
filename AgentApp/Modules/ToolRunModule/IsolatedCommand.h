@@ -2,9 +2,18 @@
 
 #include "IToolRunModule.h"
 #include "ProjectReadTools.h"
+#include <functional>
 
+class QProcess;
 class ToolRunModule;
 namespace IsolatedCommand {
+#ifdef AGENT_TEST_TICKET_WRITES
+// Only the separate write-recovery test executable can close the grant pipe.
+inline void (*beforeGrant)(QProcess&) = nullptr;
+#endif
+// Called on the worker with the effective target and the actual input view.
+enum class Reservation { Check, Commit, Withdraw };
+using Reserve = std::function<bool(const QJsonObject&,Reservation,QString&)>;
 class ChildTestGrant final {
     friend class ::ToolRunModule;
     explicit ChildTestGrant(const QString& id) : execution(id) {}
@@ -16,6 +25,6 @@ QJsonObject ProjectCommandDefinition();
 QJsonObject ExportDefinition();
 ProjectReadTools::Result Export(const ProjectToolCall& call, const std::atomic_bool& cancelled);
 ProjectReadTools::Result Execute(const ProjectToolCall& call, const QStringList& writable, const QString& ticket,
-                                 const std::atomic_bool& cancelled, const ChildTestGrant* child = nullptr,
-                                 bool contracted = false);
+                                 const std::atomic_bool& cancelled, const ChildTestGrant* child,
+                                 bool contracted, const Reserve& reserve);
 }

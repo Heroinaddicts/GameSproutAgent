@@ -11,9 +11,9 @@ file(WRITE "${profile}/projects.json"
     "{\"version\":1,\"activeProject\":\"game\",\"projects\":[{\"id\":\"game\",\"name\":\"GameSprout\",\"path\":\"${root}/game\"},{\"id\":\"other\",\"name\":\"Other\",\"path\":\"${root}/other\"}]}")
 file(WRITE "${profile}/sessions.json" [=[
 {"version":1,"selected":{"game":"ed","other":"other-ed"},"sessions":[
-    {"id":"ed","projectId":"game","name":"Editor","threadId":""},
-    {"id":"rt","projectId":"game","name":"Runtime","threadId":""},
-    {"id":"other-ed","projectId":"other","name":"Editor","threadId":""}]}
+    {"id":"ed","projectId":"game","name":"Editor","threadId":"","parentSessionId":"4d8f5798-c428-5989-8939-6327864caee5","responsibility":"Editor","relativeDirectories":["."]},
+    {"id":"rt","projectId":"game","name":"Runtime","threadId":"","parentSessionId":"4d8f5798-c428-5989-8939-6327864caee5","responsibility":"Runtime","relativeDirectories":["."]},
+    {"id":"other-ed","projectId":"other","name":"Editor","threadId":"","parentSessionId":"7251c0b5-b2ce-5ff6-856e-03444463abef","responsibility":"Editor","relativeDirectories":["."]}]}
 ]=])
 set(ENV{AGENTAPP_DATA_DIR} "${profile}")
 set(ENV{AGENT_TEST_COLLABORATION_DIR} "${root}")

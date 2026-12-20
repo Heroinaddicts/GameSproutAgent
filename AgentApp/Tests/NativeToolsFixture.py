@@ -3,11 +3,14 @@ from functools import lru_cache
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 import uuid
 
 
 def local_shell(unix_name, unix_path):
+    if sys.platform=="darwin":
+        return dict(name="zsh",path="/bin/zsh")
     if os.name != "nt":
         return dict(name=unix_name, path=unix_path)
     path = Path(os.environ["CODEX_POWERSHELL_PATH"])

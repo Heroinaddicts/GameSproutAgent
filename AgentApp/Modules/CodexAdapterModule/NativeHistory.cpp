@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QSet>
 #include <memory>
+#include <utility>
 
 namespace NativeHistory {
 QString CollaborationEnvelope(const QJsonObject& item) {
@@ -50,11 +51,12 @@ struct Reader : std::enable_shared_from_this<Reader> {
     Complete done;
     QString thread, receipt, queuedSubmissionId;
     Page page;
+    QJsonArray previousHeaders;
     qsizetype index = 0;
     enum class Load { Visible, Headers, Submission, Evidence } load = Load::Visible;
     QHash<QString, QJsonArray> items;
     QHash<QString, QSet<QString>> itemIds;
-    QSet<QString> cursors, reconcile, visitedHeaders, visible;
+    QSet<QString> cursors, reconcile, visitedHeaders, visible, seenTurns, submissions;
     bool ambiguous = false, wholeThread = false;
 
     void fail(const QString& error = {}) {
@@ -66,7 +68,7 @@ struct Reader : std::enable_shared_from_this<Reader> {
         // cursor, authorize a tool or become part of the idle snapshot.
         if (!page.receiptTurn.isEmpty()) reconcile.insert(page.receiptTurn);
         for (const auto turn : page.turns) reconcile.remove(turn.toObject().value("id").toString());
-        if (reconcile.isEmpty() || page.earlier.isEmpty()) return done(std::move(page),{});
+        if ((reconcile.isEmpty() && submissions.isEmpty()) || page.earlier.isEmpty()) return done(std::move(page),{});
         list(page.earlier,true);
     }
 
@@ -82,16 +84,26 @@ struct Reader : std::enable_shared_from_this<Reader> {
             QString next;
             if (!cursorOf(result,next) || rows.size() > 50 ||
                 (!next.isEmpty() && (rows.isEmpty() || self->visitedHeaders.contains(next)))) return self->fail();
-            QSet<QString> ids;
-            for (qsizetype i = rows.size(); i > 0; --i) {
+            // Inclusive cursors can repeat a suffix of the preceding page.
+            // Only identical adjacent headers describe the same claim. A
+            // different turn with the same submission must still be counted.
+            qsizetype overlap = 0;
+            while (overlap < rows.size() &&
+                   self->seenTurns.contains(rows.at(overlap).toObject().value("id").toString())) ++overlap;
+            const auto prior = self->previousHeaders.size() - overlap;
+            if (prior < 0 || (overlap == rows.size() && !next.isEmpty())) return self->fail();
+            for (qsizetype i = 0; i < overlap; ++i)
+                if (rows.at(i) != self->previousHeaders.at(prior+i)) return self->fail();
+            self->previousHeaders = rows;
+            for (qsizetype i = rows.size(); i > overlap; --i) {
                 auto turn = rows.at(i-1).toObject();
                 const auto id = turn.value("id").toString();
                 const auto status = turn.value("status").toString();
-                if (id.trimmed().isEmpty() || ids.contains(id) ||
+                if (id.trimmed().isEmpty() || self->seenTurns.contains(id) ||
                     (turn.contains("threadId") && turn.value("threadId") != self->thread) ||
                     (status == "inProgress" ? (!cursor.isEmpty() || i != 1) :
                      status != "completed" && status != "failed" && status != "interrupted")) return self->fail();
-                ids.insert(id);
+                self->seenTurns.insert(id);
                 for (const auto key : {"startedAt","completedAt"}) {
                     const auto seconds = turn.value(key).toInteger(-1);
                     if (seconds >= 0 && seconds <= 253402300799LL)
@@ -99,15 +111,27 @@ struct Reader : std::enable_shared_from_this<Reader> {
                 }
                 turn["items"] = QJsonArray{};
                 if (headersOnly) {
-                    if (self->visible.contains(id)) return self->fail();
+                    if (self->submissions.contains(turn.value("clientTurnId").toString()))
+                        page.olderClaims.append(turn);
                     if (self->reconcile.remove(id)) page.reconciled.append(turn);
                     continue;
                 }
+                if (self->load == Load::Submission && turn.value("clientTurnId") != self->queuedSubmissionId)
+                    continue;
+                if (self->load == Load::Visible && status == "inProgress" &&
+                    !turn.value("clientTurnId").toString().isEmpty())
+                    self->submissions.insert(turn.value("clientTurnId").toString());
                 self->visible.insert(id);
                 page.turns.append(turn);
             }
             if (headersOnly) {
-                if (!self->reconcile.isEmpty() && !next.isEmpty()) return self->list(next,true);
+                if ((!self->reconcile.isEmpty() || !self->submissions.isEmpty()) && !next.isEmpty())
+                    return self->list(next,true);
+                if (!page.olderClaims.isEmpty()) {
+                    auto claims = page.turns;
+                    for (const auto header : std::as_const(page.olderClaims)) claims.append(header);
+                    page.confirmedTurns = NativeSpecBinding::confirmedTurns(self->thread,claims);
+                }
                 if (self->load == Load::Visible) {
                     self->index = 0;
                     self->wholeThread = false;
@@ -116,9 +140,11 @@ struct Reader : std::enable_shared_from_this<Reader> {
                 }
                 return self->done(std::move(page),{});
             }
+            // Never start reading a candidate's items before proving uniqueness.
+            if (self->load == Load::Submission && !next.isEmpty()) return self->list(next);
             page.earlier = next;
             page.confirmedTurns = NativeSpecBinding::confirmedTurns(self->thread,page.turns);
-            if (rows.isEmpty() || self->load == Load::Headers) return self->finish();
+            if (page.turns.isEmpty() || self->load == Load::Headers) return self->finish();
             if (self->load == Load::Submission) {
                 const auto target = page.confirmedTurns.value(self->queuedSubmissionId);
                 if (target.isEmpty()) return self->finish();
@@ -222,19 +248,22 @@ struct Reader : std::enable_shared_from_this<Reader> {
 } // namespace
 
 void Read(Request request, const QString& thread, const QString& cursor, const QString& receipt,
-          Complete complete, QSet<QString> reconcile) {
+          Complete complete, QSet<QString> reconcile, QSet<QString> submissions) {
     auto reader = std::make_shared<Reader>();
     reader->thread = thread;
     reader->receipt = receipt;
     reader->reconcile = std::move(reconcile);
+    reader->submissions = std::move(submissions);
     reader->send = std::move(request);
     reader->done = std::move(complete);
     reader->list(cursor);
 }
-void Probe(Request request, const QString& thread, const QString& turn, const QString& queuedSubmissionId, Complete complete) {
+void Probe(Request request, const QString& thread, const QString& turn, const QString& queuedSubmissionId,
+           Complete complete, QSet<QString> submissions) {
     auto reader = std::make_shared<Reader>();
     reader->thread = thread;
     reader->queuedSubmissionId = queuedSubmissionId;
+    reader->submissions = std::move(submissions);
     reader->load = queuedSubmissionId.isEmpty() ? Reader::Load::Headers : Reader::Load::Submission;
     if (!turn.isEmpty()) reader->reconcile.insert(turn);
     reader->send = std::move(request);

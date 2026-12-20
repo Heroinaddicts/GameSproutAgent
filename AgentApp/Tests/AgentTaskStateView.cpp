@@ -5,6 +5,8 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QScopeGuard>
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
@@ -151,6 +153,32 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
             QCoreApplication::quit();
             return;
         }
+        QStringList notifications;
+        QList<AgentRunRecord> terminal;
+        const QDir profile(QCoreApplication::instance()->property("agentapp.dataDirectory").toString());
+        const auto changes = runs_->Subscribe([&](const QString& session) {
+            notifications.append(session);
+        });
+        const auto ends = runs_->SubscribeTerminal([&](const AgentRunRecord& row) {
+            check(!notifications.isEmpty() && notifications.last()==row.sessionId,"Terminal before ordinary update");
+            QFile file(profile.filePath("agent-runs/" + row.id + ".json"));
+            check(file.open(QIODevice::ReadOnly),"Missing durable terminal record");
+            const auto saved=QJsonDocument::fromJson(file.readAll()).object();
+            check(saved["status"]==row.status && saved["updatedMs"].toInteger()==row.updatedMs &&
+                  saved["receipt"].toObject()==row.receipt,"Terminal record preceded persistence");
+            const auto records=runs_->Records(row.sessionId);
+            check(std::any_of(records.begin(),records.end(),[&](const auto& current) {
+                return current.id==row.id && current.status==row.status && current.updatedMs==row.updatedMs;
+            }),"Terminal notification preceded in-memory state");
+            notifications.append("finish");
+            terminal.append(row);
+        });
+        check(changes && ends && changes!=ends && !runs_->SubscribeTerminal({}),"Invalid terminal subscription");
+        const auto unsubscribe=qScopeGuard([&] { runs_->Unsubscribe(changes); runs_->Unsubscribe(ends); });
+        int removed=0;
+        const auto stale=runs_->SubscribeTerminal([&](const AgentRunRecord&) { ++removed; });
+        check(stale && stale!=ends && stale!=changes,"Missing separate subscription token");
+        runs_->Unsubscribe(stale);
         AgentTaskRecord task;
         bool created = false;
         check(tasks_->Create(owner, spec, task, created, error) && created == first, "Idempotent task create failed");
@@ -204,10 +232,21 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
             check(runs_->Update(run.id, "child-thread", "child-turn", "running", "Reading src", error), "Cannot bind thread");
             check(!runs_->Update(run.id, "new-thread", "", "running", "X", error), "Wrong thread accepted");
             check(!runs_->Update(run.id, "", "new-turn", "running", "X", error), "Wrong turn accepted");
+            const auto file=profile.filePath("agent-runs/" + run.id + ".json");
+            const auto old=file+".held";
+            check(QFile::rename(file,old) && QDir().mkdir(file),"Cannot block terminal commit");
+            notifications.clear();
+            check(!runs_->Finish(run.id,"completed","src/a.cpp:2",error,receipt) && !error.isEmpty() &&
+                  notifications.isEmpty() && terminal.size()==1 && terminal.first().status=="cancelled",
+                  "Uncommitted terminal event or duplicate activity event");
+            check(QDir().rmdir(file) && QFile::rename(old,file),"Cannot restore run file");
             check(runs_->Finish(run.id, "completed", "src/a.cpp:2", error, receipt), "Missing final result");
             check(runs_->Finish(run.id, "completed", "src/a.cpp:2", error, receipt), "Duplicate completion failed");
             check(!runs_->Finish(run.id, "completed", "src/a.cpp:2", error), "Lost receipt on duplicate completion");
             check(!runs_->Finish(run.id, "failed", "X", error), "Overwrote final result");
+            check(notifications==QStringList{"editor","finish"} && terminal.size()==2 &&
+                  terminal.last().id==run.id && terminal.last().receipt==receipt,
+                  "Terminal notifications were lost, replayed or reordered");
             owner.callId = "call-1:1";
             check(tasks_->Create(owner, spec, task, created, error) && created && runs_->Begin(task, run, error),
                   "Missing sibling task");
@@ -237,6 +276,7 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
             check(tasks_->Records("").isEmpty() && runs_->Records("another-session").isEmpty(), "Exposed another session");
         }
         CheckActivity(spec,first);
+        check(!removed && terminal.size()==(first ? 2 : 0),"Activity, restart or unsubscription replayed a terminal event");
         std::puts("Verified task lifecycle");
         QCoreApplication::quit();
     }

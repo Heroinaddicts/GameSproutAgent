@@ -186,7 +186,7 @@ void AgentInspectorUI::Refresh() {
     QString title, text, sessionName, goal, accept;
     AgentRunRecord child;
     ContextBudgetSnapshot budget, review;
-    bool autoReview = false, historicalMain = false;
+    bool autoReview = false, historicalMain = false, budgetAvailable = false;
     if (!sessionId_.isEmpty()) {
         const bool main = taskId_.isEmpty();
         const bool selectedTurn = !inspecting_.parentTurnId.isEmpty();
@@ -248,13 +248,15 @@ void AgentInspectorUI::Refresh() {
         const auto agent = taskId_.isEmpty() ? sessionId_ : taskId_;
         budget = budgets_->Snapshot(agent, inspectedRole_);
         review = budgets_->Snapshot(GuardianContextId(agent), AgentContextRole::Guardian);
+        // Unbound defaults are useful for the next session turn only.
+        budgetAvailable = main || budget.hasBinding;
         autoReview |= review.requests > 0;
         const auto windowText = [](int target) {
             return target ? QStringLiteral("%1K").arg(target / 1024) : QStringLiteral("服务默认");
         };
-        ui_.agentWindow->setText(windowText(budget.targetTokens));
-        if (autoReview) ui_.reviewWindow->setText(windowText(review.targetTokens));
-        if (!historicalMain && budget.lastRejected) text += "\n" + sessionErrorText(budget.lastDecision);
+        ui_.agentWindow->setText(budgetAvailable ? windowText(budget.targetTokens) : QStringLiteral("预算用量不可用"));
+        ui_.reviewWindow->setText(review.hasBinding ? windowText(review.targetTokens) : QStringLiteral("预算用量不可用"));
+        if (!historicalMain && budgetAvailable && budget.lastRejected) text += "\n" + sessionErrorText(budget.lastDecision);
     }
     if (historicalMain) autoReview = false;
     ui_.agentTitle->setText(title);
@@ -310,9 +312,10 @@ void AgentInspectorUI::Refresh() {
         facts+=field(QStringLiteral("工单"),ticket ? "#"+QString::number(ticket):QStringLiteral("无关联工单"));
         html+=block(QStringLiteral("任务归属"),facts);
         if(cutoff_<0 && !historicalMain) {
-            QString usage=QStringLiteral("预算 %1K").arg(budget.effectiveTokens/1024);
-            if(budget.requests) usage+="<br>"+plain(AgentPresentation::budgetUsage(budget));
-            if(budget.lastInputTokens>=0 && budget.effectiveTokens>0) {
+            QString usage=budgetAvailable ? QStringLiteral("预算 %1K").arg(budget.effectiveTokens/1024)
+                                          : QStringLiteral("预算用量不可用");
+            if(budgetAvailable && budget.requests) usage+="<br>"+plain(AgentPresentation::budgetUsage(budget));
+            if(budgetAvailable && budget.lastInputTokens>=0 && budget.effectiveTokens>0) {
                 const auto pct=100LL*budget.lastInputTokens/budget.effectiveTokens;
                 usage+=(budget.lastOutputTokens>=0 ? QStringLiteral("<br>服务回报输入占预算 %1%")
                                                   : QStringLiteral("<br>提交前输入占预算 %1%")).arg(pct);
@@ -320,10 +323,10 @@ void AgentInspectorUI::Refresh() {
             }
             if(autoReview) {
                 usage+=QStringLiteral("<br>审批 Agent：")+ui_.reviewWindow->text().toHtmlEscaped();
-                if(review.requests) usage+=" · "+plain(AgentPresentation::budgetUsage(review));
+                if(review.hasBinding && review.requests) usage+=" · "+plain(AgentPresentation::budgetUsage(review));
             }
             html+=block(QStringLiteral("Agent 上下文"),usage);
-            const auto taskUsage = AgentPresentation::taskUsage(budget.taskUsage);
+            const auto taskUsage = budgetAvailable ? AgentPresentation::taskUsage(budget.taskUsage) : QString{};
             if (!taskUsage.isEmpty()) {
                 html+=block(QStringLiteral("任务用量"),plain(taskUsage)+"<br>"+plain(AgentPresentation::taskUsageNote(budget.taskUsage)));
             }

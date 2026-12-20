@@ -1,5 +1,6 @@
 #include "SkillSuggestions.h"
 
+#include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPlainTextEdit>
@@ -10,6 +11,13 @@
 #include <QTextDocument>
 #include <algorithm>
 #include <utility>
+
+namespace {
+bool extendsSkillName(QChar next) {
+    return (next.unicode() < 128 && next.isLetterOrNumber()) ||
+           next == '_' || next == '-' || next == ':';
+}
+}
 
 SkillSuggestions::SkillSuggestions(QWidget* panel, QPlainTextEdit* input, INativeSkills& source)
     : QListWidget(panel), input_(input), notice_(new QLabel(viewport())), source_(source) {
@@ -32,7 +40,42 @@ void SkillSuggestions::SetOwner(const AgentSession& owner) {
     if (owner_.id == owner.id && owner_.projectId == owner.projectId && owner_.threadId == owner.threadId &&
         owner_.relativeDirectories == owner.relativeDirectories) return;
     Dismiss();
+    composing_ = false;
     owner_ = owner;
+}
+
+QList<SkillSuggestions::Span> SkillSuggestions::SavedSpans(const AgentDraft& draft) const {
+    QList<Span> spans;
+    int offset = 0;
+    // Bind only the saved choices, in insertion order. A typed $name alone
+    // never authorizes a skill. Edits retire the recovered spans as usual.
+    for (const auto& choice : draft.skills) {
+        const auto name = source_.SkillName(choice);
+        if (name.isEmpty()) return {};
+        const auto token = '$' + name;
+        int start = draft.text.indexOf(token, offset);
+        while (start >= 0) {
+            const int end = start + int(token.size());
+            if (end == draft.text.size() || !extendsSkillName(draft.text.at(end))) {
+                spans.append({start, end, choice});
+                offset = end;
+                break;
+            }
+            start = draft.text.indexOf(token, end);
+        }
+        if (start < 0) return {};
+    }
+    return spans;
+}
+
+bool SkillSuggestions::CanRestore(const AgentDraft& draft) const {
+    return SavedSpans(draft).size() == draft.skills.size();
+}
+
+void SkillSuggestions::Restore(const QString& sessionId, const AgentDraft& draft) {
+    if (owner_.id == sessionId) Dismiss();
+    if (draft.skills.isEmpty()) selections_.remove(sessionId);
+    else selections_.insert(sessionId, SavedSpans(draft));
 }
 
 // SessionUI detaches the owner before replacing the document with another
@@ -41,8 +84,7 @@ void SkillSuggestions::Edit(int position, int removed, int added) {
     auto draft = selections_.find(owner_.id);
     if (draft == selections_.end() || (!removed && !added)) return;
     const auto next = input_->document()->characterAt(position);
-    const bool extendsName = (next.unicode() < 128 && next.isLetterOrNumber()) ||
-                             next == '_' || next == '-' || next == ':';
+    const bool extendsName = extendsSkillName(next);
     for (auto span = draft->begin(); span != draft->end();) {
         if (position + removed <= span->start) {
             span->start += added - removed;
@@ -74,7 +116,7 @@ void SkillSuggestions::Dismiss() {
 }
 
 void SkillSuggestions::UpdateToken() {
-    if (inserting_ || owner_.id.isEmpty() || !input_->isVisible() || !input_->isEnabled()) return;
+    if (inserting_ || composing_ || owner_.id.isEmpty() || !input_->isVisible() || !input_->isEnabled()) return;
     const auto cursor = input_->textCursor();
     const auto line = cursor.block().text();
     if (start_ < 0 && !line.contains('$')) return;
@@ -161,6 +203,12 @@ void SkillSuggestions::Accept(QListWidgetItem* item) {
 }
 
 bool SkillSuggestions::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == input_ && event->type() == QEvent::InputMethod) {
+        composing_ = !static_cast<QInputMethodEvent*>(event)->preeditString().isEmpty();
+        if (composing_) Dismiss();
+    }
+    if (watched == input_ && (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide))
+        composing_ = false;
     if (watched == input_ && start_ >= 0) {
         switch (event->type()) {
         case QEvent::Hide:

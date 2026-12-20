@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from TestPluginFixture import temporary_plugins
 from TestModelFixture import write_model
@@ -29,7 +30,10 @@ upstream, expected_model, expected_window = {
     "stored-env-interference": ("https://models.example.invalid/v1", stored_model, stored_window),
 }[model_case]
 managed_command = os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command"
+missing_fact = os.getenv("AGENT_MISSING_FACT") if os.getenv("AGENT_DIRECT_WORKFLOW") == "acceptance" else None
 verification_direct = os.getenv("AGENT_DIRECT_WORKFLOW") == "verify"
+read_only = os.getenv("AGENT_DIRECT_WORKFLOW") == "read-only"
+mixed_question = os.getenv("AGENT_DIRECT_WORKFLOW") == "mixed-question"
 verification_ticket = os.getenv("AGENT_PROTOCOL_CASE") == "verification-ticket"
 native_skills = os.getenv("AGENT_PROTOCOL_CASE") == "native-skills"
 history_pages = os.getenv("AGENT_PROTOCOL_CASE") == "history-pages"
@@ -42,7 +46,7 @@ requirement_recovery = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-recovery
 rea_case = os.getenv("AGENT_DIRECT_WORKFLOW") in ("rea", "rea-runtime")
 rea_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch"
 trace_tools = managed_command or os.getenv("AGENT_DIRECT_WORKFLOW") == "rea-runtime"
-if (native_skills or managed_command or verification_direct or verification_ticket or history_pages or rea_case or rea_dispatch or direct_resume or additional_directories
+if (native_skills or managed_command or missing_fact or read_only or mixed_question or verification_direct or verification_ticket or history_pages or rea_case or rea_dispatch or direct_resume or additional_directories
         or requirement_context or requirement_dispatch or requirement_recovery or coordinator_output):
     scratch.mkdir(parents=True, exist_ok=True)
     # Python must also delete deeply nested tool receipts on Windows. Keep
@@ -91,6 +95,8 @@ panel_extra = root / "panel-extra" if model_case == "strata" else None
 if panel_extra:
     panel_extra.mkdir()
     projects[0]["additionalDirectories"] = [panel_extra.as_posix()]
+if os.getenv("AGENT_VERIFY_ISOLATED_EXEC")=="1":
+    (root / "p/组合e\u0301.txt").write_text("中文候选\n",encoding="utf-8")
 (root / "p/Common").mkdir()
 (root / "p/Service").mkdir()
 if verification_direct or verification_ticket or managed_command:
@@ -121,10 +127,20 @@ func main() {
     (package / "main.go").write_text(source, encoding="utf-8")
 subprocess.run(["git", "-C", str(root / "p"), "init", "-q"], check=True)
 (profile / "projects.json").write_text(json.dumps({"version":1,"activeProject":"p","executionMode":"serial","projects":projects}))
-sessions = [{"id":actor,"projectId":project,"name":"Session " + actor,"threadId":"thread-b" if actor == "b" else "",
+sessions = [{"id":actor,"projectId":project,"name":"Session " + actor,
+             "parentSessionId":str(uuid.uuid5(uuid.UUID("e427b384-2a44-49bb-8104-cea7f0559698"),project)),
+             "responsibility":"Session " + actor,"relativeDirectories":["."],"threadId":"thread-b" if actor == "b" else "",
              "approvalMode":"full-access" if actor == "q-worker" and external_access else
                             "auto-review" if actor == "b" else "ask"}
             for project, actor in (("p","a"),("p","b"),("q","q-worker"))]
+if native_skills:
+    for folder, name in (("old","guide"),("blocked","disabled"),("one","clash"),("two","clash")):
+        path = root/"p"/folder/"SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: {name}\ndescription: Fixture\n---\nPrivate skill body.\n", encoding="utf-8")
+if requirement_recovery:
+    # Give the newly dispatched component its own workspace, distinguishable from its sibling at thread/start.
+    sessions[0].update(relativeDirectory="Service",relativeDirectories=["Service"])
 if native_skills or os.getenv("AGENT_DIRECT_WORKFLOW"):
     sessions = []
 (profile / "sessions.json").write_text(json.dumps({"version":1,"selected":{"p":"b"} if history_pages else {},"sessions":sessions}))
@@ -140,6 +156,20 @@ if additional_directories:
     env["AGENT_SECOND_ROOT"] = str(second)
 output_routing = model_case == "default" and not any(env.get(key) for key in (
     "AGENT_PROTOCOL_CASE", "AGENT_DIRECT_WORKFLOW", "AGENT_NATIVE_WORKFLOW", "AGENT_VERIFY_ISOLATED_EXEC"))
+def draft_task(draft_id):
+    key = json.dumps(["p","b","thread-b",draft_id], separators=(",",":"))
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def bind_prior(data, bindings):
+    registry = data / "sessions.json"
+    index = json.loads(registry.read_bytes())
+    owner, = [s for s in index["sessions"] if s["id"]=="b"]
+    assert owner["threadId"]=="thread-b"
+    owner.update(taskThread="thread-b", turnTasks=bindings)
+    registry.write_text(json.dumps(index),encoding="utf-8")
+
+
 if output_routing:
     env["AGENT_PROTOCOL_CASE"] = "output-routing"
     # Resume a native thread with two failed turns and no in-memory output binding.
@@ -148,6 +178,8 @@ if output_routing:
                 "error":{"message":"Incomplete response returned, reason: max_output_tokens"},
                 "items":[{"type":"userMessage", "id":f"prior-user-{i}", "content":[{"type":"text","text":prompt}]}]}
                for i, prompt in enumerate(prompts)]
+    prior_task = draft_task(str(uuid.uuid4()))
+    bind_prior(profile,{row["id"]:prior_task for row in history})
     (root / "thread-b.json").write_text(json.dumps(history), encoding="utf-8")
 elif not history_pages and any(s["threadId"] == "thread-b" for s in sessions):
     # A session reference alone does not create a persisted native thread.
@@ -221,13 +253,35 @@ if history_pages:
             row.update(status="failed", error={"message": "Transport unavailable " + row["id"]})
     snapshot = json.loads((profile/"sessions.json").read_bytes())
     owner, = [s for s in snapshot["sessions"] if s["id"]=="b"]
-    owner.update(unconfirmedInput="question-51",queuedSubmissionId="grant-page-51")
+    variant = os.getenv("AGENT_HISTORY_VARIANT","normal")
+    if variant == "changed-head":
+        history[3]["clientTurnId"] = "different-at-boundary"
+    if variant == "conflict":
+        history[1]["clientTurnId"] = "grant-page-51"
+    draft_id = str(uuid.uuid4())
+    pending_key = draft_task(draft_id)
+    pending_id = "grant-page-1" if variant=="older" else "grant-page-51"
+    owner.update(taskThread="thread-b",pendingTasks={pending_id:pending_key})
+    owner["drafts"] = [dict(id=draft_id,threadId="thread-b",text=pending_id.replace("grant-page-","question-"),submissionId=pending_id,skills=[])]
+    if variant=="older":
+        skills = []
+        for name in ("alpha","beta"):
+            path = root/"p"/name/"SKILL.md"
+            path.parent.mkdir()
+            path.write_text(f"---\nname: {name}\ndescription: Fixture\n---\n",encoding="utf-8")
+            skills.append(dict(project="p",session="b",thread="thread-b",cwd=(root/"p").as_posix(),name=name,
+                               path=path.as_posix(),fingerprint=hashlib.sha256(path.read_bytes()).hexdigest()))
+        matching, = owner["drafts"]
+        remaining = [dict(matching,id=str(uuid.uuid4()),submissionId="",skills=order)
+                     for order in (skills,skills[::-1])]
+        owner["drafts"] = [remaining[0],matching,remaining[1]]
     (profile/"sessions.json").write_text(json.dumps(snapshot),encoding="utf-8")
     (root / "thread-b.json").write_text(json.dumps(history),encoding="utf-8")
 
 
 def diagnostic():
-    paths = (root / "methods.log", root / "protocol-failure", profile / "collaboration-dispatch.json")
+    paths = (root / "methods.log", root / "protocol-failure", root / "isolation-stages.jsonl",
+             profile / "collaboration-dispatch.json")
     return "\n".join(f"{p.name}: {p.read_text(encoding='utf-8',errors='replace')[-3000:]}"
                      for p in paths if p.is_file())
 
@@ -308,6 +362,11 @@ if output_routing:
     rejected = {"id":"rejected-final","status":"completed","items":[
         {"type":"userMessage","id":"retry-user","content":[{"type":"text","text":"继续"}]},
         receipt("rejected", True, {"ok":False,"code":"OUTPUT_PART_ORDER"})]}
+    assert seed_turn["task_id"]==prior_task
+    index = json.loads((profile / "sessions.json").read_bytes())
+    active, = [s for s in index["sessions"] if s["id"]=="b"]
+    assert active["turnTasks"][history[-1]["id"]]==prior_task
+    bind_prior(profile,{**active["turnTasks"],"rejected-final":prior_task})
     (root / "thread-b.json").write_text(json.dumps([*history,rejected]),encoding="utf-8")
     saved_draft = checkpoint.read_bytes()
     saved_settings = {file:file.read_bytes() for file in (profile / "projects.json",profile / "sessions.json")}
@@ -346,6 +405,72 @@ if output_routing:
         for settings, original in saved_settings.items():
             settings.write_bytes(original)
     (root / "thread-b.json").write_text(json.dumps(history),encoding="utf-8")
+if mixed_question:
+    (root/"p/main.cpp").write_bytes(b"int answer = 1;\n")
+    (root/"p/diagnostic.txt").write_bytes(b"reason: expected two\n")
+    run = subprocess.run([str(agent),f"--plugin-dir={plugins}"],cwd=root,env=env,timeout=80,
+                         stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    assert run.returncode==0 and b"Verified mixed question authority" in run.stdout, (
+        run.stdout[-2400:].decode(errors="replace"),diagnostic())
+    assert (root/"p/main.cpp").read_bytes()==b"int answer = 2;\n"
+    assert (root/"p/diagnostic.txt").read_bytes()==b"reason: expected two\n"
+    for filename in ("result.md","second.md","third.md"):
+        assert (outputs["p"]/filename).read_bytes()==b"Verified\n"
+    assert not (outputs["p"]/"wrong.md").exists() and not (root/"p/forbidden.txt").exists()
+    starts = [r for r in map(json.loads,(root/"peer-queue.jsonl").read_bytes().splitlines())
+              if r["method"]=="thread/queue/start"]
+    assert len(starts)==len({r["id"] for r in starts})==7,starts
+    fixture.cleanup()
+    sys.exit(0)
+if read_only:
+    from ReadOnlyContinuation import check
+    check(agent,plugins,root,env,diagnostic)
+    fixture.cleanup()
+    sys.exit(0)
+if missing_fact:
+    previous = None
+    for phase in ("seed", "restore"):
+        host = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
+                              env=dict(env,AGENT_ACCEPTANCE_PHASE=phase), timeout=80,
+                              stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        assert host.returncode == 0 and b"Verified direct acceptance" in host.stdout, (
+            phase, host.stdout[-4000:].decode(errors="replace"), diagnostic())
+        saved, = (profile / "session-work").glob("*.json")
+        work = json.loads(saved.read_bytes())
+        assert work["completed"] is False and work["workflow"]["verificationOnly"] == (missing_fact=="tests")
+        assert work["acceptanceFailures"] == {work["turnId"]:work["workflowSummary"]["next"]}
+        native, = json.loads((root/(work["thread"]+".json")).read_bytes())
+        assert native["status"]=="completed" and native["id"]==work["turnId"] and native["clientTurnId"]
+        if previous:
+            assert (work,native)==previous, "Restore resubmitted or replaced the original verdict"
+        previous = (work,native)
+    if missing_fact=="tests":
+        for phase in ("handoff","handoff-restart"):
+            trial = subprocess.run([str(agent),f"--plugin-dir={plugins}"],cwd=root,
+                                    env=dict(env,AGENT_ACCEPTANCE_PHASE=phase),timeout=80,
+                                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            assert not trial.returncode and b"Verified direct acceptance and handoff" in trial.stdout, (
+                phase,trial.stdout[-4000:].decode(errors="replace"),diagnostic())
+            order, = [json.loads(p.read_bytes()) for p in (profile/"collaborations").glob("*.json")]
+            source = order["workflow"]["handoff"]
+            assert source["dispatchTurn"] != native["id"],source
+            assert source==dict(number=work["number"],sourceTurn=native["id"],
+                                dispatchTurn=(root/"verified-handoff-lead").read_text())
+            attempts = json.loads((root/(work["thread"]+".json")).read_bytes())
+            assert [t["id"] for t in attempts]==[native["id"],source["dispatchTurn"]],attempts
+            first, check = map(json.loads,(root/"handoff-events.jsonl").read_bytes().splitlines())
+            assert first["event"]["number"]==order["number"] and first["event"]["responder"]==order["responder"]
+            assert check["turn"]==(root/"verified-handoff-check").read_text()
+            proofs = [r for p in filesystem_path(profile/"project-tool-runs").glob("*/*.json")
+                      if (r:=json.loads(p.read_bytes()))["id"]=="new-auth-read"]
+            assert len(proofs)==1,(phase,[(r.get("turn"),r.get("status"),r.get("thread")) for r in proofs],order["events"])
+            proof, = proofs
+            assert proof["turn"]==first["turn"] and proof["status"]=="completed",proof
+            assert proof["ticketNumber"]==order["number"]!=work["number"] and proof["ticketRevision"]==first["event"]["revision"],proof
+            assert proof["session"]==order["responder"] and proof["thread"]==(root/"verified-handoff-worker").read_text()
+            assert json.loads(saved.read_bytes())["acceptanceFailures"]==work["acceptanceFailures"]
+    fixture.cleanup()
+    sys.exit(0)
 if verification_direct:
     initial = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=80)
@@ -356,12 +481,21 @@ if verification_direct:
     assert original["workflow"]["verificationOnly"] is True and not original["completed"]
     env["AGENT_VERIFY_RESUME"] = "1"
 log = root / "host.log"
+host_timeout = 270 if env.get("AGENT_REA_OFFICIAL") == "1" else 100
+if sys.platform=="darwin" and (env.get("AGENT_VERIFY_ISOLATED_EXEC")=="1" or
+        env.get("AGENT_DIRECT_WORKFLOW") in ("1","resume","managed-command") or env.get("AGENT_NATIVE_WORKFLOW")):
+    host_timeout = 315
+started_host = time.monotonic()
 try:
     with log.open("wb") as output:
         result = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root, env=env,
                                 stdout=output, stderr=subprocess.STDOUT,
-                                timeout=270 if env.get("AGENT_REA_OFFICIAL") == "1" else 100)
+                                timeout=host_timeout)
+except subprocess.TimeoutExpired:
+    raise SystemExit(f"Host deadline {host_timeout}s at {root}\n{diagnostic()}\n"
+                     +log.read_text(encoding="utf-8",errors="replace")[-2000:])
 finally:
+    print(f"Host elapsed {time.monotonic()-started_host:.3f}s of {host_timeout}s",flush=True)
     if trace_tools:
         stages = ExecutionStages.preserve(log)
 text = log.read_text(encoding="utf-8", errors="replace")
@@ -388,11 +522,25 @@ rows = [json.loads(line) for line in (root / "instruction-trace.jsonl").read_tex
 for row in rows:
     if row["method"] in ("thread/start","thread/resume"):
         # Registration survives approval changes. The relay grants execution per turn.
-        assert row["shell"] is (os.name == "nt" and not row.get("ephemeral", False)), row["thread"]
+        assert row["shell"] is ((os.name == "nt" or sys.platform=="darwin") and not row.get("ephemeral", False)), row["thread"]
 stored = {s["id"]: s for s in json.loads((profile / "sessions.json").read_bytes())["sessions"]}
 if native_skills:
     wire = (root/"methods.log").read_text().splitlines()
-    assert wire.count("skills/list")==1 and wire.index("skills/list")<wire.index("thread/start"), wire
+    initial, reload = [i for i,m in enumerate(wire) if m=="skills/list"]
+    assert initial < wire.index("thread/start") < wire.index("thread/queue/add") < reload,wire
+    if os.getenv("AGENT_SKILL_MUTATION"):
+        assert "thread/queue/start" not in wire and "turn/start" not in wire and wire.count("thread/start")==1,wire
+        assert wire.index("thread/queue/delete")>reload and not (profile/"budget/provider-usage.jsonl").exists()
+        sequence = [json.loads(line) for line in (root/"peer-queue.jsonl").read_bytes().splitlines()]
+        assert [row["method"].removeprefix("thread/queue/") for row in sequence]==["list","add","list","delete"],sequence
+        empty, added, checked, deleted = sequence
+        assert empty["id"] is None and added["id"] and added["id"]==checked["id"]==deleted["id"],sequence
+        assert len({(row["actor"],row["thread"]) for row in sequence})==1,sequence
+        assert json.loads((root/"peer-queue.json").read_bytes())=={}
+        print("Refused stale queued skill",os.environ["AGENT_SKILL_MUTATION"],flush=True)
+        fixture.cleanup()
+        raise SystemExit(0)
+    assert reload < wire.index("thread/queue/start"),wire
     assert wire.index("thread/start") < wire.index("thread/queue/add") < wire.index("thread/queue/start"),wire
     assert "turn/start" not in wire and wire.count("thread/queue/start")==3 and wire.count("thread/start")==1,wire
     assert [m for m in wire if m in ("thread/turns/list","thread/items/list")] == [
@@ -422,16 +570,36 @@ if history_pages or verification_direct or verification_ticket:
     # The startup /health probe is rejected by the hook before a socket can connect.
     assert all(a == {"host":"127.0.0.1","port":8082,"event":"socket.getaddrinfo"} for a in attempts), attempts
 if history_pages:
-    assert json.loads(queue_file.read_bytes())=={}, "Owned stale queue was not cleared"
-    assert not {"unconfirmedInput","queuedSubmissionId"}.intersection(stored["b"]), stored["b"]
+    assert json.loads(queue_file.read_bytes())==(pending if variant=="changed-head" else {}),variant
+    if variant in ("conflict","changed-head"):
+        assert stored["b"]["drafts"]==owner["drafts"] and stored["b"]["pendingTasks"]=={pending_id:pending_key}
+        assert pending_key not in stored["b"].get("turnTasks",{}).values()
+    else:
+        assert stored["b"].get("drafts",[])==(remaining if variant=="older" else []) and not stored["b"].get("pendingTasks"), stored["b"]
+        assert stored["b"]["taskThread"]=="thread-b" and stored["b"]["turnTasks"][pending_id[6:]]==pending_key
     methods = (root/"methods.log").read_text().splitlines()
-    assert methods.count("thread/resume")==methods.count("thread/queue/delete")==1
+    assert methods.count("thread/resume")==1 and methods.count("thread/queue/delete")==int(variant!="changed-head"),methods
     assert not set(methods).intersection({"turn/start","thread/queue/start","thread/queue/add"})
     pages = [json.loads(line) for line in (root / "page-requests.jsonl").read_bytes().splitlines()]
-    assert [p["offset"] for p in pages if p["method"] == "thread/turns/list"] == [0,50], pages
+    offsets = [p["offset"] for p in pages if p["method"] == "thread/turns/list"]
+    assert offsets == ([0,50] if variant=="changed-head" else [0,50,50]), pages
+    if variant=="changed-head":
+        assert all(p["turn"]!="page-0" for p in pages)
+        fixture.cleanup()
+        print("Rejected inconsistent overlapping native headers without consuming the draft")
+        raise SystemExit(0)
     assert {p["turn"] for p in pages if p["method"]=="thread/items/list" and p["offset"]==2} == {
         f"page-{i}" for i in range(53)}
     assert [r["method"] for r in rows] == ["thread/resume"], rows
+    if variant=="older":
+        again = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
+                               env=dict(env,AGENT_HISTORY_VARIANT="take"),capture_output=True,timeout=50)
+        assert again.returncode==0 and b"Verified selective draft recovery" in again.stdout, (
+            again.stdout[-1000:],again.stderr[-1000:],diagnostic())
+        saved, = [s for s in json.loads((profile/"sessions.json").read_bytes())["sessions"] if s["id"]=="b"]
+        assert saved["drafts"]==remaining[:1] and saved["turnTasks"]["page-1"]==pending_key
+        assert not set((root/"methods.log").read_text().splitlines()).intersection({
+            "turn/start","thread/queue/start","thread/queue/add"})
     fixture.cleanup()
     print("Verified native turn and item continuations, overlapping pages and no automatic submission")
     raise SystemExit(0)
@@ -497,20 +665,31 @@ if os.getenv("AGENT_DIRECT_WORKFLOW"):
     main, = [s for s in stored.values() if s["projectId"] == "p"]
     if requirement_context:
         turns = [r for r in rows if r["method"] == "turn/start"]
-        assert len(turns) == 6 and {r["thread"] for r in turns} == {main["threadId"]}, turns
+        assert len(turns) == 8 and {r["thread"] for r in turns} == {main["threadId"]}, turns
         assert "QA_FOREIGN" not in json.dumps(rows)
-        keys = [r["binding"]["number"] for r in turns]
-        assert keys[:2] == [keys[0]] * 2 and keys[2:5] == [keys[2]] * 3 and len(set(keys)) == 3, keys
+        keys = [r["binding"]["number"] if r["binding"] else None for r in turns]
+        assert keys==[keys[0],keys[0],keys[2],keys[2],None,None,keys[2],keys[7]] and len(set(keys))==4,keys
+        assert [t["prompt"] for t in turns[4:6]]==["我们讨论一下接口 B 的命名。","继续"]
+        assert turns[4]["task_id"]==turns[5]["task_id"] and len(turns[4]["task_id"])==64
+        charges = [r["billing"] for r in turns]
+        assert charges==[charges[0]]*2+[charges[2]]*2+[charges[4]]*2+[charges[2],charges[7]]
+        assert len(set(charges))==4
+        usage = list(map(json.loads,(root/"requirement-usage.jsonl").read_bytes().splitlines()))
+        assert [r["task"] for r in usage]==charges
+        for turn, count, receipt in zip(turns,[1,2,1,2,1,2,3,1],usage):
+            assert receipt["cost_nano_cny"]==8_000_000 and turn["requests"]==count,receipt
+            assert turn["total"]==count*8_000_000,turn
         assert turns[0]["spec"] is None and turns[1]["spec"] is None, "Retroactive spec on revision zero"
-        assert turns[2]["spec"] == turns[3]["spec"] == turns[4]["spec"], "Continuation used current head"
-        for index, revision, marker in ((2, 1, "QA_FIRST"), (5, 2, "QA_SECOND")):
+        assert turns[2]["spec"] == turns[3]["spec"] == turns[6]["spec"], "Continuation used current head"
+        assert turns[4]["spec"] == turns[5]["spec"] == turns[7]["spec"]
+        for index, revision, marker in ((2, 1, "QA_FIRST"), (7, 2, "QA_SECOND")):
             spec = turns[index]["spec"]
             assert spec["revision"] == revision and spec["text"].startswith(marker)
             assert spec["truncated"] and len(spec["text"].encode()) <= 1536
             assert spec["criteria"] == [marker + " acceptance"] and spec["plan"] == [marker + " plan"]
-        assert [i for i, r in enumerate(turns) if r["resume"] is not None] == [4]
-        selected = turns[4]["resume"]
-        assert selected["original_request"] == turns[2]["prompt"] != turns[4]["prompt"]
+        assert [i for i, r in enumerate(turns) if r["resume"] is not None] == [6]
+        selected = turns[6]["resume"]
+        assert selected["original_request"] == turns[2]["prompt"] != turns[6]["prompt"]
         assert selected["spec_revision"] == 1 and isinstance(selected["evidence"], list)
         assert all(not r["automatic"] for r in turns)
         fixture.cleanup()
@@ -699,7 +878,25 @@ instructions = {}
 child_prompts = []
 expected_kernel = "winnt" if os.name == "nt" else platform.system().lower()
 policy = json.loads((profile / "budget/sessions.json").read_bytes())
-registry = policy["agents"]
+# The child is already retired at shutdown. Sample its published policy at
+# the native start boundary, and audit retirement against the separate final file.
+retired = {}
+for entry in rows:
+    if entry.get("ephemeral") and entry["method"]=="turn/start":
+        bindings = entry["active_bindings"]
+        assert bindings and retired.keys().isdisjoint(bindings), entry
+        assert not bindings.keys() & policy["agents"].keys(), ("Live grant survived terminal run",entry["label"])
+        retired.update(bindings)
+remaining = {k:v for k,v in policy["agents"].items() if v["role"] in ("read","test")}
+assert len(remaining)==int(os.getenv("AGENT_PROTOCOL_CASE")=="native-review"),remaining
+for actor, preset in remaining.items():
+    task = json.loads((profile/"agent-tasks"/(actor+".json")).read_bytes())
+    run = json.loads((profile/"agent-runs"/("run-"+actor+".json")).read_bytes())
+    assert task["call"]=="detachedChild/0" and task["id"]==run["task"]==actor,task
+    assert run["status"]=="queued" and not run["thread"] and not run["turn"],run
+    assert preset["role"]==task["kind"]=="test" and preset["target"]==task["budgetTokens"]==16384,preset
+    assert not {"thread","turn","pinnedContext"}.intersection(preset) and "guardian/"+actor not in policy["agents"]
+registry = {**policy["agents"], **retired}
 for row in rows:
     if row.get("ephemeral"):
         actor, = [a for a,r in registry.items() if r.get("thread")==row["thread"] and r.get("role") in ("read","test")]
@@ -816,6 +1013,8 @@ for actor in instructions:
     if child:
         run = json.loads((profile / "agent-runs" / ("run-"+actor+".json")).read_bytes())
         assert run["thread"] == row["thread"] != task["parentThread"] and run["task"] == actor, run
+        assert task["id"]==actor and run["status"] in ("completed","failed","cancelled","interrupted"),run
+        assert actor not in policy["agents"] and "guardian/"+actor not in policy["agents"]
     else:
         assert row["thread"] == "thread-" + actor, row
     assert row["role"] == role, (actor,row)
@@ -838,13 +1037,14 @@ for actor in instructions:
         expected_policy = ("danger-full-access", "never")
     assert (facts["sandbox"], facts["approval_policy"]) == expected_policy, (actor, role, expected_policy)
     if facts["native_commands"]:
-        assert os.name == "nt" and expected_policy == ("danger-full-access", "never"), facts
-        assert (facts["execution_os"], facts["shell"]) == ("Windows", "powershell"), facts
+        assert (os.name=="nt" or sys.platform=="darwin") and expected_policy==("danger-full-access","never"),facts
+        expected_shell=("macOS","zsh") if sys.platform=="darwin" else ("Windows","powershell")
+        assert (facts["execution_os"], facts["shell"]) == expected_shell, facts
     elif facts["project_commands"]:
         assert not child and not coordinator and not facts["output_only"], facts
         assert (facts["execution_os"], facts["shell"]) == ("Linux", "/bin/sh"), facts
     else:
-        assert facts["shell"] == ("powershell" if os.name == "nt" else "bash"), facts
+        assert facts["shell"] == ("powershell" if os.name == "nt" else "zsh" if sys.platform=="darwin" else "bash"), facts
 guardian = registry["guardian/b"]
 assert guardian["parentAgent"] == "b" and guardian["pinnedContext"] == {
     **registry["b"]["pinnedContext"], "agent_id": "guardian/b", "agent_role": "guardian"}
@@ -894,6 +1094,13 @@ if output_routing:
         replay_profile.mkdir()
         for filename, data in saved_settings.items():
             (replay_profile / filename.name).write_bytes(data)
+        key = draft_task(str(uuid.uuid4()))
+        bindings = {row["id"]:key for row in turns if not row["id"].startswith("auto-")}
+        bindings[published["id"]] = first_map
+        if name.startswith("layout-"):
+            for row in history[1:]:
+                bindings[row["id"]] = topology_task
+        bind_prior(replay_profile,bindings)
         replay_log = root / (name + "-host.log")
         with replay_log.open("wb") as output:
             replay = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
@@ -903,6 +1110,10 @@ if output_routing:
         report = replay_log.read_text(encoding="utf-8",errors="replace")
         assert not replay.returncode and marker in report, report[-4000:]
         new_turn, = [row for line in trace.read_bytes()[offset:].splitlines() if (row := json.loads(line))["method"] == "turn/start"]
+        if flags.get("AGENT_OUTPUT_LAYOUT_CASE")=="direct":
+            assert new_turn["task_id"] not in bindings.values()
+        else:
+            assert new_turn["task_id"] == key, (name,new_turn["task_id"],key)
         restored = new_turn["output_facts"]
         assert restored["output_host_bound"] and restored["output_parts_required"] and "output_draft" not in restored
         assert restored["output_document_revision"] and restored["output_path_only"]
@@ -945,6 +1156,9 @@ if output_routing:
     assert published_topology["items"][0]["content"][0]["text"] == "继续"
     topology_result = json.loads(published_topology["items"][-2]["contentItems"][0]["text"])
     assert topology_result["ok"] and Path(topology_result["output_path"]) == recovered
+    topology_snapshot = json.loads((root/"topology-profile/sessions.json").read_bytes())
+    topology_owner, = [s for s in topology_snapshot["sessions"] if s["id"]=="b"]
+    topology_task = topology_owner["turnTasks"][published_topology["id"]]
     history.append(published_topology)
     request = ("调整一下，拓扑图在屏幕左边，点击具体的，在右边显示策划案 \n"
                "还有你这个策划案逆向的也太简单了吧，不够系统不够精细")
@@ -972,14 +1186,30 @@ if os.getenv("AGENT_VERIFY_ISOLATED_EXEC") == "1":
     assert (root / "verified-isolated-writes").is_file()
     receipts = {r["id"]:r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
                 if (r := json.loads(path.read_bytes()))}
-    empty_imports = hashlib.sha256(b"").hexdigest()
-    assert all(receipts[k].get("importsVersion") == empty_imports for k in ("read-source","find-source","build-original"))
+    for key in ("read-source","find-source","build-original"):
+        row = receipts[key]
+        binding = json.loads((filesystem_path(Path(row["ticketDirectory"]))/"identity.json").read_bytes())
+        assert row["cwd"]==binding["projectRoot"]==(root/"p").as_posix()
+        assert row["workspaceId"]==binding["workspaceId"] and row["ticketNumber"]==binding["number"]
+        assert "importsVersion" not in row and "group" not in binding
     command_changes = {"check-writes":False,"load-go-plugin":False,"shell-temp-only":False}
     assert all(receipts[k].get("workspaceChanged") is v for k,v in command_changes.items())
     assert receipts["shell-temp-only"]["status"] == "failed" and receipts["shell-temp-only"]["output"].startswith("exit_code=7\n")
     proof = json.loads((root / "verified-structured-build").read_text())
     assert proof["before"]["exit_code"] != 0 and proof["after"]["exit_code"] == 0
     assert proof["before"]["candidate_version"] != proof["after"]["candidate_version"]
+    for key in ("build-unchanged","build-defaults","repeat-plugin","check-writes-again"):
+        rejected = receipts[key]
+        assert rejected["status"]=="failed" and "processAction" not in rejected, rejected
+        denial=json.loads(rejected["output"])
+        assert denial["code"]=="DUPLICATE_ACTION" and rejected["started"] is False and "started" not in denial,rejected
+    reserved = {key:row["processAction"] for key,row in receipts.items() if
+                row["turn"]==receipts["build-original"]["turn"] and row["name"]=="ticket_build" and "processAction" in row}
+    assert set(reserved)=={"build-original","build-edited","build-plugin","default-after-plugin","build-delivery"},reserved
+    assert len(set(reserved.values()))==len(reserved) and all(len(value)==64 for value in reserved.values())
+    for key in reserved:
+        row=receipts[key]
+        assert row["processCandidate"]==json.loads(row["output"])["candidate_version"],row
     fixed, stale = receipts["fix-source"], receipts["reject-stale-source"]
     assert fixed["status"] == "completed" and stale["status"] == "failed"
     assert json.loads(stale["output"])["code"] == "VERSION_CHANGED", stale

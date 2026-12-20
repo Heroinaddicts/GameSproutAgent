@@ -19,11 +19,8 @@ parser.add_argument("--rea-preview", choices=("Offline","Runtime"))
 parser.add_argument("--ticket", type=int, default=2)
 args = parser.parse_args()
 args.scratch.mkdir(parents=True, exist_ok=True)
-if args.rea_preview:
-    preview_fixture = tempfile.TemporaryDirectory(prefix="replay-", dir=args.scratch)
-    run = Path(preview_fixture.name)
-else:
-    run = Path(tempfile.mkdtemp(prefix="replay-", dir=args.scratch))
+run = Path(tempfile.mkdtemp(prefix="replay-", dir=args.scratch))
+print("Replay evidence:", run, flush=True)
 profile = run / "profile"
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,6 +96,7 @@ def example():
         observe("answer","answer","交付完成")
         observe("state","completed","completed")
     order = dict(version=1, number=args.ticket, project=pid, requester=main, responder=sid,title="修复编译",acceptance="交付可核对的回执",
+                 workflow=dict(mode="standard", stage="work", specRevision=0, verificationOnly=False),
                  events=[dict(action=a, actor=who, operation="op-"+a, note=a, paths=[], snapshot="",received=True,
                               createdMs=ms) for a,who,ms in [("create",main,1000),("accept",sid,2000),
                                                            ("deliver",sid,11000),("sign",main,60000)]])
@@ -114,7 +112,7 @@ write(profile/"sessions.json", dict(version=1,selected={},sessions=[dict(id=sid,
       parentSessionId=order["requester"],responsibility="开发 GFoundation",relativeDirectory=".",relativeDirectories=["."])]))
 write(profile/"collaborations"/f"{args.ticket}.json",order)
 write(run/"trace-input.json", dict(old, source="offline"))
-plugins = (run / "plugins" if args.rea_preview else temporary_plugins(run)) / "Logic"
+plugins = temporary_plugins(run) / "Logic"
 shutil.copytree(args.agent.parent/"Logic",plugins,ignore=shutil.ignore_patterns("*.pdb","CodexAdapterModule.*"))
 shutil.copy2(args.adapter,plugins/"Module")
 shutil.copy2(args.driver,plugins/"View")
@@ -122,7 +120,6 @@ env=dict(os.environ,AGENTAPP_DATA_DIR=str(profile),REPLAY_PROJECT=project,REPLAY
          REPLAY_TURN=turn,REPLAY_TICKET=str(args.ticket),REPLAY_EVIDENCE=str(run),
          REPLAY_PAYMENT=str(int(args.payment)),
          REPLAY_REFERENCE="" if args.source else str(args.ticket+1))
-print(run,flush=True)
 if args.rea_preview:
     from ReaInspection import configure_runtime, sample
     configure_runtime(run, env, args.rea_preview == "Runtime")
@@ -142,11 +139,17 @@ if args.rea_preview:
     (run / "outside.bin").write_bytes(b"outside the fixture project")
 for attempt in range(1 if args.rea_preview else 2):
     # Stream the preview and worker stages to CTest even if the host times out.
-    result=subprocess.run([str(args.agent),"--plugin-dir="+str(plugins.parent)],env=env,stdout=subprocess.PIPE,
-                          stderr=None if args.rea_preview else subprocess.PIPE,timeout=65)
-    print((result.stdout+(result.stderr or b"")).decode("utf-8",errors="replace"),flush=True)
+    log = run / f"host-{attempt}.log"
+    errors = run / f"host-{attempt}.err"
+    with log.open("wb") as output, errors.open("wb") as diagnostics:
+        try:
+            result=subprocess.run([str(args.agent),"--plugin-dir="+str(plugins.parent)],env=env,stdout=output,
+                                  stderr=diagnostics,timeout=65)
+        finally:
+            captured = log.read_bytes()
+            print(captured.decode("utf-8",errors="replace"),errors.read_text(encoding="utf-8",errors="replace"),flush=True)
     marker = b"Verified local REA preview" if args.rea_preview else b"Verified native replay"
-    if result.returncode or marker not in result.stdout:
+    if result.returncode or marker not in captured:
         raise SystemExit(1)
     if args.rea_preview:
         if args.rea_preview == "Runtime":
@@ -178,7 +181,3 @@ for attempt in range(1 if args.rea_preview else 2):
         assert [(e["item"], e["ticket"], e["outcome"]) for e in history["events"] if e["action"] == "deliver"] == [
             ("2", ledger["number"], ""), ("2", ledger["number"], "error"),
             ("3", ledger["number"], ""), ("3", ledger["number"], "delivered")]
-
-if args.rea_preview:
-    preview_fixture.cleanup()
-    assert not run.exists()

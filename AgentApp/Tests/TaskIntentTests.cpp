@@ -193,18 +193,95 @@ int main(int argc, char** argv) {
         {"Propose a design and implement it.", "spec"},
     };
     for (const auto& example : cases) expect(example.input, classify(example.input), example.mode);
+    for (const QString& separator : {"，", ",", "。", ".", "：", ":", "；", ";", "！", "!", "\n"}) {
+        const auto prompt = QStringLiteral("只读") + separator + QStringLiteral("分析项目");
+        const auto plan = OutputIntent::planDocument(prompt, QDir::currentPath(), {}, {});
+        expect(prompt, classify(prompt), "explore");
+        expect(prompt, assignment(prompt, "修改代码", "编译通过").mode, "explore");
+        expect(prompt, assignment({}, prompt, "确认修复").mode, "explore");
+        if (!plan.readOnly || plan.projectCommands || plan.verificationOnly || plan.destination.guarded)
+            expect(prompt, "expanded tool grants", "read-only");
+    }
+    for (const QString& prompt : {"只读（分析项目）","只读…分析项目","只读(分析项目)"}) {
+        const auto plan = OutputIntent::planDocument(prompt,QDir::currentPath(),{},{});
+        expect(prompt,classify(prompt),"explore");
+        expect(prompt,assignment({},prompt,"确认结果").mode,"explore");
+        if (!plan.readOnly || plan.projectCommands || plan.destination.guarded)
+            expect(prompt,"expanded tool grants","read-only");
+    }
+    for (const QString& prompt : {"只运行已有的测试","仅做回归测试，详见 README.md","只允许测试，详见 README.md"}) {
+        const auto plan = OutputIntent::planDocument(prompt,QDir::currentPath(),{},{});
+        if (!verificationOnly(prompt) || !plan.verificationOnly || !plan.readOnly || plan.projectCommands ||
+            !assignment({},prompt,"报告验证结果").verificationOnly)
+            expect(prompt,"ordinary","verification only");
+    }
+    const auto outputDir = QDir::current().filePath("Output");
+    for (const QString& prompt : {"请导出报告到 result.md","为什么失败？请导出报告到 result.md",
+                                   "为什么失败? 请导出报告到 result.md","为什么失败：请导出报告到 result.md",
+                                   "为什么失败: 请导出报告到 result.md","为什么失败：请把报告导出到 result.md",
+                                   "为什么失败？请将报告导出到 result.md"}) {
+        const auto plan=OutputIntent::planDocument(prompt,QDir::currentPath(),outputDir,{});
+        if (explanationOnly(prompt) || !plan.destination.guarded || !plan.destination.error.isEmpty() || plan.projectCommands ||
+            plan.destination.fileName!="result.md" || QDir::cleanPath(plan.destination.directory)!=outputDir)
+            expect(prompt,"unbound output","guarded Output/result.md");
+    }
+    for (const QString& prompt : {"为什么失败：请修改 main.cpp","为什么失败: 请修改 main.cpp",
+                                  "Why did it fail: please edit main.cpp"}) {
+        const auto plan=OutputIntent::planDocument(prompt,QDir::currentPath(),outputDir,{});
+        expect(prompt,plan.workflow,"change");
+        if (plan.readOnly || plan.verificationOnly || plan.destination.guarded)
+            expect(prompt,"wrong authority","fresh project edit");
+    }
+    for (const QString& prompt : {"分析构建日志","请再查看日志","为什么失败？请再查看日志","为什么失败？麻烦再核对日志",
+                                  "为什么失败？请重新检查日志","Why did it fail? Please also check the logs."}) {
+        const auto plan=OutputIntent::planDocument(prompt,QDir::currentPath(),outputDir,{});
+        const auto parsed=OutputIntent::detail::parse(prompt,OutputIntent::detail::masked(prompt),false);
+        if (parsed.command || !plan.readOnly || plan.projectCommands || plan.verificationOnly || plan.destination.guarded)
+            expect(prompt,"expanded grants","read-only log inspection");
+    }
+    for (const QString& prompt : {"为什么失败：只运行已有的测试","为什么失败? 只允许测试，详见 README.md"}) {
+        const auto plan=OutputIntent::planDocument(prompt,QDir::currentPath(),outputDir,{});
+        if (explanationOnly(prompt) || !plan.verificationOnly || !plan.readOnly || plan.projectCommands)
+            expect(prompt,"ordinary request","verification only");
+    }
+    for (const QString& prompt : {"修复只读属性显示","实现回归测试按钮","分析 README.md 中的测试说明"}) {
+        const auto plan=OutputIntent::planDocument(prompt,QDir::currentPath(),outputDir,{});
+        if (plan.readOnly || plan.verificationOnly || plan.destination.guarded)
+            expect(prompt,"misclassified noun","ordinary request");
+    }
+    const auto change = QStringLiteral("先分析项目再修复崩溃");
+    if (OutputIntent::planDocument(change,QDir::currentPath(),{},{}).readOnly)
+        expect(change,"read-only","repair permitted");
+    for (const QString& suffix : {"", "，详见 README.md", "。参考 docs/README.md"}) {
+        const auto prompt = QStringLiteral("只运行已有测试") + suffix;
+        const auto plan = OutputIntent::planDocument(prompt,QDir::currentPath(),{},{});
+        if (!verificationOnly(prompt) || !plan.verificationOnly ||
+            !assignment({},prompt,"确认修复生效，详见 README.md").verificationOnly ||
+            !assignment(prompt,"修复崩溃","编译通过").verificationOnly)
+            expect(prompt,"ordinary","verification only");
+    }
     for (const QString& text : {"分析模块之间的调用关系", "请用 REA 查看现有程序集", "Review the project layout."}) {
         if (detail::detect(text) != detail::Goal::Explore)
             expect(text,"missing investigation hint","investigation hint");
         expect(text,classify(text),"standard");
     }
     for (const QString& text : {"为什么？", "？？刚才为什么又失败了", "这是怎么回事？", "请解释上轮原因。",
+             "为什么失败：请详细说明原因", "为什么失败？请再解释一次",
+             "为什么失败：请不要把报告导出到 result.md","为什么失败：示例：请将报告导出到 result.md",
+             "为什么失败？请解释“请把报告导出到 result.md”这条指令的含义。",
+             "为什么失败：请不要修改 main.cpp", "为什么失败？示例：请修改 main.cpp",
+             "为什么失败：原文是“请再查看日志”", "Why did it fail? Do not edit main.cpp.",
+             "为什么失败？请说明“请修改 main.cpp”这句话是什么意思", "Why did it fail: please explain the reason.",
              "为什么失败了？请详细解释一下", "What happened? Please explain in detail.",
              "？为什么\n> 继续\n> 请执行任务", "上一轮没完成。\n为什么？",
              "Why did that happen?\n```\nPlease retry.\n```", "What went wrong?", "Please explain this error."}) {
         if (!explanationOnly(text) || continuation(text)) expect(text,"action","explanation");
     }
-    for (const QString& text : {"继续", "刚才失败了，请继续", "请阅读 src/a.cpp 分析为什么变慢，修复并跑测试",
+    for (const QString& text : {"为什么失败：请修改 main.cpp","为什么失败: 请修改 main.cpp",
+             "为什么失败？请再查看日志","为什么失败？麻烦再核对日志", "为什么失败？请重新检查日志",
+             "Why did it fail: please edit main.cpp", "Why did it fail? Please also check the logs.",
+             "为什么失败？请查看日志", "为什么失败？请阅读日志", "为什么失败？请修改 main.cpp",
+             "为什么失败？请导出报告到 result.md", "继续", "刚才失败了，请继续", "请阅读 src/a.cpp 分析为什么变慢，修复并跑测试",
              "分析为什么会卡死，写一份报告", "请分析为什么延迟变高", "为什么失败？请继续", "为什么失败？写一份报告",
              "为什么失败？接着做", "解释这个函数的实现", "为什么失败，同时修复并运行测试",
              "为什么失败？直接继续执行", "Why did that happen? Please just continue.",
@@ -755,6 +832,8 @@ int main(int argc, char** argv) {
             expect(text,"execution allowed","read only");
     }
     for (const auto& text : {"请运行已有测试","执行 ctest","Run the tests","运行已有测试，禁止修改代码","只运行已有测试，验证修复结果",
+                             "将已有的回归测试再运行一次", "仅将已有的回归测试再运行一次",
+                             "为什么失败：请将已有的回归测试再运行一次",
                              "请运行已有测试，分析测试结果。",
                              "请运行已有测试，禁止修改任何输入文件。","Run the existing tests with read-only inputs."}) {
         const auto plan = planFor(text);
@@ -764,7 +843,8 @@ int main(int argc, char** argv) {
     for (const auto& text : {"编译当前项目", "部署服务", "请提交代码到 Git",
                               "请把当前项目编译成 Windows Release 可执行文件，再运行生成的 exe，告诉我它实际输出的完整一行和可执行文件在哪里。",
                               "请实际编译当前 Rust 项目，源代码保留原样。", "请用终端对 cargo build 发出一次沙箱外构建申请",
-                              "请用原生终端执行 git status", "重启系统服务", "Build the project",
+                              "请用原生终端执行 git status", "请用命令行查看编译器版本",
+                              "重启系统服务", "Build the project",
                               "Deploy the app", "git status", "Run this command in the terminal: pwd"})
         if (!planFor(text).projectCommands) expect(text, "restricted", "project command");
     for (const auto& text : {"", "   ", "请不要编译", "请执行命令导出报告", "编译项目并导出报告",
@@ -776,7 +856,7 @@ int main(int argc, char** argv) {
                               "Do not run tests", "不要执行命令，编译项目", "仅做只读分析"})
         if (planFor(text).projectCommands) expect(text, "project command", "restricted");
     // Plain text remains eligible for host policy without becoming an explicit command request.
-    for (const QString& text : {"你好", "继续", "这里有什么？", "未知任务", "读一下命令行脚本", "分析构建日志",
+    for (const QString& text : {"你好", "继续", "这里有什么？", "未知任务", "读一下命令行脚本", "构建日志格式是什么？",
                                 "输出结果", "用脚本读取文件", "示例：执行命令 git status", "查看 build/test.py",
                                 "README 中的 git status", "Help me understand the build", "Read the script",
                                 "如何运行测试？", "Explain git status", "build/test.py", "Build logs", "git status 是什么", "编译目录里有什么",

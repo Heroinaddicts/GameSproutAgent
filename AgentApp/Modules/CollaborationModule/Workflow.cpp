@@ -49,7 +49,7 @@ bool CollaborationModule::AdvanceWorkflow(const QString& project, const QString&
                                            CollaborationRequest& result, QString& error) {
     error.clear();
     const auto found = records_.constFind(number);
-    if (found == records_.cend() || found->projectId != project || !InProject(project,actor) ||
+    if (found == records_.cend() || withdrawn_.contains(number) || found->projectId != project || !InProject(project,actor) ||
         found->revision != revision)
         return reject(error,QStringLiteral("开发流程与当前项目或工单修订不符。"));
     auto request = *found;
@@ -85,7 +85,7 @@ bool CollaborationModule::ObserveWorkflow(const QString& project, const QString&
     auto local = sessionWork_.value(actor);
     const bool direct = found == records_.cend() && number > 0 && revision == 1 &&
         local["project"] == project && local["number"].toInteger() == number && !local["completed"].toBool();
-    if (callId.isEmpty() || (!direct && (found == records_.cend() || found->projectId != project ||
+    if (callId.isEmpty() || withdrawn_.contains(number) || (!direct && (found == records_.cend() || found->projectId != project ||
         found->responderId != actor || found->revision != revision || !executing(*found))))
         return reject(error,QStringLiteral("工具结果不属于当前执行修订，未更新验证状态。"));
     const auto prior = direct ? local["workflow"].toObject() : found->workflow;

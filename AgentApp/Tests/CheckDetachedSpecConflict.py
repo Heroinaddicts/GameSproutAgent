@@ -57,7 +57,7 @@ def single_session(agent, host, root, driver):
     index = profile / "sessions.json"
     data = read(index)
     main, = [row for row in data["sessions"] if row["id"] == data["selected"]["p"]]
-    main.update(threadId="", unconfirmedInput="saved draft")
+    main.update(threadId="", drafts=[dict(id=str(uuid.uuid4()),threadId="",submissionId="",text="saved draft",skills=[])])
     data["sessions"] = [main]
     write(index, data)
     journal = profile / "project-execution.json"
@@ -73,8 +73,8 @@ def single_session(agent, host, root, driver):
     assert calls == [["thread/turns/list", THREAD], ["thread/read", THREAD]], calls
     assert not read(journal)["submitted"] and not jobs(root)
     after, = read(index)["sessions"]
-    assert after["id"] == main["id"] and after["unconfirmedInput"] == main["unconfirmedInput"]
-    assert not after.get("queuedSubmissionId") and not any(m == "turn/start" for m, t in events(root))
+    assert after["id"] == main["id"] and after["drafts"] == main["drafts"]
+    assert not after["drafts"][0]["submissionId"] and not any(m == "turn/start" for m, t in events(root))
     print("Verified double absence releases the old slot, preserving the draft without sending", flush=True)
 
 

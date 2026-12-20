@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'model-admission.ps1')
 $project = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $project 'runtime\basalt'
 $sourceDir = Join-Path $runtime 'src'
@@ -19,9 +20,7 @@ if ($listener) {
     $owners = @($listener.OwningProcess | Sort-Object -Unique)
     if ($owners.Count -ne 1) { throw "Ambiguous listeners on port $port." }
     $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($owners[0])"
-    if ($owner.CommandLine -notlike '*-m serve.server*' -or
-        $owner.CommandLine.IndexOf($engine, [StringComparison]::OrdinalIgnoreCase) -lt 0 -or
-        $owner.CommandLine.IndexOf($pack, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    if (-not (Test-BasaltOwner $owner $engine $pack)) {
         throw "Port $port belongs to a different service."
     }
     if ($Stop) {
@@ -40,36 +39,63 @@ if ($listener) {
     }
     exit 0
 }
-if ($Stop) { Write-Output 'Basalt is already stopped.'; exit 0 }
-
-foreach ($path in $engine,$pack,$python) {
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
-}
-foreach ($file in 'basalt-responses-count.patch','basalt-responses-tools.patch') {
-    $patch = Join-Path $PSScriptRoot $file
-    & git -C $sourceDir apply --reverse --check --quiet $patch
-    if ($LASTEXITCODE -ne 0) {
-        & git -C $sourceDir apply $patch
-        if ($LASTEXITCODE -ne 0) { throw "Cannot apply $file to the installed Basalt checkout." }
+if ($Stop) {
+    $workers = @(Get-BasaltWorker)
+    if (-not $workers) { Write-Output 'Basalt is already stopped.'; exit 0 }
+    $owned = @($workers | Where-Object { Test-BasaltOwner $_ $engine $pack })
+    # The Windows venv launcher may keep the interpreter as a child.
+    $launchers = @($owned | Where-Object { $_.ParentProcessId -notin $owned.ProcessId })
+    if ($launchers.Count -ne 1) { throw 'Cannot confirm a unique Basalt startup for this project.' }
+    $worker = $launchers[0]
+    $handle = Get-Process -Id $worker.ProcessId
+    $handle.Handle | Out-Null
+    $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($worker.ProcessId)"
+    if ($current.CreationDate -ne $worker.CreationDate -or $current.CommandLine -cne $worker.CommandLine) {
+        throw 'Basalt process changed during cancellation.'
     }
+    & (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') /PID $worker.ProcessId /T /F
+    if ($LASTEXITCODE -ne 0 -or -not $handle.WaitForExit(5000)) { throw 'Basalt startup cancellation failed.' }
+    Write-Output 'Basalt startup cancelled.'
+    exit 0
 }
-$strata = & curl.exe --noproxy '*' -fs --connect-timeout 1 --max-time 2 'http://127.0.0.1:8081/health'
-if ($LASTEXITCODE -eq 0 -and ($strata | ConvertFrom-Json).service -eq 'strata') {
-    throw 'Strata is running. Use deps\stop-qwen.cmd before starting Basalt on this GPU.'
+
+$admission = Enter-ModelAdmission
+try {
+    Assert-ModelIdle
+    foreach ($path in $engine,$pack,$python) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
+    }
+    $gitProgram = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Git\cmd\git.exe'
+    if (-not [IO.File]::Exists($gitProgram)) { throw "Missing Git: $gitProgram" }
+    foreach ($file in 'basalt-responses-count.patch','basalt-responses-tools.patch') {
+        $patch = Join-Path $PSScriptRoot $file
+        & $gitProgram -C $sourceDir apply --reverse --check --quiet $patch
+        if ($LASTEXITCODE -ne 0) {
+            & $gitProgram -C $sourceDir apply $patch
+            if ($LASTEXITCODE -ne 0) { throw "Cannot apply $file to the installed Basalt checkout." }
+        }
+    }
+    $env:PATH = "$(Join-Path $runtime 'cuda-13.5\bin\arm64');$(Join-Path $runtime 'cuda-13.5\bin');$([Environment]::SystemDirectory)"
+    $env:PYTHONUTF8 = '1'
+    $env:PYTHONUNBUFFERED = '1'
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $out = Join-Path $runtime "server-$stamp.stdout.log"
+    $err = Join-Path $runtime "server-$stamp.stderr.log"
+    $arguments = @('-m', 'serve.server', '--engine-bin', ('"{0}"' -f $engine), '--model', ('"{0}"' -f $pack),
+        '--alias', 'qwen3.8-flash-next-basalt', '--host', '127.0.0.1', '--port', $port,
+        '--parallel', '1', '--max-context', $ContextTokens, '--kv', 'int8',
+        '--resident-budget-gib', '2')
+    if ($ContextTokens -eq 524288) {
+        $arguments += @('--rope-scaling', 'yarn', '--rope-scale', '2')
+    }
+    $process = Start-Process -FilePath $python -ArgumentList $arguments -WorkingDirectory $sourceDir -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+    $started = Get-CimInstance Win32_Process -Filter "ProcessId=$($process.Id)"
+    if ($process.HasExited -or -not (Test-BasaltOwner $started $engine $pack)) {
+        throw 'Cannot verify the Basalt worker after launch. Check the process before retrying.'
+    }
+    Write-Output "Basalt starting (PID $($process.Id)). Status: $url/health"
+    Write-Output "Logs: $out and $err"
+} finally {
+    $admission.ReleaseMutex()
+    $admission.Dispose()
 }
-$env:PATH = "$(Join-Path $runtime 'cuda-13.5\bin\arm64');$(Join-Path $runtime 'cuda-13.5\bin');$env:PATH"
-$env:PYTHONUTF8 = '1'
-$env:PYTHONUNBUFFERED = '1'
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$out = Join-Path $runtime "server-$stamp.stdout.log"
-$err = Join-Path $runtime "server-$stamp.stderr.log"
-$arguments = @('-m', 'serve.server', '--engine-bin', ('"{0}"' -f $engine), '--model', ('"{0}"' -f $pack),
-    '--alias', 'qwen3.8-flash-next-basalt', '--host', '127.0.0.1', '--port', $port,
-    '--parallel', '1', '--max-context', $ContextTokens, '--kv', 'int8',
-    '--resident-budget-gib', '2')
-if ($ContextTokens -eq 524288) {
-    $arguments += @('--rope-scaling', 'yarn', '--rope-scale', '2')
-}
-$process = Start-Process -FilePath $python -ArgumentList $arguments -WorkingDirectory $sourceDir -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
-Write-Output "Basalt starting (PID $($process.Id)). Status: $url/health"
-Write-Output "Logs: $out and $err"

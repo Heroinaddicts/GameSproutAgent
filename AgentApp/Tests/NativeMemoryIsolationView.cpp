@@ -195,7 +195,7 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
                     if (message.role=="turn_failure" && !message.text.trimmed().isEmpty()) ++failures;
                 }
                 if (chat.lastTurnId!=failedTurn || users!=1 || failures!=1 || chat.interrupted ||
-                    !chat.unsentText.isEmpty() || chat.error.isEmpty() ||
+                    !chat.drafts.isEmpty() || chat.error.isEmpty() ||
                     chat.error!=qEnvironmentVariable("AGENT_BATCH_PREVIOUS_ERROR"))
                     return stop(QStringLiteral("Previous terminal mismatch: last=%1 users=%2 failures=%3 error=%4")
                                 .arg(chat.lastTurnId==failedTurn).arg(users).arg(failures)
@@ -227,7 +227,7 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
             }
             if (chat.busy) return;
             if (!chat.interrupted || chat.lastTurnId != interruptedTurn_)
-                return stop("Windows command was not interrupted in the expected turn", 2);
+                return stop("Native command was not interrupted in the expected turn", 2);
             if (!sessions_->SetApprovalMode(actor_, AgentApprovalMode::Ask, error)) return stop(error, 2);
             interruptMarker_.clear();
             turns_.first().prompt = qEnvironmentVariable("AGENT_BATCH_AFTER_INTERRUPT");

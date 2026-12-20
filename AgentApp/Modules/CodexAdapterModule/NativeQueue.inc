@@ -18,5 +18,8 @@
     void CancelNativeQueue(const QString& actor);
     bool PrepareQueueStart(const QString& actor, QJsonObject& params, QString& error) const;
     void StartQueuedTurn(const QString& actor, const QJsonObject& params, Reply reply);
+    enum class QueueEvidence { CheckAbsent, Record, Clear };
+    QSet<QPair<QString,QString>> seenQueues_;
+    bool QueueEvidenceFor(const QString& actor, const QString& thread, QueueEvidence action, const QString& id = {});
     void ReadNativeQueue(const QString& actor, const QString& thread, Reply reply, RpcReply unavailable = {});
     void DeleteNativeInput(const QString& thread, const QString& id, std::function<void(QString)> done = {});

@@ -1,4 +1,4 @@
-"""Exercise the real WSL/Linux isolation backend with disposable canaries."""
+"""Exercise the real macOS guest, WSL or Linux isolation backend with disposable canaries."""
 
 import argparse
 import hashlib
@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import uuid
+import unicodedata
 
 
 def linux_path(path):
@@ -21,19 +23,22 @@ def linux_path(path):
 
 def seed(root, number):
     project = "NamespaceIsolation"
-    workspace = root / "workspaces" / hashlib.sha256(project.encode()).hexdigest() / "tickets" / str(number) / "workspace"
+    ticket = root / "workspaces" / hashlib.sha256(project.encode()).hexdigest() / "tickets" / str(number)
+    ticket.mkdir(parents=True)
+    workspace = root/"sources"/str(number)
     for name in ("Owner", "Other"):
         (workspace / name).mkdir(parents=True)
     (workspace / "Other" / "marker").write_text("original")
-    (workspace.parent / "identity.json").write_text(json.dumps({
+    (ticket / "identity.json").write_text(json.dumps({
         "version": 1, "workspaceId": str(uuid.uuid4()), "projectId": project, "actorId": str(number),
-        "number": number, "writableDirectories": ["Owner"],
+        "number": number, "projectRoot":workspace.resolve().as_posix(), "writableDirectories": ["Owner"],
     }))
-    return workspace
+    return workspace, ticket
 
 
 def run(args, root):
-    first, second = seed(root, 1), seed(root, 2)
+    (first, one), (second, two) = seed(root, 1), seed(root, 2)
+    tickets = {first:one,second:two}
     real_project = root / "source"
     real_project.mkdir()
     (real_project / "marker").write_text("original")
@@ -46,11 +51,42 @@ def run(args, root):
     shutil.copyfile(Path(__file__).resolve().parents[1] / "Modules/Shared/DocumentLimits.def", backend.with_name("DocumentLimits.def"))
     script = linux_path(backend)
     entry = (["wsl.exe", "--cd", "/", "--exec"] if os.name == "nt" else []) + ["/usr/bin/python3", "-I", "-B", script]
+    if sys.platform == "darwin":
+        from MacIsolationFixture import guest as mac_guest, probe
+        probe(args.mac_host)
+        # The Python-only builder selector is tested separately. Only the signed
+        # guest may run the namespace supervisor or a workspace command.
+        entry = [sys.executable, "-I", "-B", script]
+
+    def launch(cmd):
+        if sys.platform == "darwin":
+            assert cmd[:len(entry)] == entry
+            return mac_guest(args.mac_host, backend.parent, cmd[len(entry):])
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def live(work):
+        program, source = backend, work
+        if sys.platform!="darwin":
+            # Overlapping processes must not share a scratch directory.
+            parent = scratch / uuid.uuid4().hex
+            parent.mkdir()
+            program = Path(shutil.copyfile(backend, parent / backend.name))
+            shutil.copyfile(backend.with_name("DocumentLimits.def"),parent / "DocumentLimits.def")
+            source = shutil.copytree(work,parent/"workspace")
+        return [*entry[:-1],linux_path(program),"--workspace",linux_path(source),"--live-view",linux_path(tickets[work])]
     def command(work, snippet, extra=(), scope="Owner"):
-        return [*entry, "--workspace", linux_path(work), "--writable", scope, "--cwd", "Owner",
+        return [*live(work), "--writable", scope, "--cwd", "Owner",
                 *extra, "--", "/usr/bin/python3", "-c", textwrap.dedent(snippet)]
     def check(cmd, code=0):
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+        if sys.platform == "darwin" and "--workspace" in cmd:
+            print("Mac guest", cmd[cmd.index("--build-call")+1] if "--build-call" in cmd else
+                  "project" if "--project" in cmd else "ticket", "expected", code, flush=True)
+            with launch(cmd) as proc:
+                # Keep the owner pipe open until the guest has been destroyed.
+                code_seen = proc.wait(timeout=65)
+                result = subprocess.CompletedProcess(cmd, code_seen, proc.stdout.read(), proc.stderr.read())
+        else:
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
         if result.returncode != code:
             raise AssertionError((result.returncode, result.stdout.decode(errors="replace"),
                                   result.stderr.decode(errors="replace")))
@@ -112,6 +148,18 @@ def run(args, root):
                         "pathlib.Path('child-build').mkdir()"], check=True)
         assert Path('/tmp/child.txt').read_text() == 'child'
     """
+    rejected = command(first,"raise AssertionError('must not start')")
+    if sys.platform=="darwin":
+        with mac_guest(args.mac_host,backend.parent,rejected[len(entry):],direct=True) as proc:
+            assert proc.wait(timeout=8)==125 and not proc.stdout.read()
+    else:
+        invalid = list(rejected)
+        invalid[invalid.index("--workspace")+1] = linux_path(first)
+        check(invalid,125)
+    identity = one/"identity.json"
+    identity.rename(one/"held.json")
+    check(rejected,125)
+    (one/"held.json").rename(identity)
     check(command(first, guest.replace("REAL_MARKER", repr(linux_path(real_project / "marker")))))
     assert not (first / "Owner/owned").exists() and not (first / "Owner/child-build").exists()
     assert (first / "Other/marker").read_text()=="original" and (real_project / "marker").read_text()=="original"
@@ -129,8 +177,7 @@ def run(args, root):
         print("active", flush=True)
         time.sleep(30)
     """.replace("UNRELATED",repr(linux_path(unrelated)))
-    with subprocess.Popen(command(first, hold, ["--watch-stdin"]), stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as running:
+    with launch(command(first, hold, ["--watch-stdin"])) as running:
         assert running.stdout.readline().strip()==b"active"
         check(command(second, """
             import os
@@ -145,7 +192,13 @@ def run(args, root):
         assert running.wait(timeout=8)==125
         assert not running.stdout.read()
     check(command(first, "raise AssertionError('must never execute')", scope="Other"), 125)
-    check(command(real_project, "raise AssertionError('must never execute')"), 125)
+    direct = command(first, "raise AssertionError('must never execute')")
+    direct[direct.index("--workspace")+1] = linux_path(real_project)
+    if sys.platform=="darwin":
+        with mac_guest(args.mac_host,backend.parent,direct[len(entry):],direct=True) as proc:
+            assert proc.wait(timeout=8)==125 and not proc.stdout.read()
+    else:
+        check(direct,125)
     check(command(first, "from pathlib import Path; Path('invalid').symlink_to('/tmp/ticket-marker')"))
     assert not (first / "Owner/invalid").exists()
     # Wait for the grandchild (in its own process group) to announce itself.
@@ -157,8 +210,7 @@ def run(args, root):
                          start_new_session=True)
         time.sleep(30)
     """
-    with subprocess.Popen(command(first, snippet, ["--watch-stdin"]), stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as running:
+    with launch(command(first, snippet, ["--watch-stdin"])) as running:
         assert running.stdout.readline().strip()==b"ready"
         running.stdin.close()
         assert running.wait(timeout=8)==125
@@ -184,18 +236,34 @@ test -d ../ExportedFBX_model_test
     receipt = json.loads(backend.with_name("command-result.json").read_bytes())
     assert receipt == {"exit_code":0, "workspaceChanged":False}
     check(project(shell + "exit 19"), 19)
-    check(project(shell + "sleep 20", "--timeout", "1"), 125)
+    proof = backend.with_name("command-result.json")
+    proof.unlink()
+    check(project(shell + "sleep 20", "--timeout", "1", "--command-receipt"), 124)
+    assert json.loads(proof.read_bytes()) == {"exit_code":124, "code":"TIMEOUT", "workspaceChanged":False}
+    proof.unlink()
+    check(project(shell + "exit 124", "--command-receipt"), 124)
+    assert json.loads(proof.read_bytes()) == {"exit_code":124, "workspaceChanged":False}
+    proof.unlink()
+    if sys.platform == "darwin":
+        denied = project("printf unexpected", "--command-receipt")
+        with mac_guest(args.mac_host, backend.parent, denied[len(entry):], grant=False) as proc:
+            assert proc.wait(timeout=8)==125 and not proc.stdout.read()
+        assert not proof.exists()
     check(project(shell))
     check(project(shell, "--writable", "src"), 125)
     assert (view / "src/input.txt").read_text() == "original" and not (view / "ExportedFBX_model_test").exists()
     for work in (first, second):
         (work / "Owner/go.mod").write_text("module fixture\n\ngo 1.22\n")
         (work / "Owner/p.go").write_text("package p\nconst Value = 7\n")
+    extra_source = first / "Owner/中文e\u0301.txt"
+    extra_source.write_bytes("公开\n".encode())
     def build(work, call, revision=2, cwd="Owner", owner=None, expected=0, fresh=False, mode=None, system="go"):
-        proof = backend.with_name("build-result.json")
+        prefix = live(work)
+        invocation = backend.parent if sys.platform=="darwin" else scratch / Path(prefix[len(entry)-1]).parent.name
+        proof = invocation/"build-result.json"
         proof.unlink(missing_ok=True)
-        actor = work.parent.name
-        check([*entry[:-1], linux_path(backend), "--workspace", linux_path(work), "--ticket", actor,
+        actor = tickets[work].name
+        check([*prefix, "--ticket", actor,
                "--writable", "Owner", "--cwd", cwd, "--build-system", system, "--build-owner", owner or actor,
                "--build-revision", str(revision), "--build-call", call, *(["--build-fresh"] if fresh else []),
                *(["--build-mode", mode] if mode else [])], expected)
@@ -203,6 +271,19 @@ test -d ../ExportedFBX_model_test
     compiled = build(first, "original")
     assert compiled["reused"] is False and compiled["artifact_dir"]
     assert compiled["input_files"]["Owner/p.go"] == hashlib.sha256((first / "Owner/p.go").read_bytes()).hexdigest()
+    # Qt exposes NFC names on macOS even on a filesystem returning decomposed
+    # spelling. Compare the entire published set and hash, including Unicode.
+    inventory = {}
+    for path in first.rglob("*"):
+        if path.is_file():
+            key = path.relative_to(first).as_posix()
+            if sys.platform=="darwin":
+                key = unicodedata.normalize("NFC",key)
+            assert key not in inventory
+            inventory[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert compiled["input_files"]==inventory, (compiled["input_files"],inventory)
+    snapshot = json.dumps(sorted(inventory.items()),separators=(",",":")).encode()
+    assert compiled["candidate_version"]==hashlib.sha256(snapshot).hexdigest()
     again = build(first, "same")
     assert again["reused"] is True and again["original_call_id"] == "original" and "artifact_dir" not in again
     assert again["input_files"] == compiled["input_files"]
@@ -268,6 +349,7 @@ test -d ../ExportedFBX_model_test
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--mac-host", required=sys.platform=="darwin", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="agentapp-namespace-", dir=args.scratch) as scratch:
-        run(args, Path(scratch))
+        run(args, Path(scratch).resolve())

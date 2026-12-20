@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 
-_OPTIONS = ("git", "cargo", "rustc", "cargo-home")
+_OPTIONS = ("git", "cargo", "rustc", "cargo-home", "cmake")
 _paths = {}
 
 
@@ -18,6 +18,8 @@ def configure(parser):
 
 def _invalid(name, path, reason):
     option = "AGENTAPP_CODEX_" + name.upper().replace("-", "_")
+    if name == "cmake":
+        option = "the CMake generator executable"
     detail = str(path).encode("ascii", "backslashreplace").decode("ascii")
     raise ValueError(f"{name}: {reason}: {detail}. Set --{name} or {option} to an absolute path.")
 
@@ -36,7 +38,7 @@ def setup(args, root):
             _paths[name] = path
         elif name == "cargo-home":
             _paths[name] = base / "cargo"
-        elif name != "git":
+        elif name not in ("git", "cmake"):
             _paths[name] = base / "toolchain" / "bin" / (name + (".exe" if os.name == "nt" else ""))
 
 
@@ -192,6 +194,18 @@ def cargo_command(workspace, sha, target, config, release):
     paths = [rustc.parent, cargo.parent, Path(sys.executable).parent]
     if os.name == "nt":
         _windows_sdk(target, env, paths)
+    elif sys.platform == "darwin":
+        # Only source builds need the SDK and native dependency tools. The
+        # CMake deployment target passes the absolute generator executable.
+        for name in ("clang", "clang++", "ar", "make", "xcrun"):
+            path = Path("/usr/bin") / name
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise ValueError(f"Missing macOS build tool {path}. Check the selected Xcode Command Line Tools.")
+        env.update(CC="/usr/bin/clang", CXX="/usr/bin/clang++", AR="/usr/bin/ar")
+        if "cmake" in _paths:
+            cmake = _executable("cmake")
+            env["CMAKE"] = str(cmake)
+            paths.append(cmake.parent)
     env["PATH"] = os.pathsep.join([env["PATH"], *dict.fromkeys(str(p) for p in paths if p.is_dir())])
     command = [str(cargo)]
     if config is not None:

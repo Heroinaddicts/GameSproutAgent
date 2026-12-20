@@ -13,6 +13,8 @@ class SkillSuggestions final : public QListWidget {
 public:
     SkillSuggestions(QWidget* panel, QPlainTextEdit* input, INativeSkills& source);
     void SetOwner(const AgentSession& owner);
+    bool CanRestore(const AgentDraft& draft) const;
+    void Restore(const QString& sessionId, const AgentDraft& draft);
     INativeSkills::Selection Selected(const QString& sessionId) const;
 
 private:
@@ -28,6 +30,7 @@ private:
         int start, end;
         INativeSkills::Choice choice;
     };
+    QList<Span> SavedSpans(const AgentDraft& draft) const;
     QHash<QString, QList<Span>> selections_;
     QPlainTextEdit* input_;
     QLabel* notice_;
@@ -36,6 +39,6 @@ private:
     QList<INativeSkills::Skill> skills_;
     QString prefix_, status_;
     int start_ = -1;
-    bool inserting_ = false;
+    bool inserting_ = false, composing_ = false;
     quint64 request_ = 0;
 };

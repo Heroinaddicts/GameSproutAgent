@@ -8,6 +8,7 @@
 #include <QMap>
 #include <QMutex>
 #include <QRegularExpression>
+#include <QSet>
 #include <tuple>
 
 // References only. The native execution identity and all evidence remain in
@@ -16,6 +17,8 @@ class TicketReceiptIndex {
     using Key = std::tuple<QString,qint64,int,QString>; // ticket directory, number, revision, workspace UUID
     struct Items {
         QMap<QString,QString> hashes;
+        QSet<QString> running;
+        QString previous;
         bool checked = false;
         bool missing = false;
     };
@@ -30,7 +33,11 @@ public:
     static void collect(Groups& groups, const ProjectToolRecord& record, const QString& file, const QByteArray& bytes) {
         const auto& c = record.call;
         if (c.ticketNumber < 1 || c.ticketRevision < 1 || c.ticketDirectory.isEmpty() || record.workspaceId.isEmpty()) return;
-        groups[key(record)].hashes.insert(file.chopped(5),
+        auto& items = groups[key(record)];
+        const auto id = file.chopped(5);
+        if (record.status == "running") items.running.insert(id);
+        else items.running.remove(id);
+        items.hashes.insert(id,
             QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()));
     }
 
@@ -116,26 +123,81 @@ private:
             return false;
         };
         if (items.missing) return incomplete();
-        // A previous list is only a completeness constraint. Its digests are
-        // never imported. A recovered running record may have changed bytes.
+        const auto pagePath = [&](const QString& sha) {
+            return QDir(directory).filePath(QStringLiteral("receipts-%1-%2.json").arg(revision).arg(sha));
+        };
+        const auto digest = [](const QByteArray& bytes) {
+            return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+        };
+        constexpr int pageSize = 256;
+        // Walk the old chain once, before publication. Only terminal originals
+        // can be sealed into immutable pages. Never recreate a missing record
+        // or promote a readable subset over the last complete index.
         if (!items.checked) {
-            QJsonObject previous;
-            if (!AgentApp::StateFile::Load(path,previous,error)) return false;
-            if (!previous.isEmpty() && QUuid(previous["workspaceId"].toString()).isNull()) return invalid();
-            if (!previous.isEmpty() && previous["workspaceId"] == workspace) {
-                if (previous["project"] != project || previous["session"] != session ||
-                    previous["number"].toInteger() != number || previous["revision"].toInt() != revision ||
-                    !previous["items"].isArray()) return invalid();
-                for (const auto& ref : previous["items"].toArray())
-                    if (!items.hashes.contains(ref.toObject()["id"].toString())) return incomplete();
+            QJsonObject head;
+            if (!AgentApp::StateFile::Load(path,head,error)) return false;
+            if (!head.isEmpty() && QUuid(head["workspaceId"].toString()).isNull()) return invalid();
+            if (!head.isEmpty() && head["workspaceId"] == workspace) {
+                QSet<QString> seen, sealed;
+                auto page = head;
+                bool first = true;
+                for (;;) {
+                    if (page["version"].toInt() != 1 || page["workspaceId"] != workspace
+                        || page["project"] != project || page["session"] != session
+                        || page["number"].toInteger() != number || page["revision"].toInt() != revision
+                        || !page["items"].isArray() || (!first && page["items"].toArray().size() != pageSize))
+                        return invalid();
+                    for (const auto& ref : page["items"].toArray()) {
+                        const auto item = ref.toObject();
+                        const auto name = item["id"].toString();
+                        if (seen.contains(name) || !hash.match(item["sha256"].toString()).hasMatch()) return invalid();
+                        if (!items.hashes.contains(name)) return incomplete();
+                        seen.insert(name);
+                        if (!first) {
+                            if (items.running.contains(name) || items.hashes.value(name) != item["sha256"]) return incomplete();
+                            sealed.insert(name);
+                        }
+                    }
+                    if (!page.contains("previous")) break;
+                    const auto sha = page["previous"].toString();
+                    if (!hash.match(sha).hasMatch()) return invalid();
+                    QFile file(pagePath(sha));
+                    if (ProjectFileAccess::isLink(QFileInfo(file)) || !file.open(QIODevice::ReadOnly)
+                        || !ProjectFileAccess::openedWithin(directory,file) || file.size() > 1024*1024) return incomplete();
+                    const auto raw = file.readAll();
+                    if (file.error() != QFile::NoError || digest(raw) != sha) return incomplete();
+                    page = QJsonDocument::fromJson(raw).object();
+                    first = false;
+                }
+                for (const auto& key : sealed) items.hashes.remove(key);
+                items.previous = head.value("previous").toString();
             }
             items.checked = true;
+        }
+        const auto document = [&](const QJsonArray& refs) {
+            QJsonObject data{{"version",1},{"project",project},{"session",session},{"number",number},
+                {"revision",revision},{"workspaceId",workspace},{"items",refs}};
+            if (!items.previous.isEmpty()) data["previous"] = items.previous;
+            return QJsonDocument(data).toJson(QJsonDocument::Compact);
+        };
+        // Write a sealed page before switching the head. A crash can leave an
+        // unreferenced page, never a head pointing to a partial page.
+        while (items.hashes.size()-items.running.size() >= pageSize) {
+            QJsonArray refs;
+            for (auto it = items.hashes.cbegin(); it != items.hashes.cend() && refs.size()<pageSize; ++it)
+                if (!items.running.contains(it.key())) refs.append(QJsonObject{{"id",it.key()},{"sha256",it.value()}});
+            const auto bytes = document(refs);
+            const auto sha = digest(bytes);
+            const auto name = pagePath(sha);
+            if (ProjectFileAccess::isLink(QFileInfo(name))) return invalid();
+            if (!AgentApp::StateFile::SaveBytes(name,bytes,error)) return false;
+            items.previous = sha;
+            for (const auto& ref : refs) items.hashes.remove(ref.toObject()["id"].toString());
         }
         QJsonArray refs;
         for (auto it = items.hashes.cbegin(); it != items.hashes.cend(); ++it)
             refs.append(QJsonObject{{"id",it.key()},{"sha256",it.value()}});
-        return AgentApp::StateFile::Save(path,{{"project",project},{"session",session},{"number",number},
-            {"revision",revision},{"workspaceId",workspace},{"items",refs}},error);
+        return AgentApp::StateFile::SaveBytes(path,document(refs),error);
     }
 
     QMutex mutex_; // worker publication proof and main-thread finish can update different items

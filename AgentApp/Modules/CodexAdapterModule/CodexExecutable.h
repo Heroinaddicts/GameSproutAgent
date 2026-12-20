@@ -2,6 +2,7 @@
 
 #include "../Shared/ProjectFileAccess.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -28,18 +29,50 @@ inline QStringList programs() {
 #endif
 }
 
-inline QString bundledPath(const QString& applicationDir) {
+#if defined(Q_OS_MACOS) && defined(AGENTAPP_MAC_BUNDLE)
+inline bool directExecutable(const QString& path) {
+    struct stat status{};
+    const QFileInfo info(path);
+    return ::lstat(QFile::encodeName(path).constData(),&status) == 0 &&
+           S_ISREG(status.st_mode) && status.st_nlink == 1 && info.isExecutable() &&
+           info.canonicalFilePath() == path;
+}
+#endif
+
+// The bundle's sealed resource tree is the only installation location.
+// Resolve the same path for launcher verification and every transport start.
+inline QString runtimeDirectory(const QString& applicationDir) {
     if (!QDir::isAbsolutePath(applicationDir)) return {};
-    return QDir(applicationDir).filePath("codex-runtime/" + programs().first());
+#if defined(Q_OS_MACOS) && defined(AGENTAPP_MAC_BUNDLE)
+    if (!applicationDir.endsWith(".app/Contents/MacOS") ||
+        QDir::cleanPath(applicationDir) != applicationDir) return {};
+    const auto host = applicationDir + "/AgentApp";
+    if (QCoreApplication::applicationFilePath() != host || !directExecutable(host)) return {};
+    const auto runtime = QDir::cleanPath(applicationDir + "/../Resources/codex-runtime");
+    const QFileInfo directory(runtime);
+    if (!directory.isDir() || directory.canonicalFilePath() != runtime) return {};
+    return runtime;
+#else
+    return QDir(applicationDir).filePath("codex-runtime");
+#endif
+}
+
+inline QString bundledPath(const QString& applicationDir) {
+    const auto directory = runtimeDirectory(applicationDir);
+    return directory.isEmpty() ? QString{} : QDir(directory).filePath(programs().first());
 }
 
 // Path selection never reads the environment. Full verification belongs on the IO thread.
 inline QString resolve(const QString& applicationDir) {
     const auto path = bundledPath(applicationDir);
     if (path.isEmpty()) return {};
+#if defined(Q_OS_MACOS) && defined(AGENTAPP_MAC_BUNDLE)
+    if (!directExecutable(path)) return {};
+#else
     const QFileInfo binary(path), directory(binary.absolutePath());
     if (!directory.isDir() || ProjectFileAccess::isLink(directory) ||
         !binary.isFile() || ProjectFileAccess::isLink(binary) || !binary.isExecutable()) return {};
+#endif
     return path;
 }
 
@@ -143,13 +176,12 @@ private:
 class Package {
 public:
     explicit Package(const QString& applicationDir)
-        : directory_(QDir(applicationDir).filePath("codex-runtime")), lock_(directory_.absolutePath()) {}
+        : directory_(runtimeDirectory(applicationDir)), lock_(directory_.path()) {}
 
     bool check(const QByteArray& manifestSha256, QString& error, const std::atomic_bool& cancelled,
                bool requireAnchor = true) {
         error = QStringLiteral("Codex 配套目录缺失或不安全，请重新部署完整的 codex-runtime。");
-        if (!directory_.exists() || lock_.resolved.isEmpty() ||
-            ProjectFileAccess::isLink(QFileInfo(directory_.absolutePath()))) return false;
+        if (!validDirectory()) return false;
         error = QStringLiteral("Codex 文件清单缺失或与当前应用不匹配，请重新部署配套程序。");
         auto* manifest = open("manifest.json");
         if (!manifest || manifest->size() <= 0 || manifest->size() > 1024 * 1024) return false;
@@ -177,13 +209,24 @@ public:
             if (!Detail::matchesDigest(*file, buffer, files.value(name).toString().toLatin1(), cancelled)) return false;
         }
         error = QStringLiteral("Codex 配套文件在校验期间发生变化，请重新打开会话。");
-        if (entries() != expected) return false;
+        if (!validDirectory() || entries() != expected) return false;
         for (const auto& item : opened_) if (!item->matches()) return false;
         error.clear();
         return true;
     }
 
 private:
+    bool validDirectory() const {
+        if (!directory_.isAbsolute() || !directory_.exists() || lock_.resolved.isEmpty() ||
+            ProjectFileAccess::isLink(QFileInfo(directory_.absolutePath()))) return false;
+#if defined(Q_OS_MACOS) && defined(AGENTAPP_MAC_BUNDLE)
+        return lock_.resolved == directory_.path() && lock_.current() &&
+               QFileInfo(directory_.path()).canonicalFilePath() == directory_.path();
+#else
+        return true;
+#endif
+    }
+
     QFile* open(const QString& name) {
         auto& item = opened_.emplace_back(std::make_unique<Detail::PackageFile>(directory_.filePath(name)));
         return item->open() ? &item->file : nullptr;

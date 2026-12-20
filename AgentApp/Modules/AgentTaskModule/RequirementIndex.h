@@ -11,6 +11,8 @@ struct RequirementGroup {
     QJsonObject work;
     QList<CollaborationRequest> tickets;
     QSet<qint64> withdrawn;
+    bool handedOff() const { return work.value("handedOff").toBool(); }
+    int specRevision() const;
 };
 
 struct RequirementIndex {

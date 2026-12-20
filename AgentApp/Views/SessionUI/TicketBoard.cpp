@@ -180,6 +180,8 @@ void TicketBoard::Refresh() {
                             const auto progress = WorkflowPresentation::progress(t);
                             if (!progress.isEmpty()) status += QStringLiteral(" · ") + progress;
                         } else paused = true;
+                        const auto source = t.workflow["handoff"].toObject()["number"].toInteger();
+                        if (source > 0) status += QStringLiteral(" · 接自直接任务 #%1").arg(source);
                         lanes[lane] << "<p><a style='color:#196448' href='" + route(p.id, s.id, t.number) + "'>#" +
                                            QString::number(t.number) + "　" + esc(t.title) + "</a><br>" + esc(p.name) +
                                            " / " + esc(s.name) + "<br>" +

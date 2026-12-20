@@ -85,18 +85,26 @@ class ProjectModeView final : public AgentApp::IAgentView {
         auto* button = window_->findChild<QAbstractButton*>("recheckExecution");
         auto* counts = window_->findChild<QLabel*>("globalExecutionCount");
         check(counts && button && !button->isVisible(), "Recheck should be hidden without recovering work");
+        execution_->SetRecoveryHandler({});
         execution_->Remember("p",a_,a_,"old-thread","old-turn");
         int starts = 0;
         check(execution_->Acquire("p",b_,b_,"waiting-thread",[&]{ ++starts; },{}), "Cannot queue waiting owner");
         QCoreApplication::processEvents();
-        check(button->isVisible() && button->isEnabled() && !starts, "Recovery control unavailable or queue already released");
+        check(button->isVisible() && !button->isEnabled() && !starts &&
+              button->toolTip().contains(QStringLiteral("核对服务不可用")) &&
+              execution_->Work("p").first().recovery == ProjectExecutionWork::Recovery::Unavailable,
+              "Missing recovery service should prevent manual retries");
         check(counts->text().contains(QStringLiteral("待核对 1")) && counts->text().contains(QStringLiteral("排队 1")) &&
               button->toolTip().contains("old-thread") && button->toolTip().contains("old-turn"),
               "Recovery count or original thread and turn missing from the workbench");
 
         // Capture only synchronous requests from the click, never the periodic recovery poll.
         QList<ProjectExecutionWork> requests;
-        execution_->SetRecoveryHandler([&](const auto& work){ requests.append(work); });
+        execution_->SetRecoveryHandler([&](const auto& work){ requests.append(work); return true; });
+        QCoreApplication::processEvents();
+        check(button->isEnabled() && execution_->Work("p").first().recovery == ProjectExecutionWork::Recovery::Reconcile &&
+              button->toolTip().contains(QStringLiteral("可重新核对")) && requests.isEmpty(),
+              "Registering the recovery handler did not enable recheck");
         button->click();
         execution_->SetRecoveryHandler({});
         check(requests.size() == 1, "Recheck did not immediately query exactly one recovering owner");

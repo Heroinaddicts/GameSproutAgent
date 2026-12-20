@@ -3,6 +3,7 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QUuid>
@@ -27,7 +28,7 @@ void write(const QString& name,const QByteArray& bytes) {
 
 // Measure the actual text delivered to the native client, including the
 // version, continuation and (for tickets) the serialized JSON envelope.
-void checkReadPages(const QString& workspace) {
+void checkReadPages(const QString& workspace, const QString& order) {
     const auto path=QStringLiteral("Owner/中文 页.txt");
     const auto emoji=QStringLiteral("\U0001F4C4");
     QStringList source{QString(599,u'首') + emoji.repeated(4000),QString(600,u'界'),QString()};
@@ -39,7 +40,7 @@ void checkReadPages(const QString& workspace) {
     const auto version=hash(bytes);
     write(workspace+"/"+path,bytes);
     const std::atomic_bool cancel=false;
-    ProjectToolCall call{"actor","thread","turn","page",workspace,"ticket_read_file",{}};
+    ProjectToolCall call{"actor","thread","turn","page",workspace,"ticket_read_file",{},1,2,order};
     for (const bool ticket : {false,true}) {
         int cursor=1;
         while (cursor<=source.size()) {
@@ -83,12 +84,17 @@ void checkReadPages(const QString& workspace) {
 }
 
 void exerciseTicketFiles() {
-    QTemporaryDir tmp;
+    QTemporaryDir fixture;
+    const auto root=QFileInfo(fixture.path()).canonicalFilePath();
+    check(fixture.isValid() && !root.isEmpty(),"cannot resolve test root");
+    const QDir tmp(root);
     const QString store=tmp.filePath("workspaces/"+hash("demo"));
-    const QString base=store+"/baselines/1", order=store+"/tickets/1", workspace=order+"/workspace";
+    const QString order=store+"/tickets/1", workspace=tmp.filePath("live-project");
+    check(QDir().mkpath(order+"/originals"),"cannot prepare ticket metadata");
     const QString rel="Owner/main.txt";
     const QByteArray before("\xef\xbb\xbf" "first\r\nsecond\r\n"), after("\xef\xbb\xbf" "new\r\nlines\r\nsecond\r\n");
-    for (const auto& dir:{workspace,base}) {
+    {
+        const auto& dir=workspace;
         check(QDir().mkpath(dir+"/Owner") && QDir().mkpath(dir+"/Peer"),"cannot make fixture");
         write(dir+"/"+rel,before);
         write(dir+"/Peer/input.txt","peer");
@@ -96,9 +102,9 @@ void exerciseTicketFiles() {
     QString err;
     const QString workspaceId=QUuid::createUuid().toString();
     check(AgentApp::StateFile::Save(order+"/identity.json",{{"projectId","demo"},{"actorId","actor"},{"number",1},
-        {"group","1"},{"writableDirectories",QJsonArray{"Owner"}},{"workspaceId",workspaceId}},err),"cannot bind identity");
+        {"projectRoot",workspace},{"writableDirectories",QJsonArray{"Owner"}},{"workspaceId",workspaceId}},err),"cannot bind identity");
     const std::atomic_bool cancel=false;
-    ProjectToolCall call{"actor","thread","turn","call",workspace,{},{}};
+    ProjectToolCall call{"actor","thread","turn","call",workspace,{},{},1,2,order};
     QStringList readReceipts;
     auto invoke=[&](const QString& name,QJsonObject args) {
         call.name="ticket_"+name;
@@ -111,6 +117,14 @@ void exerciseTicketFiles() {
         }
         return QJsonDocument::fromJson(r.text.toUtf8()).object();
     };
+    QJsonObject live;
+    check(AgentApp::StateFile::Load(order+"/identity.json",live,err),"missing live identity");
+    auto unbound=live;
+    unbound.remove("projectRoot");
+    unbound["group"]="1";
+    check(AgentApp::StateFile::Save(order+"/identity.json",unbound,err) &&
+          invoke("read_file",{{"path",rel}})["ok"]==false,"retired private workspace authorized a read");
+    check(AgentApp::StateFile::Save(order+"/identity.json",live,err),"cannot restore current binding");
     check(invoke("find_files",{{"pattern","*.txt"}})["matches"].toArray().size()==2,"missing paths");
     check(invoke("find_files",{{"pattern","missing.go"}})["matches"].toArray().isEmpty(),"invented path");
     check(invoke("read_file",{{"path","Owner/missing.go"}})["code"]=="NOT_FOUND","missing file receipt");
@@ -146,7 +160,8 @@ void exerciseTicketFiles() {
     edit["expected_version"]=added["version"]; edit["old_text"]="twice"; edit["new_text"]="one";
     check(invoke("apply_patch",edit)["code"]=="CONTEXT_MISMATCH","ambiguous patch applied");
     write(workspace+"/Owner/peer-delivery.txt","imported");
-    check(AgentApp::StateFile::Save(order+"/imports.json",{{"files",QJsonObject{{"Owner/peer-delivery.txt",hash("imported")}}}},err),"ledger");
+    // Unrelated live project files are not edits authored by the ticket.
+    check(!QFileInfo::exists(order+"/imports.json"),"obsolete import ledger generated");
     const auto changes=invoke("get_changes",{})["changes"].toArray();
     check(changes.size()==2 && changes.first().toObject()["base_version"]==hash(before),"incorrect local changes");
     const auto detail=invoke("get_changes",{{"path",rel}})["changes"].toArray().first().toObject()["diff"].toObject();
@@ -243,7 +258,7 @@ void exerciseTicketFiles() {
           "cancelled create wrote a file");
     QFile original(marker);
     check(original.open(QIODevice::ReadOnly) && original.readAll()=="canary","modified external file");
-    checkReadPages(workspace);
+    checkReadPages(workspace,order);
     call.sessionId="wrong actor";
     check(invoke("apply_patch",edit)["code"]=="INVALID_WORKSPACE","forged workspace accepted");
 }

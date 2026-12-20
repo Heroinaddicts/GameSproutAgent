@@ -1,6 +1,7 @@
 #pragma once
 
 #include "TicketPaths.h"
+#include "ManagedProcess.h"
 #include "CommandScratch.h"
 #include <QDirIterator>
 #include <QProcess>
@@ -103,14 +104,23 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
     scratch.apply(environment);
     git.setProcessEnvironment(environment);
     git.setWorkingDirectory(scratch.path());
+#ifdef Q_OS_MACOS
+    if (!ManagedProcess::prepare(git)) return fail(error,QStringLiteral("无法管理 Git 枚举进程。"));
+    git.start("/usr/bin/git",args);
+#else
     git.start("git", args);
+#endif
     if (!git.waitForFinished(paths.isEmpty() ? 30000 : 1500)) {
         const auto reason = git.errorString();
-        if (git.state() != QProcess::NotRunning) {
-            git.kill();
-            git.waitForFinished(100);
+        if (!ManagedProcess::stop(git,1000)) {
+            scratch.preserve();
+            return fail(error,QStringLiteral("无法确认 Git 枚举进程树已停止。"));
         }
         return fail(error, QStringLiteral("Git 枚举工作树失败或超时：") + reason);
+    }
+    if (!ManagedProcess::stop(git,1000)) {
+        scratch.preserve();
+        return fail(error,QStringLiteral("无法确认 Git 枚举进程树已停止。"));
     }
     const auto diagnostics = git.readAllStandardError();
     const bool failed = git.exitStatus() != QProcess::NormalExit || git.exitCode() != 0;

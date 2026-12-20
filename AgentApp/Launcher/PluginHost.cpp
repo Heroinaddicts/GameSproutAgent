@@ -184,7 +184,7 @@ bool PluginHost::Start(const std::filesystem::path& pluginRoot, AgentMainWindow&
             Discover(pluginRoot / "Logic" / "Module", Kind::Module);
             Discover(pluginRoot / "Logic" / "View", Kind::View);
         }
-        // 整张注册表的顺序也作为所有阶段的调用顺序，Release 按此顺序反向执行。
+        // Startup and update use the registry order. Shutdown also observes writer lifetimes.
         std::sort(plugins_.begin(), plugins_.end(), [](const Plugin& left, const Plugin& right) {
             if (left.kind != right.kind) return left.kind < right.kind;
             return left.name < right.name;
@@ -243,17 +243,34 @@ void PluginHost::Update() {
 void PluginHost::Stop() noexcept {
     StartupTrace::Phase phase(plugins_.empty() ? nullptr : "plugin_stop");
     running_ = false;
-    while (entered_ > 0) {
-        const auto& plugin = plugins_[--entered_];
+    // Quiesce the UI and dispatch first. The adapter still needs the tool
+    // records, budget relay, execution gate and child ledgers while stopping.
+    // ProjectModule owns the process-wide profile lock through the last writer.
+    // Reverse registration order within each stage also covers partial startup.
+    enum class Stage { View, Session, Transport, Tools, State, Profile };
+    const auto stage = [](const Plugin& plugin) {
+        if (plugin.kind == Kind::View) return Stage::View;
+        if (plugin.name == "SessionModule") return Stage::Session;
+        if (plugin.name == "CodexAdapterModule") return Stage::Transport;
+        if (plugin.name == "ToolRunModule") return Stage::Tools;
+        if (plugin.name == "ProjectModule") return Stage::Profile;
+        return Stage::State;
+    };
+    const auto entered = std::exchange(entered_, 0);
+    const auto releasePlugin = [this](std::size_t index) {
+        const auto& plugin = plugins_[index];
         try {
-            StartupTrace::Phase release("plugin_release", entered_ + 1);
+            StartupTrace::Phase release("plugin_release", index + 1);
             Dispatch(plugin, [](auto& component, auto* api) { component.Release(api); });
         } catch (const std::exception& error) {
             std::fprintf(stderr, "AgentApp: Release %s: %s\n", plugin.name.c_str(), error.what());
         } catch (...) {
             std::fprintf(stderr, "AgentApp: Release %s: unknown exception\n", plugin.name.c_str());
         }
-    }
+    };
+    for (const auto current : {Stage::View, Stage::Session, Stage::Transport, Stage::Tools, Stage::State, Stage::Profile})
+        for (auto i = entered; i > 0; --i)
+            if (stage(plugins_[i - 1]) == current) releasePlugin(i - 1);
     // 回调对象的析构代码可能在另一个插件内，先清理所有订阅，再关闭任何库。
     for (const auto& plugin : plugins_) {
         if (plugin.module || plugin.view) {

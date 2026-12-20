@@ -15,7 +15,7 @@ foreach(pass IN ITEMS remove restore)
         file(COPY_FILE "${run}/old-sessions.json" "${run}/profile/sessions.json")
         file(READ "${run}/old-owner" owner)
         file(WRITE "${run}/profile/collaboration-dispatch.json"
-            "{\"version\":1,\"jobs\":[],\"turns\":[{\"owner\":\"${owner}\",\"number\":1,\"revision\":1,\"kind\":\"execute\",\"turn\":\"old-turn\"}]}")
+            "{\"version\":1,\"jobs\":[],\"turns\":[{\"owner\":\"${owner}\",\"number\":1,\"revision\":1,\"kind\":\"execute\",\"turn\":\"old-turn\",\"unfinished\":false}]}")
     endif()
     agent_run_fixture("${run}/plugins" status 70)
     if(NOT "${status}" STREQUAL "0" OR NOT out MATCHES "Verified project removal")

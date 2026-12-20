@@ -57,7 +57,9 @@ def binding(context):
             raise BudgetRejected("直接开发任务费用绑定无效，未发送推理请求。")
         return f"work:{work['id']}:{work['number']}", None
     task = context.get("task_id")
-    if task is not None and (not isinstance(task, str) or not task):
+    # A task belongs to its original admission. Never derive one from the
+    # text, the visible page of history or a later provider turn.
+    if task is not None and (not isinstance(task, str) or not task.strip() or task != task.strip()):
         raise BudgetRejected("任务费用绑定无效，未发送推理请求。")
     return task, None
 
@@ -108,6 +110,12 @@ class Ledger:
 
     def _publish_empty_database(self):
         """Only a complete, closed database may become visible to competing relays."""
+        # Check the journal first, then recheck for a concurrent publisher.
+        # An empty journal is the durable witness of a first, unsettled hold.
+        if os.path.lexists(self.path):
+            if not self.holds.exists():
+                raise ValueError("预算流水对应的预留库缺失")
+            return
         fd, temp = tempfile.mkstemp(dir=self.holds.parent, prefix=self.holds.name + ".", suffix=".tmp")
         try:
             os.close(fd)
@@ -120,7 +128,7 @@ class Ledger:
                     model TEXT NOT NULL)""")
                 db.execute("CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), size INTEGER NOT NULL CHECK(size>=0))")
                 db.execute("INSERT INTO journal VALUES (1,0)")
-                db.execute("PRAGMA user_version=1")
+                db.execute("PRAGMA user_version=2")
                 db.commit()
             try:
                 # Windows rename refuses an existing target. POSIX rename
@@ -153,6 +161,19 @@ class Ledger:
     def _correction_index(self, db):
         marker = db.execute("PRAGMA application_id").fetchone()[0]
         if marker == 0:
+            # Only an unpublished initial transaction can have a zero marker.
+            # Persist a zero-byte journal before the first commit, without a
+            # synthetic provider charge. A crash before commit may leave it.
+            with self.path.open("ab") as journal:
+                if journal.tell():
+                    raise ValueError("初始化时发现未绑定的预算流水")
+                os.fsync(journal.fileno())
+            if os.name != "nt":
+                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
             db.execute("SELECT attempt,task,at,retry,amount,model FROM holds LIMIT 0")
             db.execute(self._CORRECTION_SCHEMA)
             db.execute(f"PRAGMA application_id={self._INDEX_ID}")
@@ -196,12 +217,12 @@ class Ledger:
                     db.row_factory = sqlite3.Row
                     db.execute("PRAGMA synchronous=FULL")
                     db.execute("BEGIN IMMEDIATE")
-                    if (db.execute("PRAGMA user_version").fetchone()[0] != 1
+                    if (db.execute("PRAGMA user_version").fetchone()[0] != 2
                             or db.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"):
                         raise ValueError("预算预留库无效")
                     self.opened = True
-                    self._refresh(db)
                     self._correction_index(db)
+                    self._refresh(db)
                     reconciled = bool(db.total_changes)
                     yield db
                     db.commit()
@@ -220,13 +241,7 @@ class Ledger:
     def _refresh(self, db):
         checkpoint = db.execute("SELECT size FROM journal WHERE id=1").fetchone()["size"]
         minimum = max(self.offset, checkpoint)
-        try:
-            journal = self.path.open("rb")
-        except FileNotFoundError:
-            if minimum:
-                raise
-            return
-        with journal:
+        with self.path.open("rb") as journal:
             info = os.fstat(journal.fileno())
             size = info.st_size
             if size < minimum:
@@ -317,7 +332,7 @@ class Ledger:
         return result
 
     def rejected_proposal(self, turn, proposal):
-        if not self.opened and not self.holds.exists():
+        if not self.opened and not self.holds.exists() and not os.path.lexists(self.path):
             return False
         with self._transaction() as db:
             return db.execute("SELECT 1 FROM consumed_corrections WHERE turn=? AND proposal=?",
@@ -344,7 +359,7 @@ class Ledger:
         """Read-only hint for progress streaming. Issuance and reserve remain authoritative."""
         if retry_limit == 0:
             return False
-        if not self.opened and not self.holds.exists():
+        if not self.opened and not self.holds.exists() and not os.path.lexists(self.path):
             return True
         with self._transaction() as db:
             if db.execute("SELECT 1 FROM consumed_corrections WHERE turn=?", (turn,)).fetchone():
@@ -366,7 +381,7 @@ class Ledger:
             self._record_rejection(db, record, False)
 
     def previous_rejection(self, scope, turn_id):
-        if not self.opened and not self.holds.exists():
+        if not self.opened and not self.holds.exists() and not os.path.lexists(self.path):
             return None
         with self._transaction() as db:
             row = db.execute("""SELECT reason FROM tool_rejections WHERE scope=? AND turn_id=? AND executed=0

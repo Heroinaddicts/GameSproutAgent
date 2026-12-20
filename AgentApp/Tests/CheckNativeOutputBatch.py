@@ -3,6 +3,7 @@ import argparse
 from http.server import ThreadingHTTPServer
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -105,6 +106,8 @@ def exercise(agent, driver, exe, root, peer, scenario):
                    baseUrl=f"http://127.0.0.1:{peer.server_port}/v1")
     (profile / "model-services.json").write_bytes(encode(dict(version=2, defaultId=service["id"], profiles=[service])))
 
+    allowed_ids = {"call_"+k.removesuffix(".txt") for k in CONTENTS} | {"call_report"}
+
     def run(stage, prompt, plan, failure=False):
         peer.stage, peer.calls, peer.plan = stage, [], list(plan)
         peer.forwarded_correction = False
@@ -130,7 +133,7 @@ def exercise(agent, driver, exe, root, peer, scenario):
                 return [i for i in body["input"] if i.get("type") in ("function_call","function_call_output")]
             assert calls(corrected) == calls(first)
             assert first["tools"] == corrected["tools"]
-            guidance = "export_command" if stage == "target" else "read_file"
+            guidance = "export_command" if stage == "target" else "at most one authorized tool call"
             assert any(i.get("role")=="developer" and i not in first["input"] and
                        guidance in str(i) for i in corrected["input"]), "Missing correction guidance"
         session, = json.loads((profile / "sessions.json").read_bytes())["sessions"]
@@ -148,11 +151,88 @@ def exercise(agent, driver, exe, root, peer, scenario):
             assert "never-publish" not in str(body) and "rejected.md" not in str(body)
             for item in body["input"]:
                 if item.get("type") in ("function_call", "function_call_output"):
-                    assert item["call_id"] in {"call_"+k.removesuffix(".txt") for k in CONTENTS} | {"call_report"}
+                    assert item["call_id"] in allowed_ids
 
         assert session["threadId"] and session["projectId"] == "a"
         return requests, (session["id"], session["threadId"])
 
+    if scenario == "draft":
+        prompt = "在 Service/extension 里新增一个 Go 函数并构建"
+        (project/"Service/extension").mkdir(parents=True)
+        path = "Service/extension/chapter.go"
+        text = "".join(chr(0x4e00+i) for i in range(4096))
+        stage = call("ticket_stage_text","chinese_stage",path=path,text=text,kind="file")
+        stage["arguments"] = json.dumps(dict(path=path,text=text,kind="file"),ensure_ascii=False)
+        traces, parts, calls = [], [], [stage]
+
+        def consume(request):
+            source = calls[-1]
+            output, = [item["output"] for item in request["input"] if item.get("type")=="function_call_output"
+                       and item["call_id"]==source["call_id"]]
+            raw = output if isinstance(output,str) else output[-1]["text"]
+            payload = raw[raw.index("{"):]
+            result = json.loads(payload)
+            assert result["ok"] and result["path"]==path and result["draft_id"]
+            traces.append(result)
+            pos = 0
+            if source["name"]=="ticket_read_draft":
+                assert len(payload.encode())<=10000 and result["kind"]=="file"
+                assert result["draft_id"]==traces[0]["draft_id"] and result["length"]==len(text)
+                start = json.loads(source["arguments"])["offset"]
+                parts.append(result["text"])
+                pos=result["next_offset"]
+                assert result["text"] and start==sum(map(len,parts[:-1]))
+                if pos==-1:
+                    assert start+len(result["text"])==len(text)
+                    return answer("draft",prompt)
+                assert start<pos==start+len(result["text"])<len(text)
+            page = call("ticket_read_draft",f"draft_{pos}",path=path,draft_id=result["draft_id"],offset=pos)
+            calls.append(page)
+            return [page]
+
+        # Stop after staging and reading. Missing actual edits must still fail host acceptance.
+        peer.stage,peer.calls,peer.plan = "native-draft",[],[[stage],consume,consume,consume]
+        peer.forwarded_correction = False
+        child = subprocess.run(command,env=dict(env,AGENT_BATCH_PROMPT=prompt,AGENT_BATCH_EXPECT_FAILURE="1"),
+                               cwd=root,capture_output=True,timeout=40)
+        log=child.stdout+child.stderr
+        (root/"native-draft.log").write_bytes(log)
+        assert_private_home(env)
+        assert child.returncode==0 and b"Verified terminal refusal" in log, log[-1600:]
+        assert not peer.forwarded_correction and not peer.plan and len(traces)==3
+        assert [p for p,_ in peer.calls]==["/v1/responses/input_tokens","/v1/responses"]*4
+        assert len(parts)==2 and "".join(parts).encode()==text.encode() and not (project/path).exists()
+        persisted = records(profile)
+        assert sorted(r["id"] for r in persisted)==sorted(c["call_id"] for c in calls),persisted
+        assert all(r["status"]=="completed" for r in persisted)
+        print("Verified ticket_read_draft next_offset through native Responses",list(map(len,parts)),flush=True)
+        return
+    if scenario == "chinese":
+        # Six 520-character rows fit in a 10,000-byte receipt, seven cannot.
+        # Read only what the loopback provider actually receives from the native kernel.
+        rows = [chr(0x4e00+i)*520 for i in range(20)]
+        payload = "\n".join(rows).encode()
+        (project/"chapter.txt").write_bytes(payload)
+        positions = (1,7,13,19)
+        pages = [call("read_file",f"page_{n}",path="chapter.txt",start_line=n,line_count=100) for n in positions]
+        allowed_ids = {page["call_id"] for page in pages}
+        requests, _ = run("begin",PROMPT,[[page] for page in pages]+[answer("chapter",PROMPT)])
+        pieces = []
+        for index,page in enumerate(pages):
+            response = requests[index+1]["input"]
+            output, = [r["output"] for r in response if r.get("type")=="function_call_output"
+                       and r["call_id"]==page["call_id"]]
+            text = output if isinstance(output,str) else "".join(item["text"] for item in output)
+            assert "tokens truncated" not in text and "…" not in text and "\ufffd" not in text
+            matches = re.findall(r"chapter\.txt:(\d+): ([\u4e00-\u9fff]+)",text)
+            start = positions[index]
+            following = positions[index+1] if index+1<len(pages) else 0
+            assert [int(n) for n,line in matches]==list(range(start,following or len(rows)+1)), text[-240:]
+            assert re.findall(r"下一页 start_line=(\d+)",text)==([str(following)] if following else [])
+            pieces.extend(line for n,line in matches)
+        assert "\n".join(pieces).encode()==payload
+        print("Reassembled",len(payload),"UTF-8 bytes from",len(pages),"native provider requests",flush=True)
+        return
     if scenario == "target":
         prompt = "请把项目文件列表导出为 核验.txt。"
         target = "@output/核验.txt"
@@ -179,8 +259,9 @@ def exercise(agent, driver, exe, root, peer, scenario):
         assert all((project / name).read_bytes() == value.encode() for name, value in CONTENTS.items())
         return
 
-    if scenario == "repeat":
-        run("repeat", PROMPT, [mixed("first"), mixed("again")], failure=True)
+    if scenario in ("repeat", "pair"):
+        corrected = mixed("again") if scenario=="repeat" else reads("gamma","delta")
+        run(scenario, PROMPT, [mixed("first"), corrected], failure=True)
         check_usage(profile, [False, True])
         assert not records(profile) and not (project / "Output").exists()
         assert not list(project.rglob("*.md"))
@@ -193,12 +274,14 @@ def exercise(agent, driver, exe, root, peer, scenario):
     before = records(profile)
     assert len(before) == 2 and not list(project.rglob("*.md")), before
     publication = call("create_file", "report", path=TARGET, content=REPORT)
-    requests, restored = run("resume", FOLLOW, [mixed("blocked"), second, [publication], answer("resume", FOLLOW)])
+    requests, restored = run("resume", FOLLOW, [mixed("blocked"), second[:1], second[1:], [publication], answer("resume", FOLLOW)])
     assert restored == identity, (identity, restored)
-    check_usage(profile, [False, False, False, True, False, False])
-    paired(requests[2], second)
+    check_usage(profile, [False, False, False, True, False, False, False])
+    paired(requests[2], second[:1])
+    assert not any(item.get("call_id")==second[1]["call_id"] for item in requests[2]["input"])
+    paired(requests[3], second)
     report = project / "Output/report.md"
-    assert publication_receipt(requests[3], publication) == report
+    assert publication_receipt(requests[4], publication) == report
     rows = records(profile)
     assert len(rows) == 5 and all(row in rows for row in before), "Unexpected side effect or replay"
     indexed = {row["id"]: row for row in rows}
@@ -222,6 +305,7 @@ if __name__ == "__main__":
     parser.add_argument("driver", type=Path)
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--keep", action="store_true", help="Keep isolated profiles for local debugging")
+    parser.add_argument("--chinese-pages",action="store_true")
     args = parser.parse_args()
     exe = args.agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
     if not exe.is_file():
@@ -231,7 +315,8 @@ if __name__ == "__main__":
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            for scenario in ("resume", "repeat", "target"):
+            scenarios = ("chinese","draft") if args.chinese_pages else ("resume", "repeat", "pair", "target")
+            for scenario in scenarios:
                 prefix = scenario + "-"
                 if args.keep:
                     root = Path(tempfile.mkdtemp(prefix=prefix, dir=args.scratch.resolve()))

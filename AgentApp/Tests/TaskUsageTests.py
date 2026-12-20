@@ -36,6 +36,22 @@ def row(now, hits=0):
 
 
 class UsageTests(unittest.TestCase):
+    def test_lost_first_reservation_store_is_not_an_empty_ledger(self):
+        ledger = Ledger(self.path)
+        args = ("first", FLASH, (1,0,0), False, 6000, 500, OFF)
+        ledger.reserve(*args)
+        with self.assertRaises(BudgetRejected):
+            Ledger(self.path).reserve(*args)
+        # No settlement yet. Only the sidecar contains the outstanding hold.
+        saved = ledger.holds.with_suffix(".saved")
+        ledger.holds.rename(saved)
+        with self.assertRaises(BudgetRejected):
+            Ledger(self.path).reserve(*args)
+        self.assertFalse(ledger.holds.exists())
+        saved.rename(ledger.holds)
+        with self.assertRaises(BudgetRejected):
+            Ledger(self.path).reserve(*args)
+
     def setUp(self):
         root = TemporaryDirectory()
         self.addCleanup(root.cleanup)

@@ -28,6 +28,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
+#include <QCryptographicHash>
 #include <QScrollBar>
 #include <QSlider>
 #include <QSplitter>
@@ -269,14 +270,15 @@ void checkReaPresentation() {
     page["offset"] = 8;
     page["next_offset"] = 16;
     page["cache_hit"] = true;
-    page["items"] = QJsonArray{"+ method <b>Added</b>", "- method Removed"};
+    page["items"] = QJsonArray{"method <b>Added</b>", "method Removed"};
+    page["directions"] = QJsonArray{"added","removed"};
     start.toolTarget = {};
     result.text = QString::fromUtf8(QJsonDocument(page).toJson(QJsonDocument::Compact));
     for (const bool compact : {false,true}) {
         const auto html = ToolReceiptPresentation::render(start,result,compact);
         const auto text = QTextDocumentFragment::fromHtml(html).toPlainText();
         check(text.contains("Calculator.dll") && text.contains("CalculatorV2.dll") &&
-              text.contains("+ method <b>Added</b>") && text.contains("offset=16") &&
+              text.contains("+ method <b>Added</b>") && text.contains("- method Removed") && text.contains("offset=16") &&
               text.contains(QStringLiteral("本地缓存")) && html.contains(">9　") && !html.contains("PRIVATE_"),
               "Paged comparison lost its targets, next offset, cache state, row numbers or escaping");
     }
@@ -627,7 +629,11 @@ class StoredTraceView final : public AgentApp::IAgentView {
             if (!widget<QPushButton>("reaPreviewButton")->isEnabled()) return;
             widget<QPushButton>("reaInsertButton")->click();
             const auto updated = input->toPlainText();
+            QFile assembly(qEnvironmentVariable("REPLAY_EVIDENCE")+"/project/Calculator.dll");
+            check(assembly.open(QIODevice::ReadOnly),"Missing assembly for the IL draft");
+            const auto expected=QString::fromLatin1(QCryptographicHash::hash(assembly.readAll(),QCryptographicHash::Sha256).toHex());
             check(updated.startsWith(draft) && updated.contains("Calculator.dll") && updated.contains("0x06000003")
+                  && updated.contains("expected_sha256="+expected)
                   && !updated.contains("longAns",Qt::CaseInsensitive) && !updated.contains("IL_0000"),
                   "Inserted IL draft lost the target or copied private preview data");
         } else if (mode=="Runtime" && previewStep_==12) {
@@ -781,10 +787,14 @@ class StoredTraceView final : public AgentApp::IAgentView {
                   (text.contains("SHA-256",Qt::CaseInsensitive) || text.contains("sha256",Qt::CaseInsensitive)) &&
                   !input->toPlainText().contains("inspect_artifact"),"Real official artifact inspection failed");
             capture("rea-official-artifact.png");
+            const auto before=input->toPlainText();
+            check(before.startsWith(draft) && before.contains("expected_sha256="),"Earlier IL draft lost its version");
             widget<QPushButton>("reaInsertButton")->click();
             const auto updated = input->toPlainText();
-            check(updated.startsWith(draft) && updated.contains("inspect_artifact") && !updated.contains("available:") &&
-                  !updated.contains("SHA-256",Qt::CaseInsensitive) && !updated.contains("sha256",Qt::CaseInsensitive),
+            const auto added=updated.mid(before.size());
+            check(updated.startsWith(before) && added.contains("inspect_artifact") && !added.contains("available:") &&
+                  !added.contains("SHA-256",Qt::CaseInsensitive) && !added.contains("sha256",Qt::CaseInsensitive) &&
+                  !QRegularExpression("[a-fA-F0-9]{64}").match(added).hasMatch(),
                   "Official draft omitted the tool ID or copied preview content");
         } else if (mode=="Runtime" && previewStep_==27) {
             if (window_->findChild<QDialog*>("reaAnalysisDialog")) return;

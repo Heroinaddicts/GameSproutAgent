@@ -32,7 +32,7 @@ def check_plan(tests):
                     "Collaboration.ReviewRecovery", "Collaboration.DispatchDelivery"},
         "rea": {"Tools.ReaOfficial", "Tools.ReaRuntime", "Tools.ReaDispatch", "Desktop.ReaPreviewRuntime"},
         "isolation": set(),
-        "disk": {"Context.ReceiptHistory"},
+        "disk": {"Context.ReceiptHistory","Context.BudgetScale"},
         "cpu": {"Tools.ReaOfficial", "Tools.ReaRuntime"},
     }
     if "Agent.Context.NativeToolRecovery" in tests:
@@ -45,7 +45,7 @@ def check_plan(tests):
         rejection = tests.get("Agent.Context.ToolRejection")
         if rejection is None or rejection.get("RESOURCE_LOCK") or rejection.get("TIMEOUT") != 60:
             errors.append("Agent.Context.ToolRejection: expected an unlocked 60-second relay test")
-    if sys.platform.startswith(("win", "linux")):
+    if sys.platform.startswith(("win", "linux", "darwin")):
         groups["isolation"].add("Desktop.ProjectRequirements")
         for live in ("Desktop.LiveTicketRestart", "Desktop.LiveGoEditor"):
             if "Agent." + live in tests:
@@ -55,7 +55,7 @@ def check_plan(tests):
             "Tools.ProjectCommand", "Tools.ExportCommand", "Execution.TicketNamespace",
             "Execution.ProjectProtocol", "Execution.ManagedCommand", "Collaboration.BuiltDeliveryInputs",
             "Workflow.Direct", "Workflow.debug", "Workflow.spec", "Workflow.VerificationOnly",
-            "Workflow.VerificationTicket",
+            "Workflow.VerificationTicket", "Workflow.Acceptance.edits", "Workflow.Acceptance.tests",
         })
         groups["cpu"].update({"Execution.ProjectProtocol", "Execution.TicketNamespace", "Workflow.Direct"})
     for name, flag in (("Agent.Workflow.VerificationOnly", "AGENT_VERIFY_GO=1"),

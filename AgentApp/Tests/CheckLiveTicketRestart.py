@@ -63,7 +63,7 @@ def manifest(directory):
             for p in directory.rglob("*") if p.is_file() and ".git" not in p.relative_to(directory).parts}
 
 
-def verify(lab, original, checkpoint):
+def verify(lab, original, checkpoint, agent):
     lab = filesystem_path(lab)
     profile = lab / "profile"
     lead, worker, number = (checkpoint[k] for k in ("lead", "worker", "ticket"))
@@ -112,13 +112,11 @@ def verify(lab, original, checkpoint):
     host = lab / "ParcelCapacity"
     assert filesystem_path(build["cwd"]).resolve() == host.resolve()
     assert manifest(host) == {**original, SOURCE: patch["version"]}
-    # Use the same POSIX path-component ordering as the Linux build supervisor.
-    entries = sorted((p for p in host.rglob("*") if ".git" not in p.relative_to(host).parts),
-                     key=lambda p: p.relative_to(host).parts)
-    inventory = [(p.relative_to(host).as_posix(), sha256(p.read_bytes()).hexdigest() if p.is_file() else None) for p in entries]
+    inventory = sorted((p.relative_to(host).as_posix(), sha256(p.read_bytes()).hexdigest())
+                       for p in host.rglob("*") if p.is_file() and ".git" not in p.relative_to(host).parts)
     candidate = sha256(json.dumps(inventory, separators=(",", ":")).encode()).hexdigest()
     assert candidate == built["candidate_version"]
-    workspace = verification_workspace(lab / "verification-profile", "parcel-verification")
+    workspace = verification_workspace(lab / "verification-profile", "parcel-verification",host)
     (workspace / "Packing").mkdir()
     delivery = verify_delivery(profile, workspace, number, SOURCE)
     assert sha256((workspace / SOURCE).read_bytes()).hexdigest() == patch["version"]
@@ -126,7 +124,7 @@ def verify(lab, original, checkpoint):
     (workspace / "Packing/capacity_test.go").write_text(
         'package packing\nimport "testing"\nfunc TestCapacity(t *testing.T) { if n := Capacity(); n != 7 { t.Fatalf("got %d", n) } }\n',
         encoding="utf-8")
-    run = guest_command(workspace, "cd Packing && go test -mod=readonly -count=1 .")
+    run = guest_command(workspace, "cd Packing && go test -mod=readonly -count=1 .",agent.parent/"AgentIsolationHost")
     assert run.returncode == 0, (run.stdout + run.stderr).decode("utf-8", "replace")[-1600:]
     save(lab / "verified.json", {"checkpoint": checkpoint, "recovered": read(lab / "recovered-context.json"),
          "hostOriginal": original, "hostFinal": manifest(host),
@@ -167,7 +165,7 @@ def main(agent, driver, scratch):
     order = read(profile / "collaborations" / f'{checkpoint["ticket"]}.json')
     assert [e["action"] for e in order["events"]] == ["create", "accept"]
     run_phase(agent, plugins, lab, env, checkpoint)
-    verify(lab, original, checkpoint)
+    verify(lab, original, checkpoint, agent)
     print("Verified active build recovery in the real project, candidate identity, coordinator signature and Go test.", flush=True)
 
 

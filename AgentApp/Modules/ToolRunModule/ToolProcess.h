@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Shared/CommandScratch.h"
+#include "../Shared/ManagedProcess.h"
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QProcess>
@@ -40,6 +41,7 @@ struct Budget {
 struct Trace {
     const char* op;
     quint64 call = 0;
+    mutable bool stopFailed = false;
     explicit Trace(const char* operation) : op(operation) {
         static std::atomic<quint64> sequence{0};
         if (hostSettings().trace) call = sequence.fetch_add(1,std::memory_order_relaxed) + 1;
@@ -117,6 +119,10 @@ public:
     }
     const CommandScratch& get() const { return *owned; }
     ~Scratch() {
+        if (trace.stopFailed) {
+            owned->preserve();
+            return;
+        }
         if (!trace.call || !owned->isValid()) return;
         const auto path = owned->path();
         Phase phase(trace,"cleanup");
@@ -131,6 +137,7 @@ Outcome start(QProcess& process,const QString& program,const QStringList& args,c
     const Budget budget(timeoutMs);
     Phase phase(trace,label,budget);
     if (stop()) return phase.finish(Outcome::Cancelled);
+    if (!ManagedProcess::prepare(process)) return phase.finish(Outcome::Failed);
     process.start(program,args);
     for (;;) {
         if (stop()) return phase.finish(Outcome::Cancelled);
@@ -143,19 +150,12 @@ Outcome start(QProcess& process,const QString& program,const QStringList& args,c
     }
 }
 
-inline void stop(QProcess& process,const Trace& trace,int killMs,int gracefulMs = 0) {
-    if (process.state()==QProcess::NotRunning) return;
+inline bool stop(QProcess& process,const Trace& trace,int killMs,int gracefulMs = 0) {
     const Budget budget(gracefulMs+killMs);
     Phase phase(trace,"process_stop",budget);
-    if (gracefulMs) {
-        // EOF revokes the supervisor's lease on the entire guest process tree.
-        process.closeWriteChannel();
-        process.waitForFinished(budget.slice(gracefulMs));
-    }
-    if (process.state()!=QProcess::NotRunning) {
-        process.kill();
-        process.waitForFinished(budget.slice(killMs));
-    }
-    phase.finish(process.state()==QProcess::NotRunning ? Outcome::End : Outcome::Timeout);
+    const bool stopped = ManagedProcess::stop(process,killMs,gracefulMs);
+    if (!stopped) trace.stopFailed = true;
+    phase.finish(stopped ? Outcome::End : Outcome::Timeout);
+    return stopped;
 }
 }

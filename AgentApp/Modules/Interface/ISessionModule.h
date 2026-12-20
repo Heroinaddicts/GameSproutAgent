@@ -42,7 +42,8 @@ struct SessionDispatchReceipt {
 class ISessionDispatchReceipts {
 public:
     virtual ~ISessionDispatchReceipts() = default;
-    virtual QList<SessionDispatchReceipt> DispatchReceipts(const QString& sessionId) const = 0;
+    // [first,end) are message indices in Conversation. afterMessage remains absolute.
+    virtual QList<SessionDispatchReceipt> DispatchReceipts(const QString& sessionId, qsizetype first, qsizetype end) const = 0;
 };
 
 struct AgentCollaborationWork {
@@ -74,13 +75,17 @@ public:
     virtual bool ContinueDispatch(const QString& sessionId, const AgentCollaborationWork& expected, QString& error) = 0;
 };
 
+struct AgentDraft {
+    QString id, threadId, submissionId, text;
+    INativeSkills::Selection skills;
+};
+
 struct AgentConversation {
     QList<AgentChatMessage> messages;
     bool busy = false;
     QString error;
     bool canInterrupt = false;
-    QString unsentText;  // Send accepted locally, but Codex has not acknowledged its user item.
-    quint64 unsentRevision = 0;
+    QList<AgentDraft> drafts; // Oldest first. An active submission is hidden until recovery.
     QString lastTurnId;
     bool interrupted = false;
     QString executionPhase; // Project-wide scheduling phase for this session's primary agent.
@@ -115,6 +120,18 @@ public:
     virtual QList<AgentCollaborationWork> CollaborationWork(const QString& sessionId) const = 0;
     virtual bool Send(const QString& sessionId, const QString& text, QString& error,
                       const INativeSkills::Selection& skills = {}) = 0;
+    // Move an exact draft to the composer. Copying text never consumes the draft.
+    virtual bool TakeDraft(const QString& sessionId, const QString& id, AgentDraft& draft, QString& error) = 0;
+    // Read-only recovery probes must cover hidden claims as well as visible drafts.
+    virtual QStringList PendingSubmissionIds(const QString& actor, const QString& thread) const = 0;
+    // Call only after the native history uniquely identifies the active submission.
+    virtual QString PendingTaskIdentity(const QString& actor, const QString& thread, const QString& submissionId) const = 0;
+    // Only a proven local failure before submission or an explicit native rejection may release the claim.
+    virtual bool RejectPendingSubmission(const QString& actor, const QString& thread,
+                                         const QString& submissionId, QString& error) = 0;
+    // Empty sourceTurn selects the pending user input. A nonempty value must
+    // resolve to a confirmed native turn in this session's current thread.
+    virtual QString TaskIdentity(const QString& sessionId, const QString& threadId, const QString& sourceTurn) const = 0;
     virtual bool Interrupt(const QString& sessionId, QString& error) = 0;
     // Empty ID indicates a list/selection change. All callbacks run on the GUI thread.
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
@@ -126,7 +143,7 @@ public:
     virtual QString PendingCollaborationReceipt(const QString& sessionId) const = 0;
     // Persist the native queue claim or exact automatic event before its one start RPC.
     virtual bool RecordProjectTurnSubmission(const QString& sessionId, const QString& text,
-                                             const QString& queuedSubmissionId = {}) = 0;
+                                             const QString& queuedSubmissionId = {}, const QString& sourceTurn = {}) = 0;
     virtual bool SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) = 0;
     // Exact native turns whose terminal state is needed before a cold snapshot.
     virtual QStringList PendingCollaborationTurns(const QString& sessionId, const QString& threadId) const = 0;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "InputComposition.h"
 #include <QDir>
 #include <QFileDialog>
 #include <QKeyEvent>
@@ -27,6 +28,7 @@ public:
         input_->setPlaceholderText(QStringLiteral("输入现有目录的绝对路径"));
 #endif
         input_->installEventFilter(this);
+        new InputComposition(input_);
         auto* browse = new QPushButton(QStringLiteral("浏览添加…"));
         browse->setObjectName("browseProjectAdditionalDirectory");
         browse->setAutoDefault(false);

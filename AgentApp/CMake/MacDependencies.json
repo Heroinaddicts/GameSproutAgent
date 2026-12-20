@@ -1,0 +1,33 @@
+{
+  "arch": "arm64",
+  "python": {
+    "version": "3.12.16+20261215",
+    "source": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/",
+    "archives_sha256": {
+      "cpython-3.12.16+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz": "608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255",
+      "cpython-3.12.16+20261215-aarch64-apple-darwin-pgo+lto-full.tar.zst": "048c169011966390a1532ff083434b22a8e2fbbf8d70d8a315f4ed1b65152ba2"
+    },
+    "executable_sha256": "2ad0907eef28bbbd3644a81cb95122e8f75ed7c33b2a8abc953f9480b3d1ef95",
+    "tree_sha256": "af3d296189be05c6a506ed5e6225e1314b290b10a069bef6d5d0851d04a01c1b"
+  },
+  "node": {
+    "version": "24.22.3",
+    "source": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-darwin-arm64.tar.gz",
+    "executable_sha256": "ba7073582822078d8c90bca3facacc46690bc5366fab4b815aeef9148cd6e854",
+    "tree_sha256": "75f1fc199cba177adf34f1dd8d1326ef69d67b33c5aedc16bac9d8028f96a374"
+  },
+  "rea": {
+    "version": "7.1.0",
+    "source": "https://registry.npmjs.org/rea-agents/-/rea-agents-7.1.0.tgz",
+    "integrity": "sha512-hUVnKHWF5V2E6S8qFzNsCb80Zy4agVynuv1+4ZzHV0Wt8vVZx2M3OESjrOKORLi5fPYysCnWhAoz4mh+obBkFg==",
+    "tree_sha256": "3b03b875d4cd9879ed6f76426ab97099353ea4f4bcf4fa66776a993776a26386"
+  },
+  "qt": {
+    "version": "6.12.1",
+    "source": "https://download.qt.io/online/qtsdkrepository/mac_x64/desktop/qt6_6121/qt6_6121/qt.qt6.6121.clang_64/",
+    "archive_pattern": "6.12.1-0-202611180803{qtbase,qttools,qtsvg,qttranslations}-MacOS-MacOS_26-Clang-MacOS-MacOS_26-X86_64-ARM64.7z",
+    "macdeployqt_sha256": "02224d86c7fcf718990593e6e979261c1a228cd8d0fa6293a62da1f120bc1759",
+    "cocoa_sha256": "615f123ff50e979288229a9399441df5a946cbfbbf37fdcc7a5cc20023d7cd18",
+    "tree_sha256": "8d8c43cd445f35b4c14251bc98197b91127460822b4393b6fd3aa7cbf48dbd4b"
+  }
+}

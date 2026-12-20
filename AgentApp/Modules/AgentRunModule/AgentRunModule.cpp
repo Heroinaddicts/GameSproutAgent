@@ -293,7 +293,18 @@ bool AgentRunModule::Finish(const QString& id, const QString& status, const QStr
     r.result = result;
     r.receipt = receipt;
     r.activity.clear();
-    return Store(r, error);
+    const auto tokens = terminalListeners_.keys();
+    if (!Store(r, error)) return false;
+    if (!tokens.isEmpty()) {
+        // Store assigns the durable timestamp. Keep this value stable even
+        // when a listener starts a sibling or unsubscribes another listener.
+        const auto saved = records_.value(r.id);
+        for (const auto token : tokens) {
+            const auto callback = terminalListeners_.value(token);
+            if (callback) callback(saved);
+        }
+    }
+    return true;
 }
 
 QList<AgentRunRecord> AgentRunModule::Records(const QString& sessionId) const {
@@ -317,9 +328,16 @@ quint64 AgentRunModule::Subscribe(std::function<void(const QString&)> listener) 
     return nextToken_;
 }
 
+quint64 AgentRunModule::SubscribeTerminal(std::function<void(const AgentRunRecord&)> listener) {
+    if (!listener) return 0;
+    terminalListeners_.insert(++nextToken_, std::move(listener));
+    return nextToken_;
+}
+
 void AgentRunModule::Release(AgentApp::AgentModuleApi*) noexcept {
     ResetHistory();
     listeners_.clear();
+    terminalListeners_.clear();
     sessionRuns_.clear();
     orderedRuns_.clear();
     records_.clear();

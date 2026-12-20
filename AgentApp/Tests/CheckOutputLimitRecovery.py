@@ -112,19 +112,35 @@ def exercise_turn(root, thread, params, send, tool_result, wait):
         order = call("collaboration_inbox", {"number": ticket["number"]})
         assert (order["revision"], order["execution_kind"], order["execution_phase"]) == (
             ticket["revision"], event["kind"], "running"), order
-        number, kind, action, error = steps(case, phase)[ordinal]
+        if case == "revalidation":
+            number, kind, action, error = event["number"], "review", "sign", ""
+            assert phase == "reviews-restart" and actor == event["requester"]
+            assert number in (1,2,3,4) and not any(row["number"]==number for row in starts(root)[:-1])
+        else:
+            number, kind, action, error = steps(case, phase)[ordinal]
         assert (event["number"], event["kind"]) == (number, kind), event
         if case == "delivery-inputs":
             from CheckDeliveryInputs import check_turn
             check_turn(kind, actor, ticket, order, call)
         elif kind == "review":
             assert actor == event["requester"] and order["status"] == "delivered"
-            assert (event["revision"], event["delivery_version"]) == (3, 1), event
-            delivery = call("collaboration_inbox", {"number": ticket["number"], "delivery_version": 1})
-            assert delivery["note"] == REPORT, delivery
+            retest = case=="revalidation" and number in (2,4)
+            revision, version = (6,2) if retest else (3,1)
+            assert (event["revision"], event["delivery_version"]) == (revision, version), event
+            delivery = call("collaboration_inbox", {"number": ticket["number"], "delivery_version": version})
+            expected = "Checked version contract" if case=="revalidation" else REPORT
+            assert delivery["note"] == expected, delivery
+            if case=="revalidation" and not retest:
+                source = call("collaboration_inbox",dict(number=number,delivery_version=version,
+                                                         path="Implementation/version.go"))
+                assert "const Version = 2" in source["file"]["text"],source
             if action == "sign":
-                receipt = call("collaboration_request", dict(ticket, action="sign"))
-                assert receipt["revision"] == 4 and receipt["status"] == "signed", receipt
+                sign = dict(ticket, action="sign")
+                if case == "revalidation":
+                    sign["note"] = ("Verified the version 2 retest against the implementation" if retest else
+                                    "Checked Implementation/version.go and confirmed const Version = 2")
+                receipt = call("collaboration_request", sign)
+                assert receipt["revision"] == revision+1 and receipt["status"] == "signed", receipt
         else:
             assert actor == event["responder"] == f"worker{number}" and order["status"] == "accepted"
             assert ticket["revision"] == 2, event

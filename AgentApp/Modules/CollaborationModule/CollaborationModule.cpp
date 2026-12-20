@@ -10,6 +10,7 @@
 #include "IChangeSetModule.h"
 #include "IProjectModule.h"
 #include "ISessionRoster.h"
+#include "ISessionModule.h"
 #include "IToolRunModule.h"
 #include <QDateTime>
 #include <QDebug>
@@ -81,8 +82,7 @@ bool reject(QString& error, const QString& message) {
 }
 
 bool CollaborationModule::DecodeRecord(const QJsonObject& object, CollaborationRequest& request) {
-    request.workflow = object.contains("workflow") ? object.value("workflow").toObject()
-                                                   : WorkflowRules::initial("standard");
+    request.workflow = object.value("workflow").toObject();
     if (!WorkflowRules::validStage(request.workflow) ||
         request.workflow.value("specRevision").toInt(-1) < 0 ||
         !request.workflow.value("verificationOnly").isBool()) return false;
@@ -166,6 +166,7 @@ void CollaborationModule::IndexTicket(const CollaborationRequest& r) {
     }
     roots_.insert(r.number,root);
     groups_[root].append(r.number);
+    if (IntegrationAcceptance::withdrawn(r,withdrawn_)) withdrawn_.insert(r.number);
 }
 
 QList<CollaborationRequest> CollaborationModule::Requests(const QString& projectId, const QString& sessionId) const {
@@ -208,6 +209,12 @@ bool CollaborationModule::Save(const CollaborationRequest& request, QString& err
     if (!repairTurn.isEmpty()) repairTurns_.insert(request.number,turns);
     if (!records_.contains(request.number)) IndexTicket(request);
     records_.insert(request.number,request);
+    if (request.status == "withdrawn") {
+        // Numbers increase along every dependency. Propagate to signed children
+        // too, while retaining the original records for history and audit.
+        for (const auto number : groups_.value(roots_.value(request.number)))
+            if (IntegrationAcceptance::withdrawn(*records_.constFind(number),withdrawn_)) withdrawn_.insert(number);
+    }
     lastNumber_ = std::max(lastNumber_,request.number);
     const auto& event = request.history.last();
     operations_[event.actorId].insert(event.operationId,request.number);
@@ -217,7 +224,7 @@ bool CollaborationModule::Save(const CollaborationRequest& request, QString& err
 bool CollaborationModule::Create(const QString& projectId, const QString& requesterId, const QString& responderId,
                                 const QString& title, const QString& acceptance, const QString& taskId,
                                 const QString& operationId, CollaborationRequest& result, QString& error,
-                                qint64 parentNumber, int parentRevision, const CollaborationOrigin& origin,
+                                qint64 parentNumber, int parentRevision, const CollaborationOrigin& dispatchOrigin,
                                 int frozenSpecRevision, const QJsonObject& deliveryContract) {
     error.clear();
     if (frozenSpecRevision < -1) return reject(error,QStringLiteral("提交时绑定的项目规格修订无效。"));
@@ -225,7 +232,30 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
         error = DeliveryContract::validate(deliveryContract);
         if (!error.isEmpty()) return false;
     }
+    auto origin = dispatchOrigin;
+    // A lead can become a coordinator after a failed direct attempt. The
+    // current native turn has a new ID, but only its durable task binding can
+    // link it to that exact earlier request. Equal text alone proves nothing.
+    if (!parentNumber && !origin.turnId.isEmpty()) {
+        const auto* sessions = dynamic_cast<const ISessionModule*>(roster_);
+        const auto task = sessions ? sessions->TaskIdentity(requesterId,origin.threadId,origin.turnId) : QString{};
+        if (!task.isEmpty()) {
+            const auto works = workByProject_.value(projectId);
+            for (const auto& work : works) {
+                const auto sourceTurn = work["turnId"].toString();
+                if (work["actor"] != requesterId || work["thread"] != origin.threadId || sourceTurn.isEmpty() ||
+                    sessions->TaskIdentity(requesterId,origin.threadId,sourceTurn) != task) continue;
+                if (work["userRequest"] != dispatchOrigin.userRequest || work["completed"] != false ||
+                    currentWork_.value(work["id"].toString()) != work["number"].toInteger() ||
+                    (origin.turnId != dispatchOrigin.turnId && sourceTurn != origin.turnId))
+                    return reject(error,QStringLiteral("原任务的目标、状态或交接身份不一致，未派单。"));
+                origin.turnId = sourceTurn;
+            }
+        }
+    }
     auto [workflowMode,verificationOnly] = TaskIntent::assignment(origin.userRequest,title,acceptance);
+    if (withdrawn_.contains(parentNumber))
+        return reject(error,QStringLiteral("上游工单已撤回，不能新增依赖。"));
     const auto sourceTicket = records_.constFind(parentNumber);
     if (sourceTicket != records_.cend()) verificationOnly |= WorkflowRules::verificationOnly(sourceTicket->workflow);
     if (!taskId.isEmpty()) {
@@ -346,12 +376,20 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     const auto direct = directByTurn_.value(turn);
     if (direct) {
         const auto work = workByProject_.value(projectId).value(direct);
-        const int original = work["workflow"].toObject()["specRevision"].toInt(-1);
-        if (original < 0 || work["project"] != projectId || work["actor"] != requesterId ||
+        const auto originalWorkflow = work["workflow"].toObject();
+        const int original = originalWorkflow["specRevision"].toInt(-1);
+        if ((originalWorkflow["mode"] == "explore" && workflowMode != "explore") ||
+            (WorkflowRules::verificationOnly(originalWorkflow) && !verificationOnly && workflowMode != "explore"))
+            return reject(error,QStringLiteral("转交不能扩大原任务的只读或验证权限。"));
+        if (work["completed"] != false || original < 0 || work["project"] != projectId || work["actor"] != requesterId ||
             work["thread"] != origin.threadId || work["turnId"] != origin.turnId ||
             work["userRequest"] != origin.userRequest || (source && revision != original))
             return reject(error,QStringLiteral("原会话任务与派单来源或规格修订不一致。"));
         revision = original;
+        // Keep evidence on the source task. The new responder starts with
+        // their own workflow, receipts, workspace identity and approvals.
+        workflow["handoff"] = QJsonObject{{"number",direct},{"sourceTurn",origin.turnId},
+                                          {"dispatchTurn",dispatchOrigin.turnId}};
     }
     if (fromCoordinator && revision < 0)
         return reject(error,QStringLiteral("无法确认原始用户回合提交时的项目规格修订，未创建工单。"));
@@ -385,6 +423,10 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     event.createdMs = QDateTime::currentMSecsSinceEpoch();
     appendEvent(request,std::move(event),"open");
     if (!Save(request,error)) return false;
+    // Retain the source ledger for audit and replay, but revoke its live
+    // authorization before any listener can act on the new assignment.
+    if (direct && sessionWork_.value(requesterId)["number"].toInteger() == direct)
+        sessionWork_.remove(requesterId);
     result = request;
     Notify(projectId,request.number);
     return true;
@@ -541,6 +583,14 @@ bool CollaborationModule::ApplyAction(const QString& projectId, const QString& a
         return reject(error,QStringLiteral("请求 #%1 已更新至修订 %2，请刷新后重试。").arg(number).arg(found->revision));
     if (action == "reopen" && signedVersion != found->deliveryVersion)
         return reject(error,QStringLiteral("返修所指的版本与工单 #%1 当前的交付 R%2 不一致。").arg(number).arg(found->deliveryVersion));
+    if (action != "withdraw" && withdrawn_.contains(number))
+        return reject(error,QStringLiteral("该工单所属分支已撤回，不能继续执行或签收。"));
+    if (action == "sign") {
+        const auto root = records_.constFind(roots_.value(number));
+        if (root == records_.cend() || HasUnreadableTickets(projectId,root->requesterId,root->origin.threadId,
+                                                           root->origin.turnId,root->number))
+            return reject(error,QStringLiteral("相关工单来源或依赖不完整，无法签收。请检查工单隔离记录后重启。"));
+    }
     const auto status = nextStatus(*found,action,actorId);
     if (status.isEmpty()) return reject(error,QStringLiteral("当前会话或请求状态不允许这项操作。"));
     if (actorId == found->responderId && actor->parentSessionId.isEmpty())
@@ -726,6 +776,7 @@ void CollaborationModule::Release(AgentApp::AgentModuleApi*) {
     archives_.Close();
     roster_ = nullptr;
     sessionWork_.clear();
+    restoredFailureProjects_.clear();
     workByProject_.clear();
     directByTurn_.clear();
     currentWork_.clear();
@@ -743,5 +794,7 @@ void CollaborationModule::Release(AgentApp::AgentModuleApi*) {
     quarantined_.clear();
     recoveryWarnings_.clear();
     lastNumber_ = 0;
-    unreadableTickets_ = false;
+    damagedTickets_.clear();
+    damagedOrigins_.clear();
+    withdrawn_.clear();
 }

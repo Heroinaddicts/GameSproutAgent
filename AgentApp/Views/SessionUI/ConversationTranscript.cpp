@@ -23,6 +23,7 @@
 #include <QUrl>
 #include <QUuid>
 #include <algorithm>
+#include <utility>
 
 namespace {
 constexpr qsizetype ProgressPageSize=12;
@@ -185,6 +186,7 @@ ConversationTranscript::ConversationTranscript(QWidget* parent) : FollowTextBrow
         } else if (url.scheme()=="progress" && row.role=="thinking" && parts.size()==2) {
             const auto end=parts.last().toLongLong(&valid);
             if (!valid || end<=0 || end>row.updates.size()) return;
+            pinnedProgress_.remove(row.turn);
             if (end==row.updates.size()) thinkingPageEnd_.remove(row.turn);
             else thinkingPageEnd_.insert(row.turn,end);
         } else if (url.scheme()=="fold" && row.folded) {
@@ -319,6 +321,15 @@ void ConversationTranscript::InvalidateThinking(const AgentTraceRef& ref) {
     }
 }
 
+void ConversationTranscript::ResumeLiveProgress() {
+    if (pinnedProgress_.isEmpty()) return;
+    const auto guard=AdjustLayout();
+    const auto pinned=std::exchange(pinnedProgress_,{});
+    for (qsizetype i=0;i<rows_.size();++i)
+        if (rows_.at(i).role=="thinking" && pinned.contains(rows_.at(i).turn)) RefreshThinking(i);
+    verticalScrollBar()->setValue(verticalScrollBar()->maximum());
+}
+
 ConversationTranscript::TurnProgress ConversationTranscript::ProgressFor(const AgentTraceRef& turn,
                                                                        const IAgentHistory& history) {
     if (turn.sessionId!=session_ || turn.parentThreadId!=thread_ || turn.parentTurnId.isEmpty() ||
@@ -359,7 +370,8 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
                                      const QList<SessionDispatchReceipt>& receipts,const QSet<qint64>& ticketNumbers,
                                      const IAgentHistory& history, const QSet<qint64>& blockedTickets,
                                      const QList<ConversationDelivery>& deliveries,
-                                     const QString& projectRoot, const QHash<QString,QStringList>& publishedFiles) {
+                                     const QString& projectRoot, const QHash<QString,QStringList>& publishedFiles,
+                                     const QHash<QString,QString>& acceptanceFailures) {
     const bool switched=session_!=session || thread_!=thread || projectRoot_!=projectRoot;
     const bool reuse=!switched && ticketNumbers_==ticketNumbers;
     ticketNumbers_=ticketNumbers;
@@ -377,6 +389,7 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         progress_={};
         thinkingOpen_.clear();
         thinkingPageEnd_.clear();
+        pinnedProgress_.clear();
         reviewTickets_.clear();
     }
     QHash<QString,QList<SessionDispatchReceipt::Ticket>> confirmed;
@@ -390,8 +403,13 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     // The current session error clears on send. A failed turn's partial reply
     // must still be distinct from a final answer on later pages and redraws.
     QSet<QString> failedTurns;
-    for (const auto& message : chat.messages)
-        if (message.role=="turn_failure" && !message.turnId.isEmpty()) failedTurns.insert(message.turnId);
+    QHash<QString,qsizetype> verdictAfter;
+    for (qsizetype i=0;i<chat.messages.size();++i) {
+        const auto& message=chat.messages.at(i);
+        if (acceptanceFailures.contains(message.turnId)) verdictAfter.insert(message.turnId,i);
+        if (message.role=="turn_failure" && !message.turnId.isEmpty() && !acceptanceFailures.contains(message.turnId))
+            failedTurns.insert(message.turnId);
+    }
     QList<Row> next;
     QHash<QString,QList<ConversationDelivery>> byRequest;
     QSet<qint64> resultTickets;
@@ -436,6 +454,14 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
     };
     for (qsizetype i=0;i<chat.messages.size();) {
         const auto& first=chat.messages[i];
+        // A direct task's native answer and its host verdict have different
+        // sources. Show one verdict on both the live and the restored turn.
+        if (first.role=="turn_failure" && acceptanceFailures.contains(first.turnId)) {
+            if (verdictAfter.value(first.turnId)==i)
+                next.append({"acceptance_failure",first.turnId,acceptanceFailures.value(first.turnId)});
+            ++i;
+            continue;
+        }
         if (first.role=="user") hasRequest=true;
         if (first.role=="user" && first.turnId!=requestTurn) {
             finishRequest();
@@ -487,7 +513,8 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         // A host-dispatched turn has no matching human input. Its reports belong
         // to the versioned result card, not the live files mentioned in prose.
         const bool latestReply=chat.lastTurnId.isEmpty() ? last+1==chat.messages.size() : final.turnId==chat.lastTurnId;
-        if (final.role=="assistant" && !stream && !next.last().partialReply && hasRequest && final.turnId==requestTurn &&
+        if (final.role=="assistant" && !stream && !next.last().partialReply && !acceptanceFailures.contains(final.turnId) &&
+            hasRequest && final.turnId==requestTurn &&
             !receipt && !byRequest.contains(requestTurn) && next.last().blockedTickets.isEmpty() &&
             !(latestReply && (chat.interrupted || !chat.error.isEmpty())) && !session.isEmpty() && !projectRoot.isEmpty()) {
             // Cache both hits and misses by turn, even when paging changes
@@ -526,6 +553,8 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
             }
         }
         if (receipt) next.append({"receipt",final.turnId,{},receipt->tickets,receipt->unconfirmedRecipients});
+        if (verdictAfter.value(final.turnId,-1)==last)
+            next.append({"acceptance_failure",final.turnId,acceptanceFailures.value(final.turnId)});
         i=last+1;
     }
     finishRequest();
@@ -561,6 +590,14 @@ void ConversationTranscript::Display(const QString& session,const QString& threa
         return cursorRect(cursor).top();
     };
     if (!Following() && !switched && !delta && !rowStarts_.isEmpty()) {
+        // A fixed scrollbar alone does not pin the text inside a rolling
+        // progress card. Keep its first visible page until following resumes.
+        for (const auto& old : std::as_const(rows_)) {
+            if (old.role!="thinking" || !thinkingOpen_.value(old.turn,old.openByDefault) ||
+                thinkingPageEnd_.contains(old.turn) || pinnedProgress_.contains(old.turn)) continue;
+            const auto end=qMax(ProgressPageSize,old.updates.size());
+            if (thinking_.value(old.turn).size()>end) pinnedProgress_.insert(old.turn,end);
+        }
         const auto rowAt=[this](int position) {
             return std::upper_bound(rowStarts_.cbegin(),rowStarts_.cend(),position)-rowStarts_.cbegin()-1;
         };
@@ -708,7 +745,7 @@ void ConversationTranscript::WriteThinking(QTextCursor& c,qsizetype i) {
     }
     if (!open) return;
     const auto countAll=row.updates.size();
-    const auto end=qMin(countAll,thinkingPageEnd_.value(row.turn,countAll));
+    const auto end=qMin(countAll,thinkingPageEnd_.value(row.turn,pinnedProgress_.value(row.turn,countAll)));
     const auto startIndex=qMax<qsizetype>(0,end-ProgressPageSize);
     if (countAll>ProgressPageSize) {
         QTextBlockFormat nav;
@@ -949,9 +986,10 @@ void ConversationTranscript::DrawRow(QTextCursor& c,qsizetype i) {
         c.movePosition(QTextCursor::End);
         return;
     }
-    if (row.role=="turn_failure") {
+    if (row.role=="turn_failure" || row.role=="acceptance_failure") {
         BeginCard(c,Qt::AlignLeft,QWIDGETSIZE_MAX,QColor("#fff3ee"),QColor("#e3b4a3"));
-        c.insertText(QStringLiteral("本轮执行失败"),ink(QColor("#973921"),true));
+        c.insertText(row.role=="acceptance_failure" ? QStringLiteral("原生回合已完成 · 任务验收未通过")
+                                                   : QStringLiteral("本轮执行失败"),ink(QColor("#973921"),true));
         QTextBlockFormat reason;
         reason.setTopMargin(4);
         reason.setLineHeight(135,QTextBlockFormat::ProportionalHeight);

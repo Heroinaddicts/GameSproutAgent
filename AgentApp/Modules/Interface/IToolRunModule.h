@@ -33,11 +33,14 @@ struct ProjectToolCall {
 
 struct ProjectToolRecord {
     ProjectToolCall call;
-    QString status; // running, completed, failed, cancelled
+    QString status; // running, completed, failed, cancelled, unknown
     QString summary;
     qint64 startedMs = 0;
-    QString workspaceId, importsVersion; // Host evidence captured before starting a ticket operation.
+    QString workspaceId; // Host evidence captured before starting a ticket operation.
     QJsonObject childTest; // Frozen host identity and test roots for non-ticket child verification.
+    QString processAction; // Same-turn reservation, independent of the native call ID.
+    QString processCandidate; // Digest of the filtered input view at execution grant.
+    QJsonObject processEvidence; // Trusted metadata only. Never populated from command output.
 };
 
 class IToolRunModule : public AgentApp::IAgentModule {

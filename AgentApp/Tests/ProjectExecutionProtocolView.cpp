@@ -96,6 +96,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                            !member.relativeDirectories.isEmpty();
                 }),"Missing configured coordinator peer");
                 check(sessions_->SelectSession("p",main_,error),error);
+            } else if (qEnvironmentVariable("AGENT_ACCEPTANCE_PHASE")=="handoff-restart") {
+                check(sessions_->Sessions("p").size()==2,"Lost the assigned verifier");
             } else check(sessions_->Sessions("p").size() == 1,"Unexpected peer");
             clock_.start();
             return;
@@ -443,7 +445,13 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         case 3:
             send(main_,QStringLiteral("接着做"));
             break;
-        case 4: {
+        case 4:
+            send(main_,QStringLiteral("我们讨论一下接口 B 的命名。"));
+            break;
+        case 5:
+            send(main_,QStringLiteral("继续"));
+            break;
+        case 6: {
             const auto rows = RequirementChecks::page(*requirements,"p")["items"].toArray();
             check(rows.size()==2, "Continuation split or replaced previous work");
             QString selected;
@@ -459,7 +467,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(!selected.isEmpty() && resume->ResumeRequirement("p",selected,error),error);
             break;
         }
-        case 5:
+        case 7:
             send(main_,QStringLiteral("只分析 Service 目录，不修改文件。"));
             break;
         default:
@@ -478,6 +486,19 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         auto* list=window->findChild<QListWidget*>("nativeSkillSuggestions");
         check(input && list,"Missing native skills UI");
         const auto chat=sessions_->Conversation(main_);
+        if (step_==2 && !qEnvironmentVariableIsEmpty("AGENT_SKILL_MUTATION")) {
+            if (chat.busy || chat.error.isEmpty()) return;
+            QFile state(run_.filePath("peer-queue.json"));
+            if (!state.open(QIODevice::ReadOnly) || state.readAll().trimmed()!="{}") return;
+            check(file("skill-mutated") && chat.error.contains(QStringLiteral("重新选择技能")) &&
+                  execution_->Work("p").isEmpty() && chat.drafts.size()==1 &&
+                  chat.drafts.first().text=="Explain $guide " && chat.drafts.first().skills.size()==1,
+                  "Expired native skill submitted a turn or lost the original draft");
+            std::puts("Verified project execution protocol");
+            step_=-1;
+            QApplication::quit();
+            return;
+        }
         if (step_<4) check(chat.error.isEmpty(),chat.error);
         if (step_==0) {
             if (!input->isVisible() || !input->isEnabled()) return;
@@ -550,14 +571,59 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             QApplication::quit();
             return;
         }
+        const auto variant=qEnvironmentVariable("AGENT_HISTORY_VARIANT");
+        if (variant=="changed-head") {
+            if (chat.busy || chat.error.isEmpty()) return;
+            check(chat.messages.isEmpty() && chat.drafts.size()==1 &&
+                  chat.drafts.first().submissionId=="grant-page-51" && execution_->Work("p").isEmpty(),
+                  "A changed header consumed a pending submission");
+            step_=-1;
+            std::puts("Verified project execution protocol");
+            QApplication::quit();
+            return;
+        }
         check(chat.error.isEmpty(),chat.error);
         if (chat.busy || chat.messages.isEmpty()) return;
         QMainWindow* window=nullptr;
         for (auto* top : QApplication::topLevelWidgets())
             if ((window=qobject_cast<QMainWindow*>(top))) break;
         check(window && sessions_->ActiveSessionId("p")==actor,"Missing restored conversation");
-        check(chat.unsentText.isEmpty() && chat.lastTurnId=="page-52",
-              "A confirmed earlier submission became unsent or replaced the latest displayed turn");
+        if (variant=="older" || variant=="take") {
+            const auto* codec=dynamic_cast<const INativeSkills*>(adapter_);
+            check(codec && chat.drafts.size()==2 && chat.drafts.first().id!=chat.drafts.last().id &&
+                  sessions_->PendingSubmissionIds(actor,thread).isEmpty() &&
+                  !sessions_->TaskIdentity(actor,thread,"page-1").isEmpty(),"Incorrect selective draft confirmation");
+            for (int i=0;i<2;++i) {
+                const auto& draft=chat.drafts.at(i);
+                check(draft.threadId==thread && draft.text=="question-1" && draft.submissionId.isEmpty() &&
+                      draft.skills.size()==2 && codec->SkillName(draft.skills.first())==(i?"beta":"alpha") &&
+                      codec->SkillName(draft.skills.last())==(i?"alpha":"beta"),"Draft text or skill order changed");
+            }
+            if (variant=="take") {
+                QString error;
+                AgentDraft selected;
+                const auto id=chat.drafts.last().id;
+                check(sessions_->TakeDraft(actor,id,selected,error) && selected.id==id &&
+                      codec->EncodeSkills(selected.skills)==codec->EncodeSkills(chat.drafts.last().skills) &&
+                      !sessions_->TakeDraft(actor,id,selected,error) && !error.isEmpty() &&
+                      sessions_->Conversation(actor).drafts.size()==1 &&
+                      sessions_->Conversation(actor).drafts.first().id==chat.drafts.first().id,
+                      "Taking an identical draft consumed the wrong identity");
+                step_=-1;
+                std::puts("Verified selective draft recovery");
+                QApplication::quit();
+                return;
+            }
+        } else if (variant=="conflict") {
+            check(chat.drafts.size()==1 && chat.drafts.first().submissionId=="grant-page-51" &&
+                  chat.drafts.first().text=="question-51" && sessions_->PendingSubmissionIds(actor,thread)==
+                  QStringList{"grant-page-51"},"A conflicting cross-page claim consumed its draft");
+        } else {
+            check(chat.drafts.isEmpty() && sessions_->PendingSubmissionIds(actor,thread).isEmpty() &&
+                  !sessions_->TaskIdentity(actor,thread,variant=="older" ? "page-1" : "page-51").isEmpty(),
+                  "A confirmed earlier submission became unsent or lost its task identity");
+        }
+        check(chat.lastTurnId=="page-52","Cross-page confirmation displaced the latest turn");
         const auto browser=window->findChild<QTextBrowser*>("messageHistory");
         const auto older=window->findChild<QPushButton*>("conversationOlder");
         const auto newer=window->findChild<QPushButton*>("conversationNewer");
@@ -585,6 +651,15 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(message!=chat.messages.cend() && text.count(QStringLiteral("本轮执行失败"))==1 &&
                   text.contains(message->text) && text.contains(QStringLiteral("助手 · 部分回复")),
                   "Previous failure or partial reply not displayed on its own page: "+id);
+        };
+        const auto geometry=[&](const QString& label) {
+            const auto viewport=browser->viewport()->rect();
+            const auto answer=browser->cursorRect(browser->document()->find("answer-52"));
+            return QString("%1 scroll=%2/%3 viewport=(%4,%5 %6x%7) answer-52=(%8,%9 %10x%11) latestVisible=%12 enabled=%13")
+                .arg(label).arg(scroll->value()).arg(scroll->maximum())
+                .arg(viewport.x()).arg(viewport.y()).arg(viewport.width()).arg(viewport.height())
+                .arg(answer.x()).arg(answer.y()).arg(answer.width()).arg(answer.height())
+                .arg(latest->isVisibleTo(window)).arg(latest->isEnabled());
         };
         if (!step_) {
             if (!browser->toPlainText().contains("answer-52")) return;
@@ -615,7 +690,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                   "Earlier conversation did not open at its newest edge");
             newer->click();
             check(scroll->maximum()>0 && scroll->value()==0 && !browser->toPlainText().contains("early-report.md") &&
-                  older->isVisibleTo(window) && latest->isVisibleTo(window),"Newer page skipped its first message");
+                  older->isVisibleTo(window) && latest->isVisibleTo(window),geometry("Newer page skipped its first message"));
             older->click();
             check(browser->toPlainText().contains("early-report.md") && scroll->value()==scroll->maximum(),
                   "Local backtracking missed the oldest report page");
@@ -638,7 +713,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(visible.count("question-52")==1 && !visible.contains("early-report.md"),"Older page leaked into recent replies");
             check(scroll->maximum()>0 && scroll->value()==scroll->maximum() && !latest->isVisibleTo(window) &&
                   browser->viewport()->rect().contains(browser->cursorRect(browser->document()->find("answer-52")).center()),
-                  "Returning to latest did not reveal the final restored reply");
+                  geometry("Returning to latest did not reveal the final restored reply"));
             checkFailureCard("page-51");
             const auto question=browser->document()->find("question-51");
             const auto link=browser->document()->find(QStringLiteral("查看执行过程"),question,QTextDocument::FindBackward);
@@ -769,6 +844,153 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             for (const auto& event : history->Timeline(turn.root))
                 check(event.kind!="plan","A verification-only turn accepted a native plan");
         std::puts("Verified project execution protocol");
+        step_ = -1;
+        QApplication::quit();
+    }
+    void checkHandoff(bool restarted) {
+        QString error;
+        const auto chat=sessions_->Conversation(main_);
+        if (!restarted && !step_) {
+            if (chat.busy || chat.lastTurnId.isEmpty()) return;
+            check(sessions_->CreateChildSession("p","Service","Verify the parcel service","Service",error),error);
+            check(sessions_->SelectSession("p",main_,error),error);
+            ++step_;
+            return;
+        }
+        if (!restarted && step_==1) {
+            if (chat.busy || chat.lastTurnId.isEmpty()) return;
+            ++step_;
+            send(main_,QStringLiteral("继续"));
+            return;
+        }
+        if (!file("verified-handoff-worker") || chat.busy || !execution_->Work("p").isEmpty()) return;
+        const auto* ledger=dynamic_cast<ICollaborationFacts*>(collaboration_);
+        QList<CollaborationRequest> tickets;
+        QList<QJsonObject> work;
+        check(ledger && ledger->RequirementFacts("p",tickets,work,error),error);
+        check(tickets.size()==1 && work.size()==1 && work.first()["handedOff"]==true,
+              "Orphaned or duplicated original task after changing coordinator role");
+        const auto& ticket=tickets.first();
+        const auto source=work.first();
+        const auto handoff=ticket.workflow["handoff"].toObject();
+        check(ticket.requesterId==main_ && ticket.responderId!=main_ && ticket.workflow["verificationOnly"]==true &&
+              handoff["number"]==source["number"] && handoff["sourceTurn"]==source["turnId"] &&
+              !handoff["dispatchTurn"].toString().isEmpty() && handoff["dispatchTurn"]!=source["turnId"] &&
+              ticket.origin.userRequest==QStringLiteral("运行已有测试，禁止修改代码") &&
+              ticket.origin.turnId==source["turnId"].toString(),"Handoff changed authority, turn or goal");
+        const auto original=sessions_->TaskIdentity(main_,ticket.origin.threadId,ticket.origin.turnId);
+        check(!original.isEmpty() && original==sessions_->TaskIdentity(main_,ticket.origin.threadId,handoff["dispatchTurn"].toString()),
+              "Handoff lost persisted task identity");
+        std::puts("Verified direct acceptance and handoff");
+        step_=-1;
+        QApplication::quit();
+    }
+
+    void mixedQuestion() {
+        static const QStringList prompts{
+            QStringLiteral("为什么失败：请修改 main.cpp"), QStringLiteral("为什么失败？请再查看日志"),
+            QStringLiteral("为什么失败：请再解释一下"), QStringLiteral("为什么失败：只运行已有的测试"),
+            QStringLiteral("为什么失败: 请导出报告到 result.md"),
+            QStringLiteral("为什么失败：请把报告导出到 second.md"),
+            QStringLiteral("为什么失败？请将报告导出到 third.md")
+        };
+        const auto chat = sessions_->Conversation(main_);
+        if (chat.busy || !execution_->Work("p").isEmpty()) return;
+        if (step_ && !file("checked-intent-"+QString::number(step_))) return;
+        if (step_ < prompts.size()) {
+            send(main_,prompts.at(step_++));
+            return;
+        }
+        check(chat.error.isEmpty(),chat.error);
+        std::puts("Verified mixed question authority");
+        step_=-1;
+        QApplication::quit();
+    }
+    void readOnlyContinuation() {
+        const auto chat = sessions_->Conversation(main_);
+        const bool cold = qEnvironmentVariable("AGENT_READ_ONLY_PHASE")=="cold";
+        if (chat.busy) return;
+        if (!cold && step_==2 && file("offline-disconnect")) {
+            if (chat.error.isEmpty()) return;
+            QString error;
+            check(sessions_->SelectSession("p",main_,error),error);
+            ++step_;
+            return;
+        }
+        if (!execution_->Work("p").isEmpty()) return;
+        if (!cold && !step_) {
+            ++step_;
+            send(main_,QStringLiteral("只读（分析项目），请核对 Service/parcel.go。"));
+            return;
+        }
+        const auto expected = cold ? (step_ ? 4 : 3) : (step_==1 ? 1 : step_==3 ? 2 : 3);
+        if (chat.lastTurnId!="explore-"+QString::number(expected)) return;
+        if (expected==2 && !file("restored-explore-2")) return;
+        auto* workflow = dynamic_cast<ISessionWorkflow*>(collaboration_);
+        if (cold && !step_) {
+            // Before the first new submission only persisted facts exist. A
+            // history snapshot alone must not install executable permissions.
+            auto* facts = dynamic_cast<ICollaborationFacts*>(collaboration_);
+            QList<CollaborationRequest> tickets;
+            QList<QJsonObject> work;
+            QString error;
+            check(facts && facts->RequirementFacts("p",tickets,work,error),error);
+            check(workflow && workflow->SessionProgress(main_).isEmpty() && tickets.isEmpty() && work.size()==1 &&
+                  work.first()["workflow"].toObject()["mode"]=="explore" && work.first()["completed"]==false,
+                  "Cold restore lost read-only history or activated dormant permissions");
+        } else {
+            check(workflow && workflow->SessionProgress(main_)["mode"]=="explore",
+                  "Continuation lost read-only workflow");
+        }
+        if ((cold && !step_) || (!cold && (step_==1 || step_==3))) {
+            ++step_;
+            send(main_,QStringLiteral("继续"));
+            return;
+        }
+        if (!cold && step_!=4) return;
+        check(workflow->SessionProgress(main_)["completed"]==cold,"Incorrect read-only completion");
+        std::puts("Verified read-only continuation");
+        step_=-1;
+        QApplication::quit();
+    }
+    void directAcceptance() {
+        const auto phase=qEnvironmentVariable("AGENT_ACCEPTANCE_PHASE");
+        if (phase.startsWith("handoff")) return checkHandoff(phase=="handoff-restart");
+        const auto chat = sessions_->Conversation(main_);
+        if (chat.busy || !execution_->Work("p").isEmpty()) return;
+        const auto fact = qEnvironmentVariable("AGENT_MISSING_FACT");
+        const bool restore = qEnvironmentVariable("AGENT_ACCEPTANCE_PHASE")=="restore";
+        if (!restore && step_==0) {
+            ++step_;
+            send(main_,fact=="edits" ? QStringLiteral("在 Service/extension 里新增一个 Go 函数并构建")
+                                     : QStringLiteral("运行已有测试，禁止修改代码"));
+            return;
+        }
+        auto* workflow = dynamic_cast<ISessionWorkflow*>(collaboration_);
+        const auto thread = sessions_->Sessions("p").first().threadId;
+        if (!workflow || thread.isEmpty() || chat.lastTurnId.isEmpty()) return;
+        const auto reason = workflow->AcceptanceFailure("p",main_,thread,chat.lastTurnId);
+        if (reason.isEmpty()) return;
+        check(fact=="edits" ? reason.contains(QStringLiteral("实际文件改动")) :
+              reason.contains("mode=test"),reason);
+        check(workflow->SessionProgress(main_)["next"]==reason &&
+              workflow->AcceptanceFailure("p",main_,thread,"unrelated-turn").isEmpty(),
+              "Host verdict lost its original turn "+chat.lastTurnId+" reason="+reason+" progress="+
+              QString::fromUtf8(QJsonDocument(workflow->SessionProgress(main_)).toJson(QJsonDocument::Compact)));
+        if (restore) {
+            int failures = 0, answers = 0;
+            for (const auto& row : chat.messages) {
+                if (row.role=="turn_failure") {
+                    ++failures;
+                    check(row.turnId==chat.lastTurnId &&
+                          row.text==QStringLiteral("原生执行已完成，任务尚未通过验收。")+reason,row.text);
+                }
+                if (row.role=="assistant" && row.turnId==chat.lastTurnId &&
+                    row.text=="Checked missing-"+fact) ++answers;
+            }
+            check(failures==1 && answers==1,"Missing or duplicate host verdict after cold replay");
+        }
+        std::puts("Verified direct acceptance");
         step_ = -1;
         QApplication::quit();
     }
@@ -941,7 +1163,14 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         QFile failed(run_.filePath("protocol-failure"));
         if (failed.open(QIODevice::ReadOnly)) check(false,QString::fromUtf8(failed.readAll()));
         // The official REA suite starts a restricted process for each uncached request.
-        const auto timeoutMs = qEnvironmentVariable("AGENT_REA_OFFICIAL")=="1" ? 240000 : 65000;
+        int timeoutMs = qEnvironmentVariable("AGENT_REA_OFFICIAL")=="1" ? 240000 : 65000;
+#ifdef Q_OS_MACOS
+        // Individual tool replies retain their 45 s peer deadline. Each isolated
+        // action boots its own signed guest and the complete protocol runs many.
+        if (qEnvironmentVariable("AGENT_VERIFY_ISOLATED_EXEC")=="1" ||
+            QStringList{"1","resume","managed-command"}.contains(qEnvironmentVariable("AGENT_DIRECT_WORKFLOW")) ||
+            qEnvironmentVariableIsSet("AGENT_NATIVE_WORKFLOW")) timeoutMs=285000;
+#endif
         const auto elapsed = clock_.elapsed();
         if (elapsed >= timeoutMs) {
             const auto workflow = qEnvironmentVariable("AGENT_DIRECT_WORKFLOW");
@@ -954,7 +1183,10 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                     .arg(step_).arg(QString::fromLatin1(stage)).arg(elapsed).arg(timeoutMs)
                     .arg(state.isEmpty() ? QStringLiteral("idle") : state).arg(sessions_->Conversation(main_).busy));
             }
-            check(false,QStringLiteral("Execution protocol timed out at step %1: %2").arg(step_).arg(run_.path()));
+            QFile stages(run_.filePath("isolation-stages.jsonl"));
+            const auto recent=stages.open(QIODevice::ReadOnly) ? QString::fromUtf8(stages.readAll().right(800)) : QString{};
+            check(false,QStringLiteral("Execution protocol timed out at step %1 elapsed_ms=%2 budget_ms=%3 %4 %5")
+                  .arg(step_).arg(elapsed).arg(timeoutMs).arg(run_.path(),recent));
         }
         if (changes_) { mappedProject(); return; }
         if (qEnvironmentVariableIsSet("AGENT_TICKET_INTEGRITY")) { captureDelivery(); return; }
@@ -962,6 +1194,9 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "native-skills") { nativeSkills(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "history-pages") { nativePages(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "verification-ticket") { verification(true); return; }
+        if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW")=="mixed-question") return mixedQuestion();
+        if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW")=="read-only") return readOnlyContinuation();
+        if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "acceptance") { directAcceptance(); return; }
         if (qEnvironmentVariable("AGENT_DIRECT_WORKFLOW") == "verify") { verification(false); return; }
         if (qEnvironmentVariableIsSet("AGENT_SPEC_PHASE")) { requirementRecovery(); return; }
         if (qEnvironmentVariable("AGENT_PROTOCOL_CASE") == "requirement-dispatch") { requirementDispatch(); return; }
@@ -1240,7 +1475,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             send(main_,"receiptProbe");
             ++step_;
         } else if (step_ == 21 && file("started-receiptProbe") && !sessions_->Conversation(main_).busy) {
-            const auto receipts = receipts_->DispatchReceipts(main_);
+            const auto receipts = receipts_->DispatchReceipts(main_,0,sessions_->Conversation(main_).messages.size());
             check(receipts.size() == 1 && receipts.first().tickets.isEmpty() &&
                   receipts.first().unconfirmedRecipients == QStringList{"Session b"},
                   "Native dynamic tool rejection, unrelated tools or an earlier review counted as a dispatch");

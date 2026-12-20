@@ -3,14 +3,12 @@
 #include "IDispatchWorkspace.h"
 #include "AgentStateFile.h"
 #include <QVariant>
-#include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QEventLoop>
 #include <QTimer>
 #include <QJsonArray>
-#include <QUuid>
 #include <stdexcept>
 
 namespace {
@@ -195,33 +193,30 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         const auto impl = open("impl-sandbox"), tests = open("test-sandbox");
         const auto realRoot = QFileInfo(QDir(QCoreApplication::instance()->property("agentapp.dataDirectory").toString()).filePath("../project")).canonicalFilePath();
         const QString file = "Implementation/contract.go";
-        // A previous release left these two tickets in private workspaces. Seed the persisted format.
-        const auto group = QString::fromLatin1(QCryptographicHash::hash(
-            QJsonDocument(QJsonArray{lead_,origin.threadId,origin.turnId}).toJson(QJsonDocument::Compact),
-            QCryptographicHash::Sha256).toHex());
-        const auto store = QDir(workspace_->TicketDirectory("p",impl)).absoluteFilePath("../../baselines/" + group);
-        auto seedCopy = [&](const QString& destination) {
-            check(QDir().mkpath(destination + "/Implementation") && QDir().mkpath(destination + "/Checks"),destination);
-            check(QFile::copy(realRoot + "/" + file,destination + "/" + file),destination);
-        };
-        auto seedLegacyTicket = [&](qint64 number, const QString& actor, const QString& scope) {
-            const auto ticket = workspace_->TicketDirectory("p",number);
-            seedCopy(ticket + "/workspace");
-            check(AgentApp::StateFile::Save(ticket + "/identity.json",{{"projectId","p"},{"actorId",actor},
-                {"number",number},{"group",group},{"writableDirectories",QJsonArray{scope}},
-                {"workspaceId",QUuid::createUuid().toString(QUuid::WithoutBraces)}},error_),error_);
-        };
-        seedLegacyTicket(impl,"impl-sandbox","Implementation");
-        seedLegacyTicket(tests,"test-sandbox","Checks");
-        seedCopy(QDir::cleanPath(store));
         QString implRoot, testRoot, forbidden;
         QStringList dirs;
         check(!workspace_->PrepareWorkspace("p","test-sandbox",impl,forbidden,dirs,error_),"Foreign ticket opened");
         check(workspace_->PrepareWorkspace("p","impl-sandbox",impl,implRoot,dirs,error_) && dirs == QStringList{"Implementation"},error_);
         check(workspace_->PrepareWorkspace("p","test-sandbox",tests,testRoot,dirs,error_) && dirs == QStringList{"Checks"},error_);
-        check(implRoot != testRoot && !QFileInfo::exists(implRoot+"/.git") && !QFileInfo::exists(implRoot+"/tool.cache")
-              && !QFileInfo::exists(implRoot+"/.env.local") && !QFileInfo::exists(implRoot+"/Implementation/external.go"),
-              "Workspaces or private inputs leaked");
+        check(implRoot==realRoot && testRoot==realRoot &&
+              workspace_->TicketDirectory("p",impl)!=workspace_->TicketDirectory("p",tests),
+              "Tickets must share the real project but have separate evidence directories");
+        const auto binding=workspace_->TicketDirectory("p",impl)+"/identity.json";
+        QJsonObject live;
+        check(AgentApp::StateFile::Load(binding,live,error_) && live["projectRoot"]==realRoot &&
+              live["writableDirectories"].toArray()==QJsonArray{"Implementation"},error_);
+        auto unbound=live;
+        unbound.remove("projectRoot");
+        unbound["group"]=QString(64,'a');
+        check(AgentApp::StateFile::Save(binding,unbound,error_) &&
+              !workspace_->PrepareWorkspace("p","impl-sandbox",impl,forbidden,dirs,error_) && !error_.isEmpty(),
+              "Unbound workspace silently acquired live project access");
+        check(AgentApp::StateFile::Save(binding,live,error_) &&
+              workspace_->PrepareWorkspace("p","impl-sandbox",impl,implRoot,dirs,error_) && implRoot==realRoot,error_);
+        for (const auto& path : QStringList{".git/config","tool.cache",".env.local","Implementation/external.go"}) {
+            check(!workspace_->DeliverWorkspace("p","impl-sandbox",impl,2,"private",{path},"private-"+path,result_,error_),
+                  "Published an ignored, linked, or out-of-scope file: "+path);
+        }
         const auto read = [&](const QString& root) {
             QFile f(QDir(root).filePath(file)); check(f.open(QIODevice::ReadOnly),f.errorString()); return f.readAll();
         };
@@ -231,7 +226,7 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         };
         check(read(implRoot) == "baseline","Untracked source missing");
         write(implRoot,"candidate R1");
-        check(read(testRoot) == "baseline" && read(realRoot) == "baseline","Mutable draft leaked at write time");
+        check(read(testRoot) == "candidate R1" && read(realRoot) == "candidate R1","Different live projects");
         check(!workspace_->DeliverWorkspace("p","impl-sandbox",impl,2,"wrong root",{"Checks/file.go"},"bad-scope",result_,error_),"Out-of-scope delivery");
         // A stop before the archive callback cannot publish the delivery, or
         // consume its idempotency key. A subsequent retry commits exactly once.
@@ -255,30 +250,28 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         auto files = changes_->Files("p",result_.history.last().snapshotId,error_);
         check(files.size() == 1 && files.first().content == "candidate R1","Snapshot read from real project");
         check(workspace_->PrepareWorkspace("p","test-sandbox",tests,testRoot,dirs,error_) && read(testRoot) == "candidate R1",error_);
-        // Simulate a restart after replacing the private file, before committing its import metadata.
-        const auto digest = [](const QByteArray& v) { return QString::fromLatin1(QCryptographicHash::hash(v,QCryptographicHash::Sha256).toHex()); };
-        const QJsonObject pending{{"path",file},{"before",digest("baseline")},{"after",digest("candidate R1")},{"import",true}};
-        check(AgentApp::StateFile::Save(QFileInfo(testRoot).dir().filePath("imports.json"),
-                                        {{"files",QJsonObject{}},{"pending",pending}},error_),error_);
+        const auto firstSnapshot=result_.history.last().snapshotId;
         check(collab_->Apply("p",lead_,impl,3,"return","retry",{},"return-1",result_,error_),error_);
-        check(workspace_->PrepareWorkspace("p","test-sandbox",tests,testRoot,dirs,error_) && read(testRoot) == "baseline",
-              "Returned delivery still visible to verifier");
+        check(workspace_->PrepareWorkspace("p","test-sandbox",tests,testRoot,dirs,error_) &&
+              dirs==QStringList{"Checks"} && read(testRoot)=="candidate R1",
+              "Returning a delivery must not modify the real project");
         write(implRoot,"candidate R2");
         check(workspace_->DeliverWorkspace("p","impl-sandbox",impl,4,"new candidate",{file},"candidate-2",result_,error_),error_);
         check(collab_->Apply("p",lead_,impl,5,"sign","verified",{},"sign-2",result_,error_),error_);
         check(workspace_->PrepareWorkspace("p","test-sandbox",tests,testRoot,dirs,error_)
-              && read(testRoot) == "candidate R2" && read(realRoot) == "baseline","Approved candidate escaped its workspace");
+              && read(testRoot) == "candidate R2" && read(realRoot) == "candidate R2","Signed project contents changed");
+        const auto secondSnapshot=result_.history.at(4).snapshotId;
         const auto unopened = open("foundation");
         check(workspace_->DeliverWorkspace("p","foundation",unopened,2,"verified",{file},"no-shell",result_,error_),error_);
         const auto unopenedFiles = changes_->Files("p",result_.history.last().snapshotId,error_);
-        check(unopenedFiles.size() == 1 && unopenedFiles.first().content == "baseline",
+        check(unopenedFiles.size() == 1 && unopenedFiles.first().content == "candidate R2",
               "A new ticket must deliver the actual project contents, even before its first tool call");
         check(collab_->Apply("p",lead_,unopened,3,"withdraw","fixture finished",{},"withdraw-copy",result_,error_),error_);
         origin.turnId = "independent-user-request";
         const auto independent = open("test-sandbox");
         QString independentRoot;
         check(workspace_->PrepareWorkspace("p","test-sandbox",independent,independentRoot,dirs,error_)
-              && independentRoot == realRoot && dirs == QStringList{"Checks"} && read(independentRoot) == "baseline"
+              && independentRoot == realRoot && dirs == QStringList{"Checks"} && read(independentRoot) == "candidate R2"
               && !QFileInfo::exists(workspace_->TicketDirectory("p",independent) + "/workspace"),
               "New tickets must use the configured project directory and assigned scope");
         const auto manifest = workspace_->TicketDirectory("p",independent) + "/identity.json";
@@ -299,10 +292,9 @@ class CollaborationStateView final : public AgentApp::IAgentView {
                                       feedback_,result_,error_),error_);
         QString reopenedRoot;
         check(workspace_->PrepareWorkspace("p","impl-sandbox",impl,reopenedRoot,dirs,error_)
-              && reopenedRoot == implRoot && read(reopenedRoot) == "candidate R2" && read(realRoot) == "baseline",
+              && reopenedRoot == implRoot && read(reopenedRoot) == "candidate R2" && read(realRoot) == "candidate R2",
               "Signed repair abandoned its original workspace");
-        // The verifier can stay idle through the entire repair and still have the
-        // signed R2 imported when the replacement appears. Preserve its own edits.
+        // The verifier's independent files must survive the repair and the next open.
         QFile testCase(QDir(testRoot).filePath("Checks/independent.spec"));
         check(testCase.open(QIODevice::WriteOnly) && testCase.write("independent test") == 16,testCase.errorString());
         testCase.close();
@@ -311,15 +303,18 @@ class CollaborationStateView final : public AgentApp::IAgentView {
         const auto newReceipt = result_.history.last();
         const auto corrected = changes_->Files("p",newReceipt.snapshotId,error_);
         check(newReceipt.deliveryVersion == 3 && corrected.size() == 1 && corrected[0].content == "candidate R3",error_);
-        write(testRoot,"locally edited R2");
+        write(implRoot,"local post-delivery edit");
         QString refreshedRoot;
-        check(!workspace_->PrepareWorkspace("p","test-sandbox",tests,refreshedRoot,dirs,error_) &&
-              read(testRoot) == "locally edited R2","New delivery overwrote a modified import");
-        write(testRoot,"candidate R2");
         check(workspace_->PrepareWorkspace("p","test-sandbox",tests,refreshedRoot,dirs,error_) &&
-              refreshedRoot == testRoot && read(testRoot) == "candidate R3" && read(realRoot) == "baseline" &&
-              testCase.open(QIODevice::ReadOnly) && testCase.readAll() == "independent test",
-              "Idle verifier failed to advance its candidate or lost its own tests");
+              refreshedRoot==testRoot && dirs==QStringList{"Checks"} &&
+              read(testRoot)=="local post-delivery edit" && read(realRoot)=="local post-delivery edit" &&
+              testCase.open(QIODevice::ReadOnly) && testCase.readAll()=="independent test",
+              "Opening the verifier overwrote live project edits");
+        for (const auto& pair : QList<QPair<QString,QByteArray>>{{firstSnapshot,"candidate R1"},
+             {secondSnapshot,"candidate R2"},{newReceipt.snapshotId,"candidate R3"}}) {
+            const auto snapshot=changes_->Files("p",pair.first,error_);
+            check(snapshot.size()==1 && snapshot.first().content==pair.second,"A live edit replaced an archived candidate");
+        }
     }
     void restoredRepairTurn() {
         auto original = collab_->Requests("p",lead_);

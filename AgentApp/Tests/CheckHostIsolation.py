@@ -25,15 +25,21 @@ def check(app, host):
     # Copy only the launcher. Even a regression that silently ignores --plugin-dir
     # cannot start the project plugins or open a real profile.
     with tempfile.TemporaryDirectory(prefix="launcher-isolation-") as folder:
-        root = Path(folder)
+        root = Path(folder).resolve()
         launcher = shutil.copy2(app, root / app.name)
         denied = root / "test plugins"
         denied.mkdir()
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", HOME=folder, USERPROFILE=folder,
                    APPDATA=folder, LOCALAPPDATA=folder, XDG_DATA_HOME=folder, XDG_CONFIG_HOME=folder)
         env.update({name: str(root / "unused") for name in INJECTIONS})
-        for variable in ("PATH", "QT_PLUGIN_PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
-            env[variable] = os.pathsep.join(filter(None, [str(app.parent), env.get(variable)]))
+        for variable in list(env):
+            if variable.startswith(("QT_", "QML", "DYLD_")) and variable != "QT_QPA_PLATFORM":
+                env.pop(variable)
+        if sys.platform == "win32":
+            env["PATH"] = os.pathsep.join([str(app.parent), env["SYSTEMROOT"] + r"\System32"])
+            env["QT_PLUGIN_PATH"] = str(app.parent)
+        elif sys.platform.startswith("linux"):
+            env["LD_LIBRARY_PATH"] = str(app.parent)
         result = subprocess.run([launcher, "--smoke-test", f"--plugin-dir={denied}"], cwd=root,
                                 capture_output=True, env=env, timeout=10)
         assert result.returncode == 1 and b"--plugin-dir" in result.stderr and b"AgentAppTestHost" in result.stderr, (

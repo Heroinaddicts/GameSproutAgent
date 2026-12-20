@@ -737,14 +737,14 @@ FILE_DISCOVERY = FILE_QUERIES - {"ticket_read_file"}
 INSPECT_TOOLS = ticket_module.INSPECT_TOOLS
 VIEW_INPUTS = ticket_module.load_view_inputs()
 BUILD_TOOLS = ticket_module.BUILD_TOOLS
-INSPECTION_FIELDS = {"path", "other", "view", "query", "method", "offset", "limit", "public_note"}
+INSPECTION_FIELDS = {"path", "other", "view", "query", "method", "expected_sha256", "offset", "limit", "public_note"}
 TICKET_QUERIES = ticket_module.DISCOVERY_TOOLS | {"ticket_read_draft"}
 MAX_INSPECTION_CALLS = DOC["WorkspaceBatch"]
 
 
 def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_fields, allow_text_terminal=False,
                       check_action=None, batch_policy=None, output_context=None, expected_part=None, verification=False,
-                      check_native=None, ticket_context=None, check_workspace=None):
+                      check_native=None, ticket_context=None, check_workspace=None, coordinator=False, work_args=None):
     """Validate the final snapshot and every earlier executable item before publishing any tool bytes."""
     if batch_policy and batch_policy.ticket:
         ticket_context = batch_policy.ticket
@@ -808,7 +808,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
         if calls and batch_policy and (batch_policy.ticket or native or batch_policy.corrected):
             if not set(ids).union(item_ids).isdisjoint(batch_policy.used_ids()):
                 raise ToolSelectionError("本轮调用标识已经使用，未重复提交。")
-        if native or len(calls) > 1 or calls and batch_policy and batch_policy.corrected:
+        if calls:
             # Native Codex dispatches item.done, not the terminal snapshot. Never
             # release a prefix, reorder a batch or synthesize missing items.
             if streaming and (len(done_items) != len(calls) or any(
@@ -902,7 +902,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
 
     if streaming:
         try:
-            for _ in coordinator_stream(body, allowed, required_checkpoint=required_checkpoint, inspect_record=inspect,
+            for _ in coordinator_stream(body, allowed, work_args, required_checkpoint=required_checkpoint, inspect_record=inspect,
                                         defer_export=output_context is not None, ticket_context=ticket_context):
                 pass
         except ToolSelectionError:
@@ -912,6 +912,10 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
             raise
         if completed is None:
             raise ValueError(MISSING_COMPLETION)
+        if coordinator:
+            # Dispatch and acceptance have their own grouping rules. They
+            # still need exactly the ordered calls Codex would execute.
+            return body
     else:
         result = json.loads(body, object_pairs_hook=unique_object)
         if not isinstance(result,dict):
@@ -932,6 +936,8 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
         # host filename on copies until the entire batch has passed.
         calls = [dict(i) if streaming else i for i in completed.get("output", []) if client_tool(i)]
         if calls and batch_policy and batch_policy.corrected:
+            if len(calls) > 1:
+                raise BatchError("纠正时只能选择一项已授权操作，或直接说明限制。本批未执行。")
             evidence = {"stream":streaming,"input":list(batch_policy.identity_history())}
             if tool_rejection.rejection_reason(body,evidence):
                 raise ToolSelectionError("无法核实重选响应的调用身份或完整性，未提交操作。")
@@ -949,7 +955,7 @@ def validate_governed(body, streaming, allowed, required_checkpoint, checkpoint_
                 # Check scope before any proposal can earn a correction.
                 # A replacement must still satisfy its complete contract.
                 read = item["name"] in ticket_module.DISCOVERY_TOOLS
-                if batch_policy.ticket and (read or batch_policy.corrected):
+                if batch_policy.ticket and (read or batch_policy.corrected or item["name"] in ticket_module.PROCESS_TOOLS):
                     batch_policy.ticket_proposal(item,args,standalone=True,
                                                  read_only=read and not batch_policy.corrected)
                 elif item["name"] in PROJECT_READS:
@@ -1352,9 +1358,10 @@ def bind_ticket_export(req, context):
     for _, tool in declared_functions(req.get("tools")):
         name = tool["name"]
         if name == "ticket_stage_text":
-            tool["description"] = "Stage a new output file with kind=file. Commit its draft_id via ticket_create_file."
+            tool["description"] = ("Stage chunks at the authorized path. Use kind=more until the final kind=file, "
+                                   "linking previous_id to the preceding draft_id. Commit once via ticket_create_file.")
             params = tool.setdefault("parameters", {"type":"object"})
-            params.setdefault("properties", {})["kind"] = {"type":"string","enum":["file"]}
+            params.setdefault("properties", {})["kind"] = {"type":"string","enum":["more","file"]}
             if "kind" not in params.setdefault("required", []):
                 params["required"].append("kind")
         if name == "ticket_checkpoint":
@@ -1785,7 +1792,8 @@ def check_ticket_scope(args, fields, context, name):
     state = context["work_state"]
     creation = {"content","draft_id"} <= fields.keys()
     if creation and (("content" in args) == ("draft_id" in args)
-                     or state.get("pending_count") or any(e.get("path","").casefold() == args.get("path","").casefold()
+                     or state.get("blocking_pending_count",state.get("pending_count"))
+                     or any(e.get("path","").casefold() == args.get("path","").casefold()
                                                           for e in state.get("edits",()))):
         raise BatchError("无法确认新建文件参数或已有执行结果。")
     if "draft_id" in args and not any(
@@ -1844,9 +1852,9 @@ class BatchPolicy:
                     and not self.ticket.get("output_only") and not verification_only(self.ticket,workflow)
                     and not workflow["requires_action"] and not workflow.get("completed")
                     and state.get("workspace_id")
-                    and not state.get("superseded") and not state.get("terminal_receipt") and not state.get("pending_count")):
+                    and not state.get("superseded") and not state.get("terminal_receipt")
+                    and not state.get("blocking_pending_count",state.get("pending_count"))):
                 self.serial = {name for name,grant in self.ticket_grants.items() if grant == "serial"}
-        self.regroup = False
         self.corrected = False
         self.ticket_history = None
         self.evidence = {}
@@ -1902,13 +1910,24 @@ class BatchPolicy:
     def check_process(self, name, args):
         # Match both native history and current-turn receipts retained through
         # compaction. Changing the call ID or spelling out cwd is not progress.
+        state = self.ticket["work_state"]
+        if state.get("receipt_evidence_unavailable") or state.get("blocking_pending_count",state.get("pending_count")):
+            raise BatchError("无法确认工作区已有执行结果，待核对后再提交。")
         roots = self.ticket.get("relative_directories")
-        def effective(key):
-            operation,cwd,digest = key
-            return operation,roots[0] if cwd is None and roots else cwd,digest
-        target = effective(ticket_module.process_key(name,args))
+        requested = ticket_module.process_key(name,args)
+        target = ticket_module.process_target(requested,roots)
+        contract = state.get("ticket",{}).get("delivery_contract",{})
+        forced = contract.get("verification") in ("build","test")
+        def repeated(key,previous):
+            if key in self.evidence.get("not_started",()):
+                return False
+            if not previous or ticket_module.process_target(previous,roots) != target:
+                return False
+            # A cache preference cannot bypass an actual run. Only a verified
+            # cache hit can be followed by a stronger, explicit fresh request.
+            return forced or previous[-1] or not requested[-1] or key not in self.evidence.get("reused",())
         submitted = self.evidence.get("submitted",{})
-        verified = {key for key,value in submitted.items() if value and effective(value) == target}
+        verified = {key for key,value in submitted.items() if repeated(key,value)}
         matches = verified.copy()
         for item in self.turn_items():
             if item.get("type") != "function_call" or item.get("name") != name or item.get("namespace"):
@@ -1917,7 +1936,7 @@ class BatchPolicy:
                 previous = json.loads(item["arguments"],object_pairs_hook=unique_object)
                 if not isinstance(previous,dict):
                     raise ValueError()
-                if effective(ticket_module.process_key(name,previous)) == target:
+                if repeated(item["call_id"],ticket_module.process_key(name,previous)):
                     matches.add(item["call_id"])
             except (KeyError,TypeError,ValueError,RecursionError):
                 raise BatchError("无法核对本轮已有工单操作。") from None
@@ -1964,7 +1983,7 @@ class BatchPolicy:
     def guidance(self):
         if not self.functions:
             return "Respond without tools."
-        if self.regroup:
+        if self.corrected:
             return "Submit at most one authorized tool call and wait for its receipt. Never repeat an executed action."
         names = {name for _,name in self.functions}
         if self.stage == "project" and names & NATIVE_COMMANDS:
@@ -2017,8 +2036,6 @@ class BatchPolicy:
             if all(item["name"] in COORDINATION_TOOLS for item in calls):
                 return  # Keep native coordination batches intact.
             raise BatchError("协调会话须单独提交文档或分段，不能与派单和收件合批。")
-        if self.regroup:
-            raise BatchError("工单分组纠正时只能选择一个操作，等待真实回执。")
         # An independent read may fail with its own native receipt. A mixed
         # proposal or a candidate for regrouping still needs strict proof for
         # every item. Do not catch authorization failures or split the batch.
@@ -2166,12 +2183,14 @@ def native_binding(registry, actor, thread, turn_id):
     live = row.get("nativeProcesses")
     project = row.get("project")
     role = row.get("role")
+    mac = (ctx.get("host_kernel"),ctx.get("shell"),ctx.get("execution_os")) == ("darwin","zsh","macOS")
+    windows = (ctx.get("host_kernel"),ctx.get("shell")) == ("winnt","powershell")
     expected = {"project_lead":"project_main", "component_lead":"component"}.get(role)
     if (not actor or not thread or not project or not expected or row.get("thread") != thread
             or row.get("parentAgent") or "modelRouteError" in row
             or ctx.get("agent_id") != actor or ctx.get("session_id") != actor
             or ctx.get("agent_role") != role or ctx.get("project_id") != project
-            or ctx.get("native_commands") is not True or ctx.get("host_kernel") != "winnt" or ctx.get("shell") != "powershell"
+            or ctx.get("native_commands") is not True or not (windows or mac)
             or ctx.get("sandbox") != "danger-full-access" or ctx.get("approval_policy") != "never"
             or any(ctx.get(k,False) is not False for k in
                    ("verificationOnly","output_only","isolated_work_order","isolated_executor"))
@@ -2190,7 +2209,13 @@ def native_binding(registry, actor, thread, turn_id):
         return None
     roots = ctx.get("workspace_roots")
     if (not isinstance(roots,list) or not roots or ctx.get("cwd") != roots[0]
-            or any(not isinstance(r,str) or not ntpath.splitdrive(r)[0] or not ntpath.isabs(r) for r in roots)):
+            or any(not isinstance(r,str) or "\0" in r for r in roots)):
+        return None
+    if mac:
+        if any(not r.startswith("/") or r.startswith("//") or "\\" in r
+               or any(p in ("",".","..") for p in r[1:].split("/")) for r in roots):
+            return None
+    elif any(not ntpath.splitdrive(r)[0] or not ntpath.isabs(r) for r in roots):
         return None
     return live
 
@@ -2198,11 +2223,12 @@ def native_binding(registry, actor, thread, turn_id):
 def native_command_key(args, cwd):
     # Polling intervals, capture limits and new call IDs do not change what runs.
     path = args.get("workdir", ".")
-    return ntpath.normcase(cwd if path == "." else path), args["cmd"].strip()
+    path = cwd if path == "." else path
+    return (path if cwd.startswith("/") and not cwd.startswith("//") else ntpath.normcase(path)), args["cmd"].strip()
 
 
 def issued_commands(turn_items, cwd):
-    """For a correction only, never reissue a command already present in this turn.
+    """Never reissue a command already present in this turn.
 
     A missing result is not evidence that the earlier command failed to start.
     Never parse command text or process handles from the output.
@@ -2231,7 +2257,7 @@ def without_shell_tools(groups):
         yield tool
 
 
-def native_declaration(tool, live):
+def native_declaration(tool, live, *, mac=False):
     """Narrow a real unified_exec declaration to the managed, non-login, non-TTY host."""
     name = tool.get("name")
     if name not in NATIVE_COMMANDS:
@@ -2264,10 +2290,11 @@ def native_declaration(tool, live):
         fields[key] = field
     if required not in fields:
         return None
-    description = ("Run a single Windows PowerShell command in the current project. No login profile or TTY."
+    shell = "macOS /bin/zsh" if mac else "Windows PowerShell"
+    description = (f"Run a single {shell} command in the current project. No login profile or TTY."
                    if spawn else "Poll or interrupt a running command from this turn using its returned session_id.")
     if spawn:
-        # shell_spec.rs appends native Windows safety guidance after the PTY synopsis.
+        # Preserve the native safety guidance after the PTY synopsis.
         _, separator, guidance = tool.get("description","").partition("\n\n")
         description += separator + guidance
     return dict(tool, description=description, parameters={"type":"object","required":[required],
@@ -2309,7 +2336,8 @@ def bind_ordinary_guard(req, context, *, child_test=False, native=None):
             and context.get("agent_role") in ("project_lead", "component_lead", "test")):
         allowed = allowed | {"run_project_command"}
     if native and stage == "project" and context.get("native_commands") is True and not context.get("verificationOnly"):
-        req["tools"] = [decl for t in req.get("tools") or () if (decl := native_declaration(t, native))]
+        mac = context.get("host_kernel") == "darwin"
+        req["tools"] = [decl for t in req.get("tools") or () if (decl := native_declaration(t, native, mac=mac))]
         allowed = allowed | NATIVE_COMMANDS
     restrict_project_tools(req, direct_tools=allowed, coordinator=bool(context.get("dispatch_only")))
     # The provider flag applies to the entire menu. Keep the native preference
@@ -2440,7 +2468,7 @@ def check_output_namespace(name, args, context=None):
         if (not reserved_output(prefix) or not path.startswith(prefix+"/")
                 or not correction_path(path[len("@output/"):]) or "root" in args or "cwd" in args or "other" in args
                 or not delivery and name not in ("ticket_create_file","ticket_stage_text")
-                or name == "ticket_stage_text" and args.get("kind") != "file"
+                or name == "ticket_stage_text" and args.get("kind") not in ("more","file")
                 or delivery and args.get("path_base","project") not in ("session","project")
                 or context.get("output_filename") and path != prefix+"/"+context["output_filename"]):
             raise ScopeDenied("项目外输出仅允许在本轮已绑定目录新建文件，或提交当前工单的交付附件。")
@@ -2573,6 +2601,10 @@ def check_inspection_arguments(args, schema):
     fields = read_fields(args,schema)
     if args.keys() - fields.keys() or args.keys() - INSPECTION_FIELDS:
         raise ScopeDenied("静态查阅参数超出本轮工具声明。")
+    if ("method" in args) != ("expected_sha256" in args) or (
+            "method" in args and (not isinstance(args["expected_sha256"],str)
+            or not re.fullmatch("[a-f0-9]{64}",args["expected_sha256"]))):
+        raise ScopeDenied("指定方法时必须同时提供查阅该文件所得的 SHA-256 摘要。")
     view = fields.get("view",{})
     if "view" in args and (not isinstance(view,dict) or not isinstance(view.get("enum"),list)
                            or not isinstance(args["view"],str) or args["view"] not in view["enum"]):
@@ -2589,6 +2621,7 @@ def check_inspection_shape(args, fields):
     count, method = VIEW_INPUTS.get(view,(1,False))
     paths = ("path","other")
     if (set(paths[:count]) != args.keys() & set(paths)
+            or ("method" in args) != ("expected_sha256" in args)
             or "method" in args and (not method or not fields["method"].get("pattern"))):
         raise ToolSelectionError("静态查阅参数不符合本轮声明，不能与其他操作一起提交。")
 
@@ -2948,7 +2981,8 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
         if available & NATIVE_COMMANDS:
             hints.append(terminal_guidance(available))
         if "exec_command" in available:
-            hints.append("Use exec_command alone to run native Windows PowerShell without a login profile or TTY. "
+            shell = "macOS /bin/zsh" if context.get("host_kernel") == "darwin" else "Windows PowerShell"
+            hints.append(f"Use exec_command alone to run native {shell} without a login profile or TTY. "
                          "Saving a script does not execute it. "
                          "Command-line exports require export_command, never a native shell.")
         if "create_file" in available:
@@ -3137,7 +3171,9 @@ def output_guidance(req, context):
     if stage == "project" and can_publish(context) and tools & OUTPUT_TOOLS:
         rule += " For deliverables follow output_filename exactly if present."
     if "run_project_command" in tools and "exec_command" in tools:
-        rule += " For optional Linux checks, run_project_command uses an isolated WSL copy."
+        rule += (" For optional Linux checks, run_project_command uses an isolated Linux copy."
+                 if context.get("host_kernel") == "darwin" else
+                 " For optional Linux checks, run_project_command uses an isolated WSL copy.")
     elif "run_project_command" in tools:
         rule += (" Build and test with run_project_command in a disposable Linux copy. Use /tmp or the private "
                  "copy for intermediate files. Combine dependent steps in one invocation. No command file persists.")
@@ -3149,7 +3185,8 @@ def output_guidance(req, context):
         if context.get("output_only"):
             rule += " Use the bound output_filename if present. Do not run commands, build or patch."
             if "ticket_stage_text" in tools:
-                rule += " Stage only kind=file."
+                rule += (" Stage only the authorized file. For multiple chunks use kind=more until the final "
+                         "kind=file, linking previous_id to the prior draft_id. Commit the final draft_id once.")
         prefix = ticket_output_prefix(context)
         if reserved_output(prefix):
             rule += (" Use the exact ticket_output_directory prefix (@output/ paths are relative to the configured "
@@ -3158,7 +3195,8 @@ def output_guidance(req, context):
             if "ticket_create_file" in tools:
                 rule += " Create a new text file with ticket_create_file and verify its output_path receipt."
                 if "ticket_stage_text" in tools:
-                    rule += " Use ticket_stage_text only with kind=file, then commit its draft_id at the same path."
+                    rule += (" Stage chunks with ticket_stage_text(kind=more), linking previous_id to the prior "
+                             "draft_id. Finish with kind=file, then commit its draft_id once at the same path.")
             if "collaboration_request" in tools:
                 rule += (" Deliver only files created by this revision. Use their identical @output/ paths in paths "
                          "with path_base=project. An output receipt is not a build or acceptance receipt.")
@@ -3710,8 +3748,10 @@ def responses_frame_count(req):
 class Counter:
     STRATA_TIMEOUT = 40
 
-    def __init__(self, url, profile):
+    def __init__(self, url, profile, *, count_endpoint=False):
         self.url, self.profile = url, profile
+        self.count_endpoint = count_endpoint
+        self.closed = threading.Event()
         self.provider = local_provider(url)
         self.local = self.provider is not None
         self.deepseek = (url.scheme == "https" and url.netloc.lower() in ("api.deepseek.com", "api.deepseek.com:443")
@@ -3723,7 +3763,7 @@ class Counter:
         # The official DeepSeek Responses API reports usage at inference and has no count endpoint.
         if self.deepseek:
             raise CountEndpointUnavailable()
-        if self.provider != "strata":
+        if self.provider != "strata" or self.count_endpoint:
             # Basalt counts with the same renderer as inference, including forced-tool prefixes.
             # Other Responses servers accept the standard count fields only.
             body = req if self.provider == "basalt" else {
@@ -3763,7 +3803,7 @@ class Counter:
     def count_strata(self, req, disconnected):
         deadline = time.monotonic() + self.STRATA_TIMEOUT
         def check_deadline():
-            if disconnected and disconnected():
+            if self.closed.is_set() or disconnected and disconnected():
                 raise ConnectionResetError("分词请求已取消")
             if time.monotonic() >= deadline:
                 raise BudgetServiceUnavailable(504, "本机 Strata 输入计数超时，已停止本次计数")
@@ -3855,25 +3895,29 @@ class Counter:
                     pass
 
     def close(self):
-        if self.worker and self.worker.poll() is None:
-            # An active exchange may hold a buffered IO lock. Terminate before
-            # closing either pipe, so relay shutdown cannot block behind it.
-            if not self.lock.acquire(timeout=.1):
-                worker = self.worker
-                if worker:
-                    worker.kill()
+        self.closed.set()
+        # An active exchange polls the cancellation flag. Never touch its
+        # buffered pipes before it has released ownership of them.
+        if not self.lock.acquire(timeout=.3):
+            worker = self.worker
+            if worker and worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=1)
+            return
+        try:
+            worker, self.worker = self.worker, None
+            if not worker:
                 return
             try:
-                if self.worker:
-                    self.worker.stdin.close()
-                    try:
-                        self.worker.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        self.worker.kill()
-                        self.worker.wait(timeout=1)
-                    self.worker = None
+                worker.stdin.close()
+                worker.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                worker.kill()
+                worker.wait(timeout=1)
             finally:
-                self.lock.release()
+                worker.stdout.close()
+        finally:
+            self.lock.release()
 
 
 class ModelEndpoint:
@@ -3900,7 +3944,12 @@ class ModelRoutes:
         self.default = self.endpoint(url, model, window, authorization, capability, budget, limits) if url is not None else None
 
     def endpoint(self, url, model, window, authorization, capability, budget, limits):
-        counter = self.strata_counter if local_provider(url) == "strata" else Counter(url, None)
+        # macOS has no WSL tokenizer. The configured local service must
+        # provide a real input count on its own origin, including port 8081.
+        if local_provider(url) == "strata" and (sys.platform != "darwin" or self.strata_counter.profile):
+            counter = self.strata_counter
+        else:
+            counter = Counter(url,None,count_endpoint=True)
         endpoint = ModelEndpoint(url, model, window, authorization, counter,
                                  self.local_gate if counter.local else self.project_gate, capability, budget)
         endpoint.limits = limits
@@ -4022,6 +4071,8 @@ class Handler(BaseHTTPRequestHandler):
         # Only an unopened native stream can receive a correction token.
         if bound:
             self.batch_policy.ticket_history = items,turn,thread
+            if self.native_grant:
+                self.issued_commands = set(issued_commands(self.batch_policy.turn_items(),self.runtime_context["cwd"]))
             self.rejection_turn = turn_id
             self.rejection_scope = hashlib.sha256(encode([
                 task_usage.identity(self.billing_context),agent,thread,
@@ -4058,9 +4109,10 @@ class Handler(BaseHTTPRequestHandler):
         self.native_retry = bool(correction)
         if self.native_retry:
             self.batch_policy.corrected = True
-            note = "The previous tool proposal was rejected before execution. No calls in it ran. "
+            req["parallel_tool_calls"] = False
+            note = ("The previous tool proposal was rejected before execution. No calls in it ran. "
+                    "Choose at most one authorized action or explain the limitation in text. ")
             if self.native_grant:
-                self.issued_commands = set(issued_commands(self.batch_policy.turn_items(),self.runtime_context["cwd"]))
                 note += "Keep earlier receipts. Do not restart commands already submitted. "
             if not self.batch_policy.functions:
                 note += "No tools are available. Answer in text only using the existing evidence."
@@ -4072,11 +4124,6 @@ class Handler(BaseHTTPRequestHandler):
                 if ("","export_command") in self.batch_policy.functions:
                     note += " For export_command use the bare filename."
             elif correction == "batch":
-                # Authenticate the original menu first. Narrow scheduling only on
-                # the authenticated native correction, never on later samples.
-                if self.batch_policy.ticket:
-                    self.batch_policy.regroup = True
-                    req["parallel_tool_calls"] = False
                 note += ("Regroup once. Drop duplicates and choose only the next necessary step. "
                          "Request only missing evidence or report the blocker. " + self.batch_policy.guidance())
             elif correction == "read":
@@ -4842,10 +4889,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not args["cmd"].strip() or "\0" in args["cmd"] or re.search(r"[\ud800-\udfff]",args["cmd"]):
                     raise ToolSelectionError("原生终端命令无效。")
                 if native_command_key(args,row["pinnedContext"]["cwd"]) in self.issued_commands:
-                    raise ToolSelectionError("纠正请求不能重新执行本轮已提交的命令。")
+                    raise ToolSelectionError("本轮已提交该命令，不能重复执行。")
                 if "workdir" in args and args["workdir"] != ".":
                     roots = row["pinnedContext"]["workspace_roots"]
-                    if args["workdir"].replace("/", "\\") not in {r.replace("/", "\\") for r in roots}:
+                    mac = row["pinnedContext"]["host_kernel"] == "darwin"
+                    if (args["workdir"] not in roots if mac else
+                            args["workdir"].replace("/", "\\") not in {r.replace("/", "\\") for r in roots}):
                         raise ScopeDenied("原生终端工作目录须为本轮已授权的项目根目录。")
                 continue
             # Exited processes may still have tail bytes in unified_exec. Only
@@ -4874,7 +4923,8 @@ class Handler(BaseHTTPRequestHandler):
                 fresh, evidence = self.server.ticket_context(*args)
             if (not fresh or evidence != self.batch_policy.evidence
                     or any(fresh.get(k) != state.get(k) for k in
-                           ("ticket","workflow","workspace_id","pending_count","edits","saved_drafts"))
+                           ("ticket","workflow","workspace_id","pending_count","blocking_pending_count",
+                            "receipt_evidence_unavailable","edits","saved_drafts"))
                     or fresh.get("terminal_receipt") or fresh.get("superseded")
                     or fresh.get("activity",{}).get("lookup_control") != state.get("activity",{}).get("lookup_control")):
                 raise ValueError()
@@ -4887,6 +4937,12 @@ class Handler(BaseHTTPRequestHandler):
         if export and name in ("ticket_create_file","ticket_stage_text"):
             args = json.loads(item["arguments"])
             path = args.get("path")
+            prior = "previous_id" if name == "ticket_stage_text" else "draft_id"
+            if prior in args and not any(
+                    draft.get("path") == path and draft.get("draft_id") == args[prior] and args[prior]
+                    and draft.get("kind") == ("more" if name == "ticket_stage_text" else "file")
+                    for draft in self.runtime_context["work_state"].get("saved_drafts",())):
+                raise ScopeDenied("无法核实同一路径和当前工单修订的分段草稿。")
             prefix = ticket_output_prefix(self.runtime_context)
             if reserved_output(path):
                 # The original item and snapshot were both checked before this
@@ -4895,7 +4951,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if (not isinstance(path, str) or (path.rpartition("/")[0] or ".") != prefix
                     or path.startswith(("/", "./")) or "root" in args
-                    or name == "ticket_stage_text" and args.get("kind") != "file"):
+                    or name == "ticket_stage_text" and args.get("kind") not in ("more","file")):
                 raise ScopeDenied("工单只允许在授权输出目录暂存或创建本轮新文件")
             check_output_name(path.rpartition("/")[2], self.runtime_context.get("output_filename"))
         if (export or self.governed_stage in ("read_stall","recovery_review")) and name == "collaboration_request":
@@ -5255,10 +5311,11 @@ class Handler(BaseHTTPRequestHandler):
                 allowed = {key:tool for key,tool in self.batch_policy.functions.items() if key[1] in guarded}
             if not governed and allowed is not None:
                 try:
-                    if streaming:
-                        # Scoped turns are already buffered. Validate the entire batch before
-                        # releasing headers or a valid prefix, then replay the same bytes.
-                        for _ in coordinator_stream(stream, allowed, self.opening_work_inbox, inspection_only=inspection_only):
+                    if streaming and not inspection_only:
+                        validate_governed(stream,True,allowed,False,self.checkpoint_fields,
+                                          coordinator=True,work_args=self.opening_work_inbox)
+                    elif streaming:
+                        for _ in coordinator_stream(stream,allowed,inspection_only=True):
                             pass
                     else:
                         called = check_coordinator_output(json.loads(body).get("output") or [], allowed,

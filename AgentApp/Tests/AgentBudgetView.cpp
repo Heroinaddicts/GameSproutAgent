@@ -5,6 +5,9 @@
 #include "IModelSettings.h"
 #include <QApplication>
 #include <QFile>
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include "IAgentRunModule.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMainWindow>
@@ -36,9 +39,13 @@ class AgentBudgetView final : public AgentApp::IAgentView {
     IContextBudgetModule* budgets_ = nullptr;
     IProjectModule* projects_ = nullptr;
     bool done_ = false;
+    IAgentTaskModule* tasks_ = nullptr;
+    IAgentRunModule* runs_ = nullptr;
     bool Initialize(AgentApp::AgentViewApi* api) override {
         if (!AgentGetModule(api, budgets_, ContextBudgetModule) || !AgentGetModule(api, projects_, ProjectModule))
             return false;
+        if (qEnvironmentVariableIsSet("AGENT_BUDGET_SCALE") &&
+            (!AgentGetModule(api,tasks_,AgentTaskModule) || !AgentGetModule(api,runs_,AgentRunModule))) return false;
         const auto* settings = api->GetAgentModule<IModelSettings>("ProjectModule");
         return settings && settings->ModelSettingsLoadError().isEmpty() &&
                settings->ActiveModel().id == qEnvironmentVariable("AGENT_BUDGET_PROFILE");
@@ -140,9 +147,56 @@ class AgentBudgetView final : public AgentApp::IAgentView {
                 !worker().contains("billingTask") && !worker().contains("billingTicket"),
                 "Cross-project binding retained the former task's billing identity");
     }
+    void checkScale() {
+        const int count=qEnvironmentVariableIntValue("AGENT_BUDGET_SCALE");
+        const auto path=projects_->DataDirectory()+"/budget/sessions.json";
+        const auto bindings=[&] {
+            QFile file(path);
+            require(file.open(QIODevice::ReadOnly),"Cannot inspect published budget state");
+            return QJsonDocument::fromJson(file.readAll()).object()["agents"].toObject();
+        };
+        const auto initial=bindings();
+        require(initial.size()==2 && initial.contains("owner") && initial.contains("guardian/owner"),
+                "Cold recovery retained terminal children or removed active sessions");
+        require(runs_->Records("owner").size()==count && tasks_->Records("owner").size()==count,
+                "Missing original task or run during cold recovery");
+        QString error;
+        QElapsedTimer timer;
+        timer.start();
+        for (int i=0;i<20;++i)
+            require(budgets_->Bind("owner",AgentContextRole::ProjectLead,"parent",error,"local","p",
+                                   {{"task_id",QString::number(i).rightJustified(64,'0')}}),"Publication failed");
+        const auto publish=timer.nsecsElapsed();
+        timer.restart();
+        for (int i=0;i<1000;++i)
+            require(budgets_->Snapshot("owner").hasBinding,"Live binding lost after recovery");
+        const auto read=timer.nsecsElapsed();
+        const auto bytes=QFileInfo(path).size();
+        ProjectToolCall call{"owner","parent","live","live-check","/project","delegate_tasks",{}};
+        AgentTaskSpec spec{"Read","Check source","src/","sample","List results","read",8192};
+        AgentTaskRecord task;
+        AgentRunRecord run;
+        bool created=false;
+        require(tasks_->Create(call,spec,task,created,error) && created && runs_->Begin(task,run,error) &&
+                runs_->Update(run.id,"live-child","live-turn","running","started",error) &&
+                budgets_->Bind(task.id,AgentContextRole::Reader,"live-child",error,{},"p",{{"session_id","owner"}}) &&
+                bindings().contains(task.id),"Live binding was never admitted");
+        require(runs_->Update(run.id,{},{},"running","inspecting",error) && bindings().contains(task.id),
+                "An activity event withdrew an active binding");
+        require(runs_->Finish(run.id,"completed","ok",error) && !bindings().contains(task.id) &&
+                !budgets_->Snapshot(task.id,AgentContextRole::Reader).hasBinding,
+                "Terminal notification failed to withdraw the live binding");
+        std::printf("E3 count=%d publish20_ns=%lld read1000_ns=%lld bytes=%lld\n",count,
+                    static_cast<long long>(publish),static_cast<long long>(read),static_cast<long long>(bytes));
+    }
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
         done_ = true;
+        if (runs_) {
+            checkScale();
+            QCoreApplication::quit();
+            return;
+        }
         checkWindows();
         checkDelegation();
         AgentTaskUsage task;

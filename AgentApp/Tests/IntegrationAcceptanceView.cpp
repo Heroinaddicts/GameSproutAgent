@@ -41,6 +41,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
     const QByteArray versionTwo_ = "package implementation\nconst Version = 2\n";
     QString root_, error_;
     bool done_ = false;
+    QSet<qint64> continuedReviews_;
 
     CollaborationRequest current(const QString& turn, const QString& actor) const {
         for (const auto& ticket : collab_->Requests("p",lead_))
@@ -90,12 +91,8 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
               "Ticket lost its project or assigned scope");
         QJsonObject files;
         QJsonArray manifest;
-        for (const auto& path : QStringList{"Checks",test_,"Implementation",source_,"go.mod"}) {
+        for (const auto& path : QStringList{test_,source_,"go.mod"}) {
             QFile file(root_+"/"+path);
-            if (QFileInfo(file).isDir()) {
-                manifest.append(QJsonArray{path,QJsonValue::Null});
-                continue;
-            }
             check(file.open(QIODevice::ReadOnly),"Cannot read " + path);
             const auto digest = sha(file.readAll());
             files.insert(path,digest);
@@ -132,7 +129,7 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
             QString reason;
         };
         const auto reply = std::make_shared<Reply>();
-        workspace_->SignAsync("p",lead_,ticket.number,ticket.revision,"Checked version contract",operation(ticket,"sign"),
+        workspace_->SignAsync(ticket.projectId,ticket.requesterId,ticket.number,ticket.revision,"Checked version contract",operation(ticket,"sign"),
             [reply]{ return reply->current; },
             [reply](bool ok, const CollaborationRequest&, const QString& reason) {
                 reply->done = true;
@@ -556,6 +553,213 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         workspaceCycle("single",current("single","impl"),true);
     }
 
+    CollaborationRequest child(const CollaborationRequest& parent,const QString& peer,const QString& title) {
+        CollaborationRequest result;
+        check(collab_->Create("p",parent.responderId,peer,title,"Report outcome",{},
+                               operation(parent,"child"),result,error_,parent.number,parent.revision),error_);
+        check(result.parentNumber==parent.number &&
+              collab_->Apply("p",peer,result.number,1,"accept",{},{},operation(result,"accept"),result,error_),error_);
+        return result;
+    }
+
+    void prepareReviews() {
+        for (const auto& turn : QStringList{"review-one","review-two"}) {
+            const auto impl=open(turn,"impl","Implement the version contract","change");
+            const auto tests=open(turn,"tests","Run existing tests","standard");
+            write(source_,"package implementation\nconst Version = 1\n");
+            write(test_,"package checks\nimport \"testing\"\nfunc TestVersion(t *testing.T) {}\n");
+            verifyAndSign(tests);
+            write(source_,versionTwo_);
+            build(impl,"default");
+            deliver(impl,{source_});
+            const auto retry=current(turn,"tests");
+            check(retry.revision==5 && retry.status=="returned" &&
+                  retry.workflow["revalidation"].toObject()["attempt"]==1,
+                  "Changed implementation did not reopen verification once");
+            build(retry,"test",true,".","repeat",turn);
+            const auto pending=deliver(retry,{});
+            check(pending.revision==6 && pending.deliveryVersion==2 && pending.status=="delivered",
+                  "Retest did not reach the sign-off boundary");
+        }
+    }
+
+    bool reviewRestart(const QString& pass) {
+        QFile failure(root_+"/../fixture-error");
+        if (failure.open(QIODevice::ReadOnly)) check(false,QString::fromUtf8(failure.readAll()));
+        auto* recovery=dynamic_cast<ISessionDispatchRecovery*>(sessions_);
+        check(recovery,"Missing review recovery");
+        const auto& work=recovery->RecoverableDispatch(lead_);
+        const auto orders=collab_->Requests("p",lead_);
+        check(orders.size()==4,"Lost a review group");
+        if (work.number) {
+            check(pass=="reviews-restart" && work.kind=="review" && work.phase=="blocked" &&
+                  work.revision==6 && (work.number==2 || work.number==4) &&
+                  !continuedReviews_.contains(work.number),"Offered an unrelated or duplicate review");
+            check(recovery->ContinueDispatch(lead_,work,error_),error_);
+            continuedReviews_.insert(work.number);
+            QString replayError;
+            check(!recovery->ContinueDispatch(lead_,work,replayError) && !replayError.isEmpty(),
+                  "A repeated acknowledgement resubmitted the review");
+            return false;
+        }
+        if (sessions_->Conversation(lead_).busy) return false;
+        for (const auto& order:orders) {
+            if (order.status!="signed") return false;
+            const bool retest=order.responderId=="tests";
+            check(order.revision==(retest?7:4) && order.deliveryVersion==(retest?2:1),
+                  "Lost or repeated a retest signature");
+        }
+        check(continuedReviews_.size()==(pass=="reviews-restart"?2:0),"Incorrect number of review submissions");
+        return true;
+    }
+
+    void damagedBranch(const QString& pass) {
+        const auto scope=qEnvironmentVariable("AGENT_DAMAGE_SCOPE");
+        const QString peerLead="e77c2dee-3776-5cb9-ad26-be9a7b52823d";
+        if (pass=="damage-seed") {
+            const auto peer=open("affected","impl","Share the version number","standard");
+            const auto other=open("independent","impl","Share the project name","standard");
+            CollaborationRequest damaged;
+            const auto origin=scope=="origin" ? peer.origin : CollaborationOrigin{};
+            check(collab_->Create("p",lead_,"tests","Share the contract name","Report the result",{},
+                                  "seed-damaged",damaged,error_,0,0,origin,0),error_);
+            check(damaged.number==3,"Unexpected damaged ticket number");
+            if (scope=="project" || scope.startsWith("conflict")) {
+                QString root;
+                QStringList dirs;
+                check(collab_->Apply("p","tests",damaged.number,1,"accept",{},{},
+                                     operation(damaged,"accept"),damaged,error_),error_);
+                check(workspace_->PrepareWorkspace("p","tests",damaged.number,root,dirs,error_),error_);
+            } else {
+                check(!QFileInfo::exists(workspace_->TicketDirectory("p",damaged.number)),
+                      "Expected no workspace for the unaccepted order");
+            }
+            deliver(peer,{});
+            deliver(other,{});
+            CollaborationRequest remote;
+            check(collab_->Create("q",peerLead,"worker","Share the package name","Report the result",{},
+                                  "remote",remote,error_),error_);
+            check(collab_->Apply("q","worker",remote.number,1,"accept",{},{},
+                                 operation(remote,"accept"),remote,error_),error_);
+            check(workspace_->DeliverWorkspace("q","worker",remote.number,remote.revision,
+                  "Package fixture",{},operation(remote,"deliver"),remote,error_),error_);
+            return;
+        }
+        const auto verify=[&](const CollaborationRequest& order,bool allowed) {
+            check(order.status=="delivered","Damaged source changed a healthy delivery");
+            const bool result=sign(order);
+            check(result==allowed && (allowed || error_.contains(QStringLiteral("工单隔离记录"))),
+                  "Unexpected sign result for "+QString::number(order.number)+" "+scope+" "+error_);
+            int matches=0;
+            for (const auto& row : collab_->Requests(order.projectId,order.requesterId)) {
+                if (row.number!=order.number) continue;
+                ++matches;
+                check(row.status==(allowed?"signed":"delivered") && row.revision==order.revision+int(allowed),
+                      "Rejected signature advanced the delivery");
+            }
+            check(matches==1,"Expected one retained delivery");
+        };
+        verify(current("affected","impl"),false);
+        verify(current("independent","impl"),scope=="origin");
+        const auto remote=collab_->Requests("q",peerLead);
+        check(remote.size()==1,"Lost unrelated project");
+        verify(remote.first(),scope=="origin" || scope=="project");
+    }
+
+    void retiredBranch(const QString& turn) {
+        auto root=open(turn,"retired","Share the original plan","standard");
+        auto peer=child(root,"tests","Share the public contract");
+        auto leaf=child(peer,"impl",QStringLiteral("只运行已有的测试，详见 README.md"));
+        check(leaf.workflow["verificationOnly"]==true,"A reference document changed test authorization");
+        build(leaf,"test");
+        check(sign(deliver(leaf,{})),error_);
+        check(sign(deliver(peer,{})),error_);
+        CollaborationRequest result;
+        check(collab_->Apply("p",lead_,root.number,root.revision,"withdraw","Superseded",{},
+                             operation(root,"withdraw"),result,error_) && result.status=="withdrawn",error_);
+    }
+
+    void checkRetired(const QString& turn) {
+        const auto root=current(turn,"retired");
+        check(root.status=="withdrawn","Restart revived a withdrawn root");
+        qint64 parent=root.number;
+        for (const auto& owner:QStringList{"retired","tests"}) {
+            int matches=0;
+            for (const auto& row:collab_->Requests("p",owner)) {
+                if (row.parentNumber!=parent) continue;
+                ++matches;
+                check(row.status=="signed" && row.deliveryVersion==1 && row.revision==4 &&
+                      row.history.last().action=="sign","Retired signature replayed or reopened");
+                parent=row.number;
+                break;
+            }
+            check(matches==1,"Missing historical descendant");
+        }
+        const auto row=rowFor(turn);
+        check(RequirementChecks::includes(row["evidence"].toArray(),QStringLiteral("撤回")) &&
+              !row["tickets"].toArray().contains(root.number),"Withdrawn history entered acceptance");
+    }
+
+    void branchScenario(const QString& pass) {
+        const auto seed=pass=="branches";
+        const auto recover=pass=="branches-restart";
+        if (seed) {
+            write(source_,"package implementation\nconst Version = 1\n");
+            write(test_,"package checks\n");
+            retiredBranch("only-withdrawn");
+            retiredBranch("survivors");
+            const auto implementation=open("survivors","impl","Implement version contract","change");
+            const auto tests=open("survivors","tests","Run existing tests","standard");
+            build(implementation,"default");
+            const auto delivery=deliver(implementation,{source_});
+            verifyAndSign(tests);
+            check(sign(delivery),error_);
+            const auto left=open("pure","impl",QStringLiteral("只运行已有的测试"),"standard");
+            const auto right=open("pure","tests",QStringLiteral("仅做回归测试，详见 README.md"),"standard");
+            check(left.workflow["verificationOnly"]==true && right.workflow["verificationOnly"]==true,
+                  "Pure verification unexpectedly acquired write access");
+            verifyAndSign(left);
+            write(source_,versionTwo_);
+            verifyAndSign(right);
+        }
+        for (const auto& turn:QStringList{"only-withdrawn","survivors"}) checkRetired(turn);
+        const auto withdrawn=rowFor("only-withdrawn");
+        check(withdrawn["status"]=="blocked" && withdrawn["tickets"].toArray().isEmpty() &&
+              withdrawn["needsConfirmation"]==false && withdrawn["canResume"]==false,
+              "Signed descendants completed the only withdrawn root");
+        const auto active=rowFor("survivors");
+        const auto impl=current("survivors","impl"),tests=current("survivors","tests");
+        check(active["tickets"].toArray()==QJsonArray{impl.number,tests.number} &&
+              impl.status=="signed" && tests.status=="signed" &&
+              impl.workflow["verificationTickets"].toArray()==QJsonArray{tests.number},
+              "An inactive verifier affected the surviving group");
+        checkProof(impl,tests);
+        if (seed || recover) {
+            const auto row=rowFor("pure");
+            const auto left=current("pure","impl"), right=current("pure","tests");
+            const auto reason=row["reason"].toString();
+            check(row["status"]=="verifying" && row["needsConfirmation"]==false &&
+                  reason.contains(QStringLiteral("候选版本不一致")) &&
+                  reason.contains("#"+QString::number(left.number)) && reason.contains("#"+QString::number(right.number)),
+                  "Different versions reached confirmation without a retest instruction: "+reason);
+            check(!requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),
+                                                  row["specCriteria"].toArray(),error_) && !error_.isEmpty(),
+                  "Different versions were confirmed");
+            if (seed) return;
+            CollaborationRequest reopened;
+            check(repair_->Reopen("p",lead_,left.number,left.revision,left.deliveryVersion,"Repeat on version two",
+                                  operation(left,"reopen"),reopened,error_),error_);
+            build(reopened,"test",true,".","retested");
+            check(sign(deliver(reopened,{})),error_);
+        }
+        const auto row=rowFor("pure");
+        check(current("pure","impl").deliveryVersion==2 && current("pure","tests").deliveryVersion==1 &&
+              row["needsConfirmation"]==recover && row["status"]==(recover?"verifying":"completed"),
+              "Matching candidates did not restore a single confirmation path");
+        RequirementChecks::workspace(*requirements_,"p",row,"current",recover);
+        check(rowFor("pure")["status"]=="completed","Retest confirmation did not survive restart");
+    }
+
     bool Initialize(AgentApp::AgentViewApi* api) override {
         workspace_ = api->GetAgentModule<IDispatchWorkspace>("CollaborationModule");
         journal_ = api->GetAgentModule<IWorkflowJournal>("CollaborationModule");
@@ -571,6 +775,25 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         done_ = true;
         root_ = QFileInfo(QDir(QCoreApplication::instance()->property("agentapp.dataDirectory").toString()).filePath("../project")).canonicalFilePath();
         const auto pass = qEnvironmentVariable("AGENT_TEST_ACCEPTANCE_PASS");
+        if (pass.startsWith("reviews-")) {
+            if (pass=="reviews-seed") prepareReviews();
+            else if (!reviewRestart(pass)) { done_=false; return; }
+            std::puts("Verified integration acceptance");
+            QCoreApplication::quit();
+            return;
+        }
+        if (pass.startsWith("damage-")) {
+            damagedBranch(pass);
+            std::puts("Verified integration acceptance");
+            QCoreApplication::quit();
+            return;
+        }
+        if (pass.startsWith("branches")) {
+            branchScenario(pass);
+            std::puts("Verified integration acceptance");
+            QCoreApplication::quit();
+            return;
+        }
         if (pass=="pending-seed" || pass=="pending-restart") {
             interruptedRetest(pass=="pending-seed");
             std::puts("Verified integration acceptance");

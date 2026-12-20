@@ -16,12 +16,43 @@
 #include <QUuid>
 #include <QVariant>
 #include <algorithm>
+#ifdef Q_OS_MACOS
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <tuple>
 #include <utility>
 
 namespace {
+#ifdef Q_OS_MACOS
+// Pin each parent before creating a missing component. A pre-existing link
+// must not redirect even the first startup's directory creation.
+bool prepareProfile(const QString& path) {
+    if (path == "/" || path.startsWith("//") || path.split('/').contains("..")) return false;
+    constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    int parent = ::open("/",flags);
+    if (parent < 0) return false;
+    for (const auto& part : path.split('/',Qt::SkipEmptyParts)) {
+        const auto name = QFile::encodeName(part);
+        int next = ::openat(parent,name.constData(),flags);
+        if (next < 0 && errno == ENOENT &&
+            (::mkdirat(parent,name.constData(),0700) == 0 || errno == EEXIST))
+            next = ::openat(parent,name.constData(),flags);
+        ::close(parent);
+        if (next < 0) return false;
+        parent = next;
+    }
+    struct stat info{};
+    const bool safe = ::fstat(parent,&info) == 0 && info.st_uid == ::geteuid() && !(info.st_mode & 0022);
+    ::close(parent);
+    return safe;
+}
+#endif
+
 QString selectedPath(QString path) {
-    path = QDir::fromNativeSeparators(path.trimmed());
+    path = SessionDirectories::normalizedPath(QDir::fromNativeSeparators(path.trimmed()));
     if (path.startsWith("//") || path.split('/').contains("..") || !path.isValidUtf16() ||
         path.contains(QChar::Null) || !QDir::isAbsolutePath(path)) return {};
     return QDir::cleanPath(path);
@@ -40,7 +71,7 @@ bool validateRoot(const QString& path, const QString& expected, const ProjectFil
 }
 
 QString outputPath(const QString& root, const QString& value, QString& error, QString* identity = nullptr) {
-    auto path = QDir::fromNativeSeparators(value.trimmed());
+    auto path = SessionDirectories::normalizedPath(QDir::fromNativeSeparators(value.trimmed()));
     const bool useDefault = path.isEmpty();
     if (useDefault) path = QStringLiteral("Output");
     if (QDir::isRelativePath(path)) {
@@ -100,6 +131,12 @@ QString outputPath(const QString& root, const QString& value, QString& error, QS
             error = QStringLiteral("输出目录路径指向文件而非目录：%1").arg(current);
             return {};
         }
+#ifdef Q_OS_MACOS
+        if (ProjectFileAccess::Directory(current,&volume).resolved != current) {
+            error = QStringLiteral("输出目录与磁盘上的路径不一致，请重新选择：%1").arg(current);
+            return {};
+        }
+#endif
         if (volume.mapped() && ProjectFileAccess::Directory(current, &volume).resolved.compare(current, Qt::CaseInsensitive) != 0) {
             error = QStringLiteral("无法核对网络目录 %1，请检查映射和访问权限。").arg(QDir::toNativeSeparators(current));
             return {};
@@ -170,6 +207,10 @@ bool prepareProject(ProjectSetup& input, const AgentProject& before, AgentProjec
             return false;
         if (!next.onProjectVolume(path) && !identity.isNull()) next.directoryDriveIdentities.insert(path,identity);
     }
+#ifdef Q_OS_MACOS
+    // Two user entries may resolve to the very same directory on this volume.
+    if (!prepareDirectories(next.path,next.additionalDirectories,error)) return false;
+#endif
     next.outputDirectory = outputPath(next.path,input.outputDirectory,error);
     if (next.outputDirectory.isEmpty()) return false;
     QString identity = next.driveIdentityFor(next.outputDirectory);
@@ -198,6 +239,22 @@ bool ProjectModule::AcquireProfileLock(const QString& path) {
         info.nNumberOfLinks != 1) return false;
     lock_ = std::move(held);
     return true;
+#elif defined(Q_OS_MACOS)
+    // Atomic open and nonblocking exclusive lock. The descriptor owns the
+    // reservation until shutdown completes, including after a previous crash.
+    const int fd = ::open(QFile::encodeName(path).constData(),
+                          O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,0600);
+    if (fd < 0) return false;
+    auto file = std::make_unique<QFile>(path);
+    if (!file->open(fd,QIODevice::ReadWrite,QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        return false;
+    }
+    struct stat metadata{};
+    if (::fstat(fd,&metadata) || !S_ISREG(metadata.st_mode) || metadata.st_nlink != 1 ||
+        metadata.st_uid != ::geteuid() || ProjectFileAccess::handlePath(fd) != path) return false;
+    lock_ = std::move(file);
+    return true;
 #else
     lock_ = std::make_unique<QLockFile>(path);
     lock_->setStaleLockTime(0);
@@ -216,12 +273,24 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
         qCritical() << "AgentApp requires an absolute data directory";
         return false;
     }
+#ifdef Q_OS_MACOS
+    if (!prepareProfile(location)) {
+#else
     if (!QDir().mkpath(location)) {
+#endif
         qCritical() << "Cannot create AgentApp data directory" << location;
         return false;
     }
-    QDir dir(QDir(location).absolutePath());
-#ifdef Q_OS_WIN
+    QDir dir(SessionDirectories::normalizedPath(QDir(location).absolutePath()));
+#ifdef Q_OS_MACOS
+    const ProjectFileAccess::Directory opened(dir.path());
+    if (opened.resolved.isEmpty() || !opened.current() ||
+        opened.resolved.compare(dir.path(),Qt::CaseInsensitive) != 0) {
+        qCritical() << "Cannot verify AgentApp profile directory" << dir.path();
+        return false;
+    }
+    dir.setPath(opened.resolved);
+#elif defined(Q_OS_WIN)
     // Use the spelling returned by Windows for the existing profile. Never turn
     // a reparse point into a trusted root by resolving it here.
     {
@@ -261,12 +330,19 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
     activeId_ = state.value("activeProject").toString();
     if (!state.value("projects").isArray()) return false;
     QSet<QString> ids, childIds;
+#ifdef Q_OS_MACOS
+    QSet<QString> roots;
+#endif
     for (const auto value : state.value("projects").toArray()) {
         const auto row = value.toObject();
         AgentProject project{row.value("id").toString(), row.value("name").toString(), row.value("path").toString(),
                              row.value("initialMainModelProfileId").toString()};
         if (project.id.isEmpty() || project.name.isEmpty() || !QDir::isAbsolutePath(project.path) || ids.contains(project.id) || IsRemoved(project.id))
             return false;
+#ifdef Q_OS_MACOS
+        if (selectedPath(project.path) != project.path || roots.contains(project.path)) return false;
+        roots.insert(project.path);
+#endif
         if (!SessionDirectories::outsideScratch(project.path, error)) {
             qCritical().noquote() << error;
             return false;
@@ -326,7 +402,13 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
 }
 
 bool ProjectModule::OpenProject(const QString& path, QString& error) {
-    const auto root = selectedPath(path);
+    auto root = selectedPath(path);
+#ifdef Q_OS_MACOS
+    if (!root.isEmpty()) {
+        const auto drive = ProjectFileAccess::DriveBinding::forPath(root);
+        if (!SessionDirectories::checkRoot(root,drive,drive.identity(),error,&root)) return false;
+    }
+#endif
     if (root.isEmpty()) {
         error = QStringLiteral("请选择有效的项目根目录，请勿使用上级目录或直接输入网络共享路径。");
         return false;

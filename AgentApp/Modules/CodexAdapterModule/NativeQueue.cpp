@@ -1,5 +1,8 @@
 #include "CodexAdapterModule.h"
 #include "NativeHistory.h"
+#include "AgentStateFile.h"
+#include "../Shared/ProjectFileAccess.h"
+#include <QDir>
 
 #include <QCryptographicHash>
 #include <QDebug>
@@ -29,6 +32,35 @@ QString verifiedText(const QString& actor, const QString& thread, const QJsonObj
     const auto text = message.value("text").toString();
     return client == messageKey(actor,thread,text,nonce) ? text : QString{};
 }
+}
+
+// A positive queue observation survives a failed resume and a process restart.
+// Only a verified resume followed by successful queue reconciliation clears it.
+bool CodexAdapterModule::QueueEvidenceFor(const QString& actor, const QString& thread,
+                                           QueueEvidence action, const QString& id) {
+    const auto key = qMakePair(actor,thread);
+    if (action == QueueEvidence::Record) seenQueues_.insert(key);
+    if (action == QueueEvidence::CheckAbsent && seenQueues_.contains(key)) return false;
+    const auto project = ProductSession(actor).projectId;
+    const auto root = projects_->DataDirectory();
+    if (project.isEmpty() || actor.isEmpty() || thread.isEmpty() || !QDir::isAbsolutePath(root)) return false;
+    const QDir dir(QDir(root).filePath("native-queue-evidence"));
+    if (ProjectFileAccess::isLink(QFileInfo(dir.path())) ||
+        (action == QueueEvidence::Record && !dir.mkpath(".")) ||
+        (QFileInfo::exists(dir.path()) && (!dir.exists() || !dir.isReadable()))) return false;
+    const auto bytes = QJsonDocument(QJsonArray{project,actor,thread}).toJson(QJsonDocument::Compact);
+    const auto file = dir.filePath(QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()) + ".json");
+    const QFileInfo info(file);
+    if (ProjectFileAccess::isLink(info) || (info.exists() && !info.isFile())) return false;
+    if (action == QueueEvidence::CheckAbsent) return !info.exists();
+    if (action == QueueEvidence::Clear) {
+        if (info.exists() && !QFile::remove(file)) return false;
+        seenQueues_.remove(key);
+        return true;
+    }
+    QString error;
+    return !id.isEmpty() && id.size() <= 512 &&
+        AgentApp::StateFile::Save(file,{{"project",project},{"actor",actor},{"thread",thread},{"submission",id}},error);
 }
 
 void CodexAdapterModule::ReadNativeQueue(const QString& actor, const QString& thread, Reply reply, RpcReply unavailable) {
@@ -241,7 +273,7 @@ void CodexAdapterModule::CheckQueueStart(const QString& actor,quint64 request,in
     const auto thread = pending->thread;
     const auto submission = pending->id;
     ++pending->probes;
-    execution_->AwaitingConfirmation(actor,thread);
+    execution_->AwaitingConfirmation(actor,thread,request);
     auto ownsProbe = [this,actor,thread,request,attempt] {
         const auto current = nativeQueue_.constFind(actor);
         const auto session = sessions_.constFind(actor);

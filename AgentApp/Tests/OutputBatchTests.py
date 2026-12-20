@@ -100,21 +100,36 @@ class OutputBatchTests(RelayFixture):
         self.assertEqual(self.peer.paths.count("/v1/responses"), 2)
         self.assertFalse(any(e.get("recovery") == "native_correction" for e in self.events))
 
-    def test_native_correction_releases_only_corrected_queries(self):
+    def test_native_correction_releases_only_a_single_corrected_query(self):
         receipt = self.rejection([READS[0], WRITE], "correct")
         self.denied(request("other", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
-        status, wire = self.propose(READS[:2], "correct", receipt=receipt)
+        status, wire = self.propose(READS[:1], "correct", receipt=receipt)
         self.assertEqual(status, 200, wire)
         self.assertEqual(wire, self.peer.wire)
         self.assertNotIn(receipt.encode(), self.peer.requests[-1])
         self.assertNotIn(b"private report", self.peer.requests[-1])
         notes = [str(item["content"]) for item in json.loads(self.peer.requests[-1])["input"]
                  if item.get("role") == "developer"]
-        self.assertTrue(any(all(name in note for name in READERS) for note in notes), notes)
+        self.assertTrue(any("at most one authorized tool call" in note and "wait for its receipt" in note
+                            and "Never repeat" in note for note in notes), notes)
+        self.assertFalse(any("Group at most" in note for note in notes), notes)
+        offered = [tool["name"] for tool in json.loads(self.peer.requests[-1])["tools"]]
+        self.assertCountEqual(offered, [*READERS, *WRITERS])
         self.assertNotIn("run_project_command", str(notes))
         self.denied(request("correct", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=receipt)
         self.assertEqual(self.peer.paths.count("/v1/responses"), 2)
         self.assertEqual(sum(e.get("recovery") == "native_correction" for e in self.events), 1)
+
+    def test_two_independent_reads_are_valid_only_without_correction(self):
+        self.assertEqual(self.propose(READS[:2], "normal"), (200, self.peer.wire))
+        receipt = self.rejection([READS[0], WRITE], "paired")
+        self.stopped(READS[:2], "paired", receipt=receipt)
+        self.denied(request("paired", [USER], tools=TOOLS, parallel_tool_calls=False), receipt=receipt)
+        self.assertEqual(self.peer.paths.count("/v1/responses"), 3)
+        usage = self.relay.policy.with_name("provider-usage.jsonl")
+        rows = [json.loads(line) for line in usage.read_bytes().splitlines()]
+        self.assertEqual([row["retry"] for row in rows], [False, False, True])
+        self.assertEqual(len({row["task"] for row in rows}), 1)
 
     def stopped(self, calls, turn, **options):
         status, wire = self.propose(calls, turn, **options)
@@ -258,7 +273,7 @@ class OutputBatchTests(RelayFixture):
 
     def test_correction_cannot_replenish_the_task_retry_allowance(self):
         first = self.rejection(REPEATED, "first")
-        self.assertEqual(self.propose(READS[:2], "first", receipt=first)[0], 200)
+        self.assertEqual(self.propose(READS[:1], "first", receipt=first)[0], 200)
         second = self.rejection(READS, "another")
         status, wire = self.send(request("another", [USER], tools=TOOLS, parallel_tool_calls=False),receipt=second)
         self.assertEqual(status, 400, wire)

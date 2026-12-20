@@ -36,8 +36,22 @@
 
 namespace {
 
-QProcessEnvironment nativeEnvironment(const QString& home) {
+QProcessEnvironment nativeEnvironment(const QString& home, bool paired) {
     auto env = QProcessEnvironment::systemEnvironment();
+#ifdef Q_OS_MACOS
+    // Keep isolated fixture controls in the test host only. Neither a shell
+    // startup file nor an inherited interpreter path can select the runtime.
+    if (paired) {
+        env.clear();
+        env.insert("HOME",home);
+        env.insert("LANG","en_US.UTF-8");
+    }
+    env.insert("PATH","/usr/bin:/bin:/usr/sbin:/sbin");
+    env.insert("SHELL","/bin/zsh");
+    env.insert("ZDOTDIR","/var/empty");
+#else
+    Q_UNUSED(paired);
+#endif
     // Keep the host toolchain and protocol fixture controls. The relay alone
     // supplies model routing. External aliases, credentials and proxy settings
     // must not redirect the child or its local connection.
@@ -130,7 +144,8 @@ ThreadExecutionSnapshot threadExecutionSnapshot(const QJsonObject& thread, const
     // A live turn may not be in the rollout yet. Require an inactive thread and
     // one distinct terminal ID per entry, including when the history is empty.
     const auto state = thread["status"].toObject()["type"].toString();
-    snapshot.idle = (state == "idle" || state == "notLoaded") && snapshot.ended.size() == turns.size();
+    const bool failed = state == "systemError" && !turns.isEmpty() && turns.last().toObject()["status"] == "failed";
+    snapshot.idle = (state == "idle" || state == "notLoaded" || failed) && snapshot.ended.size() == turns.size();
     return snapshot;
 }
 
@@ -237,7 +252,7 @@ bool CodexAdapterModule::Launch(AgentApp::AgentModuleApi* api) {
         QString error;
         if (!RefreshSessionDirectory(error)) qWarning().noquote() << error;
     });
-    execution_->SetRecoveryHandler([this](const auto& work){ RecoverExecution(work); });
+    execution_->SetRecoveryHandler([this](const auto& work){ return RecoverExecution(work); });
     budgets_->SetDisconnectHandler([this](const QString& cause) {
         ready_ = false;
         if (transport_ && transport_->Active()) {
@@ -654,29 +669,39 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             }
         }
         const bool trackCandidate = verification || state.value("mode") != "standard" || WorkflowRules::requiresBuild(state);
-        if ((trackCandidate || (!direct && build)) &&
-            (TicketCapabilities::isProcess(handler) || handler == TicketCapabilities::Handler::Edit)) {
-            // Only the tool runner can supply the proof. Never parse a shell's stdout as an authenticated receipt.
-            if (trackCandidate && build &&
-                (!call.arguments.contains("fresh") || call.arguments.value("fresh").isBool()))
-                call.arguments["fresh"] = true;
-            done = [this,project=owner.projectId,key,number=work.number,revision=work.revision,
-                    thread=call.threadId,turn=call.turnId,tool=call.name,id=call.callId,handler,
-                    reply=std::move(done)](bool ok,const QString& output) {
-                auto proof = handler == TicketCapabilities::Handler::Process ? QJsonObject{} :
-                    QJsonDocument::fromJson(output.toUtf8()).object();
-                // Native item IDs are unique within a turn. Only the journal sees this host identity.
-                const auto identity = QJsonDocument(QJsonArray{key,thread,turn,id}).toJson(QJsonDocument::Compact);
-                proof["_host_execution"] = QString::fromLatin1(QCryptographicHash::hash(identity,QCryptographicHash::Sha256).toHex());
-                auto* journal = dynamic_cast<IWorkflowJournal*>(collaboration_);
-                QString error;
-                if (!journal || !journal->ObserveWorkflow(project,key,number,revision,tool,id,ok,proof,error)) {
-                    reply(false,QStringLiteral("操作已返回，开发流程未记账，请先核对现场。") + error);
-                    return;
-                }
-                reply(ok,output);
-            };
-        }
+        const auto execute = [&](const QStringList& writable) {
+            if ((trackCandidate || (!direct && build)) &&
+                (TicketCapabilities::isProcess(handler) || handler == TicketCapabilities::Handler::Edit)) {
+                // Only the tool runner can supply the proof. Never parse a shell's stdout as an authenticated receipt.
+                if (trackCandidate && build &&
+                    (!call.arguments.contains("fresh") || call.arguments.value("fresh").isBool()))
+                    call.arguments["fresh"] = true;
+                done = [this,project=owner.projectId,key,number=work.number,revision=work.revision,
+                        thread=call.threadId,turn=call.turnId,tool=call.name,id=call.callId,handler,
+                        runner,call,reply=std::move(done)](bool ok,const QString& output) {
+                    const auto evidence = TicketCapabilities::isProcess(handler) ? runner->ProcessEvidence(call) : QJsonObject{};
+                    // Only an authenticated pre-launch rejection leaves prior
+                    // build evidence untouched. A missing result stays unknown.
+                    if (!ok && evidence.value("started") == false) {
+                        reply(false,output);
+                        return;
+                    }
+                    auto proof = handler == TicketCapabilities::Handler::Process ? evidence :
+                        QJsonDocument::fromJson(output.toUtf8()).object();
+                    // Native item IDs are unique within a turn. Only the journal sees this host identity.
+                    const auto identity = QJsonDocument(QJsonArray{key,thread,turn,id}).toJson(QJsonDocument::Compact);
+                    proof["_host_execution"] = QString::fromLatin1(QCryptographicHash::hash(identity,QCryptographicHash::Sha256).toHex());
+                    auto* journal = dynamic_cast<IWorkflowJournal*>(collaboration_);
+                    QString error;
+                    if (!journal || !journal->ObserveWorkflow(project,key,number,revision,tool,id,ok,proof,error)) {
+                        reply(false,QStringLiteral("操作已返回，开发流程未记账，请先核对现场。") + error);
+                        return;
+                    }
+                    reply(ok,output);
+                };
+            }
+            runner->ExecuteIsolated(call, writable, QString::number(work.number), std::move(done));
+        };
         if (const auto active = ActiveWorkspaceOperation(key)) {
             if (active->threadId != call.threadId || active->turnId != call.turnId || active->callId != call.callId) {
                 done(false, QStringLiteral("当前工单的工作区操作尚未完成，请等待其回执。")); return;
@@ -686,7 +711,7 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
             call.cwd = active->cwd;
             call.rootDriveIdentity = active->rootDriveIdentity;
             call.ticketDirectory = active->ticketDirectory;
-            runner->ExecuteIsolated(call, owner.relativeDirectories, QString::number(work.number), std::move(done));
+            execute(owner.relativeDirectories);
             return;
         }
         QStringList writable;
@@ -697,7 +722,7 @@ void CodexAdapterModule::DispatchTool(ProjectToolCall call, IToolRunModule::Comp
         call.ticketDirectory = workspace->TicketDirectory(owner.projectId, work.number);
         if (!workspace->UsesProjectDirectory(owner.projectId,work.number))
             call.rootDriveIdentity = QStringLiteral("");
-        runner->ExecuteIsolated(call, writable, QString::number(work.number), std::move(done));
+        execute(writable);
         return;
     }
     // Temporary verification runs are owned by the child turn. Never borrow
@@ -1001,7 +1026,7 @@ CodexChatMessage CodexAdapterModule::TraceNativeItem(const QString& actor, const
 void CodexAdapterModule::Notify(CodexChatEvent event) {
     if (event.kind == CodexChatEvent::QueueCancelled) {
         auto live = sessions_.find(event.sessionId);
-        if (live != sessions_.end() && live->threadId == event.threadId) live->skillInputs = {};
+        if (live != sessions_.end() && live->threadId == event.threadId) live->skillChoices = {};
     }
     if (!children_.contains(event.sessionId) && event.kind==CodexChatEvent::TurnStarted) {
         const auto session = sessions_.constFind(event.sessionId);
@@ -1022,7 +1047,7 @@ void CodexAdapterModule::Notify(CodexChatEvent event) {
 
 void CodexAdapterModule::Failure(const QString& sessionId, const QString& message, bool needsReopen, bool threadMissing) {
     CancelNativeQueue(sessionId);
-    if (auto live = sessions_.find(sessionId); live != sessions_.end() && !live->queued) live->skillInputs = {};
+    if (auto live = sessions_.find(sessionId); live != sessions_.end() && !live->queued) live->skillChoices = {};
     if (needsReopen) execution_->Release(sessionId,{});
     const auto it = sessions_.constFind(sessionId);
     CodexChatEvent event{CodexChatEvent::Failure, sessionId};
@@ -1043,7 +1068,7 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
     nativeQueue_.clear();
     CancelRestore();
     localShell_.clear();
-    managedPowerShell_.clear();
+    managedShell_.clear();
     execution_->Disconnected();
     RecoverNativeTerminals();
     for (const auto& key : nativeStops_.keys()) FinishNativeStop(key,false);
@@ -1073,7 +1098,10 @@ void CodexAdapterModule::ProcessLost(const QString& cause) {
 void CodexAdapterModule::StartServer(const QString& endpoint) {
     const QString applicationDir = QCoreApplication::applicationDirPath();
     const auto* app = QCoreApplication::instance();
-    QString exe = QDir::fromNativeSeparators(app->property("agentapp.codexProgram").toString());
+    QString exe;
+#ifndef AGENTAPP_MAC_BUNDLE
+    exe = QDir::fromNativeSeparators(app->property("agentapp.codexProgram").toString());
+#endif
     std::optional<CodexTransport::Runtime> runtime;
     const auto paired = CodexExecutable::bundledPath(applicationDir);
     if (exe.isEmpty() || QDir::cleanPath(exe) == paired || QFileInfo(exe) == QFileInfo(paired)) {
@@ -1090,15 +1118,15 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
         ProcessLost(QStringLiteral("无法建立 Codex 会话目录：") + home);
         return;
     }
-    auto environment = nativeEnvironment(home);
+    auto environment = nativeEnvironment(home,runtime.has_value());
     QString pathError;
 #ifdef Q_OS_WIN
     if (!NativeCommandEnvironment::configure(environment,pathError)) {
         ProcessLost(QStringLiteral("无法配置受管 Windows PowerShell。") + pathError);
         return;
     }
-    managedPowerShell_ = QDir::fromNativeSeparators(environment.value("CODEX_POWERSHELL_PATH"));
-    if (!QDir::isAbsolutePath(managedPowerShell_)) {
+    managedShell_ = QDir::fromNativeSeparators(environment.value("CODEX_POWERSHELL_PATH"));
+    if (!QDir::isAbsolutePath(managedShell_)) {
         ProcessLost(QStringLiteral("受管 Windows PowerShell 缺少有效的程序路径，请检查应用部署。"));
         return;
     }
@@ -1125,7 +1153,14 @@ void CodexAdapterModule::StartServer(const QString& endpoint) {
     args << "-c" << "features.memories=false"
          << "-c" << "memories.generate_memories=false"
          << "-c" << "memories.use_memories=false";
+#ifdef Q_OS_MACOS
+    args << "-c" << "features.shell_snapshot=false" << "-c" << "features.shell_snapshot_v2=false"
+         << "-c" << "allow_login_shell=false";
+#endif
     args << "app-server" << "--listen" << "stdio://";
+#ifdef Q_OS_MACOS
+    if (runtime) args << "--gamesprout-managed-session";
+#endif
     ++connectionGeneration_;
     transport_->Start(exe, args, home, environment, runtime);
 }
@@ -1220,12 +1255,18 @@ void CodexAdapterModule::EnsureNativeConnection() {
                                 transport_->Kill();
                                 return;
                             }
-                            if (!managedPowerShell_.isEmpty() && (name != "powershell" ||
-                                QDir::fromNativeSeparators(shell["path"].toString()).compare(managedPowerShell_,Qt::CaseInsensitive) != 0)) {
+#ifdef Q_OS_MACOS
+                            managedShell_.clear();
+                            if (name == "zsh" && shell["path"] == "/bin/zsh") managedShell_ = "/bin/zsh";
+                            else qWarning().noquote() << QStringLiteral("Codex 未确认 /bin/zsh，本次连接已禁用原生 macOS 命令。");
+#elif defined(Q_OS_WIN)
+                            if (!managedShell_.isEmpty() && (name != "powershell" ||
+                                QDir::fromNativeSeparators(shell["path"].toString()).compare(managedShell_,Qt::CaseInsensitive) != 0)) {
                                 // The native runtime may silently fall back to another system shell.
-                                managedPowerShell_.clear();
+                                managedShell_.clear();
                                 qWarning().noquote() << QStringLiteral("Codex 未确认随包的受管 PowerShell 路径，本次连接已禁用原生 Windows 命令。");
                             }
+#endif
                             localShell_ = name;
                             ready_ = true;
                             FinishSkillConnection(true);
@@ -1341,13 +1382,26 @@ bool CodexAdapterModule::ResolveModel(const QString& actor, ModelSelection& mode
     return true;
 }
 
-void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
-    if (RecoverNativeChild(work)) return;
-    if (work.threadId.trimmed().isEmpty() || recoveringThreads_.contains(work.threadId)) return;
+QSet<QString> CodexAdapterModule::PendingClaims(const QString& actor, const QString& thread) const {
+    const auto ids = productSessions_->PendingSubmissionIds(actor,thread);
+    QSet<QString> result(ids.cbegin(),ids.cend());
+    const auto owner = ProductSession(actor);
+    if (owner.id == actor && owner.threadId == thread) {
+        NativeSpecBinding pending{owner.projectId,actor,thread};
+        QString error;
+        if (pending.read(projects_->DataDirectory(),{},error) && !pending.submission.isEmpty())
+            result.insert(pending.submission);
+    }
+    return result;
+}
+
+bool CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
+    if (work.threadId.trimmed().isEmpty() || recoveringThreads_.contains(work.threadId)) return false;
+    if (work.ephemeral) return work.phase == "recovering" && work.actor != work.owner && RecoverNativeChild(work);
     // A page already on the wire goes first. Once admitted, this probe owns
     // the thread until it finishes, including when a page is requested later.
     const auto session = sessions_.constFind(work.actor);
-    if (session != sessions_.cend() && session->threadId == work.threadId && session->pageRequest) return;
+    if (session != sessions_.cend() && session->threadId == work.threadId && session->pageRequest) return false;
     // A foreground open owns its thread from config/read through publication.
     // Keep detached probes for other threads independent, even for the same owner.
     auto detached = [this,work] {
@@ -1364,7 +1418,7 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
                 live.phase == "recovering" && !live.ephemeral) return true;
         return false;
     };
-    if (!detached()) return;
+    if (!detached()) return false;
     const auto probe = std::make_shared<DetachedRecovery>();
     recoveringThreads_.insert(work.threadId,probe);
     // The RPC already on the wire drains once. A waiting open supersedes its
@@ -1386,7 +1440,8 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
                 const auto release = qScopeGuard(finish);
                 if (!current() || reply.contains("method")) return;
                 if (missing) {
-                    if (work.turnId.isEmpty() && nativeThreadAbsent(reply,work.threadId))
+                    if (work.turnId.isEmpty() && nativeThreadAbsent(reply,work.threadId) &&
+                        QueueEvidenceFor(work.actor,work.threadId,QueueEvidence::CheckAbsent))
                         execution_->Reconcile(work.projectId,work.owner,work.actor,work.threadId,{},{});
                     return;
                 }
@@ -1430,10 +1485,29 @@ void CodexAdapterModule::RecoverExecution(const ProjectExecutionWork& work) {
         },10000);
     },work.threadId,work.turnId,{},[finish,confirm](NativeHistory::Page page,const QString& failure) {
         if (!failure.isEmpty()) return finish();
-        for (const auto entry : page.reconciled) page.turns.append(entry);
+        for (const auto entry : page.reconciled) page.turns.prepend(entry);
+        for (const auto entry : page.olderClaims) page.turns.prepend(entry);
         confirm(std::move(page.turns),false);
-    });
+    },work.turnId.isEmpty() ? PendingClaims(work.actor,work.threadId) : QSet<QString>{});
+    return true;
 }
+
+// Only this thread's notifications wait for its first native history page.
+struct CodexAdapterModule::Resume {
+    QString session, id;
+    DispatchToolScope scope;
+    DocumentOutput::Replay documents;
+    QJsonObject thread;
+    QJsonArray turns, items, reconciled, olderClaims;
+    CodexChatEvent snapshot{CodexChatEvent::Snapshot};
+    QJsonObject previousOutcome;
+    QString receipt, receiptTurn, admittedTurn;
+    QSet<QPair<QString,QString>> rejectedCalls;
+    std::deque<QJsonObject> deferred;
+    qsizetype turnIndex = 0, itemIndex = -1;
+    bool reconciling = false, published = false;
+    bool cancelled = false;
+};
 
 void CodexAdapterModule::OpenThread(const QString& sessionId) {
     const auto thread = sessions_.value(sessionId).threadId;
@@ -1531,7 +1605,7 @@ QJsonObject CodexAdapterModule::ThreadParams(const QString& sessionId, const QJs
     QJsonObject chatConfig{
         {"model_reasoning_effort", "none"},
         // Registration survives changes of mode. BindContext grants each turn separately.
-        {"features.shell_tool", !isChild && !managedPowerShell_.isEmpty()},
+        {"features.shell_tool", !isChild && !managedShell_.isEmpty()},
         {"features.unified_exec", true}, {"features.unified_exec_tty", false}, {"allow_login_shell", false},
         {"features.view_image", false}, {"features.goals", false},
         {"features.multi_agent_v2", false}, {"agents.enabled", false},
@@ -1560,7 +1634,11 @@ QJsonObject CodexAdapterModule::ThreadParams(const QString& sessionId, const QJs
     chatConfig.insert("model_post_turn_compact_threshold_percent", 0);
     chatConfig.insert("features.async_compaction", false);
     chatConfig.insert("features.token_budget", false);
-#ifdef Q_OS_WIN
+#ifdef Q_OS_MACOS
+    chatConfig.insert("features.shell_snapshot",false);
+    chatConfig.insert("features.shell_snapshot_v2",false);
+    chatConfig.insert("shell_environment_policy.set",QJsonObject{{"ZDOTDIR","/var/empty"},{"SHELL","/bin/zsh"}});
+#elif defined(Q_OS_WIN)
     // Without a Windows sandbox backend Codex silently downgrades workspace-write to read-only.
     chatConfig.insert("windows.sandbox", "unelevated");
 #endif
@@ -1789,8 +1867,11 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
                 && (running || threadExecutionSnapshot(thread,id).idle);
             const auto effectivePolicy = it->isolatedWorkOrder || explaining || retainedReadOnly ? readOnly : policy;
             it->spec = {ProductSession(ExecutionOwner(sessionId)).projectId,sessionId,id};
-            if (params.contains("threadId") && !history.isEmpty() &&
-                !RestoreSpec(sessionId,*it,history,resumedTurn,budgetError)) {
+            auto specHistory = history;
+            if (const auto state = restoring_.value(id))
+                for (const auto header : std::as_const(state->olderClaims)) specHistory.prepend(header);
+            if (params.contains("threadId") && !specHistory.isEmpty() &&
+                !RestoreSpec(sessionId,*it,specHistory,resumedTurn,budgetError)) {
                 Failure(sessionId,budgetError,true);
                 return;
             }
@@ -1865,6 +1946,24 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
                     if (WorkflowRules::verificationOnly(progress)) it->output.restrictToVerification();
                 }
             }
+            // The native turn may have started before the host could persist
+            // turnTasks. Validate the unique submission before any relay bind.
+            if (running && !isChild && !it->isolatedWorkOrder) {
+                const auto submission = history.last().toObject()["clientTurnId"].toString();
+                const auto state = restoring_.value(id);
+                const auto confirmed = productSessions_->TaskIdentity(sessionId,id,resumedTurn);
+                const auto pending = productSessions_->PendingTaskIdentity(sessionId,id,submission);
+                const auto task = confirmed.isEmpty() ? pending : confirmed;
+                static const QRegularExpression key(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+                if (!state || submission.isEmpty() || state->snapshot.confirmedTurns.value(submission) != resumedTurn ||
+                    !key.match(task).hasMatch() || (!pending.isEmpty() && task != pending) ||
+                    (!it->output.taskId.isEmpty() && it->output.taskId != task)) {
+                    Request("thread/unsubscribe", {{"threadId",id}}, {});
+                    Failure(sessionId,QStringLiteral("恢复回合的提交或任务身份缺失或冲突，未重新绑定费用。"),true);
+                    return;
+                }
+                it->output.taskId = task;
+            }
             // A continuing turn keeps the relay binding established when it started.
             if (!(running && !it->pendingModelResume.isEmpty()) &&
                 !BindContext(sessionId, id, it->roots, effectivePolicy,
@@ -1884,23 +1983,6 @@ void CodexAdapterModule::RequestThread(const QString& sessionId, const QJsonObje
     else ResumeThreadPage(sessionId,params,apply);
 }
 
-// Only this thread's notifications wait for its first native history page.
-struct CodexAdapterModule::Resume {
-    QString session, id;
-    DispatchToolScope scope;
-    DocumentOutput::Replay documents;
-    QJsonObject thread;
-    QJsonArray turns, items, reconciled;
-    CodexChatEvent snapshot{CodexChatEvent::Snapshot};
-    QJsonObject previousOutcome;
-    QString receipt, receiptTurn, admittedTurn;
-    QSet<QPair<QString,QString>> rejectedCalls;
-    std::deque<QJsonObject> deferred;
-    qsizetype turnIndex = 0, itemIndex = -1;
-    bool reconciling = false, published = false;
-    bool cancelled = false;
-};
-
 void CodexAdapterModule::ResumeNativeThread(const QString& actor, const QJsonObject& params, ResumeReply reply,
                                             const std::shared_ptr<Resume>& restore) {
     const auto thread = params.value("threadId").toString();
@@ -1919,7 +2001,8 @@ void CodexAdapterModule::ResumeNativeThread(const QString& actor, const QJsonObj
     const auto canConfirm = [this,actor,thread,reserved=nativeQueue_.contains(actor)] {
         const auto live = sessions_.constFind(actor);
         return !reserved && !nativeQueue_.contains(actor) && sessionByThread_.value(thread,actor) == actor &&
-               live != sessions_.cend() && !live->queued && !live->startingTurn && live->turnId.isEmpty();
+               live != sessions_.cend() && !live->queued && !live->startingTurn && live->turnId.isEmpty() &&
+               QueueEvidenceFor(actor,thread,QueueEvidence::CheckAbsent);
     };
     const auto fail = [this,actor,thread,current,canConfirm,reply](const QString& error,bool missing = false) {
         if (!current()) return;
@@ -1957,20 +2040,36 @@ void CodexAdapterModule::ResumeNativeThread(const QString& actor, const QJsonObj
     // A different CLI can drain its queue as soon as resume loads the thread.
     // Check this process before every resume, including a model switch with an
     // already admitted input. Never reconcile or delete that input here.
-    ReadNativeQueue(actor,thread,[this,actor,thread,params,current,verify,fail,reply](const QJsonObject& row,const QString& error) {
+    ReadNativeQueue(actor,thread,[this,actor,thread,params,current,verify,fail,reply,restore](const QJsonObject& row,const QString& error) {
         if (!current()) return;
         if (!error.isEmpty()) return fail(error);
+        if (restore && !row.isEmpty() && !QueueEvidenceFor(actor,thread,QueueEvidence::Record,row["id"].toString()))
+            return fail(QStringLiteral("无法保存待发输入的核对记录，已保留原生线程。"));
         const auto local = nativeQueue_.constFind(actor);
         if (local != nativeQueue_.cend() && (local->thread != thread || local->request || local->id.isEmpty() ||
             row["id"] != local->id || row["clientUserMessageId"] != local->client))
             return fail(QStringLiteral("原生队列与本次获准的输入不一致。"));
         // A listed submission is positive evidence even if the store vanishes
         // between these two RPCs. A later absence cannot revoke that evidence.
-        RequestRpc("thread/resume",params,[current,verify,reply,sawInput=!row.isEmpty(),deadline=QDeadlineTimer(30000)]
+        RequestRpc("thread/resume",params,[this,current,verify,reply,restore,thread,sawInput=!row.isEmpty(),deadline=QDeadlineTimer(30000)]
                    (const QJsonObject& response) {
             if (!current()) return;
             if (response.contains("error")) return verify(response,deadline,false,sawInput);
-            reply(response["result"].toObject(),{},false);
+            const auto result = response["result"].toObject();
+            const auto metadata = result["thread"].toObject();
+            if (restore || metadata["id"] != thread || metadata["status"].toObject()["type"] != "systemError")
+                return reply(result,{},false);
+            // Model switches skip the display restore. Require fresh terminal
+            // headers here too, without touching the queue or replaying items.
+            NativeHistory::Probe(HistoryRequest(current,10000),thread,{},{},
+                [current,reply,result,metadata](NativeHistory::Page page,const QString& error) {
+                    if (!current()) return;
+                    auto checked = result;
+                    auto native = metadata;
+                    native["turns"] = page.turns;
+                    checked["thread"] = native;
+                    reply(checked,error,false);
+                });
         },30000);
     },[verify,deadline=QDeadlineTimer(30000)](const QJsonObject& response) { verify(response,deadline,true,false); });
 }
@@ -2026,7 +2125,9 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
             }
             const auto type = metadata.value("status").toObject().value("type").toString();
             const bool active = !page.turns.isEmpty() && page.turns.last().toObject().value("status") == "inProgress";
-            if (failure.isEmpty() && type != (active ? "active" : "idle"))
+            const bool failed = type == "systemError" && !page.turns.isEmpty() &&
+                                page.turns.last().toObject()["status"] == "failed";
+            if (failure.isEmpty() && !failed && type != (active ? "active" : "idle"))
                 failure = QStringLiteral("原生线程状态与最近回合不一致，尚未确认空闲，已保留输入。");
             if (!failure.isEmpty()) {
                 FinishRestore(state);
@@ -2037,6 +2138,7 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
             state->receiptTurn = page.receiptTurn;
             state->snapshot.confirmedTurns = std::move(page.confirmedTurns);
             state->reconciled = page.reconciled;
+            state->olderClaims = std::move(page.olderClaims);
             auto hydrated = metadata;
             hydrated["turns"] = page.turns;
             auto response = result;
@@ -2049,6 +2151,8 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
             const auto activeTurn = active ? page.turns.last().toObject().value("id").toString() : QString{};
             auto reconciled = [this,actor,thread,state,apply,activeTurn,publish=std::move(publish)](QString error) mutable {
                 if (restoring_.value(thread) != state) return;
+                if (error.isEmpty() && !QueueEvidenceFor(actor,thread,QueueEvidence::Clear))
+                    error = QStringLiteral("无法更新待发输入的核对记录，已保留原生线程。");
                 if (!error.isEmpty()) {
                     FinishRestore(state);
                     apply({},error,false);
@@ -2059,7 +2163,7 @@ void CodexAdapterModule::ResumeThreadPage(const QString& actor, const QJsonObjec
                 else publish();
             };
             ReconcileNativeQueue(actor,thread,std::move(reconciled));
-        },QSet<QString>(pending.cbegin(),pending.cend()));
+        },QSet<QString>(pending.cbegin(),pending.cend()),PendingClaims(actor,thread));
     },state);
 }
 
@@ -2108,7 +2212,7 @@ void CodexAdapterModule::LoadEarlierTurns(const QString& actor, const QString& t
                     if (message.role == "user" || message.role == "assistant")
                         earlier.history.append(std::move(message));
                 }
-                NativeTurnOutcome::appendFailure(earlier.history,turn);
+                AppendTurnOutcome(earlier.history,actor,thread,turn);
                 observeTerminal(*trace_,TraceRef(actor,thread,id),turn);
             }
             Notify(std::move(earlier));
@@ -2182,7 +2286,7 @@ void CodexAdapterModule::FindEarlierTopic(const std::shared_ptr<TopicSearch>& se
                 const auto item = raw.toObject();
                 if (item.value("type") == "userMessage") {
                     const auto text = chatMessage(id,item).text;
-                    if (!text.isEmpty()) replay.user(older,search->actor,search->thread,id,text);
+                    if (!text.isEmpty()) replay.user(older,id,text);
                 } else replay.observe(item);
             }
             auto status = turn.value("status").toString();
@@ -2191,7 +2295,7 @@ void CodexAdapterModule::FindEarlierTopic(const std::shared_ptr<TopicSearch>& se
         }
         older.sources = replay.sources;
         older.missingSource = replay.missingSource();
-        search->topic.prepend(older,search->actor,search->thread);
+        search->topic.prepend(older);
         if (!search->topic.incomplete() || page.earlier.isEmpty())
             return search->done(search->topic,{});
         search->cursor = page.earlier;
@@ -2246,12 +2350,35 @@ void CodexAdapterModule::Restore(const QString& sessionId, const QJsonObject& th
         CodexChatEvent terminal{CodexChatEvent::RestoredTurnResult,sessionId,id,turn.value("id").toString()};
         terminal.lastTurnStatus = turn.value("status").toString();
         terminal.lastTurnError = turn.value("error").toObject().value("message").toString();
-        if (!turn.value("items").toArray().isEmpty() && HistoryScope(sessionId,turn).number > 0)
+        if (!turn.value("items").toArray().isEmpty() && HistoryScope(sessionId,turn).number > 0) {
+            // A reconciled turn is outside the visible page. Restore its own
+            // assignment and public notes before notification can admit a retry.
+            const auto scope = BeginHistoryTurn(sessionId,id,turn);
+            for (const auto value : turn.value("items").toArray()) {
+                const auto item = value.toObject();
+                if (item["type"] == "agentMessage" && item["phase"] == "commentary")
+                    TraceNativeItem(sessionId,id,terminal.turnId,item,true,scope);
+            }
+            observeTerminal(*trace_,TraceRef(sessionId,id,terminal.turnId),turn);
             terminal.recovery = NativeTurnOutcome::capture(nullptr,sessionId,id,turn).recovery;
+        }
         Notify(std::move(terminal));
     }
     RestoreBatch(state);
 }
+QString CodexAdapterModule::AppendTurnOutcome(QVector<CodexChatMessage>& history, const QString& actor,
+                                              const QString& thread, const QJsonObject& turn) const {
+    NativeTurnOutcome::appendFailure(history,turn);
+    const auto id = turn.value("id").toString();
+    const auto* workflow = dynamic_cast<const ISessionWorkflow*>(collaboration_);
+    if (!workflow || turn.value("status") != "completed" || id.isEmpty()) return {};
+    const auto reason = workflow->AcceptanceFailure(ProductSession(actor).projectId,actor,thread,id);
+    if (reason.isEmpty()) return {};
+    const auto message = QStringLiteral("原生执行已完成，任务尚未通过验收。") + reason;
+    history.append(CodexChatMessage{id + "/turn_failure",QStringLiteral("turn_failure"),message});
+    return message;
+}
+
 void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
     const auto& sessionId = state->session;
     const auto& id = state->id;
@@ -2308,7 +2435,7 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
                     state->scope.turnId == turnId && !state->scope.number) {
                     auto current = sessions_.find(sessionId);
                     if (current != sessions_.end() && current->threadId == id) {
-                        state->documents.user(current->documents,sessionId,id,turnId,message.text);
+                        state->documents.user(current->documents,turnId,message.text);
                         if (snapshot.lastTurnStatus == "inProgress" && !current->output.explanationOnly &&
                             current->origin.turnId != turnId)
                             current->origin = {id,turnId,current->documents.lastUserRequest};
@@ -2319,8 +2446,9 @@ void CodexAdapterModule::RestoreBatch(const std::shared_ptr<Resume>& state) {
             }
             // A rollout can restore events without the authoritative native outcome.
             if (terminal && !turnId.isEmpty()) {
-                NativeTurnOutcome::appendFailure(snapshot.history,turn);
+                const auto acceptanceError = AppendTurnOutcome(snapshot.history,sessionId,id,turn);
                 const bool hostFailure = state->documents.finish(snapshot.lastTurnStatus,snapshot.lastTurnError);
+                if (!hostFailure && !acceptanceError.isEmpty()) snapshot.lastTurnError = acceptanceError;
                 if (hostFailure) {
                     trace_->Observe(TraceRef(sessionId,id,turnId),"state","failed",snapshot.lastTurnError,
                                     0,{},{},turn["completedAtMs"].toInteger(-1));
@@ -2481,8 +2609,11 @@ void CodexAdapterModule::PrepareTurn(const QString& sessionId, const QString& te
         if (it == sessions_.end() || it->threadId != id || !it->opening || it->workspaceCheck != check) return;
         it->opening = false;
         const auto thread = result["thread"].toObject();
+        const auto status = thread["status"].toObject()["type"].toString();
+        const bool idle = (status == "idle" && !thread.contains("turns")) ||
+                          ((status == "idle" || status == "systemError") && threadExecutionSnapshot(thread,id).idle);
         if (!error.isEmpty() || thread["id"] != id || result["model"] != it->model.model ||
-            (result.contains("modelProvider") && result["modelProvider"] != "gamesprout") || thread["status"].toObject()["type"] != "idle" ||
+            (result.contains("modelProvider") && result["modelProvider"] != "gamesprout") || !idle ||
             !it->workspace.current(*projects_,ProductSession(ExecutionOwner(sessionId))) ||
             !it->workspace.normalize(result, "sandbox", false)) {
             it->startingTurn = false;
@@ -2552,13 +2683,15 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
         Failure(sessionId,error);
         return;
     }
-    it->skillInputs = {};
+    it->skillChoices = {};
+    QJsonArray checked;
     if ((!skills.isEmpty() && (kind != CodexInputKind::User || owner != sessionId || resume)) ||
-        !BindNativeSkills(sessionId,roots,skills,it->skillInputs,error)) {
+        !BindNativeSkills(sessionId,roots,skills,checked,error)) {
         execution_->Release(sessionId,{});
         Failure(sessionId,error.isEmpty() ? QStringLiteral("当前回合不能使用所选技能。") : error);
         return;
     }
+    it->skillChoices = skills;
     it->roots = roots;
     it->queued = true;
     auto ready = [this,sessionId,thread,owner,project,mode,kind,frozenSpecRevision,resume=std::move(resume)]
@@ -2663,6 +2796,19 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
                 return;
             }
         }
+        if (kind == CodexInputKind::User && owner == sessionId) {
+            // SessionModule persists this identity with the native submission.
+            // The topic text, prior page and current attempt never select a budget.
+            auto& plan = current->output;
+            plan.taskId = productSessions_->TaskIdentity(sessionId,thread,plan.sourceTurn);
+            static const QRegularExpression taskKey(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+            if (!taskKey.match(plan.taskId).hasMatch() || (plan.continuation && plan.sourceTurn.isEmpty())) {
+                current->startingTurn = false;
+                execution_->Release(sessionId,{});
+                Failure(sessionId,QStringLiteral("无法核对本次提交与原任务的费用归属，未发送请求。"));
+                return;
+            }
+        }
         if (current->output.verificationOnly) current->output.restrictToVerification();
         if (!InheritSpec(sessionId,*current,outputError)) {
             current->startingTurn = false;
@@ -2735,7 +2881,7 @@ void CodexAdapterModule::SendInput(const QString& sessionId, const QString& text
     }
 }
 
-void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text, CodexInputKind kind) {
+void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text, CodexInputKind kind, const QJsonArray& skills) {
     auto it = sessions_.find(sessionId);
     if (it == sessions_.end()) return;
     ModelSelection selected;
@@ -2760,6 +2906,10 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
             !it->isolatedWorkOrder && !children_.contains(sessionId) &&
             (!CoordinatesProject(sessionId) || CanPublishOutput(sessionId,*it)))) {
         PrepareDocument(sessionId,text);
+        return;
+    }
+    if (!it->skillChoices.isEmpty() && skills.isEmpty()) {
+        VerifyQueuedSkills(sessionId,text,kind);
         return;
     }
     it->dispatch = {};
@@ -2852,7 +3002,9 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
                 "Respect the ticket's restrictions and assigned write scope. For default output, output_directory "
                 "alone grants no access. Require ticket_output_directory and an enabled file tool. "
                 "If the required destination is unavailable, report the constraint on this ticket without redirecting writes. "
-                "An @output destination permits only ticket_create_file or ticket_stage_text(kind=file) for new files. "
+                "For @output create new files only. Use ticket_create_file directly or stage text at the same "
+                "authorized path with ticket_stage_text. Use kind=more until the final kind=file, linking "
+                "previous_id to the prior draft_id. Commit the final draft_id once with ticket_create_file. "
                 "Keep its complete prefix in both creation and delivery paths. It is not a read or command root. "
                 "Deliver verified results through collaboration_request(action=deliver). Use path_base=project for "
                 "project-relative attachments. Only a successful receipt confirms delivery. ");
@@ -2896,13 +3048,23 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
             instructions += it->output.instructions();
         } else if (terminal) {
             instructions += projectEditInstructions() + inspectionInstructions();
-            if (it->nativeCommands) instructions += QStringLiteral(
+            if (it->nativeCommands) {
+#ifdef Q_OS_MACOS
+                instructions += QStringLiteral(
+                "For macOS use the published exec_command in /bin/zsh, starting in cwd. "
+                "Omit shell and login. Use write_stdin only for a live session from this turn. "
+                "Keep temporary files in a private temporary directory and remove them before exiting. ");
+#else
+                instructions += QStringLiteral(
                 "For Windows work use the published exec_command in managed Windows PowerShell, starting in cwd. "
                 "Omit shell and login. Use write_stdin only to follow a live session started in this turn. "
                 "The host allocates and reclaims a private directory for each command. Put every one-off script, "
-                "cache and temporary file in $env:AGENTAPP_SCRATCH and finish using it in that same command. "
+                "cache and temporary file in $env:AGENTAPP_SCRATCH and finish using it in that same command. ");
+#endif
+                instructions += QStringLiteral(
                 "Never guess the output root. A saved script has not run. "
                 "Wait for the actual exit code, verify requested artifacts and report failures. ");
+            }
             if (it->output.projectCommands) instructions += QStringLiteral(
                 "When published, run_project_command is optional for Linux work. It runs offline /bin/sh in a fresh "
                 "private copy of one assigned root. Use /tmp for scratch files. Changes in that copy do not persist.");
@@ -2918,16 +3080,25 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
     } else {
         QJsonArray input{QJsonObject{{"type", "text"}, {"text", text}}};
         if (isProductSession && !it->resume)
-            for (const auto& skill : std::as_const(it->skillInputs)) input.append(skill);
+            for (const auto& skill : skills) input.append(skill);
         params["input"] = input;
     }
     const bool bindUser = isProductSession && kind == CodexInputKind::User && it->spec.revision >= 0;
     const auto submittedInput = params.value("input").toArray();
-    if (!PrepareNativeChildTurn(sessionId,params,budgetError) ||
-        !PrepareQueueStart(sessionId,params,budgetError) ||
-        !execution_->Submitting(sessionId,it->threadId,it->isolatedDynamicTools) ||
-        (isProductSession && !productSessions_->RecordProjectTurnSubmission(sessionId,text,params.value("queuedSubmissionId").toString())) ||
-        (bindUser && !it->spec.stage(projects_->DataDirectory(),params.value("queuedSubmissionId").toString(),submittedInput,it->output.userRequest,budgetError))) {
+    const auto startRequest = ++nextStartRequest_;
+    const bool prepared = PrepareNativeChildTurn(sessionId,params,budgetError) &&
+        PrepareQueueStart(sessionId,params,budgetError) &&
+        execution_->Submitting(sessionId,it->threadId,startRequest,it->isolatedDynamicTools);
+    const auto submission = params.value("queuedSubmissionId").toString();
+    const bool recorded = prepared && (!isProductSession ||
+        productSessions_->RecordProjectTurnSubmission(sessionId,text,submission,it->output.sourceTurn));
+    if (!recorded || (bindUser && !it->spec.stage(projects_->DataDirectory(),submission,submittedInput,
+                                                   it->output.userRequest,budgetError))) {
+        if (recorded && !submission.isEmpty()) {
+            QString rollback;
+            if (!productSessions_->RejectPendingSubmission(sessionId,it->threadId,submission,rollback))
+                budgetError += rollback;
+        }
         StopNativeCommands(sessionId,*it);
         CloseReviewerRoute(sessionId, *it);
         it->startingTurn = false;
@@ -2935,8 +3106,8 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
         Failure(sessionId,QStringLiteral("无法保存项目执行位置或规格绑定，回合尚未提交。") + budgetError);
         return;
     }
-    it->skillInputs = {};
-    it->startRequest = ++nextStartRequest_;
+    it->skillChoices = {};
+    it->startRequest = startRequest;
 #ifdef Q_OS_WIN
     // Only a command launcher created for this submission can receive its
     // destination, even if a later turn happens to reuse an earlier call id.
@@ -2945,7 +3116,7 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
     it->nativeStart = (quint64(now.dwHighDateTime) << 32) | now.dwLowDateTime;
 #endif
     StartQueuedTurn(sessionId,params,
-        [this, sessionId, thread=it->threadId, request=it->startRequest]
+        [this, sessionId, thread=it->threadId, request=it->startRequest, submission]
         (const QJsonObject&, const QString& error) {
             auto current = sessions_.find(sessionId);
             if (current == sessions_.end() || current->threadId != thread || current->startRequest != request) return;
@@ -2958,8 +3129,10 @@ void CodexAdapterModule::StartTurn(const QString& sessionId, const QString& text
             StopNativeCommands(sessionId,*current);
             CloseReviewerRoute(sessionId,*current);
             current->startingTurn = false;
-            execution_->Release(sessionId,{});
-            Failure(sessionId,error);
+            if (!execution_->RejectSubmission(sessionId,thread,request)) return;
+            QString rollback;
+            if (!submission.isEmpty()) productSessions_->RejectPendingSubmission(sessionId,thread,submission,rollback);
+            Failure(sessionId,error + rollback);
         });
 }
 

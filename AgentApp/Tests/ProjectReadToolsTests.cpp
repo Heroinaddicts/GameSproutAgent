@@ -37,7 +37,8 @@ QString sha(const QByteArray& bytes) {
 void exerciseEdits() {
     QTemporaryDir temp;
     expect(temp.isValid(), "Could not create edit fixture");
-    const auto root = temp.path();
+    const auto root = QFileInfo(temp.path()).canonicalFilePath();
+    expect(!root.isEmpty(), "Could not resolve edit fixture");
     std::atomic_bool cancel(false);
     auto call = [&](const QString& tool, const QJsonObject& args) {
         const auto r = ProjectReadTools::Execute(root, tool, args, cancel);
@@ -179,7 +180,9 @@ void exerciseOutput(const QDir& temp) {
 void exercise() {
     QTemporaryDir fixture;
     expect(fixture.isValid(), "Could not make isolated directory");
-    QDir temp(fixture.path());
+    const auto path = QFileInfo(fixture.path()).canonicalFilePath();
+    expect(!path.isEmpty(), "Could not resolve test root");
+    QDir temp(path);
     expect(temp.mkpath("project/src") && temp.mkpath("project/.git") && temp.mkpath("other"), "Could not make subdirectories");
     const auto root = temp.filePath("project");
     write(temp.filePath("project/src/example.cpp"), QStringLiteral("头一行\r\n\r\n第三行 唯一记号\n第四行").toUtf8());

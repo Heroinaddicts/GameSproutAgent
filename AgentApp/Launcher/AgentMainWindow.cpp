@@ -31,14 +31,20 @@ class WorkbenchBar final : public QWidget {
 public:
     using QWidget::QWidget;
     QLabel* brand = nullptr;
+    QLabel* activeModel = nullptr;
     QPushButton* search = nullptr;
+    const QKeySequence searchKey{Qt::CTRL | Qt::Key_K};
+    QString searchText() const {
+        return QStringLiteral("搜索工作区    %1").arg(searchKey.toString(QKeySequence::NativeText));
+    }
 
 protected:
     void resizeEvent(QResizeEvent* event) override {
         QWidget::resizeEvent(event);
-        if (!brand || !search) return;
+        if (!brand || !search || !activeModel) return;
         brand->setVisible(width() >= 1280);
-        search->setText(width() < 1120 ? QStringLiteral("搜索") : QStringLiteral("搜索工作区    Ctrl K"));
+        activeModel->setVisible(width() >= 1024);
+        search->setText(width() < 1120 ? QStringLiteral("搜索") : searchText());
     }
 };
 
@@ -91,7 +97,7 @@ void AgentMainWindow::MountWorkbench(AgentViewApi& api) {
     row->setContentsMargins(19, 0, 16, 0);
     row->setSpacing(8);
     auto* logo = new QLabel;
-    logo->setPixmap(QIcon(":/workbench/sprout.svg").pixmap(30, 30));
+    logo->setPixmap(QIcon(":/workbench/sprout.svg").pixmap(QSize(30, 30), devicePixelRatioF()));
     row->addWidget(logo);
     auto* brand = new QLabel(QStringLiteral("GameSprout <span style='font-weight:400;color:#c3d2c8'>Agent</span>"));
     bar->brand = brand;
@@ -116,18 +122,19 @@ void AgentMainWindow::MountWorkbench(AgentViewApi& api) {
     });
     row->addStretch();
     if (auto* settings = api.GetAgentView<IExecutionBar>("ProjectUI")) row->addWidget(settings->ExecutionControl(bar));
-    auto* search = new QPushButton(QStringLiteral("搜索工作区    Ctrl K"));
+    auto* search = new QPushButton(bar->searchText());
     bar->search = search;
-    search->setToolTip(QStringLiteral("搜索工作区 (Ctrl+K)"));
+    search->setToolTip(bar->searchText());
     search->setObjectName("workspaceSearch");
     row->addWidget(search);
     connect(search, &QPushButton::clicked, bar, [tree] { tree->SearchWorkspace(); });
     auto* keys = new QShortcut(QKeySequence::Find, bar);
-    keys->setKeys({QKeySequence::Find, QKeySequence(QStringLiteral("Ctrl+K"))});
+    keys->setKeys({QKeySequence::Find, bar->searchKey});
     connect(keys, &QShortcut::activated, bar, [tree] { tree->SearchWorkspace(); });
     row->addSpacing(8);
     const auto* models = api.GetAgentModule<IModelSettings>("ProjectModule");
     auto* currentModel = new QLabel(bar);
+    bar->activeModel = currentModel;
     currentModel->setObjectName("activeModelLabel");
     currentModel->setTextFormat(Qt::PlainText);
     const auto active = models ? models->ActiveModel() : AgentModelProfile{};

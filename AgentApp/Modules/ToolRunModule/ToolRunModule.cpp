@@ -25,6 +25,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
+#include <QScopedValueRollback>
 #include <QtConcurrentRun>
 #include <algorithm>
 #include <utility>
@@ -40,6 +41,30 @@ QString filename(const ProjectToolCall& c) {
 
 bool sameCall(const ProjectToolCall& a, const ProjectToolCall& b) {
     return a.sessionId == b.sessionId && a.threadId == b.threadId && a.turnId == b.turnId && a.callId == b.callId;
+}
+
+// Recovery can only discharge the pending execution that produced this
+// completed original. Never trust a stored directory as write authority.
+void retrySettlement(const QString& data,const ProjectToolRecord& record,const QString& output) {
+    const auto& call = record.call;
+    const auto proof = QJsonDocument::fromJson(output.toUtf8()).object();
+    if (!TicketBuildEvidence::digest(record.processCandidate) || proof["candidate_version"]!=record.processCandidate
+        || proof["source_read_only"]!=true || !WorkflowRules::detail::sameTarget(proof,call.arguments)
+        || !WorkflowRules::detail::fresh(proof,call.callId,true)) return;
+    const auto base = QDir(data).filePath("workspaces") + "/";
+    const auto projectHash = call.ticketDirectory.mid(base.size(),64);
+    if (!TicketBuildEvidence::digest(projectHash) ||
+        call.ticketDirectory != base + projectHash + "/tickets/" + QString::number(call.ticketNumber)) return;
+    QString error;
+    QJsonObject binding, pending;
+    if (!WorkspaceBinding::load(call.ticketDirectory,binding,error) || binding["workspaceId"]!=record.workspaceId
+        || WorkspaceBinding::ticket(data,binding["projectId"].toString(),call.ticketNumber)!=call.ticketDirectory
+        || !TicketBuildEvidence::pendingTargets(call.ticketDirectory,call.ticketRevision,record.workspaceId,pending,error)
+        || pending.isEmpty()) return;
+    // setPending checks the target and execution again under its write lock.
+    if (pending.value(TicketBuildEvidence::testTarget(call))==TicketBuildEvidence::executionId(call)
+        && !TicketBuildEvidence::setPending(call,record.workspaceId,false,error))
+        qWarning().noquote() << "Verification settlement pending" << error;
 }
 
 bool fileEdit(const QString& name) {
@@ -129,7 +154,7 @@ bool confirmedPublication(const ProjectToolRecord& r, const QJsonObject& proof) 
         QStringList writable;
         for (const auto& dir : binding.identity["writableDirectories"].toArray()) writable.append(dir.toString());
         if ((external ? binding.identity["projectRoot"] != c.cwd : !TicketPaths::inScope(writable,rel))
-            || !ProjectEditTools::pinWorkspace(c.cwd,projectPins,binding.identity.contains("projectRoot"),
+            || !ProjectEditTools::pinWorkspace(c.cwd,projectPins,true,
                 binding.identity.value("rootDriveIdentity").toString(QStringLiteral("")))) return false;
     } else if (c.ticketNumber || c.ticketRevision || !c.ticketDirectory.isEmpty()
                || !ProjectEditTools::pinWorkspace(c.cwd,projectPins,true,c.rootDriveIdentity)) return false;
@@ -157,13 +182,6 @@ void captureWorkspace(ProjectToolRecord& record) {
     TicketFileTools::Binding binding;
     if (!binding.load(call,QString::number(call.ticketNumber))) return;
     record.workspaceId = binding.identity.value("workspaceId").toString();
-    // The relay also compares discovery receipts with sibling imports when restoring a ticket.
-    const QDir ticket(binding.directory);
-    QFile imports(ticket.filePath("imports.json"));
-    if (ProjectFileAccess::isLink(QFileInfo(imports))) return;
-    if (!imports.exists()) record.importsVersion = digest(QString{});
-    else if (imports.open(QIODevice::ReadOnly) && ProjectFileAccess::openedWithin(ticket.path(),imports))
-        record.importsVersion = QString::fromLatin1(QCryptographicHash::hash(imports.readAll(), QCryptographicHash::Sha256).toHex());
 }
 }
 
@@ -288,7 +306,7 @@ bool ToolRunModule::PrepareReceipts(const QString& projectId, const QString& ses
 
 bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QString& error,
                          const QJsonObject& details, const ProjectReadTools::ReadPageEvidence& page,
-                         QByteArray* recovered) const {
+                         QByteArray* recovered, bool* committed) const {
     const auto& c = r.call;
     const QDir dir(Directory(c.sessionId));
     if (!dir.mkpath(".") || ProjectFileAccess::isLink(QFileInfo(dir.path()))) {
@@ -307,6 +325,11 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
         row["readPageEvidence"] = QJsonObject{{"version",page.version},{"requested",page.requested},
             {"returned",page.returned},{"outcome",page.returned < page.requested ? "output_limit" : "page_limit"}};
     }
+    if (!r.processAction.isEmpty()) {
+        row["processAction"] = r.processAction;
+        row["processCandidate"] = r.processCandidate;
+    }
+    if (r.processEvidence.value("started")==false) row["started"] = false;
     if (r.status=="running" && details.contains("publication"))
         row["publication"] = details["publication"];
     if (r.status == "completed" && outputPublication(c))
@@ -324,7 +347,6 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
         row["ticketRevision"] = c.ticketRevision;
         row["workspaceId"] = r.workspaceId;
         if (!c.ticketDirectory.isEmpty()) row["ticketDirectory"] = c.ticketDirectory;
-        if (!r.importsVersion.isEmpty()) row["importsVersion"] = r.importsVersion;
         if (::TicketCapabilities::handler(c.name) == ::TicketCapabilities::Handler::Process && details.value("workspaceChanged").isBool())
             row["workspaceChanged"] = details.value("workspaceChanged");
     }
@@ -338,11 +360,18 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
         error = QStringLiteral("无法保存工具回执：") + reason;
         return false;
     }
+    if (committed) *committed = true;
     if (recovered) {
         *recovered = bytes;
         return true;
     }
-    return receipts_.update(QFileInfo(root_).absolutePath(),r,name,bytes,error);
+    if (receipts_.update(QFileInfo(root_).absolutePath(),r,name,bytes,error)) return true;
+    // Refuse admission when the running intent cannot be published. A durable
+    // terminal original remains authoritative even if the manifest is locked.
+    // The old digest no longer matches, so readers cannot accept stale proof.
+    if (r.status == "running" && !details.contains("publication")) return false;
+    qWarning().noquote() << "Tool receipt saved, index repair pending:" << error;
+    return true;
 }
 
 QList<ProjectToolRecord>& ToolRunModule::History(const QString& sessionId) const {
@@ -390,7 +419,8 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
         if (!receipt.match(file).hasMatch()) continue;
         QFile input(dir.filePath(file));
         QString error;
-        if (ProjectFileAccess::isLink(QFileInfo(input)) || !input.open(QIODevice::ReadOnly)) {
+        if (ProjectFileAccess::isLink(QFileInfo(input)) || !input.open(QIODevice::ReadOnly)
+            || !ProjectFileAccess::openedWithin(dir.path(),input)) {
             qWarning() << "Unreadable tool receipt" << file;
             continue;
         }
@@ -414,10 +444,42 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
         call.rootDriveIdentity = identity("rootDriveIdentity");
         call.outputDriveIdentity = identity("outputDriveIdentity");
         call.verificationOnly = json["verificationOnly"].toBool();
-        if (call.sessionId != sessionId || filename(call) != file) continue;
+        const auto status = json.value("status").toString();
+        // An obsolete receipt remains on disk as a call-ID tombstone.
+        // Never recover its pending write, republish it or attest a build.
+        if (json.contains("importsVersion") || (call.ticketNumber>0 && (call.ticketDirectory.isEmpty()
+            || call.cwd==QDir(call.ticketDirectory).filePath("workspace")))) {
+            qWarning() << "Unsupported ticket receipt" << file;
+            continue;
+        }
+        if (call.sessionId != sessionId || call.threadId.isEmpty() || call.turnId.isEmpty() || call.callId.isEmpty()
+            || call.cwd.isEmpty() || call.name.isEmpty() || !json["args"].isObject() || filename(call) != file
+            || !json["output"].isString() || !json["summary"].isString() || json["startedMs"].toInteger() <= 0
+            || (status!="running" && status!="failed" && status!="completed" && status!="unknown" && status!="cancelled")
+            || json.contains("processAction") != json.contains("processCandidate")
+            || (json.contains("processAction") && (!TicketBuildEvidence::digest(json["processAction"].toString())
+                || !TicketBuildEvidence::digest(json["processCandidate"].toString()))))
+            continue;
         ProjectToolRecord record{call, json["status"].toString(), json["summary"].toString(),
-                                 json["startedMs"].toInteger(), json["workspaceId"].toString(), json["importsVersion"].toString()};
+                                 json["startedMs"].toInteger(), json["workspaceId"].toString()};
         record.childTest = json["childTest"].toObject();
+        record.processAction = json["processAction"].toString();
+        record.processCandidate = json["processCandidate"].toString();
+        if (!record.processAction.isEmpty()) {
+            QMutexLocker guard(&actionsMutex_);
+            // A cache hit may be superseded by an actual fresh execution.
+            // A later restart enumerates receipts in arbitrary order.
+            const auto proof = call.name=="ticket_build" && status=="completed"
+                ? QJsonDocument::fromJson(json["output"].toString().toUtf8()).object() : QJsonObject{};
+            if (proof["reused"]==true && proof["ok"]==true && proof["evidence_kind"]=="prior_success"
+                && proof["candidate_version"]==record.processCandidate && !actions_.contains(record.processAction))
+                cacheHits_.insert(record.processAction);
+            else actions_.insert(record.processAction);
+            if (json["workspaceChanged"].isBool() && call.name == "run_isolated_command")
+                record.processEvidence = {{"workspaceChanged",json["workspaceChanged"]}};
+        }
+        if (record.processAction.isEmpty() && IIsolatedCommand::IsProcessTool(call.name) && json.value("started")==false)
+            record.processEvidence = {{"started",false}};
         if (record.status == "completed" && requestsOutput(call) && fileEdit(call.name)
             && !validPublicationReceipt(record,json)) {
             record.status = "unknown";
@@ -438,6 +500,9 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
                         {"path",call.arguments.value("path")},{"message","Interrupted write. Read the current file before editing again."}};
                     output = QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact));
                 }
+            } else if (!record.processAction.isEmpty()) {
+                record.status = "unknown";
+                output = QStringLiteral("命令已获准执行，上次运行中断，结果待核对。");
             } else {
                 record.status = "cancelled";
                 output = QStringLiteral("上次运行在工具完成前结束");
@@ -453,6 +518,8 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
                 continue;
             }
         }
+        if (call.verificationOnly && call.ticketNumber>0 && call.name=="ticket_build" && record.status=="completed")
+            retrySettlement(QFileInfo(root_).absolutePath(),record,json["output"].toString());
         TicketReceiptIndex::collect(groups,record,file,bytes);
         list.append(record);
     }
@@ -554,10 +621,6 @@ bool ToolRunModule::BindProjectDrive(ProjectToolCall& call, QString& error) cons
     for (const auto& entry : projects_->Projects()) {
         const auto owner = roster->FindSession(entry.id,call.sessionId);
         if (!owner) continue;
-        if (call.ticketNumber && call.cwd == QDir(call.ticketDirectory).filePath("workspace")) {
-            if (call.rootDriveIdentity.isEmpty()) return !needsScratch || bindScratch(*projects_,entry,call,error);
-            break;
-        }
         if (!ProjectFileAccess::within(entry.path,call.cwd) &&
             (call.ticketNumber || !owner->parentSessionId.isEmpty() || !entry.additionalDirectories.contains(call.cwd))) break;
         if (call.ticketNumber && call.cwd != entry.path) break;
@@ -601,10 +664,12 @@ void ToolRunModule::Execute(const ProjectToolCall& request, Completion completio
         if (completion) completion(false,error);
         return;
     }
+    if (call.name=="run_project_command")
+        return Schedule(call,std::move(completion),{},{},{},[call](const auto& flag,const auto& reserve) {
+            return IsolatedCommand::Execute(call, {"."}, {}, flag,nullptr,false,reserve);
+        });
     Schedule(call, std::move(completion), [call](const std::atomic_bool& flag) {
         if (call.name=="export_command") return IsolatedCommand::Export(call,flag);
-        if (call.name=="run_project_command")
-            return IsolatedCommand::Execute(call, {"."}, {}, flag);
         if (IIsolatedCommand::IsInspection(call.name)) return ReaInspect::Execute(call,flag);
         auto args = call.arguments;
         args.remove("root");
@@ -655,9 +720,10 @@ void ToolRunModule::ExecuteChildTest(const ProjectToolCall& request, const Child
     const QJsonObject identity{{"project",binding.projectId},{"taskId",task->id},{"runId",run->id},
         {"parentThread",task->parentThreadId},{"parentTurn",task->parentTurnId},{"scope",QJsonArray::fromStringList(binding.scope)},
         {"_host_execution",execution}};
-    Schedule(call,std::move(done),[call,scope=binding.scope,grant=IsolatedCommand::ChildTestGrant(execution)](const std::atomic_bool& flag) {
-        return IsolatedCommand::Execute(call,scope,{},flag,&grant);
-    },identity);
+    Schedule(call,std::move(done),{},identity,{},[call,scope=binding.scope,grant=IsolatedCommand::ChildTestGrant(execution)]
+             (const auto& flag,const auto& reserve) {
+        return IsolatedCommand::Execute(call,scope,{},flag,&grant,false,reserve);
+    });
 }
 
 void ToolRunModule::ScheduleTicketOutput(ProjectToolCall call, const QStringList& writable, const AgentProject& project,
@@ -703,6 +769,9 @@ void ToolRunModule::ScheduleTicketOutput(ProjectToolCall call, const QStringList
 
 void ToolRunModule::ExecuteIsolated(const ProjectToolCall& request, const QStringList& writable, const QString& ticket, Completion completion) {
     if (!completion) return;
+    // A synchronous rejection before Schedule has no durable process row.
+    // Let the protocol authenticate it only inside the matching callback.
+    QScopedValueRollback<const ProjectToolCall*> admission(checking_, &request);
     if (!IIsolatedCommand::IsTool(request.name)) {
         completion(false,QStringLiteral("未注册的工单工具。"));
         return;
@@ -773,6 +842,7 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& request, const QStrin
         completion(false,driveError);
         return;
     }
+    checking_ = nullptr;
     QStringList readReceipts;
     if (call.name == "ticket_apply_patch" && (call.arguments.contains("start_line") || call.arguments.contains("draft_id"))) {
         const QDir directory(Directory(call.sessionId));
@@ -788,16 +858,36 @@ void ToolRunModule::ExecuteIsolated(const ProjectToolCall& request, const QStrin
     }
     const auto receiptDirectory = Directory(call.sessionId);
     const bool contracted = WorkflowRules::requiresBuild(workflow);
-    Schedule(call, std::move(completion), [call,writable,ticket,readReceipts,receiptDirectory,contracted](const std::atomic_bool& flag) {
-        if (IIsolatedCommand::IsProcessTool(call.name))
-            return IsolatedCommand::Execute(call, writable, ticket, flag, nullptr, contracted);
+    if (IIsolatedCommand::IsProcessTool(call.name))
+        return Schedule(call,std::move(completion),{},{},{},[call,writable,ticket,contracted](const auto& flag,const auto& reserve) {
+            return IsolatedCommand::Execute(call,writable,ticket,flag,nullptr,contracted,reserve);
+        });
+    Schedule(call, std::move(completion), [call,writable,ticket,readReceipts,receiptDirectory](const std::atomic_bool& flag) {
         return TicketFileTools::Execute(call, writable, ticket, flag, readReceipts, receiptDirectory);
     });
 }
 
+QJsonObject ToolRunModule::ProcessEvidence(const ProjectToolCall& call) const {
+    if (!IIsolatedCommand::IsProcessTool(call.name) || call.sessionId.isEmpty()) return {};
+    if (checking_ && sameCall(*checking_,call) && checking_->name==call.name && checking_->arguments==call.arguments
+        && checking_->ticketNumber==call.ticketNumber && checking_->ticketRevision==call.ticketRevision
+        && checking_->ticketDirectory==call.ticketDirectory && checking_->cwd==call.cwd)
+        return {{"started",false}};
+    const auto& rows = History(call.sessionId);
+    const auto pos = positions_.value(call.sessionId).value(filename(call),-1);
+    if (pos<0 || pos>=rows.size()) return {};
+    const auto& record = rows.at(pos);
+    const auto& c = record.call;
+    if (!sameCall(c,call) || c.name != call.name || c.arguments != call.arguments ||
+        c.ticketNumber != call.ticketNumber || c.ticketRevision != call.ticketRevision ||
+        c.ticketDirectory != call.ticketDirectory || c.cwd != call.cwd ||
+        (record.status != "completed" && record.status != "failed" && record.status != "cancelled")) return {};
+    return record.processEvidence;
+}
+
 void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
                             std::function<ProjectReadTools::Result(const std::atomic_bool&)> operation,
-                            const QJsonObject& childTest, const QString& expectedWorkspace) {
+                            const QJsonObject& childTest, const QString& expectedWorkspace, Process process) {
     if (!completion) return;
     if (IIsolatedCommand::IsInspection(call.name) && ReaInspect::rpcStopped(call)) {
         completion(false,ReaInspect::stopped().text);
@@ -809,8 +899,20 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         return;
     }
     auto& records = History(call.sessionId);
-    for (const auto& r : records) {
-        if (!sameCall(r.call, call)) continue;
+    auto& positions = positions_[call.sessionId];
+    if (positions.size() != records.size()) {
+        positions.clear();
+        for (qsizetype i=0;i<records.size();++i) positions.insert(filename(records.at(i).call),i);
+    }
+    const auto name = filename(call);
+    const auto index = positions.value(name,-1);
+    const QFileInfo original(QDir(Directory(call.sessionId)).filePath(name));
+    if (index>=0) {
+        const auto& r = records.at(index);
+        if (!sameCall(r.call,call)) {
+            completion(false,QStringLiteral("工具调用身份冲突，未执行。"));
+            return;
+        }
         if (r.call.name != call.name || r.call.arguments != call.arguments || r.call.cwd != call.cwd ||
             r.call.outputDirectory != call.outputDirectory || r.call.ticketDirectory != call.ticketDirectory ||
             r.call.rootDriveIdentity != call.rootDriveIdentity ||
@@ -837,12 +939,26 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         }
         QJsonObject prior;
         QString error;
-        if (!AgentApp::StateFile::Load(QDir(Directory(call.sessionId)).filePath(filename(call)), prior, error)
-            || prior["status"]!=r.status || prior.value("outputDirectory").toString()!=call.outputDirectory
+        if (ProjectFileAccess::isLink(original) || !AgentApp::StateFile::Load(original.filePath(), prior, error)
+            || prior.contains("importsVersion") || prior["session"]!=call.sessionId || prior["thread"]!=call.threadId || prior["turn"]!=call.turnId
+            || prior["id"]!=call.callId || prior["name"]!=call.name || prior["args"]!=call.arguments
+            || prior["cwd"]!=call.cwd || prior["status"]!=r.status || prior.value("outputDirectory").toString()!=call.outputDirectory
             || prior.value("rootDriveIdentity").toString()!=call.rootDriveIdentity
             || prior.value("outputDriveIdentity").toString()!=call.outputDriveIdentity
-            || prior.contains("outputDriveIdentity") != !call.outputDriveIdentity.isNull() || !prior.contains("output")) {
-            completion(false, r.status != "completed" && !r.summary.isEmpty() ? r.summary : QStringLiteral("无法恢复已执行的工具结果"));
+            || prior.contains("outputDriveIdentity") != !call.outputDriveIdentity.isNull()
+            || prior.value("ticketNumber").toInteger()!=call.ticketNumber || prior.value("ticketRevision").toInt()!=call.ticketRevision
+            || prior.value("ticketDirectory").toString()!=call.ticketDirectory || prior.value("workspaceId").toString()!=r.workspaceId
+            || prior.value("processAction").toString()!=r.processAction || prior.value("processCandidate").toString()!=r.processCandidate
+            || prior.value("startedMs").toInteger()!=r.startedMs || prior.value("summary")!=r.summary || !prior.value("output").isString()) {
+            if (r.status=="completed") {
+                const auto failed = ProjectEditTools::error("RECEIPT_UNVERIFIED",
+                    QStringLiteral("无法核对原工具回执，结果待核对，未重复执行。"),{}).text;
+                auto& item = records[index];
+                item.status = "unknown";
+                item.summary = failed;
+                Notify(call.sessionId);
+                completion(false,failed);
+            } else completion(false,r.summary.isEmpty() ? QStringLiteral("无法恢复已执行的工具结果") : r.summary);
             return;
         }
         if (r.status == "completed" && outputCreation(call) && !validPublicationReceipt(r,prior)) {
@@ -866,10 +982,16 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
                 job->cancelled = std::make_shared<std::atomic_bool>(false);
                 const QJsonObject proof{{"id",prior["publicationId"]},{"output",r.summary},{"drive",call.outputDriveIdentity}};
                 job->result = QtConcurrent::run(&pool_,[record=job->record,proof,stop=job->cancelled] {
-                    if (!stop->load() && confirmedPublication(record,proof))
-                        return ProjectReadTools::Result{true,record.summary};
-                    return ProjectEditTools::error("OUTPUT_CHANGED",QStringLiteral("无法核实原交付文件，未重复写入。"),
-                                                   record.call.arguments["path"].toString());
+                    const auto cancelled = [&] {
+                        return stop->load() || (record.call.cancelled && record.call.cancelled->load());
+                    };
+                    if (!cancelled()) {
+                        if (!confirmedPublication(record,proof))
+                            return ProjectEditTools::error("OUTPUT_CHANGED",QStringLiteral("无法核实原交付文件，未重复写入。"),
+                                                           record.call.arguments["path"].toString());
+                        if (!cancelled()) return ProjectReadTools::Result{true,record.summary};
+                    }
+                    return ProjectReadTools::Result{false,QStringLiteral("已取消工单输出核验。")};
                 });
                 jobs_.append(job);
                 return;
@@ -885,7 +1007,22 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
                 return;
             }
         }
+        if (call.verificationOnly && call.ticketNumber>0 && call.name=="ticket_build" && r.status=="completed")
+            retrySettlement(QFileInfo(root_).absolutePath(),r,prior["output"].toString());
         completion(r.status == "completed", prior["output"].toString());
+        return;
+    }
+
+    // A hashed filename already occupies this native identity even if the
+    // file is truncated, unreadable, a link, or belongs to another call.
+    if (original.exists() || ProjectFileAccess::isLink(original) ||
+        ProjectFileAccess::isLink(QFileInfo(original.absolutePath()))) {
+        const auto result = ProjectEditTools::error("RECEIPT_UNVERIFIED",
+            QStringLiteral("原工具回执损坏或身份不符，结果待核对，未重复执行。"),{});
+        positions.insert(name,records.size());
+        records.append({call,"unknown",result.text,QDateTime::currentMSecsSinceEpoch()});
+        Notify(call.sessionId);
+        completion(false,result.text);
         return;
     }
 
@@ -896,9 +1033,19 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
     if (!expectedWorkspace.isEmpty() && job->record.workspaceId != expectedWorkspace)
         return denyOutput(call,completion);
     QString error;
-    if (!Save(job->record, {}, error)) {
+    positions.insert(name,records.size());
+    bool committed = false;
+    if (!Save(job->record, {}, error, {}, {}, nullptr, &committed)) {
+        // If the intent made it to disk but the index did not, retire that
+        // exact intent before replying. No worker has seen this request.
         job->record.status = "failed";
-        job->record.summary = error;
+        error = ProjectEditTools::error("NOT_STARTED",
+            QStringLiteral("未登记本次调用，工具未启动。") + error,{}).text;
+        job->record.summary = receiptSummary(job->record,error);
+        if (process) job->record.processEvidence = {{"started",false}};
+        QString failure;
+        if (committed && !Save(job->record,error,failure))
+            qWarning().noquote() << "Could not retire unadmitted intent" << failure;
         records.append(job->record);
         Notify(call.sessionId);
         completion(false, error);
@@ -916,7 +1063,54 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         ? call.cancelled : std::make_shared<std::atomic_bool>(false);
     records.append(job->record);
     jobs_.append(job);
-    job->result = QtConcurrent::run(&pool_, [this,operation=std::move(operation),flag=job->cancelled,record=job->record] {
+    job->result = QtConcurrent::run(&pool_, [this,operation=std::move(operation),process=std::move(process),
+                                           job,flag=job->cancelled,record=job->record] {
+        if (process) {
+            const auto reserve = [&](QJsonObject target,IsolatedCommand::Reservation stage,QString& error) {
+                const bool fresh = target.take("fresh").toBool();
+                const auto& c = record.call;
+                const auto key = WorkflowRules::detail::fingerprint({c.sessionId,c.threadId,c.turnId,c.ticketNumber,
+                    c.ticketRevision,record.workspaceId,c.cwd,c.rootDriveIdentity,c.name,c.verificationOnly,target});
+                const auto withdraw = [&] {
+                    // The owner has not sent G. Remove the durable reservation
+                    // before returning to the host's asynchronous Finish pass.
+                    auto unstarted = record;
+                    unstarted.processEvidence = {{"started",false}};
+                    QString failure;
+                    if (!Save(unstarted,{},failure)) qWarning().noquote() << failure;
+                    QMutexLocker lock(&actionsMutex_);
+                    actions_.remove(key);
+                    job->reservation.clear();
+                    job->candidate.clear();
+                };
+                if (stage == IsolatedCommand::Reservation::Withdraw) {
+                    if (job->reservation != key) return false;
+                    withdraw();
+                    return true;
+                }
+                {
+                    QMutexLocker lock(&actionsMutex_);
+                    if (actions_.contains(key) || (!fresh && cacheHits_.contains(key))) {
+                        error = ProjectEditTools::error("DUPLICATE_ACTION",
+                            QStringLiteral("同一回合已提交此命令或构建，请核对原回执；源码变更后才可复验。"),{}).text;
+                        return false;
+                    }
+                    if (stage == IsolatedCommand::Reservation::Check) return true;
+                    actions_.insert(key);
+                }
+                auto pending = record;
+                pending.processAction = key;
+                pending.processCandidate = target["candidate"].toString();
+                if (!Save(pending,{},error)) {
+                    withdraw();
+                    return false;
+                }
+                job->reservation = key;
+                job->candidate = pending.processCandidate;
+                return true;
+            };
+            return process(*flag,reserve);
+        }
         const auto result = operation(*flag);
         if (result.success && fileEdit(record.call.name)) {
             // Leave the host's running state in place until Finish. The atomic
@@ -945,12 +1139,14 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     const auto result = job->result.result();
     if (job->replay) {
         jobs_.removeOne(job);
-        const bool cancelled = job->cancelled->load() || (call.cancelled && call.cancelled->load());
+        // The worker has settled cancellation and rechecked the publication.
+        // A later stop cannot change that result or trigger another write.
         if (!shuttingDown)
-            for (const auto& done : job->callbacks)
-                done(!cancelled && result.success,cancelled ? QStringLiteral("已取消工单输出核验。") : result.text);
+            for (const auto& done : job->callbacks) done(result.success,result.text);
         return;
     }
+    r.processAction = job->reservation;
+    r.processCandidate = job->candidate;
     const bool edit = fileEdit(call.name);
     QString output;
     QJsonObject details;
@@ -962,7 +1158,7 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     const bool rpcCancelled = (inspection || edit || (kind == ::TicketCapabilities::Handler::Stage && !call.outputDirectory.isEmpty())
         || call.name=="run_project_command" ||
         ::TicketCapabilities::isProcess(kind)) && call.cancelled && call.cancelled->load();
-    if (edit && result.publicationUnverified) {
+    if (result.details["code"]=="PROCESS_STOP_FAILED" || (edit && result.publicationUnverified)) {
         r.status = "unknown";
         output = result.text;
     } else if ((job->cancelled->load() || rpcCancelled) && !(edit && result.success)) {
@@ -989,22 +1185,30 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     }
     r.summary = receiptSummary(r,output);
     QString error;
+    if (!success && ::TicketCapabilities::isProcess(kind) && r.processAction.isEmpty() && r.status!="unknown")
+        r.processEvidence = {{"started",false}};
+    if (call.name == "run_isolated_command" && details.value("workspaceChanged").isBool())
+        r.processEvidence = {{"workspaceChanged",details["workspaceChanged"]}};
     if (!Save(r, output, error, details, result.page)) {
         qWarning().noquote() << error;
         success = false;
         r.status = "failed";
         r.summary = output = error;
-    } else if (success && call.verificationOnly && call.ticketNumber > 0 && kind == ::TicketCapabilities::Handler::Build &&
-               !TicketBuildEvidence::setPending(call,r.workspaceId,false,error)) {
-        // The new result cannot cover another execution's interrupted test.
-        success = false;
-        r.status = "failed";
-        r.summary = output = error;
-        if (!Save(r,output,error)) qWarning().noquote() << error;
+    } else if (success && kind == ::TicketCapabilities::Handler::Build) {
+        // The terminal receipt may already be on a sealed page. Settlement
+        // only updates the independent barrier, never the durable result.
+        if (call.verificationOnly && call.ticketNumber > 0 &&
+            !TicketBuildEvidence::setPending(call,r.workspaceId,false,error))
+            qWarning().noquote() << "Verification settlement pending" << error;
+        if (details.value("reused")==true && !r.processAction.isEmpty()) {
+            QMutexLocker lock(&actionsMutex_);
+            actions_.remove(r.processAction);
+            cacheHits_.insert(r.processAction);
+        }
     }
-    for (auto& existing : history_[r.call.sessionId]) {
-        if (sameCall(existing.call, r.call)) { existing = r; break; }
-    }
+    auto& records = history_[r.call.sessionId];
+    const auto pos = positions_.value(r.call.sessionId).value(filename(call),-1);
+    if (pos>=0 && pos<records.size() && sameCall(records.at(pos).call,r.call)) records[pos] = r;
     jobs_.removeOne(job);
     if (!shuttingDown) {
         Notify(r.call.sessionId);
@@ -1017,8 +1221,10 @@ void ToolRunModule::Update(AgentApp::AgentModuleApi*) {
     for (const auto& preview : previews) {
         if (!preview->result.isFinished() || !previews_.removeOne(preview)) continue;
         const bool current = !preview->invalidated.load() && PreviewRoot(preview->projectId)==preview->root;
-        const auto result = !current ? ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("当前项目已变化，已停止分析。"))
-                          : preview->cancelled->load() ? ReaInspect::stopped() : preview->result.result();
+        const auto worker = preview->result.result();
+        const auto result = worker.details["code"] == "PROCESS_STOP_FAILED" ? worker
+                          : !current ? ReaInspect::failure("INVALID_WORKSPACE",QStringLiteral("当前项目已变化，已停止分析。"))
+                          : preview->cancelled->load() ? ReaInspect::stopped() : worker;
         preview->done(result.success,result.text);
     }
     const auto snapshot = jobs_;
@@ -1055,6 +1261,9 @@ void ToolRunModule::Release(AgentApp::AgentModuleApi*) {
     loading_.clear();
     for (const auto& job : pending) Finish(job, true);
     history_.clear();
+    positions_.clear();
+    actions_.clear();
+    cacheHits_.clear();
     receipts_.clear();
     collaboration_ = nullptr;
     tasks_ = nullptr;

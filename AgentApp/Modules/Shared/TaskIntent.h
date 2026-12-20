@@ -26,7 +26,7 @@ inline bool documentRewrite(const QString& text) {
 }
 
 inline QString unquoted(QString text) {
-    static const QRegularExpression quoted(QStringLiteral(R"rx(\x60{3}[\s\S]*?\x60{3}|"[^"]*"|“[^”]*”|‘[^’]*’|「[^」]*」|'[^']*'|\x60[^\x60]*\x60)rx"));
+    static const QRegularExpression quoted(QStringLiteral(R"rx(\x60{3}[\s\S]*?\x60{3}|"[^"]*"|“[^”]*”|‘[^’]*’|「[^」]*」|(?<!\w)'[^']*'(?!\w)|\x60[^\x60]*\x60)rx"));
     return text.replace(quoted,QStringLiteral(" "));
 }
 
@@ -79,18 +79,25 @@ inline Goal reaIntent(const QString& text) {
 
 // A test name inside a prohibition cannot grant execution, even when a
 // separate clause calls the task independent verification.
-inline Goal testDirective(const QString& text) {
+inline Goal testDirective(const QString& text, bool* exclusive = nullptr) {
     static const QRegularExpression verify(QStringLiteral(
-        R"((?:运行|执行|跑|独立|仅|只)(?:一次|一遍|一下|现有|已有|全部|全量|回归|单元|自动化|集成|独立|\s)*(?:测试|验证|单测|用例|回归|验收|ctest|go test)|)"
-        R"(\b(?:(?:run|execute|rerun) (?:the |existing |all |unit |regression |integration )*(?:tests?|test suite|ctest|go test)|independent(?:ly)? (?:tests?|testing|verify|validate|verification)|test(?:ing)? only|go test)\b)"));
+        R"((?<onlyFirst>(?:只|仅)(?:需|要|允许|可以)?)?[把将](?:现有的?|已有的?|全部的?|全量|回归|单元|自动化|集成|独立|\s)*)"
+        R"((?:测试|验证|单测|用例|回归|验收|ctest|go test)\s*(?:再|重新|再次)?(?:运行|执行|跑)(?:一次|一遍|一下)?(?=[，,。；;！!？?\s]|$)|)"
+        R"((?:(?<restricted>(?:只|仅)(?:需|要|允许|可以|做|进行)?\s*(?:运行|执行|跑)?)|运行|执行|跑|独立))"
+        R"((?:一次|一遍|一下|现有的?|已有的?|全部的?|全量|回归|单元|自动化|集成|独立|\s)*(?:测试|验证|单测|用例|回归|验收|ctest|go test)(?!环境|框架|账号|账户|工具|目录|文件|脚本)|)"
+        R"(\b(?:(?<only>only |just )?(?:run|execute|rerun) (?:the |existing |all |unit |regression |integration )*(?:tests?|test suite|ctest|go test)|independent(?:ly)? (?:tests?|testing|verify|validate|verification)|(?<testOnly>test(?:ing)? only)|go test)\b)"));
     static const QRegularExpression negated(QStringLiteral(
-        R"((?:不要|不用|无需|不需要|禁止|请勿|别|暂不|不允许|不)(?:再|直接|实际|真的|去)?\s*$|)"
+        R"((?:不要|不用|无需|不需要|禁止|严禁|不得|请勿|别|暂不|不允许|不)(?:再|直接|实际|真的|去)?\s*$|)"
         R"(\b(?:not|don't|don’t|never|without|cannot|can't|can’t)(?: actually| directly)?\s*$)"));
-    auto matches = verify.globalMatch(text);
+    const auto instruction = unquoted(text);
+    auto matches = verify.globalMatch(instruction);
     if (!matches.hasNext()) return Goal::Unknown;
     while (matches.hasNext()) {
-        const auto start = matches.next().capturedStart();
-        if (QStringView(text).left(start).right(48).contains(negated)) return Goal::ReadOnly;
+        const auto match = matches.next();
+        if (QStringView(instruction).left(match.capturedStart()).right(48).contains(negated)) return Goal::ReadOnly;
+        if (exclusive && (match.hasCaptured("restricted") || match.hasCaptured("onlyFirst") ||
+                          match.hasCaptured("only") || match.hasCaptured("testOnly")))
+            *exclusive = true;
     }
     return Goal::Verify;
 }
@@ -102,6 +109,51 @@ inline bool documentCreation(const QString& text) {
         R"(\b(?:write|edit|update|create|revise|translate|draft) (?:a |the |an )?(?:readme|documentation|docs?|article|email|report|manual)\b|)"
         R"(\b(?:create|draw|produce|generate) (?:[\w-]+ ){0,5}(?:diagram|graph|chart|map|document|report)\b(?! (?:component|plugin|widget|button|feature)))"));
     return text.contains(writing);
+}
+
+inline bool reasonQuestion(const QString& text) {
+    static const QRegularExpression reason(QStringLiteral(
+        R"(^(?:请问|我想知道|请你?|麻烦你?)?\s*(?:(?:刚才|刚刚|上一?[轮次]|这次|这个问题|这[个里]?|你|又|是)\s*)*)"
+        R"((?:为什么|为何|为啥|怎么回事|什么(?:情况|原因)|原因是什么|怎么又|(?:解释|说明|说说|讲讲)(?:一下)?(?:刚才|上次|上轮|这(?:次|个(?:结果|问题|原因))|原因|为什么|为何))|)"
+        R"(^(?:please )?(?:why|what (?:happened|went wrong|caused|(?:is|was) the (?:cause|reason))|explain (?:why|(?:this|that|the) (?:error|failure|issue)))\b)"));
+    return text.contains(reason);
+}
+
+// Split only the first colon after a question. A diagnostic, a quoted
+// example or a drive letter can contain colons of its own.
+inline QStringList questionClauses(const QString& text) {
+    static const QRegularExpression separate(QStringLiteral(
+        R"([，,。；;！？!?\n]+|\.\s+|并且?|然后|同时|另请|(?=接着)|\b(?:and|then)\s+)"));
+    static const QRegularExpression colon(QStringLiteral("[：:]"));
+    static const QRegularExpression example(QStringLiteral(
+        R"(示例|例如|比如|举例|原文|引文|引用|错误信息|报错信息|\b(?:example|quote|error message)\b)"));
+    QStringList clauses;
+    for (const auto& part : text.split(separate,Qt::SkipEmptyParts)) {
+        auto clause = part.trimmed();
+        const auto at = clause.indexOf(colon);
+        if (at > 0 && reasonQuestion(clause) && !clause.left(at).contains(example)) {
+            clauses.append(clause.left(at));
+            clause = clause.mid(at+1).trimmed();
+        }
+        if (!clause.isEmpty()) clauses.append(clause);
+    }
+    return clauses;
+}
+
+inline QString instructionBody(QString clause) {
+    static const QRegularExpression preface(QStringLiteral(
+        R"(^(?:(?:请你?|麻烦你?|帮我|你|直接|立即|马上|务必|再次|再(?!试)|重新|先|顺便|也|另外|还请|接下来|)"
+        R"((?:please|just|directly|immediately|also|again|first|now|kindly)\b)\s*)+)"));
+    return clause.remove(preface);
+}
+
+inline bool logLookup(const QString& action) {
+    static const QRegularExpression lookup(QStringLiteral(
+        R"(^(?:(?:只|仅)?[把将](?:相关|最新|上次|本次|当前|错误|构建|失败|运行|详细|输出|的|\s)*日志(?:文件|内容|记录)?\s*)"
+        R"((?:再|重新|再次)?(?:查看|阅读|读取|查阅|检查|核对|核实|看看|看|查|检索|搜索|分析|排查)(?:一下|一遍|一次|下)?|)"
+        R"((?:只|仅)?(?:查看|阅读|读取|查阅|查证|检查|核对|核实|看一?看|看|查|检索|搜索|分析|排查)(?:一下|一遍|一次|下|相关|最新|上次|本次|当前|错误|构建|失败|运行|详细|输出|的|\s)*日志(?:文件|内容|记录)?|)"
+        R"((?:inspect|read|view|review|look at|check|verify|search|analy[sz]e) (?:the |these |those |current |latest |build |error |test |failure )*logs?(?: again)?)[。！？.!?]*$)"));
+    return action.contains(lookup);
 }
 
 inline Goal detect(const QString& input, const QString& acceptance = {}) {
@@ -125,10 +177,10 @@ inline Goal detect(const QString& input, const QString& acceptance = {}) {
         R"((?:只|仅)读(?:取)?不写(?:入)?(?=[，,。；;！!？?\s]|$)|)"
         R"((?:^|[，,。；;！!？?：:\s])(?:请你?|帮我|本轮|这次|全程|务必)*(?:只|仅)(?:读(?:取)?|阅读))"
         R"((?:当前|现有|项目的?)?(?:源?代码|源码|文件|工程|项目)(?=[，,。；;！!？?\s]|$)|)"
-        R"(只读(?:调研|(?:静态)?分析|检查|查看|探索|审查|模式|操作|方式|[，。 ,]|$)|(?:只|仅)(?:需|做|进行)?(?:静态)?(?:分析|调研|调查|查看|看看|排查|检查|研究|探索|审查|定位|列出)|)"
-        R"((?:无|不做|禁止)(?:任何)?写操作|(?:不要|禁止|请勿|不得|不)(?:运行|执行)(?:目标|程序|文件|二进制|可执行|[，,。；;！!\s]|$)|)"
+        R"((?:只|仅)读(?:调研|(?:静态)?分析|检查|查看|探索|审查|模式|操作|方式|[\p{P}\s]|$)|(?:只|仅)(?:需|做|进行)?(?:静态)?(?:分析|调研|调查|查看|看看|排查|检查|研究|探索|审查|定位|列出)|)"
+        R"((?:无|不做|禁止)(?:任何)?写操作|(?:禁止|不要|严禁|请勿|不得|不允许)(?:运行|执行|使用)(?:任何|所有)?(?:终端|命令|工具|脚本|构建|编译|测试)|(?:不要|禁止|请勿|不得|不)(?:运行|执行)(?:目标|程序|文件|二进制|可执行|[，,。；;！!\s]|$)|)"
         R"(\b(?:read[ -]only|(?:only|just) (?:read|analy[sz]e|investigate|inspect|review|explore)|(?:static )?(?:analysis|investigation|review|inspection) only|)"
-        R"((?:do not|don't|never) (?:run|execute) (?:the )?(?:target|binary|program|executable))\b)"));
+        R"((?:do not|don't|don’t|never) (?:run|execute|use) (?:the |any )?(?:target|binary|program|executable|commands?|terminal|shell|tests?|scripts?))\b)"));
     static const QRegularExpression investigateFirst(QStringLiteral(
         R"(先(?:需|做|进行)?(?:分析|调研|调查|查看|看看|排查|检查|研究|探索|审查|定位)|)"
         R"(\b(?:first (?:analy[sz]e|investigate|inspect|review|explore)|analy[sz]e first)\b)"));
@@ -147,14 +199,19 @@ inline Goal detect(const QString& input, const QString& acceptance = {}) {
     static const QRegularExpression thenEdit(QStringLiteral(
         R"(先(?:进行)?(?:分析|排查|定位|研究|检查|查看).{0,64}(?:再|然后|之后|接着)(?:直接|进行)?(?:修复|修改|解决|实现|开发|重构)|)"
         R"(\bfirst (?:analy[sz]e|investigate|inspect|review).{0,64}then (?:fix|implement|modify)\b)"));
-    if (text.contains(readOnly) || (text.contains(investigateFirst) && !text.contains(thenEdit)))
+    if (unquoted(text).contains(readOnly) || (text.contains(investigateFirst) && !text.contains(thenEdit)))
         return Goal::ReadOnly;
 
     // Running an existing test needs commands, but has no source file to attach.
-    const auto test = testDirective(text);
+    bool testsOnly = false;
+    const auto test = testDirective(text,&testsOnly);
     if (test == Goal::ReadOnly) return test;
     const bool checking = test == Goal::Verify;
+    // Scope is fixed by the explicit constraint. A filename, an acceptance
+    // criterion or a description of the fix under test cannot relax it.
+    if (checking && testsOnly) return Goal::Verify;
     if (text.contains(noEdit)) return checking ? Goal::Verify : Goal::ReadOnly;
+    if (!checking && logLookup(instructionBody(text))) return Goal::ReadOnly;
     if (protectedInputs) {
         if (checking) return Goal::Verify;
         if (!projectDirective(input.toLower(),true)) return Goal::ReadOnly;
@@ -185,7 +242,10 @@ inline Goal detect(const QString& input, const QString& acceptance = {}) {
     if (rewrite) {
         if (checking) return Goal::Verify;
         if (!projectDirective(text)) return Goal::Rewrite;
-    } else if (documentCreation(text) || (!code && text.contains(material))) return Goal::Ordinary;
+    } else if (documentCreation(text) || (!code && text.contains(material))) {
+        if (checking && !documentCreation(text) && !projectDirective(text)) return Goal::Verify;
+        return Goal::Ordinary;
+    }
 
     static const QRegularExpression investigate(QStringLiteral(
         R"(分析|调研|调查|探索|排查|梳理|研究|审查|审计|(?:阅读|查阅|查看)(?:项目|代码|源码)|定位原因|)"
@@ -199,7 +259,21 @@ inline Goal detect(const QString& input, const QString& acceptance = {}) {
     static const QRegularExpression question(QStringLiteral(
         R"(^(?:请|请问|能否|帮我|请帮我)?(?:解释|介绍|聊聊|讲讲|如何|怎么|为什么|为何|是否)|)"
         R"(^(?:这个|当前|本).{0,16}(?:怎么|为何|为什么|如何|是什么|是否)|^(?:please )?(?:how (?:do|can|to|does|should)|why|what is|explain|describe|discuss)\b)"));
-    if (text.contains(question) && !text.contains(investigate)) return Goal::Ordinary;
+    // A reason question may introduce a separate action. Classify that
+    // instruction on its own, retaining the restrictions already checked.
+    if (text.contains(question) || reasonQuestion(text)) {
+        const auto clauses = questionClauses(text);
+        if (clauses.size() > 1) {
+            if (!checking && clauses.size() == 2 && reasonQuestion(clauses.first()) && logLookup(instructionBody(clauses.last())))
+                return Goal::ReadOnly;
+            const auto action = clauses.mid(1).join(QStringLiteral("，")).trimmed();
+            if (!action.isEmpty() && !action.contains(question)) {
+                const auto goal = detect(action);
+                if (goal != Goal::Unknown) return goal;
+            }
+        }
+        if (!text.contains(investigate)) return Goal::Ordinary;
+    }
     if (text.contains(repair) || (text.contains(failure) && !checking)) return Goal::Debug;
 
     static const QRegularExpression specification(QStringLiteral(
@@ -277,30 +351,30 @@ inline bool continuation(const QString& request) {
 inline bool explanationOnly(const QString& request) {
     static const QRegularExpression quotedLine(QStringLiteral(R"((?m)^[ \t]*>[^\n]*)"));
     const auto text = detail::unquoted(request.toLower()).remove(quotedLine).trimmed();
-    static const QRegularExpression reason(QStringLiteral(
-        R"(^(?:请问|我想知道|请你?|麻烦你?)?\s*(?:(?:刚才|刚刚|上一?[轮次]|这次|这个问题|这[个里]?|你|又|是)\s*)*)"
-        R"((?:为什么|为何|为啥|怎么回事|什么(?:情况|原因)|原因是什么|怎么又|(?:解释|说明|说说|讲讲)(?:一下)?(?:刚才|上次|上轮|这(?:次|个(?:结果|问题|原因))|原因|为什么|为何))|)"
-        R"(^(?:please )?(?:why|what (?:happened|went wrong|caused|(?:is|was) the (?:cause|reason))|explain (?:why|(?:this|that|the) (?:error|failure|issue)))\b)"));
-    // Check every instruction, including actions joined to the question.
-    // A copied diagnostic can sit on either side of the question.
-    static const QRegularExpression separate(QStringLiteral(
-        R"([，,。；;！？!?\n]+|\.\s+|并且?|然后|同时|另请|(?=接着)|\b(?:and|then)\s+)"));
-    static const QRegularExpression preface(QStringLiteral(
-        R"(^(?:(?:请你?|麻烦你?|帮我|你|直接|立即|马上|务必|(?:please|just|directly|immediately)\b)\s*)+)"));
     static const QRegularExpression directive(QStringLiteral(
-        R"(^(?:继续|接着|重试|再试|阅读|检查|调查|分析|(?:continue|resume|retry|try again|keep going|proceed|inspect|read|investigate|analy[sz]e)\b))"));
+        R"(^(?:继续|接着|重试|再试|阅读|读取|查看|查阅|查证|核对|核实|检查|调查|分析|检索|搜索|导出|保存|另存|修改|编辑|更新|删除|创建|写入|(?:continue|resume|retry|try again|keep going|proceed|inspect|read|view|look at|check|verify|search|export|save|modify|update|edit|delete|create|write|investigate|analy[sz]e)\b))"));
+    // Require a directed object and verb. A negation, example or discussion
+    // before 把/将 must not become an independent action.
+    static const QRegularExpression objectDirective(QStringLiteral(
+        R"(^[把将]\s*(?:(?:这份|本次|当前|上次|刚才|之前|最新|分析|测试|失败|的|\s)*(?:报告|结果|结论|文档|清单|数据|摘要|日志|它))"
+        R"(\s*(?:重新|再次|再)?(?:导出|保存|另存|写入)|(?:源?代码|程序|[\w./\\-]+\.(?:cpp|cxx|cc|hpp|h|c|go))\s*(?:再|重新)?(?:修改|编辑|更新|修复)))"
+        R"((?!.*(?:失败|报错|出错|原因|意思|含义|示例|举例|例如|比如)))"));
+    static const QRegularExpression reported(QStringLiteral(
+        R"(^(?:(?:例如|示例|比如|举例|引文|原文|引用|报错信息|错误信息|日志|example|for example|error(?: message)?|log)\s*[:：]|)"
+        R"((?:read|write|build|check|update|export) (?:error|failed|failure)\b|(?:读取|写入|编译|构建|更新|导出)(?:文件)?失败$))"));
     bool asked = false;
-    for (const auto& part : text.split(separate,Qt::SkipEmptyParts)) {
-        const auto clause = part.trimmed();
-        if (clause.contains(reason)) {
+    for (const auto& clause : detail::questionClauses(text)) {
+        if (detail::reasonQuestion(clause)) {
             asked = true;
             continue;
         }
-        auto action = clause;
-        action.remove(preface);
-        if (continuation(action) || action.contains(directive) ||
-            detail::documentRewrite(action) || detail::documentCreation(action) ||
-            detail::projectDirective(action) || detail::testDirective(action) == detail::Goal::Verify) return false;
+        if (clause.contains(reported)) continue;
+        const auto action = detail::instructionBody(clause);
+        const auto tests = detail::testDirective(action);
+        if (tests == detail::Goal::ReadOnly) continue;
+        if (continuation(action) || action.contains(directive) || action.contains(objectDirective) ||
+            detail::logLookup(action) || detail::documentRewrite(action) || detail::documentCreation(action) ||
+            detail::projectDirective(action) || tests == detail::Goal::Verify) return false;
     }
     return asked;
 }
@@ -316,7 +390,7 @@ inline Goal assignedGoal(const QString& input, const QString& acceptance) {
     const auto task = detect(input);
     if (task == Goal::ReadOnly || acceptance.isEmpty()) return task;
     if (task == Goal::Verify)
-        return testDirective(acceptance.simplified().toLower()) == Goal::ReadOnly ? Goal::ReadOnly : task;
+        return detect(input,acceptance) == Goal::ReadOnly ? Goal::ReadOnly : task;
     return detect(input,acceptance);
 }
 }

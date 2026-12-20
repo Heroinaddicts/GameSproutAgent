@@ -25,7 +25,7 @@ class DetachedDraftView final : public AgentApp::IAgentView {
         const auto id = sessions_->ActiveSessionId("p");
         const auto chat = sessions_->Conversation(id);
         if (chat.busy) return;
-        if (id.isEmpty() || chat.unsentText != "saved draft" || !chat.messages.isEmpty())
+        if (id.isEmpty() || chat.drafts.size() != 1 || chat.drafts.first().text != "saved draft" || !chat.messages.isEmpty())
             throw std::runtime_error("Pending recovery replaced the saved draft");
         const auto work = gate_->Work({});
         if (!attempted_) {
@@ -34,7 +34,9 @@ class DetachedDraftView final : public AgentApp::IAgentView {
                 throw std::runtime_error("Lost old execution before checking its native state");
             QString error;
             if (sessions_->Send(id, "another request", error) || error.isEmpty() ||
-                sessions_->Conversation(id).unsentText != chat.unsentText)
+                sessions_->Conversation(id).drafts.size() != 1 ||
+                sessions_->Conversation(id).drafts.first().id != chat.drafts.first().id ||
+                sessions_->Conversation(id).drafts.first().text != chat.drafts.first().text)
                 throw std::runtime_error("Recovery allowed an unconfirmed request to be replaced");
             attempted_ = true;
             mark("guarded");
