@@ -1,18 +1,30 @@
 """Run the real desktop offscreen with two independent local protocol streams."""
 from pathlib import Path
+from CheckNativeContinuation import fixture_batches, local_plan, recorded_batches
 from TestModelFixture import offline_profile
+import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 
-agent, driver, host = map(Path, sys.argv[1:4])
-count = int(sys.argv[4]) if len(sys.argv) > 4 else 500
+parser = argparse.ArgumentParser(description=__doc__)
+for name in ("agent", "driver", "host"):
+    parser.add_argument(name, type=Path)
+parser.add_argument("count", type=int, nargs="?", default=500)
+parser.add_argument("evidence", type=Path, nargs="?")
+parser.add_argument("--rollout", type=Path, help="Use sanitized receipt order and section boundaries only")
+args = parser.parse_args()
+agent, driver, host, count = args.agent, args.driver, args.host, args.count
+batches = recorded_batches(args.rollout) if args.rollout else fixture_batches()
 with tempfile.TemporaryDirectory(prefix="ui-replay-") as work:
     root = Path(work)
     for folder in ("project", "other"):
         (root / folder).mkdir()
+    plan, content = local_plan(root / "project", batches, "progress.md")
+    (root / "publication-plan.json").write_text(json.dumps(plan), encoding="ascii")
     shutil.copytree(agent.parent / "Logic", root / "Logic", ignore=shutil.ignore_patterns("*.pdb"))
     shutil.copy2(driver, root / "Logic" / "View")
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", AGENTAPP_DATA_DIR=offline_profile(root / "profile"),
@@ -26,12 +38,14 @@ with tempfile.TemporaryDirectory(prefix="ui-replay-") as work:
     out = result.stdout.decode("utf8", errors="replace")
     print(out[-2500:])
     if result.returncode or any(marker not in out for marker in
-                                ("UI_REPLAY events=", "UI_INLINE verified", "UI_PINNED verified", "UI_HISTORY verified")):
+                                ("UI_REPLAY events=", "UI_INLINE verified", "UI_PINNED verified", "UI_HISTORY verified",
+                                 "UI_PUBLICATION verified")):
         raise SystemExit("Replay failed")
-    if len(sys.argv) > 5:
-        evidence = Path(sys.argv[5])
+    assert (root / "project/Output/progress.md").read_bytes() == content
+    if args.evidence:
+        evidence = args.evidence
         evidence.mkdir(parents=True, exist_ok=True)
         for name in ("inline-running.png", "inline-complete.png", "inline-collapsed.png",
-                     "inline-expanded.png", "inline-pinned.png", "inline-history.png"):
+                     "inline-expanded.png", "inline-pinned.png", "inline-history.png", "inline-progress.png"):
             shutil.copy2(root / name, evidence / name)
         print("Inline command screenshots", evidence)

@@ -37,8 +37,14 @@ def check_plan(tests):
     }
     if "Agent.Context.NativeToolRecovery" in tests:
         groups["restart"].add("Context.NativeToolRecovery")
+        groups["restart"].add("Context.NativeContinuation")
         if sys.platform == "win32":
             groups["restart"].add("Context.NativeStepRecovery")
+    if "Agent.Context.NativeCorrection" in tests:
+        # This relay fixture uses loopback and an isolated ledger only.
+        rejection = tests.get("Agent.Context.ToolRejection")
+        if rejection is None or rejection.get("RESOURCE_LOCK") or rejection.get("TIMEOUT") != 60:
+            errors.append("Agent.Context.ToolRejection: expected an unlocked 60-second relay test")
     if sys.platform.startswith(("win", "linux")):
         groups["isolation"].add("Desktop.ProjectRequirements")
         for live in ("Desktop.LiveTicketRestart", "Desktop.LiveGoEditor"):

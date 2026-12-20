@@ -184,8 +184,23 @@ class NativeMemoryIsolationView final : public AgentApp::IAgentView {
             if (actors.size() != 1) return stop("Expected one main session per project", 2);
             const auto id = actors.first().id;
             const auto chat = sessions_->Conversation(id);
-            if (!chat.error.isEmpty()) return stop(chat.error, 2);
+            const auto failedTurn = qEnvironmentVariable("AGENT_BATCH_PREVIOUS_FAILURE");
+            if (failedTurn.isEmpty() && !chat.error.isEmpty()) return stop(chat.error, 2);
             if (chat.busy) return;
+            if (!failedTurn.isEmpty()) {
+                int users=0, failures=0;
+                for (const auto& message : chat.messages) {
+                    if (message.turnId!=failedTurn) continue;
+                    if (message.role=="user") ++users;
+                    if (message.role=="turn_failure" && !message.text.trimmed().isEmpty()) ++failures;
+                }
+                if (chat.lastTurnId!=failedTurn || users!=1 || failures!=1 || chat.interrupted ||
+                    !chat.unsentText.isEmpty() || chat.error.isEmpty() ||
+                    chat.error!=qEnvironmentVariable("AGENT_BATCH_PREVIOUS_ERROR"))
+                    return stop(QStringLiteral("Previous terminal mismatch: last=%1 users=%2 failures=%3 error=%4")
+                                .arg(chat.lastTurnId==failedTurn).arg(users).arg(failures)
+                                .arg(chat.error==qEnvironmentVariable("AGENT_BATCH_PREVIOUS_ERROR")),2);
+            }
             QString error;
             traceWindow("select_profile");
             if (!sessions_->SetModelProfile(id, turn.profile, error)) return stop(error, 2);

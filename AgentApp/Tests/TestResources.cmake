@@ -52,7 +52,7 @@ agent_test_lock(restart Agent.Execution.MissingRolloutRecovery
     Agent.Collaboration.CorruptRecovery Agent.Execution.DetachedSpecConflict
     Agent.Collaboration.OutputLimitRecovery Agent.Collaboration.ReviewRecovery
     Agent.Collaboration.DispatchDelivery
-    Agent.Context.NativeToolRecovery Agent.Context.NativeStepRecovery)
+    Agent.Context.NativeToolRecovery Agent.Context.NativeStepRecovery Agent.Context.NativeContinuation)
 
 # Keep a second slot free of competing work during 20,000 receipt writes,
 # projections and cleanup. Other tests still run beside it at -j3 and -j5.

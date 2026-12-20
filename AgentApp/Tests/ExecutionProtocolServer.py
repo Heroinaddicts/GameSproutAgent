@@ -1547,7 +1547,7 @@ for line in sys.stdin:
         if os.getenv("AGENT_UI_REPLAY"):
             from UiReplay import emit_commands
             threading.Thread(target=emit_commands, args=(thread, turn, p["input"][0]["text"], root,
-                                                        send, wait, stop[turn]), daemon=True).start()
+                                                        send, wait, stop[turn], tool), daemon=True).start()
             continue
         if "toolOutput" in p:
             assert policies[thread]["type"] == "readOnly", policies[thread]

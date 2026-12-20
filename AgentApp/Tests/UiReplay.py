@@ -1,5 +1,8 @@
 """Offline app-server workload. Commands are protocol records only."""
+import json
 import time
+
+from NativeToolsFixture import native_item
 
 
 def parallel_commands(root, envelope, send, wait):
@@ -27,15 +30,42 @@ def parallel_commands(root, envelope, send, wait):
     wait("parallel-cleared")
 
 
-def emit_commands(thread, turn, label, root, send, wait, stop):
+def publish_parts(root, envelope, send, wait, tool):
+    """Keep the same turn open while the UI observes real staging receipts."""
+    wait("publication-start")
+    groups = json.loads((root / "publication-plan.json").read_bytes())
+    for group in groups:
+        for key, name, args, ok in group:
+            if args.get("final"):
+                wait("publication-progress")
+            reply = tool(envelope["threadId"], envelope["turnId"], key, name, args)
+            assert reply["success"] is ok, (key, reply)
+            text = reply["contentItems"][0]["text"]
+            if "part" in args:
+                part = args["part"]
+                result = json.loads(text)
+                assert result["ok"] and result["path"] == args["path"]
+                if not args["final"]:
+                    assert result["staged"] and result["part"] == part and result["next_part"] == part+1
+                else:
+                    assert result["output_path"]
+            item = native_item(key, name, args, text, ok)
+            send({"method": "item/completed", "params": {**envelope, "item": item}})
+
+
+def emit_commands(thread, turn, label, root, send, wait, stop, tool):
     wait("ready")
     live = label == "inline"
     output = "return value // 数据库连接、任务完成回调及网络线程\n" * 35
     envelope = {"threadId": thread, "turnId": turn}
-    if label in ("inline","parallel"):
+    publication = label == "请导出报告到 progress.md。"
+    if publication or label in ("inline","parallel"):
         send({"method": "item/completed", "params": {**envelope, "item": {
             "id":"user-"+turn, "type":"userMessage", "content":[{"type":"text","text":label}]}}})
-    if label == "parallel":
+    if publication:
+        publish_parts(root, envelope, send, wait, tool)
+        total = 0
+    elif label == "parallel":
         parallel_commands(root, envelope, send, wait)
         total = 0
     else:

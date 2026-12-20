@@ -11,7 +11,9 @@
 #include <QLabel>
 #include <QMainWindow>
 #include <QPixmap>
+#include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QSlider>
 #include <QTextBlock>
@@ -53,11 +55,12 @@ class UiReplayView final : public AgentApp::IAgentView {
     QTimer heart_;
     QElapsedTimer clock_, total_;
     QList<qint64> gaps_;
-    QString id_, other_, inlineTurn_, firstElapsed_;
+    QString id_, other_, inlineTurn_, firstElapsed_, previousTurn_, publicationTurn_;
     const QString root_ = qEnvironmentVariable("AGENT_PROTOCOL_DIR");
     const int count_ = qEnvironmentVariableIntValue("AGENT_UI_REPLAY");
     enum { Setup, Start, Flood, Drain, Interrupt, Finish, OpenTrace, FirstDelta, SecondDelta, Complete,
-           OpenPair, Pair, ClockTick, History, Locate, Single, Cleared, End, Chat, Prior } phase_ = Setup;
+           OpenPair, Pair, ClockTick, History, Locate, Single, Cleared, End, Chat, Prior,
+           NewMessage, Publishing, Staged, Waiting, Published, Settled } phase_ = Setup;
     qint64 settled_ = 0;
     qint64 interruptedAt_ = 0;
 
@@ -367,8 +370,88 @@ class UiReplayView final : public AgentApp::IAgentView {
                   !text.contains("verified parallel") && !text.contains("Core test failed"),
                   "conversation link did not open the selected earlier Agent turn");
             std::puts("UI_HISTORY verified");
-            qApp->quit();
+            previousTurn_=turn;
+            auto* tree=window_->findChild<QTreeWidget*>("sessionTree");
+            auto* row=SessionTreeDriver::row(tree,id_);
+            tree->setCurrentItem(row);
+            tree->itemClicked(row,0);
+            phase_=NewMessage;
+            total_.restart();
         }
+    }
+    void verifyPublication(const QString& turn, bool busy) {
+        auto* tree=window_->findChild<QTreeWidget*>("sessionTree");
+        auto* main=SessionTreeDriver::row(tree,id_)->child(0);
+        auto* status=window_->findChild<QLabel*>("sessionStatus");
+        auto* rounds=window_->findChild<QComboBox*>("workbenchTurn");
+        check(main && status && rounds,"missing active turn controls");
+        const auto state=main->text(1);
+        const auto line=status->text();
+        check(total_.elapsed()<15000,QStringLiteral("publication phase %1 stalled, tree=%2 status=%3")
+              .arg(int(phase_)).arg(state,line));
+        if (phase_==NewMessage) {
+            auto* input=window_->findChild<QPlainTextEdit*>("messageInput");
+            auto* send=window_->findChild<QPushButton*>("sendButton");
+            check(input && send,"missing conversation composer");
+            if (!input->isVisible()) return;
+            input->setPlainText(QStringLiteral("请导出报告到 progress.md。"));
+            check(send->isVisible() && send->isEnabled(),"cannot send after leaving history");
+            send->click();
+            phase_=Publishing;
+            return;
+        }
+        if (phase_==Publishing) {
+            if (!busy || turn.isEmpty() || turn==previousTurn_) return;
+            check(turn!=inlineTurn_,"reused the pinned turn");
+            publicationTurn_=turn;
+            acknowledge("publication-start");
+            phase_=Staged;
+            return;
+        }
+        check(turn==publicationTurn_,"publication switched turns");
+        const bool ended=state.contains(QStringLiteral("结束"));
+        const bool staged=line.contains(QRegularExpression(QStringLiteral("第\\s*9\\s*段已暂存")));
+        const auto elapsed=QRegularExpression(QStringLiteral("已用时 (\\d{2}:\\d{2})")).match(line).captured(1);
+        if (phase_==Settled) {
+            auto* messages=window_->findChild<QTextBrowser*>("messageHistory");
+            if (!messages->isVisible() || !messages->toPlainText().contains("verified 请导出报告到 progress.md。")) return;
+            check(!busy && ended && (!status->isVisible() || (!staged && elapsed.isEmpty())),
+                  "stale staging receipt or clock after completion: "+line);
+            std::puts("UI_PUBLICATION verified");
+            qApp->quit();
+            return;
+        }
+        if (phase_==Published) {
+            if (busy || !ended) return;
+            const auto text=window_->findChild<QTextBrowser*>("agentTimeline")->toPlainText();
+            if (!text.contains("verified ")) return;
+            check(rounds->currentData()==turn && text.contains(QStringLiteral("verified 请导出报告到 progress.md。"))
+                  && !text.contains("verified inline") && !text.contains("verified parallel"),
+                  "wrong publication completion");
+            auto* row=SessionTreeDriver::row(tree,id_);
+            tree->setCurrentItem(row);
+            tree->itemClicked(row,0);
+            phase_=Settled;
+            return;
+        }
+        check(busy,"publication finished before final part");
+        if (phase_==Staged) {
+            if (!status->isVisible() || !staged) return;
+            check(!state.isEmpty() && !ended && !elapsed.isEmpty() && line.contains(QStringLiteral("等待")),
+                  "stale tree state or missing wait after rapid receipts: "+state+" / "+line);
+            firstElapsed_=elapsed;
+            phase_=Waiting;
+            return;
+        }
+        check(status->isVisible() && staged && line.contains(QStringLiteral("等待")) && !ended,
+              "staging progress disappeared during wait: "+line);
+        if (elapsed==firstElapsed_) return;
+        check(elapsed>firstElapsed_,"elapsed clock did not advance: "+line);
+        capture("progress");
+        openTrace();
+        check(rounds->currentData()==turn,"active publication still pinned to history");
+        acknowledge("publication-progress");
+        phase_=Published;
     }
     void Update(AgentApp::AgentViewApi*) override {
         QString error;
@@ -435,6 +518,8 @@ class UiReplayView final : public AgentApp::IAgentView {
             total_.restart();
             check(sessions_->Send(id_, "inline", error), error);
             phase_=OpenTrace;
+        } else if (phase_>=NewMessage) {
+            verifyPublication(chat.lastTurnId,chat.busy);
         } else if (phase_>=OpenPair) {
             verifyPair(chat.lastTurnId,chat.busy);
         } else if (phase_>=OpenTrace) {
