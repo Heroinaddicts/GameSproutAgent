@@ -22,13 +22,17 @@
 #include "../../Modules/Shared/SessionDirectories.h"
 #include "ReaAnalysisDialog.h"
 #include "SkillSuggestions.h"
+#include "InputComposition.h"
 #include "IReaPreview.h"
 #include "IChangeSetModule.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QDateTime>
 #include <QActionGroup>
 #include <QClipboard>
+#include <QDialog>
+#include <QScopedValueRollback>
 #include <QGuiApplication>
 #include <QJsonDocument>
 #include <QMenu>
@@ -142,16 +146,15 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     QObject::connect(latestRequests_,&QPushButton::clicked,panel_,[this] { ShowLatestConversation(); });
     ui_.messageHistory->onLatestPage=[this] { return requestPage_==0; };
     ui_.messageHistory->followChanged=[this](bool follow) {
+        if (follow) ui_.messageHistory->ResumeLiveProgress();
         latestRequests_->setVisible(requestPage_>0 || !follow);
     };
     ui_.conversationLayout->insertLayout(ui_.conversationLayout->indexOf(ui_.messageHistory),pages);
     QObject::connect(map,&QPushButton::clicked,panel_,[this]{ShowBoard(true);});
     if (auto* skills = api->GetAgentModule<INativeSkills>("CodexAdapterModule")) {
         skillSuggestions_ = new SkillSuggestions(panel_, ui_.messageInput, *skills);
-        ui_.messageInput->setPlaceholderText(QStringLiteral("输入消息，按 $ 选择技能    Ctrl+Enter 发送"));
-    } else {
-        ui_.messageInput->setPlaceholderText(QStringLiteral("向当前会话发送消息…    Ctrl+Enter 发送"));
     }
+    composition_ = new InputComposition(ui_.messageInput);
     CreateApprovalMenu();
     QObject::connect(ui_.sessionModelProfile, &QComboBox::activated, panel_, [this](int index) {
         auto* box = ui_.sessionModelProfile;
@@ -246,7 +249,21 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
         orders_=orders;
         auto* records=api->GetAgentView<IDispatchRecordUI>("CollaborationUI");
         ui_.messageHistory->openTicket=[this,records](qint64 number, const QString& turn){
-            if (records) records->OpenRecord(displayedSession_,number,turn);
+            if (!records) return;
+            // Opening a receipt can acknowledge it immediately. Its file preview
+            // also pumps queued delivery updates while the modal card is open.
+            const QScopedValueRollback reading(openingRecord_,true);
+            records->OpenRecord(displayedSession_,number,turn);
+            auto* card=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!card) {
+                if (conversationDirty_) QueueConversation();
+                return;
+            }
+            if (recordDialog_==card) return;
+            recordDialog_=card;
+            QObject::connect(card,&QDialog::finished,panel_,[this] {
+                if (conversationDirty_) QueueConversation();
+            });
         };
         ui_.messageHistory->openReport=[this](const ConversationDelivery& delivery,const QString& path){
             OpenReport(delivery,path);
@@ -266,9 +283,12 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
             if (number && orders) orders->Inspect(session,number);
         };
         collaborationSub_=collaboration_->Subscribe([this](const QString& project,qint64 number){
-            // Session progress has no ticket. Keep the transcript, board and trace untouched.
+            // Direct task verdicts can arrive just after the native final reply.
             if (!number) {
-                if (project==projects_->ActiveProjectId()) RefreshWorkflow();
+                if (project==projects_->ActiveProjectId()) {
+                    RefreshWorkflow();
+                    QueueConversation();
+                }
                 return;
             }
             if (project==projects_->ActiveProjectId()) {
@@ -313,7 +333,12 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!mounted_) return false;
     ui_.unsentSelector->hide();
     ui_.recoverUnsentButton->hide();
-    QObject::connect(ui_.recoverUnsentButton, &QPushButton::clicked, panel_, [this] { RecoverUnsent(); });
+    QObject::connect(ui_.recoverUnsentButton, &QPushButton::pressed, panel_, [this] {
+        pressedDraftId_ = ui_.unsentSelector->currentData().toString();
+    });
+    QObject::connect(ui_.recoverUnsentButton, &QPushButton::clicked, panel_, [this] {
+        if (std::exchange(pressedDraftId_, {}) == ui_.unsentSelector->currentData().toString()) RecoverUnsent();
+    });
     QObject::connect(ui_.messageInput, &QPlainTextEdit::textChanged, panel_, [this] { UpdateComposerActions(); });
     // A worker can finish or block between mouse press and release. Do not
     // turn a retry into a new message, or resume a replacement ticket.
@@ -325,6 +350,10 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     QObject::connect(ui_.interruptButton, &QPushButton::clicked, panel_, [this] { Interrupt(); });
     auto* submit = new QAction(panel_);
     submit->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Return), QKeySequence(Qt::CTRL | Qt::Key_Enter)});
+    submit->setAutoRepeat(false);
+    ui_.messageInput->setPlaceholderText((skillSuggestions_ ? QStringLiteral("输入消息，按 $ 选择技能")
+                                                           : QStringLiteral("向当前会话发送消息…")) +
+        QStringLiteral("    %1 发送").arg(submit->shortcut().toString(QKeySequence::NativeText)));
     submit->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     ui_.messageInput->addAction(submit);
     QObject::connect(submit, &QAction::triggered, panel_, [this] {
@@ -387,6 +416,7 @@ bool SessionUI::Launch(AgentApp::AgentViewApi*) {
     approvalSubscription_ = approvals_->Subscribe([this](const QString& id) {
         if (id != displayedSession_) return;
         commandsDirty_=true;
+        tracePage_->InvalidateCommands();
         // Output deltas update the approval record without appending trace events.
         if (id == inspecting_.sessionId && stack_->currentWidget() == tracePage_) {
             traceDirty_ = true;
@@ -413,7 +443,6 @@ bool SessionUI::Launch(AgentApp::AgentViewApi*) {
         if (state.busy && !state.canInterrupt && !state.stopping) {
             if (!waitingSince_.contains(id)) waitingSince_.insert(id,QDateTime::currentMSecsSinceEpoch());
         } else waitingSince_.remove(id);
-        RememberUnsent(id, state);
         if (board_ && stack_->currentWidget()==board_) board_->WorkChanged(id, state.busy);
         if (id == displayedSession_) {
             // Start, cancellation and completion must change composer controls immediately.
@@ -461,6 +490,8 @@ void SessionUI::RefreshSelection() {
     const auto active = sessions_->ActiveSessionId(projectId);
     if (reaDialog_ && (reaDialog_->projectId()!=projectId || displayedSession_!=active)) reaDialog_->reject();
     if (displayedSession_ != active) {
+        pressedDraftId_.clear();
+        composition_->reset();
         continueTurn_ = pressedTurn_ = {};
         pressedDispatch_.reset();
         if (skillSuggestions_) skillSuggestions_->SetOwner({});
@@ -490,7 +521,7 @@ void SessionUI::RefreshSelection() {
         toolsDirty_=false;
         ui_.messageInput->setPlainText(drafts_.value(active));
         ui_.messageInput->moveCursor(QTextCursor::End);
-        RefreshUnsentList();
+        ui_.unsentSelector->clear();
     } else if (board_ && stack_->currentWidget() == board_) {
         // Project settings and roster notifications can change admission
         // without a new ticket revision or a different active session.
@@ -533,7 +564,6 @@ void SessionUI::RefreshSelection() {
     RefreshBudget();
     RefreshWorkflow();
     const auto state = active.isEmpty() ? AgentConversation{} : sessions_->Conversation(active);
-    RememberUnsent(active, state);
     RefreshConversation(state);
 }
 
@@ -653,6 +683,7 @@ void SessionUI::RefreshDeliveries() {
     const auto deferred=std::move(deferredSummaries_);
     deferredSummaries_.clear();
     deliveries_.clear();
+    deliveriesByTurn_.clear();
     conversationOrders_.clear();
     ticketNumbers_.clear();
     const auto project=projects_->ActiveProjectId();
@@ -689,6 +720,10 @@ void SessionUI::RefreshDeliveries() {
         deliveries_.append(std::move(result));
     }
     std::sort(deliveries_.begin(),deliveries_.end(),[](const auto& a,const auto& b){ return a.number<b.number; });
+    for (qsizetype i=0;i<deliveries_.size();++i) {
+        const auto& row=deliveries_.at(i);
+        deliveriesByTurn_[{row.thread,row.turn}].append(i);
+    }
 }
 
 void SessionUI::ReadSummary(const QString& project, const ConversationDelivery& delivery, const QString& note) {
@@ -920,6 +955,12 @@ void SessionUI::ShowLatestConversation() {
         CancelConversationLoad();
         ++reportRequest_;
         RefreshConversation(sessions_->Conversation(displayedSession_));
+        // A restored page can retain stale table positions after a prepend.
+        // Resolve the current page once before reading its scroll range. Live
+        // output on the same page keeps the incremental layout.
+        auto* document = ui_.messageHistory->document();
+        document->markContentsDirty(0, document->characterCount());
+        (void)document->size();
     }
     ui_.messageHistory->FollowEnd();
 }
@@ -1046,25 +1087,37 @@ void SessionUI::DisplayTranscript(const QString& thread, const AgentConversation
         page.error.clear();
     }
     QList<SessionDispatchReceipt> receipts;
-    if (dispatchReceipts_) {
-        for (auto receipt : dispatchReceipts_->DispatchReceipts(displayedSession_)) {
+    if (dispatchReceipts_ && first<end) {
+        for (auto receipt : dispatchReceipts_->DispatchReceipts(displayedSession_,first,end)) {
             if (receipt.afterMessage<first || receipt.afterMessage>=end) continue;
             receipt.afterMessage-=first;
             receipts.append(std::move(receipt));
         }
     }
-    QSet<QString> turns;
-    for (const auto& message : std::as_const(page.messages))
-        if (message.role=="user") turns.insert(message.turnId);
     QList<ConversationDelivery> visible;
-    for (const auto& delivery : std::as_const(deliveries_)) {
-        if (delivery.thread!=thread || !turns.contains(delivery.turn)) continue;
-        visible.append(delivery);
-        if (deferredSummaries_.contains(delivery.number))
-            ReadSummary(projects_->ActiveProjectId(),delivery,deferredSummaries_.take(delivery.number));
+    QHash<QString,QString> acceptanceFailures;
+    const auto* workflow = dynamic_cast<const ISessionWorkflow*>(collaboration_);
+    const auto project = projects_->ActiveProjectId();
+    QSet<QString> checked, userTurns;
+    for (const auto& message : std::as_const(page.messages)) {
+        if (message.role=="user" && !userTurns.contains(message.turnId)) {
+            userTurns.insert(message.turnId);
+            const auto indices=deliveriesByTurn_.value({thread,message.turnId});
+            for (const auto index : indices) {
+                const auto& delivery=deliveries_.at(index);
+                visible.append(delivery);
+                if (deferredSummaries_.contains(delivery.number))
+                    ReadSummary(project,delivery,deferredSummaries_.take(delivery.number));
+            }
+        }
+        if (!workflow || message.turnId.isEmpty() || checked.contains(message.turnId) ||
+            (page.busy && page.lastTurnId == message.turnId)) continue;
+        checked.insert(message.turnId);
+        const auto reason = workflow->AcceptanceFailure(project, displayedSession_, thread, message.turnId);
+        if (!reason.isEmpty()) acceptanceFailures.insert(message.turnId, reason);
     }
     ui_.messageHistory->Display(displayedSession_,thread,page,receipts,ticketNumbers_,*history_,blockedTickets_,
-                                visible,projectRoot_,publishedByThread_.value(thread));
+                                visible,projectRoot_,publishedByThread_.value(thread),acceptanceFailures);
 }
 
 void SessionUI::RefreshStatusTime() {
@@ -1086,11 +1139,12 @@ void SessionUI::RefreshStatusTime() {
 }
 
 void SessionUI::RefreshConversation(const AgentConversation& state) {
-    if (stack_->currentWidget()!=panel_) {
+    if (stack_->currentWidget()!=panel_ || openingRecord_ || (recordDialog_ && recordDialog_->isVisible())) {
         conversationDirty_=true;
         return;
     }
     conversationDirty_=false;
+    RefreshUnsentList(state.drafts);
     const bool selected = !displayedSession_.isEmpty();
     QString thread;
     for (const auto& session : sessions_->Sessions(projects_->ActiveProjectId()))
@@ -1277,42 +1331,67 @@ void SessionUI::RefreshActiveTools() {
     }
 }
 
-void SessionUI::RememberUnsent(const QString& sessionId, const AgentConversation& state) {
-    if (state.unsentText.isEmpty() || state.unsentRevision <= seenUnsentRevision_.value(sessionId)) return;
-    seenUnsentRevision_.insert(sessionId, state.unsentRevision);
-    auto& messages = unsent_[sessionId];
-    if (messages.contains(state.unsentText)) return;
-    messages.append(state.unsentText);
-    if (sessionId == displayedSession_) RefreshUnsentList();
-}
-
-void SessionUI::RefreshUnsentList() {
+void SessionUI::RefreshUnsentList(const QList<AgentDraft>& drafts) {
     auto* box = ui_.unsentSelector;
+    // A draft's body and selection are immutable. The session owns delivery
+    // reconciliation and may remove just one of several identical messages.
+    bool changed = box->count() != drafts.size();
+    for (int i = 0; !changed && i < box->count(); ++i)
+        changed = box->itemData(i) != drafts.at(i).id ||
+                  box->itemData(i, Qt::UserRole + 1) != drafts.at(i).submissionId;
+    box->setVisible(!drafts.isEmpty());
+    ui_.recoverUnsentButton->setVisible(!drafts.isEmpty());
+    if (!changed) return;
+    const auto previous = box->currentData();
+    const QSignalBlocker blocker(box);
     box->clear();
-    const auto messages = unsent_.value(displayedSession_);
-    for (const auto& message : messages) {
-        const auto preview = box->fontMetrics().elidedText(message.simplified(), Qt::ElideRight, 320);
-        box->addItem(QStringLiteral("未确认送达 · %1").arg(preview));
+    for (const auto& draft : drafts) {
+        const auto preview = box->fontMetrics().elidedText(draft.text.simplified(), Qt::ElideRight, 320);
+        const auto label = draft.submissionId.isEmpty() ? QStringLiteral("草稿") : QStringLiteral("未确认送达");
+        const auto index = box->count();
+        box->addItem(QStringLiteral("%1 · %2 · %3").arg(label).arg(index + 1).arg(preview), draft.id);
+        box->setItemData(index, draft.submissionId, Qt::UserRole + 1);
+        if (!draft.skills.isEmpty())
+            box->setItemData(index, QStringLiteral("已选 %1 项技能").arg(draft.skills.size()), Qt::ToolTipRole);
     }
-    if (!messages.isEmpty()) box->setCurrentIndex(box->count() - 1);
-    box->setVisible(!messages.isEmpty());
-    ui_.recoverUnsentButton->setVisible(!messages.isEmpty());
-    UpdateComposerActions();
+    const int index = box->findData(previous);
+    box->setCurrentIndex(index >= 0 ? index : box->count() - 1);
 }
 
 void SessionUI::RecoverUnsent() {
-    auto it = unsent_.find(displayedSession_);
-    const auto index = ui_.unsentSelector->currentIndex();
-    if (it == unsent_.end() || index < 0 || index >= it->size()) return;
-    if (!ui_.messageInput->toPlainText().isEmpty()) {
-        QGuiApplication::clipboard()->setText(it->at(index));
+    const auto session = displayedSession_;
+    const auto id = ui_.unsentSelector->currentData().toString();
+    if (id.isEmpty() || session.isEmpty() || stack_->currentWidget() != panel_ || composition_->active() ||
+        sessions_->ActiveSessionId(projects_->ActiveProjectId()) != session) return;
+    const auto drafts = sessions_->Conversation(session).drafts;
+    const auto selected = std::find_if(drafts.cbegin(), drafts.cend(), [&](const auto& d) { return d.id == id; });
+    if (selected == drafts.cend()) {
+        RefreshUnsentList(drafts);
         return;
     }
-    ui_.messageInput->setPlainText(it->takeAt(index));
-    if (it->isEmpty()) unsent_.erase(it);
+    if (!ui_.messageInput->toPlainText().isEmpty()) {
+        QGuiApplication::clipboard()->setText(selected->text);
+        return;
+    }
+    AgentDraft draft;
+    QString error;
+    if (!selected->skills.isEmpty() && (!skillSuggestions_ || !skillSuggestions_->CanRestore(*selected)))
+        error = QStringLiteral("无法核对已选技能，原草稿已保留。");
+    if (!error.isEmpty() || !sessions_->TakeDraft(session, id, draft, error)) {
+        ui_.sessionStatus->setText(sessionErrorText(error));
+        ui_.sessionStatus->show();
+        return;
+    }
+    if (displayedSession_ != session) {
+        drafts_.insert(session, draft.text);
+        if (skillSuggestions_) skillSuggestions_->Restore(session, draft);
+        return;
+    }
+    ui_.messageInput->setPlainText(draft.text);
     ui_.messageInput->moveCursor(QTextCursor::End);
+    if (skillSuggestions_) skillSuggestions_->Restore(session, draft);
     ui_.messageInput->setFocus();
-    RefreshUnsentList();
+    RefreshUnsentList(sessions_->Conversation(session).drafts);
 }
 
 void SessionUI::UpdateComposerActions() {
@@ -1330,7 +1409,7 @@ void SessionUI::UpdateComposerActions() {
 
 bool SessionUI::CanContinueTurn(const AgentConversation& state, const QList<AgentCollaborationWork>& ownedWork) const {
     if (state.busy || state.queueCancelled || state.interrupted || !state.executionPhase.isEmpty() ||
-        !state.unsentText.isEmpty() || requestPage_!=0 || loadingConversation_ || state.messages.isEmpty()) return false;
+        !state.drafts.isEmpty() || requestPage_!=0 || loadingConversation_ || state.messages.isEmpty()) return false;
     const auto& last = state.messages.constLast();
     if (last.role!="turn_failure" || last.turnId.isEmpty() || last.turnId!=state.lastTurnId ||
         (!state.error.isEmpty() && turnFailureText(state.error)!=last.text)) return false;
@@ -1394,7 +1473,7 @@ void SessionUI::OpenReaAnalysis() {
 }
 
 void SessionUI::Send(bool continuation) {
-    if (stack_->currentWidget()!=panel_) return;
+    if (stack_->currentWidget()!=panel_ || composition_->active()) return;
     const auto id = displayedSession_;
     const auto draft = ui_.messageInput->toPlainText();
     if (continuation && (!draft.isEmpty() || duplicateDraft_)) return;
@@ -1508,6 +1587,4 @@ void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
     sessions_ = nullptr;
     displayedSession_.clear();
     drafts_.clear();
-    unsent_.clear();
-    seenUnsentRevision_.clear();
 }

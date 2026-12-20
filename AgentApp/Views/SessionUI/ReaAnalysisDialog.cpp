@@ -1,5 +1,6 @@
 #include "ReaAnalysisDialog.h"
 #include "IReaPreview.h"
+#include "InputComposition.h"
 #include "ReaViews.h"
 #include "ToolReceiptPresentation.h"
 #include "../../Modules/Shared/ProjectOutputPath.h"
@@ -265,7 +266,8 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         }
         static const QRegularExpression link(QStringLiteral(R"(\Area-method:(0x06[0-9a-fA-F]{6})\z)"));
         const auto match = link.match(url.toString());
-        if (view_->currentData()=="il" && method_.isEmpty() && match.hasMatch()) {
+        if (!running_ && view_->currentData()=="il" && method_.isEmpty() &&
+            !assemblySha256_.isEmpty() && match.hasMatch()) {
             method_ = match.captured(1);
             instructionOffsets_ = {0};
             loadPage();
@@ -307,6 +309,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         resetPreview();
         result_->setPlainText(QStringLiteral("已取消本地分析。"));
     });
+    for (auto* field : {path_,other_,query_}) new InputComposition(field);
     for (auto* field : {path_,other_})
         connect(field, &QLineEdit::textChanged, this, &ReaAnalysisDialog::resetPreview);
     // Only the official directory is searched as the user types. Switching to
@@ -530,6 +533,7 @@ void ReaAnalysisDialog::resetPreview() {
     setBusy(false);
     pages_->hide();
     method_.clear();
+    assemblySha256_.clear();
     listOffsets_ = {0};
     instructionOffsets_ = {0};
     nextOffset_ = -1;
@@ -551,8 +555,10 @@ void ReaAnalysisDialog::loadPage() {
         return;
     }
     args["limit"] = limit_->currentData().toInt();
-    if (!method_.isEmpty()) args["method"] = method_;
-    else {
+    if (!method_.isEmpty()) {
+        args["method"] = method_;
+        args["expected_sha256"] = assemblySha256_;
+    } else {
         auto query = query_->text();
         if (args["view"]=="inventory" && availableOnly_->isChecked()) {
             const auto prefix = QStringLiteral("available:");
@@ -581,9 +587,22 @@ void ReaAnalysisDialog::loadPage() {
             dialog->result_->setPlainText(QStringLiteral("本次分析已取消，请重新核对项目和文件。"));
             return;
         }
-        const auto& offsets = dialog->offsets();
         const bool instructions = !dialog->method_.isEmpty();
         const auto data = QJsonDocument::fromJson(body.toUtf8()).object();
+        if (args["view"]=="il") {
+            const auto digest = data["sha256"].toString();
+            static const QRegularExpression sha256(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+            // A MethodDef is meaningful only for the assembly that produced the list.
+            if (data["code"]=="VERSION_CHANGED" ||
+                (ok && (!sha256.match(digest).hasMatch() ||
+                        (!dialog->assemblySha256_.isEmpty() && dialog->assemblySha256_ != digest)))) {
+                dialog->resetPreview();
+                dialog->result_->setPlainText(QStringLiteral("程序集已变化或无法核对版本，请重新点击“本地分析”刷新方法列表。"));
+                return;
+            }
+            if (ok) dialog->assemblySha256_ = digest;
+        }
+        const auto& offsets = dialog->offsets();
         dialog->nextOffset_ = ok ? data.value("next_offset").toInt(-1) : -1;
         dialog->previous_->setEnabled(offsets.size()>1);
         dialog->next_->setEnabled(dialog->nextOffset_>offsets.last());
@@ -624,7 +643,8 @@ void ReaAnalysisDialog::accept() {
     } else {
         auto target = ReaViews::label(id);
         if (id=="il")
-            target += method_.isEmpty() ? QStringLiteral(" 方法列表") : QStringLiteral(" 指令（方法 %1）").arg(method_);
+            target += method_.isEmpty() ? QStringLiteral(" 方法列表")
+                : QStringLiteral(" 指令（方法 %1，expected_sha256=%2）").arg(method_, assemblySha256_);
         request_ = QStringLiteral("请用 REA 查看当前项目中二进制文件“%1”的%2。仅做只读静态分析，概括结果，不运行文件。")
                        .arg(args["path"].toString(), target);
     }

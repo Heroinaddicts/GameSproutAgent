@@ -6,10 +6,13 @@
 
 class IProjectModule;
 class IModelSettings;
+class IAgentRunModule;
+struct AgentRunRecord;
 struct AgentModelProfile;
 class ContextBudgetModule final : public IContextBudgetModule {
     bool Initialize(AgentApp::AgentModuleApi*) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
+    void LaunchFinished(AgentApp::AgentModuleApi*) override;
     void Release(AgentApp::AgentModuleApi*) override;
     void EnsureEndpoint(Ready ready) override;
     void SetDisconnectHandler(std::function<void(const QString&)> fn) override { disconnected_ = std::move(fn); }
@@ -31,6 +34,8 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void Notify(const QString&);
     void CompleteStartup(const QString& error);
     void ConfigureRelay();
+    void StopRelay(int gracefulMs);
+    bool stopping_ = false;
     enum class Provider { Remote, Strata, Basalt };
     struct Route {
         QString profileId;
@@ -50,6 +55,10 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void InvalidatePersistedRoutes();
     bool PublishRoutes(QString& error);
     void PruneRoutes();
+    bool IsFinishedBinding(const AgentRunRecord& run) const;
+    bool PublishPruned(QString& error);
+    IAgentRunModule* runs_ = nullptr;
+    quint64 runSubscription_ = 0;
     const IModelSettings* settings_ = nullptr;
     Route defaultRoute_;
     QHash<QString,Route> routes_;

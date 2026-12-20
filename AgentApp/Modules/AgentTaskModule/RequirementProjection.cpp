@@ -122,8 +122,12 @@ struct Review {
     }
 
     void ticket(const CollaborationRequest& t, const RequirementGroup& group, int revision) {
-        tickets.append(t.number);
         const auto label = QStringLiteral("工单 #%1").arg(t.number);
+        if (group.withdrawn.contains(t.number)) {
+            evidence.append(label + QStringLiteral(" 所在的任务已撤回，不计入当前签收。"));
+            return;
+        }
+        tickets.append(t.number);
         if (!t.parentNumber && !group.turnId.isEmpty() && (t.requesterId != group.sessionId ||
             t.origin.threadId != group.threadId || t.origin.turnId != group.turnId || t.origin.userRequest != group.title)) {
             blocked = label + QStringLiteral(" 的原始用户目标与所属回合不一致。");
@@ -133,12 +137,6 @@ struct Review {
             evidence.append(QStringLiteral("#%1 依赖 #%2（父修订 %3）").arg(t.parentNumber).arg(t.number).arg(t.parentRevision));
         if (t.workflow.value("specRevision").toInt(-1) != revision || t.revision != t.history.size()) {
             blocked = label + QStringLiteral(" 的立项规格或修订链不一致。");
-            return;
-        }
-        if (group.withdrawn.contains(t.number)) {
-            inputs.append(QJsonArray{t.number,t.parentNumber,t.parentRevision,t.status,t.revision,
-                                     t.deliveryVersion,t.history.last().operationId});
-            evidence.append(label + QStringLiteral(" 所在的任务已撤回，不计入当前签收。"));
             return;
         }
         plan.append(label + QStringLiteral(" · ") + t.title);
@@ -222,7 +220,7 @@ struct Review {
         return true;
     }
 
-    bool integrated(const QJsonObject& proof) {
+    bool integrated(const QJsonObject& proof, const RequirementGroup& group) {
         const auto candidate = proof["candidate_version"].toString();
         const auto checks = proof["checks"].toArray();
         if (!TicketBuildEvidence::digest(candidate) || checks.isEmpty()) return false;
@@ -274,7 +272,7 @@ struct Review {
             if (!WorkflowRules::independentTests(peer->workflow,peer->revision - 2,candidate)) return false;
         }
         for (const auto& number : latest->workflow.value("verificationTickets").toArray())
-            if (!tested.contains(number.toInteger())) return false;
+            if (!group.withdrawn.contains(number.toInteger()) && !tested.contains(number.toInteger())) return false;
         accepted = std::move(adopted);
         evidence.append(QStringLiteral("集成验收候选 · ") + candidate);
         for (const auto& result : std::as_const(results)) evidence.append(result);
@@ -287,6 +285,10 @@ struct Review {
             blocked = QStringLiteral("相关工单已撤回，未形成有效签收。");
             return;
         }
+        if (group.handedOff() && group.tickets.isEmpty()) {
+            blocked = QStringLiteral("直接任务已交接，尚未找到对应的职责工单。");
+            return;
+        }
         if (!pending.isEmpty() || !verifying.isEmpty()) return;
         if (latest && members.size() > 1) {
             // The sign gate has already checked the live inputs and every target.
@@ -294,7 +296,7 @@ struct Review {
             for (const auto& ticket : group.tickets) {
                 if (!members.contains(ticket.number)) continue;
                 const auto proof = ticket.workflow.value("integrationProof").toObject();
-                if (matches(proof) && integrated(proof)) return;
+                if (matches(proof) && integrated(proof,group)) return;
             }
             verifying = QStringLiteral("缺少覆盖当前全部签收修订和交付版本的集成验收证明。");
             return;
@@ -307,15 +309,27 @@ struct Review {
         }
         if (latest) {
             const auto receipt = latest->workflow.value("build").toObject();
-            if (!latest->workflow.value("verificationTickets").toArray().isEmpty()) {
-                blocked = QStringLiteral("缺少当前交付要求的独立验证工单。");
-                return;
-            }
+            for (const auto& number : latest->workflow.value("verificationTickets").toArray())
+                if (!group.withdrawn.contains(number.toInteger())) {
+                    blocked = QStringLiteral("缺少当前交付要求的独立验证工单。");
+                    return;
+                }
             accepted.insert(latest->number,receipt);
             evidence.append(QStringLiteral("#%1 · 构建调用 %2 · 候选 %3").arg(latest->number)
                 .arg(receipt["callId"].toString(),receipt["candidate_version"].toString()));
         }
-        for (const auto number : std::as_const(independent)) {
+        QSet<QString> candidates;
+        QStringList verified;
+        if (!group.handedOff()) {
+            const auto build = group.work["workflow"].toObject().value("build").toObject();
+            if (!build.isEmpty()) {
+                candidates.insert(build["candidate_version"].toString());
+                verified.append(QStringLiteral("直接任务"));
+            }
+        }
+        for (const auto& member : group.tickets) {
+            const auto number = member.number;
+            if (!independent.contains(number)) continue;
             const auto* ticket = members.value(number);
             const auto checks = ticket->workflow.value("integrationChecks").toArray();
             const auto candidate = checks.isEmpty() ? QString{} : checks.last().toObject().value("candidate_version").toString();
@@ -324,9 +338,15 @@ struct Review {
                 verifying = QStringLiteral("工单 #%1 缺少有效的独立测试回执。").arg(number);
                 return;
             }
+            candidates.insert(candidate);
+            verified.append(QStringLiteral("工单 #%1").arg(number));
             accepted.insert(number,checks.last().toObject());
             evidence.append(QStringLiteral("#%1 · 独立验证候选 %2 · 调用 %3")
                 .arg(number).arg(candidate,displayedCall(checks.last().toObject())));
+        }
+        if (candidates.size() > 1) {
+            accepted.clear();
+            verifying = QStringLiteral("%1 的候选版本不一致，请在同一候选上重新验证。").arg(verified.join(QStringLiteral("、")));
         }
     }
 };
@@ -336,17 +356,20 @@ QJsonObject ProjectRequirement(const RequirementGroup& group, const QString& pro
                                bool current, bool busy, const ICollaborationModule* collaboration,
                                QMap<qint64,QJsonObject>* acceptedChecks) {
     const auto& work = group.work;
-    const auto state = work.isEmpty() ? group.tickets.first().workflow : work["workflow"].toObject();
-    const int revision = state["specRevision"].toInt(-1);
+    const int revision = group.specRevision();
     Review review;
     review.inputs = {project, group.id, group.sessionId, group.title, group.threadId, group.turnId, revision, spec};
     if (!group.turnId.isEmpty()) review.evidence.append(QStringLiteral("原始回合 · ") + group.turnId);
-    if (!work.isEmpty()) review.direct(group, current, busy);
+    if (group.handedOff()) {
+        current = false;
+        review.evidence.append(QStringLiteral("直接任务 #%1 已交接，原执行仅作历史记录。").arg(work["number"].toInteger()));
+    } else if (!work.isEmpty()) review.direct(group, current, busy);
     for (const auto& ticket : group.tickets) review.ticket(ticket, group, revision);
     if (revision < 0 || (revision > 0 && spec["revision"] != revision))
         review.blocked = QStringLiteral("无法核对立项规格修订。");
     const auto* recovery = dynamic_cast<const ICollaborationRecovery*>(collaboration);
-    if (!group.tickets.isEmpty() && recovery && recovery->HasUnreadableTickets())
+    if (!group.tickets.isEmpty() && recovery &&
+        recovery->HasUnreadableTickets(project,group.sessionId,group.threadId,group.turnId,group.tickets.first().number))
         review.blocked = QStringLiteral("存在无法辨认来源的工单，尚不能确认所有依赖。");
     review.verify(group);
     if (acceptedChecks) *acceptedChecks = std::move(review.accepted);

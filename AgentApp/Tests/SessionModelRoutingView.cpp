@@ -3,6 +3,8 @@
 #include "IModelSettings.h"
 #include <QApplication>
 #include <QElapsedTimer>
+#include <QDir>
+#include <QFile>
 #include <cstdio>
 
 namespace {
@@ -43,8 +45,52 @@ class SessionModelRoutingView final : public AgentApp::IAgentView {
             if (!models_->SaveModelSettings(settings, error)) stop(error, 2);
         }
     }
+    void failureRoute(const QString& scenario) {
+        if (timer_.elapsed()>27000) return stop("Failure routing stalled at step "+QString::number(index_),2);
+        QString error;
+        if (child_.isEmpty()) {
+            if (!resumed_ && !sessions_->CreateChildSessionWithDirectories("p","Component","Check the fixture",{"."},error,"service-a"))
+                return stop(error,2);
+            for (const auto& actor : sessions_->Sessions("p"))
+                if (actor.name=="Component") child_=actor.id;
+            if (child_.isEmpty()) return stop("Missing test component",2);
+            if (resumed_) index_=1;
+        }
+        const auto chat=sessions_->Conversation(child_);
+        if (chat.busy) return;
+        if (!submitted_) {
+            if (index_==1 && scenario!="same" && !sessions_->SetModelProfile(child_,"service-b",error))
+                return stop(error,2);
+            if (!sessions_->Send(child_,index_ ? QStringLiteral("请说明上一轮失败的原因") : QStringLiteral("first request"),error))
+                return stop(error,2);
+            submitted_=true;
+            return;
+        }
+        if (!index_) {
+            if (chat.error.isEmpty()) return;
+            if (!chat.error.contains("fixture-native-failed")) return stop(chat.error,2);
+            if (scenario=="restart") return stop("Verified session routing transcript",0);
+            ++index_;
+            submitted_=false;
+            return;
+        }
+        if (scenario=="active") {
+            if (!chat.error.contains(QStringLiteral("未发送本轮输入"))) return;
+            const auto ledger = QDir(qEnvironmentVariable("AGENT_PROTOCOL_DIR")).filePath("peer-queue.json");
+            QFile queue(ledger);
+            if (!queue.open(QIODevice::ReadOnly) || queue.readAll().trimmed()!="{}") return;
+            return stop("Verified session routing transcript",0);
+        }
+        if (!chat.error.isEmpty()) return stop(chat.error,2);
+        if (chat.messages.isEmpty() || chat.messages.last().role!="assistant") return;
+        if (chat.messages.last().text!=(scenario=="same" ? "answer from A" : "answer from B"))
+            return stop("Reply reached the wrong service",2);
+        stop("Verified session routing transcript",0);
+    }
     void Update(AgentApp::AgentViewApi*) override {
         if (finished_) return;
+        const auto scenario=qEnvironmentVariable("AGENT_ROUTE_FAILURE");
+        if (!scenario.isEmpty()) return failureRoute(scenario);
         QString error;
         if (turns_.isEmpty()) {
             if (!resumed_ && !sessions_->CreateChildSessionWithDirectories("p", "Component", "Check the fixture", {"."}, error, "service-b"))

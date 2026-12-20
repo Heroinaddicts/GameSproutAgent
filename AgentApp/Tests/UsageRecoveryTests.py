@@ -220,6 +220,16 @@ class UsageRecovery(unittest.TestCase):
         with self.assertRaises(guard.task_usage.BudgetRejected):
             attempt(self.root, 0, limits=(1, 0, -1), retry=False, cancel=True)
 
+    def test_empty_journal_before_first_reservation(self):
+        child = subprocess.run([sys.executable, "-B", __file__, "--empty", str(self.root)], timeout=12)
+        self.assertEqual(child.returncode, 72)
+        journal = self.root / "provider-usage.jsonl"
+        self.assertEqual(journal.read_bytes(), b"")
+        self.assertTrue(guard.task_usage.Ledger(journal).holds.is_file())
+        (usage,) = attempt(self.root, 0, settle=True)
+        self.assertEqual((usage["requests"], usage["unknown_requests"], usage["held_nano_cny"]), (1, 0, 0))
+        self.assertEqual(len(journal.read_bytes().splitlines()), 1)
+
     def test_durable_receipt_before_reservation_commit(self):
         # The receipt is on disk, but the process has not committed the hold deletion.
         child = subprocess.run([sys.executable, "-B", __file__, "--synced", str(self.root)], timeout=12)
@@ -241,12 +251,18 @@ class UsageRecovery(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--send"]:
         attempt(Path(sys.argv[2]), int(sys.argv[3]))
-    elif sys.argv[1:2] == ["--synced"]:
+    elif sys.argv[1:2] in (["--synced"], ["--empty"]):
         sync = os.fsync
+        journal = Path(sys.argv[2]) / "provider-usage.jsonl"
 
         def crash_after_sync(fd):
             sync(fd)
-            os._exit(73)
+            info = os.fstat(fd)
+            if journal.exists() and os.path.samestat(info, journal.stat()):
+                if sys.argv[1] == "--empty" and not info.st_size:
+                    os._exit(72)
+                if sys.argv[1] == "--synced" and info.st_size:
+                    os._exit(73)
 
         with patch.object(guard.task_usage.os, "fsync", crash_after_sync):
             attempt(Path(sys.argv[2]), 0, settle=True)

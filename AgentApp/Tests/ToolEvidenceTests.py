@@ -203,9 +203,10 @@ class ToolEvidenceTests(unittest.TestCase):
     def test_real_extended_workspace_and_plain_host_receipt(self):
         extended = io_path(self.root)
         directory = self.root / "workspaces" / digest("project") / "tickets" / "8"
-        workspace = directory / "workspace"
+        workspace = self.root / "fixture-project"
         workspace.mkdir(parents=True)
-        ident = dict(projectId="project",actorId="session",number=8,workspaceId="w")
+        directory.mkdir(parents=True)
+        ident = dict(projectId="project",actorId="session",number=8,workspaceId="w",projectRoot=str(workspace))
         (directory / "identity.json").write_text(json.dumps(ident),encoding="utf-8")
         ticket = tool_evidence.bind_workspace(extended,"project","session",dict(number=8,revision=1))
         self.assertTrue(str(extended).startswith("\\\\?\\"))

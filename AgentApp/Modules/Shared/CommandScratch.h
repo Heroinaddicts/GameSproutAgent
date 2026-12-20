@@ -101,6 +101,22 @@ public:
             env.insert(key,QDir::toNativeSeparators(filePath(QString::fromLatin1(key).toLower())));
     }
 
+    // A failed tree stop is not an abandoned lease. Keep the private
+    // registration for diagnosis, and exclude it from automatic recovery.
+    void preserve() {
+        if (!isValid()) return;
+        const auto name = registration_.fileName();
+        // Mark it under the registry lock. QFile::rename can close the file
+        // before the rename, allowing a concurrent sweep to claim the lease.
+        auto record = registration_.seek(0) ? QJsonDocument::fromJson(registration_.readAll()).object() : QJsonObject{};
+        record["unconfirmed"] = true;
+        const auto bytes = QJsonDocument(record).toJson(QJsonDocument::Compact);
+        const bool marked = registration_.seek(0) && registration_.write(bytes)==bytes.size() && registration_.flush();
+        if (!registration_.rename(name + ".unconfirmed") && !marked)
+            qWarning() << "Unable to mark the unconfirmed process lease" << name;
+        path_.clear();
+    }
+
     bool cleanup() {
         if (!isValid()) return true;
         pin_.reset();
@@ -160,7 +176,8 @@ private:
             if (!registration.open(QIODevice::ReadOnly) || !lock(registration) || registration.size() > 256 * 1024
                 || !ProjectFileAccess::openedWithin(registry,registration)) continue;
             const auto record = QJsonDocument::fromJson(registration.readAll()).object();
-            if (registration.error() != QFile::NoError || record["version"] != 1 || !record["driveIdentity"].isString()) continue;
+            if (registration.error() != QFile::NoError || record["version"] != 1 || record.contains("unconfirmed")
+                || !record["driveIdentity"].isString()) continue;
             const Target target{record["directory"].toString(),record["driveIdentity"].toString(),data};
             if (selected && (target.directory != selected->directory || target.driveIdentity != selected->driveIdentity)) continue;
             const auto bucket = record["bucket"].toString().toLatin1();

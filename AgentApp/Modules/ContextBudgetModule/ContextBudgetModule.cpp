@@ -1,7 +1,9 @@
 #include "ContextBudgetModule.h"
+#include "IAgentRunModule.h"
 #include "IModelSettings.h"
 #include "IProjectModule.h"
 #include "../Shared/ContextWindowPolicy.h"
+#include "../Shared/ManagedProcess.h"
 #include <limits>
 #include "AgentStateFile.h"
 #include <QCoreApplication>
@@ -12,6 +14,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
+#include <QThread>
 #include <QProcessEnvironment>
 #include <QVariant>
 #ifdef Q_OS_WIN
@@ -125,7 +128,9 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     // A killed parent cannot wait for stdin EOF. On Windows the child's cwd
     // stays locked until it exits, even when no budget files remain open.
     process_.setWorkingDirectory(QCoreApplication::applicationDirPath());
+    if (!ManagedProcess::prepare(process_)) return false;
     QObject::connect(&process_, &QProcess::started, &process_, [this] {
+        if (stopping_) return;
         if (!policyStopError_.isEmpty()) { process_.kill(); return; }
         QString error;
         if (process_.write(relayStartup_) != relayStartup_.size() || !PublishRoutes(error)) {
@@ -146,6 +151,10 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
         diagnostics_ = (diagnostics_ + QString::fromUtf8(process_.readAllStandardError())).right(1200);
     });
     QObject::connect(&process_, &QProcess::finished, &process_, [this] {
+        if (stopping_) return;
+        // The relay can exit before its tokenizer. Do not advertise a new
+        // listener, even from a disconnect callback, until both are gone.
+        StopRelay(0);
         const bool wasReady = !endpoint_.isEmpty();
         endpoint_.clear();
         if (defaultRoute_.provider == Provider::Basalt) defaultRoute_.capacity = 0;
@@ -172,6 +181,75 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     return projectSubscription_ != 0;
 }
 
+void ContextBudgetModule::LaunchFinished(AgentApp::AgentModuleApi* api) {
+    // Run recovery depends on the task ledger. Only read terminal records
+    // after all launch callbacks, including interrupted-run persistence.
+    runs_ = api->GetAgentModule<IAgentRunModule>("AgentRunModule");
+    if (!runs_) return;
+    runSubscription_ = runs_->SubscribeTerminal([this](const AgentRunRecord& run) {
+        if (!IsFinishedBinding(run)) return;
+        const auto task = run.taskId;
+        const auto reviewer = GuardianContextId(task);
+        agents_.remove(task);
+        agents_.remove(reviewer);
+        QString error;
+        if (!PublishPruned(error)) qWarning().noquote() << error;
+        Notify(task);
+        Notify(reviewer);
+    });
+    const auto* tasks = api->GetAgentModule<IAgentTaskModule>("AgentTaskModule");
+    if (!tasks) return;
+    qsizetype pending = 0;
+    for (auto it = agents_.constBegin(); it != agents_.constEnd(); ++it) {
+        const auto role = it.value().toObject().value("role");
+        if (role == "read" || role == "test") ++pending;
+    }
+    QSet<QString> retired;
+    for (const auto& owner : tasks->SessionIds()) {
+        if (!pending) break;
+        const auto records = runs_->Records(owner);
+        for (auto it = records.crbegin(); it != records.crend() && pending; ++it) {
+            if (it->sessionId != owner || !IsFinishedBinding(*it)) continue;
+            retired.insert(it->taskId);
+            retired.insert(GuardianContextId(it->taskId));
+            --pending;
+        }
+    }
+    if (retired.isEmpty()) return;
+    // Removing each historical task separately repeatedly shifts the
+    // remaining JSON entries. Build the live snapshot in one pass instead.
+    QJsonObject live;
+    for (auto it = agents_.constBegin(); it != agents_.constEnd(); ++it)
+        if (!retired.contains(it.key())) live.insert(it.key(),it.value());
+    agents_ = std::move(live);
+    QString error;
+    if (!PublishPruned(error)) qWarning().noquote() << error;
+}
+
+bool ContextBudgetModule::IsFinishedBinding(const AgentRunRecord& run) const {
+    if (run.status != "completed" && run.status != "failed" &&
+        run.status != "cancelled" && run.status != "interrupted") return false;
+    const auto row = agents_.value(run.taskId).toObject();
+    const auto role = row.value("role");
+    if ((role != "read" && role != "test") || run.sessionId.isEmpty() ||
+        (row.contains("parentAgent") && row.value("parentAgent") != run.sessionId) ||
+        (row.contains("thread") && row.value("thread") != run.threadId)) return false;
+    return true;
+}
+
+bool ContextBudgetModule::PublishPruned(QString& error) {
+    // Never restore a withdrawn grant on a failed disk publication. Save
+    // stops the listener and forces a new snapshot before the next binding.
+    const auto count = routes_.size();
+    PruneRoutes();
+    if (!Save(error,true)) return false;
+    if (routes_.size() != count && !PublishRoutes(error)) {
+        process_.kill();
+        return false;
+    }
+    return true;
+}
+
 void ContextBudgetModule::ConfigureRelay() {
     // Do not inherit the desktop's search paths, provider settings or credentials.
     QProcessEnvironment env;
@@ -190,11 +268,13 @@ void ContextBudgetModule::ConfigureRelay() {
 
     // Resolve the installed Strata profile relative to the host, never to session data.
     QString strata;
+#ifndef Q_OS_MACOS
     QDir path(QCoreApplication::applicationDirPath());
     do {
         const auto candidate = path.filePath("runtime/strata/qwen-local.json");
         if (QFileInfo(candidate).isFile()) { strata = candidate; break; }
     } while (path.cdUp());
+#endif
 
     const auto model = settings_->ActiveModel();
     startupError_ = settings_->ModelSettingsLoadError();
@@ -329,17 +409,35 @@ void ContextBudgetModule::EnsureEndpoint(Ready ready) {
     if (!endpoint_.isEmpty()) { ready(endpoint_, {}); return; }
     waiting_.append(std::move(ready));
     if (process_.state() != QProcess::NotRunning) return;
+#ifdef AGENTAPP_MAC_BUNDLE
+    const auto root = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Resources/python");
+    const auto exe = root + "/bin/python3";
+    const QDir lib(root + "/lib");
+    const auto versions = lib.entryList({QStringLiteral("python3.*")},QDir::Dirs | QDir::NoSymLinks);
+    if (QDir(root).canonicalPath() != root || QFileInfo(exe).canonicalFilePath() != exe ||
+        versions.size() != 1 || !QFileInfo(lib.filePath(versions.first() + "/os.py")).canonicalFilePath().startsWith(root + "/lib/")) {
+        CompleteStartup(QStringLiteral("应用内 Python 解释器或标准库缺失或路径无效，无法启动上下文预算服务。"));
+        return;
+    }
+#else
     const auto interpreter = QCoreApplication::instance()->property("agentapp.pythonProgram");
     const auto exe = interpreter.isValid() ? interpreter.toString() : QString::fromUtf8(BUDGET_PYTHON_EXECUTABLE);
-    if (!QDir::isAbsolutePath(exe) || !QFileInfo(exe).isFile()) {
+#endif
+    if (!QDir::isAbsolutePath(exe) || !QFileInfo(exe).isFile() || !QFileInfo(exe).isExecutable()) {
         CompleteStartup(QStringLiteral("找不到已配置的 Python 3 解释器，无法启动上下文预算服务。"));
         return;
     }
     diagnostics_.clear();
     buffer_.clear();
     QStringList args{"-I", "-S", "-B", "-u"};
+#ifndef AGENTAPP_MAC_BUNDLE
     args << QCoreApplication::instance()->property("agentapp.pythonPrefix").toStringList();
+#endif
     args << QDir(directory_).filePath("budget_guard.py") << policy_ << "--host-stdin";
+    if (!ManagedProcess::prepare(process_)) {
+        CompleteStartup(QStringLiteral("先前的中继进程组尚未回收，无法启动新服务。"));
+        return;
+    }
     process_.start(exe, args);
 }
 
@@ -399,10 +497,27 @@ bool ContextBudgetModule::Save(QString& error, bool revoking) {
 
 bool ContextBudgetModule::SetProjectSessions(const QJsonObject& projects, QString& error) {
     if (projects == projectSessions_) return EnsureExecutionPolicy(error);
-    auto previous = std::exchange(projectSessions_, projects);
-    if (Save(error)) return true;
-    projectSessions_ = std::move(previous);
-    return false;
+    QSet<QString> removed;
+    for (auto it = projectSessions_.constBegin(); it != projectSessions_.constEnd(); ++it) {
+        QSet<QString> current;
+        for (const auto& member : projects.value(it.key()).toArray())
+            current.insert(member.toObject().value("id").toString());
+        for (const auto& member : it.value().toArray()) {
+            const auto id = member.toObject().value("id").toString();
+            if (!id.isEmpty() && !current.contains(id) && agents_.value(id).toObject().value("project") == it.key())
+                removed.insert(id);
+        }
+    }
+    if (!removed.isEmpty()) {
+        for (const auto& id : agents_.keys()) {
+            if (removed.contains(id) || removed.contains(agents_.value(id).toObject().value("parentAgent").toString())) {
+                agents_.remove(id);
+                agents_.remove(GuardianContextId(id));
+            }
+        }
+    }
+    projectSessions_ = projects;
+    return PublishPruned(error);
 }
 
 int ContextBudgetModule::DefaultTarget(AgentContextRole role, const Route& route) {
@@ -672,6 +787,8 @@ ContextBudgetSnapshot ContextBudgetModule::Snapshot(const QString& id, AgentCont
     const auto limits = ContextWindowPolicy::limits(capacity, s.targetTokens, route.deepseek,
         route.config["max_output_tokens"].toInt(), route.config["output_budget_tokens"].toInt());
     s.effectiveTokens = limits.window;
+    s.hasBinding = !row.value("thread").toString().isEmpty() ||
+                   (storedRole == "guardian" && agents_.contains(row.value("parentAgent").toString()));
     s.reserveTokens = limits.reserve;
     s.usesFallbackCapacity = route.provider == Provider::Remote && route.window == 0 && route.capacity > 0;
     if (s.requests && usage["modelRoute"].toString() == row["modelRoute"].toString()
@@ -908,17 +1025,27 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
     Notify(id);
 }
 
+void ContextBudgetModule::StopRelay(int gracefulMs) {
+    stopping_ = true;
+    if (!ManagedProcess::stop(process_,1000,gracefulMs)) {
+        qCritical().noquote() << QStringLiteral("模型中继进程组尚未退出，保留目录锁并等待回收。");
+        do {
+            QThread::msleep(100);
+        } while (!ManagedProcess::stop(process_,1000));
+    }
+    stopping_ = false;
+}
+
 void ContextBudgetModule::Release(AgentApp::AgentModuleApi*) {
+    if (runs_ && runSubscription_) runs_->Unsubscribe(std::exchange(runSubscription_,0));
+    runs_ = nullptr;
     if (projects_ && projectSubscription_) projects_->Unsubscribe(std::exchange(projectSubscription_, 0));
     waiting_.clear();
     disconnected_ = {};
     memoryHandler_ = {};
     listeners_.clear();
+    StopRelay(2500);
     process_.disconnect();
-    if (process_.state() != QProcess::NotRunning) {
-        process_.closeWriteChannel();
-        if (!process_.waitForFinished(2500)) { process_.kill(); process_.waitForFinished(1000); }
-    }
     endpoint_.clear();
     policy_.clear();
     publishedExecutionPolicy_ = {};

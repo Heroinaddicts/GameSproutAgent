@@ -1,4 +1,5 @@
 #include "HierarchyUI.h"
+#include "InputComposition.h"
 #include "SessionErrorText.h"
 #include "IProjectModule.h"
 #include "IProjectRemoval.h"
@@ -192,6 +193,7 @@ bool HierarchyUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!dock_) return false;
     assignmentDialog_ = new QDialog(panel_);
     assignment_.setupUi(assignmentDialog_);
+    for (auto* input : assignmentDialog_->findChildren<QLineEdit*>()) new InputComposition(input);
     QObject::connect(ui_.createSessionButton, &QPushButton::clicked, panel_, [this] { EditAssignment({}); });
     QObject::connect(ui_.editSessionButton, &QPushButton::clicked, panel_, [this] {
         EditAssignment(sessions_->ActiveSessionId(displayedProject_));
@@ -353,6 +355,7 @@ void HierarchyUI::SearchWorkspace() {
     dialog.resize(510,380);
     QVBoxLayout layout(&dialog);
     QLineEdit query;query.setPlaceholderText(QStringLiteral("搜索项目、会话、Agent 或工单"));
+    new InputComposition(&query);
     QListWidget matches;
     layout.addWidget(&query);layout.addWidget(&matches);
     QList<QPersistentModelIndex> rows;
@@ -393,8 +396,8 @@ bool HierarchyUI::Launch(AgentApp::AgentViewApi*) {
             : tickets.isEmpty() ? QStringLiteral("历史任务恢复异常") : QStringLiteral("工单与任务恢复异常");
         QStringList groups, summary;
         if (!tickets.isEmpty()) {
-            groups << (hasHistory ? QStringLiteral("【工单】\n") : QString{}) + tickets.join('\n');
-            summary << QStringLiteral("异常记录已保留，相关工单已暂停。其他工单可继续使用。");
+            groups << QStringLiteral("【工单】\n应用数据目录下的 collaborations/\n") + tickets.join('\n');
+            summary << QStringLiteral("异常记录已保留，相关工单已暂停。无法核对来源时，相关需求暂不能签收。");
         }
         if (!tasks.isEmpty())
             groups << QStringLiteral("【历史任务】\n应用数据目录下的 agent-tasks/\n") + tasks.join('\n');
@@ -902,9 +905,12 @@ QString HierarchyUI::BrowseDirectory(const QString& initial) const {
         return {};
     }
     const auto candidate = ProjectFileAccess::resolve(project.path, RelativeDirectory(initial));
+    const auto owner = assignmentId_;
     const auto chosen = QFileDialog::getExistingDirectory(assignmentDialog_, QStringLiteral("选择负责的项目目录"),
         !candidate.isEmpty() && QFileInfo(candidate).isDir() ? candidate : project.path,
         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+    if (chosen.isEmpty() || !assignmentDialog_->isVisible() || owner != assignmentId_ ||
+        project.id != projects_->ActiveProjectId() || project.path != projectPath_) return {};
     return RelativeDirectory(chosen);
 }
 

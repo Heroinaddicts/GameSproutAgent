@@ -151,7 +151,7 @@ def check_completed(root, label, edit):
     paths = ("Core/lookup.go", "Checks/lookup_test.go")
     assert set(git(project, "diff", "--name-only", "HEAD").splitlines()) == set(paths)
     assert not git(project, "ls-files", "--others", "--exclude-standard").strip()
-    workspace = verification_workspace(root / "verification-profile", "godesk-verification")
+    workspace = verification_workspace(root / "verification-profile", "godesk-verification",project)
     for file in ("go.mod", "Checks/verify.py", "Checks/lookup.go.baseline", *paths):
         dst = workspace / file
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -162,7 +162,7 @@ def check_completed(root, label, edit):
         assert (workspace / path).read_bytes() == (project / path).read_bytes()
         roles[actor] = check_role(profile, finished[actor], finished[key], edit)
     assert roles["tester"]["verificationCalls"], "Missing actual QA-agent red and green command output"
-    run = guest_command(workspace, "python3 -B Checks/verify.py --controls " + label)
+    run = guest_command(workspace, "python3 -B Checks/verify.py --controls " + label,agent.parent/"AgentIsolationHost")
     assert run.returncode == 0, (run.stdout + run.stderr).decode("utf-8", "replace")[-2500:]
     proof = json.loads(run.stdout.splitlines()[-1])
     assert set(proof["runs"]) == {"red","green","wrong-label","unexpected-known"}

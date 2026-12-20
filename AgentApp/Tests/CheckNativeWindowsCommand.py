@@ -1,4 +1,4 @@
-"""Offscreen AgentApp + packaged Codex + loopback Responses + real Windows commands."""
+"""Offscreen AgentApp + packaged Codex + loopback Responses + native PowerShell or zsh commands."""
 import argparse
 import base64
 from http.server import ThreadingHTTPServer
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,7 +35,30 @@ if ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName -ne (Join-Pat
 """
 
 
+ZSH_ENV = r"""
+set -eu
+[[ -n "$ZSH_VERSION" && "${SHELL-}" = /bin/zsh && "${ZDOTDIR-}" = /var/empty ]]
+[[ ! -o login && ! -o interactive && ! -t 0 && ! -t 1 ]]
+[[ -z "${AGENT_TEST_AMBIENT-}" ]]
+[[ -s sample.txt ]]
+"""
+
+
 def sample_command(stage):
+    if sys.platform == "darwin":
+        gate = """
+for i in {1..600}; do [[ -f poll.go ]] && break; /bin/sleep 0.02; done
+[[ -f poll.go ]]
+""" if stage == "again" else ""
+        return ZSH_ENV + """
+tmp=$(/usr/bin/mktemp -d "$PWD/.命令 临时.XXXXXXXX")
+trap '/bin/rm -f "$tmp/probe" && /bin/rmdir "$tmp"' EXIT
+print -rn -- "$tmp" > scratch.txt
+print -rn -- "$(<sample.txt)" > "$tmp/probe"
+""" + gate + f"""
+print -r -- "$(<"$tmp/probe") ZSH=$ZSH_VERSION"
+print -rn -- '{stage};' >> seen.txt
+""" + ("print -rn -- done > tail.done; exit 17" if gate else "")
     wait = r"""
 $watch=[Diagnostics.Stopwatch]::StartNew()
 while (!(Test-Path -LiteralPath .\poll.go)) {
@@ -69,7 +93,7 @@ def poll_completed_command(project, request, directory):
     # first provider receipt, then let the command exit before asking for it.
     output = receipt_text(request, "call_again")
     match = re.search(r"Process running with session ID (\d+)", output)
-    assert match and " PS=" not in output, output
+    assert match and " PS=" not in output and " ZSH=" not in output, output
     assert not (project / "tail.done").exists()
     (project / "poll.go").touch(exist_ok=False)
     deadline = time.monotonic() + 12
@@ -82,6 +106,11 @@ def poll_completed_command(project, request, directory):
 
 
 def cancel_command():
+    if sys.platform == "darwin":
+        return ZSH_ENV + r"""
+/bin/sh -c 'echo $$ > child.pid; printf "*" > child.lock; printf ready > child.ready; exec /bin/sleep 60' &
+wait
+"""
     # The descendant keeps an exclusive handle. A surviving process would
     # prevent reading the marker, even if the shell itself has been killed.
     child = r"""
@@ -102,6 +131,9 @@ try {
 
 def scratch_path(project, output=None, marker="scratch.txt"):
     path = Path((project / marker).read_text(encoding="utf-8-sig"))
+    if sys.platform == "darwin":
+        assert path.parent == project and re.fullmatch(r"\.命令 临时\.[a-zA-Z0-9]{8}",path.name), path
+        return path
     assert path.is_absolute() and path.parent == (output or project / "Output") / ".agentapp-scratch", path
     assert re.fullmatch("[0-9a-f]{32}", path.name)
     return path
@@ -145,7 +177,10 @@ def inspect_menu(request, allowed):
         assert "write_stdin" not in names
     assert facts.get("native_commands", False) is allowed, facts
     if allowed:
-        assert (facts["host_kernel"], facts["shell"]) == ("winnt", "powershell"), facts
+        if sys.platform=="darwin":
+            assert (facts["host_kernel"],facts["shell"],facts["execution_os"]) == ("darwin","zsh","macOS"),facts
+        else:
+            assert (facts["host_kernel"], facts["shell"]) == ("winnt", "powershell"), facts
         assert facts["sandbox"] == "danger-full-access" and facts["approval_policy"] == "never"
         parameters, = [t["parameters"] for t in request["tools"] if t.get("name") == "exec_command"]
         assert parameters["required"] == ["cmd"] and parameters["additionalProperties"] is False
@@ -154,7 +189,8 @@ def inspect_menu(request, allowed):
 
 
 def exercise(agent, driver, root, peer):
-    command, env = prepare_driver(agent, driver, agent.parent / "codex-runtime/codex.exe", root)
+    kernel = agent.parent / "codex-runtime" / ("codex.exe" if os.name=="nt" else "codex")
+    command, env = prepare_driver(agent, driver, kernel, root)
     project, profile, actor = setup(root, peer)
     marker = (project / "sample.txt").read_text(encoding="ascii")
     env["AGENT_TEST_AMBIENT"] = "fixture-only"
@@ -188,7 +224,11 @@ def exercise(agent, driver, root, peer):
             "full-access" if grants[-1] else "ask")
         assert thread is None or thread == session["threadId"]
         thread = session["threadId"]
-        assert {p.name for p in (project / "Output").iterdir()} == {".agentapp-scratch"}
+        if sys.platform == "darwin":
+            assert not list(project.glob(".命令 临时.*"))
+            assert not directory.exists() or not any(directory.iterdir())
+        else:
+            assert {p.name for p in (project / "Output").iterdir()} == {".agentapp-scratch"}
         if replacement:
             assert (replacement / "keep").read_bytes() == b"user"
             assert set(replacement.parent.iterdir()) == {replacement}
@@ -217,8 +257,12 @@ def exercise(agent, driver, root, peer):
         requests = run(stage, prompt, plan, [True] * len(plan))
         output = receipt_text(requests[-1], "call_tail" if background else tool["call_id"])
         code = 17 if background else 0
-        assert marker+" PS=" in output and " CLR=" in output and f"Process exited with code {code}" in output, output
-        if any((Path(env[k]) / "dotnet/dotnet.exe").is_file()
+        assert f"Process exited with code {code}" in output, output
+        if sys.platform == "darwin":
+            assert marker+" ZSH=" in output, output
+        else:
+            assert marker+" PS=" in output and " CLR=" in output, output
+        if os.name=="nt" and any((Path(env[k]) / "dotnet/dotnet.exe").is_file()
                for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432") if k in env):
             assert " NET=True" in output, "Installed dotnet was not discovered"
         assert (project / "seen.txt").read_text() == ("first;" if not previous else "first;again;")
@@ -232,7 +276,7 @@ def exercise(agent, driver, root, peer):
         assert path not in scratch
         scratch.add(path)
         cleaned(path)
-        if not background:
+        if not background and os.name=="nt":
             # The next host resumes the very same native thread. Its new output
             # must take effect even if a user has reused the old directory name.
             replacement = path
@@ -252,14 +296,27 @@ def exercise(agent, driver, root, peer):
     run("interrupt", "请接着说。", [[cancel], answer("ask", next_prompt)], [True, False],
         AGENT_BATCH_INTERRUPT_AT=str(ready), AGENT_BATCH_AFTER_INTERRUPT=next_prompt)
     assert (project / "child.lock").read_bytes() == b"*", "Descendant survived interruption or failed to start"
-    abandoned = scratch_path(project, directory)
-    assert abandoned not in scratch
-    cleaned(abandoned)
+    if sys.platform == "darwin":
+        child = int((project / "child.pid").read_text())
+        assert child > 1
+        deadline = time.monotonic()+5
+        while True:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic()<deadline, ("Descendant survived native interrupt",child)
+            time.sleep(.05)
+    else:
+        abandoned = scratch_path(project, directory)
+        assert abandoned not in scratch
+        cleaned(abandoned)
     rows = commands()
     assert rows.keys() == previous.keys() | {cancel["call_id"]} and previous.items() <= rows.items()
     assert rows[cancel["call_id"]]["status"] in ("cancelled", "unknown")
     run("restored", "再看看。", [answer("ask_again", "再看看。")], [False])
-    cleaned(abandoned)
+    if os.name=="nt":
+        cleaned(abandoned)
     assert commands().keys() == rows.keys() and (project / "seen.txt").read_text() == "first;again;"
 
 
@@ -269,13 +326,13 @@ if __name__ == "__main__":
     parser.add_argument("driver", type=Path)
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()
-    assert os.name == "nt"
+    assert os.name == "nt" or sys.platform == "darwin"
     args.scratch.mkdir(parents=True, exist_ok=True)
     with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            with tempfile.TemporaryDirectory(prefix="win-", dir=args.scratch.resolve()) as directory:
+            with tempfile.TemporaryDirectory(prefix="native-cmd-", dir=args.scratch.resolve()) as directory:
                 exercise(args.agent.resolve(), args.driver.resolve(), Path(directory), server)
         finally:
             server.shutdown()

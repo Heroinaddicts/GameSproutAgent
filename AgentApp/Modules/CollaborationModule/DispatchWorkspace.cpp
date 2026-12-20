@@ -12,35 +12,17 @@
 #include "../Shared/TicketSource.h"
 #include "../Shared/WorkspaceBinding.h"
 
-#include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QUuid>
-#include <QSet>
 #include <functional>
-#include <optional>
 
 namespace {
 bool fail(QString& error, const QString& message) {
     error = message;
     return false;
 }
-
-QString hash(const QByteArray& bytes) {
-    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-}
-
-QString fileHash(QFile& input) {
-    QCryptographicHash digest(QCryptographicHash::Sha256);
-    if (!digest.addData(&input) || input.error() != QFileDevice::NoError) return {};
-    return QString::fromLatin1(digest.result().toHex());
-}
-
-using TicketSource::transfer;
-#ifndef Q_OS_WIN
-using TicketSource::guestReadable;
-#endif
 
 using TicketPaths::allowedName;
 using TicketPaths::safeRelative;
@@ -118,115 +100,6 @@ bool makeDirectory(const QString& target, const std::function<bool(const QString
     return true;
 }
 
-QString groupId(const CollaborationRequest& request, const QMap<qint64,CollaborationRequest>& records) {
-    auto current = records.constFind(request.number);
-    while (current != records.cend() && current->parentNumber > 0)
-        current = records.constFind(current->parentNumber);
-    if (current == records.cend()) return {};
-    if (current->origin.turnId.isEmpty()) return QString::number(current->number);
-    return hash(QJsonDocument(QJsonArray{current->requesterId, current->origin.threadId, current->origin.turnId})
-                    .toJson(QJsonDocument::Compact));
-}
-
-bool sharesDelivery(const CollaborationRequest& owner, const CollaborationRequest& candidate) {
-    if (candidate.parentNumber == owner.number) return candidate.parentRevision == owner.revision;
-    if (candidate.parentNumber != owner.parentNumber || candidate.parentRevision != owner.parentRevision
-        || candidate.requesterId != owner.requesterId) return false;
-    if (owner.parentNumber) return true;
-    return !owner.origin.turnId.isEmpty() && owner.origin == candidate.origin;
-}
-
-bool copyDeliveryFiles(const QString& baseline, const QString& root, const QString& ledgerPath,
-                       const QMap<QString,ChangeSetFile>& desired, QString& error) {
-    QJsonObject ledger;
-    if (!AgentApp::StateFile::Load(ledgerPath, ledger, error)) return false;
-    auto previous = ledger.value("files").toObject();
-    auto pending = ledger.value("pending").toObject();
-    QJsonObject next;
-    for (auto it = desired.cbegin(); it != desired.cend(); ++it) next[it.key()] = it->sha256;
-    if (previous == next && pending.isEmpty()) return true;
-    QStringList paths = previous.keys();
-    for (const auto& path : desired.keys()) if (!previous.contains(path)) paths.append(path);
-    if (!pending.isEmpty()) {
-        const auto path = pending.value("path").toString();
-        paths.removeAll(path);
-        paths.prepend(path);
-    }
-    for (const auto& path : paths) {
-        if (!safeRelative(path) || !allowedName(path) || path == ".") return fail(error, QStringLiteral("交付路径无效：") + path);
-        if (pending.isEmpty() && previous.value(path) == next.value(path)) continue;
-        const auto components = path.split('/');
-        auto parent = root;
-        for (qsizetype n = 0; n + 1 < components.size(); ++n) {
-            QFileInfo info(QDir(parent).filePath(components[n]));
-            if (ProjectFileAccess::isLink(info) || (info.exists() && !info.isDir()))
-                return fail(error, QStringLiteral("交付目标经过链接或文件：") + path);
-            if (!info.exists()) {
-                if (!QDir(parent).mkpath(components[n])) return fail(error, QStringLiteral("创建交付目录失败：") + path);
-#ifndef Q_OS_WIN
-                if (!guestReadable(info.absoluteFilePath(),true,error)) return false;
-#endif
-            }
-            parent = info.absoluteFilePath();
-        }
-        const auto target = QDir(parent).filePath(components.last());
-        QFileInfo current(target);
-        if (ProjectFileAccess::isLink(current) || (current.exists() && !current.isFile()))
-            return fail(error, QStringLiteral("交付目标不是普通文件：") + path);
-        QFile seed(QDir(baseline).filePath(path));
-        const bool wasPresent = seed.exists();
-        if (wasPresent && (!seed.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(baseline, seed)))
-            return fail(error, QStringLiteral("读取交付前的基线失败：") + path);
-        const auto originalHash = wasPresent ? fileHash(seed) : QString();
-        if (wasPresent && originalHash.isEmpty()) return fail(error, seed.errorString());
-        const auto incoming = desired.constFind(path);
-        const auto nextHash = incoming != desired.cend() ? incoming->sha256 : originalHash;
-        QString currentHash;
-        if (current.exists()) {
-            QFile file(target);
-            if (!file.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(root, file))
-                return fail(error, QStringLiteral("读取工单文件失败：") + path);
-            currentHash = fileHash(file);
-            if (currentHash.isEmpty()) return fail(error,file.errorString());
-        }
-        if (!pending.isEmpty()) {
-            // An interruption can land on either side of the atomic file replacement.
-            // Reconcile that exact intent before considering newer or withdrawn deliveries.
-            if (currentHash == pending.value("after").toString()) {
-                if (pending.value("import").toBool()) previous[path] = currentHash;
-                else previous.remove(path);
-            } else if (currentHash != pending.value("before").toString())
-                return fail(error,QStringLiteral("接续导入时发现本单文件又有修改，已保留：") + path);
-            if (!AgentApp::StateFile::Save(ledgerPath,{{"files",previous}},error)) return false;
-            pending = {};
-            if (previous.value(path) == next.value(path)) continue;
-        }
-        if (currentHash != nextHash) {
-            const auto expected = previous.contains(path) ? previous.value(path).toString() : originalHash;
-            if (currentHash != expected) return fail(error, QStringLiteral("本单与关联交付修改了相同路径，已保留本单内容：") + path);
-            const QJsonObject intent{{"path",path},{"before",currentHash},{"after",nextHash},{"import",incoming != desired.cend()}};
-            if (!AgentApp::StateFile::Save(ledgerPath,{{"files",previous},{"pending",intent}},error)) return false;
-        }
-        if (currentHash != nextHash && !nextHash.isEmpty()) {
-            QSaveFile dest(target);
-            if (!dest.open(QIODevice::WriteOnly)) return fail(error, dest.errorString());
-            if (incoming != desired.cend()) {
-                if (dest.write(incoming->content) != incoming->content.size()) return fail(error, dest.errorString());
-            } else {
-                if (!seed.seek(0)) return fail(error, seed.errorString());
-                if (!transfer(seed,dest,error)) return false;
-            }
-            if (!dest.commit()) return fail(error, dest.errorString());
-#ifndef Q_OS_WIN
-            if (!guestReadable(target,false,error)) return false;
-#endif
-        } else if (currentHash != nextHash && !QFile::remove(target)) return fail(error, QStringLiteral("撤销上一版本导入的文件失败：") + path);
-        if (incoming != desired.cend()) previous[path] = nextHash;
-        else previous.remove(path);
-        if (!AgentApp::StateFile::Save(ledgerPath,{{"files",previous}},error)) return false;
-    }
-    return true;
-}
 }
 
 QString CollaborationModule::TicketDirectory(const QString& project, qint64 number) const {
@@ -289,7 +162,7 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     const auto local = sessionWork_.value(sessionId);
     const bool direct = number > 0 && local["number"].toInteger() == number && local["project"] == projectId
         && local["actor"] == sessionId && !local["completed"].toBool() && request == records_.cend();
-    if (!direct && (request == records_.cend() || request->projectId != projectId || request->responderId != sessionId
+    if (!direct && (withdrawn_.contains(number) || request == records_.cend() || request->projectId != projectId || request->responderId != sessionId
         || (request->status != "accepted" && request->status != "returned")))
         return fail(error, QStringLiteral("当前会话没有可执行的这张工单。"));
     const auto session = roster_->FindSession(projectId,sessionId);
@@ -330,48 +203,9 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     if (!WorkspaceBinding::load(ticket,saved,error)) return false;
     saved.remove("version");
     saved.remove("workspaceId");
-    if (direct || saved.contains("projectRoot")) {
-        if (saved != live)
-            return fail(error,QStringLiteral("真实项目或工单职责已变化，请核对工作区绑定。"));
-        root = projectRoot;
-        writableDirectories = directories;
-        return true;
-    }
-
-    // Only older versions allocated a private workspace. Restore its existing files as-is.
-    const auto group = groupId(*request, records_);
-    const auto baseline = ProjectFileAccess::resolve(store, "baselines/" + group);
-    if (!ensureStore(data,QDir(store).filePath("baselines"),error)) return false;
-    if (group.isEmpty() || !QFileInfo(baseline).isDir())
-        return fail(error, QStringLiteral("原工单基线不存在，无法恢复该工单的工作区。"));
-    if (!QFileInfo(ticket).isDir() || ProjectFileAccess::isLink(QFileInfo(ticket)))
-        return fail(error, QStringLiteral("原工单工作区不存在或已经变化。"));
-    const auto work = QDir(ticket).filePath("workspace");
-    const QJsonObject identity{{"projectId",projectId},{"actorId",sessionId},{"number",number},{"group",group},
-                               {"writableDirectories",QJsonArray::fromStringList(directories)}};
-    if (saved != identity || QFileInfo(work).canonicalFilePath() != work || ProjectFileAccess::isLink(QFileInfo(work)))
-        return fail(error, QStringLiteral("已分配工作区的身份或职责已变化。"));
-
-    QMap<QString,ChangeSetFile> imports;
-    for (const auto& related : std::as_const(records_)) {
-        if (related.projectId != projectId || related.number == number || (related.status != "delivered" && related.status != "signed")
-            || !sharesDelivery(*request, related)) continue;
-        for (auto e = related.history.crbegin(); e != related.history.crend(); ++e) if (e->action == "deliver") {
-            if (!e->snapshotId.isEmpty()) {
-                const auto files = changes_->Files(projectId,e->snapshotId,error);
-                if (!error.isEmpty()) return false;
-                for (const auto& file : files) {
-                    if (ProjectOutputPath::isReserved(file.path)) continue;
-                    if (imports.contains(file.path) && imports.value(file.path).sha256 != file.sha256)
-                        return fail(error,QStringLiteral("两个关联工单交付了不同版本的同一文件：") + file.path);
-                    imports[file.path] = file;
-                }
-            }
-            break;
-        }
-    }
-    if (!copyDeliveryFiles(baseline, work, QDir(ticket).filePath("imports.json"), imports, error)) return false;
-    root = work;
+    if (saved != live)
+        return fail(error,QStringLiteral("真实项目或工单职责已变化，请核对工作区绑定。"));
+    root = projectRoot;
     writableDirectories = directories;
     return true;
 }
@@ -404,8 +238,8 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
     AgentProject project;
     if (!SessionDirectories::boundProject(*projects_, request.projectId, project, error)) return false;
     const auto& projectRoot = project.path;
-    const auto& sourceRoot = fromWorkOrder ? root : projectRoot;
-    if (projectRoot.isEmpty() || sourceRoot.isEmpty()) return fail(error, QStringLiteral("项目不存在。"));
+    if (projectRoot.isEmpty() || (fromWorkOrder && root != projectRoot))
+        return fail(error, QStringLiteral("项目不存在或工作区绑定已变化。"));
 
     // Reject excluded files before Capture can persist their names or contents.
     QStringList attachments, sources;
@@ -417,24 +251,23 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
         if (!safeRelative(path) || !allowedName(path) || path == ".")
             return fail(error, QStringLiteral("交付附件路径无效或属于受保护文件。"));
         if (ProjectOutputPath::isReserved(path)) {
-            if (!fromWorkOrder || sourceRoot != projectRoot || DeliveryContract::outputFile(path).isEmpty())
+            if (!fromWorkOrder || DeliveryContract::outputFile(path).isEmpty())
                 return fail(error,QStringLiteral("无法核对外部输出的工单工作区或附件路径。"));
         } else if (fromWorkOrder && !inScope(dirs, path))
             return fail(error, QStringLiteral("此附件不属于接单会话的职责目录：") + path);
         else sources.append(path);
         attachments.append(path);
     }
-    // Private workspaces are already filtered by the host. Their parent repository may ignore the entire store.
     const auto writer = dynamic_cast<IWorkspaceSnapshotWriter*>(changes_);
     if (!writer) return fail(error, QStringLiteral("快照模块无法归档本工单的文件。"));
     CommandScratch::Target target;
-    if (sourceRoot == projectRoot && !TicketBuildEvidence::bindTarget(*projects_,project,target,error)) return false;
+    if (!TicketBuildEvidence::bindTarget(*projects_,project,target,error)) return false;
     const auto ticket = TicketDirectory(request.projectId, request.number);
     IWorkspaceSnapshotWriter::PublishedOutput output;
     QString workspaceId;
     if (DeliveryContract::hasOutput(attachments) &&
         !publishedFiles(tools_,request,ticket,project,attachments,output,workspaceId,error)) return false;
-    capture = [writer,ticket,sourceRoot,projectRoot,identity=project.rootDriveIdentity,attachments,sources,
+    capture = [writer,ticket,projectRoot,identity=project.rootDriveIdentity,attachments,sources,
                request,target,output,workspaceId] {
         Archive result;
         if (!output.versions.isEmpty()) {
@@ -444,13 +277,10 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
             result.outputDrive = output.driveIdentity;
             result.workspaceId = workspaceId;
         }
-        std::optional<ProjectFileAccess::DriveBinding> binding;
-        if (sourceRoot == projectRoot) {
-            binding.emplace(ProjectFileAccess::DriveBinding::forPath(sourceRoot));
-            if (!SessionDirectories::checkRoot(sourceRoot,*binding,identity,result.error) ||
-                (!sources.isEmpty() && !TicketSource::checkIncluded(sourceRoot,sources,result.error,&*binding,target))) return result;
-        }
-        const auto* drive = binding ? &*binding : nullptr;
+        const auto binding = ProjectFileAccess::DriveBinding::forPath(projectRoot);
+        const auto* drive = &binding;
+        if (!SessionDirectories::checkRoot(projectRoot,binding,identity,result.error) ||
+            (!sources.isEmpty() && !TicketSource::checkIncluded(projectRoot,sources,result.error,drive,target))) return result;
         const auto validate = [&](const QList<ChangeSetFile>& files, QString& reason) {
             if (files.isEmpty()) return fail(reason, QStringLiteral("交付快照中没有可核对的附件。"));
             const auto proof = request.workflow.value("build").toObject();
@@ -472,10 +302,10 @@ bool CollaborationModule::CaptureDelivery(const CollaborationRequest& request, c
                 if (!WorkflowRules::requiresBuild(execution.workflow))
                     execution.workflow.remove("deliveryContract");
             }
-            return TicketBuildEvidence::validate(ticket, sourceRoot, execution, output.versions.isEmpty() ? files : sourceFiles, reason,
+            return TicketBuildEvidence::validate(ticket, projectRoot, execution, output.versions.isEmpty() ? files : sourceFiles, reason,
                 proof.value("callId").toString(),proof.value("candidate_version").toString(),drive,target);
         };
-        if (!writer->CaptureWorkspace(request.projectId,sourceRoot,attachments,validate,result.id,result.error,
+        if (!writer->CaptureWorkspace(request.projectId,projectRoot,attachments,validate,result.id,result.error,
                                       drive,output.versions.isEmpty() ? nullptr : &output))
             result.id.clear();
         return result;

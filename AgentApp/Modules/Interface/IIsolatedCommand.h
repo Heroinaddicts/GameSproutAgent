@@ -57,6 +57,10 @@ public:
     };
     virtual void ExecuteChildTest(const ProjectToolCall& call, const ChildTest& binding,
                                   IToolRunModule::Completion done) = 0;
+    // Host-only facts for ticket shell and build calls. started=false means
+    // the host did not grant execution. An empty object
+    // means the operation or its workspace effects could not be verified.
+    virtual QJsonObject ProcessEvidence(const ProjectToolCall& call) const = 0;
     virtual void ExecuteIsolated(const ProjectToolCall& call, const QStringList& writable, const QString& ticket,
                                  IToolRunModule::Completion completion) = 0;
 };

@@ -37,7 +37,7 @@ struct CodexChatEvent {
     QString lastTurnError;  // Snapshot: server error from the last turn.
     QHash<QString, QString> collaborationReceipts; // Snapshot: exact host payload SHA-256 to native turn ID.
     QString clientTurnId; // Native queued submission for TurnStarted or the snapshot's lastTurnId.
-    QHash<QString,QString> confirmedTurns; // Snapshot only. Unique submission -> turn claims on this page.
+    QHash<QString,QString> confirmedTurns; // Snapshot only. Pending submission identities are checked across all native pages.
     bool threadMissing = false; // Failure only. Both native history and live metadata confirmed absence for threadId.
     // Evidence for the scheduler, never a retry instruction. Failure / RestoredTurnResult
     // refer to turnId, Snapshot to lastTurnId. A missing or uncertain outcome grants nothing.

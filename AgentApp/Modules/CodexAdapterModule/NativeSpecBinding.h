@@ -17,7 +17,7 @@ struct NativeSpecBinding {
     bool read(const QString& root, const QString& nativeTurn, QString& error);
     bool matches(const QString& request) const;
     bool matchesTurn(const QJsonObject& nativeTurn) const;
-    // Native claims on this page only. Ambiguous or invalid identities are omitted.
+    // Native claims within the audited headers. Ambiguous or invalid identities are omitted.
     static QHash<QString,QString> confirmedTurns(const QString& thread, const QJsonArray& turns);
     bool reconcile(const QString& root, const QJsonArray& turns, QString& error);
     void cancel(const QString& root) const;

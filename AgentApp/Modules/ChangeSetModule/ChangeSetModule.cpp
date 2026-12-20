@@ -37,6 +37,8 @@ bool publishedHandle(const QFile& file, const ProjectFileAccess::DriveBinding* d
     return GetFileInformationByHandle(handle,&info) && info.nNumberOfLinks == 1 &&
            !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
            ProjectFileAccess::handlePath(handle,drive) == file.fileName();
+#elif defined(Q_OS_MACOS)
+    return ProjectFileAccess::openedWithin(QFileInfo(file).absolutePath(),file,drive);
 #elif defined(Q_OS_UNIX)
     struct stat info{};
     return !::fstat(file.handle(),&info) && S_ISREG(info.st_mode) && info.st_nlink == 1 &&

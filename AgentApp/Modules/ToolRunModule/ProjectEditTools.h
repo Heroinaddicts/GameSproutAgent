@@ -103,8 +103,12 @@ inline bool publish(const QString& staged, const QString& path, bool create, boo
 #else
     Q_UNUSED(mapped);
     const auto from = QFile::encodeName(staged), to = QFile::encodeName(path);
+#ifdef Q_OS_MACOS
+    return ::renamex_np(from.constData(),to.constData(),create ? RENAME_EXCL : 0) == 0;
+#else
     // link atomically fails if a competing creator has published the target.
     return create ? ::link(from.constData(), to.constData()) == 0 : ::rename(from.constData(), to.constData()) == 0;
+#endif
 #endif
 }
 
@@ -276,7 +280,7 @@ inline Result execute(const QString& projectRoot, const QString& name, const QJs
 #endif
         return create && QFileInfo::exists(path) ? exists() : reject("WRITE_FAILED", reason);
     }
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
     cleanup.dismiss();
     if (pins.mapped() && !matchesPublication(root, path, hash, limit, pins)) return unverified(requested);
 #else

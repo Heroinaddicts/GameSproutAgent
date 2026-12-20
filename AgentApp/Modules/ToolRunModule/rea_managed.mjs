@@ -170,12 +170,12 @@ async function managedView(data, request, other, add) {
         const after = await declarations(right);
         let common = 0;
         for (const key of before.keys()) if (after.has(key)) ++common;
-        function differences(source, target, prefix) {
+        function differences(source, target, direction) {
             for (const [key, line] of source)
-                if (!target.has(key) && !add(prefix + line)) return false;
+                if (!target.has(key) && !add(line, direction)) return false;
             return true;
         }
-        if (differences(before, after, "- ")) differences(after, before, "+ ");
+        if (differences(before, after, "removed")) differences(after, before, "added");
         return { summary: ".NET · 首个程序集 → 第二个程序集 · 删除 " + (before.size - common) +
             " 项 · 新增 " + (after.size - common) +
             " 项 · 仅比较公开类型名和公开方法签名，忽略引用程序集归属、字段、约束及方法体" };

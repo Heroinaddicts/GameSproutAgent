@@ -2,6 +2,7 @@
 from collections import Counter
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import uuid
@@ -9,6 +10,7 @@ import uuid
 from CheckQueuedDispatchRecovery import drive, events, jobs, probes, read, seed, server, submitted_event, write
 from NativeHistoryFixture import UnavailableHistory
 from NativeQueueFixture import message_id
+from TestPluginFixture import temporary_plugins
 
 
 QUEUE, PAGE, META = "thread/queue/list", "thread/turns/list", "thread/read"
@@ -67,6 +69,9 @@ def override(case, method):
 def serve(root, label):
     by_thread = {c.thread: c for c in MATRIX.values()}
     fences = {f"{label}-{c.fence}": c for c in MATRIX.values()}
+    if label in ("listed-warm","listed-cold"):
+        c = MATRIX["listed-input"]
+        fences[f"{label}-thread-queue-list-{c.actor}"] = c
 
     def interleave(request, send):
         method = request.get("method")
@@ -74,7 +79,8 @@ def serve(root, label):
             # FinishRestore drains deferred messages before applying a failed open.
             # Fence the next traversal separately for every actor.
             case = fences[request["id"]]
-            send({"id": f"{label}-{case.settled}", "method": "fixture/barrier", "params": {}})
+            suffix = "second" if label=="listed-warm" and "queue-list" in request["id"] else case.settled
+            send({"id": f"{label}-{suffix}", "method": "fixture/barrier", "params": {}})
         params = request.get("params", {})
         thread = params.get("threadId")
         if thread not in by_thread:
@@ -123,9 +129,11 @@ def prepare(root, cases):
         for actor in (c.main, c.actor):
             sessions.append(dict(id=actor, name=actor, projectId=c.project, parentSessionId="" if actor == c.main else c.main,
                                  responsibility=actor, relativeDirectories=["."]))
-        sessions[-1].update(threadId=c.thread, provisional=True, unconfirmedInput=c.draft)
-        if c.label == "pending":
-            sessions[-1]["queuedSubmissionId"] = uuid.uuid4().hex
+        draft = dict(id=str(uuid.uuid4()),threadId=c.thread,submissionId=uuid.uuid4().hex if c.label=="pending" else "",
+                     text=c.draft,skills=[])
+        sessions[-1].update(threadId=c.thread, provisional=True, drafts=[draft])
+        if draft["submissionId"]:
+            sessions[-1].update(taskThread=c.thread,pendingTasks={draft["submissionId"]:uuid.uuid4().hex+uuid.uuid4().hex})
         if c.label == "listed-input":
             write(root / (c.thread + ".json"), {})
             queued[c.thread] = dict(id=uuid.uuid4().hex, clientUserMessageId=message_id(c.actor, c.thread, c.draft, str(uuid.uuid4())),
@@ -181,11 +189,10 @@ def check(agent, host, root, cases):
         observed = probes(root, "batch", c.thread)
         assert observed == CASES[c.label], (c.label, observed)
         session, job = saved[c.actor], current[c.number]
-        assert session["projectId"] == c.project and session["unconfirmedInput"] == c.draft, session
+        assert session["projectId"] == c.project and session["drafts"] == initial[c.actor]["drafts"], session
         assert job["owner"] == c.actor and job["revision"] == 2, job
         if not c.replace:
             assert session["threadId"] == c.thread and session["provisional"], session
-            assert session.get("queuedSubmissionId") == initial[c.actor].get("queuedSubmissionId"), session
             assert job["phase"] == "blocked" and job["awaitingAdmission"] and not job["turn"], job
             assert not job.get("missingThreadId") and not job["eventId"], job
         else:
@@ -201,11 +208,52 @@ def check(agent, host, root, cases):
         print(f"{c.label}: {observed}, {job['phase']} in {c.project}", flush=True)
 
 
+def reopen(agent, host, driver, root):
+    case = MATRIX["listed-input"]
+    initial, _, queued = prepare(root,[case])
+    plugins = temporary_plugins(root)
+    shutil.copytree(agent.parent/"Logic/Module",plugins/"Logic/Module",
+                    ignore=shutil.ignore_patterns("*.pdb","*.lib"))
+    (plugins/"Logic/View").mkdir()
+    shutil.copy2(driver, plugins/"Logic/View")
+    profile = root/"profile"
+    order = profile/"collaborations"/f"{case.number}.json"
+    original = read(order)
+    for label, marker, expected in (("listed-warm","second",2),("listed-cold",case.settled,3)):
+        # The second open and the cold restore both encounter a missing native
+        # store. The first open already proved a queue row exists for this ID.
+        drive(agent,host,root,label,marker,script=__file__,plugins=plugins)
+        assert not (root/(case.thread+".json")).exists()
+        assert not probes(root,label,case.thread)
+        assert read(root/"peer-queue.json")==queued and read(order)==original
+        assert [json.loads(s) for s in (root/"queue.jsonl").read_bytes().splitlines()]==[[case.thread,QUEUE]]*expected
+        listed, = (root/"peer-queue.jsonl").read_bytes().splitlines()
+        assert json.loads(listed)==dict(method=QUEUE,actor=case.actor,thread=case.thread,id=queued[case.thread]["id"])
+        assert [r for r in events(root) if r[0] in ("turn/start","thread/start","thread/resume")]==[
+            ["thread/resume",case.thread]],events(root)
+        evidence, = (profile/"native-queue-evidence").glob("*.json")
+        assert read(evidence)==dict(version=1,project=case.project,actor=case.actor,thread=case.thread,
+                                   submission=queued[case.thread]["id"])
+        sessions = read(profile/"sessions.json")
+        worker, = [row for row in sessions["sessions"] if row["id"]==case.actor]
+        assert sessions["selected"][case.project]==case.actor
+        assert worker["threadId"]==case.thread and worker["provisional"]
+        assert worker["drafts"]==initial[case.actor]["drafts"]
+        job = jobs(root)[case.number]
+        assert job["phase"]=="blocked" and job["awaitingAdmission"] and not job["turn"], job
+        assert not job.get("missingThreadId") and not job["eventId"]
+        assert not read(profile/"project-execution.json",{}).get("submitted")
+        print(f"{label}: {expected} opens, original queue and draft intact, zero resubmissions",flush=True)
+
+
 if __name__ == "__main__":
     if "AGENT_QUEUE_FIXTURE_SERVER" in os.environ:
         serve(Path(os.environ["AGENT_QUEUE_FIXTURE_SERVER"]), os.environ["AGENT_QUEUE_FIXTURE_PASS"])
     else:
         agent, host, scratch = (Path(p).resolve() for p in sys.argv[1:4])
         os.environ["AGENTAPP_PYTHON"] = sys.executable
-        cases = [MATRIX[label] for label in (sys.argv[4:] or CASES)]
-        check(agent, host, scratch / uuid.uuid4().hex[:12], cases)
+        driver = Path(sys.argv[4]).resolve()
+        cases = [MATRIX[label] for label in (sys.argv[5:] or CASES)]
+        check(agent,host,scratch / uuid.uuid4().hex[:12],cases)
+        if MATRIX["listed-input"] in cases:
+            reopen(agent,host,driver,scratch / uuid.uuid4().hex[:12])

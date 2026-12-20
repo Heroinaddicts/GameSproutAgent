@@ -9,9 +9,20 @@
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <dpapi.h>
+#elif defined(Q_OS_MACOS)
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
+#ifdef Q_OS_MACOS
+bool privateFile(const QFile& file) {
+    struct stat info{};
+    return !::fstat(file.handle(),&info) && S_ISREG(info.st_mode) && info.st_nlink == 1 &&
+           info.st_uid == ::geteuid() && (info.st_mode & 0077) == 0 &&
+           ProjectFileAccess::openedWithin(QFileInfo(file.fileName()).absolutePath(),file);
+}
+#endif
 #ifdef Q_OS_WIN
 bool protect(QByteArray& bytes, bool encrypt) {
     DATA_BLOB input{static_cast<DWORD>(bytes.size()), reinterpret_cast<BYTE*>(bytes.data())};
@@ -38,6 +49,12 @@ bool ModelCredentials::Read(const QString& directory, const QString& filename, Q
     QFile file(QDir(directory).filePath(filename));
     const QFileInfo info(file);
     if (!ProjectFileAccess::isLink(info) && info.isFile() && file.open(QIODevice::ReadOnly)) {
+#ifdef Q_OS_MACOS
+        if (!privateFile(file)) {
+            error = QStringLiteral("模型凭据文件不属于当前账户、权限过宽或路径已变化。");
+            return false;
+        }
+#endif
         auto bytes = file.readAll();
         bool ok = file.error() == QFileDevice::NoError;
 #ifdef Q_OS_WIN
@@ -64,6 +81,9 @@ bool ModelCredentials::Write(QTemporaryFile& file, const QJsonObject& keys, QStr
     }
 #endif
     if (!file.open() || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+#ifdef Q_OS_MACOS
+            || !privateFile(file)
+#endif
             || file.write(bytes) != bytes.size() || !file.flush()) {
         error = QStringLiteral("无法保存当前账户的模型凭据。");
         return false;

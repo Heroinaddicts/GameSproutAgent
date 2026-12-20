@@ -1,6 +1,30 @@
 # 给 AgentApp 部署 GameSproutCodex
 
-AgentApp Release 只接受由 Cargo `release` 配置构建、能核对到主仓锁定提交的运行包。`dev-small`、`dev` 等开发配置仅供 Debug 使用。更新内核时从主仓根目录操作，使用当前平台的宿主文件名。下文示例使用已配置好的 Windows ARM64 构建树。
+AgentApp Release 只接受由 Cargo `release` 配置构建、能核对到主仓锁定提交的运行包。`dev-small`、`dev` 等开发配置仅供 Debug 使用。更新内核时从主仓根目录操作。macOS 见下节，PowerShell 示例使用 Windows ARM64 构建树。
+
+## macOS 部署和核验
+
+在装配 AgentApp 的同一份 CMake 配置中选择单一架构。Apple Silicon 使用 `-DCMAKE_OSX_ARCHITECTURES=arm64`，对应 `--arch arm64` 和 `aarch64-apple-darwin`。Intel 对应 `x86_64` 和 `x86_64-apple-darwin`，需要单独构建和验收。Release 直接调用脚本时必须提供 `--arch`，显式 `--target` 必须与其一致。
+
+1. 用 `/usr/bin/git ls-tree HEAD -- codex_source` 核对主仓锁定的提交。源码构建前后均检查子模块仓库根目录、HEAD 和工作区，包含未跟踪文件。只暂存主仓指针不会改变构建来源。
+2. 按下表指定构建工具绝对路径。macOS 默认 Rust 工具是 `build-tools/rust/toolchain/bin/cargo` 和同目录的 `rustc`。安装 Xcode Command Line Tools 后确认 `/usr/bin` 下的 `clang`、`clang++`、`ar`、`make`、`xcrun` 可执行。CMake 目标自动传入自身路径，直接从源码部署时可用 `--cmake` 指定绝对路径。不要改 PATH、Git 或 Cargo 环境切换工具。包内中继解释器由 `AGENTAPP_MAC_PYTHON_ROOT` 提供，构建脚本使用 `Python3_EXECUTABLE`。
+3. 配置 `-DCMAKE_BUILD_TYPE=Release` 后构建 `AgentApp`，其前置目标 `AgentAppCodexRelease` 会先核验本机已有运行包。缺包时从锁定源码构建，或用 `AGENTAPP_CODEX_RELEASE_PACKAGE` 指向同提交同架构的完整正式包。来源校验失败时先排查诊断。禁止复制单个程序、修改清单或手写 `CodexManifest.h`。
+4. 部署脚本检查宿主和 `codex` 的 64 位单架构 Mach-O 可执行文件头、CPU、加载命令边界及 macOS 平台标记，拒绝通用二进制、动态库和其他 Apple 平台的产物。平铺构建的 `codex-runtime` 位于宿主同级。装配正式应用时，`--from-dir` 将整包按原始字节部署到 `Contents/Resources/codex-runtime`，随应用签名密封。请勿在生成清单后单独重新签名或改写 `codex`。
+5. 对正式应用，`--from-dir` 和 `--verify` 均使用 `--app` 指定的真实路径 `<名称>.app/Contents/MacOS/AgentApp` 定位上述唯一资源目录。应用移动或改名后仍须使用真实路径。拒绝链接和残缺的运行包，缺包时不会回退到 `Contents/MacOS/codex-runtime`。
+
+以下示例在仓库根目录运行。`app` 使用装配完成的应用路径，`ctest` 与构建所用 CMake 同目录。测试树须开启 `BUILD_TESTING`，正式包使用独立的非测试构建树。
+
+```sh
+app="/绝对路径/AgentApp.app/Contents/MacOS/AgentApp"
+ctest="/绝对路径/ctest"
+"$PWD/build-tools/macos/python/bin/python3" -I -B AgentApp/Tools/Codex/deploy.py \
+  --config Release --arch arm64 --app "$app" --git /usr/bin/git --verify
+"$app" --verify-codex-runtime
+"$ctest" --test-dir AgentApp/build -C Release --no-tests=error --output-on-failure \
+  -R '^Agent[.](Tests[.](CodexDeployment|ReleaseRuntime)|Execution[.]CodexExecutable)$'
+```
+
+`--verify` 核对主仓提交、逐程序构建记录和磁盘摘要，`--verify-codex-runtime` 再核对编入正式宿主的清单摘要。`Agent.Tests.CodexDeployment` 将同提交的两份隔离构建交给 Qt 校验器，要求原配通过、互换拒绝。正式应用验收也要在隔离副本中验证缺包、污染环境、同提交换包被拒、恢复原包成功。专项检查后仍需运行 Release 全量离线验收并核对跳过项。
 
 ## 正常更新
 
@@ -58,7 +82,7 @@ if ($LASTEXITCODE) { throw "清除来源设置失败" }
 
 Release 构建把已验证的原始清单的 SHA-256 编入宿主。在 Windows 上还会逐个检查程序的 PE 架构与构建目标是否一致。清单内容发生变化时必须重新构建宿主，再成套发布。单独调入预编译包后也需执行这一步。发布构建使用独立目录并关闭 `BUILD_TESTING`，不分发测试宿主、测试驱动和模拟程序。
 
-正式宿主只使用应用同级的 `codex-runtime`。每次启动内核前，后台核对 Release 清单与编入宿主的摘要，检查文件集合和每个程序的 SHA-256。缺失、损坏、替换或版本不一致时停止启动，恢复同一构建的完整宿主与运行包后再试。不要通过改环境变量、修改清单或复制单个程序修复。
+macOS 正式应用只使用 `Contents/Resources/codex-runtime`，平铺宿主与其他平台使用宿主同级的 `codex-runtime`。每次启动内核前，后台核对 Release 清单与编入宿主的摘要，检查文件集合和每个程序的 SHA-256。缺失、损坏、替换或版本不一致时停止启动，恢复同一构建的完整宿主与运行包后再试。不要通过改环境变量、修改清单或复制单个程序修复。
 
 ## 验收
 

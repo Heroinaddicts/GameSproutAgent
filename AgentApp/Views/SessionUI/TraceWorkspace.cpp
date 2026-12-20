@@ -280,7 +280,7 @@ TraceWorkspace::TraceWorkspace(ICodexHistoryPages* nativePages, IApprovalModule&
 void TraceWorkspace::Deactivate() {
     ++loadGeneration_;
     awaitingEarlier_=false;
-    turnsDirty_=true;
+    turnsDirty_=commandsDirty_=timelineDirty_=true;
     turnNotice_->hide();
     runningBar_->hide();
     runningSelector_->clear();
@@ -478,7 +478,7 @@ void TraceWorkspace::RefreshRunning() {
         ++count;
     };
     if (live) {
-        for (const auto& id : std::as_const(commandStarts_)) add(id,&events_.at(starts_.value(id)));
+        for (int i : std::as_const(commandStarts_)) add(events_.at(i).itemId,&events_.at(i));
         for (const auto& id : std::as_const(unpaired_)) add(id,nullptr);
     }
     while (runningSelector_->count()>count) runningSelector_->removeItem(runningSelector_->count()-1);
@@ -562,7 +562,10 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
     }
     history_ = &history;
     actor_ = ref;
-    IndexCommands(child);
+    if (changed || commandsDirty_ || !ref.taskId.isEmpty()) {
+        commandsDirty_=false;
+        IndexCommands(child);
+    }
     if (changed || turnsDirty_) RefreshTurns();
     const auto kind = ref.taskId.isEmpty() ? QStringLiteral("主 Agent") : QStringLiteral("子 Agent");
     const QStringList breadcrumb{project,session,kind};
@@ -574,12 +577,17 @@ void TraceWorkspace::Display(IAgentHistory& history, const AgentTraceRef& ref, c
     if (changed || timelineDirty_) {
         pageAnchor_=!timeline_->Following() && pageStart_<visible_.size() ? events_.at(visible_.at(pageStart_)).sequence : 0;
         timelineDirty_=false;
-        projectedThrough_=-2;
         actorName_=kind;
         actorStatus_.clear();
         for (const auto& node : history.DisplayAgents(ref))
             if (node.taskId == ref.taskId) { actorName_=node.title; actorStatus_=node.status; }
-        events_ = history.DisplayTimeline(ref);
+        auto next=history.DisplayTimeline(ref);
+        // Corrections and loaded history can change existing events in place.
+        // A repeated sequence number alone does not prove the prefix is unchanged.
+        if (changed || projectedThrough_>=next.size() ||
+            (projectedThrough_>=0 && !std::equal(events_.cbegin(),events_.cbegin()+projectedThrough_+1,next.cbegin())))
+            projectedThrough_=-2;
+        events_=std::move(next);
     }
     title_->setToolTip(actorName_);
     title_->setText(title_->fontMetrics().elidedText(actorName_, Qt::ElideRight, qMax(170, width() - 185)));
@@ -633,46 +641,59 @@ void TraceWorkspace::RevealCommand(const QString& callId) {
     }
 }
 
-void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
-    if (!history_) return;
-    const int last = events_.isEmpty() ? -1 : cursor_->value();
-    const qint64 cut = last < 0 || last == events_.size() - 1 ? -1 : events_[last].sequence;
-    if (projectedThrough_!=last) {
-        projectedThrough_=last;
-        overview_=TracePresentation::overview(events_.mid(0,last+1));
+void TraceWorkspace::ProjectThrough(int last) {
+    if (last==projectedThrough_) return;
+    if (projectedThrough_<-1 || last<projectedThrough_) {
+        overview_={};
         starts_.clear();
         results_.clear();
         visible_.clear();
         commandStarts_.clear();
-        lastAnswer_=-1;
-        // Index the selected prefix once. Paging or expanding a receipt uses
-        // its original call even when the start is outside the displayed page.
-        for (int i=0;i<=last;++i) {
-            const auto& e=events_.at(i);
-            if (e.kind=="tool-result") results_.insert(e.itemId,i);
-            if (e.kind=="tool-start") starts_.insert(e.itemId,i);
+        lastAnswer_=projectedThrough_=-1;
+    }
+    // A new receipt can hide a prior start. Rebuild only the affected suffix
+    // of the visible row index, retaining the full call index across pages.
+    int dirty=projectedThrough_+1;
+    for (int i=dirty;i<=last;++i) {
+        const auto& e=events_.at(i);
+        overview_.observe(e);
+        if (e.kind=="answer") lastAnswer_=i;
+        if (e.kind=="tool-result") {
+            dirty=qMin(dirty,starts_.value(e.itemId,i));
+            results_.insert(e.itemId,i);
+        } else if (e.kind=="tool-start") {
+            dirty=qMin(dirty,qMin(starts_.value(e.itemId,i),results_.value(e.itemId,i)));
+            starts_.insert(e.itemId,i);
         }
-        for (int i=0;i<=last;++i) {
-            const auto& e=events_.at(i);
-            // Keep each native command at its original start as parallel calls finish.
-            if (e.kind=="tool-result") {
-                const auto start=starts_.value(e.itemId,-1);
-                if (start>=0 && events_.at(start).text=="commandExecution") continue;
-            }
-            if (e.kind=="tool-start" && e.text!="commandExecution" && results_.contains(e.itemId)) continue;
-            if (e.kind=="tool-start" && e.text=="commandExecution" && !e.itemId.isEmpty() &&
-                starts_.value(e.itemId)==i && !results_.contains(e.itemId)) commandStarts_.append(e.itemId);
-            if (e.kind=="state" && !actor_.taskId.isEmpty() &&
-                (e.itemId=="queued" || e.itemId=="starting" || e.itemId=="running")) continue;
-            if (e.kind=="answer") lastAnswer_=i;
-            visible_.append(i);
+    }
+    while (!visible_.isEmpty() && visible_.constLast()>=dirty) visible_.removeLast();
+    while (!commandStarts_.isEmpty() && commandStarts_.constLast()>=dirty) commandStarts_.removeLast();
+    for (int i=dirty;i<=last;++i) {
+        const auto& e=events_.at(i);
+        if (e.kind=="tool-result") {
+            const auto start=starts_.value(e.itemId,-1);
+            if (start>=0 && events_.at(start).text=="commandExecution") continue;
         }
-        if (pageAnchor_>0) {
-            const auto anchor=std::lower_bound(visible_.cbegin(),visible_.cend(),pageAnchor_,
-                [this](int index,qint64 seq){return events_.at(index).sequence<seq;});
-            pageEnd_=int(anchor-visible_.cbegin())+(pageEnd_-pageStart_);
-            pageAnchor_=0;
-        }
+        if (e.kind=="tool-start" && e.text!="commandExecution" && results_.contains(e.itemId)) continue;
+        if (e.kind=="tool-start" && e.text=="commandExecution" && !e.itemId.isEmpty() &&
+            starts_.value(e.itemId)==i && !results_.contains(e.itemId)) commandStarts_.append(i);
+        if (e.kind=="state" && !actor_.taskId.isEmpty() &&
+            (e.itemId=="queued" || e.itemId=="starting" || e.itemId=="running")) continue;
+        visible_.append(i);
+    }
+    projectedThrough_=last;
+}
+
+void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
+    if (!history_) return;
+    const int last = events_.isEmpty() ? -1 : cursor_->value();
+    const qint64 cut = last < 0 || last == events_.size() - 1 ? -1 : events_.at(last).sequence;
+    ProjectThrough(last);
+    if (pageAnchor_>0) {
+        const auto anchor=std::lower_bound(visible_.cbegin(),visible_.cend(),pageAnchor_,
+            [this](int index,qint64 seq){return events_.at(index).sequence<seq;});
+        pageEnd_=int(anchor-visible_.cbegin())+(pageEnd_-pageStart_);
+        pageAnchor_=0;
     }
     // Records can survive an interrupted turn without a corresponding trace.
     // They have no replay position and are only available at the live edge.
@@ -682,7 +703,7 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
     RefreshRunning();
     const auto& view=overview_;
     badge_->setText(TracePresentation::state(cut<0 ? actorStatus_ : view.status));
-    clock_->setText(last < 0 ? QStringLiteral("—") : clockTime(events_[last].observedMs));
+    clock_->setText(last < 0 ? QStringLiteral("—") : clockTime(events_.at(last).observedMs));
     QList<Row> rows;
     rows.reserve(PageSize+2);
     QString html;
@@ -791,11 +812,11 @@ void TraceWorkspace::PaintTimeline(bool scrollToLatest) {
         }
     }
     if (last<0 && unpaired_.isEmpty()) rows.emplaceBack().text=QStringLiteral("本轮还没有执行记录。");
-    if (pageEnd_==visibleCount_ && last>=0 && cut<0 && view.ticket && events_[last].observedMs>0 && view.status=="completed") {
+    if (pageEnd_==visibleCount_ && last>=0 && cut<0 && view.ticket && events_.at(last).observedMs>0 && view.status=="completed") {
         for (const auto& order : orders_) {
             if (order.number!=view.ticket) continue;
             for (const auto& event : order.history) {
-                if (event.createdMs<=events_[last].observedMs) continue;
+                if (event.createdMs<=events_.at(last).observedMs) continue;
                 QString label;
                 if(event.action=="sign") label=QStringLiteral("已签收");
                 else if(event.action=="reopen" || event.action=="return") label=QStringLiteral("已退回修订");

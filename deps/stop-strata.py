@@ -30,9 +30,11 @@ def lock_free(path):
     return True
 
 
-def stop(cli, profile, lock, check_only):
+def stop(cli, profile, lock, check_only, require_running=False):
     targets = [int(p.name) for p in Path('/proc').iterdir()
                if p.name.isdigit() and matches(p.name, cli, profile)]
+    if require_running:
+        return 0 if len(targets) == 1 and not lock_free(lock) else 1
     if not targets and lock_free(lock):
         print('此项目的 Qwen 服务已停止。')
         return 0
@@ -73,8 +75,9 @@ def stop(cli, profile, lock, check_only):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
+    parser.add_argument('--require-running', action='store_true')
     args = parser.parse_args()
     project = Path(__file__).resolve().parents[1]
     sys.exit(stop(Path('/root/.local/share/strata/terminal/0.1.72/strata.py'),
                   project / 'runtime/strata/qwen-local.json',
-                  Path('/run/lock/localagent-strata-8081.lock'), args.check))
+                  Path('/run/lock/localagent-strata-8081.lock'), args.check, args.require_running))

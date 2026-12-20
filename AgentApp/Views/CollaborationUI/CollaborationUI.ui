@@ -8,6 +8,7 @@
     <item><widget class="QLabel" name="collaborationSession"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="sizePolicy"><sizepolicy hsizetype="Ignored" vsizetype="Preferred"/></property></widget></item>
     <item><widget class="QPushButton" name="newCollaboration"><property name="text"><string>发起请求</string></property></widget></item>
    </layout></item>
+   <item><widget class="QLabel" name="recipientHint"><property name="textFormat"><enum>Qt::PlainText</enum></property><property name="wordWrap"><bool>true</bool></property></widget></item>
    <item><widget class="QComboBox" name="collaborationRequests"><property name="accessibleName"><string>当前会话的协作请求</string></property><property name="placeholderText"><string>暂无协作请求</string></property><property name="sizeAdjustPolicy"><enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum></property></widget></item>
    <item><widget class="QStackedWidget" name="collaborationPages">
     <widget class="QWidget" name="requestPage">

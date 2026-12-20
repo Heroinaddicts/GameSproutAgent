@@ -167,6 +167,8 @@ void checkReceipts() {
     otherTarget.call.callId="other-target";
     otherTarget.childTest=scope(otherTarget.call.callId);
     otherTarget.call.arguments["cwd"]="other";
+    check(finish({isolated,otherTarget}).status=="completed" && finish({isolated,otherTarget},true).status=="failed",
+          "Independent test successes must all refer to the same candidate");
     check(finish({failedTest,otherTarget}).status=="failed" && finish({failedTest,isolated},true).status=="failed",
           "Success for a different target erased a verifier failure");
     ProjectToolRecord managed;

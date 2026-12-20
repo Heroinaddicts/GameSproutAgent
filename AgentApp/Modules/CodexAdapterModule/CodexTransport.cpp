@@ -1,5 +1,6 @@
 #include "CodexTransport.h"
 #include "CodexExecutable.h"
+#include "../Shared/ManagedProcess.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -85,6 +86,11 @@ public:
             return;
         }
         if (owner_->cancelled_.load()) { End(-1); return; }
+        if (!ManagedProcess::prepare(process_)) {
+            fault_ = QStringLiteral("无法建立独立的 Codex 进程组，已停止启动。");
+            End(-1);
+            return;
+        }
         process_.setProcessEnvironment(environment);
         process_.setWorkingDirectory(home);
         process_.start(executable, args);
@@ -100,12 +106,11 @@ public:
     void Close() {
         stopped_ = true;
         disconnect(&process_, nullptr, this, nullptr);
-        if (process_.state() == QProcess::NotRunning) return;
-        process_.closeWriteChannel();
-        if (!process_.waitForFinished(1500)) {
-            process_.kill();
-            process_.waitForFinished(1000);
-        }
+        if (ManagedProcess::stop(process_,1000,1500)) return;
+        // Release is synchronous and the launcher still holds the profile
+        // lock. Never let a second instance start while a writer survives.
+        qCritical().noquote() << QStringLiteral("Codex 进程回收超时。正在等待子进程退出，暂不释放数据目录锁。");
+        while (!ManagedProcess::stop(process_,1000)) QThread::msleep(100);
     }
 
     void Credit() {
@@ -115,6 +120,9 @@ public:
 
 private:
     void End(int code) {
+        // A killed or crashed server can still own live helper processes.
+        if (!ManagedProcess::stop(process_,1000))
+            fault_ += QStringLiteral("未能确认 Codex 的子进程已全部结束，已停止重新连接。");
         package_.reset();
         ended_ = code;
         Pump();

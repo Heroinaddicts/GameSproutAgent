@@ -26,6 +26,7 @@ inline QString message(const QString& code) {
     if (code=="OUT_OF_SCOPE") return QStringLiteral("所选目录含受限文件、链接或越界项目，未运行分析。");
     if (code=="UNREADABLE") return QStringLiteral("无法完整读取目录，请检查所选目录和其中的文件。");
     if (code=="VERSION_CHANGED") return QStringLiteral("生成快照时文件已变化，请在构建结束后重试。");
+    if (code=="PROCESS_STOP_FAILED") return QStringLiteral("未能确认 REA 进程树已停止，已保留临时区。");
     if (code=="REA_START_FAILED") return QStringLiteral("无法启动配套的 REA 服务，请检查本地运行时。");
     if (code=="REA_TIMEOUT") return QStringLiteral("本地官方工具超过 25 秒，已停止。");
     if (code=="REA_OUTPUT_LIMIT") return QStringLiteral("官方工具返回过大，已停止。可改用本地概览。");

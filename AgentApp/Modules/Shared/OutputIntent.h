@@ -215,6 +215,7 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
         R"rx(^(?:["“‘'\x60.$%~]|[a-z]:|@output\b|\S*[/\\]|\S+\.[a-z0-9]{1,16}(?=$|[\s、])))rx"));
     static const auto identifier = pattern(QStringLiteral(R"(^[\p{L}\p{N}_-]+$)"));
     static const auto clauses = pattern(QStringLiteral(R"([^，。；,;\r\n！!]+)"));
+    static const auto questionEnd = pattern(QStringLiteral(R"([？?：:])"));
     static const auto example = pattern(QStringLiteral(
         R"((?:例如|比如|示例|样例|模板|转述|引用|原文|他提到|\b(?:for example|example|template|quoted text)\b)\s*[:：]|^(?:转述|引用|原文|示例|模板|他说|她说|the example|the template))"));
     static const auto noCommand = pattern(QStringLiteral(
@@ -233,14 +234,22 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
     auto matches = clauses.globalMatch(shadow);
     while (matches.hasNext()) {
         const auto match = matches.next();
-        const auto part = match.captured().trimmed();
+        auto clause = match.captured();
+        auto part = clause.trimmed();
         if (part.isEmpty() || part.contains(example)) continue;
         preserveProject |= part.contains(preserveRoot);
+        // Mask only a question preceding a separate delivery instruction.
+        // Keep offsets and never truncate a destination at '?' or a drive colon.
+        const auto split = clause.indexOf(questionEnd);
+        if (split > 0 && TaskIntent::detail::reasonQuestion(part.toLower()) &&
+            !TaskIntent::explanationOnly(clause) && delivery(clause.mid(split + 1).trimmed())) {
+            clause.replace(0, split + 1, QString(split + 1, ' '));
+            part = clause.trimmed();
+        }
         if (nonInstruction(part)) continue;
         result.command |= operation(part);
         const auto requested = delivery(part);
         result.guarded |= requested;
-        const auto clause = match.captured();
         // CLI options take precedence over prose. Never mistake "in.csv" or input
         // arguments for an English destination, or include later command options.
         auto flags = flag.globalMatch(clause);

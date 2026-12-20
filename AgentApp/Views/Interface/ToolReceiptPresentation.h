@@ -165,15 +165,21 @@ inline QString reaResult(const QJsonObject& target, const QString& body, bool fa
     } else if (data.value("truncated").toBool())
         html += QStringLiteral("<p style='color:#58705e'>部分内容已截断。</p>");
     const auto count = compact ? qMin(qsizetype(4), items.size()) : items.size();
+    const auto directions = data.value("directions").toArray();
+    if (fields["view"]=="compare" && (directions.size()<items.size() ||
+        (!clipped && directions.size()!=items.size())))
+        return html + QStringLiteral("对比回执缺少增删方向，请重新分析。");
     if (il && !compact) html += ilRows(items,count,instructions,interactive);
     else if (interactive && !compact && fields["view"]=="catalog" && count) html += reaCatalogRows(items);
     else if (interactive && !compact && fields["view"]=="inventory" && count) html += reaInventoryRows(items);
     else for (qsizetype i = 0; i < count; ++i) {
         if (!items.at(i).isString()) continue;
         auto value = items.at(i).toString().toHtmlEscaped();
-        if (ReaViews::needsOther(fields["view"].toString())) {
-            if (value.startsWith("+ ")) value = "<span style='color:#196449'>"+value+"</span>";
-            if (value.startsWith("- ")) value = "<span style='color:#9b402b'>"+value+"</span>";
+        if (fields["view"]=="compare") {
+            const auto direction = directions.at(i);
+            if (direction=="added") value = "<span style='color:#196449'>+ "+value+"</span>";
+            else if (direction=="removed") value = "<span style='color:#9b402b'>- "+value+"</span>";
+            else value = QStringLiteral("增删方向未知 · ") + value;
         }
         html += "<p style='margin:4px 0;font-family:Consolas,monospace;white-space:pre-wrap'>"
                 "<span style='color:#58705e'>" + QString::number(offset+i+1) + "　</span>" +

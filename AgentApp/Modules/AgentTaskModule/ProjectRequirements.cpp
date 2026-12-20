@@ -135,8 +135,7 @@ public:
 
     QJsonObject item(const RequirementGroup& group, WorkspacePlan* plan = nullptr) {
         const auto& work = group.work;
-        const auto state = work.isEmpty() ? group.tickets.first().workflow : work["workflow"].toObject();
-        const auto revision = state["specRevision"].toInt(-1);
+        const auto revision = group.specRevision();
         QString error;
         if (revision > 0 && !specs_.contains(revision)) {
             QJsonObject value;
@@ -144,7 +143,7 @@ public:
                 specs_.insert(revision, value);
         }
         bool current = false, coordinating = false;
-        if (roster_ && work["current"].toBool() && !work["completed"].toBool() && group.tickets.isEmpty()) {
+        if (roster_ && !group.handedOff() && work["current"].toBool() && !work["completed"].toBool() && group.tickets.isEmpty()) {
             const auto member = roster_->FindSession(project_, group.sessionId);
             current = member && member->threadId == group.threadId;
             if (current && member->parentSessionId.isEmpty()) {
@@ -190,7 +189,7 @@ public:
             };
             const auto direct = work["workflow"].toObject();
             const auto build = direct.value("build").toObject();
-            if (!build.isEmpty()) add(work["number"].toInteger(),group.sessionId,1,build,direct);
+            if (!group.handedOff() && !build.isEmpty()) add(work["number"].toInteger(),group.sessionId,1,build,direct);
             for (const auto& ticket : group.tickets) {
                 const auto check = accepted.constFind(ticket.number);
                 if (check == accepted.cend()) continue;

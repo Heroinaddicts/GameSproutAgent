@@ -1,12 +1,16 @@
 #include "CollaborationModule.h"
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
+#include "IProjectRemoval.h"
 #include "../Shared/ProjectFileAccess.h"
 #include "../Shared/WorkflowRules.h"
+#include "../Shared/WorkspaceBinding.h"
 
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QDir>
+#include <QFile>
+#include <QJsonDocument>
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -51,7 +55,13 @@ bool restoreRepairs(CollaborationRequest& source, const QJsonArray& turns,
 // or recovery. The relay rechecks each ticket, including its current status.
 bool CollaborationModule::PublishOrigin(const QStringList& origin, qint64 addition, QString& error) const {
     const QDir dir(QDir(projects_->DataDirectory()).filePath("collaboration-origins"));
-    const auto path = dir.filePath(originFile(origin));
+    const auto name = originFile(origin);
+    if (damagedOrigins_.contains(name)) {
+        if (!addition) return true;
+        error = QStringLiteral("原回合的工单清单中有隔离记录，请先修复后重启。");
+        return false;
+    }
+    const auto path = dir.filePath(name);
     if (!dir.mkpath(".") || ProjectFileAccess::isLink(QFileInfo(dir.path())) || ProjectFileAccess::isLink(QFileInfo(path))) {
         error = QStringLiteral("无法安全写入同源工单清单。");
         return false;
@@ -83,12 +93,13 @@ bool CollaborationModule::RebuildOrigins(QString& error) const {
         error = QStringLiteral("同源工单清单目录不能是链接。");
         return false;
     }
-    QSet<QString> active;
+    // Keep the original locator as recovery evidence across repeated restarts.
+    QSet<QString> active = damagedOrigins_;
     for (auto it = originRoots_.cbegin(); it != originRoots_.cend(); ++it) {
         if (!PublishOrigin(it.key(),0,error)) return false;
         active.insert(originFile(it.key()));
     }
-    // A missing or quarantined group must not leave a previous locator behind.
+    // Unrelated stale locators should disappear. Preserve quarantined groups above.
     for (const auto& name : dir.entryList({"*.json"},QDir::Files | QDir::NoSymLinks)) {
         if (active.contains(name) || !WorkflowRules::detail::validCandidate(name.chopped(5))) continue;
         if (!QFile::remove(dir.filePath(name))) {
@@ -97,6 +108,21 @@ bool CollaborationModule::RebuildOrigins(QString& error) const {
         }
     }
     return true;
+}
+
+bool CollaborationModule::HasUnreadableTickets(const QString& project, const QString& requester,
+                                               const QString& thread, const QString& turn, qint64 root) const {
+    for (const auto& damage : damagedTickets_) {
+        if (!damage.project.isEmpty() && !project.isEmpty() && damage.project != project) continue;
+        if (!root && turn.isEmpty()) return true; // Project-level recovery query.
+        if (damage.root) {
+            if (damage.root == root) return true;
+            continue;
+        }
+        if (damage.turn.isEmpty() ||
+            (damage.requester == requester && damage.thread == thread && damage.turn == turn)) return true;
+    }
+    return false;
 }
 
 bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
@@ -124,14 +150,21 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
             if (number > 0) noncanonicalNumbers.insert(number);
             continue;
         }
-        QJsonObject object;
-        QString error;
-        if (ProjectFileAccess::isLink(QFileInfo(dir.filePath(file))) ||
-            !AgentApp::StateFile::Load(dir.filePath(file),object,error,std::numeric_limits<int>::max()) || object.isEmpty()) {
-            unreadableTickets_ = true;
-            isolate(number,QStringLiteral("无法读取文件、JSON 损坏或版本不兼容"));
+        QFile input(dir.filePath(file));
+        const QFileInfo info(input);
+        if (ProjectFileAccess::isLink(info) || !info.isFile() || !input.open(QIODevice::ReadOnly) ||
+            !ProjectFileAccess::openedWithin(directory_,input)) {
+            isolate(number,QStringLiteral("无法安全读取工单文件"));
             continue;
         }
+        // Check the version after parsing. Even a missing version can leave a
+        // project claim that contradicts the independent workspace or origin.
+        const auto document = QJsonDocument::fromJson(input.readAll());
+        if (input.error() != QFile::NoError || !document.isObject()) {
+            isolate(number,QStringLiteral("无法读取文件或 JSON 损坏"));
+            continue;
+        }
+        const auto object = document.object();
         CollaborationRequest request;
         const bool supported = object.value("version").toInt() == 1;
         const bool valid = supported && DecodeRecord(object,request) && request.number == number;
@@ -154,6 +187,11 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         }
         records_.insert(number,std::move(request));
     }
+    // Quarantine a broken handoff with the same source group. It must not
+    // prevent projecting every other requirement belonging to the project.
+    LoadSessionWorkFacts();
+    for (const auto& ticket : std::as_const(records_))
+        if (!ValidHandoff(ticket)) isolate(ticket.number,QStringLiteral("直接任务交接记录无法核对"));
     // A stray 002.json must neither hide a valid 2.json nor permit reusing
     // the only surviving number of a malformed record.
     for (const auto number : std::as_const(noncanonicalNumbers))
@@ -224,6 +262,114 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
     QJsonArray numbers;
     auto isolated = quarantined_.values();
     std::sort(isolated.begin(),isolated.end());
+    // Read prior locators before RebuildOrigins drops missing members. A
+    // locator can restrict recovery, never restore a ticket or grant a tool.
+    QHash<qint64,QStringList> locators;
+    const QDir origins(profile.filePath("collaboration-origins"));
+    if (!isolated.isEmpty() && !ProjectFileAccess::isLink(QFileInfo(origins.path()))) {
+        for (const auto& name : origins.entryList({"*.json"},QDir::Files | QDir::NoSymLinks)) {
+            if (!WorkflowRules::detail::validCandidate(name.chopped(5))) continue;
+            QFile file(origins.filePath(name));
+            if (!file.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(origins.path(),file)) continue;
+            const auto manifest = QJsonDocument::fromJson(file.readAll()).object();
+            const QStringList key{manifest["project"].toString(),manifest["requester"].toString(),
+                                  manifest["thread"].toString(),manifest["turn"].toString()};
+            const auto numbers = manifest["numbers"].toArray();
+            bool valid = file.error() == QFile::NoError && manifest["version"].toInt() == 1 &&
+                         !key.contains(QString{}) && name == originFile(key);
+            qint64 previous = 0;
+            for (const auto value : numbers) {
+                const auto number = value.toInteger();
+                valid &= number > previous;
+                previous = number;
+                const auto peer = records_.constFind(number);
+                if (peer == records_.cend() || quarantined_.contains(number)) continue;
+                valid &= !peer->parentNumber && peer->projectId == key[0] && peer->requesterId == key[1] &&
+                         peer->origin.threadId == key[2] && peer->origin.turnId == key[3];
+            }
+            for (const auto value : numbers) {
+                const auto number = value.toInteger();
+                if (!quarantined_.contains(number)) continue;
+                damagedOrigins_.insert(name);
+                if (!valid || locators.contains(number)) locators.insert(number,QStringList{});
+                else locators.insert(number,key);
+            }
+        }
+    }
+    const auto projects = projects_->Projects();
+    const auto* removal = dynamic_cast<const IProjectRemoval*>(projects_);
+    // Distinguish damage to a known source from an unidentifiable dependency.
+    // These hints can only block work. No damaged record grants permission.
+    for (const auto number : std::as_const(isolated)) {
+        if (!failures.contains(fileName(number))) continue;
+        Damage damage;
+        auto source = records_.constFind(number);
+        if (source != records_.cend()) {
+            damage.project = source->projectId;
+            while (source->parentNumber > 0 && source->parentNumber < source->number) {
+                const auto parent = records_.constFind(source->parentNumber);
+                if (parent == records_.cend() || parent->projectId != damage.project) break;
+                source = parent;
+            }
+            if (source->parentNumber == 0 && !damage.project.isEmpty()) {
+                const auto& origin = source->origin;
+                if (!source->requesterId.isEmpty() && !origin.threadId.isEmpty() && !origin.turnId.isEmpty()) {
+                    damage.requester = source->requesterId;
+                    damage.thread = origin.threadId;
+                    damage.turn = origin.turnId;
+                } else if (origin == CollaborationOrigin{} && !source->history.isEmpty()) {
+                    damage.root = source->number;
+                }
+            }
+        }
+        bool conflict = false;
+        const auto identify = [&](const QString& project) {
+            if (damage.project.isEmpty()) damage.project = project;
+            else if (damage.project != project) conflict = true;
+        };
+        // A nonempty field in a damaged file is insufficient to override
+        // either a prior dispatch locator or an independent workspace identity.
+        const auto locator = locators.constFind(number);
+        if (locator != locators.cend()) {
+            const auto& key = locator.value();
+            if (key.isEmpty()) conflict = true;
+            else {
+                identify(key[0]);
+                const auto record = records_.constFind(number);
+                if (record != records_.cend() && (record->parentNumber ||
+                    (!record->requesterId.isEmpty() && record->requesterId != key[1]) ||
+                    (!record->origin.threadId.isEmpty() && record->origin.threadId != key[2]) ||
+                    (!record->origin.turnId.isEmpty() && record->origin.turnId != key[3]))) conflict = true;
+                damage.requester = key[1];
+                damage.thread = key[2];
+                damage.turn = key[3];
+                damage.root = 0;
+            }
+        }
+        for (const auto& project : projects) {
+            QJsonObject binding;
+            QString reason;
+            const auto directory = TicketDirectory(project.id,number);
+            if (!QFileInfo::exists(directory)) continue;
+            if (!WorkspaceBinding::load(directory,binding,reason) || binding["number"].toInteger() != number ||
+                binding["projectId"] != project.id || binding["projectRoot"] != project.path) {
+                conflict = true;
+                continue;
+            }
+            identify(project.id);
+        }
+        if (conflict || (!damage.project.isEmpty() && !(removal && removal->IsRemoved(damage.project)) &&
+            std::none_of(projects.cbegin(),projects.cend(),[&](const auto& item){return item.id == damage.project;}))) {
+            failures[fileName(number)] += QStringLiteral("，项目或来源无法核对（%1），请对照同源清单及 identity.json").arg(damage.project);
+            damage = {};
+        }
+        if (damage.project.isEmpty())
+            failures[fileName(number)] += QStringLiteral("，无法判定项目，请核对该工单及工作区身份后重启");
+        else if (!damage.turn.isEmpty())
+            failures[fileName(number)] += QStringLiteral("，项目 %1，来源回合 %2").arg(damage.project,damage.turn);
+        else failures[fileName(number)] += QStringLiteral("，项目 %1").arg(damage.project);
+        damagedTickets_.append(std::move(damage));
+    }
     for (const auto number : std::as_const(isolated)) {
         numbers.append(number);
         // An invalid file named after the largest representable integer cannot
@@ -254,7 +400,6 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         qCritical().noquote() << manifestError;
         return false;
     }
-    LoadSessionWorkFacts();
     for (auto it = failures.cbegin(); it != failures.cend(); ++it) {
         const auto message = QStringLiteral("已隔离 collaborations/%1，%2。").arg(it.key(),it.value());
         recoveryWarnings_.append(message);

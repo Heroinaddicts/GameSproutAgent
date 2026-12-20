@@ -116,6 +116,60 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         gate_->Release("1",{});
         require(gate_->Work({}).isEmpty(), "Bulk gate did not drain");
     }
+    void CheckAdmissionAndSaveFaults() {
+        using Recovery = ProjectExecutionWork::Recovery;
+        int admitted = 0, cancelled = 0, probes = 0;
+        require(gate_->Prepare("p","cold","cold","tc",[&]{ ++cancelled; }),"Cannot prepare first actor");
+        require(gate_->Acquire("p","next","next","tn",[&]{ ++admitted; },{}),"Cannot queue successor");
+        QCoreApplication::processEvents();
+        require(!admitted && !gate_->ReleasePrepared("next"),"Prepared slot was bypassed");
+        require(gate_->ReleasePrepared("cold") && !gate_->ReleasePrepared("cold") && !cancelled,
+                "Preflight failure cancelled or released the wrong submission");
+        QCoreApplication::processEvents();
+        require(admitted==1 && gate_->Submitting("next","tn",11),"Preflight failure did not advance FIFO once");
+        gate_->AwaitingConfirmation("next","tn",11);
+        gate_->SetRecoveryHandler([&](const ProjectExecutionWork&){ ++probes; return true; });
+        require(!gate_->ReleasePrepared("next") && gate_->Work("p").first().recovery==Recovery::AwaitingConfirmation &&
+                gate_->Recheck().contains(QStringLiteral("在线提交确认")) && !probes,
+                "Live unconfirmed submission was rechecked or released");
+        int successor=0;
+        require(gate_->Acquire("q","second","second","t2",[&]{ ++successor; },{}),"Cannot queue second actor");
+        require(!gate_->RejectSubmission("next","tn",10) && !gate_->RejectSubmission("next","foreign",11),
+                "Wrong acknowledgement released live submission");
+        QCoreApplication::processEvents();
+        require(!successor && gate_->RejectSubmission("next","tn",11),"Explicit late refusal was not accepted");
+        QCoreApplication::processEvents();
+        require(successor==1 && gate_->Work("p").isEmpty(),"Late refusal did not release the FIFO successor");
+        gate_->Release("second",{});
+        require(gate_->Acquire("p","next","next","tn",[]{},{}),"Same thread blocked after refusal");
+        QCoreApplication::processEvents();
+        require(gate_->Submitting("next","tn",12) && !gate_->RejectSubmission("next","tn",11),
+                "Stale refusal removed a later submission");
+        gate_->Started("p","next","next","tn","first");
+        require(!gate_->RejectSubmission("next","tn",12),"Confirmed turn removed by late refusal");
+        const auto path = QDir(projects_->DataDirectory()).filePath("project-execution.json");
+        const auto backup = path+".saved";
+        require(QFile::rename(path,backup) && QDir().mkdir(path),"Cannot obstruct release journal");
+        gate_->Release("next","first");
+        require(gate_->Work("p").first().recovery==Recovery::Save &&
+                gate_->Recheck().contains(QStringLiteral("保存执行状态失败")) && !probes,
+                "Failed release should retry persistence without another service request");
+        gate_->Started("p","next","next","tn","second");
+        require(QDir().rmdir(path) && QFile::rename(backup,path),"Cannot restore release journal");
+        require(gate_->Recheck().contains(QStringLiteral("已保存执行状态")) && !probes,
+                "Confirmed turn update not saved on retry");
+        gate_->Release("next","first");
+        const auto active = gate_->Work("p");
+        QJsonObject saved;
+        QString error;
+        require(active.size()==1 && active.first().turnId=="second" && active.first().phase=="running" &&
+                AgentApp::StateFile::Load(path,saved,error) && saved["submitted"].toArray().size()==1 &&
+                saved["submitted"].toArray().first().toObject()["turn"]=="second",
+                "Delayed release removed a newer turn or saved a stale identity");
+        gate_->Release("next","second");
+        gate_->SetRecoveryHandler({});
+        require(gate_->Work({}).isEmpty() && admitted==1 && !cancelled && !probes,"Unexpected admission or probe");
+    }
     void CheckUnboundRecovery() {
         // A session may need its native receipt checked without ever having
         // crossed Submitting. Remember must not manufacture an execution slot.
@@ -129,7 +183,7 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
                 "Empty turn hint persisted a phantom execution");
         require(gate_->Acquire("p","owner","child","thread-c",[]{},{}),"Cannot reserve child");
         QCoreApplication::processEvents();
-        require(gate_->Submitting("child","thread-c"),"Cannot persist unbound submission");
+        require(gate_->Submitting("child","thread-c",23),"Cannot persist unbound submission");
         gate_->Reconcile("p","owner","child","thread-c",{},{});
         gate_->Reconcile("p","owner","child","thread-c",{},{QString{}});
         require(gate_->Work("p").size() == 1,"Late snapshot released a new submission");
@@ -153,7 +207,8 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
         gate_->Reconcile("p","owner","child","thread-c",{},{});
         QCoreApplication::processEvents();
         const auto held = gate_->Work("p");
-        require(starts == 0 && held.size() == 1 && held.first().phase == "recovering",
+        require(starts == 0 && held.size() == 1 && held.first().phase == "recovering" &&
+                held.first().recovery==ProjectExecutionWork::Recovery::Save,
                 "Failed journal commit allowed cross-project admission");
         require(QDir().rmdir(path) && QFile::rename(backup,path),"Cannot restore the test journal");
         QTimer::singleShot(8000,&retry,&QEventLoop::quit);
@@ -187,11 +242,11 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
             CheckPolicy("parallel",true);
             CheckFailedPublication();
             require(gate_->Acquire("p","parent","parent","thread-p",[&]{
-                require(gate_->Submitting("parent","thread-p"),"Cannot write first submission");
+                require(gate_->Submitting("parent","thread-p",22),"Cannot write first submission");
                 gate_->Started("p","parent","parent","thread-p","turn-p");
             },{}),"Cannot enqueue first");
             require(gate_->Acquire("p","owner","child","thread-c",[&]{
-                require(gate_->Submitting("child","thread-c"),"Cannot persist child");
+                require(gate_->Submitting("child","thread-c",23),"Cannot persist child");
                 gate_->Started("p","owner","child","thread-c","turn-c");
             },{}),"Cannot enqueue second");
             pump();
@@ -239,6 +294,7 @@ class ExecutionRecoveryView final : public AgentApp::IAgentView {
             pump();
             require(order == QStringList{"cold","warm"},"Wrong second turn");
             gate_->Release("warm",{});
+            CheckAdmissionAndSaveFaults();
             CheckUnboundRecovery();
             CheckBulkAdmission();
         }

@@ -98,7 +98,10 @@ foreach(driver IN ITEMS AgentTicketWriteTests AgentHistoryRecoveryTests AgentCod
 endforeach()
 add_test(NAME Agent.Tools.WriteRecovery COMMAND AgentTicketWriteTests)
 option(AGENTAPP_TEST_LINUX_ISOLATION "Exercise the installed Linux or WSL isolation backend" OFF)
-if(AGENTAPP_TEST_LINUX_ISOLATION)
+if(AGENTAPP_TEST_LINUX_ISOLATION OR APPLE)
+    if(APPLE)
+        add_dependencies(AgentTicketWriteTests AgentIsolationHost)
+    endif()
     add_test(NAME Agent.Tools.ProjectCommand COMMAND AgentTicketWriteTests --project-command)
     set_tests_properties(Agent.Tools.ProjectCommand PROPERTIES TIMEOUT 180 LABELS "integration;local-isolation"
         ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1")
@@ -192,6 +195,18 @@ add_collaboration_fixture(AgentChangeSetView ChangeSetView.cpp Agent.Changes.Sna
 add_collaboration_fixture(AgentExecutionRecoveryView ExecutionRecoveryView.cpp Agent.Execution.ProjectRecovery CheckExecutionRecovery.cmake)
 add_collaboration_fixture(AgentCollaborationStateView CollaborationStateView.cpp Agent.Collaboration.State CheckCollaborationState.cmake)
 add_collaboration_fixture(AgentIntegrationAcceptanceView IntegrationAcceptanceView.cpp Agent.Collaboration.IntegrationAcceptance CheckIntegrationAcceptance.cmake)
+add_test(NAME Agent.Collaboration.AcceptanceBranches COMMAND "${CMAKE_COMMAND}"
+    "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentIntegrationAcceptanceView>"
+    "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/branches/$<CONFIG>" -Dbranches=ON
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckIntegrationAcceptance.cmake")
+foreach(scope IN ITEMS origin project unknown conflict conflict-version)
+    add_test(NAME Agent.Collaboration.DamagedSource.${scope} COMMAND "${CMAKE_COMMAND}"
+        "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentIntegrationAcceptanceView>"
+        "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/damage-${scope}/$<CONFIG>" "-Ddamage=${scope}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckIntegrationAcceptance.cmake")
+    set_tests_properties(Agent.Collaboration.DamagedSource.${scope} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 100)
+endforeach()
+set_tests_properties(Agent.Collaboration.AcceptanceBranches PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
 add_collaboration_fixture(AgentCollaborationViewTest CollaborationViewTest.cpp Agent.Desktop.Collaboration CheckCollaborationUI.cmake)
 set_tests_properties(Agent.Desktop.Collaboration PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=${approval_qpa}")
 add_fixture(AgentDispatchAdapter DispatchAdapter.cpp dispatch-adapter CodexAdapterModule)
@@ -303,6 +318,14 @@ if(relay_test_python)
         "${CMAKE_COMMAND}")
     set_tests_properties(Agent.Desktop.ModelSettingsConnection PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
     add_executable(AgentExecutionProtocolHost ExecutionProtocolHost.cpp)
+    foreach(mode IN ITEMS serial parallel)
+        add_test(NAME Agent.Collaboration.ReviewRestart.${mode} COMMAND "${CMAKE_COMMAND}"
+            "-Dagent=$<TARGET_FILE:AgentAppTestHost>" "-Ddriver=$<TARGET_FILE:AgentIntegrationAcceptanceView>"
+            "-Dprotocol=$<TARGET_FILE:AgentExecutionProtocolHost>" "-Dpython=${Python3_EXECUTABLE}"
+            "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/reviews-${mode}/$<CONFIG>" "-Dreview=${mode}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckIntegrationAcceptance.cmake")
+        set_tests_properties(Agent.Collaboration.ReviewRestart.${mode} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 150)
+    endforeach()
     add_test(NAME Agent.Execution.NativeHistoryContract COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeHistoryContract.py" --exe
         "${test_codex_exe}"
@@ -312,6 +335,12 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckCorruptCollaboration.py"
         "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
     set_tests_properties(Agent.Collaboration.CorruptRecovery PROPERTIES TIMEOUT 120 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_fixture(AgentProfileExitWriter ProfileExitWriter.cpp profile-exit AProfileExitWriter)
+    target_link_libraries(AgentProfileExitWriter PRIVATE Qt6::Core)
+    add_test(NAME Agent.Execution.ProfileExit COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckProfileExit.py" "$<TARGET_FILE:AgentAppTestHost>"
+        "$<TARGET_FILE:AgentProfileExitWriter>" "${CMAKE_CURRENT_BINARY_DIR}/profile-exit/$<CONFIG>")
+    set_tests_properties(Agent.Execution.ProfileExit PROPERTIES TIMEOUT 90)
     add_fixture(AgentUiReplayView UiReplayView.cpp ui-replay ZUiReplayView)
     target_link_libraries(AgentUiReplayView PRIVATE Qt6::Widgets)
     if(MSVC)
@@ -321,7 +350,7 @@ if(relay_test_python)
     add_test(NAME Agent.Desktop.UiReplay COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckUiReplay.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentUiReplayView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
-        500 "${CMAKE_CURRENT_BINARY_DIR}/ui-replay-evidence/$<CONFIG>")
+        5000 "${CMAKE_CURRENT_BINARY_DIR}/ui-replay-evidence/$<CONFIG>")
     set_tests_properties(Agent.Desktop.UiReplay PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
     set_target_properties(AgentExecutionProtocolHost PROPERTIES FOLDER "Module/Tests")
     add_fixture(AgentSessionModelRoutingView SessionModelRoutingView.cpp session-model-routing-driver ZSessionModelRoutingView)
@@ -335,12 +364,23 @@ if(relay_test_python)
         "$<TARGET_FILE:AgentSessionModelRoutingView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
         "${CMAKE_CURRENT_BINARY_DIR}/session-model-routing/$<CONFIG>")
     set_tests_properties(Agent.Desktop.SessionModelRouting PROPERTIES TIMEOUT 120)
+    foreach(scenario IN ITEMS same switch restart active)
+        add_test(NAME Agent.Desktop.SessionModelFailure.${scenario} COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckSessionModelRouting.py" "$<TARGET_FILE:AgentAppTestHost>"
+            "$<TARGET_FILE:AgentSessionModelRoutingView>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+            "${CMAKE_CURRENT_BINARY_DIR}/session-model-failure/$<CONFIG>" "${scenario}")
+        set_tests_properties(Agent.Desktop.SessionModelFailure.${scenario} PROPERTIES TIMEOUT 120)
+    endforeach()
     add_fixture(AgentNativeMemoryIsolationView NativeMemoryIsolationView.cpp memory-isolation-driver ZNativeMemoryIsolationView)
     target_link_libraries(AgentNativeMemoryIsolationView PRIVATE Qt6::Widgets)
     if(MSVC)
         target_compile_options(AgentNativeMemoryIsolationView PRIVATE /utf-8)
     endif()
     set_property(TARGET AgentNativeMemoryIsolationView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Context.BudgetScale COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckBudgetScale.py" "$<TARGET_FILE:AgentAppTestHost>"
+        "$<TARGET_FILE:AgentBudgetView>" "${CMAKE_CURRENT_BINARY_DIR}/budget-scale/$<CONFIG>")
+    set_tests_properties(Agent.Context.BudgetScale PROPERTIES TIMEOUT 300)
     add_fixture(AgentProjectRequirementsView ProjectRequirementsView.cpp requirements-driver ZProjectRequirementsView)
     target_link_libraries(AgentProjectRequirementsView PRIVATE Qt6::Widgets)
     target_compile_options(AgentProjectRequirementsView PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
@@ -377,6 +417,14 @@ if(relay_test_python)
     set(project_protocol_command ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckProjectExecutionProtocol.py"
         "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentProjectExecutionProtocolView>" "$<TARGET_FILE:AgentExecutionProtocolHost>")
+    add_test(NAME Agent.Workflow.MixedQuestion COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/mixed-question/$<CONFIG>")
+    set_tests_properties(Agent.Workflow.MixedQuestion PROPERTIES TIMEOUT 90
+        ENVIRONMENT "AGENT_DIRECT_WORKFLOW=mixed-question")
+    add_test(NAME Agent.Workflow.ReadOnlyContinuation COMMAND ${project_protocol_command}
+        "${CMAKE_CURRENT_BINARY_DIR}/read-only-continuation/$<CONFIG>")
+    set_tests_properties(Agent.Workflow.ReadOnlyContinuation PROPERTIES TIMEOUT 180
+        ENVIRONMENT "AGENT_DIRECT_WORKFLOW=read-only")
     add_test(NAME Agent.Workflow.VerificationOnly COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/verification-only/$<CONFIG>")
     set_tests_properties(Agent.Workflow.VerificationOnly PROPERTIES TIMEOUT 180
@@ -385,10 +433,22 @@ if(relay_test_python)
         "${CMAKE_CURRENT_BINARY_DIR}/native-runtime/$<CONFIG>")
     set_tests_properties(Agent.Execution.NativeSkillsQueue PROPERTIES TIMEOUT 120
         ENVIRONMENT "AGENT_PROTOCOL_CASE=native-skills")
+    foreach(mutation IN ITEMS disable delete replace)
+        add_test(NAME Agent.Execution.NativeSkillsQueue.${mutation} COMMAND ${project_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/native-skills-${mutation}/$<CONFIG>")
+        set_tests_properties(Agent.Execution.NativeSkillsQueue.${mutation} PROPERTIES TIMEOUT 120
+            ENVIRONMENT "AGENT_PROTOCOL_CASE=native-skills;AGENT_SKILL_MUTATION=${mutation}")
+    endforeach()
     add_test(NAME Agent.Execution.NativeHistoryPages COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/native-history-pages/$<CONFIG>")
     set_tests_properties(Agent.Execution.NativeHistoryPages PROPERTIES TIMEOUT 120
         ENVIRONMENT "AGENT_PROTOCOL_CASE=history-pages")
+    foreach(variant IN ITEMS older conflict changed-head)
+        add_test(NAME Agent.Execution.NativeHistoryPages.${variant} COMMAND ${project_protocol_command}
+            "${CMAKE_CURRENT_BINARY_DIR}/native-history-${variant}/$<CONFIG>")
+        set_tests_properties(Agent.Execution.NativeHistoryPages.${variant} PROPERTIES TIMEOUT 120
+            ENVIRONMENT "AGENT_PROTOCOL_CASE=history-pages;AGENT_HISTORY_VARIANT=${variant}")
+    endforeach()
     add_test(NAME Agent.Execution.ProjectProtocol COMMAND ${project_protocol_command}
         "${CMAKE_CURRENT_BINARY_DIR}/project-execution-protocol/$<CONFIG>")
     set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 120)
@@ -462,6 +522,14 @@ if(relay_test_python)
     add_fixture(AgentRecoveryInterleaveView RecoveryInterleaveView.cpp recovery-interleave-driver ZRecoveryInterleaveView)
     target_link_libraries(AgentRecoveryInterleaveView PRIVATE Qt6::Widgets)
     set_property(TARGET AgentRecoveryInterleaveView PROPERTY FOLDER "View/Tests")
+    add_fixture(AgentPreparedDispatchView PreparedDispatchView.cpp prepared-dispatch-driver ZPreparedDispatchView)
+    target_link_libraries(AgentPreparedDispatchView PRIVATE Qt6::Core)
+    set_property(TARGET AgentPreparedDispatchView PROPERTY FOLDER "View/Tests")
+    add_test(NAME Agent.Collaboration.PreparedDispatch COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckPreparedDispatch.py"
+        "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
+        "$<TARGET_FILE:AgentPreparedDispatchView>" "${CMAKE_CURRENT_BINARY_DIR}/prepared-dispatch/$<CONFIG>")
+    set_tests_properties(Agent.Collaboration.PreparedDispatch PROPERTIES TIMEOUT 180)
     add_test(NAME Agent.Execution.RecoveryFixture COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/RecoveryFixtureTests.py")
     add_test(NAME Agent.Execution.RecoveryInterleaving COMMAND ${relay_test_python} -B
@@ -477,7 +545,7 @@ if(relay_test_python)
     add_test(NAME Agent.Execution.ProvisionalRecovery COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckProvisionalRecovery.py"
         "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
-        "${CMAKE_CURRENT_BINARY_DIR}/provisional-recovery/$<CONFIG>")
+        "${CMAKE_CURRENT_BINARY_DIR}/provisional-recovery/$<CONFIG>" "$<TARGET_FILE:AgentRecoveryInterleaveView>")
     set_tests_properties(Agent.Execution.ProvisionalRecovery PROPERTIES TIMEOUT 90)
     add_test(NAME Agent.Collaboration.AdmissionCrash COMMAND ${relay_test_python} -B
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckQueuedDispatchRecovery.py" --admission-crash
@@ -570,7 +638,17 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeOutputBatch.py" "$<TARGET_FILE:AgentAppTestHost>"
         "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-output-batch/$<CONFIG>")
     set_tests_properties(Agent.Context.NativeOutputBatch PROPERTIES TIMEOUT 150)
-    if(WIN32)
+    add_test(NAME Agent.Context.NativeChinesePages COMMAND ${relay_test_python} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeOutputBatch.py" "$<TARGET_FILE:AgentAppTestHost>"
+        "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-chinese/$<CONFIG>"
+        --chinese-pages)
+    set_tests_properties(Agent.Context.NativeChinesePages PROPERTIES TIMEOUT 60)
+    if(APPLE)
+        add_test(NAME Agent.Execution.NativeMacCommand COMMAND ${relay_test_python} -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeWindowsCommand.py" "$<TARGET_FILE:AgentAppTestHost>"
+            "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-command/$<CONFIG>")
+        set_tests_properties(Agent.Execution.NativeMacCommand PROPERTIES TIMEOUT 150)
+    elseif(WIN32)
         add_test(NAME Agent.Execution.NativeWindowsCommand COMMAND ${relay_test_python} -B
             "${CMAKE_CURRENT_SOURCE_DIR}/CheckNativeWindowsCommand.py" "$<TARGET_FILE:AgentAppTestHost>"
             "$<TARGET_FILE:AgentNativeMemoryIsolationView>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/native-command/$<CONFIG>")
@@ -685,8 +763,14 @@ if(relay_test_python)
         "${CMAKE_CURRENT_SOURCE_DIR}/LocalAdmissionTests.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Modules/ContextBudgetModule/budget_guard.py")
     set_tests_properties(Agent.Context.LocalAdmission PROPERTIES TIMEOUT 30)
-    if(AGENTAPP_TEST_LINUX_ISOLATION)
+    if(AGENTAPP_TEST_LINUX_ISOLATION OR APPLE)
         set_property(TEST Agent.Workflow.VerificationOnly APPEND PROPERTY ENVIRONMENT "AGENT_VERIFY_GO=1")
+        foreach(fact IN ITEMS edits tests)
+            add_test(NAME Agent.Workflow.Acceptance.${fact} COMMAND ${project_protocol_command}
+                "${CMAKE_CURRENT_BINARY_DIR}/acceptance-${fact}/$<CONFIG>")
+            set_tests_properties(Agent.Workflow.Acceptance.${fact} PROPERTIES TIMEOUT 180
+                ENVIRONMENT "AGENT_DIRECT_WORKFLOW=acceptance;AGENT_MISSING_FACT=${fact}")
+        endforeach()
         add_test(NAME Agent.Workflow.VerificationTicket COMMAND ${project_protocol_command}
             "${CMAKE_CURRENT_BINARY_DIR}/verification-ticket/$<CONFIG>")
         set_tests_properties(Agent.Workflow.VerificationTicket PROPERTIES TIMEOUT 120
@@ -717,9 +801,18 @@ if(relay_test_python)
             "$<TARGET_FILE:AgentAppTestHost>" "$<TARGET_FILE:AgentExecutionProtocolHost>"
             "${CMAKE_CURRENT_BINARY_DIR}/built-delivery-inputs/$<CONFIG>" --build)
         set_tests_properties(Agent.Collaboration.BuiltDeliveryInputs PROPERTIES TIMEOUT 220)
+        if(APPLE)
+            set(namespace_host --mac-host "$<TARGET_FILE:AgentIsolationHost>")
+        endif()
         add_test(NAME Agent.Execution.TicketNamespace COMMAND ${relay_test_python} -B
-            "${CMAKE_CURRENT_SOURCE_DIR}/CheckTicketNamespace.py" --scratch "${CMAKE_CURRENT_BINARY_DIR}")
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckTicketNamespace.py" --scratch "${CMAKE_CURRENT_BINARY_DIR}" ${namespace_host})
+        # macOS boots a fresh VM for each command, build and cancellation.
         set_tests_properties(Agent.Execution.TicketNamespace PROPERTIES TIMEOUT 360)
+        if(APPLE)
+            set_tests_properties(Agent.Execution.TicketNamespace PROPERTIES TIMEOUT 900)
+            set_tests_properties(Agent.Execution.ManagedCommand Agent.Workflow.Direct Agent.Workflow.DirectResume
+                Agent.Workflow.debug Agent.Workflow.spec PROPERTIES TIMEOUT 360)
+        endif()
         set_tests_properties(Agent.Execution.ProjectProtocol PROPERTIES TIMEOUT 360)
         set_property(TEST Agent.Execution.ProjectProtocol APPEND PROPERTY ENVIRONMENT "AGENT_VERIFY_ISOLATED_EXEC=1")
     endif()
@@ -885,6 +978,17 @@ if(relay_test_python)
         --ctest "${CMAKE_CTEST_COMMAND}" --config=$<CONFIG>
         --registration "${CMAKE_CURRENT_BINARY_DIR}/CTestTestfile.cmake")
 endif()
+set(AGENTAPP_TEST_MAC_BUNDLE "" CACHE STRING "Absolute path to the separately built Release AgentApp.app")
+set(AGENTAPP_TEST_CODEX_ALTERNATE "" CACHE STRING "Absolute path to a second same-commit Release codex-runtime")
+foreach(path_option IN ITEMS AGENTAPP_TEST_MAC_BUNDLE AGENTAPP_TEST_CODEX_ALTERNATE)
+    if(NOT "${${path_option}}" STREQUAL "" AND NOT IS_ABSOLUTE "${${path_option}}")
+        message(FATAL_ERROR "${path_option} requires an absolute path")
+    endif()
+endforeach()
+set(alternate_runtime_args)
+if(NOT "${AGENTAPP_TEST_CODEX_ALTERNATE}" STREQUAL "")
+    list(APPEND alternate_runtime_args --alternate "${AGENTAPP_TEST_CODEX_ALTERNATE}")
+endif()
 # CTest automatically includes a required fixture even for a single -R selection.
 # Single-config builds also need the check when ctest is invoked without -C.
 string(TOUPPER "${CMAKE_BUILD_TYPE}" test_build_type)
@@ -896,6 +1000,17 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
         "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/Codex/deploy.py"
         --app "$<TARGET_FILE:AgentApp>" --config Release --verify ${AGENTAPP_CODEX_VERIFY_ARGS} ${release_only})
     set_tests_properties(Agent.Tests.ReleaseRuntime PROPERTIES FIXTURES_SETUP agent_release_runtime TIMEOUT 60)
+    add_test(NAME Agent.Tests.ReleaseHost COMMAND "${AGENTAPP_CODEX_PYTHON}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckReleaseHost.py"
+        --app "$<TARGET_FILE:AgentApp>" ${alternate_runtime_args} ${AGENTAPP_CODEX_VERIFY_ARGS} ${release_only})
+    set_tests_properties(Agent.Tests.ReleaseHost PROPERTIES FIXTURES_REQUIRED agent_release_runtime TIMEOUT 180)
+    if(APPLE AND NOT "${AGENTAPP_TEST_MAC_BUNDLE}" STREQUAL "")
+        add_test(NAME Agent.Tests.ReleaseBundle COMMAND "${AGENTAPP_CODEX_PYTHON}" -I -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/CheckReleaseHost.py" --bundle
+            --app "${AGENTAPP_TEST_MAC_BUNDLE}/Contents/MacOS/AgentApp"
+            ${alternate_runtime_args} ${AGENTAPP_CODEX_VERIFY_ARGS} ${release_only})
+        set_tests_properties(Agent.Tests.ReleaseBundle PROPERTIES FIXTURES_REQUIRED agent_release_runtime TIMEOUT 360)
+    endif()
     get_property(registered_tests DIRECTORY PROPERTY TESTS)
     foreach(name IN LISTS registered_tests)
         if(name MATCHES "^Agent[.](Execution[.]Native|Context[.]Native|Desktop[.]Live|Collaboration[.]DispatchDelivery$)")

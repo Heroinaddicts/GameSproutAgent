@@ -7,6 +7,12 @@
 #include <utility>
 
 namespace IntegrationAcceptance {
+// Visit in monotonically increasing ticket order. Keep withdrawn descendants
+// in history, never in a candidate, review dependency or revalidation plan.
+inline bool withdrawn(const CollaborationRequest& ticket, const QSet<qint64>& withdrawnAncestors) {
+    return ticket.status == "withdrawn" || withdrawnAncestors.contains(ticket.parentNumber);
+}
+
 inline bool developer(const CollaborationRequest& ticket) {
     const auto mode = ticket.workflow.value("mode");
     return mode == "change" || mode == "debug" || mode == "spec" || WorkflowRules::requiresBuild(ticket.workflow);
@@ -27,12 +33,16 @@ inline QList<CollaborationRequest> group(const QMap<qint64,CollaborationRequest>
         root = records.constFind(root->parentNumber);
     }
     if (root == records.cend()) return {};
-    QSet<qint64> members;
+    QSet<qint64> members, excluded;
     QList<CollaborationRequest> tickets;
     bool development = false;
     // The ledger assigns strictly increasing numbers, so parents precede children.
     for (const auto& entry : records) {
-        if (entry.projectId != root->projectId || entry.status == "withdrawn") continue;
+        if (entry.projectId != root->projectId) continue;
+        if (withdrawn(entry,excluded)) {
+            excluded.insert(entry.number);
+            continue;
+        }
         const bool sibling = !entry.parentNumber && !root->origin.turnId.isEmpty()
             && entry.requesterId == root->requesterId && entry.origin == root->origin;
         if (entry.number != root->number && !sibling && !members.contains(entry.parentNumber)) continue;
@@ -62,6 +72,19 @@ inline bool observe(QJsonObject& workflow, int revision, const QString& id, bool
         if (result == Observation::Replay || result == Observation::RejectedReplay)
             return result == Observation::Replay;
         conflict = result == Observation::Conflict;
+    }
+    // A genuine failure is retained after a fix. Never store stdout, secrets or
+    // process arguments. A debug reproduction has a separate retest policy.
+    if (fresh && !conflict && !ok && receipt["mode"] == "test" && workflow.value("mode") != "debug") {
+        auto history = workflow.value("testFailures").toArray();
+        auto failure = WorkflowRules::detail::target(receipt);
+        failure["candidate_version"] = receipt["candidate_version"];
+        failure["callId"] = id;
+        failure["revision"] = revision;
+        failure["exit_code"] = receipt["exit_code"];
+        if (receipt.contains("_host_execution")) failure["_host_execution"] = receipt["_host_execution"];
+        history.append(failure);
+        workflow["testFailures"] = history;
     }
     auto checks = workflow.value("integrationChecks").toArray();
     if (independent && !id.isEmpty()) {
@@ -93,6 +116,32 @@ inline bool observe(QJsonObject& workflow, int revision, const QString& id, bool
         checks.append(check);
     }
     workflow["integrationChecks"] = checks;
+    // A new failure removed the matching old success above. Only a later
+    // fresh result on the current candidate and revision can discharge it.
+    if (workflow.contains("testFailures")) {
+        QSet<QStringList> covered;
+        const auto keyFor = [](const QJsonObject& test) {
+            return QStringList{test["system"].toString(),test["mode"].toString(),test["cwd"].toString()};
+        };
+        if (fresh && !conflict && ok) {
+            for (const auto value : checks) {
+                const auto check = value.toObject();
+                if (check["revision"] == revision && check["candidate_version"] == receipt["candidate_version"] &&
+                    !check["callId"].toString().isEmpty()) covered.insert(keyFor(check));
+            }
+        }
+        QJsonArray failed;
+        const auto history = workflow.value("testFailures").toArray();
+        for (qsizetype i = history.size(); i > 0; --i) {
+            const auto failure = history.at(i-1).toObject();
+            const auto target = keyFor(failure);
+            if (covered.contains(target)) continue;
+            covered.insert(target);
+            failed.append(failure);
+        }
+        if (failed.isEmpty()) workflow.remove("failedTests");
+        else workflow["failedTests"] = failed;
+    }
     return !conflict;
 }
 
@@ -193,8 +242,11 @@ inline bool verify(const QList<CollaborationRequest>& tickets, const QString& ro
             return TicketSource::fail(error,QStringLiteral("当前源码与待签收的交付快照不符，请重新验证：") + it.key());
     QList<detail::Requirement> required;
     QMap<QString,QList<QJsonObject>> witnessed;
-    for (const auto& ticket : tickets)
+    for (const auto& ticket : tickets) {
+        const auto hint = WorkflowRules::detail::failedTestHint(ticket.workflow);
+        if (!hint.isEmpty()) return TicketSource::fail(error,QStringLiteral("工单 #%1 的测试尚未通过。").arg(ticket.number)+hint);
         detail::collect(ticket,directories.value(ticket.number),root,drive,inputs,required,witnessed);
+    }
     if (!drive.current())
         return TicketSource::fail(error,QStringLiteral("项目驱动器映射在集成核验期间已变化，请恢复原映射后重新核验。"));
     if (contracted && witnessed.isEmpty())
@@ -218,12 +270,8 @@ inline bool verify(const QList<CollaborationRequest>& tickets, const QString& ro
             error.clear();
             return true;
         }
-        const auto& missingTarget = missing->target;
-        const auto location = missingTarget.contains("cwd")
-            ? QStringLiteral("system=%1, cwd=%2, ").arg(missingTarget["system"].toString(),missingTarget["cwd"].toString()) : QString{};
-        error = QStringLiteral("当前集成版本缺少工单 #%1 对应的有效回执。请退回重验，按当前源码执行 "
-                               "ticket_build(%2mode=%3, fresh=true)，成功后重新交付。")
-            .arg(missing->number).arg(location,missingTarget["mode"].toString("test"));
+        error = QStringLiteral("当前集成版本缺少工单 #%1 对应的有效回执。请退回重验，在当前源码上%2，成功后重新交付。")
+            .arg(missing->number).arg(WorkflowRules::buildInstruction(missing->target));
     }
     return false;
 }

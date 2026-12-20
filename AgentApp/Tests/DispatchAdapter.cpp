@@ -86,6 +86,13 @@ class DispatchAdapter final : public DispatchFixtureAdapter, public ICodexRequir
         }
         CodexChatEvent event{CodexChatEvent::Snapshot, session, pass=="archive" && !savedThread.isEmpty() ? savedThread : "thread-" + session};
         if (!savedThread.isEmpty() && savedThread != event.threadId) throw std::runtime_error("Wrong thread on resume");
+        if (pass=="restore-receipts" && persisted.size()==4 && persisted.first().toObject().contains("prompt")) {
+            for (int i=0; i<5000; ++i) {
+                const auto id="earlier-"+QString::number(i);
+                event.history.append({id+"/input","user","Question "+id});
+                event.history.append({id+"/output","assistant","Answer "+id});
+            }
+        }
         for (const auto value : Turns(session)) {
             const auto turn = value.toObject();
             const auto id = turn["id"].toString();

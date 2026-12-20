@@ -3,6 +3,7 @@ from collections import deque
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import stat
 
@@ -114,19 +115,26 @@ def bind_workspace(root, project, actor, ticket):
     except (OSError, ValueError, TypeError, RecursionError):
         return None
     if (not isinstance(identity, dict) or type(identity.get("number")) is not int
+            or "group" in identity or os.path.lexists(directory / "imports.json")
+            or not isinstance(identity.get("projectRoot"), str) or not os.path.isabs(identity["projectRoot"])
             or (identity.get("actorId"), identity.get("projectId"), identity["number"]) != (actor, project, number)
             or not isinstance(identity.get("workspaceId"), str) or not identity["workspaceId"]
             or ticket.get("workspace_id", identity["workspaceId"]) != identity["workspaceId"]):
         return None
     try:
-        return dict(ticket, workspace_id=identity["workspaceId"], directory=path_key(directory),
-                    implicit_directory=not identity.get("projectRoot"),
-                    cwd=path_key(identity.get("projectRoot") or directory / "workspace"))
+        cwd = path_key(identity["projectRoot"])
+        # DispatchWorkspace keeps real projects outside the entire ticket
+        # store. A renamed baseline or private copy cannot become a project.
+        if Path(cwd).is_relative_to(path_key(directory.parents[1])):
+            return None
+        return dict(ticket, workspace_id=identity["workspaceId"], directory=path_key(directory), cwd=cwd)
     except (ValueError, TypeError):
         return None
 
 
 def _bound_ticket(row, ticket, session):
+    if "importsVersion" in row:
+        return False
     if ticket is None:
         return not any(k in row for k in ("ticketNumber", "ticketRevision", "workspaceId", "ticketDirectory"))
     for source, target in (("number","ticketNumber"),("revision","ticketRevision")):
@@ -139,8 +147,7 @@ def _bound_ticket(row, ticket, session):
             and ticket.get("phase", "running") in ("running","starting")
             and ticket.get("responder", session) == session
             and ("workspace_id" not in ticket or row.get("workspaceId") == ticket["workspace_id"])
-            and ("directory" not in ticket or "ticketDirectory" not in row and ticket.get("implicit_directory")
-                 or path_key(row.get("ticketDirectory", "")) == ticket["directory"])
+            and ("directory" not in ticket or path_key(row.get("ticketDirectory", "")) == ticket["directory"])
             and ("cwd" not in ticket or path_key(row.get("cwd", "")) == ticket["cwd"]))
 
 
@@ -216,7 +223,7 @@ def _evidence(directory, session, thread, turn, key, call, receipt, ticket):
     started = row.get("startedMs", stamp)
     if type(started) is not int or started <= 0:
         return None
-    target = [row.get(k) for k in ("cwd","outputDirectory","ticketNumber","ticketRevision","workspaceId","importsVersion")]
+    target = [row.get(k) for k in ("cwd","outputDirectory","ticketNumber","ticketRevision","workspaceId")]
     if target[0]:
         target[0] = path_key(target[0])
     effective = row.get("effectiveReadControls", {})

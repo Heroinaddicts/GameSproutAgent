@@ -16,7 +16,7 @@ public:
 };
 bool outputRequest(const ProjectToolCall& call);
 struct Binding {
-    QString directory, store;
+    QString directory;
     QJsonObject identity;
     // Execution supplies the authorized scope. Receipt capture and recovery inspect the saved scope.
     bool load(const ProjectToolCall& call, const QString& ticket, const QStringList* writable = nullptr);

@@ -64,7 +64,7 @@ class RecoveredReadFixture:
         self.actor, self.thread, self.project = "inventory", "inventory-thread", "read-demo"
         self.revision, self.clock = 2, 0
         private = root / "workspaces" / digest(self.project.encode()) / "tickets/1"
-        self.workspace = private / "workspace"
+        self.workspace = root / "inventory-project"
         self.manifest = ReceiptManifest(root,self.project,self.actor,1,self.revision,"inventory-workspace")
         self.path = "src/ledger.cpp"
         self.lines = [f"    int ledger_entry_{n:03d} = account_{n:03d}.amount;" for n in range(1, 261)]
@@ -83,14 +83,14 @@ class RecoveredReadFixture:
              "agents": {self.actor: {"thread": self.thread, "project": self.project,
              "target": 65536, "pinnedContext": facts}}, "projectSessions": {self.project: [{"id": self.actor}]}})
         save(private / "identity.json", {"projectId": self.project, "actorId": self.actor,
-                                        "number": 1, "workspaceId": "inventory-workspace"})
+                                        "number": 1, "workspaceId": "inventory-workspace", "projectRoot":str(self.workspace)})
         self.dispatch("morning")
 
     def dispatch(self, turn, resumed_from=None):
         if self.manifest.header["revision"] != self.revision:
             self.manifest = ReceiptManifest(self.root,self.project,self.actor,1,self.revision,"inventory-workspace")
         self.job.update(turn=turn, revision=self.revision, eventId="event-" + turn, resumedFrom=resumed_from or "")
-        save(self.root / "collaboration-dispatch.json", {"jobs": [self.job]})
+        save(self.root / "collaboration-dispatch.json", {"version": 1, "turns": [], "jobs": [self.job]})
         save(self.root / "collaborations/1.json", self.ticket)
 
     def opening(self, turn):
@@ -107,7 +107,7 @@ class RecoveredReadFixture:
         self.clock += 1
         row = {"session": self.actor, "thread": self.thread, "turn": turn, "id": key, "name": name, "args": args,
                "ticketNumber": 1, "ticketRevision": self.revision, "workspaceId": "inventory-workspace",
-               "cwd": str(self.workspace), "importsVersion": digest(b""), "startedMs": self.clock,
+               "cwd": str(self.workspace), "ticketDirectory": str(self.manifest.path.parent), "startedMs": self.clock,
                "status": "completed", "output": json.dumps(result), **overrides}
         filename = digest("\0".join(row[k] for k in ("thread", "turn", "id")).encode()) + ".json"
         path = self.root / "project-tool-runs" / digest(row["session"].encode()) / filename

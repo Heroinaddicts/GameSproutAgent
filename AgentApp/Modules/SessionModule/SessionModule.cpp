@@ -35,10 +35,8 @@ AgentApprovalMode loadMode(const QJsonObject& row) {
     return AgentApprovalMode::Ask;
 }
 
-bool loadDirectories(const QJsonObject& row, AgentSession& session, bool& migrated) {
-    const auto stored = row.value("relativeDirectories");
-    if (!stored.isUndefined() && !stored.isArray()) return false;
-    const auto entries = stored.isUndefined() ? QJsonArray{row.value("relativeDirectory")} : stored.toArray();
+bool loadDirectories(const QJsonObject& row, AgentSession& session) {
+    const auto entries = row.value("relativeDirectories").toArray();
     QStringList directories;
     for (const auto& entry : entries) {
         auto path = entry.toString();
@@ -50,9 +48,8 @@ bool loadDirectories(const QJsonObject& row, AgentSession& session, bool& migrat
     if (directories.isEmpty()) return false;
     session.relativeDirectories = directories;
     session.relativeDirectory = directories.first();
-    if (stored != QJsonArray::fromStringList(directories) || row.value("relativeDirectory") != session.relativeDirectory)
-        migrated = true;
-    return true;
+    return entries == QJsonArray::fromStringList(directories) &&
+           (!row.contains("relativeDirectory") || row.value("relativeDirectory") == session.relativeDirectory);
 }
 }
 
@@ -115,14 +112,17 @@ void SessionModule::LaunchFinished(AgentApp::AgentModuleApi*) {
     HoldRestoredVerifications();
     ReadGuardianGrant();
     ReadContinuation();
+    for (const auto& ticket : dispatchLedger_->DispatchSnapshot()) IndexReceipts(ticket);
     collaborationSubscription_ = collaboration_->Subscribe([this](const QString& project, qint64 number) {
         if (!number) return; // Session-local progress does not schedule a dispatch.
         // The signed receipt may be followed immediately by process loss. The
         // persisted queue must stop advertising this job before acknowledging it.
-        if (dispatches_.contains(number) && dispatchStorageError_.isEmpty()) {
-            const auto ledger = dispatchLedger_->DispatchSnapshot();
-            const auto ticket = ledger.constFind(number);
-            if (ticket != ledger.cend() && ticket->status == "signed") SaveDispatches();
+        const auto ledger = dispatchLedger_->DispatchSnapshot();
+        const auto ticket = ledger.constFind(number);
+        if (ticket != ledger.cend()) {
+            IndexReceipts(*ticket);
+            if (ticket->status == "signed" && dispatches_.contains(number) && dispatchStorageError_.isEmpty())
+                SaveDispatches();
         }
         ScheduleDispatch();
         Notify(MainSessionId(project));
@@ -139,7 +139,6 @@ bool SessionModule::Load(QString& error) {
                       grant.value("originalOwner").toString()};
     if (!state.isEmpty() && (!state.value("sessions").isArray() || !state.value("selected").isObject())) return false;
     QSet<QString> threads;
-    bool migrated = false;
     for (const auto value : state.value("sessions").toArray()) {
         const auto row = value.toObject();
         if (removal_ && removal_->IsRemoved(row.value("projectId").toString())) continue;
@@ -154,23 +153,15 @@ bool SessionModule::Load(QString& error) {
         }
         session.modelProfileId = profileId.toString();
         const auto rootId = MainSessionId(session.projectId);
-        if (!row.contains("parentSessionId")) {
-            // Preserve every legacy conversation (including one named "项目主会话") as its own child.
-            if (session.id == rootId) return false;
-            session.parentSessionId = rootId;
-            session.responsibility = session.name;
-            migrated = true;
-        } else {
-            session.parentSessionId = row.value("parentSessionId").toString();
-            session.responsibility = row.value("responsibility").toString();
-            const bool main = session.id == rootId;
-            if (!row.value("parentSessionId").isString() || session.responsibility.trimmed().isEmpty() ||
-                !loadDirectories(row, session, migrated) ||
-                (main ? !session.parentSessionId.isEmpty() || session.relativeDirectories != QStringList{"."}
-                      : session.parentSessionId != rootId)) {
-                error = QStringLiteral("会话 %1 的归属或职责目录无效").arg(session.name);
-                return false;
-            }
+        session.parentSessionId = row.value("parentSessionId").toString();
+        session.responsibility = row.value("responsibility").toString();
+        const bool main = session.id == rootId;
+        if (!row.value("parentSessionId").isString() || session.responsibility.trimmed().isEmpty() ||
+            !loadDirectories(row, session) ||
+            (main ? !session.parentSessionId.isEmpty() || session.relativeDirectories != QStringList{"."}
+                  : session.parentSessionId != rootId)) {
+            error = QStringLiteral("会话 %1 的归属或职责目录无效").arg(session.name);
+            return false;
         }
         if (!session.threadId.isEmpty()) {
             if (threads.contains(session.threadId)) return false;
@@ -178,14 +169,7 @@ bool SessionModule::Load(QString& error) {
             if (row.value("provisional").toBool()) provisionalThreads_.insert(session.id);
         }
         sessions_.insert(session.id, session);
-        const auto text = row.value("unconfirmedInput").toString();
-        if (!text.isEmpty()) {
-            auto& state = states_[session.id];
-            state.queuedSubmissionId = row.value("queuedSubmissionId").toString();
-            state.chat.unsentText = text;
-            // Do not populate the editor until a previously submitted claim is reconciled.
-            if (state.queuedSubmissionId.isEmpty()) state.chat.unsentRevision = 1;
-        }
+        if (!LoadDrafts(session,row,states_[session.id],error)) return false;
         order_.append(session.id);
     }
     const auto selected = state.value("selected").toObject();
@@ -196,7 +180,7 @@ bool SessionModule::Load(QString& error) {
         selected_.insert(it.key(), id);
     }
     EnsureMainSessions();
-    return !migrated || Save(error);
+    return true;
 }
 
 bool SessionModule::Save(QString& error) const {
@@ -210,11 +194,7 @@ bool SessionModule::Save(QString& error) const {
                         {"relativeDirectories", QJsonArray::fromStringList(s.relativeDirectories)}};
         if (!s.modelProfileId.isEmpty()) row.insert("modelProfileId", s.modelProfileId);
         const auto it = states_.constFind(id);
-        if (it != states_.cend()) {
-            const auto& input = it->unconfirmedText.isEmpty() ? it->chat.unsentText : it->unconfirmedText;
-            if (!input.isEmpty()) row["unconfirmedInput"] = input;
-            if (!input.isEmpty() && !it->queuedSubmissionId.isEmpty()) row["queuedSubmissionId"] = it->queuedSubmissionId;
-        }
+        if (it != states_.cend() && !SaveDrafts(it.value(),row,error)) return false;
         sessions.append(row);
     }
     QJsonObject selected;
@@ -341,6 +321,7 @@ void SessionModule::RestoreSelection(bool startup) {
                 SessionDirectories::samePath(checked.rootDriveIdentity,result.identity)) {
                 Open(live,0,result.roots);
             } else {
+                PreserveUnconfirmed(*it);
                 it->chat.error = result.error.isEmpty() ? QStringLiteral("恢复期间项目目录已变更，请重新打开会话。") : result.error;
                 Notify(session.id);
                 ScheduleDispatch();
@@ -375,23 +356,6 @@ bool SessionModule::SetApprovalMode(const QString& sessionId, AgentApprovalMode 
     if (revokeGrant) recoveringAskTurn_.clear();
     Notify(sessionId);
     return true;
-}
-
-bool SessionModule::HasPendingModelWork(const AgentSession& session, bool includeWaiting) const {
-    const auto state = states_.constFind(session.id);
-    if (state != states_.cend() && (state->opening || state->chat.busy || !state->turnId.isEmpty() ||
-                                    !state->queuedText.isEmpty())) return true;
-    if (unfinishedOwners_.contains(session.id) || reconnectPending_.contains(session.id) ||
-        isolatedActiveOwners_.contains(session.id)) return true;
-    if (execution_) {
-        for (const auto& work : execution_->Work(session.projectId))
-            if (work.owner == session.id || work.actor == session.id) return true;
-    }
-    // A dispatch may be waiting for a dependency or a slot before the adapter sees it.
-    for (const auto& job : dispatches_)
-        if (job.owner == session.id && (job.work.phase != "blocked" || !job.replacementCheck.isEmpty()) &&
-            (includeWaiting || job.work.phase != "waiting")) return true;
-    return false;
 }
 
 bool SessionModule::CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const {
@@ -486,7 +450,7 @@ void SessionModule::Open(const AgentSession& session, qint64 dispatchNumber, con
     if (directories.isEmpty()) {
         PreserveUnconfirmed(state);
         state.chat.error = error;
-        if (execution_) execution_->Release(session.id,{});
+        if (!dispatchNumber && execution_) execution_->ReleasePrepared(session.id);
         Notify(session.id);
         return;
     }
@@ -506,6 +470,11 @@ AgentConversation SessionModule::Conversation(const QString& sessionId) const {
     const auto it = states_.constFind(sessionId);
     if (it == states_.cend()) return {};
     auto result = it->chat;
+    if (!it->sendingDraft.isEmpty() || it->reconcilingDrafts) {
+        result.drafts.removeIf([&](const AgentDraft& draft) {
+            return draft.id == it->sendingDraft || (it->reconcilingDrafts && !draft.submissionId.isEmpty());
+        });
+    }
     if (execution_) {
         for (const auto& work : execution_->Work(sessions_.value(sessionId).projectId)) {
             if (work.actor != sessionId) continue;
@@ -513,8 +482,9 @@ AgentConversation SessionModule::Conversation(const QString& sessionId) const {
             break;
         }
     }
-    if (it->turnId.isEmpty() && (result.busy || result.executionPhase == "queued"))
-        result.waitingGoal = it->unconfirmedText.simplified().left(200);
+    if (it->turnId.isEmpty() && (result.busy || result.executionPhase == "queued") &&
+        !it->sendingDraft.isEmpty() && !it->chat.drafts.isEmpty())
+        result.waitingGoal = it->chat.drafts.last().text.simplified().left(200);
     return result;
 }
 
@@ -630,14 +600,11 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     // into the user's composer or erase their own previously unsent message.
     // A selected requirement must never become an unbound "continue" in the composer.
     if (!dispatchNumber && requirementId.isEmpty()) {
-        const auto previous = state.chat.unsentText;
-        const auto priorClaim = std::exchange(state.queuedSubmissionId,QString{});
-        state.unconfirmedText = text;
-        state.chat.unsentText.clear();
+        state.sendingDraft = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        state.chat.drafts.append(AgentDraft{state.sendingDraft,s.threadId,{},text,skills});
         if (!Save(error)) {
-            state.unconfirmedText.clear();
-            state.chat.unsentText = previous;
-            state.queuedSubmissionId = priorClaim;
+            state.chat.drafts.removeLast();
+            state.sendingDraft.clear();
             return false;
         }
     }
@@ -693,45 +660,59 @@ bool SessionModule::InterruptTurn(const QString& sessionId, QString& error, bool
     return true;
 }
 
-QList<SessionDispatchReceipt> SessionModule::DispatchReceipts(const QString& sessionId) const {
+void SessionModule::IndexReceipts(const CollaborationRequest& ticket) {
+    // The journal is append-only. A status change invalidates the view, but
+    // only a creation or repair establishes a new native turn association.
+    auto& revision = indexedRevisions_[ticket.number];
+    for (; revision < ticket.history.size(); ++revision) {
+        const auto& event = ticket.history.at(revision);
+        if (event.actorId != ticket.requesterId) continue;
+        auto thread = event.sourceThread, turn = event.sourceTurn;
+        if (event.action == "create") {
+            thread = ticket.origin.threadId;
+            turn = ticket.workflow.value("handoff").toObject()["dispatchTurn"].toString(ticket.origin.turnId);
+        } else if (event.action != "reopen") continue;
+        if (!thread.isEmpty() && !turn.isEmpty())
+            receiptsByTurn_[{ticket.requesterId,thread,turn}].append({ticket.number,event.revision});
+    }
+}
+
+QList<SessionDispatchReceipt> SessionModule::DispatchReceipts(const QString& sessionId, qsizetype first, qsizetype end) const {
     const auto owner = sessions_.constFind(sessionId);
     const auto state = states_.constFind(sessionId);
-    if (owner == sessions_.cend() || state == states_.cend() || !owner->parentSessionId.isEmpty()
-        || owner->threadId.isEmpty() || state->humanTurnEnds.isEmpty()) return {};
-    QMap<QString,QString> names;
-    for (const auto& member : Sessions(owner->projectId))
-        if (member.parentSessionId == sessionId) names.insert(member.id, member.name);
-    if (names.isEmpty()) return {};
-    QHash<QString,SessionDispatchReceipt> turns;
-    for (auto it=state->humanTurnEnds.cbegin(); it!=state->humanTurnEnds.cend(); ++it) {
-        if (state->chat.busy && state->turnId == it.key()) continue;
-        SessionDispatchReceipt row{it.value()};
-        for (const auto& peer : state->attemptedRecipients.value(it.key())) {
-            auto label = names.value(peer, peer);
+    if (owner == sessions_.cend() || state == states_.cend() || !owner->parentSessionId.isEmpty() ||
+        owner->threadId.isEmpty() || state->humanTurnEnds.isEmpty() || first < 0 || first >= end ||
+        std::none_of(sessions_.cbegin(),sessions_.cend(),[&](const auto& s){return s.parentSessionId == sessionId;}))
+        return {};
+    const auto labelFor = [&](const QString& peer) {
+        const auto member = sessions_.constFind(peer);
+        return member != sessions_.cend() && member->parentSessionId == sessionId ? member->name : peer;
+    };
+    QList<SessionDispatchReceipt> result;
+    const auto ledger = dispatchLedger_->DispatchSnapshot();
+    const auto& messages = state->chat.messages;
+    end = std::min(end,messages.size());
+    for (auto i = first; i < end; ++i) {
+        const auto& turn = messages.at(i).turnId;
+        if (state->humanTurnEnds.value(turn,-1) != i || (state->chat.busy && state->turnId == turn)) continue;
+        SessionDispatchReceipt row{i};
+        for (const auto& peer : state->attemptedRecipients.value(turn)) {
+            auto label = labelFor(peer);
             if (label.isEmpty()) label = QStringLiteral("未指定接收会话");
-            if (!row.unconfirmedRecipients.contains(label, Qt::CaseInsensitive)) row.unconfirmedRecipients.append(label);
+            if (!row.unconfirmedRecipients.contains(label,Qt::CaseInsensitive)) row.unconfirmedRecipients.append(label);
         }
-        turns.insert(it.key(),row);
+        for (const auto ref : receiptsByTurn_.value({sessionId,owner->threadId,turn})) {
+            const auto ticket = ledger.constFind(ref.number);
+            if (ticket == ledger.cend() || ticket->projectId != owner->projectId || ticket->requesterId != sessionId ||
+                ref.revision < 1 || ref.revision > ticket->history.size()) continue;
+            const auto& action = ticket->history.at(ref.revision-1).action;
+            const auto label = labelFor(ticket->responderId);
+            row.tickets.append({ticket->number,label,ticket->status,action,ticket->title});
+            if (action == "create")
+                row.unconfirmedRecipients.removeIf([&](const auto& p){ return p.compare(label,Qt::CaseInsensitive)==0; });
+        }
+        result.append(std::move(row));
     }
-    for (const auto& ticket : collaboration_->Requests(owner->projectId, sessionId)) {
-        if (ticket.requesterId != sessionId) continue;
-        const auto label = names.value(ticket.responderId,ticket.responderId);
-        auto created = turns.find(ticket.origin.turnId);
-        if (ticket.origin.threadId == owner->threadId && created != turns.end()) {
-            created->tickets.append({ticket.number,label,ticket.status,"create",ticket.title});
-            created->unconfirmedRecipients.removeIf([&](const QString& p){ return p.compare(label,Qt::CaseInsensitive)==0; });
-        }
-        for (const auto& event : ticket.history) {
-            if (event.action != "reopen" || event.actorId != sessionId || event.sourceThread != owner->threadId) continue;
-            auto repaired = turns.find(event.sourceTurn);
-            if (repaired != turns.end())
-                repaired->tickets.append({ticket.number,label,ticket.status,event.action,ticket.title});
-        }
-    }
-    auto result = turns.values();
-    std::sort(result.begin(),result.end(),[](const SessionDispatchReceipt& a, const SessionDispatchReceipt& b) {
-        return a.afterMessage < b.afterMessage;
-    });
     return result;
 }
 
@@ -762,13 +743,8 @@ void SessionModule::PreserveUnconfirmed(State& state) {
     state.queuedRequirementId.clear();
     state.queuedSpecRevision = -1;
     state.queuedDispatchNumber = 0;
-    if (state.unconfirmedText.isEmpty()) {
-        if (!state.chat.unsentText.isEmpty() && !state.chat.unsentRevision) ++state.chat.unsentRevision;
-        return;
-    }
-    state.chat.unsentText = std::move(state.unconfirmedText);
-    state.unconfirmedText.clear();
-    ++state.chat.unsentRevision;
+    state.sendingDraft.clear();
+    state.reconcilingDrafts = false;
 }
 
 void SessionModule::Handle(const CodexChatEvent& event) {
@@ -778,22 +754,6 @@ void SessionModule::Handle(const CodexChatEvent& event) {
     if (!event.threadId.isEmpty() && (!sit->threadId.isEmpty() || event.threadMissing) && event.threadId != sit->threadId) return;
 
     bool clearedProvisionalThread = false;
-    const auto confirmInput = [&] {
-        if (state.queuedSubmissionId.isEmpty() || event.threadId.isEmpty() || sit->threadId != event.threadId)
-            return false;
-        if (event.kind == CodexChatEvent::Snapshot) {
-            // The newest turn is for display. Only an unambiguous native claim acknowledges this draft.
-            if (event.confirmedTurns.value(state.queuedSubmissionId).trimmed().isEmpty()) return false;
-        } else if (event.kind != CodexChatEvent::TurnStarted || event.turnId.trimmed().isEmpty() ||
-                   event.clientTurnId != state.queuedSubmissionId) return false;
-        state.queuedSubmissionId.clear();
-        state.unconfirmedText.clear();
-        state.chat.unsentText.clear();
-        provisionalThreads_.remove(event.sessionId);
-        QString error;
-        if (!Save(error)) state.chat.error = error;
-        return true;
-    };
     switch (event.kind) {
     case CodexChatEvent::EarlierHistory: {
         if (!state.opened || state.opening || event.threadId.isEmpty() || event.threadId != sit->threadId) return;
@@ -835,7 +795,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
                 sit->threadId.clear();
                 PreserveUnconfirmed(state);
                 state.chat.busy = false;
-                if (execution_) execution_->Release(event.sessionId,{});
+                if (execution_) execution_->ReleasePrepared(event.sessionId);
                 CodexChatEvent failure{CodexChatEvent::Failure, event.sessionId};
                 failure.text = state.chat.error;
                 DispatchEvent(failure);
@@ -865,8 +825,8 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             if (msg.role == "turn_failure" && turn == state.turnId) continue;
             PutMessage(state,msg.id,turn,msg.role,msg.text);
         }
-        if (!confirmInput() && !state.chat.unsentText.isEmpty() && !state.chat.unsentRevision)
-            ++state.chat.unsentRevision;
+        state.reconcilingDrafts = false;
+        ConfirmInput(event,state);
         QString pending;
         pending.swap(state.queuedText);
         const auto skills = std::exchange(state.queuedSkills,INativeSkills::Selection{});
@@ -880,7 +840,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             const auto directories = WorkingDirectories(*sit, dispatchNumber, state.chat.error);
             if (directories.isEmpty()) {
                 PreserveUnconfirmed(state);
-                if (execution_) execution_->Release(event.sessionId,{});
+                if (execution_) execution_->ReleasePrepared(event.sessionId);
             }
             else {
                 state.chat.busy = true;
@@ -908,7 +868,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         PutMessage(state, event.itemId, event.turnId, "dispatch_attempt", event.text);
         break;
     case CodexChatEvent::TurnStarted:
-        if (!confirmInput() && submitting_.contains(event.sessionId) &&
+        if (!ConfirmInput(event,state) && submitting_.contains(event.sessionId) &&
             provisionalThreads_.remove(event.sessionId)) Save(state.chat.error);
         if (state.turnId != event.turnId) state.chat.stopping = false;
         state.turnId = event.turnId;
@@ -921,7 +881,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         break;
     case CodexChatEvent::TurnFinished:
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
-        if (!state.unconfirmedText.isEmpty()) PreserveUnconfirmed(state);
+        if (!state.sendingDraft.isEmpty()) PreserveUnconfirmed(state);
         if (!event.turnId.isEmpty() && event.turnId == state.chat.lastTurnId) state.lastTurnStatus = event.text;
         state.chat.busy = false;
         state.chat.canInterrupt = false;
@@ -955,7 +915,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             provisionalThreads_.contains(event.sessionId)) {
             // If submission could have reached Codex, keep its thread for reconciliation,
             // including the interval before turn/started supplied an ID.
-            const bool possiblySubmitted = !state.queuedSubmissionId.isEmpty() || unfinishedOwners_.contains(event.sessionId) ||
+            const bool possiblySubmitted = !state.pendingTasks.isEmpty() || !state.turnTasks.isEmpty() || unfinishedOwners_.contains(event.sessionId) ||
                 isolatedActiveOwners_.contains(event.sessionId) ||
                 std::any_of(dispatches_.cbegin(), dispatches_.cend(), [&](const Dispatch& job) {
                     if (job.owner != event.sessionId || job.admissionCancelled) return false;
@@ -1027,6 +987,8 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     dispatchContext_ = nullptr;
     if (collaborationSubscription_) collaboration_->Unsubscribe(collaborationSubscription_);
     collaborationSubscription_ = 0;
+    receiptsByTurn_.clear();
+    indexedRevisions_.clear();
     dispatchLedger_ = nullptr;
     collaboration_ = nullptr;
     dispatchScheduled_ = false;

@@ -43,6 +43,7 @@ struct ContextBudgetSnapshot {
     AgentTaskUsage taskUsage;
     QString recovery;
     bool recoveryFormatPassed = false; // Prior response validation only, never proof of tool execution.
+    bool hasBinding = false; // A role default is not historical task usage.
 };
 
 class IContextBudgetModule : public AgentApp::IAgentModule {

@@ -2,6 +2,7 @@
 #include "ModelServiceError.h"
 #include "AgentStateFile.h"
 #include "../Shared/TicketDeliveryScope.h"
+#include "../Shared/IntegrationAcceptance.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -55,6 +56,31 @@ bool hasParticipants(const CollaborationRequest& request, const QHash<QString,Ag
            from->projectId == request.projectId && to->projectId == request.projectId;
 }
 
+bool withdrawnBranch(const QMap<qint64,CollaborationRequest>& ledger, qint64 number) {
+    while (number > 0) {
+        const auto ticket = ledger.constFind(number);
+        if (ticket == ledger.cend()) return false;
+        if (ticket->status == "withdrawn") return true;
+        if (ticket->parentNumber >= number) return false;
+        number = ticket->parentNumber;
+    }
+    return false;
+}
+
+std::optional<qint64> pendingVerifier(const QMap<qint64,CollaborationRequest>& ledger,
+                                      const CollaborationRequest& request, const QSet<qint64>* excluded = nullptr) {
+    if (request.status != "delivered") return {};
+    for (const auto value : request.workflow.value("verificationTickets").toArray()) {
+        const auto number = value.toInteger();
+        const auto peer = ledger.constFind(number);
+        if (peer == ledger.cend() || peer->projectId != request.projectId) return number;
+        if (excluded ? excluded->contains(number) : withdrawnBranch(ledger,number)) continue;
+        if (peer->status != "signed" || peer->workflow.value("revalidation").toObject()["state"] == "blocked")
+            return number;
+    }
+    return {};
+}
+
 struct Dependencies {
     qint64 latest = 0;
     qint64 readyMs = 0;
@@ -82,8 +108,9 @@ Dependencies dependenciesSince(const QList<CollaborationRequest>& inbox, qint64 
 
 SessionModule::GuardianGrant SessionModule::EligibleGuardianGrant(qint64 number) const {
     if (number <= 0) return {};
-    const auto r = dispatchLedger_->DispatchSnapshot().value(number);
-    if (r.number != number || !hasParticipants(r,sessions_) ||
+    const auto ledger = dispatchLedger_->DispatchSnapshot();
+    const auto r = ledger.value(number);
+    if (r.number != number || withdrawnBranch(ledger,number) || !hasParticipants(r,sessions_) ||
         sessions_.value(r.responderId).approvalMode != AgentApprovalMode::Ask ||
         (r.status != "open" && r.status != "accepted" && r.status != "returned" && r.status != "delivered")) return {};
     return {number, r.projectId, r.responderId};
@@ -146,7 +173,7 @@ bool SessionModule::CheckDeliveryScope(const Dispatch& job, QString& error) cons
     if (job.work.kind != "execute") return true;
     const auto ledger = dispatchLedger_->DispatchSnapshot();
     const auto ticket = ledger.constFind(job.work.number);
-    if (ticket == ledger.cend() || !MatchesRequest(job,*ticket)) {
+    if (ticket == ledger.cend() || withdrawnBranch(ledger,job.work.number) || !MatchesRequest(job,*ticket)) {
         error = QStringLiteral("工单或执行修订已变化，请核对最新工单。");
         return false;
     }
@@ -159,6 +186,7 @@ bool SessionModule::CheckDeliveryScope(const Dispatch& job, QString& error) cons
 }
 
 void SessionModule::ReadContinuation(qint64 number, bool checkedNow) {
+    if (withdrawnBranch(dispatchLedger_->DispatchSnapshot(),number)) return;
     auto job = dispatches_.find(number);
     if (job != dispatches_.end() && (job->userStoppedTurn.isEmpty() || job->userStoppedTurn != job->work.turnId)) {
         const auto session = sessions_.value(job->owner);
@@ -215,6 +243,32 @@ void SessionModule::ReadContinuation(qint64 number, bool checkedNow) {
     qInfo().noquote() << QStringLiteral("忽略 #%1 的升级接续：无匹配的待执行记录或该来源回合已接续").arg(number);
 }
 
+bool SessionModule::HasPendingModelWork(const AgentSession& session, qint64 resumeReview) const {
+    const auto state = states_.constFind(session.id);
+    if (state != states_.cend() && (state->opening || state->chat.busy || !state->turnId.isEmpty() ||
+                                    !state->queuedText.isEmpty())) return true;
+    if (unfinishedOwners_.contains(session.id) || reconnectPending_.contains(session.id) ||
+        isolatedActiveOwners_.contains(session.id)) return true;
+    if (execution_) {
+        for (const auto& work : execution_->Work(session.projectId))
+            if (work.owner == session.id || work.actor == session.id) return true;
+    }
+    // A dispatch may be waiting for a dependency or a slot before the adapter sees it.
+    const auto ledger = resumeReview ? dispatchLedger_->DispatchSnapshot() : QMap<qint64,CollaborationRequest>{};
+    for (const auto& job : dispatches_) {
+        if (job.owner != session.id || (job.work.phase == "blocked" && job.replacementCheck.isEmpty())) continue;
+        if (resumeReview && job.work.phase == "waiting") continue;
+        if (resumeReview && job.work.phase == "queued" && job.work.kind == "review" && job.work.turnId.isEmpty()) {
+            // Any review parked behind an unfinished verifier has no runnable
+            // turn, including when it belongs to a second group of this reviewer.
+            const auto request = ledger.constFind(job.work.number);
+            if (request != ledger.cend() && MatchesRequest(job,*request) && pendingVerifier(ledger,*request)) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool SessionModule::CanContinue(const Dispatch& job, QString* refusal) const {
     if (refusal) refusal->clear();
     const auto& work = job.work;
@@ -223,9 +277,11 @@ bool SessionModule::CanContinue(const Dispatch& job, QString* refusal) const {
     const auto owner = sessions_.value(job.owner);
     const bool review = work.kind == "review";
     // A suspended parent may itself be waiting for this review, without occupying a turn.
-    if (HasPendingModelWork(owner, !review)) return false;
-    const auto request = dispatchLedger_->DispatchSnapshot().value(work.number);
-    if (!MatchesRequest(job,request) || (!review && request.workflow.value("stage") == "escalated")) return false;
+    if (HasPendingModelWork(owner, review ? work.number : 0)) return false;
+    const auto ledger = dispatchLedger_->DispatchSnapshot();
+    const auto request = ledger.value(work.number);
+    if (!MatchesRequest(job,request) || withdrawnBranch(ledger,work.number) ||
+        (review ? pendingVerifier(ledger,request).has_value() : request.workflow.value("stage") == "escalated")) return false;
     QString reason;
     if (!CheckDeliveryScope(job,reason)) {
         if (refusal) *refusal = reason;
@@ -238,7 +294,7 @@ bool SessionModule::CanContinue(const Dispatch& job, QString* refusal) const {
         const QUuid previous(job.missingThreadId), replacement(owner.threadId);
         return job.resumedFrom.isEmpty() && provisionalThreads_.contains(job.owner) &&
                !lastDispatchTurn_.contains(job.owner) && !previous.isNull() && !replacement.isNull() && previous != replacement &&
-               (state == states_.cend() || (!state->opened && state->queuedSubmissionId.isEmpty()));
+               (state == states_.cend() || (!state->opened && state->pendingTasks.isEmpty()));
     }
     if (owner.threadId.isEmpty() || job.continuedTurns.contains(work.turnId)) return false;
     const auto state = states_.constFind(job.owner);
@@ -277,14 +333,21 @@ AgentCollaborationWork SessionModule::RecoverableDispatch(const QString& owner) 
 AgentCollaborationWork SessionModule::OwnerContinuation(const QString& owner, const Dispatch* checked) const {
     if (!dispatchStorageError_.isEmpty()) return {};
     const auto eligible = [&](const Dispatch& job) { return &job == checked || CanContinue(job); };
-    // A preflight failure has no native turn. Only offer an unambiguous pending
-    // admission here; the requester can select individual tickets by number.
+    // A reviewer can have several paused approvals after restart. Offer the
+    // earliest eligible review by its exact number, without resuming the rest.
+    const Dispatch* review = nullptr;
     AgentCollaborationWork unsubmitted;
+    bool ambiguous = false;
     for (const auto& job : dispatches_) {
         if (job.owner != owner || !job.awaitingAdmission || !job.work.turnId.isEmpty() || !eligible(job)) continue;
-        if (unsubmitted.number) return {};
-        unsubmitted = job.work;
+        if (job.work.kind == "review") {
+            if (!review || job.readyMs < review->readyMs ||
+                (job.readyMs == review->readyMs && job.work.number < review->work.number)) review = &job;
+        } else if (unsubmitted.number) ambiguous = true;
+        else unsubmitted = job.work;
     }
+    if (review) return review->work;
+    if (ambiguous) return {};
     if (unsubmitted.number) return unsubmitted;
     const auto state = states_.constFind(owner);
     if (state == states_.cend() || !state->opened || state->chat.lastTurnId.isEmpty()) return {};
@@ -307,7 +370,9 @@ bool SessionModule::ContinueDispatch(const QString& actor, const AgentCollaborat
         const bool own = current->owner == actor;
         const bool lead = current->work.kind == "execute" && !caller.id.isEmpty() && caller.parentSessionId.isEmpty() &&
                           request.requesterId == actor && request.projectId == caller.projectId;
-        if ((own || lead) && CanContinue(*current,&error) && (!own || OwnerContinuation(actor,&*current) == expected))
+        const bool specificReview = own && expected.kind == "review" && expected.turnId.isEmpty();
+        if ((own || lead) && CanContinue(*current,&error) &&
+            (!own || specificReview || OwnerContinuation(actor,&*current) == expected))
             owner = current->owner;
     }
     if (owner.isEmpty()) {
@@ -417,15 +482,19 @@ bool SessionModule::LoadDispatches(QString& error) {
     if (!AgentApp::StateFile::Load(dispatchPath_, index, error)) return false;
     if (index.isEmpty()) return true;
     if (index["version"].toInt() != 1 || !index["jobs"].isArray() ||
-        (index.contains("turns") && !index["turns"].isArray())) return false;
+        !index["turns"].isArray()) return false;
     const auto* recovery = dynamic_cast<const ICollaborationRecovery*>(collaboration_);
     for (const auto value : index["turns"].toArray()) {
         const auto row = value.toObject();
         const auto owner = row["owner"].toString();
         if (removal_ && removal_->IsRemoved(owner)) continue;
+        if (!row.value("unfinished").isBool()) {
+            error = QStringLiteral("协作回合缺少有效的终态标记。");
+            return false;
+        }
         if (recovery && recovery->IsQuarantined(row["number"].toInteger())) {
             isolatedTurns_.append(row);
-            if (row["unfinished"].toBool(true)) isolatedActiveOwners_.insert(owner);
+            if (row["unfinished"].toBool()) isolatedActiveOwners_.insert(owner);
             continue;
         }
         AgentCollaborationWork identity{row["number"].toInteger(), row["revision"].toInt(), row["kind"].toString(),
@@ -438,9 +507,7 @@ bool SessionModule::LoadDispatches(QString& error) {
         }
         lastDispatchTurn_.insert(owner, identity);
         lastDispatchEventId_.insert(owner, row["eventId"].toString());
-        // Earlier clients saved the turn identity without its terminal flag.
-        // A serial project checks that turn's actual snapshot before starting new work.
-        if (row["unfinished"].toBool(true)) unfinishedOwners_.insert(owner);
+        if (row["unfinished"].toBool()) unfinishedOwners_.insert(owner);
     }
     for (const auto value : index["jobs"].toArray()) {
         const auto row = value.toObject();
@@ -467,10 +534,10 @@ bool SessionModule::LoadDispatches(QString& error) {
         job.resumedThroughDependency = row["resumedThroughDependency"].toInteger();
         if (job.work.phase == "waiting") {
             job.waitingFor = row["waitingFor"].toArray();
-            // A truncated child may have lost its parent link. Older waiting
-            // rows lack a typed list of dependency IDs, so cannot prove closure.
             if (recovery) {
-                job.unresolvedDependencies = job.waitingFor.isEmpty() && recovery->HasUnreadableTickets();
+                const auto session = sessions_.value(job.owner);
+                job.unresolvedDependencies = job.waitingFor.isEmpty() &&
+                    recovery->HasUnreadableTickets(session.projectId,{},{},{},0);
                 for (const auto child : std::as_const(job.waitingFor))
                     if (recovery->IsQuarantined(child.toInteger())) job.unresolvedDependencies = true;
             }
@@ -487,9 +554,21 @@ bool SessionModule::LoadDispatches(QString& error) {
         job.guardianRecoveryUsed = row["guardianRecoveryUsed"].toBool();
         job.outputLimitRecoveryTurn = row["outputLimitRecoveryTurn"].toString();
         job.resumedFrom = row["resumedFrom"].toString();
-        for (const auto source : row["continuedTurns"].toArray()) job.continuedTurns.append(source.toString());
-        if (!job.resumedFrom.isEmpty() && job.resumedFrom != "queued" && !job.continuedTurns.contains(job.resumedFrom))
-            job.continuedTurns.append(job.resumedFrom); // Previous journals stored only the latest source.
+        for (const auto source : row["continuedTurns"].toArray()) {
+            const auto turn = source.toString();
+            if (turn.trimmed().isEmpty() || job.continuedTurns.contains(turn)) {
+                error = QStringLiteral("工单 #%1 的接续回合为空或重复。").arg(job.work.number);
+                return false;
+            }
+            job.continuedTurns.append(turn);
+        }
+        if ((row.contains("continuedTurns") && !row["continuedTurns"].isArray()) ||
+            (row.contains("resumedFrom") && !row["resumedFrom"].isString()) ||
+            (!job.resumedFrom.isEmpty() && job.resumedFrom != "queued" && !job.continuedTurns.contains(job.resumedFrom)) ||
+            (!job.outputLimitRecoveryTurn.isEmpty() && !job.continuedTurns.contains(job.outputLimitRecoveryTurn))) {
+            error = QStringLiteral("工单 #%1 的接续来源与已接续回合记录不符。").arg(job.work.number);
+            return false;
+        }
         job.userStoppedTurn = row["userStoppedTurn"].toString();
         job.closingTurn = row["closingTurn"].toString();
         if (job.work.number <= 0 || job.work.revision < 1 || !sessions_.contains(job.owner) || job.resumedThroughDependency < 0 ||
@@ -505,12 +584,6 @@ bool SessionModule::LoadDispatches(QString& error) {
         dispatches_.insert(job.work.number, job);
         if (!job.work.turnId.isEmpty() && lastDispatchTurn_.value(job.owner).turnId == job.work.turnId)
             lastDispatchEventId_.insert(job.owner, job.eventId);
-        // Older journals already persisted running turn IDs on the active job.
-        if (!index.contains("turns") && job.work.phase == "running" && !job.work.turnId.isEmpty()) {
-            lastDispatchTurn_.insert(job.owner, job.work);
-            lastDispatchEventId_.insert(job.owner, job.eventId);
-            unfinishedOwners_.insert(job.owner);
-        }
     }
     return true;
 }
@@ -549,6 +622,15 @@ bool SessionModule::SaveDispatches() {
     }
     if (AgentApp::StateFile::Save(dispatchPath_, {{"version",1},{"jobs",jobs},{"turns",turns}}, error)) return true;
     dispatchStorageError_ = QStringLiteral("无法保存协作调度记录：%1").arg(error);
+    // Dispatch is suspended for every owner. Another cold open can still be
+    // waiting for its thread and will no longer reach AdvanceQueue. Return
+    // only reservations the scheduler confirms have not crossed admission.
+    if (execution_) {
+        for (auto it = preparedDispatch_.begin(); it != preparedDispatch_.end();) {
+            if (execution_->ReleasePrepared(it.key())) it = preparedDispatch_.erase(it);
+            else ++it;
+        }
+    }
     qCritical().noquote() << dispatchStorageError_;
     Notify({});
     return false;
@@ -617,7 +699,12 @@ void SessionModule::HoldRestoredVerifications() {
     if (!dispatchStorageError_.isEmpty()) return;
     const auto ledger = dispatchLedger_->DispatchSnapshot();
     bool changed = false;
+    QSet<qint64> excluded;
     for (const auto& request : ledger) {
+        if (IntegrationAcceptance::withdrawn(request,excluded)) {
+            excluded.insert(request.number);
+            continue;
+        }
         if ((request.status != "returned" && request.status != "delivered") ||
             !request.workflow.value("verificationOnly").toBool() ||
             request.workflow.value("revalidation").toObject().isEmpty() || !hasParticipants(request,sessions_)) continue;
@@ -642,27 +729,21 @@ void SessionModule::ScheduleDispatch() {
         const auto ledger = dispatchLedger_->DispatchSnapshot();
         dispatchPlanner_.Post([ledger,members=sessions_,jobs=dispatches_,grant=guardianGrant_.number] {
             DispatchPlan plan;
+            for (const auto& request : ledger)
+                if (IntegrationAcceptance::withdrawn(request,plan.withdrawnParents))
+                    plan.withdrawnParents.insert(request.number);
             for (const auto& request : ledger) {
                 if (!hasParticipants(request,members)) continue;
                 if (request.parentNumber)
                     plan.dependencies[request.parentNumber].append(request);
-                if (request.status=="withdrawn") plan.withdrawnParents.insert(request.number);
                 // Keep withdrawn ancestors for cascading cancellation. Finished
                 // signed records only participate in dependency/guardian cleanup.
                 if (request.status=="signed" && request.number!=grant) continue;
                 if (request.status=="withdrawn" && !jobs.contains(request.number) &&
                     request.number!=grant)
                     continue;
-                if (request.status == "delivered") {
-                    for (const auto& value : request.workflow.value("verificationTickets").toArray()) {
-                        const auto peer = ledger.constFind(value.toInteger());
-                        if (peer == ledger.cend() || peer->projectId != request.projectId ||
-                            peer->status != "signed" || peer->workflow.value("revalidation").toObject()["state"] == "blocked") {
-                            plan.pendingVerification.insert(request.number,value.toInteger());
-                            break;
-                        }
-                    }
-                }
+                if (const auto verifier = pendingVerifier(ledger,request,&plan.withdrawnParents))
+                    plan.pendingVerification.insert(request.number,*verifier);
                 plan.tickets.append(request);
             }
             return plan;
@@ -911,7 +992,7 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
             Block(job,reason,QStringLiteral("delivery_scope_unavailable"));
             if (preparedDispatch_.value(owner) == number) {
                 preparedDispatch_.remove(owner);
-                if (execution_) execution_->Release(owner,{});
+                if (execution_) execution_->ReleasePrepared(owner);
             }
             SaveDispatches();
             Notify(owner);
@@ -935,7 +1016,7 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
         if (openingDispatch_.contains(owner) && !state.opening && !state.opened) {
             openingDispatch_.remove(owner);
             preparedDispatch_.remove(owner);
-            if (execution_) execution_->Release(owner,{});
+            if (execution_) execution_->ReleasePrepared(owner);
             Block(job, state.chat.error);
             SaveDispatches();
             Notify(owner);
@@ -960,7 +1041,7 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
     const auto prompt = DispatchEnvelope(job);
     if (prompt.isEmpty()) {
         preparedDispatch_.remove(owner);
-        if (execution_) execution_->Release(owner,{});
+        if (execution_) execution_->ReleasePrepared(owner);
         Block(job,QStringLiteral("工单修订已变化，未生成提交凭据。"));
         SaveDispatches();
         Notify(owner);
@@ -968,12 +1049,16 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
         return false;
     }
     job.promptHash = hashPrompt(prompt);
-    if (!SaveDispatches()) { Notify(owner); return false; }
+    if (!SaveDispatches()) {
+        Notify(owner);
+        return false;
+    }
     submitting_[owner] = number;
     preparedDispatch_.remove(owner);
     QString error;
     if (!SendText(owner, prompt, error, number)) {
         submitting_.remove(owner);
+        if (execution_) execution_->ReleasePrepared(owner);
         Block(job, error);
         SaveDispatches();
         Notify(owner);
@@ -982,19 +1067,33 @@ bool SessionModule::AdvanceQueue(const QString& owner, qint64 number) {
     return true;
 }
 
-bool SessionModule::RecordProjectTurnSubmission(const QString& owner,const QString& text,const QString& queuedSubmissionId) {
+bool SessionModule::RecordProjectTurnSubmission(const QString& owner,const QString& text,
+                                                 const QString& queuedSubmissionId,const QString& sourceTurn) {
     const auto number = submitting_.value(owner);
     if (!number) {
         auto state = states_.find(owner);
         if (queuedSubmissionId.trimmed().isEmpty() || state == states_.end() || !state->chat.busy ||
             !state->opened || sessions_.value(owner).threadId.isEmpty()) return false;
-        // Continuing a selected requirement does not own the user's composer.
-        if (std::exchange(state->resumingRequirement,false)) return true;
-        if (state->unconfirmedText.isEmpty() || !state->queuedSubmissionId.isEmpty()) return false;
-        state->queuedSubmissionId = queuedSubmissionId;
+        const auto thread = sessions_.value(owner).threadId;
+        const auto task = TaskIdentity(owner,thread,sourceTurn);
+        if (task.isEmpty() || state->pendingTasks.contains(queuedSubmissionId)) return false;
+        const bool resume = state->resumingRequirement;
+        if (!resume) {
+            if (state->chat.drafts.isEmpty() || state->sendingDraft.isEmpty()) return false;
+            auto& draft = state->chat.drafts.last();
+            if (draft.id != state->sendingDraft || !draft.submissionId.isEmpty() ||
+                (!draft.threadId.isEmpty() && draft.threadId != thread)) return false;
+            draft.threadId = thread;
+            draft.submissionId = queuedSubmissionId;
+        }
+        state->pendingTasks.insert(queuedSubmissionId,task);
         QString error;
-        if (Save(error)) return true;
-        state->queuedSubmissionId.clear();
+        if (Save(error)) {
+            state->resumingRequirement = false;
+            return true;
+        }
+        state->pendingTasks.remove(queuedSubmissionId);
+        if (!resume) state->chat.drafts.last().submissionId.clear();
         return false;
     }
     auto job = dispatches_.find(number);

@@ -9,6 +9,10 @@
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <io.h>
+#elif defined(Q_OS_MACOS)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace ProjectFileAccess {
@@ -51,6 +55,19 @@ inline QString handlePath(HANDLE handle) {
 }
 #endif
 
+#ifdef Q_OS_MACOS
+// Resolve the descriptor, then prove the directory entry still names it.
+// Darwin may return decomposed names. Qt's filesystem decoder returns NFC.
+inline QString handlePath(int fd) {
+    char name[PATH_MAX]{};
+    struct stat opened{}, current{};
+    if (fd < 0 || ::fcntl(fd, F_GETPATH, name) || ::fstat(fd,&opened) || ::lstat(name,&current)
+        || opened.st_dev != current.st_dev || opened.st_ino != current.st_ino || S_ISLNK(current.st_mode))
+        return {};
+    return QFile::decodeName(name);
+}
+#endif
+
 class DriveBinding;
 
 // Keep the enumerated directory in place on Windows and verify the opened target.
@@ -64,6 +81,9 @@ public:
                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                               FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         resolved = handlePath(handle_);
+#elif defined(Q_OS_MACOS)
+        handle_ = ::open(QFile::encodeName(path).constData(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        resolved = handlePath(handle_);
 #else
         resolved = QFileInfo(path).canonicalFilePath();
 #endif
@@ -71,14 +91,21 @@ public:
     ~Directory() {
 #ifdef Q_OS_WIN
         if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+#elif defined(Q_OS_MACOS)
+        if (handle_ >= 0) ::close(handle_);
 #endif
     }
+#ifdef Q_OS_MACOS
+    bool current() const { return !resolved.isEmpty() && handlePath(handle_) == resolved; }
+#endif
     Directory(const Directory&) = delete;
     Directory& operator=(const Directory&) = delete;
     QString resolved;
 private:
 #ifdef Q_OS_WIN
     HANDLE handle_ = INVALID_HANDLE_VALUE;
+#elif defined(Q_OS_MACOS)
+    int handle_ = -1;
 #endif
 };
 
@@ -174,7 +201,12 @@ struct DirectoryPins {
     std::vector<std::unique_ptr<ProjectFileAccess::Directory>> directories;
 
     bool mapped() const { return drive && drive->mapped(); }
-    bool current() const { return !drive || drive->current(); }
+    bool current() const {
+#ifdef Q_OS_MACOS
+        for (const auto& dir : directories) if (!dir->current()) return false;
+#endif
+        return !drive || drive->current();
+    }
     QString lockPath(const QString& path) const { return drive ? drive->physicalPath(path) : path; }
 };
 
@@ -240,7 +272,12 @@ inline bool openedWithin(const QString& root, const QFile& file, const DriveBind
     if (drive && drive->mapped() && resolved != file.fileName()) return false;
 #else
     Q_UNUSED(drive);
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_MACOS
+    const auto resolved = handlePath(file.handle());
+    struct stat info{};
+    if (resolved.isEmpty() || resolved != file.fileName().normalized(QString::NormalizationForm_C)
+        || ::fstat(file.handle(),&info) || !S_ISREG(info.st_mode) || info.st_nlink != 1) return false;
+#elif defined(Q_OS_LINUX)
     const auto resolved = QFileInfo(QStringLiteral("/proc/self/fd/%1").arg(file.handle())).canonicalFilePath();
 #else
     const auto resolved = QFileInfo(file.fileName()).canonicalFilePath();

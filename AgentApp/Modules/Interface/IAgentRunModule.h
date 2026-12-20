@@ -27,5 +27,8 @@ public:
                         const QJsonObject& receipt = {}) = 0;
     virtual QList<AgentRunRecord> Records(const QString& sessionId) const = 0;
     virtual quint64 Subscribe(std::function<void(const QString&)> listener) = 0;
+    // Live only, after the first durable Finish and ordinary change notifications.
+    // Cold recovery and idempotent replay do not produce a second terminal event.
+    virtual quint64 SubscribeTerminal(std::function<void(const AgentRunRecord&)> listener) = 0;
     virtual void Unsubscribe(quint64 token) = 0;
 };

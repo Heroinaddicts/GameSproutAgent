@@ -90,6 +90,9 @@ bool CollaborationUI::Initialize(AgentApp::AgentViewApi* api) {
     bind(ui_.withdrawRequest, "withdraw");
     BindWorkflowButton(ui_.workflowAction);
     QObject::connect(ui_.cancelRequestEdit, &QPushButton::clicked, panel_, [this] { CancelEdit(); });
+    QObject::connect(ui_.requestRecipient, &QComboBox::currentIndexChanged, panel_, [this](int index) {
+        ui_.submitRequest->setEnabled(index >= 0);
+    });
     QObject::connect(ui_.submitRequest, &QPushButton::clicked, panel_, [this] { Submit(); });
     return true;
 }
@@ -151,9 +154,7 @@ void CollaborationUI::Refresh() {
     }
     records_ = actor.isEmpty() ? QList<CollaborationRequest>{} : collaboration_->Requests(project, actor);
     ui_.collaborationSession->setText(actor.isEmpty() ? QStringLiteral("选择项目会话") : SessionName(actor));
-    const bool canCreate = !actor.isEmpty() && sessions_->Sessions(project).size() > 1;
-    ui_.newCollaboration->setEnabled(canCreate && editing_.isEmpty());
-    ui_.newCollaboration->setToolTip(canCreate ? QString() : QStringLiteral("在同一个项目中创建并选择会话，至少需要两个会话"));
+    RefreshRecipients();
     {
         QSignalBlocker guard(ui_.collaborationRequests);
         ui_.collaborationRequests->clear();
@@ -378,10 +379,39 @@ void CollaborationUI::MarkRead(const CollaborationRequest& request) {
     }
 }
 
+void CollaborationUI::RefreshRecipients() {
+    auto* recipients = ui_.requestRecipient;
+    const auto selected = recipients->currentData();
+    const QSignalBlocker guard(recipients);
+    recipients->clear();
+    if (!actorId_.isEmpty()) {
+        for (const auto& s : sessions_->Sessions(projectId_)) {
+            if (s.id == actorId_ || s.parentSessionId.isEmpty()) continue;
+            const auto label = s.relativeDirectories.size() > 1
+                ? QStringLiteral("%1 · %2").arg(s.name, SessionDirectoryPresentation::summary(s)) : s.name;
+            recipients->addItem(label, s.id);
+            recipients->setItemData(recipients->count() - 1,
+                QStringLiteral("职责：%1\n%2").arg(s.responsibility, SessionDirectoryPresentation::details(s))
+                    .toHtmlEscaped().replace('\n', QStringLiteral("<br>")), Qt::ToolTipRole);
+        }
+    }
+    // Never redirect an open request to a different person when the roster changes.
+    if (editing_ == "create") recipients->setCurrentIndex(recipients->findData(selected));
+    ui_.submitRequest->setEnabled(recipients->currentIndex() >= 0);
+    const auto reason = actorId_.isEmpty() ? QStringLiteral("请先选择项目会话。")
+        : !recipients->count() ? QStringLiteral("暂无可接单的其他职责会话。请在本项目中添加职责会话，主会话负责协调和验收。")
+        : QString{};
+    ui_.recipientHint->setText(reason);
+    ui_.recipientHint->setVisible(!reason.isEmpty());
+    ui_.newCollaboration->setEnabled(reason.isEmpty() && editing_.isEmpty());
+    ui_.newCollaboration->setToolTip(reason);
+    ui_.newCollaboration->setAccessibleDescription(reason);
+}
+
 void CollaborationUI::StartAction(const QString& action) {
     if (replayActive_) return;
     const auto* r = Current();
-    if (actorId_.isEmpty() || (action != "create" && !r)) return;
+    if (actorId_.isEmpty() || (action == "create" ? !ui_.requestRecipient->count() : !r)) return;
     editing_ = action;
     editingNumber_ = action == "create" ? 0 : r->number;
     editingRevision_ = action == "create" ? 0 : r->revision;
@@ -390,16 +420,8 @@ void CollaborationUI::StartAction(const QString& action) {
     if (action == "withdraw") { Submit(); return; }
     ui_.requestTitle->clear();
     ui_.requestNote->clear();
-    ui_.requestRecipient->clear();
-    for (const auto& s : sessions_->Sessions(projectId_)) {
-        if (s.id == actorId_) continue;
-        const auto label = s.relativeDirectories.size() > 1
-            ? QStringLiteral("%1 · %2").arg(s.name, SessionDirectoryPresentation::summary(s)) : s.name;
-        ui_.requestRecipient->addItem(label, s.id);
-        ui_.requestRecipient->setItemData(ui_.requestRecipient->count() - 1,
-            QStringLiteral("职责：%1\n%2").arg(s.responsibility, SessionDirectoryPresentation::details(s))
-                .toHtmlEscaped().replace('\n', QStringLiteral("<br>")), Qt::ToolTipRole);
-    }
+    ui_.requestRecipient->setPlaceholderText(QStringLiteral("请选择接单的职责会话"));
+    ui_.requestRecipient->setCurrentIndex(0);
     ui_.dependentTask->clear();
     ui_.dependentTask->addItem(QStringLiteral("无关联任务"), QString());
     for (const auto& task : tasks_->Records(actorId_)) ui_.dependentTask->addItem(task.spec.title, task.id);
@@ -414,7 +436,7 @@ void CollaborationUI::CancelEdit() {
     editing_.clear();
     ui_.collaborationPages->setCurrentWidget(ui_.requestPage);
     ui_.collaborationRequests->setEnabled(true);
-    ui_.newCollaboration->setEnabled(!actorId_.isEmpty() && sessions_->Sessions(projectId_).size() > 1);
+    ui_.newCollaboration->setEnabled(ui_.requestRecipient->count() > 0);
     SetError({});
 }
 

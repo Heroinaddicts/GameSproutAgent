@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = "manifest.json"
 SCHEMA = "agentapp-codex-runtime-v2"
 WINDOWS = os.name == "nt"
+DARWIN = sys.platform == "darwin"
 PACKAGES = {"codex": "codex-cli"}
 if WINDOWS:
     PACKAGES.update({
@@ -47,6 +49,8 @@ PE_MACHINES = {
 }
 WINDOWS_TARGETS = {0xaa64: "aarch64-pc-windows-msvc", 0x8664: "x86_64-pc-windows-msvc",
                    0x014c: "i686-pc-windows-msvc"}
+MACH_CPUS = {"arm64": 0x0100000c, "x86_64": 0x01000007}
+DARWIN_TARGETS = {MACH_CPUS["arm64"]: "aarch64-apple-darwin", MACH_CPUS["x86_64"]: "x86_64-apple-darwin"}
 
 
 def ascii_text(value):
@@ -253,12 +257,54 @@ def ordinary(path, directory=False):
     return info
 
 
+def check_macho(stream, machine, path):
+    """Require one little-endian 64-bit executable, never a fat file, dylib or object."""
+    header = stream.read(32)
+    expected = DARWIN_TARGETS[machine]
+    if len(header) != 32:
+        raise ValueError(f"Truncated Mach-O for {expected}: {path}")
+    magic, cpu, _, kind, count, size, _, _ = struct.unpack("<8I", header)
+    if magic != 0xfeedfacf or cpu != machine or kind != 2:
+        raise ValueError(f"Expected macOS Mach-O executable for {expected}: {path}")
+    if size > os.fstat(stream.fileno()).st_size - 32 or count > size // 8:
+        raise ValueError(f"Invalid Mach-O load command table for {expected}: {path}")
+    macos = False
+    for _ in range(count):
+        command = stream.read(8)
+        if len(command) != 8:
+            raise ValueError(f"Truncated Mach-O load command for {expected}: {path}")
+        cmd, length = struct.unpack("<II", command)
+        if length < 8 or length % 8 or length > size:
+            raise ValueError(f"Invalid Mach-O load command for {expected}: {path}")
+        # LC_BUILD_VERSION platform MACOS is 1. Reject iOS, tvOS, watchOS and simulators.
+        if cmd == 0x32:
+            if length < 24 or stream.read(4) != b"\x01\0\0\0":
+                raise ValueError(f"Expected macOS build platform for {expected}: {path}")
+            macos = True
+            stream.seek(-4, os.SEEK_CUR)
+        elif cmd == 0x24:  # LC_VERSION_MIN_MACOSX
+            if length != 16:
+                raise ValueError(f"Invalid minimum macOS version command for {expected}: {path}")
+            macos = True
+        elif cmd in (0x25, 0x2f, 0x30):
+            raise ValueError(f"Non-macOS Mach-O platform for {expected}: {path}")
+        stream.seek(length - 8, os.SEEK_CUR)
+        size -= length
+    if size:
+        raise ValueError(f"Inconsistent Mach-O load commands for {expected}: {path}")
+    if not macos:
+        raise ValueError(f"Missing macOS build platform for {expected}: {path}")
+
+
 def digest(path, machine=None):
     if not ordinary(path).st_size or (not WINDOWS and not os.access(path, os.X_OK)):
         raise ValueError(f"Missing executable contents or permissions: {path}")
     result = hashlib.sha256()
     with path.open("rb") as stream:
-        if machine is not None:
+        if machine in DARWIN_TARGETS:
+            check_macho(stream, machine, path)
+            stream.seek(0)
+        elif machine is not None:
             header = stream.read(64)
             offset = int.from_bytes(header[60:64], "little")
             if len(header) != 64 or header[:2] != b"MZ" or offset < 64:
@@ -306,13 +352,36 @@ def matches(data, sha, release, target, profile=None):
             and (not release or (info["kind"] == "cargo" and info["profile"] == "release")))
 
 
+def installed_runtime(app, release):
+    resolved = app.resolve()
+    if DARWIN and any(parent.suffix.lower() == ".app" or parent.name.lower() == "macos"
+                      and parent.parent.name.lower() == "contents"
+                      for path in (app.absolute(), resolved) for parent in path.parents):
+        # The signed application seals the entire unmodified package as resources.
+        # Never infer a flat install from a missing or redirected bundle component.
+        if (not release or resolved != Path(os.path.abspath(app))
+                or resolved.parts[-3:] != ("Contents", "MacOS", "AgentApp")
+                or resolved.parents[2].suffix != ".app"):
+            raise ValueError(f"Expected a direct Release .app/Contents/MacOS/AgentApp path: {app}")
+        if ordinary(resolved).st_nlink != 1:
+            raise ValueError(f"Unexpected linked bundle executable: {app}")
+        resources = resolved.parents[1] / "Resources"
+        ordinary(resources, directory=True)
+        return resources / "codex-runtime"
+    return resolved.parent / "codex-runtime"
+
+
 def verify(runtime, machine=None):
     ordinary(runtime, directory=True)
+    if DARWIN and runtime.resolve(strict=True) != Path(os.path.abspath(runtime)):
+        raise ValueError(f"Unexpected link in runtime path: {runtime}")
     path = runtime / MANIFEST
     if not os.path.lexists(path):
         raise ValueError(f"Missing {path}. Use a complete codex-runtime generated by --build. "
                          "Move any existing unmanaged directory aside first.")
-    ordinary(path)
+    manifest_info = ordinary(path)
+    if DARWIN and manifest_info.st_nlink != 1:
+        raise ValueError(f"Unexpected linked runtime manifest: {path}")
     raw = path.read_bytes()
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
@@ -327,6 +396,8 @@ def verify(runtime, machine=None):
     if {file.name for file in runtime.iterdir()} != set(BINARIES) | {MANIFEST}:
         raise ValueError(f"Incomplete runtime or unrelated files in {runtime}")
     for name in BINARIES:
+        if DARWIN and ordinary(runtime / name).st_nlink != 1:
+            raise ValueError(f"Unexpected linked runtime executable: {runtime / name}")
         if digest(runtime / name, machine) != data["files"][name]:
             raise ValueError(f"SHA-256 mismatch: {name}")
     return VerifiedPackage(data, hashlib.sha256(raw).hexdigest())
@@ -366,7 +437,7 @@ def deploy(runtime, sources, data, previous, release, machine=None, donor=None):
             return staged
         if verify(runtime, machine) != previous:
             raise ValueError("Installed runtime changed during deployment")
-        if previous.data == data:
+        if previous == staged:
             return previous
         backup = Path(temp + ".previous")
         runtime.rename(backup)
@@ -400,7 +471,8 @@ def main():
     parser.add_argument("--release-package", type=Path, metavar="DIR",
                         help="absolute path to a complete Release codex-runtime for --ensure-release")
     parser.add_argument("--stamp", type=Path, help="absolute manifest header path for --ensure-release")
-    parser.add_argument("--arch", type=str.lower, choices=PE_MACHINES, help="required for Windows Release")
+    parser.add_argument("--arch", type=str.lower, choices=MACH_CPUS if DARWIN else PE_MACHINES,
+                        help="required for Windows and macOS Release")
     parser.add_argument("--target", help="Rust target triple (must match --arch when specified)")
     args = parser.parse_args()
     build_tools.setup(args, ROOT)
@@ -420,15 +492,20 @@ def main():
         parser.error("--target must be a single Rust target triple")
     if WINDOWS and release and not args.arch:
         parser.error("Windows Release requires --arch ARM64, x64 or Win32 to verify the target and PE files")
-    machine = PE_MACHINES.get(args.arch)
+    if DARWIN and release and not args.arch:
+        parser.error("macOS Release requires --arch arm64 or x86_64 to verify the target and Mach-O files")
+    machine = (MACH_CPUS if DARWIN else PE_MACHINES).get(args.arch)
     if machine is not None:
-        expected = WINDOWS_TARGETS[machine]
+        expected = (DARWIN_TARGETS if DARWIN else WINDOWS_TARGETS)[machine]
         if args.target and args.target != expected:
             parser.error(f"--target {args.target} conflicts with --arch {args.arch}. Expected {expected}")
         args.target = expected
+        if DARWIN and args.app.exists():
+            with args.app.open("rb") as stream:
+                check_macho(stream, machine, args.app)
     if args.source_sha is not None and not SHA.fullmatch(args.source_sha.lower()):
         parser.error("--source-sha must be a full 40-character Git SHA")
-    runtime = app_dir / "codex-runtime"
+    runtime = installed_runtime(args.app, release)
     if args.stamp:
         if not args.ensure_release or not args.stamp.is_absolute():
             parser.error("--stamp requires --ensure-release and an absolute header path")

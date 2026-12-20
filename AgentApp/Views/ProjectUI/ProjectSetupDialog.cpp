@@ -1,6 +1,7 @@
 #include "ProjectSetupDialog.h"
 #include "AdditionalDirectoriesField.h"
 #include "DirectoryPicker.h"
+#include "InputComposition.h"
 #include "ModelProfileChoice.h"
 #include "OutputDirectoryField.h"
 #include "../../Modules/Shared/SessionDirectories.h"
@@ -29,6 +30,7 @@ QLabel* label(const QString& title, QWidget* buddy = nullptr) {
 }
 QLineEdit* field(const char* id, const QString& hint) {
     auto* edit = new QLineEdit;
+    new InputComposition(edit);
     edit->setObjectName(id);
     edit->setPlaceholderText(hint);
     return edit;

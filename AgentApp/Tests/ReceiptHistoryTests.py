@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from RecoveredReadTests import RecoveredReadFixture, digest
-from TicketWorkStateTests import ReceiptManifest, fixture_path, publish_origin, save
+from TicketWorkStateTests import ReceiptManifest, encode, fixture_path, publish_origin, save
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Modules" / "ContextBudgetModule"))
 import ticket_context
@@ -83,6 +83,102 @@ def writer(path, share):
 
 
 class ReceiptHistory(unittest.TestCase):
+    def test_current_binding_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            f = RecoveredReadFixture(Path(directory),None)
+            private = f.manifest.path.parent
+            identity = fixture_path(private/"identity.json")
+            current = identity.read_bytes()
+            f.record("proof","morning","ticket_build",dict(system="go",cwd="src"),
+                     dict(kind="build",ok=True,exit_code=0,candidate_version=digest(b"source")))
+            self.assertTrue(progress(f)["last_build"]["current"])
+            for field in ("group","projectRoot"):
+                damaged=json.loads(current)
+                if field=="group":
+                    damaged[field]="retired"
+                else:
+                    damaged.pop(field)
+                save(private/"identity.json",damaged)
+                with self.assertRaises(ValueError):
+                    progress(f)
+                self.assertEqual(json.loads(identity.read_bytes()),damaged)
+                identity.write_bytes(current)
+            imports=fixture_path(private/"imports.json")
+            imports.write_bytes(b'{"files":{}}')
+            with self.assertRaises(ValueError):
+                progress(f)
+            self.assertEqual(imports.read_bytes(),b'{"files":{}}')
+            imports.unlink()
+            self.assertTrue(progress(f)["last_build"]["current"])
+            for changes in (dict(importsVersion=digest(b"")),dict(ticketDirectory=str(Path(directory)/"unrelated"))):
+                f.record("foreign","morning","ticket_build",dict(system="go",cwd="src"),
+                         dict(kind="build",ok=True,exit_code=0,candidate_version=digest(b"foreign")),**changes)
+                self.assertIsNone(progress(f)["last_build"],changes)
+                self.assertTrue(progress(f)["receipt_evidence_unavailable"],changes)
+
+    def test_failed_verification_requires_same_target_and_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            f = RecoveredReadFixture(Path(directory), None)
+            def report(key, ok=True, candidate="a", system="cmake", cwd="src", mode="test", reused=False):
+                target = dict(system=system,cwd=cwd,mode=mode)
+                f.record(key,"morning","ticket_build",target,
+                         dict(target,kind="build",ok=ok,candidate_version=candidate*64,exit_code=0 if ok else 1,
+                              evidence_kind="prior_success" if reused else "executed",reused=reused,
+                              original_call_id="old-success" if reused else key,source_read_only=True),
+                         status="completed" if ok else "failed")
+            report("red",False)
+            self.assertEqual(progress(f)["last_failure"]["call_id"], "red")
+            for field, value in (("cwd","."),("mode","default"),("system","go"),("reused",True)):
+                report("green-"+field,**{field:value})
+                with self.subTest(field=field):
+                    state = progress(f)
+                    self.assertEqual((state["last_failure"] or {}).get("call_id"),"red")
+                    self.assertEqual(state["unresolved_build_count"],1)
+                    self.assertEqual([row["call_id"] for row in state["unresolved_build_failures"]],["red"])
+            report("red-b",False,candidate="b",cwd="other")
+            self.assertEqual(progress(f)["unresolved_build_count"],2)
+            report("cached-green-a",candidate="a",reused=True)
+            self.assertEqual(progress(f)["unresolved_build_count"],2)
+            report("green-other",candidate="b",cwd="other")
+            state = progress(f)
+            self.assertEqual(state["unresolved_build_count"],1)
+            self.assertEqual(state["last_failure"]["call_id"],"red")
+            report("green-new-candidate",candidate="b")
+            state = progress(f)
+            self.assertIsNone(state["last_failure"])
+            self.assertEqual(state.get("unresolved_build_count",0),0)
+            self.assertFalse(state.get("unresolved_build_failures"))
+            self.assertEqual([(r["call_id"],r["candidate_version"]) for r in state["build_failure_history"]],
+                             [("red","a"*64),("red-b","b"*64)])
+
+    def test_trusted_read_only_command_keeps_build_current(self):
+        for changed in (False,True,None):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                f = RecoveredReadFixture(Path(directory), None)
+                path, row = build(f,1)
+                save(path,row)
+                f.manifest.add(path)
+                self.assertTrue(progress(f)["last_build"]["current"])
+                f.record("cmd","morning","run_isolated_command",{"command":"pwd"},
+                         {"ok":True,"exit_code":0,"workspaceChanged":False},
+                         **({} if changed is None else {"workspaceChanged":changed}))
+                self.assertIs(progress(f)["last_build"]["current"],changed is False)
+
+    def test_edit_evidence_tracks_file_on_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            f = RecoveredReadFixture(Path(directory), None)
+            path = fixture_path(f.workspace / f.path)
+            f.record("edit","morning","ticket_apply_patch",{"path":f.path},
+                     {"ok":True,"path":f.path,"status":"modified","version":f.version})
+            self.assertIs(progress(f)["edits"][0]["current"],True)
+            for operation in ("replace","delete"):
+                if operation == "replace":
+                    path.write_bytes(b"replacement")
+                else:
+                    path.unlink()
+                with self.subTest(operation=operation):
+                    self.assertIn(progress(f)["edits"][0]["current"], (False,None))
+
     @unittest.skipUnless(os.name == "nt", "Windows file sharing")
     def test_native_menu_during_budget_publication(self):
         from xml.etree import ElementTree
@@ -180,6 +276,42 @@ class ReceiptHistory(unittest.TestCase):
             start = perf_counter()
         print(f"history=20000 cleanup_s={perf_counter()-start:.3f}", flush=True)
 
+    def test_entire_revision_unavailable_for_broken_receipt_chain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            f = RecoveredReadFixture(Path(directory), None)
+            seed_builds(f,513)
+            f.manifest.publish()
+            path = fixture_path(f.manifest.path)
+            head = json.loads(path.read_bytes())
+            self.assertEqual(len(head["items"]),1)
+            page = path.with_name(f"{path.stem}-{head['previous']}.json")
+            raw = page.read_bytes()
+            middle = json.loads(raw)
+            tail = path.with_name(f"{path.stem}-{middle['previous']}.json")
+            self.assertEqual(digest(tail.read_bytes()),middle["previous"])
+            self.assertEqual(len(json.loads(tail.read_bytes())["items"]),256)
+            self.assertEqual(progress(f)["last_build"]["call_id"],"512")
+            for case, broken in [
+                ("missing",None),("digest",raw+b" "),
+                ("foreign",encode(dict(middle,project="foreign"))),
+                ("short",encode(dict(middle,items=middle["items"][:-1]))),
+                ("duplicate",encode(dict(middle,items=head["items"]+middle["items"][1:]))),
+                ("missing-tail",encode(dict(middle,previous="0"*64))),
+            ]:
+                with self.subTest(case=case):
+                    if case == "missing":
+                        page.unlink()
+                    elif case == "digest":
+                        page.write_bytes(broken)
+                    else:
+                        previous = digest(broken)
+                        path.with_name(f"{path.stem}-{previous}.json").write_bytes(broken)
+                        save(f.manifest.path,dict(head,previous=previous))
+                    self.assertIsNone(progress(f)["last_build"],"partial revision accepted")
+                    page.write_bytes(raw)
+                    save(f.manifest.path,head)
+                    self.assertEqual(progress(f)["last_build"]["call_id"],"512")
+
     def test_signed_origin_without_enumeration(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -250,7 +382,7 @@ class ReceiptHistory(unittest.TestCase):
             replacement.replace(target)
             f.manifest.add(f.root / "project-tool-runs" / receipts.name / name)
             previous = digest(str(count-2).encode())
-            self.assertEqual(snapshot(count-2, 1), previous)
+            self.assertIsNone(progress(f)["last_build"],"foreign receipt masked a missing failure")
             replacement.write_bytes(old)
             replacement.replace(target)
             f.manifest.add(f.root / "project-tool-runs" / receipts.name / name)

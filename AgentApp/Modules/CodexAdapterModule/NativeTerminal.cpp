@@ -215,7 +215,7 @@ void CodexAdapterModule::NativeCommandEvent(const QString& sessionKey,const QStr
                             const auto bytes = QJsonDocument(QJsonArray{thread,turn,id,target.directory,target.driveIdentity,
                                                                         projects_->DataDirectory()})
                                                    .toJson(QJsonDocument::Compact);
-                            if (!request->publisher->send(kernel,managedPowerShell_,live->nativeStart,bytes,
+                            if (!request->publisher->send(kernel,managedShell_,live->nativeStart,bytes,
                                                           transport_.get(),tools_,target))
                                 qWarning() << "Cannot authenticate native command host for this turn.";
                         });

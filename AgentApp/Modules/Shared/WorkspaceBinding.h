@@ -57,9 +57,14 @@ inline bool load(const QString& ticketDir, QJsonObject& binding, QString& error)
     if (::fstat(file.handle(),&info) || !S_ISREG(info.st_mode) || info.st_nlink != 1) return invalid();
 #endif
     const auto saved = QJsonDocument::fromJson(file.readAll()).object();
+    // Persisted tickets always bind the real project. Isolated copies live
+    // only in the command scratch directory and never own an identity file.
+    const auto root = saved.value("projectRoot").toString();
+    if (root.isEmpty() || !QDir::isAbsolutePath(root) || QDir::cleanPath(root) != root
+        || root.startsWith("//") || saved.contains("group")) return invalid();
     if (saved.contains("rootDriveIdentity")) {
         const auto share = saved.value("rootDriveIdentity");
-        if (!saved["projectRoot"].isString() || !share.isString()
+        if (!share.isString()
             || (!share.toString().isEmpty() && !share.toString().startsWith("//"))) return invalid();
     }
     const auto id = saved.value("workspaceId").toString();

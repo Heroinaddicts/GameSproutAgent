@@ -2,6 +2,7 @@
 #include "CollaborationPresentation.h"
 #include "WorkflowPresentation.h"
 #include "IProjectModule.h"
+#include <QButtonGroup>
 #include <QGraphicsScene>
 #include <QGraphicsProxyWidget>
 #include <QGraphicsView>
@@ -60,7 +61,6 @@ TicketBoard::TicketBoard(IProjectModule& projects, ISessionModule& sessions, ICo
     all_->setObjectName("ticketsTab");
     relations_->setCheckable(true);
     all_->setCheckable(true);
-    relations_->setChecked(true);
     tabs->addWidget(relations_);
     tabs->addWidget(all_);
     tabs->addStretch();
@@ -93,20 +93,19 @@ TicketBoard::TicketBoard(IProjectModule& projects, ISessionModule& sessions, ICo
     list_ = new QTextBrowser;
     list_->setObjectName("ticketLanes");
     list_->setOpenLinks(false);
-    pages_->addWidget(map_);
-    pages_->addWidget(list_);
+    auto* navigation = new QButtonGroup(this);
+    navigation->addButton(relations_, pages_->addWidget(map_));
+    navigation->addButton(all_, pages_->addWidget(list_));
+    relations_->setChecked(true);
     col->addWidget(pages_, 1);
     chat_->setObjectName("enterSession");
     connect(chat_, &QPushButton::clicked, this, [this] {
         auto p = projects_.ActiveProjectId();
         if (navigate) navigate(p, sessions_.ActiveSessionId(p), 0);
     });
-    connect(relations_, &QPushButton::clicked, this, [this] {
-        pages_->setCurrentWidget(map_);
-        Refresh();
-    });
-    connect(all_, &QPushButton::clicked, this, [this] {
-        pages_->setCurrentWidget(list_);
+    connect(navigation, &QButtonGroup::idToggled, this, [this](int index, bool checked) {
+        if (!checked || index == pages_->currentIndex()) return;
+        pages_->setCurrentIndex(index);
         Refresh();
     });
     connect(list_, &QTextBrowser::anchorClicked, this, [this](const QUrl& url) {
@@ -149,8 +148,7 @@ void TicketBoard::Refresh() {
     for (const auto& p : projects_.Projects())
         if (p.id == project) projectName = p.name;
     bool map = pages_->currentWidget() == map_;
-    relations_->setChecked(map);
-    all_->setChecked(!map);
+    (map ? relations_ : all_)->setChecked(true);
     chat_->setVisible(map && !sid.isEmpty());
     crumb_->setText(map ? projectName + QStringLiteral("    ›    工单关系")
                         : QStringLiteral("工作区    ›    全部项目"));
@@ -180,6 +178,8 @@ void TicketBoard::Refresh() {
                             const auto progress = WorkflowPresentation::progress(t);
                             if (!progress.isEmpty()) status += QStringLiteral(" · ") + progress;
                         } else paused = true;
+                        const auto source = t.workflow["handoff"].toObject()["number"].toInteger();
+                        if (source > 0) status += QStringLiteral(" · 接自直接任务 #%1").arg(source);
                         lanes[lane] << "<p><a style='color:#196448' href='" + route(p.id, s.id, t.number) + "'>#" +
                                            QString::number(t.number) + "　" + esc(t.title) + "</a><br>" + esc(p.name) +
                                            " / " + esc(s.name) + "<br>" +

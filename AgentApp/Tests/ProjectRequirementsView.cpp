@@ -23,11 +23,61 @@
 #include <QTimer>
 #include <algorithm>
 #include <cstdio>
+#ifdef Q_OS_MACOS
+#include <libproc.h>
+#include <cerrno>
+#include <csignal>
+#include <unistd.h>
+#endif
 
 namespace {
 using namespace RequirementChecks;
 const QString direct="direct", orders="orders";
 constexpr int HistorySize=107;
+
+#ifdef Q_OS_MACOS
+pid_t probeChild(pid_t parent,const QString& name) {
+    if (parent<=1) return 0;
+    pid_t children[32]{};
+    if (::proc_listchildpids(parent,children,sizeof(children))<=0) return 0;
+    for (pid_t pid:children) {
+        char path[PROC_PIDPATHINFO_MAXSIZE]{};
+        if (pid>1 && ::proc_pidpath(pid,path,sizeof(path))>0 &&
+            QFileInfo(QFile::decodeName(path)).fileName()==name) return pid;
+    }
+    return 0;
+}
+
+bool gone(pid_t pid) {
+    return pid>1 && ::kill(pid,0)<0 && errno==ESRCH;
+}
+
+void waitForGuestCancellation(QPointer<QProcess> job,QTabWidget* tabs) {
+    QElapsedTimer timer;
+    timer.start();
+    pid_t host=0,vm=0;
+    auto pump=[] {
+        QCoreApplication::processEvents(QEventLoop::AllEvents,10);
+        QThread::msleep(10);
+    };
+    while (job && timer.elapsed()<15000 && !vm) {
+        pump();
+        if (!job) break;
+        host=probeChild(job->processId(),"AgentIsolationHost");
+        vm=probeChild(host,"vfkit");
+    }
+    require(vm>1 && host>1 && job,"Probe never reached the signed macOS guest");
+    timer.restart();
+    tabs->setCurrentIndex(1);
+    require(timer.elapsed()<1000,"Switching pages blocked the event loop");
+    while (timer.elapsed()<12000 && (!gone(vm) || !gone(host) ||
+           (job && job->state()!=QProcess::NotRunning))) pump();
+    require(gone(vm) && gone(host) && (!job || job->state()==QProcess::NotRunning),
+            "Isolation guest or probe survived page change");
+    std::printf("Verified guest %d and host %d reaped after page change in %lld ms\n",
+                vm,host,static_cast<long long>(timer.elapsed()));
+}
+#endif
 
 QJsonObject values(const QString& label,bool manual=true) {
     return {{"text",label},{"criteria",manual ? QJsonArray{label+" acceptance", "Keep line breaks"} : QJsonArray{}},
@@ -142,6 +192,18 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
             if (QFileInfo(child->program()).completeBaseName()=="AgentPlatformProbe") job=child;
         require(job && job->state()!=QProcess::NotRunning && timer.elapsed()<5000 && progress->isVisible() &&
                 !probe->isEnabled() && !refresh->isEnabled() && dismiss->isEnabled(),"Blocking or missing probe");
+#ifdef Q_OS_MACOS
+        waitForGuestCancellation(job,tabs);
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        tabs->setCurrentIndex(2);
+        require(!progress->isVisible() && probe->isEnabled() && refresh->isEnabled(),"Cancelled probe still active");
+        probe->click();
+        job=nullptr;
+        for (auto* child:qApp->findChildren<QProcess*>())
+            if (QFileInfo(child->program()).completeBaseName()=="AgentPlatformProbe" &&
+                child->state()!=QProcess::NotRunning) job=child;
+        require(job && progress->isVisible(),"Probe cannot restart after cancellation");
+#endif
         dismiss->click();
         require(!dialog->isVisible() && !progress->isVisible() && probe->isEnabled(),"Probe not cancelled on close");
         if (job && job->state()!=QProcess::NotRunning) {

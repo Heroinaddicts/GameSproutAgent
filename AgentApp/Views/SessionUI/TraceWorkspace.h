@@ -24,6 +24,7 @@ public:
     void RevealCommand(const QString& callId);
     void Deactivate();
     void Invalidate(const AgentTraceRef& ref);
+    void InvalidateCommands() { commandsDirty_=true; }
     void RefreshAvailability();
     void Display(IAgentHistory& history, const AgentTraceRef& actor, const QString& project, const QString& session,
                  const AgentRunRecord& child, const QList<CollaborationRequest>& orders = {});
@@ -40,6 +41,7 @@ private:
         bool expanded = false, commandExpanded = false, note = false, markdown = false;
         bool operator==(const Row&) const = default;
     };
+    void ProjectThrough(int last);
     void PaintTimeline(bool scrollToLatest = true);
     void ShowPage(QList<Row> rows, bool scrollToLatest);
     void IndexCommands(const AgentRunRecord& child);
@@ -60,7 +62,8 @@ private:
     ICodexHistoryPages* nativePages_;
     IApprovalModule& approvals_;
     QHash<QString,ProjectCommandRecord> commands_;
-    QStringList recordOrder_, unpaired_, commandStarts_;
+    QStringList recordOrder_, unpaired_;
+    bool commandsDirty_=true;
     QStringList beforeTurns_;
     QSet<QString> pageTurns_;
     QString firstTurn_;
@@ -71,7 +74,7 @@ private:
     QList<AgentTraceEvent> events_;
     int projectedThrough_ = -2, lastAnswer_ = -1;
     TracePresentation::Overview overview_;
-    QList<int> visible_;
+    QList<int> visible_, commandStarts_;
     QHash<QString,int> starts_, results_;
     QString actorName_, actorStatus_;
     QList<CollaborationRequest> orders_;

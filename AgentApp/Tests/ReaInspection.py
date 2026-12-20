@@ -4,6 +4,10 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
+import shutil
+import tempfile
+import atexit
 
 import ReaOfficial
 from TicketSandboxFixture import filesystem_path
@@ -12,6 +16,8 @@ from TicketSandboxFixture import filesystem_path
 SAMPLE = "Service/sample data.bin"
 MANAGED = "Service/Calculator.dll"
 NEWER = "Service/CalculatorV2.dll"
+TAILS = ("OldOnlySuffix", "NewOnlySuffix")
+EXTENDED = ("Service/LongBefore.dll","Service/LongAfter.dll")
 LOCAL_VIEWS = {"overview", "strings", "imports", "exports", "sections", "pe_resources", "elf_notes",
                "assembly", "types", "references", "fields", "resources", "il", "compare", "wasm", "archive",
                "packages", "catalog", "inventory"}
@@ -67,7 +73,7 @@ def sample():
     return bytes(data)
 
 
-def managed_sample(*, answer=b"\x1f\x2a\x2a"):
+def managed_sample(*, answer=b"\x1f\x2a\x2a", symbol="LongAnswer"):
     """Small, deterministic CLI metadata and IL in memory. No native or managed entry point."""
     data = bytearray(sample())
     data[0x108:0x188] = bytes(128)  # Clear data directories, keeping the single PE section.
@@ -92,7 +98,7 @@ def managed_sample(*, answer=b"\x1f\x2a\x2a"):
     rva, flags = (0, 0x1003) if answer is None else (0x1300, 0)
     tables += struct.pack("<I5H", rva, flags, 0x96, name("Answer"), 1, 1)
     tables += struct.pack("<I5H", 0x1310, 0, 0x96, name("AlsoAnswer"), 1, 1)
-    tables += struct.pack("<I5H", 0x1320, 0, 0x96, name("LongAnswer"), 1, 1)
+    tables += struct.pack("<I5H", 0x1320, 0, 0x96, name(symbol), 1, 1)
     tables += struct.pack("<I4HI3H", 0x8004, 1, 0, 0, 0, 0, 0, name("Calculator"), 0)
     tables += struct.pack("<4HI4H", 4, 0, 0, 0, 0, 0, name("mscorlib"), 0, 0)
 
@@ -108,9 +114,15 @@ def managed_sample(*, answer=b"\x1f\x2a\x2a"):
         body.extend(value)
         body.extend(bytes(-len(value) % 4))
     metadata = header + body
-    assert len(metadata) <= 0x280
-    struct.pack_into("<IHHIIII", data, 0x200, 72, 2, 5, 0x1080, len(metadata), 1, 0)
-    data[0x280:0x280+len(metadata)] = metadata
+    offset = 0x280
+    if len(metadata) > 0x280:
+        # Keep the IL at its original RVAs and extend .rdata to the end of its page.
+        offset = len(data)
+        data.extend(bytes(3072))
+        struct.pack_into("<III", data, 0x190, 4096, 0x1000, 4096)
+    assert offset + len(metadata) <= len(data)
+    struct.pack_into("<IHHIIII", data, 0x200, 72, 2, 5, offset + 0xe00, len(metadata), 1, 0)
+    data[offset:offset+len(metadata)] = metadata
     # Two tiny bodies and one fat body spanning a full 64-instruction page.
     if answer is not None:
         assert len(answer) <= 15
@@ -145,6 +157,16 @@ def configure_runtime(root, env, real, agent=None):
     if not real:
         env["AGENTAPP_REA_ROOT"] = str(root / "missing-rea")
         return
+    if sys.platform == "darwin":
+        # AgentAppTestHost accepts an isolated flat REA directory. Keep both
+        # real macOS assets outside the inspected project and the app bundle.
+        source = Path(__file__).resolve().parents[2] / "build-tools/macos"
+        staging = tempfile.TemporaryDirectory(prefix="AgentApp-REA-")
+        atexit.register(staging.cleanup)
+        runtime = Path(staging.name).resolve()
+        shutil.copy2(source/"node/bin/node",runtime/"node")
+        shutil.copytree(source/"rea/node_modules",runtime/"node_modules",symlinks=True)
+        env["AGENTAPP_REA_ROOT"] = str(runtime)
     configured = env.get("AGENTAPP_REA_ROOT")
     runtime = Path(configured or Path(__file__).resolve().parents[2] / "runtime/rea")
     node = runtime / ("node.exe" if os.name == "nt" else "node")
@@ -186,6 +208,9 @@ def prepare(root, env, agent):
         (root / "p/Unassigned").mkdir()
         (root / "p/Unassigned/Demo.dll").write_bytes(managed_sample())
         return
+    if env["AGENT_DIRECT_WORKFLOW"]=="rea-runtime":
+        for path, tail in zip(EXTENDED,TAILS):
+            (root/"p"/path).write_bytes(managed_sample(symbol="CommonPrefix"*50+tail))
     from ReaManagedChecks import api_sample
     from ReaFormatChecks import archive_sample, elf_sample, resource_sample
     from ReaPackageChecks import go_samples
@@ -212,10 +237,12 @@ def exercise(root, thread, turn, tools, tool_result):
     schema = spec["inputSchema"]
     fields = schema["properties"]
     assert schema["required"] == [] and schema["additionalProperties"] is False, schema
-    assert set(fields) == {"path", "other", "view", "query", "method", "offset", "limit", "public_note"}, fields
+    assert set(fields) == {"path", "other", "view", "query", "method", "expected_sha256", "offset", "limit", "public_note"}, fields
     mismatch = set(fields["view"]["enum"]).symmetric_difference(inspection_views())
     assert not mismatch, mismatch
     assert fields["method"]["type"] == "string"
+    assert fields["expected_sha256"]["pattern"] == "^[a-f0-9]{64}$"
+    managed_sha = hashlib.sha256(managed_sample()).hexdigest()
     assert fields["offset"]["type"] == "integer" and fields["offset"]["minimum"] == 0
     assert fields["offset"]["maximum"] == 32 * 1024 * 1024
     assert fields["view"]["default"] == "overview" and fields["query"]["maxLength"] == 128
@@ -256,7 +283,11 @@ def exercise(root, thread, turn, tools, tool_result):
         directory = inspect("assigned-directory", {"view":"inspect_desktop_application","path":"Service/Build"})
         assert directory["provider"] == "rea-mcp" and ".NET" in str(directory["items"]), directory
         reject("outside-directory", {"view":"inspect_desktop_application","path":"Unassigned"}, "OUT_OF_SCOPE")
-        assigned = inspect("assigned-il", {"path":MANAGED, "view":"il", **IL_PAGES["constant"]})
+        assert changed["directions"] == ["removed","added"], changed
+        listed = inspect("assigned-list", {"path":MANAGED, "view":"il"})
+        assert listed["sha256"] == managed_sha, listed
+        assigned = inspect("assigned-il", {"path":MANAGED, "view":"il", "expected_sha256":listed["sha256"],
+                                          **IL_PAGES["constant"]})
         assert assigned["method"] == "0x06000001" and assigned["items"] == ["IL_0000: ldc.i4.s 42", "IL_0002: ret"]
         return
 
@@ -270,10 +301,13 @@ def exercise(root, thread, turn, tools, tool_result):
     for i, value in enumerate((0, -1, True, "50", 1.5, None)):
         reject(f"bad-limit-{i}", {"path":SAMPLE, "limit":value}, "INVALID_ARGUMENT")
     for i, value in enumerate(("Answer", "0x02000001", "0x06000", "0x0600000G", 1, None)):
-        reject(f"bad-method-{i}", {"path":MANAGED, "view":"il", "method":value}, "INVALID_ARGUMENT")
+        reject(f"bad-method-{i}", {"path":MANAGED, "view":"il", "method":value, "expected_sha256":managed_sha}, "INVALID_ARGUMENT")
     for i, value in enumerate((-1, 33554433, True, "1", 1.5, None)):
         reject(f"bad-offset-{i}", {"path":MANAGED, "view":"il", "offset":value}, "INVALID_ARGUMENT")
-    reject("other-method", {"path":MANAGED, "view":"strings", "method":"0x06000001"}, "INVALID_ARGUMENT")
+    reject("missing-sha", {"path":MANAGED, "view":"il", "method":"0x06000001"}, "INVALID_ARGUMENT")
+    reject("extra-sha", {"path":MANAGED, "view":"il", "expected_sha256":managed_sha}, "INVALID_ARGUMENT")
+    reject("other-method", {"path":MANAGED, "view":"strings", "method":"0x06000001",
+                           "expected_sha256":managed_sha}, "INVALID_ARGUMENT")
     reject("missing-compare", {"path":MANAGED, "view":"compare"}, "INVALID_ARGUMENT")
     reject("extra-compare", {"path":MANAGED, "view":"types","other":NEWER}, "INVALID_ARGUMENT")
     reject("outside-compare", {"path":MANAGED, "view":"compare","other":"../q/other.dll"}, "OUT_OF_SCOPE")
@@ -288,16 +322,33 @@ def exercise(root, thread, turn, tools, tool_result):
         index = inspect("inventory", {"view":"inventory","query":"compare_managed_members"})
         assert index["items"] == ["managed · compare_managed_members"], index
         diff = {"view":"compare","path":MANAGED,"other":NEWER}
+        long_diff = dict(view="compare", path=EXTENDED[0], other=EXTENDED[1])
+        clipped = inspect("diff-extended",long_diff)
+        assert clipped["truncated"] and clipped["directions"]==["removed","added"], clipped
+        before, after = clipped["items"]
+        assert before==after and len(before)==240 and "CommonPrefix" in before, clipped
+        for i, tail in enumerate(TAILS):
+            hit = inspect(f"diff-tail-{i}",dict(long_diff, query=tail))
+            assert hit["directions"]==[("removed","added")[i]] and len(hit["items"])==1, hit
+            assert tail in hit["items"][0] and TAILS[1-i] not in hit["items"][0], hit
+            page = inspect(f"diff-clipped-{i}",dict(long_diff,offset=i,limit=1))
+            assert page["items"]==[before] and page["directions"]==hit["directions"], page
         first = inspect("diff",diff)
         assert first["cache_hit"] is False and first["other"] == NEWER and "LongAnswer" in first["items"][0]
         assert "NextAnswer" in first["items"][1], first
-        assert inspect("diff-again",diff)["cache_hit"] is True
+        assert first["directions"] == ["removed","added"], first
+        cached = inspect("diff-again",diff)
+        assert cached["cache_hit"] and cached["directions"] == first["directions"] and cached["items"] == first["items"]
+        for offset, direction in enumerate(("removed","added")):
+            delta = inspect(f"delta-{offset}",dict(diff,offset=offset,limit=1))
+            assert delta["items"] == first["items"][offset:offset+1] and delta["directions"] == [direction], delta
         reverse = inspect("reverse",dict(diff,path=NEWER,other=MANAGED))
         assert not reverse["cache_hit"] and "NextAnswer" in reverse["items"][0], reverse
+        assert reverse["directions"] == ["removed","added"] and "LongAnswer" in reverse["items"][1], reverse
         # Same size and path are insufficient to recognize a cache hit.
         (root / "p" / NEWER).write_bytes(managed_sample())
         fresh = inspect("diff-fresh",diff)
-        assert not fresh["cache_hit"] and not fresh["items"], fresh
+        assert not fresh["cache_hit"] and not fresh["items"] and fresh["directions"] == [], fresh
         (root / "p" / NEWER).unlink()
         reject("diff-gone",diff,"UNREADABLE")
         (root / "p" / NEWER).write_bytes(managed_sample().replace(b"LongAnswer", b"NextAnswer"))
@@ -315,16 +366,25 @@ def exercise(root, thread, turn, tools, tool_result):
         pages = {}
         for label, options in IL_PAGES.items():
             args = {"path":MANAGED, "view":"il", **options}
+            if "method" in args:
+                args["expected_sha256"] = pages["methods"]["sha256"]
             if label == "constant":
                 args["query"] = "must not hide instructions"
             page = inspect("il-" + label, args)
             assert page["view"] == "il" and page["path"] == MANAGED and page["engine"] == "REA", page
-            assert page.get("method") == args.get("method"), page
+            assert page["sha256"] == managed_sha and page.get("method") == args.get("method"), page
             assert page["offset"] == args.get("offset", 0) and page["effective_limit"] == args.get("limit", 20), page
             pages[label] = page
         verify_il(pages)
         reject("native", {"path":SAMPLE, "view":"il"}, "UNSUPPORTED_FORMAT")
-        reject("unknown-method", {"path":MANAGED, "view":"il", "method":"0x06000004"}, "METHOD_NOT_FOUND")
+        stale = dict(path=MANAGED,view="il",method="0x06000003",expected_sha256=pages["methods"]["sha256"])
+        source = root/"p"/MANAGED
+        try:
+            source.write_bytes(managed_sample().replace(b"LongAnswer",b"NextAnswer"))
+            reject("stale-method",stale,"VERSION_CHANGED")
+        finally:
+            source.write_bytes(managed_sample())
+        reject("unknown-method", dict(stale,method="0x06000004"), "METHOD_NOT_FOUND")
         # One more row than the cap distinguishes a genuinely bounded page from a short file.
         for requested, effective in LIMIT_CASES:
             args = {"path":ROWS_FILE, "view":"strings"}
@@ -385,9 +445,11 @@ def verify(profile, main, work, turns):
     if os.environ["AGENT_DIRECT_WORKFLOW"] == "rea-runtime":
         expected = {"rea-overview", "rea-strings", "rea-imports", "rea-exports", "rea-tail"}
         expected.update("rea-" + suffix for suffix in ("catalog","catalog-more","inventory","diff","diff-again",
-                                                        "reverse","diff-fresh","non-il-page","types","sections","packages"))
+                                                        "reverse","delta-0","delta-1","diff-fresh","non-il-page","types","sections","packages"))
+        expected.update({"rea-diff-extended","rea-diff-tail-0","rea-diff-tail-1",
+                         "rea-diff-clipped-0","rea-diff-clipped-1"})
         expected.update("rea-" + view for view in EXTRA_CASES)
         expected.update(f"rea-page-{requested}" for requested, _ in LIMIT_CASES)
         expected.update(f"rea-il-{label}" for label in IL_PAGES)
-    assert successful == expected, successful
+    assert successful == expected, (expected - successful, successful - expected)
     print("Verified REA project scope, read-only workflow and dynamic tool receipts", sorted(successful))

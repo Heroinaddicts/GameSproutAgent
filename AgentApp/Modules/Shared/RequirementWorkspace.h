@@ -84,8 +84,8 @@ inline QJsonObject verify(const QString& root, const QList<Input>& inputs, const
         expected = files;
     }
 
-    // candidate_version also covers directories. Only the file map is directly
-    // comparable to the current source view, and it needs one shared scan.
+    // The candidate and the shared source scan both use the file manifest.
+    // Empty directories, including per-role mount points, are not inputs.
     const auto status = TicketBuildEvidence::compareInputs(root,true,expected,error,
                                                            TicketSource::Enumeration::RequireComplete,&drive,target);
     if (!drive.current())

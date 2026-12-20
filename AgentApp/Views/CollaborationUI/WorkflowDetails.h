@@ -31,6 +31,12 @@ inline QList<Section> details(const CollaborationRequest& order) {
     };
     const auto label = progress(order);
     const auto& w = order.workflow;
+    const auto handoff = w["handoff"].toObject();
+    if (const auto source = handoff["number"].toInteger(); source > 0) {
+        add(QStringLiteral("直接任务交接"),
+            QStringLiteral("原任务 #%1 · 原回合 %2\n派单回合 %3\n原执行证据保留在原任务中，本单由接单会话重新取得授权并验证。")
+                .arg(source).arg(handoff["sourceTurn"].toString(), handoff["dispatchTurn"].toString()));
+    }
     const auto state = label.isEmpty() ? QJsonObject{} : WorkflowRules::summary(w);
     if (!label.isEmpty()) {
         QStringList current{label};

@@ -42,7 +42,9 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
     message = modelServiceErrorText(message);
     const auto answer = status == "completed" ? rawAnswer : modelServiceErrorText(rawAnswer);
     bool observedTest = false, unsuccessfulCommand = false, observedRead = false;
-    QSet<QString> checkedTargets, observedCalls;
+    QSet<QString> checkedTargets, latestTargets, observedCalls;
+    QString candidate;
+    bool mixedCandidates = false;
     QList<QJsonObject> entries;
     const auto note = [&message](const QString& detail) {
         if (!message.isEmpty()) message += '\n';
@@ -89,10 +91,19 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
             // Records are in submission order. Only a fresh result on the
             // exact same source version and target supersedes an older one.
             if (valid && (passed || it->status == "failed")) {
-                const auto target = WorkflowRules::detail::fingerprint({call.cwd,system,proof["cwd"],
-                    proof["mode"],proof["candidate_version"],identity["project"],identity["scope"],identity["runId"]});
-                if (!checkedTargets.contains(target)) unsuccessfulCommand |= !passed;
-                checkedTargets.insert(target);
+                const auto target = WorkflowRules::detail::fingerprint({call.cwd,system,proof["cwd"],proof["mode"]});
+                const auto version = WorkflowRules::detail::fingerprint({identity["project"],identity["scope"],
+                    identity["runId"],proof["candidate_version"]});
+                const auto execution = WorkflowRules::detail::fingerprint({target,version});
+                if (!checkedTargets.contains(execution)) unsuccessfulCommand |= !passed;
+                checkedTargets.insert(execution);
+                // A complete retest can supersede older successes. Every target's
+                // latest result must still attest the same run, scope and candidate.
+                if (!latestTargets.contains(target)) {
+                    latestTargets.insert(target);
+                    if (candidate.isEmpty()) candidate = version;
+                    else mixedCandidates |= candidate != version;
+                }
             } else unsuccessfulCommand |= !passed;
             QJsonObject row{{"tool",call.name},{"call_id",call.callId.left(96)},{"system",system},{"mode","test"},
                             {"path",call.arguments["cwd"].toString(".")},{"status",it->status},
@@ -101,6 +112,7 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
             if (valid) {
                 row["source_read_only"] = true;
                 row["exit_code"] = proof["exit_code"];
+                row["candidate_version"] = proof["candidate_version"];
             }
             entries << row;
             continue;
@@ -151,7 +163,10 @@ TaskReceipt::Result TaskReceipt::Build(const AgentTaskRecord& task, const QStrin
         }
     }
     if (status == "completed") {
-        if ((task.spec.kind == "test" && (!observedTest || unsuccessfulCommand)) ||
+        if (task.spec.kind == "test" && mixedCandidates) {
+            status = "failed";
+            note(QStringLiteral("各测试目标的候选版本或执行范围不一致，请在同一候选上重新验证。"));
+        } else if ((task.spec.kind == "test" && (!observedTest || unsuccessfulCommand)) ||
             (task.spec.kind == "read" && !observedRead)) {
             status = "failed";
             note(QStringLiteral("本次任务缺少成功的项目读取或受管测试证据。"));

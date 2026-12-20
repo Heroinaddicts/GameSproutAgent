@@ -51,6 +51,9 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
     int step_ = 0;
     QString pendingText_, stream_, reading_;
     int readingY_=0, width_=0;
+    int anchorDrift_=0;
+    QElapsedTimer tick_;
+    QList<qint64> heartbeats_;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         adapter_ = api->GetAgentModule<DispatchFixtureAdapter>("CodexAdapterModule");
@@ -314,15 +317,24 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
         QCoreApplication::sendPostedEvents(nullptr,QEvent::LayoutRequest);
     }
     void verify() const {
-        const auto rows=receipts_->DispatchReceipts(main_);
-        check(rows.size()==4 && rows[0].afterMessage==1 && rows[1].afterMessage==5,"User turns were mixed");
+        const qsizetype start=pass_=="restore-receipts" ? 10000 : 0;
+        const auto rows=receipts_->DispatchReceipts(main_,start,start+10);
+        check(rows.size()==4 && rows[0].afterMessage==start+1 && rows[1].afterMessage==start+5,"User turns were mixed");
+        const auto exact=receipts_->DispatchReceipts(main_,start+5,start+6);
+        check(exact.size()==1 && exact.first().afterMessage==start+5 &&
+              receipts_->DispatchReceipts(main_,start+2,start+5).isEmpty(),"Receipt page edge leaked another turn");
+        if (start) {
+            const auto page=receipts_->DispatchReceipts(main_,start-20,start);
+            check(page.size()==10 && page.first().afterMessage==start-19 && page.last().afterMessage==start-1,
+                  "Wrong older dispatch page or relative indices");
+        }
         check(rows[0].tickets.isEmpty() && rows[0].unconfirmedRecipients.isEmpty(),"Plain text created a receipt");
         check(rows[1].tickets.size()==1 && rows[1].unconfirmedRecipients==QStringList{"Tests"},"Partial dispatch lost");
         check(rows[1].tickets.first().number==1 && rows[1].tickets.first().status=="withdrawn","Lost durable ticket state");
         check(rows[2].tickets.size()==1 && rows[2].tickets.first().action=="create" &&
               rows[3].tickets.size()==1 && rows[3].tickets.first().action=="reopen" &&
               rows[3].tickets.first().number==2,"Repair was attributed to the wrong turn");
-        check(sessions_->Conversation(main_).messages.size()==10,"Host receipt leaked into model messages");
+        check(sessions_->Conversation(main_).messages.size()==start+10,"Host receipt leaked into model messages");
         auto text=transcript_->toPlainText();
         check(text.contains("Both sessions received their work.") && text.contains("I assigned both jobs") &&
               !text.contains("Looking up the receipt.") && text.contains(QStringLiteral("未取得工单回执：Tests")) &&
@@ -594,6 +606,20 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
         }
         case 5:
             checkReading();
+            anchorDrift_=qMax(anchorDrift_,qAbs(transcript_->cursorRect(transcript_->document()->find(reading_)).top()-readingY_));
+            if (tick_.isValid()) heartbeats_.append(tick_.restart());
+            else tick_.start();
+            if (heartbeats_.size()<30) {
+                pendingText_=QStringLiteral("并发入流记录 %1 结束").arg(heartbeats_.size());
+                stream_+="\n"+pendingText_;
+                adapter_->StreamAssistant(main_,stream_);
+                return;
+            }
+            std::sort(heartbeats_.begin(),heartbeats_.end());
+            std::printf("DISPATCH_STREAM history=10000 ticks=30 p95_ms=%lld max_ms=%lld max_drift_px=%d\n",
+                        heartbeats_[28],heartbeats_.last(),anchorDrift_);
+            std::fflush(stdout);
+            check(heartbeats_.last()<500,"Long dispatch conversation stalled during live updates");
             check(latest->isVisible() && latest->isEnabled(),"Latest-page reader cannot resume following");
             captureScroll(".reading.png");
             window_->resize(1024,768);
@@ -682,7 +708,7 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
         QString error;
         if (pass_ == "archive") {
             if (sessions_->Conversation(main_).messages.isEmpty()) return;
-            const auto projected=receipts_->DispatchReceipts(main_);
+            const auto projected=receipts_->DispatchReceipts(main_,0,sessions_->Conversation(main_).messages.size());
             bool original=false, reopened=false;
             for (const auto& turn : projected) for (const auto& t : turn.tickets) {
                 original |= t.number==2 && t.action=="create";
@@ -712,13 +738,13 @@ class DispatchTranscriptView final : public AgentApp::IAgentView {
             ++step_;
             return;
         }
-        if (pass_ == "restore-receipts" && receipts_->DispatchReceipts(main_).isEmpty()) return;
+        if (pass_ == "restore-receipts" && receipts_->DispatchReceipts(main_,0,sessions_->Conversation(main_).messages.size()).isEmpty()) return;
         if (pass_ == "restore-receipts" && step_>=13) return verifyBlockers();
         if (pass_ == "restore-receipts" && step_>0) return verifyScroll();
         verifyLayout();
         verify();
         check(sessions_->SelectSession("p",tests_,error),error);
-        check(receipts_->DispatchReceipts(tests_).isEmpty() && !transcript_->toPlainText().contains(QStringLiteral("工单 #2")),
+        check(receipts_->DispatchReceipts(tests_,0,sessions_->Conversation(tests_).messages.size()).isEmpty() && !transcript_->toPlainText().contains(QStringLiteral("工单 #2")),
               "Another session inherited the project's receipts");
         check(sessions_->SelectSession("p",main_,error),error);
         verify();

@@ -54,6 +54,8 @@ inline QJsonObject Definition() {
         {"query",QJsonObject{{"type","string"},{"maxLength",128},{"description","Case-insensitive literal substring. In il view filters Type::Method names only."}}},
         {"method",QJsonObject{{"type","string"},{"pattern","^0x06[0-9a-fA-F]{6}$"},{"maxLength",10},
             {"description",QStringLiteral("Only for %1. Omit to list methods. Pass a MethodDef token from that list, e.g. 0x06000001, to see instructions.").arg(methods.join(", "))}}},
+        {"expected_sha256",QJsonObject{{"type","string"},{"pattern","^[a-f0-9]{64}$"},{"maxLength",64},
+            {"description","Required with method. Use sha256 from the same IL method list."}}},
         {"offset",QJsonObject{{"type","integer"},{"minimum",0},{"maximum",MaxBytes},
             {"description","Zero-based result row, not byte address. Use next_offset to continue the same list or method."}}},
         {"limit",limit}
@@ -97,6 +99,11 @@ inline bool insideProject(QString root,QString path) {
 // node, an npm shim, or a REA installation discovered via the target's cwd.
 inline Runtime runtime(const QString& project) {
     QString root = QDir::fromNativeSeparators(ToolProcess::hostSettings().reaRoot);
+#ifdef Q_OS_MACOS
+    const bool bundled = root.isEmpty();
+    const auto resources = QDir::cleanPath(QCoreApplication::applicationDirPath()+"/../Resources");
+    if (bundled) root = QDir(resources).filePath("rea");
+#else
     if (root.isEmpty()) {
         QDir dir(QCoreApplication::applicationDirPath());
         do {
@@ -104,6 +111,7 @@ inline Runtime runtime(const QString& project) {
             if (!insideProject(project,candidate) && QFileInfo(candidate).isDir()) { root=candidate; break; }
         } while (dir.cdUp());
     }
+#endif
     if (root.isEmpty() || !QDir::isAbsolutePath(root) || root.startsWith("//") || root.contains('*')) return {};
     root = QDir::cleanPath(root);
 #ifdef Q_OS_WIN
@@ -122,6 +130,11 @@ inline Runtime runtime(const QString& project) {
         return {};
 #ifdef Q_OS_WIN
     const auto node = ProjectFileAccess::resolve(root,"node.exe");
+#elif defined(Q_OS_MACOS)
+    const auto node = bundled ? ProjectFileAccess::resolve(resources,"node/bin/node")
+                              : ProjectFileAccess::resolve(root,"node");
+    if (!QFileInfo(node).isExecutable() || node != QFileInfo(node).canonicalFilePath()
+        || insideProject(project,node)) return {};
 #else
     const auto node = ProjectFileAccess::resolve(root,"node");
 #endif
@@ -166,6 +179,14 @@ inline Result response(const QJsonObject& body,const QString& path,const QJsonOb
                        {"effective_limit",limit},{"items",items},{"truncated",body["truncated"]}};
     const auto offset = request["offset"].toInt();
     result["offset"] = offset;
+    if (view == "il") result["sha256"] = request.value("sha256");
+    if (view == "compare") {
+        const auto directions = body["directions"].toArray();
+        if (!body["directions"].isArray() || directions.size() != items.size()) return invalid();
+        for (const auto& entry : directions)
+            if (entry != "added" && entry != "removed") return invalid();
+        result["directions"] = directions;
+    }
     if (request.contains("method")) result["method"] = request["method"];
     if (body.contains("next_offset")) {
         const auto next = body["next_offset"].toInt(-1);
@@ -300,6 +321,7 @@ template<class Stop>
 inline Result officialReceipt(const ReaOfficial::Result& result,const QString& path,const QJsonObject& request,
                               const QJsonObject& args,const QByteArray& key,Stop& stop,const ToolProcess::Trace& trace) {
     const auto view=request["view"].toString();
+    if (trace.stopFailed) return failure("PROCESS_STOP_FAILED",ReaOfficial::message("PROCESS_STOP_FAILED"));
     if (stop() || result.code=="CANCELLED") return stopped();
     if (!result.code.isEmpty()) return failure(result.code,ReaOfficial::message(result.code));
     ToolProcess::Phase phase(trace,"receipt",result.budget);
@@ -337,6 +359,8 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
         return failure("INVALID_ARGUMENT",QStringLiteral("此视图不支持 method，请省略该字段。"));
     static const QRegularExpression token(fields["method"].toObject()["pattern"].toString());
     const auto method = args["method"].toString();
+    if (args.contains("expected_sha256") != args.contains("method"))
+        return failure("INVALID_ARGUMENT",QStringLiteral("请同时提供方法标识和方法列表返回的 sha256，或刷新方法列表。"));
     if (args.contains("method") && !token.match(method).hasMatch())
         return failure("INVALID_ARGUMENT",QStringLiteral("method 需要方法列表中的 MethodDef 标识，如 0x06000001。按名称筛选时请省略 method 并使用 query。"));
     for (const auto field : {"path","other"}) {
@@ -353,7 +377,7 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
     const int offset = args["offset"].toInt();
     const auto engine = runtime(root.resolved);
     const auto unavailable = [] {
-        return failure("REA_UNAVAILABLE",QStringLiteral("找不到配套的 Node 和 rea-agents 7.1.0，请检查 runtime/rea。"));
+        return failure("REA_UNAVAILABLE",QStringLiteral("找不到配套的 Node 和 rea-agents 7.1.0，请检查应用运行包。"));
     };
     if (view=="catalog" || view=="inventory") {
         if (engine.node.isEmpty()) return unavailable();
@@ -405,6 +429,12 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
         if (file.size()!=size || !ReaInput::ordinaryFile(root.resolved,file,drive))
             return failure("VERSION_CHANGED",QStringLiteral("读取期间文件已变化。"));
     }
+    if (view == "il") {
+        const auto sha = QString::fromLatin1(QCryptographicHash::hash(input,QCryptographicHash::Sha256).toHex());
+        if (!method.isEmpty() && args["expected_sha256"] != sha)
+            return failure("VERSION_CHANGED",QStringLiteral("程序集已变化，请刷新方法列表后重新选择。"));
+        request["sha256"] = sha;
+    }
     const auto header = QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';
     hash.addData(header);
     const auto key=hash.result();
@@ -445,7 +475,8 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
         "--no-addons","--no-global-search-paths","--disallow-code-generation-from-strings",
         "--max-old-space-size=192","--input-type=module","--eval",runner},stop,trace,"rea_start",2000);
     if (started!=ToolProcess::Outcome::End) {
-        ToolProcess::stop(child,trace,1500);
+        if (!ToolProcess::stop(child,trace,1500))
+            return failure("PROCESS_STOP_FAILED",ReaOfficial::message("PROCESS_STOP_FAILED"));
         return started==ToolProcess::Outcome::Cancelled ? stopped() :
             failure("REA_START_FAILED",QStringLiteral("无法启动配套的 REA 运行时。"));
     }
@@ -454,7 +485,8 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
     const auto abort = [&](Result reason,ToolProcess::Outcome outcome=ToolProcess::Outcome::Failed) {
         if (running) running->finish(outcome);
         else sending.finish(outcome);
-        ToolProcess::stop(child,trace,1500);
+        if (!ToolProcess::stop(child,trace,1500))
+            return failure("PROCESS_STOP_FAILED",ReaOfficial::message("PROCESS_STOP_FAILED"));
         return reason;
     };
     if (child.write(header)!=header.size()) return abort(failure("REA_INPUT_FAILED",QStringLiteral("无法发送分析参数。")));
@@ -490,6 +522,10 @@ inline Result executeBound(const QString& cwd,const QJsonObject& args,Stop stop,
             child.waitForReadyRead(budget.slice(40));
         }
     }
+#ifdef Q_OS_MACOS
+    if (!ToolProcess::stop(child,trace,1500))
+        return failure("PROCESS_STOP_FAILED",ReaOfficial::message("PROCESS_STOP_FAILED"));
+#endif
     if (!closed || child.exitStatus()!=QProcess::NormalExit || child.exitCode()!=0)
         return failure("REA_PROCESS_FAILED",QStringLiteral("REA 静态分析进程异常结束，请核对运行时和文件规模。"));
     if (stop()) return abort(stopped(),ToolProcess::Outcome::Cancelled);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IProjectSetup.h"
+#include "InputComposition.h"
 #include <QComboBox>
 #include <QDialog>
 #include <QDir>
@@ -17,6 +18,7 @@ public:
     OutputDirectoryField(const char* editName, const char* browseName) {
         setSpacing(7);
         edit->setObjectName(editName);
+        new InputComposition(edit);
         edit->setClearButtonEnabled(true);
         auto* caption = new QLabel(QStringLiteral("输出目录"));
         caption->setObjectName("setupLabel");

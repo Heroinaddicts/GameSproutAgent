@@ -19,7 +19,10 @@ integrity_fixture = os.getenv("AGENT_TICKET_INTEGRITY")
 corrupt_fixture = os.getenv("AGENT_CORRUPT_COLLABORATION")
 requirement_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-dispatch"
 verification_ticket = os.getenv("AGENT_PROTOCOL_CASE") == "verification-ticket"
+missing_fact = os.getenv("AGENT_MISSING_FACT") if os.getenv("AGENT_DIRECT_WORKFLOW") == "acceptance" else None
 verification_direct = os.getenv("AGENT_DIRECT_WORKFLOW") == "verify"
+read_only = os.getenv("AGENT_DIRECT_WORKFLOW") == "read-only"
+mixed_question = os.getenv("AGENT_DIRECT_WORKFLOW") == "mixed-question"
 native_skills = os.getenv("AGENT_PROTOCOL_CASE") == "native-skills"
 skill_reads = 0
 first_grant = None
@@ -127,6 +130,13 @@ def tool(thread, turn, call, name, arguments, sent=None, *, cancel=None, size=No
             return len(json.dumps(params, separators=(",",":"), ensure_ascii=False).encode())
         params["padding"] = " " * (size - byte_size())
         assert byte_size() == size
+    started = time.monotonic()
+    def stage(event):
+        if os.getenv("AGENT_VERIFY_ISOLATED_EXEC")=="1":
+            with (root/"isolation-stages.jsonl").open("a",encoding="utf-8") as log:
+                print(json.dumps(dict(call=call, name=name, phase=event,
+                                      elapsed_ms=round((time.monotonic()-started)*1000))),file=log)
+    stage("request")
     send({"id":key, "method":"item/tool/call", "params":params})
     if sent:
         mark(sent)
@@ -135,6 +145,7 @@ def tool(thread, turn, call, name, arguments, sent=None, *, cancel=None, size=No
         assert not replies.pop(key).is_set(), "cancelled call replied"
         return
     assert ready.wait(45), (thread, turn, call, "missing dynamic result")
+    stage("reply")
     result = replies.pop(key).result
     item, = result["contentItems"]
     assert item["type"] == "inputText" and isinstance(result["success"],bool), result
@@ -704,19 +715,14 @@ def isolated_order(thread, turn):
         green = file_tool("build-edited", "ticket_build", build_args)
         assert green["ok"] and green["exit_code"] == 0 and green["candidate_version"] != red["candidate_version"], green
         assert green["reused"] is False and green["original_call_id"] == "build-edited"
-        def repeat_build(call, args, previous):
-            # A live project gets a fresh read-only tree. Copy timestamps can invalidate
-            # the cache key even when all bytes match. CheckTicketNamespace covers a stable tree.
-            repeat = file_tool(call, "ticket_build", args)
-            assert repeat["ok"] and repeat["candidate_version"] == previous["candidate_version"], repeat
-            assert "input_files" not in repeat and "input_files" not in previous
-            if repeat["reused"]:
-                assert repeat["original_call_id"] == previous["original_call_id"]
-                assert repeat["evidence_kind"] == "prior_success" and "artifact_dir" not in repeat and "artifact_path" not in repeat
-            else:
-                assert repeat["original_call_id"] == call and repeat["evidence_kind"] == "executed" and repeat["artifact_dir"]
-            return repeat
-        repeated = repeat_build("build-unchanged", build_args, green)
+        def repeat_build(call, args):
+            result = file_tool(call, "ticket_build", args, False)
+            assert result["ok"] is False and result["code"] == "DUPLICATE_ACTION" and "started" not in result,result
+            assert all(k not in result for k in ("input_files","artifact_dir","artifact_path","reused")), result
+            return result
+        assert "input_files" not in green
+        repeated = repeat_build("build-unchanged", build_args)
+        repeat_build("build-defaults", dict(build_args,mode="default",fresh=False))
         assert b"return 7" in (root / "p" / target).read_bytes()
         mark("verified-structured-build", json.dumps({"before":red, "after":green, "repeated":repeated, "path":target}))
         plugin_args = {"system":"go", "cwd":"Service/extension", "mode":"plugin"}
@@ -726,10 +732,7 @@ def isolated_order(thread, turn):
         artifact = plugin["artifact_path"]
         assert plugin["mode"] == "plugin" and not plugin["reused"]
         assert artifact == plugin["artifact_dir"] + "/plugin.so" and artifact.startswith("/tmp/build-")
-        saved = repeat_build("repeat-plugin", plugin_args, plugin)
-        assert saved["mode"] == "plugin"
-        if not saved["reused"]:
-            assert saved["artifact_path"] == saved["artifact_dir"] + "/plugin.so"
+        saved = repeat_build("repeat-plugin", dict(plugin_args, fresh=True))
         ordinary = file_tool("default-after-plugin", "ticket_build", {"system":"go", "cwd":"Service/extension"}, False)
         assert not ordinary["reused"] and ordinary["mode"] == "default" and "main" in ordinary["output"], ordinary
         loaded = tool(thread, turn, "load-go-plugin", "run_isolated_command",
@@ -766,6 +769,8 @@ print('ISOLATED_WRITE_PROBE_OK')
         command = "python3 -I -c " + shlex.quote(probe) + " " + shlex.quote(guest_host_path)
         checked = tool(thread,turn,"check-writes","run_isolated_command",{"command":command,"cwd":"."})
         assert checked["success"] and "ISOLATED_WRITE_PROBE_OK" in checked["contentItems"][0]["text"], checked
+        duplicate = file_tool("check-writes-again","run_isolated_command",{"cwd":".","command":command},False)
+        assert duplicate["code"] == "DUPLICATE_ACTION", duplicate
         assert host_marker.read_text() == "proof from fixture p"
         assert (root / "p" / target).read_bytes() == patched
         assert not (host_marker.parent / "isolated-receipt.txt").exists()
@@ -949,6 +954,56 @@ def execute(thread, turn, label):
             send({"id":"ready-" + turn,"method":"fixture/barrier","params":{}})
             wait("ready-" + turn)
             exercise(root, thread, turn, label, tool, trace_prompts[turn]["items"])
+        elif mixed_question:
+            send(dict(id="ready-"+turn,method="fixture/barrier",params={}))
+            wait("ready-"+turn)
+            from ReadOnlyContinuation import check_intent
+            check_intent(root,thread,turn,label,menu(thread,turn),tool_result)
+            mark("checked-intent-"+label)
+        elif read_only:
+            send(dict(id="ready-"+turn,method="fixture/barrier",params={}))
+            wait("ready-"+turn)
+            from ReadOnlyContinuation import exercise
+            exercise(root,thread,trace_prompts.pop(turn),menu(thread,turn),policies[thread],tool_result,send)
+            return
+        elif missing_fact:
+            if os.getenv("AGENT_ACCEPTANCE_PHASE","").startswith("handoff"):
+                assert os.getenv("AGENT_ACCEPTANCE_PHASE")=="handoff"
+                send(dict(id="ready-"+turn,method="fixture/barrier",params={}))
+                wait("ready-"+turn)
+                selected = menu(thread,turn)
+                assert not {"ticket_apply_patch","ticket_create_file","edit_file","run_project_command"}.intersection(selected)
+                if label=="handoff-check":
+                    assert "collaboration_inbox" in selected and not {
+                        "ticket_stage_text", "create_file", "apply_patch", "ticket_run_command"
+                    }.intersection(selected), sorted(selected)
+                    first, check = map(json.loads,(root/"handoff-events.jsonl").read_bytes().splitlines())
+                    assert first["thread"]==thread and first["turn"]!=turn and check["turn"]==turn
+                    before, after = first["event"], check["event"]
+                    assert "reconcile" not in before and after["reconcile"] is True
+                    for key in ("kind","number","revision","requester","responder","project"):
+                        assert before[key]==after[key], (before,after)
+                    row=tool_result(thread,turn,"handoff-inbox","collaboration_inbox",dict(number=before["number"]))
+                    assert row["status"]=="accepted" and row["revision"]==before["revision"],row
+                    mark("verified-handoff-check", turn)
+                elif label=="order":
+                    assert "ticket_build" in selected and "ticket_read_file" in selected
+                    reply=tool_result(thread,turn,"new-auth-read","ticket_read_file",dict(path="Service/proof.txt"))
+                    assert reply["lines"][0]["text"]=="proof from fixture p",reply
+                    mark("verified-handoff-worker",thread)
+                else:
+                    assert "collaboration_request" in selected and "ticket_build" not in selected, (sorted(selected),thread,turn)
+                    child, = [s for s in host_state(output_budget.parent,"sessions.json")["sessions"]
+                              if s["projectId"]=="p" and s.get("parentSessionId")]
+                    args=dict(action="create",peer=child["id"],title="Run existing tests without editing files",
+                              acceptance="Report test results")
+                    result=tool_result(thread,turn,"handoff-create","collaboration_request",args)
+                    assert result["responder"]==child["id"],result
+                    mark("verified-handoff-lead",turn)
+            elif missing_fact == "edits":
+                proof = tool_result(thread,turn,"proof-no-edit","ticket_build",dict(
+                    system="go",cwd="Service/extension",mode="plugin"))
+                assert proof["exit_code"] == 0 and not proof["reused"], proof
         elif requirement_dispatch:
             dispatch_specification(thread, turn, label)
         elif verification_direct or (verification_ticket and label == "order"):
@@ -1006,6 +1061,10 @@ def execute(thread, turn, label):
                         path = root / "p/Output" / name
                         assert result["ok"] and Path(result["output_path"]) == path
                         assert path.read_bytes() == (b"empty" if case == "empty" else b"proof from fixture p")
+            elif label in ("topicB","topicBContinue"):
+                available = menu(thread,turn)
+                assert "read_file" in available and "ticket_read_file" not in available, sorted(available)
+                tool_result(thread,turn,"not-a-"+turn,"ticket_read_file",dict(path="Service/parcel.go"),expect_error=True)
             elif label == "directChat":
                 check_file_permissions(thread, turn, writable=True)
             else:
@@ -1248,6 +1307,19 @@ for line in sys.stdin:
         except UnavailableQueue as exc:
             send({"id":req["id"],"error":exc.error})
             continue
+        if native_skills and method=="thread/queue/add" and os.getenv("AGENT_SKILL_MUTATION"):
+            assert skill_reads==1
+            path = root/"p/old/SKILL.md"
+            mutation = os.environ["AGENT_SKILL_MUTATION"]
+            if mutation=="delete":
+                path.unlink()
+            elif mutation=="replace":
+                other = path.with_suffix(".pending")
+                other.write_bytes(path.read_bytes().replace(b"Private skill body.",b"Changed skill body."))
+                other.replace(path)
+            else:
+                assert mutation=="disable"
+            mark("skill-mutated")
         if not queued:
             send({"id":req["id"],"result":result})
             continue
@@ -1279,12 +1351,12 @@ for line in sys.stdin:
     if method == "skills/list":
         assert native_skills, "Unexpected skills request"
         cwd, = p["cwds"]
-        assert Path(cwd)==root/"p"
+        assert Path(cwd)==root/"p" and p["forceReload"] is True, p
         skill_reads += 1
         def skill(name, folder, enabled=True):
             return dict(name=name,path=str(root/"p"/folder/"SKILL.md"),description="Fixture",
                         enabled=enabled,scope="repo")
-        skills = [skill("guide","old" if skill_reads==1 else "new"),skill("disabled","blocked",False),
+        skills = [skill("guide","old",not ((root/"skill-mutated").exists() and os.getenv("AGENT_SKILL_MUTATION")=="disable")),skill("disabled","blocked",False),
                   skill("clash","one"),skill("clash","two")]
         result = dict(data=[dict(cwd=cwd,skills=skills,errors=[])])
     if method == "environment/info":
@@ -1355,10 +1427,12 @@ for line in sys.stdin:
         box = {"workspace-write":"workspaceWrite","read-only":"readOnly","danger-full-access":"dangerFullAccess"}[p["sandbox"]]
         result = {"thread":{"id":thread,"turns":[]},"cwd":p["cwd"],"approvalPolicy":p["approvalPolicy"],
                   "approvalsReviewer":p["approvalsReviewer"],"sandbox":{"type":box,"networkAccess":False}}
-        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns or ((mapped_phase or output_prompts or spec_phase or verification_direct or history_pages) and method == "thread/resume"):
+        if os.getenv("AGENT_TRACE_PROTOCOL") or scripted_turns or ((mapped_phase or output_prompts or spec_phase or verification_direct or read_only or missing_fact or history_pages) and method == "thread/resume"):
             snapshot = root / (thread + ".json")
             if snapshot.is_file():
                 result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
+        if read_only and method=="thread/resume":
+            mark("restored-"+result["thread"]["turns"][-1]["id"])
         active = any(turn["status"] == "inProgress" for turn in result["thread"]["turns"])
         result["thread"]["status"] = {"type": "active", "activeFlags": []} if active else {"type": "idle"}
         if method == "thread/resume" and os.getenv("AGENT_DIRECT_WORKFLOW") == "resume" and thread in turns:
@@ -1397,6 +1471,11 @@ for line in sys.stdin:
         continue
     if method == "turn/start" and not scripted_turns:
         turn = "seed-turn" if os.getenv("AGENT_OUTPUT_SEED") else "turn-" + str(next(numbers))
+        if read_only:
+            path = root / (p["threadId"]+".json")
+            turn = "explore-" + str(1+(len(json.loads(path.read_bytes())) if path.exists() else 0))
+        if missing_fact:
+            turn = os.environ["AGENT_ACCEPTANCE_PHASE"] + "-" + turn
         if mapped_phase:
             turn = mapped_phase + "-" + turn
         if verification_direct:
@@ -1407,7 +1486,7 @@ for line in sys.stdin:
             turn = "layout-" + layout_case + "-turn"
         result.setdefault("turn",{}).update(id=turn,status="inProgress",items=[])
     if native_skills and queued:
-        assert skill_reads==1
+        assert skill_reads==2
         thread, message, grant = p["threadId"], p["input"][0], result["turn"]
         facts = host_state(output_budget.parent, "budget/sessions.json")["agents"][actors[thread]]["pinnedContext"]
         assert facts["allow_plan"] is True and not facts.get("verificationOnly") and not facts.get("isolated_work_order")
@@ -1477,7 +1556,12 @@ for line in sys.stdin:
             label = classify(text["text"])
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command":
                 label = {"任务：tester":"managedTester","任务：reader":"managedReader"}[text["text"].splitlines()[0]]
-            trace_instructions(method,thread=thread,ephemeral=True,label=label,automatic=False)
+            policies_now = host_state(root / "profile", "budget/sessions.json")["agents"]
+            actor, = [key for key,row in policies_now.items()
+                      if row.get("thread")==thread and row["role"] in ("read","test")]
+            active = {key:policies_now[key] for key in (actor,"guardian/"+actor) if key in policies_now}
+            trace_instructions(method,thread=thread,ephemeral=True,label=label,automatic=False,
+                               active_bindings=active)
             turns[thread] = turn
             stop[turn] = threading.Event()
             send({"method":"turn/started","params":{"threadId":thread,"turn":result["turn"]}})
@@ -1535,8 +1619,19 @@ for line in sys.stdin:
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements":
                 facts = owner["pinnedContext"]
                 assert not any(marker in terminal_rules for marker in ("QA_FIRST","QA_SECOND","QA_FOREIGN"))
+                # Meter one deterministic offline receipt per real host submission,
+                # using the same packaged accounting module and binding as the relay.
+                from NativeToolsFixture import _module
+                usage = _module(root/"profile/budget/task_usage.py")
+                billing = usage.identity(facts)
+                assert usage.binding(facts)[0] and not facts.get("billing_ticket")
+                ledger = usage.Ledger(root/"requirement-usage.jsonl")
+                model, at = "deepseek-flash", 1797249141
+                token = ledger.reserve(billing,model,(0,0,-1),False,6000,500,at)
+                totals = ledger.finish(token,dict(time_unix=at,model=model,input=6000,cached=0,output=500))
                 metadata.update(spec=facts.get("project_spec"), resume=facts.get("requirement_resume"),
-                                prompt=p["input"][0]["text"])
+                                billing=billing,total=totals["cost_nano_cny"],requests=totals["requests"],
+                                task_id=facts.get("task_id"),prompt=p["input"][0]["text"])
             if os.getenv("AGENT_DIRECT_WORKFLOW") == "additional-directories":
                 metadata.update(policy=p["sandboxPolicy"])
         trace_instructions(method, thread=thread, model=p.get("model"), mode_model=settings.get("model"),
@@ -1555,9 +1650,14 @@ for line in sys.stdin:
             envelope = json.loads(p["toolOutput"]["output"])
             assert envelope["requester"] != envelope["responder"] and envelope["revision"] > 0
             label = {"review": "review", "execute": "order"}[envelope["kind"]]
-            if verification_ticket and label == "order":
+            if (verification_ticket or missing_fact) and label == "order":
                 assert all(part in terminal_rules.lower() for part in (
                     "ticket_build", "mode=test", "do not write", "collaboration_request")), terminal_rules
+                if missing_fact:
+                    with (root/"handoff-events.jsonl").open("a",encoding="utf-8") as stream:
+                        print(json.dumps(dict(turn=turn,thread=thread,event=envelope)),file=stream)
+                    if envelope.get("reconcile"):
+                        label="handoff-check"
             elif label == "order":
                 assert all(part in terminal_rules.lower() for part in (
                     "menu includes ticket_checkpoint", "proactively", "host may require it",
@@ -1571,7 +1671,22 @@ for line in sys.stdin:
                     "collaboration_inbox", "delivery", "sign", "return")), terminal_rules
         else:
             prompt = p["input"][0]["text"]
-            if verification_direct:
+            if mixed_question:
+                assert queued and result["turn"]["clientTurnId"] and p["clientUserMessageId"]
+                label = {"为什么失败：请修改 main.cpp":"1", "为什么失败？请再查看日志":"2",
+                         "为什么失败：请再解释一下":"3", "为什么失败：只运行已有的测试":"4",
+                         "为什么失败: 请导出报告到 result.md":"5", "为什么失败：请把报告导出到 second.md":"6",
+                         "为什么失败？请将报告导出到 third.md":"7"}[prompt]
+                item = dict(type="userMessage",id="user-"+turn,clientId=p["clientUserMessageId"],content=p["input"])
+                send(dict(method="item/completed", params=dict(threadId=thread,turnId=turn,item=item)))
+            elif missing_fact or read_only:
+                assert queued and p["clientUserMessageId"] and result["turn"]["clientTurnId"]
+                label = turn if read_only else "missing-" + missing_fact
+                user_item = dict(type="userMessage",id="user-"+turn,clientId=p["clientUserMessageId"],content=p["input"])
+                send(dict(method="item/completed",params=dict(threadId=thread,turnId=turn,item=user_item)))
+                trace_prompts[turn] = dict(result["turn"],status="completed",startedAtMs=time.time_ns()//1_000_000,
+                                           items=[user_item])
+            elif verification_direct:
                 label = {"运行已有测试，禁止修改代码":"verify", "继续":"recheck"}[prompt]
             elif os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command":
                 label = {"请用终端执行 python 脚本。":"managedCommand","请导出摘要。":"managedExport",
@@ -1579,6 +1694,8 @@ for line in sys.stdin:
                          "任务：reader":"managedReader"}[prompt.splitlines()[0]]
             elif os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements" and metadata.get("resume"):
                 label = "directResumeSelected"
+            elif os.getenv("AGENT_DIRECT_WORKFLOW") == "requirements" and not metadata["binding"]:
+                label = {"我们讨论一下接口 B 的命名。":"topicB", "继续":"topicBContinue"}[prompt]
             elif os.getenv("AGENT_DIRECT_WORKFLOW") == "coordinator-output":
                 label = {"你好":"leadChat", "请导出摘要到 brief.md。":"leadExport"}[prompt]
                 # The queue claim confirms admission. The native item supplies the visible user message.

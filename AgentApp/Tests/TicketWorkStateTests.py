@@ -43,10 +43,22 @@ class ReceiptManifest:
         self.header = dict(version=1, project=project, session=actor, number=number, revision=revision,
                            workspaceId=workspace)
         self.entries = {}
+        self.running = set()
         self.publish()
 
     def publish(self):
-        save(self.path, dict(self.header, items=[dict(id=k, sha256=v) for k, v in self.entries.items()]))
+        refs = [dict(id=k,sha256=v) for k,v in self.entries.items() if k not in self.running]
+        header = self.header
+        split = len(refs) // 256 * 256
+        for first in range(0,split,256):
+            raw = encode(dict(header,items=refs[first:first+256]))
+            previous = digest(raw)
+            page = fixture_path(self.path.with_name(f"{self.path.stem}-{previous}.json"))
+            if not page.exists():
+                page.write_bytes(raw)
+            header = dict(self.header,previous=previous)
+        live = [dict(id=k,sha256=v) for k,v in self.entries.items() if k in self.running]
+        save(self.path, dict(header,items=refs[split:]+live))
 
     @staticmethod
     def entry(path):
@@ -55,6 +67,9 @@ class ReceiptManifest:
     def add(self, path, publish=True):
         stem, checksum = self.entry(path)
         self.entries[stem] = checksum
+        self.running.discard(stem)
+        if json.loads(fixture_path(path).read_bytes()).get("status") == "running":
+            self.running.add(stem)
         if publish:
             self.publish()
 
@@ -123,6 +138,7 @@ def inspection_tool():
             "path":{"type":"string"},"other":{"type":"string"},
             "view":{"type":"string","enum":sorted(inspection_views()),"default":"overview"},
             "method":{"type":"string","pattern":"^0x06[0-9a-fA-F]{6}$"},
+            "expected_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$","maxLength":64},
             "offset":{"type":"integer","minimum":0,"maximum":33554432},
             "query":{"type":"string","maxLength":128},
             "limit":{"type":"integer","minimum":1,"default":20,
@@ -258,8 +274,8 @@ def exercise_session_work(script, root, backend):
             before = len(backend.forwarded)
             status, response = request(ep,rea_request,thread)
             assert status == 200 and response["output"] == [call] and len(backend.forwarded) == before+1
-        for page in ({"query":"Demo.Calculator::Answer"}, {"method":"0x06000001","offset":2},
-                     {"method":"bad-token"}, {"offset":-1}):
+        for page in ({"query":"Demo.Calculator::Answer"}, {"method":"0x06000001","expected_sha256":"a"*64,"offset":2},
+                     {"method":"bad-token","expected_sha256":"a"*64}, {"offset":-1}):
             call = dict(valid,arguments=json.dumps({"path":"Calculator.dll","view":"il",**page}))
             inspection_stream(ep,backend,rea_request,thread,call)
             backend.output = [call]
@@ -335,7 +351,7 @@ def exercise_session_work(script, root, backend):
         assert request(ep,batch_request,thread)[0] == 400  # No execution evidence yet.
         manifest = ReceiptManifest(root,"demo",actor,binding["number"],1,"direct-bound")
         save(manifest.path.parent/"identity.json",dict(version=1,actorId=actor,projectId="demo",
-             number=binding["number"],workspaceId="direct-bound",writableDirectories=["."]))
+             number=binding["number"],workspaceId="direct-bound",writableDirectories=["."],projectRoot=str(root/"direct-project")))
         status, response = request(ep,batch_request,thread)
         assert status == 200 and response["output"] == backend.output, response
         backend.output = [queries[0],dict(command,call_id="new-id")]
@@ -513,6 +529,7 @@ def exercise_session_work(script, root, backend):
 
 def exercise(script, root, backend):
     private = root/"workspaces"/digest(b"demo")/"tickets/1"
+    workspace = root/"demo-project"
     actor, thread = "implementation", "component-thread"
     facts = dict(agent_facts(actor,"demo"), agent_role="component_lead", session_id=actor, relative_directories=["src"], sandbox="read-only",
                  isolated_work_order=True, isolated_executor=True, ticket_call_policy=ticket_call_policy(),
@@ -532,30 +549,40 @@ def exercise(script, root, backend):
     save(root/"collaborations/2.json", sibling)
     save(root/"collaborations/3.json",dict(sibling,number=3,title="UNRELATED",origin=dict(origin,turn="another-turn")))
     save(root/"collaborations/4.json",dict(sibling,number=4,title="OTHER-PROJECT",project="unrelated"))
-    save(root/"collaboration-dispatch.json",{"jobs":[job,dict(job,owner="tests",number=2,phase="queued")]})
+    save(root/"collaboration-dispatch.json",{"version":1,"turns":[],"jobs":[job,dict(job,owner="tests",number=2,phase="queued")]})
     save(root/"collaborations/1.json",dict(boundary,title="Fix score",acceptance="expect 9",
          events=[{"action":"create"},{"action":"accept"}],origin=origin))
-    save(private/"identity.json",{"projectId":"demo","number":1,"actorId":actor,"workspaceId":"snapshot"})
+    save(private/"identity.json",{"projectId":"demo","number":1,"actorId":actor,"workspaceId":"snapshot","projectRoot":str(workspace)})
     publish_origin(root,"demo","lead",origin,[1,2])
     receipts = ReceiptManifest(root,"demo",actor,1,2,"snapshot")
 
     receipt_turn = job["resumedFrom"]
-    def receipt(key, name, tm, output, status="completed", legacy=False, **overrides):
+    def receipt(key, name, tm, output, status="completed", **overrides):
         call = {"session":actor,"thread":thread,"turn":receipt_turn,"ticketNumber":1,"ticketRevision":2,
                 "id":key,"name":name,"args":{"path":"src/score.cpp"},"status":status,
-                "startedMs":tm,"cwd":str(private/"workspace"),"workspaceId":"snapshot","importsVersion":digest(b""),
+                "startedMs":tm,"cwd":str(workspace),"workspaceId":"snapshot","ticketDirectory":str(private),
                 "output":json.dumps(output),**overrides}
-        if legacy:
-            call.pop("importsVersion")
         filename = digest("\0".join(call[k] for k in ("thread","turn","id")).encode()) + ".json"
         path = root/"project-tool-runs"/digest(actor.encode())/filename
         save(path,call)
         if (call["ticketNumber"],call["ticketRevision"],call["session"],call["workspaceId"]) == (1,2,actor,"snapshot"):
             receipts.add(path)
     receipt("r","ticket_read_file",1,{"ok":True,"version":"A","lines":["old"]})
-    receipt("x","ticket_apply_patch",2,{"ok":True,"status":"modified","version":"B"})
-    receipt("b","ticket_build",3,{"ok":True,"kind":"build","system":"go","cwd":"src","exit_code":0,"candidate_version":"shaB"})
-    receipt("pending","ticket_build",4,{},status="running")
+    score = fixture_path(workspace/"src/score.cpp")
+    score.parent.mkdir(parents=True, exist_ok=True)
+    score.write_bytes(b"int score = 9;\n")
+    edited_version = digest(score.read_bytes())
+    receipt("x","ticket_apply_patch",2,{"ok":True,"status":"modified","version":edited_version})
+    def candidate_version():
+        base=fixture_path(workspace)
+        files=sorted((path.relative_to(base).as_posix(),digest(path.read_bytes()))
+                     for path in base.rglob("*") if path.is_file())
+        return digest(json.dumps(files,separators=(",",":"),ensure_ascii=False).encode())
+    pending_candidate = candidate_version()
+    receipt("b","ticket_build",3,{"ok":True,"kind":"build","system":"go","cwd":"src","exit_code":0,
+            "candidate_version":pending_candidate},processCandidate=pending_candidate)
+    pending_target = dict(system="go",mode="plugin",cwd="src")
+    receipt("pending","ticket_build",4,{},status="running",args=pending_target,processCandidate=pending_candidate)
     for key in ("lookup1","lookup2"):
         receipt(key,"ticket_search_text",5,{"ok":True,"matches":[]},args={"path":"spec","query":"score"})
     receipt("new-result","ticket_search_text",5,{"ok":True,"matches":["changed"]},args={"path":"spec","query":"score"})
@@ -575,7 +602,8 @@ def exercise(script, root, backend):
            "client_metadata":{"x-codex-turn-metadata":json.dumps({"turn_id":"resume"})}}
     def sent(ep, expected_output=None):
         code, response = request(ep,req,thread)
-        assert code == 200, response
+        assert code == 200, (response,[t["name"] for t in backend.forwarded[-1].get("tools",[])],
+                             backend.forwarded[-1].get("tool_choice"),backend.forwarded[-1].get("instructions","")[-1300:])
         if expected_output is not None:
             assert response["output"] == expected_output and not response.get("end_turn"), response
         inputs = backend.forwarded[-1]["input"]
@@ -636,7 +664,15 @@ def exercise(script, root, backend):
         assert observed["scope_counts"]=={"assigned":1,"sibling":3,"other":1}
         assert observed["same_query_and_result_repeats"]==1 and observed["completed_edits"]==1
         assert state["edits"]==[{"call_id":"x","tool":"ticket_apply_patch","path":"src/score.cpp","status":"completed",
-                                 "version":"B","change":"modified","current":True}], state
+                                 "version":edited_version,"change":"modified","current":True}], state
+        score.unlink()
+        missing = sent(ep)[0]["edits"][0]
+        assert missing["current"] is False and missing["current_unknown"] is True, missing
+        score.write_bytes(b"int score = 8;\n")
+        replaced = sent(ep)[0]["edits"][0]
+        assert replaced["current"] is False and not replaced.get("current_unknown"), replaced
+        score.write_bytes(b"int score = 9;\n")
+        assert sent(ep)[0]["edits"][0]["current"] is True
         assert state["last_build"]["exit_code"]==0 and state["last_build"]["current"] and state["last_build"]["mode"]=="default"
         assert state["pending"][0]["call_id"]=="pending"
         assert "LEAK" not in str(inputs) and "obsolete source" not in str(state)
@@ -689,19 +725,55 @@ def exercise(script, root, backend):
         forwarded = len(backend.forwarded)
         assert request(ep,req,thread)[0] == 400 and len(backend.forwarded) == forwarded
         req["input"]=original
-        receipt("pending","ticket_build",4,{},status="cancelled")
+        receipt("pending","ticket_build",4,{},status="cancelled",args=pending_target,processCandidate=pending_candidate)
     # A fresh relay must reconstruct the known outcome and preserve the interrupted call.
     with relay_process(script,root,backend) as ep:
         state, _ = sent(ep)
         assert state["last_build"]["current"] and state["pending"][0]["status"]=="cancelled"
-        save(private/"imports.json",{"files":{"api.hpp":"new"}})
-        assert not sent(ep)[0]["last_build"]["current"]
+        identity_path = private/"identity.json"
+        live = fixture_path(identity_path).read_bytes()
+        for bad, body in ((private/"imports.json",{"files":{"api.hpp":"new"}}),
+                          (identity_path,dict(json.loads(live),group="obsolete"))):
+            save(bad,body)
+            original = fixture_path(bad).read_bytes()
+            before = len(backend.forwarded)
+            code, reason = request(ep,req,thread)
+            assert code>=400 and len(backend.forwarded)==before and fixture_path(bad).read_bytes()==original,(code,reason)
+            if bad==identity_path:
+                fixture_path(bad).write_bytes(live)
+            else:
+                fixture_path(bad).unlink()
+        assert sent(ep)[0]["last_build"]["current"]
         receipt("y","ticket_apply_patch",6,{"ok":True,"status":"modified","version":"C"})
         assert sent(ep)[0]["edits"][0]["version"]=="C"
-        receipt("b2","ticket_build",7,{"ok":True,"kind":"build","system":"go","cwd":"src","exit_code":0,"candidate_version":"shaC",
-                                       "mode":"plugin","artifact_path":"/tmp/b/plugin.so"},
-                importsVersion=digest(fixture_path(private/"imports.json").read_bytes()))
+        original_tools = req["tools"]
+        build_menu = {"type":"function","name":"ticket_build","parameters":{
+            "type":"object","required":["system","cwd"],"additionalProperties":False,"properties":{
+                "cwd":{"type":"string"},"system":{"type":"string","enum":["go","cmake"]},
+                "mode":{"type":"string","enum":["default","plugin","test"]},"fresh":{"type":"boolean"}}}}
+        req["tools"]=[*original_tools,checkpoint_tool,build_menu]
+        def retry_build(key, candidate=None, target=pending_target):
+            receipt(key,"ticket_build",7,dict(target,ok=True,kind="build",exit_code=0,
+                    candidate_version=candidate or pending_candidate,reused=False,original_call_id=key,
+                    evidence_kind="executed",artifact_path="/tmp/b/plugin.so"),args=target,
+                    turn="resume" if key=="b2" else "earlier-"+key,
+                    **({"processCandidate":candidate} if candidate else {}))
+        for key,candidate,target in (("missing-candidate",None,pending_target),
+                                     ("different-candidate",digest(b"other"),pending_target),
+                                     ("different-target",pending_candidate,dict(pending_target,cwd="other"))):
+            retry_build(key,candidate,target)
+            retry_state=sent(ep)[0]
+            assert retry_state["pending_count"]==1 and retry_state["blocking_pending_count"]==0,retry_state
+            assert retry_state["pending"][0]["candidate_version"]==pending_candidate
+        proposal = dict(type="function_call",name="ticket_build",call_id="b2",arguments=json.dumps(pending_target))
+        backend.output = [proposal]
+        before_retry = len(backend.forwarded)
+        sent(ep,[proposal])
+        assert len(backend.forwarded)==before_retry+1
+        backend.output = []
+        retry_build("b2",pending_candidate)
         rebuilt = sent(ep)[0]
+        req["tools"]=original_tools
         assert not rebuilt["pending"] and rebuilt["last_build"]["current"]
         assert (rebuilt["last_build"]["cwd"], rebuilt["last_build"]["mode"], rebuilt["last_build"]["artifact_path"]) == (
             "src", "plugin", "/tmp/b/plugin.so")
@@ -772,7 +844,7 @@ def exercise(script, root, backend):
         assert "rea_inspect" in menu
         assert menu["ticket_checkpoint"]["parameters"]["properties"]["next"]["enum"] == ["inspect","report"]
         assert "il" in menu["rea_inspect"]["parameters"]["properties"]["view"]["enum"]
-        respond("rea_inspect", {"path":"src/Calculator.dll","view":"il","method":"0x06000003","offset":64})
+        respond("rea_inspect", {"path":"src/Calculator.dll","view":"il","method":"0x06000003","expected_sha256":"a"*64,"offset":64})
         before = len(backend.forwarded)
         sent(ep,backend.output)
         assert len(backend.forwarded) == before+1
@@ -811,8 +883,8 @@ def exercise(script, root, backend):
         # path. The recorded receipt is not evidence of a current project file.
         identity_file = private/"identity.json"
         identity = json.loads(fixture_path(identity_file).read_bytes())
-        save(identity_file,dict(identity,projectRoot=str(private/"workspace")))
-        pinned.update(workspace_mode="project",project_root=str(private/"workspace"),
+        save(identity_file,dict(identity,projectRoot=str(workspace)))
+        pinned.update(workspace_mode="project",project_root=str(workspace),
                       output_directory="F:/external/exports/sub",ticket_output_directory="@output/sub")
         save(policy_path,policy)
         external = "@output/sub/result.txt"
@@ -935,12 +1007,12 @@ def exercise(script, root, backend):
         assert "lookup_control" not in sent(ep)[0]["activity"]
         def green(i, candidate, reused=False):
             receipt(str(i),"ticket_build",i,{"ok":True,"kind":"build","system":"cmake","cwd":"library",
-                "exit_code":0,"candidate_version":candidate,"reused":reused},
-                importsVersion=digest(fixture_path(private/"imports.json").read_bytes()))
-        green(40,"candidate-A")
-        green(41,"candidate-A",reused=True)
+                "exit_code":0,"candidate_version":candidate,"reused":reused},processCandidate=candidate)
+        green(40,candidate_version())
+        green(41,candidate_version(),reused=True)
         assert "lookup_control" not in sent(ep)[0]["activity"]
-        green(42,"candidate-B")
+        fixture_path(workspace/"build-trigger.txt").write_bytes(b"changed")
+        green(42,candidate_version())
         respond("ticket_checkpoint",{"next":"report","reason":"Candidate built"})
         backend.output += [{**backend.output[0],"call_id":"conflicting-choice"}]
         rejected_checkpoint("只能选择一个后续动作")
@@ -991,12 +1063,13 @@ def exercise(script, root, backend):
         assert not uncertain["saved_drafts"] and not uncertain["edits"][-1]["current"]
         assert any(p.get("outcome") == "read_current_file_before_retry" and p["path"] == draft["path"]
                    for p in uncertain["pending"])
-        page(68,1,1,"changed",draft["path"])
-        # A read against a previous import generation is not confirmation.
+        receipt("off-root-read","ticket_read_file",68,{"ok":True,"path":draft["path"],"version":"changed",
+                "lines":[{"number":1,"text":"verified","truncated":False}]},args={"path":draft["path"]},
+                cwd=str(root/"other-workspace"))
+        # A receipt against a different root cannot confirm the outcome.
         assert any(p["call_id"] == "lost-write" for p in sent(ep)[0]["pending"])
         receipt("verified-read","ticket_read_file",69,{"ok":True,"path":draft["path"],"version":"changed",
-                "lines":[{"number":1,"text":"verified","truncated":False}]},args={"path":draft["path"]},
-                importsVersion=digest(fixture_path(private/"imports.json").read_bytes()))
+                "lines":[{"number":1,"text":"verified","truncated":False}]},args={"path":draft["path"]})
         assert not any(p["call_id"] == "lost-write" for p in sent(ep)[0]["pending"])
         req["tools"] = previous_tools
         req["input"]=[*old, {"type":"compaction","encrypted_content":"opaque"}]
@@ -1009,14 +1082,12 @@ def exercise(script, root, backend):
     # larger discovery result. Inspect the actual outgoing Responses payload at the peer.
     original_thread, thread = thread, "pricing-thread"
     req["tools"] = [{"type":"function","name":"collaboration_inbox"}]
-    source = fixture_path(private/"workspace/src/pricing.cpp")
+    source = fixture_path(workspace/"src/pricing.cpp")
     source.parent.mkdir(parents=True, exist_ok=True)
     lines = ["constexpr int tax = 4;", "int price(int n) {", "    return n * tax;", "}",
              "// deliberately unobserved", "int round_up = 0;"]
     source.write_bytes(("\n".join(lines)+"\n").encode())
     sha = digest(source.read_bytes())
-    fixture_path(private/"imports.json").unlink()
-    generation = digest(b"")
     history = hist[:3]
     req["input"] = history
     req["client_metadata"]["x-codex-turn-metadata"] = json.dumps({"turn_id":"resume"})
@@ -1027,8 +1098,8 @@ def exercise(script, root, backend):
     save(policy_path,policy)
     backend.counted = []
 
-    def record(key, name, tm, args, body, legacy=True):
-        receipt(key,name,tm,body,args=args,importsVersion=generation,legacy=legacy,
+    def record(key, name, tm, args, body):
+        receipt(key,name,tm,body,args=args,
                 status="failed" if body.get("ok") is False else "completed")
         history.extend([{"type":"function_call","name":name,"call_id":key,"arguments":json.dumps(args)},
                         {"type":"function_call_output","call_id":key,"output":[
@@ -1092,12 +1163,11 @@ def exercise(script, root, backend):
         edited, inputs = sent(ep)
         assert edited["edits"][-1]["version"] == new_sha and not edited["reads"]
         assert inputs[-len(history):]==history and sha not in str(edited["reads"])
-        # A build preserves source, and an unrelated import need not invalidate an
-        # unstamped source read whose exact bytes can still be authenticated.
+        # Exact source reads survive a build and an unrelated live edit.
         sha, lines = new_sha, ["constexpr int tax = 9;"]
         page("new-price",29,1,1)
-        receipt("build-price","ticket_build",30,{"kind":"build","exit_code":0,"candidate_version":"pricing-v2"},
-                importsVersion=generation)
+        receipt("build-price","ticket_build",30,{"kind":"build","exit_code":0,"candidate_version":candidate_version()},
+                processCandidate=candidate_version())
         req["input"] = [{"type":"compaction","encrypted_content":"opaque"}]
         rebuilt, _ = sent(ep)
         assert rebuilt["last_build"]["current"] and rebuilt["reads"][0]["exact_excerpts"][0]["text"] == lines[0]
@@ -1105,41 +1175,41 @@ def exercise(script, root, backend):
             for i, (name, args, key) in enumerate((
                     ("ticket_list_directory", {}, "entries"), ("ticket_search_text", {"query":"price"}, "matches"),
                     ("ticket_find_files", {"pattern":"*.cpp"}, "matches"))):
-                record(f"lookup-{tm+i}",name,tm+i,{"path":f"fixtures/{tm}", **args},{"ok":True,key:[]},legacy=False)
+                record(f"lookup-{tm+i}",name,tm+i,{"path":f"fixtures/{tm}", **args},{"ok":True,key:[]})
         lookups(31)
         assert len(sent(ep)[0]["recent_discovery_pages"]) == 3
-        save(private/"imports.json", {"files":{"api.hpp":"next"}})
+        fixture_path(workspace/"api.hpp").write_bytes(b"next")
+        receipt("unrelated-live-edit","ticket_apply_patch",34,{"ok":True,"status":"modified","version":digest(b"next")},
+                args={"path":"api.hpp"})
         clean, _ = sent(ep)
         assert clean["reads"] == rebuilt["reads"] and "recent_discovery_pages" not in clean
-        clock_ms = fixture_path(private/"imports.json").stat().st_mtime_ns//1_000_000 + 1
-        generation = digest(fixture_path(private/"imports.json").read_bytes())
+        clock_ms = fixture_path(workspace/"api.hpp").stat().st_mtime_ns//1_000_000 + 1
         lookups(clock_ms)
         assert len(sent(ep)[0]["recent_discovery_pages"]) == 3
         save(private/"imports.json", {"files":{"api.hpp":"next"},"pending":{"path":"src/pricing.cpp"}})
-        pending, _ = sent(ep)
-        assert not pending["reads"] and "recent_discovery_pages" not in pending
-        save(private/"imports.json", {"files":{"src/pricing.cpp":"different"}})
+        before = len(backend.forwarded)
+        assert request(ep,req,thread)[0]>=400 and len(backend.forwarded)==before
+        fixture_path(private/"imports.json").unlink()
         source.write_bytes(b"constexpr int tax = 12;\n")
         assert not sent(ep)[0]["reads"]
 
         # Actual Qt receipt shapes, a failed compile buried in verbose build output,
         # then the next turn and an opaque history restoration.
-        generation = digest(fixture_path(private/"imports.json").read_bytes())
         history = hist[:3]
         req["input"] = history
         report_lines = ["compiling fixture target " + str(i) + "."*130 for i in range(180)]
         report_lines[80:82] = ["src/pricing.cpp(12,7): error: missing rate", "src/tax.cpp:6:3: undefined symbol"]
         failure = {"ok":False,"kind":"build","system":"cmake","cwd":"src","exit_code":1,
-                   "candidate_version":"broken-candidate","output":"\n".join(report_lines),"truncated":True}
+                   "candidate_version":digest(b"broken-candidate"),"output":"\n".join(report_lines),"truncated":True}
         tm = clock_ms + 100
-        record("pricing-red","ticket_build",tm,{"cwd":"src","system":"cmake"},failure,legacy=False)
+        record("pricing-red","ticket_build",tm,{"cwd":"src","system":"cmake"},failure)
         for i in range(2):
             record("changes-"+str(i),"ticket_get_changes",tm+1+i,{},{"ok":True,"changes":[]})
         failed, inputs = sent(ep)
         build = failed["last_build"]
         assert build["call_id"] == "pricing-red" and build["current"] and build["exit_code"] == 1
         assert failed["last_failure"]["exit_code"] == 1 and "tool_failed" not in str(failed["last_failure"])
-        assert build["candidate_version"] == "broken-candidate"
+        assert build["candidate_version"] == digest(b"broken-candidate")
         notes = build["diagnostics"]
         assert notes["source_truncated"] and len(notes["lines"]) + notes["omitted_lines"] == 180
         assert {"line":81,"text":report_lines[80]} in notes["lines"] and {"line":82,"text":report_lines[81]} in notes["lines"]
@@ -1153,10 +1223,16 @@ def exercise(script, root, backend):
         write = sent(ep)[0]["last_failure"]
         assert write["call_id"]=="failed-write" and write["code"]=="CONTEXT_MISMATCH" and "exactly one" in write["message"]
         record("fixed-write","ticket_apply_patch",tm+4,args,{"ok":True,"status":"modified","version":"fixed"})
-        assert not sent(ep)[0]["last_build"]["current"] and sent(ep)[0]["last_failure"] is None
+        repaired = sent(ep)[0]
+        assert not repaired["last_build"]["current"] and repaired["last_failure"]["call_id"]=="pricing-red",repaired
+        assert repaired["unresolved_build_count"]==1 and repaired["unresolved_build_failures"]==[repaired["last_failure"]]
         record("pricing-green","ticket_build",tm+5,{"cwd":"src","system":"cmake"},
-               {**failure,"ok":True,"exit_code":0,"candidate_version":"fixed","output":"success"},legacy=False)
-        passed = sent(ep)[0]["last_build"]
+               {**failure,"ok":True,"exit_code":0,"candidate_version":digest(b"fixed"),"output":"success",
+                "original_call_id":"pricing-green","evidence_kind":"executed","reused":False})
+        verified = sent(ep)[0]
+        assert verified["last_failure"] is None and not verified.get("unresolved_build_count"),verified
+        assert verified["build_failure_history"][-1]["call_id"]=="pricing-red",verified
+        passed = verified["last_build"]
         assert passed["call_id"]=="pricing-green" and passed["current"] and "diagnostics" not in passed
 
     # Two large pages compete for the same file's pinned-source allowance. The
@@ -1170,11 +1246,11 @@ def exercise(script, root, backend):
     sha = digest(source.read_bytes())
     history = hist[:3]
     record("patch-site","ticket_search_text",1,{"path":"src/pricing.cpp","query":"field_53"},
-           {"ok":True,"matches":[{"path":"src/pricing.cpp","line":53}]},legacy=False)
+           {"ok":True,"matches":[{"path":"src/pricing.cpp","line":53}]})
     page("early-page",2,40,159)
     page("later-page",3,159,281)
     record("change-here","ticket_checkpoint",4,{"next":"change","reason":"Correct the public value."},
-           {"ok":True,"next":"change","reason":"Correct the public value."},legacy=False)
+           {"ok":True,"next":"change","reason":"Correct the public value."})
     original_tools = req["tools"]
     req["tools"] = [*original_tools, {"type":"function","name":"ticket_apply_patch"},
                     {"type":"function","name":"ticket_read_file"}]
@@ -1198,7 +1274,7 @@ def exercise(script, root, backend):
         tail = "SYNTHETIC-UNOBSERVED-TAIL"
         text = "x" * 600 + tail
         data = ("  first\n" + text + "\n\tlast\nunread\n").encode()
-        fixture_path(private / "workspace" / path).write_bytes(data)
+        fixture_path(workspace / path).write_bytes(data)
         args = {"path": path, "start_line": 1, "line_count": 3}
         body = {"ok": True, "path": path, "version": digest(data), "next_line": 4, "lines": [
             {"number": 1, "text": "  first", "truncated": False},
@@ -1224,14 +1300,14 @@ def exercise(script, root, backend):
             path = f"src/source-{i}.txt"
             text = f"synthetic source {i} before replacement"
             data = (text + "\n").encode()
-            fixture_path(private / "workspace" / path).write_bytes(data)
+            fixture_path(workspace / path).write_bytes(data)
             record(f"source-{i}", "ticket_read_file", i+1, {"path": path, "start_line": 1, "line_count": 1},
                    {"ok": True, "path": path, "version": digest(data), "next_line": 0,
                     "lines": [{"number": 1, "text": text, "truncated": False}]})
         _, inputs = sent(ep)
         original = "synthetic source 0 before replacement"
         assert original in json.dumps(inputs)
-        fixture_path(private / "workspace/src/source-0.txt").write_bytes(b"changed outside the active turn\n")
+        fixture_path(workspace / "src/source-0.txt").write_bytes(b"changed outside the active turn\n")
         refreshed, inputs = sent(ep)
         assert all(r["path"] != "src/source-0.txt" for r in refreshed["reads"])
         assert original not in json.dumps(refreshed) and inputs[-len(history):]==history
@@ -1249,7 +1325,7 @@ def exercise(script, root, backend):
              "responder":"tests", "requester":actor}
     old = {"action":"deliver","actor":"tests","snapshot":"immutable-v1","paths":["tests/test.cpp"],"note":"Test score"}
     newer = {**old, "snapshot":"unreviewed-v2", "note":"later delivery"}
-    save(root/"collaboration-dispatch.json", {"jobs":[job, {**job,"eventId":"review-2","kind":"review",
+    save(root/"collaboration-dispatch.json", {"version":1,"turns":[],"jobs":[job, {**job,"eventId":"review-2","kind":"review",
          "number":2,"revision":3,"turn":"review-turn"}]})
     save(root/"collaborations/2.json", {**other, "title":"Verify score", "acceptance":"expect 9",
          "parentNumber":1,"parentRevision":2,"events":[{"action":"create"},{"action":"accept"},old,{"action":"return"},newer]})
@@ -1288,7 +1364,7 @@ def exercise(script, root, backend):
     note = "R1 returned no score on the public path."
     events = [{"action":"create"},{"action":"accept"},{"action":"deliver","actor":actor,"note":"sent v1"},
               {"action":"sign"},{"action":"reopen","note":note,"signedDeliveryVersion":1}]
-    save(root/"collaboration-dispatch.json",{"jobs":[repair]})
+    save(root/"collaboration-dispatch.json",{"version":1,"turns":[],"jobs":[repair]})
     save(root/"collaborations/1.json",dict(boundary,title="Fix score",acceptance="expect 9",origin=origin,events=events))
     save(root/"collaborations/2.json",{**sibling,"events":[*events[:-1],{**events[-1],"note":"PRIVATE-SIBLING-DEFECT"}]})
     ReceiptManifest(root,"demo",actor,1,5,"snapshot")
@@ -1318,15 +1394,15 @@ def exercise(script, root, backend):
             if not review:
                 # Supply a local file and the durable receipt format consumed by the relay.
                 path, line = "src/pricing.cpp", 53
-                data = fixture_path(private/"workspace"/path).read_bytes()
+                data = fixture_path(workspace/path).read_bytes()
                 evidence = data.decode().splitlines()[line-1]
                 active = {**env,"title":"Inventory the score source","acceptance":"Report the declaration on line 53",
                           "events":events,"workflowSummary":workflow_summary(len(events))}
                 order_file = root/f"collaborations/{number}.json"
                 save(order_file,active)
-                save(root/"collaboration-dispatch.json",{"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
+                save(root/"collaboration-dispatch.json",{"version":1,"turns":[],"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
                 receipt("inventory-source","ticket_read_file",70,{"ok":True,"path":path,"version":digest(data),
-                        "lines":[{"number":line,"text":evidence,"truncated":False}]},turn=turn,importsVersion=generation,
+                        "lines":[{"number":line,"text":evidence,"truncated":False}]},turn=turn,
                         args={"path":path,"start_line":line,"line_count":1})
                 req["input"] = history
                 req["tools"] = specs
@@ -1360,7 +1436,7 @@ def exercise(script, root, backend):
             # Seed the collaboration event as a separate executor acknowledgement.
             events.append({"action":action,"actor":actor,"operation":op,**({"note":note} if not review else {})})
             save(root/f"collaborations/{number}.json", {**env,"events":events})
-            save(root/"collaboration-dispatch.json", {"jobs":[], "turns":[{"owner":actor,"turn":turn,
+            save(root/"collaboration-dispatch.json", {"version":1,"jobs":[], "turns":[{"unfinished":False,"owner":actor,"turn":turn,
                  "number":number,"revision":rev,"kind":env["kind"],"eventId":env["event_id"]}]})
             ack = {"number":number,"revision":rev+1,"delivery_version":1,"requester":env["requester"],
                        "responder":env["responder"],"status":{"deliver":"delivered","sign":"signed","return":"returned"}[action]}
@@ -1389,7 +1465,7 @@ def exercise(script, root, backend):
                 # An active assignment with no durable delivery still reaches inference.
                 save(root/"collaborations/1.json",{**env,"title":"Active work","acceptance":"Confirm",
                                                    "events":events[:-1]})
-                save(root/"collaboration-dispatch.json",{"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
+                save(root/"collaboration-dispatch.json",{"version":1,"turns":[],"jobs":[{**job,"turn":turn,"resumedFrom":""}]})
                 req["input"][-2]["call_id"]=req["input"][-1]["call_id"]=key
                 assert request(ep,req,thread)[0]==200 and len(backend.forwarded)==before+1
                 print("PASS: voluntary report used the matching local checkpoint receipt; delivery note and terminal receipt verified")

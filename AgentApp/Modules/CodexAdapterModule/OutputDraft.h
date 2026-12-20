@@ -18,13 +18,6 @@ inline QString digest(const QJsonArray& values) {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 }
 
-// The original turn id doesn't exist yet when the first request is billed.
-// Anchor on its predecessor so sending the same prompt again starts a new
-// task and replaying the native thread reconstructs the same accounting id.
-inline QString taskId(const QString& session, const QString& thread, const QString& predecessor, const QString& prompt) {
-    return digest({session,thread,predecessor,prompt});
-}
-
 inline QJsonObject progress(const Draft& draft) {
     auto tail = draft.text.right(256);
     if (!tail.isEmpty() && tail.front().isLowSurrogate()) tail.remove(0,1);

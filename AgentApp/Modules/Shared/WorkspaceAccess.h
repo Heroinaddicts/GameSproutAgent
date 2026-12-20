@@ -9,7 +9,7 @@
 #include <QtEndian>
 #include <functional>
 #include <utility>
-#ifdef Q_OS_LINUX
+#if defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
 #include <cerrno>
 #include <sys/stat.h>
 #endif
@@ -42,6 +42,10 @@ public:
         if (!file_.isOpen() && !open()) return false;
 #ifdef Q_OS_WIN
         path = path.toCaseFolded();
+#elif defined(Q_OS_MACOS)
+        // A lock can conservatively conflict across aliases. Never fold a
+        // grant or the path opened for I/O, even on a case-insensitive volume.
+        path = path.normalized(QString::NormalizationForm_D).toCaseFolded();
 #endif
         QDeadlineTimer deadline(waitMs);
         for (qsizetype i = 0; i < path.size(); ) {
@@ -96,7 +100,7 @@ private:
 #ifdef Q_OS_WIN
         BY_HANDLE_FILE_INFORMATION metadata{};
         return GetFileInformationByHandle(handle(),&metadata) && metadata.nNumberOfLinks == 1;
-#elif defined(Q_OS_LINUX)
+#elif defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
         struct stat metadata{};
         return !::fstat(file_.handle(),&metadata) && S_ISREG(metadata.st_mode)
             && metadata.st_nlink == 1 && metadata.st_uid == ::geteuid();
@@ -121,7 +125,7 @@ private:
         const DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
         if (LockFileEx(handle(),flags,0,1,0,&position)) return true;
         busy_ = GetLastError() == ERROR_LOCK_VIOLATION;
-#elif defined(Q_OS_LINUX) && defined(F_OFD_SETLK)
+#elif (defined(Q_OS_LINUX) || defined(Q_OS_MACOS)) && defined(F_OFD_SETLK)
         struct flock lock{};
         lock.l_type = exclusive ? F_WRLCK : F_RDLCK;
         lock.l_whence = SEEK_SET;

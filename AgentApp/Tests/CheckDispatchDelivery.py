@@ -336,7 +336,8 @@ class Peer(Responses):
 def exercise(agent, driver, root, peer, projection):
     exe = agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
     command, env = prepare_driver(agent, driver, exe, root)
-    env["AGENTAPP_REA_ROOT"] = str(Path(__file__).resolve().parents[2] / "runtime/rea")
+    from ReaInspection import configure_runtime
+    configure_runtime(root, env, True, agent)
     profile, project, external = root / "profile", root / "project", root / "external"
     home = profile / "codex"
     for folder in (project, external, home):

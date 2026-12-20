@@ -110,12 +110,27 @@ class CollaborationViewTest final : public IAgentView {
         auto* open=widget<QPushButton>("openCollaboration");
         for(auto* action:menu->actions()) if(action->text()==open->text()) action->trigger();
         check(widget<QComboBox>("collaborationRequests")->isVisibleTo(window_), "Session menu did not open collaboration");
+        QString error;
+        check(projects_->SelectProject("other",error),error);
+        QCoreApplication::processEvents();
+        auto* reason=widget<QLabel>("recipientHint");
+        auto* createButton=widget<QPushButton>("newCollaboration");
+        check(sessions_->ActiveSessionId("other")=="other-ed" && !widget<QComboBox>("requestRecipient")->count() &&
+              !createButton->isEnabled() && !widget<QPushButton>("submitRequest")->isEnabled() &&
+              reason->isVisibleTo(window_) && reason->text().contains(QStringLiteral("暂无可接单")) &&
+              reason->text().contains(QStringLiteral("职责会话")) && createButton->toolTip()==reason->text() &&
+              createButton->accessibleDescription()==reason->text(),"No-recipient reason was hidden");
+        check(projects_->SelectProject("game",error),error);
+        QCoreApplication::processEvents();
+        check(createButton->isEnabled() && reason->isHidden(),"Recipient hint survived a project switch");
         click("newCollaboration");
         auto* hint = widget<QLabel>("workflowHint");
         check(hint->isVisibleTo(window_) && hint->text().contains(QStringLiteral("按任务自动匹配"))
               && !window_->findChild<QComboBox*>("requestWorkflow"), "Workflow should be selected automatically");
         auto* target = widget<QComboBox>("requestRecipient");
-        check(target->count() == 2 && target->findData("rt") >= 0 && target->findData("other-ed") < 0, "Incorrect project peers");
+        check(target->count()==1 && target->currentData()=="rt" && target->findData("other-ed")<0 &&
+              target->findData("ed")<0 && target->findData("4d8f5798-c428-5989-8939-6327864caee5")<0,
+              "Recipients must exclude the coordinator, the requester and other projects");
         target->setCurrentIndex(target->findData("rt"));
         widget<QLineEdit>("requestTitle")->setText(QStringLiteral("共享现有资源句柄声明"));
         widget<QPlainTextEdit>("requestNote")->setPlainText(QStringLiteral("附上资源句柄声明示例供 Editor 参考。"));

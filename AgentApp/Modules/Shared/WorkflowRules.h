@@ -402,7 +402,7 @@ inline void observe(QJsonObject& state, const QString& tool, const QString& call
     }
     if (!ok || state.value("build").toObject()["candidate_version"] != receipt["candidate_version"])
         detail::invalidate(state);
-    if (!ok) return;
+    if (!ok || !state.value("failedTests").toArray().isEmpty()) return;
     state["build"] = proof;
     if (mode == "standard") return; // Keep the standard work stage, with evidence for its contract.
     if (mode == "spec") {
@@ -423,7 +423,8 @@ inline void returned(QJsonObject& state) {
 // The assignment's targets survive failed runs and revision changes. Each
 // needs its own current host-observed test, on one and the same candidate.
 inline bool independentTests(const QJsonObject& state, int executionRevision, const QString& candidate) {
-    if (!verificationOnly(state) || executionRevision < 1 || !detail::validCandidate(candidate)) return false;
+    if (!verificationOnly(state) || executionRevision < 1 || !detail::validCandidate(candidate) ||
+        !state["failedTests"].toArray().isEmpty()) return false;
     const auto required = state["verificationTargets"].toArray();
     if (required.isEmpty()) return false;
     const auto calls = state["observedCalls"].toArray();
@@ -449,11 +450,43 @@ inline bool independentTests(const QJsonObject& state, int executionRevision, co
     return passed.size() == required.size();
 }
 
+// Never suggest an incomplete invocation when the verifier has not yet
+// established a real target. CMake accepts default builds only by omission.
+inline QString buildInstruction(const QJsonObject& target) {
+    const auto system = target["system"].toString();
+    const auto cwd = target["cwd"].toString();
+    const auto mode = target["mode"].toString();
+    if ((system != "go" && system != "cmake") || cwd.trimmed().isEmpty() ||
+        (mode != "test" && mode != "default" && !(system == "go" && mode == "plugin")))
+        return mode == "test"
+            ? QStringLiteral("确认构建系统 system 和工作目录 cwd 后，用 ticket_build 设置 mode=test 和 fresh=true 复验")
+            : QStringLiteral("确认构建系统 system、模式和工作目录 cwd 后，用 ticket_build 设置 fresh=true 复验");
+    const auto option = system == "cmake" && mode == "default" ? QString{} : QStringLiteral("mode=%1, ").arg(mode);
+    return QStringLiteral("执行 ticket_build(system=%1, cwd=%2, %3fresh=true)").arg(system,cwd,option);
+}
+
+inline QString verificationInstruction(const QJsonObject& state) {
+    QStringList instructions;
+    for (const auto value : state["verificationTargets"].toArray())
+        instructions.append(buildInstruction(value.toObject()));
+    if (instructions.isEmpty()) return buildInstruction({{"mode","test"}});
+    return instructions.join(QStringLiteral("，再"));
+}
+
 namespace detail {
+inline QString failedTestHint(const QJsonObject& state) {
+    const auto failed = state["failedTests"].toArray();
+    if (failed.isEmpty()) return {};
+    const auto target = failed.first().toObject();
+    return QStringLiteral("请在当前候选上%1，失败版本 %2。")
+        .arg(buildInstruction(target),target["candidate_version"].toString());
+}
+
 // Only the historical projection omits the attachment list. An actual
 // delivery always supplies it, including when the list is empty.
 inline QString deliveryCheck(const QJsonObject& state, const QStringList* paths) {
     const auto mode = state["mode"];
+    if (const auto reason = failedTestHint(state); !reason.isEmpty()) return reason;
     if ((mode == "standard" && !requiresBuild(state)) || (mode == "explore" && (!paths || paths->isEmpty()))) return {};
     if (mode == "explore") return QStringLiteral("探索只交付分析，不附带文件。");
     if (mode != "standard" && mode != "change" && mode != "debug" && mode != "spec") return QStringLiteral("工作流无效。");
@@ -510,7 +543,7 @@ inline QJsonObject summary(const QJsonObject& state, int revision = 1, bool dire
     if (!build.isEmpty()) out["build"] = build;
     if (mode == "standard") next = QStringLiteral("按工单验收条件交付，说明实际完成的验证。");
     if (verificationOnly(state)) {
-        next = QStringLiteral("针对当前集成版本独立运行 ticket_build(mode=test, fresh=true)，通过后再交付。");
+        next = QStringLiteral("请在同一候选版本上独立%1，通过后再交付。").arg(verificationInstruction(state));
         const auto retry = state["revalidation"].toObject();
         if (!retry.isEmpty()) {
             out["revalidation"] = retry;
@@ -542,8 +575,7 @@ inline QJsonObject summary(const QJsonObject& state, int revision = 1, bool dire
         } else if (stage == "retest") {
             missing.append("同一目标的成功回执");
             const auto failure = state["failure"].toObject();
-            next = QStringLiteral("用 ticket_build 复验 %1 目录的 %2 目标，保持 %3 模式。")
-                .arg(failure["cwd"].toString(),failure["system"].toString(),failure["mode"].toString());
+            next = QStringLiteral("请在修复后%1，复验原失败目标。").arg(buildInstruction(failure));
         } else if (stage == "escalated") {
             actions.append("resume");
             missing.append("主程复核");
@@ -604,6 +636,11 @@ inline QJsonObject summary(const QJsonObject& state, int revision = 1, bool dire
         next = QStringLiteral("规格已同步，发起人可以归档。");
     } else if (stage == "ready" && !verificationOnly(state)) {
         next = QStringLiteral("交付已验证的修改文件，说明实际检查结果和剩余风险。");
+    }
+    if (const auto hint = detail::failedTestHint(state); !hint.isEmpty()) {
+        out["failedTests"] = state["failedTests"];
+        missing.append(hint);
+        if (state["revalidation"].toObject()["state"] != "blocked") next = hint;
     }
     // The relay intersects this complete partition with the actual native catalog.
     // Requester actions (resume/archive) never grant the executor a workflow step.

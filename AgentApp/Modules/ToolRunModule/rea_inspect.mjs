@@ -49,9 +49,10 @@ async function inspect() {
         .filter(Boolean).join(" · ");
     const needle = query.toLowerCase();
     const items = [];
+    const directions = view === "compare" ? [] : undefined;
     let truncated = false, matched = 0, next;
     let summary;
-    function add(value) {
+    function add(value, direction) {
         if (!value) return true;
         const line = clean(value);
         const folded = needle ? line.toLowerCase() : line;
@@ -82,6 +83,7 @@ async function inspect() {
             start = Math.max(0, Math.min(offset - before, line.length - maxItem));
         }
         items.push(line.slice(start, start + maxItem).toWellFormed());
+        if (directions) directions.push(direction);
         return true;
     }
     if (view === "il") {
@@ -150,7 +152,7 @@ async function inspect() {
         } else throw Error();
         if (report.coverage?.status === "partial") truncated = true;
     }
-    return { ok: true, summary: summary ?? (label + " · " + view + " · " + items.length + " shown"), items, truncated, next_offset: next };
+    return { ok: true, summary: summary ?? (label + " · " + view + " · " + items.length + " shown"), items, directions, truncated, next_offset: next };
 }
 
 try {

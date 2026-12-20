@@ -152,8 +152,10 @@ bool Policy::acceptsExternalFile(const QString& path) const {
 
 bool Policy::acceptsTicketFile(const ProjectToolCall& call, const QStringList& scope) const {
     const auto path = call.arguments.value("path").toString();
+    const auto kind = call.arguments.value("kind");
+    const bool stage = call.name == "ticket_stage_text" && (kind == "more" || kind == "file");
     if (readOnly || verificationOnly || call.arguments.contains("root") ||
-        (call.name != "ticket_create_file" && !(call.name == "ticket_stage_text" && call.arguments.value("kind") == "file")))
+        (call.name != "ticket_create_file" && !stage))
         return false;
     if (ProjectOutputPath::isReserved(ticketPrefix))
         return !call.arguments.contains("cwd") && acceptsExternalFile(path);

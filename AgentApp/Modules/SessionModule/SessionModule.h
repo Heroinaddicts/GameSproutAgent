@@ -34,8 +34,10 @@ private:
         QString queuedRequirementId;
         int queuedSpecRevision = -1;
         qint64 queuedDispatchNumber = 0;
-        QString unconfirmedText;
-        QString queuedSubmissionId;
+        QString sendingDraft;
+        QMap<QString,QString> pendingTasks; // Native submission -> stable task ID.
+        QMap<QString,QString> turnTasks;    // Native turn -> stable task ID.
+        bool reconcilingDrafts = false;
         bool resumingRequirement = false;
         QString turnId;
         QString lastTurnStatus;
@@ -65,7 +67,7 @@ private:
     bool SetApprovalMode(const QString& sessionId, AgentApprovalMode mode, QString& error) override;
     bool SetModelProfile(const QString& sessionId, const QString& profileId, QString& error) override;
     bool AssignModel(AgentSession& session, const QString& id, QString& error) const;
-    bool HasPendingModelWork(const AgentSession& session, bool includeWaiting = true) const;
+    bool HasPendingModelWork(const AgentSession& session, qint64 resumeReview = 0) const;
     bool CollectIdleSessions(const QString& projectId, QStringList& ids, QString& error) const;
     std::shared_ptr<const IProjectRemovalGuard::Check> removalCheck_;
     void DropRemovedSessions();
@@ -84,6 +86,15 @@ private:
     void Submit(const AgentSession& session, const QString& text, const QStringList& directories,
                 qint64 dispatchNumber, const QString& requirementId, int frozenSpecRevision,
                 const INativeSkills::Selection& skills);
+    bool TakeDraft(const QString& sessionId, const QString& id, AgentDraft& draft, QString& error) override;
+    QStringList PendingSubmissionIds(const QString& actor, const QString& thread) const override;
+    QString PendingTaskIdentity(const QString& actor, const QString& thread, const QString& submissionId) const override;
+    bool RejectPendingSubmission(const QString& actor, const QString& thread,
+                                 const QString& submissionId, QString& error) override;
+    QString TaskIdentity(const QString& sessionId, const QString& threadId, const QString& sourceTurn) const override;
+    bool LoadDrafts(const AgentSession& session, const QJsonObject& row, State& state, QString& error) const;
+    bool SaveDrafts(const State& state, QJsonObject& row, QString& error) const;
+    bool ConfirmInput(const CodexChatEvent& event, State& state);
     bool Interrupt(const QString& sessionId, QString& error) override;
     bool InterruptTurn(const QString& sessionId, QString& error, bool userRequested);
     quint64 Subscribe(std::function<void(const QString&)> listener) override;
@@ -103,7 +114,11 @@ private:
     void Handle(const CodexChatEvent& event);
     static void PreserveUnconfirmed(State& state);
     static void PutMessage(State& state, const QString& itemId, const QString& turn, const QString& role, const QString& text);
-    QList<SessionDispatchReceipt> DispatchReceipts(const QString& sessionId) const override;
+    QList<SessionDispatchReceipt> DispatchReceipts(const QString& sessionId, qsizetype first, qsizetype end) const override;
+    void IndexReceipts(const CollaborationRequest& ticket);
+    struct ReceiptRef { qint64 number; int revision; };
+    QHash<QStringList,QList<ReceiptRef>> receiptsByTurn_;
+    QHash<qint64,int> indexedRevisions_;
     void Notify(const QString& id);
 
     struct Dispatch {
@@ -176,7 +191,7 @@ private:
     void RetryDispatchConnection(const QString& owner);
     void DispatchEvent(const CodexChatEvent& event, bool clearedProvisionalThread = false);
     void PrepareExecution(const AgentSession& session, qint64 dispatchNumber);
-    bool RecordProjectTurnSubmission(const QString& owner,const QString& text,const QString& queuedSubmissionId) override;
+    bool RecordProjectTurnSubmission(const QString& owner,const QString& text,const QString& queuedSubmissionId, const QString& sourceTurn) override;
     void FinishDispatch(Dispatch& job, const QString& status, const QString& error,
                         CodexRecovery recovery = CodexRecovery::None);
     QString DispatchEnvelope(const Dispatch& job) const;

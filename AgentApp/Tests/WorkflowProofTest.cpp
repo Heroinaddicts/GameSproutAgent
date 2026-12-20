@@ -44,10 +44,8 @@ void testDeliveryContract(ProjectToolCall call, CollaborationRequest request, QL
     call.threadId = "thread";
     call.turnId = "first";
     call.callId = "same-id";
-    // The supervisor includes directories in the candidate identity. Its
-    // private input map only contains files.
-    const QJsonArray inventory{QJsonArray{"Common",QJsonValue::Null},
-        QJsonArray{"Common/lib.go",inputs["Common/lib.go"]},QJsonArray{"Owner",QJsonValue::Null},
+    // Empty directories created to represent a worker's scope are not source inputs.
+    const QJsonArray inventory{QJsonArray{"Common/lib.go",inputs["Common/lib.go"]},
         QJsonArray{path,inputs[path]}};
     const auto candidate = sha(QJsonDocument(inventory).toJson(QJsonDocument::Compact));
     const QJsonObject passed{{"kind","build"},{"system","go"},{"mode","test"},{"cwd","Owner"},
@@ -81,6 +79,8 @@ void testDeliveryContract(ProjectToolCall call, CollaborationRequest request, QL
     check(!valid(),"workflow claim with no matching manifest");
     save(passed);
     check(valid(),"supervised test with matching inputs");
+    check(QDir(root).mkdir("empty-qa") && valid() && QDir(root).rmdir("empty-qa"),
+          "Adding an empty verifier directory changed the source candidate");
     check(signable(files.first().sha256) && !signable(sha("other")),"signed snapshot must match tested bytes");
     const auto flow = request.workflow;
     check(DeliveryContract::checkSnapshot(flow,{path},files).isEmpty(),"signed exact bytes");
@@ -359,6 +359,37 @@ void testIntegration() {
     check(!verify(),"implementation cannot sign for an independent verification assignment");
     run(2,"tests1","test");
     check(verify(),"the verification ticket needs no attachment");
+    // This branch has a signed child and grandchild. Revoking only the root
+    // must remove both obligations without erasing any historical signature.
+    auto cancelled=records[1];
+    cancelled.number=3;
+    cancelled.status="withdrawn";
+    records.insert(3,cancelled);
+    for (int n:{4,5}) {
+        auto child=records[2];
+        child.number=n;
+        child.parentNumber=n-1;
+        child.parentRevision=2;
+        child.origin={};
+        child.requesterId=records[n-1].responderId;
+        child.responderId="retired-"+QString::number(n);
+        records.insert(n,child);
+    }
+    auto activeOnly=[&] {
+        const auto selected=group();
+        check(selected.size()==2 && selected.at(0).number==1 && selected.at(1).number==2 &&
+              IntegrationAcceptance::group(records,records[4]).isEmpty() &&
+              IntegrationAcceptance::group(records,records[5]).isEmpty() &&
+              records[4].status=="signed" && records[5].status=="signed","Withdrawn descendants polluted selection");
+    };
+    activeOnly();
+    check(verify(),"Withdrawn peers blocked the surviving same-version proof");
+    const auto valid=records.take(2);
+    check(group().isEmpty(),"Retired verification substituted for the only valid verifier");
+    records[1].status="withdrawn";
+    check(group().isEmpty(),"A signed descendant completed an entirely withdrawn group");
+    records[1].status="delivered";
+    records.insert(2,valid);
     source = "second";
     writeFile(root+"/main.go",source);
     run(1,"compile2","default");
@@ -367,7 +398,9 @@ void testIntegration() {
     run(2,"other","test","Other");
     check(!verify() && error.contains("cwd=."),"wrong test target");
     run(2,"tests2","test");
+    activeOnly();
     check(verify(),"rerun against current candidate");
+    for (int n:{3,4,5}) records.remove(n);
     run(2,"failed","test",".",false);
     check(!verify(),"last successful manifest cannot hide a subsequent failure");
     run(2,"cache","test",".",true,true);

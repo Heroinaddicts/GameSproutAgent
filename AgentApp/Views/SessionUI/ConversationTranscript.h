@@ -28,8 +28,10 @@ public:
     void Display(const QString& session, const QString& thread, const AgentConversation& chat,
                  const QList<SessionDispatchReceipt>& receipts, const QSet<qint64>& ticketNumbers, const IAgentHistory& history,
                  const QSet<qint64>& blockedTickets = {}, const QList<ConversationDelivery>& deliveries = {},
-                 const QString& projectRoot = {}, const QHash<QString,QStringList>& publishedFiles = {});
+                 const QString& projectRoot = {}, const QHash<QString,QStringList>& publishedFiles = {},
+                 const QHash<QString,QString>& acceptanceFailures = {});
     void InvalidateThinking(const AgentTraceRef& actor);
+    void ResumeLiveProgress();
     struct TurnProgress {
         QString currentTool, lastReceipt;
         bool processingReceipt=false, answering=false;
@@ -103,6 +105,6 @@ private:
     TurnProgress progress_;
     QHash<QString,qint64> reviewTickets_;
     QHash<QString,bool> thinkingOpen_;
-    QHash<QString,qsizetype> thinkingPageEnd_;
+    QHash<QString,qsizetype> thinkingPageEnd_, pinnedProgress_;
     QSet<QString> toggledFolds_;
 };

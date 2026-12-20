@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
@@ -23,17 +24,24 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 CLI = "codex.exe" if os.name == "nt" else "codex"
 HELPER = "codex-command-runner.exe" if os.name == "nt" else CLI
-ARM64 = "aarch64-pc-windows-msvc"
-X64 = "x86_64-pc-windows-msvc"
-TARGET = ARM64 if os.name == "nt" else ""
+DARWIN = sys.platform == "darwin"
+ARCH_REQUIRED = DARWIN or os.name == "nt"
+ARM64 = "aarch64-apple-darwin" if DARWIN else "aarch64-pc-windows-msvc"
+X64 = "x86_64-apple-darwin" if DARWIN else "x86_64-pc-windows-msvc"
+X64_ARCH = "x86_64" if DARWIN else "x64"
+TARGET = ARM64 if ARCH_REQUIRED else ""
 MIRROR = '[source.crates-io]\nreplace-with="vendor"\n[source.vendor]\ndirectory="vendor"\n'
 
 
 def executable(path, data, target=TARGET):
-    # Only the DOS/PE signatures and machine field are needed. Never execute the fixture.
+    # Minimal independent PE or Mach-O headers. Never execute the fixture.
     if os.name == "nt":
         machine = {ARM64: 0xaa64, X64: 0x8664}[target]
         data = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + machine.to_bytes(2, "little") + data
+    elif DARWIN:
+        cpu = {ARM64:0x0100000c, X64:0x01000007}[target]
+        header = struct.pack("<8I",0xfeedfacf,cpu,0,2,1,24,0,0)
+        data = header + struct.pack("<6I",0x32,24,1,0,0,0) + data
     path.write_bytes(data)
     path.chmod(0o755)
 
@@ -152,7 +160,7 @@ class CodexDeployment(unittest.TestCase):
         argv = [str(SCRIPT), "--app", str(app), "--config", config, *map(str, args)]
         if "--git" not in args:
             argv.extend(["--git", str(self.git)])
-        if os.name == "nt" and arch and "--arch" not in args:
+        if ARCH_REQUIRED and arch and "--arch" not in args:
             argv.extend(["--arch", "ARM64"])
         if build_tools and ("--build" in args or "--ensure-release" in args):
             for flag, path in (("--cargo", self.cargo), ("--rustc", self.rustc), ("--cargo-home", self.home)):
@@ -411,7 +419,7 @@ class CodexDeployment(unittest.TestCase):
             env["SystemRoot"] = TEST_ENV["SYSTEMROOT"]
         result = run_process([sys.executable, "-I", "-B", SCRIPT, "--app", self.app, "--config", "Release",
                               "--ensure-release", self.target, "--stamp", self.stamp, "--git", missing,
-                              *(["--arch", "ARM64"] if os.name == "nt" else [])],
+                              *(["--arch", "ARM64"] if ARCH_REQUIRED else [])],
                              env=env, cwd=self.root, capture_output=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
         diagnostic = result.stderr.decode("ascii")
@@ -442,17 +450,17 @@ class CodexDeployment(unittest.TestCase):
             self.invoke("--ensure-release", self.target, "--stamp", self.stamp)
             self.assert_stamp(self.app)
             self.invoke("--verify")
-            if os.name == "nt":
+            if ARCH_REQUIRED:
                 self.invoke("--build", self.target, "--target", X64, reject=True)
-                self.invoke("--verify", "--arch", "x64", reject=True)
-                self.invoke("--build", self.target, "--arch", "x64", "--target", X64,
+                self.invoke("--verify", "--arch", X64_ARCH, reject=True)
+                self.invoke("--build", self.target, "--arch", X64_ARCH, "--target", X64,
                             app=self.application("Other arch", X64))
             else:
                 self.invoke("--build", self.target, "--target", X64)
         self.assertEqual(self.builds, [("release", TARGET), ("release", X64)])
 
-    @unittest.skipUnless(os.name == "nt", "Windows architecture is mandatory only on Windows")
-    def test_windows_release_always_requires_arch(self):
+    @unittest.skipUnless(ARCH_REQUIRED, "macOS and Windows require an explicit architecture")
+    def test_release_always_requires_arch(self):
         runtime = self.invoke("--build", self.target)
         self.tool_calls.clear()
         for mode in (("--verify",), ("--build", self.target), ("--ensure-release", self.target),
@@ -499,20 +507,20 @@ class CodexDeployment(unittest.TestCase):
         debug = self.invoke("--build", self.target, "--profile", "dev-small",
                             app=self.application("Debug"), config="Debug")
         wrong = [self.root / "missing", self.target / TARGET / "release", debug, old]
-        if os.name == "nt":
-            wrong.append(self.invoke("--build", self.target, "--arch", "x64", app=self.application("x64", X64)))
+        if ARCH_REQUIRED:
+            wrong.append(self.invoke("--build", self.target, "--arch", X64_ARCH, app=self.application("x64", X64)))
         self.tool_calls.clear()
         for package in wrong:
             with self.subTest(package=package):
                 self.invoke(*ensure, "--release-package", package, reject=True)
         self.invoke("--build", self.target, "--release-package", source, reject=True)
         self.invoke("--verify", "--release-package", source, app=source.parent / self.app.name, reject=True)
-        # One helper with the wrong PE machine must fail even with internally consistent hashes.
+        # One helper with the wrong machine type must fail even with internally consistent hashes.
         manifest = source / deploy.MANIFEST
         saved, helper = manifest.read_bytes(), (source / HELPER).read_bytes()
         executable(source / HELPER, b"replacement", X64)
         self.invoke(*ensure, "--release-package", source, reject=True)
-        if os.name == "nt":
+        if ARCH_REQUIRED:
             changed = json.loads(saved)
             changed["files"][HELPER] = hashlib.sha256((source / HELPER).read_bytes()).hexdigest()
             del changed["evidence_sha256"]

@@ -151,7 +151,8 @@ def verify_terminal(home, thread, turn, expected, message):
 def exercise(agent, driver, root, peer, source):
     exe = agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
     command, env = prepare_driver(agent, driver, exe, root)
-    env["AGENTAPP_REA_ROOT"] = str(Path(__file__).resolve().parents[2] / "runtime/rea")
+    from ReaInspection import configure_runtime
+    configure_runtime(root, env, True, agent)
     profile, project = root / "profile", root / "sample"
     home = profile / "codex"
     home.mkdir()

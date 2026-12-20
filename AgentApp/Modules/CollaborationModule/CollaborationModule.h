@@ -21,7 +21,7 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     QMap<qint64,CollaborationRequest> DispatchSnapshot() const override { return records_; }
     QStringList RecoveryWarnings() const override { return recoveryWarnings_; }
     bool IsQuarantined(qint64 number) const override { return quarantined_.contains(number); }
-    bool HasUnreadableTickets() const override { return unreadableTickets_; }
+    bool HasUnreadableTickets(const QString&,const QString&,const QString&,const QString&,qint64) const override;
     bool Initialize(AgentApp::AgentModuleApi* api) override;
     bool Launch(AgentApp::AgentModuleApi*) override;
     void LaunchFinished(AgentApp::AgentModuleApi*) override;
@@ -34,6 +34,7 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     bool PublishOrigin(const QStringList& origin, qint64 addition, QString& error) const;
     bool RebuildOrigins(QString& error) const;
     void LoadSessionWorkFacts();
+    bool ValidHandoff(const CollaborationRequest& ticket) const;
     void IndexSessionWork(const QJsonObject& work, bool current);
     bool Create(const QString& projectId, const QString& requesterId, const QString& responderId, const QString& title,
                 const QString& acceptance, const QString& taskId, const QString& operationId,
@@ -47,10 +48,13 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
                           QJsonObject&, QString&, int frozenSpecRevision, const QString& sourceTurn) override;
     bool AdvanceSessionWork(const QString&, qint64, const QString&, const QJsonObject&, QString&) override;
     QJsonObject SessionProgress(const QString&) const override;
+    QString AcceptanceFailure(const QString&,const QString&,const QString&,const QString&) const override;
     void FinishSessionWork(const QString&, qint64, const QString&, const QString&,
                            std::function<bool()>, std::function<void(QString)>) override;
     bool SaveSessionWork(QJsonObject work, QString& error);
+    void RecordAcceptanceFailure(QJsonObject work, QString& reason);
     QHash<QString,QJsonObject> sessionWork_;
+    QHash<QString,QString> restoredFailureProjects_;
     QHash<QString,QMap<qint64,QJsonObject>> workByProject_;
     QHash<QStringList,qint64> directByTurn_;
     QHash<QString,qint64> currentWork_;
@@ -117,7 +121,13 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     QSet<qint64> quarantined_;
     QSet<QStringList> isolatedAssignments_;
     QSet<QStringList> isolatedOperations_;
-    bool unreadableTickets_ = false;
+    struct Damage {
+        QString project, requester, thread, turn;
+        qint64 root = 0;
+    };
+    QList<Damage> damagedTickets_;
+    QSet<QString> damagedOrigins_;
+    QSet<qint64> withdrawn_;
     qint64 lastNumber_ = 0;
     QMap<qint64, CollaborationRequest> records_;
     QHash<QString,QList<qint64>> byProject_;

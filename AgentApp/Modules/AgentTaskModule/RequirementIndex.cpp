@@ -1,4 +1,5 @@
 #include "RequirementIndex.h"
+#include "../Shared/IntegrationAcceptance.h"
 #include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -11,6 +12,14 @@ QString identity(const QJsonArray& key) {
     const auto bytes = QJsonDocument(key).toJson(QJsonDocument::Compact);
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 }
+}
+
+int RequirementGroup::specRevision() const {
+    if (!work.isEmpty() && !handedOff()) return work["workflow"].toObject()["specRevision"].toInt(-1);
+    for (const auto& ticket : tickets)
+        if (!withdrawn.contains(ticket.number)) return ticket.workflow["specRevision"].toInt(-1);
+    // History only. No withdrawn branch can require a live specification or authorize acceptance.
+    return 0;
 }
 
 bool RequirementIndex::Build(const ICollaborationFacts& facts, const QString& project, QString& error) {
@@ -75,7 +84,7 @@ bool RequirementIndex::Build(const ICollaborationFacts& facts, const QString& pr
         // Match the sign gate: withdrawing a parent excludes its branch, even
         // when an individual child had already been signed.
         auto& target = groups[group];
-        if (ticket.status == "withdrawn" || target.withdrawn.contains(ticket.parentNumber))
+        if (IntegrationAcceptance::withdrawn(ticket,target.withdrawn))
             target.withdrawn.insert(ticket.number);
         target.tickets.append(ticket);
         parents.insert(ticket.number, Parent{group, ticket.responderId, ticket.revision});
