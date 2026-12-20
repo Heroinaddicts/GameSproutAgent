@@ -5,6 +5,7 @@
 #include "ui_AgentMainWindow.h"
 
 #include <QApplication>
+#include <QButtonGroup>
 #include <QCloseEvent>
 #include <QDockWidget>
 #include <QMenu>
@@ -17,6 +18,7 @@
 #include <QToolButton>
 #include <QStatusBar>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QScreen>
 #include <QStyleFactory>
 #include <QStyle>
@@ -106,19 +108,23 @@ void AgentMainWindow::MountWorkbench(AgentViewApi& api) {
     row->addSpacing(14);
     auto* work = new QPushButton(QStringLiteral("工作台"));
     auto* board = new QPushButton(QStringLiteral("工单看板"));
+    auto* navigation = new QButtonGroup(bar);
     for (auto* b : {work, board}) {
         b->setCheckable(true);
         b->setFixedHeight(56);
+        navigation->addButton(b);
         row->addWidget(b);
     }
     work->setObjectName("workbenchHome");
     board->setObjectName("workbenchBoard");
     work->setChecked(true);
-    connect(work, &QPushButton::clicked, bar, [pages] { pages->ShowBoard(false); });
-    connect(board, &QPushButton::clicked, bar, [pages] { pages->ShowBoard(true); });
-    pages->SetBoardListener([work, board](bool active) {
-        work->setChecked(!active);
-        board->setChecked(active);
+    // Accessibility can toggle a checkable button without emitting clicked.
+    connect(navigation, &QButtonGroup::buttonToggled, bar, [pages, board](QAbstractButton* button, bool checked) {
+        if (checked) pages->ShowBoard(button == board);
+    });
+    pages->SetBoardListener([navigation, work, board](bool active) {
+        const QSignalBlocker sync(navigation);
+        (active ? board : work)->setChecked(true);
     });
     row->addStretch();
     if (auto* settings = api.GetAgentView<IExecutionBar>("ProjectUI")) row->addWidget(settings->ExecutionControl(bar));

@@ -3,6 +3,7 @@
 #include "ISessionModule.h"
 #include "../Modules/Shared/ProjectFileAccess.h"
 #include "SessionTreeDriver.h"
+#include <QAccessible>
 #include <QAction>
 #include <QApplication>
 #include <QComboBox>
@@ -27,6 +28,7 @@
 #include <QPointer>
 #include <QRadioButton>
 #include <QScopedValueRollback>
+#include <QStackedWidget>
 #include <QToolButton>
 #include <cstdio>
 #ifdef Q_OS_WIN
@@ -43,6 +45,59 @@ template<class T> T* control(QWidget* parent, const char* name) {
     auto* widget = parent->findChild<T*>(name);
     require(widget != nullptr, name);
     return widget;
+}
+// macOS can toggle a checkable button through accessibility without a click.
+// Verify the displayed page as well as both button states on every transition.
+void checkNavigation(QPushButton* first, QPushButton* second, QWidget* firstPage, QWidget* secondPage) {
+    auto* pages = qobject_cast<QStackedWidget*>(secondPage->parentWidget());
+    require(pages && pages->indexOf(firstPage)>=0 && pages->currentWidget()==firstPage,
+            "Unexpected initial navigation page");
+    int changes = 0, clicks = 0;
+    QObject observer;
+    QObject::connect(pages,&QStackedWidget::currentChanged,&observer,[&] { ++changes; });
+    for (auto* button : {first,second})
+        QObject::connect(button,&QPushButton::clicked,&observer,[&] { ++clicks; });
+    const auto verify = [&](QPushButton* selected, int expected) {
+        auto* page = selected==first ? firstPage : secondPage;
+        require(changes==expected && pages->currentWidget()==page && page->isVisibleTo(pages),
+                "Navigation switched to the wrong page or emitted duplicate page changes");
+        for (auto* button : {first,second}) {
+            auto* accessible = QAccessible::queryAccessibleInterface(button);
+            require(button->isChecked()==(button==selected) && accessible &&
+                    bool(accessible->state().checked)==(button==selected),
+                    "Navigation did not expose exactly one checked button");
+        }
+    };
+    verify(first,0);
+    for (auto* button : {second,first}) {
+        const int next = changes+1;
+        button->toggle();
+        verify(button,next);
+        button->toggle();
+        verify(button,next);
+        require(!clicks,"Toggle regression accidentally exercised clicked");
+    }
+    for (auto* button : {second,first}) {
+        const int next = changes+1;
+        auto* actions = QAccessible::queryAccessibleInterface(button)->actionInterface();
+        require(actions && actions->actionNames().contains(QAccessibleActionInterface::toggleAction()),
+                "Checkable navigation is missing its accessibility toggle");
+        actions->doAction(QAccessibleActionInterface::toggleAction());
+        verify(button,next);
+        actions->doAction(QAccessibleActionInterface::toggleAction());
+        verify(button,next);
+    }
+    second->click();
+    verify(second,5);
+    second->click();
+    verify(second,5);
+    for (int i=0;i<2;++i) {
+        QKeyEvent press(QEvent::KeyPress,Qt::Key_Space,Qt::NoModifier);
+        QKeyEvent release(QEvent::KeyRelease,Qt::Key_Space,Qt::NoModifier);
+        QCoreApplication::sendEvent(first,&press);
+        QCoreApplication::sendEvent(first,&release);
+        verify(first,6);
+    }
 }
 template<class Pending> void waitWhile(Pending pending) {
     QElapsedTimer timer;
@@ -478,12 +533,27 @@ class ProjectSetupView final : public AgentApp::IAgentView {
         QScopedValueRollback<bool> guard(updating_, true);
         if (pass_ != "create") { verify(true); return; }
         switch (step_++) {
-        case 0:
+        case 0: {
+            require(projects_->Projects().isEmpty(),"Navigation fixture must start without a project");
+            auto* home = control<QPushButton>(window_,"workbenchHome");
+            auto* board = control<QPushButton>(window_,"workbenchBoard");
+            auto* page = control<QWidget>(window_,"boardPage");
+            auto* stack = qobject_cast<QStackedWidget*>(page->parentWidget());
+            require(stack && stack->currentWidget()->isAncestorOf(control<QWidget>(window_,"messageInput")),
+                    "Expected the workbench before opening the board");
+            checkNavigation(home,board,stack->currentWidget(),page);
+            board->toggle();
+            checkNavigation(control<QPushButton>(page,"mapTab"),control<QPushButton>(page,"ticketsTab"),
+                            control<QWidget>(page,"relationshipMap"),control<QWidget>(page,"ticketLanes"));
+            home->toggle();
+            require(home->isChecked() && !board->isChecked() && stack->currentWidget()!=page,
+                    "Returning from the board did not restore the workbench");
             open("Empty");
             addDirectory(dialog_, local_);
             dialog_->reject();
             require(projects_->Projects().isEmpty(), "cancel created a project");
             break;
+        }
         case 1:
             open("Empty");
             control<QLineEdit>(dialog_, "additionalDirectoryInput")->setText(QDir::toNativeSeparators(removable_));
