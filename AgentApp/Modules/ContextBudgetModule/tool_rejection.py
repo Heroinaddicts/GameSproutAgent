@@ -436,7 +436,7 @@ def _selection(body):
     return result, finished, operations
 
 
-def rejection_reason(body, req, *, batch):
+def rejection_reason(body, req, *, batch=None):
     """Empty only for a complete, withheld native selection.
 
     The relay owns release, admission and one-use accounting. It supplies the
@@ -453,7 +453,9 @@ def rejection_reason(body, req, *, batch):
         return "incomplete_framing"
     try:
         info, finished, operations = _selection(body)
-        if (operations > 1) is not batch:
+        # A policy denial may occur on any item, before grouping. In that
+        # case only the attested stream determines how many calls were refused.
+        if batch is not None and (operations > 1) is not batch:
             return "batch_mismatch"
         upstream = {info["id"]}
         for slot in finished:
@@ -479,6 +481,14 @@ def rejection_reason(body, req, *, batch):
                 return "invalid_usage"
             for key in ("input_tokens", "output_tokens", "total_tokens"):
                 if key in usage and (type(usage[key]) is not int or usage[key] < 0):
+                    return "invalid_usage"
+            for field, part, total in (("input_tokens_details","cached_tokens","input_tokens"),
+                                       ("output_tokens_details","reasoning_tokens","output_tokens")):
+                details = usage.get(field)
+                if details is None:
+                    continue
+                if not isinstance(details,dict) or part in details and (
+                        type(details[part]) is not int or not 0 <= details[part] <= usage.get(total,-1)):
                     return "invalid_usage"
         return ""
     except _Rejected as exc:

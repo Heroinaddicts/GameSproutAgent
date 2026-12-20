@@ -9,6 +9,7 @@ import secrets
 import tempfile
 import threading
 import time
+from urllib.parse import quote
 
 try:
     import sqlite3
@@ -165,6 +166,14 @@ class Ledger:
         db.execute("""CREATE TABLE IF NOT EXISTS output_recoveries (
             source BLOB PRIMARY KEY, target BLOB NOT NULL, proposal BLOB NOT NULL,
             attempt TEXT NOT NULL UNIQUE, completed INTEGER NOT NULL CHECK(completed IN (0,1))) WITHOUT ROWID""")
+        # Decisions are not usage rows. A request can be charged even though
+        # the proposal was withheld. Never store arguments or raw call IDs.
+        db.execute("""CREATE TABLE IF NOT EXISTS tool_rejections (
+            request_id TEXT UNIQUE NOT NULL, scope BLOB NOT NULL, turn_id TEXT NOT NULL,
+            stage TEXT NOT NULL, reason TEXT NOT NULL, tool_counts TEXT NOT NULL,
+            call_count INTEGER NOT NULL, executed INTEGER NOT NULL CHECK(executed=0),
+            correction TEXT NOT NULL, blocked TEXT NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS rejection_turn ON tool_rejections(scope,turn_id)")
 
     @contextmanager
     def _transaction(self, *, starting=None, finishing=None):
@@ -179,7 +188,10 @@ class Ledger:
                 if not self.opened and not self.holds.exists():
                     self._publish_empty_database()
                 # Never let connect() create or initialize the live file.
-                uri = self.holds.absolute().as_uri() + "?mode=rw"
+                # Path.as_uri() discards the Win32 extended-length prefix.
+                # Keep the native spelling, escaping '?' and separators so
+                # sqlite sees one local filename, never URI options or a host.
+                uri = "file:" + quote(os.fspath(self.holds.absolute()), safe="/:") + "?mode=rw"
                 with closing(sqlite3.connect(uri, timeout=5, uri=True)) as db:
                     db.row_factory = sqlite3.Row
                     db.execute("PRAGMA synchronous=FULL")
@@ -341,11 +353,34 @@ class Ledger:
                 return True
             return self._retry_count(db, billing) < retry_limit
 
-    def issue_correction(self, turn, billing, receipt, proposal):
+    @staticmethod
+    def _record_rejection(db, record, offered):
+        db.execute("""INSERT INTO tool_rejections
+                    (request_id,scope,turn_id,stage,reason,tool_counts,call_count,executed,correction,blocked)
+                    VALUES (:request_id,:scope,:turn_id,:stage,:reason,:tool_counts,:call_count,0,:correction,:blocked)""",
+                   dict(record, tool_counts=json.dumps(record["tool_counts"],sort_keys=True),
+                        correction="offered" if offered else "blocked"))
+
+    def record_rejection(self, record):
+        with self._transaction() as db:
+            self._record_rejection(db, record, False)
+
+    def previous_rejection(self, scope, turn_id):
+        if not self.opened and not self.holds.exists():
+            return None
+        with self._transaction() as db:
+            row = db.execute("""SELECT reason FROM tool_rejections WHERE scope=? AND turn_id=? AND executed=0
+                                ORDER BY rowid DESC LIMIT 1""", (scope,turn_id)).fetchone()
+            return row[0] if row else None
+
+    def issue_correction(self, turn, billing, receipt, proposal, *, rejection=None):
         """Claim the turn before publishing the one-use response header."""
         with self._transaction() as db:
-            return db.execute("INSERT INTO consumed_corrections VALUES (?,?,?,?,0) ON CONFLICT DO NOTHING",
-                              (turn,bytes.fromhex(billing),receipt,proposal)).rowcount == 1
+            claimed = db.execute("INSERT INTO consumed_corrections VALUES (?,?,?,?,0) ON CONFLICT DO NOTHING",
+                                 (turn,bytes.fromhex(billing),receipt,proposal)).rowcount == 1
+            if claimed and rejection:
+                self._record_rejection(db, rejection, True)
+            return claimed
 
     def consume_correction(self, turn, billing, receipt, proposal):
         """One claim per native turn for the lifetime of its accounting record.

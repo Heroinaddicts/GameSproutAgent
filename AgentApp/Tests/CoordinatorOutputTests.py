@@ -1013,12 +1013,13 @@ def verify_governed(relay, backend, guard):
         for i, peer in enumerate((dict(good,arguments="{}"), call("ticket_checkpoint","bad-choice",dict(next="deliver",reason="Report ready.")),
                                   call("ticket_build","build",{"system":"go"}),
                                   call("collaboration_request","deliver",{"action":"deliver"}), wrong,
-                                  call("ticket_read_file","escape",{"path":"../outside"}),
-                                  call("rea_inspect","sibling",dict(path="src2/sample.dll")),
-                                  call("rea_inspect","compare",dict(view="compare",path="src/a.dll",other="src2/b.dll")),
                                   dict(inspect,call_id=read["call_id"]))):
             native(f"invalid-{i}",[read,peer],400)
-        native("spoof",[inspect,call("ticket_read_file","outside",{"path":"../outside"})],400)
+        for peer in (call("ticket_read_file","escape",{"path":"../outside"}),
+                     call("rea_inspect","sibling",dict(path="src2/sample.dll")),
+                     call("rea_inspect","compare",dict(view="compare",path="src/a.dll",other="src2/b.dll"))):
+            native("scope-"+peer["call_id"],[read,peer],422)
+        native("spoof",[inspect,call("ticket_read_file","outside",{"path":"../outside"})],422)
         native("pattern",[inspect,call("ticket_find_files","bad-glob",{"pattern":"../*"})],400)
         find = call("ticket_find_files","implicit-limit",dict(pattern="*.cpp",path="src"))
         same = call("ticket_find_files","explicit-limit",dict(pattern="**/*.cpp",path="src",limit=100))
@@ -1062,7 +1063,9 @@ def verify_governed(relay, backend, guard):
             choice, = [t for t in backend.received["tools"] if t["name"]=="ticket_checkpoint"]
             assert "inspect" not in choice["parameters"]["properties"]["next"]["enum"]
         with patch.dict(state,activity=activity("checkpoint",allow_inspection=True)):
-            native("mandatory",[read,checkpoint],400,menu=menu)
+            token = native("mandatory",[read,checkpoint],422,menu=menu)
+            assert backend.received["tool_choice"]=="required" and backend.received["tools"]==[check]
+            native("mandatory",[read],400,token,menu=menu)
             assert backend.received["tool_choice"]=="required" and backend.received["tools"]==[check]
         # A change decision permits a preparatory read and a replan. After a
         # read stall, only transitions backed by this turn's tools remain.
@@ -1109,7 +1112,7 @@ def verify_governed(relay, backend, guard):
                 for operation in (create,shell):
                     native(turn+operation["name"],[item,operation],400,menu=menu,stream=stream)
             escaped = dict(missing_peer,arguments=json.dumps(dict(path="src2/sample.dll",view="compare")))
-            native(f"bad-scope-{stream}",[escaped,find],400,menu=menu,stream=stream)
+            native(f"bad-scope-{stream}",[escaped,find],422 if stream else 400,menu=menu,stream=stream)
         history = []
         for n in range(9):
             previous = call("ticket_read_file",f"prior-{n}",dict(path=f"src/previous-{n}.txt"))
@@ -1192,18 +1195,19 @@ def verify_governed(relay, backend, guard):
         for index, proposal in enumerate(([compare,create],[create,compare])):
             native(f"paired-dependency-{index}",proposal,422,menu=menu)
         outside = call(inspect["name"],"outside-inspection",dict(path="src2/x.dll"))
-        native("standalone-outside",[outside],400,menu=menu)
-        native("query-outside",[*lookups,outside],400,menu=menu)
+        token = native("standalone-outside",[outside],422,menu=menu)
+        native("standalone-outside",[dict(outside,call_id="new-identity")],400,token,menu=menu)
+        native("query-outside",[*lookups,outside],422,menu=menu)
         wrong_root = call(inspect["name"],"paired-outside",dict(view="compare",path="src/a.dll",other="SRC/New.txt"))
-        native("paired-wrong-root",[wrong_root,create],400,menu=menu)
+        native("paired-wrong-root",[wrong_root,create],422,menu=menu)
         with patch.dict(state,workflow=workflow_summary(2,denied_tools=[inspect["name"]])):
-            native("hidden-inspection",[inspect,*lookups],400,menu=menu)
+            native("hidden-inspection",[inspect,*lookups],422,menu=menu)
             assert inspect["name"] not in {t["name"] for t in backend.received["tools"]}
         with patch.dict(facts["ticket_call_policy"],{inspect["name"]:"single"}):
             relay.policy.write_bytes(encode(reg))
             native("narrowed-inspection",[inspect,*lookups],422,menu=menu)
         relay.policy.write_bytes(encode(reg))
-        native("outside-scope",[read,call(create["name"],"sibling",dict(path="src2/new.txt",content="x"))],400,menu=menu)
+        native("outside-scope",[read,call(create["name"],"sibling",dict(path="src2/new.txt",content="x"))],422,menu=menu)
         # Reporting a blocker without a call is also a valid final response.
         blocker = dict(text,status="completed",content=[dict(type="output_text",text="Missing the source specification. No files were changed.")])
         regroup = [read,checkpoint]
@@ -1289,13 +1293,15 @@ def verify_governed(relay, backend, guard):
             source.write_bytes(b"unconfirmed")
             native("source-mismatch",[repeat,find],400,menu=menu)
         with patch.dict(state,workflow=workflow_summary(2,denied_tools=["ticket_create_file"])):
-            native("denied",[read,create],400,menu=menu)
+            token = native("denied",[read,create],422,menu=menu)
+            native("denied",[create],400,token,menu=menu)
             assert "ticket_create_file" not in {t["name"] for t in backend.received["tools"]}
-        native("undeclared",[read,create],400,menu=[menu[0]])
+        native("undeclared",[read,create],422,menu=[menu[0]])
         native("no-schema",[read,create],400,menu=[menu[0],dict(type="function",name=create["name"])])
         native("partial",[read,create],400,cut=True,menu=menu)
-        for n, args in enumerate((dict(path="../out",content="x"),dict(path="@output/out",content="x"),
-                                  dict(path="src/new",content=42),dict(path="src/new",content="x",root="other"),
+        for n, args in enumerate((dict(path="../out",content="x"),dict(path="@output/out",content="x"))):
+            native(f"creation-scope-{n}",[read,call(create["name"],"bad-create",args)],422,menu=menu)
+        for n, args in enumerate((dict(path="src/new",content=42),dict(path="src/new",content="x",root="other"),
                                   dict(content="x"),dict(path="src/new"))):
             native(f"bad-create-{n}",[read,call(create["name"],"bad-create",args)],400,menu=menu)
         with patch.dict(state,workflow=workflow_summary(2,verificationOnly=True)):

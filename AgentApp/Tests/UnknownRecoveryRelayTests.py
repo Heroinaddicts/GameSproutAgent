@@ -228,9 +228,15 @@ class UnknownRecoveryRelayTests(unittest.TestCase):
                 retry["arguments"] = json.dumps(args, sort_keys=True)
                 h.response_body = reply(retry)
                 offset = len(h.records)
+                events_before = len(h.events)
                 status, result = h.request(payload)
                 self.assertEqual(status, 400, result)
                 self.assertIn("未重复执行", str(result))
+                event, = [e for e in h.events[events_before:] if e["kind"] == "tool_validation"]
+                self.assertEqual((event["reason"],event["executed"],event["correction"]),
+                                 ("already_submitted",False,"blocked"))
+                self.assertNotIn("different description",str(event))
+                self.assertNotIn(ORIGINAL,str(event))
                 self.assertEqual(len([r for r in h.records[offset:] if r["path"].endswith("/responses")]), 1)
                 self.assertFalse(self.entries())
 

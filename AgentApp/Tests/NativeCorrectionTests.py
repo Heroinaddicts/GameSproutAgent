@@ -20,9 +20,9 @@ TOOL = {"type": "function", "name": "read_file"}
 HEADER = guard.tool_rejection.HEADER
 
 
-def request(turn="turn-1", items=None, **overrides):
-    info = dict(thread_id=THREAD, turn_id=turn, request_kind="turn")
-    meta = {"thread_id": THREAD, "turn_id": turn, "x-codex-turn-metadata": json.dumps(info)}
+def request(turn="turn-1", items=None, *, thread=THREAD, **overrides):
+    info = dict(thread_id=thread, turn_id=turn, request_kind="turn")
+    meta = {"thread_id": thread, "turn_id": turn, "x-codex-turn-metadata": json.dumps(info)}
     return dict({"model": MODEL, "stream": True, "tools": [TOOL], "input": items or [USER],
                  "client_metadata": meta}, **overrides)
 
@@ -82,17 +82,17 @@ class RelayFixture(unittest.TestCase):
         capture.start()
         self.addCleanup(capture.stop)
 
-    def publish(self, route="first", **changes):
-        row = dict(thread=THREAD, project="p", role=self.context["agent_role"], target=LARGE,
+    def publish(self, route="first", *, thread=THREAD, **changes):
+        row = dict(thread=thread, project="p", role=self.context["agent_role"], target=LARGE,
                    budgetPolicy=dict(window=LARGE,reserve=4096,margin=8), modelRoute=route, modelProfileId="same", pinnedContext={**self.context, **changes})
         policy = dict(version=2, agents={AGENT: row}, projectSessions={"p": [{"id": AGENT}]},
                       executionPolicy={"version": 1, "mode": "serial"})
         self.relay.policy.write_bytes(encode(policy))
 
-    def send(self, body, receipt=None):
+    def send(self, body, receipt=None, *, thread=THREAD):
         client = http.client.HTTPConnection("127.0.0.1", self.relay.server_port, timeout=5)
         try:
-            headers = {"thread-id": THREAD}
+            headers = {"thread-id": thread}
             if receipt is not None:
                 headers[HEADER] = receipt
             client.request("POST", "/guard/responses", encode(body), headers)
@@ -248,6 +248,32 @@ class CorrectionProofTests(unittest.TestCase):
 
 
 class NativeCorrectionTests(RelayFixture):
+    def test_redeemed_single_selection_requires_fresh_ids_and_matching_done(self):
+        prior = dict(type="function_call",id="fc_keep",call_id="call_keep",status="completed",
+                     name="read_file",arguments='{"path":"before.md"}')
+        history = [USER,prior,dict(type="function_call_output",call_id=prior["call_id"],output="done")]
+        current = dict(prior,id="fc_fresh",call_id="call_fresh",arguments='{"path":"after.md"}')
+        start,done,end = frames(current)
+        for case,proposal in (
+            ("old-call",frames(dict(current,call_id=prior["call_id"]))),
+            ("old-item",frames(dict(current,id=prior["id"]))),
+            ("absent",(start,end)),
+            ("different",(start,dict(done,item=dict(current,arguments='{"path":"other.md"}')),end)),
+        ):
+            with self.subTest(case=case):
+                self.publish(task_id=case)
+                payload = request(case,history)
+                self.peer.wire = packets(*frames(CALL))
+                self.assertEqual(self.send(payload)[0],422)
+                token = self.responses.token
+                self.peer.wire = packets(*proposal)
+                status,wire = self.send(payload,token)
+                self.assertEqual(status,400,wire)
+                self.assertNotIn(b"response.output_item",wire)
+                self.assertNotIn(b"after.md",wire)
+                self.denied(payload,receipt=token)
+        self.assertEqual(self.peer.paths.count("/v1/responses"),8)
+
     def test_withheld_response_proof_requires_an_unambiguous_terminal(self):
         for code in ("empty_output", "max_output_tokens"):
             with self.subTest(code=code):

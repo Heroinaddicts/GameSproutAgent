@@ -72,7 +72,14 @@ class TicketGroupingTests(unittest.TestCase):
             with self.assertRaises(module.CorrectableBatch):
                 check()
             self.assertEqual(module.tool_rejection.eligible(wire,req,batch=True),stream)
+        elif expected=="scope":
+            # The scope is known, the proposal is not permitted. A complete
+            # native stream can be discarded, never passed to the executor.
+            with self.assertRaises(module.ScopeDenied):
+                check()
+            self.assertEqual(module.tool_rejection.eligible(wire,req,batch=True),stream)
         else:
+            self.assertEqual(expected,"reject")
             with self.assertRaises(module.ToolSelectionError) as error:
                 check()
             self.assertNotIsInstance(error.exception,module.CorrectableSelection)
@@ -99,7 +106,7 @@ class TicketGroupingTests(unittest.TestCase):
         self.args[read] = dict(path=outside)
         self.validate((read,inspect),self.grants,"forward")
         self.args[inspect] = dict(path=outside)
-        self.validate((inspect,read),self.grants,"reject")
+        self.validate((inspect,read),self.grants,"scope")
         self.args[inspect] = dict(path="src/example.dll")
         self.validate((inspect,read),{read:"query"},"reject")
         self.context["work_state"]["workflow"] = workflow_summary(2,denied_tools=[inspect])
@@ -127,13 +134,13 @@ class TicketGroupingTests(unittest.TestCase):
         read = dict(path="Common/input.txt")
         self.validate(("run_isolated_command","ticket_read_file"),self.grants,"forward",
                       arguments=[dict(command="pwd",cwd="."),read])
-        for path,expected in (("Service/new.txt","forward"),("new.txt","reject"),("Service2/new.txt","reject")):
+        for path,expected in (("Service/new.txt","forward"),("new.txt","scope"),("Service2/new.txt","scope")):
             with self.subTest(path=path):
                 self.validate(("ticket_create_file","ticket_read_file"),self.grants,expected,
                               arguments=[dict(path=path,content="new"),read])
 
     def test_query_distinguishes_dotfiles_from_protected_paths(self):
-        for path,expected in (("src/.gitignore","forward"),("src/.git/config","reject"),("src/.env.local","reject")):
+        for path,expected in (("src/.gitignore","forward"),("src/.git/config","scope"),("src/.env.local","scope")):
             with self.subTest(path=path):
                 self.validate(("ticket_read_file","ticket_create_file"),self.grants,expected,
                               arguments=[dict(path=path),self.args["ticket_create_file"]])
@@ -159,6 +166,9 @@ class TicketGroupingTests(unittest.TestCase):
         with patch.dict(self.context,verificationOnly=True):
             self.validate((read,"ticket_build"),self.grants,"reject")
         with patch.dict(self.context,relative_directories=["other"]):
+            self.validate((read,create),self.grants,"scope")
+            self.validate((read,command),self.grants,"scope")
+        with patch.dict(self.context,relative_directories=[]):
             self.validate((read,create),self.grants,"reject")
             self.validate((read,command),self.grants,"reject")
 
@@ -230,7 +240,7 @@ class TicketGroupingTests(unittest.TestCase):
                     self.validate(ordered,grants,expected,deployed)
                 if handler in ("Build","Process"):
                     with patch.dict(self.args[extra],cwd="sibling"):
-                        self.validate(pair,grants,"reject",deployed)
+                        self.validate(pair,grants,"scope",deployed)
                     with patch.dict(self.context,verificationOnly=True):
                         self.validate(pair,grants,"reject",deployed)
                     self.validate(pair,dict(grants,**{extra:"query"}),"reject",deployed)
@@ -242,7 +252,7 @@ class TicketGroupingTests(unittest.TestCase):
                         schema = self.tools[extra]["parameters"]["properties"]["view"]
                         mixed = (extra,"ticket_create_file")
                         with patch.dict(self.args[extra],view=view):
-                            self.validate(pair,grants,"reject",deployed)
+                            self.validate(pair,grants,"scope",deployed)
                             with patch.dict(schema,enum=[*schema["enum"],view]):
                                 for stream in (False,True):
                                     self.validate(pair,grants,"forward",deployed,stream=stream)
@@ -253,7 +263,7 @@ class TicketGroupingTests(unittest.TestCase):
                         self.validate(pair,grants,expected,deployed)
                         for field in ("path","other"):
                             with patch.dict(self.args[extra],{field:"sibling/sample.dat"}):
-                                self.validate(pair,grants,"reject",deployed)
+                                self.validate(pair,grants,"scope",deployed)
                     with patch.dict(self.context,relative_directories=[]):
                         self.validate(pair,grants,"reject",deployed)
                     with patch.dict(workflow,allowed_tools=[name for name in workflow["allowed_tools"] if name!=extra]):
@@ -340,10 +350,12 @@ class TicketGroupingTests(unittest.TestCase):
         self.context["work_state"]["workflow"] = workflow_summary(2,denied_tools=[second])
         self.validate((first,second),self.grants,"reject")
 
-    def test_invalid_single_arguments_do_not_earn_a_correction(self):
+    def test_scope_denial_is_distinct_from_unverified_single_arguments(self):
         command = "run_isolated_command"
-        for args in ({},dict(command=" "),dict(command=42),dict(command="pwd",cwd="../src"),
-                     dict(command="pwd",cwd="src2"),dict(command="pwd",shell="unbound")):
+        for cwd in ("../src","src2"):
+            self.args[command] = dict(command="pwd",cwd=cwd)
+            self.validate(("ticket_read_file",command),self.grants,"scope")
+        for args in ({},dict(command=" "),dict(command=42),dict(command="pwd",shell="unbound")):
             with self.subTest(args=args):
                 self.args[command] = args
                 self.validate(("ticket_read_file",command),self.grants,"reject")

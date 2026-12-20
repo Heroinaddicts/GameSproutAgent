@@ -192,6 +192,13 @@ class RecoveryRelayTests(unittest.TestCase):
         usage, = [e["task_usage"] for e in events if e["kind"] == "task_usage"]
         self.assertEqual((usage["requests"], usage["retries"]), (1, 0))
         self.assertGreater(usage["cost_nano_cny"], 0)
+        if status == 400 and not capped:
+            denial, = [e for e in events if e["kind"]=="tool_validation"]
+            actual, = [e for e in events if e["kind"]=="usage"]
+            self.assertEqual((actual["input"],actual["output"],actual["requestId"]),
+                             (500,80,denial["requestId"]))
+            self.assertEqual((denial["correction"],denial["executed"],denial["rejectionReason"]),
+                             ("blocked",False,"not_streaming"))
         rows = self.journal.read_bytes().splitlines()
         self.assertEqual(len(rows), before + 1)
         self.assertFalse(json.loads(rows[-1])["retry"])

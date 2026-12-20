@@ -72,9 +72,12 @@ class OutputBatchTests(RelayFixture):
                         menu = {t["name"] for t in sent["tools"]}
                         self.assertEqual(menu, set(READERS) | ({"create_file"} if required else set(WRITERS)))
 
-    def rejection(self, calls, turn):
-        status, wire = self.propose(calls, turn)
+    def rejection(self, calls, turn, **options):
+        status, wire = self.propose(calls, turn, **options)
         self.assertEqual(status, 422, wire)
+        self.assertNotIn(b"response.output_item",wire)
+        self.assertNotIn(b"private report",wire)
+        self.assertNotIn(b"first.txt",wire)
         for item in calls:
             self.assertNotIn(item["call_id"].encode(), wire)
             self.assertNotIn(item["arguments"].encode(), wire)
@@ -180,12 +183,12 @@ class OutputBatchTests(RelayFixture):
                      "wrong-again", receipt=receipt)
         self.assertEqual(self.peer.paths.count("/v1/responses"), 2)
 
-    def test_only_authorized_bare_names_are_correctable(self):
+    def test_scope_denials_replan_without_authorizing_the_proposed_path(self):
         for i, path in enumerate(("/tmp/file.md", "C:/other/file.md", "../file.md", "sub/file.md",
                                   "@output/../file.md", "@output/other/file.md")):
             with self.subTest(path=path):
-                self.stopped([call("create_file","denied",path=path,content="private report")],f"path-{i}")
-                self.stopped([call("export_command","denied",path=path,command="printf report")],f"export-{i}")
+                self.rejection([call("create_file","denied",path=path,content="private report")],f"path-{i}")
+                self.rejection([call("export_command","denied",path=path,command="printf report")],f"export-{i}")
         bad = call("create_file","missing",path="report.md",content="private report")
         self.stopped([bad],"no-stream",stream=False)
         self.stopped([bad],"no-terminal",raw=packets(*frames(bad)[:-1]))
@@ -193,7 +196,38 @@ class OutputBatchTests(RelayFixture):
         status, _ = self.send(request(items=[USER], tools=TOOLS, client_metadata={}))
         self.assertEqual(status,400)
         self.publish(output_writable=False, output_parts=False)
-        self.stopped([bad],"permission")
+        token = self.rejection([bad],"permission")
+        self.stopped([WRITE],"permission",receipt=token)
+        self.assertNotIn("create_file",[tool["name"] for tool in json.loads(self.peer.requests[-1])["tools"]])
+
+    def test_denied_path_after_confirmed_sections_keeps_cursor_without_republishing(self):
+        self.publish(output_parts_required=True,output_host_bound=True,output_filename="report.md")
+        history = [USER]
+        for part in range(1,11):
+            item = call("create_file",f"saved-{part}",path="@output/report.md",part=part,
+                        final=False,content=f"section {part}")
+            receipt = dict(ok=True,staged=True,path="@output/report.md",part=part,next_part=part+1)
+            history.extend((item,dict(type="function_call_output",call_id=item["call_id"],output=json.dumps(receipt))))
+        payload = request("sections",history,tools=TOOLS)
+        denied = call("create_file","unbound",path="../outside.md",part=11,final=True,content="private tail")
+        self.peer.wire = packets(*frames(denied))
+        status,wire = self.send(payload)
+        self.assertEqual(status,422,wire)
+        for value in (b"outside.md",b"private tail",b"response.output_item"):
+            self.assertNotIn(value,wire)
+        final = call("create_file","tail",part=11,final=True,content="last")
+        self.peer.wire = packets(*frames(final))
+        status,wire = self.send(payload,self.responses.token)
+        self.assertEqual(status,200,wire)
+        events = [json.loads(line[5:]) for line in wire.splitlines()
+                  if line.startswith(b"data:") and line[5:].strip()!=b"[DONE]"]
+        done, = [e["item"] for e in events if e["type"]=="response.output_item.done"]
+        self.assertEqual(events[-1]["response"]["output"],[done])
+        self.assertEqual(done["call_id"],final["call_id"])
+        self.assertEqual(json.loads(done["arguments"]),
+                         dict(path="@output/report.md",part=11,final=True,content="last"))
+        self.assertEqual([e["task_usage"]["retries"] for e in self.events if e["kind"]=="task_usage"],[0,1])
+        self.assertEqual(self.peer.paths.count("/v1/responses"),2)
 
     def test_project_creation_keeps_its_relative_path(self):
         self.publish(output_only=False, sandbox="workspace-write")
@@ -243,11 +277,16 @@ class OutputBatchTests(RelayFixture):
                 self.assertEqual((status,wire),(200,self.peer.wire))
                 self.stopped([item,WRITE],turn+"-write",stream=stream)
 
-    def test_authority_and_ambiguous_identity_stop_without_correction(self):
+    def test_identity_conflicts_block_while_permission_denials_can_replan(self):
         for stream in (False, True):
             for i, invalid in enumerate((
                 dict(READS[1], namespace="other"), dict(READS[1], call_id=READS[0]["call_id"]),
-                dict(READS[1], id=READS[0]["id"]), dict(READS[1], name="unregistered"),
+                dict(READS[1], id=READS[0]["id"]))):
+                with self.subTest(stream=stream, conflict=i):
+                    self.stopped([READS[0], invalid], f"identity-{stream}-{i}", stream=stream)
+            reject = self.rejection if stream else self.stopped
+            for i, invalid in enumerate((
+                dict(READS[1], name="unregistered"),
                 call("read_file", "outside", path="../outside.txt"),
                 call("read_file", "root", path="sample.txt", root="foreign"),
                 call("read_file", "outside_bad_page", path="../sample.txt", start_line=0),
@@ -257,9 +296,9 @@ class OutputBatchTests(RelayFixture):
                 call("run_project_command", "shell", command="echo private"),
             )):
                 with self.subTest(stream=stream, invalid=i):
-                    self.stopped([READS[0], invalid], f"invalid-{stream}-{i}", stream=stream)
+                    reject([READS[0], invalid], f"invalid-{stream}-{i}", stream=stream)
             reduced = [t for t in TOOLS if t["name"] != "list_directory"]
-            self.stopped(READS[:2], "unlisted-" + str(stream), stream=stream, tools=reduced)
+            reject(READS[:2], "unlisted-" + str(stream), stream=stream, tools=reduced)
 
     def test_no_partial_release_or_receipt_for_unattested_streams(self):
         for calls in (READS[:2], [READS[0], WRITE]):

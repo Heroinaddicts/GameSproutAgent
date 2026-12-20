@@ -33,8 +33,11 @@ PRIVATE = "fixture-only-rejected-parameter"
 UNKNOWN = "fixture_unknown_reader"
 ORPHAN = "fixture-orphan-delta"
 KEY = "call_fixture"
+# Native inbox items are fc_ followed by hex digits. Keep our whole
+# rejection marker distinguishable even when that digest begins with bad.
+REJECTED_ITEM = "fc_bad_fixture_private"
 USAGE = dict(input_tokens=300, output_tokens=22, total_tokens=322)
-CALL = dict(type="function_call", name=UNKNOWN, status="completed", id="fc_bad", call_id=KEY,
+CALL = dict(type="function_call", name=UNKNOWN, status="completed", id=REJECTED_ITEM, call_id=KEY,
             arguments=json.dumps({"path": PRIVATE}))
 ANSWER = dict(type="message", id="msg_reply", role="assistant", status="completed",
               content=[dict(type="output_text", text="fixture recovered")])
@@ -336,8 +339,8 @@ def check_frames():
     req = dict(stream=True, tools=[], input=[])
     begin, done, end = frames(CALL)
     added = dict(type="response.output_item.added", item=dict(CALL, arguments="", status="in_progress"))
-    delta = dict(type="response.function_call_arguments.delta", item_id="fc_bad", delta=CALL["arguments"])
-    args = dict(type="response.function_call_arguments.done", item_id="fc_bad", arguments=CALL["arguments"])
+    delta = dict(type="response.function_call_arguments.delta", item_id=REJECTED_ITEM, delta=CALL["arguments"])
+    args = dict(type="response.function_call_arguments.done", item_id=REJECTED_ITEM, arguments=CALL["arguments"])
     raw = packets(begin, added, delta, args, done, end)
     assert eligible(raw, req)
     for bad in (invalid_start(raw, "conflicting_event"), invalid_start(raw, "duplicate_field"),
@@ -518,8 +521,8 @@ def check_case(exe, guard, root, peer, case, run_start):
             peer.observer = peer.endpoint.path if case != "unmanaged" else "/observer"
             client = SimpleNamespace(policy=policy, endpoint=urlsplit(f"http://127.0.0.1:{peer.server_port}{peer.observer}"))
             notices = []
-            tools = dict(dynamic_tools=peer.batch.tools, on_tool=peer.batch.execute, notifications=notices) if peer.batch else {}
-            with native(exe, root, client, LARGE, **tools) as (thread, turn, version):
+            tools = dict(dynamic_tools=peer.batch.tools, on_tool=peer.batch.execute) if peer.batch else {}
+            with native(exe, root, client, LARGE, notifications=notices, **tools) as (thread, turn, version):
                 progress("native_bound")
                 # native.turn bounds the wait for turn/completed to 15 seconds.
                 if peer.batch and peer.batch.dispatch:
@@ -539,7 +542,7 @@ def check_case(exe, guard, root, peer, case, run_start):
             reader.join(timeout=2)
             assert not reader.is_alive() and proc.returncode == 0
             progress("exit")
-    success = case in ("main", "component", "ticket") or bool(peer.batch)
+    success = case in ("main", "component", "ticket", "mixed", "ticket_mixed") or bool(peer.batch)
     expected = len(peer.batch.proposals) if peer.batch else (2 if success or peer.case == "repeat" else 1)
     expected_native = expected + int(bool(peer.batch and peer.batch.dispatch))
     assert (len(peer.inferences),len(peer.native)) == (expected,expected_native), (
@@ -577,6 +580,15 @@ def check_case(exe, guard, root, peer, case, run_start):
     if peer.ticket:
         assert any(row.get("workContext", {}).get("number") == 1 for row in relay.events)
         assert "ticket_call_policy" not in str(peer.inferences)
+    if peer.case == "mixed":
+        # The second proposal is in the same withheld stream. Neither item
+        # may enter the native timeline, a host callback, or the next request.
+        assert peer.codes == [422, 200]
+        rejection, = [event for event in relay.events if event["kind"] == "tool_validation"]
+        assert rejection["callCount"] == 2 and rejection["correction"] == "offered"
+        assert rejection["executed"] is False and rejection["released"] is False
+        assert any(method == "turn/completed" for method, _ in notices)
+        assert not any(method == "item/tool/call" for method, _ in notices)
     if case == "orphan_delta":
         downstream, = peer.downstream
         assert ORPHAN.encode() not in downstream and b"tool_rejected" not in downstream
@@ -588,8 +600,15 @@ def check_case(exe, guard, root, peer, case, run_start):
         usage, = [e for e in relay.events if e["kind"] == "task_usage"]
         assert usage["requestId"] == receipt["request_id"] and usage["task_usage"]["requests"] == 1
         assert (receipt["input"], receipt["output"], receipt["retry"]) == (300, 22, False)
-    for data in (peer.downstream, peer.native, peer.inferences, relay.events, result):
-        assert all(value not in str(data) for value in (PRIVATE, KEY, "call_again", "fc_bad"))
+    markers = dict(argument=PRIVATE, call_id=KEY, retry_call_id="call_again", item_id=REJECTED_ITEM)
+    if peer.case == "mixed":
+        markers.update(second_call_id="call_read", second_item_id="fc_read")
+    for channel, data in (("downstream",peer.downstream), ("native",peer.native), ("notices",notices),
+                          ("inferences",peer.inferences), ("events",relay.events), ("result",result)):
+        for index, item in enumerate(data if isinstance(data,list) else [data]):
+            text = str(item)
+            for label, value in markers.items():
+                assert value not in text, (case, channel, index, label, text.find(value))
     assert UNKNOWN not in str(peer.native)
     if peer.batch:
         batch = peer.batch

@@ -374,6 +374,33 @@ def exercise_session_work(script, root, backend):
                     assert not any(marker in str(response) for marker in ("earlier-read","forged-write","private-marker"))
             finally:
                 del backend.stream_body
+        # With complete native turn and response identities the same forbidden
+        # mixed proposal stays private, but the kernel may request text once.
+        native = dict(payload,stream=True,client_metadata={"x-codex-turn-metadata":json.dumps(
+            dict(request_kind="turn",thread_id=thread,turn_id="current-explore"))})
+        headers = {"Content-Type":"application/json","thread-id":thread}
+        header = guard_module.tool_rejection.HEADER
+        count = len(backend.forwarded)
+        write = dict(read,name="create_file",call_id="private-write",arguments='{"content":"private-marker"}')
+        for attempt,items in enumerate(([read,write],answer)):
+            backend.stream_body = packets(*response_frames(*items))
+            connection = http.client.HTTPConnection(ep.hostname,ep.port,timeout=5)
+            try:
+                connection.request("POST",ep.path+"/responses",encode(native),headers)
+                result = connection.getresponse()
+                body = result.read()
+                assert len(backend.forwarded)==count+attempt+1,(attempt,result.status,body[:400])
+                assert {t["name"] for t in backend.forwarded[-1]["tools"]} == {"ticket_read_file"}
+                if not attempt:
+                    assert result.status==422 and json.loads(body)["error"]["code"]=="tool_rejected",body
+                    assert result.getheader(header)
+                    headers[header] = result.getheader(header)
+                else:
+                    assert result.status==200 and not result.getheader(header) and body==backend.stream_body,body
+                assert all(value not in body for value in (b"private-marker",b"earlier-read",b"private-write"))
+            finally:
+                connection.close()
+                del backend.stream_body
         backend.output = answer
         following = dict(payload,input=[*payload["input"],
             {"type":"function_call","call_id":"r","name":"ticket_read_file","arguments":"{}"},
