@@ -29,7 +29,7 @@ flowchart TD
     Requirement --> UI
 ```
 
-图中的箭头表示业务数据的流向。Launcher 通过注册表装载 **11 个业务 Module 和 7 个业务 View**。共享查询、策略和识别逻辑在现有工程内复用。宿主先检查插件 API 版本和公共接口指纹，再取得实例。独立部署条件见[插件开发规范](AgentApp插件开发规范.md)。
+图中的箭头表示业务数据的流向。Launcher 通过注册表装载 **11 个业务 Module 和 6 个业务 View**。共享查询、策略和识别逻辑在现有工程内复用。宿主先检查插件 API 版本和公共接口指纹，再取得实例。独立部署条件见[插件开发规范](AgentApp插件开发规范.md)。
 
 ## 谁保存什么
 
@@ -51,7 +51,23 @@ flowchart TD
 
 ## 跨模块约定
 
+### 谁确认一次操作已经生效
+
+每个阶段有一个负责确认的模块。界面读取结果，中继在转发前复核约束，执行器在产生副作用前再次检查权限和身份。以下规则也适用于进程中断后的恢复。
+
+| 用户操作 | 确认依据 | 无法确认时的处理 |
+|---|---|---|
+| 发出请求、转派或续作 | [任务意图](../AgentApp/Modules/Shared/TaskIntent.h)统一解释原请求和验收条件。直接任务与工单沿用各自来源、规格和权限 | 明确禁止的动作不得放行。新话题不能解除原任务暂停，重定向要有对应的排查方向 |
+| 从草稿再次发送 | 会话保存草稿身份、正文、技能身份及原选区。取回只读，送达确认和显式放弃才移除原稿 | 位置或原词不符时提示重新选择。排队后技能失效要保留可恢复草稿 |
+| 在已有任务的会话发新任务 | 原生回合确认后，会话才提交新任务归属。原生提交标识关联准备记录，线程和回合标识用于后续查询 | 明确拒发撤销准备。失联保留待核，恢复时先核对原生记录。历史第一页没有记录不足以证明拒发 |
+| 再次运行失败的构建 | 工具执行器记录操作身份、目标、候选和结果。中继分别展示最近尝试、有效结果和未解决目标 | 执行情况不明时阻止重发。确认进程退出及租约清理后，保留原操作的中断记录，允许新调用重新验证 |
+| 验收同一来源的多张工单 | 协作模块区分准备创建和已写入成员。需求投影按完整来源复核各项签收和实际源码 | 已写入的成员消失时冻结对应来源。核验被中断要保存原回合失败原因，不能据此签收或自动重新执行 |
+
 ### 原生运行与宿主边界
+
+[提交与认领](../AgentApp/Modules/CodexAdapterModule/TurnSubmission.cpp)负责发送前复核、提交标识、原生认领和恢复时的唯一匹配。[回合收尾](../AgentApp/Modules/CodexAdapterModule/TurnCompletion.cpp)负责终态和核验中断。两者都通过会话和工单接口提交业务变化，原生回合结束后仍须等待宿主核验结论。
+
+当[本地摘要](../codex_source/codex-rs/core/src/compact.rs)自身连续超窗时，裁剪前先按类别、调用编号、回合及历史序号识别成对的调用与结果。每次重试都要保有必要原件，装不下时以超窗结束。重试成功后将摘要放在本轮受保护的工具记录之前，使隔离工单中继从用户消息边界取上下文时仍能看到执行事实。恢复记录不会触发工具再次执行。
 
 每个提交、执行和自动纠正都只有一个发起方。GameSproutCodex 提供线程、工具调度、压缩和持久化。AgentApp 通过 App Server 取回事实，补充项目范围、业务身份和用户验收。参见[七阶段去重验收](../openspec/changes/transfer-agentapp-runtime-to-codex/verification-gs-native-7.md)、[原生能力移交](../openspec/changes/transfer-agentapp-runtime-to-codex/verification.md)及[前期接入记录](../openspec/changes/use-gamesproutcodex-native-runtime/verification.md)。
 
@@ -156,6 +172,8 @@ flowchart TD
 
 ### 工作区与证据
 
+构建和验收共用[源码筛选规则](../AgentApp/Modules/Shared/TicketSourceRules.def)。工作副本按文件及其父目录生成，单独的空职责目录不属于输入。输出报告与源码分开计算。中继的[执行证据](../AgentApp/Modules/ContextBudgetModule/execution_facts.py)按构建系统、模式、工作目录和候选判断结果是否仍然有效。[进程准入](../AgentApp/Modules/ContextBudgetModule/process_admission.py)另行检查原始调用状态。一次新的超时须显示在最近尝试中。外部修改、改回或文件不可读后都要重新核查原件。
+
 [WorkspaceBinding](../AgentApp/Modules/Shared/WorkspaceBinding.h) 统一工作区元数据路径和身份读取。准备工作区时确定项目根、接单会话和可写目录。工具执行时将调用身份与绑定重新核对，构建证明再核对工作区 ID、工单修订、实际调用和输入清单。用户指定位置优先于项目输出目录，临时命令目录另行管理。
 
 对于同源多单开发，最后签收前在后台核对当前输入和验证目标。如果验证后改动源码，须针对当前候选重新验证。已单独派出的验证任务必须提供自己的测试回执。签收时重新检查回合是否有效、相关工单和项目路径有无变化。详见[集成验收](../AgentApp/Modules/Shared/IntegrationAcceptance.h)。
@@ -254,6 +272,8 @@ Windows 项目使用两种路径表示。[项目模块](../AgentApp/Modules/Proj
 [平台能力](../AgentApp/Modules/Shared/PlatformCapabilities.h)区分不启动进程的查询和实际隔离探测。启动程序存在仅说明具备探测入口。查询不会访问模型服务，隔离命令仍须在运行时校验工作目录、权限和工具链。
 
 ## 重启时如何核对执行位
+
+[会话存储](../AgentApp/Modules/SessionModule/SessionDrafts.cpp)在 `sessions.json` 保留草稿、待认领的任务和准备记录。历史归属按会话、线程、回合在 `session-turns` 中逐条保存，按需读取。已恢复的原生回合必须与原提交、项目、会话和线程一致。若工单已落盘、会话确认尚未写完，恢复时重核同一条归属，禁止因历史索引缺失自动再发。
 
 1. [调度模块](../AgentApp/Modules/ProjectExecutionModule/ProjectExecutionModule.cpp)在发送原生请求前保存执行位。重启时保留已有执行位，包括尚未收到回合号的提交。单独一条没有回合号的派发记录不能补造执行位，仍由会话核对原生回执。结果未明的工单不会自动重派。
 2. [会话模块](../AgentApp/Modules/SessionModule/CollaborationDispatch.cpp)依据派发记录判断是否尚未发送。若在保存执行位后、更新提交标记前中断，允许打开原线程核对。即使临时线程已消失，旧执行位释放前也不能占用新位置。收到释放通知后重新读取工单状态，撤销或换版的工单不会沿用先前的准入决定。
