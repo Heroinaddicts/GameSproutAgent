@@ -1,10 +1,12 @@
 """One native correction per authorized turn, using the real relay and an offline peer."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import http.client
 from http.server import ThreadingHTTPServer
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -33,7 +35,7 @@ class Peer(Responses):
         self.server.paths.append(self.path)
         self.server.forwarded_headers.extend(self.headers.get_all(HEADER, []))
         if self.path == "/v1/responses/input_tokens":
-            return self.reply(encode({"input_tokens": 300}))
+            return self.reply(encode({"input_tokens": getattr(self.server, "input_tokens", 300)}))
         if self.path != "/v1/responses":
             return self.send_error(404)
         self.reply(self.server.wire or packets(*frames(self.server.item)), self.server.media)
@@ -112,6 +114,106 @@ class RelayFixture(unittest.TestCase):
         status, wire = self.send(payload,receipt)
         self.assertEqual(status, code, wire)
         self.assertEqual(self.peer.paths, before, "An ineligible request reached counting or inference")
+
+
+class BudgetAdmissionTests(RelayFixture):
+    def setUp(self):
+        super().setUp()
+        self.peer.item = ANSWER
+        # Start a cold relay over both a settled receipt and a live, nonzero hold.
+        self.ledger = guard.task_usage.Ledger(self.relay.policy.with_name("provider-usage.jsonl"))
+        def reserve():
+            return self.ledger.reserve(guard.task_usage.identity(self.context), "deepseek-flash",
+                                       (0, 0, 1), False, 300, 22)
+        self.ledger.finish(reserve(), dict(input=300, cached=0, output=22))
+        self.pending = reserve()
+        self.check_pending()
+
+    def check_pending(self):
+        with closing(sqlite3.connect(self.ledger.holds)) as db:
+            self.assertEqual(db.execute("SELECT attempt, amount>0 FROM holds").fetchall(), [(self.pending, 1)])
+
+    def rejected(self, *, stream=True, invalid_count=False):
+        files = (self.ledger.path, self.ledger.holds)
+        before = [p.read_bytes() for p in files]
+        status, wire = self.send(request(stream=stream))
+        self.assertEqual(status, 400, wire)
+        self.assertEqual(self.peer.paths, ["/v1/responses/input_tokens"] if invalid_count or not stream else [])
+        self.assertEqual([p.read_bytes() for p in files], before)
+        self.check_pending()
+        error = json.loads(wire)["error"]
+        self.assertEqual(error["code"], "budget_guard")
+        event, = [e for e in self.events if e.get("kind") in ("error", "checked")]
+        self.assertEqual(event["agent"], AGENT)
+        if stream:
+            self.assertEqual(event["kind"], "error")
+        else:
+            # JSON has no correction lookup. The reservation follows successful counting.
+            self.assertEqual((event["kind"], event["input"], event["rejected"]), ("checked", 300, True))
+        self.assertFalse(any(e.get("kind") == "usage" for e in self.events))
+        messages = error["message"], event["decision"]
+        for message in messages:
+            for private in (self.ledger.path.parent.parent.name, self.pending, "private-journal",
+                            "OperationalError", "DatabaseError", "Traceback"):
+                self.assertNotIn(private, message)
+            if not invalid_count:
+                self.assertNotIn("输入计数失败", message)
+        return messages
+
+    def test_version_mismatch_preserves_both_files_and_identifies_the_pair(self):
+        for version, stream in ((1, True), (37, True), (1, False)):
+            with self.subTest(actual=version, stream=stream):
+                self.events.clear()
+                self.peer.paths.clear()
+                with closing(sqlite3.connect(self.ledger.holds)) as db:
+                    db.execute(f"PRAGMA user_version={version}")
+                for message in self.rejected(stream=stream):
+                    self.assertIn("预算预留库版本不匹配", message)
+                    self.assertRegex(message, rf"实际[^0-9]*{version}(?![0-9])")
+                    self.assertRegex(message, r"要求[^0-9]*2(?![0-9])")
+                    for term in ("退出", "流水", "成对", "归档", "初始化", "未核实", "额度"):
+                        self.assertIn(term, message)
+
+    def check_ledger_failure(self, *, stream=True):
+        for message in self.rejected(stream=stream):
+            self.assertNotIn("版本不匹配", message)
+            for term in ("预算", "未核实", "额度"):
+                self.assertIn(term, message)
+
+    def test_unfinished_journal_keeps_unknown_usage_reserved(self):
+        with self.ledger.path.open("ab") as journal:
+            journal.write(b"private-journal")
+        self.check_ledger_failure()
+
+    def test_failed_reservation_after_count_hides_the_database_error(self):
+        with closing(sqlite3.connect(self.ledger.holds)) as db:
+            db.execute("""CREATE TRIGGER refuse_reservation BEFORE INSERT ON holds
+                          BEGIN SELECT RAISE(ABORT, 'private-journal'); END""")
+        self.check_ledger_failure(stream=False)
+
+    def test_invalid_count_is_a_count_failure_without_generation(self):
+        self.peer.input_tokens = -1
+        message, decision = self.rejected(invalid_count=True)
+        self.assertIn("输入", message)
+        self.assertIn("输入计数失败", decision)
+        self.assertNotIn("预算预留库", message + decision)
+
+    def test_current_pair_counts_and_generates_once_without_releasing_other_holds(self):
+        with closing(sqlite3.connect(self.ledger.holds)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+        before = self.ledger.path.read_bytes()
+        status, wire = self.send(request())
+        self.assertEqual(status, 200, wire)
+        self.assertIn(b"fixture recovered", wire)
+        self.assertEqual(self.peer.paths, ["/v1/responses/input_tokens", "/v1/responses"])
+        self.assertFalse(any(e.get("kind") == "error" for e in self.events))
+        checked, = [e for e in self.events if e.get("kind") == "checked"]
+        self.assertEqual((checked["input"], checked["rejected"]), (300, False))
+        after = self.ledger.path.read_bytes()
+        self.assertTrue(after.startswith(before))
+        row, = after[len(before):].splitlines()
+        self.assertIs(json.loads(row)["retry"], False)
+        self.check_pending()
 
 
 class CorrectionProofTests(unittest.TestCase):

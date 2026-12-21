@@ -4215,6 +4215,8 @@ class Handler(BaseHTTPRequestHandler):
         self.output_recovery = None
         self.failed_invocation = None
         self.route_meta = {}
+        agent_id = None
+        request_phase = "preflight"
         ticket, project_ticket, keep_warm = None, None, False
         if self.path != s.route + "/responses":
             return self.fail(404, "未知请求路径")
@@ -4776,7 +4778,9 @@ class Handler(BaseHTTPRequestHandler):
             self.input_limit = input_limit
             if self.disconnected():
                 return
+            request_phase = "count"
             count = self.count_input(req)
+            request_phase = "admission"
             report = {"agent":agent_id, "requestId":self.receipt, "input":count, "reserve":reserve, "effective":effective,
                       "capacity":capacity, "inputLimit":input_limit,
                       "kind":"checked", **self.count_provenance(), **trace}
@@ -4792,6 +4796,7 @@ class Handler(BaseHTTPRequestHandler):
             self.preflight = dict(report, rejected=False, decision=decision)
             if self.disconnected():
                 return
+            request_phase = "forward"
             keep_warm = self.forward(agent_id, req, count)
         except UpstreamTransportError as exc:
             if self.disconnected():
@@ -4806,8 +4811,13 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, http.client.HTTPException) as exc:
-            if "agent_id" in locals() and "report" not in locals():
-                event(kind="error", agent=agent_id, requestId=self.receipt, decision=f"输入计数失败：{self.diagnostic(exc)}", **self.route_meta)
+            # The reservation path emits its own checked event. A retry-slot
+            # lookup can also reject inside count_input, before counting starts.
+            if agent_id and request_phase != "forward":
+                decision = self.diagnostic(exc)
+                if request_phase == "count" and not isinstance(exc, task_usage.BudgetRejected):
+                    decision = f"输入计数失败：{decision}"
+                event(kind="error", agent=agent_id, requestId=self.receipt, decision=decision, **self.route_meta)
             if not getattr(self, "upstream_started", False):
                 self.fail(exc.status if isinstance(exc, BudgetServiceUnavailable) else 400, exc)
         finally:
@@ -5016,9 +5026,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.fail(400, detail if isinstance(exc,UnavailableToolError) else f"本轮工具调用未执行，已停止追加请求。{detail}",
                           code=getattr(exc, "code", "budget_guard"))
                 return False
+            if isinstance(exc, task_usage.BudgetRejected):
+                raise
             if stage and stage not in ("output", "project"):
                 paid = getattr(self, "sent", False) and getattr(getattr(self.endpoint, "counter", None), "deepseek", False)
-                self.fail(400 if paid or isinstance(exc, task_usage.BudgetRejected) else 502,
+                self.fail(400 if paid else 502,
                           f"隔离工单 {stage} 阶段的模型响应未完成验证：{self.diagnostic(exc)}")
                 return False
             raise
@@ -5120,8 +5132,8 @@ class Handler(BaseHTTPRequestHandler):
             model = req.get("model") if paid else None
             self.meter_model = model if model in task_usage.RATES else "other"
             self.attempt_time = int(time.time())
-            key = task_usage.identity(self.billing_context)
             try:
+                key = task_usage.identity(self.billing_context)
                 self.reservation = ledger.reserve(key, self.meter_model, limits, self.native_retry,
                                                   counted_input, req["max_output_tokens"], self.attempt_time,
                                                   recovery=self.output_recovery)

@@ -94,6 +94,8 @@ class Ledger:
     serializes admission and settlement across threads and overlapping relays.
     Never keep that transaction open while contacting the provider.
     """
+    _HOLDS_VERSION = 2
+
     def __init__(self, path):
         self.path = path
         self.holds = path.with_name(path.name + ".holds.sqlite3")
@@ -128,7 +130,7 @@ class Ledger:
                     model TEXT NOT NULL)""")
                 db.execute("CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), size INTEGER NOT NULL CHECK(size>=0))")
                 db.execute("INSERT INTO journal VALUES (1,0)")
-                db.execute("PRAGMA user_version=2")
+                db.execute(f"PRAGMA user_version={self._HOLDS_VERSION}")
                 db.commit()
             try:
                 # Windows rename refuses an existing target. POSIX rename
@@ -217,8 +219,18 @@ class Ledger:
                     db.row_factory = sqlite3.Row
                     db.execute("PRAGMA synchronous=FULL")
                     db.execute("BEGIN IMMEDIATE")
-                    if (db.execute("PRAGMA user_version").fetchone()[0] != 2
-                            or db.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"):
+                    # Check before initializing any index or touching the journal.
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version != self._HOLDS_VERSION:
+                        # SQLite reports version zero even for a zero-byte file.
+                        if not self.holds.stat().st_size:
+                            raise ValueError("预算预留库无效")
+                        self._reset()
+                        raise BudgetRejected(
+                            f"预算预留库版本不匹配（实际版本 {version}，要求版本 {self._HOLDS_VERSION}）。"
+                            "已停止追加请求，未核实的费用仍占用额度。"
+                            "请退出 AgentApp 后，将预算流水和预留库成对归档，再初始化新账本。")
+                    if db.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
                         raise ValueError("预算预留库无效")
                     self.opened = True
                     self._correction_index(db)
