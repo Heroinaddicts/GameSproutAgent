@@ -481,6 +481,7 @@ void SessionModule::LoadPage() {
                 || latest["status"] == "interrupted" || latest["status"] == "failed")) {
                 thread.lastFinished = thread.activeTurn;
                 thread.activeTurn.clear();
+                thread.interrupting.clear();
                 if (thread.status != "systemError") thread.status = "idle";
                 thread.activeFlags = {};
                 thread.activity.clear();

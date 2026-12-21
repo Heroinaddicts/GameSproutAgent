@@ -87,6 +87,7 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     connectionSubscription_ = modelSubscription_ = projectSubscription_ = 0;
     listeners_.clear();
     history_.reset();
+    steering_.clear();
     inFlight_ = 0;
     treeVerified_ = refreshDeferred_ = false;
     ClearView();
@@ -150,12 +151,16 @@ void SessionModule::Request(const QString& method, QJsonObject params, ICodexAda
         });
 }
 
-bool SessionModule::CanInput() const {
+bool SessionModule::InputBound() const {
     const auto it = threads_.constFind(current_);
     return adapter_ && adapter_->Ready() && projects_->ProjectsReady() && project_.id == projects_->ActiveProjectId()
         && !opening_ && loaded_ && resumed_ && it != threads_.cend()
         && (!history_ || history_->value != current_)
-        && it->direct && !it->child && !it->posting && !deleting_.contains(current_);
+        && it->direct && !it->child && it->interrupting.isEmpty() && !deleting_.contains(current_);
+}
+
+bool SessionModule::CanInput() const {
+    return InputBound() && !threads_.value(current_).posting && !steering_.contains(current_);
 }
 
 bool SessionModule::CanSend() const {
@@ -163,19 +168,19 @@ bool SessionModule::CanSend() const {
 }
 
 bool SessionModule::CanSteer() const {
-    return CanInput() && !threads_.value(current_).activeTurn.isEmpty();
+    return CanQueue() && !threads_.constFind(current_)->activeTurn.isEmpty();
 }
 
 bool SessionModule::CanQueue() const {
     const auto it = threads_.constFind(current_);
-    return CanInput() && it->busy() && it->queueReady;
+    return CanInput() && it->status == "active" && it->queueReady;
 }
 
 bool SessionModule::CanRemoveQueued() const {
     const auto it = threads_.constFind(current_);
     return adapter_ && adapter_->Ready() && projects_->ProjectsReady() && project_.id == projects_->ActiveProjectId()
         && it != threads_.cend() && !it->child && it->queueReady && !it->queued.isEmpty()
-        && (!opening_ || waitingModel_) && !it->posting && !deleting_.contains(current_)
+        && (!opening_ || waitingModel_) && !it->posting && !steering_.contains(current_) && !deleting_.contains(current_)
         && (!history_ || history_->value != current_);
 }
 
@@ -209,8 +214,9 @@ QJsonObject SessionModule::Snapshot() const {
     return {{"ready", ready}, {"error", error}, {"projectId", project_.id}, {"threadId", current_},
             {"canRemoveProject", removable}, {"creatingThread", CreatingThread()},
             {"profileId", profile_}, {"permission", permission_}, {"threads", rows},
-            {"messages", transcript_.rows()}, {"busy", thread.busy()}, {"canSend", CanSend()},
-            {"canSteer", CanSteer()}, {"canQueue", CanQueue()}, {"queued", thread.queued}, {"planMode", planMode_},
+            {"messages", transcript_.rows()}, {"busy", thread.busy()}, {"activeTurnId", thread.activeTurn},
+            {"canSend", CanSend()},
+            {"canSteer", CanSteer()}, {"canQueue", CanQueue()}, {"queued", QueueRows(thread)}, {"planMode", planMode_},
             {"canRemoveQueued", CanRemoveQueued()}, {"inputReceipt", receipts_.value(current_)},
             {"hasMore", !paging_ && !cursor_.isEmpty()}, {"requests", PendingRequests()}, {"skills", skills_},
             {"usage", thread.usage}};
@@ -508,6 +514,7 @@ void SessionModule::ChangeSettings(const QString& permission, bool plan, bool re
 
 void SessionModule::SettingsUpdated(const QString& id, const QJsonObject& settings) {
     const auto actual = nativePermission(settings);
+    if (const auto op = steering_.value(id); op && op->permission != actual) op->cancelled = true;
     auto live = live_.find(id);
     if (live != live_.end()) {
         if (actual.isEmpty() || settings["modelProvider"] != live->provider || settings["model"] != live->model)
@@ -555,25 +562,30 @@ void SessionModule::SetProfile(const QString& profileId) {
     if (!resumed_ && adapter_->Ready()) SelectThread(current_);
 }
 
-void SessionModule::Send(const QString& text, const QJsonArray& skills) {
-    if (!CanSend()) return Fail(QStringLiteral("当前会话不可直接输入或仍有活动回合。"));
-    if (!CheckRoot()) return;
-    QJsonArray input;
+QString SessionModule::Input(const QString& text, const QJsonArray& skills, QJsonArray& input) const {
     if (!text.trimmed().isEmpty()) input.append(QJsonObject{{"type", "text"}, {"text", text}});
     QSet<QString> paths;
     for (const auto& value : skills) {
         const auto selected = value.toObject();
         const auto name = selected["name"].toString(), path = selected["path"].toString();
         bool found = false;
-        for (const auto& entry : std::as_const(skills_)) {
+        for (const auto& entry : skills_) {
             const auto skill = entry.toObject();
             if (skill["name"] == name && skill["path"] == path) { found = true; break; }
         }
-        if (!found || paths.contains(path)) return Fail(QStringLiteral("所选技能已失效或重复，请刷新后重选。"));
+        if (!found || paths.contains(path)) return QStringLiteral("所选技能已失效或重复，请刷新后重选。");
         paths.insert(path);
         input.append(QJsonObject{{"type", "skill"}, {"name", name}, {"path", path}});
     }
-    if (input.isEmpty()) return Fail(QStringLiteral("请输入消息或选择技能。"));
+    if (input.isEmpty()) return QStringLiteral("请输入消息或选择技能。");
+    return {};
+}
+
+void SessionModule::Send(const QString& text, const QJsonArray& skills) {
+    if (!CanSend()) return Fail(QStringLiteral("当前会话不可直接输入或仍有活动回合。"));
+    if (!CheckRoot()) return;
+    QJsonArray input;
+    if (const auto reason = Input(text, skills, input); !reason.isEmpty()) return Fail(reason);
     const auto id = current_;
     error_.clear();
     threads_[id].posting = true;
@@ -605,10 +617,18 @@ void SessionModule::Stop() {
     const auto thread = threads_.value(current_);
     if (!adapter_->Ready() || thread.activeTurn.isEmpty() || thread.child)
         return Fail(QStringLiteral("没有可直接中断的原生回合。"));
+    if (!thread.interrupting.isEmpty()) return;
+    threads_[current_].interrupting = thread.activeTurn;
+    if (const auto op = steering_.value(current_)) op->cancelled = true;
     Request("turn/interrupt", {{"threadId", current_}, {"turnId", thread.activeTurn}},
-        [this, id = current_](QJsonObject, const QString& error) {
-            if (id == current_ && !error.isEmpty()) Fail(error);
+        [this, id = current_, turn = thread.activeTurn](QJsonObject, const QString& error) {
+            if (error.isEmpty()) return;
+            auto it = threads_.find(id);
+            if (it == threads_.end() || it->interrupting != turn) return;
+            it->interrupting.clear();
+            if (id == current_) Fail(error);
         });
+    Notify();
 }
 
 void SessionModule::Reconnect() {

@@ -20,8 +20,16 @@ flowchart LR
 
 1. 桌面端选定项目根、模型及权限。协议层只启动受控位置的配套内核，经标准输入输出进行初始化。
 2. 创建线程调用 `thread/start` 并传入原生项目 ID。恢复线程使用 `thread/resume`，核对线程身份、项目、服务、模型、沙箱和审批策略。通过 `thread/settings/update` 切换计划模式或权限。恢复时如需收窄已加载线程的权限，等待内核应用并复核，无法确认时禁止发送。
-3. 输入文本和用户选择的技能通过 `turn/start` 送达。运行中补充文字用 `turn/steer` 指定当前回合。下一轮输入经 `thread/queue/add` 交给内核，客户端用 `thread/queue/list` 读取、用 `thread/queue/delete` 移除。变更通知可能早于回复，工作台以重新读取的队列为准。内核负责消费队列、推理、上下文、工具调度、续步和终态。
+3. 发送消息时，空闲会话通过 `turn/start` 开始新回合，运行中的会话通过 `thread/queue/add` 排队。文本和显式选择的技能按原生输入类型传递。工作台用 `thread/queue/list` 读取、用 `thread/queue/delete` 移除。变更通知可能早于回复，工作台以重新读取的队列为准。内核负责消费队列、推理、上下文、工具调度、续步和终态。
 4. 审批与其他交互保留原请求 ID。文件审批按线程、回合和条目核对具体变更。停止调用 `turn/interrupt`。连接丢失时客户端提示重新连接，读取内核已记录的状态，不自动重发可能已经送达的操作。
+
+### 引导待发消息
+
+[队列操作](../AgentApp/Modules/SessionModule/SessionInput.cpp)按原生队列项 ID 识别用户选择，允许正文相同的不同消息。配套内核的 `thread/queue/start` 只在空闲时启动新回合。点击「引导」时，工作台先请求移除选中项，确认移除成功且原回合仍有效后，才按原消息身份和输入向 `turn/steer` 提交一次，指定 `expectedTurnId`。不会向新回合转发或自动补发。
+
+两次请求之间可能发生断线、自动派发或回合结束。移除未确认时先核对内核队列。移除已确认但引导未确认时，保留原输入供用户取回。引导和撤回均不清除新草稿。
+
+技能清单取自 `skills/list`。显式选择的技能以名称与路径随原生输入传递。当前内核在新回合开始时加载技能正文。中途引导虽然能接收技能字段，但不会新加载所选技能。工作台在移出带技能的待发消息前提示区别，默认保持排队。
 
 ### 实现边界
 
@@ -44,7 +52,7 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 
 [内核注册表](../codex_source/codex-rs/core/src/agent/registry.rs)将根线程自身登记为 `/root`。工作台用会话行表示这个执行者。实际委派后，依据 [Thread](../codex_source/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs) 的 `parentThreadId` 挂接 Agent，支持多级委派。共享 `sessionId` 只能说明同属一个会话树。V2 委派线程遵守[原生直接输入限制](../codex_source/codex-rs/app-server/src/request_processors/thread_input.rs)。
 
-[线程列表](../AgentApp/Modules/SessionModule/SessionHistory.cpp)先查项目，随后使用原生 `thread/list` 的 `ancestorThreadId` 分页查后代。普通列表会过滤无预览的记录，不能据此认定没有委派。工作台按线程、回合和条目标识显示并行操作、计划、公开进展和待处理请求。选择节点只改变所查看的线程，不另建执行者。
+[线程列表](../AgentApp/Modules/SessionModule/SessionHistory.cpp)先查项目，随后使用原生 `thread/list` 的 `ancestorThreadId` 分页查后代。普通列表会过滤无预览的记录，不能据此认定没有委派。工作台按线程、回合和条目标识显示并行操作、计划、公开进展和待处理请求。右栏随所选线程切换，思考摘要只取 `reasoning.summary` 和 `item/reasoning/summaryTextDelta`。选择节点只改变所查看的线程，不另建执行者。
 
 [会话操作](../AgentApp/Modules/SessionModule/ThreadActions.cpp)使用 `thread/name/set` 和 `thread/delete`。删除前独立核对整棵树，已知在途操作或待审批会阻止删除。原生接口按根删除整棵派生树，客户端保留失败信息，清理确认删除后的选择。
 

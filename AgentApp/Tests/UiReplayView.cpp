@@ -11,6 +11,7 @@
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -82,9 +83,10 @@ void click(QWidget* widget, QPoint point = {}) {
 
 class UiReplayView final : public AgentApp::IAgentView {
     enum Phase { Start, Model, Ready, Spare, CheckList, ListReady, Project, Permission, Create, Creating, Compose,
-                 Receipt, Approve, SessionChoice, ConfirmSession, Ask, Answer, Form, Submit, MissingDiff, Diff, Decline, Result,
-                 Plan, Running, EditAgain, Steered, Queued, QueueReceipt, Dequeued, Stop, Interrupted,
-                 Child, Inspect, InspectWide, Parent, Returning, Older, Narrow,
+                 Receipt, Thinking, Approve, SessionChoice, ConfirmSession, Ask, Answer, Form, Submit, MissingDiff, Diff, Decline, Result,
+                 Plan, Running, QueueReceipt, FirstQueued, EditAgain, SelectQueued, KeepQueued, AskAgain, ConfirmGuide,
+                 Steered, RecoverQueued, RecoverMessage, ProtectDraft, ReviewAgain, Restore, Dequeued, Stop, Interrupted,
+                 Child, Inspect, InspectWide, InspectNarrow, OpenNarrow, Parent, Returning, Older, Narrow,
                  Search, SearchResults, Archived, ArchivesReady, Fork, ForkConfirm, ForkReady, ChooseOther,
                  Other, RemoveService, Reconnect, Confirm, Restored, Replace, Replaced, Rename, Renamed,
                  CancelRemoval, RemoveThread, ConfirmRemoval, Removed, CancelProject, RemoveProject,
@@ -139,7 +141,7 @@ class UiReplayView final : public AgentApp::IAgentView {
         check(rect.isValid(), "hidden thread");
         click(tree->viewport(), rect.center());
     }
-    void capture(const QString& name) {
+    void capture(const QString& name,bool navigation = true) {
 #ifdef Q_OS_WIN
         const auto metrics = get<QTextBrowser>("messageHistory")->fontMetrics();
         check(metrics.inFont(u'项') && metrics.inFont(u'目') && metrics.inFont(u'G'), "missing UI glyphs");
@@ -147,6 +149,10 @@ class UiReplayView final : public AgentApp::IAgentView {
         for (auto* key : {"sessionTree", "messageHistory", "messageInput", "sessionModelProfile",
                           "sessionSkill", "sessionPermission", "sendButton", "workbenchSettings"}) {
             auto* w = get<QWidget>(key);
+            if (w == get<QTreeWidget>("sessionTree") && !navigation) {
+                check(!w->isVisible() && get<QWidget>("agentSidebar")->isVisible(),"sidebar did not replace navigation");
+                continue;
+            }
             check(w->isVisible() && w->width() > 20 && w->height() > 10 &&
                   window_->rect().contains(QRect(w->mapTo(window_, QPoint()), w->size())),
                   QStringLiteral("clipped widget ") + key);
@@ -180,7 +186,7 @@ public:
             for (auto* w : QApplication::topLevelWidgets())
                 if (w->isVisible() && qobject_cast<QMainWindow*>(w)) window_ = qobject_cast<QMainWindow*>(w);
             if (!window_) return;
-            window_->resize(1180,760);
+            window_->resize(1506,952);
             return;
         }
         auto* tree = get<QTreeWidget>("sessionTree");
@@ -195,6 +201,10 @@ public:
         auto* erase = get<QPushButton>("deleteThreadButton");
         auto* plan = get<QCheckBox>("planMode");
         auto* queue = get<QComboBox>("queuedMessages");
+        auto* steer = get<QPushButton>("steerQueuedButton");
+        auto* sidebar = get<QWidget>("agentSidebar");
+        auto* thinking = get<QTextBrowser>("agentThinking");
+        const auto summary = thinking->toPlainText();
         switch (phase_) {
         case Start:
             check(!send->isEnabled() && tree->topLevelItemCount() == 0, "not an isolated empty project list");
@@ -242,6 +252,8 @@ public:
         case ListReady:
             if (!get<QPushButton>("removeProjectButton")->isEnabled()) return;
             check(get<QAction>("removeProjectButtonAction")->isEnabled(), "menu remained blocked after list");
+            check(skill->currentText().contains(QStringLiteral("暂无")) &&
+                  skill->toolTip().contains(QStringLiteral("操作说明")), "no empty skill explanation");
             get<QMenu>("navigationMenu")->close();
             press("newProjectButton");
             phase_ = Project;
@@ -287,6 +299,8 @@ public:
                   get<QComboBox>("sessionModelProfile")->currentText().contains("fixture-model") &&
                   permission->currentData() == "workspace-write", "thread binding or navigation not restored");
             check(!plan->isChecked(),"unexpected initial plan mode");
+            check(skill->currentText().contains(QStringLiteral("可选")) &&
+                  skill->toolTip().contains(QStringLiteral("操作说明")), "unclear skill selector");
             skill->setCurrentIndex(1);
             input->setPlainText(QStringLiteral("请帮我整理本周的更新，写一份简短的发布说明。"));
             click(send);
@@ -297,6 +311,15 @@ public:
             check(!send->isEnabled() && !text.contains(QStringLiteral("请帮我整理")) && skill->currentIndex() == 0,
                   "successful native receipt without userMessage did not clear the submitted draft");
             releaseReply("receipt");
+            phase_ = Thinking;
+            break;
+        case Thinking:
+            if (!root_.exists("thinking-pending") || !summary.contains(QStringLiteral("正在核对"))) return;
+            check(sidebar->isVisible() && sidebar->width() >= 330 && sidebar->width() <= 360 &&
+                  thinking->isVisible() && sidebar->isAncestorOf(get<QTextBrowser>("agentActivities")) &&
+                  !text.contains(QStringLiteral("正在核对")) && !text.contains("not-public-fixture") &&
+                  !summary.contains("not-public-fixture"), "public summary leaked or sidebar width is incorrect");
+            releaseReply("thinking");
             phase_ = Approve;
             break;
         case Approve:
@@ -304,7 +327,8 @@ public:
             check(actions.contains("git status --short") && actions.contains(QStringLiteral("检查工作区变化")) &&
                   actions.contains(QStringLiteral("已整理最近三次提交")) && !erase->isEnabled(),
                   "missing plan, visible progress or concurrent operation");
-            check(input->toPlainText().isEmpty() && text.contains(QStringLiteral("正在核对最近三次提交")) &&
+            check(input->toPlainText().isEmpty() && summary.contains(QStringLiteral("正在核对最近三次提交")) &&
+                  !text.contains(QStringLiteral("正在核对最近三次提交")) &&
                   get<QTextBrowser>("requestDetails")->toPlainText().contains("git log -3"), "missing approval context");
             capture("approval");
             check(get<QAction>("cancelTurnAction") && !window_->findChild<QAction*>("approveSessionAction"),
@@ -409,45 +433,119 @@ public:
             check(plan->isChecked() && text.contains(QStringLiteral("拟定计划")) &&
                   actions.contains(QStringLiteral("先梳理接口与行为变化")) && !actions.contains(QStringLiteral("检查工作区变化")),
                   "plan stream appeared as a normal execution step");
+            check(!window_->findChild<QPushButton*>("steerButton") && !window_->findChild<QPushButton*>("enqueueButton") &&
+                  !plan->isEnabled() && skill->isEnabled() && summary.contains(QStringLiteral("依赖关系")) &&
+                  !text.contains(QStringLiteral("依赖关系")),"unexpected busy controls or mixed reasoning");
+            input->setPlainText(QStringLiteral("下一轮请生成简短摘要。"));
+            if (!send->isEnabled()) return;
+            click(send);
+            phase_ = QueueReceipt;
+            break;
+        case QueueReceipt:
+            if (!root_.exists("queue-pending") || !input->toPlainText().isEmpty()) return;
+            check(!queue->isVisible() && !send->isEnabled(),
+                  "client synthesized a queue entry or left a duplicate input");
+            releaseReply("queue");
+            phase_ = FirstQueued;
+            break;
+        case FirstQueued: {
+            if (!queue->isVisible() || queue->currentData() != "queued-native" || !steer->isEnabled()) return;
+            check(queue->currentText().contains(QStringLiteral("简短摘要")) && input->toPlainText().isEmpty() &&
+                  !text.contains(QStringLiteral("简短摘要")),"queue did not reflect native submission");
+            skill->setCurrentIndex(1);
             input->setPlainText(QStringLiteral("请保留原有顺序。"));
-            if (!get<QPushButton>("steerButton")->isEnabled()) return;
-            check(!send->isEnabled() && !plan->isEnabled(),"busy thread exposed normal turn controls");
-            press("steerButton");
+            check(send->isEnabled(),"busy thread cannot queue a skill");
+            QKeyEvent event(QEvent::KeyPress,Qt::Key_Return,Qt::ControlModifier);
+            QApplication::sendEvent(input,&event);
             phase_ = EditAgain;
             break;
+        }
         case EditAgain:
             if (!root_.exists("edit-pending")) return;
             input->clear();
             input->setPlainText(QStringLiteral("请保留原有顺序。"));
             releaseReply("edit");
+            phase_ = SelectQueued;
+            break;
+        case SelectQueued:
+            if (queue->count() != 2 || !steer->isEnabled()) return;
+            check(input->toPlainText() == QStringLiteral("请保留原有顺序。") && skill->currentIndex() == 1 &&
+                  queue->currentData() == "queued-native","queue receipt cleared new text or changed selection");
+            skill->setCurrentIndex(0);
+            input->setPlainText(draft_);
+            queue->setCurrentIndex(1);
+            check(queue->currentData() == "to-steer" && queue->currentText().contains("$summary"),
+                  "second queued item lost its skill");
+            capture("queue");
+            click(steer);
+            phase_ = KeepQueued;
+            break;
+        case KeepQueued: {
+            auto* prompt = get<QMessageBox>("confirmSkillSteer");
+            check(prompt->text().contains(QStringLiteral("不会新加载")) &&
+                  prompt->button(QMessageBox::Cancel)->text() == QStringLiteral("保持排队"),
+                  "missing skill limitation or wrong default");
+            cancel("confirmSkillSteer");
+            phase_ = AskAgain;
+            break;
+        }
+        case AskAgain:
+            check(queue->count() == 2 && queue->currentData() == "to-steer" &&
+                  input->toPlainText() == draft_ && !root_.exists("transfer-started"),
+                  "keeping the skill queued deleted input");
+            click(steer);
+            phase_ = ConfirmGuide;
+            break;
+        case ConfirmGuide:
+            click(get<QMessageBox>("confirmSkillSteer")->button(QMessageBox::Yes));
             phase_ = Steered;
             break;
         case Steered:
-            if (!text.contains(QStringLiteral("请保留原有顺序。")) || !text.contains(QStringLiteral("再按影响范围分组"))) return;
-            check(input->toPlainText() == QStringLiteral("请保留原有顺序。") &&
-                  text.count(QStringLiteral("先梳理接口与行为变化")) == 1,
-                  "late steer receipt erased new identical text or duplicated plan");
-            input->setPlainText(QStringLiteral("下一轮请生成简短摘要。"));
-            phase_ = Queued;
+            if (!text.contains(QStringLiteral("请保留原有顺序。")) || !text.contains(QStringLiteral("再按影响范围分组")) ||
+                queue->count() != 1 || !send->isEnabled()) return;
+            check(queue->currentData() == "queued-native" && input->toPlainText() == draft_ &&
+                  text.count(QStringLiteral("先梳理接口与行为变化")) == 1 && root_.exists("transfer-started"),
+                  "steering deleted the head, cleared the draft or duplicated the plan");
+            input->setPlainText(QStringLiteral("请检查文档格式。"));
+            click(send);
+            phase_ = RecoverQueued;
             break;
-        case Queued:
-            if (!get<QPushButton>("enqueueButton")->isEnabled()) return;
-            press("enqueueButton");
-            phase_ = QueueReceipt;
+        case RecoverQueued:
+            if (queue->count() != 2 || !steer->isEnabled()) return;
+            queue->setCurrentIndex(1);
+            check(queue->currentData() == "to-recover" && input->toPlainText().isEmpty(),"missing text-only entry");
+            input->setPlainText(draft_);
+            click(steer);
+            check(!window_->findChild<QMessageBox*>("confirmSkillSteer"),"text-only steer prompted");
+            phase_ = RecoverMessage;
             break;
-        case QueueReceipt:
-            if (!root_.exists("queue-pending") || !input->toPlainText().isEmpty()) return;
-            check(!queue->isVisible() && !get<QPushButton>("enqueueButton")->isEnabled(),
-                  "client synthesized a queue entry or left a duplicate input");
-            releaseReply("queue");
+        case RecoverMessage:
+            if (!get<QPushButton>("queueRecoveryButton")->isVisible() || queue->count() != 1) return;
+            check(input->toPlainText() == draft_ && !text.contains(QStringLiteral("请检查文档格式。")),
+                  "failed transfer replaced a draft or inserted a user message");
+            press("queueRecoveryButton");
+            phase_ = ProtectDraft;
+            break;
+        case ProtectDraft:
+            check(!get<QPushButton>("restoreQueuedButton")->isEnabled() &&
+                  get<QPlainTextEdit>("queuedRecoveryText")->toPlainText() == QStringLiteral("请检查文档格式。"),
+                  "recovery lost content or enabled overwriting a draft");
+            press("closeRecoveryButton");
+            input->clear();
+            phase_ = ReviewAgain;
+            break;
+        case ReviewAgain:
+            press("queueRecoveryButton");
+            phase_ = Restore;
+            break;
+        case Restore:
+            press("restoreQueuedButton");
             phase_ = Dequeued;
             break;
         case Dequeued:
-            if (!queue->isVisible() || queue->currentData() != "queued-native" ||
-                !get<QPushButton>("removeQueuedButton")->isEnabled()) return;
-            check(queue->currentText().contains(QStringLiteral("简短摘要")) && input->toPlainText().isEmpty() &&
-                  !text.contains(QStringLiteral("简短摘要")),"queue did not reflect native submission");
-            capture("queue");
+            if (get<QPushButton>("queueRecoveryButton")->isVisible()) return;
+            check(input->toPlainText() == QStringLiteral("请检查文档格式。") && queue->currentData() == "queued-native",
+                  "explicit recovery did not restore the unsent text");
             press("removeQueuedButton");
             phase_ = Stop;
             break;
@@ -468,7 +566,7 @@ public:
             break;
         case Child:
             if (!text.contains(QStringLiteral("子线程已核对"))) return;
-            check(!text.contains("c318be1") && input->isReadOnly() && input->toPlainText().isEmpty() &&
+            check(!text.contains("c318be1") && summary.isEmpty() && input->isReadOnly() && input->toPlainText().isEmpty() &&
                   !send->isEnabled() && !permission->isEnabled() && tree->currentItem() == row("worker"),
                   "child exposed parent content or actions");
             check(get<QTextBrowser>("requestDetails")->toPlainText().contains(QStringLiteral("子线程申请")),
@@ -482,18 +580,34 @@ public:
             if (!actions.contains("docs/editor/") || !actions.contains("selection_history_controller.cpp") ||
                 !actions.contains(QStringLiteral("已定位到光标跳动"))) return;
             check(tree->currentItem() == row("inspector") && input->isReadOnly() && !erase->isEnabled() &&
-                  !actions.contains("git status --short"), "activity crossed threads");
-            window_->resize(1500,880);
+                  !actions.contains("git status --short") && !summary.contains(QStringLiteral("依赖关系")) &&
+                  summary.contains(QStringLiteral("对比编辑器改动")) && !text.contains(QStringLiteral("对比编辑器改动")),
+                  "activity or public summary crossed threads");
+            window_->resize(1506,952);
             phase_ = InspectWide;
             break;
         case InspectWide:
             capture("activities");
             window_->resize(800,600);
+            phase_ = InspectNarrow;
+            break;
+        case InspectNarrow:
+            check(window_->width() <= 800 && window_->height() <= 600, "long command expanded workbench");
+            check(!sidebar->isVisible(),"activities should collapse in a narrow window");
+            capture("activities-narrow");
+            press("toggleAgentSidebar");
+            phase_ = OpenNarrow;
+            break;
+        case OpenNarrow:
+            check(window_->width() <= 800 && window_->height() <= 600 && thinking->isVisible() &&
+                  thinking->width() > 180 && get<QTextBrowser>("messageHistory")->width() > 260,
+                  "narrow sidebar covered chat or expanded window");
+            capture("thinking-narrow",false);
+            press("toggleAgentSidebar");
             phase_ = Parent;
             break;
         case Parent: {
-            check(window_->width() <= 800 && window_->height() <= 600, "long command expanded workbench");
-            capture("activities-narrow");
+            check(tree->isVisible() && !sidebar->isVisible(),"closing narrow sidebar lost navigation");
             auto* root = row("primary");
             check(root && tree->currentItem() != root, "context menu needs a different thread");
             context(root);
@@ -514,6 +628,8 @@ public:
             check(get<QPushButton>("removeProjectButton")->isEnabled(), "resolved child still blocks removal");
             check(get<QLabel>("agentActivityState")->text() == QStringLiteral("空闲"), "stale descendant activity");
             check(!text.contains("c318be1") && input->toPlainText() == draft_, "history or draft crossed threads");
+            check(summary.contains(QStringLiteral("依赖关系")) && !summary.contains(QStringLiteral("最近三次提交")),
+                  "private or earlier history appeared on the current page");
             click(earlier);
             phase_ = Older;
             break;
@@ -521,6 +637,8 @@ public:
         case Older:
             if (earlier->isVisible() || !text.contains("c318be1")) return;
             check(text.count("c318be1") == 1 && text.count(QStringLiteral("变更清单")) == 1 &&
+                  !text.contains(QStringLiteral("正在核对最近三次提交")) && summary.count(QStringLiteral("最近三次提交")) == 1 &&
+                  summary.indexOf(QStringLiteral("最近三次提交")) < summary.indexOf(QStringLiteral("依赖关系")) &&
                   text.count(QStringLiteral("拟定计划")) == 1 && text.contains(QStringLiteral("再按影响范围分组")) &&
                   text.indexOf("c318be1") < text.indexOf(QStringLiteral("变更清单")) && input->toPlainText() == draft_,
                   "history order, deduplication or draft failed");

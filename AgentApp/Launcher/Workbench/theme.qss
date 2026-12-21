@@ -3,6 +3,7 @@ QMainWindow, QDialog, QMessageBox, QWidget#SessionUI, QWidget#conversation { bac
 QWidget#workbar, QWidget#workbar QLabel, QWidget#workbar QPushButton { background:#182d27; color:#edf5eb; border:0; }
 QWidget#workbar QPushButton { padding:7px 12px; font-weight:600; border-radius:5px; }
 QWidget#workbar QPushButton:hover { background:#334d40; }
+QWidget#workbar QPushButton#toggleAgentSidebar:checked { background:#355347; color:#e3f3dc; }
 QWidget#workbar QLabel#connectionStatus { color:#c7ddca; font-size:13px; }
 QLabel#brandName { font-size:18px; font-weight:700; }
 QWidget#navigation { background:#f0f4ed; }
@@ -33,10 +34,13 @@ QLabel#errorLabel, QLabel#modelError, QLabel#reaError { color:#993e2e; }
 QWidget#requestPanel { background:#fcf6e5; border:1px solid #e4d1a3; border-radius:8px; }
 QTextBrowser#requestDetails { background:#fcf6e5; color:#503d1d; }
 QLabel#requestTitle { color:#765522; font-weight:600; }
-QWidget#agentActivityPanel { background:#f0f6f0; border:1px solid #cfdfd1; border-radius:8px; }
-QLabel#activityHeading { color:#195b42; font-weight:700; }
-QLabel#agentActivityState { color:#36684d; font-size:13px; }
-QTextBrowser#agentActivities { background:#f0f6f0; color:#2c493e; }
+QWidget#agentSidebar, QTextBrowser#agentThinking { background:#f5f7f2; }
+QWidget#agentActivityPanel { background:#eaf4ec; border:1px solid #cbded0; border-radius:9px; }
+QLabel#agentActivityState { color:#206045; font-size:14px; font-weight:600; }
+QTextBrowser#agentActivities { background:#eaf4ec; color:#2c493e; }
+QLabel#thinkingTitle { color:#70867a; font-size:13px; }
+QPushButton#thinkingLatest { color:#17604a; border:0; padding:3px 6px; background:#e2eee4; }
+QPushButton#queueRecoveryButton { color:#8a5319; background:#fff6e1; border-color:#e6c894; }
 QPushButton#deleteThreadButton:enabled, QPushButton#removeProjectButton:enabled { color:#914631; }
 QPushButton#conversationLatest { border:0; color:#17604a; background:#e6f2e6; }
 QToolTip { color:#20342c; background:#fffefa; border:1px solid #c9d8cb; padding:4px; }

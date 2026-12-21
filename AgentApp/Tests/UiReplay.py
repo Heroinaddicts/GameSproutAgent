@@ -32,7 +32,7 @@ def main():
             raise AssertionError("Reconnected session tree omitted native descendant pages")
         if not (root / "searched").is_file() or not (root / "archives-read").is_file():
             raise AssertionError("The project history menus did not query the native server")
-        for guard in ("list", "create", "branch", "receipt", "diff", "edit", "queue"):
+        for guard in ("list", "create", "branch", "receipt", "diff", "edit", "queue", "thinking"):
             if not (root / (guard + "-released")).is_file():
                 raise AssertionError(f"Missing UI guard for pending {guard}")
         if not (root / "deleted").is_file() or not (root / "project" / "SKILL.md").is_file():
@@ -47,7 +47,7 @@ def main():
         evidence = args.scratch / "evidence"
         evidence.mkdir(exist_ok=True)
         for name in ("approval.png", "file-approval.png", "workbench.png", "queue.png", "narrow.png", "fork.png",
-                     "activities.png", "activities-narrow.png"):
+                     "activities.png", "activities-narrow.png", "thinking-narrow.png"):
             source = root / name
             if not source.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
                 raise AssertionError(f"Invalid offscreen capture: {name}")

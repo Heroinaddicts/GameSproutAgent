@@ -81,7 +81,8 @@ def items(key):
         return [dict(id="answer", type="agentMessage", text="child-only")]
     user = dict(id="input", type="userMessage", content=[dict(type="text", text="input-" + key)])
     if key == "t2":
-        return [user, dict(id="steered", type="userMessage", content=[dict(type="text", text="adjust-t2")])]
+        return [user, dict(id="steered", type="userMessage", content=[
+            dict(type="text", text="adjust-t2"), dict(type="skill", name="fixture", path=str(SKILL))])]
     if key != "t1":
         return [user]
     return [user, dict(id="reason", type="reasoning", summary=["verified summary"]),
@@ -428,6 +429,15 @@ def switching():
             settings_updated(owner, "never", sandbox(access[first]), dict(mode="default", settings=dict(
                 model="fixture-model", reasoning_effort=None, developer_instructions=None)))
             continue
+        elif method == "turn/start" and owner == second:
+            assert interrupted and access[second] == "workspace-write"
+            assert params["input"] == items("race")[0]["content"]
+            assert params["sandboxPolicy"]["type"] == "workspaceWrite" and params["approvalPolicy"] == "on-request"
+            live = turn("race", "inProgress")
+            write(id=rpc, result=dict(turn=live))
+            notify("turn/started", threadId=owner, turn=live)
+            notify("item/completed", threadId=owner, turnId="race", item=items("race")[0])
+            continue
         elif method == "turn/start":
             assert owner == first and access[owner] == "danger-full-access" and not interrupted
             assert params["input"] == items("active")[0]["content"] and params["approvalPolicy"] == "never"
@@ -438,10 +448,11 @@ def switching():
             notify("item/completed", threadId=owner, turnId="active", item=items("active")[0])
             continue
         elif method == "thread/queue/add":
-            assert owner == first and not pending[first] and not interrupted
-            assert params["input"] == [dict(type="text", text="after interrupt")]
-            queued = dict(id="held", input=params["input"], clientUserMessageId=params["clientUserMessageId"])
-            pending[first].append(queued)
+            assert owner == (second if interrupted else first) and not pending[owner]
+            assert params["input"] == [dict(type="text", text="for race only" if interrupted else "after interrupt")]
+            queued = dict(id="moving" if interrupted else "held", input=params["input"],
+                          clientUserMessageId=params["clientUserMessageId"])
+            pending[owner].append(queued)
             notify("thread/queue/changed", threadId=owner)
             result = dict(queuedSubmission=queued)
         elif method == "turn/interrupt":
@@ -451,9 +462,15 @@ def switching():
             notify("turn/completed", threadId=owner, turn=turn("active", "interrupted"))
             continue
         elif method == "thread/queue/delete":
-            assert owner == (first if interrupted else waiting)
+            assert owner in ((first, second) if interrupted else (waiting,))
             assert params == dict(threadId=owner, queuedSubmissionId=pending[owner][0]["id"])
             pending[owner].clear()
+            if owner == second:
+                # The delete succeeds, but a different native turn has already
+                # started when its response reaches the client.
+                notify("turn/completed", threadId=owner, turn=turn("race", "completed"))
+                notify("turn/started", threadId=owner, turn=turn("successor", "inProgress"))
+                notify("item/completed", threadId=owner, turnId="successor", item=items("successor")[0])
             notify("thread/queue/changed", threadId=owner)
             result = dict(deleted=True)
         else:
@@ -467,6 +484,8 @@ def serve():
     count = int(SAVED.read_text()) if SAVED.exists() else 0
     approvals = set()
     queue = []
+    submitted = set()
+    deleted = None
     plan = dict(mode="default", settings=dict(model="fixture-model", reasoning_effort=None, developer_instructions=None))
     policy = sandbox("read-only")
     approval = "on-request"
@@ -625,26 +644,55 @@ def serve():
             if previous != (plan, policy, approval):
                 settings_updated(owner, approval, policy, plan)
         elif method == "turn/steer":
-            assert count == 2 and params == dict(threadId=PARENT, expectedTurnId="t2",
-                                                 input=items("t2")[1]["content"])
-            write(id=rpc, result=dict(turnId="t2"))
-            notify("item/completed", threadId=PARENT, turnId="t2", item=items("t2")[1])
+            assert count == 2 and deleted and deleted["id"] in ("chosen", "reject", "uncertain")
+            assert params == dict(threadId=PARENT, expectedTurnId="t2", input=deleted["input"],
+                                  clientUserMessageId=deleted["clientUserMessageId"])
+            audit("steer-attempt", selected=deleted["id"])
+            if deleted["id"] == "reject":
+                write(id=rpc, error=dict(code=-32602, message="not accepted"))
+            elif deleted["id"] == "uncertain":
+                write(id=rpc, result=dict(turnId="unexpected"))
+            else:
+                write(id=rpc, result=dict(turnId="t2"))
+                notify("item/completed", threadId=PARENT, turnId="t2", item=items("t2")[1])
+            deleted = None
         elif method == "thread/queue/list":
             assert owner == PARENT and not params.get("cursor")
             audit("queue-snapshot", entries=[row["id"] for row in queue])
             write(id=rpc, result=dict(data=queue, manualStart=False, nextCursor=None))
         elif method == "thread/queue/add":
-            assert owner == PARENT and count == 2 and not queue and params["clientUserMessageId"].strip()
-            assert params["input"] == [dict(type="text", text="later")]
-            queued = dict(id="native-queued", input=params["input"], clientUserMessageId=params["clientUserMessageId"],
-                          responsesapiClientMetadata=None)
+            client = params["clientUserMessageId"]
+            assert owner == PARENT and count == 2 and client.strip() and client not in submitted
+            key, content = [("native-queued", [dict(type="text", text="later")]),
+                            ("chosen", items("t2")[1]["content"])][len(submitted)]
+            assert params["input"] == content
+            submitted.add(client)
+            native = [dict(content[0], text_elements=[]), *content[1:]]
+            queued = dict(id=key, input=native, clientUserMessageId=client, responsesapiClientMetadata=None)
             queue.append(queued)
+            if key == "chosen":
+                # Additional native entries have no local send receipt. Only
+                # the original queue snapshot can supply these inputs.
+                for entry, parts in (
+                    ("gone", [dict(type="text", text="consumed elsewhere")]),
+                    ("reject", [dict(type="text", text="recover me"), content[1]]),
+                    ("uncertain", [dict(type="text", text="check before sending")]),
+                    ("attachment", [dict(type="text", text="keep attachment"),
+                                    dict(type="localImage", path=str(CWD / "example.png"))]),
+                ):
+                    queue.append(dict(id=entry, input=parts, clientUserMessageId="remote-" + entry,
+                                      responsesapiClientMetadata=None))
             notify("thread/queue/changed", threadId=owner)
             write(id=rpc, result=dict(queuedSubmission=queued))
         elif method == "thread/queue/delete":
-            assert params == dict(threadId=PARENT, queuedSubmissionId=queue[0]["id"])
-            queue.clear()
-            write(id=rpc, result=dict(deleted=True))
+            key = params["queuedSubmissionId"]
+            assert params == dict(threadId=PARENT, queuedSubmissionId=key) and deleted is None
+            selected = next(row for row in queue if row["id"] == key)
+            queue.remove(selected)
+            if key in ("chosen", "reject", "uncertain"):
+                deleted = selected
+            audit("queue-removal", selected=key, deleted=key != "gone")
+            write(id=rpc, result=dict(deleted=key != "gone"))
             notify("thread/queue/changed", threadId=owner)
         elif method == "thread/turns/list":
             assert params["sortDirection"] == "desc" and params["itemsView"] == "notLoaded"

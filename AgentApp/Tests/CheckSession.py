@@ -33,12 +33,13 @@ def check(args, root):
         calls = [json.loads(line) for line in (root / "rpc.jsonl").read_bytes().splitlines()]
         if phase == "switching":
             switched = [r for r in calls if r["kind"] == phase]
-            actions = {"thread/start", "thread/resume", "thread/settings/update", "turn/start",
+            actions = {"thread/start", "thread/resume", "thread/settings/update", "turn/start", "turn/steer",
                        "turn/interrupt", "thread/queue/add", "thread/queue/start", "thread/queue/delete"}
             assert [(r["method"], r["owner"]) for r in switched if r["method"] in actions] == [
                 ("thread/queue/delete", "waiting"),
                 ("thread/start", None), ("thread/start", None), ("thread/settings/update", "draft-a"),
                 ("turn/start", "draft-a"), ("thread/queue/add", "draft-a"), ("turn/interrupt", "draft-a"),
+                ("turn/start", "draft-b"), ("thread/queue/add", "draft-b"), ("thread/queue/delete", "draft-b"),
                 ("thread/settings/update", "draft-a"), ("thread/queue/delete", "draft-a")]
             cold = [r["method"] for r in switched if r["owner"] == "waiting"]
             assert "thread/read" in cold[cold.index("thread/queue/list") + 1:cold.index("thread/queue/delete")]
@@ -101,9 +102,17 @@ def check(args, root):
         assert [r["mode"] for r in calls if r["kind"] == "plan"] == ["plan", "default"]
         assert [m for m in methods if m in ("turn/steer", "thread/queue/add", "thread/queue/delete",
                                            "thread/queue/start", "turn/interrupt")] == [
-            "turn/steer", "thread/queue/add", "thread/queue/delete", "turn/interrupt"]
+            "thread/queue/add", "thread/queue/add", "thread/queue/delete", "turn/steer",
+            "thread/queue/delete", "thread/queue/delete", "turn/steer",
+            "thread/queue/delete", "turn/steer", "thread/queue/delete", "thread/queue/delete", "turn/interrupt"]
+        assert [(r["selected"], r.get("deleted")) for r in calls
+                if r["kind"] in ("queue-removal", "steer-attempt")] == [
+            ("chosen", True), ("chosen", None), ("gone", False), ("reject", True), ("reject", None),
+            ("uncertain", True), ("uncertain", None), ("attachment", True), ("native-queued", True)]
         added, removed, stopped = map(methods.index, ("thread/queue/add", "thread/queue/delete", "turn/interrupt"))
         assert any(r.get("entries") == ["native-queued"] for r in calls[added:removed])
+        assert any(r.get("entries") == ["native-queued", "gone", "reject", "uncertain", "attachment"]
+                   for r in calls[removed:stopped])
         assert any(r.get("entries") == [] for r in calls[removed:stopped])
         assert all(row["owner"] == "primary" for row in calls if row["kind"] in ("thread/resume", "turn/start"))
         assert [row["id"] for row in calls if row["kind"] == "decision"] == [7, "7"]

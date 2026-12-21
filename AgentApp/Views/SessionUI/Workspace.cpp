@@ -60,6 +60,11 @@ Workspace::Workspace(IProjectModule& projects, ISessionModule& sessions, IToolRu
     top->addWidget(brand_);
     auto* toggle = button("toggleNavigation", QStringLiteral("项目导航"));
     top->addWidget(toggle);
+    toggleSidebar_ = button("toggleAgentSidebar",QStringLiteral("活动与思考"));
+    toggleSidebar_->setCheckable(true);
+    toggleSidebar_->setChecked(true);
+    toggleSidebar_->setToolTip(QStringLiteral("显示或隐藏当前会话的活动及公开思考摘要"));
+    top->addWidget(toggleSidebar_);
     connection_ = label("connectionStatus");
     connection_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     connection_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -81,10 +86,17 @@ Workspace::Workspace(IProjectModule& projects, ISessionModule& sessions, IToolRu
     layout->addWidget(split_,1);
     buildNavigation();
     buildConversation();
+    buildSidebar();
     split_->setStretchFactor(0,0);
     split_->setStretchFactor(1,1);
-    split_->setSizes({270,860});
-    connect(toggle,&QPushButton::clicked,this,[this] { navigation_->setVisible(navigation_->isHidden()); });
+    split_->setStretchFactor(2,0);
+    split_->setSizes({260,850,344});
+    connect(toggleSidebar_,&QPushButton::clicked,this,&Workspace::showSidebar);
+    connect(toggle,&QPushButton::clicked,this,[this] {
+        const bool show = navigation_->isHidden();
+        if (narrow_ && show) showSidebar(false);
+        navigation_->setVisible(show);
+    });
     connect(refreshThreads_,&QPushButton::clicked,this,[this] { sessions_.Refresh(); });
     connect(reconnect_,&QPushButton::clicked,this,[this] {
         auto* box = new QMessageBox(QMessageBox::Warning,QStringLiteral("重新连接 Codex"),
@@ -137,13 +149,30 @@ bool Workspace::current(const QJsonObject& state) const {
 
 void Workspace::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    if (!brand_ || !navigation_) return;
-    brand_->setVisible(width() >= 740);
+    if (!brand_ || !sidebar_) return;
+    brand_->setVisible(width() >= 900);
+    const bool narrowSidebar = width() < 1100;
+    if (narrowSidebar != narrow_) {
+        narrow_ = narrowSidebar;
+        showSidebar(!narrow_);
+    }
     const bool narrow = width() < 710;
     if (narrow != compact_) {
         compact_ = narrow;
         navigation_->setVisible(!narrow);
     }
+}
+
+void Workspace::showSidebar(bool visible) {
+    if (narrow_ && visible && !navigation_->isHidden()) {
+        restoreNavigation_ = true;
+        navigation_->hide();
+    } else if ((!visible || !narrow_) && restoreNavigation_) {
+        restoreNavigation_ = false;
+        if (!compact_) navigation_->show();
+    }
+    sidebar_->setVisible(visible);
+    toggleSidebar_->setChecked(visible);
 }
 
 void Workspace::render() {
@@ -240,13 +269,28 @@ void Workspace::render() {
             const QSignalBlocker textLock(input_), skillLock(skill_);
             input_->clear();
             skill_->setCurrentIndex(0);
-            draft = {};
+            skill_->setToolTip(skill_->currentData(Qt::ToolTipRole).toString());
+            draft.text.clear();
+            draft.skillPath.clear();
+            draft.skillName.clear();
+            draft.position = 0;
+            draft.receiptBeforeSend = -1;
         } else if (receipt != draft.receiptBeforeSend || !ready || state.value("canSend").toBool() ||
                    state.value("canSteer").toBool() || state.value("canQueue").toBool()) {
             draft.receiptBeforeSend = -1;
         }
     }
-    history_->display(messages,switched,busy);
+    if (switched || projected_ != messages) {
+        projected_ = messages;
+        conversationRows_ = {};
+        summaryRows_ = {};
+        for (const auto& entry : messages) {
+            if (entry.toObject().value("role") == "reasoning") summaryRows_.append(entry);
+            else conversationRows_.append(entry);
+        }
+    }
+    history_->display(conversationRows_,switched,busy);
+    thinking_->display(summaryRows_,switched,false);
     requests_->display(aligned ? state : QJsonObject{});
     earlier_->setVisible(hasThread && state.value("hasMore").toBool());
     latest_->setVisible(!history_->Following());
@@ -270,16 +314,20 @@ void Workspace::render() {
     const bool selectable = navigate && aligned && !project.isEmpty() && !busy && !subAgent_;
     model_->setEnabled(selectable && model_->count() > 0);
     permission_->setEnabled(selectable && (!hasThread || state.value("canSend").toBool()));
-    skill_->setEnabled(editable && !busy && skill_->count() > 1);
+    skill_->setEnabled(editable && skill_->count() > 1);
     input_->setReadOnly(!editable);
     input_->setPlaceholderText(readOnly_ ? QStringLiteral("此会话仅供查看") :
-        !hasThread ? QStringLiteral("先选择或新建会话") : busy ? QStringLiteral("补充本轮要求，或写下一轮的消息")
+        !hasThread ? QStringLiteral("先选择或新建会话") : busy ? QStringLiteral("发送后排队，当前回合结束后自动开始 · Ctrl + Enter 发送")
         : QStringLiteral("给 Codex 发消息     Ctrl + Enter 发送"));
-    canSend_ = editable && state.value("canSend").toBool();
+    queueInput_ = busy;
+    canSend_ = editable && state.value(busy ? "canQueue" : "canSend").toBool();
+    send_->setToolTip(busy ? QStringLiteral("发送到当前会话的待发队列（Ctrl + Enter）") :
+                             QStringLiteral("发送消息（Ctrl + Enter）"));
     canSteer_ = editable && state.value("canSteer").toBool();
-    canQueue_ = editable && state.value("canQueue").toBool();
-    steer_->setVisible(editable && busy);
-    enqueue_->setVisible(editable && busy);
+    recover_->setVisible(hasThread && !draft.steerError.isEmpty());
+    recover_->setText(draft.recovery.isEmpty() ? QStringLiteral("引导详情") : QStringLiteral("取回消息…"));
+    recover_->setToolTip(draft.steerError.toHtmlEscaped());
+    updateQueueActions();
     plan_->setVisible(hasThread && !subAgent_);
     plan_->setEnabled(canSend_ && !busy);
     plan_->setChecked(state.value("planMode").toBool());
@@ -305,11 +353,13 @@ void Workspace::render() {
         else if (!requests_->isHidden()) status = QStringLiteral("等待你的决定");
         else if (subAgent_) status = busy ? QStringLiteral("Agent 正在运行 · 仅供查看") : QStringLiteral("Agent · 只读会话");
         else if (readOnly_) status = QStringLiteral("会话未开放输入，请核对模型配置和连接状态。");
-        else if (busy) status = QStringLiteral("Codex 正在处理…");
+        else if (busy) status = QStringLiteral("正在处理 · 新消息将自动排队");
         else if (!canSend_) status = QStringLiteral("正在同步会话…");
         else if (mode_ == "danger-full-access") status = QStringLiteral("完全访问 · 执行操作时不再请求审批");
         else status = QStringLiteral("就绪");
     }
+    if (hasThread && !draft.steerError.isEmpty())
+        status = draft.recovery.isEmpty() ? QStringLiteral("引导未完成，请核对队列") : QStringLiteral("引导未确认，请核对会话后取回消息");
     status_->setText(status);
     status_->setToolTip(status.toHtmlEscaped());
 }

@@ -25,8 +25,11 @@ public:
     virtual void SetProfile(const QString& profileId) = 0;
     virtual void RenameThread(const QString& threadId, const QString& name) = 0;
     virtual void DeleteThread(const QString& threadId) = 0;
-    virtual void Steer(const QString& text) = 0;
-    virtual void Enqueue(const QString& text) = 0;
+    // Transfer one native queue entry to the current turn. If deletion was
+    // confirmed but steering wasn't, done receives {text, skills} and an
+    // error. Never automatically resend an uncertain input.
+    virtual void SteerQueued(const QString& id, std::function<void(QJsonObject, QString)> done) = 0;
+    virtual void Enqueue(const QString& text, const QJsonArray& skills = {}) = 0;
     virtual void RemoveQueued(const QString& id) = 0;
     virtual void SetPlanMode(bool enabled) = 0;
     // archive/fork/compact/unarchive use a thread ID. archived and search

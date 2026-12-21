@@ -498,6 +498,7 @@ def check_queue(server, thread, expected):
     page = server.request("thread/queue/list", threadId=thread)
     assert page["manualStart"] is False and page["nextCursor"] is None, page
     assert page["data"] == expected, page
+    return page["data"]
 
 
 def edit_queue(server, thread):
@@ -522,7 +523,10 @@ def edit_queue(server, thread):
     assert result["deleted"] is True
     notification(server, start, "thread/queue/changed", thread)
     check_queue(server, thread, [kept])
-    return kept
+    # Select the second row from the native list, leaving the head for auto-start.
+    selected = add(STEER)
+    assert selected["id"] not in (removed["id"], kept["id"])
+    return check_queue(server, thread, [kept, selected])
 
 
 def verify_controls(exe, root, peer):
@@ -545,7 +549,7 @@ def verify_controls(exe, root, peer):
             active = server.request("turn/start", threadId=thread, input=[dict(type="text", text=ACTIVE)])["turn"]
             assert active["status"] == "inProgress" and active["id"]
             assert peer.received.wait(25), "first request did not reach the loopback provider"
-            kept = edit_queue(server, thread)
+            kept, selected = edit_queue(server, thread)
             assert peer.steps[begin:] == ["controls-active"]
         finally:
             peer.respond.set()
@@ -555,9 +559,13 @@ def verify_controls(exe, root, peer):
         params = probe["params"]
         assert params["threadId"] == thread and params["turnId"] == active["id"]
         assert params["callId"] == PROBE and params["tool"] == TOOL["name"] and params["arguments"] == CHILD_ARGUMENTS
+        start = len(server.events)
+        deleted = server.request("thread/queue/delete", threadId=thread, queuedSubmissionId=selected["id"])
+        assert deleted["deleted"] is True
         steered = server.request("turn/steer", threadId=thread, expectedTurnId=active["id"],
-                                 input=[dict(type="text", text=STEER)])
+                                 clientUserMessageId=selected["clientUserMessageId"], input=selected["input"])
         assert steered["turnId"] == active["id"]
+        notification(server, start, "thread/queue/changed", thread)
         check_queue(server, thread, [kept])
         drain = len(server.events)
         server.send({"id": probe["id"], "result": {"success": True, "contentItems": [
@@ -579,6 +587,8 @@ def verify_controls(exe, root, peer):
         users = [(e["turnId"], e["item"]) for e in events("item/started") if e["item"]["type"] == "userMessage"]
         assert [(turn, item["content"][0]["text"]) for turn, item in users] == [
             (first["id"], ACTIVE), (first["id"], STEER), (second["id"], QUEUED)]
+        assert [(turn, item["content"]) for turn, item in users
+                if item.get("clientId") == selected["clientUserMessageId"]] == [(first["id"], selected["input"])]
         assert users[-1][1]["clientId"] == kept["clientUserMessageId"] and users[-1][1]["content"] == kept["input"]
         assert [(e["turnId"], e["item"]["text"]) for e in events("item/completed")
                 if e["item"]["type"] == "agentMessage"] == [

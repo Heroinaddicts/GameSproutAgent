@@ -13,10 +13,23 @@
 #include <memory>
 
 class SessionModule final : public ISessionModule {
+    struct QueuedInput {
+        QString id, message, text;
+        QJsonArray skills, input;
+        explicit QueuedInput(const QJsonObject& entry);
+    };
+    struct Steering {
+        QString thread, turn, permission;
+        AgentProject project;
+        quint64 view;
+        QueuedInput entry;
+        ICodexAdapterModule::Reply done;
+        bool deleted = false, cancelled = false;
+    };
     struct Thread {
-        QString name, preview, parent, provider, status, activeTurn, lastFinished;
+        QString name, preview, parent, provider, status, activeTurn, lastFinished, interrupting;
         QJsonArray activeFlags;
-        QJsonArray queued;
+        QList<QueuedInput> queued;
         quint64 queueRequest = 0;
         bool queueReady = false;
         AgentActivity activity;
@@ -32,7 +45,7 @@ class SessionModule final : public ISessionModule {
         QString title(const QString& id) const;
     };
     struct QueuePage {
-        QJsonArray rows;
+        QList<QueuedInput> rows;
         QSet<QString> ids, cursors;
     };
     // Successful start/resume on this connection only. A fresh thread can
@@ -101,12 +114,16 @@ class SessionModule final : public ISessionModule {
     void SetProfile(const QString& profileId) override;
     void RenameThread(const QString& threadId, const QString& name) override;
     void DeleteThread(const QString& threadId) override;
-    void Steer(const QString& text) override;
-    void Enqueue(const QString& text) override;
+    void SteerQueued(const QString& id, ICodexAdapterModule::Reply done) override;
+    void Enqueue(const QString& text, const QJsonArray& skills) override;
     void RemoveQueued(const QString& id) override;
     void SetPlanMode(bool enabled) override;
     void ReadQueue(const QString& id, const std::shared_ptr<QueuePage>& page = {}, QString cursor = {});
-    void EditQueue(const QString& text, const QString& submission);
+    void EditQueue(const QJsonArray& input, const QString& submission);
+    QString Input(const QString& text, const QJsonArray& skills, QJsonArray& input) const;
+    QJsonArray QueueRows(const Thread& thread) const;
+    bool CanSteerEntry(const QueuedInput& entry) const;
+    void FinishSteer(const std::shared_ptr<Steering>& op, const QString& error);
     void HistoryAction(const QString& action, const QString& value, ICodexAdapterModule::Reply done) override;
     void ListHistory(const std::shared_ptr<HistoryRequest>& op, QString cursor = {});
     void ApplyHistory(const std::shared_ptr<HistoryRequest>& op);
@@ -125,6 +142,7 @@ class SessionModule final : public ISessionModule {
     void Fail(const QString& reason);
     bool CheckRoot();
     bool CreatingThread() const { return opening_ && current_.isEmpty(); }
+    bool InputBound() const;
     bool CanInput() const;
     bool CanSend() const;
     bool CanSteer() const;
@@ -179,6 +197,7 @@ class SessionModule final : public ISessionModule {
     AgentProject project_;
     QHash<QString, Thread> threads_;
     QHash<QString, LiveThread> live_;
+    QHash<QString, std::shared_ptr<Steering>> steering_;
     QHash<QString, qint64> receipts_;
     QHash<QString, QHash<QPair<QString, QString>, QJsonArray>> patches_;
     std::shared_ptr<HistoryRequest> history_;

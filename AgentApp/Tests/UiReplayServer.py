@@ -18,6 +18,7 @@ SECOND = "再整理一份面向开发者的变更清单。"
 COMMAND = "git log -3 --oneline"
 STEER = "请保留原有顺序。"
 LATER = "下一轮请生成简短摘要。"
+RECOVER = "请检查文档格式。"
 PLAN = "先梳理接口与行为变化，再按影响范围分组。"
 BINDINGS = ROOT / "ui-bindings.json"
 
@@ -76,7 +77,8 @@ def turn(key, status):
 
 def items(key):
     if key == "inspect":
-        return [dict(id="compare", type="fileChange", status="inProgress",
+        return [dict(id="inspection",type="reasoning",summary=["正在对比编辑器改动，核实光标定位与选区恢复的影响。"]),
+                dict(id="compare", type="fileChange", status="inProgress",
                      changes=[dict(path="docs/editor/更新说明.md", kind={"type": "update"}, diff="")]),
                 dict(id="summary", type="commandExecution", status="inProgress",
                      command="git log --oneline -- src/components/editor/workspace/commands/selection/"
@@ -88,8 +90,10 @@ def items(key):
     content = [dict(type="text", text=FIRST if key == "t1" else SECOND)]
     user = dict(id="question", type="userMessage", content=content)
     if key == "t2":
-        return [user, dict(id="steered", type="userMessage", content=[dict(type="text", text=STEER)]),
-                dict(id="proposal",type="plan",text=PLAN)]
+        return [user, dict(id="steered", type="userMessage", content=[dict(type="text", text=STEER),
+                      dict(type="skill",name="summary",path=str(SKILL))]),
+                dict(id="proposal",type="plan",text=PLAN),
+                dict(id="impact",type="reasoning",summary=["已区分接口与行为变化，接下来核对各个模块的依赖关系。"])]
     content.append(dict(type="skill", name="summary", path=str(SKILL)))
     return [user, dict(id="reason", type="reasoning", summary=["正在核对最近三次提交，按用户可见变化整理。"]),
             dict(id="log", type="commandExecution", command=COMMAND, status="completed", exitCode=0,
@@ -104,7 +108,9 @@ def serve():
     started = False
     allowed = denied = stopped = renamed = deleted = False
     checked = set()
-    plan = steered = removed = False
+    plan = steered = removed = rejected = False
+    transfer = None
+    submitted = set()
     queue = []
     for line in sys.stdin.buffer:
         req = json.loads(line)
@@ -323,6 +329,8 @@ def serve():
             notify("item/completed", threadId=MAIN, turnId=key, item=user)
             if count == 1:
                 notify("item/reasoning/summaryTextDelta", threadId=MAIN, turnId=key, itemId="reason", delta="正在核对")
+                notify("item/reasoning/textDelta", threadId=MAIN, turnId=key, itemId="reason", delta="not-public-fixture")
+                hold_reply("thinking")
                 notify("item/completed", threadId=MAIN, turnId=key, item=items(key)[1])
                 notify("turn/plan/updated", threadId=MAIN, turnId=key, explanation="已整理最近三次提交。",
                        plan=[dict(step="检查工作区变化", status="inProgress")])
@@ -332,32 +340,55 @@ def serve():
                      params=dict(threadId=MAIN, turnId=key, itemId="log", command=COMMAND, cwd=str(PROJECT),
                                  availableDecisions=["accept","decline","cancel"]))
             else:
+                notify("item/completed",threadId=MAIN,turnId=key,item=items("t2")[3])
                 notify("item/started",threadId=MAIN,turnId=key,item=dict(id="proposal",type="plan",text=""))
                 notify("item/plan/delta",threadId=MAIN,turnId=key,itemId="proposal",delta="先梳理接口与行为变化")
         elif method == "turn/steer":
-            assert count == 2 and not steered and params == dict(threadId=MAIN,expectedTurnId="t2",
-                                                                 input=items("t2")[1]["content"])
+            assert count == 2 and transfer and len(queue) == 1 and queue[0]["id"] == "queued-native"
+            assert params == dict(threadId=MAIN,expectedTurnId="t2",input=transfer["input"],
+                                  clientUserMessageId=transfer["clientUserMessageId"])
+            pending, transfer = transfer, None
+            if pending["id"] == "to-recover":
+                assert steered and not rejected
+                rejected = True
+                emit(id=rpc,error=dict(code=-32602,message="offline fixture refusal"))
+                continue
+            assert not steered and pending["id"] == "to-steer"
             steered = True
-            hold_reply("edit")
             emit(id=rpc,result=dict(turnId="t2"))
             notify("item/completed",threadId=MAIN,turnId="t2",item=items("t2")[1])
             notify("item/completed",threadId=MAIN,turnId="t2",item=items("t2")[2])
         elif method == "thread/queue/add":
-            assert steered and not queue and not removed and owner == MAIN and params["clientUserMessageId"].strip()
-            assert params["input"] == [dict(type="text",text=LATER)]
-            queue.append(dict(id="queued-native",input=params["input"],clientUserMessageId=params["clientUserMessageId"],
-                              responsesapiClientMetadata=None))
+            assert count == 2 and not removed and owner == MAIN
+            message = params["clientUserMessageId"]
+            assert message.strip() and message not in submitted
+            submitted.add(message)
+            if not queue:
+                assert len(submitted) == 1 and params["input"] == [dict(type="text",text=LATER)]
+                key = "queued-native"
+            elif not steered:
+                assert len(submitted) == 2 and params["input"] == items("t2")[1]["content"]
+                key = "to-steer"
+                hold_reply("edit")
+            else:
+                assert not rejected and len(submitted) == 3 and params["input"] == [dict(type="text",text=RECOVER)]
+                key = "to-recover"
+            queue.append(dict(id=key,input=params["input"],clientUserMessageId=message,responsesapiClientMetadata=None))
             notify("thread/queue/changed",threadId=MAIN)
-            emit(id=rpc,result=dict(queuedSubmission=queue[0]))
+            emit(id=rpc,result=dict(queuedSubmission=queue[-1]))
         elif method == "thread/queue/delete":
-            assert params == dict(threadId=MAIN,queuedSubmissionId=queue[0]["id"])
-            queue.clear()
-            removed = True
+            assert transfer is None and params == dict(threadId=MAIN,queuedSubmissionId=queue[-1]["id"])
+            if len(queue) == 2:
+                (ROOT / "transfer-started").touch()
+                transfer = queue.pop()
+            else:
+                assert rejected and queue.pop()["id"] == "queued-native"
+                removed = True
             emit(id=rpc,result=dict(deleted=True))
             notify("thread/queue/changed",threadId=MAIN)
         elif method == "turn/interrupt":
             assert count == 2 and not stopped and owner == MAIN and params["turnId"] == "t2"
-            assert steered and removed and not queue
+            assert steered and rejected and removed and not queue and len(submitted) == 3
             stopped = True
             emit(id=rpc, result={})
             notify("thread/status/changed", threadId=CHILD, status=dict(type="idle"))

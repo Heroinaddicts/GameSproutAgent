@@ -78,16 +78,28 @@ class SessionView final : public AgentApp::IAgentView {
     QJsonObject historyResult_;
     QString historyError_;
     qint64 beforePlanInput_ = 0;
+    QJsonArray queuedSkills_;
+    int pendingSteers_ = 0;
+    QString invalidSteer_;
     QElapsedTimer timer_;
     QDir root_;
     enum Stage { Setup, OpenOther, OpenMain, Created, Approvals, ApprovalAway, ApprovalBack, Complete, Child, Parent,
-                 Away, HotRefused, Back, Plan, SendPlan, Running, Steered, Queued, Removed, Stopped, LeavePlan, FullAccess, ReadOnly,
+                 Away, HotRefused, Back, Plan, SendPlan, Running, Queued, Multiple, Steered, AlreadyGone,
+                 SteerRejected, Unconfirmed, AttachmentRefused, AttachmentRemoved, Removed, Stopped, LeavePlan, FullAccess, ReadOnly,
                  Lost, SandboxRefused, ApprovalRefused, Restored, Earlier, Navigation, AgentSelected, Creating,
                  Returned, RenameFailed, Renamed, ActiveDescendant, DeleteFailed, Deleting, Deleted,
                  ActiveRefused, HistoryReady, ForeignRefused, Searched, Compacted, Archived, ArchiveList,
                  ForeignRestoreRefused, Unarchived, Forked, BranchSelected, UnverifiedQueue, ColdWithdrawn, FirstDraft, SecondDraft,
-                 DraftBack, Elevated, ActiveFull, HeldQueue, InterruptedFull, SwitchAway, RestrictionFailed,
+                 DraftBack, Elevated, ActiveFull, HeldQueue, InterruptedFull, SwitchAway, RaceActive, RaceQueued, TurnChanged, RestrictionFailed,
                  Withdraw, Withdrawn, Finished } stage_ = Setup;
+
+    void steer(const QString& id, bool accepted, QJsonObject restore = {}) {
+        ++pendingSteers_;
+        sessions_->SteerQueued(id, [this, id, accepted, restore](QJsonObject result, QString error) {
+            if (--pendingSteers_ < 0 || error.isEmpty() != accepted || result != restore)
+                invalidSteer_ = "unexpected steer callback for " + id;
+        });
+    }
 
     void history(const QString& action, const QString& value, Stage next) {
         stage_ = next;
@@ -182,7 +194,8 @@ class SessionView final : public AgentApp::IAgentView {
             throw std::runtime_error("Session fixture rejected RPC");
         if (!ready && stage_ != Lost) return;
         require(projectError_.isEmpty(), qPrintable(projectError_));
-        if (openingProject_ || historyPending_) return;
+        require(invalidSteer_.isEmpty(), qPrintable(invalidSteer_));
+        if (openingProject_ || historyPending_ || pendingSteers_) return;
         if (stage_ != ForeignRefused && stage_ != ActiveRefused && stage_ != ForeignRestoreRefused)
             require(historyError_.isEmpty(), qPrintable(historyError_));
         QString error;
@@ -355,50 +368,106 @@ class SessionView final : public AgentApp::IAgentView {
             stage_ = Running;
             break;
         case Running:
-            if (!state["busy"].toBool() || !state["canSteer"].toBool()) return;
+            if (!state["busy"].toBool() || !state["canQueue"].toBool()) return;
             require(receipt == beforePlanInput_ + 1, "turn/start not acknowledged once");
             require(!writable && state["planMode"].toBool() && queue.isEmpty(), "active plan lost state");
             history("archive", "primary", ActiveRefused);
             break;
         case ActiveRefused:
-            require(!historyError_.isEmpty() && state["canSteer"].toBool(), "active turn allowed archiving");
+            require(!historyError_.isEmpty() && state["canQueue"].toBool(), "active turn allowed archiving");
             historyError_.clear();
-            sessions_->Steer("adjust-t2");
-            stage_ = Steered;
-            break;
-        case Steered:
-            if (find(rows, "steered", "t2").isEmpty() || !state["canQueue"].toBool()) return;
-            require(receipt == beforePlanInput_ + 2, "steer not acknowledged once");
-            require(find(rows, "steered", "t2")["text"] == "adjust-t2" && state["busy"].toBool(),
-                    "steer did not join the active native turn");
+            sessions_->Enqueue("invalid", QJsonArray{QJsonObject{{"name", "fixture"}, {"path", "not-listed"}}});
+            require(!sessions_->Snapshot()["error"].toString().isEmpty(), "queue accepted an unlisted skill");
             sessions_->Enqueue("later");
             stage_ = Queued;
             break;
-        case Queued:
+        case Queued: {
             if (queue.isEmpty() || !state["canQueue"].toBool()) return;
-            require(receipt == beforePlanInput_ + 3 && state["canRemoveQueued"].toBool(),
+            require(receipt == beforePlanInput_ + 2 && state["canRemoveQueued"].toBool(),
                     "queue receipt or removal permission missing");
             require(queue.size() == 1 && queue.first().toObject()["id"] == "native-queued"
-                    && queue.first().toObject()["text"] == "later" && state["busy"].toBool(),
+                    && queue.first().toObject()["text"] == "later" && queue.first().toObject()["canSteer"].toBool()
+                    && state["busy"].toBool() && state["canSteer"].toBool(),
                     "queue is not the authoritative native listing");
+            require(markers.size() == 1 && marker == "fixture", "missing queue skill");
+            queuedSkills_ = QJsonArray{QJsonObject{{"name", marker}, {"path", markers.first().toObject()["path"]}}};
+            sessions_->Enqueue("adjust-t2", queuedSkills_);
+            stage_ = Multiple;
+            break;
+        }
+        case Multiple: {
+            if (!state["canQueue"].toBool() || queue.size() < 2) return;
+            const auto selected = queue[1].toObject();
+            require(receipt == beforePlanInput_ + 3 && queue.size() == 6 && selected["id"] == "chosen"
+                    && selected["text"] == "adjust-t2" && selected["skills"].toArray() == queuedSkills_
+                    && selected["canSteer"].toBool() && !find(queue, "attachment")["canSteer"].toBool(true),
+                    "skill queue, unsupported input or client receipt changed");
+            steer("chosen", true);
+            steer("chosen", false); // Double click cannot transfer the same entry twice.
+            stage_ = Steered;
+            break;
+        }
+        case Steered:
+            if (find(rows, "steered", "t2").isEmpty() || !state["canQueue"].toBool()) return;
+            require(receipt == beforePlanInput_ + 3 && queue.size() == 5 && find(queue, "chosen").isEmpty()
+                    && queue.first().toObject()["id"] == "native-queued", "steer consumed a draft or the wrong row");
+            require(find(rows, "steered", "t2")["text"] == "adjust-t2\n$fixture" && state["busy"].toBool(),
+                    "text and skill did not reach the original native turn");
+            steer("gone", false);
+            stage_ = AlreadyGone;
+            break;
+        case AlreadyGone:
+            if (!state["canQueue"].toBool() || !find(queue, "gone").isEmpty()) return;
+            require(queue.size() == 4 && receipt == beforePlanInput_ + 3, "failed delete changed input");
+            steer("reject", false, {{"text", "recover me"}, {"skills", queuedSkills_}});
+            stage_ = SteerRejected;
+            break;
+        case SteerRejected:
+            if (!state["canQueue"].toBool() || !find(queue, "reject").isEmpty()) return;
+            require(queue.size() == 3 && receipt == beforePlanInput_ + 3, "rejected steer was resubmitted");
+            steer("uncertain", false, {{"text", "check before sending"}, {"skills", QJsonArray{}}});
+            stage_ = Unconfirmed;
+            break;
+        case Unconfirmed:
+            if (!state["canQueue"].toBool() || !find(queue, "uncertain").isEmpty()) return;
+            require(queue.size() == 2 && receipt == beforePlanInput_ + 3, "wrong turn acknowledged an input");
+            steer("attachment", false);
+            stage_ = AttachmentRefused;
+            break;
+        case AttachmentRefused:
+            require(state["canRemoveQueued"].toBool() && !find(queue, "attachment").isEmpty(),
+                    "unrepresentable input was deleted or cannot be withdrawn");
+            sessions_->RemoveQueued("attachment");
+            stage_ = AttachmentRemoved;
+            break;
+        case AttachmentRemoved:
+            if (!state["canRemoveQueued"].toBool() || queue.size() != 1) return;
+            require(queue.first().toObject()["id"] == "native-queued", "withdrawal lost the original queue head");
             sessions_->RemoveQueued(queue.first().toObject()["id"].toString());
             stage_ = Removed;
             break;
         case Removed:
-            if (!queue.isEmpty() || !state["canSteer"].toBool()) return;
+            if (!queue.isEmpty() || !state["canQueue"].toBool()) return;
             require(receipt == beforePlanInput_ + 3, "withdrawal counted as input");
             require(state["busy"].toBool(), "queue deletion interrupted active turn");
             sessions_->Stop();
             stage_ = Stopped;
             break;
-        case Stopped:
+        case Stopped: {
             if (!writable) return;
             require(rows.last().toObject()["role"] == "system" && rows.last().toObject()["turnId"] == "t2"
                     && rows.last().toObject()["text"] == QStringLiteral("原生回合已中断"),
                     "interrupt did not follow native terminal state");
+            // A click initiated while busy can arrive after the turn ended.
+            sessions_->Enqueue("late queue click", queuedSkills_);
+            const auto after = sessions_->Snapshot();
+            require(!after["error"].toString().isEmpty() && after["inputReceipt"].toInteger(-1) == receipt
+                    && after["canSend"].toBool(),
+                    "late enqueue was converted into a new turn");
             sessions_->SetPlanMode(false);
             stage_ = LeavePlan;
             break;
+        }
         case LeavePlan:
             if (!writable || state["planMode"].toBool(true)) return;
             sessions_->SetPermission("danger-full-access");
@@ -445,7 +514,7 @@ class SessionView final : public AgentApp::IAgentView {
             if (rows.size() < 10) return;
             require(rows.size() == 10 && !state["hasMore"].toBool() && !state["busy"].toBool(), "pagination");
             verifyFirst(rows);
-            require(rows[5].toObject()["text"] == "input-t2" && rows[6].toObject()["text"] == "adjust-t2"
+            require(rows[5].toObject()["text"] == "input-t2" && rows[6].toObject()["text"] == "adjust-t2\n$fixture"
                     && rows[6].toObject()["turnId"] == "t2" && rows[7].toObject()["role"] == "system"
                     && rows[8].toObject()["text"] == "input-t3" && rows[9].toObject()["role"] == "error"
                     && rows[9].toObject()["text"].toString().contains("HTTP 401"),
@@ -678,6 +747,25 @@ class SessionView final : public AgentApp::IAgentView {
             if (!writable) return;
             require(state["threadId"] == "draft-b" && queue.isEmpty() && receipt == 0,
                     "queue or client receipt crossed threads");
+            sessions_->Send("input-race");
+            stage_ = RaceActive;
+            break;
+        case RaceActive:
+            if (!state["canQueue"].toBool()) return;
+            require(receipt == 1, "race turn receipt missing");
+            sessions_->Enqueue("for race only");
+            stage_ = RaceQueued;
+            break;
+        case RaceQueued:
+            if (!state["canSteer"].toBool() || find(queue, "moving").isEmpty()) return;
+            require(receipt == 2, "race queue receipt missing");
+            steer("moving", false, {{"text", "for race only"}, {"skills", QJsonArray{}}});
+            stage_ = TurnChanged;
+            break;
+        case TurnChanged:
+            if (!queue.isEmpty() || find(rows, "input", "successor").isEmpty()) return;
+            require(receipt == 2 && state["busy"].toBool() && !find(rows, "input", "race").isEmpty(),
+                    "late transfer changed the successor or the draft receipt");
             sessions_->SelectThread("draft-a");
             stage_ = RestrictionFailed;
             break;

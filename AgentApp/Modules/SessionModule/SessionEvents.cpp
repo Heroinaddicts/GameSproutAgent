@@ -66,6 +66,7 @@ void SessionModule::Disconnected(const QString& message) {
         thread.activity.clear();
         thread.nameUpdated = false;
         thread.activeTurn.clear();
+        thread.interrupting.clear();
         thread.status = "notLoaded";
         thread.activeFlags = {};
         thread.queued = {};
@@ -73,6 +74,9 @@ void SessionModule::Disconnected(const QString& message) {
         thread.queueRequest = 0;
         thread.posting = thread.direct = thread.fresh = false;
     }
+    for (const auto& op : steering_.values())
+        FinishSteer(op, op->deleted ? QStringLiteral("消息已撤回，连接中断，请核对原回合的引导结果。")
+                                   : QStringLiteral("连接中断，撤回未确认，请核对队列和历史。"));
     if (history_) FinishHistory(history_, {}, QStringLiteral("连接已断开，操作结果请重新核对。"));
     Fail(message);
 }
@@ -86,6 +90,7 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
     const bool running = status == "inProgress";
     if (running) {
         if (it->lastFinished == turnId) return;
+        if (it->interrupting != turnId) it->interrupting.clear();
         it->activity.event("turn/started", {{"turn", turn}});
         it->activeTurn = turnId;
         it->status = "active";
@@ -98,6 +103,7 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
         it->lastFinished = turnId;
         if (it->activeTurn.isEmpty() || it->activeTurn == turnId) {
             it->activeTurn.clear();
+            it->interrupting.clear();
             if (it->status != "systemError") it->status = "idle";
             it->activeFlags = {};
         }
@@ -202,6 +208,7 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         it->usage = params["tokenUsage"].toObject();
     } else if (method == "thread/closed") {
         it->activeTurn.clear();
+        it->interrupting.clear();
         it->fresh = false;
         it->direct = false;
         it->status = "notLoaded";
