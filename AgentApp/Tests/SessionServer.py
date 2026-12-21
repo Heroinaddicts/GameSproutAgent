@@ -5,10 +5,14 @@ from pathlib import Path
 import sys
 import traceback
 
+from DesktopFixture import handle_project, project_id
+
 ROOT = Path(os.environ["AGENT_FIXTURE_ROOT"])
 CWD = ROOT / "project"
+OTHER = ROOT / "unrelated"
 SKILL = CWD / "SKILL.md"
 SAVED = ROOT / "native-turns"
+BINDING = ROOT / "native-binding.json"
 AUDIT = ROOT / "rpc.jsonl"
 PARENT, CHILD = "primary", "worker"
 
@@ -36,11 +40,23 @@ def notify(method, **params):
     write(method=method, params=params)
 
 
+def settings_updated(owner, approval, policy, plan):
+    notify("thread/settings/updated", threadId=owner, threadSettings=dict(
+        cwd=str(CWD), disabledPluginIds=[], environments=None, approvalPolicy=approval,
+        approvalsReviewer="user", sandboxPolicy=policy, activePermissionProfile=None,
+        model="fixture-model", modelProvider=thread(owner)["modelProvider"], serviceTier=None,
+        effort=None, summary=None, collaborationMode=plan, multiAgentMode="explicitRequestOnly",
+        personality=None))
+
+
 def thread(key, loaded=True):
     child = key == CHILD
+    binding = json.loads(BINDING.read_bytes()) if BINDING.exists() else {}
     spawn = {"subAgent": {"thread_spawn": {"parent_thread_id": PARENT, "depth": 1, "agent_path": None,
                                          "agent_nickname": "Worker", "agent_role": "inspect"}}}
     return dict(id=key, cwd=str(CWD), name=key, source=spawn if child else "vscode",
+                ephemeral=False, attachedToThreadId=None, forkedFromId=None,
+                projectId=binding.get("projectId"), modelProvider=binding.get("modelProvider", "foreign"),
                 parentThreadId=PARENT if child and loaded else None, canAcceptDirectInput=not child if loaded else None,
                 status=dict(type="idle" if loaded else "notLoaded"), turns=[])
 
@@ -64,6 +80,8 @@ def items(key):
     if key == "child-turn":
         return [dict(id="answer", type="agentMessage", text="child-only")]
     user = dict(id="input", type="userMessage", content=[dict(type="text", text="input-" + key)])
+    if key == "t2":
+        return [user, dict(id="steered", type="userMessage", content=[dict(type="text", text="adjust-t2")])]
     if key != "t1":
         return [user]
     return [user, dict(id="reason", type="reasoning", summary=["verified summary"]),
@@ -105,6 +123,8 @@ def navigation():
 
     for raw in sys.stdin.buffer:
         request = json.loads(raw)
+        if handle_project(ROOT, request, write):
+            continue
         method, params = request["method"], request.get("params", {})
         if method == "initialized":
             continue
@@ -121,6 +141,12 @@ def navigation():
         elif method == "thread/list" and "ancestorThreadId" in params:
             discovery = params.get("sortKey") == "updated_at"
             expected = dict(ancestorThreadId=PARENT, limit=100)
+            if params.get("archived"):
+                assert not discovery and preflight in (2, 3)
+                assert params == dict(expected, archived=True)
+                audit("archived-check", attempt=preflight)
+                write(id=rpc, result=dict(data=[], nextCursor=None))
+                continue
             if discovery:
                 expected["sortKey"] = "updated_at"
             else:
@@ -154,7 +180,7 @@ def navigation():
                     tree_complete = True
                 result = dict(data=rows, nextCursor=None)
         elif method == "thread/list":
-            assert Path(params["cwd"]) == CWD
+            assert params["projectId"] == project_id(ROOT, CWD) and Path(params["cwd"]) == CWD
             # Empty-preview agents are only visible through the ancestor query.
             result = dict(data=[entry(PARENT)], nextCursor=None)
             if deleting is not None:
@@ -172,11 +198,10 @@ def navigation():
         elif method == "thread/read":
             assert owner in (PARENT, CHILD, nested) and params["includeTurns"] is False
             if created and owner == PARENT:
-                # The first accepted selection after creation must see both bindings on disk.
-                saved = json.loads((ROOT / "profile/thread-selections.json").read_bytes())
-                project = saved["threads"][PARENT]["projectId"]
-                assert saved["threads"][created["id"]] == dict(projectId=project, profileId="other", readOnly=False)
-                assert saved["selected"] == {project: created["id"]}
+                # Project/provider are native. The desktop stores only view preferences.
+                saved = json.loads((ROOT / "profile/thread-preferences.json").read_bytes())
+                assert saved == dict(version=1, readOnly=[PARENT], namedEmpty=[],
+                                     selected={created["projectId"]: created["id"]})
                 audit("creation-bound")
                 notify("thread/started", thread=created)  # Late notification cannot steal selection.
                 notify("thread/deleted", threadId=created["id"])
@@ -184,14 +209,16 @@ def navigation():
             result = dict(thread=entry(owner))
         elif method == "thread/start":
             assert started and visits == 1 and created is None and Path(params["cwd"]) == CWD
+            assert params["projectId"] == project_id(ROOT, CWD)
             assert params["sandbox"] == "workspace-write" and params["approvalPolicy"] == "on-request"
             provider = params["modelProvider"]
             assert params["config"]["model_providers"][provider]["base_url"] == "http://127.0.0.1:9/other"
-            created = thread("new-thread")
+            created = dict(thread("new-thread"), modelProvider=provider)
             result = dict(thread=created, model=params["model"], modelProvider=provider,
                           sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"])
         elif method == "thread/resume":
             assert owner == PARENT and params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
+            assert "projectId" not in params and params["modelProvider"] == entry(owner)["modelProvider"]
             result = dict(thread=entry(owner), model=params["model"], modelProvider=params["modelProvider"],
                           sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"])
         elif method == "thread/turns/list":
@@ -237,13 +264,225 @@ def navigation():
                 activity(agent, True)
 
 
+def history():
+    """Independent native roots in the same saved project, after the deletion test."""
+    source, spare, fork = "source", "spare", "branch"
+    project = project_id(ROOT, CWD)
+    names = {source: "Needle notes", spare: "Reference", fork: "Forked notes", "outside": "Foreign"}
+    archived = branched = compacted = False
+
+    def entry(key):
+        row = dict(thread(key), name=names[key], preview=names[key])
+        if key == "outside":
+            row["projectId"] = project_id(ROOT, OTHER)  # Same cwd, foreign assignment.
+        if key == fork:
+            row["forkedFromId"] = source
+        return row
+
+    for raw in sys.stdin.buffer:
+        req = json.loads(raw)
+        if handle_project(ROOT, req, write) or req.get("method") == "initialized":
+            continue
+        method, params, rpc = req["method"], req.get("params", {}), req["id"]
+        owner = params.get("threadId")
+        audit("history", method=method, owner=owner)
+        if method == "initialize":
+            result = dict(userAgent="history-fixture")
+        elif method == "skills/list":
+            result = dict(data=[])
+        elif method == "thread/list" and "ancestorThreadId" in params:
+            assert params["ancestorThreadId"] in (source, spare, fork)
+            if params.get("archived"):
+                assert params == dict(ancestorThreadId=spare, limit=100, archived=True)
+                audit("archive-preflight")
+            result = dict(data=[], nextCursor=None)
+        elif method == "thread/list":
+            assert params["projectId"] == project and Path(params["cwd"]) == CWD
+            if params.get("searchTerm"):
+                assert params["searchTerm"] == "Needle" and not params.get("archived")
+                audit("searched")
+                rows = [entry(source), entry("outside")]
+            elif params.get("archived"):
+                selected = params.get("includedThreadIds")
+                assert selected in (None, ["outside"], [spare])
+                audit("archived-list", selected=selected)
+                rows = [entry(key) for key in (selected or [spare, "outside"]) if key != spare or archived]
+            else:
+                rows = [entry(source), entry("outside")]
+                if not archived:
+                    rows.append(entry(spare))
+                if branched:
+                    rows.append(entry(fork))
+            result = dict(data=rows, nextCursor=None)
+        elif method == "thread/read":
+            assert not params["includeTurns"]
+            result = dict(thread=entry(owner))
+        elif method in ("thread/resume", "thread/fork"):
+            assert owner in (source, spare, fork) and "projectId" not in params
+            assert not {"_projectId", "_profileId"} & params.keys()
+            assert params["modelProvider"] == entry(owner)["modelProvider"] and params["model"] == "fixture-model"
+            assert params["approvalPolicy"] == "on-request" and params["sandbox"] in ("read-only", "workspace-write")
+            if method == "thread/fork":
+                assert owner == source and not branched and not params.get("ephemeral") and not params.get("path")
+                assert params["excludeTurns"] and Path(params["cwd"]) == CWD
+                assert not params.get("attachToSource") and "dynamicTools" not in params
+                branched = True
+                owner = fork
+            if owner == fork:
+                assert params["sandbox"] == "read-only"
+            result = dict(thread=entry(owner), model=params["model"], modelProvider=params["modelProvider"],
+                          sandbox=sandbox(params["sandbox"]), approvalPolicy=params["approvalPolicy"], cwd=str(CWD))
+            if method == "thread/fork":
+                write(id=rpc, result=result)
+                notify("thread/started", thread=entry(fork))
+                continue
+        elif method == "thread/turns/list":
+            rows = [turn("original", "completed")]
+            if compacted and owner != spare:
+                rows.insert(0, turn("compact", "completed"))
+            result = dict(data=rows, nextCursor=None)
+        elif method == "thread/items/list":
+            key = params["turnId"]
+            item = (dict(type="contextCompaction", id="summary") if key == "compact" else
+                    dict(type="userMessage", id="opening", content=[dict(type="text", text=names[source])]))
+            result = dict(data=[dict(turnId=key, item=item)], nextCursor=None)
+        elif method == "thread/compact/start":
+            assert params == dict(threadId=source) and not compacted
+            compacted = True
+            write(id=rpc, result={})
+            notify("turn/started", threadId=owner, turn=turn("compact", "inProgress"))
+            notify("item/completed", threadId=owner, turnId="compact", item=dict(type="contextCompaction", id="summary"))
+            notify("turn/completed", threadId=owner, turn=turn("compact", "completed"))
+            continue
+        elif method in ("thread/archive", "thread/unarchive"):
+            assert params == dict(threadId=spare) and archived == (method == "thread/unarchive")
+            archived = not archived
+            notify("thread/archived" if archived else "thread/unarchived", threadId=spare)
+            result = {} if archived else dict(thread=entry(spare))
+        else:
+            raise AssertionError(method)
+        write(id=rpc, result=result)
+
+
+def switching():
+    """Live empty threads and the native queue that survives interruption."""
+    project = project_id(ROOT, CWD)
+    waiting, first, second = "waiting", "draft-a", "draft-b"
+    pending = {waiting: [dict(id="leftover", clientUserMessageId="prior",
+                              input=[dict(type="text", text="not dispatched")])], first: [], second: []}
+    access = {}
+    interrupted = False
+    for raw in sys.stdin.buffer:
+        req = json.loads(raw)
+        method = req["method"]
+        if method == "initialized" or (method != "thread/queue/list" and handle_project(ROOT, req, write)):
+            continue
+        params, rpc = req.get("params", {}), req["id"]
+        owner = params.get("threadId")
+        audit("switching", method=method, owner=owner)
+        if method == "initialize":
+            result = dict(userAgent="switching-fixture")
+        elif method == "skills/list":
+            result = dict(data=[])
+        elif method == "thread/list" and "ancestorThreadId" in params:
+            assert params["ancestorThreadId"] == waiting
+            result = dict(data=[], nextCursor=None)
+        elif method == "thread/list":
+            assert params["projectId"] == project
+            result = dict(data=[thread(waiting), dict(thread("unbound"), projectId=None)], nextCursor=None)
+        elif method == "thread/read":
+            assert owner in pending and params["includeTurns"] is False
+            row = thread(owner)
+            if owner in access and not interrupted:
+                row.update(projectId=None, name=None, preview="", path=None)
+            result = dict(thread=row)
+        elif method == "thread/start":
+            key, mode = [(first, "read-only"), (second, "workspace-write")][len(access)]
+            assert params["projectId"] == project and Path(params["cwd"]) == CWD
+            assert params["sandbox"] == mode and params["approvalPolicy"] == "on-request"
+            assert params["modelProvider"] == thread(key)["modelProvider"] and params["model"] == "fixture-model"
+            access[key] = mode
+            result = dict(thread=dict(thread(key), name=None, path=None, preview=""), model=params["model"],
+                          modelProvider=params["modelProvider"], sandbox=sandbox(mode), approvalPolicy="on-request")
+        elif method == "thread/queue/list":
+            assert owner in pending and not params.get("cursor")
+            result = dict(data=pending[owner], nextCursor=None, manualStart=False)
+        elif method == "thread/turns/list":
+            assert owner in (waiting, first)
+            result = dict(data=[turn("active", "interrupted")] if owner == first else [], nextCursor=None)
+        elif method == "thread/items/list":
+            assert owner == first and params["turnId"] == "active"
+            result = dict(data=[dict(turnId="active", item=items("active")[0])], nextCursor=None)
+        elif method == "thread/settings/update":
+            assert owner == first and set(params) == {"threadId", "sandboxPolicy", "approvalPolicy"}
+            if interrupted:
+                assert access[first] == "danger-full-access" and pending[first]
+                assert params["approvalPolicy"] == "on-request" and params["sandboxPolicy"]["type"] == "workspaceWrite"
+                assert not params["sandboxPolicy"].get("networkAccess") and not params["sandboxPolicy"].get("writableRoots")
+                write(id=rpc, error=dict(code=-32602, message="setting rejected"))
+                continue
+            assert access[first] == "read-only" and params["sandboxPolicy"] == sandbox("danger-full-access")
+            assert params["approvalPolicy"] == "never"
+            access[first] = "danger-full-access"
+            write(id=rpc, result={})
+            settings_updated(owner, "never", sandbox(access[first]), dict(mode="default", settings=dict(
+                model="fixture-model", reasoning_effort=None, developer_instructions=None)))
+            continue
+        elif method == "turn/start":
+            assert owner == first and access[owner] == "danger-full-access" and not interrupted
+            assert params["input"] == items("active")[0]["content"] and params["approvalPolicy"] == "never"
+            assert params["sandboxPolicy"] == sandbox(access[owner])
+            live = turn("active", "inProgress")
+            write(id=rpc, result=dict(turn=live))
+            notify("turn/started", threadId=owner, turn=live)
+            notify("item/completed", threadId=owner, turnId="active", item=items("active")[0])
+            continue
+        elif method == "thread/queue/add":
+            assert owner == first and not pending[first] and not interrupted
+            assert params["input"] == [dict(type="text", text="after interrupt")]
+            queued = dict(id="held", input=params["input"], clientUserMessageId=params["clientUserMessageId"])
+            pending[first].append(queued)
+            notify("thread/queue/changed", threadId=owner)
+            result = dict(queuedSubmission=queued)
+        elif method == "turn/interrupt":
+            assert owner == first and pending[first] and not interrupted and params["turnId"] == "active"
+            interrupted = True
+            write(id=rpc, result={})
+            notify("turn/completed", threadId=owner, turn=turn("active", "interrupted"))
+            continue
+        elif method == "thread/queue/delete":
+            assert owner == (first if interrupted else waiting)
+            assert params == dict(threadId=owner, queuedSubmissionId=pending[owner][0]["id"])
+            pending[owner].clear()
+            notify("thread/queue/changed", threadId=owner)
+            result = dict(deleted=True)
+        else:
+            # The loaded unknown queue and the failed downgrade both prohibit
+            # resume: it would dispatch before the next same-thread request.
+            raise AssertionError(method)
+        write(id=rpc, result=result)
+
+
 def serve():
     count = int(SAVED.read_text()) if SAVED.exists() else 0
     approvals = set()
+    queue = []
+    plan = dict(mode="default", settings=dict(model="fixture-model", reasoning_effort=None, developer_instructions=None))
+    policy = sandbox("read-only")
+    approval = "on-request"
+    hot = 0
+    repairing = False
+    recheck = None
     for raw in sys.stdin.buffer:
         request = json.loads(raw)
         method, rpc = request.get("method"), request.get("id")
         params = request.get("params", {})
+        if method == "thread/list" and "projectId" in params and params["projectId"] is None:
+            cwd = Path(params["cwd"])
+            assert cwd in (CWD, OTHER) and project_id(ROOT, cwd) is None
+            audit("import-search", directory=cwd.name, archived=params.get("archived", False))
+        if method != "thread/queue/list" and handle_project(ROOT, request, write):
+            continue
         if not method:
             assert rpc in (7, "7") and rpc not in approvals
             assert request["result"] == {"decision": "accept" if rpc == 7 else "decline"}
@@ -277,15 +516,19 @@ def serve():
         elif method == "thread/list" and "ancestorThreadId" in params:
             assert params == dict(ancestorThreadId=PARENT, limit=100, sortKey="updated_at")
             write(id=rpc, result=dict(data=[thread(CHILD, False)] if count and not awaiting else [], nextCursor=None))
+        elif method == "thread/list" and params.get("projectId") is None:
+            assert "projectId" in params and not params.get("archived")
+            write(id=rpc, result=dict(data=[], nextCursor=None))
         elif method == "thread/list":
-            cwd = Path(params["cwd"])
-            assert cwd in (CWD, ROOT / "unrelated") and params["modelProviders"] == []
+            assert params["modelProviders"] == []
             assert {"vscode", "subAgent", "subAgentThreadSpawn"} <= set(params["sourceKinds"])
-            if cwd != CWD:
-                assert count == 1
-                write(id=rpc, result=dict(data=[thread(PARENT, False)], nextCursor=None))
+            if params["projectId"] == project_id(ROOT, OTHER):
+                assert count in (0, 1) and Path(params["cwd"]) == OTHER
+                write(id=rpc, result=dict(data=[thread(PARENT, False)] if count else [], nextCursor=None))
                 continue
-            foreign = dict(thread("unrelated"), cwd=str(ROOT / "unrelated"))
+            assert params["projectId"] == project_id(ROOT, CWD) and Path(params["cwd"]) == CWD
+            # Same directory, wrong native assignment. Never resume by path alone.
+            foreign = dict(thread("unrelated"), projectId=project_id(ROOT, OTHER))
             if not count:
                 write(id=rpc, result=dict(data=[foreign], nextCursor=None))
             elif not params.get("cursor"):
@@ -311,25 +554,46 @@ def serve():
             effective, approval = params["sandbox"], params["approvalPolicy"]
             if method == "thread/start":
                 assert count == 0 and params["sandbox"] == "read-only" and params["historyMode"] == "paginated"
+                assert params["projectId"] == project_id(ROOT, CWD) and not BINDING.exists()
+                BINDING.write_text(json.dumps(dict(projectId=params["projectId"], modelProvider=provider)))
             else:
                 assert owner == PARENT and params["excludeTurns"]
+                assert "projectId" not in params and provider == thread(PARENT)["modelProvider"]
                 stage = ROOT / "phase"
                 phase = stage.read_text(encoding="ascii")
                 assert phase in ("fresh", "sandbox-mismatch", "approval-mismatch", "restore")
                 expected = "read-only" if count == 1 or phase != "fresh" else "workspace-write"
                 assert params["sandbox"] == expected, (count, expected, params["sandbox"])
-                # Change only one returned policy per explicit selection. A
-                # later reconnect must see the same saved thread unmodified.
-                if phase == "sandbox-mismatch":
-                    assert count == 3
-                    effective = "workspace-write"
-                    audit(phase, requested=params["sandbox"], effective=effective)
-                    stage.write_text("approval-mismatch", encoding="ascii")
-                elif phase == "approval-mismatch":
-                    assert count == 3
-                    approval = "never"
-                    audit(phase, requested=params["approvalPolicy"], effective=approval)
-                    stage.write_text("restore", encoding="ascii")
+                # An idle resume can be narrowed even on a new connection. Keep
+                # each fault through the single recheck after settings/update.
+                if phase in ("sandbox-mismatch", "approval-mismatch"):
+                    assert count == 3 and not repairing
+                    if phase == "sandbox-mismatch":
+                        effective = "workspace-write"
+                        requested, actual = params["sandbox"], effective
+                    else:
+                        approval = "never"
+                        requested, actual = params["approvalPolicy"], approval
+                    if recheck is None:
+                        audit(phase, requested=requested, effective=actual)
+                        recheck = phase
+                        repairing = True
+                    else:
+                        assert recheck == phase
+                        audit("recheck", phase=phase, requested=requested, effective=actual)
+                        recheck = None
+                        stage.write_text("approval-mismatch" if phase == "sandbox-mismatch" else "restore",
+                                         encoding="ascii")
+                elif count == 1 and not awaiting:
+                    hot += 1
+                    assert hot <= 5 and not repairing
+                    if hot in (1, 3):
+                        repairing = True
+                        effective = "workspace-write"
+                    elif hot == 4:
+                        effective = "workspace-write"
+                    audit("hot-resume", effective=effective)
+            policy = sandbox(effective)
             native = thread(PARENT)
             if awaiting:
                 native["status"] = active
@@ -337,6 +601,51 @@ def serve():
                                       sandbox=sandbox(effective), approvalPolicy=approval))
             if method == "thread/start":
                 notify("thread/started", thread=thread(PARENT))
+        elif method == "thread/settings/update":
+            assert owner == PARENT
+            previous = (plan, policy, approval)
+            if "collaborationMode" in params:
+                assert set(params) == {"threadId", "collaborationMode"}
+                plan = params["collaborationMode"]
+                assert plan["mode"] == ("plan" if count == 1 else "default")
+                settings = plan["settings"]
+                assert settings["model"] == "fixture-model" and settings["developer_instructions"] is None
+                assert "reasoning_effort" in settings
+                audit("plan", mode=plan["mode"])
+            else:
+                assert set(params) == {"threadId", "sandboxPolicy", "approvalPolicy"}
+                policy, approval = params["sandboxPolicy"], params["approvalPolicy"]
+                required = "readOnly" if repairing else {1: "workspaceWrite", 2: "dangerFullAccess", 3: "readOnly"}[count]
+                assert policy["type"] == required and approval == ("never" if count == 2 else "on-request")
+                if count != 2:
+                    assert not policy.get("networkAccess") and not policy.get("writableRoots")
+                repairing = False
+                audit("policy", permission=required)
+            write(id=rpc, result={})
+            if previous != (plan, policy, approval):
+                settings_updated(owner, approval, policy, plan)
+        elif method == "turn/steer":
+            assert count == 2 and params == dict(threadId=PARENT, expectedTurnId="t2",
+                                                 input=items("t2")[1]["content"])
+            write(id=rpc, result=dict(turnId="t2"))
+            notify("item/completed", threadId=PARENT, turnId="t2", item=items("t2")[1])
+        elif method == "thread/queue/list":
+            assert owner == PARENT and not params.get("cursor")
+            audit("queue-snapshot", entries=[row["id"] for row in queue])
+            write(id=rpc, result=dict(data=queue, manualStart=False, nextCursor=None))
+        elif method == "thread/queue/add":
+            assert owner == PARENT and count == 2 and not queue and params["clientUserMessageId"].strip()
+            assert params["input"] == [dict(type="text", text="later")]
+            queued = dict(id="native-queued", input=params["input"], clientUserMessageId=params["clientUserMessageId"],
+                          responsesapiClientMetadata=None)
+            queue.append(queued)
+            notify("thread/queue/changed", threadId=owner)
+            write(id=rpc, result=dict(queuedSubmission=queued))
+        elif method == "thread/queue/delete":
+            assert params == dict(threadId=PARENT, queuedSubmissionId=queue[0]["id"])
+            queue.clear()
+            write(id=rpc, result=dict(deleted=True))
+            notify("thread/queue/changed", threadId=owner)
         elif method == "thread/turns/list":
             assert params["sortDirection"] == "desc" and params["itemsView"] == "notLoaded"
             if owner == CHILD:
@@ -384,12 +693,13 @@ def serve():
         elif method == "turn/start":
             count += 1
             assert owner == PARENT and count <= 3 and Path(params["cwd"]) == CWD
+            assert plan["mode"] == ("plan" if count == 2 else "default")
             key = f"t{count}"
             expected = [dict(type="text", text="input-" + key)]
             if count == 1:
                 expected.append(dict(type="skill", name="fixture", path=str(SKILL)))
             assert params["input"] == expected
-            assert params["sandboxPolicy"]["type"] == ["readOnly", "workspaceWrite", "dangerFullAccess"][count-1]
+            assert params["sandboxPolicy"]["type"] == policy["type"] == ["readOnly", "workspaceWrite", "dangerFullAccess"][count-1]
             assert params["approvalPolicy"] == ("never" if count == 3 else "on-request")
             SAVED.write_text(str(count))
             live = turn(key, "inProgress")
@@ -411,7 +721,7 @@ def serve():
                       params=dict(threadId=owner, turnId=key, itemId="stale"))
                 return  # Disconnect before any terminal notification.
         elif method == "turn/interrupt":
-            assert count == 2 and owner == PARENT and params["turnId"] == "t2"
+            assert count == 2 and owner == PARENT and params["turnId"] == "t2" and not queue
             write(id=rpc, result={})
             notify("turn/completed", threadId=PARENT, turn=turn("t2", "interrupted"))
         else:
@@ -420,8 +730,13 @@ def serve():
 
 if __name__ == "__main__":
     try:
-        if (ROOT / "phase").read_text(encoding="ascii") == "navigation":
+        phase = (ROOT / "phase").read_text(encoding="ascii")
+        if phase == "navigation":
             navigation()
+        elif phase == "history":
+            history()
+        elif phase == "switching":
+            switching()
         else:
             serve()
     except Exception:

@@ -34,6 +34,7 @@ private:
     void Notify(const QString& method, const QJsonObject& params, QJsonValue id = QJsonValue::Undefined);
     void Inspect(const QJsonValue& id, const QJsonObject& params);
     void BindChild(const QString& parent, const QString& child);
+    void Unassign(const QString& thread);
     void Forget(const QString& thread, const QString& turn = {});
 
     struct ClientRequest {
@@ -47,6 +48,8 @@ private:
     struct Binding {
         QString project, profile, provider;
         QByteArray stamp;
+        QString pendingSandbox; // Hot resume awaiting a confirmed permission reduction.
+        bool child = false;
     };
 
     IProjectModule* projects_ = nullptr;

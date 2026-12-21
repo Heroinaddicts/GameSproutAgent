@@ -1,4 +1,5 @@
 """Exercise the real Qt controls with an isolated App Server test peer."""
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -29,14 +30,24 @@ def main():
             raise AssertionError("Child approval did not reach the native peer")
         if not (root / "descendants-loaded").is_file():
             raise AssertionError("Reconnected session tree omitted native descendant pages")
-        for guard in ("list", "create", "branch"):
+        if not (root / "searched").is_file() or not (root / "archives-read").is_file():
+            raise AssertionError("The project history menus did not query the native server")
+        for guard in ("list", "create", "branch", "receipt", "diff", "edit", "queue"):
             if not (root / (guard + "-released")).is_file():
                 raise AssertionError(f"Missing UI guard for pending {guard}")
         if not (root / "deleted").is_file() or not (root / "project" / "SKILL.md").is_file():
             raise AssertionError("Expected one confirmed native deletion and preservation of project files")
+        if json.loads((root / "peer-projects.json").read_bytes()):
+            raise AssertionError("The native project deletion was not confirmed")
+        preferences = json.loads((root / "profile/thread-preferences.json").read_bytes())
+        if (set(preferences) != {"version", "selected", "readOnly", "namedEmpty"} or preferences["version"] != 1 or
+                not isinstance(preferences["selected"], dict) or preferences["readOnly"] != ["planning-fork"] or
+                preferences["namedEmpty"]):
+            raise AssertionError("Unexpected thread preferences after removing the renamed empty thread")
         evidence = args.scratch / "evidence"
         evidence.mkdir(exist_ok=True)
-        for name in ("approval.png", "workbench.png", "narrow.png", "activities.png", "activities-narrow.png"):
+        for name in ("approval.png", "file-approval.png", "workbench.png", "queue.png", "narrow.png", "fork.png",
+                     "activities.png", "activities-narrow.png"):
             source = root / name
             if not source.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
                 raise AssertionError(f"Invalid offscreen capture: {name}")

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QList>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <QString>
 #include <QUrl>
@@ -56,6 +57,9 @@ public:
     virtual bool SaveModelSettings(const AgentModelSettings& settings, QString& error) = 0;
     // An empty ID resolves the saved default. Running threads retain their native configuration.
     virtual bool ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const = 0;
+    // Explicit user action only. The native catalog may access the provider.
+    // Returns data[{model,displayName}] and defaultCapabilities for the verified default only.
+    virtual void ListModels(const QString& profileId, std::function<void(QJsonObject, QString)> done) = 0;
     virtual quint64 SubscribeModelSettings(std::function<void()> listener) = 0;
     virtual void UnsubscribeModelSettings(quint64 token) = 0;
 };

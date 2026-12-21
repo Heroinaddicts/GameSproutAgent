@@ -19,20 +19,26 @@ flowchart LR
 ```
 
 1. 桌面端选定项目根、模型及权限。协议层只启动受控位置的配套内核，经标准输入输出进行初始化。
-2. 创建线程调用 `thread/start`。恢复线程使用 `thread/resume`，校验返回的线程身份、模型、沙箱类型和审批策略。模型和服务配置绑定到所选线程，服务直连由内核完成。
-3. 输入文本和用户选择的技能通过 `turn/start` 送达。内核负责推理、上下文、工具调度、续步和终态。工作台按线程、回合与条目编号展示消息、工具记录、错误和用量。
-4. 审批与其他交互保留原请求 ID。停止调用 `turn/interrupt`。连接丢失时客户端提示重新连接，读取内核已记录的状态，不自动重发可能已经送达的操作。
+2. 创建线程调用 `thread/start` 并传入原生项目 ID。恢复线程使用 `thread/resume`，核对线程身份、项目、服务、模型、沙箱和审批策略。通过 `thread/settings/update` 切换计划模式或权限。恢复时如需收窄已加载线程的权限，等待内核应用并复核，无法确认时禁止发送。
+3. 输入文本和用户选择的技能通过 `turn/start` 送达。运行中补充文字用 `turn/steer` 指定当前回合。下一轮输入经 `thread/queue/add` 交给内核，客户端用 `thread/queue/list` 读取、用 `thread/queue/delete` 移除。变更通知可能早于回复，工作台以重新读取的队列为准。内核负责消费队列、推理、上下文、工具调度、续步和终态。
+4. 审批与其他交互保留原请求 ID。文件审批按线程、回合和条目核对具体变更。停止调用 `turn/interrupt`。连接丢失时客户端提示重新连接，读取内核已记录的状态，不自动重发可能已经送达的操作。
 
 ### 实现边界
 
 | 组件 | 负责内容 |
 |---|---|
 | [Launcher](../AgentApp/Launcher) | 初始化 Foundation 和 Qt，校验插件接口及 ABI，装载模块与主视图。独立的 AgentAppTestHost 供离线验证使用。 |
-| [ProjectModule](../AgentApp/Modules/ProjectModule) | 项目列表、选择、路径和模型配置。移除项目仅改变导航记录，保留磁盘内容。 |
+| [ProjectModule](../AgentApp/Modules/ProjectModule) | 读取和更新原生项目，核对工作区路径，保存界面选择、管理模型设置并同步公开服务目录。 |
 | [CodexAdapterModule](../AgentApp/Modules/CodexAdapterModule) | 受控运行包、连接握手、请求与回复配对、事件转发、模型配置和专业工具注册。 |
 | [SessionModule](../AgentApp/Modules/SessionModule) | 保存界面选择，读取原生线程及历史，展示原生父子关系、当前回合和待回复请求。 |
 | [ToolRunModule](../AgentApp/Modules/ToolRunModule) | 提供 REA 专业分析扩展，校验项目范围、工具输入、运行资源和返回内容。 |
 | [SessionUI](../AgentApp/Views/SessionUI) | 中文工作台、项目及会话树、对话、技能、审批、模型设置、手动 REA 预览。 |
+
+### 项目与会话归属
+
+[项目模块](../AgentApp/Modules/ProjectModule/ProjectModule.cpp)使用 `project/list`、`project/create`、`project/import`、`project/update` 和 `project/delete`。本机 `project-selection.json` 只保存选中项。工作台支持单根本地项目。删除项目解除原生归属，保留磁盘文件和线程历史。重新添加时使用新的幂等键，依原生状态核对同目录下未分配的持久根线程，保留归档状态。内核导入接口不支持以“仍未分配”为原子条件，避免多个客户端同时改动归属。
+
+Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目会移除原来的映射身份，重新添加时只创建项目，避免按盘符自动关联旧历史。
 
 ### 原生线程与子代理
 
@@ -40,9 +46,11 @@ flowchart LR
 
 [线程列表](../AgentApp/Modules/SessionModule/SessionHistory.cpp)先查项目，随后使用原生 `thread/list` 的 `ancestorThreadId` 分页查后代。普通列表会过滤无预览的记录，不能据此认定没有委派。工作台按线程、回合和条目标识显示并行操作、计划、公开进展和待处理请求。选择节点只改变所查看的线程，不另建执行者。
 
-[会话操作](../AgentApp/Modules/SessionModule/ThreadActions.cpp)使用 `thread/name/set` 和 `thread/delete`。删除前独立核对整棵树，已知在途操作或待审批会阻止删除。原生接口按根删除整棵派生树，客户端保留失败信息，清理确认删除后的选择。项目删除只操作项目名册。
+[会话操作](../AgentApp/Modules/SessionModule/ThreadActions.cpp)使用 `thread/name/set` 和 `thread/delete`。删除前独立核对整棵树，已知在途操作或待审批会阻止删除。原生接口按根删除整棵派生树，客户端保留失败信息，清理确认删除后的选择。
 
-[线程协议](../codex_source/codex-rs/app-server-protocol/src/protocol/v2/thread.rs)定义线程启动参数。[会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)只保存必要的项目和模型绑定、只读标记及界面选择。首次发送前就改名的会话可能没有预览。绑定里仅标记需要按 ID 核实的空会话，名称和历史仍由 Codex 提供。完全访问授权不落盘。历史内容从原生线程读取，按条目身份合并。服务配置发生变动时，已加载线程可能沿用原选择，客户端须先核对重连结果。
+[会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)按 `Thread.projectId` 和 `modelProvider` 识别归属。`thread-preferences.json` 只保存选择、只读偏好和需要按 ID 核实的已命名空会话提示。完全访问授权不落盘。历史内容从原生线程读取，按条目身份合并。用 `activeFlags` 区分待审批和等待用户输入，按原生状态显示错误和恢复结果。
+
+[历史操作](../AgentApp/Modules/SessionModule/HistoryActions.cpp)以项目 ID 限定搜索和归档列表，调用 `thread/archive`、`thread/unarchive`、`thread/fork` 和 `thread/compact/start`。分支按只读创建。`forkedFromId` 表示历史来源，不参与 Agent 树挂接。
 
 ### 文件与工具
 
@@ -54,7 +62,11 @@ flowchart LR
 
 [服务配置](../AgentApp/Modules/Shared/NativeProvider.h)使用配套内核的 Responses provider。客户端没有模型 HTTP 中继，不执行工具重选、请求预算拦截、按错误文案重试或宿主侧压缩。用量以原生事件为准。旧开发版的费用上限不再生效，使用有费用的服务前应核对服务端限额。
 
-正式宿主和测试宿主使用不同的运行配置入口。使用密钥的远端服务须经 HTTPS 连接。密钥单独保存，在本地 RPC 中交给内核。服务失败时，工作台依据原生错误类型、状态码和重试事件显示提示，隐藏服务错误原文。内核仍可能记录服务返回的内容，服务端应避免回显凭据。运行包由主仓锁定的子模块提交、Cargo 构建记录和文件摘要共同验证。正式宿主不从系统 PATH 查找替代内核。参见[运行包流程](../AgentApp/Tools/Codex/README.md)。
+[原生服务目录](../AgentApp/Modules/ProjectModule/NativeCatalog.h)先读 `modelProvider/list`。服务标识由配置 ID 和地址生成，缺项用 `config/batchWrite` 写入公开定义，默认服务用 `modelProvider/default/set` 指定并回读确认。遇到同 ID 冲突时不覆盖外部配置。桌面保存服务偏好，Windows 凭据由 DPAPI 保护，仅在本机私有 RPC 中提供给相应服务。使用密钥的远端服务须经 HTTPS 连接。变更服务设置后核对受影响的线程，已加载线程可能沿用原设置。
+
+工作台按用户操作请求 `model/list`，默认服务的图像生成和联网搜索能力来自 `modelProvider/capabilities/read`。内核也可能在后台刷新默认服务的模型目录。服务失败时，工作台依据原生错误类型、状态码和重试事件显示提示，隐藏服务错误原文。内核仍可能记录服务返回的内容，服务端应避免回显凭据。
+
+正式宿主和测试宿主使用不同的运行配置入口。运行包由主仓锁定的子模块提交、Cargo 构建记录和文件摘要共同验证。正式宿主不从系统 PATH 查找替代内核。配套内核的插件市场会自动发起网络同步，当前关闭该功能。AgentApp 自身的 Qt 模块和 REA 动态工具仍可用。参见[运行包流程](../AgentApp/Tools/Codex/README.md)。
 
 ### 验收边界
 

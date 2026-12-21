@@ -1,14 +1,128 @@
 """Launch the real desktop plugins with a private profile and an offline stdio peer."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 
 
 MODULES = ("CodexAdapterModule", "ProjectModule", "SessionModule", "ToolRunModule")
+
+
+def _projects(root):
+    path = Path(root) / "peer-projects.json"
+    return json.loads(path.read_bytes()) if path.exists() else {}
+
+
+def project_id(root, cwd):
+    """Look up the peer's identity without resolving a mapped drive to UNC."""
+    return next((project["id"] for project in _projects(root).values()
+                 if any(Path(item["path"]) == Path(cwd) for item in project["roots"])), None)
+
+
+def _providers(root, method, params):
+    path = Path(root) / "peer-providers.json"
+    catalog = json.loads(path.read_bytes()) if path.exists() else dict(
+        data=[dict(id="openai", name="OpenAI", canEdit=False, baseUrl=None, settings=dict(type="openai"))],
+        defaultProviderId="openai", canChangeDefault=True)
+    if method == "modelProvider/list":
+        assert not params
+        return catalog
+    if method == "modelProvider/default/set":
+        assert set(params) == {"providerId"}
+        assert any(row["id"] == params["providerId"] for row in catalog["data"])
+        catalog["defaultProviderId"] = params["providerId"]
+    else:
+        assert not params.get("filePath") and params["edits"]
+        for edit in params["edits"]:
+            key, provider = edit["keyPath"].split(".")
+            assert key == "model_providers" and provider.startswith("agentapp_")
+            assert edit["mergeStrategy"] == "replace"
+            catalog["data"] = [row for row in catalog["data"] if row["id"] != provider]
+            value = edit["value"]
+            if value is None:
+                continue
+            # Neither secrets nor arbitrary extra settings belong in the public catalog.
+            assert set(value) == {"name", "base_url", "wire_api", "requires_openai_auth", "supports_websockets"}
+            assert value["name"] == provider and value["wire_api"] == "responses"
+            assert value["requires_openai_auth"] is False and value["supports_websockets"] is False
+            catalog["data"].append(dict(id=provider, name=value["name"], baseUrl=value["base_url"],
+                                        canEdit=True, settings=dict(type="customGateway", auth=dict(mode="none"))))
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    return dict(status="ok", version="1", filePath=str(Path(root) / "config.toml"),
+                overriddenMetadata=None)
+
+
+def handle_project(root, req, send):
+    """Shared App Server project and provider RPCs. The caller owns its native thread records."""
+    method = req.get("method", "")
+    params = req.get("params") or {}
+    if (method == "thread/list" and "projectId" in params and params["projectId"] is None
+            and params.get("archived") is True and "includedThreadIds" not in params):
+        # Imports scan the unassigned archive separately. Peers with archived
+        # candidates handle this request first, just as for the native queue.
+        assert Path(params["cwd"]).is_absolute() and params["modelProviders"] == []
+        assert not {"ancestorThreadId", "searchTerm", "cursor"} & params.keys()
+        send(id=req["id"], result=dict(data=[], nextCursor=None))
+        return True
+    if method == "thread/queue/list":
+        # Peers with queue mutations handle this method before calling us.
+        assert params["threadId"] and not params.get("cursor")
+        send(id=req["id"], result=dict(data=[], manualStart=False, nextCursor=None))
+        return True
+    if method in ("modelProvider/list", "modelProvider/default/set", "config/batchWrite"):
+        send(id=req["id"], result=_providers(root, method, params))
+        return True
+    if not method.startswith("project/"):
+        return False
+    records = _projects(root)
+    change = None
+    if method == "project/list":
+        assert set(params) <= {"cursor", "limit", "sortKey", "sortDirection"}
+        offset = int(params.get("cursor") or 0)
+        limit = params.get("limit") or 100
+        assert offset >= 0 and limit > 0
+        rows = list(records.values())
+        if params.get("sortDirection") == "desc":
+            rows.reverse()
+        end = offset + limit
+        result = dict(data=rows[offset:end], nextCursor=str(end) if end < len(rows) else None)
+    elif method in ("project/create", "project/import"):
+        assert params["name"].strip() and params["idempotencyKey"].strip()
+        assert params["roots"] and all(Path(r["path"]).is_absolute() for r in params["roots"])
+        assert method == "project/import" or "threads" not in params
+        key = str(uuid.uuid4())
+        records[key] = dict(id=key, name=params["name"], roots=params["roots"],
+                            metadata=params.get("metadata") or {}, createdAt=1, updatedAt=1, recencyAt=None)
+        result, change = dict(project=records[key]), "created"
+    else:
+        assert method in ("project/read", "project/update", "project/delete"), method
+        key = params["projectId"]
+        if key not in records:
+            send(id=req["id"], error=dict(code=-32602, message="Unknown project"))
+            return True
+        if method == "project/delete":
+            del records[key]
+            result, change = {}, "deleted"
+        else:
+            if method == "project/update":
+                for field in ("name", "roots", "metadata"):
+                    if params.get(field) is not None:
+                        records[key][field] = params[field]
+                records[key]["updatedAt"] += 1
+                change = "updated"
+            result = dict(project=records[key])
+    if change:
+        (Path(root) / "peer-projects.json").write_text(json.dumps(records), encoding="utf-8")
+        send(method="project/changed", params=dict(projectId=key, changeType=change))
+        for thread in params.get("threads") or []:
+            send(method="thread/project/updated", params=dict(threadId=thread, projectId=key))
+    send(id=req["id"], result=result)
+    return True
 
 
 def test_host(path):

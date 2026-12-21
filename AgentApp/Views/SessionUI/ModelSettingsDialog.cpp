@@ -3,13 +3,17 @@
 #include "InputComposition.h"
 
 #include <QFormLayout>
+#include <QJsonArray>
 #include <QListWidget>
+#include <QPointer>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QUrl>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <limits>
 
 using namespace UiParts;
@@ -23,9 +27,22 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     layout->setContentsMargins(20, 16, 20, 16);
     layout->setSpacing(10);
     layout->addWidget(label("agentTitle", QStringLiteral("模型服务")));
-    auto* hint = label("muted", QStringLiteral("连接支持 Responses API 的服务。已有会话时，保存后请等当前回合结束再重新连接。"));
+    auto* hint = label("muted");
     hint->setWordWrap(true);
     layout->addWidget(hint);
+    const auto updateHint = [this,hint] {
+        const auto saved = settings_.ModelSettings();
+        const bool detached = std::any_of(saved.profiles.cbegin(),saved.profiles.cend(),[this](const auto& previous) {
+            return std::none_of(draft_.profiles.cbegin(),draft_.profiles.cend(),[&previous](const auto& draft) {
+                return previous.id == draft.id && QUrl(previous.baseUrl).matches(
+                    QUrl(draft.baseUrl.trimmed(),QUrl::StrictMode), QUrl::StripTrailingSlash);
+            });
+        });
+        hint->setText(QStringLiteral("设置先保存在本机，新增服务或更换默认服务需经 Codex 确认。") +
+                      (detached ? QStringLiteral("移除服务或更改地址后，相关会话仍可查看历史，但无法再用原服务继续。")
+                                : QStringLiteral("修改已有会话的模型或密钥后，请等回合结束再重新连接。")));
+    };
+    updateHint();
     list_ = new QListWidget;
     list_->setObjectName("modelProfileList");
     list_->setMinimumHeight(65);
@@ -48,8 +65,18 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->setSpacing(10);
     name_ = field("modelProfileName", QStringLiteral("服务名称"));
-    base_ = field("modelBaseUrl", QStringLiteral("https://example.com/v1"));
+    base_ = field("modelBaseUrl", QStringLiteral("Responses API 基础地址，如 https://example.com/v1"));
     model_ = field("modelId", QStringLiteral("服务提供的模型 ID"));
+    fetchModels_ = button("modelReadCatalog", QStringLiteral("从 Codex 读取模型"));
+    auto* modelLine = new QHBoxLayout;
+    modelLine->addWidget(model_,1);
+    modelLine->addWidget(fetchModels_);
+    auto* privacy = label("muted", QStringLiteral("点击读取时，Codex 可能联网访问已保存的服务。候选项可能来自预置目录，也可手动输入模型 ID。"));
+    privacy->setWordWrap(true);
+    catalog_ = choices("modelCatalog", QStringLiteral("Codex 模型候选项"));
+    catalog_->setPlaceholderText(QStringLiteral("选择候选项后填入上方模型 ID"));
+    catalogStatus_ = label("modelCatalogStatus");
+    catalogStatus_->setWordWrap(true);
     key_ = field("modelApiKey");
     key_->setEchoMode(QLineEdit::Password);
     key_->setInputMethodHints(Qt::ImhHiddenText | Qt::ImhSensitiveData | Qt::ImhNoPredictiveText);
@@ -65,7 +92,10 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     context_->setSpecialValueText(QStringLiteral("自动"));
     form->addRow(QStringLiteral("服务名称"), name_);
     form->addRow(QStringLiteral("基础 URL"), base_);
-    form->addRow(QStringLiteral("模型 ID"), model_);
+    form->addRow(QStringLiteral("模型 ID"), modelLine);
+    form->addRow(privacy);
+    form->addRow(catalog_);
+    form->addRow(catalogStatus_);
     form->addRow(QStringLiteral("API Key"), keyLine);
     form->addRow(keyNote_);
     form->addRow(QStringLiteral("上下文窗口（tokens）"), context_);
@@ -93,10 +123,11 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
         list_->setCurrentRow(list_->count() - 1);
         name_->setFocus();
     });
-    connect(remove_, &QPushButton::clicked, this, [this] {
+    connect(remove_, &QPushButton::clicked, this, [this,updateHint] {
         if (selected_ < 0) return;
         const auto row = selected_;
         if (draft_.profiles.takeAt(row).id == draft_.defaultId) draft_.defaultId.clear();
+        updateHint();
         select(-1);
         refreshNames();
         list_->setCurrentRow(qMin(row, list_->count() - 1));
@@ -105,23 +136,27 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     });
     connect(makeDefault_, &QPushButton::clicked, this, [this] {
         if (selected_ < 0) return;
+        resetCatalog();
         draft_.defaultId = draft_.profiles.at(selected_).id;
         error_->clear();
         refreshNames();
     });
     connect(name_, &QLineEdit::textChanged, this, [this](const QString& text) {
         if (selected_ < 0) return;
+        resetCatalog();
         draft_.profiles[selected_].name = text;
         refreshNames();
     });
-    connect(base_, &QLineEdit::textChanged, this, [this](const QString& text) {
+    connect(base_, &QLineEdit::textChanged, this, [this,updateHint](const QString& text) {
         if (selected_ < 0) return;
+        resetCatalog();
         auto& profile = draft_.profiles[selected_];
         if (text != profile.baseUrl && !profile.apiKey.isEmpty()) {
             resetKey();
             keyNote_->setText(QStringLiteral("服务地址已更改，原密钥已从此草稿清除。请重新填写新服务的密钥。"));
         }
         profile.baseUrl = text;
+        updateHint();
     });
     connect(model_, &QLineEdit::textChanged, this, [this](const QString& text) {
         if (selected_ < 0) return;
@@ -130,6 +165,7 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     });
     connect(key_, &QLineEdit::textChanged, this, [this](const QString& text) {
         if (selected_ < 0) return;
+        resetCatalog();
         draft_.profiles[selected_].apiKey = text;
         key_->setPlaceholderText(QStringLiteral("无需鉴权时留空"));
         clearKey_->setEnabled(!text.isEmpty());
@@ -137,7 +173,13 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
     });
     connect(clearKey_, &QPushButton::clicked, this, &ModelSettingsDialog::resetKey);
     connect(context_, &QSpinBox::valueChanged, this, [this](int value) {
-        if (selected_ >= 0) draft_.profiles[selected_].contextWindow = value;
+        if (selected_ < 0) return;
+        resetCatalog();
+        draft_.profiles[selected_].contextWindow = value;
+    });
+    connect(fetchModels_, &QPushButton::clicked, this, &ModelSettingsDialog::readModels);
+    connect(catalog_, &QComboBox::activated, this, [this](int row) {
+        if (row >= 0) model_->setText(catalog_->itemData(row).toString());
     });
     connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
     connect(saveButton, &QPushButton::clicked, this, &ModelSettingsDialog::save);
@@ -165,6 +207,7 @@ void ModelSettingsDialog::refreshNames() {
 }
 
 void ModelSettingsDialog::select(int index) {
+    resetCatalog();
     selected_ = -1;
     const auto profile = draft_.profiles.value(index);
     form_->setEnabled(index >= 0);
@@ -183,11 +226,61 @@ void ModelSettingsDialog::select(int index) {
 
 void ModelSettingsDialog::resetKey() {
     if (selected_ < 0) return;
+    resetCatalog();
     draft_.profiles[selected_].apiKey.clear();
     key_->setText({});
     key_->setPlaceholderText(QStringLiteral("无需鉴权时留空"));
     clearKey_->setEnabled(false);
     keyNote_->setText(QStringLiteral("已从此草稿清除密钥。"));
+}
+
+void ModelSettingsDialog::resetCatalog() {
+    ++catalogRequest_;
+    fetchModels_->setEnabled(true);
+    catalog_->clear();
+    catalog_->hide();
+    catalogStatus_->hide();
+}
+
+void ModelSettingsDialog::readModels() {
+    if (selected_ < 0) return;
+    resetCatalog();
+    catalogStatus_->show();
+    const auto& draft = draft_.profiles.at(selected_);
+    const auto saved = settings_.ModelSettings();
+    if (!saved.profiles.contains(draft) || saved.defaultId != draft_.defaultId) {
+        catalogStatus_->setText(QStringLiteral("请先保存服务设置，再重新打开此窗口读取模型。"));
+        return;
+    }
+    fetchModels_->setEnabled(false);
+    catalogStatus_->setText(QStringLiteral("正在从 Codex 读取模型候选项…"));
+    settings_.ListModels(draft.id, [guard = QPointer<ModelSettingsDialog>(this), request = catalogRequest_]
+                         (QJsonObject reply, QString error) {
+        if (!guard || request != guard->catalogRequest_) return;
+        guard->fetchModels_->setEnabled(true);
+        if (!error.isEmpty()) {
+            guard->catalogStatus_->setText(error);
+            return;
+        }
+        auto* list = guard->catalog_;
+        for (const auto& value : reply.value("data").toArray()) {
+            const auto row = value.toObject();
+            const auto model = row.value("model").toString();
+            const auto name = row.value("displayName").toString().simplified();
+            list->addItem(name.isEmpty() || name == model ? model : name + QStringLiteral(" · ") + model, model);
+        }
+        list->setCurrentIndex(-1);
+        list->setVisible(list->count() > 0);
+        QString status = list->count() ? QStringLiteral("Codex 返回了 %1 个候选项。请核对当前服务实际支持的模型 ID。").arg(list->count())
+                                      : QStringLiteral("Codex 未返回候选项，可手动输入模型 ID。");
+        const auto caps = reply.value("defaultCapabilities").toObject();
+        if (!caps.isEmpty()) {
+            const auto supported = [](bool yes) { return yes ? QStringLiteral("支持") : QStringLiteral("不支持"); };
+            status += QStringLiteral("\n据 Codex 报告，默认服务%1图像生成，%2联网搜索。")
+                .arg(supported(caps.value("imageGeneration").toBool()), supported(caps.value("webSearch").toBool()));
+        }
+        guard->catalogStatus_->setText(status);
+    });
 }
 
 void ModelSettingsDialog::save() {

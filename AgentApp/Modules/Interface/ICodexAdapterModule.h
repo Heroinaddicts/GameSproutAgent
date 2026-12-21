@@ -15,8 +15,11 @@ public:
     // string or numeric id and must be answered once via Respond.
     using Listener = std::function<void(QString method, QJsonObject params, QJsonValue requestId)>;
 
-    // thread/start and thread/resume include host-only _projectId and
-    // _profileId. The adapter removes them before sending native parameters.
+    // _projectId and _profileId are client selections. Only thread/start
+    // assigns projectId. Resume and fork must confirm the native project and
+    // provider. Fork uses the source threadId, never a client rollout path.
+    // A hot resume marked _needsPermissionUpdate cannot accept input. Apply
+    // the narrower thread settings and confirm them with another resume.
     virtual void Request(const QString& method, QJsonObject params, Reply reply) = 0;
     virtual void Respond(QJsonValue requestId, QJsonObject result, QString error = {}) = 0;
     virtual quint64 Subscribe(Listener listener) = 0;

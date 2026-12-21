@@ -1,14 +1,14 @@
-"""Open, rename, restore and forget user directories without changing their contents."""
+"""Exercise the native project RPCs without changing any project files."""
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 
-from DesktopFixture import arguments, run
+from DesktopFixture import arguments, handle_project, project_id, run
 from MappedProjectFixture import checked_path
 
 
@@ -33,52 +33,173 @@ def project_parent(root, mapped):
         shutil.rmtree(base)
 
 
+MODEL = dict(id="local", name="Local", model="fixture-model", baseUrl="http://127.0.0.1:9/v1", contextWindow=0)
+PROVIDER = "agentapp_" + hashlib.sha256(json.dumps([MODEL["id"], MODEL["baseUrl"]],
+                                                  separators=(",", ":")).encode()).hexdigest()
+
+
 def serve():
-    # A stale or foreign thread may claim the same cwd. Its binding still belongs
-    # to the other project, so the client must neither show it nor resume it.
+    root = Path(os.environ["AGENT_FIXTURE_ROOT"])
+    config = json.loads((root / "project-stage.json").read_bytes())
+    base, stage = Path(config["base"]), config["stage"]
+    mapped = config["mapped"]
+    first, second = base / "工程 A & B", base / "second"
+    reject_rename = True
+    archive_owner = None
+
+    def send(**fields):
+        print(json.dumps(fields), flush=True)
+
+    def thread(key, cwd):
+        return dict(id=key, cwd=str(cwd), source="vscode", parentThreadId=None, attachedToThreadId=None,
+                    projectId=project_id(root, cwd), status=dict(type="idle"), ephemeral=False,
+                    canAcceptDirectInput=True, modelProvider=PROVIDER, model=MODEL["model"], turns=[],
+                    preview="Returning session", path=str(root / f"{key}.jsonl"))
+
+    def empty(key):
+        row = dict(thread(key, second), preview="", name="Named without a turn")
+        if key == "foreign":
+            row["projectId"] = project_id(root, first) or "elsewhere"
+        if key == "other":
+            row["cwd"] = str(base)
+        if key == "child":
+            row["parentThreadId"] = "parent"
+        if key == "temporary":
+            row["ephemeral"] = True
+        return row
+
     for line in sys.stdin.buffer:
-        request = json.loads(line)
-        method, params = request["method"], request.get("params", {})
-        if method in ("thread/resume", "thread/delete", "thread/archive", "thread/start", "turn/start"):
-            with (Path(os.environ["AGENT_FIXTURE_ROOT"]) / "project-rpcs").open("a", encoding="ascii") as log:
-                print(method, file=log)
+        req = json.loads(line)
+        method, params = req["method"], req.get("params") or {}
         if method == "initialized":
+            continue
+        if mapped:
+            assert method != "project/import", "Reassigned an unverified mapped-drive thread"
+            assert not (method == "thread/list" and "projectId" in params and params["projectId"] is None)
+        if method.startswith("project/") or method in ("thread/read", "thread/resume", "thread/delete",
+                                                        "thread/archive", "thread/unarchive", "thread/start", "turn/start"):
+            with (root / "project-rpcs").open("a", encoding="ascii") as log:
+                print(json.dumps([stage, method, params.get("threadId"), params.get("idempotencyKey"),
+                                  params.get("threads")]), file=log)
+        if method == "project/list":
+            if stage == "bad-list":
+                send(id=req["id"], result=dict(data=[], nextCursor="repeated"))
+                continue
+            params["limit"] = 1  # Exercise publication of a complete multipage snapshot.
+        if stage == "fresh" and method == "project/update" and reject_rename:
+            reject_rename = False
+            send(id=req["id"], error=dict(code=-32602, message="Synthetic rejection"))
+            continue
+        if method == "thread/list" and params.get("archived") and params["projectId"] is None:
+            cwd = Path(params["cwd"])
+            assert params["modelProviders"] == [] and cwd in (first, second)
+            assert sorted(params["sourceKinds"]) == ["appServer", "vscode"]
+            assert "includedThreadIds" not in params
+            if not params.get("cursor"):
+                # Bad archived rows must pass the same ownership checks as active ones.
+                rows = [dict(thread("past-assigned", cwd), projectId="unrelated"),
+                        dict(thread("past-child", cwd), parentThreadId="parent"),
+                        thread("past-outside", base), dict(thread("past-ephemeral", cwd), ephemeral=True),
+                        dict(thread("past-cli", cwd), source="cli")]
+                send(id=req["id"], result=dict(data=rows, nextCursor="next"))
+            else:
+                assert params["cursor"] == "next"
+                rows = []
+                if cwd == second:
+                    rows = [empty("archived")]  # Also in the named-empty hints.
+                elif stage == "reopen":
+                    assert archive_owner is None
+                    rows = [thread("past", first), thread("past-changed", first)]
+                send(id=req["id"], result=dict(data=rows, nextCursor=None))
+            continue
+        if method in ("project/create", "project/import"):
+            target = Path(params["roots"][0]["path"])
+            assert target in (first, second) and project_id(root, target) is None
+            if stage == "reconnect":
+                # Persist the native side, then disconnect before the notification or reply.
+                assert method == "project/create"
+                assert handle_project(root, req, lambda **kw: None)
+                return
+            if mapped:
+                assert method == "project/create" and params["metadata"]["agentapp.rootDriveIdentity"]
+            elif stage == "reopen":
+                assert method == "project/import" and sorted(params["threads"]) == ["past", "returning"]
+            elif target == second:
+                assert method == "project/import" and sorted(params["threads"]) == ["archived", "empty"]
+            else:
+                assert method == "project/create"
+        if handle_project(root, req, send):
+            if method == "project/import" and "past" in params["threads"]:
+                archive_owner = project_id(root, first)
+            if method == "project/delete" and params["projectId"] == archive_owner:
+                archive_owner = None
             continue
         if method == "initialize":
             result = {"userAgent": "project-fixture"}
         elif method == "skills/list":
             result = {"data": []}
-        elif method == "thread/list" and "ancestorThreadId" in params:
-            assert params == dict(ancestorThreadId="returning", limit=100, sortKey="updated_at")
-            result = dict(data=[], nextCursor=None)
         elif method == "thread/list":
-            thread = dict(id="returning", cwd=params["cwd"], source="vscode",
-                          status={"type": "idle"}, canAcceptDirectInput=True, turns=[])
-            result = dict(data=[dict(thread, id="foreign"), thread], nextCursor=None)
-        else:
-            assert params["threadId"] == "returning"
-            if method == "thread/read":
-                result = {"thread": thread}
-            elif method == "thread/resume":
-                assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
-                assert params["cwd"] == thread["cwd"] and params["model"] == "fixture-model"
-                result = dict(thread=thread, model=params["model"], modelProvider=params["modelProvider"],
-                              sandbox=dict(type="readOnly", networkAccess=False),
-                              approvalPolicy=params["approvalPolicy"])
-            else:
-                assert method == "thread/turns/list", method
+            if "ancestorThreadId" in params:
+                assert params["ancestorThreadId"] in ("returning", "empty")
                 result = dict(data=[], nextCursor=None)
-        print(json.dumps(dict(id=request["id"], result=result)), flush=True)
+            elif params.get("archived") and "includedThreadIds" in params:
+                batch = params["includedThreadIds"]
+                assert 0 < len(batch) <= 100
+                result = dict(data=[empty("archived")] if "archived" in batch else [], nextCursor=None)
+            elif params.get("archived"):
+                assert archive_owner and params["projectId"] == archive_owner and Path(params["cwd"]) == first
+                result = dict(data=[thread("past", first)], nextCursor=None)
+            elif params["projectId"] is None:
+                cwd = Path(params["cwd"])
+                assert cwd in (first, second) and params["modelProviders"] == []
+                assert sorted(params["sourceKinds"]) == ["appServer", "vscode"]
+                row = thread("returning", cwd)
+                # Deliberately return out-of-scope results despite the filter.
+                if not params.get("cursor"):
+                    invalid = [dict(row, id="assigned", projectId="other-project"),
+                               dict(row, id="nested", parentThreadId="other-thread"),
+                               dict(row, id="outside", cwd=str(base)),
+                               dict(row, id="attached", attachedToThreadId="parent"),
+                               dict(row, id="transient", ephemeral=True),
+                               dict(row, id="cli", source="cli"),
+                               dict(row, id="agent", source={"subAgent": "review"})]
+                    result = dict(data=invalid, nextCursor="next")
+                else:
+                    assert params["cursor"] == "next"
+                    result = dict(data=[row, dict(row, id="changed")] if stage == "reopen" else [], nextCursor=None)
+            else:
+                pid = params["projectId"]
+                returning = stage == "reopen" and pid == project_id(root, first)
+                result = dict(data=[thread("returning", first)] if returning else [], nextCursor=None)
+        elif method == "thread/read":
+            key = params["threadId"]
+            assert params.get("includeTurns") is False
+            if key == "stale":
+                send(id=req["id"], error=dict(code=-32602, message="Unknown ID"))
+                continue
+            if key in ("changed", "past-changed"):
+                # Assignment was changed after the initial unassigned listing.
+                row = dict(thread(key, first), projectId="new-owner")
+            elif key in ("returning", "past"):
+                row = thread(key, first)
+            else:
+                assert key in ("empty", "archived", "foreign", "other", "child", "temporary"), key
+                row = empty(key)
+            result = dict(thread=row)
+        elif method == "thread/resume":
+            assert params["threadId"] == "returning" and project_id(root, first)
+            assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
+            assert Path(params["cwd"]) == first and params["model"] == MODEL["model"]
+            assert params["modelProvider"] == PROVIDER
+            result = dict(thread=thread("returning", first), model=params["model"], modelProvider=PROVIDER,
+                          sandbox=dict(type="readOnly", networkAccess=False), approvalPolicy=params["approvalPolicy"])
+        else:
+            assert method == "thread/turns/list" and params["threadId"] == "returning", method
+            result = dict(data=[], nextCursor=None)
+        send(id=req["id"], result=result)
 
 
 def check(args, root, base):
-    # Project lifecycle tests load only ProjectModule. Reopening additionally
-    # exercises SessionModule against a private, read-only App Server peer.
-    modules, views = root / "Logic/Module", root / "Logic/View"
-    modules.mkdir(parents=True)
-    views.mkdir()
-    shutil.copy2(args.agent.parent / "Logic/Module" / ("ProjectModule" + args.driver.suffix), modules)
-    shutil.copy2(args.driver, views)
     for directory in ("工程 A & B", "second"):
         (base / directory).mkdir()
         (base / directory / "keep.txt").write_bytes(directory.encode())
@@ -88,76 +209,80 @@ def check(args, root, base):
         return {p.relative_to(base): None if p.is_dir() else p.read_bytes() for p in base.rglob("*")}
 
     before = inventory()
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_FORCE_STDERR_LOGGING="1",
-               AGENTAPP_DATA_DIR=str(root / "profile"), AGENT_PROJECT_ROOT=str(base))
-    env.pop("AGENT_PROJECT_MAPPED", None)
-    if args.mapped_root:
-        env["AGENT_PROJECT_MAPPED"] = "1"
+    profile = root / "profile"
+    selection = profile / "project-selection.json"
+    records = root / "peer-projects.json"
 
-    def launch(stage, valid=True):
-        result = subprocess.run([args.agent, "--smoke-test", "--plugin-dir=" + str(root)],
-                                cwd=root, env=dict(env, AGENT_PROJECT_STAGE=stage),
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
-        completed = b"completed one update" in result.stdout
-        assert result.returncode == (0 if valid else 1) and completed == valid, (
-            stage, result.returncode, result.stderr[-1024:])
-        assert inventory() == before, "Desktop metadata changes modified a user directory"
+    def launch(stage, old_id=""):
+        config = dict(stage=stage, base=str(base), mapped=bool(args.mapped_root))
+        (root / "project-stage.json").write_text(json.dumps(config), encoding="utf-8")
+        env = dict(AGENT_PROJECT_STAGE=stage, AGENT_PROJECT_ROOT=base, AGENT_PROJECT_ID=old_id)
+        if args.mapped_root:
+            env["AGENT_PROJECT_MAPPED"] = "1"
+        result = run(args, root, Path(__file__), env=env)
+        assert ("PROJECT_OK " + stage).encode() in result.stdout, stage
+        assert inventory() == before, "A project operation changed files in the selected directory"
+        assert not (profile / "desktop-projects.json").exists()
 
     launch("fresh")
-    path = root / "profile/desktop-projects.json"
-    original = path.read_bytes()
-    state = json.loads(original)
-    assert set(state) == {"version", "activeProject", "projects"}
-    profiles = state["projects"]
-    assert len(profiles) == 2 and len({p["id"] for p in profiles}) == 2
-    for row in profiles:
-        assert set(row) == {"id", "name", "path", "rootDriveIdentity"}
-        assert bool(row["rootDriveIdentity"]) == bool(args.mapped_root)
-    active, = [p for p in profiles if p["id"] == state["activeProject"]]
-    assert active["name"] == "保留在列表中的工程" and Path(active["path"]) == base / "工程 A & B"
-    mismatched = json.loads(original)
-    selected, = [p for p in mismatched["projects"] if p["id"] == active["id"]]
-    selected["rootDriveIdentity"] = "//fixture.invalid/unrelated"
-    path.write_text(json.dumps(mismatched), encoding="utf-8")
+    original = records.read_bytes()
+    projects = json.loads(original)
+    cache = selection.read_bytes()
+    assert set(json.loads(cache)) == {"version", "activeProject"}
+    active = json.loads(cache)["activeProject"]
+    assert len(projects) == 2 and projects[active]["name"] == "保留在列表中的工程"
+    assert project_id(root, base / "工程 A & B") == active
+    for project in projects.values():
+        assert bool(project["metadata"]["agentapp.rootDriveIdentity"]) == bool(args.mapped_root)
+
+    changed = json.loads(original)
+    changed[active]["metadata"]["agentapp.rootDriveIdentity"] = "//fixture.invalid/unrelated"
+    records.write_text(json.dumps(changed), encoding="utf-8")
     launch("identity")
-    assert json.loads(path.read_bytes()) == mismatched
-    # Keep two valid roots and their drive identity but swap the project IDs.
-    # Neither project's saved thread may follow the other directory.
-    swapped = json.loads(original)
-    a, b = swapped["projects"]
-    a["id"], b["id"] = b["id"], a["id"]
-    path.write_text(json.dumps(swapped), encoding="utf-8")
-    launch("identity")
-    assert json.loads(path.read_bytes()) == swapped
-    path.write_bytes(b"{")
-    launch("damaged", valid=False)
-    assert path.read_bytes() == b"{", "Invalid project metadata was silently overwritten"
-    path.write_bytes(original)
-    assert not (path.parent / "thread-selections.json").exists()
-    other, = [p for p in profiles if p["id"] != active["id"]]
-    selection = dict(version=1, selected={active["id"]: "returning", other["id"]: "foreign"},
-                     threads={"returning": dict(profileId="local", projectId=active["id"], readOnly=True),
-                              "foreign": dict(profileId="local", projectId=other["id"], readOnly=False)})
-    preferences = path.parent / "thread-selections.json"
-    preferences.write_text(json.dumps(selection), encoding="utf-8")
+    assert json.loads(records.read_bytes()) == changed
+
+    duplicate = dict(projects, duplicate=projects[active])
+    records.write_text(json.dumps(duplicate), encoding="utf-8")
+    launch("duplicate-id")
+    launch("bad-list")
+    extra = dict(projects, zero=dict(id="zero", name="Zero", roots=[], metadata={}),
+                 multi=dict(id="multi", name="Many", roots=[p["roots"][0] for p in projects.values()], metadata={}))
+    records.write_text(json.dumps(extra), encoding="utf-8")
+    launch("unsupported")
+    records.write_bytes(original)
+    selection.write_bytes(b"{")
+    launch("selection")
+    selection.write_bytes(cache)
     launch("restore")
     launch("removed")
-    assert json.loads(path.read_bytes())["projects"] == []
-    assert json.loads(preferences.read_bytes()) == selection
+    assert not json.loads(records.read_bytes())
+    launch("reconnect")
+    assert not json.loads(records.read_bytes())
 
-    model = dict(id="local", name="Local", model="fixture-model", baseUrl="http://127.0.0.1:9/v1", contextWindow=0)
-    (path.parent / "model-services.json").write_text(
-        json.dumps(dict(version=2, defaultId=model["id"], profiles=[model])), encoding="utf-8")
-    result = run(args, root, Path(__file__), env=dict(AGENT_PROJECT_ROOT=base, AGENT_PROJECT_STAGE="reopen",
-                                                      AGENT_PROJECT_ID=active["id"]))
-    assert b"Read-only selection restored after connected project removal" in result.stdout
-    methods = (root / "project-rpcs").read_text(encoding="ascii").splitlines()
-    assert methods == ["thread/resume"] * 2, methods
-    reopened = json.loads(path.read_bytes())
-    row, = reopened["projects"]
-    assert row["id"] == reopened["activeProject"] == active["id"]
-    assert row["path"] == active["path"] and row["rootDriveIdentity"] == active["rootDriveIdentity"]
-    assert json.loads(preferences.read_bytes()) == selection and inventory() == before
+    prefs = profile / "thread-preferences.json"
+    prefs.write_text(json.dumps(dict(version=1, selected={active: "returning"}, readOnly=["returning"],
+                                     namedEmpty=[])), encoding="utf-8")
+    (profile / "model-services.json").write_text(
+        json.dumps(dict(version=2, defaultId=MODEL["id"], profiles=[MODEL])), encoding="utf-8")
+    launch("mapped-reopen" if args.mapped_root else "reopen", active)
+    calls = [json.loads(line) for line in (root / "project-rpcs").read_text(encoding="ascii").splitlines()]
+    assert not any(method in ("thread/delete", "thread/archive", "thread/unarchive", "thread/start", "turn/start")
+                   for _, method, *_ in calls)
+    keys = [key for _, _, _, key, _ in calls if key]
+    assert len(set(keys)) == len(keys) == 5, "Duplicated project creation or replayed idempotency key"
+    new_id = project_id(root, base / "工程 A & B")
+    assert new_id and new_id != active
+    saved = json.loads(prefs.read_bytes())
+    if args.mapped_root:
+        assert not any(method in ("project/import", "thread/read", "thread/resume") for _, method, *_ in calls)
+        assert "returning" in saved["readOnly"] and new_id not in saved["selected"]
+        return
+    assert [tid for _, method, tid, *_ in calls if method == "thread/resume"] == ["returning"] * 2
+    assert [sorted(ids) for _, method, _, _, ids in calls if method == "project/import"] == [
+        ["archived", "empty"], ["past", "returning"], ["past", "returning"]]
+    reads = [tid for _, method, tid, *_ in calls if method == "thread/read"]
+    assert reads.count("archived") == 1 and reads.count("past") == reads.count("past-changed") == 2
+    assert saved["selected"][new_id] == "returning" and "returning" in saved["readOnly"]
 
 
 if __name__ == "__main__" and len(sys.argv) == 1:

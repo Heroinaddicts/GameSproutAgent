@@ -10,8 +10,8 @@
 |---|---|---|
 | AgentApp主程 | 需求与接口决策、工程装配协调、Documents、openspec | 交付条件、集成复验、正式运行包、Git |
 | Qt 工作台 | Views、Launcher 的 AgentMainWindow、Workbench 资源 | 项目、线程与对话交互，状态、审批和断线反馈 |
-| 项目、会话与工单 | ProjectModule 的项目文件、IProjectModule | 项目根和本地名册的持久化、选择与移除 |
-| Agent 执行与调度 | SessionModule、ISessionModule | 原生事件与历史投影、父子线程、技能和发送、停止、重连 |
+| 项目、会话与工单 | ProjectModule 的项目文件、IProjectModule | 原生项目名册、项目归属、选择、移除与重新导入 |
+| Agent 执行与调度 | SessionModule、ISessionModule | 原生事件与历史、父子线程、技能、回合输入、队列、线程设置与重连 |
 | Codex 协议适配 | CodexAdapterModule、ICodexAdapterModule | 配套运行包、初始化、请求与回复、服务身份、取消 |
 | 工具、权限与工作区 | ToolRunModule、IReaPreview、IToolRunModule、ReaViews | 项目范围、专业只读工具、资源限制、结果返回 |
 | 上下文与模型服务 | IModelSettings、NativeProvider、ProjectModule 中 ModelSettings 和 ModelCredentials，服务部署文件 | 直连配置、密钥保护、原生模型及窗口选择 |

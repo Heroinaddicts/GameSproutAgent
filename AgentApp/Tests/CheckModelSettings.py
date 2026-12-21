@@ -12,6 +12,8 @@ def verify(args, root):
     profile = root / "profile"
     state = profile / "model-services.json"
     audit = root / "provider-audit.jsonl"
+    catalog_path = root / "peer-providers.json"
+    catalog_audit = root / "catalog-audit.jsonl"
     marker = root / "model-pass"
     expected = []
     providers = {}
@@ -47,6 +49,26 @@ def verify(args, root):
                 raise AssertionError("A key change altered the native provider identity")
         if len(set(providers.values())) != len(providers):
             raise AssertionError("Providers with the same model slug were conflated")
+        operations = [op for tag, op in map(json.loads, catalog_audit.read_text(encoding="ascii").splitlines())
+                      if tag == phase]
+        if phase != "invalid" and (not operations or operations[0] != "modelProvider/list"
+                                   or operations[-1] != "modelProvider/list"):
+            raise AssertionError("Missing native catalog lookup or write confirmation")
+        if phase == "seed" and "config/batchWrite" not in operations:
+            raise AssertionError("Native provider records were not registered")
+        if phase != "seed" and "config/batchWrite" in operations:
+            raise AssertionError("An unchanged or conflicting native provider was overwritten")
+        if phase != "seed" and operations.count("modelProvider/default/set") != int(phase == "rotated"):
+            raise AssertionError("Unexpected native default change")
+        catalog = json.loads(catalog_path.read_bytes())
+        if b"isolated-model-fixture-key-" in catalog_path.read_bytes():
+            raise AssertionError("A model credential reached the public provider catalog")
+        if not any(row["id"] == "openai" for row in catalog["data"]):
+            raise AssertionError("The native provider list lost an unrelated provider")
+        if providers:
+            target = "remote" if phase == "cold" else "local"
+            if catalog["defaultProviderId"] != providers[target]:
+                raise AssertionError("Native and desktop defaults disagree")
 
     launch("seed")
     original = state.read_bytes()
@@ -73,9 +95,21 @@ def verify(args, root):
                 raise AssertionError("Invalid model settings were silently rewritten")
         finally:
             state.write_bytes(original)
-    launch("cold", ("thread/start", "remote"), ("thread/resume", "remote"), ("thread/start", "local"))
+    launch("cold", ("thread/start", "remote"), ("thread/resume", "remote"),
+           ("thread/start", "local"), ("thread/resume", "local"))
+    if (root / "catalog-queries").read_text(encoding="ascii").splitlines() != [
+            "remote-first", "remote-last", "default-capabilities", "local-only"]:
+        raise AssertionError("Unexpected model discovery requests or default-provider capability scope")
     launch("rotated", ("thread/resume", "remote"))
     launch("cleared", ("thread/start", "local"), ("thread/start", "remote"))
+    catalog = json.loads(catalog_path.read_bytes())
+    remote = next(row for row in catalog["data"] if row["id"] == providers["remote"])
+    remote["settings"]["auth"] = {"mode": "environmentVariable", "envKey": "OPENAI_API_KEY"}
+    conflict = json.dumps(catalog).encode()
+    catalog_path.write_bytes(conflict)
+    launch("conflict", ("thread/start", "local"))
+    if catalog_path.read_bytes() != conflict:
+        raise AssertionError("The client replaced a conflicting native credential source")
 
 
 if __name__ == "__main__":

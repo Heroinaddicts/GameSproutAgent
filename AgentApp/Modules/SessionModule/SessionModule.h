@@ -14,7 +14,11 @@
 
 class SessionModule final : public ISessionModule {
     struct Thread {
-        QString name, preview, parent, status, activeTurn, lastFinished;
+        QString name, preview, parent, provider, status, activeTurn, lastFinished;
+        QJsonArray activeFlags;
+        QJsonArray queued;
+        quint64 queueRequest = 0;
+        bool queueReady = false;
         AgentActivity activity;
         quint64 lastEvent = 0;
         bool nameUpdated = false;
@@ -24,18 +28,40 @@ class SessionModule final : public ISessionModule {
         bool fresh = false;
         QJsonObject usage;
         bool busy() const { return status == "active" || !activeTurn.isEmpty(); }
+        void setStatus(const QJsonObject& native);
         QString title(const QString& id) const;
     };
+    struct QueuePage {
+        QJsonArray rows;
+        QSet<QString> ids, cursors;
+    };
+    // Successful start/resume on this connection only. A fresh thread can
+    // have no persisted header yet; a warm resume can dispatch its queue.
+    struct LiveThread {
+        QString project, provider, model, permission;
+        QByteArray stamp;
+        bool plan = false;
+        QJsonValue effort;
+    };
+    enum class OpenStage { Initial, QueueChecked, Recheck };
     struct Page {
         QList<QJsonObject> turns;
         QSet<QString> cursors;
         QString next;
         Transcript history;
     };
-    struct DeleteCheck {
+    struct TreeCheck {
         QString root, project;
         quint64 listing;
+        bool archived = false;
         QSet<QString> tree, descendants, cursors;
+        std::function<void(QSet<QString>, QString)> checked;
+    };
+    struct HistoryRequest {
+        QString action, value, project;
+        QSet<QString> ids, cursors;
+        QJsonArray rows;
+        ICodexAdapterModule::Reply done;
     };
     struct Listing {
         quint64 generation;
@@ -75,7 +101,21 @@ class SessionModule final : public ISessionModule {
     void SetProfile(const QString& profileId) override;
     void RenameThread(const QString& threadId, const QString& name) override;
     void DeleteThread(const QString& threadId) override;
-    void CheckDescendants(const std::shared_ptr<DeleteCheck>& check, QString cursor = {});
+    void Steer(const QString& text) override;
+    void Enqueue(const QString& text) override;
+    void RemoveQueued(const QString& id) override;
+    void SetPlanMode(bool enabled) override;
+    void ReadQueue(const QString& id, const std::shared_ptr<QueuePage>& page = {}, QString cursor = {});
+    void EditQueue(const QString& text, const QString& submission);
+    void HistoryAction(const QString& action, const QString& value, ICodexAdapterModule::Reply done) override;
+    void ListHistory(const std::shared_ptr<HistoryRequest>& op, QString cursor = {});
+    void ApplyHistory(const std::shared_ptr<HistoryRequest>& op);
+    void FinishHistory(const std::shared_ptr<HistoryRequest>& op, QJsonObject result, QString error);
+    bool HistoryCurrent(const std::shared_ptr<HistoryRequest>& op);
+    bool ProjectRootThread(const QJsonObject& native) const;
+    void HideTree(const QString& id);
+    void CheckTree(const QString& id, std::function<void(QSet<QString>, QString)> checked);
+    void CheckDescendants(const std::shared_ptr<TreeCheck>& check, QString cursor = {});
     bool CanManage(const QString& id) const;
     QSet<QString> ProtectedThreads() const;
     QSet<QString> Subtree(const QString& root) const;
@@ -85,9 +125,18 @@ class SessionModule final : public ISessionModule {
     void Fail(const QString& reason);
     bool CheckRoot();
     bool CreatingThread() const { return opening_ && current_.isEmpty(); }
+    bool CanInput() const;
     bool CanSend() const;
+    bool CanSteer() const;
+    bool CanQueue() const;
+    bool CanRemoveQueued() const;
     void SaveSelection();
-    void SaveBindings();
+    void SavePreferences();
+    void RememberPermission(const QString& id, const QString& permission);
+    QString ProfileFor(const QString& provider) const;
+    void ModelChanged();
+    void SettingsUpdated(const QString& id, const QJsonObject& settings);
+    void ChangeSettings(const QString& permission, bool plan, bool reconcile);
     void ClearView(const QString& threadId = {});
     void ListThreads(QString cursor = {}, QStringList ids = {}, QSet<QString> seen = {});
     void ListBranches(const std::shared_ptr<Listing>& listing);
@@ -100,11 +149,16 @@ class SessionModule final : public ISessionModule {
     void ListSkills();
     void DiscoverAgent(const QString& parent, const QString& child);
     bool UpdateThread(const QJsonObject& thread, bool listed = false, bool descendant = false);
-    void Open(const QString& profileId, bool create);
+    void Open(const QString& profileId, bool create, OpenStage stage = OpenStage::Initial);
+    void OpenFailure(const QString& reason, bool create);
+    void Opened(bool create);
     void LoadPage();
     void LoadItems(const std::shared_ptr<Page>& page, const QString& cursor = {});
     void PageError(const QString& error);
     void Event(const QString& method, const QJsonObject& params, const QJsonValue& requestId);
+    void FileChanges(const QString& thread, const QString& turn, const QString& item,
+                     const QJsonValue& changes, bool replace);
+    QJsonArray PendingRequests() const;
     void Turn(const QString& id, const QJsonObject& turn);
     void Disconnected(const QString& message);
     void Request(const QString& method, QJsonObject params, ICodexAdapterModule::Reply reply);
@@ -118,10 +172,16 @@ class SessionModule final : public ISessionModule {
     qsizetype inFlight_ = 0;
     QHash<quint64, std::function<void()>> listeners_;
 
-    QString path_, storageError_, error_;
-    QJsonObject bindings_, selected_;
+    QString path_, preferenceWarning_, error_;
+    QJsonObject selected_;
+    QSet<QString> readOnly_, namedEmpty_;
+    bool preferencesReadable_ = true;
     AgentProject project_;
     QHash<QString, Thread> threads_;
+    QHash<QString, LiveThread> live_;
+    QHash<QString, qint64> receipts_;
+    QHash<QString, QHash<QPair<QString, QString>, QJsonArray>> patches_;
+    std::shared_ptr<HistoryRequest> history_;
     QSet<QString> renaming_, deleting_, removed_, archived_;
     QHash<QString, Discovery> discovering_;
     QSet<QString> unverifiedRoots_;
@@ -134,7 +194,11 @@ class SessionModule final : public ISessionModule {
     QString cursor_;
     QSet<QString> visitedPages_;
     bool opening_ = false, resumed_ = false, paging_ = false, loaded_ = false;
-    bool settingsChanged_ = false;
+    bool waitingModel_ = false, planMode_ = false, checkingQueue_ = false;
+    QString model_;
+    QByteArray modelStamp_;
+    QJsonValue effort_;
+    QJsonObject pendingSettings_;
     Transcript transcript_;
     QJsonArray requests_, skills_;
 };

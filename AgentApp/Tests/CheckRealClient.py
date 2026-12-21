@@ -250,6 +250,22 @@ def check_steps(steps, identity):
             assert UNKNOWN in str(receipt["output"]), receipt
 
 
+def check_history(view, identity):
+    history = view["history"]
+    assert check_turn(history["original"], False) == identity, "wrong cold history before branching"
+    assert history["noMatch"]["data"] == [], "search ignored the native filter"
+    assert history["search"]["data"] == [dict(id=identity[0], title=THREAD_NAME)]
+    fork = history["fork"]["id"]
+    assert fork and fork != identity[0]
+    archived, = history["archived"]["data"]
+    assert archived["id"] == fork and archived["title"] and archived["title"] != fork
+    assert history["unarchive"]["id"] == fork
+    branch = history["branch"]
+    assert branch["project"] == view["project"] and branch["permission"] == "read-only"
+    assert check_turn(branch, False) == (fork, identity[1]), "fork lost the original turn or tool receipts"
+    assert history["deleted"] == fork
+
+
 def check(args, root, peer):
     project = root / "project"
     project.mkdir()
@@ -259,6 +275,7 @@ def check(args, root, peer):
         (project / ".agents/guard.txt").write_bytes(b"protected\n")
     live = launch(args, root, peer, "workspace" if peer.workspace else "send")
     identity = check_turn(live, peer.workspace)
+    assert live["project"], "missing native project assignment"
     assert live["permission"] == ("workspace-write" if peer.workspace else "danger-full-access")
     if peer.workspace:
         assert live["editApprovalTurn"] in ("", identity[1])
@@ -277,16 +294,26 @@ def check(args, root, peer):
     assert (project / "existing.txt").read_bytes() == b"updated" + ending
     assert not (project / "Output").exists()
 
-    restored = launch(args, root, peer, "reopen" if peer.workspace else "restore")
+    restored = launch(args, root, peer, "reopen" if peer.workspace else "restore", live["thread"])
     assert check_turn(restored, peer.workspace) == identity, "history came from a different native turn"
     assert restored["permission"] == "workspace-write", "carried forward unrestricted access"
-    if not peer.workspace:
+    if peer.workspace:
+        assert restored["previousProject"] == live["project"]
+        assert restored["project"] and restored["project"] != live["project"], "reused deleted project ID"
+        assert restored["permissions"] == ["readOnly", "workspaceWrite"], "missing native permission changes"
+        assert (project / ".agents/guard.txt").read_bytes() == b"protected\n"
+        assert (project / "created.txt").read_bytes() == b"created\n"
+        assert (project / "existing.txt").read_bytes() == b"updated\n"
+    else:
+        assert restored["project"] == live["project"]
         assert restored["title"] == THREAD_NAME, "rename not persisted by native history"
+        check_history(restored, identity)
+        assert len(peer.steps) == len(USAGE), "history actions started a new model step"
         def check_deleted(phase, thread):
             result = launch(args, root, peer, phase, thread)
             assert result["checkedLists"] == 2 and not result["thread"] and result["messages"] == []
-            state = json.loads((root / "profile/thread-selections.json").read_bytes())
-            assert not state["threads"] and not state["selected"], "stale selection after deletion"
+            state = json.loads((root / "profile/thread-preferences.json").read_bytes())
+            assert state == dict(version=1, selected={}, namedEmpty=[], readOnly=[]), "stale selection after deletion"
             return result
 
         check_deleted("erase", live["thread"])

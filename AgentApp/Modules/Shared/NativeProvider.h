@@ -8,6 +8,21 @@
 #include <QJsonObject>
 
 namespace NativeProvider {
+// Profiles are validated and normalized by the settings store. Persist only
+// this public identity in Codex, independent of model, display name and key.
+inline QString ProviderId(const AgentModelProfile& profile) {
+    const QJsonArray identity{profile.id, profile.baseUrl};
+    const auto digest = QCryptographicHash::hash(QJsonDocument(identity).toJson(QJsonDocument::Compact),
+                                                QCryptographicHash::Sha256);
+    return QStringLiteral("agentapp_") + QString::fromLatin1(digest.toHex());
+}
+
+// The public catalog never receives credentials, labels or model preferences.
+inline QJsonObject PublicDefinition(const QString& id, const QString& baseUrl) {
+    return {{"name", id}, {"base_url", baseUrl}, {"wire_api", "responses"},
+            {"requires_openai_auth", false}, {"supports_websockets", false}};
+}
+
 // For thread/start and thread/resume over the private App Server connection.
 // The result contains a secret when configured. Never persist the RPC params.
 inline bool Configure(IModelSettings& settings, const QString& profileId, QJsonObject& params, QString& error) {
@@ -20,14 +35,7 @@ inline bool Configure(IModelSettings& settings, const QString& profileId, QJsonO
         return false;
     }
 
-    // Keep provider names distinct even when two services publish the same
-    // model. Neither user labels nor credentials are persisted as provider IDs.
-    // Codex rejects provider changes on resume. Model, key or window changes
-    // on this same service must not change the provider identity.
-    const QJsonArray identity{profile.id, profile.baseUrl};
-    const auto digest = QCryptographicHash::hash(QJsonDocument(identity).toJson(QJsonDocument::Compact),
-                                                QCryptographicHash::Sha256);
-    const auto id = QStringLiteral("agentapp_") + QString::fromLatin1(digest.toHex());
+    const auto id = ProviderId(profile);
     auto config = params.value("config").toObject();
     auto providers = config.value("model_providers").toObject();
     if ((params.contains("config") && !params.value("config").isObject()) ||
@@ -35,8 +43,7 @@ inline bool Configure(IModelSettings& settings, const QString& profileId, QJsonO
         error = QStringLiteral("原生模型配置格式无效。");
         return false;
     }
-    QJsonObject provider{{"name", id}, {"base_url", profile.baseUrl}, {"wire_api", "responses"},
-                         {"requires_openai_auth", false}, {"supports_websockets", false}};
+    auto provider = PublicDefinition(id, profile.baseUrl);
     if (!profile.apiKey.isEmpty()) provider.insert("experimental_bearer_token", profile.apiKey);
     providers.insert(id, provider);
     config.insert("model_providers", providers);

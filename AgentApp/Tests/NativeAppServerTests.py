@@ -26,6 +26,13 @@ WAIT = "call-wait"
 ARGUMENTS = {"path": "missing.txt"}
 CHILD_ARGUMENTS = {"path": "sample.txt"}
 SAMPLE = "child-inspected-file"
+PLAN_INPUT = "planning-control-input"
+PLAN_TEXT = "# Local review\n- Read the fixture\n- Report the result\n"
+ACTIVE = "active-control-input"
+STEER = "additional-control-input"
+REMOVED = "withdrawn-control-input"
+QUEUED = "deferred-control-input"
+PROBE = "call-control-preview"
 TOOL = {"type": "function", "name": "rea_inspect", "description": "Inspect a local test fixture",
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
                         "required": ["path"], "additionalProperties": False}}
@@ -68,6 +75,10 @@ class Responses(BaseHTTPRequestHandler):
                 step, item = self.next_item(body)
                 assert step not in self.server.steps, f"duplicate model step {step}"
                 self.server.steps.append(step)
+            if step == "controls-active":
+                # Keep the actual turn busy until the client has edited the native queue.
+                self.server.received.set()
+                assert self.server.respond.wait(25), "active response was never released"
             identity = "response-" + step
             events = [
                 {"type": "response.created", "response": {"id": identity}},
@@ -76,6 +87,14 @@ class Responses(BaseHTTPRequestHandler):
                     "id": identity, "status": "completed", "output": [item],
                     "usage": {"input_tokens": 300, "output_tokens": 12, "total_tokens": 312}}},
             ]
+            if step == "controls-plan":
+                # Send only assistant text. The native parser owns plan items and deltas.
+                empty = dict(item, status="in_progress", content=[{"type": "output_text", "text": ""}])
+                events[1:1] = [
+                    {"type": "response.output_item.added", "output_index": 0, "item": empty},
+                    {"type": "response.output_text.delta", "output_index": 0, "item_id": item["id"],
+                     "content_index": 0, "delta": item["content"][0]["text"]},
+                ]
             self.reply(b"".join(b"data: " + encode(event) + b"\n\n" for event in events), "text/event-stream")
         except Exception as error:
             self.server.errors.put(error)
@@ -91,6 +110,24 @@ class Responses(BaseHTTPRequestHandler):
                 key = item["call_id"]
                 assert key not in outputs, "duplicated tool output"
                 outputs[key] = item["output"]
+        if ACTIVE in text:
+            assert REMOVED not in text, "deleted queue input reached the provider"
+            if STEER not in text:
+                assert not outputs and QUEUED not in text
+                return "controls-active", call(PROBE, TOOL["name"], CHILD_ARGUMENTS)
+            assert SAMPLE in json.dumps(outputs[PROBE]), "preview result missing after steer"
+            if QUEUED in text:
+                assert "steered-reply" in text, "queued input reached the active turn"
+                return "controls-queued", answer("queued-reply")
+            return "controls-steered", answer("steered-reply")
+        if PLAN_INPUT in text:
+            assert not outputs
+            assert any("<collaboration_mode>" in part["text"] and "<proposed_plan>" in part["text"]
+                       for item in inputs if item.get("role") == "developer"
+                       for part in item["content"] if part.get("type") == "input_text"), "missing native plan rules"
+            item = answer("native-plan")
+            item["content"][0]["text"] = "Review\n<proposed_plan>\n" + PLAN_TEXT + "</proposed_plan>\nReady."
+            return "controls-plan", item
         if PARENT not in text:
             assert CHILD in text and INSPECT not in text, "unexpected input or inherited parent history"
             if not outputs:
@@ -404,6 +441,152 @@ def verify(exe, root, peer):
     assert list(work.iterdir()) == [sample] and sample.read_text(encoding="ascii") == SAMPLE
 
 
+def notification(server, start, method, thread):
+    # The notification may have preceded the corresponding RPC result.
+    def matches(event):
+        return event.get("method") == method and event["params"]["threadId"] == thread
+
+    for event in server.events[start:]:
+        if matches(event):
+            return event["params"]
+    return server.until(method, matches)["params"]
+
+
+def run_plan(server, thread):
+    start = len(server.events)
+    turn = server.request("turn/start", threadId=thread, input=[dict(type="text", text=PLAN_INPUT)])["turn"]
+    assert turn["id"] and turn["status"] == "inProgress"
+    end = notification(server, start, "turn/completed", thread)["turn"]
+    assert end["id"] == turn["id"] and end["status"] == "completed" and not end.get("error")
+    items = [event for event in server.events[start:]
+             if event["method"] in ("item/started", "item/completed", "item/plan/delta")
+             and event["params"]["threadId"] == thread and event["params"]["turnId"] == turn["id"]]
+    opened, = [e["params"]["item"] for e in items
+               if e["method"] == "item/started" and e["params"]["item"]["type"] == "plan"]
+    plan, = [e["params"]["item"] for e in items
+             if e["method"] == "item/completed" and e["params"]["item"]["type"] == "plan"]
+    assert opened["id"] and plan["id"] == opened["id"] and plan["text"] == PLAN_TEXT, plan
+    deltas = [e["params"] for e in items if e["method"] == "item/plan/delta"]
+    assert deltas and all(d["itemId"] == plan["id"] for d in deltas)
+    assert "".join(d["delta"] for d in deltas) == plan["text"]
+
+
+def check_settings(server, thread, options):
+    def update(mode, policy, **fields):
+        start = len(server.events)
+        assert server.request("thread/settings/update", threadId=thread, **fields) == {}
+        settings = notification(server, start, "thread/settings/updated", thread)["threadSettings"]
+        assert settings["model"] == MODEL and settings["modelProvider"] == options["modelProvider"]
+        assert settings["approvalPolicy"] == options["approvalPolicy"]
+        assert settings["sandboxPolicy"]["type"] == policy and settings["sandboxPolicy"]["networkAccess"] is False
+        assert settings["collaborationMode"]["mode"] == mode
+        assert settings["collaborationMode"]["settings"]["model"] == MODEL
+
+    model = dict(model=MODEL, reasoning_effort="medium", developer_instructions=None)
+    begin = len(server.peer.steps)
+    update("plan", "readOnly", collaborationMode=dict(mode="plan", settings=model))
+    for policy in ("workspaceWrite", "readOnly"):
+        update("plan", policy, sandboxPolicy=dict(type=policy, networkAccess=False),
+               approvalPolicy=options["approvalPolicy"])
+    assert len(server.peer.steps) == begin, "settings started a turn"
+    run_plan(server, thread)
+    assert server.peer.steps[begin:] == ["controls-plan"]
+    update("default", "readOnly", collaborationMode=dict(mode="default", settings=model))
+
+
+def check_queue(server, thread, expected):
+    page = server.request("thread/queue/list", threadId=thread)
+    assert page["manualStart"] is False and page["nextCursor"] is None, page
+    assert page["data"] == expected, page
+
+
+def edit_queue(server, thread):
+    def add(text):
+        start = len(server.events)
+        client = "client-" + text
+        row = server.request("thread/queue/add", threadId=thread, clientUserMessageId=client,
+                             input=[dict(type="text", text=text)])["queuedSubmission"]
+        assert row["id"] and row["clientUserMessageId"] == client
+        part, = row["input"]
+        assert part["type"] == "text" and part["text"] == text
+        notification(server, start, "thread/queue/changed", thread)
+        return row
+
+    check_queue(server, thread, [])
+    removed = add(REMOVED)
+    kept = add(QUEUED)
+    assert removed["id"] != kept["id"]
+    check_queue(server, thread, [removed, kept])
+    start = len(server.events)
+    result = server.request("thread/queue/delete", threadId=thread, queuedSubmissionId=removed["id"])
+    assert result["deleted"] is True
+    notification(server, start, "thread/queue/changed", thread)
+    check_queue(server, thread, [kept])
+    return kept
+
+
+def verify_controls(exe, root, peer):
+    home, work = root / "control-home", root / "control-work"
+    home.mkdir()
+    work.mkdir()
+    sample = work / CHILD_ARGUMENTS["path"]
+    sample.write_text(SAMPLE, encoding="ascii")
+    options = thread_options(peer, work)
+    peer.received, peer.respond = threading.Event(), threading.Event()
+    begin = len(peer.steps)
+    with native(exe, home, peer) as server:
+        result = server.request("thread/start", **options, historyMode="paginated", dynamicTools=[TOOL])
+        thread = confirm(result, options)
+        check_settings(server, thread, options)
+        begin += 1  # One explicitly submitted Plan turn precedes the control scenario.
+        control_events = len(server.events)
+        assert len(peer.steps) == begin, "settings started a turn"
+        try:
+            active = server.request("turn/start", threadId=thread, input=[dict(type="text", text=ACTIVE)])["turn"]
+            assert active["status"] == "inProgress" and active["id"]
+            assert peer.received.wait(25), "first request did not reach the loopback provider"
+            kept = edit_queue(server, thread)
+            assert peer.steps[begin:] == ["controls-active"]
+        finally:
+            peer.respond.set()
+
+        # Steer at a real dynamic call boundary, after the HTTP response has settled.
+        probe = server.until("active preview", lambda m: m.get("method") == "item/tool/call")
+        params = probe["params"]
+        assert params["threadId"] == thread and params["turnId"] == active["id"]
+        assert params["callId"] == PROBE and params["tool"] == TOOL["name"] and params["arguments"] == CHILD_ARGUMENTS
+        steered = server.request("turn/steer", threadId=thread, expectedTurnId=active["id"],
+                                 input=[dict(type="text", text=STEER)])
+        assert steered["turnId"] == active["id"]
+        check_queue(server, thread, [kept])
+        drain = len(server.events)
+        server.send({"id": probe["id"], "result": {"success": True, "contentItems": [
+            {"type": "inputText", "text": sample.read_text(encoding="ascii")}]}})
+        # No second turn/start or queue/start. Core must admit the remaining submission.
+        server.until("automatic queued completion", lambda m: m.get("method") == "turn/completed"
+                     and m["params"]["threadId"] == thread and m["params"]["turn"]["id"] != active["id"])
+        notification(server, drain, "thread/queue/changed", thread)
+        check_queue(server, thread, [])
+
+        def events(method):
+            return [event["params"] for event in server.events[control_events:]
+                    if event["method"] == method and event["params"].get("threadId") == thread]
+
+        first, second = [event["turn"] for event in events("turn/completed")]
+        assert first["id"] == active["id"] and second["id"] != first["id"]
+        assert all(turn["status"] == "completed" and not turn.get("error") for turn in (first, second))
+        assert [event["turn"]["id"] for event in events("turn/started")] == [first["id"], second["id"]]
+        users = [(e["turnId"], e["item"]) for e in events("item/started") if e["item"]["type"] == "userMessage"]
+        assert [(turn, item["content"][0]["text"]) for turn, item in users] == [
+            (first["id"], ACTIVE), (first["id"], STEER), (second["id"], QUEUED)]
+        assert users[-1][1]["clientId"] == kept["clientUserMessageId"] and users[-1][1]["content"] == kept["input"]
+        assert [(e["turnId"], e["item"]["text"]) for e in events("item/completed")
+                if e["item"]["type"] == "agentMessage"] == [
+                    (first["id"], "steered-reply"), (second["id"], "queued-reply")]
+    assert peer.steps[begin:] == ["controls-active", "controls-steered", "controls-queued"], peer.steps
+    assert list(work.iterdir()) == [sample] and sample.read_text(encoding="ascii") == SAMPLE
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
@@ -420,6 +603,7 @@ def main():
         service.start()
         try:
             verify(exe, Path(temp), peer)
+            verify_controls(exe, Path(temp), peer)
         finally:
             peer.shutdown()
             service.join()

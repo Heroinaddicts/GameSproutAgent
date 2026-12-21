@@ -6,7 +6,7 @@ import sys
 import tempfile
 import traceback
 
-from DesktopFixture import arguments, run
+from DesktopFixture import arguments, handle_project, project_id, run
 import ReaInspection
 
 
@@ -17,10 +17,12 @@ def send(**message):
     print(json.dumps(message), flush=True)
 
 
-def incoming(threads):
+def incoming(root, threads):
     # A list refresh can arrive while the peer awaits a tool reply or child metadata.
     for raw in sys.stdin.buffer:
         message = json.loads(raw)
+        if handle_project(root, message, send):
+            continue
         if message.get("method") != "thread/list":
             yield message
             continue
@@ -28,8 +30,11 @@ def incoming(threads):
         ancestor = params.get("ancestorThreadId")
         if ancestor is not None:
             assert not any(params.get(key) for key in ("cwd", "sourceKinds", "modelProviders")), params
-        # This fixture has one root and one child with no preview.
-        rows = [row for row in threads if row.get("parentThreadId") == ancestor]
+            rows = [row for row in threads if row.get("parentThreadId") == ancestor]
+        else:
+            # The import preview must not rediscover an already assigned root.
+            rows = [row for row in threads if not row.get("parentThreadId")
+                    and row["projectId"] == params.get("projectId")]
         send(id=message["id"], result={"data": rows, "nextCursor": None})
 
 
@@ -60,7 +65,9 @@ def inspect(root, suite, tools, messages, threads):
     call("unbound", sample, True, thread="unbound")
     preview = json.loads((root / "preview.json").read_bytes())
     response = call("preview", sample, suite == "offline")
-    child = dict(id="child", cwd=str(root / "p"), parentThreadId=THREAD, source={"subAgent": "other"},
+    parent, = threads
+    child = dict(id="child", cwd=parent["cwd"], parentThreadId=THREAD, source={"subAgent": "other"},
+                 projectId=parent["projectId"], modelProvider=parent["modelProvider"],
                  canAcceptDirectInput=False, status={"type": "active"}, turns=[])
     threads.append(child)
     if suite == "runtime":
@@ -100,7 +107,7 @@ def serve(root):
     suite = (root / "suite").read_text(encoding="ascii")
     tools = None
     threads = []
-    messages = incoming(threads)
+    messages = incoming(root, threads)
     for request in messages:
         method = request["method"]
         params = request.get("params", {})
@@ -114,8 +121,11 @@ def serve(root):
             assert tools is None and (root / "preview.json").is_file()
             assert "_projectId" not in params and "_profileId" not in params
             assert params["sandbox"] == "read-only" and (root / "p").samefile(params["cwd"])
+            project = project_id(root, params["cwd"])
+            assert project and params["projectId"] == project
             tools = params["dynamicTools"]
             thread = dict(id=THREAD, cwd=params["cwd"], source="vscode", canAcceptDirectInput=True,
+                          projectId=project, modelProvider=params["modelProvider"],
                           status={"type": "idle"}, turns=[])
             result = dict(thread=thread, model=params["model"], modelProvider=params["modelProvider"],
                           sandbox={"type": "readOnly", "networkAccess": False},

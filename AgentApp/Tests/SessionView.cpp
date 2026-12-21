@@ -72,12 +72,47 @@ class SessionView final : public AgentApp::IAgentView {
     bool leaked_ = false, sawRetry_ = false, sawError_ = false;
     bool checkedReadOnlyReconnect_ = false;
     bool sawUnverifiedTree_ = false, unsafeRemoval_ = false;
-    QString firstProject_;
+    QString firstProject_, otherProject_, projectError_;
+    bool openingProject_ = false;
+    bool historyPending_ = false;
+    QJsonObject historyResult_;
+    QString historyError_;
+    qint64 beforePlanInput_ = 0;
     QElapsedTimer timer_;
     QDir root_;
-    enum Stage { Setup, Created, Approvals, ApprovalAway, ApprovalBack, Complete, Child, Parent, Away, Back, Running, Stopped,
+    enum Stage { Setup, OpenOther, OpenMain, Created, Approvals, ApprovalAway, ApprovalBack, Complete, Child, Parent,
+                 Away, HotRefused, Back, Plan, SendPlan, Running, Steered, Queued, Removed, Stopped, LeavePlan, FullAccess, ReadOnly,
                  Lost, SandboxRefused, ApprovalRefused, Restored, Earlier, Navigation, AgentSelected, Creating,
-                 Returned, RenameFailed, Renamed, ActiveDescendant, DeleteFailed, Deleting, Deleted, Finished } stage_ = Setup;
+                 Returned, RenameFailed, Renamed, ActiveDescendant, DeleteFailed, Deleting, Deleted,
+                 ActiveRefused, HistoryReady, ForeignRefused, Searched, Compacted, Archived, ArchiveList,
+                 ForeignRestoreRefused, Unarchived, Forked, BranchSelected, UnverifiedQueue, ColdWithdrawn, FirstDraft, SecondDraft,
+                 DraftBack, Elevated, ActiveFull, HeldQueue, InterruptedFull, SwitchAway, RestrictionFailed,
+                 Withdraw, Withdrawn, Finished } stage_ = Setup;
+
+    void history(const QString& action, const QString& value, Stage next) {
+        stage_ = next;
+        historyPending_ = true;
+        sessions_->HistoryAction(action, value, [this, next](QJsonObject result, QString error) {
+            require(historyPending_ && stage_ == next, "duplicate or stale history callback");
+            historyResult_ = result;
+            historyError_ = error;
+            historyPending_ = false;
+        });
+    }
+
+    void openProject(const QString& directory, Stage next) {
+        const auto path = root_.filePath(directory);
+        stage_ = next;
+        openingProject_ = true;
+        projects_->OpenProject(path, {}, [this, path](QString error) {
+            openingProject_ = false;
+            projectError_ = error;
+            if (!error.isEmpty()) return;
+            for (const auto& project : projects_->Projects())
+                if (project.id == projects_->ActiveProjectId() && QFileInfo(project.path) == QFileInfo(path)) return;
+            projectError_ = QStringLiteral("Missing native project in completion callback");
+        });
+    }
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         if (!AgentGetModule(api, projects_, ProjectModule) || !AgentGetModule(api, sessions_, SessionModule))
@@ -93,6 +128,8 @@ class SessionView final : public AgentApp::IAgentView {
         cold_ = qEnvironmentVariable("AGENT_SESSION_PASS") == "restore";
         if (cold_) stage_ = SandboxRefused;
         if (qEnvironmentVariable("AGENT_SESSION_PASS") == "navigation") stage_ = Navigation;
+        if (qEnvironmentVariable("AGENT_SESSION_PASS") == "history") stage_ = HistoryReady;
+        if (qEnvironmentVariable("AGENT_SESSION_PASS") == "switching") stage_ = UnverifiedQueue;
         token_ = sessions_->Subscribe([this] {
             if (QThread::currentThread() != qApp->thread()) {
                 wrongThread_ = true;
@@ -133,6 +170,8 @@ class SessionView final : public AgentApp::IAgentView {
         const auto pending = state["requests"].toArray();
         const bool ready = state["ready"].toBool(), writable = state["canSend"].toBool();
         require(find(threads, "unrelated").isEmpty(), "cross-project thread");
+        require(find(threads, "outside").isEmpty(), "foreign history in the project tree");
+        require(find(threads, "unbound").isEmpty(), "unassigned root acquired a project binding");
         if (timer_.elapsed() > 30000) {
             std::fprintf(stderr, "Session stage %d failed, ready=%d writable=%d rows=%lld error=%s\n",
                          int(stage_), int(ready), int(writable), static_cast<long long>(rows.size()),
@@ -142,23 +181,44 @@ class SessionView final : public AgentApp::IAgentView {
         if (!ready && QFileInfo::exists(root_.filePath("server-failure.txt")))
             throw std::runtime_error("Session fixture rejected RPC");
         if (!ready && stage_ != Lost) return;
+        require(projectError_.isEmpty(), qPrintable(projectError_));
+        if (openingProject_ || historyPending_) return;
+        if (stage_ != ForeignRefused && stage_ != ActiveRefused && stage_ != ForeignRestoreRefused)
+            require(historyError_.isEmpty(), qPrintable(historyError_));
         QString error;
         const auto primary = find(threads, "primary");
         const auto markers = state["skills"].toArray();
+        const auto queue = state["queued"].toArray();
+        const auto receipt = state["inputReceipt"].toInteger(-1);
         const auto marker = markers.isEmpty() ? QString{} : markers.first().toObject().value("name").toString();
         switch (stage_) {
         case Setup:
-            require(projects_->OpenProject(root_.filePath("project"), error), qPrintable(error));
+            if (!projects_->ProjectsReady()) return;
+            require(projects_->ProjectError().isEmpty() && projects_->Projects().isEmpty(), "initial native projects");
             require(settings_->SaveModelSettings(profiles(), error), qPrintable(error));
+            openProject("unrelated", OpenOther);
+            break;
+        case OpenOther:
+            if (!projects_->ProjectsReady()) return;
+            otherProject_ = projects_->ActiveProjectId();
+            openProject("project", OpenMain);
+            break;
+        case OpenMain: {
+            AgentModelProfile profile;
+            if (!projects_->ProjectsReady() || !settings_->ResolveModelProfile("chosen", profile, error)) return;
             firstProject_ = projects_->ActiveProjectId();
+            require(!firstProject_.isEmpty() && !otherProject_.isEmpty() && firstProject_ != otherProject_
+                    && state["projectId"] == firstProject_, "native project identity not ready");
             sessions_->NewThread(firstProject_, "chosen", "read-only");
             // Bypass the disabled UI: both project notifications precede the start reply.
-            require(projects_->OpenProject(root_.filePath("unrelated"), error), qPrintable(error));
+            require(projects_->SelectProject(otherProject_, error), qPrintable(error));
+            sessions_->Refresh();
             require(projects_->ActiveProjectId() != firstProject_ && sessions_->Snapshot()["creatingThread"].toBool()
                     && !sessions_->Snapshot()["canRemoveProject"].toBool(true), "project change lost pending creation");
             require(projects_->SelectProject(firstProject_, error), qPrintable(error));
             stage_ = Created;
             break;
+        }
         case Created: {
             const auto skills = state["skills"].toArray();
             if (!writable || skills.isEmpty()) return;
@@ -188,7 +248,7 @@ class SessionView final : public AgentApp::IAgentView {
             sessions_->DeleteThread("primary");
             require(!sessions_->Snapshot()["error"].toString().isEmpty(), "active conversation deletion accepted");
             require(!state["canRemoveProject"].toBool(true), "project with approvals can be removed");
-            require(projects_->OpenProject(root_.filePath("unrelated"), error), qPrintable(error));
+            require(projects_->SelectProject(otherProject_, error), qPrintable(error));
             stage_ = ApprovalAway;
             break;
         case ApprovalAway:
@@ -244,7 +304,7 @@ class SessionView final : public AgentApp::IAgentView {
             if (!writable) return;
             verifyFirst(rows);
             require(rows.size() == 5 && state["permission"] == "read-only", "wrong parent restore");
-            require(projects_->OpenProject(root_.filePath("unrelated"), error), qPrintable(error));
+            require(projects_->SelectProject(otherProject_, error), qPrintable(error));
             stage_ = Away;
             break;
         case Away:
@@ -253,9 +313,19 @@ class SessionView final : public AgentApp::IAgentView {
                     && threads.isEmpty() && rows.isEmpty() && !writable, "old project selection leaked");
             require(projects_->SelectProject(firstProject_, error), qPrintable(error));
             require(!sessions_->Snapshot()["canRemoveProject"].toBool(true), "unlisted project removable on return");
+            stage_ = HotRefused;
+            break;
+        case HotRefused:
+            if (state["projectId"] != firstProject_ || rows.isEmpty()) return;
+            require(!writable && state["permission"] == "read-only" && !state["error"].toString().isEmpty(),
+                    "a failed hot permission recheck enabled input");
+            verifyFirst(rows);
+            sessions_->Send("unverified");
+            require(!sessions_->Snapshot()["canSend"].toBool(), "unconfirmed sandbox accepted input");
+            sessions_->SelectThread("primary");
             stage_ = Back;
             break;
-        case Back:
+        case Back: {
             if (!writable) return;
             require(state["projectId"] == firstProject_ && state["threadId"] == "primary"
                     && state["permission"] == "read-only", "read-only lost after switching projects");
@@ -263,12 +333,61 @@ class SessionView final : public AgentApp::IAgentView {
             sessions_->SetProfile("other");
             require(sessions_->Snapshot().value("profileId") == "chosen" &&
                     !sessions_->Snapshot().value("error").toString().isEmpty(), "changed provider on live thread");
+            auto changed = settings_->ModelSettings();
+            changed.profiles[1].model = "unrelated-model";
+            require(settings_->SaveModelSettings(changed, error), qPrintable(error));
+            require(sessions_->Snapshot()["canSend"].toBool() && !state["canSteer"].toBool(true),
+                    "unrelated settings disabled an idle thread or enabled steering");
             sessions_->SetPermission("workspace-write");
+            stage_ = Plan;
+            break;
+        }
+        case Plan:
+            if (!writable || state["permission"] != "workspace-write") return;
+            sessions_->SetPlanMode(true);
+            stage_ = SendPlan;
+            break;
+        case SendPlan:
+            if (!writable || !state["planMode"].toBool()) return;
+            require(receipt >= 0, "missing client input counter");
+            beforePlanInput_ = receipt;
             sessions_->Send("input-t2");
             stage_ = Running;
             break;
         case Running:
-            if (!state["busy"].toBool()) return;
+            if (!state["busy"].toBool() || !state["canSteer"].toBool()) return;
+            require(receipt == beforePlanInput_ + 1, "turn/start not acknowledged once");
+            require(!writable && state["planMode"].toBool() && queue.isEmpty(), "active plan lost state");
+            history("archive", "primary", ActiveRefused);
+            break;
+        case ActiveRefused:
+            require(!historyError_.isEmpty() && state["canSteer"].toBool(), "active turn allowed archiving");
+            historyError_.clear();
+            sessions_->Steer("adjust-t2");
+            stage_ = Steered;
+            break;
+        case Steered:
+            if (find(rows, "steered", "t2").isEmpty() || !state["canQueue"].toBool()) return;
+            require(receipt == beforePlanInput_ + 2, "steer not acknowledged once");
+            require(find(rows, "steered", "t2")["text"] == "adjust-t2" && state["busy"].toBool(),
+                    "steer did not join the active native turn");
+            sessions_->Enqueue("later");
+            stage_ = Queued;
+            break;
+        case Queued:
+            if (queue.isEmpty() || !state["canQueue"].toBool()) return;
+            require(receipt == beforePlanInput_ + 3 && state["canRemoveQueued"].toBool(),
+                    "queue receipt or removal permission missing");
+            require(queue.size() == 1 && queue.first().toObject()["id"] == "native-queued"
+                    && queue.first().toObject()["text"] == "later" && state["busy"].toBool(),
+                    "queue is not the authoritative native listing");
+            sessions_->RemoveQueued(queue.first().toObject()["id"].toString());
+            stage_ = Removed;
+            break;
+        case Removed:
+            if (!queue.isEmpty() || !state["canSteer"].toBool()) return;
+            require(receipt == beforePlanInput_ + 3, "withdrawal counted as input");
+            require(state["busy"].toBool(), "queue deletion interrupted active turn");
             sessions_->Stop();
             stage_ = Stopped;
             break;
@@ -277,7 +396,16 @@ class SessionView final : public AgentApp::IAgentView {
             require(rows.last().toObject()["role"] == "system" && rows.last().toObject()["turnId"] == "t2"
                     && rows.last().toObject()["text"] == QStringLiteral("原生回合已中断"),
                     "interrupt did not follow native terminal state");
+            sessions_->SetPlanMode(false);
+            stage_ = LeavePlan;
+            break;
+        case LeavePlan:
+            if (!writable || state["planMode"].toBool(true)) return;
             sessions_->SetPermission("danger-full-access");
+            stage_ = FullAccess;
+            break;
+        case FullAccess:
+            if (!writable || state["permission"] != "danger-full-access") return;
             sessions_->Send("input-t3");
             stage_ = Lost;
             break;
@@ -292,7 +420,7 @@ class SessionView final : public AgentApp::IAgentView {
         case SandboxRefused:
         case ApprovalRefused:
             require(!writable, "mismatched effective permission allowed sending");
-            if (rows.isEmpty()) return;
+            if (rows.isEmpty() || state["error"].toString().isEmpty()) return;
             require(state["threadId"] == "primary" && state["permission"] == "read-only"
                     && !state["error"].toString().isEmpty() && rows.size() == 2
                     && rows.last().toObject()["turnId"] == "t3", "mismatch did not preserve read-only history");
@@ -314,31 +442,36 @@ class SessionView final : public AgentApp::IAgentView {
             stage_ = Earlier;
             break;
         case Earlier:
-            if (rows.size() < 9) return;
-            require(rows.size() == 9 && !state["hasMore"].toBool() && !state["busy"].toBool(), "pagination");
+            if (rows.size() < 10) return;
+            require(rows.size() == 10 && !state["hasMore"].toBool() && !state["busy"].toBool(), "pagination");
             verifyFirst(rows);
-            require(rows[5].toObject()["text"] == "input-t2" && rows[6].toObject()["role"] == "system"
-                    && rows[7].toObject()["text"] == "input-t3" && rows[8].toObject()["role"] == "error"
-                    && rows[8].toObject()["text"].toString().contains("HTTP 401"),
+            require(rows[5].toObject()["text"] == "input-t2" && rows[6].toObject()["text"] == "adjust-t2"
+                    && rows[6].toObject()["turnId"] == "t2" && rows[7].toObject()["role"] == "system"
+                    && rows[8].toObject()["text"] == "input-t3" && rows[9].toObject()["role"] == "error"
+                    && rows[9].toObject()["text"].toString().contains("HTTP 401"),
                     "turn order or repeated item IDs across turns");
             if (!cold_) {
                 sessions_->SetPermission("read-only");
-                const auto selected = sessions_->Snapshot();
-                require(selected["permission"] == "read-only" && selected["canSend"].toBool(),
-                        "read-only selection failed before restart");
+                stage_ = ReadOnly;
+                return;
             } else if (!checkedReadOnlyReconnect_) {
                 checkedReadOnlyReconnect_ = true;
                 stage_ = Restored;
                 sessions_->Reconnect();
                 return;
             } else {
-                auto changed = profiles();
+                auto changed = settings_->ModelSettings();
                 changed.profiles[0].apiKey = "fixture-new-key";
                 require(settings_->SaveModelSettings(changed, error), qPrintable(error));
                 sessions_->Send("old credential");
                 const auto stale = sessions_->Snapshot();
                 require(!stale["canSend"].toBool() && !stale["error"].toString().isEmpty(), "stale provider");
             }
+            finish();
+            break;
+        case ReadOnly:
+            if (!writable || state["permission"] != "read-only") return;
+            require(!state["canSteer"].toBool(true) && queue.isEmpty(), "stale action on idle restored thread");
             finish();
             break;
         case Navigation:
@@ -422,6 +555,151 @@ class SessionView final : public AgentApp::IAgentView {
             if (marker != "settled") return;
             require(threads.isEmpty() && rows.isEmpty() && state["threadId"].toString().isEmpty() && !writable,
                     "late list revived deleted thread or stale selection");
+            finish();
+            break;
+        case HistoryReady:
+            if (!writable || !state["canRemoveProject"].toBool()) return;
+            require(state["threadId"] == "source" && threads.size() == 2 && !find(threads, "spare").isEmpty(),
+                    "missing original conversations");
+            history("archive", "outside", ForeignRefused);
+            break;
+        case ForeignRefused:
+            require(!historyError_.isEmpty() && state["threadId"] == "source", "foreign archive accepted");
+            history("search", "Needle", Searched);
+            break;
+        case Searched: {
+            const auto results = historyResult_["data"].toArray();
+            require(results.size() == 1 && find(results, "source")["title"] == "Needle notes",
+                    "search lost native identity or title");
+            history("compact", "source", Compacted);
+            break;
+        }
+        case Compacted:
+            if (!writable || !state["canRemoveProject"].toBool() || find(rows, "summary", "compact").isEmpty()) return;
+            require(!find(rows, "opening", "original").isEmpty(), "compaction removed original history");
+            history("archive", "spare", Archived);
+            break;
+        case Archived:
+            if (!state["canRemoveProject"].toBool()) return;
+            require(find(threads, "spare").isEmpty() && !find(threads, "source").isEmpty(), "archive lost wrong root");
+            history("archived", {}, ArchiveList);
+            break;
+        case ArchiveList: {
+            const auto results = historyResult_["data"].toArray();
+            require(results.size() == 1 && find(results, "spare")["title"] == "Reference", "wrong archive listing");
+            history("unarchive", "outside", ForeignRestoreRefused);
+            break;
+        }
+        case ForeignRestoreRefused:
+            require(!historyError_.isEmpty() && state["threadId"] == "source", "foreign restore accepted");
+            history("unarchive", "spare", Unarchived);
+            break;
+        case Unarchived:
+            if (!state["canRemoveProject"].toBool() || find(threads, "spare").isEmpty()) return;
+            history("fork", "source", Forked);
+            break;
+        case Forked: {
+            const auto branch = find(threads, "branch");
+            if (!state["canRemoveProject"].toBool() || branch.isEmpty()) return;
+            require(historyResult_["id"] == "branch" && !branch["isSubAgent"].toBool(true)
+                    && branch["parentThreadId"].toString().isEmpty()
+                    && !find(threads, "source").isEmpty() && !find(threads, "spare").isEmpty()
+                    && threads.size() == 3 && state["permission"] != "danger-full-access",
+                    "fork replaced a source, became an agent or gained full access");
+            sessions_->SelectThread("branch");
+            stage_ = BranchSelected;
+            break;
+        }
+        case BranchSelected:
+            if (!writable) return;
+            require(state["threadId"] == "branch" && state["permission"] == "read-only"
+                    && !find(rows, "opening", "original").isEmpty(), "fork lost permission or history");
+            finish();
+            break;
+        case UnverifiedQueue:
+            require(!writable, "unknown loaded queue was resumed");
+            if (state["error"].toString().isEmpty() || queue.isEmpty() || !state["canRemoveQueued"].toBool()) return;
+            require(state["threadId"] == "waiting" && queue.size() == 1 && !find(queue, "leftover").isEmpty()
+                    && receipt == 0, "unverified queue lost or counted as new input");
+            sessions_->RemoveQueued("leftover");
+            stage_ = ColdWithdrawn;
+            break;
+        case ColdWithdrawn:
+            if (!queue.isEmpty()) return;
+            require(!writable && receipt == 0, "cold withdrawal granted input");
+            firstProject_ = state["projectId"].toString();
+            sessions_->NewThread(firstProject_, "chosen", "read-only");
+            stage_ = FirstDraft;
+            break;
+        case FirstDraft:
+            if (!writable) return;
+            require(state["threadId"] == "draft-a" && rows.isEmpty() && receipt == 0, "first draft missing");
+            sessions_->NewThread(firstProject_, "chosen", "workspace-write");
+            stage_ = SecondDraft;
+            break;
+        case SecondDraft:
+            if (!writable) return;
+            require(state["threadId"] == "draft-b" && !find(threads, "draft-a").isEmpty()
+                    && state["permission"] == "workspace-write", "second creation discarded first draft");
+            sessions_->SelectThread("draft-a");
+            stage_ = DraftBack;
+            break;
+        case DraftBack:
+            if (!writable) return;
+            require(state["threadId"] == "draft-a" && state["profileId"] == "chosen" && receipt == 0
+                    && state["permission"] == "read-only" && rows.isEmpty(), "live draft lost its native binding");
+            sessions_->SetPermission("danger-full-access");
+            stage_ = Elevated;
+            break;
+        case Elevated:
+            if (!writable || state["permission"] != "danger-full-access") return;
+            sessions_->Send("input-active");
+            stage_ = ActiveFull;
+            break;
+        case ActiveFull:
+            if (!state["canQueue"].toBool()) return;
+            require(receipt == 1 && state["busy"].toBool(), "active turn receipt missing");
+            sessions_->Enqueue("after interrupt");
+            stage_ = HeldQueue;
+            break;
+        case HeldQueue:
+            if (!state["canQueue"].toBool() || queue.isEmpty()) return;
+            require(receipt == 2 && !find(queue, "held").isEmpty(), "queue submission not confirmed");
+            sessions_->Stop();
+            stage_ = InterruptedFull;
+            break;
+        case InterruptedFull:
+            if (state["busy"].toBool()) return;
+            require(!find(queue, "held").isEmpty(), "interruption lost native queued input");
+            sessions_->SelectThread("draft-b");
+            stage_ = SwitchAway;
+            break;
+        case SwitchAway:
+            if (!writable) return;
+            require(state["threadId"] == "draft-b" && queue.isEmpty() && receipt == 0,
+                    "queue or client receipt crossed threads");
+            sessions_->SelectThread("draft-a");
+            stage_ = RestrictionFailed;
+            break;
+        case RestrictionFailed: {
+            require(!writable && !state["canQueue"].toBool(), "failed restriction enabled input");
+            if (state["error"].toString().isEmpty() || !state["canRemoveQueued"].toBool()) return;
+            require(state["threadId"] == "draft-a" && state["permission"] != "danger-full-access"
+                    && !find(queue, "held").isEmpty() && receipt == 2, "lost blocked native submission");
+            auto rotated = settings_->ModelSettings();
+            rotated.profiles[0].apiKey = "fixture-revoked";
+            require(settings_->SaveModelSettings(rotated, error), qPrintable(error));
+            stage_ = Withdraw;
+            break;
+        }
+        case Withdraw:
+            require(!writable && state["canRemoveQueued"].toBool(), "changed credential blocked withdrawal");
+            sessions_->RemoveQueued("held");
+            stage_ = Withdrawn;
+            break;
+        case Withdrawn:
+            if (!queue.isEmpty()) return;
+            require(!writable && receipt == 2, "withdrawal sent input or restored authorization");
             finish();
             break;
         case Finished:

@@ -2,6 +2,7 @@
 #include <QAction>
 #include <QAbstractButton>
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDir>
@@ -30,8 +31,9 @@
 #endif
 
 namespace {
+int currentPhase = 0;
 void check(bool ok, const QString& why) {
-    if (!ok) throw std::runtime_error(why.toStdString());
+    if (!ok) throw std::runtime_error(QStringLiteral("UiReplay phase %1: %2").arg(currentPhase).arg(why).toStdString());
 }
 
 #ifdef Q_OS_WIN
@@ -63,9 +65,14 @@ void installOffscreenFont() {
 #endif
 
 void click(QWidget* widget, QPoint point = {}) {
-    check(widget && widget->isVisible() && widget->isEnabled(), "control unavailable");
+    check(widget != nullptr,"missing click target");
+    const auto name = widget->objectName().isEmpty() ?
+        QString::fromLatin1(widget->metaObject()->className()) + " in " +
+            (widget->parent() ? widget->parent()->objectName() : QString{}) : widget->objectName();
+    check(widget->isVisible() && widget->isEnabled(),QStringLiteral("control %1 unavailable, visible=%2 enabled=%3")
+        .arg(name).arg(widget->isVisible()).arg(widget->isEnabled()));
     if (point.isNull()) point = widget->rect().center();
-    check(widget->rect().contains(point), "offscreen click");
+    check(widget->rect().contains(point), "offscreen click on " + name);
     for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
         QMouseEvent event(type, QPointF(point), QPointF(widget->mapToGlobal(point)), Qt::LeftButton,
                           type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
@@ -74,8 +81,11 @@ void click(QWidget* widget, QPoint point = {}) {
 }
 
 class UiReplayView final : public AgentApp::IAgentView {
-    enum Phase { Start, Model, Spare, CheckList, ListReady, Project, Permission, Create, Creating, Compose, Approve, Decline, Result,
-                 Running, Stop, Interrupted, Child, Inspect, InspectWide, Parent, Returning, Older, Narrow, ChooseOther,
+    enum Phase { Start, Model, Ready, Spare, CheckList, ListReady, Project, Permission, Create, Creating, Compose,
+                 Receipt, Approve, SessionChoice, ConfirmSession, Ask, Answer, Form, Submit, MissingDiff, Diff, Decline, Result,
+                 Plan, Running, EditAgain, Steered, Queued, QueueReceipt, Dequeued, Stop, Interrupted,
+                 Child, Inspect, InspectWide, Parent, Returning, Older, Narrow,
+                 Search, SearchResults, Archived, ArchivesReady, Fork, ForkConfirm, ForkReady, ChooseOther,
                  Other, RemoveService, Reconnect, Confirm, Restored, Replace, Replaced, Rename, Renamed,
                  CancelRemoval, RemoveThread, ConfirmRemoval, Removed, CancelProject, RemoveProject,
                  ConfirmProject, SpareOnly, DeleteSpare, Empty, Finished } phase_ = Start;
@@ -95,15 +105,29 @@ class UiReplayView final : public AgentApp::IAgentView {
         check(marker.open(QIODevice::WriteOnly | QIODevice::NewOnly), "cannot acknowledge pending RPC");
     }
     void context(QTreeWidgetItem* item) {
+        check(item != nullptr,"no item for navigation menu");
         auto* tree = get<QTreeWidget>("sessionTree");
         tree->scrollToItem(item);
         const auto pos = tree->visualItemRect(item).center();
         QContextMenuEvent menu(QContextMenuEvent::Mouse,pos,tree->viewport()->mapToGlobal(pos));
         QApplication::sendEvent(tree->viewport(),&menu);
     }
+    void menuAction(const char* name) {
+        auto* menu = get<QMenu>("navigationMenu");
+        auto* action = menu->findChild<QAction*>(name);
+        check(menu->isVisible() && action && action->isEnabled(),QStringLiteral("native menu action unavailable: ") + name);
+        action->trigger();
+        menu->close();
+    }
     QTreeWidgetItem* row(const QString& id) const {
         for (QTreeWidgetItemIterator it(get<QTreeWidget>("sessionTree")); *it; ++it)
             if ((*it)->data(0, Qt::UserRole).toString() == id) return *it;
+        return nullptr;
+    }
+    QTreeWidgetItem* project(const QString& name) const {
+        auto* tree = get<QTreeWidget>("sessionTree");
+        for (int i=0; i<tree->topLevelItemCount(); ++i)
+            if (tree->topLevelItem(i)->text(0) == name) return tree->topLevelItem(i);
         return nullptr;
     }
     void select(const QString& id) {
@@ -148,6 +172,7 @@ public:
         return true;
     }
     void Update(AgentApp::AgentViewApi*) override {
+        currentPhase = int(phase_);
         if (phase_ == Finished) return;
         check(elapsed_.elapsed() < 30000, QStringLiteral("workbench timed out at phase %1: %2").arg(int(phase_))
             .arg(window_ ? get<QLabel>("sessionStatus")->text() : QString{}));
@@ -168,6 +193,8 @@ public:
         const auto text = get<QTextBrowser>("messageHistory")->toPlainText();
         const auto actions = get<QTextBrowser>("agentActivities")->toPlainText();
         auto* erase = get<QPushButton>("deleteThreadButton");
+        auto* plan = get<QCheckBox>("planMode");
+        auto* queue = get<QComboBox>("queuedMessages");
         switch (phase_) {
         case Start:
             check(!send->isEnabled() && tree->topLevelItemCount() == 0, "not an isolated empty project list");
@@ -191,10 +218,14 @@ public:
             get<QLineEdit>("modelId")->setText("fixture-other");
             press("modelSave");
             check(!get<QDialog>("modelSettingsDialog")->isVisible(), "model settings rejected");
+            phase_ = Ready;
+            break;
+        }
+        case Ready:
+            if (!get<QPushButton>("newProjectButton")->isEnabled()) return;
             press("newProjectButton");
             phase_ = Spare;
             break;
-        }
         case Spare:
             get<QLineEdit>("projectRoot")->setText(root_.filePath("spare"));
             press("createProjectButton");
@@ -223,7 +254,7 @@ public:
             break;
         case Permission:
             if (!get<QPushButton>("newThreadButton")->isEnabled() || skill->count() < 2) return;
-            check(tree->topLevelItemCount() == 2 && tree->topLevelItem(1)->text(0) == QStringLiteral("春禾手记"),
+            check(tree->topLevelItemCount() == 2 && project(QStringLiteral("春禾手记")) == tree->currentItem(),
                   "project not selected");
             check(permission->currentData() == "workspace-write", "unexpected initial permission");
             permission->setCurrentIndex(permission->findData("danger-full-access"));
@@ -237,9 +268,9 @@ public:
             break;
         case Creating: {
             if (!root_.exists("create-pending")) return;
-            auto* original = tree->topLevelItem(1);
-            auto* spare = tree->topLevelItem(0);
-            check(tree->currentItem() == original && !get<QPushButton>("newProjectButton")->isEnabled() &&
+            auto* original = project(QStringLiteral("春禾手记"));
+            auto* spare = project("spare");
+            check(spare && original && tree->currentItem() == original && !get<QPushButton>("newProjectButton")->isEnabled() &&
                   !get<QPushButton>("removeProjectButton")->isEnabled() &&
                   !get<QPushButton>("newThreadButton")->isEnabled(), "navigation open during thread/start");
             tree->setCurrentItem(spare);
@@ -251,13 +282,21 @@ public:
             break;
         }
         case Compose:
-            if (!row("primary") || input->isReadOnly() || !skill->isEnabled()) return;
+            if (!row("primary") || input->isReadOnly() || !skill->isEnabled() || !plan->isEnabled()) return;
             check(tree->currentItem() == row("primary") && get<QPushButton>("newProjectButton")->isEnabled() &&
                   get<QComboBox>("sessionModelProfile")->currentText().contains("fixture-model") &&
                   permission->currentData() == "workspace-write", "thread binding or navigation not restored");
+            check(!plan->isChecked(),"unexpected initial plan mode");
             skill->setCurrentIndex(1);
             input->setPlainText(QStringLiteral("请帮我整理本周的更新，写一份简短的发布说明。"));
             click(send);
+            phase_ = Receipt;
+            break;
+        case Receipt:
+            if (!root_.exists("receipt-pending") || !input->toPlainText().isEmpty()) return;
+            check(!send->isEnabled() && !text.contains(QStringLiteral("请帮我整理")) && skill->currentIndex() == 0,
+                  "successful native receipt without userMessage did not clear the submitted draft");
+            releaseReply("receipt");
             phase_ = Approve;
             break;
         case Approve:
@@ -268,9 +307,75 @@ public:
             check(input->toPlainText().isEmpty() && text.contains(QStringLiteral("正在核对最近三次提交")) &&
                   get<QTextBrowser>("requestDetails")->toPlainText().contains("git log -3"), "missing approval context");
             capture("approval");
+            check(get<QAction>("cancelTurnAction") && !window_->findChild<QAction*>("approveSessionAction"),
+                  "unoffered session decision");
+            press("approveButton");
+            phase_ = SessionChoice;
+            break;
+        case SessionChoice: {
+            auto* menu = get<QPushButton>("approvalOptions")->menu();
+            if (!menu || !menu->findChild<QAction*>("approveSessionAction")) return;
+            check(!get<QPushButton>("approveButton")->isVisible(),"one-time grant offered despite native restriction");
+            menu->findChild<QAction*>("approveSessionAction")->trigger();
+            phase_ = ConfirmSession;
+            break;
+        }
+        case ConfirmSession: {
+            auto* box = get<QMessageBox>("confirmSessionApproval");
+            check(box->defaultButton() == box->button(QMessageBox::Cancel),"session grant not opt-in");
+            click(box->button(QMessageBox::Yes));
+            phase_ = Ask;
+            break;
+        }
+        case Ask:
+            if (!get<QWidget>("requestPanel")->isVisible() ||
+                !get<QLabel>("requestTitle")->text().contains(QStringLiteral("回答"))) return;
+            press("approveButton");
+            phase_ = Answer;
+            break;
+        case Answer:
+            check(get<QComboBox>("questionAnswer")->currentIndex() < 0,"preselected user answer");
+            get<QComboBox>("questionAnswer")->setCurrentIndex(0);
+            press("submitAnswers");
+            phase_ = Form;
+            break;
+        case Form:
+            if (!get<QWidget>("requestPanel")->isVisible() ||
+                !get<QLabel>("requestTitle")->text().contains(QStringLiteral("外部服务"))) return;
+            check(get<QTextBrowser>("requestDetails")->toPlainText().contains(QStringLiteral("示例服务")),"missing service");
+            press("approveButton");
+            phase_ = Submit;
+            break;
+        case Submit:
+            get<QLineEdit>("elicitationField")->setText("4");
+            press("submitElicitationButton");
+            check(get<QDialog>("elicitationDialog")->isVisible(),"invalid service answer submitted");
+            get<QLineEdit>("elicitationField")->setText("2");
+            press("submitElicitationButton");
+            phase_ = MissingDiff;
+            break;
+        case MissingDiff: {
+            if (!root_.exists("diff-pending") || !get<QWidget>("requestPanel")->isVisible() ||
+                !get<QLabel>("requestTitle")->text().contains(QStringLiteral("修改文件"))) return;
+            const auto details = get<QTextBrowser>("requestDetails")->toPlainText();
+            check(details.contains(QStringLiteral("暂不能授权")) && !details.contains("unrelated") &&
+                  !get<QPushButton>("approveButton")->isVisible() && get<QPushButton>("declineButton")->isEnabled(),
+                  "missing patch allowed approval or borrowed a different item's diff");
+            releaseReply("diff");
+            phase_ = Diff;
+            break;
+        }
+        case Diff: {
+            const auto details = get<QTextBrowser>("requestDetails")->toPlainText();
+            if (!get<QPushButton>("approveButton")->isVisible()) return;
+            check(details.contains(QStringLiteral("docs/发布说明.md")) && details.contains(QStringLiteral("-草稿")) &&
+                  details.contains(QStringLiteral("+发布说明 <b>初稿</b>")) && !details.contains("unrelated"),
+                  "file approval omitted or mixed native changes");
+            capture("file-approval");
             press("approveButton");
             phase_ = Decline;
             break;
+        }
         case Decline:
             if (!get<QWidget>("requestPanel")->isVisible() ||
                 !get<QLabel>("requestTitle")->text().contains(QStringLiteral("本轮权限"))) return;
@@ -280,7 +385,7 @@ public:
             break;
         case Result:
             if (!row("worker") || !row("inspector") || stop->isVisible() || !text.contains(QStringLiteral("本周更新"))) return;
-            check(row("primary") && row("primary")->parent() == tree->topLevelItem(1) &&
+            check(row("primary") && row("primary")->parent() == project(QStringLiteral("春禾手记")) &&
                   row("primary")->childCount() == 1 && row("inspector")->parent() == row("worker") &&
                   !erase->isEnabled() && get<QLabel>("agentActivityState")->text() == QStringLiteral("本会话空闲 · 1 个 Agent 运行中") &&
                   !actions.contains("git status --short"), "incorrect native hierarchy or stale operations");
@@ -289,16 +394,66 @@ public:
                   "missing child, command receipt, usage or skill reset");
             check(!get<QPushButton>("removeProjectButton")->isEnabled(), "active child allowed project removal");
             capture("workbench");
+            click(plan,QPoint(8,plan->height()/2));
+            phase_ = Plan;
+            break;
+        case Plan:
+            if (!plan->isChecked() || !plan->isEnabled()) return;
             input->setPlainText(QStringLiteral("再整理一份面向开发者的变更清单。"));
             click(send);
             phase_ = Running;
             break;
         case Running:
-            if (!stop->isVisible() || !text.contains(QStringLiteral("变更清单"))) return;
-            press("reconnectButton");
+            if (!stop->isVisible() || !text.contains(QStringLiteral("变更清单")) ||
+                !text.contains(QStringLiteral("先梳理接口与行为变化"))) return;
+            check(plan->isChecked() && text.contains(QStringLiteral("拟定计划")) &&
+                  actions.contains(QStringLiteral("先梳理接口与行为变化")) && !actions.contains(QStringLiteral("检查工作区变化")),
+                  "plan stream appeared as a normal execution step");
+            input->setPlainText(QStringLiteral("请保留原有顺序。"));
+            if (!get<QPushButton>("steerButton")->isEnabled()) return;
+            check(!send->isEnabled() && !plan->isEnabled(),"busy thread exposed normal turn controls");
+            press("steerButton");
+            phase_ = EditAgain;
+            break;
+        case EditAgain:
+            if (!root_.exists("edit-pending")) return;
+            input->clear();
+            input->setPlainText(QStringLiteral("请保留原有顺序。"));
+            releaseReply("edit");
+            phase_ = Steered;
+            break;
+        case Steered:
+            if (!text.contains(QStringLiteral("请保留原有顺序。")) || !text.contains(QStringLiteral("再按影响范围分组"))) return;
+            check(input->toPlainText() == QStringLiteral("请保留原有顺序。") &&
+                  text.count(QStringLiteral("先梳理接口与行为变化")) == 1,
+                  "late steer receipt erased new identical text or duplicated plan");
+            input->setPlainText(QStringLiteral("下一轮请生成简短摘要。"));
+            phase_ = Queued;
+            break;
+        case Queued:
+            if (!get<QPushButton>("enqueueButton")->isEnabled()) return;
+            press("enqueueButton");
+            phase_ = QueueReceipt;
+            break;
+        case QueueReceipt:
+            if (!root_.exists("queue-pending") || !input->toPlainText().isEmpty()) return;
+            check(!queue->isVisible() && !get<QPushButton>("enqueueButton")->isEnabled(),
+                  "client synthesized a queue entry or left a duplicate input");
+            releaseReply("queue");
+            phase_ = Dequeued;
+            break;
+        case Dequeued:
+            if (!queue->isVisible() || queue->currentData() != "queued-native" ||
+                !get<QPushButton>("removeQueuedButton")->isEnabled()) return;
+            check(queue->currentText().contains(QStringLiteral("简短摘要")) && input->toPlainText().isEmpty() &&
+                  !text.contains(QStringLiteral("简短摘要")),"queue did not reflect native submission");
+            capture("queue");
+            press("removeQueuedButton");
             phase_ = Stop;
             break;
         case Stop:
+            if (queue->isVisible()) return;
+            press("reconnectButton");
             cancel("confirmReconnect");
             click(stop);
             phase_ = Interrupted;
@@ -318,6 +473,7 @@ public:
                   "child exposed parent content or actions");
             check(get<QTextBrowser>("requestDetails")->toPlainText().contains(QStringLiteral("子线程申请")),
                   "missing child approval");
+            check(!get<QPushButton>("approveButton")->isVisible(),"child borrowed the parent's file approval");
             press("declineButton");
             select("inspector");
             phase_ = Inspect;
@@ -347,10 +503,14 @@ public:
         }
         case Returning: {
             if (!earlier->isVisible() || !text.contains(QStringLiteral("变更清单"))) return;
+            if (!get<QPushButton>("removeProjectButton")->isEnabled()) return;
             auto* menu = get<QMenu>("navigationMenu");
             check(menu->isVisible() && get<QAction>("renameThreadButtonAction")->isEnabled() &&
                   get<QAction>("deleteThreadButtonAction")->isEnabled(), "stale disabled menu after switching");
-            menu->close();
+            check(menu->findChild<QAction*>("compactThreadAction") && menu->findChild<QAction*>("forkThreadAction") &&
+                  menu->findChild<QAction*>("archiveThreadAction"),"incomplete native history menu");
+            menuAction("compactThreadAction");
+            cancel("compactThreadDialog");
             check(get<QPushButton>("removeProjectButton")->isEnabled(), "resolved child still blocks removal");
             check(get<QLabel>("agentActivityState")->text() == QStringLiteral("空闲"), "stale descendant activity");
             check(!text.contains("c318be1") && input->toPlainText() == draft_, "history or draft crossed threads");
@@ -361,6 +521,7 @@ public:
         case Older:
             if (earlier->isVisible() || !text.contains("c318be1")) return;
             check(text.count("c318be1") == 1 && text.count(QStringLiteral("变更清单")) == 1 &&
+                  text.count(QStringLiteral("拟定计划")) == 1 && text.contains(QStringLiteral("再按影响范围分组")) &&
                   text.indexOf("c318be1") < text.indexOf(QStringLiteral("变更清单")) && input->toPlainText() == draft_,
                   "history order, deduplication or draft failed");
             window_->resize(800,600);
@@ -369,6 +530,54 @@ public:
         case Narrow:
             check(window_->width() <= 800 && window_->height() <= 600, "workbench minimum too large");
             capture("narrow");
+            context(project(QStringLiteral("春禾手记")));
+            menuAction("searchHistoryAction");
+            phase_ = Search;
+            break;
+        case Search:
+            get<QLineEdit>("historySearchText")->setText(QStringLiteral("发布说明"));
+            press("historySearchButton");
+            phase_ = SearchResults;
+            break;
+        case SearchResults: {
+            auto* results = get<QListWidget>("historyResults");
+            if (results->count() == 0) return;
+            check(results->count() == 1 && results->item(0)->data(Qt::UserRole) == "primary",
+                  "unexpected search identity");
+            results->setCurrentRow(0);
+            press("openHistoryButton");
+            phase_ = Archived;
+            break;
+        }
+        case Archived:
+            check(tree->currentItem() == row("primary") && input->toPlainText() == draft_,
+                  "search lost the selected thread or draft");
+            context(project(QStringLiteral("春禾手记")));
+            menuAction("archivedThreadsAction");
+            phase_ = ArchivesReady;
+            break;
+        case ArchivesReady:
+            if (!get<QLabel>("historyStatus")->text().contains(QStringLiteral("没有已归档"))) return;
+            check(!get<QPushButton>("openHistoryButton")->isEnabled(),"empty archive offered restore");
+            press("closeHistoryButton");
+            phase_ = Fork;
+            break;
+        case Fork:
+            if (!get<QPushButton>("removeProjectButton")->isEnabled()) return;
+            context(row("primary"));
+            menuAction("forkThreadAction");
+            phase_ = ForkConfirm;
+            break;
+        case ForkConfirm:
+            click(get<QMessageBox>("forkThreadDialog")->button(QMessageBox::Yes));
+            phase_ = ForkReady;
+            break;
+        case ForkReady:
+            if (!row("planning-fork") || !get<QPushButton>("removeProjectButton")->isEnabled()) return;
+            check(row("primary") && row("planning-fork")->parent() == row("primary")->parent() &&
+                  tree->currentItem() == row("primary") && input->toPlainText() == draft_,
+                  "native fork became a child or replaced the source thread");
+            capture("fork");
             press("newThreadWithModelButton");
             phase_ = ChooseOther;
             break;
@@ -379,6 +588,7 @@ public:
             models->setCurrentIndex(index);
             check(get<QComboBox>("sessionModelProfile")->currentText().contains("fixture-model") &&
                   input->toPlainText() == draft_, "choosing a new service mutated existing thread");
+            if (!get<QPushButton>("createThreadButton")->isEnabled()) return;
             press("createThreadButton");
             phase_ = Other;
             break;
@@ -419,7 +629,9 @@ public:
             if (!row("worker") || row("worker")->text(0) != QStringLiteral("复核发布说明")) return;
             check(row("primary") && row("inspector") && row("worker")->parent() == row("primary") &&
                   row("inspector")->parent() == row("worker") && row("primary")->childCount() == 1 &&
-                  row("worker")->childCount() == 1 && tree->topLevelItem(1)->childCount() == 2 &&
+                  row("worker")->childCount() == 1 && project(QStringLiteral("春禾手记")) &&
+                  project(QStringLiteral("春禾手记"))->childCount() == 3 && row("planning-fork") &&
+                  row("planning-fork")->parent() == row("primary")->parent() &&
                   tree->currentItem() == row("other"), "paged descendant refresh lost hierarchy or selection");
             check(!send->isEnabled() && get<QComboBox>("sessionModelProfile")->currentIndex() < 0,
                   "missing service silently rebound");
@@ -429,6 +641,7 @@ public:
         case Replace:
             check(get<QComboBox>("newThreadModel")->currentText().contains("fixture-model"),
                   "deleted service blocked new thread");
+            if (!get<QPushButton>("createThreadButton")->isEnabled()) return;
             press("createThreadButton");
             phase_ = Replaced;
             break;
@@ -470,6 +683,7 @@ public:
         case Removed:
             if (row("replacement")) return;
             check(row("primary") && row("other") && root_.exists("deleted"), "wrong native thread deleted");
+            if (!get<QPushButton>("removeProjectButton")->isEnabled()) return;
             press("removeProjectButton");
             phase_ = CancelProject;
             break;

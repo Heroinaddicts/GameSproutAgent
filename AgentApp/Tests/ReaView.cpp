@@ -1,3 +1,4 @@
+#include "IModelSettings.h"
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
@@ -6,6 +7,7 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QThread>
@@ -13,16 +15,18 @@
 namespace {
 class ReaView final : public AgentApp::IAgentView {
     IProjectModule* projects_ = nullptr;
+    IModelSettings* settings_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     IToolRunModule* tools_ = nullptr;
     QDir root_;
     QString id_;
-    enum Step { Unknown, Outside, Cancel, Manual, Open, Send, Await, Finished } step_ = Unknown;
+    enum Step { Project, Unknown, Outside, Cancel, Manual, Open, Send, Await, Finished } step_ = Project;
     bool pending_ = false;
     bool offline_ = false;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
-        return AgentGetModule(api, projects_, ProjectModule) && AgentGetModule(api, sessions_, SessionModule)
+        return AgentGetModule(api, projects_, ProjectModule) && (settings_ = dynamic_cast<IModelSettings*>(projects_))
+            && AgentGetModule(api, sessions_, SessionModule)
             && AgentGetModule(api, tools_, ToolRunModule);
     }
 
@@ -30,13 +34,7 @@ class ReaView final : public AgentApp::IAgentView {
         root_ = QDir(projects_->DataDirectory());
         if (!root_.cdUp()) return false;
         offline_ = root_.exists("offline");
-        QString error;
-        if (!projects_->OpenProject(root_.filePath("p"),error)) {
-            qCritical() << error;
-            return false;
-        }
-        id_ = projects_->ActiveProjectId();
-        return !id_.isEmpty() && tools_->Definition()["name"] == "rea_inspect";
+        return tools_->Definition()["name"] == "rea_inspect";
     }
 
     void fail(const QString& reason) {
@@ -76,10 +74,35 @@ class ReaView final : public AgentApp::IAgentView {
 
     void Update(AgentApp::AgentViewApi*) override {
         if (pending_ || step_ == Finished) return;
+        if (step_ == Project) {
+            if (!projects_->ProjectError().isEmpty()) return fail(projects_->ProjectError());
+            if (!projects_->ProjectsReady()) return;
+            pending_ = true;
+            const auto path = root_.filePath("p");
+            return projects_->OpenProject(path, {}, [this,path](QString error) {
+                if (QThread::currentThread() != QCoreApplication::instance()->thread() || !pending_ || step_ != Project)
+                    return fail("unexpected project completion");
+                if (!error.isEmpty()) return fail(error);
+                id_ = projects_->ActiveProjectId();
+                AgentProject project;
+                if (id_.isEmpty() || !projects_->CheckProjectRoot(id_, project, error) ||
+                    project.id != id_ || QFileInfo(project.path) != QFileInfo(path))
+                    return fail(error.isEmpty() ? QStringLiteral("project snapshot missing at completion") : error);
+                pending_ = false;
+                step_ = Unknown;
+            });
+        }
         if (step_ == Unknown) return preview(Outside,"INVALID_WORKSPACE");
         if (step_ == Outside) return preview(Cancel,"OUT_OF_SCOPE");
         if (step_ == Cancel) return preview(Manual,"CANCELLED");
         if (step_ == Manual) return preview(Open,offline_ ? QStringLiteral("REA_UNAVAILABLE") : QString{});
+        // Local previews have no provider prerequisite. Wait only before thread/start.
+        if (step_ == Open) {
+            AgentModelProfile profile;
+            QString error;
+            if (!settings_->ResolveModelProfile("fixture", profile, error)) return;
+            if (profile.id != "fixture") return fail("wrong model profile");
+        }
         const auto view = sessions_->Snapshot();
         if (!view["error"].toString().isEmpty()) return fail(view["error"].toString());
         if (step_ == Open && view["ready"].toBool() && view["projectId"] == id_) {

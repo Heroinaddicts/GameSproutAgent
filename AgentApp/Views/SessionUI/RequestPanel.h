@@ -18,6 +18,8 @@ public:
 private:
     void decide(bool accept);
     void ask();
+    void askService();
+    void configureOptions(const QJsonArray& decisions);
     void reply(const QJsonObject& result, const QString& error = {});
 
     ISessionModule& sessions_;
@@ -25,6 +27,6 @@ private:
     QString project_, thread_;
     QLabel* title_;
     QTextBrowser* details_;
-    QPushButton *approve_, *decline_;
+    QPushButton *approve_, *decline_, *options_;
     QPointer<QDialog> questions_;
 };

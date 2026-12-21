@@ -2,6 +2,34 @@
 
 #include <utility>
 
+void SessionModule::Thread::setStatus(const QJsonObject& native) {
+    status = native["type"].toString();
+    activeFlags = status == "active" ? native["activeFlags"].toArray() : QJsonArray{};
+}
+
+void SessionModule::FileChanges(const QString& thread, const QString& turn, const QString& item,
+                                const QJsonValue& changes, bool replace) {
+    if (thread.isEmpty() || turn.isEmpty() || item.isEmpty()) return;
+    const auto key = qMakePair(turn, item);
+    auto& pending = patches_[thread];
+    // An older history page or a replayed start cannot overwrite a patch
+    // update which already arrived through this connection.
+    if (replace || !pending.contains(key)) pending.insert(key, changes.toArray());
+}
+
+QJsonArray SessionModule::PendingRequests() const {
+    auto result = requests_;
+    for (qsizetype i = 0; i < result.size(); ++i) {
+        auto row = result.at(i).toObject();
+        if (row["method"] != "item/fileChange/requestApproval") continue;
+        const auto scope = row["params"].toObject();
+        row["changes"] = patches_.value(scope["threadId"].toString())
+            .value({scope["turnId"].toString(), scope["itemId"].toString()});
+        result.replace(i, row);
+    }
+    return result;
+}
+
 void SessionModule::Respond(QJsonValue requestId, QJsonObject result, QString error) {
     if (!adapter_->Ready()) return;
     for (qsizetype i = 0; i < requests_.size(); ++i) {
@@ -23,6 +51,10 @@ void SessionModule::Disconnected(const QString& message) {
     inFlight_ = 0;
     treeVerified_ = refreshDeferred_ = false;
     opening_ = resumed_ = paging_ = loaded_ = false;
+    waitingModel_ = planMode_ = checkingQueue_ = false;
+    pendingSettings_ = {};
+    live_.clear();
+    patches_.clear();
     listingPending_ = true;
     renaming_.clear();
     deleting_.clear();
@@ -35,8 +67,13 @@ void SessionModule::Disconnected(const QString& message) {
         thread.nameUpdated = false;
         thread.activeTurn.clear();
         thread.status = "notLoaded";
+        thread.activeFlags = {};
+        thread.queued = {};
+        thread.queueReady = false;
+        thread.queueRequest = 0;
         thread.posting = thread.direct = thread.fresh = false;
     }
+    if (history_) FinishHistory(history_, {}, QStringLiteral("连接已断开，操作结果请重新核对。"));
     Fail(message);
 }
 
@@ -52,12 +89,17 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
         it->activity.event("turn/started", {{"turn", turn}});
         it->activeTurn = turnId;
         it->status = "active";
+        for (const auto& entry : turn["items"].toArray()) {
+            const auto item = entry.toObject();
+            if (item["type"] == "fileChange") FileChanges(id, turnId, item["id"].toString(), item["changes"], false);
+        }
     } else if (status == "completed" || status == "failed" || status == "interrupted") {
         it->activity.event("turn/completed", {{"turn", turn}});
         it->lastFinished = turnId;
         if (it->activeTurn.isEmpty() || it->activeTurn == turnId) {
             it->activeTurn.clear();
-            it->status = "idle";
+            if (it->status != "systemError") it->status = "idle";
+            it->activeFlags = {};
         }
     } else return;
     if (id != current_) return;
@@ -69,7 +111,6 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
 void SessionModule::Event(const QString& method, const QJsonObject& params, const QJsonValue& requestId) {
     if (method == "client/disconnected") return Disconnected(params["message"].toString());
     if (method == "client/ready") {
-        settingsChanged_ = false;
         error_.clear();
         return Refresh();
     }
@@ -94,12 +135,33 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
 
     const auto id = params["threadId"].toString();
     if (id.isEmpty() || removed_.contains(id)) return;
+    if (method == "thread/project/updated") {
+        // Unassignment preserves the thread and the user's restriction.
+        // Invalidate outstanding reads without a thread/deleted tombstone.
+        if (live_.contains(id) && live_.value(id).project != params["projectId"].toString()) live_.remove(id);
+        if (!threads_.contains(id) || params["projectId"] == project_.id) return;
+        HideTree(id);
+        return Refresh();
+    }
     if (method == "thread/deleted") return Removed(Subtree(id));
     if (method == "thread/archived") {
         archived_.insert(id);
-        discovering_.remove(id);
+        HideTree(id);
+        return Notify();
     } else if (method == "thread/unarchived") {
         archived_.remove(id);
+    }
+    if (method == "thread/closed") {
+        live_.remove(id);
+        patches_.remove(id);
+    }
+    if (method == "thread/settings/updated") return SettingsUpdated(id, params["threadSettings"].toObject());
+    if (method == "item/started" || method == "item/completed") {
+        const auto item = params["item"].toObject();
+        if (item["type"] == "fileChange")
+            FileChanges(id, params["turnId"].toString(), item["id"].toString(), item["changes"], false);
+    } else if (method == "item/fileChange/patchUpdated") {
+        FileChanges(id, params["turnId"].toString(), params["itemId"].toString(), params["changes"], true);
     }
     auto it = threads_.find(id);
     if (it != threads_.end()) it->lastEvent = listing_;
@@ -107,6 +169,13 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         it->activity.event(method, params);
     if (method == "serverRequest/resolved" || method == "turn/completed" || method == "thread/closed") {
         const auto turnId = params["turn"].toObject()["id"].toString();
+        if (method == "turn/completed" && patches_.contains(id)) {
+            auto& items = patches_[id];
+            for (auto patch = items.begin(); patch != items.end();)
+                if (patch.key().first == turnId) patch = items.erase(patch);
+                else ++patch;
+            if (items.isEmpty()) patches_.remove(id);
+        }
         for (qsizetype i = requests_.size(); i-- > 0;) {
             const auto pending = requests_.at(i).toObject();
             const auto scope = pending["params"].toObject();
@@ -117,9 +186,15 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         }
         if (method == "serverRequest/resolved" || !threads_.contains(id)) return Notify();
     }
-    if (it == threads_.end()) return;
+    if (it == threads_.end()) {
+        if (method == "item/fileChange/patchUpdated" || method == "item/started") Notify();
+        return;
+    }
     if (method == "thread/status/changed") {
-        it->status = params["status"].toObject()["type"].toString();
+        it->setStatus(params["status"].toObject());
+    } else if (method == "thread/queue/changed") {
+        if (!it->child) ReadQueue(id);
+        return;
     } else if (method == "thread/name/updated") {
         it->name = params["threadName"].toString().trimmed();
         it->nameUpdated = true;
@@ -127,13 +202,11 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         it->usage = params["tokenUsage"].toObject();
     } else if (method == "thread/closed") {
         it->activeTurn.clear();
+        it->fresh = false;
         it->direct = false;
         it->status = "notLoaded";
+        it->activeFlags = {};
         if (id == current_) resumed_ = false;
-    } else if (method == "thread/archived") {
-        threads_.erase(it);
-        order_.removeAll(id);
-        if (id == current_) ClearView();
     } else if (method == "turn/started" || method == "turn/completed") {
         Turn(id, params["turn"].toObject());
     } else {

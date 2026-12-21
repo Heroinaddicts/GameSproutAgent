@@ -1,5 +1,6 @@
 #include "SessionModule.h"
 #include "AgentStateFile.h"
+#include "../Shared/NativeProvider.h"
 
 #include <QDir>
 #include <utility>
@@ -18,6 +19,33 @@ QJsonObject sandbox(const QString& permission) {
     if (permission == "read-only") return {{"type", "readOnly"}, {"networkAccess", false}};
     return {{"type", "workspaceWrite"}, {"networkAccess", false}};
 }
+
+QString nativePermission(const QJsonObject& settings) {
+    const auto policy = settings["sandboxPolicy"].toObject();
+    const auto type = policy["type"].toString();
+    if (type == "dangerFullAccess" && settings["approvalPolicy"] == "never") return "danger-full-access";
+    if (policy["networkAccess"] != QJsonValue(false) || settings["approvalPolicy"] != "on-request") return {};
+    if (type == "workspaceWrite") return "workspace-write";
+    if (type == "readOnly") return "read-only";
+    return {};
+}
+
+QByteArray modelStamp(const AgentModelProfile& profile) {
+    // A transient comparison only. Credentials and service configuration
+    // never go into the navigation preferences.
+    const QJsonArray values{NativeProvider::ProviderId(profile), profile.model, profile.contextWindow, profile.apiKey};
+    return QCryptographicHash::hash(QJsonDocument(values).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256);
+}
+
+bool loadIds(const QJsonValue& value, QSet<QString>& ids) {
+    if (!value.isArray()) return false;
+    for (const auto& entry : value.toArray()) {
+        const auto id = entry.toString();
+        if (id.isEmpty()) return false;
+        ids.insert(id);
+    }
+    return true;
+}
 } // namespace
 
 bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
@@ -28,35 +56,19 @@ bool SessionModule::Initialize(AgentApp::AgentModuleApi* api) {
 }
 
 bool SessionModule::Launch(AgentApp::AgentModuleApi*) {
-    path_ = QDir(projects_->DataDirectory()).filePath("thread-selections.json");
+    path_ = QDir(projects_->DataDirectory()).filePath("thread-preferences.json");
     QJsonObject data;
-    if (AgentApp::StateFile::Load(path_, data, storageError_) && !data.isEmpty()) {
-        if (data["threads"].isObject() && data["selected"].isObject()) {
-            bindings_ = data["threads"].toObject();
-            selected_ = data["selected"].toObject();
-            for (auto it = bindings_.constBegin(); it != bindings_.constEnd(); ++it) {
-                const auto binding = it.value().toObject();
-                if (it.key().isEmpty() || binding["projectId"].toString().isEmpty()
-                    || binding["profileId"].toString().isEmpty() || !binding["readOnly"].isBool()
-                    || (binding.contains("namedEmpty") && !binding["namedEmpty"].toBool())) {
-                    storageError_ = QStringLiteral("无法核对会话的项目、模型或只读设置。");
-                    break;
-                }
-            }
-        } else {
-            storageError_ = QStringLiteral("无法核对本地会话选择记录。");
-        }
+    preferencesReadable_ = AgentApp::StateFile::Load(path_, data, preferenceWarning_)
+        && (data.isEmpty() || (loadIds(data["readOnly"], readOnly_) && loadIds(data["namedEmpty"], namedEmpty_)
+                               && data["selected"].isObject()));
+    if (preferencesReadable_) selected_ = data["selected"].toObject();
+    else {
+        namedEmpty_.clear();
+        preferenceWarning_ = QStringLiteral("会话偏好不可读，已有会话先按只读打开。");
     }
+    projects_->SetNamedEmptyHints(namedEmpty_.values());
     projectSubscription_ = projects_->Subscribe([this] { Refresh(); });
-    modelSubscription_ = settings_->SubscribeModelSettings([this] {
-        if (opening_ || resumed_ || !bindings_.isEmpty()) {
-            settingsChanged_ = true;
-            Fail(QStringLiteral("模型配置已变更，请在回合结束后重新连接，以核对服务和凭据。"));
-        } else {
-            error_.clear();
-            Notify();
-        }
-    });
+    modelSubscription_ = settings_->SubscribeModelSettings([this] { ModelChanged(); });
     connectionSubscription_ = adapter_->Subscribe([this](const QString& method, const QJsonObject& params, QJsonValue id) {
         Event(method, params, id);
     });
@@ -74,11 +86,15 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     if (projectSubscription_) projects_->Unsubscribe(projectSubscription_);
     connectionSubscription_ = modelSubscription_ = projectSubscription_ = 0;
     listeners_.clear();
+    history_.reset();
     inFlight_ = 0;
     treeVerified_ = refreshDeferred_ = false;
     ClearView();
     project_ = {};
     threads_.clear();
+    live_.clear();
+    receipts_.clear();
+    patches_.clear();
     renaming_.clear();
     deleting_.clear();
     discovering_.clear();
@@ -87,10 +103,11 @@ void SessionModule::Release(AgentApp::AgentModuleApi*) noexcept {
     unverifiedRoots_.clear();
     listingError_.clear();
     order_.clear();
-    bindings_ = selected_ = {};
+    selected_ = {};
+    readOnly_.clear();
+    namedEmpty_.clear();
     requests_ = skills_ = {};
-    storageError_.clear();
-    settingsChanged_ = false;
+    preferenceWarning_.clear();
     adapter_ = nullptr;
     settings_ = nullptr;
     projects_ = nullptr;
@@ -133,11 +150,33 @@ void SessionModule::Request(const QString& method, QJsonObject params, ICodexAda
         });
 }
 
-bool SessionModule::CanSend() const {
+bool SessionModule::CanInput() const {
     const auto it = threads_.constFind(current_);
-    return adapter_ && adapter_->Ready() && !settingsChanged_ && storageError_.isEmpty()
+    return adapter_ && adapter_->Ready() && projects_->ProjectsReady() && project_.id == projects_->ActiveProjectId()
         && !opening_ && loaded_ && resumed_ && it != threads_.cend()
-        && it->direct && !it->child && !it->busy() && !it->posting && !deleting_.contains(current_);
+        && (!history_ || history_->value != current_)
+        && it->direct && !it->child && !it->posting && !deleting_.contains(current_);
+}
+
+bool SessionModule::CanSend() const {
+    return CanInput() && !threads_.value(current_).busy();
+}
+
+bool SessionModule::CanSteer() const {
+    return CanInput() && !threads_.value(current_).activeTurn.isEmpty();
+}
+
+bool SessionModule::CanQueue() const {
+    const auto it = threads_.constFind(current_);
+    return CanInput() && it->busy() && it->queueReady;
+}
+
+bool SessionModule::CanRemoveQueued() const {
+    const auto it = threads_.constFind(current_);
+    return adapter_ && adapter_->Ready() && projects_->ProjectsReady() && project_.id == projects_->ActiveProjectId()
+        && it != threads_.cend() && !it->child && it->queueReady && !it->queued.isEmpty()
+        && (!opening_ || waitingModel_) && !it->posting && !deleting_.contains(current_)
+        && (!history_ || history_->value != current_);
 }
 
 QJsonObject SessionModule::Snapshot() const {
@@ -148,36 +187,39 @@ QJsonObject SessionModule::Snapshot() const {
         if (it == threads_.cend()) continue;
         const bool manage = CanManage(id);
         rows.append(QJsonObject{{"id", id}, {"title", it->title(id)}, {"parentThreadId", it->parent},
-                                {"status", it->status}, {"isSubAgent", it->child},
+                                {"status", it->status}, {"activeFlags", it->activeFlags}, {"isSubAgent", it->child},
                                 {"activities", it->activity.rows()}, {"progress", it->activity.progress()},
                                 {"canRename", manage}, {"canDelete", manage && !listingPending_ && !blocked.contains(id)},
-                                {"operationPending", renaming_.contains(id) || deleting_.contains(id)},
+                                {"operationPending", renaming_.contains(id) || deleting_.contains(id)
+                                    || (history_ && history_->value == id)},
                                 {"canAcceptDirectInput", it->direct && !it->child}});
     }
     const auto thread = threads_.value(current_);
     const bool ready = adapter_ && adapter_->Ready();
     const bool removable = ready && !project_.id.isEmpty() && project_.id == projects_->ActiveProjectId()
-        && treeVerified_ && !listingPending_ && listingError_.isEmpty() && storageError_.isEmpty()
-        && !opening_ && !paging_ && (current_.isEmpty() || loaded_) && !inFlight_
+        && projects_->ProjectsReady() && treeVerified_ && !listingPending_ && listingError_.isEmpty()
+        && !opening_ && !paging_ && (current_.isEmpty() || loaded_) && !inFlight_ && !history_
         && blocked.isEmpty() && requests_.isEmpty()
         && renaming_.isEmpty() && deleting_.isEmpty() && discovering_.isEmpty();
     auto error = error_;
     if (ready && error.isEmpty()) error = listingError_;
     if (!ready && error.isEmpty() && adapter_) error = adapter_->LastError();
-    if (settingsChanged_ && ready) error = QStringLiteral("模型设置已更改，请重新连接后再发送。");
-    if (!storageError_.isEmpty()) error = storageError_;
+    if (error.isEmpty() && projects_) error = projects_->ProjectError();
+    if (error.isEmpty()) error = preferenceWarning_;
     return {{"ready", ready}, {"error", error}, {"projectId", project_.id}, {"threadId", current_},
             {"canRemoveProject", removable}, {"creatingThread", CreatingThread()},
             {"profileId", profile_}, {"permission", permission_}, {"threads", rows},
             {"messages", transcript_.rows()}, {"busy", thread.busy()}, {"canSend", CanSend()},
-            {"hasMore", !paging_ && !cursor_.isEmpty()}, {"requests", requests_}, {"skills", skills_},
+            {"canSteer", CanSteer()}, {"canQueue", CanQueue()}, {"queued", thread.queued}, {"planMode", planMode_},
+            {"canRemoveQueued", CanRemoveQueued()}, {"inputReceipt", receipts_.value(current_)},
+            {"hasMore", !paging_ && !cursor_.isEmpty()}, {"requests", PendingRequests()}, {"skills", skills_},
             {"usage", thread.usage}};
 }
 
 bool SessionModule::CheckRoot() {
     AgentProject checked;
     QString error;
-    if (project_.id.isEmpty() || project_.id != projects_->ActiveProjectId()
+    if (!projects_->ProjectsReady() || project_.id.isEmpty() || project_.id != projects_->ActiveProjectId()
         || !projects_->CheckProjectRoot(project_.id, checked, error) || checked.path != project_.path
         || checked.rootDriveIdentity != project_.rootDriveIdentity) {
         Fail(error.isEmpty() ? QStringLiteral("请核对当前项目目录。") : error);
@@ -187,30 +229,69 @@ bool SessionModule::CheckRoot() {
 }
 
 void SessionModule::SaveSelection() {
-    if (!storageError_.isEmpty() || current_.isEmpty()) return;
-    // The read-only choice follows this thread across restarts. Never
-    // persist a grant of unrestricted access or disabled approvals.
-    QJsonObject binding{{"projectId", project_.id}, {"profileId", profile_},
-                        {"readOnly", permission_ == "read-only"}};
-    if (bindings_.value(current_).toObject()["namedEmpty"].toBool()) binding["namedEmpty"] = true;
-    if (selected_.value(project_.id).toString() == current_
-        && (!resumed_ || bindings_.value(current_).toObject() == binding)) return;
+    if (current_.isEmpty() || selected_.value(project_.id).toString() == current_) return;
+    for (const auto& key : selected_.keys())
+        if (selected_.value(key) == current_) selected_.remove(key);
     selected_.insert(project_.id, current_);
-    if (resumed_) bindings_.insert(current_, binding);
-    SaveBindings();
+    SavePreferences();
 }
 
-void SessionModule::SaveBindings() {
-    if (storageError_.isEmpty())
-        AgentApp::StateFile::Save(path_, {{"threads", bindings_}, {"selected", selected_}}, storageError_);
+void SessionModule::RememberPermission(const QString& id, const QString& permission) {
+    const bool restrict = permission == "read-only";
+    if (readOnly_.contains(id) == restrict) return;
+    if (restrict) readOnly_.insert(id);
+    else readOnly_.remove(id);
+    SavePreferences();
+}
+
+void SessionModule::SavePreferences() {
+    projects_->SetNamedEmptyHints(namedEmpty_.values());
+    if (!preferencesReadable_) return;
+    preferenceWarning_.clear();
+    AgentApp::StateFile::Save(path_, {{"selected", selected_},
+        {"readOnly", QJsonArray::fromStringList(readOnly_.values())},
+        {"namedEmpty", QJsonArray::fromStringList(namedEmpty_.values())}}, preferenceWarning_);
+}
+
+QString SessionModule::ProfileFor(const QString& provider) const {
+    QString match;
+    for (const auto& profile : settings_->ModelSettings().profiles) {
+        if (NativeProvider::ProviderId(profile) != provider) continue;
+        if (!match.isEmpty()) return {};
+        match = profile.id;
+    }
+    return match;
+}
+
+void SessionModule::ModelChanged() {
+    if (!adapter_->Ready()) return Notify();
+    AgentModelProfile model;
+    QString error;
+    if (waitingModel_) {
+        if (!CheckRoot()) {
+            opening_ = waitingModel_ = false;
+            if (refreshDeferred_) Refresh();
+            return Notify();
+        }
+        return Open(profile_, current_.isEmpty());
+    } else if (resumed_ && (!settings_->ResolveModelProfile(profile_, model, error) || modelStamp(model) != modelStamp_)) {
+        resumed_ = false;
+        return Fail(QStringLiteral("当前会话的模型配置已更改，请重新连接核对。"));
+    }
+    Notify();
 }
 
 void SessionModule::ClearView(const QString& threadId) {
     ++view_;
     current_ = threadId;
-    const auto binding = bindings_.value(threadId).toObject();
-    profile_ = binding["profileId"].toString();
-    permission_ = binding["readOnly"].toBool() ? QStringLiteral("read-only") : QStringLiteral("workspace-write");
+    profile_.clear();
+    model_.clear();
+    modelStamp_.clear();
+    pendingSettings_ = {};
+    effort_ = QJsonValue::Null;
+    planMode_ = waitingModel_ = checkingQueue_ = false;
+    permission_ = (!threadId.isEmpty() && (!preferencesReadable_ || readOnly_.contains(threadId)))
+        ? QStringLiteral("read-only") : QStringLiteral("workspace-write");
     cursor_.clear();
     visitedPages_.clear();
     transcript_ = {};
@@ -221,7 +302,7 @@ void SessionModule::ClearView(const QString& threadId) {
 void SessionModule::NewThread(const QString& projectId, const QString& profileId, const QString& permission) {
     if (projectId.isEmpty() || project_.id != projectId || !validPermission(permission))
         return Fail(QStringLiteral("项目或权限选择无效。"));
-    if (!adapter_->Ready() || settingsChanged_ || opening_ || !storageError_.isEmpty())
+    if (!adapter_->Ready() || opening_)
         return Fail(QStringLiteral("当前无法新建会话，请核对连接状态。"));
     if (!CheckRoot()) return;
     ClearView();
@@ -229,26 +310,79 @@ void SessionModule::NewThread(const QString& projectId, const QString& profileId
     Open(profileId, true);
 }
 
-void SessionModule::Open(const QString& profileId, bool create) {
+void SessionModule::Open(const QString& profileId, bool create, OpenStage stage) {
     const auto view = view_;
+    const bool reconciled = stage == OpenStage::Recheck;
+    const auto profiles = settings_->ModelSettings();
+    const auto selected = profileId.isEmpty() && create ? profiles.defaultId : profileId;
+    AgentModelProfile saved;
+    for (const auto& entry : profiles.profiles)
+        if (entry.id == selected) saved = entry;
+    const bool changed = waitingModel_ && modelStamp(saved) != modelStamp_;
+    waitingModel_ = false;
     AgentModelProfile model;
     QString error;
-    if (!settings_->ResolveModelProfile(profileId, model, error)) {
-        opening_ = false;
-        if (!create) LoadPage();
-        return Fail(error);
+    if (changed || saved.id.isEmpty() || (!create && NativeProvider::ProviderId(saved) != threads_.value(current_).provider))
+        error = QStringLiteral("会话的模型服务无法核对，请检查配置。");
+    else if (!settings_->ResolveModelProfile(selected, model, error)) {
+        // Only the catalog subscription may complete this selection. Freeze
+        // the explicit ID even when the user chose the default at creation.
+        if (!reconciled && settings_->ModelSettingsLoadError().isEmpty()) {
+            profile_ = selected;
+            modelStamp_ = modelStamp(saved);
+            opening_ = waitingModel_ = true;
+            if (!create && !loaded_ && !threads_.value(current_).fresh) LoadPage();
+            return Notify();
+        }
+        if (error.isEmpty()) error = settings_->ModelSettingsLoadError();
     }
+    if (!error.isEmpty() || model.id != selected) {
+        return OpenFailure(error.isEmpty() ? QStringLiteral("模型配置未通过核对。") : error, create);
+    }
+    profile_ = model.id;
+    modelStamp_ = modelStamp(model);
     opening_ = true;
     resumed_ = false;
+    error_.clear();
+    if (!create) {
+        const auto thread = threads_.value(current_);
+        const auto live = live_.constFind(current_);
+        if (live != live_.cend()) {
+            if (live->project != project_.id || live->provider != thread.provider || live->stamp != modelStamp_)
+                return OpenFailure(QStringLiteral("当前线程的模型服务已变更，请重新连接核对。"), false);
+            if (live->permission == "read-only") permission_ = live->permission;
+            if (live->permission != permission_) {
+                // The native idle hook can start queued work *inside* resume.
+                // Restrict the attached thread before issuing that request.
+                if (reconciled || permission_ == "danger-full-access")
+                    return OpenFailure(QStringLiteral("未能确认原生会话的权限。"), false);
+                return ChangeSettings(permission_, live->plan, true);
+            }
+            if (thread.fresh) {
+                model_ = model.model;
+                planMode_ = live->plan;
+                effort_ = live->effort;
+                return Opened(false);
+            }
+        } else if (stage == OpenStage::Initial && (thread.status != "notLoaded" || thread.direct)) {
+            // thread/read has no effective sandbox. A loaded thread without
+            // a verified subscription must not drain an unknown queue.
+            checkingQueue_ = true;
+            ReadQueue(current_);
+            return Notify();
+        }
+    }
     QJsonObject params{{"_projectId", project_.id}, {"_profileId", model.id}, {"cwd", project_.path},
                        {"sandbox", permission_}, {"approvalPolicy", approval(permission_)}};
-    if (create) params["historyMode"] = "paginated";
-    else {
+    if (create) {
+        params["historyMode"] = "paginated";
+        params["projectId"] = project_.id;
+    } else {
         params["threadId"] = current_;
         params["excludeTurns"] = true;
     }
     Request(create ? "thread/start" : "thread/resume", params,
-        [this, view, create, profile = model.id](const QJsonObject& result, QString error) {
+        [this, view, create, reconciled](const QJsonObject& result, QString error) {
             if (view != view_) return;
             opening_ = false;
             const auto native = result["thread"].toObject();
@@ -256,38 +390,156 @@ void SessionModule::Open(const QString& profileId, bool create) {
             if (error.isEmpty() && (id.isEmpty() || (!create && id != current_) || !UpdateThread(native)
                                     || threads_.value(id).child))
                 error = QStringLiteral("内核返回的会话身份或目录不匹配。");
+            const bool restrict = result["_needsPermissionUpdate"].toBool();
+            if (restrict && (create || reconciled || permission_ == "danger-full-access" || threads_.value(id).busy()))
+                error = QStringLiteral("内核未确认会话权限，请重新连接。");
             if (!error.isEmpty()) {
-                if (!create) LoadPage();
-                if (create && refreshDeferred_) Refresh();
-                return Fail(error);
+                if (!create) live_.remove(current_);
+                return OpenFailure(error, create);
             }
             current_ = id;
-            profile_ = profile;
-            if (create) error_.clear();
-            resumed_ = true;
-            SaveSelection();
+            model_ = result["model"].toString();
+            effort_ = result["reasoningEffort"].isString() ? result["reasoningEffort"] : QJsonValue::Null;
+            planMode_ = result["collaborationMode"].toObject()["mode"] == "plan";
+            if (restrict) return ChangeSettings(permission_, planMode_, true);
             if (create) threads_[id].fresh = true;
-            if (threads_.value(id).fresh) loaded_ = true;
-            else LoadPage();
-            if (create && refreshDeferred_) return Refresh();
+            Opened(create);
+        });
+    Notify();
+}
+
+void SessionModule::OpenFailure(const QString& reason, bool create) {
+    opening_ = resumed_ = checkingQueue_ = false;
+    if (!create) {
+        const auto thread = threads_.value(current_);
+        if (!thread.queueRequest) ReadQueue(current_);
+        if (!loaded_ && !thread.fresh) LoadPage();
+    }
+    if (create && refreshDeferred_) Refresh();
+    Fail(reason);
+}
+
+void SessionModule::Opened(bool create) {
+    opening_ = false;
+    const auto id = current_;
+    const auto thread = threads_.value(id);
+    live_.insert(id, LiveThread{project_.id, thread.provider, model_, permission_, modelStamp_, planMode_, effort_});
+    RememberPermission(id, permission_);
+    SaveSelection();
+    AgentModelProfile selected;
+    QString failure;
+    resumed_ = settings_->ResolveModelProfile(profile_, selected, failure) && modelStamp(selected) == modelStamp_;
+    if (!resumed_) error_ = QStringLiteral("当前会话的模型配置已更改，请重新连接核对。");
+    ReadQueue(id);
+    if (thread.fresh) loaded_ = true;
+    else if (!loaded_) LoadPage();
+    if (create && refreshDeferred_) return Refresh();
+    Notify();
+}
+
+void SessionModule::SetPermission(const QString& permission) {
+    if (!validPermission(permission) || opening_ || (!current_.isEmpty() && !CanSend()))
+        return Fail(QStringLiteral("当前不能更改会话权限。"));
+    if (current_.isEmpty()) {
+        permission_ = permission;
+        return Notify();
+    }
+    if (permission != permission_ && CheckRoot()) ChangeSettings(permission, planMode_, false);
+}
+
+void SessionModule::SetPlanMode(bool enabled) {
+    if (!CanSend()) return Fail(QStringLiteral("请先打开可输入的空闲会话。"));
+    if (enabled != planMode_ && CheckRoot()) ChangeSettings(permission_, enabled, false);
+}
+
+void SessionModule::ChangeSettings(const QString& permission, bool plan, bool reconcile) {
+    const auto id = current_;
+    const bool setAccess = reconcile || permission != permission_;
+    QJsonObject params{{"threadId", id}};
+    if (setAccess) {
+        params["sandboxPolicy"] = sandbox(permission);
+        params["approvalPolicy"] = approval(permission);
+        if (permission == "read-only") RememberPermission(id, permission);
+    } else {
+        const QJsonObject settings{{"model", model_}, {"reasoning_effort", effort_}, {"developer_instructions", QJsonValue::Null}};
+        params["collaborationMode"] = QJsonObject{{"mode", plan ? "plan" : "default"}, {"settings", settings}};
+    }
+    error_.clear();
+    threads_[id].posting = true;
+    opening_ = reconcile;
+    pendingSettings_ = params;
+    Request("thread/settings/update", params,
+        [this, view = view_, id, permission, plan, reconcile, setAccess](QJsonObject, const QString& error) {
+            if (error.isEmpty()) {
+                auto live = live_.find(id);
+                if (live != live_.end()) {
+                    if (setAccess) live->permission = permission;
+                    else live->plan = plan;
+                }
+            }
+            auto it = threads_.find(id);
+            if (it != threads_.end()) it->posting = false;
+            if (view != view_ || it == threads_.end()) return Notify();
+            opening_ = false;
+            const auto received = std::exchange(pendingSettings_, {}).value("observed");
+            if (!error.isEmpty()) {
+                if (reconcile) return OpenFailure(error, false);
+                if (setAccess && permission == "read-only") resumed_ = false;
+                return Fail(error);
+            }
+            if (reconcile) {
+                const auto observed = received.toObject();
+                if (received.isObject() && (nativePermission(observed) != permission
+                    || observed["modelProvider"] != it->provider || observed["model"] != model_)) {
+                    live_.remove(id);
+                    return OpenFailure(QStringLiteral("内核尚未确认降权，未恢复会话。"), false);
+                }
+                return Open(profile_, false, OpenStage::Recheck);
+            }
+            if (setAccess) {
+                permission_ = permission;
+                RememberPermission(id, permission);
+            } else planMode_ = plan;
+            if (received.isObject()) return SettingsUpdated(id, received.toObject());
             Notify();
         });
     Notify();
 }
 
-void SessionModule::SetPermission(const QString& permission) {
-    const auto thread = threads_.value(current_);
-    if (!validPermission(permission) || opening_ || thread.busy() || thread.posting || thread.child
-        || (!current_.isEmpty() && !resumed_))
-        return Fail(QStringLiteral("当前不能更改会话权限。"));
-    permission_ = permission;
-    if (resumed_) SaveSelection();
+void SessionModule::SettingsUpdated(const QString& id, const QJsonObject& settings) {
+    const auto actual = nativePermission(settings);
+    auto live = live_.find(id);
+    if (live != live_.end()) {
+        if (actual.isEmpty() || settings["modelProvider"] != live->provider || settings["model"] != live->model)
+            live_.erase(live);
+        else {
+            live->permission = actual;
+            live->plan = settings["collaborationMode"].toObject()["mode"] == "plan";
+            live->effort = settings["effort"].isString() ? settings["effort"] : QJsonValue::Null;
+        }
+    }
+    if (id != current_) return;
+    if (!pendingSettings_.isEmpty()) {
+        pendingSettings_["observed"] = settings;
+        return;
+    }
+    if (!resumed_) return;
+    if (actual.isEmpty() || (actual == "danger-full-access" && permission_ != actual)
+        || (permission_ == "read-only" && actual != permission_)
+        || settings["modelProvider"] != threads_.value(current_).provider || settings["model"] != model_) {
+        resumed_ = false;
+        return Fail(QStringLiteral("内核设置与当前会话的权限或模型不一致，请重新核对。"));
+    }
+    permission_ = actual;
+    RememberPermission(current_, actual);
+    planMode_ = settings["collaborationMode"].toObject()["mode"] == "plan";
+    effort_ = settings["effort"].isString() ? settings["effort"] : QJsonValue::Null;
     Notify();
 }
 
 void SessionModule::SetProfile(const QString& profileId) {
     const auto thread = threads_.value(current_);
-    if (thread.busy() || thread.posting || thread.child || opening_ || paging_ || settingsChanged_)
+    if (thread.busy() || thread.posting || thread.child || opening_ || paging_)
         return Fail(QStringLiteral("当前不能更改模型配置。"));
     AgentModelProfile profile;
     QString error;
@@ -329,11 +581,13 @@ void SessionModule::Send(const QString& text, const QJsonArray& skills) {
                           {"approvalPolicy", approval(permission_)}, {"sandboxPolicy", sandbox(permission_)}},
         [this, id, first = threads_.value(id).fresh, preview = text.simplified().left(100)]
         (const QJsonObject& result, const QString& error) {
+            const auto turn = result["turn"].toObject();
+            const bool confirmed = error.isEmpty() && !turn["id"].toString().isEmpty();
+            if (confirmed && !removed_.contains(id)) ++receipts_[id];
             auto it = threads_.find(id);
             if (it == threads_.end()) return;
             it->posting = false;
-            const auto turn = result["turn"].toObject();
-            if (!error.isEmpty() || turn["id"].toString().isEmpty()) {
+            if (!confirmed) {
                 if (id == current_) {
                     resumed_ = false;
                     return Fail(error.isEmpty() ? QStringLiteral("未收到有效回合标识，请刷新核对。") : error);

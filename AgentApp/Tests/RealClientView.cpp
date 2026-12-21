@@ -32,8 +32,12 @@ class RealClientView final : public AgentApp::IAgentView {
     QString deleting_;
     QStringList deleted_;
     QString phase_;
+    QString failure_, previousProject_, importedThread_;
+    QStringList permissions_;
     QJsonObject activity_;
     QJsonObject emptyBinding_;
+    QJsonObject history_;
+    QString branch_;
     int pendingProbes_ = 0;
     bool listOk_ = false, readOk_ = false;
     bool deletedReadFailed_ = false, disconnected_ = false;
@@ -43,7 +47,10 @@ class RealClientView final : public AgentApp::IAgentView {
     bool workspace_ = false;
     QString editApprovalTurn_, deniedTurn_;
     QJsonArray beforeFollowup_;
-    enum Stage { Setup, Created, Sent, Reopen, Restored, Followup, Renaming, Stopping,
+    enum Stage { Setup, ProjectPending, ProjectOpened, Created, Sent, Reopen, Restricting,
+                 Reassigned, RestoringWrite, Restored, HistoryPending, NoMatch, Searched, Forked,
+                 Archived, ArchiveList, Unarchived, BranchLoaded, OriginalLoaded, BranchDeleted,
+                 Followup, Renaming, Stopping,
                  Erase, Deleting, Confirm, Checking, AddEmpty, Empty, NamedEmpty, InspectEmpty, Finished } stage_ = Setup;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
@@ -93,9 +100,50 @@ class RealClientView final : public AgentApp::IAgentView {
         nativeSubscription_ = adapter_->Subscribe([this](const QString& method, const QJsonObject& params, QJsonValue) {
             if (method == "thread/deleted") deleted_.append(params["threadId"].toString());
             if (method == "client/disconnected" && stage_ == Checking) disconnected_ = true;
+            if (method == "thread/settings/updated" && params["threadId"] == importedThread_
+                && (stage_ == Restricting || stage_ == RestoringWrite)) {
+                const auto settings = params["threadSettings"].toObject();
+                const auto policy = settings["sandboxPolicy"].toObject();
+                if (settings["approvalPolicy"] != "on-request" || policy["networkAccess"] != false
+                    || policy["type"] != (stage_ == Restricting ? "readOnly" : "workspaceWrite"))
+                    failure_ = "Unexpected effective native permissions";
+                permissions_.append(policy["type"].toString());
+            }
         });
         clock_.start();
         return subscription_ != 0 && nativeSubscription_ != 0;
+    }
+
+    void openProject(const QString& path) {
+        stage_ = ProjectPending;
+        projects_->OpenProject(path, {}, [this, path](QString error) {
+            const auto list = projects_->Projects();
+            if (!error.isEmpty() || list.size() != 1 || list.first().id.isEmpty()
+                || list.first().id == previousProject_ || list.first().id != projects_->ActiveProjectId()
+                || QFileInfo(list.first().path) != QFileInfo(path)) {
+                failure_ = error.isEmpty() ? QStringLiteral("Missing new native project identity") : error;
+                return;
+            }
+            stage_ = previousProject_.isEmpty() ? ProjectOpened : Reassigned;
+        });
+    }
+
+    void reimportProject(const QString& path) {
+        stage_ = ProjectPending;
+        projects_->RemoveProject(previousProject_, [this, path](QString error) {
+            if (!error.isEmpty() || !projects_->Projects().isEmpty() || !projects_->ActiveProjectId().isEmpty()) {
+                failure_ = error.isEmpty() ? QStringLiteral("Native project was not removed") : error;
+                return;
+            }
+            // The same native thread must survive the gap without a project.
+            adapter_->Request("thread/read", {{"threadId", importedThread_}, {"includeTurns", false}},
+                [this, path](QJsonObject reply, QString fault) {
+                    const auto thread = reply.value("thread").toObject();
+                    if (!fault.isEmpty() || thread["id"] != importedThread_ || !thread["projectId"].isNull())
+                        failure_ = "Project deletion failed to unassign the original thread";
+                    else openProject(path);
+                });
+        });
     }
 
     void confirmGone() {
@@ -156,15 +204,85 @@ class RealClientView final : public AgentApp::IAgentView {
             });
     }
 
+    void historyAction(const QString& action, const QString& value, Stage next) {
+        stage_ = HistoryPending;
+        sessions_->HistoryAction(action, value, [this, action, next](QJsonObject result, QString error) {
+            if (!error.isEmpty()) {
+                failure_ = action + " failed: " + error;
+                return;
+            }
+            history_[next == NoMatch ? QStringLiteral("noMatch") : action] = result;
+            stage_ = next;
+        });
+    }
+
+    // Exercise the actual history actions on a persisted, renamed thread.
+    // Wait for native refreshes and descendant checks, never submit a turn.
+    void historyStep(const QJsonObject& state, const QJsonArray& rows) {
+        if (stage_ == HistoryPending || !state["canRemoveProject"].toBool()) return;
+        const auto source = qEnvironmentVariable("AGENT_REAL_THREAD");
+        if (state["threadId"] != (stage_ == BranchLoaded ? branch_ : source))
+            throw std::runtime_error("History operation changed the selected thread");
+        if (stage_ == NoMatch)
+            return historyAction("search", QStringLiteral("改名"), Searched);
+        if (stage_ == Searched) return historyAction("fork", source, Forked);
+        if (stage_ == Forked) {
+            branch_ = history_.value("fork").toObject()["id"].toString();
+            if (branch_.isEmpty() || branch_ == source)
+                throw std::runtime_error("Fork did not return an independent thread");
+        }
+        QJsonObject branch;
+        bool original = false;
+        for (const auto& value : rows) {
+            const auto row = value.toObject();
+            if (row["id"] == source) original = true;
+            if (row["id"] == branch_) branch = row;
+        }
+        if (!original) throw std::runtime_error("History operation lost the original thread");
+        if (stage_ == Archived || stage_ == ArchiveList) {
+            if (rows.size() != 1 || !branch.isEmpty())
+                throw std::runtime_error("Archived thread remained visible");
+            if (stage_ == Archived) return historyAction("archived", {}, ArchiveList);
+            return historyAction("unarchive", branch_, Unarchived);
+        }
+        if (stage_ == BranchDeleted) {
+            if (deleted_.isEmpty()) return;
+            if (deleted_ != QStringList{branch_} || rows.size() != 1 || !branch.isEmpty())
+                throw std::runtime_error("Deletion did not remove only the fork");
+            history_["deleted"] = deleted_.first();
+            return finish(state, rows.first().toObject());
+        }
+        if (rows.size() != 2 || !branch["canDelete"].toBool() || branch["isSubAgent"].toBool(true)
+            || !branch["parentThreadId"].toString().isEmpty())
+            throw std::runtime_error("Fork is not an independent idle root");
+        if (stage_ == Forked) return historyAction("archive", branch_, Archived);
+        if (stage_ == Unarchived) {
+            if (history_.value("unarchive").toObject()["id"] != branch_)
+                throw std::runtime_error("Recovered another archive");
+            stage_ = BranchLoaded;
+            return sessions_->SelectThread(branch_);
+        }
+        if (stage_ == BranchLoaded) {
+            history_["branch"] = QJsonObject{{"thread", state["threadId"]}, {"project", state["projectId"]},
+                {"permission", state["permission"]}, {"messages", state["messages"]}};
+            stage_ = OriginalLoaded;
+            return sessions_->SelectThread(source);
+        }
+        if (stage_ != OriginalLoaded) throw std::runtime_error("Unexpected history operation");
+        stage_ = BranchDeleted;
+        sessions_->DeleteThread(branch_);
+    }
+
     void Update(AgentApp::AgentViewApi*) override {
         if (stage_ == Finished) return;
         const auto state = sessions_->Snapshot();
+        if (!failure_.isEmpty()) throw std::runtime_error(failure_.toStdString());
         if (clock_.elapsed() > 65000) {
             std::fprintf(stderr, "Real client stage %d: %s\n", int(stage_), qPrintable(state["error"].toString()));
             throw std::runtime_error("Missing native result");
         }
         if (disconnected_) throw std::runtime_error("Disconnected while verifying native deletion");
-        if (!state["ready"].toBool()) return;
+        if (!state["ready"].toBool() || !projects_->ProjectsReady() || stage_ == ProjectPending) return;
         const auto project = QDir(qEnvironmentVariable("AGENT_FIXTURE_ROOT")).filePath("project");
         const auto pending = state["requests"].toArray();
         if (!pending.isEmpty()) {
@@ -209,20 +327,20 @@ class RealClientView final : public AgentApp::IAgentView {
             const auto url = QStringLiteral("http://127.0.0.1:%1/v1").arg(port);
             QString error;
             const auto model = workspace_ ? QStringLiteral("gpt-5.5") : QStringLiteral("gpt-5.4");
-            if (!settings_->SaveModelSettings({{{"local", "Loopback", url, model, {}, 0}}, "local"}, error)
-                || !projects_->OpenProject(project, error))
+            if (!settings_->SaveModelSettings({{{"local", "Loopback", url, model, {}, 0}}, "local"}, error))
                 throw std::runtime_error(error.toStdString());
-            stage_ = Created;
-            sessions_->NewThread(projects_->ActiveProjectId(), "local", permission);
+            return openProject(project);
+        }
+        AgentModelProfile model;
+        QString modelError;
+        if (!settings_->ResolveModelProfile("local", model, modelError)) {
+            if (!settings_->ModelSettingsLoadError().isEmpty()) throw std::runtime_error(modelError.toStdString());
             return;
         }
-        if (stage_ == Reopen) {
-            const auto id = projects_->ActiveProjectId();
-            QString error;
-            if (id.isEmpty() || !projects_->RemoveProject(id, error) || !projects_->Projects().isEmpty()
-                || !projects_->OpenProject(project, error) || id != projects_->ActiveProjectId())
-                throw std::runtime_error("Re-adding the same directory lost its project identity");
-            stage_ = Restored;
+        if (stage_ == ProjectOpened) {
+            if (state["projectId"] != projects_->ActiveProjectId()) return;
+            stage_ = Created;
+            sessions_->NewThread(projects_->ActiveProjectId(), "local", permission);
             return;
         }
         const auto rows = state["threads"].toArray();
@@ -268,10 +386,13 @@ class RealClientView final : public AgentApp::IAgentView {
             if (pendingProbes_) return;
             if (!listOk_ || !readOk_) throw std::runtime_error("Named empty thread missing from native storage");
         }
+        if (phase_ == "restore" && stage_ != Restored && !state["error"].toString().isEmpty())
+            throw std::runtime_error(state["error"].toString().toStdString());
         if (!state["canSend"].toBool()) return;
         if (state["projectId"] != projects_->ActiveProjectId() || state["profileId"] != "local"
             || state["threadId"].toString().isEmpty() || !state["error"].toString().isEmpty())
             throw std::runtime_error("Invalid native session binding");
+        if (phase_ == "restore" && stage_ != Restored) return historyStep(state, rows);
         const auto row = rows.isEmpty() ? QJsonObject{} : rows.first().toObject();
         const auto id = state["threadId"].toString();
         if (rows.size() != 1 || row["id"] != id || !row["parentThreadId"].toString().isEmpty()
@@ -279,6 +400,42 @@ class RealClientView final : public AgentApp::IAgentView {
             || !row["progress"].isString() || !row["operationPending"].isBool())
             throw std::runtime_error("Unexpected session row, hierarchy or stale activities");
         if (row["operationPending"].toBool()) return;
+        if (stage_ == Restored) {
+            if (!state["canRemoveProject"].toBool()) return;
+            if (id != qEnvironmentVariable("AGENT_REAL_THREAD") || state["permission"] != "workspace-write"
+                || row["title"] != QStringLiteral("离线改名验证"))
+                throw std::runtime_error("Wrong persisted source for history actions");
+            history_["original"] = QJsonObject{{"thread", id}, {"messages", state["messages"]}};
+            return historyAction("search", "absent-history-title", NoMatch);
+        }
+        if (stage_ == Reopen) {
+            if (!state["canRemoveProject"].toBool()) return;
+            if (id != qEnvironmentVariable("AGENT_REAL_THREAD") || state["permission"] != "workspace-write")
+                throw std::runtime_error("Wrong cold thread or workspace permission before removal");
+            previousProject_ = projects_->ActiveProjectId();
+            importedThread_ = id;
+            stage_ = Restricting;
+            sessions_->SetPermission("read-only");
+            return;
+        }
+        if (stage_ == Restricting) {
+            if (permissions_.isEmpty() || !state["canRemoveProject"].toBool()) return;
+            if (id != importedThread_ || state["permission"] != "read-only")
+                throw std::runtime_error("Missing hot read-only confirmation");
+            return reimportProject(project);
+        }
+        if (stage_ == Reassigned) {
+            if (id != importedThread_ || state["permission"] != "read-only" || state["messages"].toArray().isEmpty())
+                throw std::runtime_error("Native re-import lost the original thread, history or read-only restriction");
+            stage_ = RestoringWrite;
+            sessions_->SetPermission("workspace-write");
+            return;
+        }
+        if (stage_ == RestoringWrite) {
+            if (permissions_.size() < 2) return;
+            if (id != importedThread_ || state["permission"] != "workspace-write")
+                throw std::runtime_error("Missing hot workspace-write confirmation");
+        }
         if (stage_ == Erase || stage_ == NamedEmpty) {
             if (!row["canDelete"].toBool()) return; // Native descendant listing may still be pending.
             if (row["title"] != QStringLiteral("离线改名验证")
@@ -329,7 +486,10 @@ class RealClientView final : public AgentApp::IAgentView {
 
     void finish(const QJsonObject& state, const QJsonObject& row) {
         const QJsonObject result{{"thread", state["threadId"]}, {"messages", state["messages"]},
+                                 {"project", state["projectId"]}, {"previousProject", previousProject_},
+                                 {"permissions", QJsonArray::fromStringList(permissions_)},
                                  {"emptyBinding", emptyBinding_}, {"deletedReadFailed", deletedReadFailed_},
+                                 {"history", history_},
                                  {"usage", state["usage"]}, {"permission", state["permission"]},
                                  {"title", row["title"]}, {"activity", activity_}, {"checkedLists", lists_},
                                  {"editApprovalTurn", editApprovalTurn_}, {"deniedTurn", deniedTurn_},

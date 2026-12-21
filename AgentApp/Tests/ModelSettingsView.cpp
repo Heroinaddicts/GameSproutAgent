@@ -2,15 +2,20 @@
 #include "ICodexAdapterModule.h"
 #include "IModelSettings.h"
 #include "IProjectModule.h"
+#include "../Modules/Shared/NativeProvider.h"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QMainWindow>
+#include <QPushButton>
 #include <stdexcept>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -20,6 +25,13 @@
 namespace {
 void require(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+
+template<class Widget>
+Widget* control(const char* name) {
+    for (auto* window : QApplication::topLevelWidgets())
+        if (auto* widget = window->findChild<Widget*>(QString::fromLatin1(name))) return widget;
+    throw std::runtime_error("Missing model settings control");
 }
 
 const QString original = QStringLiteral("isolated-model-fixture-key-A");
@@ -105,7 +117,7 @@ class ModelSettingsView final : public AgentApp::IAgentView {
     QDir directory_;
     QString phase_, project_, cwd_, remoteThread_;
     QElapsedTimer clock_;
-    int step_ = 0;
+    int step_ = 0, catalogStep_ = 0;
     bool busy_ = false, failed_ = false, done_ = false;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
@@ -126,14 +138,17 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         clock_.start();
     }
 
-    void check(const AgentModelSettings& expected) {
+    void check(const AgentModelSettings& expected, bool confirmed = true) {
         const auto saved = models_->ModelSettings();
         QString error;
         AgentModelProfile active;
         require(saved.defaultId == expected.defaultId && saved.profiles == expected.profiles &&
-                models_->ModelSettingsLoadError().isEmpty() && models_->ResolveModelProfile({},active,error) &&
-                active == models_->ActiveModel() && active.id == expected.defaultId,
+                models_->ModelSettingsLoadError().isEmpty() && models_->ActiveModel().id == expected.defaultId,
                 "Current and saved model settings disagree");
+        verifyStorage(directory_,expected);
+        if (!confirmed) return;
+        require(models_->ResolveModelProfile({},active,error) && active == models_->ActiveModel(),
+                "Native default selection did not match the saved profile");
         for (const auto& profile : expected.profiles) {
             AgentModelProfile selected;
             require(models_->ResolveModelProfile(profile.id,selected,error) && profile == selected,
@@ -141,7 +156,6 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         }
         require(!models_->ResolveModelProfile("missing",active,error) && !error.isEmpty() && active.id.isEmpty(),
                 "A missing provider silently selected another profile");
-        verifyStorage(directory_,expected);
     }
 
     void save(AgentModelSettings settings) {
@@ -153,7 +167,7 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         require(ok && error.isEmpty() && notifications == 1, "Model publication failed or was not atomic");
         for (auto& profile : settings.profiles)
             require(profile.Validate().isEmpty(), "Invalid fixture model");
-        check(settings);
+        check(settings,false);
     }
 
     void seed() {
@@ -203,7 +217,7 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         invalid = settings;
         invalid.profiles.last().id = invalid.profiles.first().id;
         reject(invalid);
-        check(fixture(original));
+        check(fixture(original),false);
 #ifdef Q_OS_WIN
         makeInsecureFixture(directory_);
 #endif
@@ -215,36 +229,99 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         if (!thread.isEmpty()) params.insert("threadId",thread);
         if (method == "turn/start")
             params = {{"threadId",thread},{"input",QJsonArray{QJsonObject{{"type","text"},{"text","fixture"}}}}};
+        AgentModelProfile selected;
+        QString resolveError;
+        if (!deny) require(models_->ResolveModelProfile(profile,selected,resolveError),"Unverified selection");
+        const auto provider = NativeProvider::ProviderId(selected);
         busy_ = true;
-        adapter_->Request(method,params,[this,deny](QJsonObject result,QString error) {
+        adapter_->Request(method,params,[this,deny,provider](QJsonObject result,QString error) {
             busy_ = false;
             const auto id = result.value("thread").toObject().value("id").toString();
             failed_ = deny ? error.isEmpty() || !result.isEmpty() || error.contains(original) || error.contains(rotated)
-                           : !error.isEmpty() || id.isEmpty() || result.value("model") != "fixture-model";
+                           : !error.isEmpty() || id.isEmpty() || result.value("model") != "fixture-model" ||
+                             result.value("modelProvider") != provider ||
+                             result.value("thread").toObject().value("projectId") != project_;
             if (!deny && remoteThread_.isEmpty()) remoteThread_ = id;
         });
     }
 
+    bool inspectPicker() {
+        if (catalogStep_ == 0) {
+            control<QPushButton>("workbenchSettings")->click();
+            ++catalogStep_;
+            return false;
+        }
+        auto* fetch = control<QPushButton>("modelReadCatalog");
+        auto* model = control<QLineEdit>("modelId");
+        auto* list = control<QComboBox>("modelCatalog");
+        if (!fetch->isEnabled()) return false;
+        if (catalogStep_ == 1) {
+            require(list->count() == 0 && model->text() == "fixture-model", "Unexpected automatic discovery");
+            fetch->click();
+            model->setText("manual-draft");
+            ++catalogStep_;
+            return false;
+        }
+        if (catalogStep_ == 2) {
+            require(list->count() == 2 && list->itemData(0).toString() == "remote-first" &&
+                    list->itemData(1).toString() == "remote-last" &&
+                    list->currentIndex() < 0 && model->text() == "manual-draft", "Discovery changed the manual draft");
+            control<QListWidget>("modelProfileList")->setCurrentRow(1);
+            auto* url = control<QLineEdit>("modelBaseUrl");
+            const auto saved = url->text();
+            url->setText("https://unsaved.invalid/v1");
+            fetch->click();
+            require(fetch->isEnabled() && !list->count(), "Unsaved endpoint acquired a model catalog");
+            url->setText(saved);
+            fetch->click();
+            ++catalogStep_;
+            return false;
+        }
+        require(list->count() == 1 && list->itemData(0).toString() == "local-only" && list->currentIndex() < 0 &&
+                model->text() == "fixture-model", "Provider catalog or selection crossed services");
+        control<QPushButton>("modelCancel")->click();
+        check(fixture(rotated));
+        return true;
+    }
+
     void advance() {
-        if (step_ == 0) {
-            if (phase_ == "seed") return seed();
-            if (phase_ == "invalid") {
-                QString error;
-                AgentModelProfile profile;
-                require(!models_->ModelSettingsLoadError().isEmpty() && models_->ActiveModel().id.isEmpty() &&
-                        !models_->ResolveModelProfile("remote",profile,error) &&
-                        !models_->ResolveModelProfile({},profile,error), "A malformed provider acquired a fallback");
-                return;
+        QString error;
+        AgentModelProfile profile;
+        if (phase_ == "invalid") {
+            require(!models_->ModelSettingsLoadError().isEmpty() && models_->ActiveModel().id.isEmpty() &&
+                    !models_->ResolveModelProfile("remote",profile,error) &&
+                    !models_->ResolveModelProfile({},profile,error), "A malformed provider acquired a fallback");
+            done_ = true;
+            return;
+        }
+        if (!models_->ResolveModelProfile({},profile,error)) return;
+        if (phase_ == "seed") {
+            if (step_++ == 0) return seed();
+            check(fixture(original));
+            done_ = true;
+            return;
+        }
+        if (project_.isEmpty()) {
+            if (!projects_->ProjectsReady()) return;
+            if (phase_ == "conflict") {
+                require(!models_->ModelSettingsLoadError().isEmpty() && profile.id == "local" &&
+                        !models_->ResolveModelProfile("remote",profile,error) && !error.isEmpty(),
+                        "A conflicting provider was adopted or hid a healthy sibling");
+            } else {
+                require(phase_ == "cold" || phase_ == "rotated" || phase_ == "cleared", "Unknown fixture phase");
+                check(fixture(phase_ == "cold" ? original : phase_ == "rotated" ? rotated : QString{}));
             }
-            require(phase_ == "cold" || phase_ == "rotated" || phase_ == "cleared", "Unknown fixture phase");
-            check(fixture(phase_ == "cold" ? original : phase_ == "rotated" ? rotated : QString{}));
-            QString error;
             const auto path = QDir(qEnvironmentVariable("AGENT_FIXTURE_ROOT")).filePath("workspace");
-            require(projects_->OpenProject(path,error), "Failed to open isolated model test project");
-            project_ = projects_->ActiveProjectId();
-            AgentProject checked;
-            require(projects_->CheckProjectRoot(project_,checked,error), "Invalid fixture project identity");
-            cwd_ = checked.path;
+            busy_ = true;
+            projects_->OpenProject(path,{},[this,path](QString failure) {
+                project_ = projects_->ActiveProjectId();
+                AgentProject checked;
+                failed_ = !failure.isEmpty() || !projects_->CheckProjectRoot(project_,checked,failure) ||
+                          QFileInfo(checked.path) != QFileInfo(path);
+                cwd_ = checked.path;
+                busy_ = false;
+            });
+            return;
         }
         const int step = ++step_;
         if (phase_ == "cold") {
@@ -257,12 +334,15 @@ class ModelSettingsView final : public AgentApp::IAgentView {
                 return request("turn/start",{},remoteThread_,true);
             }
             if (step == 6) return request("thread/resume","remote",remoteThread_,true);
+            if (step == 7) return request("thread/resume","local","fixture-local");
+            if (!inspectPicker()) return;
         } else if (phase_ == "rotated") {
             if (step == 1) return request("thread/resume","remote","fixture-remote");
-            save(fixture(QString{}));
+            if (step == 2) return save(fixture(QString{}));
+            check(fixture(QString{}));
         } else {
             if (step == 1) return request("thread/start");
-            if (step == 2) return request("thread/start","remote");
+            if (step == 2) return request("thread/start","remote",{},phase_ == "conflict");
         }
         done_ = true;
     }
@@ -272,7 +352,6 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         require(!failed_ && clock_.elapsed() < 25000, "Model protocol check failed or stalled");
         if (busy_ || !adapter_->Ready()) return;
         advance();
-        if (phase_ == "seed" || phase_ == "invalid") done_ = true;
         if (!done_) return;
         QFile marker(directory_.filePath("../model-pass"));
         const auto label = phase_.toUtf8();

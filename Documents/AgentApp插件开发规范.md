@@ -59,7 +59,7 @@ ctest --test-dir AgentApp/build/arm64 -C Debug --output-on-failure
 
 ## 接口与组件职责
 
-- **Module 提供数据和客户端操作。** 项目与模型配置由 ProjectModule 保存，SessionModule 将内核状态整理成只读快照。View 依据快照启用操作，回合结果和审批权限由 Codex 决定。
+- **Module 提供数据和客户端操作。** ProjectModule 读取原生项目名册、同步模型配置并保存界面选择，SessionModule 将内核状态整理成只读快照。View 依据快照启用操作，回合结果和审批权限由 Codex 决定。
 - **View 负责子界面。** 在 `Initialize` 中创建 `QWidget`，用 Qt Designer 生成的 `setupUi` 建立子控件，再调用 `api->AddDock("SessionPanel", panel, AgentDockArea::Right)` 注册停靠面板。每个面板使用唯一、稳定的 ID。注册成功后宿主持有内容控件，View 保存借用的 `QDockWidget*`。若返回空指针，内容控件仍由 View 清理。View 将输入转换成 Module 的公开命令，通过事件和初始快照刷新控件。
 - **停靠面板的显隐和释放。** 主窗体接收无父对象的内容控件，按唯一 UTF-8 ID 注册。标题取控件的 `windowTitle()`，为空时使用 ID。`Show()` 对停靠窗口调用 `show()` 和 `raise()`，`Hide()` 调用 `hide()`。用户关闭面板后可从“视图”菜单重新打开。关闭主窗体会退出应用。View 在 `Release` 里先退订，再调用 `api->RemoveDock(dock)`，由宿主同步销毁停靠窗口及其内容。启动中途失败也遵循同样的释放顺序。
 - View 与 Module、View 与 View、Module 与 Module 均通过接口协作。调用方包含 `I<名称>.h`，通过 `AgentGetModule(api, session, Session)` 或 `AgentGetView(...)` 取得借用指针；必需依赖须检查查找结果。调用方不释放插件单例。按功能需要设计订阅和退订接口，明确谁持有状态、在哪个线程发事件、回调参数可保留多久。
@@ -67,9 +67,9 @@ ctest --test-dir AgentApp/build/arm64 -C Debug --output-on-failure
 
 ## 注册与生命周期
 
-每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主依次检查 `GetAgentPluginApiVersion` 和 `GetAgentPluginAbi`，两者均匹配后才调用 `GetAgentModule` 或 `GetAgentView`。当前插件 API 版本为 **28**。IProjectModule 提供项目导航，ISessionModule 提供原生会话的快照和用户操作，ICodexAdapterModule 传输 RPC，IToolRunModule 提供 REA 专业扩展。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
+每个 DLL 在一个实现文件中使用 `AgentModuleInstance(Type)` 或 `AgentViewInstance(Type)`。宿主依次检查 `GetAgentPluginApiVersion` 和 `GetAgentPluginAbi`，两者均匹配后才调用 `GetAgentModule` 或 `GetAgentView`。当前插件 API 版本为 **29**。IProjectModule 提供项目导航，ISessionModule 提供原生会话的快照和用户操作，ICodexAdapterModule 传输 RPC，IToolRunModule 提供 REA 专业扩展。中央页使用 `SetCentralPage` 注册、`RemoveCentralPage` 释放，宿主只接受一个中央页。注册失败时控件仍由 View 持有。C 导出入口取得插件单例，后续虚函数接口会跨 DLL 传递 C++ 对象。宿主、插件、Foundation 及 View 使用的 Qt 应匹配架构、构建配置和兼容的 C++ 运行库。改动虚接口布局或跨库签名时同步升级 ABI，重新编译宿主、插件并运行版本拒载测试。Module 通过 `AgentModuleApi` 取得 Foundation 和组件注册表，View 通过 `AgentViewApi` 查找组件和挂载面板。[插件装载器](../AgentApp/Launcher/PluginHost.cpp)
 
-版本 28 为 ISessionModule 增加原生会话改名、删除和活动快照。[构建入口](../AgentApp/Launcher/Launcher.cmake) 自动汇总启动器 API、Module 和 View 公共接口头文件的相对路径及内容，结合编译器、指针宽度、Qt 版本生成指纹，并区分 Debug 和 Release。换行符差异不会改变指纹，修改注释也可能要求配套重编。独立构建插件时应使用同一套公共头文件与工具链。版本或指纹不符时，查看诊断中的插件路径，重新构建部署宿主和插件。
+版本 29 更新项目异步操作、模型目录、会话历史与运行中输入的公共接口。[构建入口](../AgentApp/Launcher/Launcher.cmake) 自动汇总启动器 API、Module 和 View 公共接口头文件的相对路径及内容，结合编译器、指针宽度、Qt 版本生成指纹，并区分 Debug 和 Release。换行符差异不会改变指纹，修改注释也可能要求配套重编。独立构建插件时应使用同一套公共头文件与工具链。版本或指纹不符时，查看诊断中的插件路径，重新构建部署宿主和插件。
 
 版本 25 在 `CollaborationRequest` 增加任务状态和已同步规格版本。`ICollaborationModule::Create` 根据原始需求和分工内容自动匹配规则，`AdvanceWorkflow` 推进经身份与修订核对的步骤。直接处理用户请求时使用 `ISessionWorkflow`，界面通过 `SessionProgress` 读取摘要。通知编号为 0 表示会话任务状态更新，不触发派单与工单列表刷新。`IWorkflowJournal` 只由宿主记录真实工具结果，不能向模型开放自填构建回执的入口。具体约束见[原生开发流程](AgentApp原生开发流程.md)。
 

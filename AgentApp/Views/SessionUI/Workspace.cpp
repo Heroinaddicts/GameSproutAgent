@@ -10,6 +10,7 @@
 #include "IToolRunModule.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QResizeEvent>
@@ -115,11 +116,14 @@ bool Workspace::mount() {
 }
 
 void Workspace::detach() {
+    projectPending_ = false;
     refresh_->stop();
     if (projectSubscription_) projects_.Unsubscribe(projectSubscription_);
     if (sessionSubscription_) sessions_.Unsubscribe(sessionSubscription_);
     if (modelSubscription_) models_.UnsubscribeModelSettings(modelSubscription_);
+    projectSubscription_ = sessionSubscription_ = modelSubscription_ = 0;
     if (preview_) preview_->reject();
+    if (historyDialog_) historyDialog_->reject();
 }
 
 void Workspace::schedule() {
@@ -145,16 +149,19 @@ void Workspace::resizeEvent(QResizeEvent* event) {
 void Workspace::render() {
     const auto state = sessions_.Snapshot();
     const bool creating = state.value("creatingThread").toBool();
-    if (navigation_->isEnabled() == creating) projectsChanged_ = true;
-    navigation_->setEnabled(!creating);
-    refreshThreads_->setEnabled(!creating);
-    reconnect_->setEnabled(!creating);
+    const bool projectReady = projects_.ProjectsReady();
+    const bool navigate = projectReady && !creating && !projectPending_;
+    if (navigation_->isEnabled() != navigate) projectsChanged_ = true;
+    navigation_->setEnabled(navigate);
+    refreshThreads_->setEnabled(navigate);
+    reconnect_->setEnabled(!creating && !projectPending_);
     const auto project = projects_.ActiveProjectId();
     const bool aligned = state.value("projectId").toString() == project;
     const auto thread = aligned ? state.value("threadId").toString() : QString{};
     const bool switched = projectId_ != project || threadId_ != thread;
     if (switched) {
         if (preview_) preview_->reject();
+        if (historyDialog_ && projectId_ != project) historyDialog_->reject();
         if (!projectId_.isEmpty() && !threadId_.isEmpty()) {
             auto& prior = drafts_[{projectId_,threadId_}];
             prior.text = input_->toPlainText();
@@ -225,26 +232,19 @@ void Workspace::render() {
     }
     const auto skills = aligned ? state.value("skills").toArray() : QJsonArray{};
     if (switched || skills != skills_) updateSkills(skills);
+    updateQueue(hasThread ? state.value("queued").toArray() : QJsonArray{},switched);
     auto& draft = drafts_[{projectId_,threadId_}];
-    if (hasThread && !draft.sentText.isEmpty()) {
-        for (qsizetype i = messages.size(); i-- > 0;) {
-            const auto row = messages.at(i).toObject();
-            if (row.value("role") != "user") continue;
-            const auto key = row.value("turnId").toString() + '/' + row.value("id").toString();
-            if (key == draft.previousUser) break;
-            const auto body = row.value("text").toString();
-            if (body == draft.sentText || (!draft.skillName.isEmpty() &&
-                    body == draft.sentText + "\n$" + draft.skillName)) {
-                if (input_->toPlainText() == draft.sentText) {
-                    input_->clear();
-                    skill_->setCurrentIndex(0);
-                    draft = {};
-                }
-                draft.sentText.clear();
-            }
-            break;
+    if (hasThread && draft.receiptBeforeSend >= 0) {
+        const auto receipt = state.value("inputReceipt").toInteger();
+        if (receipt > draft.receiptBeforeSend && draft.revision == draft.sentRevision) {
+            const QSignalBlocker textLock(input_), skillLock(skill_);
+            input_->clear();
+            skill_->setCurrentIndex(0);
+            draft = {};
+        } else if (receipt != draft.receiptBeforeSend || !ready || state.value("canSend").toBool() ||
+                   state.value("canSteer").toBool() || state.value("canQueue").toBool()) {
+            draft.receiptBeforeSend = -1;
         }
-        if (!error.isEmpty() || state.value("canSend").toBool()) draft.sentText.clear();
     }
     history_->display(messages,switched,busy);
     requests_->display(aligned ? state : QJsonObject{});
@@ -254,31 +254,50 @@ void Workspace::render() {
     usage_->setVisible(!usage_->text().isEmpty());
 
     connection_->setText(ready ? QStringLiteral("●  Codex 已连接") : QStringLiteral("○  Codex 未连接"));
-    create_->setEnabled(aligned && ready && !project.isEmpty());
+    AgentModelProfile resolved;
+    QString modelError;
+    const auto selectedProfile = model_->currentData().toString();
+    const bool usable = selectedProfile.isEmpty() || models_.ResolveModelProfile(selectedProfile,resolved,modelError);
+    create_->setEnabled(aligned && ready && !project.isEmpty() && usable);
+    create_->setToolTip(modelError);
     chooseModel_->setEnabled(aligned && !project.isEmpty());
     rename_->setEnabled(!project.isEmpty());
     remove_->setEnabled(canRemoveProject(state));
     remove_->setToolTip(!project.isEmpty() && !remove_->isEnabled()
         ? QStringLiteral("请等会话列表和 Agent 状态核对完毕，并先处理进行中的任务或审批。")
-        : QStringLiteral("从工作台移除项目，保留本地目录和会话文件。"));
-    const bool editable = hasThread && !readOnly_;
-    const bool selectable = aligned && !project.isEmpty() && !busy && !subAgent_ && !creating;
+        : QStringLiteral("删除项目记录，保留本地目录和原生会话历史。"));
+    const bool editable = hasThread && !readOnly_ && !projectPending_;
+    const bool selectable = navigate && aligned && !project.isEmpty() && !busy && !subAgent_;
     model_->setEnabled(selectable && model_->count() > 0);
-    permission_->setEnabled(selectable);
-    skill_->setEnabled(editable && skill_->count() > 1);
+    permission_->setEnabled(selectable && (!hasThread || state.value("canSend").toBool()));
+    skill_->setEnabled(editable && !busy && skill_->count() > 1);
     input_->setReadOnly(!editable);
     input_->setPlaceholderText(readOnly_ ? QStringLiteral("此会话仅供查看") :
-        !hasThread ? QStringLiteral("先选择或新建会话") : QStringLiteral("给 Codex 发消息     Ctrl + Enter 发送"));
+        !hasThread ? QStringLiteral("先选择或新建会话") : busy ? QStringLiteral("补充本轮要求，或写下一轮的消息")
+        : QStringLiteral("给 Codex 发消息     Ctrl + Enter 发送"));
     canSend_ = editable && state.value("canSend").toBool();
-    send_->setEnabled(canSend_ && !input_->toPlainText().trimmed().isEmpty());
+    canSteer_ = editable && state.value("canSteer").toBool();
+    canQueue_ = editable && state.value("canQueue").toBool();
+    steer_->setVisible(editable && busy);
+    enqueue_->setVisible(editable && busy);
+    plan_->setVisible(hasThread && !subAgent_);
+    plan_->setEnabled(canSend_ && !busy);
+    plan_->setChecked(state.value("planMode").toBool());
+    removeQueued_->setEnabled(aligned && !projectPending_ && state.value("canRemoveQueued").toBool() &&
+                              !queue_->currentData().toString().isEmpty());
+    updateInputActions();
     stop_->setVisible(editable && busy);
     stop_->setEnabled(ready && busy && editable);
     rea_->setEnabled(!project.isEmpty() && !readOnly_);
 
-    QString status = error;
+    QString status = projects_.ProjectError();
+    if (status.isEmpty()) status = error;
+    if (status.isEmpty()) status = modelError;
     if (status.isEmpty() && !models_.ModelSettingsLoadError().isEmpty()) status = models_.ModelSettingsLoadError();
     if (status.isEmpty()) {
-        if (creating) status = QStringLiteral("正在创建会话，请稍候再切换项目。");
+        if (projectPending_) status = QStringLiteral("正在更新原生项目…");
+        else if (!projectReady) status = QStringLiteral("正在同步原生项目列表…");
+        else if (creating) status = QStringLiteral("正在创建会话，请稍候再切换项目。");
         else if (project.isEmpty()) status = QStringLiteral("从左侧添加一个本地项目，再新建会话。");
         else if (model_->count() == 0) status = QStringLiteral("请先在右上角配置模型服务。");
         else if (!ready) status = QStringLiteral("正在连接 Codex…");

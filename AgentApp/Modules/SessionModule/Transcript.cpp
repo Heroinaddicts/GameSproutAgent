@@ -125,7 +125,7 @@ void Transcript::item(const QString& turn, const QJsonObject& item, bool complet
     if (type == "userMessage") put(key, "user", lines(item["content"].toArray()));
     else if (type == "agentMessage") put(key, "assistant", item["text"].toString());
     else if (type == "reasoning") put(key, "reasoning", lines(item["summary"].toArray()));
-    else if (type == "plan") put(key, "system", item["text"].toString());
+    else if (type == "plan") put(key, "plan", item["text"].toString());
     else if (type == "contextCompaction") put(key, "system", QStringLiteral("上下文压缩"));
     else if (type == "enteredReviewMode" || type == "exitedReviewMode") put(key, "system", item["review"].toString());
     else put(key, "tool", toolText(item));
@@ -169,7 +169,7 @@ void Transcript::update(const QString& method, const QJsonObject& params) {
     if (finished_.contains(key)) return;
     const auto delta = params["delta"].toString();
     if (method == "item/agentMessage/delta") put(key, "assistant", delta, true);
-    else if (method == "item/plan/delta") put(key, "system", delta, true);
+    else if (method == "item/plan/delta") put(key, "plan", delta, true);
     else if (method == "item/reasoning/summaryTextDelta") put(key, "reasoning", delta, true);
     else if (method == "item/commandExecution/outputDelta") put(key, "tool", delta, true);
     else if (method == "item/mcpToolCall/progress") put(key, "tool", "\n" + params["message"].toString(), true);

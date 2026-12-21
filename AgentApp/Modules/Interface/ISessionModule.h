@@ -25,4 +25,12 @@ public:
     virtual void SetProfile(const QString& profileId) = 0;
     virtual void RenameThread(const QString& threadId, const QString& name) = 0;
     virtual void DeleteThread(const QString& threadId) = 0;
+    virtual void Steer(const QString& text) = 0;
+    virtual void Enqueue(const QString& text) = 0;
+    virtual void RemoveQueued(const QString& id) = 0;
+    virtual void SetPlanMode(bool enabled) = 0;
+    // archive/fork/compact/unarchive use a thread ID. archived and search
+    // return the native project's matching roots as data: [{id, title}].
+    virtual void HistoryAction(const QString& action, const QString& value,
+                               std::function<void(QJsonObject, QString)> done) = 0;
 };

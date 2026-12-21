@@ -5,7 +5,7 @@
 
 namespace {
 bool inactive(const QString& status) {
-    return status == "idle" || status == "notLoaded";
+    return status == "idle" || status == "notLoaded" || status == "systemError";
 }
 }
 
@@ -20,7 +20,8 @@ QString SessionModule::Thread::title(const QString& id) const {
 
 bool SessionModule::CanManage(const QString& id) const {
     const auto it = threads_.constFind(id);
-    return adapter_ && adapter_->Ready() && storageError_.isEmpty() && it != threads_.cend()
+    return adapter_ && adapter_->Ready() && projects_->ProjectsReady() && it != threads_.cend()
+        && (!history_ || history_->value != id)
         && !it->child && !renaming_.contains(id) && !deleting_.contains(id)
         && !removed_.contains(id) && !(opening_ && (current_.isEmpty() || id == current_));
 }
@@ -38,7 +39,8 @@ QSet<QString> SessionModule::ProtectedThreads() const {
     if (opening_ || paging_) protect(current_);
     for (const auto& root : unverifiedRoots_) protect(root);
     for (auto it = threads_.constBegin(); it != threads_.constEnd(); ++it)
-        if (!inactive(it->status) || it->busy() || it->posting || !it->activity.rows().isEmpty()) protect(it.key());
+        if (!inactive(it->status) || it->busy() || it->posting || !it->activity.rows().isEmpty()
+            || !it->queued.isEmpty() || (it->queueRequest && !it->queueReady)) protect(it.key());
     for (const auto& discovery : discovering_) protect(discovery.parent);
     for (const auto& request : requests_)
         protect(request.toObject()["params"].toObject()["threadId"].toString());
@@ -68,15 +70,16 @@ void SessionModule::Removed(QSet<QString> ids) {
     if (ids.contains(current_)) ClearView();
     bool changed = false;
     for (const auto& id : std::as_const(ids)) {
+        live_.remove(id);
+        receipts_.remove(id);
+        patches_.remove(id);
         threads_.remove(id);
         discovering_.remove(id);
         archived_.remove(id);
         deleting_.remove(id);
         renaming_.remove(id);
-        if (bindings_.contains(id)) {
-            bindings_.remove(id);
-            changed = true;
-        }
+        if (readOnly_.remove(id)) changed = true;
+        if (namedEmpty_.remove(id)) changed = true;
     }
     for (auto it = discovering_.begin(); it != discovering_.end();) {
         if (ids.contains(it->parent)) it = discovering_.erase(it);
@@ -92,7 +95,7 @@ void SessionModule::Removed(QSet<QString> ids) {
     for (qsizetype i = requests_.size(); i-- > 0;)
         if (ids.contains(requests_.at(i).toObject()["params"].toObject()["threadId"].toString()))
             requests_.removeAt(i);
-    if (changed) SaveBindings();
+    if (changed) SavePreferences();
     Notify();
 }
 
@@ -112,12 +115,10 @@ void SessionModule::RenameThread(const QString& id, const QString& name) {
                 return;
             }
             auto it = threads_.find(id);
-            auto binding = bindings_.value(id).toObject();
-            if (empty && binding["projectId"] == project && !binding["namedEmpty"].toBool()
+            if (empty && !namedEmpty_.contains(id)
                 && (it == threads_.end() || (it->fresh && it->preview.isEmpty()))) {
-                binding["namedEmpty"] = true;
-                bindings_.insert(id, binding);
-                SaveBindings();
+                namedEmpty_.insert(id);
+                SavePreferences();
             }
             if (project != project_.id) return;
             if (it == threads_.end()) return;
@@ -133,27 +134,52 @@ void SessionModule::DeleteThread(const QString& id) {
     if (!CanManage(id) || listingPending_ || ProtectedThreads().contains(id))
         return Fail(QStringLiteral("请等待会话及其 Agent 的活动、请求和发送完成后再删除。"));
     error_.clear();
-    auto check = std::make_shared<DeleteCheck>();
+    CheckTree(id, [this, id, project = project_.id](QSet<QString> ids, const QString& error) {
+        if (!error.isEmpty()) {
+            if (project == project_.id && !removed_.contains(id)) Fail(error);
+            return;
+        }
+        // Native delete includes the spawn tree, even for a live empty
+        // paginated root. Submit exactly once and never retry on disconnect.
+        deleting_.unite(ids);
+        Request("thread/delete", {{"threadId", id}}, [this, id, project, ids](QJsonObject, const QString& failure) {
+            deleting_.subtract(ids);
+            if (!failure.isEmpty()) {
+                if (project_.id == project && !removed_.contains(id)) {
+                    if (ids.contains(current_) && !resumed_ && !threads_.value(current_).child) Refresh();
+                    Fail(failure);
+                }
+                return;
+            }
+            Removed(ids | Subtree(id));
+        });
+    });
+}
+
+void SessionModule::CheckTree(const QString& id, std::function<void(QSet<QString>, QString)> checked) {
+    auto check = std::make_shared<TreeCheck>();
     check->root = id;
     check->project = project_.id;
     check->listing = listing_;
     check->tree = Subtree(id);
+    check->checked = std::move(checked);
     deleting_.unite(check->tree);
     CheckDescendants(check);
     Notify();
 }
 
-void SessionModule::CheckDescendants(const std::shared_ptr<DeleteCheck>& check, QString cursor) {
+void SessionModule::CheckDescendants(const std::shared_ptr<TreeCheck>& check, QString cursor) {
     // Parent-scoped native listing includes all providers and sources. A cwd
     // or source filter would miss work outside the visible project list.
     QJsonObject params{{"ancestorThreadId", check->root}, {"limit", 100}};
+    if (check->archived) params["archived"] = true;
     if (!cursor.isEmpty()) params["cursor"] = cursor;
     Request("thread/list", params, [this, check](const QJsonObject& result, const QString& error) {
         const auto reject = [&](const QString& reason) {
             deleting_.subtract(check->tree);
-            if (check->project == project_.id && !removed_.contains(check->root)) Fail(reason);
+            check->checked({}, reason);
         };
-        const auto changed = QStringLiteral("无法确认会话及其 Agent 均已空闲，已取消删除。");
+        const auto changed = QStringLiteral("无法确认会话及其 Agent 均已空闲，已取消操作。");
         if (!error.isEmpty()) return reject(error);
         if (check->listing != listing_ || check->project != project_.id || !result["data"].isArray()
             || !deleting_.contains(check->root)) return reject(changed);
@@ -162,7 +188,8 @@ void SessionModule::CheckDescendants(const std::shared_ptr<DeleteCheck>& check, 
             const auto id = thread["id"].toString();
             if (id.isEmpty() || id == check->root || check->descendants.contains(id)
                 || !inactive(thread["status"].toObject()["type"].toString())
-                || (bindings_.contains(id) && !check->tree.contains(id))) return reject(changed);
+                || (thread["projectId"].isString() && thread["projectId"] != check->project)
+                || (threads_.contains(id) && !check->tree.contains(id))) return reject(changed);
             check->descendants.insert(id);
         }
         const auto next = result["nextCursor"];
@@ -173,25 +200,18 @@ void SessionModule::CheckDescendants(const std::shared_ptr<DeleteCheck>& check, 
             return CheckDescendants(check, token);
         }
 
+        if (!check->archived) {
+            check->archived = true;
+            check->cursors.clear();
+            return CheckDescendants(check);
+        }
         const auto id = check->root;
         auto it = threads_.constFind(id);
         const auto blocked = ProtectedThreads();
-        if (it == threads_.cend() || it->child || !storageError_.isEmpty() || listingPending_
+        if (it == threads_.cend() || it->child || listingPending_
             || Subtree(id) != check->tree || blocked.contains(id) || blocked.intersects(check->descendants)
             || !CheckRoot()) return reject(changed);
-        // Native delete includes the spawn tree, even for a live empty
-        // paginated root. Submit exactly once and never retry on disconnect.
-        Request("thread/delete", {{"threadId", id}}, [this, check](QJsonObject, const QString& failure) {
-            deleting_.subtract(check->tree);
-            if (!failure.isEmpty()) {
-                if (project_.id == check->project && !removed_.contains(check->root)) {
-                    if (check->tree.contains(current_) && !resumed_ && !threads_.value(current_).child)
-                        Refresh();
-                    Fail(failure);
-                }
-                return;
-            }
-            Removed(check->tree | check->descendants | Subtree(check->root));
-        });
+        deleting_.subtract(check->tree);
+        check->checked(check->tree | check->descendants, {});
     });
 }

@@ -13,6 +13,7 @@ Style styleFor(const QString& role) {
     if (role == "user") return {QStringLiteral("你"), QColor("#176548"), QColor("#e9f4e8")};
     if (role == "assistant") return {QStringLiteral("助手"), QColor("#176548"), {}};
     if (role == "reasoning") return {QStringLiteral("推理进展"), QColor("#586b61"), {}};
+    if (role == "plan") return {QStringLiteral("拟定计划"), QColor("#245784"), QColor("#edf5fc")};
     if (role == "tool") return {QStringLiteral("工具活动"), QColor("#285e51"), QColor("#edf3f2")};
     if (role == "error") return {QStringLiteral("执行错误"), QColor("#933d2c"), QColor("#fff0e8")};
     return {QStringLiteral("系统消息"), QColor("#595c63"), QColor("#f4f4ef")};

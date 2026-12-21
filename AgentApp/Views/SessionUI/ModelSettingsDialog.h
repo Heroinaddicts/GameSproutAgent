@@ -5,6 +5,7 @@
 
 class QListWidget;
 class QLineEdit;
+class QComboBox;
 class QSpinBox;
 class QLabel;
 
@@ -16,6 +17,8 @@ private:
     void select(int index);
     void refreshNames();
     void resetKey();
+    void resetCatalog();
+    void readModels();
     void save();
 
     IModelSettings& settings_;
@@ -23,6 +26,10 @@ private:
     QListWidget* list_;
     QWidget* form_;
     QLineEdit *name_, *base_, *model_, *key_;
+    QPushButton* fetchModels_;
+    QComboBox* catalog_;
+    QLabel* catalogStatus_;
+    quint64 catalogRequest_ = 0;
     QSpinBox* context_;
     QLabel *keyNote_, *error_;
     QPushButton *makeDefault_, *remove_, *clearKey_;

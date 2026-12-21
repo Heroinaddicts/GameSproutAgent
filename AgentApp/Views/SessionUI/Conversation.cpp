@@ -7,6 +7,7 @@
 #include "ISessionModule.h"
 
 #include <QAbstractItemView>
+#include <QCheckBox>
 #include <QKeyEvent>
 #include <QMessageBox>
 #include <QPlainTextEdit>
@@ -30,6 +31,10 @@ void Workspace::buildConversation() {
     top->addWidget(title_,1);
     earlier_ = button("loadEarlierButton",QStringLiteral("更早记录"));
     top->addWidget(earlier_);
+    plan_ = new QCheckBox(QStringLiteral("计划模式"));
+    plan_->setObjectName("planMode");
+    plan_->setToolTip(QStringLiteral("让 Codex 先制定计划，关闭后再进入执行模式。"));
+    top->addWidget(plan_);
     rea_ = button("reaAnalysisButton",QStringLiteral("REA 分析"));
     top->addWidget(rea_);
     layout->addLayout(top);
@@ -61,6 +66,15 @@ void Workspace::buildConversation() {
     layout->addWidget(history_,1);
     requests_ = new RequestPanel(sessions_);
     layout->addWidget(requests_);
+    queueBar_ = new QWidget;
+    auto* queueActions = new QHBoxLayout(queueBar_);
+    queueActions->setContentsMargins(0,0,0,0);
+    queueActions->addWidget(label("muted",QStringLiteral("待发送")));
+    queue_ = choices("queuedMessages",QStringLiteral("Codex 排队消息"));
+    queueActions->addWidget(queue_,1);
+    removeQueued_ = button("removeQueuedButton",QStringLiteral("移出队列"));
+    queueActions->addWidget(removeQueued_);
+    layout->addWidget(queueBar_);
     auto* row = new QHBoxLayout;
     status_ = label("sessionStatus");
     status_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -69,6 +83,12 @@ void Workspace::buildConversation() {
     row->addWidget(status_,1);
     latest_ = button("conversationLatest",QStringLiteral("回到最新"));
     row->addWidget(latest_);
+    steer_ = button("steerButton",QStringLiteral("补充本轮"));
+    enqueue_ = button("enqueueButton",QStringLiteral("排到下轮"));
+    steer_->setToolTip(QStringLiteral("把输入框的文字补充给正在执行的回合"));
+    enqueue_->setToolTip(QStringLiteral("加入当前会话的原生消息队列"));
+    row->addWidget(steer_);
+    row->addWidget(enqueue_);
     layout->addLayout(row);
     history_->followChanged = [this](bool follow) { latest_->setVisible(!follow); };
     input_ = new QPlainTextEdit;
@@ -109,7 +129,30 @@ void Workspace::buildConversation() {
     connect(latest_,&QPushButton::clicked,history_,&ChatTranscript::FollowEnd);
     connect(rea_,&QPushButton::clicked,this,&Workspace::showRea);
     connect(input_,&QPlainTextEdit::textChanged,this,[this] {
-        send_->setEnabled(canSend_ && !input_->toPlainText().trimmed().isEmpty());
+        if (!threadId_.isEmpty()) ++drafts_[{projectId_,threadId_}].revision;
+        updateInputActions();
+    });
+    connect(steer_,&QPushButton::clicked,this,[this] { supplement(false); });
+    connect(enqueue_,&QPushButton::clicked,this,[this] { supplement(true); });
+    connect(plan_,&QCheckBox::clicked,this,[this](bool enabled) {
+        const auto state = sessions_.Snapshot();
+        if (current(state) && !readOnly_ && !state.value("busy").toBool() && state.value("canSend").toBool())
+            sessions_.SetPlanMode(enabled);
+        render();
+    });
+    connect(queue_,&QComboBox::currentIndexChanged,this,[this] {
+        queue_->setToolTip(queue_->currentData(Qt::ToolTipRole).toString());
+    });
+    connect(removeQueued_,&QPushButton::clicked,this,[this] {
+        const auto state = sessions_.Snapshot();
+        const auto id = queue_->currentData().toString();
+        if (id.isEmpty() || projectPending_ || !current(state) || !state.value("canRemoveQueued").toBool() ||
+            state.value("queued").toArray() != queued_) {
+            schedule();
+            return;
+        }
+        removeQueued_->setEnabled(false);
+        sessions_.RemoveQueued(id);
     });
     connect(send_,&QPushButton::clicked,this,&Workspace::send);
     connect(stop_,&QPushButton::clicked,this,[this] {
@@ -135,9 +178,52 @@ void Workspace::buildConversation() {
     connect(skill_,&QComboBox::currentIndexChanged,this,[this](int index) {
         if (threadId_.isEmpty()) return;
         auto& draft = drafts_[{projectId_,threadId_}];
+        ++draft.revision;
         draft.skillPath = skill_->currentData().toString();
         draft.skillName = index > 0 ? skill_->itemData(index,Qt::UserRole + 1).toString() : QString{};
+        updateInputActions();
     });
+}
+
+void Workspace::updateInputActions() {
+    const bool text = !input_->toPlainText().trimmed().isEmpty();
+    send_->setEnabled(canSend_ && text);
+    steer_->setEnabled(canSteer_ && text && skill_->currentIndex() <= 0);
+    enqueue_->setEnabled(canQueue_ && text && skill_->currentIndex() <= 0);
+}
+
+void Workspace::updateQueue(const QJsonArray& queued, bool switched) {
+    queueBar_->setVisible(!queued.isEmpty());
+    if (!switched && queued == queued_) return;
+    const auto selected = switched ? QString{} : queue_->currentData().toString();
+    queued_ = queued;
+    const QSignalBlocker lock(queue_);
+    queue_->clear();
+    for (const auto& entry : queued) {
+        const auto row = entry.toObject();
+        const auto text = row.value("text").toString();
+        const int i = queue_->count();
+        queue_->addItem(QStringLiteral("%1 / %2    %3").arg(i+1).arg(queued.size()).arg(text.simplified().left(160)),
+                        row.value("id").toString());
+        queue_->setItemData(i,text.toHtmlEscaped(),Qt::ToolTipRole);
+    }
+    if (const int i = queue_->findData(selected); i >= 0) queue_->setCurrentIndex(i);
+    queue_->setToolTip(queue_->currentData(Qt::ToolTipRole).toString());
+    queue_->view()->setMaximumWidth(qMax(220,conversation_->width()-40));
+}
+
+void Workspace::supplement(bool queue) {
+    const auto state = sessions_.Snapshot();
+    const auto text = input_->toPlainText();
+    if (!current(state) || readOnly_ || projectPending_ || text.trimmed().isEmpty() || skill_->currentIndex() > 0 ||
+        !state.value(queue ? "canQueue" : "canSteer").toBool() ||
+        state.value("permission") != mode_ || state.value("profileId") != profileId_) { schedule(); return; }
+    drafts_[{projectId_,threadId_}].submitted(state);
+    canSteer_ = canQueue_ = false;
+    updateInputActions();
+    if (queue) sessions_.Enqueue(text);
+    else sessions_.Steer(text);
+    schedule();
 }
 
 void Workspace::updateActivities(const QJsonObject& row, bool busy, bool ready) {
@@ -150,8 +236,11 @@ void Workspace::updateActivities(const QJsonObject& row, bool busy, bool ready) 
     const auto items = row.value("activities").toArray();
     const auto progress = row.value("progress").toString().trimmed();
     const auto status = row.value("status").toString();
+    const auto flags = row.value("activeFlags").toArray();
     QString state;
     if (!ready) state = QStringLiteral("已断开 · 等待重新连接");
+    else if (flags.contains("waitingOnUserInput")) state = QStringLiteral("等待你的回答");
+    else if (flags.contains("waitingOnApproval")) state = QStringLiteral("等待审批");
     else if (waiting_.contains(threadId_)) state = QStringLiteral("等待你的决定");
     else if (status == "systemError") state = QStringLiteral("发生异常");
     else if (!items.isEmpty()) state = QStringLiteral("%1 项进行中").arg(items.size());
@@ -293,15 +382,7 @@ void Workspace::send() {
             return;
         }
     }
-    const auto messages = state.value("messages").toArray();
-    draft.previousUser.clear();
-    for (qsizetype i = messages.size(); i-- > 0;) {
-        const auto row = messages.at(i).toObject();
-        if (row.value("role") != "user") continue;
-        draft.previousUser = row.value("turnId").toString() + '/' + row.value("id").toString();
-        break;
-    }
-    draft.sentText = text;
+    draft.submitted(state);
     canSend_ = false;
     send_->setEnabled(false);
     sessions_.Send(text,selected);

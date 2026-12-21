@@ -13,6 +13,8 @@ class IModelSettings;
 class ISessionModule;
 class IToolRunModule;
 class QComboBox;
+class QCheckBox;
+class QDialog;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -38,9 +40,12 @@ private:
     void updateTree(const QJsonArray& threads, bool creating);
     void startThread(const QString& profile, const QString& permission);
     void editThread(bool deleting);
+    void threadHistoryAction(const QString& action);
+    void browseHistory(bool archived);
     void updateActivities(const QJsonObject& row, bool busy, bool ready);
     void filterTree();
     void openProject();
+    void projectPending(bool pending);
     void chooseThreadModel(const QString& preferred = {});
     void renameProject();
     bool canRemoveProject(const QJsonObject& state) const;
@@ -51,6 +56,9 @@ private:
     void updateSkills(const QJsonArray& skills);
     void selectPermission(const QString& mode, bool creating);
     void send();
+    void supplement(bool queue);
+    void updateInputActions();
+    void updateQueue(const QJsonArray& queued, bool switched);
     void schedule();
     void render();
     bool current(const QJsonObject& state) const;
@@ -78,21 +86,32 @@ private:
     int runningAgents_ = 0, waitingAgents_ = 0;
     QPushButton *rename_ = nullptr, *remove_ = nullptr, *create_ = nullptr, *chooseModel_ = nullptr, *reconnect_ = nullptr;
     QPushButton *earlier_ = nullptr, *latest_ = nullptr, *stop_ = nullptr, *send_ = nullptr, *rea_ = nullptr;
+    QPushButton *steer_ = nullptr, *enqueue_ = nullptr, *removeQueued_ = nullptr;
+    QCheckBox* plan_ = nullptr;
+    QComboBox* queue_ = nullptr;
+    QWidget* queueBar_ = nullptr;
     ChatTranscript* history_ = nullptr;
     RequestPanel* requests_ = nullptr;
     QPlainTextEdit* input_ = nullptr;
     QComboBox *model_ = nullptr, *permission_ = nullptr, *skill_ = nullptr;
     QPointer<ReaAnalysisDialog> preview_;
-    QJsonArray threads_, skills_;
+    QPointer<QDialog> historyDialog_;
+    QJsonArray threads_, skills_, queued_;
     QSet<QString> waiting_, collapsed_;
     QString projectId_, threadId_, profileId_, mode_;
     bool projectsChanged_ = true, modelsChanged_ = true, canSend_ = false, compact_ = false;
     bool readOnly_ = false, subAgent_ = false;
+    bool projectPending_ = false, canSteer_ = false, canQueue_ = false;
     QString selectedTitle_;
     struct Draft {
         QString text, skillPath, skillName;
         int position = 0;
-        QString sentText, previousUser;
+        quint64 revision = 0, sentRevision = 0;
+        qint64 receiptBeforeSend = -1;
+        void submitted(const QJsonObject& state) {
+            receiptBeforeSend = state.value("inputReceipt").toInteger();
+            sentRevision = revision;
+        }
     };
     QHash<std::pair<QString, QString>, Draft> drafts_;
 };

@@ -1,6 +1,7 @@
 #include "ProjectModule.h"
 #include "AgentStateFile.h"
 #include "ModelCredentials.h"
+#include "NativeCatalog.h"
 #include "../Shared/ProjectFileAccess.h"
 
 #include <QDir>
@@ -11,6 +12,19 @@
 #include <utility>
 
 namespace {
+AgentModelProfile selectedProfile(const AgentModelSettings& settings) {
+    for (const auto& profile : settings.profiles)
+        if (profile.id == settings.defaultId) return profile;
+    return {};
+}
+
+void notifyModels(const QHash<quint64, std::function<void()>>& listeners) {
+    for (const auto token : listeners.keys()) {
+        const auto listener = listeners.value(token);
+        if (listener) listener();
+    }
+}
+
 AgentModelSettings builtins() {
     return {{
         {QStringLiteral("basalt"), QStringLiteral("本地 Basalt"), QStringLiteral("http://127.0.0.1:8082/v1"),
@@ -129,7 +143,18 @@ void ProjectModule::LoadModelSettings() {
         modelSettingsError_ = modelCatalogError_;
         return;
     }
-    ResolveModelProfile(modelSettings_.defaultId, activeModel_, modelSettingsError_);
+    activeModel_ = selectedProfile(modelSettings_);
+}
+
+void ProjectModule::SetCatalogConnection(ICodexAdapterModule* adapter) {
+    nativeCatalog_.reset();
+    modelSettingsError_ = modelCatalogError_;
+    if (!adapter) return;
+    nativeCatalog_ = std::make_shared<NativeCatalog>(*adapter, [this](const QString& error) {
+        modelSettingsError_ = error;
+        notifyModels(modelListeners_);
+    });
+    if (modelCatalogError_.isEmpty()) nativeCatalog_->Sync(modelSettings_);
 }
 
 bool ProjectModule::ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const {
@@ -142,6 +167,11 @@ bool ProjectModule::ResolveModelProfile(const QString& id, AgentModelProfile& pr
     const auto& selected = id.isEmpty() ? modelSettings_.defaultId : id;
     for (const auto& saved : modelSettings_.profiles) {
         if (saved.id != selected) continue;
+        if (!nativeCatalog_) {
+            error = QStringLiteral("Codex 尚未连接，无法核对所选模型服务。");
+            return false;
+        }
+        if (!nativeCatalog_->Confirmed(saved,id.isEmpty(),error)) return false;
         profile = saved;
         return true;
     }
@@ -152,6 +182,17 @@ bool ProjectModule::ResolveModelProfile(const QString& id, AgentModelProfile& pr
 quint64 ProjectModule::SubscribeModelSettings(std::function<void()> listener) {
     modelListeners_.insert(++nextToken_, std::move(listener));
     return nextToken_;
+}
+
+void ProjectModule::ListModels(const QString& profileId, std::function<void(QJsonObject, QString)> done) {
+    if (!done) return;
+    const QFileInfo file(QDir(dataDirectory_).filePath("model-services.json"));
+    if (profileId.isEmpty() || !file.isFile() || ProjectFileAccess::isLink(file))
+        return done({},QStringLiteral("请先保存所选服务，再从 Codex 读取模型。"));
+    AgentModelProfile profile;
+    QString error;
+    if (!ResolveModelProfile(profileId,profile,error)) return done({},error);
+    nativeCatalog_->ListModels(NativeProvider::ProviderId(profile),std::move(done));
 }
 
 bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QString& error) {
@@ -197,10 +238,9 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
     modelCredentialFile_ = newFile;
     modelSettings_ = std::move(next);
     modelCatalogError_.clear();
-    ResolveModelProfile({}, activeModel_, modelSettingsError_);
-    for (const auto token : modelListeners_.keys()) {
-        const auto listener = modelListeners_.value(token);
-        if (listener) listener();
-    }
+    modelSettingsError_.clear();
+    activeModel_ = selectedProfile(modelSettings_);
+    if (nativeCatalog_) nativeCatalog_->Sync(modelSettings_);
+    notifyModels(modelListeners_);
     return true;
 }

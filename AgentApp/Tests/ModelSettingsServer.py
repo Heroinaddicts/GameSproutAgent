@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import sys
 
+from DesktopFixture import handle_project, project_id
+
 
 root = Path(os.environ["AGENT_FIXTURE_ROOT"])
 phase = (root / "phase").read_text(encoding="ascii")
@@ -17,10 +19,41 @@ def require(condition):
         raise RuntimeError("Unexpected native provider request")
 
 
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def discover(method, params):
+    require(phase == "cold")
+    catalog = json.loads((root / "peer-providers.json").read_bytes())
+    if method == "modelProvider/capabilities/read":
+        require(params == {})
+        label = "default-capabilities"
+        result = {"imageGeneration": True, "webSearch": False}
+    else:
+        require(set(params) <= {"modelProvider", "cursor", "limit"} and params["limit"] == 100)
+        provider = params["modelProvider"]
+        endpoint = next(row["baseUrl"] for row in catalog["data"] if row["id"] == provider)
+        cursor = params.get("cursor")
+        if endpoint == "https://fixture.invalid/openai/v1":
+            require(provider == catalog["defaultProviderId"] and cursor in (None, "remote-page-2"))
+            label = "remote-last" if cursor else "remote-first"
+        else:
+            require(endpoint == "http://127.0.0.1:8082/v1" and cursor is None)
+            label = "local-only"
+        result = {"data": [{"id": "preset-" + label, "model": label, "displayName": "Fixture choice"}],
+                  "nextCursor": "remote-page-2" if label == "remote-first" else None}
+    with (root / "catalog-queries").open("a", encoding="ascii") as log:
+        print(label, file=log)
+    return result
+
+
 def thread(method, params):
-    require(phase in {"cold", "rotated", "cleared"})
+    require(phase in {"cold", "rotated", "cleared", "conflict"})
     require("_profileId" not in params and "_projectId" not in params)
     require(Path(params["cwd"]).samefile(root / "workspace"))
+    project = project_id(root, params["cwd"])
+    require(project and (params.get("projectId") == project if method == "thread/start" else "projectId" not in params))
     provider = params["modelProvider"]
     require(re.fullmatch(r"agentapp_[0-9a-f]{64}", provider))
     require(params["model"] == "fixture-model")
@@ -60,7 +93,7 @@ def thread(method, params):
         print(json.dumps([phase, method, label, provider]), file=audit)
     return {"model": params["model"], "modelProvider": provider,
             "sandbox": policies[sandbox], "approvalPolicy": params.get("approvalPolicy", "on-request"),
-            "thread": {"id": thread_id, "modelProvider": provider, "cwd": params["cwd"],
+            "thread": {"id": thread_id, "modelProvider": provider, "cwd": params["cwd"], "projectId": project,
                        "status": {"type": "idle"}, "turns": []}}
 
 
@@ -73,11 +106,20 @@ for line in sys.stdin.buffer:
     if "id" not in message:
         continue
     method = message["method"]
+    if method not in {"thread/start", "thread/resume"}:
+        require("isolated-model-fixture-key-" not in json.dumps(message))
+    if method in {"modelProvider/list", "config/batchWrite", "modelProvider/default/set"}:
+        with (root / "catalog-audit.jsonl").open("a", encoding="ascii") as audit:
+            print(json.dumps([phase, method]), file=audit)
+    if handle_project(root, message, send):
+        continue
     if method == "initialize":
         result = {"userAgent": "model-fixture/1.0"}
+    elif method in {"model/list", "modelProvider/capabilities/read"}:
+        result = discover(method, message["params"])
     elif method in {"thread/start", "thread/resume"}:
         result = thread(method, message["params"])
     else:
         require(method not in {"turn/start", "thread/queue/start"})
         result = {"data": [], "nextCursor": None} if method.endswith("/list") else {}
-    print(json.dumps({"id": message["id"], "result": result}), flush=True)
+    send(id=message["id"], result=result)

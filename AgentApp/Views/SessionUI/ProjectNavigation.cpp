@@ -13,6 +13,7 @@
 #include <QFormLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QMenu>
 #include <QPlainTextEdit>
@@ -21,6 +22,7 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
 #include <QVBoxLayout>
@@ -135,7 +137,7 @@ void Workspace::buildNavigation() {
     connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item, QTreeWidgetItem* previous) {
         if (!item) return;
         const auto state = sessions_.Snapshot();
-        if (state.value("creatingThread").toBool()) {
+        if (projectPending_ || !projects_.ProjectsReady() || state.value("creatingThread").toBool()) {
             const QSignalBlocker lock(tree_);
             tree_->setCurrentItem(previous);
             return;
@@ -161,7 +163,7 @@ void Workspace::buildNavigation() {
     connect(tree_,&QTreeWidget::itemExpanded,this,expansion);
     tree_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(tree_,&QTreeWidget::customContextMenuRequested,this,[this](QPoint point) {
-        if (sessions_.Snapshot().value("creatingThread").toBool()) return;
+        if (projectPending_ || !projects_.ProjectsReady() || sessions_.Snapshot().value("creatingThread").toBool()) return;
         auto* item = tree_->itemAt(point);
         if (!item) return;
         const auto id = item->data(0,Qt::UserRole).toString();
@@ -173,6 +175,34 @@ void Workspace::buildNavigation() {
         auto* menu = new QMenu(tree_);
         menu->setObjectName("navigationMenu");
         menu->setAttribute(Qt::WA_DeleteOnClose);
+        if (project) {
+            for (bool archived : {false,true}) {
+                auto* action = menu->addAction(archived ? QStringLiteral("已归档会话…") : QStringLiteral("搜索历史…"));
+                action->setObjectName(archived ? "archivedThreadsAction" : "searchHistoryAction");
+                connect(action,&QAction::triggered,this,[this,id,archived] {
+                    if (projects_.ActiveProjectId() == id && projectId_ == id) browseHistory(archived);
+                });
+            }
+            menu->addSeparator();
+        } else if (kind == "thread") {
+            const auto add = [this,menu,id](const QString& operation,const QString& title) {
+                auto* action = menu->addAction(title);
+                action->setObjectName(operation + "ThreadAction");
+                const auto sync = [this,id,operation,action] {
+                    action->setEnabled(id == threadId_ && deleteThread_->isEnabled() &&
+                        (operation == "archive" || canSend_));
+                };
+                connect(refresh_,&QTimer::timeout,action,sync);
+                sync();
+                connect(action,&QAction::triggered,this,[this,id,operation] {
+                    if (id == threadId_) threadHistoryAction(operation);
+                });
+            };
+            add("fork",QStringLiteral("创建分支…"));
+            add("compact",QStringLiteral("压缩上下文…"));
+            add("archive",QStringLiteral("归档会话…"));
+            menu->addSeparator();
+        }
         for (auto* target : {project ? rename_ : renameThread_,project ? remove_ : deleteThread_}) {
             auto* action = new NavigationAction(target,menu);
             menu->addAction(action);
@@ -182,6 +212,156 @@ void Workspace::buildNavigation() {
         }
         menu->popup(tree_->viewport()->mapToGlobal(point));
     });
+}
+
+void Workspace::threadHistoryAction(const QString& action) {
+    const auto project = projectId_, id = threadId_, title = selectedTitle_;
+    const auto eligible = [this,action,project,id,title] {
+        const auto state = sessions_.Snapshot();
+        if (projectPending_ || !projects_.ProjectsReady() || project != projectId_ || id != threadId_ ||
+            id.isEmpty() || !current(state) || state.value("busy").toBool() ||
+            (action != "archive" && !state.value("canSend").toBool())) return false;
+        for (const auto& entry : state.value("threads").toArray()) {
+            const auto row = entry.toObject();
+            if (row.value("id") == id)
+                return row.value("canDelete").toBool() && !row.value("isSubAgent").toBool() &&
+                    row.value("title").toString().simplified() == title;
+        }
+        return false;
+    };
+    if (!eligible()) { schedule(); return; }
+    const bool fork = action == "fork", archive = action == "archive";
+    const auto verb = fork ? QStringLiteral("创建分支") :
+                      archive ? QStringLiteral("归档会话") : QStringLiteral("压缩上下文");
+    auto* box = new QMessageBox(QMessageBox::Question,verb,{},QMessageBox::Yes | QMessageBox::Cancel,this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setObjectName(action + "ThreadDialog");
+    box->setTextFormat(Qt::PlainText);
+    box->setText(QStringLiteral("%1 · %2").arg(verb,title));
+    box->setInformativeText(fork ? QStringLiteral("从此会话的历史创建独立会话，原会话保留。") :
+        archive ? QStringLiteral("会话将从项目树中移除，可在项目的“已归档会话”中恢复。") :
+        QStringLiteral("Codex 将压缩当前上下文，可能调用模型并产生费用。"));
+    box->button(QMessageBox::Yes)->setText(verb);
+    box->button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
+    box->setDefaultButton(QMessageBox::Cancel);
+    connect(box,&QDialog::finished,this,[this,eligible,project,id,action](int decision) {
+        if (decision != QMessageBox::Yes) return;
+        if (!eligible()) { warn(this,QStringLiteral("会话状态已变化，请重新核对。")); return; }
+        sessions_.HistoryAction(action,id,[self=QPointer<Workspace>(this),project,id](QJsonObject,QString error) {
+            if (!self || !self->sessionSubscription_ || self->projects_.ActiveProjectId() != project) return;
+            if (!error.isEmpty() && self->threadId_ == id) warn(self,error);
+            self->schedule();
+        });
+        schedule();
+    });
+    box->open();
+}
+
+void Workspace::browseHistory(bool archived) {
+    if (projectPending_ || !projects_.ProjectsReady() || projectId_.isEmpty() ||
+        !current(sessions_.Snapshot()) || (historyDialog_ && historyDialog_->isVisible())) return;
+    auto* dialog = new QDialog(this);
+    historyDialog_ = dialog;
+    dialog->setObjectName("projectHistoryDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(archived ? QStringLiteral("已归档会话") : QStringLiteral("搜索历史"));
+    auto* layout = new QVBoxLayout(dialog);
+    layout->setContentsMargins(18,16,18,16);
+    layout->setSpacing(10);
+    for (const auto& project : projects_.Projects()) if (project.id == projectId_) {
+        auto* title = label("agentTitle",project.name);
+        title->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        layout->addWidget(title);
+        break;
+    }
+    auto* query = field("historySearchText",QStringLiteral("输入关键词，搜索当前项目的历史会话"));
+    new InputComposition(query);
+    auto* search = button("historySearchButton",QStringLiteral("搜索"));
+    auto* row = new QHBoxLayout;
+    row->addWidget(query,1);
+    row->addWidget(search);
+    layout->addLayout(row);
+    query->setVisible(!archived);
+    search->setVisible(!archived);
+    auto* results = new QListWidget;
+    results->setObjectName("historyResults");
+    results->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    results->setTextElideMode(Qt::ElideRight);
+    layout->addWidget(results,1);
+    auto* status = label("historyStatus",QStringLiteral("输入关键词后按回车搜索。"));
+    status->setWordWrap(true);
+    layout->addWidget(status);
+    auto* buttons = new QHBoxLayout;
+    auto* close = button("closeHistoryButton",QStringLiteral("关闭"));
+    auto* open = button("openHistoryButton",archived ? QStringLiteral("恢复会话") : QStringLiteral("打开会话"),true);
+    buttons->addStretch();
+    buttons->addWidget(close);
+    buttons->addWidget(open);
+    layout->addLayout(buttons);
+    open->setEnabled(false);
+    search->setEnabled(false);
+    connect(close,&QPushButton::clicked,dialog,&QDialog::reject);
+    connect(query,&QLineEdit::textChanged,dialog,[results,search,status](const QString& term) {
+        results->clear();
+        search->setEnabled(!term.trimmed().isEmpty());
+        status->setText(QStringLiteral("输入关键词后按回车搜索。"));
+    });
+    connect(results,&QListWidget::currentRowChanged,dialog,[open](int index) { open->setEnabled(index >= 0); });
+    const auto valid = [self=QPointer<Workspace>(this),guard=QPointer<QDialog>(dialog),project=projectId_] {
+        return self && guard && guard->isVisible() && self->historyDialog_ == guard &&
+            self->projects_.ActiveProjectId() == project && self->projectId_ == project;
+    };
+    const auto load = [this,valid,query,search,status,results,archived] {
+        if (!valid() || !query->isEnabled() || (!archived && query->text().trimmed().isEmpty())) return;
+        results->clear();
+        query->setEnabled(false);
+        search->setEnabled(false);
+        status->setText(QStringLiteral("正在查询 Codex…"));
+        sessions_.HistoryAction(archived ? "archived" : "search",query->text().trimmed(),
+            [valid,query,search,status,results,archived](const QJsonObject& reply,const QString& error) {
+                if (!valid()) return;
+                query->setEnabled(true);
+                search->setEnabled(true);
+                if (!error.isEmpty()) { status->setText(error); return; }
+                for (const auto& value : reply.value("data").toArray()) {
+                    const auto row = value.toObject();
+                    const auto id = row.value("id").toString();
+                    if (id.isEmpty()) continue;
+                    const auto title = row.value("title").toString().simplified();
+                    auto* item = new QListWidgetItem(title.isEmpty() || title == id ? QStringLiteral("新会话") : title,results);
+                    item->setData(Qt::UserRole,id);
+                    item->setToolTip((title + "\n" + id).toHtmlEscaped());
+                }
+                status->setText(results->count() ? QStringLiteral("共 %1 个会话").arg(results->count()) :
+                    archived ? QStringLiteral("当前项目没有已归档会话。") : QStringLiteral("未找到匹配的会话。"));
+            });
+    };
+    connect(query,&QLineEdit::returnPressed,dialog,load);
+    connect(search,&QPushButton::clicked,dialog,load);
+    connect(open,&QPushButton::clicked,dialog,[this,dialog,valid,results,status,open,archived] {
+        if (!valid() || !results->currentItem() || !current(sessions_.Snapshot())) return;
+        const auto id = results->currentItem()->data(Qt::UserRole).toString();
+        if (!archived) {
+            search_->clear();
+            dialog->accept();
+            if (id != threadId_) sessions_.SelectThread(id);
+            schedule();
+            return;
+        }
+        results->setEnabled(false);
+        open->setEnabled(false);
+        status->setText(QStringLiteral("正在恢复会话…"));
+        sessions_.HistoryAction("unarchive",id,[valid,results,dialog,status,open](QJsonObject,QString error) {
+            if (!valid()) return;
+            if (error.isEmpty()) { dialog->accept(); return; }
+            results->setEnabled(true);
+            open->setEnabled(true);
+            status->setText(error);
+        });
+    });
+    dialog->resize(490,375);
+    dialog->open();
+    if (archived) load();
 }
 
 void Workspace::updateTree(const QJsonArray& threads, bool creating) {
@@ -281,7 +461,7 @@ void Workspace::filterTree() {
 
 void Workspace::startThread(const QString& profile, const QString& permission) {
     const auto state = sessions_.Snapshot();
-    if (!current(state) || state.value("creatingThread").toBool()) return;
+    if (projectPending_ || !projects_.ProjectsReady() || !current(state) || state.value("creatingThread").toBool()) return;
     sessions_.NewThread(projectId_,profile,permission);
     // Lock navigation before the next input event instead of waiting for the render timer.
     render();
@@ -323,6 +503,17 @@ void Workspace::chooseThreadModel(const QString& preferred) {
     actions->addWidget(cancel);
     actions->addWidget(create);
     layout->addLayout(actions);
+    const auto validate = [this,selector,create,note,description=note->text()] {
+        AgentModelProfile model;
+        QString error;
+        const auto id = selector->currentData().toString();
+        const bool available = !id.isEmpty() && models_.ResolveModelProfile(id,model,error);
+        create->setEnabled(available);
+        note->setText(available ? description : error.isEmpty() ? QStringLiteral("正在核对模型服务…") : error);
+    };
+    connect(selector,&QComboBox::currentIndexChanged,dialog,validate);
+    connect(refresh_,&QTimer::timeout,dialog,validate);
+    validate();
     connect(cancel,&QPushButton::clicked,dialog,&QDialog::reject);
     connect(create,&QPushButton::clicked,dialog,[this,dialog,selector,mode,project=projectId_,thread=threadId_] {
         const auto id = selector->currentData().toString();
@@ -339,8 +530,14 @@ void Workspace::chooseThreadModel(const QString& preferred) {
     dialog->open();
 }
 
+void Workspace::projectPending(bool pending) {
+    projectPending_ = pending;
+    projectsChanged_ = true;
+    render();
+}
+
 void Workspace::openProject() {
-    if (sessions_.Snapshot().value("creatingThread").toBool()) return;
+    if (projectPending_ || !projects_.ProjectsReady() || sessions_.Snapshot().value("creatingThread").toBool()) return;
     auto* dialog = new QDialog(this);
     dialog->setObjectName("newProjectDialog");
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -382,19 +579,44 @@ void Workspace::openProject() {
     });
     connect(cancel,&QPushButton::clicked,dialog,&QDialog::reject);
     connect(save,&QPushButton::clicked,dialog,[this,dialog,root,name,error] {
-        if (sessions_.Snapshot().value("creatingThread").toBool()) {
-            error->setText(QStringLiteral("请等新会话创建完成后再添加项目。"));
+        if (projectPending_ || !projects_.ProjectsReady() || sessions_.Snapshot().value("creatingThread").toBool()) {
+            error->setText(QStringLiteral("请等当前操作完成后再添加项目。"));
             return;
         }
-        QString message;
-        if (!projects_.OpenProject(root->text(),message)) { error->setText(message); return; }
+        const auto path = QDir::fromNativeSeparators(root->text().trimmed());
+        if (path.isEmpty() || !QDir::isAbsolutePath(path) || path.startsWith(':') || path.contains(QChar::Null)) {
+            error->setText(QStringLiteral("请选择项目目录或填写本机绝对路径。"));
+            root->setFocus();
+            return;
+        }
         const auto title = name->text().trimmed();
-        if (!title.isEmpty() && !projects_.RenameProject(projects_.ActiveProjectId(), title, message)) {
-            error->setText(QStringLiteral("已添加项目，名称未保存。") + message);
-            return;
-        }
-        search_->clear();
-        dialog->accept();
+        error->setText(QStringLiteral("正在核对项目和原生会话…"));
+        dialog->setEnabled(false);
+        projectPending(true);
+        projects_.OpenProject(path,title,[self=QPointer<Workspace>(this),form=QPointer<QDialog>(dialog),error](QString reason) {
+            if (!self || !self->projectPending_) return;
+            self->projectPending(false);
+            if (!form) {
+                if (!reason.isEmpty()) warn(self,reason);
+                return;
+            }
+            form->setEnabled(true);
+            if (!reason.isEmpty()) { error->setText(reason); return; }
+            self->search_->clear();
+            form->accept();
+            const auto id = self->projects_.ActiveProjectId();
+            for (const auto& project : self->projects_.Projects()) {
+                if (project.id != id || project.rootDriveIdentity.isEmpty()) continue;
+                auto* notice = new QMessageBox(QMessageBox::Information,QStringLiteral("映射盘项目已添加"),
+                    QStringLiteral("映射盘目录仅支持创建原生项目，不会自动导入同一目录下未分配的历史会话。"),
+                    QMessageBox::Ok,self);
+                notice->setObjectName("mappedProjectNotice");
+                notice->setAttribute(Qt::WA_DeleteOnClose);
+                notice->button(QMessageBox::Ok)->setText(QStringLiteral("知道了"));
+                notice->open();
+                break;
+            }
+        });
     });
     dialog->resize(528, dialog->sizeHint().height());
     dialog->open();
@@ -462,8 +684,13 @@ void Workspace::renameProject() {
         dialog->setOkButtonText(QStringLiteral("保存"));
         dialog->setCancelButtonText(QStringLiteral("取消"));
         connect(dialog,&QInputDialog::textValueSelected,this,[this,id=project.id](const QString& text) {
-            QString error;
-            if (!projects_.RenameProject(id,text,error)) warn(this,error);
+            if (projectPending_ || !projects_.ProjectsReady() || id != projects_.ActiveProjectId()) return;
+            projectPending(true);
+            projects_.RenameProject(id,text.trimmed(),[self=QPointer<Workspace>(this)](QString error) {
+                if (!self || !self->projectPending_) return;
+                self->projectPending(false);
+                if (!error.isEmpty()) warn(self,error);
+            });
         });
         dialog->open();
         break;
@@ -471,7 +698,7 @@ void Workspace::renameProject() {
 }
 
 bool Workspace::canRemoveProject(const QJsonObject& state) const {
-    return !projectId_.isEmpty() && current(state) && !state.value("creatingThread").toBool()
+    return !projectPending_ && projects_.ProjectsReady() && !projectId_.isEmpty() && current(state) && !state.value("creatingThread").toBool()
         && state.value("canRemoveProject").toBool();
 }
 
@@ -483,10 +710,13 @@ void Workspace::removeProject() {
                                     QMessageBox::Yes | QMessageBox::Cancel,this);
         box->setObjectName("removeProjectDialog");
         box->setTextFormat(Qt::PlainText);
-        box->setText(QStringLiteral("从工作台移除“%1”？\n项目目录和原生会话文件会保留。").arg(project.name));
+        const auto note = project.rootDriveIdentity.isEmpty()
+            ? QStringLiteral("重新添加同一目录可找回未分配的会话。")
+            : QStringLiteral("映射盘项目重新添加后不会自动导入原会话。");
+        box->setText(QStringLiteral("删除项目“%1”？\n保留目录和会话历史。%2").arg(project.name,note));
         box->setInformativeText(QDir::toNativeSeparators(project.path));
         box->setAttribute(Qt::WA_DeleteOnClose);
-        box->button(QMessageBox::Yes)->setText(QStringLiteral("移除"));
+        box->button(QMessageBox::Yes)->setText(QStringLiteral("删除项目"));
         box->button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
         box->setDefaultButton(QMessageBox::Cancel);
         connect(box,&QDialog::finished,this,[this,id=project.id](int decision) {
@@ -495,13 +725,13 @@ void Workspace::removeProject() {
                 warn(this,QStringLiteral("项目状态已变化，请先处理进行中的任务或审批。"));
                 return;
             }
-            QString error;
-            if (!projects_.RemoveProject(id,error)) warn(this,error);
-            else {
-                drafts_.removeIf([&](auto it) { return it.key().first == id; });
-                threadId_.clear();
-                input_->clear();
-            }
+            projectPending(true);
+            projects_.RemoveProject(id,[self=QPointer<Workspace>(this),id](QString error) {
+                if (!self || !self->projectPending_) return;
+                self->projectPending(false);
+                if (!error.isEmpty()) warn(self,error);
+                else self->drafts_.removeIf([&](auto it) { return it.key().first == id; });
+            });
         });
         box->open();
         break;

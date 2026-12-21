@@ -1,5 +1,6 @@
 #include "IProjectModule.h"
 #include "ISessionModule.h"
+#include "ICodexAdapterModule.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -13,7 +14,6 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QLockFile>
-#include <QRegularExpression>
 #include <QScopeGuard>
 #include <qt_windows.h>
 #endif
@@ -22,7 +22,12 @@ namespace {
 class ProjectView final : public AgentApp::IAgentView {
     IProjectModule* projects_ = nullptr;
     ISessionModule* sessions_ = nullptr;
-    bool removedWhileConnected_ = false;
+    ICodexAdapterModule* adapter_ = nullptr;
+    QString stage_, first_, second_, originalId_, secondId_, failure_;
+    const QString name_ = QStringLiteral("保留在列表中的工程");
+    int step_ = 0, changes_ = 0;
+    quint64 subscribed_ = 0;
+    bool waiting_ = false;
 
 #ifdef Q_OS_WIN
     bool staleMarkerVerified_ = true;
@@ -49,15 +54,15 @@ class ProjectView final : public AgentApp::IAgentView {
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
         return AgentGetModule(api, projects_, ProjectModule)
-            && (qEnvironmentVariable("AGENT_PROJECT_STAGE") != "reopen"
-                || AgentGetModule(api, sessions_, SessionModule));
+            && AgentGetModule(api, adapter_, CodexAdapterModule)
+            && AgentGetModule(api, sessions_, SessionModule);
     }
 
-    bool renameFirst(const QString& id, const QString& name, QString& error) {
+    bool selectFirst(const QString& id, QString& error) {
 #ifdef Q_OS_WIN
         // Exercise atomic snapshot replacement through the production project transaction.
         QDir profile(projects_->DataDirectory());
-        const auto path = profile.filePath("desktop-projects.json");
+        const auto path = profile.filePath("project-selection.json");
         const auto read = [&] {
             QFile file(path);
             return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
@@ -67,8 +72,7 @@ class ProjectView final : public AgentApp::IAgentView {
         };
         const auto original = read();
         const auto before = files();
-        const auto label = projects_->Projects().first().name;
-        if (original.isEmpty() || label == name) return false;
+        if (original.isEmpty() || projects_->ActiveProjectId() == id) return false;
         for (const bool allow : {false, true}) {
             const auto share = FILE_SHARE_READ | FILE_SHARE_WRITE | (allow ? FILE_SHARE_DELETE : 0);
             const auto held = CreateFileW(QDir::toNativeSeparators(path).toStdWString().c_str(),
@@ -76,121 +80,212 @@ class ProjectView final : public AgentApp::IAgentView {
             if (held == INVALID_HANDLE_VALUE) return false;
             const auto close = qScopeGuard([&] { CloseHandle(held); });
             error.clear();
-            if (projects_->RenameProject(id, name, error) != allow || files() != before) return false;
+            if (!projects_->SelectProject(id, error) || projects_->ActiveProjectId() != id
+                || files() != before || projects_->ProjectError().isEmpty() != allow) return false;
             if (!allow) {
-                if (read() != original || projects_->Projects().first().name != label ||
-                    !error.contains(QRegularExpression(QStringLiteral("\\[stage=atomic_replace win32=[1-9][0-9]*\\]$"))))
-                    return false;
+                if (read() != original) return false;
                 continue;
             }
             QByteArray bytes(original.size() + 1, '\0');
             DWORD count = 0;
             if (!ReadFile(held, bytes.data(), DWORD(bytes.size()), &count, nullptr)
                 || bytes.left(count) != original) return false;
-            const auto saved = QJsonDocument::fromJson(read()).object()["projects"].toArray();
-            if (saved.size() != 1 || saved.first().toObject()["name"].toString() != name) return false;
+            if (QJsonDocument::fromJson(read()).object()["activeProject"] != id) return false;
         }
         return true;
 #else
-        return projects_->RenameProject(id, name, error);
+        return projects_->SelectProject(id, error);
 #endif
     }
 
     bool Launch(AgentApp::AgentViewApi*) override {
-        const auto stage = qEnvironmentVariable("AGENT_PROJECT_STAGE");
+        stage_ = qEnvironmentVariable("AGENT_PROJECT_STAGE");
         const QDir base(qEnvironmentVariable("AGENT_PROJECT_ROOT"));
-        const auto first = base.filePath(QStringLiteral("工程 A & B"));
-        const auto second = base.filePath("second");
-        const auto name = QStringLiteral("保留在列表中的工程");
-        QString error;
-        AgentProject project;
-        const auto check = [&](bool valid, const char* step) {
-            if (!valid) qCritical() << stage << step << error;
-            return valid;
-        };
-        // Only the production module may reject malformed project metadata.
-        // If launch got this far, return success so the negative test fails.
-        if (stage == "damaged") return true;
+        first_ = base.filePath(QStringLiteral("工程 A & B"));
+        second_ = base.filePath("second");
 #ifdef Q_OS_WIN
-        if (!check(staleMarkerVerified_, "failed to seed abandoned profile lock")) return false;
+        if (!staleMarkerVerified_) return false;
 #endif
-        if (stage == "removed")
-            return check(projects_->Projects().isEmpty() && projects_->ActiveProjectId().isEmpty(),
-                         "removed projects reappeared on restart");
-        if (stage == "reopen")
-            return check(projects_->Projects().isEmpty() && projects_->OpenProject(first, error)
-                         && projects_->ActiveProjectId() == qEnvironmentVariable("AGENT_PROJECT_ID"),
-                         "reopening the same project lost its identity");
-        if (stage == "restore") {
-            const auto rows = projects_->Projects();
-            const auto id = projects_->ActiveProjectId();
-            if (!check(rows.size() == 2 && !id.isEmpty() && projects_->CheckProjectRoot(id, project, error)
-                    && project.id == id && project.name == name && QFileInfo(project.path) == QFileInfo(first),
-                    "active project identity or name changed")) return false;
-            const auto other = rows.first().id == id ? rows.last().id : rows.first().id;
-            if (!check(projects_->RemoveProject(other, error) && projects_->Projects().size() == 1
-                    && projects_->ActiveProjectId() == id, "unrelated removal changed the active project")) return false;
-            if (!check(!projects_->SelectProject(other, error) && !projects_->RemoveProject(other, error)
-                    && !projects_->CheckProjectRoot(other, project, error), "removed ID remains usable")) return false;
-            return check(projects_->RemoveProject(id, error) && projects_->Projects().isEmpty()
-                         && projects_->ActiveProjectId().isEmpty(), "last project removal");
-        }
-        if (stage == "identity")
-            return check(!projects_->CheckProjectRoot(projects_->ActiveProjectId(), project, error)
-                         && !error.isEmpty(), "changed project or drive identity accepted");
-        if (!check(stage == "fresh" && projects_->Projects().isEmpty(), "unexpected fixture state")) return false;
-        if (!check(!projects_->OpenProject(base.filePath("plain.txt"), error)
-                && !projects_->OpenProject("second", error)
-                && !projects_->OpenProject(base.filePath("second/../second"), error)
-                && projects_->Projects().isEmpty(), "invalid directory became a project")) return false;
-        if (!check(projects_->OpenProject(first, error), "open first project")) return false;
-        const auto id = projects_->ActiveProjectId();
-        if (!check(!id.isEmpty() && projects_->CheckProjectRoot(id, project, error)
-                && QFileInfo(project.path) == QFileInfo(first)
-                && project.rootDriveIdentity.isEmpty() == !qEnvironmentVariableIsSet("AGENT_PROJECT_MAPPED")
-                && projects_->OpenProject(first, error) && projects_->Projects().size() == 1
-                && projects_->ActiveProjectId() == id, "duplicate project or invalid binding")) return false;
-        if (!check(!projects_->RenameProject(id, QStringLiteral("   "), error)
-                && !projects_->RenameProject("unknown", name, error), "invalid rename succeeded")) return false;
-        int changed = 0;
-        const auto subscription = projects_->Subscribe([&] { ++changed; });
-        const bool renamed = renameFirst(id, name, error);
-        projects_->Unsubscribe(subscription);
-        if (!check(renamed && changed == 1 && projects_->OpenProject(second, error)
-                && projects_->ActiveProjectId() != id && projects_->SelectProject(id, error)
-                && projects_->Projects().size() == 2 && projects_->ActiveProjectId() == id && changed == 1,
-                "rename, selection or listener lifetime")) return false;
-        return true;
+        return base.isAbsolute();
     }
 
-    void Update(AgentApp::AgentViewApi*) override {
-        if (!sessions_) return;
-        const auto state = sessions_->Snapshot();
-        if (!state["error"].toString().isEmpty()) throw std::runtime_error(state["error"].toString().toStdString());
-        if (!state["canSend"].toBool()) return;
-        const auto threads = state["threads"].toArray();
-        if (state["projectId"] != projects_->ActiveProjectId() || state["threadId"] != "returning"
-            || threads.size() != 1 || threads.first().toObject()["id"] != "returning"
-            || state["permission"] != "read-only" || state["profileId"] != "local")
-            throw std::runtime_error("Restored a foreign thread or changed its read-only binding");
-        if (!removedWhileConnected_) {
-            removedWhileConnected_ = true;
-            const auto saved = projects_->Projects().first();
-            QString error;
-            if (!projects_->RemoveProject(saved.id, error)) throw std::runtime_error(error.toStdString());
-            const auto cleared = sessions_->Snapshot();
-            if (!cleared["threadId"].toString().isEmpty() || !cleared["threads"].toArray().isEmpty()
-                || !cleared["messages"].toArray().isEmpty() || cleared["canSend"].toBool())
-                throw std::runtime_error("Project removal kept the old thread active");
-            if (!projects_->OpenProject(saved.path, error) || projects_->ActiveProjectId() != saved.id)
-                throw std::runtime_error("Re-adding a removed project changed its identity");
-            return;
-        }
-        std::puts("Read-only selection restored after connected project removal");
+    static void require(bool valid, const char* step) {
+        if (!valid) throw std::runtime_error(step);
+    }
+
+    IProjectModule::Completion done(bool success = true) {
+        waiting_ = true;
+        return [this, success, previous = step_](QString error) {
+            if (!waiting_ || previous != step_) failure_ = "Repeated or stale completion";
+            else if (success != error.isEmpty()) failure_ = error.isEmpty() ? QStringLiteral("Unexpected success") : error;
+            waiting_ = false;
+            ++step_;
+        };
+    }
+
+    void finish() {
+        std::fprintf(stdout, "PROJECT_OK %s\n", qPrintable(stage_));
+        std::fflush(stdout);
         QCoreApplication::quit();
     }
 
-    void Release(AgentApp::AgentViewApi*) override {}
+    void fresh() {
+        QString error;
+        AgentProject checked;
+        const auto id = projects_->ActiveProjectId();
+        const auto rows = projects_->Projects();
+        switch (step_) {
+        case 0:
+            require(rows.isEmpty(), "Unexpected initial projects");
+            return projects_->OpenProject(QFileInfo(first_).dir().filePath("plain.txt"), {}, done(false));
+        case 1: return projects_->OpenProject("second", {}, done(false));
+        case 2: return projects_->OpenProject(second_ + "/../second", {}, done(false));
+        case 3:
+            require(rows.isEmpty(), "Invalid project accepted");
+            return projects_->OpenProject(first_, {}, done());
+        case 4:
+            require(rows.size() == 1 && projects_->CheckProjectRoot(id, checked, error)
+                    && QFileInfo(checked.path) == QFileInfo(first_)
+                    && checked.rootDriveIdentity.isEmpty() == !qEnvironmentVariableIsSet("AGENT_PROJECT_MAPPED"),
+                    "Invalid native project binding");
+            originalId_ = id;
+            return projects_->OpenProject(first_, {}, done());
+        case 5:
+            require(rows.size() == 1 && id == originalId_, "Duplicate native project");
+            return projects_->RenameProject(id, QStringLiteral("   "), done(false));
+        case 6: return projects_->RenameProject("unknown", name_, done(false));
+        case 7: return projects_->RenameProject(id, name_, done(false)); // Explicit RPC failure.
+        case 8:
+            require(rows.first().name != name_, "Rejected rename changed the project");
+            subscribed_ = projects_->Subscribe([this] { ++changes_; });
+            return projects_->RenameProject(id, name_, done());
+        case 9:
+            require(rows.first().name == name_ && changes_ == 1, "Rename notification or snapshot");
+            projects_->Unsubscribe(subscribed_);
+            subscribed_ = 0;
+            projects_->SetNamedEmptyHints({"empty", "stale", "archived", "foreign", "child", "other", "temporary"});
+            return projects_->OpenProject(second_, QStringLiteral("第二个工程"), done());
+        case 10:
+            require(rows.size() == 2 && id != originalId_ && changes_ == 1, "Second project or listener lifetime");
+            require(selectFirst(originalId_, error) && projects_->ActiveProjectId() == originalId_,
+                    "Atomic selection failed");
+            return finish();
+        default: throw std::runtime_error("Unexpected project operation");
+        }
+    }
+
+    void reopen() {
+        if (step_ == 0 || step_ == 3) {
+            require(projects_->Projects().isEmpty(), "Removed project reappeared");
+            if (step_ == 3) {
+                const auto cleared = sessions_->Snapshot();
+                require(cleared["threadId"].toString().isEmpty() && cleared["threads"].toArray().isEmpty()
+                        && cleared["messages"].toArray().isEmpty() && !cleared["canSend"].toBool(),
+                        "Project removal kept an old thread active");
+            }
+            if (stage_ == "mapped-reopen") projects_->SetNamedEmptyHints({"empty", "archived"});
+            return projects_->OpenProject(first_, {}, done());
+        }
+        const auto state = sessions_->Snapshot();
+        if (!state["error"].toString().isEmpty()) throw std::runtime_error(state["error"].toString().toStdString());
+        const auto id = projects_->ActiveProjectId();
+        const auto threads = state["threads"].toArray();
+        if (stage_ == "mapped-reopen") {
+            QString error;
+            AgentProject selected;
+            require(projects_->CheckProjectRoot(id, selected, error) && !selected.rootDriveIdentity.isEmpty()
+                    && state["projectId"] == id && state["threadId"].toString().isEmpty()
+                    && threads.isEmpty() && !state["canSend"].toBool(), "Unverified mapped-drive history restored");
+        } else {
+            if (!state["canSend"].toBool()) return;
+            require(state["projectId"] == id && state["threadId"] == "returning" && threads.size() == 1
+                    && threads.first().toObject()["id"] == "returning" && state["permission"] == "read-only"
+                    && state["profileId"] == "local", "Foreign thread or changed read-only binding");
+        }
+        if (step_ == 1) {
+            require(id != qEnvironmentVariable("AGENT_PROJECT_ID"), "Reused deleted project ID");
+            originalId_ = id;
+            ++step_;
+            return projects_->RemoveProject(id, done());
+        }
+        if (step_ == 4) {
+            require(id != originalId_, "Incorrect second native import");
+            if (stage_ == "mapped-reopen") return finish();
+            waiting_ = true;
+            return sessions_->HistoryAction("archived", {}, [this](QJsonObject result, QString error) {
+                const auto rows = result["data"].toArray();
+                if (!error.isEmpty() || rows.size() != 1 || rows.first().toObject()["id"] != "past")
+                    failure_ = QStringLiteral("The re-imported archive is missing or contains unrelated threads");
+                waiting_ = false;
+                ++step_;
+            });
+        }
+        require(step_ == 5, "Unexpected archive confirmation");
+        finish();
+    }
+
+    void Update(AgentApp::AgentViewApi*) override {
+        if (!failure_.isEmpty()) throw std::runtime_error(failure_.toStdString());
+        if (waiting_) return;
+        if (stage_ == "bad-list" || stage_ == "duplicate-id") {
+            if (projects_->ProjectError().isEmpty()) return;
+            require(adapter_->Ready() && !projects_->ProjectsReady() && projects_->Projects().isEmpty(),
+                    "Bad native page exposed a partial snapshot");
+            return finish();
+        }
+        if (stage_ == "reconnect" && step_ == 1) {
+            require(!projects_->ProjectsReady() && !adapter_->Ready(), "Lost reply was treated as success");
+            ++step_;
+            return adapter_->Reconnect();
+        }
+        if (!projects_->ProjectsReady()) return;
+        const auto rows = projects_->Projects();
+        const auto id = projects_->ActiveProjectId();
+        QString error;
+        AgentProject checked;
+        if (stage_ == "fresh") return fresh();
+        if (stage_ == "reopen" || stage_ == "mapped-reopen") return reopen();
+        if (stage_ == "reconnect") {
+            if (!step_) return projects_->OpenProject(first_, {}, done(false));
+            if (step_ == 2) {
+                require(rows.size() == 1 && rows.first().id == id, "Committed project not recovered on reconnect");
+                return projects_->RemoveProject(id, done());
+            }
+            require(rows.isEmpty(), "Reconnected project not removed");
+        } else if (stage_ == "identity") {
+            require(!projects_->CheckProjectRoot(id, checked, error) && !error.isEmpty(),
+                    "Changed project drive identity accepted");
+        } else if (stage_ == "selection" || stage_ == "unsupported") {
+            require(rows.size() == 2 && !projects_->ProjectError().isEmpty()
+                    && projects_->CheckProjectRoot(id, checked, error), "Unrelated valid project suppressed");
+            const auto other = rows.first().id == id ? rows.last().id : rows.first().id;
+            require(projects_->SelectProject(other, error) && projects_->ActiveProjectId() == other,
+                    "Local preference blocked switching");
+        } else if (stage_ == "restore") {
+            if (!step_) {
+                require(rows.size() == 2 && projects_->CheckProjectRoot(id, checked, error)
+                        && checked.id == id && checked.name == name_ && QFileInfo(checked.path) == QFileInfo(first_),
+                        "Native project selection or name changed");
+                originalId_ = id;
+                secondId_ = rows.first().id == id ? rows.last().id : rows.first().id;
+                return projects_->RemoveProject(secondId_, done());
+            }
+            if (step_ == 1) {
+                require(rows.size() == 1 && id == originalId_ && !projects_->SelectProject(secondId_, error)
+                        && !projects_->CheckProjectRoot(secondId_, checked, error), "Removed project still active");
+                return projects_->RemoveProject(secondId_, done(false));
+            }
+            if (step_ == 2) return projects_->RemoveProject(originalId_, done());
+            require(rows.isEmpty() && id.isEmpty(), "Last removal retained native selection");
+        } else {
+            require(stage_ == "removed" && rows.isEmpty() && id.isEmpty(), "Unknown stage or stale native list");
+        }
+        finish();
+    }
+
+    void Release(AgentApp::AgentViewApi*) override {
+        if (subscribed_) projects_->Unsubscribe(subscribed_);
+    }
 };
 }
 

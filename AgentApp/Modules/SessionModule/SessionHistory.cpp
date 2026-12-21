@@ -25,6 +25,14 @@ QString parentId(const QJsonObject& native) {
 }
 } // namespace
 
+bool SessionModule::ProjectRootThread(const QJsonObject& native) const {
+    return !project_.id.isEmpty() && native["projectId"] == project_.id
+        && sameRoot(native["cwd"].toString(), project_.path)
+        && parentId(native).isEmpty() && native["attachedToThreadId"].toString().isEmpty()
+        && (native["source"] == "vscode" || native["source"] == "appServer")
+        && !native["ephemeral"].toBool();
+}
+
 void SessionModule::Refresh() {
     const auto projectId = projects_->ActiveProjectId();
     ++listing_;
@@ -40,7 +48,9 @@ void SessionModule::Refresh() {
     archived_.clear();
     discovering_.clear();
     listingError_.clear();
+    if (!projects_->ProjectsReady()) return Notify();
     if (projectId != project_.id) {
+        if (history_) FinishHistory(history_, {}, QStringLiteral("项目已切换，请重新选择会话。"));
         ClearView();
         threads_.clear();
         order_.clear();
@@ -111,8 +121,7 @@ void SessionModule::DiscoverAgent(const QString& parent, const QString& child) {
 bool SessionModule::UpdateThread(const QJsonObject& native, bool listed, bool descendant) {
     const auto id = native["id"].toString();
     if (id.isEmpty() || removed_.contains(id) || archived_.contains(id)) return false;
-    const auto binding = bindings_.value(id);
-    if (!binding.isUndefined() && binding.toObject().value("projectId") != project_.id) return false;
+    if (project_.id.isEmpty()) return false;
     const auto source = native["source"].toObject();
     const auto spawn = source["subAgent"].toObject()["thread_spawn"].toObject();
     const auto owner = spawn["parent_thread_id"].toString();
@@ -121,16 +130,20 @@ bool SessionModule::UpdateThread(const QJsonObject& native, bool listed, bool de
     const auto actualParent = parent.isEmpty() ? owner : parent;
     if (!actualParent.isEmpty() && (actualParent == id || removed_.contains(actualParent))) return false;
     const auto known = threads_.constFind(id);
-    if (!actualParent.isEmpty() && (!binding.isUndefined() ||
-        (known != threads_.cend() && (!known->child || (!known->parent.isEmpty() && known->parent != actualParent)))))
+    if (!actualParent.isEmpty() && known != threads_.cend()
+        && (!known->child || (!known->parent.isEmpty() && known->parent != actualParent)))
         return false;
+    // A root must have the current native project ID. Spawned threads
+    // without an assignment require an already verified parent edge.
+    const bool verifiedChild = !actualParent.isEmpty() && threads_.contains(actualParent)
+        && (descendant || (known != threads_.cend() && known->parent == actualParent));
+    if (native["projectId"] != project_.id && !(verifiedChild && native["projectId"].isNull())) return false;
     // A spawned agent can work in another directory. Only an ancestor query
     // rooted in this project or a previously verified edge can attest to it.
-    if (!sameRoot(native["cwd"].toString(), project_.path)
-        && (actualParent.isEmpty() || !threads_.contains(actualParent)
-            || (!descendant && (known == threads_.cend() || known->parent != actualParent)))) return false;
+    if (!sameRoot(native["cwd"].toString(), project_.path) && !verifiedChild) return false;
     if (!threads_.contains(id)) order_.prepend(id);
     auto& thread = threads_[id];
+    thread.provider = native["modelProvider"].toString();
     if (!actualParent.isEmpty()) {
         thread.parent = actualParent;
         discovering_.remove(id);
@@ -146,12 +159,12 @@ bool SessionModule::UpdateThread(const QJsonObject& native, bool listed, bool de
         if (!nickname.isEmpty()) thread.preview = nickname;
     }
     if (thread.activeTurn.isEmpty() && (!listed || thread.lastEvent != listing_))
-        thread.status = native["status"].toObject()["type"].toString();
+        thread.setStatus(native["status"].toObject());
     return true;
 }
 
 void SessionModule::ListThreads(QString cursor, QStringList ids, QSet<QString> seen) {
-    QJsonObject params{{"cwd", project_.path}, {"modelProviders", QJsonArray{}}, {"limit", 100},
+    QJsonObject params{{"projectId", project_.id}, {"cwd", project_.path}, {"modelProviders", QJsonArray{}}, {"limit", 100},
                        {"sourceKinds", QJsonArray{"vscode", "appServer", "subAgent", "subAgentThreadSpawn"}},
                        {"sortKey", "updated_at"}};
     if (!cursor.isEmpty()) params.insert("cursor", cursor);
@@ -183,30 +196,22 @@ void SessionModule::ListThreads(QString cursor, QStringList ids, QSet<QString> s
         listing->generation = generation;
         listing->selection = current_.isEmpty() ? selected_.value(project_.id).toString() : current_;
         listing->listed = QSet<QString>(ids.cbegin(), ids.cend());
-        bool changed = false;
-        for (auto it = bindings_.begin(); it != bindings_.end(); ++it) {
-            auto binding = it.value().toObject();
-            if (binding["projectId"] != project_.id || !binding["namedEmpty"].toBool()) continue;
-            const auto id = it.key();
-            if (listing->listed.contains(id)) {
-                binding.remove("namedEmpty");
-                it.value() = binding;
-                changed = true;
-            } else if (!threads_.value(id).fresh && !deleting_.contains(id) && !removed_.contains(id)
+        const auto before = namedEmpty_.size();
+        namedEmpty_.subtract(listing->listed);
+        if (before != namedEmpty_.size()) SavePreferences();
+        for (const auto& id : std::as_const(namedEmpty_)) {
+            if (!threads_.value(id).fresh && !deleting_.contains(id) && !removed_.contains(id)
                        && !archived_.contains(id)) {
                 if (id == listing->selection) listing->hints.prepend(id);
                 else listing->hints.append(id);
             }
         }
-        if (changed) SaveBindings();
         for (const auto& id : std::as_const(ids)) {
             if (threads_.value(id).child || deleting_.contains(id)) continue;
             unverifiedRoots_.insert(id);
             if (id == listing->selection) listing->roots.prepend(id);
             else listing->roots.append(id);
         }
-        if (listing->selection.isEmpty() && !listing->roots.isEmpty())
-            listing->selection = listing->roots.first();
         for (const auto& id : std::as_const(order_)) {
             if (listing->listed.contains(id)) continue;
             const auto thread = threads_.value(id);
@@ -262,7 +267,7 @@ void SessionModule::FilterArchived(const std::shared_ptr<Listing>& listing) {
     // native store exclude them without scanning unrelated archived history.
     QStringList ids;
     while (!listing->hints.isEmpty() && ids.size() < 100) ids.append(listing->hints.takeFirst());
-    QJsonObject params{{"archived", true}, {"includedThreadIds", QJsonArray::fromStringList(ids)},
+    QJsonObject params{{"archived", true}, {"projectId", project_.id}, {"includedThreadIds", QJsonArray::fromStringList(ids)},
                        {"modelProviders", QJsonArray{}}, {"sourceKinds", QJsonArray{"vscode", "appServer"}},
                        {"limit", 100}};
     Request("thread/list", params, [this, listing, ids](const QJsonObject& result, const QString& error) {
@@ -291,12 +296,8 @@ void SessionModule::ReadNamedEmpty(const std::shared_ptr<Listing>& listing, cons
     Request("thread/read", {{"threadId", id}, {"includeTurns", false}},
         [this, listing, id](const QJsonObject& result, const QString& error) {
             if (listing->generation != listing_) return;
-            const auto binding = bindings_.value(id).toObject();
             const auto thread = result["thread"].toObject();
-            if (error.isEmpty() && binding["projectId"] == project_.id && binding["namedEmpty"].toBool()
-                && thread["id"] == id && sameRoot(thread["cwd"].toString(), project_.path)
-                && (thread["source"] == "vscode" || thread["source"] == "appServer")
-                && parentId(thread).isEmpty() && thread["attachedToThreadId"].toString().isEmpty()
+            if (error.isEmpty() && namedEmpty_.contains(id) && ProjectRootThread(thread) && thread["id"] == id
                 && !thread["ephemeral"].toBool(true) && thread["historyMode"] == "paginated"
                 && !thread["name"].toString().trimmed().isEmpty() && thread["preview"] == ""
                 && !deleting_.contains(id) && UpdateThread(thread, true)) {
@@ -304,7 +305,7 @@ void SessionModule::ReadNamedEmpty(const std::shared_ptr<Listing>& listing, cons
                 listing->listed.insert(id);
                 unverifiedRoots_.insert(id);
                 listing->roots.prepend(id);
-            } else if (!error.isEmpty() && !removed_.contains(id)) {
+            } else if (!error.isEmpty() && !removed_.contains(id) && selected_.value(project_.id) == id) {
                 listingError_ = QStringLiteral("无法核对已命名的空会话，请刷新会话。");
             }
             --listing->active;
@@ -368,6 +369,15 @@ void SessionModule::RestoreSelection(Listing& listing) {
     auto chosen = listing.selection;
     if (listing.active && (!listing.listed.contains(chosen) || unverifiedRoots_.contains(chosen))) return;
     listing.selected = true;
+    if (chosen.isEmpty()) {
+        // A re-import can give the directory a new project ID. An old
+        // selection is a hint only after native membership is established.
+        for (const auto& entry : std::as_const(selected_)) {
+            if (!listing.listed.contains(entry.toString())) continue;
+            chosen = entry.toString();
+            break;
+        }
+    }
     if (!order_.contains(chosen)) {
         chosen.clear();
         for (const auto& id : std::as_const(order_)) {
@@ -401,6 +411,9 @@ void SessionModule::SelectThread(const QString& threadId) {
     const bool keepFullAccess = current_ == threadId && permission_ == "danger-full-access";
     ClearView(threadId);
     if (keepFullAccess) permission_ = QStringLiteral("danger-full-access");
+    // The connection already owns this subscription. Reading a thread
+    // before its first persisted turn may return a project-less snapshot.
+    if (threads_.value(threadId).fresh && live_.contains(threadId)) return OpenSelection();
     opening_ = true;
     Request("thread/read", {{"threadId", threadId}, {"includeTurns", false}},
         [this, view = view_](const QJsonObject& result, const QString& error) {
@@ -417,11 +430,11 @@ void SessionModule::SelectThread(const QString& threadId) {
 
 void SessionModule::OpenSelection() {
     SaveSelection();
-    if (threads_.value(current_).child || settingsChanged_ || !storageError_.isEmpty()) {
+    profile_ = ProfileFor(threads_.value(current_).provider);
+    if (threads_.value(current_).child) {
         LoadPage();
     } else if (profile_.isEmpty()) {
-        LoadPage();
-        Fail(QStringLiteral("此会话没有已核实的模型配置，仅供查看。"));
+        OpenFailure(QStringLiteral("此会话没有已核实的模型配置，仅供查看。"), false);
     } else if (CheckRoot()) Open(profile_, false);
 }
 
@@ -468,7 +481,8 @@ void SessionModule::LoadPage() {
                 || latest["status"] == "interrupted" || latest["status"] == "failed")) {
                 thread.lastFinished = thread.activeTurn;
                 thread.activeTurn.clear();
-                thread.status = "idle";
+                if (thread.status != "systemError") thread.status = "idle";
+                thread.activeFlags = {};
                 thread.activity.clear();
             }
         }
@@ -509,6 +523,8 @@ void SessionModule::LoadItems(const std::shared_ptr<Page>& page, const QString& 
             page->history.item(turnId, item, terminal || row["completedAtMs"].isDouble());
             auto& thread = threads_[current_];
             if (page->turns.first()["status"] == "inProgress" && thread.activeTurn == turnId) {
+                if (item["type"] == "fileChange" && !row["completedAtMs"].isDouble())
+                    FileChanges(current_, turnId, item["id"].toString(), item["changes"], false);
                 auto activityItem = item;
                 if (row["completedAtMs"].isDouble()) activityItem["completedAtMs"] = row["completedAtMs"];
                 thread.activity.history(turnId, activityItem);
