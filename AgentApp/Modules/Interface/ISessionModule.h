@@ -75,9 +75,29 @@ public:
     virtual bool ContinueDispatch(const QString& sessionId, const AgentCollaborationWork& expected, QString& error) = 0;
 };
 
+// One entry per explicit choice in document order. Positions and lengths use
+// the UTF-16 offsets shared by QString and QTextCursor, including the '$'.
+struct AgentSkillSpan {
+    int start = -1;
+    QString text;
+
+    static bool ExtendsName(QChar next) {
+        return (next.unicode() < 128 && next.isLetterOrNumber()) || next == '_' || next == '-' || next == ':';
+    }
+    bool Matches(const QString& body, const QString& name) const {
+        if (name.isEmpty() || start < 0 || text != '$' + name ||
+            start > body.size() - text.size() || QStringView(body).sliced(start, text.size()) != text)
+            return false;
+        const auto end = start + text.size();
+        return end == body.size() || !ExtendsName(body.at(end));
+    }
+    bool operator==(const AgentSkillSpan&) const = default;
+};
+
 struct AgentDraft {
     QString id, threadId, submissionId, text;
     INativeSkills::Selection skills;
+    QList<AgentSkillSpan> skillSpans;
 };
 
 struct AgentConversation {
@@ -119,9 +139,12 @@ public:
     virtual AgentConversation Conversation(const QString& sessionId) const = 0;
     virtual QList<AgentCollaborationWork> CollaborationWork(const QString& sessionId) const = 0;
     virtual bool Send(const QString& sessionId, const QString& text, QString& error,
-                      const INativeSkills::Selection& skills = {}) = 0;
-    // Move an exact draft to the composer. Copying text never consumes the draft.
+                      const INativeSkills::Selection& skills = {}, const QList<AgentSkillSpan>& skillSpans = {},
+                      const QString& draftId = {}) = 0;
+    // Reading an editable draft leaves the durable original in place. Resubmit
+    // with its id or explicitly discard it. A pending claim cannot be taken.
     virtual bool TakeDraft(const QString& sessionId, const QString& id, AgentDraft& draft, QString& error) = 0;
+    virtual bool DiscardDraft(const QString& sessionId, const QString& id, QString& error) = 0;
     // Read-only recovery probes must cover hidden claims as well as visible drafts.
     virtual QStringList PendingSubmissionIds(const QString& actor, const QString& thread) const = 0;
     // Call only after the native history uniquely identifies the active submission.

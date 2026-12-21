@@ -21,6 +21,9 @@ function(agent_test_weight category)
 endfunction()
 
 if(AGENTAPP_TEST_LINUX_ISOLATION OR APPLE)
+    if(APPLE)
+        agent_test_lock(isolation Agent.Tools.IsolationContracts)
+    endif()
     # VerificationOnly gains AGENT_VERIFY_GO and ProjectProtocol gains
     # AGENT_VERIFY_ISOLATED_EXEC only in this configuration. DirectResume stops
     # after readback. OutputRouting rejects invalid export requests before exec.
@@ -57,4 +60,8 @@ agent_test_lock(restart Agent.Execution.MissingRolloutRecovery
 
 # Keep a second slot free of competing work during 20,000 receipt writes,
 # projections and cleanup. Other tests still run beside it at -j3 and -j5.
-agent_test_weight(disk Agent.Context.ReceiptHistory Agent.Context.BudgetScale)
+agent_test_weight(disk Agent.Context.ReceiptHistory Agent.Context.BudgetScale Agent.Context.TaskHistory)
+if(APPLE)
+    # ProfileExit starts a new process for each uncertain and retired writer.
+    agent_test_lock(restart Agent.Context.TaskHistory Agent.Execution.ProfileExit)
+endif()

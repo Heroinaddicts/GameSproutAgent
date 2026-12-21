@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
         if (!plan.error.isEmpty() || !plan.guarded || QDir::cleanPath(plan.directory) != QDir::cleanPath(output) ||
             (!plan.fileName.isEmpty() && plan.fileName != data["filename"].toString())) return 4;
         if (!doc.partsRequired) return 5;
-        if (TaskIntent::detail::detect(original) == TaskIntent::detail::Goal::ReadOnly) return 6;
+        if (TaskIntent::decide(original).goal == TaskIntent::detail::Goal::ReadOnly) return 6;
         if (!previous.isEmpty() && (!doc.revision || !doc.hostBound || doc.suggestedName != previous ||
                                     doc.workflow != "standard" || doc.projectCommands)) return 7;
         std::puts(doc.pathOnly ? "path" : "model");
@@ -193,6 +193,51 @@ int main(int argc, char** argv) {
         {"Propose a design and implement it.", "spec"},
     };
     for (const auto& example : cases) expect(example.input, classify(example.input), example.mode);
+    // The same instruction reaches foreground planning and delegated work.
+    for (const QString& separator : {"？", "?", "：", ":", "。", "；", ";", "，", ",", "\n", "\r\n"}) {
+        const auto question = QStringLiteral("为什么失败") + separator;
+        const auto lookup = question + QStringLiteral("请查看日志");
+        const auto log = OutputIntent::planDocument(lookup,QDir::currentPath(),{}, "old.html");
+        if (explanationOnly(lookup) || !log.readOnly || log.projectCommands || log.verificationOnly ||
+            log.usesPriorDocument() || log.destination.guarded)
+            expect(lookup, "lost restriction", "read logs only");
+        for (const QString& file : {"main.cpp", "`main.cpp`", "“src/main.cpp”", "「src/文件？.cpp」"}) {
+            const auto edit = question + QStringLiteral("请把 ") + file + QStringLiteral(" 修改成新版本");
+            const auto document = OutputIntent::planDocument(edit,QDir::currentPath(),{},"old.html");
+            if (explanationOnly(edit) || document.workflow != "change" || document.readOnly ||
+                document.usesPriorDocument() || document.destination.guarded || !document.projectCommands)
+                expect(edit,"missed edit","new modification");
+        }
+        const auto verify = question + QStringLiteral("只运行本项目的单元测试，详见 README.md");
+        if (explanationOnly(verify) || !verificationOnly(verify))
+            expect(verify, "missed test", "managed verification");
+        const auto repair = QStringLiteral("先分析项目") + separator + QStringLiteral("然后修复故障");
+        if (classify(repair)!="debug") expect(repair,classify(repair),"debug");
+    }
+    for (const QString& text : {"只运行本项目的单元测试，详见 README.md", "请仅运行当前项目已有的集成测试",
+             "仅对本项目执行自动化测试，参考 `README.md`", "只将这个工程的回归测试重新运行一次",
+             "只跑该模块的测试。参考 docs/README.md", "Only run this project's existing unit tests. See README.md."}) {
+        const auto plan = OutputIntent::planDocument(text,QDir::currentPath(),{}, "old.html");
+        if (!plan.verificationOnly || !plan.readOnly || plan.projectCommands || plan.destination.guarded ||
+            !assignment({},text,"确认修复，修改代码").verificationOnly ||
+            !assignment(text,"新增功能","提交源文件").verificationOnly)
+            expect(text,"widened","managed verification");
+    }
+    for (const QString& text : {"严禁修改代码，分析项目", "不得修改代码，分析项目", "严禁直接修改本项目代码。",
+             "不得将 `main.cpp` 修改为新版本", "请勿对现有源文件进行任何修改。", "切勿修改已有文件",
+             "不准改动代码", "不能直接编辑代码", "禁止对 `main.cpp` 进行修改", "不允许对项目中的文件做任何修改",
+             "不得\n修改代码，查看日志", "为什么失败？不得修改代码，请分析日志", "You must not modify the source code.",
+             "Never directly edit the code.", "只运行本项目的测试，严禁执行命令"}) {
+        const auto plan = OutputIntent::planDocument(text,QDir::currentPath(),{}, "old.html");
+        if (!plan.readOnly || plan.projectCommands || plan.verificationOnly || plan.destination.guarded ||
+            assignment(text,"修复问题","编译通过").mode!="explore" ||
+            assignment({},"实现代码",text).mode!="explore")
+            expect(text,"widened","read-only");
+    }
+    for (const QString& text : {"为什么失败？示例：请把 `main.cpp` 修改成新版本",
+             "为什么失败？“请把 main.cpp 修改成新版本”", "为什么失败？\n> 请把 `main.cpp` 修改成新版本",
+             "为什么失败？请不要把 `main.cpp` 修改成新版本", "为什么失败？\n```\n修改代码\n```"})
+        if (!explanationOnly(text)) expect(text,"instruction","question only");
     for (const QString& separator : {"，", ",", "。", ".", "：", ":", "；", ";", "！", "!", "\n"}) {
         const auto prompt = QStringLiteral("只读") + separator + QStringLiteral("分析项目");
         const auto plan = OutputIntent::planDocument(prompt, QDir::currentPath(), {}, {});
@@ -261,7 +306,7 @@ int main(int argc, char** argv) {
             expect(prompt,"ordinary","verification only");
     }
     for (const QString& text : {"分析模块之间的调用关系", "请用 REA 查看现有程序集", "Review the project layout."}) {
-        if (detail::detect(text) != detail::Goal::Explore)
+        if (decide(text).goal != detail::Goal::Explore)
             expect(text,"missing investigation hint","investigation hint");
         expect(text,classify(text),"standard");
     }
@@ -317,6 +362,103 @@ int main(int argc, char** argv) {
     for (const auto& example : followUps)
         expect(example.input, continuation(example.input) ? "yes" : "no", example.next ? "yes" : "no");
 
+    // Neither modifier order nor a quoted filename can change the scope.
+    for (const QString& text : {"严禁做任何代码修改。", "禁止以任何方式修改代码。", "禁止直接或间接修改代码。",
+             "严禁在未获确认的情况下直接对本项目中任何文件进行编辑", "禁止所有形式的源码改动",
+             "不得对整个工作区作出实质性代码变更", "禁止在本地以任何方式向 `src/app.ts` 写入数据",
+             "不能把源文件改为其他内容", "不准擅自删除项目文件", "请勿对源码做增删改",
+             "Do not under any circumstances modify the code.", "You must not make any source code changes.",
+             "不得以任何方式运行本项目的单元测试", "严禁在本地执行任何测试", "禁止改源码", "不得改掉原代码",
+             "绝不准对项目文件作任何更动", "不允许调整现有源代码", "严禁给文件重命名", "禁止对代码进行调整。",
+             "先分析，等我确认后再修复", "先分析，再由我修复", "先检查，后续由我修复", "先分析，稍后决定是否修复", "先分析，稍后考虑修复",
+             "为什么失败\n请查阅日志\n只能分析"}) {
+        const auto decision = decide(text);
+        const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),{},"old.html");
+        if (!decision.readOnly || decision.verificationOnly || plan.projectCommands || !plan.readOnly ||
+            plan.destination.guarded || assignment(text,"写入代码","提交源文件").mode!="explore" ||
+            assignment({},"实现代码",text).mode!="explore")
+            expect(text,"widened","read-only");
+    }
+    for (const QString& text : {"只运行本项目的所有单元测试，详见 README.md", "仅执行工程中已启用的全部回归测试",
+             "只运行这里的数据库连接集成测试，参考 doc/test.md", "仅跑 src/Cache 中的冒烟测试",
+             "只执行当前项目的全部并发测试，详见 README.md", "只能执行当前仓库内所有单元测试",
+             "仅将本项目所有可用的测试重新运行一遍", "只需要运行已有的 C++ 自动化测试",
+             "Only run all of this project's unit tests. See README.md."}) {
+        const auto decision = decide(text);
+        const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),{},"old.html");
+        if (!decision.verificationOnly || !plan.verificationOnly || plan.projectCommands ||
+            !assignment(text,"修改代码","通过构建").verificationOnly ||
+            !assignment({},text,"修复错误并重新提交").verificationOnly)
+            expect(text,"widened","managed verification");
+    }
+    for (const QString& file : {"`src/User.cpp`", "`a.py`", "`a.js`", "“src/app.ts”", "a.json", "「项目/内容.md」"}) {
+        for (const QString& directive : {"修改好", "改一下", "改好", "改为 2。", "改成新版本", "重新编辑一下", "更新到最新版。"}) {
+            for (const QString& separator : {"？", "\n"}) {
+                const auto request = QStringLiteral("为什么失败") + separator + QStringLiteral("把 ") + file + " " + directive;
+                const auto decision = decide(request);
+                const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),{},"old.html");
+                if (decision.explanationOnly || decision.readOnly || !plan.projectCommands || plan.usesPriorDocument() ||
+                    (file.contains(".cpp") && decision.mode != "change"))
+                    expect(request,"lost action","explicit edit");
+            }
+        }
+    }
+    for (const QString& text : {"继续修复另一个任务 B 的崩溃。","继续调试其他项目的启动错误。","继续定位新任务 B 的入口",
+             "继续排查\n另一个任务的配置", "继续修复“另一个任务 B”的崩溃。", "继续排查任务 B 的问题。",
+             "继续修复下一个工单。", "继续排查新的话题。", "继续排查项目 B 的崩溃", "继续排查配置。切换至 B 项目"}) {
+        if (!decide(text).resumeReason.isEmpty()) expect(text,"redirect","separate topic");
+    }
+    for (const QString& text : {"先分析项目，再以最小代价修复错误。", "修改校验代码并运行本项目的所有单元测试",
+             "修复所有单元测试中发现的缺陷。", "先分析“禁止直接或间接修改代码”的提示，再修复通知逻辑",
+             "修改测试运行器，禁止修改公共接口。"}) {
+        const auto decision=decide(text);
+        if (decision.readOnly || decision.verificationOnly || decision.explanationOnly)
+            expect(text,"unexpected restriction","project edit");
+    }
+    // Only an explicit new direction can qualify for redirect. The workflow
+    // must still check that the paused source is the current task.
+    for (const auto& [request,reason] : {std::pair{"继续排查配置","排查配置"},
+                                        std::pair{"请继续调试解析模块。","调试解析模块"},
+                                        std::pair{"继续：排查 HTTP 代理配置","排查 HTTP 代理配置"}}) {
+        const auto decision = decide(request);
+        expect(request,decision.resumeReason,reason);
+        if (decision.continuation || decision.readOnly) expect(request,"follow","new direction");
+    }
+    for (const QString& request : {"继续", "继续排查", "继续排查一下", "继续修复原问题。", "继续调试？",
+             "继续讨论接口 B 的命名。", "继续，禁止修改代码。", "请解释“继续排查配置”的意思",
+             "“继续排查配置”", "继续排查\n讨论接口 B 的命名", "继续排查配置，另写一个模块",
+             "继续排查配置并讨论接口 B", "继续排查配置是否可行？"}) {
+        const auto decision = decide(request);
+        if (!decision.resumeReason.isEmpty()) expect(request,decision.resumeReason,"no redirect");
+        if (decision.continuation != (request=="继续")) expect(request,"wrong continuation","standalone only");
+    }
+    for (const QString& request : {"先分析项目，然后修复故障", "先分析\n再修复", "先分析后修复",
+             "先分析“严禁修改代码”的语义，再修复解析器", "请修复错误。不得修改公共接口。"}) {
+        const auto decision = decide(request);
+        const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),{},"old.html");
+        if (decision.mode!="debug" || decision.readOnly || !plan.projectCommands || plan.usesPriorDocument() ||
+            OutputIntent::mayUsePriorDocument(decision))
+            expect(request,"unexpected restriction","debug");
+    }
+    for (const QString& request : {"为什么失败？示例：请修改 main.cpp", "为什么失败？请不要修改 main.cpp",
+             "为什么失败？\n> 只运行本项目的单元测试", "为什么失败？例如：只运行本项目的单元测试"}) {
+        const auto decision = decide(request);
+        const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),{},"old.html");
+        if (!decision.explanationOnly || !plan.readOnly || plan.projectCommands || plan.verificationOnly ||
+            assignment(request,"修复错误","构建通过").mode != "explore")
+            expect(request,"granted action","explanation only");
+    }
+    for (const QString& request : {"先分析项目，然后不得修改代码。", "先分析，禁止修复。", "严禁写操作，分析项目",
+             "不许执行测试，分析 README.md", "只运行项目内的单元测试，严禁运行任何命令",
+             "严禁改写程序代码。", "不得擅自更改程序。", "严禁对本项目的代码作任何改动。",
+             "不得执行本项目的单元测试。", "不得运行已有的测试。", "请勿对本项目执行单元测试。",
+             "只读检查，参考 README.md", "禁止修改“项目：手册.md”，检查变更"}) {
+        const auto decision = decide(request);
+        const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),{},"old.html");
+        if (!decision.readOnly || decision.verificationOnly || plan.projectCommands || !plan.readOnly ||
+            OutputIntent::mayUsePriorDocument(decision) || plan.destination.guarded)
+            expect(request,"widened","read-only");
+    }
     const struct { QString user, title, acceptance, mode; } assignments[] = {
         {{}, "提供现有资源查询接口示例", "附上现有接口声明示例供 Editor 参考", "standard"},
         {{}, "共享现有资源句柄声明", "附上资源句柄声明示例供 Editor 参考。", "standard"},

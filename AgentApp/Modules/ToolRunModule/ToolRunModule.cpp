@@ -43,6 +43,47 @@ bool sameCall(const ProjectToolCall& a, const ProjectToolCall& b) {
     return a.sessionId == b.sessionId && a.threadId == b.threadId && a.turnId == b.turnId && a.callId == b.callId;
 }
 
+QString leaseBinding(const ProjectToolRecord& r,const QJsonObject& lease) {
+    const auto& c=r.call;
+    return WorkflowRules::detail::fingerprint({TicketBuildEvidence::executionId(c),c.name,c.arguments,
+        c.cwd,c.ticketDirectory,c.ticketNumber,c.ticketRevision,c.verificationOnly,r.workspaceId,
+        r.processAction,r.processCandidate,lease});
+}
+
+// A reservation is never execution proof. Only retire an authenticated
+// interruption after both the host and VM have stopped using their copies.
+bool interruptedProcessRetired(const QString& data,const ProjectToolRecord& record) {
+#ifdef Q_OS_MACOS
+    const auto& call=record.call;
+    if (call.ticketNumber<1 || call.ticketRevision<1 || !IIsolatedCommand::IsProcessTool(call.name) ||
+        record.processAction.isEmpty() || record.processCandidate.isEmpty()) return false;
+    auto lease=record.processEvidence["processLease"].toObject();
+    const auto proof=lease.take("binding").toString();
+    if (proof!=leaseBinding(record,lease) || !lease["drive"].isString() ||
+        !ManagedProcess::retired(lease["session"].toInteger(),lease["boot"].toString().toLatin1())) return false;
+    QString error;
+    QJsonObject binding;
+    if (!TicketBuildEvidence::identity(call.ticketDirectory,call.cwd,call.sessionId,call.ticketNumber,binding,error)
+        || binding["workspaceId"]!=record.workspaceId ||
+        WorkspaceBinding::ticket(data,binding["projectId"].toString(),call.ticketNumber)!=call.ticketDirectory) return false;
+    const auto id=lease["name"].toString();
+    const CommandScratch::Target target{lease["directory"].toString(),lease["drive"].toString(),data};
+    return CommandScratch::confirmReleased(CommandScratch::exchangeTarget(),id)
+        && CommandScratch::confirmReleased(target,id);
+#else
+    Q_UNUSED(data)
+    Q_UNUSED(record)
+    return false;
+#endif
+}
+
+QString settleInterruption(ProjectToolRecord& record) {
+    record.status="cancelled";
+    record.processEvidence["processSettled"]=true;
+    return ProjectEditTools::error("PROCESS_INTERRUPTED",
+        QStringLiteral("上次执行中断，已确认进程与租约释放，未取得有效结果。请用新回合重新验证。"),{}).text;
+}
+
 // Recovery can only discharge the pending execution that produced this
 // completed original. Never trust a stored directory as write authority.
 void retrySettlement(const QString& data,const ProjectToolRecord& record,const QString& output) {
@@ -198,7 +239,12 @@ bool ToolRunModule::Launch(AgentApp::AgentModuleApi*) {
     root_ = QDir(projects_->DataDirectory()).filePath("project-tool-runs");
     if (!QDir().mkpath(root_)) return false;
     // A crashed process can leave a large copy. Never enumerate it on the UI thread.
-    pool_.start([data=projects_->DataDirectory()] { CommandScratch::recoverRegistered(data); });
+    pool_.start([data=projects_->DataDirectory()] {
+        CommandScratch::recoverRegistered(data);
+#ifdef Q_OS_MACOS
+        CommandScratch::recover(CommandScratch::exchangeTarget());
+#endif
+    });
     return true;
 }
 
@@ -300,8 +346,40 @@ bool ToolRunModule::PrepareReceipts(const QString& projectId, const QString& ses
         error = QStringLiteral("缺少本轮工单的回执索引身份。");
         return false;
     }
-    History(sessionId); // Join the one cold load, including interrupted executions.
-    return receipts_.prepare(QFileInfo(root_).absolutePath(),projectId,sessionId,number,revision,error);
+    auto& records=History(sessionId); // Join the cold load, including interrupted executions.
+    const auto data=QFileInfo(root_).absolutePath();
+    const auto directory=WorkspaceBinding::ticket(data,projectId,number);
+    // A surviving helper may finish after the first cold load. Recheck on
+    // the next admission without requiring an additional application restart.
+    for (auto& r : records) {
+        if (r.status!="unknown" || r.processAction.isEmpty() || r.call.ticketDirectory!=directory ||
+            r.call.ticketNumber!=number || r.call.ticketRevision!=revision) continue;
+        const auto file=filename(r.call);
+        const auto unchanged=[&] {
+            QFile original(QDir(Directory(sessionId)).filePath(file));
+            return !ProjectFileAccess::isLink(QFileInfo(original)) && original.open(QIODevice::ReadOnly) &&
+                ProjectFileAccess::openedWithin(Directory(sessionId),original) &&
+                receipts_.matchesIntent(r,file,original.readAll()) && original.error()==QFile::NoError;
+        };
+        if (!unchanged()) {
+            error=QStringLiteral("无法核对中断执行的原始回执。");
+            return false;
+        }
+        if (!interruptedProcessRetired(data,r)) {
+            error=QStringLiteral("上次工单执行尚未确认停止或租约未清理，请稍后重试。");
+            return false;
+        }
+        if (!unchanged()) {
+            error=QStringLiteral("回收期间中断执行的原始回执已变化。");
+            return false;
+        }
+        auto settled=r;
+        const auto output=settleInterruption(settled);
+        settled.summary=receiptSummary(settled,output);
+        if (!Save(settled,output,error)) return false;
+        r=std::move(settled);
+    }
+    return receipts_.prepare(data,projectId,sessionId,number,revision,error);
 }
 
 bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QString& error,
@@ -328,6 +406,8 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
     if (!r.processAction.isEmpty()) {
         row["processAction"] = r.processAction;
         row["processCandidate"] = r.processCandidate;
+        if (r.processEvidence.contains("processLease")) row["processLease"]=r.processEvidence["processLease"];
+        if (r.processEvidence["processSettled"]==true) row["processSettled"]=true;
     }
     if (r.processEvidence.value("started")==false) row["started"] = false;
     if (r.status=="running" && details.contains("publication"))
@@ -477,6 +557,19 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
             else actions_.insert(record.processAction);
             if (json["workspaceChanged"].isBool() && call.name == "run_isolated_command")
                 record.processEvidence = {{"workspaceChanged",json["workspaceChanged"]}};
+            if (json["processLease"].isObject()) record.processEvidence["processLease"]=json["processLease"];
+            if (json["processSettled"]==true) record.processEvidence["processSettled"]=true;
+            if (json.contains("processLease")) {
+                auto lease=json["processLease"].toObject();
+                const auto bound=lease.take("binding").toString();
+                if (bound!=leaseBinding(record,lease)) {
+                    complete=false;
+                    record.status="unknown";
+                    record.summary=QStringLiteral("进程租约与工单回执不符，已保留原件。");
+                    list.append(record);
+                    continue;
+                }
+            }
         }
         if (record.processAction.isEmpty() && IIsolatedCommand::IsProcessTool(call.name) && json.value("started")==false)
             record.processEvidence = {{"started",false}};
@@ -503,14 +596,17 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
             } else if (!record.processAction.isEmpty()) {
                 record.status = "unknown";
                 output = QStringLiteral("命令已获准执行，上次运行中断，结果待核对。");
+                if (interruptedProcessRetired(QFileInfo(root_).absolutePath(),record))
+                    output=settleInterruption(record);
             } else {
                 record.status = "cancelled";
+                if (IIsolatedCommand::IsProcessTool(call.name)) record.processEvidence={{"started",false}};
                 output = QStringLiteral("上次运行在工具完成前结束");
             }
             record.summary = receiptSummary(record,output);
             if (!Save(record, output, error, {}, {}, &bytes)) {
                 qWarning().noquote() << error;
-                if (fileEdit(call.name)) {
+                if (fileEdit(call.name) || !record.processAction.isEmpty()) {
                     record.status = "unknown";
                     record.summary = error;
                 }
@@ -1026,6 +1122,17 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         return;
     }
 
+    if (process && call.ticketNumber>0) {
+        for (const auto& prior : std::as_const(records)) {
+            if (prior.status=="unknown" && !prior.processAction.isEmpty() &&
+                prior.call.ticketDirectory==call.ticketDirectory && prior.call.ticketRevision==call.ticketRevision) {
+                QScopedValueRollback<const ProjectToolCall*> admission(checking_,&call);
+                completion(false,ProjectEditTools::error("PROCESS_UNCONFIRMED",
+                    QStringLiteral("上次执行尚未核实退场，本次未启动。"),{}).text);
+                return;
+            }
+        }
+    }
     auto job = std::make_shared<Job>();
     job->record = {call, "running", {}, QDateTime::currentMSecsSinceEpoch()};
     job->record.childTest = childTest;
@@ -1068,6 +1175,7 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
         if (process) {
             const auto reserve = [&](QJsonObject target,IsolatedCommand::Reservation stage,QString& error) {
                 const bool fresh = target.take("fresh").toBool();
+                auto lease=target.take("lease").toObject();
                 const auto& c = record.call;
                 const auto key = WorkflowRules::detail::fingerprint({c.sessionId,c.threadId,c.turnId,c.ticketNumber,
                     c.ticketRevision,record.workspaceId,c.cwd,c.rootDriveIdentity,c.name,c.verificationOnly,target});
@@ -1082,6 +1190,7 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
                     actions_.remove(key);
                     job->reservation.clear();
                     job->candidate.clear();
+                    job->lease={};
                 };
                 if (stage == IsolatedCommand::Reservation::Withdraw) {
                     if (job->reservation != key) return false;
@@ -1101,12 +1210,17 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
                 auto pending = record;
                 pending.processAction = key;
                 pending.processCandidate = target["candidate"].toString();
+                if (!lease.isEmpty()) {
+                    lease["binding"]=leaseBinding(pending,lease);
+                    pending.processEvidence["processLease"]=lease;
+                }
                 if (!Save(pending,{},error)) {
                     withdraw();
                     return false;
                 }
                 job->reservation = key;
                 job->candidate = pending.processCandidate;
+                job->lease=lease;
                 return true;
             };
             return process(*flag,reserve);
@@ -1160,6 +1274,7 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
         ::TicketCapabilities::isProcess(kind)) && call.cancelled && call.cancelled->load();
     if (result.details["code"]=="PROCESS_STOP_FAILED" || (edit && result.publicationUnverified)) {
         r.status = "unknown";
+        if (!job->lease.isEmpty()) r.processEvidence["processLease"]=job->lease;
         output = result.text;
     } else if ((job->cancelled->load() || rpcCancelled) && !(edit && result.success)) {
         r.status = "cancelled";
@@ -1192,7 +1307,8 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
     if (!Save(r, output, error, details, result.page)) {
         qWarning().noquote() << error;
         success = false;
-        r.status = "failed";
+        r.status = job->lease.isEmpty() ? "failed" : "unknown";
+        if (!job->lease.isEmpty()) r.processEvidence={{"processLease",job->lease}};
         r.summary = output = error;
     } else if (success && kind == ::TicketCapabilities::Handler::Build) {
         // The terminal receipt may already be on a sealed page. Settlement

@@ -4,6 +4,7 @@
 #include "IProjectModule.h"
 #include "ISessionModule.h"
 #include "RequirementChecks.h"
+#include "../Modules/Shared/TaskIntent.h"
 #include <QApplication>
 #include <QDialog>
 #include <QElapsedTimer>
@@ -476,7 +477,40 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
         require(workflow_->SessionProgress(lead_)["stage"]=="escalated" &&
                 !workflow_->BeginSessionWork(direct,lead_,thread_,original,"debug",true,binding,error_,1,"paused"),
                 "A bare continuation bypassed the debug pause");
+        const auto paused=directWork("paused");
+        const auto debugRecord=[&] {
+            QList<CollaborationRequest> tickets;
+            QList<QJsonObject> work;
+            require(facts_->RequirementFacts(direct,tickets,work,error_),error_);
+            const auto found=std::find_if(work.cbegin(),work.cend(),[&](const auto& row) {
+                return row["number"].toInteger()==number && row["turnId"]=="paused";
+            });
+            require(found!=work.cend() && found->value("current").toBool(),"Paused work left the active slot");
+            return *found;
+        };
+        const auto before=debugRecord();
+        const auto budget=before["workflow"].toObject();
+        require(budget["stage"]=="escalated" && budget["attempts"]==3 &&
+                budget["failedAttempts"].toArray().size()==3 && !budget.contains("resumeReason"),
+                "Expected a paused three-attempt investigation");
+        for (const QString& request:{"继续讨论接口 B 的命名。","继续修复另一个任务 B 的崩溃。",
+                                    "继续排查\n另一个任务的配置","继续修复“另一个任务 B”的崩溃。",
+                                    "继续排查配置。\n切换至 B 项目"}) {
+            const auto intent=TaskIntent::decide(request);
+            require(intent.resumeReason.isEmpty() && !intent.continuation,"Misclassified direction "+request);
+            require(workflow_->BeginSessionWork(direct,lead_,thread_,request,intent.mode,false,binding,error_,1,"attempt"),error_);
+            require(binding.isEmpty() || (binding["number"].toInteger()>0 && binding["number"].toInteger()!=number &&
+                    binding["userRequest"]==request && binding["sourceTurn"]==""),
+                    "A different task redirected paused debugging "+request);
+            require(debugRecord()==before,"A separate request changed the retry count, reason or history "+request);
+            const auto unchanged=directWork("paused");
+            for (auto field:{"number","id","turnId","specRevision","status","reason","candidateId","canResume"})
+                require(paused[field]==unchanged[field],"Topic switch changed paused evidence "+request);
+            require(!workflow_->BeginSessionWork(direct,lead_,thread_,original,"debug",true,binding,error_,1,"paused"),
+                    "Topic switch cleared the debug retry limit "+request);
+        }
         const auto direction=QStringLiteral("继续排查配置");
+        require(TaskIntent::decide(direction).resumeReason=="排查配置","Missing explicit resume reason");
         require(workflow_->BeginSessionWork(direct,lead_,thread_,direction,"standard",false,binding,error_,1,"other")
                 && binding.isEmpty(),"An unrelated topic resumed the paused task");
         require(workflow_->BeginSessionWork(direct,lead_,thread_,direction,"standard",false,binding,error_,1,"attempt"),error_);
@@ -484,6 +518,9 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
                 binding["userRequest"]==original,"A new direction replaced the original objective");
         require(facts_->BindSessionTurn(direct,lead_,thread_,number,"redirect",error_) &&
                 facts_->BindSessionTurn(direct,lead_,thread_,number,"redirect",error_),error_);
+        const auto resumed=debugRecord()["workflow"].toObject();
+        require(resumed["resumeReason"]=="排查配置" && resumed["attempts"]==0 &&
+                !resumed.contains("failedAttempts"),"A genuine direction did not reset the retry counter once");
         require(workflow_->BeginSessionWork(direct,lead_,thread_,original,"debug",true,binding,error_,1,"paused"),error_);
         const auto progress=workflow_->SessionProgress(lead_);
         require(progress["mode"]=="debug" && progress["stage"]=="compare" && progress["specRevision"]==2 &&
@@ -531,7 +568,8 @@ class ProjectRequirementsView final : public AgentApp::IAgentView {
         const QJsonArray attempts{"attempt","redirect","after-redirect"};
         require(std::any_of(tasks.cbegin(),tasks.cend(),[&](const auto& row) {
             return row["turnId"]=="paused" && row["continuationTurns"].toArray()==attempts &&
-                   row["workflow"].toObject()["mode"]=="debug";
+                   row["workflow"].toObject()["mode"]=="debug" && row["workflow"].toObject()["specRevision"]==2 &&
+                   row["workflow"].toObject()["resumeReason"]=="排查配置" && row["workflow"].toObject()["attempts"]==0;
         }),"Redirected turns were duplicated or lost their original task");
         const auto saved=spec(direct);
         QJsonObject rejected;

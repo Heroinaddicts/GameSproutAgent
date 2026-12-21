@@ -13,9 +13,10 @@ class SkillSuggestions final : public QListWidget {
 public:
     SkillSuggestions(QWidget* panel, QPlainTextEdit* input, INativeSkills& source);
     void SetOwner(const AgentSession& owner);
-    bool CanRestore(const AgentDraft& draft) const;
-    void Restore(const QString& sessionId, const AgentDraft& draft);
-    INativeSkills::Selection Selected(const QString& sessionId) const;
+    void Forget(const QString& sessionId) { selections_.remove(sessionId); }
+    bool Restore(const QString& sessionId, const AgentDraft& draft);
+    bool Selected(const QString& sessionId, const QString& text, INativeSkills::Selection& skills,
+                  QList<AgentSkillSpan>& locations) const;
 
 private:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -27,10 +28,10 @@ private:
     void Edit(int position, int removed, int added);
 
     struct Span {
-        int start, end;
+        AgentSkillSpan location;
         INativeSkills::Choice choice;
     };
-    QList<Span> SavedSpans(const AgentDraft& draft) const;
+    bool Valid(const QString& text, const QList<Span>& spans) const;
     QHash<QString, QList<Span>> selections_;
     QPlainTextEdit* input_;
     QLabel* notice_;

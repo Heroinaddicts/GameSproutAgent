@@ -210,6 +210,8 @@ class TicketGroupingTests(unittest.TestCase):
             root = Path(directory)
             for entry in ElementTree.parse(source/"budget.qrc").iter("file"):
                 shutil.copyfile(source/entry.text,root/entry.get("alias",entry.text))
+            rules = TICKET_DEFINITIONS.with_name("TicketSourceRules.def")
+            self.assertEqual((root/rules.name).read_bytes(),rules.read_bytes())
             spec = root/TICKET_DEFINITIONS.name
             self.assertEqual(spec.read_bytes(),TICKET_DEFINITIONS.read_bytes())
             shapes = root/VIEW_INPUTS.name
@@ -272,7 +274,7 @@ class TicketGroupingTests(unittest.TestCase):
             self.verify_deployed_process_evidence(root,deployed,grants,build,process)
 
     def verify_deployed_process_evidence(self, root, module, grants, build, process):
-        from TicketWorkStateTests import ReceiptManifest, digest, save
+        from TicketWorkStateTests import ReceiptManifest, digest, publish_build_inputs, save
 
         manifest = ReceiptManifest(root,"project","actor",1,2,"bound")
         directory = manifest.path.parent
@@ -295,7 +297,12 @@ class TicketGroupingTests(unittest.TestCase):
             state.update(ticket=self.context["work_state"]["ticket"],workflow=self.context["work_state"]["workflow"])
             return state,evidence
 
-        record("first",build,dict(kind="build",system="go",cwd="src",exit_code=0,candidate_version="a"*64,reused=False))
+        source = ticket.io_path(workspace/"src/main.go")
+        source.write_bytes(b"package main\nfunc main() {}\n")
+        candidate = publish_build_inputs(directory,workspace,"bound",2,"actor","thread","running","first",self.args[build])
+        record("first",build,dict(kind="build",**self.args[build],mode="default",exit_code=0,
+                                   ok=True,candidate_version=candidate,reused=False,evidence_kind="executed",
+                                   original_call_id="first"),processCandidate=candidate)
         before,proof = progress()
         self.assertEqual(before["last_build"]["tool"],build)
         self.assertTrue(before["last_build"]["current"])
@@ -313,6 +320,7 @@ class TicketGroupingTests(unittest.TestCase):
         with patch.dict(self.args[build],fresh=False,mode="default"):
             self.validate((read,build),grants,"reject",module,evidence=proof)
         self.validate((read,process),grants,"forward",module,evidence=proof,workspace=handler)
+        source.write_bytes(b"package main\nfunc main() { println(2) }\n")
         record("later",process,dict(exit_code=0),workspaceChanged=True)
         after,updated = progress()
         self.assertFalse(after["last_build"]["current"])

@@ -118,8 +118,10 @@ private:
     QString busyStatus_, lastReceipt_;
     void RefreshActiveTools();
     void RefreshCommandStatus(const QString& thread, const QString& turnId);
-    void RefreshUnsentList(const QList<AgentDraft>& drafts);
+    void RefreshUnsentList(QList<AgentDraft> drafts);
     void RecoverUnsent();
+    void DiscardRecoveredDraft();
+    void FinishDraftEdit(const QString& session, const QString& id, const QString& text);
     void UpdateComposerActions();
     AgentTraceRef continueTurn_, pressedTurn_;
     bool CanContinueTurn(const AgentConversation& state, const QList<AgentCollaborationWork>& ownedWork) const;
@@ -162,5 +164,10 @@ private:
     QHash<QString,QHash<QString,QStringList>> publishedByThread_;
     QString displayedSession_, projectRoot_;
     QHash<QString, QString> drafts_;
-    QString pressedDraftId_;
+    struct DraftEdit {
+        QString id;
+        bool needsReselection = false;
+    };
+    QHash<QString, DraftEdit> editingDrafts_;
+    QString pressedDraftId_, pressedDiscardId_;
 };

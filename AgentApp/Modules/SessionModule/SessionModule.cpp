@@ -439,6 +439,16 @@ bool SessionModule::AssignModel(AgentSession& session, const QString& id, QStrin
 
 void SessionModule::Open(const AgentSession& session, qint64 dispatchNumber, const QStringList& checkedDirectories) {
     auto& state = states_[session.id];
+    // A snapshot can succeed while the local task shard or sessions.json
+    // cannot be saved. Re-selecting an open session retries only persistence.
+    if (!dispatchNumber && !state.confirmedClaims.isEmpty()) {
+        if (state.savingClaims) return;
+        if (PersistConfirmed(session,state) && state.confirmedClaims.isEmpty()) state.chat.error.clear();
+        Notify(session.id);
+        if (!state.confirmedClaims.isEmpty()) return;
+    }
+    if (state.opened && !state.chat.busy && !dispatchNumber && !state.pendingWork.isEmpty())
+        state.opened = false;
     if (state.opened || state.opening) return;
     // A missing provisional thread may have been cleared before the old slot
     // was reconciled. Its detached probe needs a connection, not a new input.
@@ -484,13 +494,15 @@ AgentConversation SessionModule::Conversation(const QString& sessionId) const {
     }
     if (it->turnId.isEmpty() && (result.busy || result.executionPhase == "queued") &&
         !it->sendingDraft.isEmpty() && !it->chat.drafts.isEmpty())
-        result.waitingGoal = it->chat.drafts.last().text.simplified().left(200);
+        for (const auto& draft : it->chat.drafts)
+            if (draft.id == it->sendingDraft) result.waitingGoal = draft.text.simplified().left(200);
     return result;
 }
 
 bool SessionModule::Send(const QString& sessionId, const QString& text, QString& error,
-                         const INativeSkills::Selection& skills) {
-    return SendText(sessionId, text, error, 0, {}, skills);
+                         const INativeSkills::Selection& skills, const QList<AgentSkillSpan>& spans,
+                         const QString& draftId) {
+    return SendText(sessionId, text, error, 0, {}, skills, spans, draftId);
 }
 
 bool SessionModule::ResumeRequirement(const QString& projectId, const QString& requirementId, QString& error) {
@@ -563,7 +575,8 @@ void SessionModule::PrepareExecution(const AgentSession& session,qint64 number) 
 }
 
 bool SessionModule::SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber,
-                             const QString& requirementId, INativeSkills::Selection skills) {
+                             const QString& requirementId, INativeSkills::Selection skills,
+                             const QList<AgentSkillSpan>& spans, const QString& draftId) {
     const auto s = sessions_.value(sessionId);
     if (s.id.isEmpty() || text.trimmed().isEmpty()) {
         error = QStringLiteral("请选择会话并输入消息");
@@ -580,7 +593,13 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     }
     const auto directories = WorkingDirectories(s, dispatchNumber, error);
     if (directories.isEmpty()) return false;
-    if (!dispatchNumber && RecoveringExecution(s)) {
+    if (!dispatchNumber && !state.confirmedClaims.isEmpty()) {
+        Open(s,0,directories);
+        error = state.confirmedClaims.isEmpty() ? QStringLiteral("已补记上次提交，未重发。请核对后再发送。")
+                                                : state.chat.error;
+        return false;
+    }
+    if (!dispatchNumber && (RecoveringExecution(s) || !state.pendingWork.isEmpty())) {
         // A new input must not replace the pending native submission identity.
         Open(s, 0, directories);
         error = QStringLiteral("正在核对该会话上次提交的回合，请在核对完成后发送");
@@ -600,10 +619,26 @@ bool SessionModule::SendText(const QString& sessionId, const QString& text, QStr
     // into the user's composer or erase their own previously unsent message.
     // A selected requirement must never become an unbound "continue" in the composer.
     if (!dispatchNumber && requirementId.isEmpty()) {
-        state.sendingDraft = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        state.chat.drafts.append(AgentDraft{state.sendingDraft,s.threadId,{},text,skills});
+        const auto id = draftId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : draftId;
+        const AgentDraft draft{id,s.threadId,{},text,skills,spans};
+        if (!ValidSkillSpans(draft)) {
+            error = QStringLiteral("所选技能与文本位置不一致，请重新选择后发送。");
+            return false;
+        }
+        const auto previous = state.chat.drafts;
+        if (draftId.isEmpty()) state.chat.drafts.append(draft);
+        else {
+            auto& items = state.chat.drafts;
+            const auto found = std::find_if(items.begin(),items.end(),[&](const auto& item) { return item.id == id; });
+            if (found == items.end() || !found->submissionId.isEmpty() || !state.sendingDraft.isEmpty()) {
+                error = QStringLiteral("草稿已送达、已放弃或正在核对，请重新选择。");
+                return false;
+            }
+            *found = draft;
+        }
+        state.sendingDraft = id;
         if (!Save(error)) {
-            state.chat.drafts.removeLast();
+            state.chat.drafts = previous;
             state.sendingDraft.clear();
             return false;
         }
@@ -850,6 +885,8 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         break;
     }
     case CodexChatEvent::QueueCancelled:
+        if (auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_))
+            flow->DiscardSessionPreparation(sit->id,sit->threadId);
         PreserveUnconfirmed(state);
         state.chat.busy = false;
         state.chat.canInterrupt = false;
@@ -898,6 +935,8 @@ void SessionModule::Handle(const CodexChatEvent& event) {
         break;
     case CodexChatEvent::Failure:
         if (!state.turnId.isEmpty() && !event.turnId.isEmpty() && event.turnId != state.turnId) return;
+        if (auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_))
+            flow->DiscardSessionPreparation(sit->id,sit->threadId);
         // A transport or setup failure may also carry a turn ID. Only a verified
         // terminal failure on this thread belongs in the transcript.
         if (event.lastTurnStatus == "failed" && !event.needsReopen && !event.threadMissing &&
@@ -915,7 +954,7 @@ void SessionModule::Handle(const CodexChatEvent& event) {
             provisionalThreads_.contains(event.sessionId)) {
             // If submission could have reached Codex, keep its thread for reconciliation,
             // including the interval before turn/started supplied an ID.
-            const bool possiblySubmitted = !state.pendingTasks.isEmpty() || !state.turnTasks.isEmpty() || unfinishedOwners_.contains(event.sessionId) ||
+            const bool possiblySubmitted = !state.pendingTasks.isEmpty() || HasTurnIndex(*sit) || unfinishedOwners_.contains(event.sessionId) ||
                 isolatedActiveOwners_.contains(event.sessionId) ||
                 std::any_of(dispatches_.cbegin(), dispatches_.cend(), [&](const Dispatch& job) {
                     if (job.owner != event.sessionId || job.admissionCancelled) return false;

@@ -32,7 +32,9 @@ bool mergeDelta(QJsonObject& last, const QJsonObject& next) {
 // sent when the owner is busy. Bound raw data as well as decoded objects.
 class CodexTransport::Worker final : public QObject {
 public:
-    explicit Worker(CodexTransport* owner) : owner_(owner), process_(this) {
+    explicit Worker(CodexTransport* owner) : owner_(owner) {
+        // Writer owns the process even when a timed-out shutdown outlives the worker.
+        process_.moveToThread(&owner->io_);
         connect(&process_, &QProcess::started, this, [this] {
             QMetaObject::invokeMethod(owner_, [host=owner_,pid=process_.processId()] {
                 host->processId_ = pid;
@@ -53,7 +55,9 @@ public:
         connect(&process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
             if (error == QProcess::FailedToStart) {
                 fault_ = QStringLiteral("无法启动 Codex：") + process_.errorString();
-                End(-1);
+                // Qt can signal FailedToStart before it has reaped the child.
+                // Retire its writer record only after startup cleanup returns.
+                QTimer::singleShot(0,this,[this] { if (!stopped_) End(-1); });
             }
         });
         connect(&process_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) { End(code); });
@@ -86,8 +90,8 @@ public:
             return;
         }
         if (owner_->cancelled_.load()) { End(-1); return; }
-        if (!ManagedProcess::prepare(process_)) {
-            fault_ = QStringLiteral("无法建立独立的 Codex 进程组，已停止启动。");
+        if (!ManagedProcess::prepareWriter(process_, QFileInfo(home).absolutePath(), QStringLiteral("codex"))) {
+            fault_ = QStringLiteral("无法取得 Codex 写入保护或建立独立进程组，已停止启动。");
             End(-1);
             return;
         }
@@ -106,11 +110,7 @@ public:
     void Close() {
         stopped_ = true;
         disconnect(&process_, nullptr, this, nullptr);
-        if (ManagedProcess::stop(process_,1000,1500)) return;
-        // Release is synchronous and the launcher still holds the profile
-        // lock. Never let a second instance start while a writer survives.
-        qCritical().noquote() << QStringLiteral("Codex 进程回收超时。正在等待子进程退出，暂不释放数据目录锁。");
-        while (!ManagedProcess::stop(process_,1000)) QThread::msleep(100);
+        ManagedProcess::finish(process_,QStringLiteral("codex"),1000,1500);
     }
 
     void Credit() {
@@ -121,7 +121,7 @@ public:
 private:
     void End(int code) {
         // A killed or crashed server can still own live helper processes.
-        if (!ManagedProcess::stop(process_,1000))
+        if (!ManagedProcess::finish(process_,QStringLiteral("codex"),1000))
             fault_ += QStringLiteral("未能确认 Codex 的子进程已全部结束，已停止重新连接。");
         package_.reset();
         ended_ = code;
@@ -166,7 +166,8 @@ private:
 
     CodexTransport* owner_;
     std::optional<CodexExecutable::Package> package_;
-    QProcess process_;
+    ManagedProcess::Writer writer_;
+    QProcess& process_ = writer_.process();
     QString fault_;
     std::optional<int> ended_;
     int outstanding_ = 0;

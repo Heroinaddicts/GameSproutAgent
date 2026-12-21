@@ -35,6 +35,9 @@ def check_plan(tests):
         "disk": {"Context.ReceiptHistory","Context.BudgetScale"},
         "cpu": {"Tools.ReaOfficial", "Tools.ReaRuntime"},
     }
+    if sys.platform=="darwin":
+        groups["disk"].add("Context.TaskHistory")
+        groups["restart"].update(("Context.TaskHistory","Execution.ProfileExit"))
     if "Agent.Context.NativeToolRecovery" in tests:
         groups["restart"].add("Context.NativeToolRecovery")
         groups["restart"].add("Context.NativeContinuation")
@@ -51,6 +54,8 @@ def check_plan(tests):
             if "Agent." + live in tests:
                 groups["isolation"].add(live)
     if isolation:
+        if sys.platform=="darwin":
+            groups["isolation"].add("Tools.IsolationContracts")
         groups["isolation"].update({
             "Tools.ProjectCommand", "Tools.ExportCommand", "Execution.TicketNamespace",
             "Execution.ProjectProtocol", "Execution.ManagedCommand", "Collaboration.BuiltDeliveryInputs",

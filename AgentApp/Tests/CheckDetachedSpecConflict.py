@@ -57,7 +57,7 @@ def single_session(agent, host, root, driver):
     index = profile / "sessions.json"
     data = read(index)
     main, = [row for row in data["sessions"] if row["id"] == data["selected"]["p"]]
-    main.update(threadId="", drafts=[dict(id=str(uuid.uuid4()),threadId="",submissionId="",text="saved draft",skills=[])])
+    main.update(threadId="", drafts=[dict(id=str(uuid.uuid4()),threadId="",submissionId="",text="saved draft",skills=[],skillSpans=[])])
     data["sessions"] = [main]
     write(index, data)
     journal = profile / "project-execution.json"

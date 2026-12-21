@@ -77,7 +77,15 @@
     <item><widget class="QPushButton" name="recoverUnsentButton">
      <property name="text"><string>恢复到输入框</string></property>
     </widget></item>
+    <item><widget class="QPushButton" name="discardDraftButton">
+     <property name="text"><string>放弃当前草稿</string></property>
+     <property name="toolTip"><string>删除输入框中已恢复的草稿和它的保存记录。只清空输入框会保留原草稿。</string></property>
+    </widget></item>
    </layout></item>
+   <item><widget class="QLabel" name="draftSkillWarning">
+    <property name="text"><string>原技能位置无法核对，已仅恢复文字。请用 $ 重新选择需要的技能。</string></property>
+    <property name="wordWrap"><bool>true</bool></property>
+   </widget></item>
    <item><widget class="QPlainTextEdit" name="messageInput">
     <property name="maximumSize"><size><width>16777215</width><height>100</height></size></property>
     <property name="accessibleName"><string>消息输入</string></property>

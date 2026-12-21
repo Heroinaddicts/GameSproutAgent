@@ -17,7 +17,7 @@
 #include <QSet>
 
 class SessionModule final : public ISessionModule, public ISessionDispatchReceipts, public ISessionDispatchRecovery,
-                            public ISessionRoster, public IRequirementResume {
+                            public ISessionRoster, public ISessionWorkClaims, public IRequirementResume {
 private:
     struct State {
         struct RestoredTurn {
@@ -36,7 +36,9 @@ private:
         qint64 queuedDispatchNumber = 0;
         QString sendingDraft;
         QMap<QString,QString> pendingTasks; // Native submission -> stable task ID.
-        QMap<QString,QString> turnTasks;    // Native turn -> stable task ID.
+        QHash<QString,QString> confirmedClaims; // Native proof awaiting local persistence.
+        bool savingClaims = false;
+        QJsonObject pendingWork; // Native submission -> unconfirmed direct task.
         bool reconcilingDrafts = false;
         bool resumingRequirement = false;
         QString turnId;
@@ -79,14 +81,20 @@ private:
     QList<AgentOutgoingDispatch> OutgoingDispatches(const QString& requester) const override;
     bool ContinueDispatch(const QString& sessionId, const AgentCollaborationWork& expected, QString& error) override;
     bool Send(const QString& sessionId, const QString& text, QString& error,
-              const INativeSkills::Selection& skills) override;
+              const INativeSkills::Selection& skills, const QList<AgentSkillSpan>& spans,
+              const QString& draftId) override;
     bool ResumeRequirement(const QString& projectId, const QString& requirementId, QString& error) override;
     bool SendText(const QString& sessionId, const QString& text, QString& error, qint64 dispatchNumber,
-                  const QString& requirementId = {}, INativeSkills::Selection skills = {});
+                  const QString& requirementId = {}, INativeSkills::Selection skills = {},
+                  const QList<AgentSkillSpan>& spans = {}, const QString& draftId = {});
     void Submit(const AgentSession& session, const QString& text, const QStringList& directories,
                 qint64 dispatchNumber, const QString& requirementId, int frozenSpecRevision,
                 const INativeSkills::Selection& skills);
     bool TakeDraft(const QString& sessionId, const QString& id, AgentDraft& draft, QString& error) override;
+    bool DiscardDraft(const QString&, const QString&, QString&) override;
+    bool ValidSkillSpans(const AgentDraft& draft) const;
+    bool HasTurnIndex(const AgentSession&) const;
+    QJsonObject PendingSessionWork(const QString&,const QString&,const QString&) const override;
     QStringList PendingSubmissionIds(const QString& actor, const QString& thread) const override;
     QString PendingTaskIdentity(const QString& actor, const QString& thread, const QString& submissionId) const override;
     bool RejectPendingSubmission(const QString& actor, const QString& thread,
@@ -95,6 +103,7 @@ private:
     bool LoadDrafts(const AgentSession& session, const QJsonObject& row, State& state, QString& error) const;
     bool SaveDrafts(const State& state, QJsonObject& row, QString& error) const;
     bool ConfirmInput(const CodexChatEvent& event, State& state);
+    bool PersistConfirmed(const AgentSession& session, State& state);
     bool Interrupt(const QString& sessionId, QString& error) override;
     bool InterruptTurn(const QString& sessionId, QString& error, bool userRequested);
     quint64 Subscribe(std::function<void(const QString&)> listener) override;

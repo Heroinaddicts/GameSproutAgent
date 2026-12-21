@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from RecoveredReadTests import RecoveredReadFixture, digest
-from TicketWorkStateTests import ReceiptManifest, encode, fixture_path, publish_origin, save
+from TicketWorkStateTests import ReceiptManifest, encode, fixture_path, publish_build_inputs, publish_origin, save
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Modules" / "ContextBudgetModule"))
 import ticket_context
@@ -43,10 +43,22 @@ def progress(f):
                                         1, f.revision, ["src"], [])[0]
 
 
+def executed(f,key):
+    target = dict(system="go",cwd="src",mode="default")
+    version = publish_build_inputs(f.manifest.path.parent,f.workspace,"inventory-workspace",2,f.actor,
+                                   f.thread,"morning",key,target)
+    f.record(key,"morning","ticket_build",target,
+             dict(target,kind="build",ok=True,exit_code=0,candidate_version=version,reused=False,
+                  original_call_id=key,evidence_kind="executed"),processCandidate=version)
+
+
 def build(f, index):
-    return f.receipt(str(index), "morning", "ticket_build", {"system": "go", "cwd": "."},
-                     {"kind": "build", "ok": True, "candidate_version": digest(str(index).encode()),
-                      "exit_code": 0, "mode": "default"})
+    target = dict(system="go",cwd=".",mode="default")
+    version = digest(str(index).encode())
+    return f.receipt(str(index), "morning", "ticket_build", target,
+                     dict(target,kind="build",ok=True,candidate_version=version,exit_code=0,
+                          original_call_id=str(index),reused=False,evidence_kind="executed"),
+                     processCandidate=version,processAction=digest(("go-"+str(index)).encode()))
 
 
 def store_build(receipt):
@@ -89,8 +101,7 @@ class ReceiptHistory(unittest.TestCase):
             private = f.manifest.path.parent
             identity = fixture_path(private/"identity.json")
             current = identity.read_bytes()
-            f.record("proof","morning","ticket_build",dict(system="go",cwd="src"),
-                     dict(kind="build",ok=True,exit_code=0,candidate_version=digest(b"source")))
+            executed(f,"proof")
             self.assertTrue(progress(f)["last_build"]["current"])
             for field in ("group","projectRoot"):
                 damaged=json.loads(current)
@@ -119,13 +130,20 @@ class ReceiptHistory(unittest.TestCase):
     def test_failed_verification_requires_same_target_and_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
             f = RecoveredReadFixture(Path(directory), None)
+            candidates = {}
             def report(key, ok=True, candidate="a", system="cmake", cwd="src", mode="test", reused=False):
                 target = dict(system=system,cwd=cwd,mode=mode)
+                fixture_path(f.workspace/f.path).write_bytes(candidate.encode())
+                version = digest(json.dumps([(f.path,digest(candidate.encode()))],separators=(",",":")).encode())
+                candidates[candidate] = version
+                if ok and not reused:
+                    self.assertEqual(publish_build_inputs(f.manifest.path.parent,f.workspace,"inventory-workspace",
+                                     2,f.actor,f.thread,"morning",key,target),version)
                 f.record(key,"morning","ticket_build",target,
-                         dict(target,kind="build",ok=ok,candidate_version=candidate*64,exit_code=0 if ok else 1,
+                         dict(target,kind="build",ok=ok,candidate_version=version,exit_code=0 if ok else 1,
                               evidence_kind="prior_success" if reused else "executed",reused=reused,
                               original_call_id="old-success" if reused else key,source_read_only=True),
-                         status="completed" if ok else "failed")
+                         status="completed" if ok else "failed",processCandidate=version)
             report("red",False)
             self.assertEqual(progress(f)["last_failure"]["call_id"], "red")
             for field, value in (("cwd","."),("mode","default"),("system","go"),("reused",True)):
@@ -149,15 +167,13 @@ class ReceiptHistory(unittest.TestCase):
             self.assertEqual(state.get("unresolved_build_count",0),0)
             self.assertFalse(state.get("unresolved_build_failures"))
             self.assertEqual([(r["call_id"],r["candidate_version"]) for r in state["build_failure_history"]],
-                             [("red","a"*64),("red-b","b"*64)])
+                             [("red",candidates["a"]),("red-b",candidates["b"])])
 
     def test_trusted_read_only_command_keeps_build_current(self):
         for changed in (False,True,None):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
                 f = RecoveredReadFixture(Path(directory), None)
-                path, row = build(f,1)
-                save(path,row)
-                f.manifest.add(path)
+                executed(f,"first")
                 self.assertTrue(progress(f)["last_build"]["current"])
                 f.record("cmd","morning","run_isolated_command",{"command":"pwd"},
                          {"ok":True,"exit_code":0,"workspaceChanged":False},

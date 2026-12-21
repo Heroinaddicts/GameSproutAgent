@@ -77,6 +77,23 @@ struct Review {
         const auto state = work["workflow"].toObject();
         workflow(state, QStringLiteral("直接任务"));
         inputs.append(QJsonArray{work["number"], work["createdMs"], work["completed"], state});
+        const auto attempts = work["continuationTurns"].toArray();
+        const auto latest = attempts.isEmpty() ? group.turnId : attempts.last().toString();
+        const auto refusal = work["acceptanceFailures"].toObject().value(latest).toString();
+        if (!refusal.isEmpty()) {
+            // A failed check rules out acceptance. The owner can still
+            // explicitly resume the current, idle task from Requirements.
+            if (current && !work["completed"].toBool()) pending = refusal;
+            else blocked = refusal;
+            evidence.append(QStringLiteral("宿主核验未通过 · 回合 %1 · %2").arg(latest,refusal));
+            return;
+        }
+        if (work.contains("verifyingTurn")) {
+            if (latest.isEmpty() || work["verifyingTurn"] != latest || work["completed"].toBool())
+                blocked = QStringLiteral("无法核对宿主验收回合，请检查任务记录。");
+            else verifying = QStringLiteral("宿主正在核对回合 %1 的验收依据。").arg(latest);
+            return;
+        }
         if (!work["completed"].toBool()) {
             if (!current && group.tickets.isEmpty()) blocked = QStringLiteral("此任务已不在原线程的活动位置，不能继续。");
             else if (busy) pending = QStringLiteral("所属会话正在执行或等待调度。");
@@ -368,9 +385,12 @@ QJsonObject ProjectRequirement(const RequirementGroup& group, const QString& pro
     if (revision < 0 || (revision > 0 && spec["revision"] != revision))
         review.blocked = QStringLiteral("无法核对立项规格修订。");
     const auto* recovery = dynamic_cast<const ICollaborationRecovery*>(collaboration);
-    if (!group.tickets.isEmpty() && recovery &&
-        recovery->HasUnreadableTickets(project,group.sessionId,group.threadId,group.turnId,group.tickets.first().number))
-        review.blocked = QStringLiteral("存在无法辨认来源的工单，尚不能确认所有依赖。");
+    // A direct task can outlive every ticket under its original turn.
+    // An empty list is not proof that the source never had any members.
+    const auto root = group.tickets.isEmpty() ? 0 : group.tickets.first().number;
+    if (recovery && (root || !group.turnId.isEmpty()) &&
+        recovery->HasUnreadableTickets(project,group.sessionId,group.threadId,group.turnId,root))
+        review.blocked = QStringLiteral("存在缺失或无法辨认来源的工单，尚不能确认所有依赖。");
     review.verify(group);
     if (acceptedChecks) *acceptedChecks = std::move(review.accepted);
     auto required = spec["criteria"].toArray();
@@ -408,7 +428,7 @@ QJsonObject ProjectRequirement(const RequirementGroup& group, const QString& pro
             {"turnId",group.turnId},{"number",work["number"].toInteger()},{"specRevision",qMax(revision,0)},
             {"tickets",review.tickets},{"criteria",criteria},{"specCriteria",required},
             {"plan",plan},{"evidence",review.evidence},{"status",status},{"reason",reason},
-            {"canResume",current && !busy && review.blocked.isEmpty()},
+            {"canResume",current && !busy && !work.contains("verifyingTurn") && review.blocked.isEmpty()},
             {"verificationOnly",review.hasVerification && !review.hasOtherWork},
             {"workspaceRequired",review.workspaceRequired},{"needsConfirmation",confirm},{"candidateId",candidateId}};
 }

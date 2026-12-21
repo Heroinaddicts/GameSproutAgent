@@ -5,15 +5,36 @@
 #include <atomic>
 
 namespace TicketPaths {
+inline constexpr qint64 IsolationFileBytes = 512LL * 1024 * 1024;
+
+// The budget relay consumes this same list when checking a live candidate.
+struct SourceRules {
+    QSet<QString> excluded;
+    QStringList prefixes, suffixes, git;
+    SourceRules() {
+#define EXACT(name) excluded.insert(QStringLiteral(name));
+#define PREFIX(name) prefixes.append(QStringLiteral(name));
+#define SUFFIX(name) suffixes.append(QStringLiteral(name));
+#define GIT_ARG(arg) git.append(QStringLiteral(arg));
+#include "TicketSourceRules.def"
+#undef GIT_ARG
+#undef SUFFIX
+#undef PREFIX
+#undef EXACT
+    }
+};
+
+inline const SourceRules& sourceRules() {
+    static const SourceRules rules;
+    return rules;
+}
+
 inline bool allowedName(const QString& path) {
-    static const QSet<QString> excluded{
-        ProjectFileAccess::ScratchName, ".git", ".hg", ".svn", ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".codex", ".codex_diy",
-        ".git-credentials", ".netrc", "_netrc", ".npmrc", ".pypirc", ".env", ".credentials", "credentials.json",
-        "credentials", "id_rsa", "id_ed25519", "id_ecdsa", "node_modules", "__pycache__"
-    };
+    const auto& rules=sourceRules();
     for (const QString& part : path.toLower().split('/')) {
-        if (excluded.contains(part) || part.startsWith(".env.") || part.endsWith(".pem") || part.endsWith(".key")
-            || part.endsWith(".pfx") || part.endsWith(".p12") || part.endsWith(".jks")) return false;
+        if (rules.excluded.contains(part)) return false;
+        for (const auto& prefix : rules.prefixes) if (part.startsWith(prefix)) return false;
+        for (const auto& suffix : rules.suffixes) if (part.endsWith(suffix)) return false;
     }
     return true;
 }

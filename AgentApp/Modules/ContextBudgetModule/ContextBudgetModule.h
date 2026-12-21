@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QProcess>
+#include "../Shared/ManagedProcess.h"
 
 class IProjectModule;
 class IModelSettings;
@@ -36,6 +37,7 @@ class ContextBudgetModule final : public IContextBudgetModule {
     void ConfigureRelay();
     void StopRelay(int gracefulMs);
     bool stopping_ = false;
+    QString cleanupError_;
     enum class Provider { Remote, Strata, Basalt };
     struct Route {
         QString profileId;
@@ -72,7 +74,8 @@ class ContextBudgetModule final : public IContextBudgetModule {
     QList<Ready> waiting_;
     std::function<void(const QString&)> disconnected_;
     MemoryHandler memoryHandler_;
-    QProcess process_;
+    ManagedProcess::Writer writer_;
+    QProcess& process_ = writer_.process();
     quint64 nextId_ = 0;
     QString directory_, policy_, endpoint_, diagnostics_, startupError_;
     QByteArray relayStartup_;

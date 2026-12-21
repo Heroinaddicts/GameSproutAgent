@@ -27,12 +27,13 @@ public:
         QString dataDirectory; // Private host registry only. Never passed to a workload.
     };
 
-    explicit CommandScratch(const Target& target) {
+    explicit CommandScratch(const Target& target,QString name = {}) {
+        if (name.isEmpty()) name = QUuid::createUuid().toString(QUuid::Id128);
+        if (!validId(name)) return;
         const auto registry = registryRoot(target.dataDirectory,registryPins_,true);
         if (registry.isEmpty()) return;
         const auto root = scratchRoot(target, pins_, true);
         if (root.isEmpty()) return;
-        const auto name = QUuid::createUuid().toString(QUuid::Id128);
         const auto path = QDir(root).filePath(name);
         lease_.setFileName(path + ".lease");
         if (!lease_.open(QIODevice::ReadWrite | QIODevice::NewOnly)) return;
@@ -136,7 +137,43 @@ public:
         recoverRegistry(dataDirectory,nullptr);
     }
 
+#ifdef Q_OS_MACOS
+    // Separate, private, comma-free vfkit share. Never expose the caller's
+    // output root or registry to the virtual machine.
+    static Target exchangeTarget() {
+        const auto root=QStringLiteral("/private/tmp/AgentIsolation-%1").arg(::geteuid());
+        if (!makeDirectory(root) && errno!=EEXIST) return {};
+        if (directoryId(root).isEmpty()) return {};
+        const Target target{root,QStringLiteral(""),root};
+        // The OS may purge the private temporary root at reboot. Restore
+        // the two trusted parents so a lost guest's absence can be checked.
+        ProjectFileAccess::DirectoryPins registryPins,pins;
+        if (registryRoot(root,registryPins,true).isEmpty() || scratchRoot(target,pins,true).isEmpty()) return {};
+        return target;
+    }
+
+    int leaseDescriptor() const { return lease_.handle(); }
+
+    // Only a caller that has proved the managed session empty may retry
+    // recovery of this specific previously unconfirmed registration.
+    static bool confirmReleased(const Target& target,const QString& name) {
+        if (!validId(name) || target.directory.isEmpty()) return false;
+        recoverRegistry(target.dataDirectory,&target,name);
+        ProjectFileAccess::DirectoryPins registryPins,pins;
+        const auto registry=registryRoot(target.dataDirectory,registryPins,false);
+        const auto root=scratchRoot(target,pins,false);
+        if (registry.isEmpty() || root.isEmpty()) return false;
+        const auto path=root+"/"+name, record=registry+"/"+name+".json";
+        return absent(path) && absent(path+".lease") && absent(record) && absent(record+".unconfirmed")
+            && registryPins.current() && pins.current();
+    }
+#endif
+
 private:
+    static bool validId(const QString& name) {
+        static const QRegularExpression id(QStringLiteral("\\A[0-9a-f]{32}\\z"));
+        return id.match(name).hasMatch();
+    }
     // The registry stays in the host's private local store. In particular it
     // must never opt into the mapped-drive rules used for an output directory.
     static QString registryRoot(const QString& data, ProjectFileAccess::DirectoryPins& pins, bool create) {
@@ -164,19 +201,24 @@ private:
 #endif
     }
 
-    static void recoverRegistry(const QString& data, const Target* selected) {
+    static void recoverRegistry(const QString& data, const Target* selected,const QString& retired = {}) {
         ProjectFileAccess::DirectoryPins registryPins;
         const auto registry = registryRoot(data,registryPins,false);
         if (registry.isEmpty()) return;
-        static const QRegularExpression validName(QStringLiteral("^[0-9a-f]{32}\\.json\\z"));
-        const auto records = QDir(registry).entryInfoList({"*.json"}, QDir::Files | QDir::NoSymLinks, QDir::Unsorted);
+        const QStringList filter=retired.isEmpty() ? QStringList{"*.json"}
+            : QStringList{retired+".json",retired+".json.unconfirmed"};
+        const auto records = QDir(registry).entryInfoList(filter, QDir::Files | QDir::NoSymLinks, QDir::Unsorted);
         for (const auto& info : records) {
-            if (!validName.match(info.fileName()).hasMatch() || ProjectFileAccess::isLink(info)) continue;
+            const auto name=info.baseName();
+            if (!validId(name) || (!retired.isEmpty() && name!=retired) ||
+                (info.fileName()!=name+".json" && (retired.isEmpty() || info.fileName()!=name+".json.unconfirmed")) ||
+                ProjectFileAccess::isLink(info)) continue;
             QFile registration(info.absoluteFilePath());
             if (!registration.open(QIODevice::ReadOnly) || !lock(registration) || registration.size() > 256 * 1024
                 || !ProjectFileAccess::openedWithin(registry,registration)) continue;
             const auto record = QJsonDocument::fromJson(registration.readAll()).object();
-            if (registration.error() != QFile::NoError || record["version"] != 1 || record.contains("unconfirmed")
+            if (registration.error() != QFile::NoError || record["version"] != 1 ||
+                (record.contains("unconfirmed") && (retired.isEmpty() || record["unconfirmed"]!=true))
                 || !record["driveIdentity"].isString()) continue;
             const Target target{record["directory"].toString(),record["driveIdentity"].toString(),data};
             if (selected && (target.directory != selected->directory || target.driveIdentity != selected->driveIdentity)) continue;
@@ -186,7 +228,6 @@ private:
             ProjectFileAccess::DirectoryPins pins;
             const auto root = scratchRoot(target,pins,false);
             if (root.isEmpty() || directoryId(root) != bucket || !pins.current()) continue;
-            const auto name = info.completeBaseName();
             const auto path = QDir(root).filePath(name);
             QFile lease(path + ".lease");
             const QFileInfo leaseInfo(lease);
@@ -205,6 +246,15 @@ private:
     // can release their final filesystem handles just after the owner exits.
     static bool removeReleased(const QString& path, const QByteArray& identity,
                                const ProjectFileAccess::DirectoryPins& pins) {
+#ifdef Q_OS_MACOS
+        // The isolation host has a second ownership pin on this directory
+        // until it stops touching receipts, even after its caller disappears.
+        const int fd=::open(QFile::encodeName(path).constData(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY|O_CLOEXEC|O_EXLOCK|O_NONBLOCK);
+        if (fd<0) return errno==ENOENT && pins.current();
+        const auto unlock=qScopeGuard([&]{ ::close(fd); });
+        struct stat st{};
+        if (::fstat(fd,&st) || id(st)!=identity) return false;
+#endif
         for (const auto delay : {0u, 15u, 30u, 60u, 120u, 240u, 480u}) {
             if (delay) QThread::msleep(delay);
             if (!pins.current()) return false;

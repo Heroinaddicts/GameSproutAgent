@@ -61,6 +61,16 @@ public:
                                   const QString& userRequest, const QString& mode, bool follow,
                                   QJsonObject& binding, QString& error, int frozenSpecRevision = -1,
                                   const QString& sourceTurn = {}) = 0;
+    // A native submission and its preparation are persisted together.
+    // Only a confirmed turn can replace the current direct task.
+    // Restore execution rights only on a matching live native turn.
+    virtual QJsonObject PreparedSessionWork(const QString& actor, const QString& thread) const = 0;
+    virtual void DiscardSessionPreparation(const QString& actor, const QString& thread) = 0;
+    virtual bool ConfirmSessionSubmission(const QString& project, const QString& actor, const QString& thread,
+                                          const QString& submission, const QString& turn,
+                                          QJsonObject& binding, QString& error, bool restoreActive = false) = 0;
+    virtual bool InterruptSessionVerification(const QString& actor, qint64 number, const QString& turn,
+                                               QString& error) = 0;
     virtual QJsonObject SessionProgress(const QString& actor) const = 0;
     // Native completion and business acceptance are independent, per attempt.
     virtual QString AcceptanceFailure(const QString& project, const QString& actor,
@@ -110,7 +120,7 @@ public:
                         const QString& operationId, CollaborationRequest& result, QString& error,
                         qint64 parentNumber = 0, int parentRevision = 0,
                         const CollaborationOrigin& origin = {}, int frozenSpecRevision = -1,
-                        const QJsonObject& deliveryContract = {}) = 0;
+                        const QJsonObject& deliveryContract = {}, QString* reuseReason = nullptr) = 0;
     // A workflow transition never consumes a dispatch revision or moves a ticket between actors.
     virtual bool AdvanceWorkflow(const QString& projectId, const QString& actorId, qint64 number, int revision,
                                  const QString& action, const QJsonObject& data, CollaborationRequest& result,

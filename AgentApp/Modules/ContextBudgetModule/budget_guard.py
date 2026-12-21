@@ -144,9 +144,9 @@ def preflight_response(url, operation, method, path, body=None, headers=None, *,
     phase = "delivery"
     try:
         client.request(method, path, body, headers or {})
-        response = client.getresponse()
-        phase = "response"
-        yield response
+        with client.getresponse() as response:
+            phase = "response"
+            yield response
     except BudgetServiceUnavailable:
         raise
     except (OSError, http.client.HTTPException):
@@ -1566,6 +1566,8 @@ def omit_ticket_tools(req, names):
 
 PROJECT_WRITES = frozenset({"create_file", "edit_file"})
 OUTPUT_TOOLS = frozenset({"create_file", "export_command"})
+EXPORT_INPUT_LIMITS = ("All modes limit each input file to 512 MiB. Omit for an automatic filtered view up to "
+                       "512 MiB total / 20000 entries. [\".\"] requests the full filtered view without the automatic aggregate limits.")
 OUTPUT_PATH_PATTERN = r"^@output/[^/\\]+$"
 BOUND_DOCUMENT_DESCRIPTION = ("Write one section to the host-bound document. Omit path and root. "
                               "Supply part, final, content in that order.")
@@ -1792,7 +1794,7 @@ def check_ticket_scope(args, fields, context, name):
     state = context["work_state"]
     creation = {"content","draft_id"} <= fields.keys()
     if creation and (("content" in args) == ("draft_id" in args)
-                     or state.get("blocking_pending_count",state.get("pending_count"))
+                     or ticket_module.admission.blocked(state)
                      or any(e.get("path","").casefold() == args.get("path","").casefold()
                                                           for e in state.get("edits",()))):
         raise BatchError("无法确认新建文件参数或已有执行结果。")
@@ -1853,7 +1855,7 @@ class BatchPolicy:
                     and not workflow["requires_action"] and not workflow.get("completed")
                     and state.get("workspace_id")
                     and not state.get("superseded") and not state.get("terminal_receipt")
-                    and not state.get("blocking_pending_count",state.get("pending_count"))):
+                    and not ticket_module.admission.blocked(state)):
                 self.serial = {name for name,grant in self.ticket_grants.items() if grant == "serial"}
         self.corrected = False
         self.ticket_history = None
@@ -1884,6 +1886,9 @@ class BatchPolicy:
         # payloads. Keep receipt IDs even after native history compaction.
         for item in self.turn_items():
             yield {k:item[k] for k in ("id","call_id","item_id","response_id") if k in item}
+        for key in sorted(self.evidence.get("retired", ())):
+            if key not in self.evidence.get("submitted",{}):
+                yield {"call_id":key}
         for key in self.evidence.get("submitted",{}):
             yield {"call_id":key}
 
@@ -1908,45 +1913,8 @@ class BatchPolicy:
             prior.add(digest)
 
     def check_process(self, name, args):
-        # Match both native history and current-turn receipts retained through
-        # compaction. Changing the call ID or spelling out cwd is not progress.
-        state = self.ticket["work_state"]
-        if state.get("receipt_evidence_unavailable") or state.get("blocking_pending_count",state.get("pending_count")):
-            raise BatchError("无法确认工作区已有执行结果，待核对后再提交。")
-        roots = self.ticket.get("relative_directories")
-        requested = ticket_module.process_key(name,args)
-        target = ticket_module.process_target(requested,roots)
-        contract = state.get("ticket",{}).get("delivery_contract",{})
-        forced = contract.get("verification") in ("build","test")
-        def repeated(key,previous):
-            if key in self.evidence.get("not_started",()):
-                return False
-            if not previous or ticket_module.process_target(previous,roots) != target:
-                return False
-            # A cache preference cannot bypass an actual run. Only a verified
-            # cache hit can be followed by a stronger, explicit fresh request.
-            return forced or previous[-1] or not requested[-1] or key not in self.evidence.get("reused",())
-        submitted = self.evidence.get("submitted",{})
-        verified = {key for key,value in submitted.items() if repeated(key,value)}
-        matches = verified.copy()
-        for item in self.turn_items():
-            if item.get("type") != "function_call" or item.get("name") != name or item.get("namespace"):
-                continue
-            try:
-                previous = json.loads(item["arguments"],object_pairs_hook=unique_object)
-                if not isinstance(previous,dict):
-                    raise ValueError()
-                if repeated(item["call_id"],ticket_module.process_key(name,previous)):
-                    matches.add(item["call_id"])
-            except (KeyError,TypeError,ValueError,RecursionError):
-                raise BatchError("无法核对本轮已有工单操作。") from None
-        if not matches:
-            return
-        if matches == verified and verified <= self.evidence.get("rebuild",set()):
-            workspace,path,version = self.evidence["changed_source"]
-            if ticket_module.current_file_version(workspace,path) == version:
-                return
-        raise BatchError("本轮已提交该操作，不能重复执行。")
+        ticket_module.admission.check_process(self.ticket, self.evidence, self.turn_items(), name, args,
+                                              ticket_module.process_key, ticket_module.current_file_version, BatchError)
 
     def project_read(self, item, args, context, *, strict=False):
         tool = self.functions.get((item.get("namespace") or "",item["name"]))
@@ -2481,15 +2449,10 @@ def correction_path(path, *, query=False):
     """Mirror TicketPaths exclusions for reads. Keep stricter write and publishing checks."""
     if not valid_project_path(path) or not valid_text(path,4096):
         return False
-    for part in path.casefold().split("/"):
-        if (not valid_text(part,255) or part.startswith(".") and (
-                not query or part.startswith(".env.") or part in {
-                    ".agentapp-scratch",".git",".hg",".svn",".ssh",".gnupg",".aws",".azure",".kube",".docker",
-                    ".codex",".codex_diy",".git-credentials",".netrc",".npmrc",".pypirc",".env",".credentials"})
-                or re.match(r"^(con|prn|aux|nul|conin\$|conout\$|clock\$|(com|lpt)[0-9¹²³])\s*(\.|$)",part)
-                or part in {"_netrc","credentials","credentials.json","id_rsa","id_ed25519","id_ecdsa",
-                            "node_modules","__pycache__"}
-                or part.endswith((".key",".pem",".pfx",".p12",".jks"))):
+    rules = ticket_module.source_rules
+    for part in path.split("/"):
+        if (not valid_text(part,255) or part.startswith(".") and not query
+                or not rules.allowed(part) or rules.device.match(part)):
             return False
     return True
 
@@ -2950,9 +2913,8 @@ def bind_session_tools(req, context, directory, direct_flow=None, *, child_test=
                               "command":{"type":"string","minLength":1,"maxLength":DOC["CommandUnits"]},
                               "inputs":{"type":"array","items":{"type":"string","minLength":1},
                                         "uniqueItems":True,"maxItems":DOC["ExportInputs"],
-                                        "description":"Use [] for no files or list project-relative files. "
-                                                      "Omission allows up to 512 MiB / 20000 entries. "
-                                                      "Only [\".\"] requests the entire filtered project."}}}
+                                        "description":"List the exact project-relative files needed, or [] for an empty workspace. "
+                                                      + EXPORT_INPUT_LIMITS}}}
             continue
         if name in ("read_file", "list_directory", "search_text", "run_project_command") or name in PROJECT_WRITES:
             root = fields.get("root")
@@ -3125,7 +3087,8 @@ def output_guidance(req, context):
     stage = ordinary_guard(context)
     tools = available_project_tools(req)
     command_rule = (" Command-line exports require export_command with a bare filename path and command. "
-                    f"Use inputs=[] if no files are needed, otherwise list up to {DOC['ExportInputs']} project-relative files in inputs. "
+                    f"Use inputs=[] for no files or list up to {DOC['ExportInputs']} project-relative files in inputs. "
+                    f"{EXPORT_INPUT_LIMITS} "
                     "Avoid whole-project copies. Linux /bin/sh -c runs in read-only /workspace with private /tmp. "
                     "Only successful stdout bytes are published, including binary. Send diagnostics to stderr.")
     if stage == "output":
@@ -3341,6 +3304,17 @@ def ticket_boundary(items, turn, thread):
                 retained = index
         if item.get("role") == "user" and not host_context_item(item):
             if not compact:
+                # A local compaction summary has user priority. Native Codex
+                # puts protected pairs *after* it. Never search before this
+                # boundary, even when a matching call ID appears there.
+                if origin.get("content_item_kinds")==["compaction.summary"] and turn_id:
+                    for retained_item in items[index:]:
+                        if retained_item is not item and retained_item.get("type") not in (
+                                "function_call","function_call_output","custom_tool_call","custom_tool_call_output"):
+                            continue
+                        source = retained_item.get("internal_chat_message_metadata_passthrough") or {}
+                        if (source.get("thread_id",thread)!=thread or source.get("turn_id",turn_id)!=turn_id):
+                            raise ValueError("本地摘要或保留的工具回执与当前工单回合不匹配。")
                 return index, {}
             # Codex appends a user-role summary prompt to this same turn. Never
             # use it to discard the assignment's intervening messages and receipts.
@@ -3349,7 +3323,7 @@ def ticket_boundary(items, turn, thread):
     return retained if retained is not None else fallback, {}
 
 
-def ticket_input(items, start):
+def ticket_input(items, start, confirmed=()):
     """Forward the current native assignment, plus applicable instructions at their original priority."""
     if not isinstance(items, list) or start is None:
         return items
@@ -3361,6 +3335,9 @@ def ticket_input(items, start):
                         and native_kinds(items[i]) == ["model_switch.instructions"]), None)
     rules = []
     for i, item in enumerate(items[:start]):
+        if i in confirmed:
+            rules.append(item)
+            continue
         kinds = native_kinds(item)
         if item.get("role") == "developer" and kinds == ["model_switch.instructions"] and i != last_switch:
             continue
@@ -4469,14 +4446,21 @@ class Handler(BaseHTTPRequestHandler):
                 items = req.get("input", [])
                 start, boundary = ticket_boundary(items, turn, thread)
                 current_items = items[start:] if isinstance(items,list) and start is not None else []
-                work_args = (s.policy.parent.parent, {**context,"_recovery_bytes":min(192*1024,work_window//2) if deepseek and work_window>=65536 else 0},
+                # The native provider strips per-item origin tags. With only
+                # the trailing summary prompt as anchor, ask the host ledger
+                # to authenticate the pairs immediately before it.
+                compact_tail = (turn.get("request_kind")=="compaction" and bool(turn.get("turn_id"))
+                                and start is not None and start==len(items)-1 and items[start].get("role")=="user")
+                work_args = (s.policy.parent.parent, {**context,"_compaction":compact_tail,
+                             "_recovery_bytes":min(192*1024,work_window//2) if deepseek and work_window>=65536 else 0},
                              thread, turn.get("turn_id"), boundary, current_items)
                 requested_read = None
                 if hasattr(s, "corrections") and self.correction_receipt:
                     requested_read = s.corrections.requested_read((agent_id,thread,native_turn.get("turn_id")),self.correction_receipt)
                 state, ticket_evidence = s.ticket_context(*work_args, requested_read) if requested_read else s.ticket_context(*work_args)
-                if not state and (boundary or turn.get("request_kind") == "compaction" and start is not None
-                                  and start < len(items)-1):
+                # A trailing summary prompt alone cannot authorize the raw
+                # history, which may still contain another ticket's results.
+                if not state and (boundary or turn.get("request_kind")=="compaction"):
                     raise ValueError("工单上下文与本机调度记录的会话、回合或修订不匹配。")
                 if state:
                     context = {**context, "work_state": state}
@@ -4510,7 +4494,8 @@ class Handler(BaseHTTPRequestHandler):
                                                     thread,turn["turn_id"],history)
                     if req.get("previous_response_id") or req.get("conversation"):
                         raise ValueError("工单需要完整原生输入，以核对会话范围并恢复工具回执。")
-                    items = req["input"] = ticket_input(items, start)
+                    confirmed = ticket_module.confirmed_compaction_pairs(items,start,ticket_evidence) if compact_tail else ()
+                    items = req["input"] = ticket_input(items, start, confirmed)
                     if state.get("terminal_receipt") or state.get("superseded"):
                         self.governed_stage = None
                         req["tools"] = []
@@ -4572,7 +4557,16 @@ class Handler(BaseHTTPRequestHandler):
                             "with the exact delivery_version, starting at offset 0. Examine relevant pages. A manifest alone "
                             "does not verify contents. Sign with a specific note or return with an observed deficiency.")
                     build = state.get("last_build") or {}
+                    attempt = state.get("last_build_attempt") or {}
+                    if attempt and execution_turn:
+                        req["instructions"] = (req.get("instructions") or "") + (
+                            "\nlast_build_attempt records the latest attempt, including interruption or timeout. "
+                            "Only current_build identifies a currently verified successful result. "
+                            "Check unresolved_build_failures, unverified_build_targets and pending separately before claiming completion.")
                     trace["workContext"] = {"number":work["number"], "revision":work["revision"], "kind":work["kind"],
+                        "attemptCallId":attempt.get("call_id"), "attemptStatus":attempt.get("status"),
+                        "unresolvedBuilds":state.get("unresolved_build_count",0),
+                        "unverifiedBuilds":state.get("unverified_build_count",0),
                         "buildCallId":build.get("call_id"), "buildCurrent":build.get("current"), "buildMode":build.get("mode"),
                         "deliveryVersion":(state.get("delivery") or {}).get("version"),
                         "terminalAction":(state.get("terminal_receipt") or {}).get("action"),
@@ -4924,7 +4918,8 @@ class Handler(BaseHTTPRequestHandler):
             if (not fresh or evidence != self.batch_policy.evidence
                     or any(fresh.get(k) != state.get(k) for k in
                            ("ticket","workflow","workspace_id","pending_count","blocking_pending_count",
-                            "receipt_evidence_unavailable","edits","saved_drafts"))
+                            "receipt_evidence_unavailable","edits","saved_drafts","last_build_attempt",
+                            "last_build","current_build","unresolved_build_count","unverified_build_count"))
                     or fresh.get("terminal_receipt") or fresh.get("superseded")
                     or fresh.get("activity",{}).get("lookup_control") != state.get("activity",{}).get("lookup_control")):
                 raise ValueError()
@@ -5397,6 +5392,10 @@ class Handler(BaseHTTPRequestHandler):
             done.set()
             if "cancel_socket" in locals():
                 cancel_socket.close()
+            # On Connection: close the response owns the read descriptor.
+            # Validation may stop long before the upstream finishes writing.
+            if response is not None:
+                response.close()
             if upstream is not None:
                 upstream.close()
 

@@ -145,7 +145,11 @@ int run(QApplication& app, Foundation::FoundationApi& foundation, AgentApp::Plug
         return EXIT_FAILURE;
     }
 
+#if defined(Q_OS_MACOS) && !defined(AGENTAPP_TEST_HOST)
+    constexpr bool smokeTest = false;
+#else
     const bool smokeTest = foundation.GetLaunchArg("smoke-test") != nullptr;
+#endif
 #ifdef AGENTAPP_TEST_HOST
     const bool diagnose = AgentApp::TestHostBootstrap::uiTiming();
 #else
@@ -267,6 +271,17 @@ int launch(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(Q_OS_MACOS) && !defined(AGENTAPP_TEST_HOST)
+    // Reject the test-only one-frame launch before Qt or a profile is opened.
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view argument(argv[i]);
+        const auto name = argument.substr(0, argument.find('='));
+        if (name == "--smoke-test" || name == "-smoke-test") {
+            std::fputs("AgentApp: --smoke-test and --plugin-dir require AgentAppTestHost.\n", stderr);
+            return EXIT_FAILURE;
+        }
+    }
+#endif
 #if defined(AGENTAPP_MAC_BUNDLE) && !defined(AGENTAPP_TEST_HOST)
     if (!prepareBundleQt(argc,argv)) return EXIT_FAILURE;
 #endif

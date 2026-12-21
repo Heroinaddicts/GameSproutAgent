@@ -194,8 +194,13 @@ void testProof() {
     QJsonObject identity{{"projectId",request.projectId},{"actorId",call.sessionId},{"number",1},
         {"workspaceId",QUuid::createUuid().toString()},{"projectRoot",root},{"writableDirectories",QJsonArray{"Owner"}}};
     check(AgentApp::StateFile::Save(ticket+"/identity.json",identity,error),"identity");
-    const auto version = sha("candidate");
-    const QJsonObject receipt{{"kind","build"},{"mode","test"},{"ok",true},{"exit_code",0},
+    const auto inventoryVersion = [&] {
+        QJsonArray inventory;
+        for (const auto& key : inputs.keys()) inventory.append(QJsonArray{key,inputs.value(key)});
+        return sha(QJsonDocument(inventory).toJson(QJsonDocument::Compact));
+    };
+    auto version = inventoryVersion();
+    QJsonObject receipt{{"kind","build"},{"mode","test"},{"ok",true},{"exit_code",0},
         {"candidate_version",version},{"original_call_id",call.callId},{"reused",false},{"evidence_kind","executed"}};
     const auto valid = [&] {
         error.clear();
@@ -211,6 +216,12 @@ void testProof() {
     auto legacy = receipt;
     legacy.remove("reused");
     check(TicketBuildEvidence::record(call,legacy,inputs,error) && ordinary() && !valid(),"missing provenance");
+    auto forged = receipt;
+    forged["candidate_version"] = sha("candidate");
+    check(TicketBuildEvidence::record(call,forged,inputs,error) &&
+          !TicketBuildEvidence::validate(ticket,root,request,files,error,call.callId,
+                                         forged["candidate_version"].toString(),nullptr,target),
+          "A self-consistent claim authenticated a different inventory");
     check(TicketBuildEvidence::record(call,receipt,inputs,error) && valid(),"fresh receipt");
     // The receipt and every input remain valid. Changing the binding alone must invalidate the proof.
     const QJsonObject wrong{{"projectId","other"},{"actorId","lead"},{"number",2},{"projectRoot",base},
@@ -246,6 +257,9 @@ void testProof() {
     writeFile(root+"/ignored.go","ignored");
     check(QProcess::execute("git",{"-C",root,"add","-f","--",dep}) == 0,"git add");
     inputs.insert(".gitignore",sha(ignore));
+    check(inventoryVersion()!=version,"Adding .gitignore did not change the candidate");
+    version = inventoryVersion();
+    receipt["candidate_version"] = version;
     CommandScratch concurrent(target);
     check(concurrent.isValid(),"concurrent scratch");
     writeFile(concurrent.filePath("private.go"),"exclude");
@@ -255,7 +269,11 @@ void testProof() {
     check(!TicketSource::listGitFiles(root,{},listed,error,TicketSource::Enumeration::Default,{}) && !error.isEmpty(),
           "Git enumeration used an implicit scratch directory");
     writeFile(root+"/ignored.go","modified");
-    check(valid(),"ignored file");
+    check(QDir().mkpath(root+"/node_modules"),"create ignored dependencies");
+    writeFile(root+"/node_modules/another.go","excluded");
+    writeFile(root+"/.env.local","excluded");
+    writeFile(root+"/private.pem","excluded");
+    check(valid(),"Git ignores and source exclusions");
     writeFile(root+"/new.go","added");
     check(!valid() && error.contains("new.go"),"new untracked source");
     check(QFile::remove(root+"/new.go") && valid(),"remove new source");
@@ -335,9 +353,11 @@ void testIntegration() {
         call.cwd = root;
         call.ticketDirectory = directories[n];
         call.verificationOnly = WorkflowRules::verificationOnly(ticket.workflow);
+        const QJsonArray inventory{QJsonArray{"main.go",sha(source)}};
+        const auto version = sha(QJsonDocument(inventory).toJson(QJsonDocument::Compact));
         const QJsonObject receipt{{"kind","build"},{"system","go"},{"mode",mode},{"cwd",cwd},{"ok",ok},
             {"source_read_only",call.verificationOnly},
-            {"exit_code",ok ? 0 : 1},{"candidate_version",sha(source)},{"original_call_id",reused ? "old" : id},
+            {"exit_code",ok ? 0 : 1},{"candidate_version",version},{"original_call_id",reused ? "old" : id},
             {"reused",reused},{"evidence_kind",reused ? "prior_success" : "executed"}};
         if (ok) {
             if (call.verificationOnly) {
@@ -420,9 +440,16 @@ void testIntegration() {
     peer.workflow = WorkflowRules::initial("standard");
     peer.workflow["verificationOnly"] = true;
     const auto bothGates = [&](bool expected, const char* why) {
-        const bool independent = WorkflowRules::independentTests(peer.workflow,peer.revision-2,sha(source));
+        // The verifier compares the inventory digest, not the bytes of one file.
+        const auto digest=sha(source);
+        const auto candidate=sha(QJsonDocument(QJsonArray{QJsonArray{"main.go",digest}}).toJson(QJsonDocument::Compact));
+        const bool independent = WorkflowRules::independentTests(peer.workflow,peer.revision-2,candidate);
         const bool integrated = verify();
+        if (independent!=expected || integrated!=expected)
+            qCritical() << why << "expected" << expected << "independent" << independent << "integrated" << integrated << error;
         check(independent == expected && integrated == expected,why);
+        check(!WorkflowRules::independentTests(peer.workflow,peer.revision-2,digest),
+              "A single-file digest stood in for the complete candidate");
     };
     run(1,"dev-current","test");
     run(2,"first-failure","test",".",false);

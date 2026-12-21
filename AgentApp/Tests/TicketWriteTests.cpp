@@ -5,6 +5,8 @@
 #include "../Modules/Shared/TicketDeliveryScope.h"
 #include "../Modules/Shared/WorkflowRules.h"
 #include "../Modules/Shared/TicketSource.h"
+#include "../Modules/Shared/TicketBuildEvidence.h"
+#include "../Modules/Shared/BuildCandidate.h"
 #include "../Modules/Shared/PlatformCapabilities.h"
 
 #include <QCoreApplication>
@@ -20,6 +22,9 @@
 #include <QUuid>
 #include <filesystem>
 #include <stdexcept>
+#ifdef Q_OS_MACOS
+#include <sys/wait.h>
+#endif
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <io.h>
@@ -207,6 +212,16 @@ struct TicketWriteFixture {
     }
 
     void restart() { tools.Release(nullptr); } // Clear memory and reopen receipts from the same data directory.
+
+#ifdef Q_OS_MACOS
+    void useParentFixture(const QString& base) {
+        check(temp.remove(),"unused child fixture");
+        root=base+"/project";
+        ticket=base+"/workspaces/"+hash("demo")+"/tickets/1";
+        tools.root_=base+"/project-tool-runs";
+        receipts=tools.Directory("actor");
+    }
+#endif
 
     void ordinaryOutputReceipt() {
         const auto relative = (QString(110,'d') + '/').repeated(4) + "report.md";
@@ -904,7 +919,7 @@ void exportInputs() {
     check(DeviceIoControl(reinterpret_cast<HANDLE>(_get_osfhandle(large.handle())), FSCTL_SET_SPARSE,
                           nullptr, 0, nullptr, 0, &returned, nullptr),"enable sparse test file");
 #endif
-    check(large.resize(512LL*1024*1024+1),"resize sparse file");
+    check(large.resize(512LL*1024*1024),"resize sparse file");
     large.close();
 #ifdef Q_OS_WIN
     {
@@ -931,6 +946,268 @@ void exportInputs() {
     f.command("git-input",out,"@output/git.txt","cat Owner/example.txt",{},QJsonArray{f.rel});
     check(version(out+"/git.txt")==hash("old"),"Git filtered an authorized source file");
 }
+
+#ifdef Q_OS_MACOS
+void writerGuards() {
+    QTemporaryDir dir;
+    const auto data = QFileInfo(dir.path()).canonicalFilePath();
+    QString reason;
+    const auto gate=ManagedProcess::guardPath(data,"codex");
+    {
+        ManagedProcess::Writer writer;
+        auto& p=writer.process();
+        bool cleared=false;
+        QObject::connect(&p,&QProcess::errorOccurred,&p,[&](auto e){
+            if (e==QProcess::FailedToStart) cleared=ManagedProcess::finish(p,"codex",1000);
+        });
+        check(ManagedProcess::prepareWriter(p,data,"codex"),"reserve failed exec");
+        p.start(data+"/missing",QStringList{});
+        p.waitForFinished(3000);
+        check(cleared && !QFileInfo::exists(gate) && ManagedProcess::prepareWriter(p,data,"codex")
+              && ManagedProcess::stop(p,1000),"failed exec did not release the writer");
+    }
+    writeFile(gate+".prepare","partial");
+    check(ManagedProcess::recoverWriters(data,reason) && !QFileInfo::exists(gate+".prepare"),"lost pre-reservation");
+    for (const auto& damage : {QByteArray("partial"),ManagedProcess::bootId()+QByteArray(sizeof(pid_t),0)}) {
+        writeFile(gate,damage);
+        check(!ManagedProcess::recoverWriters(data,reason) && version(gate)==hash(damage),"damaged writer discarded");
+        check(QFile::remove(gate),"remove fixture damage");
+    }
+    for (bool inherit : {false,true}) {
+        int pipefd[2];
+        check(::pipe(pipefd)==0,"fork barrier");
+        pid_t pid=0;
+        {
+            ManagedProcess::Writer holder;
+            check(ManagedProcess::prepareWriter(holder.process(),data,"codex") &&
+                  !ManagedProcess::recoverWriters(data,reason),"lost live reservation");
+            if (inherit) {
+                pid=::fork();
+                if (pid==0) {
+                    ::close(pipefd[1]);
+                    char token;
+                    ::read(pipefd[0],&token,1);
+                    ::_exit(0);
+                }
+                check(pid>0,"fork");
+            }
+        } // Parent lost before start or while its child still owns the reservation.
+        ::close(pipefd[0]);
+        const bool inherited=inherit && !ManagedProcess::recoverWriters(data,reason);
+        ::close(pipefd[1]);
+        if (inherit) {
+            int status;
+            check(::waitpid(pid,&status,0)==pid && WIFEXITED(status) && inherited,"forked child lost reservation");
+        }
+        check(ManagedProcess::recoverWriters(data,reason) && !QFileInfo::exists(gate),"abandoned reservation blocked recovery");
+    }
+    qInfo("Verified interrupted preparation, pre-start, inherited fork lock and damaged records");
+    for (const auto& stage : {QStringLiteral("codex"),QStringLiteral("relay")}) {
+        ManagedProcess::Writer writer;
+        auto& process=writer.process();
+        check(ManagedProcess::prepareWriter(process,data,stage),"writer reservation failed");
+        process.start("/bin/sleep",{"30"});
+        check(process.waitForStarted(),"writer start");
+        check(!ManagedProcess::recoverWriters(data,reason) && reason.contains(stage) &&
+              process.state()==QProcess::Running,"active writer was not protected");
+        // Zero time cannot prove two complete scans. Keep the guard even
+        // after the leader exits, until separate passive recovery succeeds.
+        check(!ManagedProcess::finish(process,stage,0),"unconfirmed stop accepted");
+        check(!ManagedProcess::prepareWriter(process,data,stage),"unconfirmed writer reused");
+        check(process.state()==QProcess::NotRunning || process.waitForFinished(3000),"writer survived");
+        check(QFileInfo::exists(ManagedProcess::guardPath(data,stage)) &&
+              ManagedProcess::recoverWriters(data,reason) &&
+              !ManagedProcess::prepareWriter(process,data,stage),"recovery or sticky shutdown failed");
+        ManagedProcess::Writer next;
+        check(ManagedProcess::prepareWriter(next.process(),data,stage),"writer reservation after recovery");
+        next.process().start("/bin/sleep",{"30"});
+        check(next.process().waitForStarted() && ManagedProcess::finish(next.process(),stage,2000)
+              && !QFileInfo::exists(ManagedProcess::guardPath(data,stage)),"normal writer leaked guard");
+    }
+    qInfo("Verified writer ownership, bounded stop and passive recovery");
+}
+
+void buildViews() {
+    TicketWriteFixture f;
+    check(QDir().mkpath(f.root+"/Owner/empty") && QDir().mkpath(f.root+"/Vacant"),"empty project dirs");
+    check(QDir().mkpath(f.root+"/node_modules/lib"),"ignored directory");
+    writeFile(f.root+"/node_modules/lib/a.js","ignored");
+    writeFile(f.root+"/.env","ignored");
+    writeFile(f.root+"/Owner/test.PEM","ignored");
+    const auto file=f.root+"/Owner/CMakeLists.txt";
+    writeFile(file,R"cmake(cmake_minimum_required(VERSION 3.12)
+project(Isolated NONE)
+if(IS_DIRECTORY "empty" OR IS_DIRECTORY "../Vacant" OR EXISTS "../.env" OR EXISTS "test.PEM" OR EXISTS "../node_modules")
+  message(FATAL_ERROR "extra input leaked")
+endif()
+enable_testing()
+add_test(NAME current COMMAND /bin/true)
+)cmake");
+    auto id=load(f.ticket+"/identity.json");
+    QJsonValue candidate;
+    for (bool verify : {false,true}) {
+        QStringList scope=verify ? QStringList{"Vacant"} : QStringList{"Owner"};
+        id["writableDirectories"]=QJsonArray::fromStringList(scope);
+        save(f.ticket+"/identity.json",id);
+        auto c=f.call(verify ? "verify" : "develop","ticket_build",{});
+        c.verificationOnly=verify;
+        c.arguments={{"system","cmake"},{"cwd","Owner"},{"mode","test"}};
+        int replies=0;
+        QString response;
+        static_cast<IIsolatedCommand&>(f.tools).ExecuteIsolated(c,scope,"1",[&](bool ok,const QString& out){
+            if (!ok) qWarning().noquote()<<out.left(900);
+            response=out;
+            if (ok) ++replies;
+        });
+        f.collectCommand();
+        check(replies==1,"empty directory changed the observed build inputs");
+        const auto proof=load(TicketBuildEvidence::path(f.ticket,1));
+        const auto inputs=proof["files"].toObject();
+        const auto body=QJsonDocument::fromJson(response.toUtf8()).object();
+        QString error;
+        check(inputs.size()==2 && body["candidate_version"]==BuildCandidate::version(inputs)
+            && proof["candidate"]==body["candidate_version"] && body["source_read_only"]==true &&
+            TicketBuildEvidence::verifyInputs(f.root,true,inputs,error),"build and signoff inputs differ");
+        if (verify) check(candidate==proof["candidate"],"role changed candidate");
+        candidate=proof["candidate"];
+    }
+    const auto inputs=load(TicketBuildEvidence::path(f.ticket,1))["files"].toObject();
+    QString error;
+    writeFile(f.root+"/.env","ignored change");
+    check(TicketBuildEvidence::verifyInputs(f.root,true,inputs,error),"excluded file invalidated candidate");
+    writeFile(f.root+"/Owner/new.cpp","new source");
+    check(!TicketBuildEvidence::verifyInputs(f.root,true,inputs,error),"new source retained stale candidate");
+    qInfo()<<"Verified filtered and empty-directory independence, new source and live input witness"<<candidate;
+}
+
+ProjectToolCall isolationTest(TicketWriteFixture& f,QString id,QString turn="turn",QString cwd="Owner") {
+    auto c=f.call(id,"ticket_build",{});
+    c.turnId=turn;
+    c.verificationOnly=true;
+    c.arguments={{"system","cmake"},{"mode","test"},{"cwd",cwd}};
+    return c;
+}
+
+void interruptedBuild() {
+    TicketWriteFixture f;
+    const auto base=QFileInfo(f.root).absolutePath();
+    const auto prior=isolationTest(f,"prior");
+    const auto path=f.receipts+"/"+f.receiptId(prior)+".json";
+    const auto pending=TicketBuildEvidence::barrierPath(f.ticket,1);
+    check(QDir().mkpath(f.root+"/Owner/Other"),"other test directory");
+    const QByteArray project="cmake_minimum_required(VERSION 3.12)\nproject(Work NONE)\nenable_testing()\n";
+    writeFile(f.root+"/Owner/CMakeLists.txt",project+"message(STATUS \"ACTUAL_BUILD\")\nadd_test(NAME goal COMMAND /bin/sleep 4)\n");
+    writeFile(f.root+"/Owner/Other/CMakeLists.txt",project+"add_test(NAME other COMMAND /bin/true)\n");
+    QProcess owner;
+    owner.setProcessChannelMode(QProcess::ForwardedChannels);
+    owner.start(QCoreApplication::applicationFilePath(),{"--interrupted-owner",base});
+    check(owner.waitForStarted(),"cannot start isolated worker");
+    QDeadlineTimer deadline(45000);
+    while (!QFileInfo::exists(pending) && !deadline.hasExpired() && !owner.waitForFinished(20)) {}
+    const auto before=load(path);
+    const auto lease=before["processLease"].toObject();
+    const auto name=lease["name"].toString();
+    check(before["status"]=="running" && name.size()==32 && QFileInfo::exists(pending),"process did not reserve");
+    const auto exchange=CommandScratch::exchangeTarget().directory+"/.agentapp-scratch/"+name;
+    const auto staging=prior.scratchDirectory+"/.agentapp-scratch/"+name;
+    QFile held(staging+".lease");
+    check(held.open(QIODevice::ReadOnly),"worker lease");
+    bool started=false;
+    while (!deadline.hasExpired() && !owner.waitForFinished(20)) {
+        QFile out(exchange+"/exchange/out");
+        if (out.open(QIODevice::ReadOnly) && out.readAll().contains("ACTUAL_BUILD")) { started=true; break; }
+    }
+    check(started,"crash did not follow actual guest execution");
+    owner.kill();
+    check(owner.waitForFinished(3000) && ::flock(held.handle(),LOCK_EX|LOCK_NB)==0,"failed to interrupt tool owner");
+    auto& runner=static_cast<IIsolatedCommand&>(f.tools);
+    QString error;
+    auto prepare=[&]{return runner.PrepareReceipts("demo","actor",1,1,error);};
+    const auto barrier=version(pending);
+    check(!prepare() && load(path)["status"]=="unknown" && version(pending)==barrier,"live lease did not block");
+    const auto blocked=isolationTest(f,"blocked","next");
+    int rejected=0;
+    f.execute(blocked,[&](bool ok,const QString& result){
+        if (!ok && QJsonDocument::fromJson(result.toUtf8()).object()["code"]=="PROCESS_UNCONFIRMED" &&
+            runner.ProcessEvidence(blocked)["started"]==false) ++rejected;
+    });
+    check(rejected==1 && !QFileInfo::exists(f.receipts+"/"+f.receiptId(blocked)+".json") &&
+          version(pending)==barrier,"blocked admission lost unstarted evidence or created an intent");
+    const auto original=load(path);
+    auto changed=original;
+    changed["ticketRevision"]=2;
+    save(path,changed);
+    const auto modified=version(path);
+    held.close();
+    check(!prepare() && error.contains("原始回执") && version(path)==modified,"replaced revision was overwritten");
+    save(path,original);
+    QDeadlineTimer wait(15000);
+    while (!prepare() && !wait.hasExpired()) QThread::msleep(50);
+    const auto settled=load(path);
+    check(error.isEmpty() && settled["status"]=="cancelled" && settled["processSettled"]==true
+          && output(settled)["code"]=="PROCESS_INTERRUPTED" && settled["processAction"]==before["processAction"]
+          && settled["processCandidate"]==before["processCandidate"] && version(pending)==barrier,
+          "owner loss did not yield an explicit, verifiable interruption");
+    check(!QFileInfo::exists(staging) && !QFileInfo::exists(staging+".lease") && !QFileInfo::exists(exchange) &&
+          !QFileInfo::exists(exchange+".lease") && !QFileInfo::exists(base+"/command-scratch/"+name+".json"),
+          "settlement preceded lease cleanup");
+    f.restartAndReplay(prior,settled);
+    const auto digest=version(path);
+    auto run=[&](const ProjectToolCall& call) {
+        int replies=0;
+        f.execute(call,[&](bool,const QString&){ ++replies; });
+        f.collectCommand();
+        check(replies==1,"retry callback");
+        return load(f.receipts+"/"+f.receiptId(call)+".json");
+    };
+    auto duplicate=run(isolationTest(f,"duplicate"));
+    check(duplicate["started"]==false && output(duplicate)["code"]=="DUPLICATE_ACTION","old operation replayed");
+    auto other=run(isolationTest(f,"other","next","Owner/Other"));
+    check(other["status"]=="completed" && version(pending)==barrier,"unrelated verification altered prior target");
+    writeFile(f.target,"changed candidate");
+    auto retry=run(isolationTest(f,"retry","next"));
+    check(retry["status"]=="completed" && output(retry)["reused"]==false &&
+          retry["processCandidate"]!=before["processCandidate"] && version(path)==digest &&
+          TicketBuildEvidence::settled(f.ticket,1,error),"fresh verification did not settle the target");
+    IsolatedCommand::commandSeconds=1;
+    const auto restore=qScopeGuard([]{IsolatedCommand::commandSeconds=180;});
+    const auto timeout=run(isolationTest(f,"timeout","last"));
+    const auto body=output(timeout);
+    check(timeout["status"]=="failed" && body["code"]=="TIMEOUT" && body["exit_code"]==124 &&
+          body["candidate_version"]==retry["processCandidate"] && body["candidate_version"]==timeout["processCandidate"]
+          && body["system"]=="cmake" && body["mode"]=="test" && body["cwd"]=="Owner" &&
+          !TicketBuildEvidence::settled(f.ticket,1,error),"timeout lost target, pending or candidate");
+    qInfo("Verified owner crash, live lease refusal, modified revision refusal, no replay, fresh candidate and timeout evidence");
+}
+
+void exportBoundaries() {
+    TicketWriteFixture f;
+    const auto out = QFileInfo(f.root).absolutePath()+"/reports";
+    check(QFile::remove(f.target),"empty workspace for the exact aggregate boundary");
+    const QList<QJsonValue> choices{QJsonValue(QJsonValue::Undefined),QJsonArray{"huge.bin"},QJsonArray{"."}};
+    QFile file(f.root+"/huge.bin");
+    for (int size : {513,511,512}) {
+        check(file.open(QIODevice::WriteOnly) && file.resize(size * 1024LL * 1024),"sparse input");
+        file.close();
+        for (int i=0; i<choices.size(); ++i) {
+            const auto id = QString("boundary-%1-%2").arg(size).arg(i);
+            const auto name = "/"+id+".txt";
+            const auto body = f.command(id,out,"@output"+name,"wc -c < huge.bin",
+                                        size>512 ? "INPUT_TOO_LARGE" : "",choices[i]);
+            const auto row = load(f.receipts+"/"+f.receiptId(f.call(id,"export_command",{}))+".json");
+            check(output(row)==body,"export receipt differs");
+            if (size>512) {
+                check(row["status"]=="failed" && body["input"]=="huge.bin" && body["limit_bytes"]==512*1024*1024 &&
+                      !QFileInfo::exists(out+name),"oversized input reached publication");
+            } else {
+                QFile result(out+name);
+                check(result.open(QIODevice::ReadOnly) && result.readAll().trimmed().toLongLong()==size*1024LL*1024,
+                      "guest did not receive the complete file");
+            }
+        }
+    }
+}
+#endif
 
 void exportCommand() {
     exportInputs();
@@ -1291,6 +1568,22 @@ void uncertainPublication() {
 int main(int argc,char** argv) {
     QCoreApplication app(argc,argv);
     try {
+#ifdef Q_OS_MACOS
+        if (app.arguments().value(1)=="--interrupted-owner" && app.arguments().size()==3) {
+            TicketWriteFixture f;
+            f.useParentFixture(app.arguments().at(2));
+            f.execute(isolationTest(f,"prior"),[](bool,const QString&){});
+            f.collectCommand();
+            return 1;
+        }
+        if (app.arguments().contains("--isolation-contracts")) {
+            writerGuards();
+            buildViews();
+            interruptedBuild();
+            exportBoundaries();
+            return 0;
+        }
+#endif
         if (app.arguments().contains("--project-command")) {
             projectCommand();
             return 0;

@@ -168,8 +168,19 @@ private:
     void ProcessLost(const QString& cause);
     enum class ReceiptSource { Live, Replay, Host };
     void Receive(const QJsonObject& message, ReceiptSource source = ReceiptSource::Live);
+    void NativeTurnCompleted(const QString& sessionId, const QString& threadId, const QString& turnId,
+                             const QJsonObject& turn, ReceiptSource source);
+    QString InterruptVerification(const QString& actor, Session& session);
+    bool ConfirmRestoredSubmissions(const QString& actor, Session& session, const QHash<QString,QString>& confirmed,
+                                    const QJsonArray& history, const QString& running, QString& error);
+    void SubmitPreparedTurn(const QString& sessionId, const QString& text, CodexInputKind kind, QJsonObject params);
     struct Resume;
-    struct TopicSearch;
+    struct TopicSearch {
+        QString actor, thread, project, cursor, client;
+        QSet<QString> visited;
+        DocumentOutput::History topic;
+        std::function<void(const DocumentOutput::History&, const QString&)> done;
+    };
     void FindEarlierTopic(const std::shared_ptr<TopicSearch>& search);
     using ResumeReply = std::function<void(const QJsonObject&, const QString&, bool threadMissing)>;
     void ResumeNativeThread(const QString& actor, const QJsonObject& params, ResumeReply reply,

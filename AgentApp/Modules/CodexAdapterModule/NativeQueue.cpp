@@ -86,27 +86,46 @@ void CodexAdapterModule::ReadNativeQueue(const QString& actor, const QString& th
 }
 
 void CodexAdapterModule::DeleteNativeInput(const QString& thread, const QString& id, std::function<void(QString)> done) {
-    Request("thread/queue/delete",{{"threadId",thread},{"queuedSubmissionId",id}},
-        [done=std::move(done)](const QJsonObject& result, QString error) {
-            if (error.isEmpty() && result["deleted"] != true)
-                error = QStringLiteral("原生队列未确认撤销待发输入，需重新核对。");
+    RequestRpc("thread/queue/delete",{{"threadId",thread},{"queuedSubmissionId",id}},
+        [done=std::move(done)](const QJsonObject& response) {
+            QString error;
+            if (response.contains("error") || response.value("result").toObject()["deleted"] != true) {
+                error = response.value("error").toObject().value("message").toString().trimmed();
+                if (error.isEmpty()) error = QStringLiteral("原生队列未确认撤销待发输入，需重新核对。");
+            }
             if (done) done(error);
             else if (!error.isEmpty()) qWarning().noquote() << error;
         },30000);
 }
 
 void CodexAdapterModule::ReconcileNativeQueue(const QString& actor, const QString& thread,
-                                              std::function<void(QString)> done) {
-    ReadNativeQueue(actor,thread,[this,actor,thread,done=std::move(done)](const QJsonObject& row, const QString& error) {
+                                              std::function<void(QString)> done, std::optional<QSet<QString>> observed) {
+    ReadNativeQueue(actor,thread,[this,actor,thread,done=std::move(done),observed=std::move(observed)]
+                    (const QJsonObject& row, const QString& error) {
         if (!error.isEmpty() || row.isEmpty()) { done(error); return; }
         const auto id = row["id"].toString();
-        if (nativeQueue_.value(actor).client == row["clientUserMessageId"]) {
+        const bool pending = productSessions_->PendingSubmissionIds(actor,thread).contains(id);
+        if ((pending && !observed) || (observed && observed->contains(id)) ||
+            nativeQueue_.value(actor).client == row["clientUserMessageId"]) {
             done(QStringLiteral("原生待发输入的归属或授权尚未确认，未删除或提交。"));
             return;
         }
         // A lost connection revokes admission. The composer's unconfirmed
         // draft survives independently and must be sent by an explicit action.
-        DeleteNativeInput(thread,id,std::move(done));
+        DeleteNativeInput(thread,id,[this,actor,thread,id,pending,done=std::move(done)](QString problem) {
+            // Only the successful deletion of this exact, still unstarted
+            // manual entry can revoke a prepared submission after reconnect.
+            if (pending && problem.isEmpty()) {
+                if (!productSessions_->RejectPendingSubmission(actor,thread,id,problem)) {
+                    if (problem.isEmpty()) problem = QStringLiteral("无法撤销原生待发任务。");
+                } else {
+                    NativeSpecBinding spec{ProductSession(actor).projectId,actor,thread};
+                    spec.submission = id;
+                    spec.cancel(projects_->DataDirectory());
+                }
+            }
+            done(problem);
+        });
     });
 }
 

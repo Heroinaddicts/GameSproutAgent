@@ -12,13 +12,6 @@
 #include <algorithm>
 #include <utility>
 
-namespace {
-bool extendsSkillName(QChar next) {
-    return (next.unicode() < 128 && next.isLetterOrNumber()) ||
-           next == '_' || next == '-' || next == ':';
-}
-}
-
 SkillSuggestions::SkillSuggestions(QWidget* panel, QPlainTextEdit* input, INativeSkills& source)
     : QListWidget(panel), input_(input), notice_(new QLabel(viewport())), source_(source) {
     setObjectName("nativeSkillSuggestions");
@@ -44,38 +37,30 @@ void SkillSuggestions::SetOwner(const AgentSession& owner) {
     owner_ = owner;
 }
 
-QList<SkillSuggestions::Span> SkillSuggestions::SavedSpans(const AgentDraft& draft) const {
-    QList<Span> spans;
-    int offset = 0;
-    // Bind only the saved choices, in insertion order. A typed $name alone
-    // never authorizes a skill. Edits retire the recovered spans as usual.
-    for (const auto& choice : draft.skills) {
-        const auto name = source_.SkillName(choice);
-        if (name.isEmpty()) return {};
-        const auto token = '$' + name;
-        int start = draft.text.indexOf(token, offset);
-        while (start >= 0) {
-            const int end = start + int(token.size());
-            if (end == draft.text.size() || !extendsSkillName(draft.text.at(end))) {
-                spans.append({start, end, choice});
-                offset = end;
-                break;
-            }
-            start = draft.text.indexOf(token, end);
-        }
-        if (start < 0) return {};
+bool SkillSuggestions::Valid(const QString& text, const QList<Span>& spans) const {
+    qsizetype end = 0;
+    for (const auto& span : spans) {
+        if (!span.choice || span.location.start < end ||
+            !span.location.Matches(text, source_.SkillName(span.choice))) return false;
+        end = span.location.start + span.location.text.size();
     }
-    return spans;
+    return true;
 }
 
-bool SkillSuggestions::CanRestore(const AgentDraft& draft) const {
-    return SavedSpans(draft).size() == draft.skills.size();
-}
-
-void SkillSuggestions::Restore(const QString& sessionId, const AgentDraft& draft) {
-    if (owner_.id == sessionId) Dismiss();
-    if (draft.skills.isEmpty()) selections_.remove(sessionId);
-    else selections_.insert(sessionId, SavedSpans(draft));
+bool SkillSuggestions::Restore(const QString& sessionId, const AgentDraft& draft) {
+    if (sessionId.isEmpty() || owner_.id != sessionId) return false;
+    Dismiss();
+    selections_.remove(sessionId);
+    // Never search for a replacement occurrence. A typed $name and a selected
+    // token can be identical, even within a single line of the same draft.
+    if (draft.skillSpans.size() != draft.skills.size() || input_->toPlainText() != draft.text ||
+        (!draft.skills.isEmpty() && !draft.threadId.isEmpty() && draft.threadId != owner_.threadId)) return false;
+    QList<Span> spans;
+    for (qsizetype i = 0; i < draft.skills.size(); ++i)
+        spans.append({draft.skillSpans.at(i), draft.skills.at(i)});
+    if (!Valid(draft.text, spans)) return false;
+    if (!spans.isEmpty()) selections_.insert(sessionId, spans);
+    return true;
 }
 
 // SessionUI detaches the owner before replacing the document with another
@@ -84,12 +69,12 @@ void SkillSuggestions::Edit(int position, int removed, int added) {
     auto draft = selections_.find(owner_.id);
     if (draft == selections_.end() || (!removed && !added)) return;
     const auto next = input_->document()->characterAt(position);
-    const bool extendsName = extendsSkillName(next);
+    const bool extendsName = AgentSkillSpan::ExtendsName(next);
     for (auto span = draft->begin(); span != draft->end();) {
-        if (position + removed <= span->start) {
-            span->start += added - removed;
-            span->end += added - removed;
-        } else if (position < span->end || (position == span->end && extendsName)) {
+        const auto end = span->location.start + span->location.text.size();
+        if (position + removed <= span->location.start) {
+            span->location.start += added - removed;
+        } else if (position < end || (position == end && extendsName)) {
             span = draft->erase(span);
             continue;
         }
@@ -98,11 +83,17 @@ void SkillSuggestions::Edit(int position, int removed, int added) {
     if (draft->isEmpty()) selections_.erase(draft);
 }
 
-INativeSkills::Selection SkillSuggestions::Selected(const QString& sessionId) const {
-    INativeSkills::Selection result;
-    if (sessionId != owner_.id) return result;
-    for (const auto& span : selections_.value(sessionId)) result.append(span.choice);
-    return result;
+bool SkillSuggestions::Selected(const QString& sessionId, const QString& text, INativeSkills::Selection& skills,
+                                QList<AgentSkillSpan>& locations) const {
+    skills.clear();
+    locations.clear();
+    const auto spans = selections_.value(sessionId);
+    if (sessionId != owner_.id || !Valid(text, spans)) return false;
+    for (const auto& span : spans) {
+        skills.append(span.choice);
+        locations.append(span.location);
+    }
+    return true;
 }
 
 void SkillSuggestions::Dismiss() {
@@ -191,12 +182,12 @@ void SkillSuggestions::Accept(QListWidgetItem* item) {
     cursor.setPosition(start_, QTextCursor::KeepAnchor);
     if (cursor.selectedText() != '$' + prefix_) return;
     const QScopedValueRollback<bool> inserting(inserting_, true);
-    const Span selection{start_, start_ + int(name.size()) + 1, skill->choice};
+    const Span selection{{start_, '$' + name}, skill->choice};
     Dismiss();
     cursor.insertText('$' + name + (space ? QStringLiteral(" ") : QString{}));
     auto& draft = selections_[owner_.id];
-    auto at = std::lower_bound(draft.begin(), draft.end(), selection.start,
-                               [](const Span& span, int start) { return span.start < start; });
+    auto at = std::lower_bound(draft.begin(), draft.end(), selection.location.start,
+                               [](const Span& span, int start) { return span.location.start < start; });
     draft.insert(at, selection);
     input_->setTextCursor(cursor);
     input_->setFocus();

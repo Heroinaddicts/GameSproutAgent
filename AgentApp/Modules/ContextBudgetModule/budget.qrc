@@ -3,9 +3,12 @@
         <file>budget_guard.py</file>
         <file alias="DocumentLimits.def">../Shared/DocumentLimits.def</file>
         <file alias="TicketTools.def">../Shared/TicketTools.def</file>
+        <file alias="TicketSourceRules.def">../Shared/TicketSourceRules.def</file>
         <file alias="ReaViewInputs.def">../Shared/ReaViewInputs.def</file>
         <file>strata_count.py</file>
         <file>ticket_context.py</file>
+        <file>execution_facts.py</file>
+        <file>process_admission.py</file>
         <file>context_projection.py</file>
         <file>task_usage.py</file>
         <file>tool_rejection.py</file>

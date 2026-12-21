@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AgentStateFile.h"
+#include "BuildCandidate.h"
 #include "DeliveryContract.h"
 #include "IChangeSetModule.h"
 #include "ICollaborationModule.h"
@@ -201,8 +202,7 @@ inline bool scanInputs(const QString& root, bool live, const Visitor& visit, QSt
     const auto check = [&](const QString& path, bool directory) {
         if (directory) return true;
         // IsolatedCommand::sourceView excludes the reserved output namespace.
-        if (live && enumeration == TicketSource::Enumeration::RequireComplete && ProjectOutputPath::isReserved(path))
-            return true;
+        if (live && ProjectOutputPath::isReserved(path)) return true;
         const auto source = ProjectFileAccess::resolve(root,path);
         QFile input(source);
         QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -315,7 +315,8 @@ inline bool load(const QString& ticket, const QString& root, const Collaboration
         return TicketSource::fail(error,QStringLiteral("当前修订的测试尚未全部通过，请重新验证。"));
     if (binding["projectId"] != request.projectId || evidence["workspaceId"] != binding["workspaceId"] || evidence["root"] != root
         || evidence["revision"].toInt() != request.revision || evidence["callId"].toString().isEmpty()
-        || !digest(evidence["candidate"].toString()) || !evidence["files"].isObject())
+        || evidence["files"].toObject().isEmpty()
+        || evidence["candidate"] != BuildCandidate::version(evidence["files"].toObject()))
         return TicketSource::fail(error, QStringLiteral("构建输入清单与当前工单不符，请重新构建。"));
     if (required && (requiredCallId.isEmpty() || evidence["callId"] != requiredCallId
         || evidence["reused"] != false || evidence["evidenceKind"] != "executed" || evidence["originalCallId"] != requiredCallId

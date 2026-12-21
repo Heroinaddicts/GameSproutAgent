@@ -39,20 +39,27 @@ class CollaborationModule final : public ICollaborationModule, public IDispatchW
     bool Create(const QString& projectId, const QString& requesterId, const QString& responderId, const QString& title,
                 const QString& acceptance, const QString& taskId, const QString& operationId,
                 CollaborationRequest& result, QString& error, qint64 parentNumber, int parentRevision,
-                const CollaborationOrigin& origin, int frozenSpecRevision, const QJsonObject& deliveryContract) override;
+                const CollaborationOrigin& origin, int frozenSpecRevision, const QJsonObject& deliveryContract, QString* reuseReason) override;
     bool AdvanceWorkflow(const QString&, const QString&, qint64, int, const QString&, const QJsonObject&,
                          CollaborationRequest&, QString&) override;
     bool ObserveWorkflow(const QString&, const QString&, qint64, int, const QString&, const QString&, bool,
                          const QJsonObject&, QString&) override;
     bool BeginSessionWork(const QString&, const QString&, const QString&, const QString&, const QString&, bool,
                           QJsonObject&, QString&, int frozenSpecRevision, const QString& sourceTurn) override;
+    QJsonObject PreparedSessionWork(const QString&,const QString&) const override;
+    void DiscardSessionPreparation(const QString&,const QString&) override;
+    bool ConfirmSessionSubmission(const QString&,const QString&,const QString&,const QString&,
+                                  const QString&,QJsonObject&,QString&,bool) override;
+    bool InterruptSessionVerification(const QString&,qint64,const QString&,QString&) override;
     bool AdvanceSessionWork(const QString&, qint64, const QString&, const QJsonObject&, QString&) override;
     QJsonObject SessionProgress(const QString&) const override;
     QString AcceptanceFailure(const QString&,const QString&,const QString&,const QString&) const override;
     void FinishSessionWork(const QString&, qint64, const QString&, const QString&,
                            std::function<bool()>, std::function<void(QString)>) override;
-    bool SaveSessionWork(QJsonObject work, QString& error);
+    bool CommitSessionTurn(const QString&,const QString&,const QString&,qint64,const QString&,QString&,bool);
+    bool SaveSessionWork(QJsonObject work, QString& error, bool activate = true);
     void RecordAcceptanceFailure(QJsonObject work, QString& reason);
+    QHash<QString,QJsonObject> preparingWork_;
     QHash<QString,QJsonObject> sessionWork_;
     QHash<QString,QString> restoredFailureProjects_;
     QHash<QString,QMap<qint64,QJsonObject>> workByProject_;

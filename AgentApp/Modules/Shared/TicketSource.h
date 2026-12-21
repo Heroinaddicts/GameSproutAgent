@@ -87,8 +87,8 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
                          Enumeration enumeration = Enumeration::Default,
                          const CommandScratch::Target& target = {}) {
     // Read the working bytes, including untracked, non-ignored files. No checkout, hooks or source writes.
-    QStringList args{"--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs", "-C", source,
-                     "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--exclude=" + ProjectFileAccess::ScratchName + "/", "--"};
+    QStringList args{"-C",source};
+    args += TicketPaths::sourceRules().git;
     // The archive worker queries all attachments together, with a short timeout.
     // For unusually long batches use the same full listing as copySource instead of exceeding argv limits.
     qsizetype length = source.size();

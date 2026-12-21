@@ -89,7 +89,7 @@ class TicketBatch:
         self.inbox_id = None
         self.dispatch = None
         self.ticket = profile / "collaborations/1.json"
-        if not BATCHES[case]:
+        if case!="ticket_compact" and not BATCHES[case]:
             self.dispatch = dict(version=1,event_id="fixture",project="fixture",number=1,revision=2,
                                  kind="execute",requester="parent",responder=AGENT,delivery_version=0)
         prefix = []
@@ -147,6 +147,14 @@ class TicketBatch:
                 assert Counter(item["name"] for item in mixed) == INCIDENTS[case]
         else:
             mixed = [read, create] if case == "ticket_batch_144" else [create, read]
+        if case=="ticket_compact":
+            # The grant is a single real exclusive create. Replaying it is an error,
+            # even under a newly proposed call ID.
+            self.proposals = [[create], [dict(ANSWER, id="msg_checkpoint", content=[
+                dict(type="output_text", text="compact-ticket-checkpoint")])], [ANSWER]]
+            self.expected = {create["call_id"]:create}
+            self.rejected = None
+            return
         self.proposals = []
         for size in BATCHES[case]:
             start = sum(map(len, self.proposals))
@@ -406,6 +414,12 @@ class Peer(Responses):
         assert not headers
         assert b'"ticket_call_policy"' not in raw
         if self.path == "/v1/responses/input_tokens":
+            if peer.case=="compact":
+                # Count all three refusals in the real relay. No synthetic Codex
+                # error, compaction or final provider request is injected.
+                peer.counts.append((len(peer.native),request))
+                if len(peer.native) in (2,3,4):
+                    return self.reply(encode(dict(input_tokens=LARGE+1)))
             return self.reply(encode(dict(input_tokens=300)))
         if self.path != "/v1/responses":
             return self.send_error(404)
@@ -475,6 +489,95 @@ class Peer(Responses):
         self.reply(invalid_start(packets(*events), peer.case), "text/event-stream")
 
 
+def old_ticket_history():
+    # An unrelated closed pair before the user's real assignment. Leave enough
+    # obsolete history to shorten twice without dropping current evidence.
+    return [dict(type="message",role="user",content=[dict(type="input_text",text="other-order-question")]),
+            dict(type="function_call",name="ticket_read_file",call_id="call_other_order",
+                 arguments=json.dumps(dict(path="other.txt"))),
+            dict(type="function_call_output",call_id="call_other_order",output="other-order-secret"+"x"*2048),
+            dict(type="message",role="assistant",content=[dict(type="output_text",text="other-order-answer")])]
+
+
+def check_compaction(peer, thread, result, compacted, errors, notices):
+    meta = [json.loads(r["client_metadata"]["x-codex-turn-metadata"]) for r in peer.native]
+    kinds = [m["request_kind"] for m in meta]
+    def trace(stage,number,body):
+        items=body["input"]
+        calls=[(i,item["type"],item["call_id"]) for i,item in enumerate(items) if item.get("call_id")]
+        roles=[(i,item["role"],"summary" if "compact-ticket-checkpoint" in str(item) else
+                "current" if "Inspect the fixture workspace" in str(item) else "other",
+                sorted((item.get("internal_chat_message_metadata_passthrough") or {}).keys()))
+               for i,item in enumerate(items) if item.get("role")=="user"]
+        origins=[sorted((item.get("internal_chat_message_metadata_passthrough") or {}).keys())
+                 for item in items if item.get("call_id")=="call_create"]
+        print("X16",stage,number,kinds[number-1],"users",roles,"calls",calls,"origin_fields",origins,
+              "old_secret","other-order-secret" in str(body),"result_digest",digest(b"fixture-result") in str(body),
+              flush=True)
+    for number,request in enumerate(peer.native,1):
+        trace("native",number,request)
+    for number,request in peer.counts:
+        trace("count",number,request)
+    for number,request in zip((i for i,code in enumerate(peer.codes,1) if code==200),peer.inferences):
+        trace("provider",number,request)
+    print("Native isolated compaction",kinds,peer.codes,"provider",len(peer.inferences),
+          "status",result["status"],"calls",list(peer.batch.results),flush=True)
+    assert kinds==["turn","turn","compaction","compaction","compaction","turn"]
+    assert all(m["thread_id"]==thread and m["turn_id"]==result["id"] for m in meta)
+    assert peer.codes==[200,400,400,400,200,200] and compacted and not errors, peer.codes
+    assert [n for n,_ in peer.counts]==list(range(1,7)), [n for n,_ in peer.counts]
+    assert all(b"context_length_exceeded" in peer.downstream[i] for i in (1,2,3))
+    assert result["status"]=="completed" and result["items"][-1]["text"]=="fixture recovered"
+    unrelated=("other-order-question","other-order-answer","other-order-secret","call_other_order")
+    assert len(peer.inferences)==3 and all(token in str(peer.native[0]["input"]) for token in unrelated)
+    assert all("call_other_order" in str(request["input"]) for request in peer.native[2:5])
+    key="call_create"
+    assert list(peer.batch.results)==[key] and len(peer.batch.manifest.entries)==1
+    assert fixture_path(peer.batch.workspace/"result.txt").read_bytes()==b"fixture-result"
+    original,=fixture_path(peer.batch.runs).glob("*.json")
+    receipt=json.loads(original.read_bytes())
+    assert (receipt["thread"],receipt["turn"],receipt["id"],receipt["status"])==(thread,result["id"],key,"completed")
+    assert json.loads(receipt["output"])==peer.batch.results[key]
+    assert json.loads(fixture_path(peer.batch.manifest.path).read_bytes())["items"]==[
+        dict(id=original.stem,sha256=digest(original.read_bytes()))]
+    charges=[json.loads(line) for line in (peer.profile/"budget/provider-usage.jsonl").read_bytes().splitlines()]
+    assert len(charges)==len({row["request_id"] for row in charges})==3
+    assert len({row["task"] for row in charges})==1
+    assert all((row["input"],row["output"],row["retry"])==(300,22,False) for row in charges)
+    for method in ("item/started","item/completed"):
+        item,=[params for name,params in notices if name==method and params["item"]["type"]=="dynamicToolCall"]
+        assert (item["threadId"],item["turnId"],item["item"]["id"])==(thread,result["id"],key)
+        if method=="item/completed":
+            assert item["item"]["success"] and item["item"]["status"]=="completed"
+            content,=item["item"]["contentItems"]
+            assert json.loads(content["text"])==peer.batch.results[key]
+    for raw in peer.native[1:]:
+        pair=[item for item in raw["input"] if item.get("call_id")==key]
+        assert [item["type"] for item in pair]==["function_call","function_call_output"]
+        peer.batch.check_history({"input":pair},[key],provider=False)
+        for item in pair:
+            identity=item.get("internal_chat_message_metadata_passthrough") or {}
+            assert identity.get("thread_id",thread)==thread and identity.get("turn_id",result["id"])==result["id"]
+    # An input can be rejected before generation. Inspect the provider-bound
+    # count for each retry, then the accepted summary and the final inference.
+    for channel,requests in (("count",peer.counts),("provider",zip((1,5,6),peer.inferences))):
+        for number,request in requests:
+            where=(channel,number,kinds[number-1])
+            assert all(token not in str(request) for token in unrelated),where
+            assert [item["type"] for item in request["input"] if item.get("call_id")==key]==(
+                [] if number==1 else ["function_call","function_call_output"]),where
+            try:
+                peer.batch.check_history(request,[] if number==1 else [key],provider=True)
+            except AssertionError as error:
+                raise AssertionError(("Incorrect isolated tool history",where)) from error
+    for request in (peer.native[-1],peer.inferences[-1]):
+        items=request["input"]
+        summary, = [i for i,row in enumerate(items) if row.get("role")=="user" and "compact-ticket-checkpoint" in str(row)]
+        call, receipt = [i for i,row in enumerate(items) if row.get("call_id")==key]
+        assert summary<call<receipt
+    print("PASS isolated compaction with one current execution",flush=True)
+
+
 def check_case(exe, guard, root, peer, case, run_start):
     started = previous = monotonic_ns()
 
@@ -490,7 +593,8 @@ def check_case(exe, guard, root, peer, case, run_start):
     peer.case, peer.native, peer.inferences = case.removeprefix("ticket_"), [], []
     peer.downstream, peer.receipts, peer.request_headers, peer.codes = [], [], [], []
     peer.profile = root / "profile"
-    peer.batch = TicketBatch(peer.profile, case) if case in BATCHES else None
+    peer.counts = []
+    peer.batch = TicketBatch(peer.profile, case) if case in BATCHES or case=="ticket_compact" else None
     policy = peer.profile / "budget/sessions.json"
     policy.parent.mkdir(parents=True)
     role = "project_lead" if case == "main" else "component_lead"
@@ -509,7 +613,7 @@ def check_case(exe, guard, root, peer, case, run_start):
                PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
     relay = Relay(root, policy)
     command = [sys.executable, "-B", "-u"]
-    if peer.batch:
+    if peer.batch and case!="ticket_compact":
         command.extend(["-I", "-c", LOOPBACK, str(peer.server_port)])
         env["AGENTAPP_QWEN_BASE_URL"] = "https://api.deepseek.com/v1"
     with subprocess.Popen([*command, str(guard), str(policy), "--parent-stdin"], cwd=root,
@@ -527,6 +631,8 @@ def check_case(exe, guard, root, peer, case, run_start):
             client = SimpleNamespace(policy=policy, endpoint=urlsplit(f"http://127.0.0.1:{peer.server_port}{peer.observer}"))
             notices = []
             tools = dict(dynamic_tools=peer.batch.tools, on_tool=peer.batch.execute) if peer.batch else {}
+            if case=="ticket_compact":
+                tools.update(prior_items=old_ticket_history())
             with native(exe, root, client, LARGE, notifications=notices, **tools) as (thread, turn, version):
                 progress("native_bound")
                 # native.turn bounds the wait for turn/completed to 15 seconds.
@@ -547,6 +653,8 @@ def check_case(exe, guard, root, peer, case, run_start):
             reader.join(timeout=2)
             assert not reader.is_alive() and proc.returncode == 0
             progress("exit")
+    if case=="ticket_compact":
+        return check_compaction(peer,thread,result,compacted,errors,notices)
     success = case in ("main", "component", "ticket", "mixed", "ticket_mixed") or bool(peer.batch)
     expected = len(peer.batch.proposals) if peer.batch else (2 if success or peer.case == "repeat" else 1)
     expected_native = expected + int(bool(peer.batch and peer.batch.dispatch))
@@ -662,7 +770,7 @@ if __name__ == "__main__":
     cases = ("main", "component", "ticket", "repeat", "zero", "truncated", "missing_done", "mixed", "identity",
              "released", "orphan_delta", "conflicting_event", "duplicate_field",
              "capped", "permission", "spoof", "unmanaged", "cancelled", "ticket_mixed",
-             "ticket_repeat", "ticket_malformed", "ticket_duplicate", "ticket_zero", *BATCHES)
+             "ticket_repeat", "ticket_malformed", "ticket_duplicate", "ticket_zero", "ticket_compact", *BATCHES)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--relay", type=Path, default=MODULE / "budget_guard.py")

@@ -12,6 +12,7 @@ import time
 import uuid
 from TestPluginFixture import temporary_plugins
 from TestModelFixture import write_model
+import SessionTaskFixture
 from TicketSandboxFixture import filesystem_path, native_path
 
 agent, driver, mock, scratch = (Path(value).resolve() for value in sys.argv[1:5])
@@ -78,7 +79,7 @@ if upstream:
     write_model(profile, upstream, expected_model, context_window=expected_window or 0,
                 profile_id="fixture-remote" if use_stored_service else model_case)
 shutil.copytree(agent.parent / "Logic/Module", plugins / "Logic/Module", ignore=shutil.ignore_patterns("*.pdb", "*.lib"))
-if history_pages or native_skills:
+if history_pages or native_skills or missing_fact=="slot":
     shutil.copytree(agent.parent / "Logic/View", plugins / "Logic/View", ignore=shutil.ignore_patterns("*.pdb","*.lib"))
 else:
     (plugins / "Logic/View").mkdir()
@@ -133,7 +134,7 @@ sessions = [{"id":actor,"projectId":project,"name":"Session " + actor,
              "approvalMode":"full-access" if actor == "q-worker" and external_access else
                             "auto-review" if actor == "b" else "ask"}
             for project, actor in (("p","a"),("p","b"),("q","q-worker"))]
-if native_skills:
+if native_skills or missing_fact=="slot":
     for folder, name in (("old","guide"),("blocked","disabled"),("one","clash"),("two","clash")):
         path = root/"p"/folder/"SKILL.md"
         path.parent.mkdir(parents=True)
@@ -166,8 +167,7 @@ def bind_prior(data, bindings):
     index = json.loads(registry.read_bytes())
     owner, = [s for s in index["sessions"] if s["id"]=="b"]
     assert owner["threadId"]=="thread-b"
-    owner.update(taskThread="thread-b", turnTasks=bindings)
-    registry.write_text(json.dumps(index),encoding="utf-8")
+    SessionTaskFixture.bind(data,owner,bindings)
 
 
 if output_routing:
@@ -262,7 +262,7 @@ if history_pages:
     pending_key = draft_task(draft_id)
     pending_id = "grant-page-1" if variant=="older" else "grant-page-51"
     owner.update(taskThread="thread-b",pendingTasks={pending_id:pending_key})
-    owner["drafts"] = [dict(id=draft_id,threadId="thread-b",text=pending_id.replace("grant-page-","question-"),submissionId=pending_id,skills=[])]
+    owner["drafts"] = [dict(id=draft_id,threadId="thread-b",text=pending_id.replace("grant-page-","question-"),submissionId=pending_id,skills=[],skillSpans=[])]
     if variant=="older":
         skills = []
         for name in ("alpha","beta"):
@@ -272,8 +272,12 @@ if history_pages:
             skills.append(dict(project="p",session="b",thread="thread-b",cwd=(root/"p").as_posix(),name=name,
                                path=path.as_posix(),fingerprint=hashlib.sha256(path.read_bytes()).hexdigest()))
         matching, = owner["drafts"]
-        remaining = [dict(matching,id=str(uuid.uuid4()),submissionId="",skills=order)
-                     for order in (skills,skills[::-1])]
+        text="question-1 $alpha $beta $alpha"
+        matching["text"]=history[1]["items"][0]["content"][0]["text"]=text
+        spans=[dict(start=pos,text=word) for pos,word in ((text.index("$alpha"),"$alpha"),
+               (text.index("$beta"),"$beta"),(text.rindex("$alpha"),"$alpha"))]
+        remaining = [dict(matching,id=str(uuid.uuid4()),submissionId="",skills=order,skillSpans=spans[i:i+2])
+                     for i,order in enumerate((skills,skills[::-1]))]
         owner["drafts"] = [remaining[0],matching,remaining[1]]
     (profile/"sessions.json").write_text(json.dumps(snapshot),encoding="utf-8")
     (root / "thread-b.json").write_text(json.dumps(history),encoding="utf-8")
@@ -365,8 +369,8 @@ if output_routing:
     assert seed_turn["task_id"]==prior_task
     index = json.loads((profile / "sessions.json").read_bytes())
     active, = [s for s in index["sessions"] if s["id"]=="b"]
-    assert active["turnTasks"][history[-1]["id"]]==prior_task
-    bind_prior(profile,{**active["turnTasks"],"rejected-final":prior_task})
+    assert SessionTaskFixture.bindings(profile, active)[history[-1]["id"]]==prior_task
+    bind_prior(profile,{**SessionTaskFixture.bindings(profile, active),"rejected-final":prior_task})
     (root / "thread-b.json").write_text(json.dumps([*history,rejected]),encoding="utf-8")
     saved_draft = checkpoint.read_bytes()
     saved_settings = {file:file.read_bytes() for file in (profile / "projects.json",profile / "sessions.json")}
@@ -407,19 +411,24 @@ if output_routing:
     (root / "thread-b.json").write_text(json.dumps(history),encoding="utf-8")
 if mixed_question:
     (root/"p/main.cpp").write_bytes(b"int answer = 1;\n")
+    (root/"p/src").mkdir(exist_ok=True)
+    for source in ("a.py","src/User.cpp","a.js"):
+        (root/"p"/source).write_bytes(b"1\n")
     (root/"p/diagnostic.txt").write_bytes(b"reason: expected two\n")
     run = subprocess.run([str(agent),f"--plugin-dir={plugins}"],cwd=root,env=env,timeout=80,
                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     assert run.returncode==0 and b"Verified mixed question authority" in run.stdout, (
         run.stdout[-2400:].decode(errors="replace"),diagnostic())
-    assert (root/"p/main.cpp").read_bytes()==b"int answer = 2;\n"
+    assert (root/"p/main.cpp").read_bytes()==b"int answer = 4;\n"
     assert (root/"p/diagnostic.txt").read_bytes()==b"reason: expected two\n"
     for filename in ("result.md","second.md","third.md"):
         assert (outputs["p"]/filename).read_bytes()==b"Verified\n"
     assert not (outputs["p"]/"wrong.md").exists() and not (root/"p/forbidden.txt").exists()
     starts = [r for r in map(json.loads,(root/"peer-queue.jsonl").read_bytes().splitlines())
               if r["method"]=="thread/queue/start"]
-    assert len(starts)==len({r["id"] for r in starts})==7,starts
+    assert len(starts)==len({r["id"] for r in starts})==21,starts
+    for source in ("a.py","src/User.cpp","a.js"):
+        assert (root/"p"/source).read_bytes()==b"2\n",source
     fixture.cleanup()
     sys.exit(0)
 if read_only:
@@ -427,9 +436,15 @@ if read_only:
     check(agent,plugins,root,env,diagnostic)
     fixture.cleanup()
     sys.exit(0)
+if missing_fact=="slot":
+    from SkillSlotRecovery import check
+    check(agent,plugins,root,env,diagnostic)
+    fixture.cleanup()
+    sys.exit(0)
 if missing_fact:
     previous = None
-    for phase in ("seed", "restore"):
+    interrupted = missing_fact in ("interruption","interruption-live")
+    for phase in (("seed","restore","restore") if interrupted else ("seed","restore")):
         host = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
                               env=dict(env,AGENT_ACCEPTANCE_PHASE=phase), timeout=80,
                               stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
@@ -437,10 +452,28 @@ if missing_fact:
             phase, host.stdout[-4000:].decode(errors="replace"), diagnostic())
         saved, = (profile / "session-work").glob("*.json")
         work = json.loads(saved.read_bytes())
-        assert work["completed"] is False and work["workflow"]["verificationOnly"] == (missing_fact=="tests")
+        assert work["completed"] is False and work["workflow"]["verificationOnly"] == (missing_fact!="edits")
         assert work["acceptanceFailures"] == {work["turnId"]:work["workflowSummary"]["next"]}
         native, = json.loads((root/(work["thread"]+".json")).read_bytes())
         assert native["status"]=="completed" and native["id"]==work["turnId"] and native["clientTurnId"]
+        if interrupted:
+            assert "verifyingTurn" not in work and not work["completed"]
+            starts = [json.loads(line) for line in (root/"peer-queue.jsonl").read_bytes().splitlines()
+                      if json.loads(line)["method"]=="thread/queue/start"]
+            assert len(starts)==1 and starts[0]["id"]==native["clientTurnId"], starts
+            if phase=="seed":
+                snapshot=(root/"verification.in-progress").read_bytes()
+                published=json.loads(snapshot)
+                assert published["verifyingTurn"]==native["id"] and not published.get("acceptanceFailures")
+                for key in ("actor","number","thread","turnId","id"):
+                    assert published[key]==work[key],key
+                if missing_fact=="interruption":
+                    # Restore the exact persisted bytes from the interrupted boundary.
+                    saved.write_bytes(snapshot)
+                    continue
+                # In the live case the public interrupt action itself must persist
+                # the verdict. Both subsequent launches see the unmodified data.
+            assert "核验中断" in work["acceptanceFailures"][native["id"]]
         if previous:
             assert (work,native)==previous, "Restore resubmitted or replaced the original verdict"
         previous = (work,native)
@@ -452,6 +485,10 @@ if missing_fact:
             assert not trial.returncode and b"Verified direct acceptance and handoff" in trial.stdout, (
                 phase,trial.stdout[-4000:].decode(errors="replace"),diagnostic())
             order, = [json.loads(p.read_bytes()) for p in (profile/"collaborations").glob("*.json")]
+            issued, repeated = json.loads((root/"handoff-receipts.json").read_bytes())
+            assert issued["number"]==repeated["number"]==order["number"]
+            assert not issued["existing_ticket"] and "reuse_reason" not in issued
+            assert repeated["existing_ticket"] and repeated["reuse_reason"]=="idempotent"
             source = order["workflow"]["handoff"]
             assert source["dispatchTurn"] != native["id"],source
             assert source==dict(number=work["number"],sourceTurn=native["id"],
@@ -573,10 +610,10 @@ if history_pages:
     assert json.loads(queue_file.read_bytes())==(pending if variant=="changed-head" else {}),variant
     if variant in ("conflict","changed-head"):
         assert stored["b"]["drafts"]==owner["drafts"] and stored["b"]["pendingTasks"]=={pending_id:pending_key}
-        assert pending_key not in stored["b"].get("turnTasks",{}).values()
+        assert pending_key not in SessionTaskFixture.bindings(profile, stored["b"]).values()
     else:
         assert stored["b"].get("drafts",[])==(remaining if variant=="older" else []) and not stored["b"].get("pendingTasks"), stored["b"]
-        assert stored["b"]["taskThread"]=="thread-b" and stored["b"]["turnTasks"][pending_id[6:]]==pending_key
+        assert stored["b"]["threadId"]=="thread-b" and SessionTaskFixture.bindings(profile, stored["b"])[pending_id[6:]]==pending_key
     methods = (root/"methods.log").read_text().splitlines()
     assert methods.count("thread/resume")==1 and methods.count("thread/queue/delete")==int(variant!="changed-head"),methods
     assert not set(methods).intersection({"turn/start","thread/queue/start","thread/queue/add"})
@@ -592,12 +629,14 @@ if history_pages:
         f"page-{i}" for i in range(53)}
     assert [r["method"] for r in rows] == ["thread/resume"], rows
     if variant=="older":
-        again = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
-                               env=dict(env,AGENT_HISTORY_VARIANT="take"),capture_output=True,timeout=50)
-        assert again.returncode==0 and b"Verified selective draft recovery" in again.stdout, (
-            again.stdout[-1000:],again.stderr[-1000:],diagnostic())
-        saved, = [s for s in json.loads((profile/"sessions.json").read_bytes())["sessions"] if s["id"]=="b"]
-        assert saved["drafts"]==remaining[:1] and saved["turnTasks"]["page-1"]==pending_key
+        for restart in ("take","discard"):
+            again = subprocess.run([str(agent), f"--plugin-dir={plugins}"], cwd=root,
+                                   env=dict(env,AGENT_HISTORY_VARIANT=restart),capture_output=True,timeout=50)
+            assert again.returncode==0 and b"Verified selective draft recovery" in again.stdout, (
+                restart,again.stdout[-1000:],again.stderr[-1000:],diagnostic())
+            saved, = [s for s in json.loads((profile/"sessions.json").read_bytes())["sessions"] if s["id"]=="b"]
+            assert saved.get("drafts",[])==(remaining if restart=="take" else [])
+            assert SessionTaskFixture.bindings(profile, saved)["page-1"]==pending_key
         assert not set((root/"methods.log").read_text().splitlines()).intersection({
             "turn/start","thread/queue/start","thread/queue/add"})
     fixture.cleanup()
@@ -1158,7 +1197,7 @@ if output_routing:
     assert topology_result["ok"] and Path(topology_result["output_path"]) == recovered
     topology_snapshot = json.loads((root/"topology-profile/sessions.json").read_bytes())
     topology_owner, = [s for s in topology_snapshot["sessions"] if s["id"]=="b"]
-    topology_task = topology_owner["turnTasks"][published_topology["id"]]
+    topology_task = SessionTaskFixture.bindings(root/"topology-profile", topology_owner)[published_topology["id"]]
     history.append(published_topology)
     request = ("调整一下，拓扑图在屏幕左边，点击具体的，在右边显示策划案 \n"
                "还有你这个策划案逆向的也太简单了吧，不够系统不够精细")

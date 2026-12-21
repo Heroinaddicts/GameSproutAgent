@@ -1,4 +1,12 @@
 cmake_minimum_required(VERSION 3.21)
+# Set the deployment floor before enabling any languages so the host, both
+# helpers and every business plugin inherit the same compiler and linker flag.
+if(CMAKE_HOST_APPLE AND (NOT CMAKE_SYSTEM_NAME OR CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
+    if(CMAKE_OSX_DEPLOYMENT_TARGET AND NOT CMAKE_OSX_DEPLOYMENT_TARGET STREQUAL "27.2")
+        message(FATAL_ERROR "AgentApp requires CMAKE_OSX_DEPLOYMENT_TARGET=27.2 for macOS.")
+    endif()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "27.2" CACHE STRING "Minimum macOS version for AgentApp" FORCE)
+endif()
 project(AgentApp VERSION 0.1 LANGUAGES CXX)
 
 include(Launcher/Launcher.cmake)

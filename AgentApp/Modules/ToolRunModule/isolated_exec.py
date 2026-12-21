@@ -74,7 +74,9 @@ def ticket(args):
     scopes = {relative(s) for s in identity["writableDirectories"]}
     require(scopes and scopes == {relative(s) for s in args.writable}, "ticket write scope mismatch")
     scopes = sorted((s for s in scopes if not any(p in scopes for p in s.parents)), key=str)
-    for s in [*scopes, relative(args.cwd)]:
+    # A build never mounts writable mirrors. Empty scopes do not contribute
+    # files and consequently have no directory in the build view.
+    for s in [relative(args.cwd)] if args.build_system else [*scopes, relative(args.cwd)]:
         exact_dir(workspace / s)
     key = [str(parent), project, identity["actorId"], number, identity["workspaceId"]]
     return workspace, scopes, hashlib.sha256(json.dumps(key).encode()).hexdigest(), parent.parents[3]
@@ -570,8 +572,7 @@ def manifest_digest(manifest):
 
 
 def candidate_version(root, *, input_files=None):
-    # Role-specific empty directories are created when mounting the view.
-    # Only files are evidence shared by development, verification and signoff.
+    # The build view contains only manifest files and their ancestor directories.
     manifest = sorted((p.as_posix(), digest.hex()) for p, digest in inventory(root).items()
                       if digest is not None)
     if input_files is not None:
@@ -822,8 +823,7 @@ def run(args):
         scopes = [relative(s) for s in args.test_scope]
         target = relative(args.cwd)
         require(any(target.is_relative_to(scope) for scope in scopes), "test target outside assigned roots")
-        for directory in [*scopes, target]:
-            exact_dir(workspace / directory)
+        exact_dir(workspace / target)
         work_key, profile = None, None
     elif args.project:
         require(not (args.ticket is not None or args.live_view or args.writable or build or args.build_revision is not None

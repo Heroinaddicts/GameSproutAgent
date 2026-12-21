@@ -436,7 +436,7 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
     index_path = root / "profile/sessions.json"
     index = read(index_path)
     worker = next(row for row in index["sessions"] if row["id"] == "worker2")
-    drafts = [dict(id=str(uuid.uuid4()), threadId=current, submissionId="", text=draft, skills=[])]
+    drafts = [dict(id=str(uuid.uuid4()), threadId=current, submissionId="", text=draft, skills=[],skillSpans=[])]
     worker.update(threadId=current, provisional=True, drafts=drafts)
     write(index_path, index)
     budget_path = root / "profile/budget/sessions.json"

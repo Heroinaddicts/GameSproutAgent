@@ -333,13 +333,27 @@ bool SessionUI::Initialize(AgentApp::AgentViewApi* api) {
     if (!mounted_) return false;
     ui_.unsentSelector->hide();
     ui_.recoverUnsentButton->hide();
+    ui_.discardDraftButton->hide();
+    ui_.draftSkillWarning->hide();
     QObject::connect(ui_.recoverUnsentButton, &QPushButton::pressed, panel_, [this] {
         pressedDraftId_ = ui_.unsentSelector->currentData().toString();
     });
     QObject::connect(ui_.recoverUnsentButton, &QPushButton::clicked, panel_, [this] {
         if (std::exchange(pressedDraftId_, {}) == ui_.unsentSelector->currentData().toString()) RecoverUnsent();
     });
-    QObject::connect(ui_.messageInput, &QPlainTextEdit::textChanged, panel_, [this] { UpdateComposerActions(); });
+    QObject::connect(ui_.discardDraftButton, &QPushButton::pressed, panel_, [this] {
+        pressedDiscardId_ = editingDrafts_.value(displayedSession_).id;
+    });
+    QObject::connect(ui_.discardDraftButton, &QPushButton::clicked, panel_, [this] {
+        if (std::exchange(pressedDiscardId_, {}) == editingDrafts_.value(displayedSession_).id)
+            DiscardRecoveredDraft();
+    });
+    QObject::connect(ui_.messageInput, &QPlainTextEdit::textChanged, panel_, [this] {
+        // Editing the composer is not permission to delete its durable source.
+        if (ui_.messageInput->document()->isEmpty() && editingDrafts_.remove(displayedSession_))
+            RefreshUnsentList(sessions_->Conversation(displayedSession_).drafts);
+        UpdateComposerActions();
+    });
     // A worker can finish or block between mouse press and release. Do not
     // turn a retry into a new message, or resume a replacement ticket.
     const auto sendTarget = [this] { return duplicateDraft_ ? shownDispatch_.work : AgentCollaborationWork{}; };
@@ -491,6 +505,7 @@ void SessionUI::RefreshSelection() {
     if (reaDialog_ && (reaDialog_->projectId()!=projectId || displayedSession_!=active)) reaDialog_->reject();
     if (displayedSession_ != active) {
         pressedDraftId_.clear();
+        pressedDiscardId_.clear();
         composition_->reset();
         continueTurn_ = pressedTurn_ = {};
         pressedDispatch_.reset();
@@ -1331,10 +1346,14 @@ void SessionUI::RefreshActiveTools() {
     }
 }
 
-void SessionUI::RefreshUnsentList(const QList<AgentDraft>& drafts) {
+void SessionUI::RefreshUnsentList(QList<AgentDraft> drafts) {
+    const auto edit = editingDrafts_.value(displayedSession_);
+    if (!edit.id.isEmpty()) drafts.removeIf([&](const AgentDraft& d) { return d.id == edit.id; });
+    ui_.discardDraftButton->setVisible(!edit.id.isEmpty());
+    ui_.draftSkillWarning->setVisible(edit.needsReselection);
     auto* box = ui_.unsentSelector;
-    // A draft's body and selection are immutable. The session owns delivery
-    // reconciliation and may remove just one of several identical messages.
+    // The session owns delivery reconciliation. Identical messages can have
+    // different selected skills and must be distinguished by id.
     bool changed = box->count() != drafts.size();
     for (int i = 0; !changed && i < box->count(); ++i)
         changed = box->itemData(i) != drafts.at(i).id ||
@@ -1375,22 +1394,52 @@ void SessionUI::RecoverUnsent() {
     }
     AgentDraft draft;
     QString error;
-    if (!selected->skills.isEmpty() && (!skillSuggestions_ || !skillSuggestions_->CanRestore(*selected)))
-        error = QStringLiteral("无法核对已选技能，原草稿已保留。");
-    if (!error.isEmpty() || !sessions_->TakeDraft(session, id, draft, error)) {
+    if (!sessions_->TakeDraft(session, id, draft, error)) {
         ui_.sessionStatus->setText(sessionErrorText(error));
         ui_.sessionStatus->show();
         return;
     }
-    if (displayedSession_ != session) {
-        drafts_.insert(session, draft.text);
-        if (skillSuggestions_) skillSuggestions_->Restore(session, draft);
-        return;
-    }
+    if (displayedSession_ != session || !ui_.messageInput->document()->isEmpty()) return;
     ui_.messageInput->setPlainText(draft.text);
     ui_.messageInput->moveCursor(QTextCursor::End);
-    if (skillSuggestions_) skillSuggestions_->Restore(session, draft);
+    const bool valid = skillSuggestions_ ? skillSuggestions_->Restore(session, draft)
+                                         : draft.skills.isEmpty() && draft.skillSpans.isEmpty();
+    editingDrafts_.insert(session, DraftEdit{id, !valid});
     ui_.messageInput->setFocus();
+    RefreshUnsentList(sessions_->Conversation(session).drafts);
+}
+
+void SessionUI::DiscardRecoveredDraft() {
+    const auto session = displayedSession_;
+    const auto id = editingDrafts_.value(session).id;
+    if (id.isEmpty() || session.isEmpty() || stack_->currentWidget() != panel_ || composition_->active() ||
+        sessions_->ActiveSessionId(projects_->ActiveProjectId()) != session) return;
+    const auto text = ui_.messageInput->toPlainText();
+    QString error;
+    if (!sessions_->DiscardDraft(session, id, error)) {
+        ui_.sessionStatus->setText(sessionErrorText(error));
+        ui_.sessionStatus->show();
+        return;
+    }
+    FinishDraftEdit(session, id, text);
+}
+
+void SessionUI::FinishDraftEdit(const QString& session, const QString& id, const QString& text) {
+    // Sending or discarding may notify listeners and switch sessions. Clear
+    // only the editor that still holds this exact version of the draft.
+    if (editingDrafts_.value(session).id != id) return;
+    editingDrafts_.remove(session);
+    if (displayedSession_ != session) {
+        if (drafts_.value(session) == text) {
+            drafts_.remove(session);
+            if (skillSuggestions_) skillSuggestions_->Forget(session);
+        }
+        return;
+    }
+    if (ui_.messageInput->toPlainText() == text) {
+        drafts_.remove(session);
+        ui_.messageInput->clear();
+    }
     RefreshUnsentList(sessions_->Conversation(session).drafts);
 }
 
@@ -1484,11 +1533,19 @@ void SessionUI::Send(bool continuation) {
         return;
     }
     QString error;
-    const auto skills = !continuation && skillSuggestions_ ? skillSuggestions_->Selected(id) : INativeSkills::Selection{};
+    INativeSkills::Selection skills;
+    QList<AgentSkillSpan> locations;
+    if (!continuation && skillSuggestions_ && !skillSuggestions_->Selected(id, text, skills, locations)) {
+        ui_.sessionStatus->setText(QStringLiteral("无法核对技能位置，请删除原技能并用 $ 重新选择后发送。"));
+        ui_.sessionStatus->show();
+        return;
+    }
+    const auto draftId = continuation ? QString{} : editingDrafts_.value(id).id;
     const auto epoch=selectionEpoch_;
-    if (sessions_->Send(id, text, error, skills)) {
+    if (sessions_->Send(id, text, error, skills, locations, draftId)) {
+        if (!draftId.isEmpty()) FinishDraftEdit(id, draftId, draft);
         if (epoch!=selectionEpoch_ || displayedSession_!=id) return;
-        if (!continuation && ui_.messageInput->toPlainText()==draft) {
+        if (draftId.isEmpty() && !continuation && ui_.messageInput->toPlainText()==draft) {
             drafts_.remove(id);
             ui_.messageInput->clear();
         }
@@ -1587,4 +1644,5 @@ void SessionUI::Release(AgentApp::AgentViewApi* api) noexcept {
     sessions_ = nullptr;
     displayedSession_.clear();
     drafts_.clear();
+    editingDrafts_.clear();
 }

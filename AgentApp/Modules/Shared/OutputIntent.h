@@ -22,15 +22,7 @@ inline QRegularExpression pattern(const QString& value) {
 
 // Keep positions in the user's original string. Quoted paths can contain punctuation,
 // whitespace or command words and must never become directives themselves.
-inline QString masked(const QString& text) {
-    static const auto quotes = pattern(QStringLiteral(
-        R"rx(\x60{3}[\s\S]*?\x60{3}|"[^"\r\n]*"|“[^”\r\n]*”|‘[^’\r\n]*’|(?<![a-z])'[^'\r\n]*'|\x60[^\x60\r\n]*\x60)rx"));
-    auto result = text;
-    auto matches = quotes.globalMatch(text);
-    while (matches.hasNext()) {
-        const auto match = matches.next();
-        result.replace(match.capturedStart(), match.capturedLength(), QString(match.capturedLength(), QChar(0xe000)));
-    }
+inline QString maskCompleted(QString result) {
     // A completed action and its destination are references. Keep the rest
     // of the clause available for a new delivery, with original offsets.
     static const auto completed = pattern(QStringLiteral(
@@ -44,17 +36,21 @@ inline QString masked(const QString& text) {
     return result;
 }
 
+inline QString masked(const QString& text) {
+    return maskCompleted(TaskIntent::detail::maskQuotes(text));
+}
+
 inline bool nonInstruction(const QString& clause) {
     static const auto skip = pattern(QStringLiteral(
-        R"(例如|比如|示例[：:]|样例[：:]|如何|怎么|为什么|是什么|讨论|讲解|解释|介绍|(?:请勿|不要|不用|无需|禁止|别|不需要|暂不|不允许|不)(?:再|实际|(?:把|将).{0,24}?)?(?:导出|保存|生成|写入|输出|执行|编译|运行|部署|提交|修改|改动|写文件|放到|存到)|)"
-        R"(\b(?:how (?:do|can|to|should)|why|what is|explain|discuss|describe|example:|for example|don't|do not|never|without|no (?:file )?(?:writes?|changes?|edits?))\b)"));
+        R"(例如|比如|示例[：:]|样例[：:]|如何|怎么|为什么|是什么|讨论|讲解|解释|介绍|(?:%1|不)(?:再|实际|(?:把|将).{0,24}?)?(?:导出|保存|生成|写入|输出|执行|编译|运行|部署|提交|修改|改动|写文件|放到|存到)|)"
+        R"(\b(?:how (?:do|can|to|should)|why|what is|explain|discuss|describe|example:|for example|don't|do not|never|without|no (?:file )?(?:writes?|changes?|edits?))\b)").arg(TaskIntent::detail::prohibition));
     return clause.contains(skip);
 }
 
 inline bool chatOnly(const QString& text) {
     static const auto chat = pattern(QStringLiteral(
         R"((?:仅|只)(?:需|要)?(?:在|用)?(?:对话|聊天|消息)(?:框)?(?:里|中)?(?:显示|发|给|提供|回复|输出|回答|展示|说)|)"
-        R"((?:不要|请勿|禁止|不需要|别)(?:生成|创建|写入|保存|写|导出)(?:任何)?文件|\b(?:chat only|only in chat|no files?)\b)"));
+        R"(%1(?:生成|创建|写入|保存|写|导出)(?:任何)?文件|\b(?:chat only|only in chat|no files?)\b)").arg(TaskIntent::detail::prohibition));
     return text.contains(chat);
 }
 
@@ -67,10 +63,10 @@ inline QString instructionText(const QString& shadow) {
 inline bool documentAllowed(const QString& text, bool rewrite = false) {
     static const auto excluded = pattern(QStringLiteral(
         R"(转述|引用|(?:示例|模板|例如|比如)\s*[:：]|)"
-        R"((?:不要|不用|无需|不需要|请勿|禁止|暂不|不允许|(?<!分|区|类|识)别|不能|不可)[^，。；,;]{0,24}(?:导出|保存|生成)|)"
+        R"(%1[^，。；,;]{0,24}(?:导出|保存|生成)|)"
         R"(命令行|脚本导出|表格文件|幻灯|电子书|压缩包|图片格式|纯文本|)"
         R"(\b(?:don't|do not|never|command line)\b|)"
-        R"(\b(?:pdf|docx?|xlsx?|pptx?|csv|zip|epub|excel|word|png|jpe?g|svg|mermaid|markdown|md)\b)"));
+        R"(\b(?:pdf|docx?|xlsx?|pptx?|csv|zip|epub|excel|word|png|jpe?g|svg|mermaid|markdown|md)\b)").arg(TaskIntent::detail::prohibition));
     static const auto ambiguous = pattern(QStringLiteral(
         R"(如何|怎么|为什么|是否|源代码|源码|开发(?:个|一|功能)|)"
         R"(\b(?:how (?:can|do|could|would|to|should)|why|implement|develop|plugin|feature|source code)\b)"));
@@ -219,16 +215,10 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
     static const auto example = pattern(QStringLiteral(
         R"((?:例如|比如|示例|样例|模板|转述|引用|原文|他提到|\b(?:for example|example|template|quoted text)\b)\s*[:：]|^(?:转述|引用|原文|示例|模板|他说|她说|the example|the template))"));
     static const auto noCommand = pattern(QStringLiteral(
-        R"((?:禁止|不要|请勿|别|无需|不允许).{0,8}(?:命令|终端|执行|运行|编译|构建|部署)|)"
-        R"(\b(?:do not|don't|never|without) (?:use|using|run|running|execute|executing|build|compile|deploy)\b)"));
-    // Only a complete, narrowly scoped restriction can be removed. Keep all
-    // independent command bans, including ambiguous prohibitions on reruns.
-    static const auto scopedRestriction = pattern(QStringLiteral(
-        R"((?:禁止|不要|请勿|别|无需|不允许)\s*(?:(?:变更|更改|修改|调整|设置)脚本执行策略|)"
-        R"((?:使用|用)?脚本执行策略(?:变更|更改|修改|调整|设置)|)"
-        R"((?:重复|反复|多次)(?:发起|提交|启动|调用|执行|运行)?(?:相同的?|同样的?|同一[个项条次]?)(?:命令|编译|构建|部署))(?=\s*(?:[，。；,;！!]|$)))"));
+        R"(%1.{0,8}(?:命令|终端|执行|运行|编译|构建|部署)|)"
+        R"(\b(?:do not|don't|never|without) (?:use|using|run|running|execute|executing|build|compile|deploy)\b)").arg(TaskIntent::detail::prohibition));
     Request result;
-    result.commandDenied = QString(shadow).remove(scopedRestriction).contains(noCommand);
+    result.commandDenied = TaskIntent::detail::withoutScopedRestrictions(shadow).contains(noCommand);
     if (chatOnly(shadow)) return result;
     bool preserveProject = false;
     auto matches = clauses.globalMatch(shadow);
@@ -242,7 +232,7 @@ inline Request parse(const QString& text, const QString& shadow, bool document) 
         // Keep offsets and never truncate a destination at '?' or a drive colon.
         const auto split = clause.indexOf(questionEnd);
         if (split > 0 && TaskIntent::detail::reasonQuestion(part.toLower()) &&
-            !TaskIntent::explanationOnly(clause) && delivery(clause.mid(split + 1).trimmed())) {
+            delivery(clause.mid(split + 1).trimmed())) {
             clause.replace(0, split + 1, QString(split + 1, ' '));
             part = clause.trimmed();
         }
@@ -493,7 +483,7 @@ inline bool pathOnlyReply(const QString& request) {
 
 // Called after a verified publication. Don't stop a turn that also asks
 // for a reply or another action.
-inline bool receiptOnly(const QString& request, bool document) {
+inline bool receiptOnly(const QString& request, const QString& shadow, bool document) {
     if (pathOnlyReply(request)) return true;
     if (!document) return false;
     static const auto additional = detail::pattern(QStringLiteral(
@@ -503,7 +493,7 @@ inline bool receiptOnly(const QString& request, bool document) {
         R"(继续|验证|检查|测试|运行|执行|编译|提交|发送|另存|导出|生成|创建|写一)|)"
         R"(\b(?:in (?:the )?chat|summari[sz]e|explain|describe|tell me|respond|reply|give me a summary|provide a summary)\b|)"
         R"(\b(?:also|and|then|afterwards)\s+(?:please\s+)?(?:run|check|verify|test|send|list|compare|export|write|create|generate|review|analy[sz]e)\b)"));
-    return !detail::masked(request).contains(additional);
+    return !shadow.contains(additional);
 }
 
 // Restrict only an already-authorized long text deliverable. Binary and
@@ -564,22 +554,26 @@ struct DocumentPlan {
 
 // Decide whether an earlier publication could affect this request without
 // inventing a source name, a destination or a write grant.
-inline bool mayUsePriorDocument(const QString& request) {
-    if (TaskIntent::verificationOnly(request)) return false;
-    const auto shadow = detail::masked(request);
-    const auto goal = TaskIntent::detail::detect(request);
-    return (revisionRequest(request,shadow,goal) || detail::interactive(shadow,goal)) &&
-           !detail::parse(request,shadow,true).command;
+inline bool mayUsePriorDocument(const TaskIntent::Decision& intent) {
+    if (intent.readOnly) return false;
+    const auto shadow = detail::maskCompleted(intent.shadow);
+    return (revisionRequest(intent.request,shadow,intent.goal) || detail::interactive(shadow,intent.goal)) &&
+           !detail::parse(intent.request,shadow,true).command;
 }
 
-inline DocumentPlan planDocument(const QString& request, const QString& root, const QString& directory,
+inline bool mayUsePriorDocument(const QString& request) {
+    return mayUsePriorDocument(TaskIntent::decide(request));
+}
+
+inline DocumentPlan planDocument(const TaskIntent::Decision& intent, const QString& root, const QString& directory,
                                  const QString& previous) {
     DocumentPlan result;
-    const auto shadow = detail::masked(request);
-    const auto goal = TaskIntent::detail::detect(request);
-    result.readOnly = goal == TaskIntent::detail::Goal::ReadOnly;
-    result.workflow = TaskIntent::detail::mode(goal);
-    result.verificationOnly = TaskIntent::verificationOnly(request);
+    const auto& request = intent.request;
+    const auto shadow = detail::maskCompleted(intent.shadow);
+    const auto goal = intent.goal;
+    result.readOnly = intent.readOnly;
+    result.workflow = intent.mode;
+    result.verificationOnly = intent.verificationOnly;
     if (result.verificationOnly) {
         result.readOnly = true;
         return result;
@@ -608,8 +602,13 @@ inline DocumentPlan planDocument(const QString& request, const QString& root, co
     }
     result.partsRequired = revision || longDocument(shadow,plan.fileName,interactive);
     result.hostBound = result.partsRequired && (!result.suggestedName.isEmpty() || !plan.fileName.isEmpty());
-    result.pathOnly = result.partsRequired && receiptOnly(request,result.usesPriorDocument());
+    result.pathOnly = result.partsRequired && receiptOnly(request,shadow,result.usesPriorDocument());
     return result;
+}
+
+inline DocumentPlan planDocument(const QString& request, const QString& root, const QString& directory,
+                                 const QString& previous) {
+    return planDocument(TaskIntent::decide(request),root,directory,previous);
 }
 
 // Only the requested format and intended result belong here. The relay

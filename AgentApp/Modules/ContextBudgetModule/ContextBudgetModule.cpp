@@ -3,7 +3,6 @@
 #include "IModelSettings.h"
 #include "IProjectModule.h"
 #include "../Shared/ContextWindowPolicy.h"
-#include "../Shared/ManagedProcess.h"
 #include <limits>
 #include "AgentStateFile.h"
 #include <QCoreApplication>
@@ -14,7 +13,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
-#include <QThread>
+#include <QElapsedTimer>
 #include <QProcessEnvironment>
 #include <QVariant>
 #ifdef Q_OS_WIN
@@ -115,8 +114,11 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
     const QDir scripts(QStringLiteral(":/gamesprout/budget"));
     const auto bundles = scripts.entryList({QStringLiteral("*.py"), QStringLiteral("*.def")}, QDir::Files);
     if (!bundles.contains(QStringLiteral("budget_guard.py")) ||
+        !bundles.contains(QStringLiteral("execution_facts.py")) ||
+        !bundles.contains(QStringLiteral("process_admission.py")) ||
         !bundles.contains(QStringLiteral("DocumentLimits.def")) ||
         !bundles.contains(QStringLiteral("ReaViewInputs.def")) ||
+        !bundles.contains(QStringLiteral("TicketSourceRules.def")) ||
         !bundles.contains(QStringLiteral("TicketTools.def"))) return false;
     for (const QString& name : bundles) {
         QFile resource(scripts.filePath(name));
@@ -160,16 +162,18 @@ bool ContextBudgetModule::Launch(AgentApp::AgentModuleApi* api) {
         if (defaultRoute_.provider == Provider::Basalt) defaultRoute_.capacity = 0;
         for (auto& route : routes_)
             if (route.provider == Provider::Basalt) route.capacity = 0;
-        const auto error = policyStopError_.isEmpty()
+        const auto error = !cleanupError_.isEmpty() ? cleanupError_ : policyStopError_.isEmpty()
             ? QStringLiteral("上下文预算服务已退出，请重新打开会话。") + diagnostics_.trimmed()
             : std::exchange(policyStopError_, {});
         CompleteStartup(error);
         if (wasReady && disconnected_) disconnected_(error);
     });
     QObject::connect(&process_, &QProcess::errorOccurred, &process_, [this](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) {
-            const auto error = policyStopError_.isEmpty()
-                ? QStringLiteral("无法启动 Python 预算服务：") + process_.errorString()
+        if (e == QProcess::FailedToStart && !stopping_) {
+            const auto reason = process_.errorString();
+            StopRelay(0);
+            const auto error = !cleanupError_.isEmpty() ? cleanupError_ : policyStopError_.isEmpty()
+                ? QStringLiteral("无法启动 Python 预算服务：") + reason
                 : std::exchange(policyStopError_, {});
             CompleteStartup(error);
         }
@@ -404,6 +408,7 @@ void ContextBudgetModule::PruneRoutes() {
 }
 
 void ContextBudgetModule::EnsureEndpoint(Ready ready) {
+    if (!cleanupError_.isEmpty()) { ready({}, cleanupError_); return; }
     QString error;
     if (!EnsureExecutionPolicy(error)) { ready({}, error); return; }
     if (!endpoint_.isEmpty()) { ready(endpoint_, {}); return; }
@@ -434,8 +439,8 @@ void ContextBudgetModule::EnsureEndpoint(Ready ready) {
     args << QCoreApplication::instance()->property("agentapp.pythonPrefix").toStringList();
 #endif
     args << QDir(directory_).filePath("budget_guard.py") << policy_ << "--host-stdin";
-    if (!ManagedProcess::prepare(process_)) {
-        CompleteStartup(QStringLiteral("先前的中继进程组尚未回收，无法启动新服务。"));
+    if (!ManagedProcess::prepareWriter(process_, projects_->DataDirectory(), QStringLiteral("relay"))) {
+        CompleteStartup(QStringLiteral("无法独占模型中继写入权限，请检查先前进程的回收状态和目录权限。"));
         return;
     }
     process_.start(exe, args);
@@ -1027,11 +1032,14 @@ void ContextBudgetModule::Receive(const QJsonObject& event) {
 
 void ContextBudgetModule::StopRelay(int gracefulMs) {
     stopping_ = true;
-    if (!ManagedProcess::stop(process_,1000,gracefulMs)) {
-        qCritical().noquote() << QStringLiteral("模型中继进程组尚未退出，保留目录锁并等待回收。");
-        do {
-            QThread::msleep(100);
-        } while (!ManagedProcess::stop(process_,1000));
+    QElapsedTimer timer;
+    timer.start();
+    if (!ManagedProcess::finish(process_, QStringLiteral("relay"), 1000, gracefulMs)) {
+        // prepareWriter installed a persistent fence before launch. Never
+        // replace this writer from the disconnect callback after a timeout.
+        cleanupError_ = QStringLiteral("模型中继回收等待 %1 毫秒后仍未确认进程组退出。已保留写入保护，请重启以核对。")
+            .arg(timer.elapsed());
+        qCritical().noquote() << cleanupError_;
     }
     stopping_ = false;
 }

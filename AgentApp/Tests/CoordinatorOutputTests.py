@@ -17,9 +17,31 @@ from urllib.parse import urlsplit
 from BudgetRelayTests import workflow_summary, agent_facts, encode, ticket_call_policy
 
 
+class CheckedServer(ThreadingHTTPServer):
+    # Join request handlers before inspecting their failures. HTTPServer's
+    # default error handler merely prints a traceback and lets CTest pass.
+    daemon_threads = False
+
+    def __init__(self, *args):
+        self.failures = []
+        super().__init__(*args)
+
+    def handle_error(self, request, client_address):
+        self.failures.append(sys.exception())
+
+
 class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def expect_close(self, observed):
+        ready,_,_ = select.select([self.connection],[],[],4)
+        assert ready, "Relay did not close this rejected request"
+        try:
+            assert self.connection.recv(1) == b"", "Unexpected bytes after request"
+        except ConnectionResetError:
+            pass
+        observed.set()
 
     def do_POST(self):
         assert self.path == "/v1/responses"
@@ -36,6 +58,10 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if body is getattr(self.server, "oversized", None):
+            # The relay must reject by Content-Length before reading a body.
+            self.expect_close(self.server.rejected_size)
+            return
         pause = getattr(self.server,"pause_after",None)
         if pause:
             offset, prefix_sent, send_tail = pause
@@ -50,11 +76,7 @@ class Upstream(BaseHTTPRequestHandler):
             self.wfile.write(body[:32])
             self.wfile.flush()
             hold[0].set()
-            ready,_,_ = select.select([self.connection],[],[],4)
-            if ready and not self.connection.recv(1):
-                hold[1].set()
-                return
-            self.wfile.write(body[32:])
+            self.expect_close(hold[1])
         else:
             self.wfile.write(body)
 
@@ -68,6 +90,9 @@ def running(server):
     finally:
         server.shutdown()
         worker.join()
+        server.server_close()
+        if server.failures:
+            raise ExceptionGroup("Unexpected HTTP fixture exception", server.failures)
 
 
 def event(record, multiline=False):
@@ -192,8 +217,8 @@ def main():
             repeated.append(row)
         assert len({r["observation"] for r in repeated}) == 1
         assert lookup_control(repeated, (), "turn")["stage"] == "checkpoint"
-    with tempfile.TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as backend, \
-            ThreadingHTTPServer(("127.0.0.1", 0), guard.Handler) as relay:
+    with tempfile.TemporaryDirectory() as temporary, CheckedServer(("127.0.0.1", 0), Upstream) as backend, \
+            CheckedServer(("127.0.0.1", 0), guard.Handler) as relay:
         lead = {**agent_facts("lead", "project"), "agent_role": "project_lead", "session_id": "lead",
                 "project_commands": True}
         relay.route = "/private/v1"
@@ -277,6 +302,19 @@ def verify_isolation(relay, backend, guard):
 
 def verify_exports(relay, backend):
     ns = "unregistered"
+    # Check the schema received by the upstream, including rewrites of
+    # deferred declarations. The per-file limit also applies to a full tree.
+    limits = ("All modes limit each input file to 512 MiB. Omit for an automatic filtered view up to "
+              "512 MiB total / 20000 entries. [\".\"] requests the full filtered view without the automatic aggregate limits.")
+    export_inputs = {"type":"array","maxItems":64,"uniqueItems":True,
+                     "items":{"type":"string","minLength":1},
+                     "description":"List the exact project-relative files needed, or [] for an empty workspace. "+limits}
+    def check_export_projection(sent):
+        tool, = (t for t in sent["tools"] if t.get("name")=="export_command")
+        inputs = tool["parameters"]["properties"]["inputs"]
+        assert inputs == export_inputs, inputs
+        assert limits in sent["instructions"], sent["instructions"]
+
     registry = json.loads(relay.policy.read_bytes())
     actor = registry["agents"]["component"]
     normal = actor["pinnedContext"]
@@ -402,8 +440,7 @@ def verify_exports(relay, backend):
             command = schemas["export_command"]
             assert set(command["required"]) == {"path","command"} and "root" not in schemas["create_file"]["properties"]
             assert set(command["properties"]) == {"path","command","inputs"}
-            inputs = command["properties"]["inputs"]
-            assert inputs["type"] == "array" and inputs["items"]["type"] == "string" and inputs["maxItems"] == 64
+            check_export_projection(sent)
             assert not sent["parallel_tool_calls"] and all(item.get("tools",[]) == [] for item in sent["input"])
             assert "output_filename" in sent["instructions"] and "清单.txt" not in sent["instructions"]
             assert "stdout" in sent["instructions"] and "/workspace" in sent["instructions"]
@@ -470,6 +507,7 @@ def verify_exports(relay, backend):
             sent = send([denied],stream,fail=True)
             assert {t["name"] for t in sent["tools"]} == project and len(sent["tools"]) == len(project)
             assert "export_command" in sent["instructions"] and all(not i.get("tools") for i in sent["input"])
+            check_export_projection(sent)
         for valid in (call("create_file",path="src/demo",content="example"),call("edit_file",path="src/demo"),
                       call("collaboration_request",action="create"),call("delegate_tasks"),cli,
                       call("rea_inspect",path="sample.txt",limit=100),call("rea_inspect",path="sample.txt",limit=False),
@@ -845,7 +883,11 @@ def verify_governed(relay, backend, guard):
     exercise([fragments(done["arguments"],"wrong-id"),valid_fragments],400)
     incomplete = ("text/event-stream",event({"type":"response.output_item.done","item":good}))
     exercise([incomplete],502)
-    exercise([("application/json",b" "*(guard.MAX_GOVERNED_RESPONSE+1))],502)
+    backend.oversized = b" "*(guard.MAX_GOVERNED_RESPONSE+1)
+    backend.rejected_size = threading.Event()
+    exercise([("application/json",backend.oversized)],502)
+    assert backend.rejected_size.wait(5)
+    del backend.oversized, backend.rejected_size
     transient = encode({"error":{"message":"Temporary upstream failure"}})
     for status in (429, 503):
         backend.response_code = status

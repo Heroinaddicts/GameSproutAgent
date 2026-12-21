@@ -35,7 +35,10 @@ public:
         if (c.ticketNumber < 1 || c.ticketRevision < 1 || c.ticketDirectory.isEmpty() || record.workspaceId.isEmpty()) return;
         auto& items = groups[key(record)];
         const auto id = file.chopped(5);
-        if (record.status == "running") items.running.insert(id);
+        // An interrupted process can still acquire a verified cancellation
+        // after its native session and both leases retire. Do not seal it.
+        if (record.status == "running" || (record.status=="unknown" && !record.processAction.isEmpty()))
+            items.running.insert(id);
         else items.running.remove(id);
         items.hashes.insert(id,
             QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex()));
@@ -85,6 +88,19 @@ public:
     void clear() {
         QMutexLocker lock(&mutex_);
         sessions_.clear();
+    }
+
+    // Compare the exact bytes seen during recovery or reservation. Never
+    // settle a different original or a member of an immutable page.
+    bool matchesIntent(const ProjectToolRecord& record,const QString& file,const QByteArray& bytes) {
+        QMutexLocker lock(&mutex_);
+        const auto session=sessions_.constFind(record.call.sessionId);
+        if (session==sessions_.cend()) return false;
+        const auto items=session->constFind(key(record));
+        if (items==session->cend() || items->missing || !items->checked) return false;
+        const auto id=file.chopped(5);
+        return items->running.contains(id) && items->hashes.value(id)==
+            QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
     }
 
 private:

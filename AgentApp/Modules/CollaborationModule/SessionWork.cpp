@@ -60,6 +60,9 @@ bool validWork(const QJsonObject& work) {
             seen.insert(turn);
         }
     }
+    if (work.contains("verifyingTurn") && (work["completed"] != false || lastAttempt(work).isEmpty() ||
+        work["verifyingTurn"] != lastAttempt(work) || work["acceptanceFailures"].toObject().contains(lastAttempt(work))))
+        return false;
     if (work.contains("acceptanceFailures")) {
         if (!work["acceptanceFailures"].isObject()) return false;
         const auto failures = work["acceptanceFailures"].toObject();
@@ -74,6 +77,25 @@ bool validWork(const QJsonObject& work) {
         && WorkflowRules::validStage(workflow)
         && (workflow["mode"] != "standard" || WorkflowRules::verificationOnly(workflow))
         && WorkflowRules::samePolicy(work["workflowSummary"].toObject(),sessionSummary(work));
+}
+
+QString verificationInterrupted() {
+    return QStringLiteral("宿主核验中断，本轮未通过验收。请核对已有证据后再继续。");
+}
+
+void rejectAttempt(QJsonObject& work, const QString& reason) {
+    auto state = work["workflow"].toObject();
+    if (state["stage"] == "ready") {
+        WorkflowRules::returned(state);
+        if (WorkflowRules::verificationOnly(state)) state.remove("integrationChecks");
+        work["workflow"] = state;
+    }
+    auto failures = work.value("acceptanceFailures").toObject();
+    failures[lastAttempt(work)] = reason;
+    work["acceptanceFailures"] = failures;
+    work.remove("verifyingTurn");
+    work["workflowSummary"] = sessionSummary(work);
+    work["updatedMs"] = QDateTime::currentMSecsSinceEpoch();
 }
 
 bool noEditLedger(const QString& ticket) {
@@ -171,6 +193,13 @@ void CollaborationModule::LoadSessionWorkFacts() {
                 recoveryWarnings_.append(QStringLiteral("无法核对会话任务记录：%1").arg(file));
                 continue;
             }
+            // A local proof check cannot survive process death. Close its
+            // attempt without replaying the native turn or granting tools.
+            if (current && work.contains("verifyingTurn")) {
+                rejectAttempt(work,verificationInterrupted());
+                if (!AgentApp::StateFile::Save(source.filePath(file),work,error))
+                    recoveryWarnings_.append(QStringLiteral("无法落盘核验中断原因：%1").arg(error));
+            }
             IndexSessionWork(work,current);
             if (current && !work["completed"].toBool() &&
                 work["acceptanceFailures"].toObject().contains(lastAttempt(work)))
@@ -241,11 +270,16 @@ bool CollaborationModule::RequirementFacts(const QString& project, QList<Collabo
 
 bool CollaborationModule::BindSessionTurn(const QString& project, const QString& actor, const QString& thread,
                                           qint64 number, const QString& turnId, QString& error) {
+    return CommitSessionTurn(project,actor,thread,number,turnId,error,true);
+}
+
+bool CollaborationModule::CommitSessionTurn(const QString& project, const QString& actor, const QString& thread,
+                                            qint64 number, const QString& turnId, QString& error, bool activate) {
     error.clear();
-    auto work = sessionWork_.value(actor);
+    auto work = preparingWork_.value(actor,sessionWork_.value(actor));
     const auto member = roster_->FindSession(project,actor);
     if (!member || member->threadId != thread || thread.isEmpty() || turnId.trimmed().isEmpty() || number <= 0 ||
-        currentWork_.value(slot(project,actor,thread)) != number ||
+        currentWork_.value(slot(project,actor,thread)) != work.value("previousNumber").toInteger(number) ||
         work["project"] != project || work["actor"] != actor || work["thread"] != thread ||
         work["number"].toInteger() != number || work["completed"].toBool()) {
         error = QStringLiteral("当前回合与会话任务的项目、会话、线程或工作编号不匹配。");
@@ -253,7 +287,11 @@ bool CollaborationModule::BindSessionTurn(const QString& project, const QString&
     }
     const QStringList origin{project,actor,thread,turnId};
     const auto existing = directByTurn_.value(origin);
-    if (existing == number) return true;
+    if (existing == number) {
+        if (!preparingWork_.contains(actor)) return true;
+        error = QStringLiteral("本次准备的任务不能复用已有的原生回合。");
+        return false;
+    }
     if (existing && existing != number) {
         error = QStringLiteral("当前回合已关联其他会话任务。");
         return false;
@@ -270,7 +308,90 @@ bool CollaborationModule::BindSessionTurn(const QString& project, const QString&
         turns.append(turnId);
         work["continuationTurns"] = turns;
     }
-    return SaveSessionWork(work,error);
+    work.remove("previousNumber");
+    return SaveSessionWork(work,error,activate);
+}
+
+QJsonObject CollaborationModule::PreparedSessionWork(const QString& actor,const QString& thread) const {
+    const auto work = preparingWork_.value(actor);
+    return work["thread"] == thread ? work : QJsonObject{};
+}
+
+void CollaborationModule::DiscardSessionPreparation(const QString& actor,const QString& thread) {
+    if (preparingWork_.value(actor)["thread"] == thread) preparingWork_.remove(actor);
+}
+
+bool CollaborationModule::ConfirmSessionSubmission(const QString& project,const QString& actor,const QString& thread,
+                                                   const QString& submission,const QString& turn,
+                                                   QJsonObject& binding,QString& error,bool restoreActive) {
+    error.clear();
+    binding = {};
+    const auto* sessions = dynamic_cast<const ISessionModule*>(roster_);
+    const auto* claims = dynamic_cast<const ISessionWorkClaims*>(roster_);
+    const auto member = roster_->FindSession(project,actor);
+    const auto task = sessions ? sessions->PendingTaskIdentity(actor,thread,submission) : QString{};
+    const auto known = sessions && !turn.isEmpty() ? sessions->TaskIdentity(actor,thread,turn) : QString{};
+    if (!member || member->threadId != thread || !claims || turn.trimmed().isEmpty() ||
+        task.isEmpty() || (!known.isEmpty() && task != known)) {
+        error = QStringLiteral("提交与会话、线程或回合不符，未切换任务。");
+        return false;
+    }
+    auto prepared = claims->PendingSessionWork(actor,thread,submission);
+    if (prepared.isEmpty()) return true;
+    const auto id = slot(project,actor,thread);
+    const auto number = prepared["number"].toInteger();
+    const auto current = currentWork_.value(id);
+    const auto existing = directByTurn_.value({project,actor,thread,turn});
+    if (prepared.take("submission") != submission || !validWork(prepared) || prepared["id"] != id ||
+        prepared["completed"] != false || prepared["project"] != project || prepared["actor"] != actor ||
+        prepared["thread"] != thread || prepared.contains("verifyingTurn") ||
+        (preparingWork_.contains(actor) && preparingWork_.value(actor) != prepared) ||
+        (existing ? existing != number || current != number : current != prepared["previousNumber"].toInteger(-1))) {
+        error = QStringLiteral("直接任务的提交、来源或当前工作位置已变化，未覆盖原记录。");
+        return false;
+    }
+    const auto source = prepared.value("turnId").toString(turn);
+    if (restoreActive && (originRoots_.contains({project,actor,thread,source}) ||
+                          HasUnreadableTickets(project,actor,thread,source,0))) {
+        error = QStringLiteral("直接任务的转交记录已存在或无法核对，未恢复执行权限。");
+        return false;
+    }
+    const auto prior = workByProject_.value(project).value(current);
+    if (existing) {
+        // A crash can leave the new slot on disk while its submission is
+        // still pending. Never replay the prepared (pre-execution) workflow.
+        const auto policy = prepared["workflow"].toObject();
+        const auto state = prior["workflow"].toObject();
+        if (prior["id"] != id || prior["turnId"] != source || lastAttempt(prior) != turn ||
+            prior["userRequest"] != prepared["userRequest"] || policy["mode"] != state["mode"] ||
+            policy["specRevision"] != state["specRevision"] || policy["verificationOnly"] != state["verificationOnly"] ||
+            (restoreActive && (prior["completed"] != false || prior.contains("verifyingTurn") ||
+                               prior["acceptanceFailures"].toObject().contains(turn)))) {
+            error = QStringLiteral("当前任务与待核回合或原执行权限不符，未恢复执行。");
+            return false;
+        }
+        if (restoreActive) {
+            restoredFailureProjects_.remove(actor);
+            sessionWork_[actor] = prior;
+        }
+    } else {
+        if ((current == number && (prior["turnId"] != prepared["turnId"] || prior["completed"] != false ||
+             prior["continuationTurns"] != prepared.value("continuationTurns") ||
+             prior["userRequest"] != prepared["userRequest"] || prior["updatedMs"] != prepared["updatedMs"])) ||
+            (current != number && (prepared.contains("turnId") || workByProject_.value(project).contains(number)))) {
+            error = QStringLiteral("原任务已变化，请核对本次提交。");
+            return false;
+        }
+        preparingWork_.insert(actor,prepared);
+        if (!CommitSessionTurn(project,actor,thread,number,turn,error,restoreActive)) {
+            preparingWork_.remove(actor);
+            return false;
+        }
+    }
+    const auto committed = workByProject_.value(project).value(number);
+    binding = {{"number",number},{"id",id},{"sourceTurn",committed["turnId"]},
+               {"userRequest",committed["userRequest"]}};
+    return true;
 }
 
 QString CollaborationModule::AcceptanceFailure(const QString& project, const QString& actor,
@@ -281,10 +402,10 @@ QString CollaborationModule::AcceptanceFailure(const QString& project, const QSt
 }
 
 QJsonObject CollaborationModule::SessionProgress(const QString& actor) const {
-    const auto work = sessionWork_.value(actor);
+    const auto work = preparingWork_.value(actor,sessionWork_.value(actor));
     if (work.isEmpty()) {
-        // A cold verdict is display-only. Only BeginSessionWork can restore
-        // the workflow, tool permissions and workspace of an execution.
+        // A cold verdict is display-only until a new request or a verified
+        // live turn explicitly restores the execution.
         const auto project = restoredFailureProjects_.value(actor);
         if (project.isEmpty()) return {};
         const auto member = roster_->FindSession(project,actor);
@@ -300,7 +421,7 @@ QJsonObject CollaborationModule::SessionProgress(const QString& actor) const {
         if (reason.isEmpty()) return {};
         return {{"next",reason}};
     }
-    if (currentWork_.value(work["id"].toString()) != work["number"].toInteger()) return {};
+    if (currentWork_.value(work["id"].toString()) != work.value("previousNumber").toInteger(work["number"].toInteger())) return {};
     const auto member = roster_->FindSession(work["project"].toString(),actor);
     if (!member || member->threadId != work["thread"].toString()) return {};
     auto progress = sessionSummary(work);
@@ -308,7 +429,7 @@ QJsonObject CollaborationModule::SessionProgress(const QString& actor) const {
     return progress;
 }
 
-bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
+bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error, bool activate) {
     const auto actor = work["actor"].toString();
     work["workflowSummary"] = sessionSummary(work);
     const QDir dir(QDir(projects_->DataDirectory()).filePath("session-work"));
@@ -337,7 +458,9 @@ bool CollaborationModule::SaveSessionWork(QJsonObject work, QString& error) {
     if (!AgentApp::StateFile::Save(path,work,error)) return false;
     IndexSessionWork(work,true);
     restoredFailureProjects_.remove(actor);
-    sessionWork_[actor] = work;
+    preparingWork_.remove(actor);
+    if (activate) sessionWork_[actor] = work;
+    else sessionWork_.remove(actor);
     Notify(work["project"].toString(),0);
     return true;
 }
@@ -358,7 +481,8 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
         return false;
     }
     const auto id = slot(project,actor,thread);
-    const bool verification = mode != "explore" && TaskIntent::verificationOnly(request);
+    const auto decision = TaskIntent::decide(request);
+    const bool verification = mode != "explore" && decision.verificationOnly;
     const auto current = currentWork_.value(id);
     const auto source = directByTurn_.value({project,actor,thread,sourceTurn});
     // A follow-up after an ordinary turn must not pick up an older direct task
@@ -368,7 +492,7 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
         error = QStringLiteral("无法核对原始回合与当前任务的绑定，请从需求中选择要继续的任务。");
         return false;
     }
-    if (TaskIntent::explanationOnly(request)) {
+    if (decision.explanationOnly) {
         error = QStringLiteral("解释性追问不应启动或替换执行任务。");
         return false;
     }
@@ -377,7 +501,7 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
     // standalone continuation. Other instructions start their own task.
     const bool redirect = !follow && !verification && (mode == "standard" || mode == "debug") &&
         current && source == current &&
-        request.trimmed().startsWith(QStringLiteral("继续")) &&
+        !decision.resumeReason.isEmpty() &&
         workByProject_.value(project).value(current)["workflow"].toObject()["stage"] == "escalated";
     if ((follow && source) || redirect) {
         const auto path = QDir(projects_->DataDirectory()).filePath("session-work/" + id + ".json");
@@ -422,12 +546,13 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
                 error = QStringLiteral("三次修复未通过，已暂停。请用“继续”并补充新的排查方向。");
                 return false;
             }
-            error = WorkflowRules::advance(state,"resume",{{"reason",request.trimmed().mid(2).trimmed()}});
+            error = WorkflowRules::advance(state,"resume",{{"reason",decision.resumeReason}});
             if (!error.isEmpty()) return false;
             work["workflow"] = state;
         }
     }
     if (work.isEmpty() && (follow || (!verification && mode == "standard"))) {
+        preparingWork_.remove(actor);
         restoredFailureProjects_.remove(actor);
         if (sessionWork_.remove(actor)) Notify(project,0);
         return true;
@@ -454,7 +579,11 @@ bool CollaborationModule::BeginSessionWork(const QString& project, const QString
                 {"userRequest",request},{"createdMs",QDateTime::currentMSecsSinceEpoch()},
                 {"workflow",workflow},{"completed",false}};
     }
-    if (!SaveSessionWork(work,error)) return false;
+    // No durable slot changes until the native side confirms its turn.
+    // The queue snapshots this object together with its submission ID.
+    work["previousNumber"] = current;
+    work["workflowSummary"] = sessionSummary(work);
+    preparingWork_[actor] = work;
     binding = {{"number",work["number"]},{"id",id},{"sourceTurn",work.value("turnId").toString()},
                {"userRequest",work.value("userRequest")}};
     return true;
@@ -480,30 +609,50 @@ void CollaborationModule::RecordAcceptanceFailure(QJsonObject work, QString& rea
     const auto turn = lastAttempt(work);
     if (turn.isEmpty() || reason.isEmpty() || work["completed"] != false ||
         sessionWork_.value(work["actor"].toString()) != work) return;
-    auto state = work["workflow"].toObject();
-    if (state["stage"] == "ready") {
-        WorkflowRules::returned(state);
-        if (WorkflowRules::verificationOnly(state)) state.remove("integrationChecks");
-        work["workflow"] = state;
-    }
-    auto failures = work["acceptanceFailures"].toObject();
-    failures[turn] = reason;
-    work["acceptanceFailures"] = failures;
+    rejectAttempt(work,reason);
     QString saveError;
     if (!SaveSessionWork(work,saveError)) reason += saveError;
+}
+
+bool CollaborationModule::InterruptSessionVerification(const QString& actor,qint64 number,
+                                                         const QString& turn,QString& error) {
+    error.clear();
+    auto work = sessionWork_.value(actor);
+    if (turn.isEmpty() || number <= 0 || work["number"].toInteger() != number ||
+        work["completed"] != false || lastAttempt(work) != turn || work["verifyingTurn"] != turn) {
+        error = QStringLiteral("待中断核验与当前任务或原生回合不一致。");
+        return false;
+    }
+    rejectAttempt(work,verificationInterrupted());
+    return SaveSessionWork(work,error);
 }
 
 void CollaborationModule::FinishSessionWork(const QString& actor, qint64 key, const QString& scratchDirectory,
                                             const QString& scratchDriveIdentity, std::function<bool()> current,
                                             std::function<void(QString)> done) {
     const CommandScratch::Target target{scratchDirectory,scratchDriveIdentity,projects_->DataDirectory()};
-    const auto work = sessionWork_.value(actor);
+    auto work = sessionWork_.value(actor);
     const auto project = work["project"].toString();
     QString root, error;
     QStringList writable;
     AgentProject source;
-    if (key <= 0 || work["number"].toInteger() != key) {
+    const auto turn = lastAttempt(work);
+    if (!current() || key <= 0 || work["number"].toInteger() != key || turn.isEmpty() ||
+        work["completed"] != false || work.contains("verifyingTurn") ||
+        work.value("acceptanceFailures").toObject().contains(turn)) {
         done(QStringLiteral("当前任务身份已变化。"));
+        return;
+    }
+    work["verifyingTurn"] = turn;
+    if (!SaveSessionWork(work,error)) {
+        done(error);
+        return;
+    }
+    work = sessionWork_.value(actor);
+    // A synchronous listener may have interrupted this exact verification.
+    if (work["number"].toInteger() != key || work["verifyingTurn"] != turn) return;
+    if (!current()) {
+        if (!InterruptSessionVerification(actor,key,turn,error)) qWarning().noquote() << error;
         return;
     }
     if (!PrepareWorkspace(project,actor,key,root,writable,error) ||
@@ -516,7 +665,14 @@ void CollaborationModule::FinishSessionWork(const QString& actor, qint64 key, co
     const auto dir = TicketDirectory(project,key);
     archives_.Post([work,source,dir,target] { return verifySession(work,dir,source,target); },
         [this,work,actor,dir,current=std::move(current),done=std::move(done)](QString reason) {
-            if (!current()) return;
+            if (!current()) {
+                if (work == sessionWork_.value(actor)) {
+                    QString error;
+                    if (!InterruptSessionVerification(actor,work["number"].toInteger(),lastAttempt(work),error))
+                        qWarning().noquote() << error;
+                }
+                return;
+            }
             if (reason.isEmpty() && WorkflowRules::verificationOnly(work["workflow"].toObject()) &&
                 !TicketBuildEvidence::settled(dir,1,reason) && reason.isEmpty())
                 reason = QStringLiteral("当前测试尚未完成，请重新验证。");
@@ -524,8 +680,9 @@ void CollaborationModule::FinishSessionWork(const QString& actor, qint64 key, co
                 reason = QStringLiteral("核验期间任务状态已更新，请重新验证。");
             } else if (reason.isEmpty()) {
                 auto finished = work;
+                finished.remove("verifyingTurn");
                 finished["completed"] = true;
-                SaveSessionWork(finished,reason);
+                if (!SaveSessionWork(finished,reason)) RecordAcceptanceFailure(work,reason);
             } else {
                 RecordAcceptanceFailure(work,reason);
             }

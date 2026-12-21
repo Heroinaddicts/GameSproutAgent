@@ -1,6 +1,8 @@
 #include "Guest.h"
 #include "../../Modules/Shared/BuildCandidate.h"
+#include "../../Modules/Shared/CommandScratch.h"
 #include "../../Modules/Shared/ProjectOutputPath.h"
+#include "../../Modules/Shared/TicketPaths.h"
 #include "../../Modules/Shared/WorkspaceBinding.h"
 
 #include <QCoreApplication>
@@ -86,7 +88,7 @@ struct File {
     const QString name;
     QFile file;
     struct stat initial{};
-    explicit File(const QString& path, qint64 limit = 512 * MiB) : name(path) {
+    explicit File(const QString& path, qint64 limit = TicketPaths::IsolationFileBytes) : name(path) {
         const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
         require(fd >= 0, "cannot open isolated input");
         if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
@@ -130,7 +132,7 @@ void save(const QString& path, const QByteArray& bytes) {
 
 // Never copy a user-supplied link or special file. Keep executable bits and
 // timestamps stable for the supervisor's build witness, strip privileged modes.
-void transfer(const QString& source, const QString& destination, qint64 limit = 512 * MiB) {
+void transfer(const QString& source, const QString& destination, qint64 limit = TicketPaths::IsolationFileBytes) {
     require(!QFileInfo(destination).isSymLink(), "invalid VM copy destination");
     File input(source,limit);
     QSaveFile output(destination);
@@ -145,24 +147,32 @@ void transfer(const QString& source, const QString& destination, qint64 limit = 
             !::futimens(output.handle(),times) && output.commit(), "VM copy changed or could not be published");
 }
 
-void workspace(const QString& source, const QString& dest) {
+bool workspace(const QString& source, const QString& dest, bool build) {
     directory(source);
     struct stat before{}, after{};
     const auto name = QFile::encodeName(source);
     require(!::lstat(name.constData(), &before) && S_ISDIR(before.st_mode), "invalid source");
     create(dest);
+    bool populated=false;
     const auto children = QDir(source).entryInfoList(QDir::AllEntries | QDir::System | QDir::Hidden | QDir::NoDotAndDotDot);
     for (const auto& item : children) {
         require(!stopping && !readable(0) && !item.isSymLink() && !ProjectFileAccess::inScratch(item.fileName()) &&
                 item.fileName().compare(".git", Qt::CaseInsensitive) != 0, "invalid or cancelled workspace");
         const auto path = dest + '/' + item.fileName();
-        if (item.isDir()) workspace(item.absoluteFilePath(),path);
-        else transfer(item.absoluteFilePath(),path);
+        if (item.isDir()) {
+            const bool files=workspace(item.absoluteFilePath(),path,build);
+            if (build && !files) require(QDir().rmdir(path), "cannot normalize empty build directory");
+            populated|=files;
+        } else {
+            transfer(item.absoluteFilePath(),path);
+            populated=true;
+        }
     }
     const timespec times[]{before.st_atimespec, before.st_mtimespec};
     require(!::lstat(name.constData(), &after) && before.st_dev == after.st_dev && before.st_ino == after.st_ino &&
             before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec && before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec &&
             !::utimensat(AT_FDCWD,QFile::encodeName(dest).constData(),times,AT_SYMLINK_NOFOLLOW), "workspace changed");
+    return populated;
 }
 
 const QRegularExpression stateName("\\Aisolation-[0-9a-f]{64}\\z");
@@ -426,7 +436,7 @@ struct Job {
             retire(ticket.path,binding);
             evidence(ticket.path,dest,false);
         }
-        if (!probe) workspace(scratch.path + "/workspace",exchange + "/run/workspace");
+        if (!probe) workspace(scratch.path + "/workspace",exchange + "/run/workspace",receipt=="build-result.json");
         current();
         const auto image = QString::fromLatin1(hash(QByteArrayLiteral(VM_KERNEL_SHA VM_INITRD_SHA)));
         const QJsonObject request{{"args",QJsonArray::fromStringList(args)},{"ticket",guestTicket},{"image",image}};
@@ -520,8 +530,11 @@ int run(Job& job) {
     kernel.verify(VM_KERNEL_SHA,managed);
     initrd.verify(VM_INITRD_SHA,managed);
 
-    QTemporaryDir stage("/private/tmp/AgentIsolation-XXXXXX");
-    require(stage.isValid(), "cannot create private exchange");
+    const auto target=CommandScratch::exchangeTarget();
+    require(!target.directory.isEmpty(),"unsafe VM exchange root");
+    CommandScratch::recover(target);
+    CommandScratch stage(target,job.probe ? QString{} : QFileInfo(job.scratch.path).fileName());
+    require(stage.pinForExecution(), "cannot create private exchange");
     const auto exchange = stage.filePath("exchange");
     job.stage(exchange);
     require(!stopping && (!managed || !readable(0)) && vfkit.current() && kernel.current() && initrd.current(),
@@ -532,6 +545,11 @@ int run(Job& job) {
     vm.setProcessEnvironment(env);
     vm.setStandardInputFile(QProcess::nullDevice());
     vm.setWorkingDirectory(root);
+    // The validated vfkit launcher keeps the kernel lease if the host is
+    // killed first. It is outside the shared directory and not a VM device.
+    vm.setChildProcessModifier([fd=stage.leaseDescriptor(),&vm] {
+        if (::fcntl(fd,F_SETFD,0)<0) vm.failChildProcessModifier("cannot retain exchange lease",errno);
+    });
     // vfkit inherits the managed process group. The only device carrying user
     // data is this disposable exchange. No network, disk, Rosetta or UI.
     vm.start(vfkit.name,{"--cpus","2","--memory","3072","--log-level","error",
@@ -570,7 +588,7 @@ int run(Job& job) {
     require(ok && code >= 0 && code <= 255 && QByteArray::number(code) == status &&
             (code != 0 || granted), "invalid guest exit status");
     if (granted) job.publish(exchange + "/response",code);
-    require(stage.remove(), "cannot remove private exchange");
+    require(stage.cleanup(), "cannot remove private exchange");
     return code;
 }
 } // namespace

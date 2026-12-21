@@ -1,6 +1,7 @@
 """Project the host's durable work order and tool receipts into one agent's next inference."""
 from collections import OrderedDict, deque
 import hashlib
+import importlib.util
 import json
 import ntpath
 import os
@@ -89,23 +90,20 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def sibling(name):
+    # The host starts the relay under -I -S. Never search sys.path for executable policy.
+    spec = importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+admission = sibling("process_admission")
+facts = sibling("execution_facts")
+
+
 def process_key(name, arguments):
-    """Compare the same operation in a native call and in a host receipt, without retaining the command."""
-    values = dict(arguments)
-    values.pop("public_note",None)
-    cwd = values.pop("cwd",None)
-    if isinstance(values.get("command"),str):
-        values["command"] = values["command"].strip()
-    fresh = False
-    if name in BUILD_TOOLS:
-        values.setdefault("mode","default")
-        fresh = values.pop("fresh",False) is True or values["mode"] == "test"
-    return name,cwd,digest(json.dumps(values,sort_keys=True,allow_nan=False).encode()),fresh
-
-
-def process_target(key, roots):
-    name,cwd,parameters,_ = key
-    return name,(roots[0] if roots else ".") if cwd is None else cwd,parameters
+    return admission.process_key(name, arguments, BUILD_TOOLS)
 
 
 if os.name == "nt":
@@ -141,44 +139,6 @@ def state_file(path):
         return json.loads(read_state_bytes(path))
     except FileNotFoundError:
         return {}
-
-
-def build_diagnostics(body):
-    """Select original numbered output lines. Preserve locations in long compiler/build logs."""
-    output = body.get("output")
-    if not isinstance(output, str) or not output:
-        return {}
-    lines = output.splitlines()
-    if not lines:
-        return {}
-    # A location works for localized toolchains; severity words also cover linker and build-system errors.
-    location = re.compile(r":\d+(?::\d+)?:|\(\d+(?:,\d+)?\)\s*:|\b(?:error|fatal|failed)\b", re.I)
-    hits = [i for i,line in enumerate(lines) if location.search(line)]
-    ordered = [*hits[:3], *hits[-2:], 0, len(lines)-1, len(lines)-2, *range(len(lines))]
-    selected = list(dict.fromkeys(i for i in ordered if i >= 0))[:8]
-    excerpt = []
-    for i in sorted(selected):
-        line = lines[i]
-        entry = {"line":i+1, "text":line[:240]}
-        if len(line) > 240:
-            entry["omitted_chars"] = len(line)-240
-        excerpt.append(entry)
-    return {"lines":excerpt, "omitted_lines":len(lines)-len(excerpt), "source_truncated":body.get("truncated") is True}
-
-
-def failure_evidence(body):
-    detail = {}
-    for key in ("code","message","error"):
-        value = body.get(key)
-        if isinstance(value,str) and value:
-            detail[key] = value[:320]
-            if len(value)>320:
-                detail[key+"_omitted_chars"] = len(value)-320
-            elif type(body.get(key+"_omitted_chars")) is int:
-                detail[key+"_omitted_chars"] = body[key+"_omitted_chars"]
-    if type(body.get("exit_code")) is int:
-        detail["exit_code"] = body["exit_code"]
-    return detail
 
 
 class HeaderIndex:
@@ -314,6 +274,9 @@ def reserved_output(path):
                for value in (path.replace("/","\\"),ntpath.normpath(path)))
 
 
+source_rules = facts.SourceRules(declaration_lines("TicketSourceRules.def"),reserved_output)
+
+
 def receipt_header(path, file_stamp, expected=None):
     # QSaveFile atomically replaces running receipts. Cache only their headers.
     try:
@@ -368,23 +331,21 @@ def receipt_header(path, file_stamp, expected=None):
             if field == "new_text":
                 h["draft"].update({k:arguments[k] for k in ("start_line","end_line","expected_version") if k in arguments})
     h["used_draft"] = arguments.get("draft_id")
-    h["operation"] = digest(json.dumps([h["name"], arguments], sort_keys=True).encode())
+    h["operation"] = operation_digest(h["name"],arguments)
     if h["name"] in PROCESS_TOOLS:
         h["process"] = process_key(h["name"],arguments)
-        if (row.get("started") is False and h["status"] in ("failed","cancelled")
-                and "processAction" not in row and "processCandidate" not in row):
-            h["not_started"] = True
-        if "processCandidate" in row:
-            version = row["processCandidate"]
-            if not isinstance(version,str) or not re.fullmatch("[a-f0-9]{64}",version):
-                return None
-            h["process_candidate"] = version
+        if h["name"] in BUILD_TOOLS:
+            h["build_args"] = {k:arguments[k] for k in ("system","mode","cwd") if k in arguments}
+        if not facts.process_header(row,h):
+            return None
     output = row.get("output", "")
+    if h["name"] in TICKET_TOOLS and h["status"] in ("completed","failed") and isinstance(output,str) and output:
+        h["output_digest"] = digest(output.encode())
     if (h["name"] in COMMAND_TOOLS and h["status"] in ("completed","failed")
             and type(row.get("workspaceChanged")) is bool):
         h["workspace_changed"] = row["workspaceChanged"]
         if not row["workspaceChanged"] and isinstance(output, str):
-            h["observation"] = digest(output.encode())
+            h["observation"] = h["output_digest"] if output else digest(b"")
     if h["name"] in TICKET_TOOLS and h["name"] not in COMMAND_TOOLS and output:
         try:
             payload = json.loads(output, object_pairs_hook=unique_fields)
@@ -411,7 +372,7 @@ def receipt_header(path, file_stamp, expected=None):
                     payload.pop("cache_hit", None)
                     h["observation"] = digest(json.dumps(payload, sort_keys=True).encode())
                 elif h["status"] == "failed":
-                    h["failure"] = failure_evidence(payload)
+                    h["failure"] = facts.failure_evidence(payload)
                 return h
             if (h["name"] == "ticket_stage_text" and h["status"] == "completed" and payload.get("ok") is True
                     and payload.get("draft_id") == path.stem and payload.get("path") == h["path"]
@@ -444,9 +405,9 @@ def receipt_header(path, file_stamp, expected=None):
                                                    "candidate_version", "system", "cwd", "mode", "artifact_path",
                                                    "reused", "original_call_id", "evidence_kind", "source_read_only") if k in payload}
             if row.get("status") == "failed":
-                h["failure"] = failure_evidence(payload)
+                h["failure"] = facts.failure_evidence(payload)
                 if h["name"] in BUILD_TOOLS and payload.get("kind") == "build":
-                    h["diagnostics"] = build_diagnostics(payload)
+                    h["diagnostics"] = facts.build_diagnostics(payload)
             if h["name"] in DISCOVERY_TOOLS:
                 h["observation"] = payload.get("version") or digest(output.encode())
             if h["name"] in ("ticket_search_text","ticket_find_files","ticket_list_directory") and payload.get("ok"):
@@ -476,6 +437,50 @@ def merge_ranges(ranges):
         else:
             merged.append([start, end])
     return merged
+
+
+def operation_digest(name, arguments):
+    return digest(json.dumps([name,arguments],sort_keys=True).encode())
+
+
+def confirmed_compaction_pairs(items, start, evidence):
+    """An untagged summary prompt is not the start of a new assignment.
+
+    Restore only complete native pairs identical to the current turn's
+    authenticated host receipts. Never extend the prompt to earlier prose.
+    """
+    expected = evidence.get("compaction_pairs")
+    if not expected:
+        return set()
+    matches = {}
+    for i in range(start-1,-1,-1):
+        item = items[i]
+        if (item.get("role")=="user" or item.get("type")=="compaction"
+                or item.get("internal_chat_message_metadata_passthrough")):
+            break
+        key = item.get("call_id")
+        if isinstance(key,str) and key in expected:
+            matches.setdefault(key,[]).append(i)
+    confirmed = set()
+    for key,indices in matches.items():
+        if len(indices)!=2:
+            continue
+        end,begin = indices
+        call,receipt = items[begin],items[end]
+        if (call.get("type")!="function_call" or receipt.get("type")!="function_call_output"
+                or call.get("status","completed")!="completed"
+                or call.keys()-{"type","id","call_id","status","name","arguments"}
+                or receipt.keys()-{"type","id","call_id","output"}
+                or not isinstance(receipt.get("output"),str)):
+            continue
+        try:
+            args = json.loads(call.get("arguments"),object_pairs_hook=unique_fields)
+            proof = operation_digest(call.get("name"),args),digest(receipt["output"].encode())
+        except (ValueError,TypeError,RecursionError):
+            continue
+        if proof == expected[key]:
+            confirmed.update(indices)
+    return confirmed
 
 
 def current_file_version(workspace, relative):
@@ -843,9 +848,8 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
     # Private dispatch evidence, never part of work_state. A compacted native
     # input may no longer contain the earlier calls from this very turn.
     executions, written, reused, not_started = {}, set(), set(), set()
-    build_failures, passed_targets = {}, set()
-    failure_history = deque(maxlen=16)
-    candidate = None
+    builds = facts.BuildProgress(assigned,verification,source_rules)
+    retired = set()
     change = None
     for row in rows:
         key, name, status, path = (row[k] for k in ("call_id","name","status","path"))
@@ -864,27 +868,17 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             version = body.get("version")
             src = previous_sources.setdefault((path,version), {"path":path,"version":version,"pages":[]})
             src["pages"].append(row)
+        candidate_matches = executed = False
+        if name in BUILD_TOOLS:
+            candidate_matches,executed = builds.observe(row,entry)
         if row.get("not_started"):
             if active_turn and row["turn"] == active_turn:
                 not_started.add(key)
-            # A failed preflight may have a diagnostic, but no execution,
-            # workspace mutation or new verification obligation.
             if status == "failed":
                 result["last_failure"] = {**entry,"started":False,**(row.get("failure") or {"code":"not_started"})}
             continue
-        build_receipt = (name in BUILD_TOOLS and body.get("kind") == "build"
-                         and type(body.get("exit_code")) is int)
-        version = body.get("candidate_version")
-        candidate_matches = (build_receipt and isinstance(version,str) and re.fullmatch("[a-f0-9]{64}",version) is not None
-                             and row.get("process_candidate",version) == version)
-        # A read-only command can still observe a newer project snapshot. Its
-        # executor-supplied identity supersedes the last build's source view.
-        observed = row.get("process_candidate",version if candidate_matches else None)
-        if observed and candidate != observed:
-            passed_targets.clear()
-            candidate = observed
-            if result["last_build"]:
-                result["last_build"]["current"] = False
+        if name in COMMAND_TOOLS:
+            builds.observe_candidate(row)
         if active_turn and row["turn"] == active_turn:
             if status in ("completed","failed") and candidate_matches:
                 executions[key] = row["startedMs"]
@@ -899,18 +893,13 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
                 if row.get("committed_edit") and "output_root" not in row:
                     change = row["startedMs"],path,body["version"]
         shell_may_change = name in COMMAND_TOOLS and row.get("workspace_changed") is not False
-        mutation = shell_may_change or name in EDIT_TOOLS and (
-            status != "failed" and body.get("status") != "unchanged")
-        if result["last_build"] and mutation:
-            result["last_build"]["current"] = False
+        mutation = shell_may_change or (name in EDIT_TOOLS and "output_root" not in row
+                                         and status != "failed" and body.get("status") != "unchanged")
         if shell_may_change:
             recent_reads.clear()
-            for edit in edits.values():
-                edit["current"] = False
         if mutation:
             lookups.clear()
-            passed_targets.clear()
-            candidate = None
+            builds.invalidate()
         if status == "unknown" and name in EDIT_TOOLS and path:
             # The process died between staging and the final receipt. The file
             # may already be updated. Do not offer an earlier draft for replay.
@@ -921,56 +910,24 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             drafts.pop(path,None)
             recent_reads.pop(path,None)
             continue
-        operation = row["operation"]
         if name in PROCESS_TOOLS:
-            # Keep the existing warning until a real success for this exact
-            # target and candidate. A stopped process is safe to recheck on
-            # another turn. A lost supervisor or active writer is not.
-            operation = (process_target(row["process"],assigned),row.get("process_candidate"))
-        executed = (candidate_matches and status == "completed"
-                    and body["exit_code"] == 0 and body.get("ok") is True
-                    and body.get("evidence_kind") == "executed" and body.get("reused") is False
-                    and body.get("original_call_id") == key
-                    and (body.get("mode") != "test" or body.get("source_read_only") is True))
-        if status == "cancelled" and name not in PROCESS_TOOLS:
-            # Cancelled reads/staging do not publish workspace changes. A
-            # stopped edit may still offer its retained draft above.
+            if row.get("settled"):
+                retired.add(key)
+            detail = builds.attempt if name in BUILD_TOOLS else entry
+            admission.pending_operation(pending,row,detail,assigned,executed,name in COMMAND_TOOLS)
+        elif status in ("running","unknown"):
+            pending[(row["turn"],key,status)] = {**entry,"outcome":"confirm_before_retry"}
+        if status in ("running","cancelled","unknown"):
             continue
-        if status in ("running", "cancelled", "unknown"):
-            stopped = status == "cancelled" and name in PROCESS_TOOLS
-            if stopped and row.get("process_candidate"):
-                entry["candidate_version"] = row["process_candidate"]
-            if status == "unknown" and name in PROCESS_TOOLS:
-                slot = ("unknown",operation)
-            else:
-                slot = ("cancelled",operation) if status == "cancelled" else (row["turn"],key,status)
-            pending[slot] = {**entry,"outcome":"recheck" if stopped else "confirm_before_retry"}
+        if name in BUILD_TOOLS:
+            if status=="failed" or (result["last_failure"] or {}).get("tool") in BUILD_TOOLS:
+                result["last_failure"] = None
             continue
-        if (status == "completed" and row.get("process_candidate")
-                and (executed or name in COMMAND_TOOLS and row.get("workspace_changed") is False)):
-            pending.pop(("cancelled",operation),None)
-            pending.pop(("unknown",operation),None)
-        if build_receipt:
-            # History is per candidate. Only an actual run of the same target
-            # on the current generation can release its previous failures.
-            target = {k:body.get(k) for k in ("system","cwd")}
-            target["mode"] = body.get("mode","default")
-            identified = candidate_matches and all(isinstance(value,str) and value for value in target.values())
-            target_key = tuple(target.values()) if identified else (row["turn"],key)
-            if status == "failed" or body["exit_code"] != 0:
-                failure = {**entry, **target,"candidate_version":version, **(row.get("failure") or {"exit_code":body["exit_code"]})}
-                build_failures.pop(target_key,None)
-                build_failures[target_key] = failure
-                failure_history.append(failure)
-                passed_targets.discard(target_key)
-                result["last_failure"] = failure
-            elif identified and executed:
-                passed_targets.add(target_key)
-        elif status == "failed":
+        if status == "failed":
             result["last_failure"] = {**entry, **(row.get("failure") or {"code":"tool_failed"})}
         elif status == "completed" and result["last_failure"]:
             failed = result["last_failure"]
-            if name not in BUILD_TOOLS and (name,path) == (failed["tool"],failed.get("path","")):
+            if (name,path) == (failed["tool"],failed.get("path","")):
                 result["last_failure"] = None
         if name in EDIT_TOOLS and status == "completed" and body.get("ok") is True and path:
             pending.pop(("write",path),None)
@@ -996,33 +953,12 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             if row.get("read_digest"):
                 pages.append(row)
             recent_reads[path] = {**entry, "version":body.get("version"), "pages":pages}
-            if path in edits:
-                edits[path]["current"] = edits[path]["version"] == body.get("version")
-        elif build_receipt:
-            result["last_build"] = {**entry,"exit_code":body["exit_code"], "candidate_version":body.get("candidate_version"),
-                                    "current": candidate_matches}
-            result["last_build"]["mode"] = body.get("mode","default")
-            if verification and (body.get("source_read_only") is not True or body.get("mode") != "test"
-                                 or body.get("system") not in ("go","cmake") or body.get("reused") is not False):
-                result["last_build"]["current"] = False
-            if row.get("diagnostics"):
-                result["last_build"]["diagnostics"] = row["diagnostics"]
-            for k in ("system","cwd","artifact_path","reused","original_call_id","source_read_only"):
-                if k in body:
-                    result["last_build"][k] = body[k]
         if name in DISCOVERY_TOOLS and status == "completed" and body.get("ok") and row.get("observation"):
             if row.get("lookup"):
                 lookups.pop(row["operation"],None)
                 lookups[row["operation"]] = {**entry, **row["lookup"]}
 
-    if failure_history:
-        result["build_failure_history"] = list(failure_history)
-        unresolved = [failure for target,failure in build_failures.items() if target not in passed_targets]
-        if unresolved:
-            result["unresolved_build_failures"] = unresolved[-16:]
-            result["unresolved_build_count"] = len(unresolved)
-        if result["last_failure"] is None or result["last_failure"]["tool"] in BUILD_TOOLS:
-            result["last_failure"] = unresolved[-1] if unresolved else None
+    builds.project(result,ticket_dir,workspace,read_state_bytes,unique_fields,current_file_version)
     # A receipt proves a past write. Confirm current bytes separately, even
     # for a build invalidation witness outside the visible edit window.
     displayed = list(edits.values())[-16:]
@@ -1031,7 +967,7 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
         paths.add(change[1])
     for path in paths:
         edit = edits.get(path)
-        if edit and edit["current"] and "output_path" not in edit:
+        if edit and "output_path" not in edit:
             actual = current_file_version(workspace,path)
             edit["current"] = actual is not None and actual == edit["version"]
             if actual is None:
@@ -1176,6 +1112,11 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             result["activity"]["lookup_control"] = {"stage":"checkpoint", "trigger":"handoff",
                 "build_call_id":build["call_id"], "waiting_for_slot":waiting[:16], "allow_inspection":True}
     private = {"submitted":submitted,"written":written,"reused":reused,"not_started":not_started}
+    if active_turn and ctx.get("_compaction"):
+        private["compaction_pairs"] = {row["call_id"]:(row["operation"],row["output_digest"])
+                                       for row in rows if row["turn"]==active_turn and "output_digest" in row}
+    if retired:
+        private["retired"] = retired
     if executions and change and not blocking:
         when,path,version = change
         if edits.get(path,{}).get("current"):
@@ -1218,6 +1159,8 @@ def sibling_assignments(profile, ticket, context, jobs, excluded):
     key = digest(json.dumps(list(binding.values()),ensure_ascii=False,separators=(",",":")).encode())
     path = profile / "collaboration-origins" / (key + ".json")
     page,stamp = manifest(path,binding,"numbers")
+    if page is not None and "preparing" in page:
+        raise ValueError("同源工单正在登记，成员清单尚未确认。")
     numbers = page["numbers"] if page is not None else None
     if (not numbers or any(type(n) is not int or n <= 0 for n in numbers)
             or len(set(numbers)) != len(numbers) or ticket["number"] not in numbers):

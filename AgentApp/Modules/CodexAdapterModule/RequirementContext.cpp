@@ -259,14 +259,22 @@ void CodexAdapterModule::BindDirectTurn(const QString& actor, const QString& thr
     const auto live = sessions_.constFind(actor);
     if (live == sessions_.cend() || live->threadId != thread || live->turnId != turn ||
         live->sessionWork.isEmpty() || turn.isEmpty()) return;
-    auto* ledger = dynamic_cast<ICollaborationFacts*>(collaboration_);
-    if (!ledger) return;
-    const auto number = live->sessionWork.value("number").toInteger();
+    auto* flow = dynamic_cast<ISessionWorkflow*>(collaboration_);
+    const auto work = live->sessionWork;
+    const auto number = work.value("number").toInteger();
     const auto owner = ProductSession(actor);
+    const auto submission = live->spec.submission;
+    const auto source = live->output.sourceTurn;
+    const auto request = live->output.userRequest;
+    QJsonObject binding;
     QString error;
-    if (owner.threadId == thread && owner.projectId == live->output.projectId &&
-        number > 0 && live->activeTicket == number &&
-        ledger->BindSessionTurn(owner.projectId,actor,thread,number,turn,error)) return;
+    if (flow && owner.threadId == thread && owner.projectId == live->output.projectId &&
+        number > 0 && live->activeTicket == number && live->spec.turn == turn &&
+        !submission.isEmpty() && live->spec.matches(request) &&
+        productSessions_->PendingTaskIdentity(actor,thread,submission) == live->output.taskId &&
+        flow->ConfirmSessionSubmission(owner.projectId,actor,thread,submission,turn,binding,error,true) &&
+        binding["id"] == work["id"] && binding["number"] == number &&
+        binding["sourceTurn"] == source && binding["userRequest"] == request) return;
 
     auto current = sessions_.find(actor);
     if (current == sessions_.end() || current->threadId != thread || current->turnId != turn) return;

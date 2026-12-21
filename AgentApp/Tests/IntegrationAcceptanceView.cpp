@@ -700,6 +700,62 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
               !row["tickets"].toArray().contains(root.number),"Withdrawn history entered acceptance");
     }
 
+    void missingRoot(const QString& pass) {
+        if (pass=="root-seed") {
+            write(source_,"package implementation\nconst Version = 1\n");
+            write(test_,"package checks\n");
+            const auto left=open("pair","impl","Run existing tests","standard");
+            const auto right=open("pair","tests","Run existing tests","standard");
+            check(left.number==1 && right.number==2 && left.workflow["verificationOnly"]==true &&
+                  right.workflow["verificationOnly"]==true,"Expected two independent verification roots");
+            verifyAndSign(left);
+            const auto other=open("other","impl","Share the package name","standard");
+            check(other.number==3 && sign(deliver(other,{})),error_);
+            const auto parent=open("parent","impl","Share the public contract","standard");
+            const auto dependent=child(parent,"tests","Share the package name");
+            check(parent.number==4 && dependent.number==5,"Missing nested fixture");
+            check(rowFor("pair")["needsConfirmation"]==false,"Pending root allowed premature confirmation");
+            return;
+        }
+        auto* recovery=dynamic_cast<ICollaborationRecovery*>(collab_);
+        const auto isolated=pass=="root-missing" || pass=="root-again";
+        const auto missing=isolated && qEnvironmentVariable("AGENT_MISSING_ROOT")!="preparing";
+        check(recovery && recovery->HasUnreadableTickets("p",lead_,"lead-thread","parent",4)==isolated &&
+              recovery->IsQuarantined(5)==isolated,"Orphan lost its original group scope");
+        check(recovery && recovery->HasUnreadableTickets("p",lead_,"lead-thread","pair",1)==missing &&
+              !recovery->HasUnreadableTickets("p",lead_,"lead-thread","other",3),
+              "Missing membership must freeze only the committed source");
+        const auto other=rowFor("other");
+        if (pass=="root-missing") {
+            check(other["needsConfirmation"]==true &&
+                  requirements_->ConfirmCriteria("p",other["id"].toString(),other["candidateId"].toString(),
+                                                 other["specCriteria"].toArray(),error_),error_);
+        }
+        check(rowFor("other")["status"]=="completed","Lost unrelated acceptance");
+        const auto row=rowFor("pair");
+        check(current("pair","impl").status=="signed","Lost original signature");
+        if (missing) {
+            check(row["status"]=="blocked" && row["needsConfirmation"]==false &&
+                  !requirements_->ConfirmCriteria("p",row["id"].toString(),row["candidateId"].toString(),
+                                                  row["specCriteria"].toArray(),error_) && !error_.isEmpty(),
+                  "A missing independent root allowed acceptance");
+        } else if (isolated) {
+            check(row["needsConfirmation"]==false && current("pair","tests").status=="accepted",
+                  "A landed root with unfinished creation lost its membership");
+        } else if (pass=="root-restored") {
+            check(row["needsConfirmation"]==false && current("pair","tests").status=="accepted",
+                  "Recovery forged the missing signature");
+            verifyAndSign(current("pair","tests"));
+            const auto complete=rowFor("pair");
+            check(complete["needsConfirmation"]==true && complete["tickets"].toArray()==QJsonArray{1,2},
+                  "Both signatures should allow confirmation after repair");
+            RequirementChecks::workspace(*requirements_,"p",complete,"current",true);
+        } else {
+            check(row["status"]=="completed" && current("pair","tests").status=="signed",
+                  "Second signature did not survive restart");
+        }
+    }
+
     void branchScenario(const QString& pass) {
         const auto seed=pass=="branches";
         const auto recover=pass=="branches-restart";
@@ -784,6 +840,12 @@ class IntegrationAcceptanceView final : public AgentApp::IAgentView {
         }
         if (pass.startsWith("damage-")) {
             damagedBranch(pass);
+            std::puts("Verified integration acceptance");
+            QCoreApplication::quit();
+            return;
+        }
+        if (pass.startsWith("root-")) {
+            missingRoot(pass);
             std::puts("Verified integration acceptance");
             QCoreApplication::quit();
             return;

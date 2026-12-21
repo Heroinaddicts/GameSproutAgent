@@ -1,5 +1,6 @@
 #include "ProjectModule.h"
 #include "AgentStateFile.h"
+#include "../Shared/ManagedProcess.h"
 #include "../Shared/ProjectFileAccess.h"
 #include "../Shared/SessionDirectories.h"
 #include "../Shared/TicketPaths.h"
@@ -313,8 +314,12 @@ bool ProjectModule::Initialize(AgentApp::AgentModuleApi*) {
         qCritical() << "AgentApp data directory already in use or not writable:" << dataDirectory_;
         return false;
     }
-    LoadModelSettings();
     QString error;
+    if (!ManagedProcess::recoverWriters(dataDirectory_,error)) {
+        qCritical().noquote() << error;
+        return false;
+    }
+    LoadModelSettings();
     QJsonObject state;
     if (!AgentApp::StateFile::Load(statePath_, state, error)) {
         qCritical().noquote() << error;

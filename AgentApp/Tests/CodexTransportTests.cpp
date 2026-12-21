@@ -5,6 +5,8 @@
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QTimer>
+#include <QTemporaryDir>
+#include <QFileInfo>
 #include <QVariant>
 #include <cstdio>
 
@@ -40,6 +42,11 @@ int main(int argc,char** argv) {
         QThread::sleep(30);
         return 0;
     }
+    QTemporaryDir data;
+    if (!data.isValid() || !QDir(data.path()).mkdir("codex")) return 5;
+    const auto profile=QFileInfo(data.path()).canonicalFilePath();
+    if (profile.isEmpty()) return 5;
+    const auto home=profile+"/codex";
     int index = 0;
     int phase = 0;
     bool ok = true, terminal = false, interleaved = false;
@@ -71,9 +78,14 @@ int main(int argc,char** argv) {
             ok &= object["result"] == "interrupted";
         }
     }, [&](int code, const QString& error) {
+        if (QFileInfo::exists(profile+"/client.codex.writer") ||
+            QFileInfo::exists(profile+"/client.codex.writer.prepare")) {
+            std::fprintf(stderr,"writer still active after phase %d, code=%d: %s\n",phase,code,qPrintable(error));
+            ok=false;
+        }
         if (++phase == 1) {
             ok &= code != 0 && !error.isEmpty() && !transport.Active();
-            transport.Start(app.applicationFilePath(),{"--peer"},QDir::currentPath(),QProcessEnvironment::systemEnvironment());
+            transport.Start(app.applicationFilePath(),{"--peer"},home,QProcessEnvironment::systemEnvironment());
             return;
         }
         if (phase == 3) {
@@ -88,9 +100,9 @@ int main(int argc,char** argv) {
               text == QString(100,'a') + QString(100,'b') + QString(100,'a') &&
               app.property("agentappCodexBacklog").toInt() == 0 && peak > 0 &&
               peak <= CodexTransport::MaxBatches * CodexTransport::BatchSize && !transport.Active();
-        transport.Start(app.applicationFilePath(),{"--hang"},QDir::currentPath(),QProcessEnvironment::systemEnvironment());
+        transport.Start(app.applicationFilePath(),{"--hang"},home,QProcessEnvironment::systemEnvironment());
     });
-    transport.Start(app.applicationFilePath()+".missing",{},QDir::currentPath(),QProcessEnvironment::systemEnvironment());
+    transport.Start(app.applicationFilePath()+".missing",{},home,QProcessEnvironment::systemEnvironment());
     QTimer::singleShot(15000,&app,[&] { app.exit(4); });
     return app.exec();
 }

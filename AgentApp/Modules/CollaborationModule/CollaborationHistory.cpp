@@ -51,8 +51,8 @@ bool restoreRepairs(CollaborationRequest& source, const QJsonArray& turns,
 }
 }
 
-// This is a locator, not a second ledger. Membership changes only on creation
-// or recovery. The relay rechecks each ticket, including its current status.
+// Only committed roots belong in numbers. A crash before writing a new
+// ticket leaves an intent; a lost committed root must never shrink the set.
 bool CollaborationModule::PublishOrigin(const QStringList& origin, qint64 addition, QString& error) const {
     const QDir dir(QDir(projects_->DataDirectory()).filePath("collaboration-origins"));
     const auto name = originFile(origin);
@@ -71,15 +71,15 @@ bool CollaborationModule::PublishOrigin(const QStringList& origin, qint64 additi
         const auto& ticket = records_.constFind(n).value();
         if (!ticket.parentNumber) numbers.append(n);
     }
-    if (addition) numbers.append(addition);
-    if (numbers.isEmpty()) {
+    if (numbers.isEmpty() && !addition) {
         if (!QFileInfo::exists(path) || QFile::remove(path)) return true;
         error = QStringLiteral("无法撤销未落盘工单的同源清单。");
         return false;
     }
-    const QJsonObject manifest{{"version",1},{"project",origin.at(0)},{"requester",origin.at(1)},
+    QJsonObject manifest{{"version",1},{"project",origin.at(0)},{"requester",origin.at(1)},
                                {"thread",origin.at(2)},{"turn",origin.at(3)},{"numbers",numbers}};
-    if (!addition) {
+    if (addition) manifest["preparing"] = addition;
+    else {
         QJsonObject prior;
         QString ignored;
         if (AgentApp::StateFile::Load(path,prior,ignored) && prior == manifest) return true;
@@ -143,7 +143,8 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         failures.insert(fileName(number),reason);
         pending.append(number);
     };
-    for (const auto& file : dir.entryList({"*.json"},QDir::Files | QDir::Hidden)) {
+    const auto entries = dir.entryList({"*.json"},QDir::Files | QDir::Hidden);
+    for (const auto& file : entries) {
         const auto number = file.chopped(5).toLongLong();
         if (number <= 0 || file != fileName(number)) {
             failures.insert(file,QStringLiteral("文件名不是有效工单号"));
@@ -195,7 +196,7 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
     // A stray 002.json must neither hide a valid 2.json nor permit reusing
     // the only surviving number of a malformed record.
     for (const auto number : std::as_const(noncanonicalNumbers))
-        if (!records_.contains(number)) quarantined_.insert(number);
+        if (!records_.contains(number)) isolate(number,QStringLiteral("工单缺少规范文件名，请核对同号记录"));
     for (auto it = repairTurns_.cbegin(); it != repairTurns_.cend(); ++it) {
         auto& source = records_.find(it.key()).value();
         if (!restoreRepairs(source,it.value(),records_,dependents))
@@ -260,25 +261,33 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
     propagate();
 
     QJsonArray numbers;
-    auto isolated = quarantined_.values();
-    std::sort(isolated.begin(),isolated.end());
-    // Read prior locators before RebuildOrigins drops missing members. A
-    // locator can restrict recovery, never restore a ticket or grant a tool.
+    // Capture the previous membership before rebuilding any locator, even
+    // when all files that still exist decoded successfully.
     QHash<qint64,QStringList> locators;
     const QDir origins(profile.filePath("collaboration-origins"));
-    if (!isolated.isEmpty() && !ProjectFileAccess::isLink(QFileInfo(origins.path()))) {
+    if (!ProjectFileAccess::isLink(QFileInfo(origins.path()))) {
+        QHash<QString,QStringList> known;
+        for (auto it=roots.cbegin(); it!=roots.cend(); ++it) known.insert(originFile(it.key()),it.key());
         for (const auto& name : origins.entryList({"*.json"},QDir::Files | QDir::NoSymLinks)) {
             if (!WorkflowRules::detail::validCandidate(name.chopped(5))) continue;
             QFile file(origins.filePath(name));
-            if (!file.open(QIODevice::ReadOnly) || !ProjectFileAccess::openedWithin(origins.path(),file)) continue;
-            const auto manifest = QJsonDocument::fromJson(file.readAll()).object();
+            const bool opened = file.open(QIODevice::ReadOnly) && ProjectFileAccess::openedWithin(origins.path(),file);
+            const auto manifest = opened ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject{};
             const QStringList key{manifest["project"].toString(),manifest["requester"].toString(),
                                   manifest["thread"].toString(),manifest["turn"].toString()};
-            const auto numbers = manifest["numbers"].toArray();
-            bool valid = file.error() == QFile::NoError && manifest["version"].toInt() == 1 &&
-                         !key.contains(QString{}) && name == originFile(key);
+            const bool identified = !key.contains(QString{}) && name == originFile(key);
+            bool valid = identified && opened && file.error()==QFile::NoError &&
+                         manifest["version"]==1 && manifest["numbers"].isArray();
+            auto members = manifest["numbers"].toArray();
+            if (manifest.contains("preparing")) {
+                const auto candidate = manifest["preparing"].toInteger();
+                valid &= candidate > 0 && (members.isEmpty() || candidate > members.last().toInteger());
+                // A published ticket resolves an interrupted final manifest
+                // write. An intent alone cannot prove a ticket ever existed.
+                if (records_.contains(candidate) || quarantined_.contains(candidate)) members.append(candidate);
+            }
             qint64 previous = 0;
-            for (const auto value : numbers) {
+            for (const auto value : members) {
                 const auto number = value.toInteger();
                 valid &= number > previous;
                 previous = number;
@@ -287,8 +296,16 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
                 valid &= !peer->parentNumber && peer->projectId == key[0] && peer->requesterId == key[1] &&
                          peer->origin.threadId == key[2] && peer->origin.turnId == key[3];
             }
-            for (const auto value : numbers) {
+            if (!valid) {
+                damagedOrigins_.insert(name);
+                const auto source = identified ? key : known.value(name);
+                damagedTickets_.append(Damage{source.value(0),source.value(1),source.value(2),source.value(3)});
+                recoveryWarnings_.append(QStringLiteral("同源工单清单无法核对，请检查 %1。").arg(name));
+            }
+            for (const auto value : members) {
                 const auto number = value.toInteger();
+                if (valid && !records_.contains(number) && !quarantined_.contains(number))
+                    isolate(number,QStringLiteral("同源清单中已落盘的工单文件缺失"));
                 if (!quarantined_.contains(number)) continue;
                 damagedOrigins_.insert(name);
                 if (!valid || locators.contains(number)) locators.insert(number,QStringList{});
@@ -296,6 +313,8 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
             }
         }
     }
+    auto isolated = quarantined_.values();
+    std::sort(isolated.begin(),isolated.end());
     const auto projects = projects_->Projects();
     const auto* removal = dynamic_cast<const IProjectRemoval*>(projects_);
     // Distinguish damage to a known source from an unidentifiable dependency.
@@ -329,13 +348,20 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         };
         // A nonempty field in a damaged file is insufficient to override
         // either a prior dispatch locator or an independent workspace identity.
-        const auto locator = locators.constFind(number);
+        // A surviving descendant may point to a missing root. Its own
+        // number never appears in the root manifest. Trace the last
+        // verifiable parent link without trusting it to grant any work.
+        auto anchor = number;
+        if (source != records_.cend() && source->parentNumber > 0 &&
+            source->parentNumber < source->number && !records_.contains(source->parentNumber))
+            anchor = source->parentNumber;
+        const auto locator = locators.constFind(anchor);
         if (locator != locators.cend()) {
             const auto& key = locator.value();
             if (key.isEmpty()) conflict = true;
             else {
                 identify(key[0]);
-                const auto record = records_.constFind(number);
+                const auto record = records_.constFind(anchor);
                 if (record != records_.cend() && (record->parentNumber ||
                     (!record->requesterId.isEmpty() && record->requesterId != key[1]) ||
                     (!record->origin.threadId.isEmpty() && record->origin.threadId != key[2]) ||
@@ -400,8 +426,20 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
         qCritical().noquote() << manifestError;
         return false;
     }
+    // An alias or a missing manifest member reserves a number, but its
+    // canonical filename may never have existed in the directory.
+    QSet<QString> present;
+    if (!failures.isEmpty()) {
+        for (const auto& name : entries)
+            if (failures.contains(name)) present.insert(name);
+    }
+    QJsonArray files;
     for (auto it = failures.cbegin(); it != failures.cend(); ++it) {
-        const auto message = QStringLiteral("已隔离 collaborations/%1，%2。").arg(it.key(),it.value());
+        const bool exists = present.contains(it.key());
+        if (exists) files.append(it.key());
+        const auto message = exists
+            ? QStringLiteral("已隔离 collaborations/%1，%2。").arg(it.key(),it.value())
+            : QStringLiteral("已冻结缺失工单 #%1，%2。").arg(it.key().chopped(5),it.value());
         recoveryWarnings_.append(message);
         qWarning().noquote() << message;
     }
@@ -410,7 +448,7 @@ bool CollaborationModule::Launch(AgentApp::AgentModuleApi*) {
     const auto path = profile.filePath("collaboration-quarantine.json");
     if (!failures.isEmpty() || QFileInfo::exists(path)) {
         QString error;
-        const QJsonObject index{{"files",QJsonArray::fromStringList(failures.keys())},{"numbers",numbers}};
+        const QJsonObject index{{"files",files},{"numbers",numbers}};
         if (!AgentApp::StateFile::Save(path,index,error)) {
             qCritical().noquote() << error;
             return false;

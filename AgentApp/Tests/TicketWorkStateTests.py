@@ -37,6 +37,20 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def publish_build_inputs(directory, workspace, workspace_id, revision, session, thread, turn, key, target):
+    """Write the supervisor's bound input proof for a small, unfiltered fixture project."""
+    base = fixture_path(workspace)
+    files = {p.relative_to(base).as_posix():digest(p.read_bytes()) for p in base.rglob("*") if p.is_file()}
+    assert files
+    candidate = digest(json.dumps(sorted(files.items()),separators=(",",":")).encode())
+    execution = digest(json.dumps([session,thread,turn,key],separators=(",",":"),ensure_ascii=False).encode())
+    save(directory/f"build-inputs-{revision}.json",dict(workspaceId=workspace_id,revision=revision,
+         root=str(workspace),callId=key,execution=execution,system=target["system"],mode=target.get("mode","default"),
+         cwd=target["cwd"],candidate=candidate,files=files,reused=False,originalCallId=key,evidenceKind="executed",
+         source_read_only=target.get("mode")=="test"))
+    return candidate
+
+
 class ReceiptManifest:
     def __init__(self, root, project, actor, number, revision, workspace):
         self.path = root / "workspaces" / digest(project.encode()) / "tickets" / str(number) / f"receipts-{revision}.json"
@@ -578,9 +592,13 @@ def exercise(script, root, backend):
         files=sorted((path.relative_to(base).as_posix(),digest(path.read_bytes()))
                      for path in base.rglob("*") if path.is_file())
         return digest(json.dumps(files,separators=(",",":"),ensure_ascii=False).encode())
-    pending_candidate = candidate_version()
+    def publish_build(key,target,turn=None):
+        return publish_build_inputs(private,workspace,"snapshot",2,actor,thread,turn or receipt_turn,key,target)
+    default_build = dict(system="go",cwd="src")
+    pending_candidate = publish_build("b",default_build)
     receipt("b","ticket_build",3,{"ok":True,"kind":"build","system":"go","cwd":"src","exit_code":0,
-            "candidate_version":pending_candidate},processCandidate=pending_candidate)
+            "candidate_version":pending_candidate,"original_call_id":"b","reused":False,"evidence_kind":"executed"},
+            args=default_build,processCandidate=pending_candidate)
     pending_target = dict(system="go",mode="plugin",cwd="src")
     receipt("pending","ticket_build",4,{},status="running",args=pending_target,processCandidate=pending_candidate)
     for key in ("lookup1","lookup2"):
@@ -644,6 +662,12 @@ def exercise(script, root, backend):
         # Isolation is authoritative even for valid-looking files. An unrelated
         # damaged record appearing while the relay is live must not block #1.
         quarantine = root/"collaboration-quarantine.json"
+        origin_path = publish_origin(root,"demo","lead",origin,[1,2])
+        page = json.loads(fixture_path(origin_path).read_bytes())
+        save(origin_path,dict(page,preparing=3))
+        before = len(backend.forwarded)
+        assert request(ep,req,thread)[0]>=400 and len(backend.forwarded)==before
+        save(origin_path,page)
         save(quarantine,dict(version=1,files=["5.json"],numbers=[6]))
         save(root/"collaborations/5.json",dict(sibling,number=5,title="EXCLUDED-FILE"))
         save(root/"collaborations/6.json",dict(sibling,number=6,title="EXCLUDED-NUMBER"))
@@ -715,6 +739,27 @@ def exercise(script, root, backend):
                         assert current_summary in visible
                     assert not any(marker in str(visible) for marker in (
                         "previous-ticket","OLD-ORDER-SENTINEL","previous-model","superseded-model","opaque-previous"))
+        # X16: no pending mail. Only the current pair follows the typed native summary.
+        def owned(item,owner):
+            return dict(item,internal_chat_message_metadata_passthrough=dict(thread_id=thread,turn_id=owner))
+        local = owned(current_summary,"resume")
+        local["internal_chat_message_metadata_passthrough"]["content_item_kinds"]=["compaction.summary"]
+        restored = [owned(item,"resume") for item in proof]
+        regular = {**req,"input":[prior,*old,local,*restored],
+                   "client_metadata":{"x-codex-turn-metadata":json.dumps(dict(turn_id="resume",thread_id=thread,request_kind="turn"))}}
+        previous_output = backend.output
+        backend.output = [dict(type="message",role="assistant",content=[dict(type="output_text",text="Received.")])]
+        code,reply = request(ep,regular,thread)
+        backend.output = previous_output
+        assert code==200,reply
+        visible = backend.forwarded[-1]["input"]
+        assert sum(x.get("call_id")=="proof" and x.get("type")=="function_call" for x in visible)==1
+        assert sum(x.get("call_id")=="proof" and x.get("output")=="CURRENT-RECEIPT" for x in visible)==1
+        assert "OLD-ORDER-SENTINEL" not in str(visible) and "previous-ticket" not in str(visible)
+        before = len(backend.forwarded)
+        for mismatch in ([owned(proof[0],"old"),restored[1]],[restored[0],owned(proof[1],"old")]):
+            code,_ = request(ep,{**regular,"input":[prior,*old,local,*mismatch]},thread)
+            assert code==400 and len(backend.forwarded)==before
         for invalid in (prior, {**event,"internal_chat_message_metadata_passthrough":{"turn_id":"another"}},
                         {**event,"internal_chat_message_metadata_passthrough":{"thread_id":"other"}}):
             before = len(backend.forwarded)
@@ -753,7 +798,7 @@ def exercise(script, root, backend):
                 "mode":{"type":"string","enum":["default","plugin","test"]},"fresh":{"type":"boolean"}}}}
         req["tools"]=[*original_tools,checkpoint_tool,build_menu]
         def retry_build(key, candidate=None, target=pending_target):
-            receipt(key,"ticket_build",7,dict(target,ok=True,kind="build",exit_code=0,
+            receipt(key,"ticket_build",7 if key=="b2" else 6,dict(target,ok=True,kind="build",exit_code=0,
                     candidate_version=candidate or pending_candidate,reused=False,original_call_id=key,
                     evidence_kind="executed",artifact_path="/tmp/b/plugin.so"),args=target,
                     turn="resume" if key=="b2" else "earlier-"+key,
@@ -771,8 +816,13 @@ def exercise(script, root, backend):
         sent(ep,[proposal])
         assert len(backend.forwarded)==before_retry+1
         backend.output = []
+        assert publish_build("b2",pending_target,"resume")==pending_candidate
         retry_build("b2",pending_candidate)
-        rebuilt = sent(ep)[0]
+        backend.output = [dict(type="function_call",name="ticket_checkpoint",call_id="after-b2",
+                               arguments=json.dumps(dict(next="report",reason="Confirm changed candidate.")))]
+        rebuilt = sent(ep,backend.output)[0]
+        assert rebuilt["activity"]["lookup_control"]["trigger"] == "handoff"
+        backend.output = []
         req["tools"]=original_tools
         assert not rebuilt["pending"] and rebuilt["last_build"]["current"]
         assert (rebuilt["last_build"]["cwd"], rebuilt["last_build"]["mode"], rebuilt["last_build"]["artifact_path"]) == (
@@ -1006,8 +1056,12 @@ def exercise(script, root, backend):
         receipt("unknown-shell","run_isolated_command",39,"workspaceChanged=false",args=shell_args)
         assert "lookup_control" not in sent(ep)[0]["activity"]
         def green(i, candidate, reused=False):
-            receipt(str(i),"ticket_build",i,{"ok":True,"kind":"build","system":"cmake","cwd":"library",
-                "exit_code":0,"candidate_version":candidate,"reused":reused},processCandidate=candidate)
+            target = dict(system="cmake",cwd="library")
+            if not reused:
+                assert publish_build(str(i),target)==candidate
+            receipt(str(i),"ticket_build",i,dict(target,ok=True,kind="build",exit_code=0,candidate_version=candidate,
+                reused=reused,evidence_kind="prior_success" if reused else "executed",
+                original_call_id=str(i-1 if reused else i)),args=target,processCandidate=candidate)
         green(40,candidate_version())
         green(41,candidate_version(),reused=True)
         assert "lookup_control" not in sent(ep)[0]["activity"]
@@ -1100,7 +1154,8 @@ def exercise(script, root, backend):
 
     def record(key, name, tm, args, body):
         receipt(key,name,tm,body,args=args,
-                status="failed" if body.get("ok") is False else "completed")
+                status="failed" if body.get("ok") is False else "completed",
+                **(dict(processCandidate=body["candidate_version"]) if name=="ticket_build" else {}))
         history.extend([{"type":"function_call","name":name,"call_id":key,"arguments":json.dumps(args)},
                         {"type":"function_call_output","call_id":key,"output":[
                             {"type":"input_text","text":"Wall time: 0.01 seconds\nOutput:"},
@@ -1166,8 +1221,10 @@ def exercise(script, root, backend):
         # Exact source reads survive a build and an unrelated live edit.
         sha, lines = new_sha, ["constexpr int tax = 9;"]
         page("new-price",29,1,1)
-        receipt("build-price","ticket_build",30,{"kind":"build","exit_code":0,"candidate_version":candidate_version()},
-                processCandidate=candidate_version())
+        candidate = publish_build("build-price",default_build)
+        receipt("build-price","ticket_build",30,dict(default_build,ok=True,kind="build",exit_code=0,
+                original_call_id="build-price",candidate_version=candidate,reused=False,evidence_kind="executed"),
+                args=default_build,processCandidate=candidate)
         req["input"] = [{"type":"compaction","encrypted_content":"opaque"}]
         rebuilt, _ = sent(ep)
         assert rebuilt["last_build"]["current"] and rebuilt["reads"][0]["exact_excerpts"][0]["text"] == lines[0]
@@ -1207,7 +1264,8 @@ def exercise(script, root, backend):
             record("changes-"+str(i),"ticket_get_changes",tm+1+i,{},{"ok":True,"changes":[]})
         failed, inputs = sent(ep)
         build = failed["last_build"]
-        assert build["call_id"] == "pricing-red" and build["current"] and build["exit_code"] == 1
+        assert build["call_id"] == "pricing-red" and build["exit_code"] == 1
+        assert not build["current"] and build["current_unknown"] and failed["last_build_attempt"]["call_id"]=="pricing-red"
         assert failed["last_failure"]["exit_code"] == 1 and "tool_failed" not in str(failed["last_failure"])
         assert build["candidate_version"] == digest(b"broken-candidate")
         notes = build["diagnostics"]
@@ -1226,8 +1284,9 @@ def exercise(script, root, backend):
         repaired = sent(ep)[0]
         assert not repaired["last_build"]["current"] and repaired["last_failure"]["call_id"]=="pricing-red",repaired
         assert repaired["unresolved_build_count"]==1 and repaired["unresolved_build_failures"]==[repaired["last_failure"]]
+        fixed = publish_build("pricing-green",dict(cwd="src",system="cmake"))
         record("pricing-green","ticket_build",tm+5,{"cwd":"src","system":"cmake"},
-               {**failure,"ok":True,"exit_code":0,"candidate_version":digest(b"fixed"),"output":"success",
+               {**failure,"ok":True,"exit_code":0,"candidate_version":fixed,"output":"success",
                 "original_call_id":"pricing-green","evidence_kind":"executed","reused":False})
         verified = sent(ep)[0]
         assert verified["last_failure"] is None and not verified.get("unresolved_build_count"),verified

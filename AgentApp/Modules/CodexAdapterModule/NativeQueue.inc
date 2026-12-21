@@ -14,7 +14,8 @@
     void CheckQueueStart(const QString& actor, quint64 request, int attempt = 0);
     void QueueInput(const QString& project, const QString& owner, const QString& actor,
                     const QString& thread, const QString& text, std::function<void(const QString&)> admitted);
-    void ReconcileNativeQueue(const QString& actor, const QString& thread, std::function<void(QString)> done);
+    void ReconcileNativeQueue(const QString& actor, const QString& thread, std::function<void(QString)> done,
+                              std::optional<QSet<QString>> observed = std::nullopt);
     void CancelNativeQueue(const QString& actor);
     bool PrepareQueueStart(const QString& actor, QJsonObject& params, QString& error) const;
     void StartQueuedTurn(const QString& actor, const QJsonObject& params, Reply reply);

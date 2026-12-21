@@ -3,7 +3,7 @@ import json
 import unittest
 
 from NativeCorrectionTests import RelayFixture, encode, frames, guard, packets, request
-from CheckNativeToolRecovery import eligible
+from CheckNativeToolRecovery import ANSWER, eligible
 from TicketWorkStateTests import inspection_tool
 
 
@@ -138,6 +138,43 @@ class OutputBatchTests(RelayFixture):
         for value in ("tool_rejected", "response.output_item", "private report", "first.txt",
                       *(item["call_id"] for item in calls)):
             self.assertNotIn(value.encode(), wire)
+
+    def test_one_correction_independent_of_scope_or_batch_rejection(self):
+        outside = call("create_file","outside",path="../file.md",content="private report")
+        ledger = self.relay.policy.with_name("provider-usage.jsonl")
+        for reason, invalid in (("batch",[READS[-1],WRITE]),("scope_denied",[outside])):
+            for count in (0,1,2,6):
+                with self.subTest(reason=reason,count=count):
+                    turn = f"{reason}-{count}"
+                    # These are independent tasks, each with a single retry allowance.
+                    self.publish(task_id=turn)
+                    start = len(self.events)
+                    previous = ledger.read_bytes().splitlines() if ledger.exists() else []
+                    token = self.rejection(invalid,turn)
+                    if count > 1:
+                        self.stopped(READS[:count],turn,receipt=token)
+                    else:
+                        accepted = READS[:count] or [ANSWER]
+                        status,wire = self.propose(accepted,turn,receipt=token)
+                        self.assertEqual(status,200,wire)
+                        self.assertEqual(wire,self.peer.wire)
+                    self.assertFalse(json.loads(self.peer.requests[-1])["parallel_tool_calls"])
+                    self.denied(request(turn,[USER],tools=TOOLS,parallel_tool_calls=False),receipt=token)
+                    validations = [e for e in self.events[start:] if e.get("kind")=="tool_validation"]
+                    expected = [(reason,len(invalid),"offered")]
+                    if count>1:
+                        expected.append(("batch",count,"blocked"))
+                        self.assertEqual(validations[-1]["rejectionReason"],"already_corrected")
+                    self.assertEqual([(v["reason"],v["callCount"],v["correction"]) for v in validations],expected)
+                    self.assertTrue(all(v["turn"]==turn and v["released"] is False and v["executed"] is False
+                                        for v in validations))
+                    rows=ledger.read_bytes().splitlines()
+                    self.assertEqual(rows[:len(previous)],previous)
+                    first,retry=map(json.loads,rows[len(previous):])
+                    self.assertEqual([first["retry"],retry["retry"]],[False,True])
+                    self.assertNotEqual(first["request_id"],retry["request_id"])
+                    self.assertEqual(first["task"],retry["task"])
+                    self.assertTrue(all((r["input"],r["output"])==(300,22) for r in (first,retry)))
 
     def test_exclusive_publication_and_independent_queries(self):
         repeat_rea = [READS[3], call("rea_inspect", "alias", view="strings", path="example.txt",

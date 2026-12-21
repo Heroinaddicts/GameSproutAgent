@@ -13,6 +13,16 @@ import sys
 import tempfile
 
 
+MINIMUM_MACOS = "27.2"
+HELPERS = {"AgentPlatformProbe", "AgentIsolationHost"}
+PLUGINS = {
+    "Module": {"AgentRunModule", "AgentTaskModule", "ApprovalModule", "ChangeSetModule",
+               "CodexAdapterModule", "CollaborationModule", "ContextBudgetModule", "ProjectExecutionModule",
+               "ProjectModule", "SessionModule", "ToolRunModule"},
+    "View": {"AgentInspectorUI", "ApprovalUI", "CollaborationUI", "HierarchyUI", "ProjectUI", "SessionUI"},
+}
+
+
 def run(*command, capture=False):
     return subprocess.run(command, check=True, text=True, env={}, stdout=subprocess.PIPE if capture else None).stdout
 
@@ -169,6 +179,76 @@ def sign(path):
     run("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", path)
 
 
+def product_inputs(args):
+    # A fixture can have the same basename as the real Codex adapter. Only
+    # accept the named release targets from this launcher's build directory.
+    root = args.app.parent
+    plugins = {(kind, root / "Logic" / kind / (name + ".so"))
+               for kind, names in PLUGINS.items() for name in names}
+    if (args.app.name != "AgentApp" or args.foundation.name != "libFoundation.dylib" or
+            len(args.helper) != len(HELPERS) or set(args.helper) != {root / name for name in HELPERS} or
+            len(args.plugin) != len(plugins) or set(args.plugin) != plugins):
+        raise ValueError("Unexpected or incomplete macOS production targets")
+    for path in (args.app, args.foundation, *args.helper, *(source for _, source in args.plugin)):
+        regular(direct(path))
+
+
+def check_minimum(path, arch, *, product):
+    commands = run("/usr/bin/otool", "-arch", arch, "-l", direct(path), capture=True)
+    versions = re.findall(r"cmd LC_BUILD_VERSION\s+cmdsize \d+\s+platform (?:1|macos)\s+minos ([\d.]+)\s",
+                          commands, re.IGNORECASE)
+    versions += re.findall(r"cmd LC_VERSION_MIN_MACOSX\s+cmdsize \d+\s+version ([\d.]+)\s", commands)
+    if len(versions) != 1 or not re.fullmatch(r"\d+(?:\.\d+){1,2}", versions[0]):
+        raise ValueError(f"Missing or ambiguous macOS deployment target: {path}")
+    actual = tuple(map(int, versions[0].split(".")))
+    minimum = tuple(map(int, MINIMUM_MACOS.split(".")))
+    actual = actual + (0,) * (3 - len(actual))
+    expected = minimum + (0,) * (3 - len(minimum))
+    if actual > expected or (product and actual != expected):
+        raise ValueError(f"Deployment target {versions[0]} conflicts with macOS {MINIMUM_MACOS}: {path}")
+
+
+def check_binaries(contents, arch):
+    mac = direct(contents / "MacOS")
+    logic = direct(mac / "Logic")
+    if {p.name for p in mac.iterdir()} != {"AgentApp", "Logic", *HELPERS} or \
+            {p.name for p in logic.iterdir()} != set(PLUGINS):
+        raise ValueError("Unexpected macOS host or plugin directory")
+    frameworks = contents / "Frameworks"
+    product = [mac / "AgentApp", frameworks / "libFoundation.dylib", *(mac / name for name in HELPERS)]
+    for kind, names in PLUGINS.items():
+        paths = list(direct(logic / kind).iterdir())
+        if {p.name for p in paths} != {name + ".so" for name in names}:
+            raise ValueError(f"Unexpected production {kind} inventory")
+        product.extend(paths)
+    for path in product:
+        regular(direct(path))
+        check_minimum(path, arch, product=True)
+    # A copied test executable must not pass by being renamed AgentApp.
+    if b"AGENTAPP_DATA_DIR" in (mac / "AgentApp").read_bytes():
+        raise ValueError("Test profile bootstrap embedded in the production launcher")
+    resources = contents / "Resources"
+    external = [resources / name for name in ("codex-runtime/codex", "isolation/vfkit",
+                                               "node/bin/node", "python/bin/python3")]
+    external.extend(p / "Versions/A" / p.stem for p in frameworks.glob("*.framework"))
+    external.extend((contents / "PlugIns").rglob("*.dylib"))
+    for path in contents.rglob("*"):
+        if "AgentAppTestHost" in path.name or path.name.startswith(("ZAgent", "ZNative", "ZUiReplay")):
+            raise ValueError(f"Test artifact in production bundle: {path}")
+        if path.is_relative_to(resources) and (path.name == "spawn-helper" or path.suffix in (".node", ".dylib", ".so")):
+            external.append(path)
+    for path in external:
+        check_minimum(path, arch, product=False)
+
+
+def check_product(contents, arch):
+    with direct(contents / "Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+    if info.get("LSMinimumSystemVersion") != MINIMUM_MACOS or info.get("CFBundleExecutable") != "AgentApp":
+        raise ValueError("Incorrect macOS production Info.plist")
+    check_binaries(contents, arch)
+
+
 def localize(path, frameworks, arch):
     run("/usr/bin/lipo", path, "-verify_arch", arch)
     # macdeployqt may leave an SDK rpath in non-Qt plugins or the Foundation loader.
@@ -210,22 +290,18 @@ def deploy_qt(args, contents):
     copy(args.app, app)
     plugins = []
     for kind, source in args.plugin:
-        if kind not in ("Module", "View") or source.name.startswith("AgentAppTestHost"):
-            raise ValueError(f"Invalid product plugin: {source}")
         target = mac / "Logic" / kind / source.name
         copy(source, target)
         plugins.append(target)
     helpers = []
     for helper in args.helper:
-        if helper.name not in ("AgentPlatformProbe", "AgentIsolationHost"):
-            raise ValueError(f"Invalid helper: {helper}")
         copy(helper, mac / helper.name)
         helpers.append(mac / helper.name)
     with (contents / "Info.plist").open("wb") as stream:
         plistlib.dump(dict(CFBundleExecutable=app.name, CFBundleName="GameSprout Agent",
                            CFBundleIdentifier="com.gamesprout.AgentApp", CFBundlePackageType="APPL",
                            CFBundleVersion=args.version, CFBundleShortVersionString=args.version,
-                           NSHighResolutionCapable=True), stream)
+                           LSMinimumSystemVersion=MINIMUM_MACOS, NSHighResolutionCapable=True), stream)
     # Include plugins that link frameworks the launcher itself never references.
     run(args.qt, contents.parent, "-no-strip", "-no-codesign",
         *(f"-executable={path}" for path in [*helpers, *plugins]))
@@ -298,11 +374,9 @@ def main():
     if args.config.lower() != "release":
         print("AgentApp.app is produced only by the Release configuration")
         return
-    dependencies(args)
     args.plugin = [(kind, Path(path)) for kind, path in args.plugin]
-    if args.app.name != "AgentApp" or {helper.name for helper in args.helper} != {"AgentPlatformProbe", "AgentIsolationHost"}:
-        raise ValueError("Incomplete macOS production hosts")
-    regular(direct(args.app))
+    product_inputs(args)
+    dependencies(args)
     target = args.app.with_suffix(".app")
     if target.is_symlink() or (target.exists() and not (target / "Contents/MacOS/AgentApp").is_file()):
         raise ValueError(f"Refusing to replace an unexpected destination: {target}")
@@ -325,6 +399,7 @@ def main():
         moved.parent.mkdir()
         stage.rename(moved)
         run("/usr/bin/codesign", "--verify", "--deep", "--strict", moved)
+        check_product(moved / "Contents", args.arch)
         check_runtime(moved, donor)
         run(*codex_command(args, moved), "--verify")
         run(moved / "Contents/MacOS/AgentApp", "--verify-codex-runtime")

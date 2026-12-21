@@ -229,13 +229,15 @@ bool sourceView(const QString& root, const QString& view, const QStringList& dir
                 const std::function<bool()>& stop, const CommandScratch::Target& target, const QList<ViewEntry>* entries = nullptr,
                 const ProjectFileAccess::DriveBinding* drive = nullptr,
                 TicketSource::Enumeration enumeration = TicketSource::Enumeration::Default,
-                const QStringList& readScope = {}) {
+                const QStringList& readScope = {}, bool build = false) {
     QStorageInfo volume(view);
     qint64 available = volume.bytesAvailable();
     const auto copy = [&](const QString& path, bool directory) {
         if (stop()) return false;
         if (ProjectOutputPath::isReserved(path) || (!readScope.isEmpty() && !TicketPaths::inScope(readScope,path))) return true;
-        if (directory) return path.isEmpty() || QDir(view).mkpath(path);
+        // Only files and their parents form the signed build candidate.
+        // Shell mirrors and exports preserve their directory semantics.
+        if (directory) return build || path.isEmpty() || QDir(view).mkpath(path);
         const auto size = QFileInfo(QDir(root).filePath(path)).size();
         if (available >= 0 && size > available) {
             volume.refresh();
@@ -253,7 +255,8 @@ bool sourceView(const QString& root, const QString& view, const QStringList& dir
             if (!copy(entry.path,entry.directory)) return false;
     } else if (!TicketSource::visitSource(root,copy,error,drive,enumeration,target)) return false;
     for (const auto& dir : directories)
-        if (!TicketPaths::safeRelative(dir) || ProjectFileAccess::inScratch(dir) || ProjectOutputPath::isReserved(dir) || !QDir(view).mkpath(dir)) return false;
+        if (!TicketPaths::safeRelative(dir) || ProjectFileAccess::inScratch(dir) || ProjectOutputPath::isReserved(dir)
+            || (!build && !QDir(view).mkpath(dir))) return false;
 #ifndef Q_OS_WIN
     if (!TicketSource::guestReadable(view,true,error)) return false;
     QDirIterator files(view,QDir::Dirs|QDir::Files|QDir::Hidden|QDir::NoDotAndDotDot,QDirIterator::Subdirectories);
@@ -347,8 +350,8 @@ QJsonObject IsolatedCommand::ExportDefinition() {
     const QJsonObject inputs{{"type","array"},{"maxItems",DocumentLimits::ExportInputs},{"uniqueItems",true},
         {"items",QJsonObject{{"type","string"},{"minLength",1}}},
         {"description","List the exact project-relative files needed, or [] for an empty workspace. "
-                       "Omit for a complete filtered view up to 512 MiB / 20000 entries. "
-                       "Only if the entire project is required, [\".\"] requests the full filtered view regardless of size."}};
+                       "All modes limit each input file to 512 MiB. Omit for an automatic filtered view up to "
+                       "512 MiB total / 20000 entries. [\".\"] requests the full filtered view without the automatic aggregate limits."}};
     return {{"name","export_command"},
             {"description","Run /bin/sh in isolated Linux with a filtered read-only /workspace and fresh private /tmp. "
              "Supply the requested bare filename only, for example report.pdf. The host selects the output directory "
@@ -444,14 +447,24 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
     // workspace is exposed when an automatic export would be too expensive.
     QString error;
     QList<ViewEntry> entries;
-    if (automatic) {
+    const auto oversized = [&](const QString& path) {
+        return ProjectEditTools::result(false,{{"path",requested},{"code","INPUT_TOO_LARGE"},
+            {"input",path},{"limit_bytes",TicketPaths::IsolationFileBytes},
+            {"message",QStringLiteral("导出输入 %1 超过单文件 512 MiB 限制，未执行命令。请用 inputs 排除该文件。").arg(path)}});
+    };
+    if (automatic || complete) {
         qint64 remaining = automaticViewBytes;
         bool exceeded = false;
+        QString tooLarge;
         const auto measure = [&](const QString& path, bool directory) {
             if (stop()) return false;
             if (path.isEmpty() || ProjectOutputPath::isReserved(path)) return true;
-            if (!directory) remaining -= QFileInfo(QDir(call.cwd).filePath(path)).size();
-            if (entries.size() >= automaticViewEntries || remaining < 0) {
+            if (!directory) {
+                const auto size=QFileInfo(QDir(call.cwd).filePath(path)).size();
+                if (size>TicketPaths::IsolationFileBytes) { tooLarge=path; return false; }
+                if (automatic) remaining-=size;
+            }
+            if (automatic && (entries.size() >= automaticViewEntries || remaining < 0)) {
                 exceeded = true;
                 return false;
             }
@@ -460,22 +473,24 @@ Result IsolatedCommand::Export(const ProjectToolCall& call, const std::atomic_bo
         };
         if (!TicketSource::visitSource(call.cwd,measure,error,drive,TicketSource::Enumeration::Default,target)) {
             if (stop()) return stopped();
+            if (!tooLarge.isEmpty()) return oversized(tooLarge);
             if (exceeded) return reject("WORKSPACE_TOO_LARGE",QStringLiteral(
                 "自动副本超过 512 MiB 或 20000 个条目，尚未复制项目或运行命令。请用 inputs 列出所需文件；"
                 "无需项目文件请传 []。确需完整项目时才传 [\".\"]。"));
             return reject("INVALID_WORKSPACE",QStringLiteral("无法核对导出命令所需的项目文件。"));
         }
-    } else if (!complete) {
+    } else {
         if (!TicketSource::checkIncluded(call.cwd,paths,error,drive,target))
             return reject("OUT_OF_SCOPE",QStringLiteral("inputs 中有文件不存在、不可读取或被项目过滤规则排除。"));
         for (const auto& path : paths) {
             if (stop()) return stopped();
             if (!ordinaryInput(call.cwd,path,drive))
                 return reject("OUT_OF_SCOPE",QStringLiteral("inputs 必须指向项目内的普通文件，不允许链接或别名。"));
+            if (QFileInfo(QDir(call.cwd).filePath(path)).size()>TicketPaths::IsolationFileBytes) return oversized(path);
             entries.append(ViewEntry{path,false});
         }
     }
-    if (!sourceView(call.cwd,view,{},error,stop,target,complete ? nullptr : &entries,drive) || !pins.current())
+    if (!sourceView(call.cwd,view,{},error,stop,target,&entries,drive) || !pins.current())
         return stop() ? stopped() : reject("INVALID_WORKSPACE",QStringLiteral("无法创建命令所需的只读项目副本。"));
     args << "--export" << "--export-receipt" << "--watch-stdin" << "--timeout" << QString::number(timeoutSeconds)
          << "--" << "/bin/sh" << "-c" << command;
@@ -618,7 +633,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         const auto enumeration = call.verificationOnly ? TicketSource::Enumeration::RequireComplete
                                                        : TicketSource::Enumeration::Default;
         if (!sourceView(call.cwd,sourcePath,project ? QStringList{} : writable,error,stop,target,nullptr,pins.drive.get(),
-                        enumeration,child ? writable : QStringList{}))
+                        enumeration,child ? writable : QStringList{},build))
             return {false,stop() ? QStringLiteral("隔离命令已取消。") : QStringLiteral("无法准备本次命令的源码副本：")+error};
     }
     if (!pins.current()) return {false,QStringLiteral("工作区驱动器已变化。")};
@@ -635,7 +650,12 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         args << "--ticket" << ticket;
         for (const auto& dir : writable) args << "--writable" << dir;
     }
-    args << "--await-owner" << "--watch-stdin" << "--timeout" << QString::number(timeoutSeconds) << "--cwd" << cwd;
+#ifdef AGENT_TEST_TICKET_WRITES
+    const auto seconds=commandSeconds;
+#else
+    const auto seconds=timeoutSeconds;
+#endif
+    args << "--await-owner" << "--watch-stdin" << "--timeout" << QString::number(seconds) << "--cwd" << cwd;
     if (build) {
         args << "--build-system" << system << "--build-call" << call.callId << "--build-owner" << call.sessionId;
         if (!child) args << "--build-revision" << QString::number(call.ticketRevision);
@@ -661,14 +681,27 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     } else action["command"] = command.trimmed();
     if (!reserve(action,Reservation::Check,refusal)) return {false,refusal};
     QProcess process;
+    bool granted=false;
     const auto grant = [&] {
 #ifdef AGENT_TEST_TICKET_WRITES
         if (beforeGrant) beforeGrant(process);
 #endif
-        return !stop() && pins.current() && staging.current() && process.state()==QProcess::Running
+        granted = !stop() && pins.current() && staging.current() && process.state()==QProcess::Running
             && process.write("G",1)==1;
+        return granted;
     };
     const auto authorize = [&] {
+#ifdef Q_OS_MACOS
+        if (call.ticketNumber>0) {
+            const auto boot=ManagedProcess::bootId();
+            const auto pid=process.processId();
+            if (boot.isEmpty() || pid<=1 || pid!=process.property(ManagedProcess::Session).toLongLong()
+                || ::getsid(pid)!=pid) return false;
+            action["lease"]=QJsonObject{{"name",QFileInfo(staging.path()).fileName()},
+                {"directory",target.directory},{"drive",target.driveIdentity},
+                {"session",pid},{"boot",QString::fromLatin1(boot)}};
+        }
+#endif
         if (stop() || !pins.current() || !staging.current() || !reserve(action,Reservation::Commit,refusal)) return false;
         bool accepted;
         if (call.verificationOnly && !child)
@@ -704,7 +737,13 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         return ProjectEditTools::error("START_TIMEOUT",QStringLiteral("隔离执行程序启动超时，未放行本次命令。"),{});
     if (run==Run::StartFailed)
         return ProjectEditTools::error("START_FAILED",QStringLiteral("无法启动隔离执行程序：") + process.errorString(),{});
-    if (run==Run::Timeout) return ProjectEditTools::error("TIMEOUT",QStringLiteral("隔离执行超时。"),{});
+    const auto timeout = [&]() -> Result {
+        if (!build || !granted) return ProjectEditTools::error("TIMEOUT",QStringLiteral("隔离执行超时。"),{});
+        return ProjectEditTools::result(false,{{"code","TIMEOUT"},{"kind","build"},{"exit_code",124},
+            {"system",system},{"mode",mode},{"cwd",cwd},{"candidate_version",action["candidate"]},
+            {"message",QStringLiteral("隔离构建超时。")}});
+    };
+    if (run==Run::Timeout) return timeout();
     if (run!=Run::Exited) return {false,QStringLiteral("隔离命令已取消。")};
     Phase proofCheck(trace,"receipt");
     if (!pins.current()) return {false,QStringLiteral("工作区驱动器已变化，请重新验证。")};
@@ -726,8 +765,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         QFile file(staging.filePath("build-result.json"));
         QJsonObject receipt;
         if (openReceipt(staging,file)) receipt = QJsonDocument::fromJson(file.readAll()).object();
-        if (timedOut(receipt))
-            return ProjectEditTools::error("TIMEOUT",QStringLiteral("隔离构建超时。"),{});
+        if (timedOut(receipt)) return timeout();
         // The supervisor's file inventory is private host evidence, including on reused builds.
         const auto manifest = receipt.take("input_files").toObject();
         const auto childId = receipt.take("child_test");

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import textwrap
 import uuid
 import unicodedata
@@ -34,6 +35,43 @@ def seed(root, number):
         "number": number, "projectRoot":workspace.resolve().as_posix(), "writableDirectories": ["Owner"],
     }))
     return workspace, ticket
+
+
+def exchange_recovery(host, launch, cmd, proof):
+    """Kill just the host. The VM must own the share until its own exit."""
+    import fcntl
+    from MacIsolationFixture import probe
+    private = Path(f"/private/tmp/AgentIsolation-{os.geteuid()}")
+    with launch(cmd) as proc:
+        assert proc.stdout.readline() == b"exchange-ready\n"
+        scratch = Path(proc.args[proc.args.index("--scratch")+1])
+        stage = private / ".agentapp-scratch" / scratch.name
+        record = private / "command-scratch" / (scratch.name+".json")
+        lease = stage.with_suffix(".lease")
+        source = stage / "exchange/run/workspace/src/input.txt"
+        assert record.is_file() and source.read_bytes()==b"original"
+        proc.kill()
+        assert proc.wait(timeout=5)<0 and not (scratch/"command-result.json").exists()
+        with lease.open("rb") as lock:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("vfkit failed to retain its exchange lease")
+            probe(host)  # Sweep while the orphan is running.
+            assert source.read_bytes()==b"original" and record.is_file()
+            deadline = time.monotonic()+45
+            while True:
+                try:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    assert time.monotonic()<deadline, "VM still active after command deadline"
+                    time.sleep(0.1)
+        probe(host)
+        assert not any(p.exists() for p in (stage,record,lease,proof,scratch/"command-result.json"))
+        print("Verified forced host death, active VM lease, no partial publication and restart sweep",flush=True)
 
 
 def run(args, root):
@@ -249,6 +287,7 @@ test -d ../ExportedFBX_model_test
         with mac_guest(args.mac_host, backend.parent, denied[len(entry):], grant=False) as proc:
             assert proc.wait(timeout=8)==125 and not proc.stdout.read()
         assert not proof.exists()
+        exchange_recovery(args.mac_host,launch,project("echo exchange-ready; sleep 15","--timeout","25"),proof)
     check(project(shell))
     check(project(shell, "--writable", "src"), 125)
     assert (view / "src/input.txt").read_text() == "original" and not (view / "ExportedFBX_model_test").exists()
@@ -327,6 +366,9 @@ test -d ../ExportedFBX_model_test
     if "cmake" in available and "ctest" in available and len(available) > 2:
         project = first / "Owner/CMakeLists.txt"
         setup = "cmake_minimum_required(VERSION 3.20)\nproject(fixture NONE)\nenable_testing()\n"
+        if sys.platform == "darwin":
+            (first / "Unused" / "Nested").mkdir(parents=True)
+            setup += 'if(IS_DIRECTORY "../Unused")\nmessage(FATAL_ERROR "unsigned empty directory")\nendif()\n'
         generator = "Unix Makefiles" if {"make","gmake","smake"}.intersection(available) else "Ninja"
         setup += f'if(NOT CMAKE_GENERATOR STREQUAL "{generator}")\nmessage(FATAL_ERROR "wrong builder")\nendif()\n'
         project.write_text(setup)

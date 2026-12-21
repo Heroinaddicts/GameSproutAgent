@@ -82,6 +82,12 @@ def check(args):
                     options, result.returncode, result.stderr)
                 assert not result.stdout and not sentinel.exists()
 
+        smoke = subprocess.run([app, "--smoke-test"], cwd=root, env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        assert smoke.returncode==1 and b"--smoke-test" in smoke.stderr and b"AgentAppTestHost" in smoke.stderr, (
+            smoke.returncode, smoke.stdout, smoke.stderr)
+        assert not smoke.stdout and not sentinel.exists(), "Production host ran a test launch"
+
         def verify(label, ok, *extra):
             result = subprocess.run([app, "--verify-codex-runtime", *extra], cwd=root, env=env,
                                     capture_output=True, timeout=30)
@@ -224,7 +230,10 @@ def check_rea(resources, scratch):
 
 
 def check_bundle(bundle):
+    import plistlib
     contents = bundle / "Contents"
+    with (contents/"Info.plist").open("rb") as stream:
+        assert plistlib.load(stream)["LSMinimumSystemVersion"]=="27.2"
     mac = contents / "MacOS"
     assert not os.path.lexists(mac/"codex-runtime"), "A bundle must contain exactly one resource package"
     assert (contents / "PlugIns/platforms/libqcocoa.dylib").is_file()
@@ -257,11 +266,20 @@ def check_bundle(bundle):
         if path.is_symlink():
             assert path.resolve(strict=True).is_relative_to(contents), path
     for path in [mac / "AgentApp",resources / "codex-runtime/codex",contents / "Frameworks/libFoundation.dylib",
-                 python,node,mac / "AgentIsolationHost",mac / "AgentPlatformProbe",
+                 python,node,resources/"isolation/vfkit",mac / "AgentIsolationHost",mac / "AgentPlatformProbe",
+                 *(framework/"Versions/A"/framework.stem for framework in (contents/"Frameworks").glob("*.framework")),
                  *(contents / "PlugIns").rglob("*.dylib"),
                  *[p for p in (mac / "Logic").rglob("*") if p.suffix in (".so",".dylib")]]:
         subprocess.run(["/usr/bin/lipo",path,"-verify_arch","arm64"],check=True)
         details = subprocess.check_output(["/usr/bin/otool","-arch","arm64","-l",path],text=True)
+        minimum = re.findall(r"cmd LC_BUILD_VERSION\s+cmdsize \d+\s+platform (?:1|macos)\s+minos ([\d.]+)",details)
+        minimum += re.findall(r"cmd LC_VERSION_MIN_MACOSX\s+cmdsize \d+\s+version ([\d.]+)",details)
+        assert len(minimum)==1, (path,minimum)
+        version = tuple(map(int,minimum[0].split(".")))
+        assert 1<=len(version)<=3 and version+(0,)*(3-len(version))<=(27,2,0), (path,version)
+        if path.is_relative_to(mac/"Logic") or path.name in {
+                "AgentApp","libFoundation.dylib","AgentIsolationHost","AgentPlatformProbe"}:
+            assert minimum==["27.2"], (path,minimum)
         for item in re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset",details):
             assert item.startswith(("@loader_path", "@executable_path")), (path,item)
             origin = path.parent if item.startswith("@loader_path") else mac

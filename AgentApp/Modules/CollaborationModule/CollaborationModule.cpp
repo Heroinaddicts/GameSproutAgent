@@ -209,6 +209,16 @@ bool CollaborationModule::Save(const CollaborationRequest& request, QString& err
     if (!repairTurn.isEmpty()) repairTurns_.insert(request.number,turns);
     if (!records_.contains(request.number)) IndexTicket(request);
     records_.insert(request.number,request);
+    if (newRoot) {
+        QString reason;
+        if (!PublishOrigin(origin,0,reason)) {
+            // The ticket is already durable. Preserve its number and receipt,
+            // but block acceptance until recovery closes the creation intent.
+            damagedTickets_.append(Damage{origin[0],origin[1],origin[2],origin[3]});
+            recoveryWarnings_.append(reason);
+            qCritical().noquote() << reason;
+        }
+    }
     if (request.status == "withdrawn") {
         // Numbers increase along every dependency. Propagate to signed children
         // too, while retaining the original records for history and audit.
@@ -225,8 +235,9 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                                 const QString& title, const QString& acceptance, const QString& taskId,
                                 const QString& operationId, CollaborationRequest& result, QString& error,
                                 qint64 parentNumber, int parentRevision, const CollaborationOrigin& dispatchOrigin,
-                                int frozenSpecRevision, const QJsonObject& deliveryContract) {
+                                int frozenSpecRevision, const QJsonObject& deliveryContract, QString* reuseReason) {
     error.clear();
+    if (reuseReason) reuseReason->clear();
     if (frozenSpecRevision < -1) return reject(error,QStringLiteral("提交时绑定的项目规格修订无效。"));
     if (!deliveryContract.isEmpty()) {
         error = DeliveryContract::validate(deliveryContract);
@@ -287,10 +298,11 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
     if (isolatedOperations_.contains({requesterId,operationId}))
         return reject(error,QStringLiteral("此操作涉及已隔离的工单，请先恢复工单记录。"));
     const qint64 prior = operations_.value(requesterId).value(operationId);
-    const auto existing = [&](const CollaborationRequest& request) {
+    const auto existing = [&](const CollaborationRequest& request, bool repair = false) {
         if (request.workflow.value("deliveryContract").toObject() != deliveryContract)
             return reject(error,QStringLiteral("重复派单的交付要求与原单不一致，请核对原工单。"));
         result = request;
+        if (reuseReason) *reuseReason = repair ? QStringLiteral("original_assignment_for_repair") : QStringLiteral("idempotent");
         return true;
     };
     if (prior) {
@@ -304,6 +316,8 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
         return existing(request);
     }
     if (fromCoordinator) {
+        if (HasUnreadableTickets(projectId,requesterId,origin.threadId,origin.turnId,0))
+            return reject(error,QStringLiteral("同源工单记录不完整，请先恢复原件再派单。"));
         if (isolatedAssignments_.contains({projectId,requesterId,origin.threadId,origin.turnId,responderId}))
             return reject(error,QStringLiteral("本回合给该会话的工单已隔离，请先恢复工单记录。"));
         qint64 original = 0;
@@ -322,7 +336,7 @@ bool CollaborationModule::Create(const QString& projectId, const QString& reques
                 original = candidate;
             }
         }
-        if (original) return existing(records_.constFind(original).value());
+        if (original) return existing(records_.constFind(original).value(),true);
         // A provider can retry the same assignment with a new call ID and different wording.
         // Keep the one durable receipt per owner for this human request, including terminal receipts.
         const auto root = originRoots_.value({projectId,requesterId,origin.threadId,origin.turnId});
@@ -775,6 +789,7 @@ void CollaborationModule::Notify(const QString& projectId, qint64 number) {
 void CollaborationModule::Release(AgentApp::AgentModuleApi*) {
     archives_.Close();
     roster_ = nullptr;
+    preparingWork_.clear();
     sessionWork_.clear();
     restoredFailureProjects_.clear();
     workByProject_.clear();

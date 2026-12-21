@@ -21,6 +21,8 @@ requirement_dispatch = os.getenv("AGENT_PROTOCOL_CASE") == "requirement-dispatch
 verification_ticket = os.getenv("AGENT_PROTOCOL_CASE") == "verification-ticket"
 missing_fact = os.getenv("AGENT_MISSING_FACT") if os.getenv("AGENT_DIRECT_WORKFLOW") == "acceptance" else None
 verification_direct = os.getenv("AGENT_DIRECT_WORKFLOW") == "verify"
+verification_request = ("只运行本项目的单元测试，详见 README.md" if os.getenv("AGENT_VERIFY_REFERENCE")
+                        else "运行已有测试，禁止修改代码")
 read_only = os.getenv("AGENT_DIRECT_WORKFLOW") == "read-only"
 mixed_question = os.getenv("AGENT_DIRECT_WORKFLOW") == "mixed-question"
 native_skills = os.getenv("AGENT_PROTOCOL_CASE") == "native-skills"
@@ -958,7 +960,7 @@ def execute(thread, turn, label):
             send(dict(id="ready-"+turn,method="fixture/barrier",params={}))
             wait("ready-"+turn)
             from ReadOnlyContinuation import check_intent
-            check_intent(root,thread,turn,label,menu(thread,turn),tool_result)
+            check_intent(root,thread,turn,label,menu(thread,turn),tool_result,tool)
             mark("checked-intent-"+label)
         elif read_only:
             send(dict(id="ready-"+turn,method="fixture/barrier",params={}))
@@ -998,7 +1000,12 @@ def execute(thread, turn, label):
                     args=dict(action="create",peer=child["id"],title="Run existing tests without editing files",
                               acceptance="Report test results")
                     result=tool_result(thread,turn,"handoff-create","collaboration_request",args)
-                    assert result["responder"]==child["id"],result
+                    assert result["responder"]==child["id"] and result["existing_ticket"] is False,result
+                    assert "reuse_reason" not in result,result
+                    retry=tool_result(thread,turn,"handoff-idempotent","collaboration_request",args)
+                    assert retry["number"]==result["number"] and retry["existing_ticket"] is True,retry
+                    assert retry["reuse_reason"]=="idempotent" and retry["responder"]==child["id"],retry
+                    mark("handoff-receipts.json",json.dumps([result,retry]))
                     mark("verified-handoff-lead",turn)
             elif missing_fact == "edits":
                 proof = tool_result(thread,turn,"proof-no-edit","ticket_build",dict(
@@ -1021,7 +1028,7 @@ def execute(thread, turn, label):
                 delivery = dict(action="deliver", note="TestReadOnlySource passed")
                 assert tool_result(thread, turn, "verified", "collaboration_request", delivery)["status"] == "delivered"
             elif label == "verify":
-                item = {"type":"userMessage","id":"first-input","content":[{"type":"text","text":"运行已有测试，禁止修改代码"}]}
+                item = {"type":"userMessage","id":"first-input","content":[{"type":"text","text":verification_request}]}
                 paused = {"id":turn,"status":"interrupted","items":[item]}
                 (root / (thread + ".json")).write_text(json.dumps([paused]),encoding="utf-8")
                 send({"method":"turn/completed","params":{"threadId":thread,"turn":paused}})
@@ -1307,7 +1314,7 @@ for line in sys.stdin:
         except UnavailableQueue as exc:
             send({"id":req["id"],"error":exc.error})
             continue
-        if native_skills and method=="thread/queue/add" and os.getenv("AGENT_SKILL_MUTATION"):
+        if (native_skills or missing_fact=="slot") and method=="thread/queue/add" and os.getenv("AGENT_SKILL_MUTATION"):
             assert skill_reads==1
             path = root/"p/old/SKILL.md"
             mutation = os.environ["AGENT_SKILL_MUTATION"]
@@ -1323,6 +1330,9 @@ for line in sys.stdin:
         if not queued:
             send({"id":req["id"],"result":result})
             continue
+        if missing_fact=="slot":
+            from SkillSlotRecovery import before_start
+            before_start(root,p["turn"],result["turn"]["clientTurnId"])
         method, p = "turn/start", p["turn"]
     elif method == "turn/start":
         assert "toolOutput" in p or p["threadId"] in dynamic, "Ordinary user submission bypassed admission"
@@ -1349,7 +1359,7 @@ for line in sys.stdin:
             result = {"thread":{"id":p["threadId"],"turns":json.loads(snapshot.read_bytes()),
                                 "status":{"type":"active","activeFlags":[]}}}
     if method == "skills/list":
-        assert native_skills, "Unexpected skills request"
+        assert native_skills or missing_fact=="slot", "Unexpected skills request"
         cwd, = p["cwds"]
         assert Path(cwd)==root/"p" and p["forceReload"] is True, p
         skill_reads += 1
@@ -1431,6 +1441,15 @@ for line in sys.stdin:
             snapshot = root / (thread + ".json")
             if snapshot.is_file():
                 result["thread"]["turns"] = json.loads(snapshot.read_text(encoding="utf-8"))
+        if (missing_fact=="slot" and method=="thread/resume" and os.getenv("AGENT_ACCEPTANCE_PHASE")=="reconcile-index"
+                and not (root/"blocked-index").exists()):
+            # The session table is loaded, but the native turn has not yet
+            # arrived. Hold only this fixture's own root file until UI retry.
+            index=root/"profile/sessions.json"
+            assert result["thread"]["turns"][-1]["id"].startswith("retry-")
+            index.rename(root/"sessions.held")
+            index.mkdir()
+            mark("blocked-index")
         if read_only and method=="thread/resume":
             mark("restored-"+result["thread"]["turns"][-1]["id"])
         active = any(turn["status"] == "inProgress" for turn in result["thread"]["turns"])
@@ -1676,7 +1695,18 @@ for line in sys.stdin:
                 label = {"为什么失败：请修改 main.cpp":"1", "为什么失败？请再查看日志":"2",
                          "为什么失败：请再解释一下":"3", "为什么失败：只运行已有的测试":"4",
                          "为什么失败: 请导出报告到 result.md":"5", "为什么失败：请把报告导出到 second.md":"6",
-                         "为什么失败？请将报告导出到 third.md":"7"}[prompt]
+                         "为什么失败？请将报告导出到 third.md":"7","为什么失败\n请查看日志":"8",
+                         "严禁修改代码，分析项目":"9","为什么失败？请把 `main.cpp` 修改成新版本":"10",
+                         "只运行本项目的单元测试，详见 README.md":"11","不得修改代码，分析项目":"12",
+                         "为什么失败？请查看日志":"13",
+                         "严禁做任何代码修改。":"14",
+                         "禁止以任何方式修改代码。":"15",
+                         "禁止直接或间接修改代码。":"16",
+                         "只运行本项目的所有单元测试，详见 README.md":"17",
+                         "为什么失败？把 `a.py` 修改好":"18",
+                         "为什么失败？把 `src/User.cpp` 改为 2。":"19",
+                         "为什么失败\n把 `a.js` 修改好":"20",
+                         "为什么失败？请说明“请修改 main.cpp”这句话是什么意思":"21"}[prompt]
                 item = dict(type="userMessage",id="user-"+turn,clientId=p["clientUserMessageId"],content=p["input"])
                 send(dict(method="item/completed", params=dict(threadId=thread,turnId=turn,item=item)))
             elif missing_fact or read_only:
@@ -1687,7 +1717,7 @@ for line in sys.stdin:
                 trace_prompts[turn] = dict(result["turn"],status="completed",startedAtMs=time.time_ns()//1_000_000,
                                            items=[user_item])
             elif verification_direct:
-                label = {"运行已有测试，禁止修改代码":"verify", "继续":"recheck"}[prompt]
+                label = {verification_request:"verify", "继续":"recheck"}[prompt]
             elif os.getenv("AGENT_DIRECT_WORKFLOW") == "managed-command":
                 label = {"请用终端执行 python 脚本。":"managedCommand","请导出摘要。":"managedExport",
                          "你好":"managedChat","任务：tester":"managedTester",

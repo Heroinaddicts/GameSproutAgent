@@ -69,6 +69,7 @@ private:
         QList<Completion> callbacks;
         bool replay = false;
         QString reservation, candidate; // Written by worker, consumed only after QFuture completion.
+        QJsonObject lease;
     };
     struct Preview {
         QString projectId, root;

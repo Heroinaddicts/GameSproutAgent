@@ -1078,13 +1078,22 @@ bool SessionModule::RecordProjectTurnSubmission(const QString& owner,const QStri
         const auto task = TaskIdentity(owner,thread,sourceTurn);
         if (task.isEmpty() || state->pendingTasks.contains(queuedSubmissionId)) return false;
         const bool resume = state->resumingRequirement;
+        auto& drafts = state->chat.drafts;
+        auto draft = std::find_if(drafts.begin(),drafts.end(),[&](const auto& item) {
+            return item.id == state->sendingDraft;
+        });
         if (!resume) {
-            if (state->chat.drafts.isEmpty() || state->sendingDraft.isEmpty()) return false;
-            auto& draft = state->chat.drafts.last();
-            if (draft.id != state->sendingDraft || !draft.submissionId.isEmpty() ||
-                (!draft.threadId.isEmpty() && draft.threadId != thread)) return false;
-            draft.threadId = thread;
-            draft.submissionId = queuedSubmissionId;
+            if (draft == drafts.end() || !draft->submissionId.isEmpty() ||
+                (!draft->threadId.isEmpty() && draft->threadId != thread)) return false;
+            draft->threadId = thread;
+            draft->submissionId = queuedSubmissionId;
+        }
+        if (const auto* flow = dynamic_cast<const ISessionWorkflow*>(collaboration_)) {
+            auto work = flow->PreparedSessionWork(owner,thread);
+            if (!work.isEmpty()) {
+                work["submission"] = queuedSubmissionId;
+                state->pendingWork.insert(queuedSubmissionId,work);
+            }
         }
         state->pendingTasks.insert(queuedSubmissionId,task);
         QString error;
@@ -1093,7 +1102,8 @@ bool SessionModule::RecordProjectTurnSubmission(const QString& owner,const QStri
             return true;
         }
         state->pendingTasks.remove(queuedSubmissionId);
-        if (!resume) state->chat.drafts.last().submissionId.clear();
+        state->pendingWork.remove(queuedSubmissionId);
+        if (!resume) draft->submissionId.clear();
         return false;
     }
     auto job = dispatches_.find(number);

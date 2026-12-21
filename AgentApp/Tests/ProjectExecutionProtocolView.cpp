@@ -11,6 +11,7 @@
 #include "ISessionModule.h"
 #include "IToolRunModule.h"
 #include "RequirementChecks.h"
+#include "SkillSlotRecovery.h"
 #include "SessionTreeDriver.h"
 #include <QComboBox>
 #include <QAction>
@@ -56,7 +57,7 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     QString coordinatorThread_;
     QSet<QString> observed_;
     QString firstApproval_;
-    quint64 subscription_ = 0;
+    quint64 subscription_ = 0, verificationSubscription_ = 0;
     int step_ = 0;
     qsizetype outputStep_ = 0;
     bool resumedExportSent_ = false;
@@ -588,27 +589,55 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         for (auto* top : QApplication::topLevelWidgets())
             if ((window=qobject_cast<QMainWindow*>(top))) break;
         check(window && sessions_->ActiveSessionId("p")==actor,"Missing restored conversation");
-        if (variant=="older" || variant=="take") {
+        if (variant=="older" || variant=="take" || variant=="discard") {
             const auto* codec=dynamic_cast<const INativeSkills*>(adapter_);
             check(codec && chat.drafts.size()==2 && chat.drafts.first().id!=chat.drafts.last().id &&
                   sessions_->PendingSubmissionIds(actor,thread).isEmpty() &&
                   !sessions_->TaskIdentity(actor,thread,"page-1").isEmpty(),"Incorrect selective draft confirmation");
             for (int i=0;i<2;++i) {
                 const auto& draft=chat.drafts.at(i);
-                check(draft.threadId==thread && draft.text=="question-1" && draft.submissionId.isEmpty() &&
+                check(draft.threadId==thread && draft.text=="question-1 $alpha $beta $alpha" && draft.submissionId.isEmpty() &&
+                      draft.skillSpans.size()==2 && draft.skillSpans.first().start==(i ? 18 : 11) &&
+                      draft.skillSpans.last().start==(i ? 24 : 18) &&
                       draft.skills.size()==2 && codec->SkillName(draft.skills.first())==(i?"beta":"alpha") &&
                       codec->SkillName(draft.skills.last())==(i?"alpha":"beta"),"Draft text or skill order changed");
             }
-            if (variant=="take") {
-                QString error;
-                AgentDraft selected;
-                const auto id=chat.drafts.last().id;
-                check(sessions_->TakeDraft(actor,id,selected,error) && selected.id==id &&
-                      codec->EncodeSkills(selected.skills)==codec->EncodeSkills(chat.drafts.last().skills) &&
-                      !sessions_->TakeDraft(actor,id,selected,error) && !error.isEmpty() &&
-                      sessions_->Conversation(actor).drafts.size()==1 &&
-                      sessions_->Conversation(actor).drafts.first().id==chat.drafts.first().id,
-                      "Taking an identical draft consumed the wrong identity");
+            if (variant!="older") {
+                auto* box=window->findChild<QComboBox*>("unsentSelector");
+                auto* button=window->findChild<QPushButton*>("recoverUnsentButton");
+                auto* discard=window->findChild<QPushButton*>("discardDraftButton");
+                auto* input=window->findChild<QPlainTextEdit*>("messageInput");
+                check(box && button && discard && input,"Missing draft controls");
+                if (!box->isVisible()) return;
+                check(box->count()==2 && box->itemData(0)==chat.drafts.first().id &&
+                      box->itemData(1)==chat.drafts.last().id,"Delivered draft appeared in the selector");
+                for (int i=1;i>=0;--i) {
+                    box->setCurrentIndex(i);
+                    const auto& expected=chat.drafts.at(i);
+                    check(input->toPlainText().isEmpty() && box->currentData()==expected.id &&
+                          button->isVisible() && button->isEnabled(),"Wrong draft selection");
+                    button->click();
+                    check(input->toPlainText()==expected.text && discard->isVisible() && box->count()==i &&
+                          (!i || box->currentData()==chat.drafts.first().id),"Recovery removed the wrong draft");
+                    AgentDraft selected;
+                    QString error;
+                    check(sessions_->TakeDraft(actor,expected.id,selected,error) && selected.id==expected.id &&
+                          codec->EncodeSkills(selected.skills)==codec->EncodeSkills(expected.skills) &&
+                          sessions_->Conversation(actor).drafts.size()==i+1,"Loading text consumed the original");
+                    if (variant=="take") break; // Close without sending. Both must return at next cold launch.
+                    if (i==1) {
+                        const auto path=run_.filePath("profile/sessions.json");
+                        check(QFile::rename(path,path+".held") && QDir().mkdir(path),"Cannot block draft save");
+                        discard->click();
+                        check(QDir().rmdir(path) && QFile::rename(path+".held",path),"Cannot restore session store");
+                        check(input->toPlainText()==expected.text && discard->isVisible() &&
+                              sessions_->Conversation(actor).drafts.size()==2,"Failed discard lost a draft");
+                    }
+                    discard->click();
+                    check(input->toPlainText().isEmpty() && !discard->isVisible() &&
+                          !sessions_->TakeDraft(actor,expected.id,selected,error) && !error.isEmpty() &&
+                          sessions_->Conversation(actor).drafts.size()==i,"Explicit discard not durable");
+                }
                 step_=-1;
                 std::puts("Verified selective draft recovery");
                 QApplication::quit();
@@ -695,7 +724,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             check(browser->toPlainText().contains("early-report.md") && scroll->value()==scroll->maximum(),
                   "Local backtracking missed the oldest report page");
             for (int n=0;n<53;++n) {
-                check(users[n]==QString("question-%1").arg(n),"User message duplicated or out of order");
+                check(users[n]==(n==1 && variant=="older" ? QStringLiteral("question-1 $alpha $beta $alpha")
+                             : QString("question-%1").arg(n)),"User message duplicated or out of order");
                 const AgentTraceRef ref{actor,thread,QString("page-%1").arg(n),{}};
                 QStringList answers;
                 for (const auto& event : history->Timeline(ref))
@@ -816,7 +846,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
                 check(sessions_->Sessions("p").first().approvalMode==AgentApprovalMode::FullAccess,
                       "Verification lost the selected approval mode on restart");
             } else check(sessions_->SetApprovalMode(actor,AgentApprovalMode::FullAccess,error),error);
-            const auto request = QStringLiteral("运行已有测试，禁止修改代码");
+            const auto request = qEnvironmentVariableIsSet("AGENT_VERIFY_REFERENCE")
+                ? QStringLiteral("只运行本项目的单元测试，详见 README.md") : QStringLiteral("运行已有测试，禁止修改代码");
             if (ticket) {
                 CollaborationRequest order;
                 check(collaboration_->Create("p",main_,actor,request,"Report test results",{},
@@ -892,7 +923,19 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             QStringLiteral("为什么失败：请再解释一下"), QStringLiteral("为什么失败：只运行已有的测试"),
             QStringLiteral("为什么失败: 请导出报告到 result.md"),
             QStringLiteral("为什么失败：请把报告导出到 second.md"),
-            QStringLiteral("为什么失败？请将报告导出到 third.md")
+            QStringLiteral("为什么失败？请将报告导出到 third.md"),
+            QStringLiteral("为什么失败\n请查看日志"), QStringLiteral("严禁修改代码，分析项目"),
+            QStringLiteral("为什么失败？请把 `main.cpp` 修改成新版本"),
+            QStringLiteral("只运行本项目的单元测试，详见 README.md"),
+            QStringLiteral("不得修改代码，分析项目"), QStringLiteral("为什么失败？请查看日志"),
+            QStringLiteral("严禁做任何代码修改。"),
+            QStringLiteral("禁止以任何方式修改代码。"),
+            QStringLiteral("禁止直接或间接修改代码。"),
+            QStringLiteral("只运行本项目的所有单元测试，详见 README.md"),
+            QStringLiteral("为什么失败？把 `a.py` 修改好"),
+            QStringLiteral("为什么失败？把 `src/User.cpp` 改为 2。"),
+            QStringLiteral("为什么失败\n把 `a.js` 修改好"),
+            QStringLiteral("为什么失败？请说明“请修改 main.cpp”这句话是什么意思")
         };
         const auto chat = sessions_->Conversation(main_);
         if (chat.busy || !execution_->Work("p").isEmpty()) return;
@@ -920,7 +963,8 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         if (!execution_->Work("p").isEmpty()) return;
         if (!cold && !step_) {
             ++step_;
-            send(main_,QStringLiteral("只读（分析项目），请核对 Service/parcel.go。"));
+            send(main_,qEnvironmentVariableIsSet("AGENT_READ_RESTRICTED")
+                ? QStringLiteral("不得修改代码，分析项目") : QStringLiteral("只读（分析项目），请核对 Service/parcel.go。"));
             return;
         }
         const auto expected = cold ? (step_ ? 4 : 3) : (step_==1 ? 1 : step_==3 ? 2 : 3);
@@ -955,12 +999,48 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
     }
     void directAcceptance() {
         const auto phase=qEnvironmentVariable("AGENT_ACCEPTANCE_PHASE");
+        if (qEnvironmentVariable("AGENT_MISSING_FACT")=="slot") {
+            if (!SkillSlotRecovery::drive(phase,step_,main_,*sessions_,*tasks_,*collaboration_,run_)) return;
+            std::puts("Verified managed skill slot");
+            step_=-1;
+            QApplication::quit();
+            return;
+        }
         if (phase.startsWith("handoff")) return checkHandoff(phase=="handoff-restart");
         const auto chat = sessions_->Conversation(main_);
         if (chat.busy || !execution_->Work("p").isEmpty()) return;
         const auto fact = qEnvironmentVariable("AGENT_MISSING_FACT");
         const bool restore = qEnvironmentVariable("AGENT_ACCEPTANCE_PHASE")=="restore";
         if (!restore && step_==0) {
+            if (fact=="interruption" || fact=="interruption-live") {
+                // Observe the durable state synchronously, before the verification
+                // worker can deliver a callback. No polling race or fabricated verdict.
+                verificationSubscription_=collaboration_->Subscribe([this](const QString& project,qint64 number) {
+                    if (project!="p" || number || file("verification.in-progress")) return;
+                    const QDir dir(run_.filePath("profile/session-work"));
+                    for (const auto& name:dir.entryList({"*.json"},QDir::Files)) {
+                        QFile work(dir.filePath(name));
+                        check(work.open(QIODevice::ReadOnly),"Cannot read published verification");
+                        const auto record=QJsonDocument::fromJson(work.readAll()).object();
+                        if (record["verifyingTurn"].toString().isEmpty()) continue;
+                        check(record["actor"]==main_ && record["turnId"]==record["verifyingTurn"] &&
+                              work.copy(run_.filePath("verification.in-progress")),"Invalid verifying ownership");
+                        if (qEnvironmentVariable("AGENT_MISSING_FACT")=="interruption-live") {
+                            QString error;
+                            check(sessions_->Conversation(main_).canInterrupt,"Verification cannot be stopped");
+                            check(sessions_->Interrupt(main_,error),error);
+                            const auto stopped=QFileInfo(work).filePath();
+                            QFile persisted(stopped);
+                            check(persisted.open(QIODevice::ReadOnly),"Missing interrupted verification record");
+                            const auto after=QJsonDocument::fromJson(persisted.readAll()).object();
+                            const auto failed=after["acceptanceFailures"].toObject();
+                            check(!after.contains("verifyingTurn") && after["completed"]==false &&
+                                  failed.size()==1 && failed[record["turnId"].toString()].toString()
+                                    .contains(QStringLiteral("核验中断")),"Wrong interrupted verification");
+                        }
+                    }
+                });
+            }
             ++step_;
             send(main_,fact=="edits" ? QStringLiteral("在 Service/extension 里新增一个 Go 函数并构建")
                                      : QStringLiteral("运行已有测试，禁止修改代码"));
@@ -971,8 +1051,17 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
         if (!workflow || thread.isEmpty() || chat.lastTurnId.isEmpty()) return;
         const auto reason = workflow->AcceptanceFailure("p",main_,thread,chat.lastTurnId);
         if (reason.isEmpty()) return;
-        check(fact=="edits" ? reason.contains(QStringLiteral("实际文件改动")) :
-              reason.contains("mode=test"),reason);
+        if ((restore && fact=="interruption") || fact=="interruption-live") {
+            check(reason.contains(QStringLiteral("核验中断")),reason);
+            auto* requirements=dynamic_cast<IProjectRequirements*>(tasks_);
+            check(requirements,"Missing acceptance projection");
+            const auto rows=RequirementChecks::page(*requirements,"p")["items"].toArray();
+            const auto row=rows.isEmpty() ? QJsonObject{} : rows.first().toObject();
+            check(rows.size()==1 && row["needsConfirmation"]==false && row["status"]=="active" &&
+                  row["turnId"]==chat.lastTurnId && row["reason"]==reason && row["candidateId"]=="" &&
+                  row["canResume"]==true,"Interrupted verification lost its turn, reason or recovery action");
+        } else check(fact=="edits" ? reason.contains(QStringLiteral("实际文件改动")) :
+                     reason.contains("mode=test"),reason);
         check(workflow->SessionProgress(main_)["next"]==reason &&
               workflow->AcceptanceFailure("p",main_,thread,"unrelated-turn").isEmpty(),
               "Host verdict lost its original turn "+chat.lastTurnId+" reason="+reason+" progress="+
@@ -1506,7 +1595,10 @@ class ProjectExecutionProtocolView final : public AgentApp::IAgentView {
             QApplication::quit();
         }
     }
-    void Release(AgentApp::AgentViewApi*) override { if (subscription_) execution_->Unsubscribe(subscription_); }
+    void Release(AgentApp::AgentViewApi*) override {
+        if (subscription_) execution_->Unsubscribe(subscription_);
+        if (verificationSubscription_) collaboration_->Unsubscribe(verificationSubscription_);
+    }
 };
 }
 AgentViewInstance(ProjectExecutionProtocolView)

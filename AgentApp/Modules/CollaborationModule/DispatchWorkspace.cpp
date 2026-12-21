@@ -159,7 +159,7 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     writableDirectories.clear();
     error.clear();
     const auto request = records_.constFind(number);
-    const auto local = sessionWork_.value(sessionId);
+    const auto local = preparingWork_.value(sessionId,sessionWork_.value(sessionId));
     const bool direct = number > 0 && local["number"].toInteger() == number && local["project"] == projectId
         && local["actor"] == sessionId && !local["completed"].toBool() && request == records_.cend();
     if (!direct && (withdrawn_.contains(number) || request == records_.cend() || request->projectId != projectId || request->responderId != sessionId
@@ -168,7 +168,7 @@ bool CollaborationModule::PrepareWorkspace(const QString& projectId, const QStri
     const auto session = roster_->FindSession(projectId,sessionId);
     if (!session) return fail(error, QStringLiteral("工单执行会话不属于当前项目。"));
     if (direct && (session->threadId != local["thread"].toString() ||
-                   currentWork_.value(local["id"].toString()) != number))
+                   currentWork_.value(local["id"].toString()) != local.value("previousNumber").toInteger(number)))
         return fail(error,QStringLiteral("会话任务与当前线程或工作编号不符。"));
     if (!direct && session->parentSessionId.isEmpty())
         return fail(error,QStringLiteral("项目主会话不能承接执行工单。"));

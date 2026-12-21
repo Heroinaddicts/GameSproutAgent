@@ -10,6 +10,7 @@ namespace IsolatedCommand {
 #ifdef AGENT_TEST_TICKET_WRITES
 // Only the separate write-recovery test executable can close the grant pipe.
 inline void (*beforeGrant)(QProcess&) = nullptr;
+inline int commandSeconds = 180;
 #endif
 // Called on the worker with the effective target and the actual input view.
 enum class Reservation { Check, Commit, Withdraw };

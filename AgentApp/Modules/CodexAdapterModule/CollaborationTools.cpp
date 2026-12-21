@@ -931,16 +931,17 @@ void CodexAdapterModule::Collaborate(const ProjectToolCall& call, IToolRunModule
         int frozenSpecRevision = -1;
         if (!DispatchSpec(owner,*live,origin,frozenSpecRevision,error)) { done(false,error); return; }
         const auto before = collaboration_->Requests(owner.projectId,owner.id);
+        QString reuseReason;
         ok = collaboration_->Create(owner.projectId,owner.id,peerId,a["title"].toString(),a["acceptance"].toString(),
                                     a["task_id"].toString(),operation,result,error,
-                                    live->dispatch.number,live->dispatch.revision,origin,frozenSpecRevision,contract);
+                                    live->dispatch.number,live->dispatch.revision,origin,frozenSpecRevision,contract,&reuseReason);
         if (ok) {
             auto receipt = inboxSummary(result, *productSessions_);
             receipt["acceptance"] = result.acceptance;
             receipt["existing_ticket"] = std::any_of(before.cbegin(),before.cend(),[&](const CollaborationRequest& request) {
                 return request.number == result.number;
             });
-            if (!origin.turnId.isEmpty() && result.origin != origin) receipt["reuse_reason"] = "original_assignment_for_repair";
+            if (!reuseReason.isEmpty()) receipt["reuse_reason"] = reuseReason;
             done(true,json(receipt));
             return;
         }

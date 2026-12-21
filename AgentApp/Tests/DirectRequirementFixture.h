@@ -33,9 +33,15 @@ inline void buildDirect(ICollaborationModule& collaboration,ISessionWorkflow& wo
     const auto before=sha(QByteArray("package main\n"));
     const auto bytes=QByteArray("package main\n// ")+mode.toUtf8()+"\n";
     const auto after=sha(bytes);
-    const auto receipt=[](const QString& id,const QString& digest,bool ok) {
+    const auto receipt=[&](const QString& id,const QString& fileDigest,bool ok) {
+        // The edit ledger stores the file hash. Build receipts identify the
+        // compact, ordered path/hash inventory, even for a single input.
+        const QJsonArray inputs{QJsonArray{"main.go",fileDigest}};
+        const auto candidate=sha(QJsonDocument(inputs).toJson(QJsonDocument::Compact));
+        require(candidate!=fileDigest && candidate==BuildCandidate::version({{"main.go",fileDigest}}),
+                "Direct build inventory and host candidate disagree");
         return QJsonObject{{"kind","build"},{"system","go"},{"mode","test"},{"cwd","."},{"ok",ok},
-            {"exit_code",ok?0:1},{"candidate_version",digest},{"original_call_id",id},
+            {"exit_code",ok?0:1},{"candidate_version",candidate},{"original_call_id",id},
             {"reused",false},{"evidence_kind","executed"}};
     };
     const auto step=[&](const QString& action,const QJsonObject& data) {

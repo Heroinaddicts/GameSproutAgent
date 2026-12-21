@@ -130,7 +130,7 @@ def prepare(root, cases):
             sessions.append(dict(id=actor, name=actor, projectId=c.project, parentSessionId="" if actor == c.main else c.main,
                                  responsibility=actor, relativeDirectories=["."]))
         draft = dict(id=str(uuid.uuid4()),threadId=c.thread,submissionId=uuid.uuid4().hex if c.label=="pending" else "",
-                     text=c.draft,skills=[])
+                     text=c.draft,skills=[],skillSpans=[])
         sessions[-1].update(threadId=c.thread, provisional=True, drafts=[draft])
         if draft["submissionId"]:
             sessions[-1].update(taskThread=c.thread,pendingTasks={draft["submissionId"]:uuid.uuid4().hex+uuid.uuid4().hex})

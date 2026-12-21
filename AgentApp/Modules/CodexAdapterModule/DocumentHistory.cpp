@@ -15,9 +15,11 @@ void notePublished(QStringList& sources, const QString& file) {
 } // namespace
 
 bool History::needsTopic(const QString& request) const {
-    return !topicCursor.isEmpty() && !TaskIntent::explanationOnly(request) &&
-           (TaskIntent::continuation(request) ||
-            ((missingSource || lastUserTurn.isEmpty()) && OutputIntent::mayUsePriorDocument(request)));
+    if (topicCursor.isEmpty()) return false;
+    const auto decision = TaskIntent::decide(request);
+    return !decision.explanationOnly &&
+           (decision.continuation ||
+            ((missingSource || lastUserTurn.isEmpty()) && OutputIntent::mayUsePriorDocument(decision)));
 }
 
 void History::prepend(const History& older) {
@@ -35,7 +37,8 @@ void History::prepend(const History& older) {
 
 std::optional<Policy> History::plan(const AgentProject& project,
                                     const QString& text, bool user, QString& error) const {
-    if (user && TaskIntent::explanationOnly(text)) {
+    auto decision = TaskIntent::decide(text);
+    if (user && decision.explanationOnly) {
         // Bind the actual question to its own native submission. It cannot
         // replace the topic or supply new instructions for unfinished work.
         Policy answer{project.id,project.outputDirectory,{}};
@@ -43,11 +46,13 @@ std::optional<Policy> History::plan(const AgentProject& project,
         answer.explanationOnly = answer.readOnly = true;
         return answer;
     }
-    const bool continuation = user && TaskIntent::continuation(text);
-    const auto& request = continuation && !lastUserRequest.isEmpty() ? lastUserRequest : text;
+    const bool continuation = user && decision.continuation;
+    const bool hasSource = continuation && !lastUserRequest.isEmpty();
+    const auto& request = hasSource ? lastUserRequest : text;
+    if (hasSource) decision = TaskIntent::decide(request);
     // A correction is a new deliverable. Only an explicit "continue" may
     // resume an existing draft and task id. Rebind all permissions here.
-    const auto document = OutputIntent::planDocument(request, project.path, project.outputDirectory,
+    const auto document = OutputIntent::planDocument(decision, project.path, project.outputDirectory,
         user && !sources.isEmpty() ? sources.last() : QString{});
     const auto& plan = document.destination;
     if (!plan.error.isEmpty()) { error = plan.error; return std::nullopt; }
@@ -108,19 +113,20 @@ void Replay::begin() {
 }
 
 void Replay::user(History& history, const QString& turn, const QString& text) {
-    if (TaskIntent::explanationOnly(text)) return;
+    const auto decision = TaskIntent::decide(text);
+    if (decision.explanationOnly) return;
     userTurn = true;
     history.lastAttemptTurn = turn;
-    if (TaskIntent::continuation(text)) {
+    if (decision.continuation) {
         // An interrupted/failed turn can still leave a durable
         // staged prefix. Only a successful publication closes it.
         pending = priorOutput;
     } else {
         // Keep the topic through a failed correction so a
         // later "continue" can recover it after a restart.
-        if (linkedToEarlier && !OutputIntent::mayUsePriorDocument(text)) linkedToEarlier = false;
+        if (linkedToEarlier && !OutputIntent::mayUsePriorDocument(decision)) linkedToEarlier = false;
         if (!sources.isEmpty() &&
-            !OutputIntent::planDocument(text, projectRoot, outputDirectory,
+            !OutputIntent::planDocument(decision, projectRoot, outputDirectory,
                                         sources.last()).usesPriorDocument())
             sources.clear();
         history.lastUserRequest = text;
