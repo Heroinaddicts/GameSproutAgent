@@ -1,6 +1,8 @@
 """Replay GA21 regressions through production receipt projection and process admission."""
 import http.client
+import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,8 +11,8 @@ import unittest
 from unittest.mock import patch
 
 from BudgetRelayTests import Backend, request
-from CoordinatorOutputTests import CheckedServer, Upstream, running
-from RecoveredReadTests import RecoveredReadFixture, digest
+from CoordinatorOutputTests import CheckedServer, Upstream, running, ticket_declarations
+from RecoveredReadTests import RecoveredReadFixture, digest, tool_call
 from TicketWorkStateTests import fixture_path, publish_build_inputs, relay_process, save
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"Modules/ContextBudgetModule"))
@@ -131,6 +133,7 @@ class ExecutionFacts(unittest.TestCase):
     def test_manifest_is_bound_to_executor(self):
         self.build("green")
         manifest = fixture_path(self.directory/"build-inputs-2.json")
+        self.assertEqual(fixture_path(manifest),manifest)
         valid = json.loads(manifest.read_bytes())
         for field, value in (("root","/unbound"),("callId","other"),("workspaceId","foreign"),
                              ("revision",3),("execution","0"*64),("source_read_only",False),
@@ -170,35 +173,56 @@ class ExecutionFacts(unittest.TestCase):
         self.assertEqual(self.progress.get("unresolved_build_count",0),0)
         self.check_external_addition()
 
-    @unittest.skipUnless(sys.platform=="darwin","macOS controlled Git")
     def test_git_ignored_and_untracked_inputs(self):
-        # Use the existing index read-only. Only the fixture supplies working
-        # files. No git init, index update, checkout or writes to the source tree.
+        # The entire repository and index belong to this disposable project.
         root = self.f.workspace
         (root/".gitignore").write_text("output/\n*.generated\n")
         self.build("red","failed")
         self.build("green")
+        spec = importlib.util.spec_from_file_location("deployment_tools",
+                    Path(__file__).resolve().parents[1]/"Tools/Codex/build_tools.py")
+        tools = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tools)
+        git = tools._executable("git")
+        for command in (["init","--quiet","--template="],["add","--",self.f.path]):
+            subprocess.run([git,"-C",root,*command],env=tools._environment(git),check=True,capture_output=True)
         (root/"output").mkdir()
         (root/"output/report.cpp").write_bytes(b"ignored")
         (root/"src/ignored.generated").write_bytes(b"ignored")
         (root/".env").write_bytes(b"excluded")
-        checkout = Path(__file__).resolve().parents[2]
         invoke = subprocess.run
         def readonly_listing(args,**options):
-            self.assertEqual(args,["/usr/bin/git","-C",str(root),*ticket.source_rules.git_args])
+            self.assertEqual(args,[str(git),"-C",str(ticket.io_path(root)),*ticket.source_rules.git_args])
             self.assertIn("--no-optional-locks",args)
             self.assertIn("--exclude-standard",args)
-            self.assertEqual(options["env"],{"GIT_TERMINAL_PROMPT":"0"})
-            return invoke([*args[:3],"--git-dir="+str(checkout/".git"),"--work-tree="+str(root),
-                           *args[3:]],**options)
-        with patch.object(ticket.source_rules,"repository",return_value=root), \
+            env = options["env"]
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"],"0")
+            self.assertFalse({"GIT_DIR","GIT_WORK_TREE","GIT_CONFIG_COUNT"} & env.keys())
+            self.assertNotIn(str(root),env.get("PATH",""))
+            return invoke(args,**options)
+        with patch.dict(os.environ,PATH=str(root),GIT_DIR=str(root/"not-git"),
+                        GIT_WORK_TREE=str(root/"not-here"),GIT_CONFIG_COUNT="23"), \
              patch.object(subprocess,"run",side_effect=readonly_listing) as called:
             state = self.state()
             self.assertTrue(state["last_build"]["current"],state)
+            self.assertEqual(state["current_build"]["call_id"],"green")
             self.assertIsNone(state["last_failure"])
             self.assertEqual(state.get("unresolved_build_count",0),0)
             self.check_external_addition()
             self.assertEqual(called.call_count,3)
+            self.file.write_bytes(b"modified")
+            self.assertFalse(self.state()["last_build"]["current"])
+            self.assertNotIn("current_unknown",self.progress["last_build"])
+            self.file.write_bytes(self.original)
+            self.assertTrue(self.state()["last_build"]["current"])
+            self.file.unlink()
+            self.assertFalse(self.state()["last_build"]["current"])
+            self.assertNotIn("current_unknown",self.progress["last_build"])
+        if os.name=="nt":
+            with patch("winreg.OpenKey",side_effect=FileNotFoundError),patch.object(subprocess,"run") as child:
+                self.assertTrue(self.state()["last_build"]["current_unknown"])
+                self.assertIsNone(self.progress["current_build"])
+                child.assert_not_called()
 
     def test_incomplete_verification_is_not_an_unresolved_failure(self):
         self.build("red","failed")
@@ -293,6 +317,92 @@ class ExecutionFacts(unittest.TestCase):
             self.policy().check_process("ticket_build",TEST)
         self.build("lost","cancelled",code="PROCESS_INTERRUPTED",processSettled=True)
         self.policy().check_process("ticket_build",TEST)
+
+    def test_export_uses_latest_original_even_beyond_the_visible_draft_window(self):
+        f = self.f
+        settings = f.root/"budget/policy.json"
+        policy = json.loads(settings.read_bytes())
+        ctx = policy["agents"][f.actor]["pinnedContext"]
+        ctx.update(output_only=True,workspace_mode="project",ticket_output_directory="src",
+                   output_directory=str(f.workspace/"src"))
+        save(settings,policy)
+        def stage(key,path,kind,previous=None,**overrides):
+            args = dict(path=path,kind=kind,text="draft-private")
+            if previous:
+                args["previous_id"] = previous
+            handle = digest("\0".join((overrides.get("thread",f.thread),"prior",key)).encode())
+            parts = 2 if previous else 1
+            f.record(key,"prior","ticket_stage_text",args,
+                     dict(ok=True,path=path,kind=kind,draft_id=handle,parts=parts,bytes=parts*13),**overrides)
+            return handle
+        paths = [f"src/doc-{i}.md" for i in range(17)]
+        ids = [stage(f"part-{i}",path,"more" if i==0 else "file") for i,path in enumerate(paths)]
+        state = self.state(output_context=ctx)
+        visible = state["saved_drafts"]
+        self.assertEqual([d["draft_id"] for d in visible],ids[1:])
+        declarations = ticket_declarations(relay)
+        # Even if a stale public summary is present it cannot prove the handle.
+        # A corrected single call also uses the private evidence.
+        state["workflow"] = {"allowed_tools":["ticket_create_file"]}
+        batch = relay.BatchPolicy("execute",dict(tools=[declarations["ticket_create_file"]]),
+                                  ticket_context=dict(ctx,work_state=state))
+        batch.corrected = True
+        def commit(path,handle):
+            args = dict(path=path,draft_id=handle)
+            return batch.ticket_proposal(tool_call("commit","ticket_create_file",args),args,standalone=True)
+        with self.assertRaises(relay.BatchError):
+            commit(paths[1],ids[1])
+        batch.evidence = self.evidence
+        self.assertEqual(commit(paths[1],ids[1])["draft_id"],ids[1])
+        with self.assertRaises(relay.BatchError):
+            commit(paths[0],ids[0])
+        payload = f.payload("morning",f.opening("morning"))
+        payload["tools"].extend(declarations[name] for name in ("ticket_stage_text","ticket_create_file"))
+        backend = CheckedServer(("127.0.0.1",0),Backend)
+        backend.counted,backend.forwarded = [],[]
+        with running(backend), relay_process(Path(relay.__file__),f.root,backend) as endpoint:
+            def propose(path,handle,expected,*,commit=False):
+                name = "ticket_create_file" if commit else "ticket_stage_text"
+                args = dict(path=path,draft_id=handle) if commit else dict(
+                    path=path,previous_id=handle,kind="file",text="tail")
+                item = tool_call(str(len(backend.forwarded)),name,args)
+                backend.output = [item]
+                count = len(backend.forwarded)
+                status,reply = request(endpoint,payload,f.thread)
+                self.assertEqual(status,expected,reply)
+                self.assertEqual(len(backend.forwarded),count+1)
+                if expected==200:
+                    self.assertEqual(reply["output"],[item])
+                else:
+                    self.assertNotIn("output",reply)
+                    self.assertNotIn(handle,str(reply))
+            propose(paths[0],ids[0],200)
+            for body in (backend.forwarded[-1],backend.counted[-1]):
+                self.assertNotIn(ids[0],str(body))
+                self.assertNotIn("draft-private",str(body))
+            propose(paths[-1],ids[-1],200,commit=True)
+            propose(paths[1],ids[0],400)
+            propose(paths[0],ids[0],400,commit=True)
+            propose(paths[1],ids[1],400)
+            newer = stage("finish",paths[0],"file",ids[0])
+            propose(paths[0],ids[0],400)
+            propose(paths[0],newer,200,commit=True)
+            self.assertEqual(self.state(output_context=ctx)["saved_drafts"][-1]["draft_id"],newer)
+            self.assertNotIn(ids[1],str(self.progress["saved_drafts"]))
+            batch.evidence = self.evidence
+            self.assertEqual(commit(paths[1],ids[1])["draft_id"],ids[1])
+            propose(paths[1],ids[1],200,commit=True)
+            for changes in (dict(workspaceId="unbound"),dict(ticketRevision=1),dict(thread="another")):
+                with self.subTest(changes=changes):
+                    wrong = stage("invalid",paths[0],"file",**changes)
+                    propose(paths[0],wrong,400,commit=True)
+                    del f.manifest.entries[wrong]
+                    f.manifest.publish()
+                    propose(paths[0],newer,200,commit=True)
+            original = fixture_path(f.root/"project-tool-runs"/digest(f.actor.encode())/(ids[1]+".json"))
+            original.write_bytes(original.read_bytes()+b" ")
+            propose(paths[1],ids[1],400,commit=True)
+            self.assertTrue(self.state(output_context=ctx)["receipt_evidence_unavailable"])
 
     def test_untagged_compaction_restores_only_whole_authenticated_pairs(self):
         f = self.f

@@ -213,7 +213,7 @@ struct TicketWriteFixture {
 
     void restart() { tools.Release(nullptr); } // Clear memory and reopen receipts from the same data directory.
 
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     void useParentFixture(const QString& base) {
         check(temp.remove(),"unused child fixture");
         root=base+"/project";
@@ -1079,7 +1079,9 @@ add_test(NAME current COMMAND /bin/true)
     check(!TicketBuildEvidence::verifyInputs(f.root,true,inputs,error),"new source retained stale candidate");
     qInfo()<<"Verified filtered and empty-directory independence, new source and live input witness"<<candidate;
 }
+#endif
 
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
 ProjectToolCall isolationTest(TicketWriteFixture& f,QString id,QString turn="turn",QString cwd="Owner") {
     auto c=f.call(id,"ticket_build",{});
     c.turnId=turn;
@@ -1108,22 +1110,69 @@ void interruptedBuild() {
     const auto lease=before["processLease"].toObject();
     const auto name=lease["name"].toString();
     check(before["status"]=="running" && name.size()==32 && QFileInfo::exists(pending),"process did not reserve");
-    const auto exchange=CommandScratch::exchangeTarget().directory+"/.agentapp-scratch/"+name;
     const auto staging=prior.scratchDirectory+"/.agentapp-scratch/"+name;
+#ifdef Q_OS_MACOS
+    const auto exchange=CommandScratch::exchangeTarget().directory+"/.agentapp-scratch/"+name;
+#else
+    const auto proof=staging+"/process.retired";
+    const auto retired=[&] {
+        return IsolatedCommand::guestRetired(lease,CommandScratch::retirementWitness(
+            {prior.scratchDirectory,prior.scratchDriveIdentity,base},name));
+    };
+    check(TicketBuildEvidence::digest(lease["guest"].toString()) && lease["launcher"].toInteger()>0 &&
+          lease["created"].toString().toULongLong()>0,"missing WSL instance or launcher identity");
+#endif
     QFile held(staging+".lease");
     check(held.open(QIODevice::ReadOnly),"worker lease");
     bool started=false;
     while (!deadline.hasExpired() && !owner.waitForFinished(20)) {
+#ifdef Q_OS_MACOS
         QFile out(exchange+"/exchange/out");
         if (out.open(QIODevice::ReadOnly) && out.readAll().contains("ACTUAL_BUILD")) { started=true; break; }
+#else
+        if (QFileInfo::exists(base+"/observed")) { started=true; break; }
+#endif
     }
     check(started,"crash did not follow actual guest execution");
+#ifdef Q_OS_WIN
+    check(!IsolatedCommand::launcherRetired(lease) && !retired(),
+          "active WSL build was reported retired");
+#endif
     owner.kill();
+#ifdef Q_OS_WIN
+    OVERLAPPED range{};
+    check(owner.waitForFinished(3000) && LockFileEx(reinterpret_cast<HANDLE>(_get_osfhandle(held.handle())),
+          LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&range),"failed to seize interrupted worker lease");
+#else
     check(owner.waitForFinished(3000) && ::flock(held.handle(),LOCK_EX|LOCK_NB)==0,"failed to interrupt tool owner");
+#endif
     auto& runner=static_cast<IIsolatedCommand&>(f.tools);
     QString error;
     auto prepare=[&]{return runner.PrepareReceipts("demo","actor",1,1,error);};
     const auto barrier=version(pending);
+#ifdef Q_OS_WIN
+    QDeadlineTimer retirement(15000);
+    while ((!retired() || !IsolatedCommand::launcherRetired(lease))
+           && !retirement.hasExpired()) QThread::msleep(50);
+    check(retired() && IsolatedCommand::launcherRetired(lease),
+          "WSL launcher or guest tree retirement unconfirmed after owner loss");
+    {
+        const auto locked=stateReader(path,false);
+        const auto unlock=qScopeGuard([&] { CloseHandle(locked); });
+        check(!prepare() && load(path)==before && QFileInfo::exists(staging),
+              "locked original retired without a durable witness");
+    }
+    check(QFile::rename(proof,proof+".held"),"hold supervisor witness");
+    held.close();
+    CommandScratch::recoverRegistered(base);
+    check(!prepare() && QFileInfo::exists(staging) && load(path)==before,
+          "missing guest proof admitted execution or allowed a sweep to consume the lease");
+    writeFile(proof,QByteArray(32,'x'));
+    check(!prepare() && QFileInfo::exists(staging) && load(path)==before,"unrelated guest proof was trusted");
+    check(QFile::remove(proof) && QFile::rename(proof+".held",proof),"restore supervisor witness");
+    check(held.open(QIODevice::ReadOnly) && LockFileEx(reinterpret_cast<HANDLE>(_get_osfhandle(held.handle())),
+          LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&range),"hold recovered lease");
+#endif
     check(!prepare() && load(path)["status"]=="unknown" && version(pending)==barrier,"live lease did not block");
     const auto blocked=isolationTest(f,"blocked","next");
     int rejected=0;
@@ -1148,9 +1197,15 @@ void interruptedBuild() {
           && output(settled)["code"]=="PROCESS_INTERRUPTED" && settled["processAction"]==before["processAction"]
           && settled["processCandidate"]==before["processCandidate"] && version(pending)==barrier,
           "owner loss did not yield an explicit, verifiable interruption");
-    check(!QFileInfo::exists(staging) && !QFileInfo::exists(staging+".lease") && !QFileInfo::exists(exchange) &&
-          !QFileInfo::exists(exchange+".lease") && !QFileInfo::exists(base+"/command-scratch/"+name+".json"),
+    check(!QFileInfo::exists(staging) && !QFileInfo::exists(staging+".lease") &&
+          !QFileInfo::exists(base+"/command-scratch/"+name+".json") && settled["processLease"]==lease,
           "settlement preceded lease cleanup");
+#ifdef Q_OS_MACOS
+    check(!QFileInfo::exists(exchange) && !QFileInfo::exists(exchange+".lease"),"exchange not retired");
+#else
+    check(!QFileInfo::exists(proof) && IsolatedCommand::guestRetired(lease,settled["processRetirement"].toString()),
+          "WSL proof not captured before cleanup");
+#endif
     f.restartAndReplay(prior,settled);
     const auto digest=version(path);
     auto run=[&](const ProjectToolCall& call) {
@@ -1164,6 +1219,28 @@ void interruptedBuild() {
     check(duplicate["started"]==false && output(duplicate)["code"]=="DUPLICATE_ACTION","old operation replayed");
     auto other=run(isolationTest(f,"other","next","Owner/Other"));
     check(other["status"]=="completed" && version(pending)==barrier,"unrelated verification altered prior target");
+#ifdef Q_OS_WIN
+    const auto noScratch=[&] {
+        for (const auto& directory : {base+"/command-scratch",prior.scratchDirectory+"/.agentapp-scratch"})
+            check(QFileInfo(directory).isDir() && QDir(directory).isEmpty(QDir::AllEntries | QDir::Hidden |
+                  QDir::System | QDir::NoDotAndDotDot),"abandoned lease or guest witness");
+    };
+    for (bool afterGrant : {false,true}) {
+        auto stop=isolationTest(f,afterGrant ? "post-grant" : "pre-grant","cancel");
+        stop.cancelled=std::make_shared<std::atomic_bool>(false);
+        static std::shared_ptr<std::atomic_bool> cancelled;
+        cancelled=stop.cancelled;
+        IsolatedCommand::beforeGrant=afterGrant ? +[](QProcess& process) {
+            QObject::connect(&process,&QProcess::readyReadStandardOutput,&process,[] { cancelled->store(true); });
+        } : +[](QProcess&) { cancelled->store(true); };
+        const auto reset=qScopeGuard([] { IsolatedCommand::beforeGrant=nullptr; cancelled.reset(); });
+        const auto cancelledRow=run(stop);
+        check(cancelled->load() && cancelledRow["status"]=="cancelled" &&
+              cancelledRow.contains("processAction")==afterGrant && (afterGrant || version(pending)==barrier),
+              "cancellation crossed the execution grant");
+        noScratch();
+    }
+#endif
     writeFile(f.target,"changed candidate");
     auto retry=run(isolationTest(f,"retry","next"));
     check(retry["status"]=="completed" && output(retry)["reused"]==false &&
@@ -1177,9 +1254,14 @@ void interruptedBuild() {
           body["candidate_version"]==retry["processCandidate"] && body["candidate_version"]==timeout["processCandidate"]
           && body["system"]=="cmake" && body["mode"]=="test" && body["cwd"]=="Owner" &&
           !TicketBuildEvidence::settled(f.ticket,1,error),"timeout lost target, pending or candidate");
+#ifdef Q_OS_WIN
+    noScratch();
+#endif
     qInfo("Verified owner crash, live lease refusal, modified revision refusal, no replay, fresh candidate and timeout evidence");
 }
+#endif
 
+#ifdef Q_OS_MACOS
 void exportBoundaries() {
     TicketWriteFixture f;
     const auto out = QFileInfo(f.root).absolutePath()+"/reports";
@@ -1568,14 +1650,34 @@ void uncertainPublication() {
 int main(int argc,char** argv) {
     QCoreApplication app(argc,argv);
     try {
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
         if (app.arguments().value(1)=="--interrupted-owner" && app.arguments().size()==3) {
             TicketWriteFixture f;
             f.useParentFixture(app.arguments().at(2));
+#ifdef Q_OS_WIN
+            // Observe a real CMake message on the WSL pipe without consuming
+            // any of the bytes the tool itself must still receive.
+            IsolatedCommand::beforeGrant=[](QProcess& process) {
+                QObject::connect(&process,&QProcess::readyReadStandardOutput,&process,
+                    [&process,seen=QByteArray{}]() mutable {
+                        seen+=process.peek(4096);
+                        if (seen.contains("ACTUAL_BUILD"))
+                            writeFile(QCoreApplication::arguments().at(2)+"/observed","started");
+                    });
+            };
+#endif
             f.execute(isolationTest(f,"prior"),[](bool,const QString&){});
             f.collectCommand();
             return 1;
         }
+#endif
+#ifdef Q_OS_WIN
+        if (app.arguments().contains("--interrupted-build")) {
+            interruptedBuild();
+            return 0;
+        }
+#endif
+#ifdef Q_OS_MACOS
         if (app.arguments().contains("--isolation-contracts")) {
             writerGuards();
             buildViews();

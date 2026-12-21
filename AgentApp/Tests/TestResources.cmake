@@ -23,6 +23,8 @@ endfunction()
 if(AGENTAPP_TEST_LINUX_ISOLATION OR APPLE)
     if(APPLE)
         agent_test_lock(isolation Agent.Tools.IsolationContracts)
+    elseif(WIN32)
+        agent_test_lock(isolation Agent.Tools.InterruptedBuild)
     endif()
     # VerificationOnly gains AGENT_VERIFY_GO and ProjectProtocol gains
     # AGENT_VERIFY_ISOLATED_EXEC only in this configuration. DirectResume stops

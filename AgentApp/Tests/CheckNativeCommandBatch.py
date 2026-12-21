@@ -7,13 +7,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 import threading
 import time
 
 from CheckNativeOutputBatch import Peer, answer, call, check_usage
 from CheckNativeWindowsCommand import (assert_private_home, cleaned, encode, inspect_menu,
                                        prepare_driver, receipt_text, scratch_path, setup)
+from SessionTaskFixture import temporary_directory
 
 
 class BatchPeer(Peer):
@@ -70,12 +70,8 @@ def run(agent, driver, root, peer, output):
     def poll(label, key):
         return call("write_stdin",key,session_id=ids[label],chars="",yield_time_ms=100)
 
-    def poll_first(request):
-        ids["a"] = running(request,"a")
-        return [poll("a","pending")]
-
     def start_second(request):
-        assert running(request,"pending") == ids["a"]
+        ids["a"] = running(request,"a")
         return [launch("b",True)]
 
     def rejected(request):
@@ -86,6 +82,14 @@ def run(agent, driver, root, peer, output):
 
     def corrected(request):
         assert [i for i in request["input"] if i.get("call_id")] == seen
+        assert request["parallel_tool_calls"] is False
+        assert not (project/"started-rejected").exists()
+        # The one-use correction admits only one action. Keep both processes
+        # behind the barrier until the kernel returns this poll's receipt.
+        return [poll("a","pending")]
+
+    def drain(request):
+        assert running(request,"pending") == ids["a"]
         assert not (project/"started-rejected").exists()
         # A running native ID can precede the first instruction in PowerShell.
         deadline = time.monotonic()+5
@@ -101,8 +105,8 @@ def run(agent, driver, root, peer, output):
         return [poll("a","tail_a"),poll("b","tail_b")]
 
     peer.stage, peer.calls, peer.forwarded_correction = "batch", [], False
-    peer.plan = [[launch("one")],[launch("two")],[launch("a",True)],poll_first,start_second,
-                 rejected,corrected,answer("done",prompt)]
+    peer.plan = [[launch("one")],[launch("two")],[launch("a",True)],start_second,
+                 rejected,corrected,drain,answer("done",prompt)]
     peer.started = time.monotonic()
     try:
         result = subprocess.run(program,cwd=root,env=dict(env,AGENT_BATCH_PROMPT=prompt,AGENT_BATCH_WATCH_COMMANDS="1"),
@@ -112,7 +116,7 @@ def run(agent, driver, root, peer, output):
         raise
     finally:
         # The host owns the process tree. Also release the fixture barrier if
-        # the host itself exited abnormally before the correction was returned.
+        # the host itself exited abnormally before the drain step.
         if not (project/"finish").exists():
             (project/"finish").touch()
         for path in (profile/"project-commands").glob("*.json"):
@@ -125,16 +129,20 @@ def run(agent, driver, root, peer, output):
     assert result.returncode == 0 and b"Memory isolation turns finished" in log, (paths,log[-1600:])
     assert paths == ["/v1/responses/input_tokens","/v1/responses"]*8, paths
     assert not peer.plan and not peer.forwarded_correction
-    check_usage(profile,[False]*6+[True,False])
+    check_usage(profile,[False]*5+[True,False,False])
     for _,body in peer.calls:
         assert Path(inspect_menu(body,True)["output_directory"]) == output
         assert all(key not in str(body) for key in ("call_rejected","call_unreleased","started-rejected"))
-    before, retry, final = [body for _,body in peer.calls[1::2]][-3:]
+    before, retry, pending, final = [body for _,body in peer.calls[1::2]][-4:]
     assert before["tools"] == retry["tools"]
     assert any(i.get("role")=="developer" and i not in before["input"] for i in retry["input"])
-    expected = ["call_"+k for k in ("one","two","a","pending","b","tail_a","tail_b")]
+    expected = ["call_"+k for k in ("one","two","a","b","pending","tail_a","tail_b")]
     for kind in ("function_call","function_call_output"):
+        assert [i["call_id"] for i in pending["input"] if i.get("type")==kind] == expected[:-2]
         assert [i["call_id"] for i in final["input"] if i.get("type")==kind] == expected
+    polls = [json.loads(i["arguments"]) for i in final["input"]
+             if i.get("type")=="function_call" and i.get("name")=="write_stdin"]
+    assert [(p["session_id"],p["chars"]) for p in polls] == [(ids[k],"") for k in ("a","a","b")]
     for k,key in (("one","one"),("two","two"),("a","tail_a"),("b","tail_b")):
         text = receipt_text(final,"call_"+key)
         assert "tail-"+k in text and f"Process exited with code {17 if k=='a' else 0}" in text, text
@@ -159,8 +167,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     assert os.name == "nt"
     args.scratch.mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="pair-",dir=args.scratch.resolve()) as tmp:
-        root = Path(tmp)
+    with temporary_directory(prefix="pair-",dir=args.scratch.resolve()) as root:
         target = nullcontext((root,None))
         if args.mapped_parent:
             from CheckMappedRoot import workspace

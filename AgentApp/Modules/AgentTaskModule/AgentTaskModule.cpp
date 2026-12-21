@@ -5,6 +5,7 @@
 #include "IProjectExecutionModule.h"
 #include "IProjectModule.h"
 #include "ISessionRoster.h"
+#include "../Shared/AgentRecordLoader.h"
 #include "../Shared/ProjectFileAccess.h"
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -54,12 +55,13 @@ bool AgentTaskModule::Launch(AgentApp::AgentModuleApi*) {
     QTemporaryFile probe(dir.filePath(".write-XXXXXX"));
     if (root.resolved.isEmpty() || !probe.open() || probe.write("1", 1) != 1 || !probe.flush() || !probe.remove())
         return false;
-    for (const auto& file : dir.entryInfoList({"*.json"}, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot)) {
-        QFile input(file.filePath());
-        QJsonObject obj;
-        if (!ProjectFileAccess::isLink(file) && file.isFile() && input.open(QIODevice::ReadOnly) &&
-            ProjectFileAccess::openedWithin(root.resolved, input))
-            obj = QJsonDocument::fromJson(input.readAll()).object();
+    const auto files = dir.entryInfoList({"*.json"}, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    const auto open = [path = root.resolved](const QFileInfo& file, QFile& input) {
+        return !ProjectFileAccess::isLink(file) && file.isFile() && input.open(QIODevice::ReadOnly) &&
+               ProjectFileAccess::openedWithin(path, input);
+    };
+    AgentRecordLoader::forEach(files, open, [this](const QFileInfo& file, const AgentRecordLoader::Record& record) {
+        const auto& obj = record.object;
         AgentTaskRecord r;
         r.id = obj["id"].toString();
         r.sessionId = obj["session"].toString();
@@ -74,7 +76,7 @@ bool AgentTaskModule::Launch(AgentApp::AgentModuleApi*) {
         const auto derived = taskId(r.sessionId, r.parentThreadId, r.parentTurnId, r.callId);
         auto expected = encode(r);
         expected.insert("version", 1);
-        if (input.error() != QFileDevice::NoError || obj != expected || file.fileName() != r.id + ".json" ||
+        if (record.error != QFileDevice::NoError || obj != expected || file.fileName() != r.id + ".json" ||
             r.id != derived || r.sessionId.isEmpty() || r.parentThreadId.isEmpty() || r.parentTurnId.isEmpty() ||
             r.callId.isEmpty() || r.cwd.isEmpty() || r.createdMs <= 0 || !valid(r.spec) ||
             (r.spec.kind == "test" && !r.spec.verificationOnly)) {
@@ -87,11 +89,11 @@ bool AgentTaskModule::Launch(AgentApp::AgentModuleApi*) {
             reservedIds_.insert(file.completeBaseName().toLower());
             reservedIds_.insert(r.id.toLower());
             reservedIds_.insert(derived);
-            continue;
+            return;
         }
         records_.insert(r.id, r);
         bySession_[r.sessionId].append(r);
-    }
+    });
     for (auto& rows : bySession_) std::sort(rows.begin(), rows.end(), earlier);
     if (collaboration_) {
         factsSubscription_ = collaboration_->Subscribe([this](const QString& project, qint64) {

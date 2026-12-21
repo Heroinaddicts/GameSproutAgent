@@ -102,6 +102,36 @@ public:
             env.insert(key,QDir::toNativeSeparators(filePath(QString::fromLatin1(key).toLower())));
     }
 
+    // WSL can outlive the Windows owner. Fence its registered copy before G,
+    // while both locks are held. Only a proven stop may lift the fence.
+    bool fenceProcess(bool active) {
+        if (!isValid() || !registration_.seek(0)) return false;
+        auto record = QJsonDocument::fromJson(registration_.readAll()).object();
+        if (record.isEmpty() || registration_.error()!=QFile::NoError) return false;
+        if (active) record["unconfirmed"] = true;
+        else record.remove("unconfirmed");
+        const auto bytes = QJsonDocument(record).toJson(QJsonDocument::Compact);
+        return registration_.seek(0) && registration_.write(bytes)==bytes.size()
+            && registration_.resize(bytes.size()) && registration_.flush();
+    }
+
+#ifdef Q_OS_WIN
+    // A guest proof is outside the mounted workspace, inside the exact
+    // leased directory. Its contents must still match the READY commitment.
+    static QString retirementWitness(const Target& target,const QString& name) {
+        if (!validId(name)) return {};
+        ProjectFileAccess::DirectoryPins pins;
+        auto path=scratchRoot(target,pins,false);
+        if (path.isEmpty() || !ProjectFileAccess::pinChild(path,name,false,pins)) return {};
+        QFile file(path+"/process.retired");
+        if (ProjectFileAccess::isLink(QFileInfo(file)) || !file.open(QIODevice::ReadOnly) ||
+            !ProjectFileAccess::openedWithin(path,file,pins.drive.get()) || file.size()!=32) return {};
+        const auto bytes=file.read(33);
+        if (bytes.size()!=32 || file.error()!=QFile::NoError || !pins.current()) return {};
+        return QString::fromLatin1(bytes.toHex());
+    }
+#endif
+
     // A failed tree stop is not an abandoned lease. Keep the private
     // registration for diagnosis, and exclude it from automatic recovery.
     void preserve() {
@@ -109,10 +139,7 @@ public:
         const auto name = registration_.fileName();
         // Mark it under the registry lock. QFile::rename can close the file
         // before the rename, allowing a concurrent sweep to claim the lease.
-        auto record = registration_.seek(0) ? QJsonDocument::fromJson(registration_.readAll()).object() : QJsonObject{};
-        record["unconfirmed"] = true;
-        const auto bytes = QJsonDocument(record).toJson(QJsonDocument::Compact);
-        const bool marked = registration_.seek(0) && registration_.write(bytes)==bytes.size() && registration_.flush();
+        const bool marked = fenceProcess(true);
         if (!registration_.rename(name + ".unconfirmed") && !marked)
             qWarning() << "Unable to mark the unconfirmed process lease" << name;
         path_.clear();
@@ -153,7 +180,9 @@ public:
     }
 
     int leaseDescriptor() const { return lease_.handle(); }
+#endif
 
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     // Only a caller that has proved the managed session empty may retry
     // recovery of this specific previously unconfirmed registration.
     static bool confirmReleased(const Target& target,const QString& name) {

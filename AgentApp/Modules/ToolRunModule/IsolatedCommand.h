@@ -13,8 +13,12 @@ inline void (*beforeGrant)(QProcess&) = nullptr;
 inline int commandSeconds = 180;
 #endif
 // Called on the worker with the effective target and the actual input view.
-enum class Reservation { Check, Commit, Withdraw };
+enum class Reservation { Check, Commit, Withdraw, Retire };
 using Reserve = std::function<bool(const QJsonObject&,Reservation,QString&)>;
+#ifdef Q_OS_WIN
+bool launcherRetired(const QJsonObject& lease);
+bool guestRetired(const QJsonObject& lease,const QString& witness);
+#endif
 class ChildTestGrant final {
     friend class ::ToolRunModule;
     explicit ChildTestGrant(const QString& id) : execution(id) {}

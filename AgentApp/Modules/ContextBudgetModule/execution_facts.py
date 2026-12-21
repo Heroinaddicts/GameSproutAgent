@@ -3,6 +3,7 @@ from collections import deque
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import stat
 import subprocess
@@ -80,6 +81,41 @@ def process_header(row, header):
     return True
 
 
+def _machine_directory(key, name):
+    import winreg
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,key,0,winreg.KEY_READ | view) as handle:
+                value,kind = winreg.QueryValueEx(handle,name)
+                if kind == winreg.REG_SZ and Path(value).is_absolute():
+                    return Path(value)
+        except OSError:
+            continue
+    return None
+
+
+def _git_command():
+    # Same installation order as TicketSource::machineGit and the deployment
+    # tool. Remote inference and project settings never select the executable.
+    env = {"GIT_TERMINAL_PROMPT":"0"}
+    if os.name != "nt":
+        return "/usr/bin/git",env
+    roots = [_machine_directory(r"SOFTWARE\GitForWindows","InstallPath")]
+    for name in ("ProgramFilesDir","ProgramFilesDir (x86)"):
+        base = _machine_directory(r"SOFTWARE\Microsoft\Windows\CurrentVersion",name)
+        if base:
+            roots.append(base/"Git")
+    for root in roots:
+        if root:
+            for folder in ("cmd","bin"):
+                program = root/folder/"git.exe"
+                if program.is_file() and os.access(program,os.X_OK):
+                    env.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_ATTR_NOSYSTEM="1",
+                               GIT_NO_REPLACE_OBJECTS="1")
+                    return str(program),env
+    raise FileNotFoundError("无法定位受控的 Git 程序")
+
+
 class SourceRules:
     """Use the host's TicketPaths rules and TicketSource read-only Git invocation."""
     device = re.compile(r"^(con|prn|aux|nul|conin\$|conout\$|clock\$|(com|lpt)[0-9¹²³])\s*(\.|$)",re.I)
@@ -121,9 +157,11 @@ class SourceRules:
     def git_files(self, workspace, root, deadline):
         # No PATH lookup, inherited Git overrides, credentials or hooks. The
         # caller must never turn an incomplete listing into a changed input.
-        result = subprocess.run(["/usr/bin/git","-C",str(workspace),*self.git_args],
-                                env={"GIT_TERMINAL_PROMPT":"0"}, stdin=subprocess.DEVNULL,
-                                capture_output=True,timeout=max(0,deadline-time.monotonic()))
+        program,env = _git_command()
+        result = subprocess.run([program,"-C",str(workspace),*self.git_args],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0,
+                                timeout=max(0,deadline-time.monotonic()))
         listing = result.stdout
         if (result.returncode or result.stderr or listing and not listing.endswith(b"\0")
                 or not listing and root!=workspace and any(workspace.iterdir())):
@@ -144,11 +182,11 @@ class SourceRules:
             try:
                 for part in parts:
                     actual = actual/part
-                    mode = actual.lstat().st_mode
-                    if stat.S_ISLNK(mode):
+                    info = actual.lstat()
+                    if stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                         break
                 else:
-                    if stat.S_ISREG(mode):
+                    if stat.S_ISREG(info.st_mode):
                         yield path
             except (FileNotFoundError,NotADirectoryError):
                 continue

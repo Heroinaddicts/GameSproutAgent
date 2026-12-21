@@ -174,7 +174,9 @@ class ToolEvidenceTests(unittest.TestCase):
     def test_ticket_and_direct_work_require_matching_workspace_and_revision(self):
         directory = self.root / "workspaces" / digest("p") / "tickets" / "8"
         directory.mkdir(parents=True)
-        identity = dict(number=8,actorId="session",projectId="p",workspaceId="w",projectRoot="/root")
+        workspace = self.root / "project"
+        workspace.mkdir()
+        identity = dict(number=8,actorId="session",projectId="p",workspaceId="w",projectRoot=str(workspace))
         self.path = directory / "identity.json"
         self.record = identity
         self.save()
@@ -183,10 +185,10 @@ class ToolEvidenceTests(unittest.TestCase):
         bind = lambda ctx: lesson_engine._binding(self.root,ctx,"p","session")
         bound = bind(scope)
         pair = self.pair("ticket",name="ticket_read_file",ticketNumber=8,ticketRevision=3,
-                         workspaceId="w",ticketDirectory=str(directory),cwd="/root")
+                         workspaceId="w",ticketDirectory=str(directory),cwd=str(workspace))
         self.assertTrue(self.extract(pair,bound))
-        for changes in (dict(ticketRevision=2),dict(ticketDirectory="/other"),dict(workspaceId="wrong"),
-                        dict(cwd="/different")):
+        for changes in (dict(ticketRevision=2),dict(ticketDirectory=str(directory.parent/"9")),dict(workspaceId="wrong"),
+                        dict(cwd=str(self.root/"different"))):
             self.save(**changes)
             self.assertFalse(self.extract(pair,bound))
         for override in (dict(superseded=True),dict(ticket=dict(ticket,latest_revision=4)),
@@ -330,8 +332,10 @@ class ToolEvidenceTests(unittest.TestCase):
     def test_command_and_receipts_with_changed_failure_or_tool_do_not_prove_a_repair(self):
         folder = self.root / "budget"
         folder.mkdir()
+        workspace = self.root / "project"
+        workspace.mkdir()
         context = dict(project_id="p",agent_id="session",session_id="session",agent_role="component_lead",
-                       workspace_roots=["/root"],learnableReadControls={n:{"limit":"quantity"} for n in ("list_directory","search_text")})
+                       workspace_roots=[str(workspace)],learnableReadControls={n:{"limit":"quantity"} for n in ("list_directory","search_text")})
         names = ("list_directory","search_text","run_project_command")
         functions = [("",dict(name=name,parameters=dict(
                      properties=dict(limit={"type":"integer"},path={"type":"string"})))) for name in names]
@@ -344,13 +348,13 @@ class ToolEvidenceTests(unittest.TestCase):
                 engine = lesson_engine.Engine(folder,memory=native.bridge)
                 name = names[2] if kind == "command" else names[0]
                 args = dict(path="p",limit=20)
-                first = self.pair("f",name=name,ok=False,args=args,output="no results",cwd="/root")
+                first = self.pair("f",name=name,ok=False,args=args,output="no results",cwd=str(workspace))
                 self.assertIn("lessonDiagnosis",observe(first))
                 if kind == "changed-failure":
                     self.save(output="replaced")
                     first[1]["output"] = "replaced"
                 other = names[1] if kind == "different-tool" else name
-                last = self.pair("s",name=other,args=dict(args,limit=10),output="ok",cwd="/root")
+                last = self.pair("s",name=other,args=dict(args,limit=10),output="ok",cwd=str(workspace))
                 if kind == "before-diagnosis":
                     self.save(startedMs=1)
                 self.assertFalse(observe(first+last))

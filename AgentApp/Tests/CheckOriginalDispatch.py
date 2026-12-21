@@ -8,10 +8,10 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import uuid
 
 from CheckNativeMemoryIsolation import prepare_driver
+from SessionTaskFixture import temporary_directory
 from TestModelFixture import offline_profile
 
 
@@ -319,8 +319,8 @@ def main():
                 parser.error("Scratch must be outside the project and its output")
     scratch.mkdir(parents=True, exist_ok=True)
     try:
-        with tempfile.TemporaryDirectory(dir=scratch) as directory:
-            report = audit(args, Path(directory), *before)
+        with temporary_directory(dir=scratch) as directory:
+            report = audit(args, directory, *before)
     finally:
         if records(source, args.ticket, args.check_admission) != before:
             raise RuntimeError("Source records changed during the audit")

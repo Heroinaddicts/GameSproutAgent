@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 
+from SessionTaskFixture import temporary_directory
 from CheckNativeMemoryIsolation import LARGE, Responses, assert_private_home, encode, prepare_driver
 from BudgetRelayTests import read_facts
 from NativeCorrectionTests import HEADER
@@ -323,7 +324,7 @@ if __name__ == "__main__":
                     print(root, flush=True)
                     exercise(args.agent.resolve(), args.driver.resolve(), exe.resolve(), root, server, scenario)
                 else:
-                    with tempfile.TemporaryDirectory(prefix=prefix, dir=args.scratch.resolve()) as directory:
+                    with temporary_directory(prefix=prefix, dir=args.scratch.resolve()) as directory:
                         exercise(args.agent.resolve(), args.driver.resolve(), exe.resolve(), Path(directory), server, scenario)
         finally:
             server.shutdown()

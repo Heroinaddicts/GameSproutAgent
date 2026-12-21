@@ -15,6 +15,7 @@ import time
 import uuid
 from NativeHistoryFixture import NativeHistory, PAGES, UnavailableHistory, external_item
 from NativeToolsFixture import local_shell
+from SessionTaskFixture import copy_tree
 
 
 CWD_CASES = ("wrong-cwd", "empty-cwd", "missing-cwd")
@@ -412,7 +413,7 @@ def check_submitted_disconnect(agent, host, root):
         if not receipt:
             # Resume is another source of snapshots. An active thread may predate its first rollout entry.
             pending = root / "resume-before-history"
-            shutil.copytree(case, pending)
+            copy_tree(case, pending)
             journal = pending / "profile/project-execution.json"
             previous, = read(journal)["submitted"]
             assert previous["thread"] == thread and not previous["turn"], previous
@@ -430,7 +431,7 @@ def check_submitted_disconnect(agent, host, root):
 
 def check_blocked_replacement(agent, host, seed_root, root, first):
     # A missing thread and a replacement provisional thread must remain distinct across restart.
-    shutil.copytree(seed_root, root)
+    copy_tree(seed_root, root)
     previous, current = str(uuid.uuid4()), str(uuid.uuid4())
     draft = "请保留测试会话的原始草稿"
     index_path = root / "profile/sessions.json"
@@ -457,7 +458,7 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
     index["selected"]["p"] = "worker2"
     for label, reported in (("same", current), ("different", previous)):
         ambiguous = root.with_name(label + "-thread")
-        shutil.copytree(root, ambiguous)
+        copy_tree(root, ambiguous)
         pending.pop("missingThreadId", None)
         pending.update(detail=missing + reported, awaitingAdmission=False)
         write(ambiguous / "profile/collaboration-dispatch.json", journal)
@@ -469,7 +470,7 @@ def check_blocked_replacement(agent, host, seed_root, root, first):
         assert saved["threadId"] == current and saved["drafts"] == drafts
 
     history = root.with_name("replacement-with-history")
-    shutil.copytree(root, history)
+    copy_tree(root, history)
     write(history / "profile/sessions.json", index)
     turn = {"id": "manual-turn", "status": "completed", "items": [
         {"id": "manual", "type": "userMessage", "content": [{"type": "text", "text": "existing manual work"}]}]}
@@ -730,7 +731,7 @@ def main(agent, host, scratch):
     # The native turn in #1 was interrupted by closing the app. #2 only had a
     # provisional thread and never owned the serial slot. Resume #1 first.
     closing = root / "closed-active"
-    shutil.copytree(original, closing)
+    copy_tree(original, closing)
     dispatch = closing / "profile/collaboration-dispatch.json"
     saved = read(dispatch)
     prior = next(j for j in saved["jobs"] if j["number"] == 1)
@@ -742,7 +743,7 @@ def main(agent, host, scratch):
     assert reopened[1]["turn"] != prior["turn"] and not reopened[2]["turn"]
 
     ambiguous = root / "ambiguous"
-    shutil.copytree(original, ambiguous)
+    copy_tree(original, ambiguous)
     journal = ambiguous / "profile/collaboration-dispatch.json"
     data = read(journal)
     next(j for j in data["jobs"] if j["number"] == 2)["awaitingAdmission"] = False
@@ -752,7 +753,7 @@ def main(agent, host, scratch):
     # ordinary result of a model-initiated tool call must not match it.
     for case in ("receipt", "forged", "retried", "duplicate", "other-event", "other-project"):
         copy = root / case
-        shutil.copytree(ambiguous, copy)
+        copy_tree(ambiguous, copy)
         path = copy / "profile/collaboration-dispatch.json"
         saved = read(path)
         first_job = next(j for j in saved["jobs"] if j["number"] == 1)

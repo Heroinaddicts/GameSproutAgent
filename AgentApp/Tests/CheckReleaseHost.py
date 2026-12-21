@@ -82,11 +82,15 @@ def check(args):
                     options, result.returncode, result.stderr)
                 assert not result.stdout and not sentinel.exists()
 
-        smoke = subprocess.run([app, "--smoke-test"], cwd=root, env=env,
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
-        assert smoke.returncode==1 and b"--smoke-test" in smoke.stderr and b"AgentAppTestHost" in smoke.stderr, (
-            smoke.returncode, smoke.stdout, smoke.stderr)
-        assert not smoke.stdout and not sentinel.exists(), "Production host ran a test launch"
+        # Test each switch alone so rejection of one cannot mask acceptance of the other.
+        for option in ("--smoke-test", "--smoke-test=1", "-smoke-test", "-smoke-test=1",
+                       "--plugin-dir", "--plugin-dir=" + str(root), "-plugin-dir", "-plugin-dir=" + str(root)):
+            result = subprocess.run([app, option], cwd=root, env=env,
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+            name = option.partition("=")[0].encode("ascii")
+            assert result.returncode == 1 and name in result.stderr and b"AgentAppTestHost" in result.stderr, (
+                option, result.returncode, result.stdout, result.stderr)
+            assert not result.stdout and not sentinel.exists(), "Production host ran a test launch"
 
         def verify(label, ok, *extra):
             result = subprocess.run([app, "--verify-codex-runtime", *extra], cwd=root, env=env,

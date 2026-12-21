@@ -8,11 +8,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
 
+from SessionTaskFixture import temporary_directory
 from BudgetRelayTests import read_facts
 from CheckNativeMemoryIsolation import LARGE, assert_private_home, encode, prepare_driver
 from CheckNativeOutputBatch import Peer, answer, call
@@ -332,7 +332,7 @@ if __name__ == "__main__":
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            with tempfile.TemporaryDirectory(prefix="native-cmd-", dir=args.scratch.resolve()) as directory:
+            with temporary_directory(prefix="native-cmd-", dir=args.scratch.resolve()) as directory:
                 exercise(args.agent.resolve(), args.driver.resolve(), Path(directory), server)
         finally:
             server.shutdown()

@@ -11,7 +11,31 @@ import unittest
 from unittest.mock import Mock, patch
 
 import CheckQueuedDispatchRecovery as fixture
+import SessionTaskFixture as tasks
 from NativeHistoryFixture import NativeHistory
+from TicketSandboxFixture import filesystem_path, native_path
+
+
+class SessionTaskFixtureTests(unittest.TestCase):
+    def test_long_turn_index_and_cleanup(self):
+        owner = dict(id="session", threadId="thread", projectId="project")
+        bindings = {"first": tasks.key("a"), "second": tasks.key("b")}
+        with tasks.temporary_directory(dir=None) as parent:
+            with tasks.temporary_directory(dir=parent, prefix="会话 " + "x"*64) as root:
+                self.assertEqual(root, native_path(root))
+                profile = root / "profile"
+                tasks.bind(profile, owner, bindings)
+                record = tasks.directory(profile, owner) / (tasks.key("first") + ".json")
+                self.assertGreater(len(str(native_path(record))), 260)
+                self.assertEqual(json.loads(record.read_bytes()), tasks.claim(owner, "first", bindings["first"]))
+                self.assertEqual(tasks.bindings(profile, owner), bindings)
+                copied = root / "missing"
+                tasks.copy_tree(profile, copied)
+                self.assertEqual(tasks.bindings(copied, owner), bindings)
+                (tasks.directory(copied, owner) / record.name).unlink()
+                self.assertEqual(tasks.bindings(copied, owner), {"second": bindings["second"]})
+                self.assertEqual(tasks.bindings(profile, owner), bindings)
+            self.assertEqual(list(filesystem_path(parent).iterdir()), [])
 
 
 class RecoveryFixtureTests(unittest.TestCase):

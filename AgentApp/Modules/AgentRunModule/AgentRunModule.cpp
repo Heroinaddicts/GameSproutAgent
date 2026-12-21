@@ -2,6 +2,7 @@
 #include "AgentRunModule.h"
 #include "AgentStateFile.h"
 #include "IProjectModule.h"
+#include "../Shared/AgentRecordLoader.h"
 #include <QDateTime>
 #include <QDir>
 #include <QSet>
@@ -92,13 +93,14 @@ bool AgentRunModule::Load() {
     }
     QHash<QString, AgentRunRecord> restored;
     QHash<QString, int> threads;
-    for (const auto& file : dir.entryInfoList({"*.json"}, HistoryFiles::entries)) {
+    const auto files = dir.entryInfoList({"*.json"}, HistoryFiles::entries);
+    const auto open = [](const QFileInfo& file, QFile& input) {
+        return HistoryFiles::regular(file) && input.open(QIODevice::ReadOnly);
+    };
+    AgentRecordLoader::forEach(files, open, [&](const QFileInfo& file, const AgentRecordLoader::Record& record) {
         const auto id = file.completeBaseName();
         const auto task = tasks.constFind(id);
-        QFile input(file.filePath());
-        QJsonObject obj;
-        if (HistoryFiles::regular(file) && input.open(QIODevice::ReadOnly))
-            obj = QJsonDocument::fromJson(input.readAll()).object();
+        const auto& obj = record.object;
         AgentRunRecord r;
         r.id = obj["id"].toString();
         r.taskId = obj["task"].toString();
@@ -113,7 +115,7 @@ bool AgentRunModule::Load() {
         r.result = bound ? receiptSummary(r.receipt) : obj["result"].toString();
         r.startedMs = obj["startedMs"].toInteger();
         r.updatedMs = obj["updatedMs"].toInteger();
-        if (input.error() != QFileDevice::NoError || obj["version"] != 1 || task == tasks.cend() ||
+        if (record.error != QFileDevice::NoError || obj["version"] != 1 || task == tasks.cend() ||
             file.fileName() != r.id + ".json" || r.taskId != task->id || r.sessionId != task->sessionId ||
             r.parentThreadId != task->parentThreadId || (!active(r.status) && !terminal(r.status)) ||
             !obj["thread"].isString() || !obj["turn"].isString() || !obj["activity"].isString() ||
@@ -129,11 +131,11 @@ bool AgentRunModule::Load() {
             runIssues_.add(id, "run-");
             runIssues_.blocked.insert(r.id.toLower());
             runIssues_.blocked.insert("run-" + r.taskId.toLower());
-            continue;
+            return;
         }
         if (!r.threadId.isEmpty()) ++threads[r.threadId];
         restored.insert(id, r);
-    }
+    });
 
     // Reconstruct sibling nodes in task creation order, independent of hash seed.
     for (const auto& id : std::as_const(taskOrder)) {

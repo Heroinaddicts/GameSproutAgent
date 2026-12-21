@@ -137,6 +137,46 @@ class AgentTaskStateView final : public AgentApp::IAgentView {
                   tasks_->Records(owner.sessionId).size() == 5 && runs_->Records(owner.sessionId).size() == 2,
                   "Quarantined task or run leaked into active history");
         }
+
+        // A late file may claim a missing run from the first batch. Only a
+        // genuinely absent run may be reconstructed as interrupted.
+        constexpr int count = 321;
+        owner.sessionId = "batch";
+        QString error;
+        if (seed) {
+            for (int i = 0; i < count; ++i) {
+                owner.callId = QString::number(i);
+                AgentTaskRecord task;
+                bool created = false;
+                check(tasks_->Create(owner,spec,task,created,error) && created,"Cannot seed recovery batches");
+            }
+        }
+        auto rows = tasks_->Records(owner.sessionId);
+        check(rows.size() == (seed ? count : count-1) &&
+              std::is_sorted(rows.cbegin(),rows.cend(),[](const auto& a,const auto& b) {
+                  return a.createdMs < b.createdMs || (a.createdMs == b.createdMs && a.id < b.id);
+              }),"Lost or reordered tasks across recovery batches");
+        std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b) { return a.id < b.id; });
+        const auto runFile = [&](const QString& id) { return profile.filePath("agent-runs/run-"+id+".json"); };
+        AgentRunRecord run;
+        if (seed) {
+            for (int i = 0; i < count; ++i)
+                if (i != 1) check(runs_->Begin(rows[i],run,error),"Cannot seed queued run");
+            check(QFile::rename(runFile(rows.first().id),runFile(QString(64,'f'))),"Cannot move run to final batch");
+            damage("agent-tasks/"+rows.last().id,true,"goal");
+        } else {
+            auto restored = runs_->Records(owner.sessionId);
+            check(restored.size() == count-2 &&
+                  !runs_->Begin(rows.first(),run,error) && !error.isEmpty() &&
+                  !QFile::exists(runFile(rows.first().id)),"Replaced an earlier run claimed by a late file");
+            std::sort(restored.begin(),restored.end(),[](const auto& a,const auto& b) { return a.taskId < b.taskId; });
+            for (int i = 1; i < rows.size(); ++i) {
+                const auto& row = restored.at(i-1);
+                check(row.taskId == rows[i].id &&
+                      (i == 1 ? row.status == "interrupted" && row.threadId.isEmpty() : row.AwaitingLaunch()),
+                      "Lost a queued run or replayed a missing run across batches");
+            }
+        }
     }
 
     void Update(AgentApp::AgentViewApi*) override {

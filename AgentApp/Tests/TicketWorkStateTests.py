@@ -19,6 +19,8 @@ def fixture_path(path):
     # Seed long files the same way Qt can, independently of the relay under test.
     if os.name == "nt":
         value = str(path)
+        if value.startswith("\\\\?\\"):
+            return path
         return Path("\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value)
     return path
 

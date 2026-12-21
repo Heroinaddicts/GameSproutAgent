@@ -116,6 +116,10 @@ if(AGENTAPP_TEST_LINUX_ISOLATION OR APPLE)
         add_test(NAME Agent.Tools.IsolationContracts COMMAND AgentTicketWriteTests --isolation-contracts)
         set_tests_properties(Agent.Tools.IsolationContracts PROPERTIES TIMEOUT 360 LABELS "integration;local-isolation"
             ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1")
+    elseif(WIN32)
+        add_test(NAME Agent.Tools.InterruptedBuild COMMAND AgentTicketWriteTests --interrupted-build)
+        set_tests_properties(Agent.Tools.InterruptedBuild PROPERTIES TIMEOUT 180 LABELS "integration;local-isolation"
+            ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1")
     endif()
     add_test(NAME Agent.Tools.ProjectCommand COMMAND AgentTicketWriteTests --project-command)
     set_tests_properties(Agent.Tools.ProjectCommand PROPERTIES TIMEOUT 180 LABELS "integration;local-isolation"

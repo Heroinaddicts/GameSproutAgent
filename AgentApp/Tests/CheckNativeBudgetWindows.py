@@ -14,6 +14,7 @@ import time
 
 from CheckNativeMemoryIsolation import Responses, assert_private_home, encode, prepare_driver
 from CheckQueuedDispatchRecovery import STARTUP
+from TicketSandboxFixture import filesystem_path
 
 
 WINDOWS = {"a": (8192, 2048), "b": (131072, 16384), "c": (1048576, 16384)}
@@ -39,6 +40,7 @@ def remove_scratch(root):
             path.chmod(stat.S_IWRITE)
 
     if os.name == "nt":
+        root = filesystem_path(root)
         clear_readonly(root)
     shutil.rmtree(root)
 

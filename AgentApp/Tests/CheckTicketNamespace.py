@@ -111,6 +111,12 @@ def run(args, root):
             program = Path(shutil.copyfile(backend, parent / backend.name))
             shutil.copyfile(backend.with_name("DocumentLimits.def"),parent / "DocumentLimits.def")
             source = shutil.copytree(work,parent/"workspace")
+            if os.name == "nt":
+                # Windows directory enumeration can report stale mtimes after
+                # children are created. The build key includes directory metadata.
+                for folder in work.rglob("*"):
+                    if folder.is_dir():
+                        shutil.copystat(folder, source / folder.relative_to(work))
         return [*entry[:-1],linux_path(program),"--workspace",linux_path(source),"--live-view",linux_path(tickets[work])]
     def command(work, snippet, extra=(), scope="Owner"):
         return [*live(work), "--writable", scope, "--cwd", "Owner",

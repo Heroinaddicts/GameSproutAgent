@@ -11,12 +11,12 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from SessionTaskFixture import temporary_directory
 from CheckNativeContextOverflow import AGENT, LARGE, Responses, encode, native
 
 
@@ -343,7 +343,7 @@ if __name__ == "__main__":
         parser.error("Missing packaged GameSproutCodex")
     if args.scratch:
         args.scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.scratch) as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
+    with temporary_directory(dir=args.scratch) as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
         server.url = f"http://127.0.0.1:{server.server_port}"
         server.exercise_tools = args.exercise_tools
         worker = threading.Thread(target=server.serve_forever, daemon=True)

@@ -50,11 +50,9 @@ trace_tools = managed_command or os.getenv("AGENT_DIRECT_WORKFLOW") == "rea-runt
 if (native_skills or managed_command or missing_fact or read_only or mixed_question or verification_direct or verification_ticket or history_pages or rea_case or rea_dispatch or direct_resume or additional_directories
         or requirement_context or requirement_dispatch or requirement_recovery or coordinator_output):
     scratch.mkdir(parents=True, exist_ok=True)
-    # Python must also delete deeply nested tool receipts on Windows. Keep
-    # ordinary native paths for the host, Qt and WSL.
-    tool_fixture = managed_command or rea_case or rea_dispatch or coordinator_output
-    fixture = tempfile.TemporaryDirectory(dir=filesystem_path(scratch) if tool_fixture else scratch)
-    root = native_path(fixture.name) if tool_fixture else Path(fixture.name)
+    # Every session may acquire long turn indexes, independently of its tools.
+    fixture = tempfile.TemporaryDirectory(dir=filesystem_path(scratch))
+    root = native_path(fixture.name)
     plugins = root / "plugins"
 else:
     root = scratch / uuid.uuid4().hex[:12]
@@ -311,8 +309,8 @@ if requirement_recovery:
     missing = root / "missing"
     for phase, data in (("seed", profile), ("missing", missing), ("restore", profile)):
         if phase == "missing":
-            shutil.copytree(profile, missing)
-            (proof,) = [path for path in (missing / "native-spec-bindings").glob("*.json")
+            SessionTaskFixture.copy_tree(profile, missing)
+            (proof,) = [path for path in filesystem_path(missing / "native-spec-bindings").glob("*.json")
                         if json.loads(path.read_bytes()).get("turn") == "frozen-turn"]
             binding = json.loads(proof.read_bytes())
             assert binding["revision"] == 1 and binding["project"] == "p"

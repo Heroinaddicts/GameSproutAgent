@@ -36,7 +36,8 @@ inline void buildDirect(ICollaborationModule& collaboration,ISessionWorkflow& wo
     const auto receipt=[&](const QString& id,const QString& fileDigest,bool ok) {
         // The edit ledger stores the file hash. Build receipts identify the
         // compact, ordered path/hash inventory, even for a single input.
-        const QJsonArray inputs{QJsonArray{"main.go",fileDigest}};
+        QJsonArray inputs;
+        inputs.append(QJsonArray{"main.go",fileDigest});
         const auto candidate=sha(QJsonDocument(inputs).toJson(QJsonDocument::Compact));
         require(candidate!=fileDigest && candidate==BuildCandidate::version({{"main.go",fileDigest}}),
                 "Direct build inventory and host candidate disagree");

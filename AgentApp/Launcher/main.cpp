@@ -46,6 +46,8 @@ void requestStop(int) noexcept {
 }
 
 #if defined(AGENTAPP_MAC_BUNDLE) && !defined(AGENTAPP_TEST_HOST)
+constexpr char bundlePluginError[] = "AgentApp: the bundle does not accept external Qt plugins or platform options.\n";
+
 // Platform selection happens inside QApplication's constructor. qt.conf sets
 // defaults but does not exclude additional environment and command-line paths.
 bool prepareBundleQt(int argc, char** argv) {
@@ -60,9 +62,9 @@ bool prepareBundleQt(int argc, char** argv) {
         if (option.starts_with("--")) option.remove_prefix(1);
         option = option.substr(0,option.find('='));
         if (option == "-platform" || option == "-platformpluginpath" || option == "-platformtheme" ||
-            option == "-plugin" || option == "-plugin-dir" || option == "-style" ||
+            option == "-plugin" || option == "-style" ||
             option == "-stylesheet" || option == "-qmljsdebugger") {
-            std::fputs("AgentApp: the bundle does not accept external Qt plugins or platform options.\n",stderr);
+            std::fputs(bundlePluginError, stderr);
             return false;
         }
     }
@@ -116,16 +118,13 @@ std::optional<int> verifyRuntime(int argc, char** argv) {
 
 bool selectPluginRoot(std::filesystem::path& directory) {
     QString root = QCoreApplication::applicationDirPath();
+#ifdef AGENTAPP_TEST_HOST
     const QString prefix = QStringLiteral("--plugin-dir=");
     for (const QString& argument : QCoreApplication::arguments()) {
         if (!argument.startsWith(prefix) && argument != QStringLiteral("--plugin-dir")) continue;
-#ifdef AGENTAPP_TEST_HOST
         root = argument.mid(prefix.size());
-#else
-        std::fputs("AgentApp: --plugin-dir is only supported by AgentAppTestHost.\n", stderr);
-        return false;
-#endif
     }
+#endif
     if (root.isEmpty() || !QDir(root).exists()) {
         std::fputs("AgentApp: plugin root must be an existing directory.\n", stderr);
         return false;
@@ -145,14 +144,11 @@ int run(QApplication& app, Foundation::FoundationApi& foundation, AgentApp::Plug
         return EXIT_FAILURE;
     }
 
-#if defined(Q_OS_MACOS) && !defined(AGENTAPP_TEST_HOST)
-    constexpr bool smokeTest = false;
-#else
-    const bool smokeTest = foundation.GetLaunchArg("smoke-test") != nullptr;
-#endif
 #ifdef AGENTAPP_TEST_HOST
+    const bool smokeTest = foundation.GetLaunchArg("smoke-test") != nullptr;
     const bool diagnose = AgentApp::TestHostBootstrap::uiTiming();
 #else
+    constexpr bool smokeTest = false;
     constexpr bool diagnose = false;
 #endif
     QElapsedTimer frame;
@@ -271,13 +267,17 @@ int launch(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
-#if defined(Q_OS_MACOS) && !defined(AGENTAPP_TEST_HOST)
-    // Reject the test-only one-frame launch before Qt or a profile is opened.
+#ifndef AGENTAPP_TEST_HOST
+    // Check the original arguments before Qt can consume them or load any plugins.
     for (int i = 1; i < argc; ++i) {
-        const std::string_view argument(argv[i]);
-        const auto name = argument.substr(0, argument.find('='));
-        if (name == "--smoke-test" || name == "-smoke-test") {
+        std::string_view name(argv[i]);
+        if (name.starts_with("--")) name.remove_prefix(1);
+        name = name.substr(0, name.find('='));
+        if (name == "-smoke-test" || name == "-plugin-dir") {
             std::fputs("AgentApp: --smoke-test and --plugin-dir require AgentAppTestHost.\n", stderr);
+#ifdef AGENTAPP_MAC_BUNDLE
+            if (name == "-plugin-dir") std::fputs(bundlePluginError, stderr);
+#endif
             return EXIT_FAILURE;
         }
     }

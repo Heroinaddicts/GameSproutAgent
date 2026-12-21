@@ -13,6 +13,7 @@ import stat
 import tempfile
 import threading
 
+from SessionTaskFixture import temporary_directory
 from CheckNativeBudgetWindows import Responses, encode, prepare_driver, run_round
 
 
@@ -160,7 +161,7 @@ def main():
     scratch = args.scratch.resolve()
     require(drive_type(scratch) == 3, "The scratch directory must be on a local fixed drive")
     scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=scratch) as local, mapped_project(args.mapped_root) as project:
+    with temporary_directory(dir=scratch) as local, mapped_project(args.mapped_root) as project:
         with ThreadingHTTPServer(("127.0.0.1", 0), MappedPeer) as peer:
             worker = threading.Thread(target=peer.serve_forever, daemon=True)
             worker.start()

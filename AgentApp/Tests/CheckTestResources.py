@@ -56,6 +56,8 @@ def check_plan(tests):
     if isolation:
         if sys.platform=="darwin":
             groups["isolation"].add("Tools.IsolationContracts")
+        elif sys.platform=="win32":
+            groups["isolation"].add("Tools.InterruptedBuild")
         groups["isolation"].update({
             "Tools.ProjectCommand", "Tools.ExportCommand", "Execution.TicketNamespace",
             "Execution.ProjectProtocol", "Execution.ManagedCommand", "Collaboration.BuiltDeliveryInputs",

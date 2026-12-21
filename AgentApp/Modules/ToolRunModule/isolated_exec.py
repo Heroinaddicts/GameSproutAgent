@@ -746,10 +746,44 @@ def authorize_execution(args):
     if not args.await_owner:
         return
     require(args.watch_stdin, "execution grant requires a live owner")
-    sys.stdout.buffer.write(b"AGENTAPP_READY\n")
+    ready = b"AGENTAPP_READY"
+    if args.wsl_retirement:
+        # The WSL launcher is not the parent of Linux workloads. Adopt orphaned
+        # namespace descendants here, including PID 1 if unshare is killed.
+        require(args.ticket and args.live_view and not args.project and not args.child_test,
+                "retirement requires a private ticket")
+        checked(libc.prctl(36, 1, 0, 0, 0), "set child subreaper")
+        secret = os.urandom(32)
+        digest = hashlib.sha256(secret).hexdigest()
+        # Outside the guest workspace, inside this owner's leased staging
+        # directory. Even a lost READY creates no detached proof file.
+        args.retirement = (exact_dir(Path(args.workspace)).parent / "process.retired", secret)
+        ready += b" " + digest.encode("ascii")
+    sys.stdout.buffer.write(ready + b"\n")
     sys.stdout.buffer.flush()
     require(select.select([0], [], [], 15)[0] and os.read(0, 1) == b"G",
             "execution grant denied")
+
+
+def supervised(args):
+    try:
+        return run(args)
+    finally:
+        if hasattr(args, "retirement"):
+            # Only this trusted supervisor can reveal the committed bytes.
+            # No receipt on a forced supervisor death or an inconclusive wait.
+            while True:
+                try:
+                    os.waitpid(-1, 0)
+                except ChildProcessError as exc:
+                    if exc.errno != errno.ECHILD:
+                        raise
+                    break
+            path, secret = args.retirement
+            with path.open("xb") as proof:
+                proof.write(secret)
+                proof.flush()
+                os.fsync(proof.fileno())
 
 
 def normalize_guest_names(workspace):
@@ -1007,6 +1041,7 @@ if __name__ == "__main__":
             parser.add_argument("--writable", action="append")
             parser.add_argument("--cwd", default=".")
             parser.add_argument("--await-owner", action="store_true")
+            parser.add_argument("--wsl-retirement", action="store_true")
             parser.add_argument("--ticket")
             parser.add_argument("--watch-stdin", action="store_true")
             parser.add_argument("--command-receipt", action="store_true")
@@ -1018,7 +1053,7 @@ if __name__ == "__main__":
             parser.add_argument("--build-call")
             parser.add_argument("--build-owner")
             parser.add_argument("command", nargs=argparse.REMAINDER)
-            sys.exit(run(parser.parse_args()))
+            sys.exit(supervised(parser.parse_args()))
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         print("AgentApp isolation: " + str(exc), file=sys.stderr)
         sys.exit(125)

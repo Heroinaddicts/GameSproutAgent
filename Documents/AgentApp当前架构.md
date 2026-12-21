@@ -230,6 +230,14 @@ flowchart TD
 
 一轮回复结束、工单签收和用户目标完成是三个独立事实。工作台按工单编号、修订和执行会话关联阻塞记录。即使用户后来发送了相同的文字，继续某张工单时也要核对原单和原执行方。
 
+分段写入时，[工单上下文](../AgentApp/Modules/ContextBudgetModule/ticket_context.py)只向模型展示最近 16 份草稿。这个上限不影响较早草稿的有效期。[中继](../AgentApp/Modules/ContextBudgetModule/budget_guard.py)按当前工单、修订和路径核对最新原件及草稿编号。已被新版本替换或已消耗的编号不能再次使用。
+
+Windows 上，[宿主](../AgentApp/Modules/Shared/TicketSource.h)和[中继](../AgentApp/Modules/ContextBudgetModule/execution_facts.py)按相同顺序查询机器级 Git 安装位置，使用绝对路径和共享的 [Git 枚举参数](../AgentApp/Modules/Shared/TicketSourceRules.def)。无法完整列出构建输入时，中继将构建有效性标为未知。
+
+Windows 工单构建意外中断后，[工具模块](../AgentApp/Modules/ToolRunModule/ToolRunModule.cpp)重新核对原始回执、工作区和本次执行的租约。只有确认 Windows 启动进程和 WSL 进程树都已退出并完成租约清理，才可记录中断并允许新回合复验。原操作保留中断结果，不能重放或用作成功证据。
+
+Windows 冷启动时，任务和运行记录目录各自达到 128 项后，[读取器](../AgentApp/Modules/Shared/AgentRecordLoader.h)分批读取原件，每批最多 16 项，同时最多 4 路。含超过 1 MiB 文件的批次顺序读取。主线程按目录枚举顺序核对身份和隔离异常，检查完所有运行记录后再补建确实缺失的记录。这样，即使最后一批的改名文件指向第一批的任务，也不会提前补写。
+
 派单时可以用 `delivery_contract` 固定项目相对文件清单 `files` 和验证要求 `verification`。约定保存在工单内，接单方不能在交付时更改。验收以[交付约定](../AgentApp/Modules/Shared/DeliveryContract.h)、[构建清单](../AgentApp/Modules/Shared/TicketBuildEvidence.h)和[工单记录](../AgentApp/Modules/CollaborationModule/CollaborationModule.cpp)为准。
 
 | 验证要求 | 机器可核实的条件 |
@@ -317,7 +325,9 @@ Release 离线验收通过 `Agent.Tests.ReleaseRuntime` 核对实际安装，`Ag
 
 [CTest 资源配置](../AgentApp/Tests/TestResources.cmake)在同一次 CTest 运行中生效。真实隔离执行、REA 运行时、密集重启各有独立的资源锁，同组互斥，不同组仍能并行。大型编译、常规与官方 REA 分析、两万条回执读写各占用两个并行槽。资源锁不跨 CTest 进程，也不限制应用中的用户会话。
 
-Windows [双命令回放](../AgentApp/Tests/CheckNativeCommandBatch.py)使用真实 GameSproutCodex 和离线响应。两次长命令首次等待各至少 10 秒，中间的一次空轮询至少 5 秒。普通和映射盘回放各自独占 CTest 执行槽，保留原有超时。用例内部必须同时观察到两个在运行的进程和两份独立租约，再检查一次纠正、退出码、命令执行次数及清理结果。
+Windows [双命令回放](../AgentApp/Tests/CheckNativeCommandBatch.py)使用真实 GameSproutCodex 和离线响应。两次长命令首次等待各至少 10 秒。纠正时只提交一次空轮询，至少等待 5 秒。收到这次回执后，下一次正常请求才合并两个尾部轮询。普通和映射盘回放各自独占 CTest 执行槽。用例同时核对两个在运行的进程、两份独立租约、纠正次数、退出码、命令执行次数及清理结果。
+
+启用 Windows 隔离测试后，`Agent.Tools.InterruptedBuild` 在 WSL 中启动实际构建，确认开始后强退独立测试宿主。复验覆盖租约仍占用、退出证明缺失、原回执变化、重启恢复及新调用重新验证。Windows 测试夹具读写和清理多层会话索引时使用扩展路径，传给 Qt、Git 和 WSL 的路径保持原生形式。
 
 [临时线程恢复测试](../AgentApp/Tests/CheckProvisionalRecovery.py)在一个离屏宿主中打开十个独立项目，逐一核对原生请求、工单、会话草稿和提交记录。需要验证跨进程持久化的用例仍实际重启宿主。恢复夹具使用请求与回执作为同步点，不能用固定休眠判断派发完成。
 

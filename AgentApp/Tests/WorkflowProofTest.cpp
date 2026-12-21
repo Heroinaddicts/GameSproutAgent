@@ -15,6 +15,13 @@ QString sha(const QByteArray& bytes) {
     return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
 }
 
+QString singleFileCandidate(const QString& digest) {
+    // A single inner QJsonArray in braces can select the copy constructor.
+    QJsonArray inventory;
+    inventory.append(QJsonArray{"main.go",digest});
+    return sha(QJsonDocument(inventory).toJson(QJsonDocument::Compact));
+}
+
 void writeFile(const QString& path, const QByteArray& bytes) {
     QFile file(path);
     check(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.flush(),"write fixture");
@@ -353,8 +360,7 @@ void testIntegration() {
         call.cwd = root;
         call.ticketDirectory = directories[n];
         call.verificationOnly = WorkflowRules::verificationOnly(ticket.workflow);
-        const QJsonArray inventory{QJsonArray{"main.go",sha(source)}};
-        const auto version = sha(QJsonDocument(inventory).toJson(QJsonDocument::Compact));
+        const auto version = singleFileCandidate(sha(source));
         const QJsonObject receipt{{"kind","build"},{"system","go"},{"mode",mode},{"cwd",cwd},{"ok",ok},
             {"source_read_only",call.verificationOnly},
             {"exit_code",ok ? 0 : 1},{"candidate_version",version},{"original_call_id",reused ? "old" : id},
@@ -442,7 +448,7 @@ void testIntegration() {
     const auto bothGates = [&](bool expected, const char* why) {
         // The verifier compares the inventory digest, not the bytes of one file.
         const auto digest=sha(source);
-        const auto candidate=sha(QJsonDocument(QJsonArray{QJsonArray{"main.go",digest}}).toJson(QJsonDocument::Compact));
+        const auto candidate=singleFileCandidate(digest);
         const bool independent = WorkflowRules::independentTests(peer.workflow,peer.revision-2,candidate);
         const bool integrated = verify();
         if (independent!=expected || integrated!=expected)

@@ -58,6 +58,23 @@ QProcessEnvironment supervisorEnvironment(const CommandScratch& scratch) {
 }
 
 #ifdef Q_OS_WIN
+quint64 creationTime(HANDLE process) {
+    FILETIME created{},exit{},kernel{},user{};
+    if (!GetProcessTimes(process,&created,&exit,&kernel,&user)) return 0;
+    return (quint64(created.dwHighDateTime)<<32) | created.dwLowDateTime;
+}
+
+QString launcherStart(const QProcess& process) {
+    const auto pid=process.processId();
+    if (pid<=0 || pid>MAXDWORD) return {};
+    const auto handle=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,FALSE,DWORD(pid));
+    if (!handle) return {};
+    const auto close=qScopeGuard([&]{ CloseHandle(handle); });
+    const auto created=creationTime(handle);
+    if (!created || WaitForSingleObject(handle,0)!=WAIT_TIMEOUT) return {};
+    return QString::number(created);
+}
+
 Result guestPath(const QString& wsl, const QString& host, const QString& role, const CommandScratch& scratch,
                  const std::function<bool()>& stop, const Trace& trace) {
     // The first conversion also starts the distribution. Poll against a single
@@ -171,6 +188,11 @@ Result supervisor(const CommandScratch& scratch, const QString& sourcePath, QStr
 #else
     QString workspacePath = sourcePath, scriptPath = scratch.filePath("isolated_exec.py");
 #ifdef Q_OS_WIN
+    wchar_t system[MAX_PATH];
+    const auto length=GetSystemDirectoryW(system,MAX_PATH);
+    if (!length || length>=MAX_PATH || program.compare(QDir::fromNativeSeparators(
+        QString::fromWCharArray(system,int(length)))+"/wsl.exe",Qt::CaseInsensitive)!=0)
+        return {false,QStringLiteral("无法核实系统 WSL 启动程序。")};
     // These two fixed children of a fresh host-owned directory share one
     // translation. Never derive a path for an independent ticket or project.
     const auto workspace = guestPath(program, scratch.path(), "workspace", scratch, stop, trace);
@@ -282,7 +304,8 @@ enum class Run { Exited, StartFailed, StartTimeout, Cancelled, Timeout, OutputLi
 
 template<class Collect>
 Run runSupervisor(QProcess& process, const CommandScratch& scratch, const QString& program, const QStringList& args,
-                  const std::function<bool()>& stop, const Trace& trace, int pollMs, Collect collect, const std::function<bool()>& authorize = {}) {
+                  const std::function<bool()>& stop, const Trace& trace, int pollMs, Collect collect,
+                  const std::function<bool(const QByteArray&)>& authorize = {}) {
 #ifdef Q_OS_WIN
     // WSL can hold its Windows cwd open briefly after the launcher exits.
     process.setWorkingDirectory(QFileInfo(program).absolutePath());
@@ -317,9 +340,9 @@ Run runSupervisor(QProcess& process, const CommandScratch& scratch, const QStrin
         if (!stop() && process.state()!=QProcess::NotRunning)
             process.waitForReadyRead(budget.slice(pollMs));
         if (!authorized && !stop() && !budget.deadline.hasExpired()) {
-            if (!process.canReadLine() && process.state()!=QProcess::NotRunning && process.bytesAvailable()<32)
+            if (!process.canReadLine() && process.state()!=QProcess::NotRunning && process.bytesAvailable()<96)
                 continue;
-            if (process.readLine(32) != "AGENTAPP_READY\n" || !authorize()) {
+            if (!authorize(process.readLine(96))) {
                 if (!ToolProcess::stop(process,trace,3000,8000)) return Run::StopFailed;
                 return Run::Refused;
             }
@@ -345,6 +368,27 @@ Run runSupervisor(QProcess& process, const CommandScratch& scratch, const QStrin
     }
 }
 }
+
+#ifdef Q_OS_WIN
+// Only observe the recorded launcher. Never enumerate, signal or wait on a
+// replacement process. The separate Linux witness is required even on reboot.
+bool IsolatedCommand::launcherRetired(const QJsonObject& lease) {
+    const auto pid=lease["launcher"].toInteger();
+    const auto started=lease["created"].toString().toULongLong();
+    if (pid<=0 || pid>MAXDWORD || !started) return false;
+    const auto handle=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,FALSE,DWORD(pid));
+    if (!handle) return GetLastError()==ERROR_INVALID_PARAMETER;
+    const auto close=qScopeGuard([&]{ CloseHandle(handle); });
+    const auto current=creationTime(handle);
+    return current>started || (current==started && WaitForSingleObject(handle,0)==WAIT_OBJECT_0);
+}
+
+bool IsolatedCommand::guestRetired(const QJsonObject& lease,const QString& witness) {
+    const auto digest=lease["guest"].toString();
+    return TicketBuildEvidence::digest(witness) && TicketBuildEvidence::digest(digest) &&
+        QCryptographicHash::hash(QByteArray::fromHex(witness.toLatin1()),QCryptographicHash::Sha256).toHex()==digest.toLatin1();
+}
+#endif
 
 QJsonObject IsolatedCommand::ExportDefinition() {
     const QJsonObject inputs{{"type","array"},{"maxItems",DocumentLimits::ExportInputs},{"uniqueItems",true},
@@ -618,7 +662,7 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     Phase prepare(trace,"prepare");
     const CommandScratch::Target target{call.scratchDirectory,call.scratchDriveIdentity,call.scratchDataDirectory};
     ToolProcess::Scratch storage(trace,target);
-    const auto& staging=storage.get();
+    auto& staging=storage.get();
     const auto preparedOnExit=qScopeGuard([&] { prepare.finish(stop() ? Outcome::Cancelled : Outcome::Failed); });
     if (!staging.current()) return {false,QStringLiteral("无法在指定输出目录创建受信工具临时区。")};
     const auto sourcePath = staging.filePath("workspace");
@@ -656,6 +700,9 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
     const auto seconds=timeoutSeconds;
 #endif
     args << "--await-owner" << "--watch-stdin" << "--timeout" << QString::number(seconds) << "--cwd" << cwd;
+#ifdef Q_OS_WIN
+    if (boundTicket) args << "--wsl-retirement";
+#endif
     if (build) {
         args << "--build-system" << system << "--build-call" << call.callId << "--build-owner" << call.sessionId;
         if (!child) args << "--build-revision" << QString::number(call.ticketRevision);
@@ -690,7 +737,20 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
             && process.write("G",1)==1;
         return granted;
     };
-    const auto authorize = [&] {
+    const auto authorize = [&](const QByteArray& ready) {
+#ifdef Q_OS_WIN
+        if (boundTicket) {
+            const QByteArray prefix="AGENTAPP_READY ";
+            if (!ready.startsWith(prefix) || !ready.endsWith('\n')) return false;
+            const auto guest=QString::fromLatin1(ready.sliced(prefix.size()).chopped(1));
+            const auto created=launcherStart(process);
+            if (!TicketBuildEvidence::digest(guest) || created.isEmpty()) return false;
+            action["lease"]=QJsonObject{{"name",QFileInfo(staging.path()).fileName()},
+                {"directory",target.directory},{"drive",target.driveIdentity},
+                {"launcher",process.processId()},{"created",created},{"guest",guest}};
+        } else
+#endif
+        if (ready!="AGENTAPP_READY\n") return false;
 #ifdef Q_OS_MACOS
         if (call.ticketNumber>0) {
             const auto boot=ManagedProcess::bootId();
@@ -702,7 +762,16 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
                 {"session",pid},{"boot",QString::fromLatin1(boot)}};
         }
 #endif
-        if (stop() || !pins.current() || !staging.current() || !reserve(action,Reservation::Commit,refusal)) return false;
+        if (stop() || !pins.current() || !staging.current()) return false;
+#ifdef Q_OS_WIN
+        // A committed reservation must never point at a sweepable lease,
+        // including the gap between the durable write and the pipe grant.
+        if (boundTicket && !staging.fenceProcess(true)) return false;
+        const auto unclaimed=qScopeGuard([&] {
+            if (boundTicket && !granted) staging.fenceProcess(false);
+        });
+#endif
+        if (!reserve(action,Reservation::Commit,refusal)) return false;
         bool accepted;
         if (call.verificationOnly && !child)
             accepted = TicketBuildEvidence::setPending(call,binding.identity["workspaceId"].toString(),true,refusal,grant);
@@ -726,6 +795,20 @@ Result IsolatedCommand::Execute(const ProjectToolCall& call, const QStringList& 
         append(errors,process.readAllStandardError());
         return true;
     },authorize);
+#ifdef Q_OS_WIN
+    if (boundTicket && granted) {
+        const auto lease=action["lease"].toObject();
+        const auto witness=CommandScratch::retirementWitness(target,lease["name"].toString());
+        // Commit proof before destroying the only copy. An owner loss before
+        // this write leaves the fenced lease for the next admission.
+        action["retirement"]=witness;
+        if (run==Run::StopFailed || !guestRetired(lease,witness) || !reserve(action,Reservation::Retire,refusal)) {
+            trace.stopFailed=true;
+            return ProjectEditTools::error("PROCESS_STOP_FAILED",QStringLiteral("无法核实隔离执行实例及子进程已停止。"),{});
+        }
+        staging.fenceProcess(false);
+    }
+#endif
     if (run==Run::StopFailed)
         return ProjectEditTools::error("PROCESS_STOP_FAILED",QStringLiteral("无法确认命令进程树已停止。"),{});
     if (run==Run::Refused) {

@@ -70,6 +70,7 @@ private:
         bool replay = false;
         QString reservation, candidate; // Written by worker, consumed only after QFuture completion.
         QJsonObject lease;
+        QString retirement;
     };
     struct Preview {
         QString projectId, root;

@@ -117,7 +117,7 @@ public:
     Scratch(const Trace& operation,const CommandScratch::Target& target) : trace(operation),owned(std::in_place,target) {
         if (!owned->pinForExecution()) owned->cleanup();
     }
-    const CommandScratch& get() const { return *owned; }
+    CommandScratch& get() { return *owned; }
     ~Scratch() {
         if (trace.stopFailed) {
             owned->preserve();

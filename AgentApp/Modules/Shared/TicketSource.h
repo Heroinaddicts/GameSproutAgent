@@ -3,9 +3,13 @@
 #include "TicketPaths.h"
 #include "ManagedProcess.h"
 #include "CommandScratch.h"
+#ifdef Q_OS_WIN
+#include "NativeCommandEnvironment.h"
+#endif
 #include <QDirIterator>
 #include <QProcess>
 #include <functional>
+#include <utility>
 
 namespace TicketSource {
 using TicketPaths::allowedName;
@@ -83,6 +87,37 @@ inline QString repositoryRoot(const QString& source) {
     return probe.absolutePath();
 }
 
+#ifdef Q_OS_WIN
+// Match build_tools._system_git and execution_facts._git_command. Never
+// expand user variables or resolve a bare program against PATH/the cwd.
+inline QString machineGit() {
+    const auto directory = [](const wchar_t* key, const wchar_t* name) -> QString {
+        for (const DWORD view : {RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY}) {
+            wchar_t buffer[32768]{};
+            DWORD bytes = sizeof(buffer);
+            if (RegGetValueW(HKEY_LOCAL_MACHINE,key,name,view | RRF_RT_REG_SZ | RRF_NOEXPAND,
+                             nullptr,buffer,&bytes) != ERROR_SUCCESS) continue;
+            const auto path = QDir::fromNativeSeparators(QString::fromWCharArray(buffer));
+            if (QDir::isAbsolutePath(path) && (path.mid(1,2) == ":/" || path.startsWith("//"))) return path;
+        }
+        return {};
+    };
+    QStringList roots{directory(L"SOFTWARE\\GitForWindows", L"InstallPath")};
+    for (const auto* value : {L"ProgramFilesDir", L"ProgramFilesDir (x86)"}) {
+        const auto base = directory(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",value);
+        if (!base.isEmpty()) roots.append(QDir(base).filePath("Git"));
+    }
+    for (const auto& root : std::as_const(roots)) {
+        if (root.isEmpty()) continue;
+        for (const auto* relative : {"cmd/git.exe", "bin/git.exe"}) {
+            const auto program = QDir(root).filePath(relative);
+            if (QFileInfo(program).isFile()) return program;
+        }
+    }
+    return {};
+}
+#endif
+
 inline bool listGitFiles(const QString& source, const QStringList& paths, QByteArray& listed, QString& error,
                          Enumeration enumeration = Enumeration::Default,
                          const CommandScratch::Target& target = {}) {
@@ -97,9 +132,24 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
     CommandScratch scratch(target);
     if (!scratch.pinForExecution()) return fail(error, QStringLiteral("无法在指定输出目录创建 Git 枚举临时区。"));
     QProcess git;
+#ifdef Q_OS_WIN
+    const auto program = machineGit();
+    if (program.isEmpty()) return fail(error,QStringLiteral("无法定位受控的 Git 程序。"));
+    const auto system = NativeCommandEnvironment::detail::systemDirectory();
+    if (system.isEmpty()) return fail(error,QStringLiteral("无法定位 Windows 系统目录。"));
+    QProcessEnvironment environment;
+    // QProcess copies the parent's PATH and SystemRoot if left unset.
+    const auto systemPaths = NativeCommandEnvironment::detail::systemPaths(environment,system);
+    environment.insert("PATH",systemPaths.join(';'));
+    environment.insert("GIT_CONFIG_NOSYSTEM","1");
+    environment.insert("GIT_CONFIG_GLOBAL","NUL");
+    environment.insert("GIT_ATTR_NOSYSTEM","1");
+    environment.insert("GIT_NO_REPLACE_OBJECTS","1");
+#else
     auto environment = QProcessEnvironment::systemEnvironment();
     for (const auto& key : environment.keys())
         if (key.startsWith("GIT_",Qt::CaseInsensitive)) environment.remove(key);
+#endif
     environment.insert("GIT_TERMINAL_PROMPT","0");
     scratch.apply(environment);
     git.setProcessEnvironment(environment);
@@ -107,6 +157,8 @@ inline bool listGitFiles(const QString& source, const QStringList& paths, QByteA
 #ifdef Q_OS_MACOS
     if (!ManagedProcess::prepare(git)) return fail(error,QStringLiteral("无法管理 Git 枚举进程。"));
     git.start("/usr/bin/git",args);
+#elif defined(Q_OS_WIN)
+    git.start(program,args);
 #else
     git.start("git", args);
 #endif

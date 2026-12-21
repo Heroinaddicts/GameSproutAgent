@@ -4,7 +4,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -143,7 +142,7 @@ def trial(n,root,peer,agent,driver,exe):
 if __name__=="__main__":
     agent,driver,exe,scratch=[Path(arg).resolve() for arg in sys.argv[1:]]
     scratch.mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=scratch) as tmp, ThreadingHTTPServer(("127.0.0.1",0),Provider) as peer:
+    with tasks.temporary_directory(dir=scratch) as tmp, ThreadingHTTPServer(("127.0.0.1",0),Provider) as peer:
         assert peer.server_port not in (8081,8082)
         worker=threading.Thread(target=peer.serve_forever,daemon=True)
         worker.start()

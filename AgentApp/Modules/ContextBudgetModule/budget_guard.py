@@ -1762,7 +1762,14 @@ def ticket_arguments(name, args, fields, context, *, strict=True):
     return args
 
 
-def check_ticket_scope(args, fields, context, name):
+def matches_draft(evidence, path, handle, kind=None):
+    # Never let a visible summary or model-supplied history attest a draft.
+    # check_workspace compares this evidence again immediately before release.
+    current = evidence.get("drafts",{}).get(path) if isinstance(path,str) else None
+    return bool(current and current[0] == handle and (kind is None or current[1] == kind))
+
+
+def check_ticket_scope(args, fields, context, name, evidence):
     """Check scope before mixed dispatch, regrouping or a fresh replacement."""
     roots = context.get("relative_directories")
     file_query = name in FILE_QUERIES
@@ -1798,9 +1805,8 @@ def check_ticket_scope(args, fields, context, name):
                      or any(e.get("path","").casefold() == args.get("path","").casefold()
                                                           for e in state.get("edits",()))):
         raise BatchError("无法确认新建文件参数或已有执行结果。")
-    if "draft_id" in args and not any(
-            d.get("draft_id") and d["draft_id"] == args["draft_id"] and d.get("path") == args.get("path")
-            and (not creation or d.get("kind") == "file") for d in state.get("saved_drafts",())):
+    if "draft_id" in args and not matches_draft(evidence,args.get("path"),args["draft_id"],
+                                               "file" if creation else None):
         raise BatchError("无法核实本轮草稿身份。")
 
 
@@ -1940,7 +1946,7 @@ class BatchPolicy:
         if name not in self.ticket["work_state"]["workflow"]["allowed_tools"]:
             raise BatchError("工单操作不在本轮授权范围内。")
         normalized = ticket_arguments(name,args,fields,self.ticket,strict=not read_only)
-        check_ticket_scope(args,fields,self.ticket,name)
+        check_ticket_scope(args,fields,self.ticket,name,self.evidence)
         if name in ticket_module.PROCESS_TOOLS:
             self.check_process(name,args)
         if (name in ticket_module.EDIT_TOOLS and TICKET_GROUPS[name] == "serial"
@@ -4933,10 +4939,8 @@ class Handler(BaseHTTPRequestHandler):
             args = json.loads(item["arguments"])
             path = args.get("path")
             prior = "previous_id" if name == "ticket_stage_text" else "draft_id"
-            if prior in args and not any(
-                    draft.get("path") == path and draft.get("draft_id") == args[prior] and args[prior]
-                    and draft.get("kind") == ("more" if name == "ticket_stage_text" else "file")
-                    for draft in self.runtime_context["work_state"].get("saved_drafts",())):
+            if prior in args and not matches_draft(self.batch_policy.evidence,path,args[prior],
+                                                   "more" if name == "ticket_stage_text" else "file"):
                 raise ScopeDenied("无法核实同一路径和当前工单修订的分段草稿。")
             prefix = ticket_output_prefix(self.runtime_context)
             if reserved_output(path):

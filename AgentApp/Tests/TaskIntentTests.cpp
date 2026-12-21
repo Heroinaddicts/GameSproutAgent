@@ -459,6 +459,76 @@ int main(int argc, char** argv) {
             OutputIntent::mayUsePriorDocument(decision) || plan.destination.guarded)
             expect(request,"widened","read-only");
     }
+    for (const QString& prompt : {"严禁新增任何文件。", "不得添加文件", "不要新建任何文件", "禁止创建新文件。",
+             "不允许在项目内增加文件", "请勿新增 `src/extra.cpp`", "不新增文件", "Do not add any files.",
+             "Never create new files.", "Don't add a file.", "Without creating any new files.", "No new files."}) {
+        const auto request = QStringLiteral("分析项目，") + prompt;
+        const auto decision = decide(request);
+        const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),outputDir,"old.html");
+        if (!plan.readOnly || plan.projectCommands || plan.verificationOnly || plan.destination.guarded ||
+            decision.mode!="explore" || decision.continuation || !decision.resumeReason.isEmpty() ||
+            assignment(request,"新增功能","构建通过").mode!="explore" ||
+            assignment({},"分析当前代码",prompt).mode!="explore")
+            expect(request,"creation authorized","no file creation");
+    }
+    for (const QString& newline : {"\n", "\r\n"}) {
+        for (const auto& [intro,example] : {
+                 std::pair{"为什么失败？示例：","请修改 main.cpp"},
+                 std::pair{"只给出原因。以下是示例：","请添加一个文件"},
+                 std::pair{"解释原因。原文：","请导出报告到 wrong.md"},
+                 std::pair{"为什么失败？例如：","只运行本项目的单元测试"},
+                 std::pair{"为什么失败？引用：","> 请继续"},
+                 std::pair{"Explain the crash. Example:","Edit main.cpp."},
+                 std::pair{"Why did it fail? For example:","Add a file."}}) {
+            const auto request = QString::fromUtf8(intro) + newline + example;
+            const auto decision = decide(request);
+            const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),outputDir,"old.html");
+            if (decision.shadow.size()!=request.size() || !decision.explanationOnly || decision.continuation ||
+                !plan.readOnly || plan.projectCommands || plan.verificationOnly || plan.destination.guarded ||
+                assignment(request,"修改代码","通过测试").mode!="explore")
+                expect(request,"example executed","explanation only");
+        }
+        const auto example = QStringLiteral("为什么失败？示例：") + newline + "请修改 main.cpp。" +
+                             newline + "请删除 old.cpp";
+        const auto english = QStringLiteral("Example:") + newline + "Modify main.cpp." + newline + "Remove old.cpp";
+        for (const QString& request : {example, QStringLiteral("为什么失败？例子：") + newline + "请修改 main.cpp",
+                 example + newline + "> 引用说明" + newline + "请删除 other.cpp",
+                 QStringLiteral("Why did it fail? ") + english, QStringLiteral("Investigate only. ") + english,
+                 QStringLiteral("Inspect only. ") + english, QStringLiteral("为什么失败？引用：") +
+                     newline + "请运行测试" + newline + "请导出报告到 other.md"}) {
+            const auto decision = decide(request);
+            const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),outputDir,"old.html");
+            if (decision.shadow.size()!=request.size() || decision.shadow.contains("main.cpp") ||
+                decision.shadow.contains("old.cpp") || !plan.readOnly || plan.verificationOnly ||
+                plan.projectCommands || plan.destination.guarded || assignment(request,"修改代码","通过测试").mode!="explore")
+                expect(request,"multiline example executed","read only");
+        }
+        expect(example,classify(example + newline + newline + "现在请修复 main.cpp。"),"debug");
+        expect(example,classify(example + newline + "  " + newline + "请新增功能。"),"change");
+        expect(example,classify(example + newline + "但实际请新增功能。"),"change");
+        expect(english,classify("Why did it fail? " + english + newline + "Now please edit real.cpp."),"change");
+        const auto publish = QStringLiteral("请导出报告，示例：") + newline + "保存到 wrong.md" + newline + "另存为 other.md" +
+                             newline + newline + "实际请保存到 “本次 结果.md”";
+        const auto plan = OutputIntent::planDocument(publish,QDir::currentPath(),outputDir,{});
+        if (!plan.destination.guarded || plan.destination.fileName!="本次 结果.md" || !plan.destination.error.isEmpty())
+            expect(publish,"example destination","explicit destination");
+    }
+    for (const auto& [request,mode] : {std::pair{"分析项目，允许新增文件。","change"},
+             std::pair{"分析项目，修复已有 main.cpp，不要新增任何文件。","debug"},
+             std::pair{"禁止新建文件，但请修改现有 main.cpp。","change"},
+             std::pair{"分析项目，不要新增文件，可以修改现有的 main.cpp。","change"},
+             std::pair{"Do not create new files. Instead, edit the existing main.cpp.","change"},
+             std::pair{"分析“不要新增文件”这句话，然后修改 main.cpp。","change"},
+             std::pair{"不要增加依赖，请修改 main.cpp。","change"},
+             std::pair{"Please add a file named readme.txt.","standard"},
+             std::pair{"为什么失败？请新增文件 main.cpp","change"}}) {
+        const auto decision = decide(request);
+        const auto plan = OutputIntent::planDocument(decision,QDir::currentPath(),outputDir,{});
+        expect(request,decision.mode,mode);
+        if (decision.readOnly || decision.explanationOnly || !plan.projectCommands)
+            expect(request,"lost action","explicit authorization");
+    }
+    if (!verificationOnly("运行已有测试，不要新增文件。")) return 1;
     const struct { QString user, title, acceptance, mode; } assignments[] = {
         {{}, "提供现有资源查询接口示例", "附上现有接口声明示例供 Editor 参考", "standard"},
         {{}, "共享现有资源句柄声明", "附上资源句柄声明示例供 Editor 参考。", "standard"},

@@ -10,6 +10,9 @@ inline const QString editVerb = QStringLiteral(
     R"((?:修改|改动|更改|更动|编辑|写入|删除|增删|重写|改写|替换|修复|修正|重命名|更新|改[为成好掉下]|改一下|)"
     R"(变更|调整))");
 
+inline const QString createVerb = QStringLiteral(
+    R"((?:新增|增加|添加|新建|创建|\b(?:add(?:ing)?|creat(?:e|ing))\b))");
+
 inline QString withoutScopedRestrictions(QString text) {
     // Only a complete, narrowly scoped restriction can be removed. Keep all
     // independent command bans, including ambiguous prohibitions on reruns.
@@ -23,13 +26,15 @@ inline QString withoutScopedRestrictions(QString text) {
 struct Prohibitions {
     bool edits = false;
     bool commands = false;
+    bool newFiles = false;
+    QString actions;
 };
 
 inline Prohibitions prohibitions(const QString& text) {
     static const QRegularExpression negative(QStringLiteral(
-        R"((?:%1|不(?=再|做|作|动|改|写|编辑|修|更改|删除|执行|运行)|)"
+        R"((?:%1|不(?=再|做|作|动|改|写|编辑|修|更改|删除|执行|运行|%2)|)"
         R"(\b(?:do not|must not|may not|cannot|don't|don’t|never|without|no)\b))"
-        R"((?<scope>[^，,。；;！!？?\n]*))").arg(prohibition));
+        R"((?<scope>(?:(?!\.\s|但是?|\bbut\b)[^，,。；;！!？?\n])*))").arg(prohibition,createVerb));
     static const QRegularExpression edit(QStringLiteral(
         R"(%1|写(?:任何)?文件|(?:改|动|写)\s*(?:任何|任意|源?代码|源码|文件|程序|项目|工程|工作区|\x{e000}|$)|)"
         R"(实现|动手|重构|(?:代码|文件|源码|程序|项目|工程|工作区)(?:的)?变化|)"
@@ -37,14 +42,25 @@ inline Prohibitions prohibitions(const QString& text) {
     static const QRegularExpression command(QStringLiteral(
         R"((?:运行|执行|使用|调用|跑)[^，,。；;！!？?\n]*(?:终端|命令|工具|构建|编译|测试|单测|用例|验证|ctest|go test)|)"
         R"(\b(?:run|execute|use|running|executing|using) .*\b(?:commands?|terminal|shell|tests?|scripts?|ctest|go test)\b)"));
+    static const QRegularExpression create(createVerb);
+    static const QRegularExpression file(QStringLiteral(
+        R"(文件|目录|\x{e000}|\.[a-z0-9]{1,12}\b|\b(?:files?|folders?|director(?:y|ies))\b)"));
+    static const QRegularExpression newFiles(QStringLiteral(R"(^\s*new (?:files?|folders?|directories)\b)"));
     Prohibitions result;
     const auto restrictions = withoutScopedRestrictions(text);
+    result.actions = restrictions;
     auto matches = negative.globalMatch(restrictions);
     while (matches.hasNext()) {
         const auto match = matches.next();
         const auto clause = match.capturedView("scope");
         result.edits |= clause.contains(edit);
         result.commands |= clause.contains(command);
+        // A forbidden creation cannot become a positive implementation verb.
+        // Keep the object separate: adding a dependency is not adding a file.
+        if (clause.contains(create) || clause.contains(newFiles)) {
+            result.newFiles |= clause.contains(file);
+            result.actions.replace(match.capturedStart(),match.capturedLength(),QString(match.capturedLength(),' '));
+        }
     }
     return result;
 }

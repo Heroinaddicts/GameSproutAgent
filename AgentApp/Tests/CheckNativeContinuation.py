@@ -15,8 +15,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import threading
+
+from SessionTaskFixture import temporary_directory
 
 
 @dataclass(frozen=True)
@@ -163,7 +164,7 @@ def main():
     if not (args.agent and args.driver and args.scratch):
         parser.error("provide agent, driver and --scratch")
     args.scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.scratch.resolve()) as directory:
+    with temporary_directory(dir=args.scratch.resolve()) as directory:
         exercise(args.agent.resolve(), args.driver.resolve(), Path(directory), batches)
 
 

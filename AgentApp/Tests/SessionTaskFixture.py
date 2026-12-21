@@ -1,7 +1,25 @@
 """Current session task claims, keyed independently by actor, thread and native turn."""
+from contextlib import contextmanager
 import hashlib
 import json
 import re
+import shutil
+import tempfile
+
+from TicketSandboxFixture import filesystem_path, native_path
+
+
+@contextmanager
+def temporary_directory(*, dir, prefix=None):
+    """Keep the extended path for Python cleanup, not for the host or WSL."""
+    parent = tempfile.gettempdir() if dir is None else dir
+    with tempfile.TemporaryDirectory(dir=filesystem_path(parent), prefix=prefix) as folder:
+        yield native_path(folder)
+
+
+def copy_tree(source, destination):
+    """Copy an isolated profile or its parent, including all nested turn claims."""
+    shutil.copytree(filesystem_path(source), filesystem_path(destination))
 
 
 def key(value):
@@ -10,7 +28,7 @@ def key(value):
 
 
 def directory(profile, owner):
-    return profile/"session-turns"/key(owner["id"])/key(owner["threadId"])
+    return filesystem_path(profile)/"session-turns"/key(owner["id"])/key(owner["threadId"])
 
 
 def claim(owner, turn, task):

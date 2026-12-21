@@ -7,11 +7,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 import threading
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from SessionTaskFixture import temporary_directory
 from CheckDispatchDelivery import result
 from CheckNativeContextOverflow import AGENT, LARGE, MODEL, encode, native
 from CheckNativeMemoryIsolation import assert_private_home, prepare_driver
@@ -306,7 +306,7 @@ def main():
     scratch.mkdir(parents=True,exist_ok=True)
     agent = args.agent.resolve()
     exe = agent.parent / "codex-runtime" / ("codex.exe" if os.name == "nt" else "codex")
-    with tempfile.TemporaryDirectory(dir=scratch) as temp, ThreadingHTTPServer(("127.0.0.1",0),ReplayPeer) as peer:
+    with temporary_directory(dir=scratch) as temp, ThreadingHTTPServer(("127.0.0.1",0),ReplayPeer) as peer:
         peer.source = None
         worker = threading.Thread(target=peer.serve_forever,daemon=True)
         worker.start()

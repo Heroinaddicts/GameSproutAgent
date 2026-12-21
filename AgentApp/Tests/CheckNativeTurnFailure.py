@@ -7,9 +7,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 
+from SessionTaskFixture import temporary_directory
 from CheckNativeMemoryIsolation import LARGE, Responses, assert_private_home, encode, prepare_driver
 from CheckNativeOutputBatch import answer, records
 from OutputBatchTests import call, frames, packets
@@ -224,7 +224,7 @@ if __name__ == "__main__":
     exe = args.agent.parent / "codex-runtime" / ("codex.exe" if os.name=="nt" else "codex")
     shape = rollout_shape(args.rollout) if args.rollout else [[True,False],[True]]
     args.scratch.mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="turn-",dir=args.scratch.resolve()) as temp, \
+    with temporary_directory(prefix="turn-",dir=args.scratch.resolve()) as temp, \
             ThreadingHTTPServer(("127.0.0.1",0),Peer) as peer:
         worker=threading.Thread(target=peer.serve_forever,daemon=True)
         worker.start()

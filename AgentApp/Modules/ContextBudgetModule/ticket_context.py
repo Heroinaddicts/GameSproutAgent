@@ -376,6 +376,8 @@ def receipt_header(path, file_stamp, expected=None):
                 return h
             if (h["name"] == "ticket_stage_text" and h["status"] == "completed" and payload.get("ok") is True
                     and payload.get("draft_id") == path.stem and payload.get("path") == h["path"]
+                    and payload.get("kind") == arguments.get("kind")
+                    and all(type(payload.get(k)) is int and payload[k] > 0 for k in ("parts","bytes"))
                     and payload.get("kind") in ("more","file","replacement")):
                 h["draft"] = {k:payload.get(k) for k in ("draft_id","path","kind","parts","bytes")}
             if h["name"] == "ticket_read_file" and row.get("status") == "completed" and payload.get("ok") is True:
@@ -426,6 +428,8 @@ def receipt_header(path, file_stamp, expected=None):
                                    isinstance(x.get("path"),str) and len(x["path"]) <= 240]
                         h["root_inventory"] = {"paths":entries, "complete":payload.get("next_offset")==-1
                                                and not payload.get("truncated") and len(entries)==len(matches)}
+    if h.get("draft"):
+        h["draft_digest"] = expected or digest(raw)
     return h
 
 
@@ -853,8 +857,12 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
     change = None
     for row in rows:
         key, name, status, path = (row[k] for k in ("call_id","name","status","path"))
-        if row.get("draft"):
-            drafts[path] = row["draft"]
+        if row.get("draft") or name == "ticket_stage_text" and status == "completed":
+            # A newer original supersedes the previous handle, including
+            # when the latest successful receipt cannot be verified.
+            drafts.pop(path,None)
+            if row.get("draft"):
+                drafts[path] = row
         entry = {"call_id":key, "tool":name, "status":status}
         if path:
             entry["path"] = path
@@ -931,7 +939,7 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
                 result["last_failure"] = None
         if name in EDIT_TOOLS and status == "completed" and body.get("ok") is True and path:
             pending.pop(("write",path),None)
-            if row.get("used_draft") and row["used_draft"] == drafts.get(path,{}).get("draft_id"):
+            if row.get("used_draft") and path in drafts and row["used_draft"] == drafts[path]["draft"]["draft_id"]:
                 if result["last_failure"] and result["last_failure"].get("path")==path:
                     result["last_failure"] = None
                 drafts.pop(path,None)
@@ -1076,7 +1084,10 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             source["requested_range"] = list(wanted)
             source["missing_ranges"] = missing_read_ranges(source, excerpts)
     blocking = sum(entry["outcome"] != "recheck" for entry in pending.values())
-    result.update(saved_drafts=list(drafts.values())[-16:], workspace_id=identity["workspaceId"], edits=displayed,
+    # The prompt has a display budget. Authorization uses every latest
+    # authenticated handle and its manifest digest in private evidence.
+    visible = [row["draft"] for row in list(drafts.values())[-16:]]
+    result.update(saved_drafts=visible, workspace_id=identity["workspaceId"], edits=displayed,
                   reads=[source for source, _ in kept], edited_path_count=len(edits),
                   pending=list(pending.values())[-12:], pending_count=len(pending), blocking_pending_count=blocking)
     if lookups:
@@ -1112,6 +1123,9 @@ def tool_progress(profile, project, actor, thread, number, revision, assigned, s
             result["activity"]["lookup_control"] = {"stage":"checkpoint", "trigger":"handoff",
                 "build_call_id":build["call_id"], "waiting_for_slot":waiting[:16], "allow_inspection":True}
     private = {"submitted":submitted,"written":written,"reused":reused,"not_started":not_started}
+    if drafts:
+        private["drafts"] = {path:(row["draft"]["draft_id"],row["draft"]["kind"],row["draft_digest"])
+                             for path,row in drafts.items()}
     if active_turn and ctx.get("_compaction"):
         private["compaction_pairs"] = {row["call_id"]:(row["operation"],row["output_digest"])
                                        for row in rows if row["turn"]==active_turn and "output_digest" in row}

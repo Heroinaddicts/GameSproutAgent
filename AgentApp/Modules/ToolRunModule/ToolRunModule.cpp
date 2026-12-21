@@ -52,15 +52,15 @@ QString leaseBinding(const ProjectToolRecord& r,const QJsonObject& lease) {
 
 // A reservation is never execution proof. Only retire an authenticated
 // interruption after both the host and VM have stopped using their copies.
-bool interruptedProcessRetired(const QString& data,const ProjectToolRecord& record) {
-#ifdef Q_OS_MACOS
+bool interruptedProcessRetired(const QString& data,const ProjectToolRecord& record,
+                               const std::function<bool(const QString&)>& checkpoint = {}) {
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
     const auto& call=record.call;
     if (call.ticketNumber<1 || call.ticketRevision<1 || !IIsolatedCommand::IsProcessTool(call.name) ||
         record.processAction.isEmpty() || record.processCandidate.isEmpty()) return false;
     auto lease=record.processEvidence["processLease"].toObject();
     const auto proof=lease.take("binding").toString();
-    if (proof!=leaseBinding(record,lease) || !lease["drive"].isString() ||
-        !ManagedProcess::retired(lease["session"].toInteger(),lease["boot"].toString().toLatin1())) return false;
+    if (proof!=leaseBinding(record,lease) || !lease["drive"].isString()) return false;
     QString error;
     QJsonObject binding;
     if (!TicketBuildEvidence::identity(call.ticketDirectory,call.cwd,call.sessionId,call.ticketNumber,binding,error)
@@ -68,11 +68,23 @@ bool interruptedProcessRetired(const QString& data,const ProjectToolRecord& reco
         WorkspaceBinding::ticket(data,binding["projectId"].toString(),call.ticketNumber)!=call.ticketDirectory) return false;
     const auto id=lease["name"].toString();
     const CommandScratch::Target target{lease["directory"].toString(),lease["drive"].toString(),data};
-    return CommandScratch::confirmReleased(CommandScratch::exchangeTarget(),id)
-        && CommandScratch::confirmReleased(target,id);
+#ifdef Q_OS_WIN
+    if (!IsolatedCommand::launcherRetired(lease)) return false;
+    if (!record.processEvidence.contains("processRetirement")) {
+        if (!checkpoint) return false;
+        const auto witness=CommandScratch::retirementWitness(target,id);
+        if (!IsolatedCommand::guestRetired(lease,witness) || !checkpoint(witness)) return false;
+    } else if (!IsolatedCommand::guestRetired(lease,record.processEvidence["processRetirement"].toString())) return false;
+#else
+    Q_UNUSED(checkpoint)
+    if (!ManagedProcess::retired(lease["session"].toInteger(),lease["boot"].toString().toLatin1())
+        || !CommandScratch::confirmReleased(CommandScratch::exchangeTarget(),id)) return false;
+#endif
+    return CommandScratch::confirmReleased(target,id);
 #else
     Q_UNUSED(data)
     Q_UNUSED(record)
+    Q_UNUSED(checkpoint)
     return false;
 #endif
 }
@@ -365,8 +377,17 @@ bool ToolRunModule::PrepareReceipts(const QString& projectId, const QString& ses
             error=QStringLiteral("无法核对中断执行的原始回执。");
             return false;
         }
-        if (!interruptedProcessRetired(data,r)) {
-            error=QStringLiteral("上次工单执行尚未确认停止或租约未清理，请稍后重试。");
+        const auto checkpoint=[&](const QString& witness) {
+            // The guest's only proof lives inside the lease being released.
+            // Keep it in the still-unsettled original across another crash.
+            auto pending=r;
+            pending.processEvidence["processRetirement"]=witness;
+            if (!unchanged() || !Save(pending,pending.summary,error)) return false;
+            r=std::move(pending);
+            return unchanged();
+        };
+        if (!interruptedProcessRetired(data,r,checkpoint)) {
+            if (error.isEmpty()) error=QStringLiteral("上次工单执行尚未确认停止或租约未清理，请稍后重试。");
             return false;
         }
         if (!unchanged()) {
@@ -407,6 +428,7 @@ bool ToolRunModule::Save(const ProjectToolRecord& r, const QString& output, QStr
         row["processAction"] = r.processAction;
         row["processCandidate"] = r.processCandidate;
         if (r.processEvidence.contains("processLease")) row["processLease"]=r.processEvidence["processLease"];
+        if (r.processEvidence.contains("processRetirement")) row["processRetirement"]=r.processEvidence["processRetirement"];
         if (r.processEvidence["processSettled"]==true) row["processSettled"]=true;
     }
     if (r.processEvidence.value("started")==false) row["started"] = false;
@@ -558,11 +580,17 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
             if (json["workspaceChanged"].isBool() && call.name == "run_isolated_command")
                 record.processEvidence = {{"workspaceChanged",json["workspaceChanged"]}};
             if (json["processLease"].isObject()) record.processEvidence["processLease"]=json["processLease"];
+            if (json.contains("processRetirement")) record.processEvidence["processRetirement"]=json["processRetirement"];
             if (json["processSettled"]==true) record.processEvidence["processSettled"]=true;
-            if (json.contains("processLease")) {
+            if (json.contains("processLease") || json.contains("processRetirement") || json.contains("processSettled")) {
                 auto lease=json["processLease"].toObject();
                 const auto bound=lease.take("binding").toString();
-                if (bound!=leaseBinding(record,lease)) {
+                if (bound!=leaseBinding(record,lease)
+#ifdef Q_OS_WIN
+                    || ((json.contains("processRetirement") || json["processSettled"]==true)
+                        && !IsolatedCommand::guestRetired(lease,json["processRetirement"].toString()))
+#endif
+                ) {
                     complete=false;
                     record.status="unknown";
                     record.summary=QStringLiteral("进程租约与工单回执不符，已保留原件。");
@@ -609,7 +637,11 @@ QList<ProjectToolRecord> ToolRunModule::ReadHistory(const QString& sessionId) co
                 if (fileEdit(call.name) || !record.processAction.isEmpty()) {
                     record.status = "unknown";
                     record.summary = error;
+                    record.processEvidence.remove("processSettled");
                 }
+                // Save did not replace the original. Keep its actual bytes
+                // pinned so a later admission can retry after a sharing lock.
+                if (!record.processAction.isEmpty()) TicketReceiptIndex::collect(groups,record,file,bytes);
                 list.append(record);
                 continue;
             }
@@ -1176,6 +1208,7 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
             const auto reserve = [&](QJsonObject target,IsolatedCommand::Reservation stage,QString& error) {
                 const bool fresh = target.take("fresh").toBool();
                 auto lease=target.take("lease").toObject();
+                const auto witness=target.take("retirement").toString();
                 const auto& c = record.call;
                 const auto key = WorkflowRules::detail::fingerprint({c.sessionId,c.threadId,c.turnId,c.ticketNumber,
                     c.ticketRevision,record.workspaceId,c.cwd,c.rootDriveIdentity,c.name,c.verificationOnly,target});
@@ -1196,6 +1229,21 @@ void ToolRunModule::Schedule(const ProjectToolCall& call, Completion completion,
                     if (job->reservation != key) return false;
                     withdraw();
                     return true;
+                }
+                if (stage == IsolatedCommand::Reservation::Retire) {
+#ifdef Q_OS_WIN
+                    if (job->reservation!=key || !IsolatedCommand::guestRetired(job->lease,witness)) return false;
+                    auto pending=record;
+                    pending.processAction=key;
+                    pending.processCandidate=job->candidate;
+                    pending.processEvidence={{"processLease",job->lease},{"processRetirement",witness}};
+                    if (!Save(pending,{},error)) return false;
+                    job->retirement=witness;
+                    return true;
+#else
+                    Q_UNUSED(witness)
+                    return false;
+#endif
                 }
                 {
                     QMutexLocker lock(&actionsMutex_);
@@ -1310,6 +1358,7 @@ void ToolRunModule::Finish(const std::shared_ptr<Job>& job, bool shuttingDown) {
         r.status = job->lease.isEmpty() ? "failed" : "unknown";
         if (!job->lease.isEmpty()) r.processEvidence={{"processLease",job->lease}};
         r.summary = output = error;
+        if (!job->retirement.isEmpty()) r.processEvidence["processRetirement"]=job->retirement;
     } else if (success && kind == ::TicketCapabilities::Handler::Build) {
         // The terminal receipt may already be on a sealed page. Settlement
         // only updates the independent barrier, never the durable result.

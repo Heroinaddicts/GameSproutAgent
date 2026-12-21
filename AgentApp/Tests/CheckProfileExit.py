@@ -105,7 +105,8 @@ def check(agent, driver, scratch):
         for crash in (False,True):
             data = root/("会话-Café-"+str(crash))
             data.mkdir()
-            env = dict(os.environ,QT_QPA_PLATFORM="offscreen",AGENTAPP_DATA_DIR=str(data))
+            env = dict(os.environ,QT_QPA_PLATFORM="offscreen",AGENTAPP_DATA_DIR=str(data),
+                       QT_FORCE_STDERR_LOGGING="1")
             env.pop("AGENT_EXIT_WRITER",None)
             child = subprocess.Popen(argv,env=dict(env,AGENT_EXIT_WRITER="1"),stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT)
