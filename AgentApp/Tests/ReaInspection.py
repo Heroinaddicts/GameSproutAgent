@@ -1,16 +1,12 @@
 """Read-only REA checks for the desktop's project dynamic tool, using only inert fixture bytes."""
 import hashlib
-import json
 import os
 from pathlib import Path
 import struct
 import sys
 import shutil
-import tempfile
-import atexit
 
 import ReaOfficial
-from TicketSandboxFixture import filesystem_path
 
 
 SAMPLE = "Service/sample data.bin"
@@ -21,7 +17,6 @@ EXTENDED = ("Service/LongBefore.dll","Service/LongAfter.dll")
 LOCAL_VIEWS = {"overview", "strings", "imports", "exports", "sections", "pe_resources", "elf_notes",
                "assembly", "types", "references", "fields", "resources", "il", "compare", "wasm", "archive",
                "packages", "catalog", "inventory"}
-PAIRED_VIEWS = {"compare"} | ReaOfficial.PAIRS
 EXTRA_CASES = {
     "assembly": ("Numbers.dll", "Numbers · Version 1.0.0.0"),
     "references": ("Numbers.dll", "System · Version 4.0.0.0"),
@@ -153,62 +148,44 @@ def verify_il(pages):
     assert pages["tail"]["items"] == ["IL_0040: ldc.i4.s 42", "IL_0042: ret"], pages["tail"]
 
 
-def configure_runtime(root, env, real, agent=None):
-    if not real:
+def configure_runtime(root, env, suite, agent):
+    if suite == "offline":
         env["AGENTAPP_REA_ROOT"] = str(root / "missing-rea")
+        (root / "offline").touch()
         return
+    repo = Path(__file__).resolve().parents[2]
+    runtime = repo / "runtime/rea"
     if sys.platform == "darwin":
-        # AgentAppTestHost accepts an isolated flat REA directory. Keep both
-        # real macOS assets outside the inspected project and the app bundle.
-        source = Path(__file__).resolve().parents[2] / "build-tools/macos"
-        staging = tempfile.TemporaryDirectory(prefix="AgentApp-REA-")
-        atexit.register(staging.cleanup)
-        runtime = Path(staging.name).resolve()
-        shutil.copy2(source/"node/bin/node",runtime/"node")
-        shutil.copytree(source/"rea/node_modules",runtime/"node_modules",symlinks=True)
-        env["AGENTAPP_REA_ROOT"] = str(runtime)
-    configured = env.get("AGENTAPP_REA_ROOT")
-    runtime = Path(configured or Path(__file__).resolve().parents[2] / "runtime/rea")
+        source = repo / "build-tools/macos"
+        runtime = root / "runtime"
+        runtime.mkdir()
+        shutil.copy2(source / "node/bin/node", runtime / "node")
+        shutil.copytree(source / "rea/node_modules", runtime / "node_modules", symlinks=True)
     node = runtime / ("node.exe" if os.name == "nt" else "node")
-    if not node.is_file() or not (runtime / "node_modules/rea-agents/scripts/rea.mjs").is_file():
-        if configured:
-            raise AssertionError("Configured AGENTAPP_REA_ROOT lacks Node or the REA package")
-        print("Optional local REA runtime is not installed")
-        raise SystemExit(77)
-    if os.name == "nt" and env.get("AGENT_DIRECT_WORKFLOW") == "rea-runtime":
-        # Both ReaRuntime and ReaOfficial must accept the launcher's spelling.
-        # Keep the supplied path (including any links) for the host to validate.
+    assert node.is_file() and (runtime / "node_modules/rea-agents/scripts/rea.mjs").is_file(), runtime
+    if os.name == "nt" and suite == "runtime":
+        # The spelling of the local launcher's path can differ from its final handle path.
         spelling = str(runtime.absolute())
-        canonical = str(runtime.resolve())
-        if spelling == canonical:
+        if spelling == str(runtime.resolve()):
             spelling = "".join(c.swapcase() if c.isascii() else c for c in spelling)
-        assert spelling != canonical and runtime.samefile(spelling)
+        assert spelling != str(runtime.resolve()) and runtime.samefile(spelling)
         env["AGENTAPP_REA_ROOT"] = spelling
-    elif not configured and agent and runtime.parent.parent in agent.resolve().parents:
-        env.pop("AGENTAPP_REA_ROOT", None)
-        print("Testing AgentApp runtime/rea discovery without AGENTAPP_REA_ROOT", flush=True)
-    else:
-        env["AGENTAPP_REA_ROOT"] = str(runtime.resolve())
+    elif sys.platform == "darwin" or repo not in agent.resolve().parents:
+        env["AGENTAPP_REA_ROOT"] = str(runtime)
+    # Otherwise test the installed launcher's runtime/rea discovery.
 
 
-def prepare(root, env, agent):
-    dispatch = env.get("AGENT_PROTOCOL_CASE") == "rea-dispatch"
-    configure_runtime(root, env, dispatch or env["AGENT_DIRECT_WORKFLOW"] == "rea-runtime", agent)
+def prepare(root, env, suite, agent):
+    configure_runtime(root, env, suite, agent)
+    (root / "p/Service").mkdir(parents=True)
+    (root / "q").mkdir()
     (root / "p" / SAMPLE).write_bytes(sample())
-    if env.get("AGENT_REA_OFFICIAL") == "1":
+    if suite == "official":
         ReaOfficial.prepare(root)
         return
     (root / "p" / MANAGED).write_bytes(managed_sample())
     (root / "p" / NEWER).write_bytes(managed_sample().replace(b"LongAnswer", b"NextAnswer"))
-    (root / "p/Unassigned.dll").write_bytes(managed_sample())
-    if dispatch:
-        demo = root / "p/Service/Build"
-        demo.mkdir()
-        (demo / "Demo.dll").write_bytes(managed_sample())
-        (root / "p/Unassigned").mkdir()
-        (root / "p/Unassigned/Demo.dll").write_bytes(managed_sample())
-        return
-    if env["AGENT_DIRECT_WORKFLOW"]=="rea-runtime":
+    if suite == "runtime":
         for path, tail in zip(EXTENDED,TAILS):
             (root/"p"/path).write_bytes(managed_sample(symbol="CommonPrefix"*50+tail))
     from ReaManagedChecks import api_sample
@@ -231,13 +208,14 @@ def inspection_views():
     return LOCAL_VIEWS | ReaOfficial.cases().keys()
 
 
-def exercise(root, thread, turn, tools, tool_result):
-    spec, = [row for row in tools if row["name"] == "rea_inspect"]
+def exercise(root, suite, tools, tool_result):
+    spec, = tools
+    assert spec["name"] == "rea_inspect", spec
     assert spec["type"] == "function" and not spec.get("namespace"), spec
     schema = spec["inputSchema"]
     fields = schema["properties"]
     assert schema["required"] == [] and schema["additionalProperties"] is False, schema
-    assert set(fields) == {"path", "other", "view", "query", "method", "expected_sha256", "offset", "limit", "public_note"}, fields
+    assert set(fields) == {"path", "other", "view", "query", "method", "expected_sha256", "offset", "limit"}, fields
     mismatch = set(fields["view"]["enum"]).symmetric_difference(inspection_views())
     assert not mismatch, mismatch
     assert fields["method"]["type"] == "string"
@@ -249,48 +227,24 @@ def exercise(root, thread, turn, tools, tool_result):
     limit = fields["limit"]
     assert (limit["type"], limit["minimum"], limit["default"]) == ("integer", 1, 20), limit
     assert "maximum" not in limit and "64" in limit["description"], limit
-    assert not any(row["name"].startswith("rea_") and row != spec for row in tools)
-    assert ReaOfficial.cases().keys().isdisjoint(row["name"] for row in tools)
 
     def inspect(label, args, failed=False):
-        return tool_result(thread, turn, "rea-" + label, "rea_inspect", args, expect_error=failed)
+        return tool_result("rea-" + label, args, failed)
 
     outside = root / "q/sample data.bin"
     def reject(label, args, code):
-        error = json.loads(inspect(label, args, True))
+        error = inspect(label, args, True)
         assert error["ok"] is False and error["code"] == code and error["message"], (label, code, error)
         assert "OtherProjectSample" not in str(error)
 
-    if os.getenv("AGENT_REA_OFFICIAL") == "1":
+    if suite == "official":
         ReaOfficial.exercise(root, inspect, reject)
         return
 
-    if os.getenv("AGENT_PROTOCOL_CASE") == "rea-dispatch":
-        result = inspect("assigned", {"path":SAMPLE,"view":"exports"})
-        assert result["ok"] is True and result["items"] == ["ExampleExport"] and result["engine"] == "REA", result
-        assert result["path"] == SAMPLE and result["view"] == "exports" and "rea-agents 7.1.0" in result["summary"]
-        assert (root / "p" / SAMPLE).read_bytes() == sample()
-        assert inspect("assigned-catalog", {"view":"catalog","query":"compare"})["items"][0].startswith("compare · ")
-        reject("not-assigned", {"path":MANAGED,"view":"compare","other":"Unassigned.dll"}, "OUT_OF_SCOPE")
-        reject("not-assigned-first", {"path":"Unassigned.dll","view":"compare","other":NEWER}, "OUT_OF_SCOPE")
-        changed = inspect("assigned-compare", {"path":MANAGED,"view":"compare","other":NEWER})
-        assert changed["other"] == NEWER and len(changed["items"]) == 2, changed
-        official = inspect("assigned-official", {"path":SAMPLE, "view":"inspect_artifact"})
-        assert official["provider"] == "rea-mcp" and official["official_tool"] == "inspect_artifact", official
-        assert hashlib.sha256(sample()).hexdigest() in official["items"][0], official
-        reject("outside-official", {"path":MANAGED,"view":"compare_artifacts","other":"Unassigned.dll"}, "OUT_OF_SCOPE")
-        reject("outside-managed", {"path":"Unassigned.dll","view":"compare_managed_members","other":NEWER}, "OUT_OF_SCOPE")
-        directory = inspect("assigned-directory", {"view":"inspect_desktop_application","path":"Service/Build"})
-        assert directory["provider"] == "rea-mcp" and ".NET" in str(directory["items"]), directory
-        reject("outside-directory", {"view":"inspect_desktop_application","path":"Unassigned"}, "OUT_OF_SCOPE")
-        assert changed["directions"] == ["removed","added"], changed
-        listed = inspect("assigned-list", {"path":MANAGED, "view":"il"})
-        assert listed["sha256"] == managed_sha, listed
-        assigned = inspect("assigned-il", {"path":MANAGED, "view":"il", "expected_sha256":listed["sha256"],
-                                          **IL_PAGES["constant"]})
-        assert assigned["method"] == "0x06000001" and assigned["items"] == ["IL_0000: ldc.i4.s 42", "IL_0002: ret"]
-        return
-
+    reject("sensitive", {"path":"Service/.env"}, "OUT_OF_SCOPE")
+    reject("private", {"path":"wallet.db"}, "OUT_OF_SCOPE")
+    (root / "p/Service/linked.bin").hardlink_to(outside)
+    reject("linked", {"path":"Service/linked.bin"}, "UNREADABLE")
     reject("parent", {"path":"../q/sample data.bin"}, "OUT_OF_SCOPE")
     reject("absolute", {"path":outside.as_posix()}, "OUT_OF_SCOPE")
     reject("directory", {"path":"Service"}, "UNREADABLE")
@@ -313,7 +267,7 @@ def exercise(root, thread, turn, tools, tool_result):
     reject("outside-compare", {"path":MANAGED, "view":"compare","other":"../q/other.dll"}, "OUT_OF_SCOPE")
     reject("catalog-file", {"view":"catalog", "path":SAMPLE}, "INVALID_ARGUMENT")
     reject("inventory-file", {"view":"inventory", "other":SAMPLE}, "INVALID_ARGUMENT")
-    if os.environ["AGENT_DIRECT_WORKFLOW"] == "rea-runtime":
+    if suite == "runtime":
         catalog = inspect("catalog", {"view":"catalog","limit":8})
         assert catalog["next_offset"] == 8 and catalog["official_tools"] == 285 and catalog["official_groups"] == 19, catalog
         more = inspect("catalog-more", {"view":"catalog","offset":8})
@@ -395,7 +349,7 @@ def exercise(root, thread, turn, tools, tool_result):
             assert result["items"] == ROWS[:effective] and result["truncated"] is True, result
         for view, token in (("overview", hashlib.sha256(sample()).hexdigest()), ("strings", MARKER),
                             ("imports","ExampleImport"), ("exports","ExampleExport")):
-            args = {"path":SAMPLE, "public_note":"Inspect the local fixture"}
+            args = {"path":SAMPLE}
             if view != "overview":
                 args["view"] = view
             if view == "strings":
@@ -429,20 +383,13 @@ def exercise(root, thread, turn, tools, tool_result):
     assert (root / "p" / MANAGED).read_bytes() == managed_sample()
 
 
-def verify(profile, main, work, turns):
-    assert work["completed"] and work["workflow"]["mode"] == "explore" and not work["workflow"].get("build"), work
-    turn, = turns
-    assert not turn["automatic"] and turn["binding"] == {"number":work["number"], "id":work["id"]}
-    receipts = [r for path in filesystem_path(profile / "project-tool-runs").glob("*/*.json")
-                if (r := json.loads(path.read_bytes()))["name"] == "rea_inspect"]
-    assert receipts and all(r["session"] == main["id"] and r["thread"] == main["threadId"] and
-                            r["ticketNumber"] == work["number"] for r in receipts)
-    if os.getenv("AGENT_REA_OFFICIAL") == "1":
-        ReaOfficial.verify(receipts)
+def verify(suite, completed):
+    if suite == "official":
+        ReaOfficial.verify(completed)
         return
-    successful = {r["id"] for r in receipts if r["status"] == "completed"}
+    successful = completed.keys()
     expected = set()
-    if os.environ["AGENT_DIRECT_WORKFLOW"] == "rea-runtime":
+    if suite == "runtime":
         expected = {"rea-overview", "rea-strings", "rea-imports", "rea-exports", "rea-tail"}
         expected.update("rea-" + suffix for suffix in ("catalog","catalog-more","inventory","diff","diff-again",
                                                         "reverse","delta-0","delta-1","diff-fresh","non-il-page","types","sections","packages"))
@@ -452,4 +399,3 @@ def verify(profile, main, work, turns):
         expected.update(f"rea-page-{requested}" for requested, _ in LIMIT_CASES)
         expected.update(f"rea-il-{label}" for label in IL_PAGES)
     assert successful == expected, (expected - successful, successful - expected)
-    print("Verified REA project scope, read-only workflow and dynamic tool receipts", sorted(successful))

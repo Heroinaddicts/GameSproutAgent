@@ -2,11 +2,11 @@
 #include "IReaPreview.h"
 #include "InputComposition.h"
 #include "ReaViews.h"
-#include "ToolReceiptPresentation.h"
-#include "../../Modules/Shared/ProjectOutputPath.h"
-#include "../../Modules/Shared/SessionDirectories.h"
-#include "../../Modules/Shared/TicketPaths.h"
+#include "IProjectModule.h"
+#include "ReaResult.h"
 
+#include <QDir>
+#include <QFileInfo>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -34,7 +34,7 @@ bool allowedName(const QString& path) {
     static const QRegularExpression sensitive(QStringLiteral(
         R"((?:^|/)(?:secrets?|tokens?|passwords?|auth|keystore|wallet)(?:[./]|$)|\.(?:kdbx|keystore|ppk)$)"),
         QRegularExpression::CaseInsensitiveOption);
-    return TicketPaths::allowedName(path) && !ProjectOutputPath::isReserved(path) && !sensitive.match(path).hasMatch();
+    return !path.startsWith('.') && !sensitive.match(path).hasMatch();
 }
 
 // QFileSystemModel loads one directory at a time. The picker never changes its root.
@@ -44,7 +44,8 @@ public:
 private:
     bool filterAcceptsRow(int row, const QModelIndex& parent) const override {
         const auto* files = static_cast<QFileSystemModel*>(sourceModel());
-        if (!ProjectFileAccess::within(files->rootPath(), files->filePath(parent))) return true;
+        const auto relative = QDir(files->rootPath()).relativeFilePath(files->filePath(parent));
+        if (!parent.isValid() || relative == ".." || relative.startsWith("../") || QDir::isAbsolutePath(relative)) return true;
         const auto info = files->fileInfo(files->index(row, 0, parent));
         return allowedName(info.fileName()) && !info.isSymLink() && !info.isJunction();
     }
@@ -68,7 +69,7 @@ void ReaAnalysisDialog::populateViews() {
 }
 
 ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* preview, QWidget* parent)
-    : QDialog(parent), projectId_(project.id), rootDriveIdentity_(project.rootDriveIdentity), preview_(preview) {
+    : QDialog(parent), projectId_(project.id), root_(project.path), preview_(preview) {
     setObjectName("reaAnalysisDialog");
     setWindowTitle(QStringLiteral("REA 分析"));
     auto* layout = new QVBoxLayout(this);
@@ -404,23 +405,6 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     connect(inventory, &QPushButton::clicked, this, [openDirectory] { openDirectory("inventory"); });
     resize(QSize(920, 610).boundedTo(screen()->availableGeometry().size() - QSize(40, 80)));
 
-    QString rootError;
-    if (!SessionDirectories::checkRoot(project, rootError)) {
-        updateView();
-        catalog->setEnabled(false);
-        inventory->setEnabled(false);
-        group_->setEnabled(false);
-        limit_->setEnabled(false);
-        inspect_->setEnabled(false);
-        insert->setEnabled(false);
-        path_->setEnabled(false);
-        query_->setEnabled(false);
-        view_->setEnabled(false);
-        error_->setText(rootError);
-        error_->show();
-        return;
-    }
-    root_ = project.path;
     auto* files = new QFileSystemModel(tree);
     files->setReadOnly(true);
     files->setOptions(QFileSystemModel::DontWatchForChanges | QFileSystemModel::DontResolveSymlinks |
@@ -467,23 +451,23 @@ bool ReaAnalysisDialog::eventFilter(QObject* watched, QEvent* event) {
     return QDialog::eventFilter(watched,event);
 }
 
-QString ReaAnalysisDialog::projectTarget(QLineEdit* input, const ProjectFileAccess::DriveBinding& drive, bool directory) {
+QString ReaAnalysisDialog::projectTarget(QLineEdit* input, bool directory) {
     auto relative = QDir::fromNativeSeparators(input->text());
     if (QDir::isAbsolutePath(relative) && !relative.startsWith("//"))
         relative = QDir(root_).relativeFilePath(relative);
-    // Validate the selected entry only. Do not enumerate directory contents.
-    const bool allowed = relative!="." && TicketPaths::safeRelative(relative) && allowedName(relative);
-    const auto path = allowed ? ProjectFileAccess::resolve(root_, relative) : QString{};
-    const QFileInfo info(path);
-    bool verified = false;
-    if (!path.isEmpty() && path != root_ && ProjectFileAccess::within(root_, path) && info.isReadable()) {
-        if (directory && info.isDir()) {
-            const ProjectFileAccess::Directory opened(path, &drive);
-            verified = SessionDirectories::samePath(opened.resolved, path);
-        } else if (!directory && info.isFile()) {
-            QFile file(path);
-            verified = file.open(QIODevice::ReadOnly) && ProjectFileAccess::openedWithin(root_, file, &drive);
-        }
+    // This is picker feedback only. InspectLocal enforces the project binding
+    // and verifies the opened file, including mapped drives, for every request.
+    bool verified = !relative.isEmpty() && !QDir::isAbsolutePath(relative) && !relative.contains(':')
+                    && !relative.contains('\\') && !relative.contains(QChar::Null);
+    QDir parent(root_);
+    const auto parts = relative.split('/');
+    for (qsizetype i = 0; verified && i < parts.size(); ++i) {
+        const auto& name = parts.at(i);
+        if (name.isEmpty() || !allowedName(name)) { verified = false; break; }
+        const QFileInfo info(parent.filePath(name));
+        verified = !info.isSymLink() && !info.isJunction() && info.isReadable() &&
+                   (directory || i + 1 < parts.size() ? info.isDir() : info.isFile());
+        parent.setPath(info.filePath());
     }
     if (!verified) {
         const auto target = directory ? QStringLiteral("子目录") : input==other_ ? QStringLiteral("对比文件") :
@@ -502,18 +486,11 @@ QJsonObject ReaAnalysisDialog::arguments() {
     const auto id = view_->currentData().toString();
     QJsonObject args{{"view",id}};
     if (!ReaViews::needsFile(id)) return args;
-    const auto drive = ProjectFileAccess::DriveBinding::forPath(root_);
-    QString error;
-    if (!SessionDirectories::checkRoot(root_, drive, rootDriveIdentity_, error)) {
-        error_->setText(error);
-        error_->show();
-        return {};
-    }
-    const auto path = projectTarget(path_, drive, ReaViews::needsDirectory(id));
+    const auto path = projectTarget(path_, ReaViews::needsDirectory(id));
     if (path.isEmpty()) return {};
     args["path"] = path;
     if (ReaViews::needsOther(id)) {
-        const auto other = projectTarget(other_, drive);
+        const auto other = projectTarget(other_);
         if (other.isEmpty()) return {};
         args["other"] = other;
     }
@@ -611,7 +588,7 @@ void ReaAnalysisDialog::loadPage() {
             args["view"]=="il" ? QStringLiteral("方法 · ") : QString{};
         dialog->page_->setText(prefix+QStringLiteral("第 %1 页").arg(offsets.size()));
         dialog->pages_->setVisible(instructions || offsets.size()>1 || dialog->next_->isEnabled());
-        dialog->result_->setHtml(ToolReceiptPresentation::reaResult(args,body,!ok,false,false,true));
+        dialog->result_->setHtml(ReaResult::reaResult(args,body,!ok));
     });
 }
 

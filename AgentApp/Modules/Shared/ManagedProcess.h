@@ -22,8 +22,7 @@
 #include <vector>
 #endif
 
-// For trusted host helpers. A process session is a lifetime boundary only.
-// Untrusted workloads still require the isolated Linux supervisor.
+// For the bundled App Server and trusted REA helpers only.
 namespace ManagedProcess {
 // QProcess::~QProcess synchronously waits for a running child. Never enter
 // that wait after a failed shutdown, or retain plugin callbacks past unload.
@@ -136,13 +135,10 @@ inline bool retireGuard(const QString& path,bool staging,qint64 failedExec=0) {
 // Called only while holding client.lock, before opening any mutable state.
 inline bool recoverWriters(const QString& root,QString& reason) {
 #ifdef Q_OS_MACOS
-    for (const auto& stage : {QStringLiteral("codex"),QStringLiteral("relay")}) {
-        const auto path=guardPath(root,stage);
-        if (!retireGuard(path+".prepare",true) || !retireGuard(path,false)) {
-            reason=QStringLiteral("%1 写入进程尚未确认退出或保护记录无法核验，已阻止打开资料目录。请稍后重试。")
-                .arg(stage);
-            return false;
-        }
+    const auto path=guardPath(root,QStringLiteral("codex"));
+    if (!retireGuard(path+".prepare",true) || !retireGuard(path,false)) {
+        reason=QStringLiteral("Codex 写入进程尚未确认退出或保护记录无法核验，已阻止打开资料目录。请稍后重试。");
+        return false;
     }
 #else
     Q_UNUSED(root)
@@ -177,7 +173,7 @@ inline bool prepare(QProcess& process) {
 inline bool prepareWriter(QProcess& process,const QString& root,const QString& stage) {
     if (!prepare(process)) return false;
 #ifdef Q_OS_MACOS
-    if ((stage!="codex" && stage!="relay") || !QDir::isAbsolutePath(root)) return false;
+    if (stage!="codex" || !QDir::isAbsolutePath(root)) return false;
     const auto path=guardPath(root,stage);
     const auto boot=bootId();
     if (boot.isEmpty()) return false;

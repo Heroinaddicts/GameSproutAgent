@@ -1,6 +1,8 @@
 #pragma once
 
-#include "../Shared/CommandScratch.h"
+#include "../Shared/ProjectFileAccess.h"
+#include <QTemporaryDir>
+#include <QProcessEnvironment>
 #include "../Shared/ManagedProcess.h"
 #include <QCoreApplication>
 #include <QDeadlineTimer>
@@ -77,7 +79,6 @@ public:
     Phase& operator=(const Phase&) = delete;
     ~Phase() { finish(Outcome::Failed); }
     const Trace& operation() const { return trace; }
-    void output() const { if (name && trace.call) mark("output",sample()); }
     // Use one monotonic observation for both the commit decision and the
     // diagnostic. A blocked log sink cannot change an already sampled result.
     Sample sample(Outcome outcome = Outcome::End) const {
@@ -108,26 +109,55 @@ public:
     }
 };
 
-// Observe the existing lease owner's destructor exactly once. Do not call
-// cleanup() in addition to its own cleanup policy.
+// Only the trusted REA process sees this per-call directory. The host creates
+// it under its private data root and pins it until the process has stopped.
 class Scratch {
     const Trace& trace;
-    std::optional<CommandScratch> owned;
+    std::unique_ptr<ProjectFileAccess::Directory> parent;
+    std::unique_ptr<QTemporaryDir> temp;
+    std::unique_ptr<ProjectFileAccess::Directory> pin;
 public:
-    Scratch(const Trace& operation,const CommandScratch::Target& target) : trace(operation),owned(std::in_place,target) {
-        if (!owned->pinForExecution()) owned->cleanup();
+    Scratch(const Trace& operation, const QString& data) : trace(operation) {
+        const auto drive = ProjectFileAccess::DriveBinding::forPath(data);
+        if (!drive.available() || drive.mapped() || QDir(data).isRoot() ||
+            ProjectFileAccess::isLink(QFileInfo(data))) return;
+        parent = std::make_unique<ProjectFileAccess::Directory>(data);
+        if (parent->resolved != data) return;
+        temp = std::make_unique<QTemporaryDir>(QDir(data).filePath("rea-XXXXXX"));
+        if (!temp->isValid()) return;
+        pin = std::make_unique<ProjectFileAccess::Directory>(temp->path());
     }
-    CommandScratch& get() { return *owned; }
+    bool current() const {
+        if (!pin || pin->resolved != temp->path() || ProjectFileAccess::isLink(QFileInfo(temp->path()))) return false;
+#ifdef Q_OS_MACOS
+        if (!parent->current() || !pin->current()) return false;
+#endif
+        return true;
+    }
+    QString path() const { return temp->path(); }
+    QString filePath(const QString& relative) const { return temp->filePath(relative); }
+    QProcessEnvironment environment(const QString& node) const {
+        QProcessEnvironment env;
+        const auto root = QDir::toNativeSeparators(path());
+        for (const auto key : {"TEMP","TMP","TMPDIR","HOME","USERPROFILE","LOCALAPPDATA","APPDATA","XDG_CACHE_HOME"})
+            env.insert(key, root);
+        env.insert("PATH", QFileInfo(node).absolutePath());
+#ifdef Q_OS_WIN
+        wchar_t windows[MAX_PATH+1]{};
+        const auto length = GetWindowsDirectoryW(windows, MAX_PATH+1);
+        if (length && length <= MAX_PATH) env.insert("SystemRoot",QString::fromWCharArray(windows,int(length)));
+#endif
+        return env;
+    }
     ~Scratch() {
-        if (trace.stopFailed) {
-            owned->preserve();
+        if (!temp || !temp->isValid()) return;
+        if (trace.stopFailed || !current()) {
+            temp->setAutoRemove(false);
             return;
         }
-        if (!trace.call || !owned->isValid()) return;
-        const auto path = owned->path();
         Phase phase(trace,"cleanup");
-        owned.reset();
-        phase.finish(QFileInfo::exists(path) || QFileInfo::exists(path+".lease") ? Outcome::Failed : Outcome::End);
+        pin.reset();
+        phase.finish(temp->remove() ? Outcome::End : Outcome::Failed);
     }
 };
 

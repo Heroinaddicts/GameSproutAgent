@@ -12,6 +12,21 @@ import sys
 import tempfile
 
 
+def check_plugins(directory, bundle):
+    inventory = {"Module": {"CodexAdapterModule", "ProjectModule", "SessionModule", "ToolRunModule"},
+                 "View": {"SessionUI"}}
+    logic = directory / "Logic"
+    extension = ".dll" if os.name == "nt" else ".so"
+    assert not logic.is_symlink() and {p.name for p in logic.iterdir()} == set(inventory)
+    for kind, names in inventory.items():
+        folder = logic / kind
+        assert not folder.is_symlink()
+        entries = [p for p in folder.iterdir() if bundle or p.suffix.lower() in (".so", ".dylib", ".dll")]
+        assert all(p.is_file() and not p.is_symlink() for p in entries)
+        assert {p.name for p in entries} == {name + extension for name in names}, (kind, entries)
+    assert not os.path.lexists(directory / "GameSproutCommandHost/powershell.exe")
+
+
 def sha(path):
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -29,6 +44,7 @@ def check(args):
         assert sys.platform=="darwin" and args.app.parents[2].name=="AgentApp.app"
         assert not any(path.is_symlink() for path in (args.app,*tuple(args.app.parents)[:3]))
     installed = args.app.resolve(strict=True)
+    check_plugins(installed.parent, args.bundle)
 
     def runtime_for(host):
         folder = host.parents[1] / "Resources" if args.bundle else host.parent
@@ -243,34 +259,22 @@ def check_bundle(bundle):
     assert (contents / "PlugIns/platforms/libqcocoa.dylib").is_file()
     assert (contents / "Resources/qt.conf").read_text().splitlines() == [
         "[Paths]", "Plugins=PlugIns", "Libraries=Frameworks", "Translations=Resources/translations"]
-    for name in ("Image", "initramfs.gz", "vfkit"):
-        assert (contents / "Resources/isolation" / name).is_file(), name
+    for obsolete in (contents/"Resources/python", contents/"Resources/isolation", mac/"AgentIsolationHost", mac/"AgentPlatformProbe",
+                     mac/"GameSproutCommandHost"):
+        assert not os.path.lexists(obsolete), obsolete
     assert (contents / "Frameworks/libFoundation.dylib").is_file()
     resources = contents/"Resources"
-    python = resources/"python/bin/python3"
     node = resources/"node/bin/node"
     assert (resources/"rea/node_modules/rea-agents/scripts/rea.mjs").is_file()
     assert json.loads((resources/"rea/node_modules/rea-agents/package.json").read_bytes())["version"]=="7.1.0"
-    subprocess.run([python,"-I","-B","-c",
-                    "import ssl,json,pathlib,sys; assert pathlib.Path(json.__file__).is_relative_to(sys.argv[1])",
-                    resources/"python"],env={},check=True,timeout=20)
     subprocess.run([node,"--version"],env={},check=True,timeout=20)
-    inventory = {
-        "Module":{"AgentRunModule","AgentTaskModule","ApprovalModule","ChangeSetModule","CodexAdapterModule",
-                  "CollaborationModule","ContextBudgetModule","ProjectExecutionModule","ProjectModule",
-                  "SessionModule","ToolRunModule"},
-        "View":{"AgentInspectorUI","ApprovalUI","CollaborationUI","HierarchyUI","ProjectUI","SessionUI"}}
-    assert {p.name for p in (mac / "Logic").iterdir()}==set(inventory)
-    for kind, components in inventory.items():
-        entries = list((mac / "Logic" / kind).iterdir())
-        assert all(p.is_file() and not p.is_symlink() for p in entries)
-        assert {p.name for p in entries}=={name+".so" for name in components}, (kind,entries)
+    check_plugins(mac, True)
     for path in contents.rglob("*"):
         assert "AgentAppTestHost" not in path.name and not path.name.startswith(("ZAgent","ZNative","ZUiReplay")), path
         if path.is_symlink():
             assert path.resolve(strict=True).is_relative_to(contents), path
     for path in [mac / "AgentApp",resources / "codex-runtime/codex",contents / "Frameworks/libFoundation.dylib",
-                 python,node,resources/"isolation/vfkit",mac / "AgentIsolationHost",mac / "AgentPlatformProbe",
+                 node,
                  *(framework/"Versions/A"/framework.stem for framework in (contents/"Frameworks").glob("*.framework")),
                  *(contents / "PlugIns").rglob("*.dylib"),
                  *[p for p in (mac / "Logic").rglob("*") if p.suffix in (".so",".dylib")]]:
@@ -282,7 +286,7 @@ def check_bundle(bundle):
         version = tuple(map(int,minimum[0].split(".")))
         assert 1<=len(version)<=3 and version+(0,)*(3-len(version))<=(27,2,0), (path,version)
         if path.is_relative_to(mac/"Logic") or path.name in {
-                "AgentApp","libFoundation.dylib","AgentIsolationHost","AgentPlatformProbe"}:
+                "AgentApp","libFoundation.dylib"}:
             assert minimum==["27.2"], (path,minimum)
         for item in re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset",details):
             assert item.startswith(("@loader_path", "@executable_path")), (path,item)
@@ -299,12 +303,7 @@ def check_bundle(bundle):
         assert re.fullmatch(rb"codex-cli \S+",version.stdout.strip()), (version.stdout,version.stderr)
         print("Relocated resource executable",version.stdout.decode().strip(),sha(codex),flush=True)
         check_rea(resources,Path(scratch))
-        probe = subprocess.run([mac/"AgentPlatformProbe"],cwd=scratch,env={"HOME":scratch,"TMPDIR":scratch},
-                               stdin=subprocess.DEVNULL,capture_output=True,timeout=50,check=True)
-        report = json.loads(probe.stdout)
-        assert report["commandIsolation"]["available"] is True,report
-        assert all(report["toolchain"][item] is True for item in ("available","go","cmake","ctest")),report
-        print("Moved bundle loaded native addons, inspected a data-only PE and verified guest toolchain",flush=True)
+        print("Moved bundle loaded native addons and inspected a data-only PE",flush=True)
 
 
 if __name__ == "__main__":

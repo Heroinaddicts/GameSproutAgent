@@ -1,26 +1,16 @@
 #include "AgentLauncherApi.h"
+#include "ICodexAdapterModule.h"
 #include "IModelSettings.h"
-#include <QAction>
+#include "IProjectModule.h"
+
 #include <QApplication>
-#include <QClipboard>
-#include <QDialog>
-#include <QDoubleSpinBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QJsonObject>
-#include <QLabel>
-#include <QLineEdit>
-#include <QListWidget>
 #include <QMainWindow>
-#include <QPointer>
-#include <QPushButton>
-#include <QSpinBox>
-#include <QUrl>
-#include <cstdio>
 #include <stdexcept>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -32,357 +22,269 @@ void require(bool ok, const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
-template<class T> T* control(QWidget* host, const char* name) {
-    auto* found = host->findChild<T*>(name);
-    require(found != nullptr, name);
-    return found;
+const QString original = QStringLiteral("isolated-model-fixture-key-A");
+const QString rotated = QStringLiteral("isolated-model-fixture-key-B");
+
+AgentModelSettings fixture(const QString& key) {
+    // Deliberately share the model slug. The endpoint, not the slug, owns the key.
+    return {{{"remote", "Remote", "https://fixture.invalid/openai/v1", "fixture-model", key, 32768},
+             {"local", "Local", "http://127.0.0.1:8082/v1", "fixture-model", {}, 0}},
+            key.isEmpty() ? QStringLiteral("local") : QStringLiteral("remote")};
 }
 
-QDir profileDirectory() {
-    const auto path = qApp->property("agentapp.dataDirectory").toString();
-    require(QDir::isAbsolutePath(path), "Missing isolated model fixture directory");
-    return QDir(path);
-}
-
-QByteArray savedFile() {
-    QFile file(profileDirectory().filePath("model-services.json"));
-    require(file.open(QIODevice::ReadOnly), "Missing model-services.json");
+QByteArray readFile(const QString& path) {
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly), "Cannot open fixture state file");
     return file.readAll();
 }
 
-AgentModelProfile byId(const AgentModelSettings& settings, const QString& id) {
-    for (const auto& profile : settings.profiles)
-        if (profile.id == id) return profile;
-    throw std::runtime_error("Missing expected profile");
-}
-
-const QString fixtureKey = QStringLiteral("fixture-pasted-key-for-model-settings");
-
 #ifdef Q_OS_WIN
-void verifyProtectedKey(const QJsonObject& settings, const QString& profileId) {
-    const auto name = settings.value("credentialFile").toString();
-    require(!name.isEmpty() && QFileInfo(name).fileName() == name, "Expected a credential file in the fixture profile");
-    QFile file(profileDirectory().filePath(name));
-    require(file.open(QIODevice::ReadOnly), "Cannot open the saved credential file");
-    auto ciphertext = file.readAll();
-    require(!ciphertext.isEmpty() && !ciphertext.contains(fixtureKey.toUtf8()), "Credential file empty or plaintext");
-    DATA_BLOB input{static_cast<DWORD>(ciphertext.size()), reinterpret_cast<BYTE*>(ciphertext.data())};
-    DATA_BLOB clear{};
-    require(CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &clear),
-            "The current Windows user could not decrypt the saved credential with DPAPI");
-    const auto keys = QJsonDocument::fromJson(
-        QByteArray::fromRawData(reinterpret_cast<const char*>(clear.pbData), clear.cbData)).object();
-    SecureZeroMemory(clear.pbData, clear.cbData);
-    LocalFree(clear.pbData);
-    require(keys.value(profileId).toObject().value("key").toString() == fixtureKey,
-            "DPAPI returned the wrong credential for the selected profile");
+// A matching credential for the HTTP negative case isolates cold-start validation
+// from the independent endpoint-mismatch check.
+void makeInsecureFixture(const QDir& directory) {
+    const QJsonObject entry{{"baseUrl","http://fixture.invalid/openai/v1"},{"key",original}};
+    auto data = QJsonDocument(QJsonObject{{"remote",entry}}).toJson(QJsonDocument::Compact);
+    DATA_BLOB input{static_cast<DWORD>(data.size()),reinterpret_cast<BYTE*>(data.data())};
+    DATA_BLOB output{};
+    require(CryptProtectData(&input,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output),
+            "Could not prepare encrypted HTTP fixture");
+    const QByteArray ciphertext(reinterpret_cast<const char*>(output.pbData),output.cbData);
+    LocalFree(output.pbData);
+    QFile pair(directory.filePath("../http-credential"));
+    require(pair.open(QIODevice::WriteOnly) && pair.write(ciphertext) == ciphertext.size(),
+            "Cannot store encrypted HTTP fixture");
 }
 #endif
 
-AgentModelProfile fixtureProfile(const QString& id, const QString& key = fixtureKey) {
-    AgentModelProfile result;
-    result.id = id;
-    result.name = "Fixture service";
-    result.baseUrl = "https://fixture.invalid/openai/v1";
-    result.model = "fixture-model";
-    result.contextWindow = 32768;
-    result.maxOutputTokens = 12288;
-    result.outputBudgetTokens = 3072;
-    result.apiKey = key;
-    return result;
-}
-
-QLineEdit* passwordField(QDialog* dialog) {
-    auto* field = control<QLineEdit>(dialog, "modelApiKey");
-    require(field->echoMode() == QLineEdit::Password, "The model credential field is not masked");
-    return field;
-}
-
-void pasteKey(QLineEdit* field, const QString& value) {
-    require(QGuiApplication::platformName() == "offscreen", "Credential paste requires an isolated Qt clipboard");
-    auto* clipboard = QGuiApplication::clipboard();
-    clipboard->setText(value);
-    field->selectAll();
-    field->paste();
-    clipboard->clear();
-    require(field->text() == value && field->displayText() != value, "Pasted credential was lost or displayed in clear");
+void verifyStorage(const QDir& directory, const AgentModelSettings& expected) {
+    const auto bytes = readFile(directory.filePath("model-services.json"));
+    require(!bytes.contains(original.toUtf8()) && !bytes.contains(rotated.toUtf8()), "Plaintext in model settings");
+    const auto state = QJsonDocument::fromJson(bytes).object();
+    const auto profiles = state.value("profiles").toArray();
+    const auto key = expected.profiles.first().apiKey;
+    require(state.size() == (key.isEmpty() ? 3 : 4) && state.value("version").toInt() == 2 &&
+            state.value("defaultId") == expected.defaultId && profiles.size() == expected.profiles.size(),
+            "Wrong model settings envelope");
+    for (qsizetype i = 0; i < profiles.size(); ++i) {
+        const auto& profile = expected.profiles.at(i);
+        require(profiles.at(i).toObject() == QJsonObject{{"id",profile.id},{"name",profile.name},
+                {"baseUrl",profile.baseUrl},{"model",profile.model},{"contextWindow",profile.contextWindow}},
+                "Unexpected or incomplete provider fields");
+    }
+    const auto files = directory.entryList({"model-credentials-*"}, QDir::Files);
+    if (key.isEmpty()) {
+        require(files.isEmpty() && !state.contains("credentialFile"), "Superseded credential was retained");
+        return;
+    }
+    const auto name = state.value("credentialFile").toString();
+    require(!name.isEmpty() && files == QStringList{name}, "Credential file must be private to this selection");
+#ifdef Q_OS_WIN
+    auto ciphertext = readFile(directory.filePath(name));
+    require(!ciphertext.isEmpty() && !ciphertext.contains(key.toUtf8()), "Credential file empty or plaintext");
+    DATA_BLOB input{static_cast<DWORD>(ciphertext.size()), reinterpret_cast<BYTE*>(ciphertext.data())};
+    DATA_BLOB clear{};
+    require(CryptUnprotectData(&input,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&clear),
+            "DPAPI could not read this account's fixture credential");
+    const auto keys = QJsonDocument::fromJson(QByteArray::fromRawData(
+        reinterpret_cast<const char*>(clear.pbData),int(clear.cbData))).object();
+    SecureZeroMemory(clear.pbData,clear.cbData);
+    LocalFree(clear.pbData);
+    require(keys.size() == 1 && keys.value("remote").toObject() == QJsonObject{
+                {"key",key},{"baseUrl",expected.profiles.first().baseUrl}}, "Wrong endpoint or key in DPAPI data");
+#else
+    const auto permissions = QFileInfo(directory.filePath(name)).permissions();
+    require(!(permissions & (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther)),
+            "Credential file is accessible to other users");
+#endif
 }
 
 class ModelSettingsView final : public AgentApp::IAgentView {
+    IProjectModule* projects_ = nullptr;
     IModelSettings* models_ = nullptr;
-    bool done_ = false;
-    QPointer<QDialog> connectionDialog_;
-    QElapsedTimer connectionTime_;
+    ICodexAdapterModule* adapter_ = nullptr;
+    QDir directory_;
+    QString phase_, project_, cwd_, remoteThread_;
+    QElapsedTimer clock_;
+    int step_ = 0;
+    bool busy_ = false, failed_ = false, done_ = false;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
-        AgentModelProfile cap;
-        cap.baseUrl = "https://api.deepseek.com/v1/";
-        cap.model = "deepseek-v4-pro";
-        require(cap.EffectiveContextWindow() == 1048576, "DeepSeek V4 Pro auto capacity missing");
-        cap.contextWindow = 131072;
-        require(cap.EffectiveContextWindow() == 131072, "Explicit model capacity was overridden");
-        cap.contextWindow = 0;
-        cap.baseUrl = "https://proxy.example/v1";
-        require(cap.EffectiveContextWindow() == 0 && !cap.HasDeepSeekPricing(),
-                "Unverified endpoint inherited DeepSeek capacity or pricing");
-        models_ = api->GetAgentModule<IModelSettings>("ProjectModule");
-        return models_ != nullptr;
+        projects_ = api->GetAgentModule<IProjectModule>("ProjectModule");
+        models_ = dynamic_cast<IModelSettings*>(projects_);
+        adapter_ = api->GetAgentModule<ICodexAdapterModule>("CodexAdapterModule");
+        return projects_ && models_ && adapter_;
     }
+
     bool Launch(AgentApp::AgentViewApi*) override { return true; }
-    void LaunchFinished(AgentApp::AgentViewApi*) override {}
-
-    QDialog* openSettings(QMainWindow* window) const {
-        auto* action = control<QAction>(window, "openModelSettings");
-        require(action->isEnabled(), "Settings menu action disabled");
-        action->trigger();
-        for (auto* widget : QApplication::topLevelWidgets()) {
-            auto* dialog = qobject_cast<QDialog*>(widget);
-            if (dialog && dialog->isVisible() && dialog->objectName() == "modelSettingsDialog") return dialog;
-        }
-        throw std::runtime_error("Settings menu did not open model settings");
+    void LaunchFinished(AgentApp::AgentViewApi*) override {
+        require(QGuiApplication::platformName() == "offscreen", "Model fixture requires the offscreen launcher");
+        const auto root = qEnvironmentVariable("AGENT_FIXTURE_ROOT");
+        require(QDir::isAbsolutePath(root) && QFileInfo(projects_->DataDirectory()) == QFileInfo(QDir(root).filePath("profile")),
+                "Model test is not in the isolated profile");
+        directory_ = QDir(projects_->DataDirectory());
+        phase_ = qEnvironmentVariable("AGENT_MODEL_SETTINGS_PASS");
+        clock_.start();
     }
 
-    void saveFromMenu(QMainWindow* window) {
-        const auto initial = models_->ModelSettings();
-        const auto active = models_->ActiveModel();
-        require(initial.defaultId == "basalt" && active == byId(initial, "basalt"), "Wrong startup preset");
-        auto* dialog = openSettings(window);
-        control<QPushButton>(dialog, "modelAdd")->click();
-        const auto expected = fixtureProfile({});
-        auto* context = control<QSpinBox>(dialog, "modelContextWindow");
-        auto* capacity = control<QSpinBox>(dialog, "modelMaxOutputTokens");
-        auto* budget = control<QSpinBox>(dialog, "modelOutputBudgetTokens");
-        for (auto* field : {context, capacity, budget})
-            require(field->value() == 0 && field->text() == QStringLiteral("自动"),
-                    "A new service did not default to automatic token limits");
-        control<QLineEdit>(dialog, "modelProfileName")->setText(expected.name);
-        control<QLineEdit>(dialog, "modelBaseUrl")->setText(expected.baseUrl);
-        control<QLineEdit>(dialog, "modelId")->setText(expected.model);
-        pasteKey(passwordField(dialog), expected.apiKey);
-        context->setValue(expected.contextWindow);
-        capacity->setValue(expected.maxOutputTokens);
-        budget->setValue(expected.outputBudgetTokens);
-        auto* profiles = control<QListWidget>(dialog, "modelProfileList");
-        const auto added = profiles->currentRow();
-        auto* task = control<QDoubleSpinBox>(dialog, "modelTaskBudget");
-        auto* daily = control<QDoubleSpinBox>(dialog, "modelDailyBudget");
-        auto* retry = control<QSpinBox>(dialog, "modelRetryLimit");
-        require(!task->isEnabled() && !daily->isEnabled() && retry->value() == -1 && retry->isEnabled(),
-                "Unpriced service should expose retry controls only");
-        control<QPushButton>(dialog, "modelAdd")->click();
-        control<QLineEdit>(dialog, "modelProfileName")->setText("Price fixture");
-        control<QLineEdit>(dialog, "modelBaseUrl")->setText("https://api.deepseek.com");
-        control<QLineEdit>(dialog, "modelId")->setText("deepseek-flash");
-        require(task->isEnabled() && daily->isEnabled() && task->value() == 0 && daily->value() == 0,
-                "Official DeepSeek profile missing optional spending controls");
-        task->setValue(0.29);
-        daily->setValue(12.34);
-        retry->setValue(0);
-        profiles->setCurrentRow(0);
-        require(context->value() == 0 && capacity->value() == 0 && budget->value() == 0 &&
-                task->value() == 0 && daily->value() == 0 && retry->value() == -1,
-                "Token settings leaked into another service");
-        profiles->setCurrentRow(added);
-        require(context->value() == expected.contextWindow && capacity->value() == expected.maxOutputTokens &&
-                budget->value() == expected.outputBudgetTokens, "Switching services lost independent token settings");
-        control<QPushButton>(dialog, "modelMakeDefault")->click();
-        control<QPushButton>(dialog, "modelSave")->click();
-        require(!dialog->isVisible(), "Save did not accept the valid settings");
+    void check(const AgentModelSettings& expected) {
         const auto saved = models_->ModelSettings();
-        require(saved.profiles.size() == initial.profiles.size() + 2 && saved.defaultId != initial.defaultId &&
-                byId(saved, saved.defaultId) == fixtureProfile(saved.defaultId), "UI save lost the new default or a field");
-        const auto priced = saved.profiles.last();
-        require(priced.taskBudgetFen == 29 && priced.dailyBudgetFen == 1234 && priced.retryLimit == 0,
-                "Saving the controls lost integer cents or the explicit retry prohibition");
-        QString resolutionError;
-        AgentModelProfile resolved;
-        require(models_->ResolveModelProfile(saved.defaultId, resolved, resolutionError) &&
-                resolved == byId(saved, saved.defaultId), "A newly saved service was unavailable for explicit session selection");
-        require(models_->ResolveModelProfile({}, resolved, resolutionError) && resolved == active,
-                "Saving a service changed the running process's default selection");
-        const auto bytes = savedFile();
-        const auto json = QJsonDocument::fromJson(bytes).object();
-        require(json.value("version").toInt() == 2 && json.value("defaultId").toString() == saved.defaultId &&
-                json.value("profiles").toArray().size() == saved.profiles.size() &&
-                !bytes.contains("apiKey") && !bytes.contains("legacyKey") && !bytes.contains(fixtureKey.toUtf8()),
-                "Unexpected stored settings or plaintext credential");
-#ifdef Q_OS_WIN
-        verifyProtectedKey(json, saved.defaultId);
-#endif
+        QString error;
+        AgentModelProfile active;
+        require(saved.defaultId == expected.defaultId && saved.profiles == expected.profiles &&
+                models_->ModelSettingsLoadError().isEmpty() && models_->ResolveModelProfile({},active,error) &&
+                active == models_->ActiveModel() && active.id == expected.defaultId,
+                "Current and saved model settings disagree");
+        for (const auto& profile : expected.profiles) {
+            AgentModelProfile selected;
+            require(models_->ResolveModelProfile(profile.id,selected,error) && profile == selected,
+                    "Explicit selection did not resolve the saved profile");
+        }
+        require(!models_->ResolveModelProfile("missing",active,error) && !error.isEmpty() && active.id.isEmpty(),
+                "A missing provider silently selected another profile");
+        verifyStorage(directory_,expected);
+    }
 
-        auto reject = [&](const AgentModelSettings& invalid) {
+    void save(AgentModelSettings settings) {
+        int notifications = 0;
+        const auto token = models_->SubscribeModelSettings([&] { ++notifications; });
+        QString error;
+        const auto ok = models_->SaveModelSettings(settings,error);
+        models_->UnsubscribeModelSettings(token);
+        require(ok && error.isEmpty() && notifications == 1, "Model publication failed or was not atomic");
+        for (auto& profile : settings.profiles)
+            require(profile.Validate().isEmpty(), "Invalid fixture model");
+        check(settings);
+    }
+
+    void seed() {
+        const auto preset = models_->ActiveModel();
+        require(preset.id == "basalt" && preset.baseUrl == "http://127.0.0.1:8082/v1" &&
+                preset.apiKey.isEmpty() && preset.model == "qwen3.8-flash-next-basalt",
+                "The built-in provider was replaced by environment settings");
+        auto anonymous = fixture(QString{});
+        anonymous.profiles.first().baseUrl = "http://192.168.1.10:8080/v1";
+        save(anonymous);
+        int index = 0;
+        for (const auto* url : {"http://localhost:8082/v1", "http://127.0.0.1:8082/v1", "http://[::1]:8082/v1"}) {
+            auto local = fixture(QStringLiteral("isolated-model-fixture-key-%1").arg(++index));
+            local.profiles.first().baseUrl = url;
+            save(local);
+        }
+        auto settings = fixture(original);
+        settings.profiles[0].baseUrl += '/';
+        save(settings);
+        const auto path = directory_.filePath("model-services.json");
+        const auto before = readFile(path);
+        const auto reject = [&](const AgentModelSettings& invalid) {
             QString error;
-            require(!models_->SaveModelSettings(invalid, error) && !error.isEmpty(), "Invalid settings accepted or no reason");
-            const auto after = models_->ModelSettings();
-            require(after.defaultId == saved.defaultId && after.profiles == saved.profiles && savedFile() == bytes,
-                    "Rejected settings changed the in-memory or on-disk profiles");
+            require(!models_->SaveModelSettings(invalid,error) && !error.isEmpty() && !error.contains(original) &&
+                    !error.contains(rotated) &&
+                    readFile(path) == before, "Invalid provider was saved or exposed a credential");
         };
-        auto invalid = saved;
-        invalid.defaultId = "absent-profile";
-        reject(invalid);
-        invalid = saved;
-        invalid.profiles.append(byId(saved, saved.defaultId));
-        reject(invalid);
-        for (auto limit : {&AgentModelProfile::contextWindow, &AgentModelProfile::maxOutputTokens,
-                           &AgentModelProfile::outputBudgetTokens, &AgentModelProfile::taskBudgetFen,
-                           &AgentModelProfile::dailyBudgetFen}) {
-            invalid = saved;
-            invalid.profiles.last().*limit = -1;
+        // Use a fresh key so the endpoint-change check cannot mask a transport failure.
+        for (const auto* url : {"http://fixture.invalid/v1", "http://192.168.1.10:8080/v1",
+                                "http://localhost.invalid/v1", "http://127.0.0.1.invalid/v1", "http://[::2]/v1"}) {
+            auto invalid = fixture(rotated);
+            invalid.profiles.first().baseUrl = url;
             reject(invalid);
         }
-        invalid = saved;
-        invalid.profiles.last().retryLimit = -2;
+        for (const auto* url : {"https://user:password@fixture.invalid/v1","https://fixture.invalid/v1?token=x",
+                                "https://fixture.invalid/v1#other","file:///example","https://other.invalid/v1"}) {
+            auto invalid = settings;
+            invalid.profiles.first().baseUrl = url;
+            reject(invalid);
+        }
+        auto invalid = settings;
+        invalid.profiles.first().contextWindow = -1;
         reject(invalid);
-        invalid = saved;
-        invalid.profiles.last().baseUrl = "https://proxy.example/v1";
+        invalid = settings;
+        invalid.profiles.first().apiKey += '\n';
         reject(invalid);
-
-        dialog = openSettings(window);
-        require(control<QSpinBox>(dialog, "modelMaxOutputTokens")->value() == expected.maxOutputTokens &&
-                control<QSpinBox>(dialog, "modelOutputBudgetTokens")->value() == expected.outputBudgetTokens,
-                "Reopening lost the output capacity or budget");
-        control<QSpinBox>(dialog, "modelOutputBudgetTokens")->setValue(0);
-        auto* key = passwordField(dialog);
-        require(key->text() == fixtureKey && key->displayText() != fixtureKey, "Reopening lost or exposed the saved credential");
-        pasteKey(key, QStringLiteral("fixture-cancelled-replacement"));
-        control<QPushButton>(dialog, "modelCancel")->click();
-        require(byId(models_->ModelSettings(), saved.defaultId) == fixtureProfile(saved.defaultId) && savedFile() == bytes,
-                "Cancelling a credential replacement changed saved settings");
-        dialog = openSettings(window);
-        require(passwordField(dialog)->text() == fixtureKey, "Cancelled edit reappeared on reopen");
-        auto* url = control<QLineEdit>(dialog, "modelBaseUrl");
-        require(url->text() == expected.baseUrl, "Reopened dialog did not select the saved default");
-        url->setText("file:///fixture");
-        control<QPushButton>(dialog, "modelSave")->click();
-        require(dialog->isVisible() && control<QLabel>(dialog, "modelSettingsError")->isVisible() && savedFile() == bytes,
-                "Invalid URL closed the dialog or disturbed the saved profile");
-        control<QPushButton>(dialog, "modelRemove")->click();
-        control<QPushButton>(dialog, "modelCancel")->click();
-        const auto after = models_->ModelSettings();
-        require(after.defaultId == saved.defaultId && after.profiles == saved.profiles && savedFile() == bytes,
-                "Cancelled removal changed a saved profile");
-        require(models_->ActiveModel() == active, "Saving changed the service in the running process");
+        invalid = settings;
+        invalid.profiles.last().id = invalid.profiles.first().id;
+        reject(invalid);
+        check(fixture(original));
+#ifdef Q_OS_WIN
+        makeInsecureFixture(directory_);
+#endif
     }
 
-    void verify(QMainWindow* window, const QString& pass) {
-        const auto active = models_->ActiveModel();
-        QString error;
-        AgentModelProfile resolved;
-        if (pass == "damaged" || pass.startsWith("invalid_")) {
-            require(!models_->ModelSettingsLoadError().isEmpty() && active == AgentModelProfile{} &&
-                    !models_->ResolveModelProfile({}, resolved, error) && !error.isEmpty() &&
-                    !models_->ResolveModelProfile("basalt", resolved, error) && !error.isEmpty(),
-                    "Invalid model settings silently selected a service");
-            const auto before = savedFile();
-            auto* dialog = openSettings(window);
-            const auto notice = control<QLabel>(dialog, "modelSettingsNotice")->text();
-            require(notice.contains(models_->ModelSettingsLoadError()) && !notice.contains("fixture-environment-key") &&
-                    !notice.contains("AGENT_MODEL_FIXTURE_KEY") && !notice.contains(fixtureKey),
-                    "Settings did not show a safe load error");
-            control<QPushButton>(dialog, "modelCancel")->click();
-            require(savedFile() == before, "Opening damaged settings rewrote the original");
-            return;
-        }
-        const auto settings = models_->ModelSettings();
-        require(models_->ModelSettingsLoadError().isEmpty(), "Valid model profiles did not load");
-        const auto basalt = byId(settings, "basalt");
-        const auto strata = byId(settings, "strata");
-        require(basalt.baseUrl == "http://127.0.0.1:8082/v1" && basalt.model == "qwen3.8-flash-next-basalt" &&
-                strata.baseUrl == "http://127.0.0.1:8081/v1" && strata.model == "qwen3.8-flash-next",
-                "Local provider presets lost their endpoint or model");
-        require(models_->ResolveModelProfile({}, resolved, error) && resolved == active,
-                "An unassigned session did not resolve to the startup default");
-        for (const auto& chosen : settings.profiles)
-            require(models_->ResolveModelProfile(chosen.id, resolved, error) && resolved == chosen,
-                    "An explicit session model did not resolve to the named profile");
-        require(!models_->ResolveModelProfile("unknown-fixture-model", resolved, error) && !error.isEmpty(),
-                "Resolving a missing session model silently accepted another service");
-        if (pass == "save") {
-            saveFromMenu(window);
-        } else {
-            const auto priced = settings.profiles.last();
-            require(priced.model == "deepseek-flash" && priced.taskBudgetFen == 29 &&
-                    priced.dailyBudgetFen == 1234 && priced.retryLimit == 0,
-                    "Restart lost per-task spending, daily spending or retry limits");
-            const auto expected = fixtureProfile(settings.defaultId, pass == "cleared" ? QString{} : fixtureKey);
-            require(byId(settings, settings.defaultId) == expected, "Restart lost stored profile fields");
-            require(active == expected, "Startup ignored the saved profile or credential");
-            auto* dialog = openSettings(window);
-            const auto notice = control<QLabel>(dialog, "modelSettingsNotice")->text();
-            require(notice.contains(active.model) && notice.contains(QStringLiteral("重启")) &&
-                    !notice.contains(QStringLiteral("环境变量")) && !notice.contains(fixtureKey),
-                    "Incorrect startup model or restart notice");
-            auto* field = passwordField(dialog);
-            require(field->text() == expected.apiKey && (expected.apiKey.isEmpty() || field->displayText() != expected.apiKey),
-                    "Restart did not restore the saved credential state in the editor");
-            if (pass == "clear") {
-                field->clear();
-                control<QPushButton>(dialog, "modelSave")->click();
-                require(!dialog->isVisible() && byId(models_->ModelSettings(), settings.defaultId) == fixtureProfile(settings.defaultId, {}) &&
-                        !QJsonDocument::fromJson(savedFile()).object().contains("credentialFile"),
-                        "Clearing the credential did not save an unauthenticated profile");
-                require(models_->ActiveModel() == active, "Clearing the saved key changed the running session credential");
-            } else {
-                control<QPushButton>(dialog, "modelCancel")->click();
+    void request(const QString& method, const QString& profile = {}, const QString& thread = {}, bool deny = false) {
+        QJsonObject params{{"_profileId",profile},{"_projectId",project_},{"cwd",cwd_},
+                           {"config",QJsonObject{{"model_reasoning_summary","none"}}}};
+        if (!thread.isEmpty()) params.insert("threadId",thread);
+        if (method == "turn/start")
+            params = {{"threadId",thread},{"input",QJsonArray{QJsonObject{{"type","text"},{"text","fixture"}}}}};
+        busy_ = true;
+        adapter_->Request(method,params,[this,deny](QJsonObject result,QString error) {
+            busy_ = false;
+            const auto id = result.value("thread").toObject().value("id").toString();
+            failed_ = deny ? error.isEmpty() || !result.isEmpty() || error.contains(original) || error.contains(rotated)
+                           : !error.isEmpty() || id.isEmpty() || result.value("model") != "fixture-model";
+            if (!deny && remoteThread_.isEmpty()) remoteThread_ = id;
+        });
+    }
+
+    void advance() {
+        if (step_ == 0) {
+            if (phase_ == "seed") return seed();
+            if (phase_ == "invalid") {
+                QString error;
+                AgentModelProfile profile;
+                require(!models_->ModelSettingsLoadError().isEmpty() && models_->ActiveModel().id.isEmpty() &&
+                        !models_->ResolveModelProfile("remote",profile,error) &&
+                        !models_->ResolveModelProfile({},profile,error), "A malformed provider acquired a fallback");
+                return;
             }
+            require(phase_ == "cold" || phase_ == "rotated" || phase_ == "cleared", "Unknown fixture phase");
+            check(fixture(phase_ == "cold" ? original : phase_ == "rotated" ? rotated : QString{}));
+            QString error;
+            const auto path = QDir(qEnvironmentVariable("AGENT_FIXTURE_ROOT")).filePath("workspace");
+            require(projects_->OpenProject(path,error), "Failed to open isolated model test project");
+            project_ = projects_->ActiveProjectId();
+            AgentProject checked;
+            require(projects_->CheckProjectRoot(project_,checked,error), "Invalid fixture project identity");
+            cwd_ = checked.path;
         }
-        auto* label = control<QLabel>(window, "activeModelLabel");
-        const auto description = label->accessibleDescription();
-        const auto visible = label->text() + description + label->toolTip();
-        require(description.contains(active.model) && description.contains(active.name) &&
-                !visible.contains(QStringLiteral("环境变量")) && !visible.contains(fixtureKey),
-                "Workbench label lost the active service or exposed credential information");
-    }
-
-    bool testConnection(QMainWindow* window) {
-        if (!connectionTime_.isValid()) {
-            const auto base = qEnvironmentVariable("AGENT_MODEL_FIXTURE_URL");
-            const QUrl url(base);
-            require(url.scheme() == "http" && url.host() == "127.0.0.1" &&
-                    url.port() > 0 && url.port() != 8081 && url.port() != 8082, "Expected ephemeral local test URL");
-            connectionDialog_ = openSettings(window);
-            control<QPushButton>(connectionDialog_, "modelAdd")->click();
-            control<QLineEdit>(connectionDialog_, "modelProfileName")->setText("Local test service");
-            control<QLineEdit>(connectionDialog_, "modelBaseUrl")->setText(base);
-            control<QLineEdit>(connectionDialog_, "modelId")->setText("fixture-model");
-            const auto token = qEnvironmentVariable("AGENT_MODEL_BUTTON_FIXTURE_TOKEN");
-            require(!token.isEmpty(), "Missing connection fixture credential");
-            passwordField(connectionDialog_)->setText(token);
-            connectionTime_.start();
-            control<QPushButton>(connectionDialog_, "modelTestConnection")->click();
-            return false;
+        const int step = ++step_;
+        if (phase_ == "cold") {
+            if (step == 1) return request("thread/start");
+            if (step == 2) return request("thread/resume","remote",remoteThread_);
+            if (step == 3) return request("thread/start","local");
+            if (step == 4) return request("thread/start","missing",{},true);
+            if (step == 5) {
+                save(fixture(rotated));
+                return request("turn/start",{},remoteThread_,true);
+            }
+            if (step == 6) return request("thread/resume","remote",remoteThread_,true);
+        } else if (phase_ == "rotated") {
+            if (step == 1) return request("thread/resume","remote","fixture-remote");
+            save(fixture(QString{}));
+        } else {
+            if (step == 1) return request("thread/start");
+            if (step == 2) return request("thread/start","remote");
         }
-        require(connectionDialog_ && connectionDialog_->isVisible(), "Connection test closed its dialog unexpectedly");
-        const auto status = control<QLabel>(connectionDialog_, "modelTestStatus")->text();
-        if (!status.contains(QStringLiteral("连接成功"))) {
-            if (connectionTime_.elapsed() > 8000)
-                throw std::runtime_error(("Model connection did not succeed: " + status).toStdString());
-            return false;
-        }
-        control<QPushButton>(connectionDialog_, "modelCancel")->click();
-        require(models_->ModelSettings().defaultId == "basalt" && models_->ActiveModel().id == "basalt",
-                "Testing a draft changed the default or active model");
-        return true;
+        done_ = true;
     }
 
     void Update(AgentApp::AgentViewApi*) override {
         if (done_) return;
-        for (auto* widget : QApplication::topLevelWidgets()) {
+        require(!failed_ && clock_.elapsed() < 25000, "Model protocol check failed or stalled");
+        if (busy_ || !adapter_->Ready()) return;
+        advance();
+        if (phase_ == "seed" || phase_ == "invalid") done_ = true;
+        if (!done_) return;
+        QFile marker(directory_.filePath("../model-pass"));
+        const auto label = phase_.toUtf8();
+        require(marker.open(QIODevice::WriteOnly | QIODevice::Truncate) && marker.write(label) == label.size(),
+                "Cannot record fixture phase");
+        marker.close();
+        for (auto* widget : QApplication::topLevelWidgets())
             if (auto* window = qobject_cast<QMainWindow*>(widget)) {
-                const auto pass = qEnvironmentVariable("AGENT_MODEL_SETTINGS_PASS");
-                if (pass == "connection") {
-                    if (!testConnection(window)) return;
-                } else {
-                    verify(window, pass);
-                }
-                done_ = true;
-                std::printf("Verified model settings %s\n", qPrintable(pass));
-                std::fflush(stdout);
                 window->close();
                 return;
             }
-        }
-        throw std::runtime_error("No workbench window");
+        throw std::runtime_error("Missing offscreen workbench");
     }
     void Release(AgentApp::AgentViewApi*) override {}
 };

@@ -15,7 +15,7 @@ class QDockWidget;
 
 namespace AgentApp {
 
-inline constexpr unsigned int PluginApiVersion = 26;
+inline constexpr unsigned int PluginApiVersion = 28;
 #define AGENT_ABI_TEXT_IMPL(value) #value
 #define AGENT_ABI_TEXT(value) AGENT_ABI_TEXT_IMPL(value)
 inline constexpr char PluginAbi[] = AGENT_PLUGIN_ABI

@@ -1,0 +1,527 @@
+#include "SessionModule.h"
+
+#include <QDir>
+#include <utility>
+
+namespace {
+bool sameRoot(const QString& path, const QString& root) {
+    if (path.isEmpty() || root.isEmpty()) return false;
+    const auto clean = [](const QString& value) {
+        auto normalized = QDir::fromNativeSeparators(value);
+#ifdef Q_OS_WIN
+        if (normalized.startsWith("//?/UNC/", Qt::CaseInsensitive)) normalized = "//" + normalized.mid(8);
+        else if (normalized.startsWith("//?/")) normalized.remove(0, 4);
+        normalized = normalized.toCaseFolded();
+#endif
+        return QDir::cleanPath(normalized);
+    };
+    return clean(path) == clean(root);
+}
+
+QString parentId(const QJsonObject& native) {
+    const auto spawn = native["source"].toObject()["subAgent"].toObject()["thread_spawn"].toObject();
+    const auto parent = native["parentThreadId"].toString();
+    return parent.isEmpty() ? spawn["parent_thread_id"].toString() : parent;
+}
+} // namespace
+
+void SessionModule::Refresh() {
+    const auto projectId = projects_->ActiveProjectId();
+    ++listing_;
+    ++skillsRequest_;
+    listingPending_ = true;
+    treeVerified_ = false;
+    // Preserve the original project/profile/permission selection until
+    // thread/start has an ID to bind. Coalesce project notifications and
+    // refresh the latest project after the reply, without resending input.
+    refreshDeferred_ = CreatingThread();
+    if (refreshDeferred_) return Notify();
+    unverifiedRoots_.clear();
+    archived_.clear();
+    discovering_.clear();
+    listingError_.clear();
+    if (projectId != project_.id) {
+        ClearView();
+        threads_.clear();
+        order_.clear();
+        skills_ = {};
+        project_ = {};
+    }
+    if (projectId.isEmpty()) return Notify();
+    QString error;
+    if (!projects_->CheckProjectRoot(projectId, project_, error)) {
+        ClearView();
+        threads_.clear();
+        order_.clear();
+        skills_ = {};
+        return Fail(error);
+    }
+    if (adapter_->Ready()) {
+        listingView_ = view_;
+        ListSkills();
+        ListThreads();
+    }
+    Notify();
+}
+
+void SessionModule::ListSkills() {
+    if (project_.id.isEmpty() || !adapter_->Ready()) return;
+    const auto generation = ++skillsRequest_;
+    Request("skills/list", {{"cwds", QJsonArray{project_.path}}, {"forceReload", true}},
+        [this, generation](const QJsonObject& result, const QString& error) {
+            if (generation != skillsRequest_) return;
+            skills_ = {};
+            if (!error.isEmpty()) return Fail(error);
+            for (const auto& value : result["data"].toArray()) {
+                const auto group = value.toObject();
+                if (!sameRoot(group["cwd"].toString(), project_.path)) continue;
+                for (const auto& entry : group["skills"].toArray()) {
+                    const auto skill = entry.toObject();
+                    if (!skill["enabled"].toBool() || skill["name"].toString().isEmpty()
+                        || skill["path"].toString().isEmpty()) continue;
+                    skills_.append(QJsonObject{{"name", skill["name"]}, {"description", skill["description"]},
+                                               {"path", skill["path"]}});
+                }
+            }
+            Notify();
+        });
+}
+
+void SessionModule::DiscoverAgent(const QString& parent, const QString& child) {
+    if (child.isEmpty() || threads_.contains(child) || removed_.contains(child)
+        || archived_.contains(child) || discovering_.contains(child)) return;
+    const auto token = ++nextToken_;
+    discovering_.insert(child, Discovery{parent, token});
+    Request("thread/read", {{"threadId", child}, {"includeTurns", false}},
+        [this, parent, child, token](const QJsonObject& result, const QString& error) {
+            const auto pending = discovering_.find(child);
+            if (pending == discovering_.end() || pending->token != token) return;
+            discovering_.erase(pending);
+            if (!threads_.contains(parent) || removed_.contains(child) || archived_.contains(child)) return Notify();
+            const auto native = result["thread"].toObject();
+            if (!error.isEmpty() || native["id"] != child || parentId(native) != parent
+                || !UpdateThread(native, false, true)) {
+                unverifiedRoots_.insert(parent);
+                return Fail(QStringLiteral("无法核对 Agent 的归属或状态，请刷新会话。"));
+            }
+            Notify();
+        });
+}
+
+bool SessionModule::UpdateThread(const QJsonObject& native, bool listed, bool descendant) {
+    const auto id = native["id"].toString();
+    if (id.isEmpty() || removed_.contains(id) || archived_.contains(id)) return false;
+    const auto binding = bindings_.value(id);
+    if (!binding.isUndefined() && binding.toObject().value("projectId") != project_.id) return false;
+    const auto source = native["source"].toObject();
+    const auto spawn = source["subAgent"].toObject()["thread_spawn"].toObject();
+    const auto owner = spawn["parent_thread_id"].toString();
+    const auto parent = native["parentThreadId"].toString();
+    if (!parent.isEmpty() && !owner.isEmpty() && parent != owner) return false;
+    const auto actualParent = parent.isEmpty() ? owner : parent;
+    if (!actualParent.isEmpty() && (actualParent == id || removed_.contains(actualParent))) return false;
+    const auto known = threads_.constFind(id);
+    if (!actualParent.isEmpty() && (!binding.isUndefined() ||
+        (known != threads_.cend() && (!known->child || (!known->parent.isEmpty() && known->parent != actualParent)))))
+        return false;
+    // A spawned agent can work in another directory. Only an ancestor query
+    // rooted in this project or a previously verified edge can attest to it.
+    if (!sameRoot(native["cwd"].toString(), project_.path)
+        && (actualParent.isEmpty() || !threads_.contains(actualParent)
+            || (!descendant && (known == threads_.cend() || known->parent != actualParent)))) return false;
+    if (!threads_.contains(id)) order_.prepend(id);
+    auto& thread = threads_[id];
+    if (!actualParent.isEmpty()) {
+        thread.parent = actualParent;
+        discovering_.remove(id);
+    }
+    thread.child = thread.child || !thread.parent.isEmpty() || source.contains("subAgent")
+        || native["source"] == "subAgent" || native["source"] == "subAgentThreadSpawn";
+    if (native["canAcceptDirectInput"].isBool()) thread.direct = !thread.child && native["canAcceptDirectInput"].toBool();
+    if (!thread.nameUpdated && native["name"].isString()) thread.name = native["name"].toString().trimmed();
+    const auto preview = native["preview"].toString().simplified().left(100);
+    if (!preview.isEmpty()) thread.preview = preview;
+    if (thread.child) {
+        const auto nickname = native["agentNickname"].toString(spawn["agent_nickname"].toString());
+        if (!nickname.isEmpty()) thread.preview = nickname;
+    }
+    if (thread.activeTurn.isEmpty() && (!listed || thread.lastEvent != listing_))
+        thread.status = native["status"].toObject()["type"].toString();
+    return true;
+}
+
+void SessionModule::ListThreads(QString cursor, QStringList ids, QSet<QString> seen) {
+    QJsonObject params{{"cwd", project_.path}, {"modelProviders", QJsonArray{}}, {"limit", 100},
+                       {"sourceKinds", QJsonArray{"vscode", "appServer", "subAgent", "subAgentThreadSpawn"}},
+                       {"sortKey", "updated_at"}};
+    if (!cursor.isEmpty()) params.insert("cursor", cursor);
+    Request("thread/list", params, [this, generation = listing_, ids = std::move(ids), seen = std::move(seen)]
+            (const QJsonObject& result, const QString& error) mutable {
+        if (generation != listing_) return;
+        if (!error.isEmpty()) return Fail(error);
+        if (!result["data"].isArray()) return Fail(QStringLiteral("无法读取原生会话列表。"));
+        for (const auto& value : result["data"].toArray()) {
+            const auto thread = value.toObject();
+            if (thread["id"].toString().isEmpty() || thread["cwd"].toString().isEmpty()) {
+                listingError_ = QStringLiteral("部分原生会话的项目归属无法核对，请刷新会话。");
+                continue;
+            }
+            if (UpdateThread(thread, true)) ids.append(thread["id"].toString());
+        }
+        const auto nextValue = result["nextCursor"];
+        if (!nextValue.isNull() && !nextValue.isUndefined()) {
+            const auto next = nextValue.toString();
+            if (next.isEmpty() || seen.contains(next)) return Fail(QStringLiteral("会话列表游标无效。"));
+            seen.insert(next);
+            return ListThreads(next, std::move(ids), std::move(seen));
+        }
+        // Empty-preview agents are absent from the ordinary project list.
+        // Publish its roots immediately and resolve each native subtree once.
+        ids.removeIf([this](const QString& id) { return removed_.contains(id); });
+        ids.removeDuplicates();
+        auto listing = std::make_shared<Listing>();
+        listing->generation = generation;
+        listing->selection = current_.isEmpty() ? selected_.value(project_.id).toString() : current_;
+        listing->listed = QSet<QString>(ids.cbegin(), ids.cend());
+        bool changed = false;
+        for (auto it = bindings_.begin(); it != bindings_.end(); ++it) {
+            auto binding = it.value().toObject();
+            if (binding["projectId"] != project_.id || !binding["namedEmpty"].toBool()) continue;
+            const auto id = it.key();
+            if (listing->listed.contains(id)) {
+                binding.remove("namedEmpty");
+                it.value() = binding;
+                changed = true;
+            } else if (!threads_.value(id).fresh && !deleting_.contains(id) && !removed_.contains(id)
+                       && !archived_.contains(id)) {
+                if (id == listing->selection) listing->hints.prepend(id);
+                else listing->hints.append(id);
+            }
+        }
+        if (changed) SaveBindings();
+        for (const auto& id : std::as_const(ids)) {
+            if (threads_.value(id).child || deleting_.contains(id)) continue;
+            unverifiedRoots_.insert(id);
+            if (id == listing->selection) listing->roots.prepend(id);
+            else listing->roots.append(id);
+        }
+        if (listing->selection.isEmpty() && !listing->roots.isEmpty())
+            listing->selection = listing->roots.first();
+        for (const auto& id : std::as_const(order_)) {
+            if (listing->listed.contains(id)) continue;
+            const auto thread = threads_.value(id);
+            if (thread.child || thread.busy() || thread.posting || thread.fresh || deleting_.contains(id)
+                || renaming_.contains(id) || thread.lastEvent == listing_
+                || (listingView_ != view_ && id == current_)) ids.append(id);
+            else threads_.remove(id);
+        }
+        order_ = std::move(ids);
+        listingPending_ = false;
+        Notify();
+        ListBranches(listing);
+    });
+}
+
+void SessionModule::ListBranches(const std::shared_ptr<Listing>& listing) {
+    if (listing->generation != listing_) return;
+    while (listing->active < 2 && (!listing->roots.isEmpty() || !listing->hints.isEmpty())) {
+        ++listing->active;
+        if (!listing->hints.isEmpty() && (listing->roots.isEmpty() || listing->hints.first() == listing->selection)) {
+            FilterArchived(listing);
+        } else {
+            auto branch = std::make_shared<Branch>();
+            branch->root = listing->roots.takeFirst();
+            if (removed_.contains(branch->root) || archived_.contains(branch->root)) {
+                --listing->active;
+                continue;
+            }
+            if (!listing->listed.contains(branch->root)) ReadNamedEmpty(listing, branch->root);
+            else ListBranch(listing, branch);
+        }
+        if (listing->generation != listing_) return;
+    }
+    if (listing->active == 0 && listingError_.isEmpty()) {
+        // Keep previous agents visible while paging, and keep live events
+        // that arrived after this refresh started.
+        order_.removeIf([&](const QString& id) {
+            auto it = threads_.find(id);
+            if (it == threads_.end()) return true;
+            if (!it->child || listing->listed.contains(id) || it->lastEvent == listing_ || it->busy()
+                || deleting_.contains(id) || (id == current_ && listingView_ != view_)) return false;
+            threads_.erase(it);
+            return true;
+        });
+    }
+    treeVerified_ = listing->active == 0 && listingError_.isEmpty() && unverifiedRoots_.isEmpty();
+    RestoreSelection(*listing);
+    Notify();
+}
+
+void SessionModule::FilterArchived(const std::shared_ptr<Listing>& listing) {
+    // thread/read includes archived records. A bounded ID filter lets the
+    // native store exclude them without scanning unrelated archived history.
+    QStringList ids;
+    while (!listing->hints.isEmpty() && ids.size() < 100) ids.append(listing->hints.takeFirst());
+    QJsonObject params{{"archived", true}, {"includedThreadIds", QJsonArray::fromStringList(ids)},
+                       {"modelProviders", QJsonArray{}}, {"sourceKinds", QJsonArray{"vscode", "appServer"}},
+                       {"limit", 100}};
+    Request("thread/list", params, [this, listing, ids](const QJsonObject& result, const QString& error) {
+        if (listing->generation != listing_) return;
+        const auto next = result["nextCursor"];
+        bool valid = error.isEmpty() && result["data"].isArray() && (next.isNull() || next.isUndefined());
+        QSet<QString> excluded;
+        for (const auto& row : result["data"].toArray()) {
+            const auto id = row.toObject()["id"].toString();
+            if (!ids.contains(id)) valid = false;
+            excluded.insert(id);
+        }
+        if (valid) {
+            for (const auto& id : ids) {
+                if (excluded.contains(id)) continue;
+                if (id == listing->selection) listing->roots.prepend(id);
+                else listing->roots.append(id);
+            }
+        } else listingError_ = QStringLiteral("无法核对空会话的归档状态，请刷新会话。");
+        --listing->active;
+        ListBranches(listing);
+    });
+}
+
+void SessionModule::ReadNamedEmpty(const std::shared_ptr<Listing>& listing, const QString& id) {
+    Request("thread/read", {{"threadId", id}, {"includeTurns", false}},
+        [this, listing, id](const QJsonObject& result, const QString& error) {
+            if (listing->generation != listing_) return;
+            const auto binding = bindings_.value(id).toObject();
+            const auto thread = result["thread"].toObject();
+            if (error.isEmpty() && binding["projectId"] == project_.id && binding["namedEmpty"].toBool()
+                && thread["id"] == id && sameRoot(thread["cwd"].toString(), project_.path)
+                && (thread["source"] == "vscode" || thread["source"] == "appServer")
+                && parentId(thread).isEmpty() && thread["attachedToThreadId"].toString().isEmpty()
+                && !thread["ephemeral"].toBool(true) && thread["historyMode"] == "paginated"
+                && !thread["name"].toString().trimmed().isEmpty() && thread["preview"] == ""
+                && !deleting_.contains(id) && UpdateThread(thread, true)) {
+                listing->verifiedEmpty.insert(id);
+                listing->listed.insert(id);
+                unverifiedRoots_.insert(id);
+                listing->roots.prepend(id);
+            } else if (!error.isEmpty() && !removed_.contains(id)) {
+                listingError_ = QStringLiteral("无法核对已命名的空会话，请刷新会话。");
+            }
+            --listing->active;
+            ListBranches(listing);
+        });
+}
+
+void SessionModule::ListBranch(const std::shared_ptr<Listing>& listing, const std::shared_ptr<Branch>& branch,
+                               QString cursor) {
+    QJsonObject params{{"ancestorThreadId", branch->root}, {"limit", 100}, {"sortKey", "updated_at"}};
+    if (!cursor.isEmpty()) params["cursor"] = cursor;
+    Request("thread/list", params, [this, listing, branch](const QJsonObject& result, const QString& error) {
+        if (listing->generation != listing_) return;
+        const auto root = branch->root;
+        if (threads_.contains(root) && !removed_.contains(root)) {
+            bool valid = error.isEmpty() && result["data"].isArray();
+            for (const auto& row : result["data"].toArray()) {
+                const auto item = row.toObject();
+                const auto parent = parentId(item);
+                if (parent.isEmpty() || item["id"].toString().isEmpty()) valid = false;
+                else branch->children[parent].append(item);
+            }
+            const auto next = result["nextCursor"];
+            if (valid && !next.isNull() && !next.isUndefined()) {
+                const auto token = next.toString();
+                if (!token.isEmpty() && !branch->cursors.contains(token)) {
+                    branch->cursors.insert(token);
+                    return ListBranch(listing, branch, token);
+                }
+                valid = false;
+            }
+            // A grandchild can precede its parent, including across pages.
+            // Only attach rows reached by walking down from the queried root.
+            QStringList pending{root};
+            QSet<QString> reached{root};
+            while (!pending.isEmpty()) {
+                const auto parent = pending.takeFirst();
+                const auto children = branch->children.take(parent);
+                for (const auto& item : children) {
+                    const auto id = item["id"].toString();
+                    if (removed_.contains(id) || reached.contains(id)) continue;
+                    if (!UpdateThread(item, true, true)) {
+                        valid = false;
+                        continue;
+                    }
+                    reached.insert(id);
+                    listing->listed.insert(id);
+                    pending.append(id);
+                }
+            }
+            if (valid && branch->children.isEmpty()) unverifiedRoots_.remove(root);
+            else listingError_ = QStringLiteral("部分 Agent 的归属或状态未能核对，请刷新会话。");
+        }
+        --listing->active;
+        ListBranches(listing);
+    });
+}
+
+void SessionModule::RestoreSelection(Listing& listing) {
+    if (listing.selected || opening_ || listingView_ != view_) return;
+    auto chosen = listing.selection;
+    if (listing.active && (!listing.listed.contains(chosen) || unverifiedRoots_.contains(chosen))) return;
+    listing.selected = true;
+    if (!order_.contains(chosen)) {
+        chosen.clear();
+        for (const auto& id : std::as_const(order_)) {
+            if (!threads_.value(id).child) { chosen = id; break; }
+        }
+    }
+    if (chosen.isEmpty()) {
+        if (!current_.isEmpty()) ClearView();
+        return;
+    }
+    if (deleting_.contains(chosen) || (chosen == current_ &&
+        (threads_.value(chosen).posting || paging_ || (resumed_ && threads_.value(chosen).fresh)))) return;
+    if (listing.verifiedEmpty.contains(chosen)) {
+        if (!CheckRoot()) return;
+        ClearView(chosen);
+        return OpenSelection();
+    }
+    SelectThread(chosen);
+}
+
+void SessionModule::SelectThread(const QString& threadId) {
+    // A pending thread/start has no ID yet. Keep its view and permission
+    // selection intact until the reply has bound the new native thread.
+    if (CreatingThread())
+        return Fail(QStringLiteral("正在创建会话，请等待内核确认后再切换。"));
+    if (!adapter_->Ready() || !order_.contains(threadId) || threadId.isEmpty() || deleting_.contains(threadId))
+        return Fail(QStringLiteral("当前项目中找不到该原生会话。"));
+    if (!CheckRoot()) return;
+    if (current_ == threadId && (opening_ || threads_.value(threadId).posting
+        || (resumed_ && threads_.value(threadId).fresh))) return;
+    const bool keepFullAccess = current_ == threadId && permission_ == "danger-full-access";
+    ClearView(threadId);
+    if (keepFullAccess) permission_ = QStringLiteral("danger-full-access");
+    opening_ = true;
+    Request("thread/read", {{"threadId", threadId}, {"includeTurns", false}},
+        [this, view = view_](const QJsonObject& result, const QString& error) {
+            if (view != view_) return;
+            opening_ = false;
+            if (!error.isEmpty()) return Fail(error);
+            const auto thread = result["thread"].toObject();
+            if (thread["id"] != current_ || !UpdateThread(thread))
+                return Fail(QStringLiteral("原生会话与当前项目不匹配。"));
+            OpenSelection();
+        });
+    Notify();
+}
+
+void SessionModule::OpenSelection() {
+    SaveSelection();
+    if (threads_.value(current_).child || settingsChanged_ || !storageError_.isEmpty()) {
+        LoadPage();
+    } else if (profile_.isEmpty()) {
+        LoadPage();
+        Fail(QStringLiteral("此会话没有已核实的模型配置，仅供查看。"));
+    } else if (CheckRoot()) Open(profile_, false);
+}
+
+void SessionModule::More() {
+    if (adapter_->Ready() && !paging_ && !cursor_.isEmpty()) LoadPage();
+}
+
+void SessionModule::PageError(const QString& error) {
+    paging_ = false;
+    Fail(error.isEmpty() ? QStringLiteral("无法核对内核历史分页。") : error);
+}
+
+void SessionModule::LoadPage() {
+    if (paging_) return;
+    paging_ = true;
+    QJsonObject params{{"threadId", current_}, {"limit", 12},
+                       {"sortDirection", "desc"}, {"itemsView", "notLoaded"}};
+    if (!cursor_.isEmpty()) params["cursor"] = cursor_;
+    Request("thread/turns/list", params, [this, view = view_](const QJsonObject& result, const QString& error) {
+        if (view != view_) return;
+        if (!error.isEmpty() || !result["data"].isArray()) return PageError(error);
+        auto page = std::make_shared<Page>();
+        page->next = result["nextCursor"].toString();
+        if (!page->next.isEmpty() && (page->next == cursor_ || visitedPages_.contains(page->next)))
+            return PageError(QStringLiteral("历史回合游标重复。"));
+        QSet<QString> ids;
+        for (const auto& value : result["data"].toArray()) {
+            const auto turn = value.toObject();
+            const auto id = turn["id"].toString();
+            if (id.isEmpty() || ids.contains(id)) return PageError({});
+            ids.insert(id);
+            page->turns.prepend(turn);
+        }
+        if (!loaded_ && !page->turns.isEmpty()) {
+            const auto latest = page->turns.last();
+            auto& thread = threads_[current_];
+            if (latest["status"] == "inProgress" && thread.activeTurn.isEmpty()
+                && latest["id"] != thread.lastFinished) {
+                thread.activeTurn = latest["id"].toString();
+                thread.status = "active";
+                thread.activity.event("turn/started", {{"turn", latest}});
+            }
+            else if (latest["id"] == thread.activeTurn && (latest["status"] == "completed"
+                || latest["status"] == "interrupted" || latest["status"] == "failed")) {
+                thread.lastFinished = thread.activeTurn;
+                thread.activeTurn.clear();
+                thread.status = "idle";
+                thread.activity.clear();
+            }
+        }
+        LoadItems(page);
+    });
+    Notify();
+}
+
+void SessionModule::LoadItems(const std::shared_ptr<Page>& page, const QString& cursor) {
+    if (page->turns.isEmpty()) {
+        transcript_.prepend(std::move(page->history));
+        if (!cursor_.isEmpty()) visitedPages_.insert(cursor_);
+        cursor_ = page->next;
+        auto& thread = threads_[current_];
+        if (cursor_.isEmpty() && !thread.child && thread.preview.isEmpty()) {
+            for (const auto& row : transcript_.rows()) {
+                const auto entry = row.toObject();
+                if (entry["role"] != "user") continue;
+                thread.preview = entry["text"].toString().section('\n', 0, 0).simplified().left(100);
+                break;
+            }
+        }
+        loaded_ = true;
+        paging_ = false;
+        return Notify();
+    }
+    const auto turnId = page->turns.first()["id"].toString();
+    QJsonObject params{{"threadId", current_}, {"turnId", turnId}, {"sortDirection", "asc"}, {"limit", 100}};
+    if (!cursor.isEmpty()) params["cursor"] = cursor;
+    Request("thread/items/list", params, [this, view = view_, page, turnId](const QJsonObject& result, const QString& error) {
+        if (view != view_) return;
+        if (!error.isEmpty() || !result["data"].isArray()) return PageError(error);
+        const bool terminal = page->turns.first()["status"] != "inProgress";
+        for (const auto& value : result["data"].toArray()) {
+            const auto row = value.toObject(), item = row["item"].toObject();
+            if (row["turnId"] != turnId || item["id"].toString().isEmpty() || row["outputDeferred"].toBool())
+                return PageError({});
+            page->history.item(turnId, item, terminal || row["completedAtMs"].isDouble());
+            auto& thread = threads_[current_];
+            if (page->turns.first()["status"] == "inProgress" && thread.activeTurn == turnId) {
+                auto activityItem = item;
+                if (row["completedAtMs"].isDouble()) activityItem["completedAtMs"] = row["completedAtMs"];
+                thread.activity.history(turnId, activityItem);
+            }
+        }
+        const auto next = result["nextCursor"].toString();
+        if (next.isEmpty()) {
+            page->history.terminal(page->turns.takeFirst());
+            page->cursors.clear();
+        } else {
+            if (page->cursors.contains(next)) return PageError(QStringLiteral("消息分页游标重复。"));
+            page->cursors.insert(next);
+        }
+        LoadItems(page, next);
+    });
+}

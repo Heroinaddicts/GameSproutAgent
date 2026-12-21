@@ -8,7 +8,7 @@ import tempfile
 import time
 import unicodedata
 
-from TestPluginFixture import temporary_plugins
+from DesktopFixture import test_host
 
 
 def writer_gates(argv, data):
@@ -23,77 +23,78 @@ def writer_gates(argv, data):
     def launch(deny=None):
         result=subprocess.run(argv,env=env,capture_output=True,timeout=8)
         if deny:
-            assert result.returncode==1 and deny in result.stderr and "阻止打开资料目录".encode() in result.stderr, result
+            assert result.returncode==1 and deny in result.stderr.lower() and "阻止打开资料目录".encode() in result.stderr, result
             assert b"completed one update" not in result.stdout
         else:
             assert result.returncode==0 and b"completed one update" in result.stdout,result
 
-    for stage in ("codex","relay"):
-        marker=data/f"client.{stage}.writer"
-        with subprocess.Popen(["/bin/sleep","90"],start_new_session=True) as owner:
-            try:
-                assert os.getsid(owner.pid)==owner.pid
-                raw=boot+struct.pack("=i",owner.pid)
-                marker.write_bytes(raw)
-                # Two new processes must preserve the evidence and never signal
-                # a live session learned solely from an untrusted disk record.
-                for _ in range(2):
-                    launch(stage.encode())
-                    assert marker.read_bytes()==raw and owner.poll() is None
-            finally:
-                if owner.poll() is None:
-                    owner.terminate()
-                owner.wait(timeout=5)
-        launch()
-        assert not marker.exists()
-        for raw in (boot[:9],boot+struct.pack("=i",0)):
+    stage = "codex"
+    marker=data/f"client.{stage}.writer"
+    with subprocess.Popen(["/bin/sleep","90"],start_new_session=True) as owner:
+        try:
+            assert os.getsid(owner.pid)==owner.pid
+            raw=boot+struct.pack("=i",owner.pid)
             marker.write_bytes(raw)
-            launch(stage.encode())
-            assert marker.read_bytes()==raw
-            marker.unlink()
-        for path,raw in ((marker.with_suffix(".writer.prepare"),boot[:7]),
-                         (marker,boot+struct.pack("=i",-0x415050))):
-            with path.open("xb") as fd:
-                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                fd.write(raw)
-                fd.flush()
+            # Two new processes must preserve the evidence and never signal
+            # a live session learned solely from an untrusted disk record.
+            for _ in range(2):
                 launch(stage.encode())
-                assert path.read_bytes()==raw
-            launch()
-            assert not path.exists()
-        # The preparer has disappeared after fork, but the child has not
-        # replaced the reservation with its PID. Only the child holds the lock.
-        raw=boot+struct.pack("=i",-0x415050)
-        with marker.open("xb") as fd:
+                assert marker.read_bytes()==raw and owner.poll() is None
+        finally:
+            if owner.poll() is None:
+                owner.terminate()
+            owner.wait(timeout=5)
+    launch()
+    assert not marker.exists()
+    for raw in (boot[:9],boot+struct.pack("=i",0)):
+        marker.write_bytes(raw)
+        launch(stage.encode())
+        assert marker.read_bytes()==raw
+        marker.unlink()
+    for path,raw in ((marker.with_suffix(".writer.prepare"),boot[:7]),
+                     (marker,boot+struct.pack("=i",-0x415050))):
+        with path.open("xb") as fd:
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             fd.write(raw)
             fd.flush()
-            holder=subprocess.Popen([sys.executable,"-I","-B","-c",
-                                     "import os,sys; os.fstat(int(sys.argv[1])); sys.stdin.buffer.read(1)",
-                                     str(fd.fileno())],stdin=subprocess.PIPE,pass_fds=(fd.fileno(),),
-                                    start_new_session=True)
-        try:
             launch(stage.encode())
-            assert marker.read_bytes()==raw and holder.poll() is None
-        finally:
-            holder.stdin.close()
-            try:
-                holder.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                holder.kill()
-                holder.wait()
-                raise
-        assert holder.returncode==0
+            assert path.read_bytes()==raw
         launch()
-        assert not marker.exists()
-        print("Verified live, retired, corrupt, reserved and inherited writer gates",stage,flush=True)
+        assert not path.exists()
+    # The preparer has disappeared after fork, but the child has not
+    # replaced the reservation with its PID. Only the child holds the lock.
+    raw=boot+struct.pack("=i",-0x415050)
+    with marker.open("xb") as fd:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        fd.write(raw)
+        fd.flush()
+        holder=subprocess.Popen([sys.executable,"-I","-B","-c",
+                                 "import os,sys; os.fstat(int(sys.argv[1])); sys.stdin.buffer.read(1)",
+                                 str(fd.fileno())],stdin=subprocess.PIPE,pass_fds=(fd.fileno(),),
+                                start_new_session=True)
+    try:
+        launch(stage.encode())
+        assert marker.read_bytes()==raw and holder.poll() is None
+    finally:
+        holder.stdin.close()
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait()
+            raise
+    assert holder.returncode==0
+    launch()
+    assert not marker.exists()
+    print("Verified live, retired, corrupt, reserved and inherited writer gates",stage,flush=True)
 
 
 def check(agent, driver, scratch):
+    agent = test_host(agent)
     scratch.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="锁测试-") as temp:
         root = Path(temp).resolve()
-        plugins = temporary_plugins(root)
+        plugins = root/'plugins'
         modules = plugins/"Logic/Module"
         modules.mkdir(parents=True)
         (plugins/"Logic/View").mkdir()

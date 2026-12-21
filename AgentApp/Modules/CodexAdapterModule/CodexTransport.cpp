@@ -10,23 +10,6 @@
 #include <QVariant>
 #include <utility>
 
-namespace {
-// Adjacent output fragments are cumulative in the client. Never combine
-// different RPCs, commands, actors, turns or streams separated by an event.
-bool mergeDelta(QJsonObject& last, const QJsonObject& next) {
-    const auto method = next["method"];
-    if (next.contains("id") || last.contains("id") || method != last.value("method") ||
-        (method != "item/agentMessage/delta" && method != "item/commandExecution/outputDelta")) return false;
-    auto params = last.value("params").toObject();
-    auto more = next["params"].toObject();
-    const auto left = params.take("delta"), right = more.take("delta");
-    if (!left.isString() || !right.isString() || params != more || left.toString().size() >= 65536) return false;
-    params.insert("delta", left.toString() + right.toString());
-    last.insert("params", params);
-    return true;
-}
-}
-
 // At most MaxBatches are in flight, including posted events not yet seen by
 // the host. A worker never blocks for credit, so an interrupt can still be
 // sent when the owner is busy. Bound raw data as well as decoded objects.
@@ -36,15 +19,12 @@ public:
         // Writer owns the process even when a timed-out shutdown outlives the worker.
         process_.moveToThread(&owner->io_);
         connect(&process_, &QProcess::started, this, [this] {
-            QMetaObject::invokeMethod(owner_, [host=owner_,pid=process_.processId()] {
-                host->processId_ = pid;
+            QMetaObject::invokeMethod(owner_, [host=owner_] {
                 if (!host->cancelled_.load()) host->started_();
             }, Qt::QueuedConnection);
         });
-        connect(&process_, &QProcess::readyReadStandardError, this, [this] {
-            const auto bytes = process_.readAllStandardError();
-            if (!bytes.isEmpty()) qDebug().noquote() << QString::fromUtf8(bytes).trimmed();
-        });
+        // Server diagnostics can include private provider configuration.
+        process_.setStandardErrorFile(QProcess::nullDevice());
         connect(&process_, &QProcess::readyReadStandardOutput, this, [this] {
             if (process_.bytesAvailable() > 128 * 1024 * 1024) {
                 fault_ = QStringLiteral("Codex 未处理的协议输出超过 128 MiB，已中止连接，请重新打开会话。");
@@ -140,10 +120,12 @@ private:
             ++lines;
             bytes += line.size();
             const auto doc = QJsonDocument::fromJson(line);
-            if (!doc.isObject()) continue;
-            auto message = doc.object();
-            if (!batch.isEmpty() && mergeDelta(batch.last(), message)) continue;
-            batch.append(std::move(message));
+            if (!doc.isObject()) {
+                fault_ = QStringLiteral("Codex 返回了无效的协议消息，已断开连接。");
+                process_.kill();
+                break;
+            }
+            batch.append(doc.object());
         }
         if (!batch.isEmpty()) {
             ++outstanding_;
@@ -247,7 +229,6 @@ void CodexTransport::Drain() {
         auto [code, error] = std::move(*exit_);
         exit_.reset();
         active_ = false;
-        processId_ = 0;
         exited_(code, std::move(error));
     }
 }

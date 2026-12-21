@@ -14,12 +14,9 @@ import tempfile
 
 
 MINIMUM_MACOS = "27.2"
-HELPERS = {"AgentPlatformProbe", "AgentIsolationHost"}
 PLUGINS = {
-    "Module": {"AgentRunModule", "AgentTaskModule", "ApprovalModule", "ChangeSetModule",
-               "CodexAdapterModule", "CollaborationModule", "ContextBudgetModule", "ProjectExecutionModule",
-               "ProjectModule", "SessionModule", "ToolRunModule"},
-    "View": {"AgentInspectorUI", "ApprovalUI", "CollaborationUI", "HierarchyUI", "ProjectUI", "SessionUI"},
+    "Module": {"CodexAdapterModule", "ProjectModule", "SessionModule", "ToolRunModule"},
+    "View": {"SessionUI"},
 }
 
 
@@ -47,21 +44,15 @@ def digest(path):
         return sha.digest()
 
 
-python_ignored = shutil.ignore_patterns("site-packages", "pkgconfig", "__pycache__", "*.pyc", "*.a")
-
-
-def tree_digest(root, entries, ignore=None):
+def tree_digest(root, entries):
     # Same ordered file digest as Tools/REA/install.py. Never follow a link
     # in an input tree, even if the link currently resolves inside the tree.
     result = hashlib.sha256()
 
     def visit(path):
         if stat.S_ISDIR(path.lstat().st_mode):
-            names = sorted(os.listdir(path))
-            excluded = ignore(path, names) if ignore else ()
-            for name in names:
-                if name not in excluded:
-                    visit(path / name)
+            for name in sorted(os.listdir(path)):
+                visit(path / name)
         else:
             regular(path)
             result.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
@@ -81,11 +72,6 @@ def dependencies(args):
         if actual != pins[name]["tree_sha256"]:
             raise ValueError(f"Unexpected {name} deployment files, SHA-256 {actual}. See MacDependencies.md")
 
-    # The only permitted interpreter alias is part of this exact distribution.
-    alias = direct(args.python / "bin") / "python3"
-    if not alias.is_symlink() or os.readlink(alias) != "python3.12":
-        raise ValueError(f"Expected python3 -> python3.12: {alias}")
-    check("python", tree_digest(args.python, ["bin/python3.12", "lib", "share/licenses"], python_ignored))
     check("node", tree_digest(args.node, ["bin/node", "LICENSE"]))
     package = direct(args.rea / "node_modules/rea-agents")
     check("rea", tree_digest(package, ["."]))
@@ -112,13 +98,6 @@ def copy(source, target):
 
 
 def resources(args, dest):
-    # The standalone distribution uses an in-bin python3 -> python3.X link.
-    # Install a regular executable at the exact path used by the relay.
-    python = dest / "python/bin/python3"
-    copy(args.python / "bin/python3.12", python)
-    shutil.copytree(args.python / "lib", dest / "python/lib", symlinks=True,
-                    ignore=python_ignored)
-    shutil.copytree(args.python / "share/licenses", dest / "python/share/licenses", symlinks=True)
     node = dest / "node/bin/node"
     copy(args.node / "bin/node", node)
     copy(args.node / "LICENSE", dest / "node/LICENSE")
@@ -153,26 +132,8 @@ def resources(args, dest):
                 run("/usr/bin/install_name_tool", "-id", "@loader_path/" + path.name, path)
                 sign(path)
             run("/usr/bin/codesign", "--verify", "--strict", path)
-    run("/usr/bin/lipo", python, "-verify_arch", args.arch)
     run("/usr/bin/lipo", node, "-verify_arch", args.arch)
-    run(python, "-I", "-S", "-B", "-c",
-        "import hashlib,http.client,json,os,sqlite3,ssl,sys,urllib.request; "
-        "from pathlib import Path; root=Path(sys.executable).resolve().parents[1]; "
-        "assert Path(sys.prefix).resolve()==root and all(Path(p).resolve().is_relative_to(root) for p in sys.path)")
     run(node, "--version")
-
-
-def isolation(source, dest, arch, guest_header):
-    # vfkit is separately signed with its virtualization entitlements.
-    regular(direct(guest_header))
-    header = guest_header.read_text(encoding="utf-8").splitlines()
-    for name, key in (("Image", "KERNEL"), ("initramfs.gz", "INITRD"), ("vfkit", "VFKIT")):
-        copy(source / name, dest / name)
-        expected = f'#define VM_{key}_SHA "{digest(dest / name).hex()}"'
-        if not (dest / name).stat().st_size or expected not in header:
-            raise ValueError(f"Invalid isolation resource: {name}")
-    run("/usr/bin/lipo", dest / "vfkit", "-verify_arch", arch)
-    run("/usr/bin/codesign", "--verify", "--strict", dest / "vfkit")
 
 
 def sign(path):
@@ -186,10 +147,9 @@ def product_inputs(args):
     plugins = {(kind, root / "Logic" / kind / (name + ".so"))
                for kind, names in PLUGINS.items() for name in names}
     if (args.app.name != "AgentApp" or args.foundation.name != "libFoundation.dylib" or
-            len(args.helper) != len(HELPERS) or set(args.helper) != {root / name for name in HELPERS} or
             len(args.plugin) != len(plugins) or set(args.plugin) != plugins):
         raise ValueError("Unexpected or incomplete macOS production targets")
-    for path in (args.app, args.foundation, *args.helper, *(source for _, source in args.plugin)):
+    for path in (args.app, args.foundation, *(source for _, source in args.plugin)):
         regular(direct(path))
 
 
@@ -211,11 +171,11 @@ def check_minimum(path, arch, *, product):
 def check_binaries(contents, arch):
     mac = direct(contents / "MacOS")
     logic = direct(mac / "Logic")
-    if {p.name for p in mac.iterdir()} != {"AgentApp", "Logic", *HELPERS} or \
+    if {p.name for p in mac.iterdir()} != {"AgentApp", "Logic"} or \
             {p.name for p in logic.iterdir()} != set(PLUGINS):
         raise ValueError("Unexpected macOS host or plugin directory")
     frameworks = contents / "Frameworks"
-    product = [mac / "AgentApp", frameworks / "libFoundation.dylib", *(mac / name for name in HELPERS)]
+    product = [mac / "AgentApp", frameworks / "libFoundation.dylib"]
     for kind, names in PLUGINS.items():
         paths = list(direct(logic / kind).iterdir())
         if {p.name for p in paths} != {name + ".so" for name in names}:
@@ -228,8 +188,7 @@ def check_binaries(contents, arch):
     if b"AGENTAPP_DATA_DIR" in (mac / "AgentApp").read_bytes():
         raise ValueError("Test profile bootstrap embedded in the production launcher")
     resources = contents / "Resources"
-    external = [resources / name for name in ("codex-runtime/codex", "isolation/vfkit",
-                                               "node/bin/node", "python/bin/python3")]
+    external = [resources / name for name in ("codex-runtime/codex", "node/bin/node")]
     external.extend(p / "Versions/A" / p.stem for p in frameworks.glob("*.framework"))
     external.extend((contents / "PlugIns").rglob("*.dylib"))
     for path in contents.rglob("*"):
@@ -293,10 +252,6 @@ def deploy_qt(args, contents):
         target = mac / "Logic" / kind / source.name
         copy(source, target)
         plugins.append(target)
-    helpers = []
-    for helper in args.helper:
-        copy(helper, mac / helper.name)
-        helpers.append(mac / helper.name)
     with (contents / "Info.plist").open("wb") as stream:
         plistlib.dump(dict(CFBundleExecutable=app.name, CFBundleName="GameSprout Agent",
                            CFBundleIdentifier="com.gamesprout.AgentApp", CFBundlePackageType="APPL",
@@ -304,7 +259,7 @@ def deploy_qt(args, contents):
                            LSMinimumSystemVersion=MINIMUM_MACOS, NSHighResolutionCapable=True), stream)
     # Include plugins that link frameworks the launcher itself never references.
     run(args.qt, contents.parent, "-no-strip", "-no-codesign",
-        *(f"-executable={path}" for path in [*helpers, *plugins]))
+        *(f"-executable={path}" for path in plugins))
     # A fresh bundle does not inherit the Qt SDK's plugin search paths.
     (contents / "Resources").mkdir(exist_ok=True)
     (contents / "Resources/qt.conf").write_text(
@@ -317,7 +272,7 @@ def deploy_qt(args, contents):
         if path.is_symlink() and (os.path.isabs(os.readlink(path)) or
                                   not path.resolve(strict=True).is_relative_to(contents)):
             raise ValueError(f"Unsafe link in deployed application: {path}")
-    for path in (app, *helpers, *plugins, frameworks / args.foundation.name):
+    for path in (app, *plugins, frameworks / args.foundation.name):
         localize(path, frameworks, args.arch)
     for framework in frameworks.glob("*.framework"):
         localize(framework / "Versions/A" / framework.stem, frameworks, args.arch)
@@ -325,7 +280,7 @@ def deploy_qt(args, contents):
     for plugin in (contents / "PlugIns").rglob("*.dylib"):
         localize(plugin, frameworks, args.arch)
         sign(plugin)
-    for path in (frameworks / args.foundation.name, *helpers, *plugins):
+    for path in (frameworks / args.foundation.name, *plugins):
         sign(path)
 
 
@@ -357,19 +312,18 @@ def check_runtime(app, donor):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", required=True)
-    for name in ("qt", "python", "node", "rea"):
+    for name in ("qt", "node", "rea"):
         parser.add_argument("--" + name, type=Path, required=True)
     if sys.argv[1:2] == ["--check-dependencies"]:
         dependencies(parser.parse_args(sys.argv[2:]))
-        print("Verified Qt, Python, Node and REA release inputs")
+        print("Verified Qt, Node and REA release inputs")
         return
     for name in ("config", "version"):
         parser.add_argument("--" + name, required=True)
-    for name in ("app", "foundation", "isolation", "guest-header"):
+    for name in ("app", "foundation"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--git", type=Path)
     parser.add_argument("--plugin", nargs=2, action="append", required=True)
-    parser.add_argument("--helper", type=Path, action="append", required=True)
     args = parser.parse_args()
     if args.config.lower() != "release":
         print("AgentApp.app is produced only by the Release configuration")
@@ -385,9 +339,7 @@ def main():
         contents = stage / "Contents"
         deploy_qt(args, contents)
         resources(args, contents / "Resources")
-        isolation(args.isolation, contents / "Resources/isolation", args.arch, args.guest_header)
-        # Keep the original signed vfkit and the manifest-bound Codex bytes
-        # untouched. In particular never use recursive signing on the final app.
+        # Preserve the manifest-bound Codex bytes during app signing.
         donor = direct(args.app.parent / "codex-runtime")
         run(*codex_command(args, stage), "--from-dir", donor)
         check_runtime(stage, donor)

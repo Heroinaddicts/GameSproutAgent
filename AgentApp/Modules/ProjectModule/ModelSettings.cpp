@@ -5,9 +5,8 @@
 
 #include <QDir>
 #include <QJsonArray>
-#include <QRegularExpression>
+#include <QSet>
 #include <QTemporaryFile>
-#include <QUrl>
 #include <limits>
 #include <utility>
 
@@ -21,41 +20,11 @@ AgentModelSettings builtins() {
     }, QStringLiteral("basalt")};
 }
 
-QString validate(AgentModelProfile& profile) {
-    profile.id = profile.id.trimmed();
-    profile.name = profile.name.trimmed();
-    profile.model = profile.model.trimmed();
-    static const QRegularExpression control(QStringLiteral("[\\x00-\\x1F\\x7F]"));
-    if (profile.id.isEmpty() || profile.name.isEmpty() || profile.model.isEmpty() ||
-        profile.id.contains(control) || profile.name.contains(control) || profile.model.contains(control))
-        return QStringLiteral("请填写服务名称和模型 ID，且标识中不能含控制字符。");
-    const QUrl url(profile.baseUrl.trimmed(), QUrl::StrictMode);
-    if (!url.isValid() || (url.scheme() != "https" && url.scheme() != "http") || url.host().isEmpty() ||
-        url.authority().contains('@') || url.hasQuery() || url.hasFragment() || url.port() == 0)
-        return QStringLiteral("基础 URL 需要有效的 HTTP 或 HTTPS 地址，不含用户信息、查询参数或片段。");
-    profile.baseUrl = url.adjusted(QUrl::StripTrailingSlash).toString(QUrl::FullyEncoded);
-    if (!profile.HasValidApiKey())
-        return QStringLiteral("API Key 含空白或无效字符，请重新粘贴。");
-    if (profile.contextWindow < 0)
-        return QStringLiteral("上下文窗口应为非负整数，0 表示自动。");
-    if (profile.maxOutputTokens < 0)
-        return QStringLiteral("单次最大输出应为非负整数，0 表示自动。");
-    if (profile.outputBudgetTokens < 0)
-        return QStringLiteral("单次输出预算应为非负整数，0 表示自动。");
-    if (profile.taskBudgetFen < 0 || profile.dailyBudgetFen < 0)
-        return QStringLiteral("费用上限不能为负数，0 表示不限。");
-    if ((profile.taskBudgetFen || profile.dailyBudgetFen) && !profile.HasDeepSeekPricing())
-        return QStringLiteral("仅 DeepSeek 官方 Flash 和 Pro 模型支持人民币费用上限。");
-    if (profile.retryLimit < -1)
-        return QStringLiteral("重试次数应为非负整数，或选择系统默认。");
-    return {};
-}
-
 bool validateSettings(AgentModelSettings& settings, QString& error) {
     QSet<QString> ids;
     for (qsizetype i = 0; i < settings.profiles.size(); ++i) {
         auto& profile = settings.profiles[i];
-        error = validate(profile);
+        error = profile.Validate();
         if (!error.isEmpty()) {
             const auto label = profile.name.isEmpty() ? QString::number(i + 1) : profile.name.simplified();
             error = QStringLiteral("配置「%1」：%2").arg(label, error);
@@ -108,25 +77,17 @@ bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer
     }
     AgentModelSettings result;
     result.defaultId = state.value("defaultId").toString();
-    static const QSet<QString> fields{"id", "name", "baseUrl", "model", "contextWindow", "maxOutputTokens",
-                                      "outputBudgetTokens", "taskBudgetFen", "dailyBudgetFen", "retryLimit"};
+    static const QSet<QString> fields{"id", "name", "baseUrl", "model", "contextWindow"};
     for (const QJsonValue value : state.value("profiles").toArray()) {
         const auto row = value.toObject();
         if (!value.isObject() || !supportedFields(row, fields)) {
             error = QStringLiteral("模型服务配置包含不支持的字段，请在模型设置中重新填写服务和凭据。");
             return false;
         }
-        const auto tokens = [&row](const QString& key) {
-            const auto value = row.value(key);
-            return value.isUndefined() ? 0 : value.toInt(-1);
-        };
         result.profiles.append({row.value("id").toString(), row.value("name").toString(),
                                 row.value("baseUrl").toString(), row.value("model").toString(), {},
-                                tokens("contextWindow"), tokens("maxOutputTokens"), tokens("outputBudgetTokens"),
-                                tokens("taskBudgetFen"), tokens("dailyBudgetFen"),
-                                row.contains("retryLimit") ? row.value("retryLimit").toInt(-2) : -1});
+                                row.value("contextWindow").toInt(-1)});
     }
-    if (!validateSettings(result, error)) return false;
     const auto store = state.value("credentialFile");
     if (!store.isUndefined()) {
         QJsonObject keys;
@@ -137,8 +98,7 @@ bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer
             if (!keys.contains(profile.id)) continue;
             const auto entry = keys.take(profile.id).toObject();
             profile.apiKey = entry.value("key").toString();
-            if (entry.size() != 2 || entry.value("baseUrl") != profile.baseUrl ||
-                profile.apiKey.isEmpty() || !profile.HasValidApiKey()) {
+            if (entry.size() != 2 || entry.value("baseUrl") != profile.baseUrl || profile.apiKey.isEmpty()) {
                 error = QStringLiteral("保存的 API Key 无效或与服务地址不匹配，请在模型设置中重新填写。");
                 return false;
             }
@@ -147,8 +107,11 @@ bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer
             error = QStringLiteral("模型凭据与当前服务标识不匹配，请在模型设置中重新填写。");
             return false;
         }
-        credentialFile = store.toString();
     }
+    // Endpoint security depends on the effective key. Validate after attaching
+    // the exact saved credential so cold startup follows the same rules as save.
+    if (!validateSettings(result, error)) return false;
+    credentialFile = store.toString();
     settings = std::move(result);
     return true;
 }
@@ -172,18 +135,13 @@ void ProjectModule::LoadModelSettings() {
 bool ProjectModule::ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const {
     profile = {};
     error.clear();
-    if (id.isEmpty()) {
-        error = modelSettingsError_;
-        if (!error.isEmpty()) return false;
-        profile = activeModel_;
-        return true;
-    }
     if (!modelCatalogError_.isEmpty()) {
         error = modelCatalogError_;
         return false;
     }
+    const auto& selected = id.isEmpty() ? modelSettings_.defaultId : id;
     for (const auto& saved : modelSettings_.profiles) {
-        if (saved.id != id) continue;
+        if (saved.id != selected) continue;
         profile = saved;
         return true;
     }
@@ -206,12 +164,18 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
     QJsonArray profiles;
     QJsonObject keys;
     for (const auto& p : std::as_const(next.profiles)) {
+        // Editing the URL of a configured service must never silently send
+        // its stored bearer to a different endpoint, even under a new label.
+        if (!p.apiKey.isEmpty()) {
+            for (const auto& saved : std::as_const(modelSettings_.profiles)) {
+                if (saved.id == p.id && saved.baseUrl != p.baseUrl && saved.apiKey == p.apiKey) {
+                    error = QStringLiteral("服务地址已更改，请先清除原 API Key 或填写新服务的密钥。");
+                    return false;
+                }
+            }
+        }
         QJsonObject row{{"id", p.id}, {"name", p.name}, {"baseUrl", p.baseUrl}, {"model", p.model},
-                        {"contextWindow", p.contextWindow}, {"maxOutputTokens", p.maxOutputTokens},
-                        {"outputBudgetTokens", p.outputBudgetTokens}};
-        if (p.taskBudgetFen) row.insert("taskBudgetFen", p.taskBudgetFen);
-        if (p.dailyBudgetFen) row.insert("dailyBudgetFen", p.dailyBudgetFen);
-        if (p.retryLimit >= 0) row.insert("retryLimit", p.retryLimit);
+                        {"contextWindow", p.contextWindow}};
         if (!p.apiKey.isEmpty())
             keys.insert(p.id, QJsonObject{{"baseUrl", p.baseUrl}, {"key", p.apiKey}});
         profiles.append(row);
@@ -233,6 +197,7 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
     modelCredentialFile_ = newFile;
     modelSettings_ = std::move(next);
     modelCatalogError_.clear();
+    ResolveModelProfile({}, activeModel_, modelSettingsError_);
     for (const auto token : modelListeners_.keys()) {
         const auto listener = modelListeners_.value(token);
         if (listener) listener();

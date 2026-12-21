@@ -205,15 +205,9 @@ public:
     ~Session() { ToolProcess::stop(child,trace,1500); }
     QString status() const { return error; }
     const ToolProcess::Budget& window() const { return budget; }
-    bool start(const QString& node,const QString& package,const CommandScratch& scratch) {
+    bool start(const QString& node,const QString& package,const ToolProcess::Scratch& scratch) {
         const auto temp=QDir::toNativeSeparators(scratch.path());
-        QProcessEnvironment env;
-        scratch.apply(env);
-        env.insert("PATH",QFileInfo(node).absolutePath());
-#ifdef Q_OS_WIN
-        env.insert("SystemRoot",qEnvironmentVariable("SystemRoot"));
-#endif
-        child.setProcessEnvironment(env);
+        child.setProcessEnvironment(scratch.environment(node));
         child.setWorkingDirectory(scratch.path());
         // One absolute budget for startup, handshake and all tool calls,
         // including both input inspections and the final comparison.
@@ -355,7 +349,7 @@ inline Result projectPage(const ReaViews::Entry& entry,const QJsonObject& reques
 }
 
 inline Result runSpecial(const QString& node,const QString& package,const ReaViews::Entry& entry,
-                         const QJsonObject& request,const CommandScratch& scratch,const QString& root,
+                         const QJsonObject& request,const ToolProcess::Scratch& scratch,const QString& root,
                          const QString& target,const std::function<bool()>& stop,ToolProcess::Phase& prepare,
                          const ProjectFileAccess::DriveBinding* drive) {
     const auto onExit=qScopeGuard([&] { prepare.finish(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::Failed); });
@@ -421,7 +415,7 @@ inline Result runSpecial(const QString& node,const QString& package,const ReaVie
 }
 
 inline Result run(const QString& node,const QString& package,const ReaViews::Entry& entry,
-                  const QByteArray& input,const QJsonObject& request,const CommandScratch& scratch,
+                  const QByteArray& input,const QJsonObject& request,const ToolProcess::Scratch& scratch,
                   const std::function<bool()>& stop,ToolProcess::Phase& prepare) {
     const auto onExit=qScopeGuard([&] { prepare.finish(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::Failed); });
     const auto& id=entry.id;
@@ -434,7 +428,7 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         const auto path=scratch.filePath(i ? "other.bin" : "input.bin");
         QFile file(path);
         if (!file.open(QIODevice::WriteOnly|QIODevice::NewOnly) ||
-            !ProjectFileAccess::openedWithin(scratch.path(),file,scratch.drive())) return {"REA_INPUT_FAILED",{}};
+            !ReaInput::ordinaryFile(scratch.path(),file)) return {"REA_INPUT_FAILED",{}};
         QCryptographicHash hash(QCryptographicHash::Sha256);
         for (qsizetype pos=0;pos<bytes.size();) {
             if (stop()) return {"CANCELLED",{}};

@@ -3,9 +3,7 @@
 if(NOT TARGET Qt6::macdeployqt)
     message(FATAL_ERROR "macOS packaging requires macdeployqt from the selected Qt6 installation.")
 endif()
-target_compile_definitions(AgentPlatformProbe PRIVATE AGENTAPP_MAC_BUNDLE)
-target_compile_definitions(AgentIsolationHost PRIVATE AGENTAPP_MAC_BUNDLE)
-foreach(runtime IN ITEMS PYTHON NODE REA)
+foreach(runtime IN ITEMS NODE REA)
     set(option "AGENTAPP_MAC_${runtime}_ROOT")
     string(TOLOWER "${runtime}" directory)
     if(DEFINED ${option})
@@ -32,11 +30,9 @@ add_custom_target(AgentAppBundle ALL
     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_LIST_DIR}/MacBundle.py"
         --config "$<CONFIG>" --version "${PROJECT_VERSION}" --app "$<TARGET_FILE:AgentApp>"
         --foundation "$<TARGET_FILE:Foundation::Foundation>" --qt "$<TARGET_FILE:Qt6::macdeployqt>"
-        --python "${AGENTAPP_MAC_PYTHON_ROOT}" --node "${AGENTAPP_MAC_NODE_ROOT}"
-        --rea "${AGENTAPP_MAC_REA_ROOT}" --helper "$<TARGET_FILE:AgentPlatformProbe>"
-        --helper "$<TARGET_FILE:AgentIsolationHost>" --isolation "${CMAKE_BINARY_DIR}/isolation"
-        --guest-header "$<TARGET_PROPERTY:AgentIsolationHost,BINARY_DIR>/Guest.h"
+        --node "${AGENTAPP_MAC_NODE_ROOT}"
+        --rea "${AGENTAPP_MAC_REA_ROOT}"
         ${product_files} ${AGENTAPP_CODEX_VERIFY_ARGS}
-    DEPENDS AgentApp AgentIsolationHost
+    DEPENDS AgentApp
     COMMENT "Assembling and verifying AgentApp.app for ${AGENTAPP_MAC_ARCH}"
     VERBATIM)

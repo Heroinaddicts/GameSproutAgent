@@ -1,0 +1,327 @@
+#include "Workspace.h"
+#include "Widgets.h"
+#include "Transcript.h"
+#include "RequestPanel.h"
+#include "ModelSettingsDialog.h"
+#include "ReaAnalysisDialog.h"
+#include "IModelSettings.h"
+#include "IProjectModule.h"
+#include "ISessionModule.h"
+#include "IToolRunModule.h"
+
+#include <QApplication>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QResizeEvent>
+#include <QSignalBlocker>
+#include <QSplitter>
+#include <QTimer>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+using namespace UiParts;
+
+namespace {
+QString usageText(const QJsonObject& usage) {
+    const auto total = usage.value("total").toObject();
+    const auto last = usage.value("last").toObject();
+    QStringList parts;
+    const auto tokens = total.value("totalTokens").toInteger(-1);
+    const auto input = total.value("inputTokens").toInteger(-1);
+    const auto output = total.value("outputTokens").toInteger(-1);
+    if (tokens >= 0) parts << QStringLiteral("累计 %1 tokens").arg(tokens);
+    if (input >= 0) parts << QStringLiteral("输入 %1").arg(input);
+    if (output >= 0) parts << QStringLiteral("输出 %1").arg(output);
+    const auto window = usage.value("modelContextWindow").toInteger(-1);
+    const auto recent = last.value("totalTokens").toInteger(-1);
+    if (recent >= 0) parts << QStringLiteral("上次 %1").arg(recent);
+    if (window > 0) parts << QStringLiteral("上下文窗口 %1").arg(window);
+    return parts.join(QStringLiteral("  ·  "));
+}
+}
+
+Workspace::Workspace(IProjectModule& projects, ISessionModule& sessions, IToolRunModule& tools, IModelSettings& models)
+    : projects_(projects), sessions_(sessions), tools_(tools), models_(models) {
+    setAttribute(Qt::WA_StyledBackground);
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0,0,0,0);
+    layout->setSpacing(0);
+    auto* bar = new QWidget;
+    bar->setObjectName("workbar");
+    bar->setAttribute(Qt::WA_StyledBackground);
+    auto* top = new QHBoxLayout(bar);
+    top->setContentsMargins(15,8,15,8);
+    top->setSpacing(8);
+    auto* logo = new QLabel;
+    logo->setPixmap(QIcon(":/workbench/sprout.svg").pixmap(29,29));
+    top->addWidget(logo);
+    brand_ = label("brandName","GameSprout Agent");
+    top->addWidget(brand_);
+    auto* toggle = button("toggleNavigation", QStringLiteral("项目导航"));
+    top->addWidget(toggle);
+    connection_ = label("connectionStatus");
+    connection_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    connection_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    top->addWidget(connection_,1);
+    reconnect_ = button("reconnectButton", QStringLiteral("重新连接"));
+    refreshThreads_ = button("refreshThreadsButton", QStringLiteral("刷新"));
+    auto* settings = button("workbenchSettings", QStringLiteral("模型服务"));
+    for (auto* b : {refreshThreads_,reconnect_,settings}) top->addWidget(b);
+    layout->addWidget(bar);
+
+    refresh_ = new QTimer(this);
+    refresh_->setSingleShot(true);
+    refresh_->setInterval(16);
+    connect(refresh_, &QTimer::timeout, this, &Workspace::render);
+    split_ = new QSplitter(Qt::Horizontal);
+    split_->setObjectName("workspaceSplit");
+    split_->setChildrenCollapsible(false);
+    split_->setHandleWidth(3);
+    layout->addWidget(split_,1);
+    buildNavigation();
+    buildConversation();
+    split_->setStretchFactor(0,0);
+    split_->setStretchFactor(1,1);
+    split_->setSizes({270,860});
+    connect(toggle,&QPushButton::clicked,this,[this] { navigation_->setVisible(navigation_->isHidden()); });
+    connect(refreshThreads_,&QPushButton::clicked,this,[this] { sessions_.Refresh(); });
+    connect(reconnect_,&QPushButton::clicked,this,[this] {
+        auto* box = new QMessageBox(QMessageBox::Warning,QStringLiteral("重新连接 Codex"),
+            QStringLiteral("重新连接会断开所有项目的原生连接，可能中断其他正在运行的会话或Agent。"
+                           "请确认任务状态后再继续。工作台不会自动重发输入。"),
+            QMessageBox::Yes | QMessageBox::Cancel,this);
+        box->setObjectName("confirmReconnect");
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->setDefaultButton(QMessageBox::Cancel);
+        box->button(QMessageBox::Yes)->setText(QStringLiteral("重新连接"));
+        box->button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
+        connect(box,&QDialog::finished,this,[this](int decision) {
+            if (decision == QMessageBox::Yes) {
+                sessions_.Reconnect();
+                render();
+            }
+        });
+        box->open();
+    });
+    connect(settings,&QPushButton::clicked,this,&Workspace::showModels);
+}
+
+bool Workspace::mount() {
+    projectSubscription_ = projects_.Subscribe([this] { projectsChanged_ = true; schedule(); });
+    sessionSubscription_ = sessions_.Subscribe([this] { schedule(); });
+    modelSubscription_ = models_.SubscribeModelSettings([this] { modelsChanged_ = true; schedule(); });
+    render();
+    return projectSubscription_ && sessionSubscription_ && modelSubscription_;
+}
+
+void Workspace::detach() {
+    refresh_->stop();
+    if (projectSubscription_) projects_.Unsubscribe(projectSubscription_);
+    if (sessionSubscription_) sessions_.Unsubscribe(sessionSubscription_);
+    if (modelSubscription_) models_.UnsubscribeModelSettings(modelSubscription_);
+    if (preview_) preview_->reject();
+}
+
+void Workspace::schedule() {
+    if (!refresh_->isActive()) refresh_->start();
+}
+
+bool Workspace::current(const QJsonObject& state) const {
+    return projects_.ActiveProjectId() == projectId_ && state.value("projectId").toString() == projectId_
+        && state.value("threadId").toString() == threadId_;
+}
+
+void Workspace::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    if (!brand_ || !navigation_) return;
+    brand_->setVisible(width() >= 740);
+    const bool narrow = width() < 710;
+    if (narrow != compact_) {
+        compact_ = narrow;
+        navigation_->setVisible(!narrow);
+    }
+}
+
+void Workspace::render() {
+    const auto state = sessions_.Snapshot();
+    const bool creating = state.value("creatingThread").toBool();
+    if (navigation_->isEnabled() == creating) projectsChanged_ = true;
+    navigation_->setEnabled(!creating);
+    refreshThreads_->setEnabled(!creating);
+    reconnect_->setEnabled(!creating);
+    const auto project = projects_.ActiveProjectId();
+    const bool aligned = state.value("projectId").toString() == project;
+    const auto thread = aligned ? state.value("threadId").toString() : QString{};
+    const bool switched = projectId_ != project || threadId_ != thread;
+    if (switched) {
+        if (preview_) preview_->reject();
+        if (!projectId_.isEmpty() && !threadId_.isEmpty()) {
+            auto& prior = drafts_[{projectId_,threadId_}];
+            prior.text = input_->toPlainText();
+            prior.position = input_->textCursor().position();
+        }
+        projectId_ = project;
+        threadId_ = thread;
+        const QSignalBlocker lock(input_);
+        const auto draft = drafts_.value({projectId_,threadId_});
+        input_->setPlainText(draft.text);
+        auto cursor = input_->textCursor();
+        cursor.setPosition(qBound(0,draft.position,int(draft.text.size())));
+        input_->setTextCursor(cursor);
+        if (compact_ && !thread.isEmpty()) navigation_->hide();
+    }
+    const auto threads = aligned ? state.value("threads").toArray() : QJsonArray{};
+    QSet<QString> waiting;
+    for (const auto& request : state.value("requests").toArray())
+        waiting.insert(request.toObject().value("params").toObject().value("threadId").toString());
+    QJsonObject selected;
+    bool changed = projectsChanged_ || switched || threads.size() != threads_.size() || waiting != waiting_;
+    for (qsizetype i=0; i<threads.size(); ++i) {
+        const auto row = threads.at(i).toObject();
+        if (row.value("id") == thread) selected = row;
+        if (changed || row == threads_.at(i)) continue;
+        const auto old = threads_.at(i).toObject();
+        for (const auto* key : {"id","parentThreadId","title","isSubAgent","status","operationPending","canAcceptDirectInput"})
+            if (old.value(key) != row.value(key)) { changed = true; break; }
+    }
+    threads_ = threads;
+    if (changed) {
+        projectsChanged_ = false;
+        waiting_ = waiting;
+        updateTree(threads,creating);
+        selectedTitle_ = selected.value("title").toString().simplified();
+        subAgent_ = selected.value("isSubAgent").toBool();
+        readOnly_ = !thread.isEmpty() && (subAgent_ || !selected.value("canAcceptDirectInput").toBool());
+        if (selectedTitle_ == thread) selectedTitle_.clear();
+        if (selectedTitle_.isEmpty()) {
+            selectedTitle_ = project.isEmpty() ? QStringLiteral("欢迎使用 GameSprout Agent") :
+                             thread.isEmpty() ? QStringLiteral("选择或新建会话") : QStringLiteral("新会话");
+        }
+        title_->setText(selectedTitle_);
+        title_->setToolTip(selectedTitle_.toHtmlEscaped());
+    }
+
+    const bool ready = state.value("ready").toBool();
+    const bool busy = aligned && state.value("busy").toBool();
+    const bool hasThread = aligned && !thread.isEmpty();
+    updateActivities(selected,busy,ready);
+    const bool available = ready && !selected.value("operationPending").toBool();
+    renameThread_->setEnabled(available && selected.value("canRename").toBool());
+    deleteThread_->setEnabled(available && selected.value("canDelete").toBool());
+    deleteThread_->setToolTip(deleteThread_->isEnabled() ? QStringLiteral("删除当前会话…")
+        : QStringLiteral("请先处理在途任务或审批，再选择可删除的会话。"));
+    const auto messages = aligned ? state.value("messages").toArray() : QJsonArray{};
+    const auto error = state.value("error").toString();
+    const auto profile = state.value("profileId").toString();
+    if (modelsChanged_ || switched || profile != profileId_) {
+        modelsChanged_ = false;
+        profileId_ = profile;
+        updateModels(profileId_);
+    }
+    mode_ = state.value("permission").toString();
+    {
+        const QSignalBlocker lock(permission_);
+        permission_->setCurrentIndex(permission_->findData(mode_));
+    }
+    const auto skills = aligned ? state.value("skills").toArray() : QJsonArray{};
+    if (switched || skills != skills_) updateSkills(skills);
+    auto& draft = drafts_[{projectId_,threadId_}];
+    if (hasThread && !draft.sentText.isEmpty()) {
+        for (qsizetype i = messages.size(); i-- > 0;) {
+            const auto row = messages.at(i).toObject();
+            if (row.value("role") != "user") continue;
+            const auto key = row.value("turnId").toString() + '/' + row.value("id").toString();
+            if (key == draft.previousUser) break;
+            const auto body = row.value("text").toString();
+            if (body == draft.sentText || (!draft.skillName.isEmpty() &&
+                    body == draft.sentText + "\n$" + draft.skillName)) {
+                if (input_->toPlainText() == draft.sentText) {
+                    input_->clear();
+                    skill_->setCurrentIndex(0);
+                    draft = {};
+                }
+                draft.sentText.clear();
+            }
+            break;
+        }
+        if (!error.isEmpty() || state.value("canSend").toBool()) draft.sentText.clear();
+    }
+    history_->display(messages,switched,busy);
+    requests_->display(aligned ? state : QJsonObject{});
+    earlier_->setVisible(hasThread && state.value("hasMore").toBool());
+    latest_->setVisible(!history_->Following());
+    usage_->setText(aligned ? usageText(state.value("usage").toObject()) : QString{});
+    usage_->setVisible(!usage_->text().isEmpty());
+
+    connection_->setText(ready ? QStringLiteral("●  Codex 已连接") : QStringLiteral("○  Codex 未连接"));
+    create_->setEnabled(aligned && ready && !project.isEmpty());
+    chooseModel_->setEnabled(aligned && !project.isEmpty());
+    rename_->setEnabled(!project.isEmpty());
+    remove_->setEnabled(canRemoveProject(state));
+    remove_->setToolTip(!project.isEmpty() && !remove_->isEnabled()
+        ? QStringLiteral("请等会话列表和 Agent 状态核对完毕，并先处理进行中的任务或审批。")
+        : QStringLiteral("从工作台移除项目，保留本地目录和会话文件。"));
+    const bool editable = hasThread && !readOnly_;
+    const bool selectable = aligned && !project.isEmpty() && !busy && !subAgent_ && !creating;
+    model_->setEnabled(selectable && model_->count() > 0);
+    permission_->setEnabled(selectable);
+    skill_->setEnabled(editable && skill_->count() > 1);
+    input_->setReadOnly(!editable);
+    input_->setPlaceholderText(readOnly_ ? QStringLiteral("此会话仅供查看") :
+        !hasThread ? QStringLiteral("先选择或新建会话") : QStringLiteral("给 Codex 发消息     Ctrl + Enter 发送"));
+    canSend_ = editable && state.value("canSend").toBool();
+    send_->setEnabled(canSend_ && !input_->toPlainText().trimmed().isEmpty());
+    stop_->setVisible(editable && busy);
+    stop_->setEnabled(ready && busy && editable);
+    rea_->setEnabled(!project.isEmpty() && !readOnly_);
+
+    QString status = error;
+    if (status.isEmpty() && !models_.ModelSettingsLoadError().isEmpty()) status = models_.ModelSettingsLoadError();
+    if (status.isEmpty()) {
+        if (creating) status = QStringLiteral("正在创建会话，请稍候再切换项目。");
+        else if (project.isEmpty()) status = QStringLiteral("从左侧添加一个本地项目，再新建会话。");
+        else if (model_->count() == 0) status = QStringLiteral("请先在右上角配置模型服务。");
+        else if (!ready) status = QStringLiteral("正在连接 Codex…");
+        else if (!hasThread) status = QStringLiteral("选择左侧会话查看历史，或新建会话。");
+        else if (!requests_->isHidden()) status = QStringLiteral("等待你的决定");
+        else if (subAgent_) status = busy ? QStringLiteral("Agent 正在运行 · 仅供查看") : QStringLiteral("Agent · 只读会话");
+        else if (readOnly_) status = QStringLiteral("会话未开放输入，请核对模型配置和连接状态。");
+        else if (busy) status = QStringLiteral("Codex 正在处理…");
+        else if (!canSend_) status = QStringLiteral("正在同步会话…");
+        else if (mode_ == "danger-full-access") status = QStringLiteral("完全访问 · 执行操作时不再请求审批");
+        else status = QStringLiteral("就绪");
+    }
+    status_->setText(status);
+    status_->setToolTip(status.toHtmlEscaped());
+}
+
+void Workspace::showModels() {
+    auto* dialog = new ModelSettingsDialog(models_,this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->open();
+}
+
+void Workspace::showRea() {
+    AgentProject project;
+    QString error;
+    if (!current(sessions_.Snapshot()) || !projects_.CheckProjectRoot(projectId_,project,error)) {
+        status_->setText(error.isEmpty() ? QStringLiteral("请重新选择项目。") : error);
+        return;
+    }
+    auto* dialog = new ReaAnalysisDialog(project,&tools_,this);
+    preview_ = dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    auto* insert = dialog->findChild<QPushButton*>("reaInsertButton");
+    if (insert) insert->setEnabled(!threadId_.isEmpty() && !readOnly_);
+    connect(dialog,&QDialog::accepted,this,[this,dialog,thread=threadId_] {
+        if (threadId_ != thread || dialog->projectId() != projectId_ || input_->isReadOnly() ||
+            !current(sessions_.Snapshot())) return;
+        auto cursor = input_->textCursor();
+        cursor.movePosition(QTextCursor::End);
+        if (cursor.position()) cursor.insertBlock();
+        cursor.insertText(dialog->request());
+        input_->setTextCursor(cursor);
+        input_->setFocus();
+    });
+    dialog->open();
+}

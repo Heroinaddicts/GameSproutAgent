@@ -28,7 +28,6 @@ public:
     void Write(const QJsonObject& object);
     void Kill();
     bool Active() const { return active_; }
-    qint64 ProcessId() const { return processId_; }
 
     static constexpr int BatchSize = 32;
     static constexpr int MaxBatches = 4;
@@ -47,7 +46,6 @@ private:
     std::deque<QList<QJsonObject>> batches_;
     std::optional<std::pair<int,QString>> exit_;
     std::atomic_bool cancelled_{false};
-    qint64 processId_ = 0;
     bool active_ = false;
     bool draining_ = false;
     int backlog_ = 0, peak_ = 0;

@@ -2,51 +2,22 @@
 
 本组在 Codex 桌面端的 LocalAgent 项目下工作，共 **1 个主程会话、7 个职责会话**。用户把目标交给主程。主程决定哪些岗位参与，负责把各自的改动合在一起验证，并给出最终结果。
 
-## 任务该交给谁
+## 职责与文件
 
-| 桌面会话 | 负责的问题 | 交付时应说明 |
+桌面端开发组保持原有岗位名称。产品运行时的 Agent 由配套 Codex 管理，开发组派单与产品内的原生子代理各自独立。
+
+| 桌面会话 | 范围 | 主要验证 |
 |---|---|---|
-| **AgentApp主程**（Main Developer） | 需求边界、架构决策、优先级、跨会话依赖、集成与最终验收 | 用户目标达成情况、复测证据、剩余限制 |
-| **Qt 工作台** | 项目树、项目表单、对话与文件卡片、工单看板、执行回放、窗口布局和响应性 | 入口、用户操作、成功与失败反馈、界面验证 |
-| **项目、会话与工单** | 项目保存与恢复、模型配置、职责目录、会话与线程绑定、派单、接单、交付、退回、签收 | 谁负责、当前等谁、状态如何持久化、重启能否恢复 |
-| **Agent 执行与调度** | 任务与执行轮次、父子 Agent、排队、串并行、让位、执行历史 | 谁占用执行位、何时让位、取消或断线后如何恢复 |
-| **Codex 协议适配** | GameSproutCodex 连接、能力协商、线程和回合、工具注册、事件映射、审批回传、断线对账 | 宿主发出的参数、原生事件、回执及对应关系 |
-| **工具、权限与工作区** | 文件读写、命令与构建、审批判定、目录边界、工作区快照、工具证据 | 实际读写位置、权限判定、拒绝路径、失败后磁盘状态 |
-| **上下文与模型服务** | 模型窗口、压缩、输入计数、用量与费用、模型服务接入和部署 | 模型实际收到的内容、计量依据、预算与中断原因 |
-| **独立验证与回归** | 从用户操作复现问题，维护离线协议夹具、界面回放、重启恢复和跨模块回归 | 复现步骤、期望与实际、测试命令、退出码、未覆盖项 |
+| AgentApp主程 | 需求与接口决策、工程装配协调、Documents、openspec | 交付条件、集成复验、正式运行包、Git |
+| Qt 工作台 | Views、Launcher 的 AgentMainWindow、Workbench 资源 | 项目、线程与对话交互，状态、审批和断线反馈 |
+| 项目、会话与工单 | ProjectModule 的项目文件、IProjectModule | 项目根和本地名册的持久化、选择与移除 |
+| Agent 执行与调度 | SessionModule、ISessionModule | 原生事件与历史投影、父子线程、技能和发送、停止、重连 |
+| Codex 协议适配 | CodexAdapterModule、ICodexAdapterModule | 配套运行包、初始化、请求与回复、服务身份、取消 |
+| 工具、权限与工作区 | ToolRunModule、IReaPreview、IToolRunModule、ReaViews | 项目范围、专业只读工具、资源限制、结果返回 |
+| 上下文与模型服务 | IModelSettings、NativeProvider、ProjectModule 中 ModelSettings 和 ModelCredentials，服务部署文件 | 直连配置、密钥保护、原生模型及窗口选择 |
+| 独立验证与回归 | Tests 及测试注册 | 隔离项目、Qt 离屏用户操作、协议夹具与配套内核、异常恢复 |
 
-## 哪些文件可以改
-
-每单列出本次允许修改的文件或目录。下表给出岗位的常规范围，接单后只改完成该单所需的部分。所有会话都能只读查看相邻实现。表中模块目录、接口名和共享文件名分别相对 [Modules](../AgentApp/Modules/)、[Interface](../AgentApp/Modules/Interface/) 和 [Shared](../AgentApp/Modules/Shared/)。
-
-| 会话 | 常规写入范围 | 对应接口和共享文件 |
-|---|---|---|
-| AgentApp主程 | `AGENTS.md`、`Documents/`、`openspec/`，统筹工程装配和跨域改动 | 共享文件先指定唯一写入人，主程负责审查调用方和集成结果 |
-| Qt 工作台 | `AgentApp/Views/` 的业务视图和展示接口，`AgentApp/Launcher/` 下的 `AgentMainWindow.cpp`、`AgentMainWindow.h`、`AgentMainWindow.ui`、`Workbench/`、`Workbench.qrc` | 业务数据通过模块公开接口获取。缺字段或事件时提依赖 |
-| 项目、会话与工单 | `ProjectModule/`、`SessionModule/`、`CollaborationModule/` | `IProjectModule.h`、`IProjectSetup.h`、`ISessionModule.h`、`ISessionRoster.h`、`ICollaborationModule.h`、`SessionDirectories.h` |
-| Agent 执行与调度 | `AgentTaskModule/`、`AgentRunModule/`、`ProjectExecutionModule/` | `IAgentTaskModule.h`、`IAgentRunModule.h`、`IAgentHistory.h`、`IProjectExecutionModule.h`、`SessionActivity.h` |
-| Codex 协议适配 | `CodexAdapterModule/` | `ICodexAdapterModule.h`。优先核对 `codex_source/` 现有协议和原生能力 |
-| 工具、权限与工作区 | `ToolRunModule/`、`ApprovalModule/`、`ChangeSetModule/` | `IToolRunModule.h`、`IApprovalModule.h`、`AgentApprovalMode.h`、`IChangeSetModule.h`、`IDispatchWorkspace.h`、`IIsolatedCommand.h`、`ProjectFileAccess.h`、`WorkspaceBinding.h`、`TicketPaths.h`、`TicketSource.h` |
-| 上下文与模型服务 | `ContextBudgetModule/`，以及 `deps/` 中的模型清单、服务配置、部署脚本和部署日志 | `IContextBudgetModule.h`。模型服务下载、启停和负载实测按具体任务安排 |
-| 独立验证与回归 | `AgentApp/Tests/` 下的测试、夹具和测试注册文件 | 发现产品缺陷交给实现负责人修复。测试数据使用独立目录 |
-
-**涉及公共接口时，主程先确定数据含义、失败行为、提供方和使用方。** 即使接口在某个岗位的常规范围内，也要把改动通知全部受影响的会话。未列出的共享文件、宿主公共接口、工程配置和子模块修改，由主程按任务指定负责人。
-
-### 共享文件找谁协调
-
-下表列出主程派单时优先找的负责人。涉及多个模块的文件，由主程在原单写明谁改、谁复核。
-
-| 文件 | 建议负责人 | 需要一起核对的行为 |
-|---|---|---|
-| `IModelSettings.h`、`IProjectRemoval.h` | 项目、会话与工单 | 项目模块保存模型配置，删除项目时会话模块同步名册。Qt 工作台验证保存、取消和重启。 |
-| `ContextWindowPolicy.h`、`ModelServiceError.h` | 上下文与模型服务 | 协议组核对实际发送的窗口和错误回传，调度组核对历史记录。 |
-| `TaskIntent.h`、`WorkflowRules.h` | 项目、会话与工单 | 协议组核对任务识别、继续执行和工具范围。 |
-| `OutputIntent.h` | Codex 协议适配 | 工具组负责落盘，Qt 工作台负责文件卡片。 |
-| `IReaPreview.h`、`ReaViews.h`、`CommandScratch.h`、`ProjectOutputPath.h` | 工具、权限与工作区 | 核对工具入参、预览内容、临时文件清理和输出边界。 |
-| `IDispatchWorkspace.h`、`TicketBuildEvidence.h` | 工具、权限与工作区 | 工单组实现工作区接口、消费构建证据。双方先约定接口，分别修改各自文件。 |
-| `AgentStateFile.h`、`BackgroundQueue.h` | 主程按单指定 | 先列出受影响的读写方，复查保存失败、取消、重启及模块退出。 |
-
-例如协议组发现工具声明缺字段，且需要修改 `ContextBudgetModule/budget_guard.py`，就把声明和实际回执交给主程。主程交由上下文组修改该文件，验证组只在夹具里复现。三个会话可以同时工作，只有上下文组写这份文件。
+模块路径均相对 AgentApp/Modules，业务公共接口位于其 Interface 子目录。每单按主程明确的写入范围执行。Shared 下的项目路径、进程与文件工具、AgentStateFile、Launcher 公共接口、CMake、运行包与子模块变更先明确唯一负责人。涉及模块公共接口时，同步提供方和使用方，核实错误语义、生命周期及测试影响。
 
 ## 从接到需求到验收
 
@@ -70,15 +41,8 @@
 | 主程退回 | 原单与修订、未通过的条件、最小复现、期望与实际、返修负责人 |
 | 主程签收 | 集成版本、逐项复测结果、依赖是否解除、用户可见结果、保留限制 |
 
-## 给已有项目添加工作目录的分工示例
+## 接口联调示例
 
-主程把验收条件定为“保留主根和会话，在同一主会话里追加两个目录、移除其一、全部移除。同名文件不串读，移除不删除磁盘文件，输出目录不受影响”。
+用户切换模型时，工作台提交配置选择，项目模块返回保存的服务资料，协议适配层核对内核实际接受的模型和服务。会话模块只有在内核确认后才启用发送。验证岗用两个隔离端点检查线程重连、同名模型、配置失效与请求去向，主程核对服务记录和界面状态。
 
-| 顺序 | 负责人和交接 |
-|---|---|
-| 1 | 项目组定义 `additionalDirectories` 的保存、校验和恢复。Qt 工作台据此实现新建、编辑、添加、移除和取消。 |
-| 2 | 协议组把当前工作根传给 GameSproutCodex。上下文组让模型看到本轮有效的目录选项。工具组核对选中根和真实文件路径。三方使用同一份授权目录。 |
-| 3 | 验证组在不同目录放置同名文件，用同一线程连续跑四轮，并验证旧目录失效、子会话范围不扩大、重启后设置仍然正确。 |
-| 4 | 如果保存成功但映射盘修改失败，主程把写入证据交给工具组。工具组修复后由验证组复现原路径，主程检查文件内容和原目录，再签收。 |
-
-相关文档：[插件开发规范](AgentApp插件开发规范.md) · [原生开发流程](AgentApp原生开发流程.md) · [GameSproutCodex 能力审计](GameSproutCodex能力审计-2026-12-15.md)
+[当前架构](AgentApp当前架构.md) · [插件开发规范](AgentApp插件开发规范.md) · [原生开发流程](AgentApp原生开发流程.md)

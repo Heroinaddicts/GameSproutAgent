@@ -1,0 +1,98 @@
+#pragma once
+
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QPointer>
+#include <QSet>
+#include <QWidget>
+#include <utility>
+
+class IProjectModule;
+class IModelSettings;
+class ISessionModule;
+class IToolRunModule;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QPlainTextEdit;
+class QPushButton;
+class QSplitter;
+class QTimer;
+class QTextBrowser;
+class QTreeWidget;
+class QTreeWidgetItem;
+class ChatTranscript;
+class RequestPanel;
+class ReaAnalysisDialog;
+
+class Workspace final : public QWidget {
+public:
+    Workspace(IProjectModule&, ISessionModule&, IToolRunModule&, IModelSettings&);
+    bool mount();
+    void detach();
+
+private:
+    void buildNavigation();
+    void buildConversation();
+    void updateTree(const QJsonArray& threads, bool creating);
+    void startThread(const QString& profile, const QString& permission);
+    void editThread(bool deleting);
+    void updateActivities(const QJsonObject& row, bool busy, bool ready);
+    void filterTree();
+    void openProject();
+    void chooseThreadModel(const QString& preferred = {});
+    void renameProject();
+    bool canRemoveProject(const QJsonObject& state) const;
+    void removeProject();
+    void showModels();
+    void showRea();
+    void updateModels(const QString& selected);
+    void updateSkills(const QJsonArray& skills);
+    void selectPermission(const QString& mode, bool creating);
+    void send();
+    void schedule();
+    void render();
+    bool current(const QJsonObject& state) const;
+    void resizeEvent(QResizeEvent*) override;
+    bool eventFilter(QObject*, QEvent*) override;
+
+    IProjectModule& projects_;
+    ISessionModule& sessions_;
+    IToolRunModule& tools_;
+    IModelSettings& models_;
+    quint64 projectSubscription_ = 0, sessionSubscription_ = 0, modelSubscription_ = 0;
+    QTimer* refresh_ = nullptr;
+    QPushButton* refreshThreads_ = nullptr;
+    QSplitter* split_ = nullptr;
+    QWidget* navigation_ = nullptr;
+    QWidget* conversation_ = nullptr;
+    QLabel *brand_ = nullptr, *connection_ = nullptr, *title_ = nullptr, *usage_ = nullptr, *status_ = nullptr;
+    QLineEdit* search_ = nullptr;
+    QTreeWidget* tree_ = nullptr;
+    QPushButton *renameThread_ = nullptr, *deleteThread_ = nullptr;
+    QWidget* activityPanel_ = nullptr;
+    QLabel* activityState_ = nullptr;
+    QTextBrowser* activities_ = nullptr;
+    QString activityId_, activityText_;
+    int runningAgents_ = 0, waitingAgents_ = 0;
+    QPushButton *rename_ = nullptr, *remove_ = nullptr, *create_ = nullptr, *chooseModel_ = nullptr, *reconnect_ = nullptr;
+    QPushButton *earlier_ = nullptr, *latest_ = nullptr, *stop_ = nullptr, *send_ = nullptr, *rea_ = nullptr;
+    ChatTranscript* history_ = nullptr;
+    RequestPanel* requests_ = nullptr;
+    QPlainTextEdit* input_ = nullptr;
+    QComboBox *model_ = nullptr, *permission_ = nullptr, *skill_ = nullptr;
+    QPointer<ReaAnalysisDialog> preview_;
+    QJsonArray threads_, skills_;
+    QSet<QString> waiting_, collapsed_;
+    QString projectId_, threadId_, profileId_, mode_;
+    bool projectsChanged_ = true, modelsChanged_ = true, canSend_ = false, compact_ = false;
+    bool readOnly_ = false, subAgent_ = false;
+    QString selectedTitle_;
+    struct Draft {
+        QString text, skillPath, skillName;
+        int position = 0;
+        QString sentText, previousUser;
+    };
+    QHash<std::pair<QString, QString>, Draft> drafts_;
+};

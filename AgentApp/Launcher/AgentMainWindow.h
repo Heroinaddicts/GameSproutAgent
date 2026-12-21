@@ -7,7 +7,6 @@ class QDockWidget;
 class QMenu;
 
 namespace AgentApp {
-
 enum class AgentDockArea;
 class AgentViewApi;
 
@@ -24,16 +23,9 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
-    void resizeEvent(QResizeEvent* event) override;
-    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
-    void UpdateTraceDocks();
-    struct DockWidths { int navigation = 0, inspector = 0; };
-    DockWidths ordinaryWidths_, customTraceWidths_;
-    int traceLayoutWidth_ = 0;
     QMenu* viewMenu_;
     QHash<QString, QDockWidget*> docks_;
 };
-
 } // namespace AgentApp

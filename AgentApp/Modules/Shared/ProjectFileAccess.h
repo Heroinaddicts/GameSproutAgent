@@ -5,7 +5,6 @@
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <memory>
-#include <vector>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #include <io.h>
@@ -109,7 +108,7 @@ private:
 #endif
 };
 
-// Only explicitly selected project and output roots opt in. Private stores
+// Only explicitly selected project roots opt in. Private stores
 // continue to compare the unmodified handle path.
 class DriveBinding {
 public:
@@ -152,9 +151,6 @@ public:
     bool matches(const QString& expected) const {
         return available() && identity().compare(expected,Qt::CaseInsensitive) == 0;
     }
-    bool covers(const QString& logical) const {
-        return available() && within(root_,logical) && !logical.contains(QChar::Null) && QDir::cleanPath(logical) == logical;
-    }
     bool current() const {
         if (!available()) return false;
 #ifdef Q_OS_WIN
@@ -162,14 +158,6 @@ public:
 #else
         return true;
 #endif
-    }
-
-    // For coordinating operations on the same share via different letters.
-    // Never use this name in place of the selected path for file I/O.
-    QString physicalPath(const QString& logical) const {
-        if (!covers(logical)) return {};
-        if (!mapped()) return logical;
-        return root_ == logical ? identity() : identity() + '/' + logical.mid(root_.size());
     }
 
     QString drivePath(const QString& physical) const {
@@ -196,48 +184,6 @@ inline QString handlePath(HANDLE handle, const DriveBinding* drive) {
 }
 #endif
 
-struct DirectoryPins {
-    std::shared_ptr<const ProjectFileAccess::DriveBinding> drive;
-    std::vector<std::unique_ptr<ProjectFileAccess::Directory>> directories;
-
-    bool mapped() const { return drive && drive->mapped(); }
-    bool current() const {
-#ifdef Q_OS_MACOS
-        for (const auto& dir : directories) if (!dir->current()) return false;
-#endif
-        return !drive || drive->current();
-    }
-    QString lockPath(const QString& path) const { return drive ? drive->physicalPath(path) : path; }
-};
-
-inline bool pinChild(QString& directory, const QString& part, bool create, DirectoryPins& pins, bool configured = false) {
-    const auto next = QDir(directory).filePath(part);
-    if (isLink(QFileInfo(next))) return false;
-    if (create && !QFileInfo::exists(next)) {
-        if (!pins.current()) return false;
-        QDir(directory).mkdir(part);
-    }
-    pins.directories.push_back(std::make_unique<Directory>(next, pins.drive.get()));
-    const auto& physical = pins.directories.back()->resolved;
-#ifdef Q_OS_WIN
-    // A user-entered existing directory can differ in case. Keep the spelling from its handle.
-    if (physical.compare(next, configured ? Qt::CaseInsensitive : Qt::CaseSensitive) != 0) return false;
-#else
-    Q_UNUSED(configured);
-    if (physical != next) return false;
-#endif
-    if (!QFileInfo(next).isDir() || isLink(QFileInfo(next))) return false;
-    directory = physical;
-    return true;
-}
-
-inline const QString ScratchName = QStringLiteral(".agentapp-scratch");
-
-inline bool inScratch(const QString& path) {
-    return path.contains(ScratchName, Qt::CaseInsensitive) &&
-           QString(path).replace('\\', '/').split('/').contains(ScratchName, Qt::CaseInsensitive);
-}
-
 inline bool validRelative(QString path) {
     if (path.isEmpty() || path.size() > 4096) return false;
     path.replace('\\', '/');
@@ -251,6 +197,17 @@ inline bool validRelative(QString path) {
         if (part.endsWith('.') || part.endsWith(' ') || part.contains(invalid) || part.contains(device)) return false;
     }
     return true;
+}
+
+// The picker and the native REA extension accept the same project-relative
+// inputs. Directory analysis applies this check to every copied entry too.
+inline bool reaInputAllowed(const QString& path) {
+    if (!path.isValidUtf16() || path == "." || path.contains('\\') || !validRelative(path)
+        || QDir::cleanPath(path) != path) return false;
+    static const QRegularExpression sensitive(QStringLiteral(
+        R"((?:^|/)(?:\.(?:git|hg|svn|ssh|gnupg|aws|azure|kube|docker|codex|codex_diy|git-credentials|netrc|npmrc|pypirc|credentials)|_netrc|credentials(?:\.json)?|id_(?:rsa|ed25519|ecdsa)|node_modules|__pycache__)(?:/|$)|(?:^|/)(?:\.env|secrets?|tokens?|passwords?|auth|keystore|wallet)(?:[./]|$)|\.(?:pem|key|pfx|p12|jks|kdbx|keystore|ppk)(?:/|$))"),
+        QRegularExpression::CaseInsensitiveOption);
+    return !sensitive.match(path).hasMatch();
 }
 
 inline QString resolve(const QString& root, QString path) {
@@ -283,6 +240,6 @@ inline bool openedWithin(const QString& root, const QFile& file, const DriveBind
     const auto resolved = QFileInfo(file.fileName()).canonicalFilePath();
 #endif
 #endif
-    return within(root, resolved) && (!inScratch(resolved) || inScratch(root));
+    return within(root, resolved);
 }
 }

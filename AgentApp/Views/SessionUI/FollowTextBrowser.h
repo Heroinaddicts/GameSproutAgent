@@ -26,9 +26,7 @@ public:
     }
 
     std::function<void(bool)> followChanged;
-    std::function<bool()> onLatestPage;
     bool Following() const { return following_; }
-    quint64 ReadingRevision() const { return revision_; }
     auto AdjustLayout() { return QScopedValueRollback<bool>(adjusting_,true); }
 
     void PauseFollowing() { SetFollowing(false); }
@@ -42,7 +40,6 @@ public:
     }
 
 protected:
-    virtual void FitContents() {}
     void resizeEvent(QResizeEvent* event) override {
         auto* bar=verticalScrollBar();
         const int previous=bar->value();
@@ -51,7 +48,6 @@ protected:
         const auto top=anchor ? cursorForPosition(QPoint(viewport()->width()/2,1)) : QTextCursor{};
         const int y=top.isNull() ? 0 : cursorRect(top).top();
         QTextBrowser::resizeEvent(event);
-        FitContents();
         if (bar->isSliderDown()) return;
         if (following_) bar->setValue(bar->maximum());
         else if (!top.isNull()) bar->setValue(bar->value()+cursorRect(top).top()-y);
@@ -61,14 +57,12 @@ protected:
 private:
     void ReadPosition(int value) {
         const auto* bar=verticalScrollBar();
-        SetFollowing(!bar->isSliderDown() && value==bar->maximum() && (!onLatestPage || onLatestPage()));
+        SetFollowing(!bar->isSliderDown() && value==bar->maximum());
     }
     void SetFollowing(bool follow) {
-        ++revision_;
         if (following_==follow) return;
         following_=follow;
         if (followChanged) followChanged(follow);
     }
     bool following_=true, adjusting_=false;
-    quint64 revision_=0;
 };

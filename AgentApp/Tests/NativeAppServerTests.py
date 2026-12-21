@@ -1,0 +1,432 @@
+"""Exercise the bundled App Server over stdio, with an isolated loopback Responses service."""
+import argparse
+from contextlib import contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+
+
+MODEL = "gpt-5.5"
+PARENT = "isolated-parent-input"
+CHILD = "isolated-child-task"
+PARENT_REPLY = "parent-finished"
+CHILD_REPLY = "child-finished"
+INSPECT = "call-inspect"
+CHILD_INSPECT = "call-child"
+PERMISSIONS = "call-permissions"
+SPAWN = "call-spawn"
+WAIT = "call-wait"
+ARGUMENTS = {"path": "missing.txt"}
+CHILD_ARGUMENTS = {"path": "sample.txt"}
+SAMPLE = "child-inspected-file"
+TOOL = {"type": "function", "name": "rea_inspect", "description": "Inspect a local test fixture",
+        "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
+                        "required": ["path"], "additionalProperties": False}}
+
+
+def encode(value):
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
+def call(identity, name, arguments, **extra):
+    return {"type": "function_call", "call_id": identity, "name": name,
+            "arguments": encode(arguments).decode(), **extra}
+
+
+def answer(text):
+    return {"type": "message", "id": "msg_" + text, "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": text}]}
+
+
+class Responses(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data, content_type):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        try:
+            assert self.headers.get("Authorization") == "Bearer test-only"
+            if self.path == "/v1/responses/input_tokens":
+                return self.reply(encode({"input_tokens": 300}), "application/json")
+            assert self.path == "/v1/responses", self.path
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body["model"] == MODEL and body["stream"]
+            with self.server.lock:
+                step, item = self.next_item(body)
+                assert step not in self.server.steps, f"duplicate model step {step}"
+                self.server.steps.append(step)
+            identity = "response-" + step
+            events = [
+                {"type": "response.created", "response": {"id": identity}},
+                {"type": "response.output_item.done", "output_index": 0, "item": item},
+                {"type": "response.completed", "response": {
+                    "id": identity, "status": "completed", "output": [item],
+                    "usage": {"input_tokens": 300, "output_tokens": 12, "total_tokens": 312}}},
+            ]
+            self.reply(b"".join(b"data: " + encode(event) + b"\n\n" for event in events), "text/event-stream")
+        except Exception as error:
+            self.server.errors.put(error)
+            self.send_error(400)
+
+    @staticmethod
+    def next_item(body):
+        inputs = body["input"]
+        text = json.dumps(inputs)
+        outputs = {}
+        for item in inputs:
+            if item.get("type") == "function_call_output":
+                key = item["call_id"]
+                assert key not in outputs, "duplicated tool output"
+                outputs[key] = item["output"]
+        if PARENT not in text:
+            assert CHILD in text and INSPECT not in text, "unexpected input or inherited parent history"
+            if not outputs:
+                assert any(t["type"] == "function" and t["name"] == TOOL["name"] for t in body["tools"])
+                return "child-inspect", call(CHILD_INSPECT, TOOL["name"], CHILD_ARGUMENTS)
+            assert SAMPLE in json.dumps(outputs[CHILD_INSPECT])
+            if PERMISSIONS not in outputs:
+                return "child-request", call(PERMISSIONS, "request_permissions",
+                                             {"permissions": {"file_system": {"write": ["."]}}},
+                                             namespace="permissions")
+            decision = outputs[PERMISSIONS]
+            if isinstance(decision, list):
+                part, = decision
+                decision = part["text"]
+            decision = json.loads(decision)
+            assert decision["scope"] == "turn" and not any(decision["permissions"].values())
+            return "child", answer(CHILD_REPLY)
+        if not outputs:
+            assert any(t["type"] == "function" and t["name"] == TOOL["name"] for t in body["tools"])
+            group, = [t for t in body["tools"] if t["type"] == "namespace" and t["name"] == "collaboration"]
+            assert {"spawn_agent", "wait_agent"} <= {t["name"] for t in group["tools"]}
+            return "inspect", call(INSPECT, TOOL["name"], ARGUMENTS)
+        assert "fixture-missing-file" in json.dumps(outputs[INSPECT]), "tool failure did not reach the next step"
+        if SPAWN not in outputs:
+            return "spawn", call(SPAWN, "spawn_agent", {"task_name": "worker", "message": CHILD,
+                                                         "fork_turns": "none"}, namespace="collaboration")
+        assert "/root/worker" in json.dumps(outputs[SPAWN]), "native spawn did not return the task path"
+        if CHILD_REPLY not in text and WAIT not in outputs:
+            return "wait", call(WAIT, "wait_agent", {"timeout_ms": 10000}, namespace="collaboration")
+        assert CHILD_REPLY in text, "parent did not observe the child completion"
+        return "parent", answer(PARENT_REPLY)
+
+
+def environment(home):
+    tmp = home / ".tmp"
+    tmp.mkdir(exist_ok=True)
+    env = dict(CODEX_HOME=str(home), USERPROFILE=str(home), HOME=str(home), APPDATA=str(home),
+               LOCALAPPDATA=str(home), TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp),
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, NO_PROXY="127.0.0.1,localhost",
+               HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9")
+    if os.name == "nt":
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(261)
+        assert 0 < ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer)) < len(buffer)
+        system = Path(buffer.value)
+        env.update(SystemRoot=str(system.parent), WINDIR=str(system.parent), SystemDrive=system.drive,
+                   ComSpec=str(system / "cmd.exe"), PATHEXT=".COM;.EXE;.BAT;.CMD",
+                   PATH=os.pathsep.join(map(str, (system, system.parent, system / "Wbem",
+                                                   system / "WindowsPowerShell/v1.0"))))
+    else:
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    return env
+
+
+class AppServer:
+    def __init__(self, proc, peer):
+        self.proc = proc
+        self.peer = peer
+        self.events = []
+        self.seq = 0
+        self.inbox = queue.Queue()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        try:
+            for line in self.proc.stdout:
+                self.inbox.put(json.loads(line))
+        finally:
+            self.inbox.put(None)
+
+    def send(self, message):
+        self.proc.stdin.write(encode(message) + b"\n")
+        self.proc.stdin.flush()
+
+    def until(self, label, predicate):
+        deadline = time.monotonic() + 25
+        while True:
+            if not self.peer.errors.empty():
+                raise self.peer.errors.get()
+            try:
+                message = self.inbox.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise AssertionError(f"timeout waiting for {label}, steps {self.peer.steps}") from None
+            assert message is not None, f"App Server exited during {label}"
+            if "method" in message:
+                self.events.append(message)
+                assert message["method"] != "error", (label, message["params"].get("error", {}).get("message"))
+            if predicate(message):
+                return message
+            if "id" in message:
+                raise AssertionError(f"unexpected RPC during {label}: {message.get('method')}")
+
+    def rpc(self, method, **params):
+        self.seq += 1
+        identity = f"rpc-{self.seq}"
+        self.send({"id": identity, "method": method, "params": params})
+        return self.until(method, lambda m: m.get("id") == identity and "method" not in m)
+
+    def request(self, method, **params):
+        reply = self.rpc(method, **params)
+        assert "result" in reply, (method, reply.get("error", {}).get("message"))
+        return reply["result"]
+
+    def pages(self, method, **params):
+        cursors = set()
+        while True:
+            page = self.request(method, limit=2, sortDirection="asc", **params)
+            yield from page["data"]
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+            assert cursor not in cursors, "native cursor did not advance"
+            cursors.add(cursor)
+            params["cursor"] = cursor
+
+
+@contextmanager
+def native(exe, home, peer):
+    args = [exe, "-c", "features.multi_agent_v2.enabled=true", "-c", "agents.enabled=true",
+            "-c", "features.multi_agent_v2_dynamic_tools=true", "-c", "features.request_permissions_tool=true",
+            "-c", "features.plugins=false", "-c", "check_for_update_on_startup=false",
+            "-c", "analytics.enabled=false"]
+    if os.name == "nt":
+        args.extend(["-c", 'windows.sandbox="unelevated"'])
+    args.extend(["app-server", "--listen", "stdio://"])
+    with subprocess.Popen(args, cwd=home, env=environment(home), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        server = AppServer(proc, peer)
+        try:
+            info = server.request("initialize", clientInfo={"name": "gamesprout_agent", "version": "1.0"},
+                                  capabilities={"experimentalApi": True, "requiredHumanApproval": True})
+            assert Path(info["codexHome"]).samefile(home)
+            server.send({"method": "initialized"})
+            yield server
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                server.reader.join()
+        assert proc.returncode == 0, f"native shutdown returned {proc.returncode}"
+
+
+def thread_options(peer, work):
+    endpoint = f"http://127.0.0.1:{peer.server_port}/v1"
+    provider = "agentapp_" + hashlib.sha256(encode(["offline", endpoint])).hexdigest()
+    config = {"model_providers": {provider: {
+        "name": provider, "base_url": endpoint, "wire_api": "responses",
+        "requires_openai_auth": False, "supports_websockets": False,
+        "experimental_bearer_token": "test-only"}}, "model_context_window": 131072}
+    return dict(model=MODEL, modelProvider=provider, config=config, cwd=str(work),
+                sandbox="read-only", approvalPolicy="on-request")
+
+
+def confirm(reply, options):
+    for field in ("model", "modelProvider", "approvalPolicy"):
+        assert reply[field] == options[field], f"unexpected {field}"
+    policy = reply["sandbox"]
+    assert policy["type"] == "readOnly" and not policy["networkAccess"]
+    assert Path(reply["cwd"]).samefile(options["cwd"])
+    return reply["thread"]["id"]
+
+
+def run_turn(server, work, options):
+    result = server.request("thread/start", **options, historyMode="paginated", dynamicTools=[TOOL])
+    parent = confirm(result, options)
+    turn = server.request("turn/start", threadId=parent, cwd=str(work),
+                          input=[{"type": "text", "text": PARENT}],
+                          approvalPolicy=options["approvalPolicy"], sandboxPolicy=result["sandbox"])["turn"]["id"]
+    request = server.until("dynamic inspection", lambda m: m.get("method") == "item/tool/call")
+    params = request["params"]
+    assert params["threadId"] == parent and params["turnId"] == turn and params["callId"] == INSPECT
+    assert params["tool"] == TOOL["name"] and params["arguments"] == ARGUMENTS
+    try:
+        (work / params["arguments"]["path"]).read_bytes()
+    except FileNotFoundError:
+        server.send({"id": request["id"], "result": {"success": False, "contentItems": [
+            {"type": "inputText", "text": "fixture-missing-file"}]}})
+    else:
+        raise AssertionError("inspection unexpectedly found the missing file")
+
+    child_call = server.until("child inspection", lambda m: m.get("method") == "item/tool/call")
+    args = child_call["params"]
+    child, child_turn = args["threadId"], args["turnId"]
+    assert child and child != parent and child_turn and child_turn != turn
+    # Check the identity available to the client at dispatch time, not only
+    # what becomes visible when the parent eventually completes.
+    assert any(e["method"] in ("item/started", "item/completed") and e["params"]["threadId"] == parent
+               and e["params"]["turnId"] == turn and e["params"]["item"]["type"] == "subAgentActivity"
+               and e["params"]["item"]["kind"] == "started" and e["params"]["item"]["agentThreadId"] == child
+               for e in server.events), "no native parent binding before the child tool request"
+    assert args["callId"] == CHILD_INSPECT and args["tool"] == TOOL["name"] and args.get("namespace") is None
+    assert args["arguments"] == CHILD_ARGUMENTS
+    content = (work / args["arguments"]["path"]).read_text(encoding="ascii")
+    server.send({"id": child_call["id"], "result": {"success": True, "contentItems": [
+        {"type": "inputText", "text": content}]}})
+    approval = server.until("child permission request", lambda m: m.get("method") == "item/permissions/requestApproval")
+    args = approval["params"]
+    assert args["threadId"] == child and args["turnId"] == child_turn and args["itemId"] == PERMISSIONS
+    assert Path(args["cwd"]).samefile(work) and args["permissions"]
+    server.send({"id": approval["id"], "result": {"permissions": {}, "scope": "turn"}})
+
+    end = server.until("parent completion", lambda m: m.get("method") == "turn/completed"
+                       and m["params"]["threadId"] == parent)["params"]["turn"]
+    assert end["id"] == turn and end["status"] == "completed" and not end.get("error")
+    completed = [event["params"]["item"] for event in server.events
+                 if event["method"] == "item/completed" and event["params"]["threadId"] == parent
+                 and event["params"]["turnId"] == turn]
+    failed, = [item for item in completed if item["type"] == "dynamicToolCall" and item["id"] == INSPECT]
+    assert failed["status"] == "failed" and failed["success"] is False
+    activity, = [item for item in completed if item["type"] == "subAgentActivity" and item["id"] == SPAWN]
+    assert child == activity["agentThreadId"] and activity["agentPath"] == "/root/worker"
+    inspected, = [event["params"]["item"] for event in server.events
+                  if event["method"] == "item/completed" and event["params"]["threadId"] == child
+                  and event["params"]["turnId"] == child_turn and event["params"]["item"]["id"] == CHILD_INSPECT]
+    assert inspected["type"] == "dynamicToolCall" and inspected["success"] is True and inspected["status"] == "completed"
+    assert any(e["method"] == "serverRequest/resolved" and e["params"]["threadId"] == child
+               and e["params"]["requestId"] == approval["id"] for e in server.events)
+    assert any(i["type"] == "agentMessage" and i["text"] == PARENT_REPLY for i in completed)
+    return parent, turn, child, child_turn
+
+
+def history(server, thread):
+    turn, = server.pages("thread/turns/list", threadId=thread, itemsView="notLoaded")
+    assert turn["id"] and turn["status"] == "completed" and not turn.get("error")
+    items = []
+    for row in server.pages("thread/items/list", threadId=thread, turnId=turn["id"]):
+        assert row["turnId"] == turn["id"]
+        items.append(row["item"])
+    return turn["id"], items
+
+
+def describe(entries, parent, child):
+    def identity(key):
+        return {parent: "root", child: "agent", None: None}.get(key, "other")
+    return [dict(id=identity(t["id"]), type=t.get("status", {}).get("type"),
+                 source=next(iter(t["source"]), None) if isinstance(t.get("source"), dict) else t.get("source"),
+                 parent=identity(t.get("parentThreadId")), name=t.get("name")) for t in entries]
+
+
+def verify(exe, root, peer):
+    home, work = root / "home", root / "work"
+    home.mkdir()
+    work.mkdir()
+    sample = work / CHILD_ARGUMENTS["path"]
+    sample.write_text(SAMPLE, encoding="ascii")
+    options = thread_options(peer, work)
+    title = "离线会话 · retained title"
+    listing = dict(cwd=str(work), modelProviders=[], sourceKinds=["vscode", "appServer", "subAgent",
+                                                                "subAgentThreadSpawn"])
+    with native(exe, home, peer) as server:
+        parent, turn, child, original_child_turn = run_turn(server, work, options)
+        assert server.request("thread/name/set", threadId=parent, name=title) == {}
+        renamed = server.until("rename", lambda m: m.get("method") == "thread/name/updated"
+                               and m["params"]["threadId"] == parent)
+        assert renamed["params"]["threadName"] == title
+        assert server.request("thread/read", threadId=parent, includeTurns=False)["thread"]["name"] == title
+    steps = peer.steps.copy()
+    assert [s for s in steps if s != "wait"] == [
+        "inspect", "spawn", "child-inspect", "child-request", "child", "parent"], steps
+    # Start a new process. Neither the child id nor its history is injected on resume.
+    with native(exe, home, peer) as server:
+        listed = list(server.pages("thread/list", **listing))
+        tree = server.request("thread/list", ancestorThreadId=parent, limit=100, sortKey="updated_at")
+        assert tree["nextCursor"] is None
+        descendants = tree["data"]
+        print("cold project list", describe(listed, parent, child), "descendants",
+              describe(descendants, parent, child), flush=True)
+        # The project list filters out empty previews. Its ancestry query
+        # includes the agent even though it has no standalone user prompt.
+        assert [t["id"] for t in listed] == [parent] and listed[0]["name"] == title
+        assert [(t["id"], t["parentThreadId"]) for t in descendants] == [(child, parent)]
+        result = server.request("thread/resume", **options, threadId=parent, excludeTurns=True)
+        assert confirm(result, options) == parent and not result["thread"]["turns"]
+        assert result["thread"]["name"] == title
+        restored, items = history(server, parent)
+        assert restored == turn and any(i["type"] == "agentMessage" and i["text"] == PARENT_REPLY for i in items)
+        activity, = [item for item in items if item["type"] == "subAgentActivity" and item["id"] == SPAWN]
+        assert activity["agentThreadId"] == child
+        child_info = server.request("thread/read", threadId=child, includeTurns=False)["thread"]
+        assert child_info["id"] == child and child_info["parentThreadId"] == parent
+        child_turn, child_items = history(server, child)
+        assert child_turn == original_child_turn and PARENT not in json.dumps(child_items)
+        assert any(i["type"] == "agentMessage" and i["text"] == CHILD_REPLY for i in child_items)
+        check = server.request("thread/list", ancestorThreadId=parent, limit=100)
+        assert check["nextCursor"] is None
+        agent, = check["data"]
+        assert agent["id"] == child and agent["parentThreadId"] == parent
+        assert agent["status"]["type"] in ("idle", "notLoaded")
+        assert server.request("thread/delete", threadId=parent) == {}
+        for expected in (child, parent):
+            deleted = server.until("subtree deletion", lambda m: m.get("method") == "thread/deleted")
+            assert deleted["params"]["threadId"] == expected
+        assert not list(server.pages("thread/list", **listing))
+        assert not list(server.pages("thread/list", ancestorThreadId=parent))
+    with native(exe, home, peer) as server:
+        for archived in (False, True):
+            assert not list(server.pages("thread/list", archived=archived, **listing)), "deleted subtree returned"
+            assert not list(server.pages("thread/list", archived=archived, ancestorThreadId=parent))
+        # A child without a preview can be missing from both lists but still readable by ID.
+        for label, identity in (("root", parent), ("agent", child)):
+            reply = server.rpc("thread/read", threadId=identity, includeTurns=False)
+            assert "result" not in reply and reply["error"]["code"] == -32600, (label, "expected missing thread")
+    assert peer.steps == steps, "read-only recovery generated new model requests"
+    assert list(work.iterdir()) == [sample] and sample.read_text(encoding="ascii") == SAMPLE
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exe", required=True, type=Path)
+    parser.add_argument("--scratch", required=True, type=Path)
+    args = parser.parse_args()
+    exe = args.exe.resolve(strict=True)
+    args.scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.scratch.resolve(), prefix="rpc-") as temp, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Responses) as peer:
+        peer.lock = threading.Lock()
+        peer.errors = queue.Queue()
+        peer.steps = []
+        service = threading.Thread(target=peer.serve_forever, daemon=True)
+        service.start()
+        try:
+            verify(exe, Path(temp), peer)
+        finally:
+            peer.shutdown()
+            service.join()
+            if not peer.errors.empty():
+                raise peer.errors.get()
+        print("Native read-only turn, tool failure, V2 child and independent cold history:", peer.steps)
+
+
+if __name__ == "__main__":
+    main()

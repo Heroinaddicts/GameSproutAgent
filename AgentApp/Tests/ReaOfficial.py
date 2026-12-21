@@ -256,20 +256,18 @@ def exercise(root, inspect, reject):
     assert (root / "q/outside.bin").read_bytes() == b"OtherProjectSample"
 
 
-def verify(receipts):
-    completed = {row["id"]: row for row in receipts if row["status"] == "completed"}
+def verify(completed):
     expected = {"rea-official-" + key for key in cases().keys() | EXTRA}
     assert completed.keys() == expected, expected.symmetric_difference(completed)
     for view, (data, other, marker) in cases().items():
-        row = completed["rea-official-" + view]
-        assert row["args"]["view"] == view, row["id"]
-        reply = json.loads(row["output"])
-        check_projection(reply, arguments(view), data, other, marker)
+        key = "rea-official-" + view
+        sent, reply = completed[key]
+        assert sent == arguments(view), sent
+        check_projection(reply, sent, data, other, marker)
         if view == SETTINGS or view in DIRECTORIES:
-            repeated = json.loads(completed[row["id"] + "-repeat"]["output"])
+            repeated = completed[key + "-repeat"][1]
             check_projection(repeated, arguments(view), data, other, marker)
         if view in DIRECTORIES:
-            changed = json.loads(completed[row["id"] + "-changed"]["output"])
+            changed = completed[key + "-changed"][1]
             check_projection(changed, arguments(view), data, other, marker)
             assert repeated["items"][0] == reply["items"][0] != changed["items"][0], view
-    print(f"Verified all {len(cases())} official REA operations, inventory filters, cached pages and saved receipts")

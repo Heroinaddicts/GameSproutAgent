@@ -4,7 +4,7 @@
 #include <QString>
 #include <QStringView>
 
-// The workbench, MCP declaration and receipts use the same public view IDs.
+// The workbench and the native dynamic tool use the same public view IDs.
 // A catalog entry is metadata only. It never supplies executable code.
 namespace ReaViews {
 struct Entry { QString id, label, group, description; };

@@ -131,28 +131,7 @@ add_custom_target(AgentAppCodexRelease
     VERBATIM)
 add_dependencies(AgentApp AgentAppCodexRelease)
 
-if(APPLE)
-    add_subdirectory(IsolationHost)
-    add_dependencies(AgentApp AgentIsolationHost)
-endif()
-
 if(WIN32)
-    # Codex recognises PowerShell by its basename. Keep this entry point in
-    # a private directory, never on PATH or beside the user's applications.
-    set(command_host_dir "${agent_bin}/GameSproutCommandHost")
-    add_executable(AgentAppCommandHost WindowsCommandHost.cpp WindowsCommandHost.rc)
-    target_compile_features(AgentAppCommandHost PRIVATE cxx_std_20)
-    target_compile_options(AgentAppCommandHost PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/utf-8>")
-    target_link_libraries(AgentAppCommandHost PRIVATE Qt6::Core shell32 ole32 advapi32)
-    set_target_properties(AgentAppCommandHost PROPERTIES
-        OUTPUT_NAME powershell RUNTIME_OUTPUT_DIRECTORY "${command_host_dir}")
-    add_custom_target(AgentAppCommandRuntime
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${command_host_dir}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:Qt6::Core>" "${command_host_dir}"
-        VERBATIM)
-    add_dependencies(AgentAppCommandHost AgentAppCommandRuntime)
-    add_dependencies(AgentApp AgentAppCommandHost)
-
     # Foundation stages its private libraries and matching CRT beside Foundation.dll.
     function(agent_sdk_dlls directory sources outputs)
         file(GLOB names CONFIGURE_DEPENDS LIST_DIRECTORIES false RELATIVE "${directory}" "${directory}/*.dll")
@@ -186,12 +165,19 @@ if(WIN32)
             "$<TARGET_FILE:Qt6::QOffscreenIntegrationPlugin>" "${agent_bin}/platforms"
         VERBATIM)
 endif()
-# The host discovers every shared library in Logic/View. An incremental
-# build must retire the former dock together with the executable.
-add_custom_command(TARGET AgentApp POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${agent_bin}/Logic/Module" "${agent_bin}/Logic/View"
-    COMMAND "${CMAKE_COMMAND}" -E rm -f "${agent_bin}/Logic/View/ConsoleUI${CMAKE_SHARED_MODULE_SUFFIX}"
-    VERBATIM)
+# An incremental build can still have retired plugins in the host's search
+# path. Never clean a user-supplied destination, even if it happens to exist.
+if(NOT AGENTAPP_BIN_DIR)
+    set(retire_args)
+    if(WIN32)
+        list(APPEND retire_args --qt-core "$<TARGET_FILE:Qt6::Core>")
+    endif()
+    add_custom_target(AgentAppRetirePlugins
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${agentapp_root}/CMake/RetirePlugins.py"
+            "${CMAKE_BINARY_DIR}" "$<CONFIG>" "$<TARGET_FILE_DIR:AgentApp>" ${retire_args}
+        VERBATIM)
+    add_dependencies(AgentApp AgentAppRetirePlugins)
+endif()
 
 if(BUILD_TESTING)
     agent_add_host(AgentAppTestHost)
@@ -201,5 +187,5 @@ if(BUILD_TESTING)
     add_dependencies(AgentAppTestHost AgentApp AgentAppCodexRelease)
     add_test(NAME Agent.FoundationLifecycle COMMAND AgentAppTestHost --smoke-test)
     set_tests_properties(Agent.FoundationLifecycle PROPERTIES TIMEOUT 60 ENVIRONMENT
-        "QT_QPA_PLATFORM=offscreen;AGENTAPP_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/smoke-profile/$<CONFIG>")
+        "QT_QPA_PLATFORM=offscreen;AGENTAPP_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/smoke-profile/$<CONFIG>;AGENTAPP_CODEX_EXE=;AGENTAPP_REA_ROOT=")
 endif()

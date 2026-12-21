@@ -1,8 +1,6 @@
 #pragma once
 
-#include "../Shared/CommandScratch.h"
-#include "../Shared/ProjectOutputPath.h"
-#include "../Shared/TicketPaths.h"
+#include "ToolProcess.h"
 #include <QCryptographicHash>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -16,14 +14,6 @@
 namespace ReaInput {
 constexpr int MaxBytes=32*1024*1024;
 constexpr int MaxEntries=512;
-
-inline bool allowed(const QString& target) {
-    static const QRegularExpression sensitive(QStringLiteral(
-        R"((?:^|/)(?:secrets?|tokens?|passwords?|auth|keystore|wallet)(?:[./]|$)|\.(?:kdbx|keystore|ppk)$)"),
-        QRegularExpression::CaseInsensitiveOption);
-    return target!="." && !ProjectOutputPath::isReserved(target) && TicketPaths::safeRelative(target)
-        && TicketPaths::allowedName(target) && !sensitive.match(target).hasMatch() && target.isValidUtf16();
-}
 
 inline bool ordinaryFile(const QString& root,const QFile& file,const ProjectFileAccess::DriveBinding* drive = nullptr) {
     if (!ProjectFileAccess::openedWithin(root,file,drive)) return false;
@@ -41,7 +31,7 @@ inline bool ordinaryFile(const QString& root,const QFile& file,const ProjectFile
 #endif
 }
 // The package never sees the real directory. Recreate only a checked, bounded
-// subtree inside this call's scratch lease. A single rejected entry aborts the
+// subtree inside this call's private directory. A single rejected entry aborts the
 // snapshot, rather than passing an edited layout to the provider as complete.
 struct Snapshot {
     QString path, digest;
@@ -49,7 +39,7 @@ struct Snapshot {
     qint64 bytes=0;
 };
 
-inline QString snapshot(const QString& root,const QString& target,const CommandScratch& scratch,
+inline QString snapshot(const QString& root,const QString& target,const ToolProcess::Scratch& scratch,
                         const std::function<bool()>& stop,Snapshot& out,const ProjectFileAccess::DriveBinding* drive) {
     const auto base=ProjectFileAccess::resolve(root,target);
     if (base.isEmpty() || !QFileInfo(base).isDir()) return "INVALID_DIRECTORY";
@@ -71,10 +61,9 @@ inline QString snapshot(const QString& root,const QString& target,const CommandS
             if (timer.elapsed()>15000 || manifest.size()>=MaxEntries) return "DIRECTORY_LIMIT";
             entries.next();
             const auto entry=entries.fileInfo();
-            if (ProjectFileAccess::inScratch(entry.fileName())) continue;
             const auto name=tail.isEmpty() ? entry.fileName() : tail+"/"+entry.fileName();
             const auto projectPath=target+"/"+name;
-            if (!allowed(projectPath) || ProjectFileAccess::isLink(entry) || manifest.contains(name))
+            if (!ProjectFileAccess::reaInputAllowed(projectPath) || ProjectFileAccess::isLink(entry) || manifest.contains(name))
                 return "OUT_OF_SCOPE";
             const auto source=ProjectFileAccess::resolve(root,projectPath);
             const auto dest=scratch.filePath("layout/"+name);
@@ -92,7 +81,7 @@ inline QString snapshot(const QString& root,const QString& target,const CommandS
             if (!ordinaryFile(base,from,drive)) return "OUT_OF_SCOPE";
             const auto length=from.size();
             if (length<0 || length>MaxBytes-out.bytes) return "DIRECTORY_LIMIT";
-            if (!to.open(QIODevice::WriteOnly|QIODevice::NewOnly) || !ordinaryFile(privateRoot,to,scratch.drive()))
+            if (!to.open(QIODevice::WriteOnly|QIODevice::NewOnly) || !ordinaryFile(privateRoot,to))
                 return "REA_INPUT_FAILED";
             QCryptographicHash hash(QCryptographicHash::Sha256);
             for (qint64 left=length;left>0;) {

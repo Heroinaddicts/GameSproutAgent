@@ -1,9 +1,0 @@
-<RCC><qresource prefix="/gamesprout/isolation">
-    <file>isolated_exec.py</file>
-    <file alias="DocumentLimits.def">../Shared/DocumentLimits.def</file>
-    <file>rea_inspect.mjs</file>
-    <file>rea_il.mjs</file>
-    <file>rea_managed.mjs</file>
-    <file>rea_formats.mjs</file>
-    <file>rea_packages.mjs</file>
-</qresource></RCC>

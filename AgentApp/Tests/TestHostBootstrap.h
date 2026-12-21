@@ -7,7 +7,6 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
-#include <QStringList>
 #include <QTemporaryDir>
 #include <QVariant>
 
@@ -31,33 +30,14 @@ public:
         app->setProperty("agentapp.dataDirectory", data);
 
         const auto codex = path("AGENTAPP_CODEX_EXE");
-        const auto python = path("AGENTAPP_PYTHON");
         const auto rea = path("AGENTAPP_REA_ROOT");
         if (!codex.isEmpty()) {
             if (!absolute(codex)) return fail("AGENTAPP_CODEX_EXE must be absolute");
             if (!bundled(codex)) app->setProperty("agentapp.codexProgram", codex);
         }
-        if (!python.isEmpty()) {
-            if (!absolute(python)) return fail("AGENTAPP_PYTHON must be absolute");
-            app->setProperty("agentapp.pythonProgram", python);
-        }
         if (!rea.isEmpty()) {
             if (!absolute(rea)) return fail("AGENTAPP_REA_ROOT must be absolute");
             app->setProperty("agentapp.reaRoot", rea);
-        }
-        const auto hook = path("AGENT_TEST_RELAY_HOOK");
-        if (!hook.isEmpty()) {
-            if (!absolute(hook) || !QFileInfo(hook).isFile())
-                return fail("AGENT_TEST_RELAY_HOOK must name an existing absolute file");
-            // Audit hooks check sys.argv[0] for budget_guard.py. run_path would
-            // temporarily replace it with the hook name while loading the hook.
-            app->setProperty("agentapp.pythonPrefix", QStringList{
-                QStringLiteral("-c"),
-                QStringLiteral("import importlib.util as util,runpy,sys; hook=sys.argv[1]; sys.argv=sys.argv[2:]; "
-                               "spec=util.spec_from_file_location('sitecustomize',hook); "
-                               "spec.loader.exec_module(util.module_from_spec(spec)); "
-                               "runpy.run_path(sys.argv[0],run_name='__main__')"),
-                hook});
         }
         app->setProperty("agentapp.toolTrace", qEnvironmentVariable("AGENTAPP_TOOL_TRACE") == QStringLiteral("1"));
         return true;

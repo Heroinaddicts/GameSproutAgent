@@ -7,7 +7,6 @@
 #include <memory>
 
 struct AgentProject;
-namespace ProjectFileAccess { class DriveBinding; }
 class IReaPreview;
 class QBoxLayout;
 class QCheckBox;
@@ -33,14 +32,14 @@ private:
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void populateViews();
-    QString projectTarget(QLineEdit* input, const ProjectFileAccess::DriveBinding& drive, bool directory = false);
+    QString projectTarget(QLineEdit* input, bool directory = false);
     QJsonObject arguments();
     void preview();
     void loadPage();
     QList<int>& offsets() { return method_.isEmpty() ? listOffsets_ : instructionOffsets_; }
     void resetPreview();
     void setBusy(bool busy);
-    QString projectId_, root_, rootDriveIdentity_, request_;
+    QString projectId_, root_, request_;
     IReaPreview* preview_ = nullptr;
     std::shared_ptr<std::atomic_bool> running_;
     QSplitter* split_ = nullptr;
