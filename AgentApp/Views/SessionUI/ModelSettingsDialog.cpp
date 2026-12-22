@@ -40,7 +40,7 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
         });
         hint->setText(QStringLiteral("设置先保存在本机，新增服务或更换默认服务需经 Codex 确认。") +
                       (detached ? QStringLiteral("移除服务或更改地址后，相关会话仍可查看历史，但无法再用原服务继续。")
-                                : QStringLiteral("修改已有会话的模型或密钥后，请等回合结束再重新连接。")));
+                                : QStringLiteral("仅修改模型时由 Codex 核对会话设置。更换密钥或上下文配置后需重新核对服务。")));
     };
     updateHint();
     list_ = new QListWidget;
@@ -118,7 +118,7 @@ ModelSettingsDialog::ModelSettingsDialog(IModelSettings& settings, QWidget* pare
         AgentModelProfile profile;
         profile.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         draft_.profiles.append(profile);
-        if (draft_.defaultId.isEmpty()) draft_.defaultId = profile.id;
+        if (draft_.profiles.size() == 1) draft_.defaultId = profile.id;
         refreshNames();
         list_->setCurrentRow(list_->count() - 1);
         name_->setFocus();

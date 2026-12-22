@@ -4,7 +4,9 @@
 #include "CodexTransport.h"
 
 #include <QHash>
+#include <QJsonArray>
 #include <QMap>
+#include <QSet>
 #include <atomic>
 #include <memory>
 
@@ -21,6 +23,7 @@ public:
     void Reconnect() override;
     bool Ready() const override { return ready_; }
     QString LastError() const override { return error_; }
+    QJsonObject McpStatus(const QString& threadId) const override;
 
 private:
     bool Initialize(AgentApp::AgentModuleApi* api) override;
@@ -30,12 +33,21 @@ private:
     void Handshake();
     void Disconnected(QString reason);
     void Send(const QString& method, QJsonObject params, Reply reply);
+    void CheckSettings(const QString& threadId, Reply reply);
     void Receive(const QJsonObject& message);
     void Notify(const QString& method, const QJsonObject& params, QJsonValue id = QJsonValue::Undefined);
     void Inspect(const QJsonValue& id, const QJsonObject& params);
     void BindChild(const QString& parent, const QString& child);
     void Unassign(const QString& thread);
     void Forget(const QString& thread, const QString& turn = {});
+
+    struct McpQuery {
+        QSet<QString> cursors;
+        QJsonObject server;
+    };
+    void McpStartup(const QString& thread, const QString& status);
+    void McpPage(const QString& thread, const std::shared_ptr<McpQuery>& query, const QString& cursor);
+    void PublishMcp(const QString& thread, const QString& status, const QJsonArray& tools);
 
     struct ClientRequest {
         QString method;
@@ -45,12 +57,31 @@ private:
         QString thread, turn;
         std::shared_ptr<std::atomic_bool> cancelled; // Only for the local REA extension.
     };
-    struct Binding {
-        QString project, profile, provider;
+    struct SettingsChange {
+        QString model, permission;
         QByteArray stamp;
+        bool accepted = false;
+        bool observed = false;
+    };
+    struct Binding {
+        QString project, profile, provider, model, permission, cwd;
+        QByteArray stamp, serviceStamp;
         QString pendingSandbox; // Hot resume awaiting a confirmed permission reduction.
         bool child = false;
-        bool reaGuidance = false;
+        bool reaConfigured = false;
+        std::shared_ptr<McpQuery> mcpQuery{};
+        QJsonObject mcpStatus{};
+        std::shared_ptr<SettingsChange> changing{};
+        qint64 settingsId = 0;
+
+        void confirmSettings() {
+            if (changing && changing->accepted && changing->observed) {
+                model = changing->model;
+                permission = changing->permission;
+                stamp = changing->stamp;
+                changing.reset();
+            }
+        }
     };
 
     IProjectModule* projects_ = nullptr;

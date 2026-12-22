@@ -12,12 +12,6 @@
 #include <utility>
 
 namespace {
-AgentModelProfile selectedProfile(const AgentModelSettings& settings) {
-    for (const auto& profile : settings.profiles)
-        if (profile.id == settings.defaultId) return profile;
-    return {};
-}
-
 void notifyModels(const QHash<quint64, std::function<void()>>& listeners) {
     for (const auto token : listeners.keys()) {
         const auto listener = listeners.value(token);
@@ -133,7 +127,6 @@ bool readSettings(const QString& path, AgentModelSettings& settings, bool& newer
 
 void ProjectModule::LoadModelSettings() {
     modelSettings_ = {};
-    activeModel_ = {};
     modelCredentialFile_.clear();
     modelSettingsError_.clear();
     modelSettingsNewer_ = false;
@@ -143,7 +136,6 @@ void ProjectModule::LoadModelSettings() {
         modelSettingsError_ = modelCatalogError_;
         return;
     }
-    activeModel_ = selectedProfile(modelSettings_);
 }
 
 void ProjectModule::SetCatalogConnection(ICodexAdapterModule* adapter) {
@@ -154,7 +146,11 @@ void ProjectModule::SetCatalogConnection(ICodexAdapterModule* adapter) {
         modelSettingsError_ = error;
         notifyModels(modelListeners_);
     });
-    if (modelCatalogError_.isEmpty()) nativeCatalog_->Sync(modelSettings_);
+    if (modelCatalogError_.isEmpty()) nativeCatalog_->Sync(modelSettings_,false);
+}
+
+AgentModelSettings ProjectModule::ModelSettings() const {
+    return {modelSettings_.profiles, nativeCatalog_ ? nativeCatalog_->DefaultId(modelSettings_) : QString{}};
 }
 
 bool ProjectModule::ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const {
@@ -164,14 +160,18 @@ bool ProjectModule::ResolveModelProfile(const QString& id, AgentModelProfile& pr
         error = modelCatalogError_;
         return false;
     }
-    const auto& selected = id.isEmpty() ? modelSettings_.defaultId : id;
+    if (!nativeCatalog_) {
+        error = QStringLiteral("Codex 尚未连接，无法核对所选模型服务。");
+        return false;
+    }
+    const auto selected = id.isEmpty() ? nativeCatalog_->DefaultId(modelSettings_) : id;
+    if (selected.isEmpty()) {
+        error = modelSettingsError_.isEmpty() ? QStringLiteral("Codex 尚未确认默认模型服务。") : modelSettingsError_;
+        return false;
+    }
     for (const auto& saved : modelSettings_.profiles) {
         if (saved.id != selected) continue;
-        if (!nativeCatalog_) {
-            error = QStringLiteral("Codex 尚未连接，无法核对所选模型服务。");
-            return false;
-        }
-        if (!nativeCatalog_->Confirmed(saved,id.isEmpty(),error)) return false;
+        if (!nativeCatalog_->Confirmed(saved,error)) return false;
         profile = saved;
         return true;
     }
@@ -239,8 +239,7 @@ bool ProjectModule::SaveModelSettings(const AgentModelSettings& settings, QStrin
     modelSettings_ = std::move(next);
     modelCatalogError_.clear();
     modelSettingsError_.clear();
-    activeModel_ = selectedProfile(modelSettings_);
-    if (nativeCatalog_) nativeCatalog_->Sync(modelSettings_);
+    if (nativeCatalog_) nativeCatalog_->Sync(modelSettings_,true);
     notifyModels(modelListeners_);
     return true;
 }

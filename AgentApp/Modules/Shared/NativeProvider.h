@@ -2,6 +2,7 @@
 
 #include "../Interface/IModelSettings.h"
 
+#include <QByteArrayView>
 #include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,24 +18,42 @@ inline QString ProviderId(const AgentModelProfile& profile) {
     return QStringLiteral("agentapp_") + QString::fromLatin1(digest.toHex());
 }
 
+// Only a model change can use thread/settings/update. Never serialize either
+// stamp into RPCs, client events or local storage.
+inline QByteArray serviceStamp(const AgentModelProfile& profile) {
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(ProviderId(profile).toLatin1());
+    hash.addData(QByteArray::number(profile.contextWindow));
+    hash.addData(QByteArrayView("\0", 1));
+    hash.addData(profile.apiKey.toUtf8());
+    return hash.result();
+}
+
+inline QByteArray modelStamp(const AgentModelProfile& profile) {
+    return QCryptographicHash::hash(serviceStamp(profile) + profile.model.toUtf8(), QCryptographicHash::Sha256);
+}
+
 // The public catalog never receives credentials, labels or model preferences.
 inline QJsonObject PublicDefinition(const QString& id, const QString& baseUrl) {
     return {{"name", id}, {"base_url", baseUrl}, {"wire_api", "responses"},
             {"requires_openai_auth", false}, {"supports_websockets", false}};
 }
 
-// For thread/start and thread/resume over the private App Server connection.
-// The result contains a secret when configured. Never persist the RPC params.
-inline bool Configure(IModelSettings& settings, const QString& profileId, QJsonObject& params, QString& error) {
-    AgentModelProfile profile;
+// Check the current identity without constructing a credential-bearing wire object.
+inline bool Resolve(const IModelSettings& settings, const QString& profileId,
+                    AgentModelProfile& profile, QString& error) {
     if (!settings.ResolveModelProfile(profileId, profile, error)) return false;
     error = profile.Validate();
-    if (!error.isEmpty()) return false;
-    if (!profileId.isEmpty() && profile.id != profileId) {
+    if (error.isEmpty() && !profileId.isEmpty() && profile.id != profileId)
         error = QStringLiteral("模型配置与所选服务不一致。");
-        return false;
-    }
+    if (!error.isEmpty()) profile = {};
+    return error.isEmpty();
+}
 
+// Use the same resolved profile for both stamps and thread/start or thread/resume.
+// The result contains a secret when configured. Never persist the RPC params.
+inline bool Configure(const AgentModelProfile& profile, QJsonObject& params, QString& error) {
+    error.clear();
     const auto id = ProviderId(profile);
     auto config = params.value("config").toObject();
     auto providers = config.value("model_providers").toObject();

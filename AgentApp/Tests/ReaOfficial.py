@@ -1,8 +1,12 @@
 """End-to-end checks for the fixed official operations behind rea_inspect."""
+from collections import Counter
 from functools import lru_cache
 import hashlib
 import json
+from pathlib import Path
+import platform
 import re
+import sys
 from DesktopFixture import GUIDANCE_TOOLS
 import ReaEngineeringOfficial as engineering
 import CheckReaManaged as managed
@@ -14,8 +18,23 @@ DESKTOP = "inspect_desktop_application"
 OCI = "inspect_oci_image_layout"
 DIRECTORIES = (DESKTOP, OCI)
 PAGE = 16
-EXTRA = {"index", "chinese", "unavailable", "index-only", "guide-unavailable", "repeat", "first", "next",
+HOSTS = Path(__file__).resolve().parents[1] / "Modules/Shared/ReaHosts.def"
+if sys.platform == "win32":
+    SUPPORTED = {"Windows", "MacWindows", "LinuxWindows"}
+elif sys.platform == "darwin":
+    SUPPORTED = {"Mac", "MacWindows", "MacLinux"}
+else:
+    SUPPORTED = {"Linux", "LinuxWindows", "MacLinux"}
+    if platform.machine().lower() in {"x86_64", "amd64"}:
+        SUPPORTED.add("LinuxX64")
+HIDDEN = {name for name, hosts in re.findall(r"^REA_HOST\((\w+), (\w+)\)$",
+                                             HOSTS.read_text("utf-8"), re.MULTILINE)
+          if hosts not in SUPPORTED}
+EXTRA = {"chinese", "unavailable", "skill-only", "index-only", "guide-unavailable", "repeat", "first", "next",
          "filtered", "changed", "pair-repeat", "pair-changed", SETTINGS + "-repeat"}
+EXTRA.update(f"{key}-{offset}" for key, total in (("host", 285 - len(HIDDEN)), ("all", 285))
+             for offset in range(0, total, PAGE))
+EXTRA.update("platform-" + name for name in HIDDEN)
 EXTRA.update("native-" + view for view in GUIDANCE_TOOLS)
 EXTRA.update(view + suffix for view in DIRECTORIES for suffix in ("-repeat", "-changed"))
 
@@ -111,6 +130,16 @@ def check_projection(reply, args, data, other, expected):
     rows = reply["items"]
     assert 0 < len(rows) <= 64 and all(isinstance(text, str) and len(text) <= 240 for text in rows), reply
     assert any(expected in row for row in rows), (view, expected, reply)
+    if view == "project_managed_application_graph":
+        from CheckReaProject import counts
+        graph = counts(rows[2:13], ("graph_nodes", "graph_edges", "assemblies", "modules", "types",
+                                    "methods", "fields", "calls", "field_accesses", "pinvoke_imports",
+                                    "native_implementations"))
+        assert graph["assemblies"] == graph["modules"] == graph["pinvoke_imports"] == 1, graph
+        assert graph["methods"] == graph["native_implementations"] == 6 and graph["fields"] == 1, graph
+        assert graph["graph_nodes"] > 0 and graph["graph_edges"] > 0
+        assert any("FixtureSum" in row for row in rows[13:]), rows
+        assert "ev_" not in str(reply) and "evidence_links" not in str(reply)
     if view == "recover_protobuf_descriptors":
         assert any("顶层消息 1" in line for line in rows), rows
     if view == "inspect_firmware_architecture_candidates":
@@ -186,22 +215,76 @@ def exercise_directory(project, run, reject, args, original):
         forbidden.unlink(missing_ok=True)
 
 
+def inventory(run, prefix, total):
+    """Walk every page of the real catalog, independently of the UI's labels."""
+    rows = {}
+    for offset in range(0, total, PAGE):
+        args = dict(view="inventory", offset=offset, limit=PAGE)
+        if prefix == "all":
+            args["query"] = "all:"
+        page = run(f"{prefix}-{offset}", args)
+        assert page["total"] == total and page["platform_hidden"] == 285 - total
+        assert page["official_tools"] == 285 and page["official_groups"] == page["available_views"] == 19
+        assert page["callable_tools"] == len(views()) and "cache_hit" not in page
+        end = min(total, offset + PAGE)
+        assert page["offset"] == offset and len(page["items"]) == end - offset
+        assert page["truncated"] is (end < total)
+        assert page.get("next_offset") == (end if end < total else None)
+        ids = [item.split(" · ")[1] for item in page["items"]]
+        assert len(ids) == len(set(ids)) and rows.keys().isdisjoint(ids)
+        assert set(ids) == page["capabilities"].keys()
+        assert page["callable"] == [name for name in ids if name in views()]
+        for name in ids:
+            cap = page["capabilities"][name]
+            assert cap["host_supported"] is (name not in HIDDEN), name
+            assert cap["scope"].strip() and cap["description"].strip(), name
+            assert cap["callable"] is (name in views()), name
+            if name in views():
+                assert cap["channel"] == "preview" and cap["input"], name
+            else:
+                assert "input" not in cap and cap["channel"] in {"native-mcp", "skill", "index"}, name
+                status = {"native-mcp": "native-mcp-only", "skill": "skill-only", "index": "index-only"}
+                if name in HIDDEN:
+                    assert cap["channel"] == "index" and cap["status"] == "platform-unavailable", name
+                else:
+                    assert cap["status"] == status[cap["channel"]], name
+            rows[name] = cap
+    assert len(rows) == total
+    assert {name for name, cap in rows.items() if cap["channel"] == "native-mcp"} == GUIDANCE_TOOLS
+    return rows
+
+
 def exercise(root, inspect, reject):
     def run(label, args):
         return inspect("official-" + label, args)
 
     fixtures = cases()
     count = len(views())
-    index = run("index", {"view": "inventory"})
-    assert index["total"] == index["official_tools"] == 285 and index["official_groups"] == 19, index
-    assert index["available_views"] == 19 and index["callable_tools"] == count, index
-    assert "cache_hit" not in index, index
+    local = inventory(run, "host", 285 - len(HIDDEN))
+    complete = inventory(run, "all", 285)
+    assert list(local) == [name for name in complete if name not in HIDDEN]
+    assert all(local[name] == complete[name] for name in local)
+    if sys.platform == "win32":
+        totals = Counter(cap.get("status", "preview") for cap in complete.values())
+        assert totals == {"preview": 64, "native-mcp-only": 3, "skill-only": 21,
+                          "index-only": 177, "platform-unavailable": 20}, totals
+        for name in ("trace_web_module_imports", "decode_interface_builder"):
+            assert local[name]["channel"] == "skill", name
+    for name in sorted(HIDDEN):
+        page = run("platform-" + name, dict(view="inventory", query="all:" + name))
+        assert page["platform_hidden"] == 0 and name not in page["callable"]
+        assert page["capabilities"][name] == complete[name]
+        if name == "inspect_macho":
+            sibling = "inspect_macho_function_starts"
+            assert page["capabilities"][sibling] == local[sibling]
+        reject("platform-" + name, {"view": name}, "INVALID_ARGUMENT")
     query = {"view": "inventory", "query": "available:", "limit": PAGE}
     listed = []
     for offset in range(0, count, PAGE):
         page = run(f"available-{offset}", dict(query, offset=offset))
         end = min(count, offset + PAGE)
         assert page["total"] == count and page["offset"] == offset and len(page["items"]) == end - offset, page
+        assert page["platform_hidden"] == 0 and page["official_tools"] == 285
         assert page["truncated"] is (end < count), page
         if end < count:
             assert page["next_offset"] == end, page
@@ -210,6 +293,7 @@ def exercise(root, inspect, reject):
         assert page["callable"] == [row.split(" · ")[1] for row in page["items"]], page
         assert page["capabilities"].keys() == set(page["callable"]), page
         for name, cap in page["capabilities"].items():
+            assert cap == complete[name], name
             shape = ("assembly-json" if name in managed.VIEWS else
                      "none" if name == SETTINGS else "pair" if name in PAIRS else
                      "directory" if name in DIRECTORIES else "file")
@@ -228,9 +312,13 @@ def exercise(root, inspect, reject):
         cap = guide["capabilities"][name]
         assert cap["callable"] is False and cap["status"] == "native-mcp-only" and "input" not in cap, cap
         reject("native-" + name, {"view": name}, "INVALID_ARGUMENT")
-    indexed = run("index-only", dict(query, query="inspect_wasm_artifact"))
-    cap = indexed["capabilities"]["inspect_wasm_artifact"]
-    assert cap["callable"] is False and cap["status"] == "index-only" and "input" not in cap, cap
+    for label, name in (("skill", "inspect_wasm_artifact"), ("index", "inspect_keyed_archive")):
+        channel = label if sys.platform == "win32" else "index"
+        indexed = run(label + "-only", dict(query, query=name))
+        cap = indexed["capabilities"][name]
+        assert cap["channel"] == channel and cap["status"] == channel + "-only", cap
+        assert cap["callable"] is False and "input" not in cap and not indexed["callable"], cap
+        reject("not-preview-" + name, {"view": name, "path": arguments("inspect_managed_artifact")["path"]}, "INVALID_ARGUMENT")
     for key, name in (("unavailable", "inspect_wasm_artifact"), ("guide-unavailable", "search_guidance")):
         unavailable = run(key, dict(query, query="available:" + name))
         assert unavailable["total"] == 0 and not unavailable["items"], unavailable

@@ -1,6 +1,6 @@
 // Part of the embedded REA runner. Only names, sizes and directory facts
 // reach add(). Names are untrusted labels and are never resolved as paths.
-async function formatView(data, request, artifact, format, add) {
+async function formatView(data, request, artifact, format, add, slice) {
     const { view } = request;
     const unsupported = { ok: false, code: "UNSUPPORTED_FORMAT" };
     const failed = { ok: false, code: "PARSE_FAILED" };
@@ -29,7 +29,6 @@ async function formatView(data, request, artifact, format, add) {
                 const { readMachoImage } = await import("./dist/domain/apple/machoImage.js");
                 let bytes = data;
                 if (format === "mach-o-universal") {
-                    const slice = parseExecutableHeader(data, process.arch).value?.universalSlice;
                     if (!slice) return failed;
                     base = slice.offset;
                     bytes = data.subarray(base, base + slice.size);
@@ -74,33 +73,24 @@ async function formatView(data, request, artifact, format, add) {
         if (view === "archive" && format === "zip") {
             // scanZipDirectory validates all records, skips directories and
             // retains a bounded set of central headers. Never open a member.
-            const { scanZipDirectory } = await import("./dist/domain/desktop/zipDirectory.js");
+            const { scanZipDirectory, boundedDirectoryTail } = await import("./dist/domain/desktop/zipDirectory.js");
             const directory = scanZipDirectory(data, 16384);
             if (!directory || directory.start !== directory.declaredOffset) return failed;
             if (directory.records.length !== directory.count) return limited;
-            const { BinaryReader } = await import("./dist/domain/binaryContainer.js");
-            const { ZIP_CENTRAL_HEADER: layout, readZipCentralExtent } = await import("./dist/domain/zip/zipCentralHeader.js");
-            const { ZIP_EXTRA_FIELD, lastZipExtraField } = await import("./dist/domain/zip/zipExtraFields.js");
-            const { decodeZipCp437 } = await import("./dist/domain/zip/zipEntryText.js");
-            const { crc32 } = await import("node:zlib");
-            for (const record of directory.records) {
-                const reader = BinaryReader.fromView(record, true, "zip");
-                const { name: start, extra, comment } = readZipCentralExtent(reader, 0, record.length).value;
-                const raw = record.subarray(start, extra);
-                const field = kind => lastZipExtraField(reader, extra, comment, kind).value;
-                let utf8 = reader.u16(8) & 0x800 ? raw : null;
-                const path = field(ZIP_EXTRA_FIELD.unicodePath);
-                if (!utf8 && path && path.end - path.start >= 5 && record[path.start] === 1 &&
-                    reader.u32(path.start + 1) === crc32(raw))
-                    utf8 = record.subarray(path.start + 5, path.end);
-                const filename = utf8 ? utf8.toString("utf8") : decodeZipCp437(raw);
-                let size = reader.u32(layout.uncompressedSizeOffset);
-                if (size === 0xffffffff) {
-                    const wide = field(ZIP_EXTRA_FIELD.zip64);
-                    if (!wide || wide.end - wide.start < 8) return failed;
-                    size = reader.word(wide.start, 64);
+            // Let REA and its packaged zip.js handle CP437, Unicode Path and ZIP64.
+            // Give the reader only the bounded central directory. Never request entry data.
+            const { ZIP_READER_OPTIONS, zipDirectoryRecords, zipEntryPath } =
+                await import("./dist/resources/ZipArtifactReader.js");
+            const { Uint8ArrayReader, ZipReader } = await import("@zip.js/zip.js");
+            const tail = boundedDirectoryTail({ ...directory, start: 0, declaredOffset: 0 });
+            const reader = new ZipReader(new Uint8ArrayReader(tail), ZIP_READER_OPTIONS);
+            try {
+                for await (const { entry, declaredEntries } of zipDirectoryRecords(reader)) {
+                    if (declaredEntries !== directory.count || !Number.isSafeInteger(entry.uncompressedSize)) return failed;
+                    if (!add(name(zipEntryPath(entry)) + " · " + entry.uncompressedSize + " bytes")) break;
                 }
-                if (!add(name(filename) + " · " + size + " bytes")) break;
+            } finally {
+                await reader.close();
             }
             return { summary: "ZIP 中央目录 · " + directory.count + " 个文件 · 未解压" };
         }
@@ -108,9 +98,8 @@ async function formatView(data, request, artifact, format, add) {
             // REA's Rust-specific Wasm reader only returns data/dependency
             // slices. Use its preamble and bounded integer reader to list the
             // core section frames, without compiling or decoding any body.
-            const { hasWasmPreamble } = await import("./dist/rust/RustWasmImage.js");
             const { readLeb128, ULEB32 } = await import("./dist/domain/leb128.js");
-            if (!hasWasmPreamble(data) || data.length < 8) return failed;
+            if (data.length < 8) return failed;
             if (data.readUInt32LE(4) !== 1) return unsupported;
             const kinds = ["Custom", "Type", "Import", "Function", "Table", "Memory", "Global",
                 "Export", "Start", "Element", "Code", "Data", "DataCount", "Tag"];

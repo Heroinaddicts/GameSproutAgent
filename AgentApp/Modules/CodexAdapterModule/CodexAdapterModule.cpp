@@ -1,17 +1,18 @@
 #include "CodexAdapterModule.h"
 #include "IProjectModule.h"
 #include "IToolRunModule.h"
+#include "../Shared/NativeErrors.h"
+#include "../Shared/NativePermissions.h"
 #include "../Shared/NativeProvider.h"
+#include "../Shared/ReaGuidance.h"
 #include "../Shared/ReaRuntime.h"
 #include "../../Launcher/AgentSkills.h"
 #include "CodexExecutable.h"
 
 #include <QCoreApplication>
-#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QPointer>
 #include <QTimer>
 #include <QVariant>
@@ -55,38 +56,7 @@ bool nativeEnvironment(const QString& home, bool fixture, QProcessEnvironment& e
     return true;
 }
 
-// Provider IDs deliberately exclude credentials. A loaded thread can ignore
-// resume overrides, so also compare the configured provider in memory.
-QByteArray providerStamp(const QJsonObject& params) {
-    const auto id = params.value("modelProvider").toString();
-    const auto config = params.value("config").toObject();
-    const QJsonArray identity{id,params.value("model"),config.value("model_context_window"),
-                              config.value("model_providers").toObject().value(id)};
-    return QCryptographicHash::hash(QJsonDocument(identity).toJson(QJsonDocument::Compact),
-                                    QCryptographicHash::Sha256);
-}
-
-bool confirmsSandbox(const QJsonValue& selected, const QJsonObject& effective) {
-    if (selected.isUndefined()) return true;
-    const auto type = effective.value("type");
-    if (selected == "danger-full-access") return type == "dangerFullAccess";
-    if (effective.value("networkAccess") != QJsonValue(false)) return false;
-    return (selected == "workspace-write" && type == "workspaceWrite") ||
-           (selected == "read-only" && type == "readOnly");
-}
-
-bool sameDirectory(const QString& left, const QString& right) {
-    const auto clean = [](QString path) {
-        path = QDir::fromNativeSeparators(path);
-#ifdef Q_OS_WIN
-        if (path.startsWith("//?/UNC/",Qt::CaseInsensitive)) path = "//" + path.mid(8);
-        else if (path.startsWith("//?/")) path.remove(0,4);
-        path = path.toCaseFolded();
-#endif
-        return QDir::cleanPath(path);
-    };
-    return QDir::isAbsolutePath(left) && QDir::isAbsolutePath(right) && clean(left) == clean(right);
-}
+using NativePermissions::sameDirectory;
 
 bool assignedRoot(const IProjectModule& projects, const QString& project, const QString& cwd) {
     if (!projects.ProjectsReady()) return false;
@@ -95,11 +65,24 @@ bool assignedRoot(const IProjectModule& projects, const QString& project, const 
     return false;
 }
 
+QJsonObject mcpSnapshot(const QString& thread, const QString& status, const QJsonArray& tools = {}) {
+    QString message;
+    if (status == "unknown") message = QStringLiteral("尚未核对当前会话的 REA 资料服务。");
+    else if (status == "unregistered") message = QStringLiteral("当前会话未注册 REA 资料服务。");
+    else if (status == "disconnected") message = QStringLiteral("Codex 连接已断开。");
+    else if (status == "starting") message = QStringLiteral("正在核对 REA 资料工具。");
+    else if (status == "cancelled") message = QStringLiteral("REA 资料服务启动已取消。");
+    else if (status == "failed") message = QStringLiteral("无法确认完整的 REA 资料工具清单，请检查配套运行包。");
+    else if (status == "ready") message = QStringLiteral("REA 资料服务已就绪。");
+    return {{"threadId",thread},{"status",status},{"tools",tools},{"message",message}};
+}
+
 QJsonObject reaGuidanceServer(const QString& project) {
+    const auto& guidanceTools = ReaGuidance::tools();
+    if (guidanceTools.isEmpty()) return {};
     const auto engine = ReaRuntime::runtime(project);
     const auto families = ReaRuntime::verifiedCatalog(engine).value("toolFamilies").toObject();
-    const QJsonArray tools{"search_guidance","read_guidance_section","guided_workflows"};
-    for (const auto& name : tools)
+    for (const auto& name : guidanceTools)
         if (!families.contains(name.toString())) return {};
 
     // Give the documentation server a read-only view of its own package.
@@ -118,39 +101,9 @@ QJsonObject reaGuidanceServer(const QString& project) {
                           "--max-old-space-size=192",QDir::toNativeSeparators(package.filePath("scripts/rea.mjs")),"mcp"};
     // Codex enforces enabled_tools on both model and direct MCP calls.
     return {{"command",QDir::toNativeSeparators(engine.node)},{"args",args},{"cwd",cwd},
-            {"env",env},{"env_vars",QJsonArray{}},{"enabled",true},{"required",false},{"enabled_tools",tools}};
+            {"env",env},{"env_vars",QJsonArray{}},{"enabled",true},{"required",false},{"enabled_tools",guidanceTools}};
 }
 
-bool canRestrict(const QJsonValue& sandbox, const QJsonValue& approval, const QJsonObject& result) {
-    // A successful resume has already attached the client, even if it just
-    // connected. Only the native snapshot can establish the direction of a change.
-    if (approval != "on-request" || result["thread"].toObject()["status"].toObject()["type"] != "idle" ||
-        (result["approvalPolicy"] != "on-request" && result["approvalPolicy"] != "never"))
-        return false;
-    const auto policy = result["sandbox"].toObject();
-    if (policy["type"] == "dangerFullAccess") return sandbox == "workspace-write" || sandbox == "read-only";
-    if (!policy["networkAccess"].isBool()) return false;
-    if (policy["type"] == "workspaceWrite") return sandbox == "workspace-write" || sandbox == "read-only";
-    return policy["type"] == "readOnly" && sandbox == "read-only";
-}
-
-// Only the local method and the native integer code are safe to display.
-// Both error.message and error.data can contain echoed provider credentials.
-QString rpcFailure(const QString& method, const QJsonValue& code) {
-    const auto number = code.toInteger();
-    if (!code.isDouble() || code != QJsonValue(number))
-        return QStringLiteral("Codex 返回了无效的协议响应（%1）。").arg(method);
-    QString reason;
-    switch (number) {
-    case -32600: reason = QStringLiteral("请求无效"); break;
-    case -32601: reason = QStringLiteral("不支持该方法"); break;
-    case -32602: reason = QStringLiteral("请求参数无效"); break;
-    case -32603: reason = QStringLiteral("内核内部错误"); break;
-    case -32001: reason = QStringLiteral("内核繁忙"); break;
-    default: reason = QStringLiteral("请求失败"); break;
-    }
-    return QStringLiteral("Codex %1（%2，错误码 %3）。").arg(reason,method).arg(number);
-}
 } // namespace
 
 bool CodexAdapterModule::Initialize(AgentApp::AgentModuleApi* api) {
@@ -236,8 +189,11 @@ void CodexAdapterModule::Handshake() {
             transport_->Kill();
         }
     });
+    // File changes and approvals use item notifications. No view consumes
+    // the additional unified diff for the entire turn.
     Send("initialize",{{"clientInfo",QJsonObject{{"name","gamesprout_agent"},{"version","1.0"}}},
-                       {"capabilities",QJsonObject{{"experimentalApi",true},{"requiredHumanApproval",true}}}},
+                       {"capabilities",QJsonObject{{"experimentalApi",true},{"requiredHumanApproval",true},
+                                                  {"optOutNotificationMethods",QJsonArray{"turn/diff/updated"}}}}},
          [this](QJsonObject,QString error) {
              if (!transport_ || !transport_->Active() || !error_.isEmpty()) return;
              if (!error.isEmpty()) {
@@ -304,16 +260,155 @@ void CodexAdapterModule::Notify(const QString& method, const QJsonObject& params
         if (const auto listener = listeners_.value(key)) listener(method,params,id);
 }
 
+QJsonObject CodexAdapterModule::McpStatus(const QString& thread) const {
+    if (!ready_) return mcpSnapshot(thread,"disconnected");
+    const auto it = bindings_.constFind(thread);
+    if (it == bindings_.cend() || it->project.isEmpty() || !projects_->ProjectsReady() ||
+        it->project != projects_->ActiveProjectId() || it->mcpStatus.isEmpty())
+        return mcpSnapshot(thread,"unknown");
+    return it->mcpStatus;
+}
+
+void CodexAdapterModule::PublishMcp(const QString& thread, const QString& status, const QJsonArray& tools) {
+    auto it = bindings_.find(thread);
+    if (it == bindings_.end()) return;
+    const auto next = mcpSnapshot(thread,status,tools);
+    if (it->mcpStatus == next) return;
+    it->mcpStatus = next;
+    if (projects_->ProjectsReady() && it->project == projects_->ActiveProjectId()) Notify("client/mcpStatus",next);
+}
+
+void CodexAdapterModule::McpStartup(const QString& thread, const QString& status) {
+    auto it = bindings_.find(thread);
+    if (it == bindings_.end() || it->project.isEmpty()) return;
+    it->mcpQuery.reset();
+    if (!it->pendingSandbox.isEmpty()) return PublishMcp(thread,"unknown",{});
+    if (!it->reaConfigured) return PublishMcp(thread,"unregistered",{});
+    if (status == "failed" || status == "cancelled" || status == "starting")
+        return PublishMcp(thread,status,{});
+
+    // Startup may have completed before thread/start returned. On binding,
+    // or when Codex reports ready, read this thread's actual registration.
+    const auto query = std::make_shared<McpQuery>();
+    it->mcpQuery = query;
+    PublishMcp(thread,"starting",{});
+    McpPage(thread,query,{});
+}
+
+void CodexAdapterModule::McpPage(const QString& thread, const std::shared_ptr<McpQuery>& query,
+                                 const QString& cursor) {
+    if (!ready_ || bindings_.value(thread).mcpQuery != query) return;
+    QJsonObject params{{"threadId",thread},{"serverName","rea"},{"detail","toolsAndAuthOnly"}};
+    if (!cursor.isEmpty()) params.insert("cursor",cursor);
+    Send("mcpServerStatus/list",std::move(params),[this,thread,query](QJsonObject result,QString error) {
+        // A newer lifecycle notification, rebind or disconnect owns the thread.
+        auto it = bindings_.find(thread);
+        if (!ready_ || it == bindings_.end() || it->mcpQuery != query) return;
+        const auto finish = [&](const QString& state, const QJsonArray& tools = {}) {
+            it->mcpQuery.reset();
+            PublishMcp(thread,state,tools);
+        };
+        if (!error.isEmpty() || !result.value("data").isArray()) return finish("failed");
+        for (const auto& value : result.value("data").toArray()) {
+            const auto row = value.toObject();
+            const auto environment = row.value("environmentId");
+            if (row["name"].toString().isEmpty() || (!environment.isNull() && !environment.isString()))
+                return finish("failed");
+            if (row["name"] != "rea" || !environment.isNull()) continue;
+            if (!query->server.isEmpty()) return finish("failed");
+            query->server = row;
+        }
+        const auto next = result.value("nextCursor");
+        if (!next.isNull()) {
+            const auto key = next.toString();
+            if (key.isEmpty() || query->cursors.contains(key)) return finish("failed");
+            query->cursors.insert(key);
+            return McpPage(thread,query,key);
+        }
+        const auto& row = query->server;
+        const auto runtime = row["runtimeStatus"];
+        if (row.isEmpty() || runtime == "disabled") return finish("unregistered");
+        if (runtime.isNull()) return finish("unknown");
+        if (runtime == "cancelled") return finish("cancelled");
+        if (runtime == "starting" || runtime == "notStarted") return finish("starting");
+        if (runtime != "connected" || !row["toolsError"].isNull() || !row["tools"].isObject())
+            return finish("failed");
+        const auto actual = row["tools"].toObject();
+        const auto& guidanceTools = ReaGuidance::tools();
+        QJsonArray names;
+        for (const auto& name : guidanceTools)
+            if (actual.value(name.toString()).toObject().value("name") == name) names.append(name);
+        finish(names == guidanceTools && actual.size() == names.size() ? "ready" : "failed",names);
+    });
+}
+
 void CodexAdapterModule::Send(const QString& method, QJsonObject params, Reply reply) {
     const auto id = ++nextId_;
+    if (method == "thread/settings/update") {
+        auto live = bindings_.find(params.value("threadId").toString());
+        if (live != bindings_.end()) live->settingsId = id;
+    }
     pending_.insert(id,ClientRequest{method,std::move(reply)});
     transport_->Write({{"id",id},{"method",method},{"params",std::move(params)}});
+}
+
+void CodexAdapterModule::CheckSettings(const QString& threadId, Reply reply) {
+    // SessionModule has verified a loaded idle thread and an empty native
+    // queue. A warm resume can drain queued input; never initiate one here
+    // automatically or supply any configuration override.
+    const auto bound = bindings_.constFind(threadId);
+    const auto invalid = QStringLiteral("无法确认原线程的模型和权限，请重新核对会话。");
+    AgentModelProfile selected;
+    QString error;
+    if (bound == bindings_.cend() || !bound->settingsId || bound->child || bound->project.isEmpty() ||
+        bound->project != projects_->ActiveProjectId() || !assignedRoot(*projects_,bound->project,bound->cwd) ||
+        (bound->changing && !bound->changing->accepted) ||
+        !NativeProvider::Resolve(*models_,bound->profile,selected,error) ||
+        NativeProvider::serviceStamp(selected) != bound->serviceStamp) {
+        if (reply) reply({},error.isEmpty() ? invalid : error);
+        return;
+    }
+    Send("thread/resume",{{"threadId",threadId},{"excludeTurns",true}},
+         [this,threadId,id=bound->settingsId,invalid,reply=std::move(reply)](QJsonObject result,QString failure) {
+        auto live = bindings_.find(threadId);
+        if (failure.isEmpty()) {
+            const auto native = result.value("thread").toObject();
+            if (live == bindings_.end() || live->settingsId != id || live->project.isEmpty() ||
+                live->project != projects_->ActiveProjectId() || native["projectId"] != live->project ||
+                native["id"] != threadId || !native["parentThreadId"].toString().isEmpty() ||
+                native["status"].toObject()["type"] != "idle" ||
+                !assignedRoot(*projects_,live->project,live->cwd) ||
+                !sameDirectory(native["cwd"].toString(),live->cwd) ||
+                !sameDirectory(result.value("cwd").toString(),live->cwd) ||
+                native["modelProvider"] != live->provider || result.value("modelProvider") != live->provider) {
+                failure = invalid;
+            } else {
+                const auto permission = NativePermissions::effective(result.value("sandbox").toObject(),
+                                                                     result.value("approvalPolicy"),live->cwd);
+                const auto model = result.value("model").toString();
+                if (permission.isEmpty() || model != (live->changing ? live->changing->model : live->model) ||
+                    (live->changing && permission != live->changing->permission) ||
+                    (!live->pendingSandbox.isEmpty() && permission != live->pendingSandbox)) {
+                    failure = invalid;
+                } else if (live->changing) {
+                    live->changing->observed = true;
+                    live->confirmSettings();
+                } else {
+                    live->permission = permission;
+                }
+            }
+        }
+        if (reply) reply(failure.isEmpty() ? result : QJsonObject{},failure);
+    });
 }
 
 void CodexAdapterModule::Request(const QString& method, QJsonObject params, Reply reply) {
     const auto reject = [&reply](const QString& reason) { if (reply) reply({},reason); };
     if (!ready_) return reject(error_.isEmpty() ? QStringLiteral("Codex 尚未连接。") : error_);
     const auto threadId = params.value("threadId").toString();
+    if (method == "thread/resume" && !threadId.isEmpty() && params.size() == 2 &&
+        params.value("excludeTurns") == QJsonValue(true))
+        return CheckSettings(threadId,std::move(reply));
     const auto project = params.take("_projectId").toString();
     const auto profile = params.take("_profileId").toString();
     const auto changed = QStringLiteral("模型服务设置已变更，请重新连接 Codex 后再继续。");
@@ -326,12 +421,20 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
         if (!assignedRoot(*projects_,project,cwd))
             return reject(QStringLiteral("请先核对 Codex 项目与工作目录。"));
         QString error;
-        if (!NativeProvider::Configure(*models_,profile,params,error)) return reject(error);
-        const auto model = params.value("model").toString();
+        AgentModelProfile selected;
+        if (!NativeProvider::Resolve(*models_,profile,selected,error) ||
+            !NativeProvider::Configure(selected,params,error)) return reject(error);
+        const auto model = selected.model;
         const auto provider = params.value("modelProvider").toString();
-        const auto sandbox = params.value("sandbox");
+        const auto sandbox = params.value("sandbox").toString();
         const auto approval = params.value("approvalPolicy");
-        Binding binding{project,profile,provider,providerStamp(params),{}};
+        const bool explicitAccess = params.contains("sandbox") || params.contains("approvalPolicy");
+        if (explicitAccess && (!NativePermissions::validPermission(sandbox) ||
+            approval != NativePermissions::approval(sandbox)))
+            return reject(QStringLiteral("请核对所选沙箱与审批策略。"));
+        Binding binding{project,selected.id,provider,model,sandbox.isEmpty() ? QStringLiteral("read-only") : sandbox,cwd,
+                        NativeProvider::modelStamp(selected),
+                        NativeProvider::serviceStamp(selected),{}};
         if (resume || fork) {
             // The native store owns project assignment and restores the
             // dynamic tool catalog from the source history in both cases.
@@ -341,11 +444,13 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
             if (prior != bindings_.cend()) {
                 if (!prior->project.isEmpty() && prior->project != project)
                     return reject(QStringLiteral("该线程已绑定到其他项目。"));
-                if (prior->provider != provider || prior->stamp != binding.stamp) return reject(changed);
+                // Only a native settings notification or CheckSettings can
+                // confirm an accepted change. Never probe using overrides.
+                if (prior->changing || prior->provider != provider || prior->serviceStamp != binding.serviceStamp ||
+                    prior->stamp != binding.stamp) return reject(changed);
             }
             if (fork && (params.contains("path") || params.value("ephemeral").toBool() ||
-                         params.value("attachToSource").toBool() || approval != "on-request" ||
-                         (sandbox != "read-only" && sandbox != "workspace-write") ||
+                         params.value("attachToSource").toBool() || !explicitAccess || sandbox == "danger-full-access" ||
                          (prior != bindings_.cend() && (prior->project.isEmpty() || !prior->pendingSandbox.isEmpty()))))
                 return reject(QStringLiteral("请先确认来源会话和分支权限。"));
         } else {
@@ -359,12 +464,12 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
             if (key == "mcp_servers" || key.startsWith("mcp_servers."))
                 return reject(QStringLiteral("MCP 服务只能由宿主配置。"));
         const auto server = reaGuidanceServer(cwd);
-        binding.reaGuidance = !server.isEmpty();
-        if (binding.reaGuidance) {
+        binding.reaConfigured = !server.isEmpty();
+        if (binding.reaConfigured) {
             config.insert("mcp_servers",QJsonObject{{"rea",server}});
             params.insert("config",config);
         }
-        Send(method,std::move(params),[this,binding,model,provider,sandbox,approval,cwd,threadId,resume,fork,reply=std::move(reply)]
+        Send(method,std::move(params),[this,binding,cwd,threadId,resume,fork,reply=std::move(reply)]
              (QJsonObject result,QString error) mutable {
             if (error.isEmpty()) {
                 result.remove("_needsPermissionUpdate");
@@ -380,13 +485,13 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
                     (result.contains("cwd") && !sameDirectory(result.value("cwd").toString(),cwd)) ||
                     (!active.project.isEmpty() && active.project != binding.project))
                     error = QStringLiteral("Codex 返回的线程、项目或工作目录与请求不匹配。");
-                else if (native["modelProvider"] != provider || result.value("model") != model ||
-                         result.value("modelProvider") != provider)
+                else if (native["modelProvider"] != binding.provider || result.value("model") != binding.model ||
+                         result.value("modelProvider") != binding.provider)
                     error = QStringLiteral("Codex 未确认所选模型与服务，请重新连接后再试。");
-                else if (!confirmsSandbox(sandbox,result.value("sandbox").toObject()) ||
-                         (!approval.isUndefined() && result.value("approvalPolicy") != approval)) {
-                    if (resume && canRestrict(sandbox,approval,result)) {
-                        binding.pendingSandbox = sandbox.toString();
+                else if (NativePermissions::effective(result.value("sandbox").toObject(),result.value("approvalPolicy"),cwd)
+                         != binding.permission) {
+                    if (resume && NativePermissions::canRestrict(binding.permission,result)) {
+                        binding.pendingSandbox = binding.permission;
                         result.insert("_needsPermissionUpdate",true);
                     } else {
                         error = QStringLiteral("Codex 返回的沙箱或审批策略与所选权限不一致，未启用该会话。");
@@ -394,8 +499,7 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
                 }
                 if (error.isEmpty()) {
                     bindings_.insert(id,binding);
-                    if (!binding.reaGuidance)
-                        Notify("client/reaUnavailable",{{"threadId",id},{"message",QStringLiteral("未找到通过校验的配套 REA，资料查询不可用。")}});
+                    McpStartup(id,{});
                 }
             }
             if (resume && !error.isEmpty()) Unassign(threadId);
@@ -406,7 +510,7 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
     }
     if ((method == "mcpServer/tool/call" || method == "mcpServer/resource/read") && params.value("server") == "rea") {
         const auto binding = bindings_.constFind(threadId);
-        if (binding == bindings_.cend() || !binding->reaGuidance || binding->project.isEmpty() ||
+        if (binding == bindings_.cend() || binding->child || !binding->reaConfigured || binding->project.isEmpty() ||
             !binding->pendingSandbox.isEmpty() || !projects_->ProjectsReady() ||
             binding->project != projects_->ActiveProjectId())
             return reject(QStringLiteral("当前会话的 REA 资料查询不可用，请核对配套运行包和项目。"));
@@ -447,25 +551,58 @@ void CodexAdapterModule::Request(const QString& method, QJsonObject params, Repl
         method == "turn/start" || method == "turn/steer" || method == "turn/settings/update" ||
         method == "thread/queue/add" || method == "thread/queue/update" || method == "thread/queue/start" ||
         method == "thread/queue/reorder") {
-        const auto binding = bindings_.constFind(threadId);
-        if (binding == bindings_.cend() || binding->project.isEmpty() || binding->provider.isEmpty())
+        auto binding = bindings_.find(threadId);
+        if (binding == bindings_.end() || binding->project.isEmpty() || binding->provider.isEmpty())
             return reject(QStringLiteral("请先打开对应项目的 Codex 会话。"));
-        if (!binding->pendingSandbox.isEmpty()) {
-            // During reconciliation allow only the requested settings pair,
-            // without extra roots, environment changes or model overrides.
-            const auto sandbox = params.value("sandboxPolicy").toObject();
-            if (!settings || params.size() != 3 || params.value("approvalPolicy") != "on-request" ||
-                sandbox.size() != 2 || !confirmsSandbox(binding->pendingSandbox,sandbox))
-                return reject(QStringLiteral("请先核对会话的实际权限。"));
-        }
-        QJsonObject current;
+        if (binding->changing || (binding->permission.isEmpty() && binding->pendingSandbox.isEmpty()))
+            return reject(QStringLiteral("请先核对会话的实际模型和权限。"));
+        // No additional roots, environment changes or model overrides may
+        // accompany a permission reduction, including during a model switch.
+        const auto onlyAccess = [&](const QString& permission) {
+            return settings && params.size() == 3 &&
+                params.value("approvalPolicy") == NativePermissions::approval(permission) &&
+                params.value("sandboxPolicy") == NativePermissions::sandbox(permission);
+        };
+        if (!binding->pendingSandbox.isEmpty() && !onlyAccess(binding->pendingSandbox))
+            return reject(QStringLiteral("请先核对会话的实际权限。"));
+        AgentModelProfile current;
         QString error;
-        if (!NativeProvider::Configure(*models_,binding->profile,current,error)) return reject(error);
-        if (providerStamp(current) != binding->stamp) return reject(changed);
+        if (!NativeProvider::Resolve(*models_,binding->profile,current,error)) return reject(error);
+        const auto stamp = NativeProvider::modelStamp(current);
         const auto mode = params.value("collaborationMode").toObject();
-        if ((params.contains("model") && params.value("model") != current.value("model")) ||
-            (!mode.isEmpty() && mode["settings"].toObject()["model"] != current.value("model")))
+        if ((params.contains("model") && params.value("model") != current.model) ||
+            (!mode.isEmpty() && mode["settings"].toObject()["model"] != current.model))
             return reject(changed);
+        if (stamp != binding->stamp) {
+            // A full-access grant belongs to its original model. Confirm the
+            // restriction on that model before allowing a separate model RPC.
+            if (!settings || !binding->pendingSandbox.isEmpty() ||
+                NativeProvider::serviceStamp(current) != binding->serviceStamp) return reject(changed);
+            const auto readOnly = QStringLiteral("read-only");
+            const bool restrict = binding->permission == "danger-full-access";
+            if (restrict) {
+                if (!onlyAccess(readOnly))
+                    return reject(QStringLiteral("请先将原模型的完全访问权限收窄为只读。"));
+            } else if (params.size() != 2 || params["model"] != current.model) return reject(changed);
+            const auto change = std::make_shared<SettingsChange>(restrict
+                ? SettingsChange{binding->model,readOnly,binding->stamp}
+                : SettingsChange{current.model,binding->permission,stamp});
+            binding->changing = change;
+            return Send(method,std::move(params),[this,threadId,change,reply=std::move(reply)]
+                        (QJsonObject result,QString failure) {
+                auto live = bindings_.find(threadId);
+                if (live == bindings_.end() || live->changing != change) {
+                    if (failure.isEmpty()) failure = QStringLiteral("模型切换时会话绑定已失效。");
+                } else if (!failure.isEmpty()) {
+                    if (change->observed) live->permission.clear();
+                    live->changing.reset();
+                } else {
+                    change->accepted = true;
+                    live->confirmSettings();
+                }
+                if (reply) reply(failure.isEmpty() ? result : QJsonObject{},failure);
+            });
+        }
     }
     if (method == "turn/interrupt") {
         for (const auto& request : std::as_const(incoming_))
@@ -504,6 +641,9 @@ void CodexAdapterModule::Unassign(const QString& thread) {
     // Removing a project does not unload the thread. Keep the service stamp
     // until thread/closed, but revoke input and local inspection immediately.
     binding->project.clear();
+    binding->changing.reset();
+    binding->mcpQuery.reset();
+    binding->mcpStatus = {};
     for (const auto& request : std::as_const(incoming_))
         if (request.thread == thread && request.cancelled) request.cancelled->store(true);
 }
@@ -516,7 +656,7 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         const auto number = id.toInteger(-1);
         if (auto pending = pending_.take(number); pending.reply) {
             if (message.contains("error") || !message.contains("result"))
-                pending.reply({},rpcFailure(pending.method,message.value("error").toObject().value("code")));
+                pending.reply({},NativeErrors::rpcFailure(pending.method,message.value("error").toObject()));
             else
                 pending.reply(message.value("result").toObject(),{});
         }
@@ -529,6 +669,14 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
         incoming_.insert(id,ServerRequest{thread,params.value("turnId").toString(),{}});
         if (method == "item/tool/call") return Inspect(id,params);
         if (listeners_.isEmpty()) return Respond(id,{},QStringLiteral("当前没有可处理该请求的客户端。"));
+    } else if (method == "mcpServer/startupStatus/updated") {
+        // Consume this event locally. The native error and endpoint metadata
+        // are not UI text, and scoped servers cannot stand in for our own.
+        const auto status = params.value("status").toString();
+        if (params.value("name") == "rea" && params.value("environmentId").isNull() &&
+            (status == "ready" || status == "starting" || status == "cancelled" || status == "failed"))
+            McpStartup(thread,status);
+        return;
     } else if (method == "serverRequest/resolved") {
         const auto pending = incoming_.find(params.value("requestId"));
         if (pending != incoming_.end() && pending->thread == thread) {
@@ -538,6 +686,21 @@ void CodexAdapterModule::Receive(const QJsonObject& message) {
     } else if (method == "turn/completed") {
         const auto turn = params.value("turn").toObject().value("id").toString();
         if (!turn.isEmpty()) Forget(thread,turn);
+    } else if (method == "thread/settings/updated") {
+        auto live = bindings_.find(thread);
+        if (live != bindings_.end() && !live->child && !live->project.isEmpty()) {
+            const auto settings = params.value("threadSettings").toObject();
+            const auto permission = settings["modelProvider"] == live->provider &&
+                    assignedRoot(*projects_,live->project,live->cwd)
+                ? NativePermissions::nativePermission(settings,live->cwd) : QString{};
+            if (live->changing) {
+                live->changing->observed = settings["model"] == live->changing->model &&
+                    permission == live->changing->permission;
+                live->confirmSettings();
+            } else {
+                live->permission = settings["model"] == live->model ? permission : QString{};
+            }
+        }
     } else if (method == "project/changed" && params.value("changeType") == "deleted") {
         const auto removed = params.value("projectId").toString();
         for (const auto& key : bindings_.keys())
@@ -564,9 +727,14 @@ void CodexAdapterModule::BindChild(const QString& parent, const QString& child) 
     if (child.isEmpty() || !bindings_.value(child).project.isEmpty()) return;
     const auto source = bindings_.constFind(parent);
     if (source == bindings_.cend() || source->project.isEmpty() || !source->pendingSandbox.isEmpty()) return;
-    // Only the project scope for the registered read-only extension is shared.
-    // The native runtime owns this agent's model, permissions and turn lifecycle.
-    bindings_.insert(child,Binding{source->project,{},{},{},{},true});
+    // The parent identifies the project and whether REA was configured.
+    // Native children have their own inventory, never the parent's call rights.
+    Binding binding;
+    binding.project = source->project;
+    binding.child = true;
+    binding.reaConfigured = source->reaConfigured;
+    bindings_.insert(child,std::move(binding));
+    McpStartup(child,{});
 }
 
 void CodexAdapterModule::Inspect(const QJsonValue& id, const QJsonObject& params) {
@@ -574,17 +742,13 @@ void CodexAdapterModule::Inspect(const QJsonValue& id, const QJsonObject& params
     const auto binding = bindings_.value(request.thread);
     auto cancelled = std::make_shared<std::atomic_bool>(false);
     request.cancelled = cancelled;
-    auto done = [this,guard=QPointer<CodexTransport>(transport_.get()),id,cancelled](bool ok,QString text) {
+    auto done = [this,guard=QPointer<CodexTransport>(transport_.get()),id,cancelled](QJsonObject result) {
         if (!guard || !ready_) return;
         const auto pending = incoming_.find(id);
         if (pending == incoming_.end() || pending->cancelled != cancelled) return;
         incoming_.erase(pending);
-        if (cancelled->load()) {
-            ok = false;
-            text = QStringLiteral("本地检查已取消。");
-        }
-        const QJsonArray items{QJsonObject{{"type","inputText"},{"text",text}}};
-        transport_->Write({{"id",id},{"result",QJsonObject{{"success",ok},{"contentItems",items}}}});
+        if (cancelled->load()) result = IToolRunModule::NativeError(QStringLiteral("本地检查已取消。"));
+        transport_->Write({{"id",id},{"result",std::move(result)}});
     };
     const auto tool = params.value("tool").toString();
     if (binding.project.isEmpty() || !binding.pendingSandbox.isEmpty() ||
@@ -592,8 +756,9 @@ void CodexAdapterModule::Inspect(const QJsonValue& id, const QJsonObject& params
         tool.isEmpty() || tools_->Definition().value("name") != tool ||
         (params.contains("namespace") && !params.value("namespace").isNull()) ||
         !params.value("arguments").isObject()) {
-        done(false,QStringLiteral("检查工具、参数或所属项目无效，未执行。"));
+        done(IToolRunModule::NativeError(QStringLiteral("检查工具、参数或所属项目无效，未执行。")));
         return;
     }
-    tools_->InspectLocal(binding.project,params.value("arguments").toObject(),std::move(cancelled),std::move(done));
+    tools_->InspectNative(binding.project,params.value("arguments").toObject(),std::move(cancelled),std::move(done),
+                          QStringLiteral("codex:")+request.thread);
 }

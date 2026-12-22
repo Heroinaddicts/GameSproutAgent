@@ -1,4 +1,5 @@
 #include "SessionModule.h"
+#include "../Shared/NativeQueueCheck.h"
 
 #include <QUuid>
 #include <utility>
@@ -20,7 +21,7 @@ QString SessionModule::Thread::title(const QString& id) const {
 
 bool SessionModule::CanManage(const QString& id) const {
     const auto it = threads_.constFind(id);
-    return adapter_ && adapter_->Ready() && projects_->ProjectsReady() && it != threads_.cend()
+    return adapter_ && adapter_->Ready() && !rootUnavailable_ && projects_->ProjectsReady() && it != threads_.cend()
         && (!history_ || history_->value != id)
         && !it->child && !renaming_.contains(id) && !deleting_.contains(id)
         && !removed_.contains(id) && !(opening_ && (current_.isEmpty() || id == current_));
@@ -36,10 +37,12 @@ QSet<QString> SessionModule::ProtectedThreads() const {
             id = it->parent;
         }
     };
-    if (opening_ || paging_) protect(current_);
+    if (opening_ || paging_ || PermissionChanging()) protect(current_);
+    for (auto it = recoveries_.constBegin(); it != recoveries_.constEnd(); ++it)
+        if (!RecoveryFor(it.key()).isEmpty()) protect(it.key());
     for (const auto& root : unverifiedRoots_) protect(root);
     for (auto it = threads_.constBegin(); it != threads_.constEnd(); ++it)
-        if (!inactive(it->status) || it->busy() || it->posting || !it->activity.rows().isEmpty()
+        if (invalidRecoveries_.contains(it.key()) || !inactive(it->status) || it->busy() || it->posting || !it->activity.rows().isEmpty()
             || !it->queued.isEmpty() || (it->queueRequest && !it->queueReady)) protect(it.key());
     for (const auto& discovery : discovering_) protect(discovery.parent);
     for (const auto& request : requests_)
@@ -71,7 +74,6 @@ void SessionModule::Removed(QSet<QString> ids) {
     bool changed = false;
     for (const auto& id : std::as_const(ids)) {
         live_.remove(id);
-        receipts_.remove(id);
         patches_.remove(id);
         threads_.remove(id);
         discovering_.remove(id);
@@ -79,6 +81,10 @@ void SessionModule::Removed(QSet<QString> ids) {
         deleting_.remove(id);
         renaming_.remove(id);
         if (readOnly_.remove(id)) changed = true;
+        if (fullAccess_.contains(id)) {
+            fullAccess_.remove(id);
+            changed = true;
+        }
         if (namedEmpty_.remove(id)) changed = true;
     }
     for (auto it = discovering_.begin(); it != discovering_.end();) {
@@ -146,7 +152,7 @@ void SessionModule::DeleteThread(const QString& id) {
             deleting_.subtract(ids);
             if (!failure.isEmpty()) {
                 if (project_.id == project && !removed_.contains(id)) {
-                    if (ids.contains(current_) && !resumed_ && !threads_.value(current_).child) Refresh();
+                    if (ids.contains(current_) && !resumed_ && !threads_.value(current_).child) RefreshListing();
                     Fail(failure);
                 }
                 return;
@@ -162,6 +168,7 @@ void SessionModule::CheckTree(const QString& id, std::function<void(QSet<QString
     check->project = project_.id;
     check->listing = listing_;
     check->tree = Subtree(id);
+    check->queueTargets = check->tree;
     check->checked = std::move(checked);
     deleting_.unite(check->tree);
     CheckDescendants(check);
@@ -191,6 +198,8 @@ void SessionModule::CheckDescendants(const std::shared_ptr<TreeCheck>& check, QS
                 || (thread["projectId"].isString() && thread["projectId"] != check->project)
                 || (threads_.contains(id) && !check->tree.contains(id))) return reject(changed);
             check->descendants.insert(id);
+            if (check->archived || thread["ephemeral"].toBool()) check->queueTargets.remove(id);
+            else check->queueTargets.insert(id);
         }
         const auto next = result["nextCursor"];
         if (!next.isNull() && !next.isUndefined()) {
@@ -205,13 +214,23 @@ void SessionModule::CheckDescendants(const std::shared_ptr<TreeCheck>& check, QS
             check->cursors.clear();
             return CheckDescendants(check);
         }
-        const auto id = check->root;
-        auto it = threads_.constFind(id);
-        const auto blocked = ProtectedThreads();
-        if (it == threads_.cend() || it->child || listingPending_
-            || Subtree(id) != check->tree || blocked.contains(id) || blocked.intersects(check->descendants)
-            || !CheckRoot()) return reject(changed);
-        deleting_.subtract(check->tree);
-        check->checked(check->tree | check->descendants, {});
+        NativeQueueCheck::verify(check->queueTargets.values(),
+            [this, check, changed](const QString& method, QJsonObject params, ICodexAdapterModule::Reply reply) {
+                if (check->listing != listing_ || check->project != project_.id
+                    || !deleting_.contains(check->root)) return reply({}, changed);
+                Request(method, std::move(params), std::move(reply));
+            },
+            [this, check, changed](QString failure) {
+                const auto id = check->root;
+                const auto it = threads_.constFind(id);
+                const auto blocked = ProtectedThreads();
+                if (failure.isEmpty() && (check->listing != listing_ || check->project != project_.id
+                    || !deleting_.contains(id) || it == threads_.cend() || it->child || listingPending_
+                    || Subtree(id) != check->tree || blocked.contains(id) || blocked.intersects(check->descendants)
+                    || !CheckRoot())) failure = changed;
+                deleting_.subtract(check->tree);
+                if (!failure.isEmpty()) return check->checked({}, failure);
+                check->checked(check->tree | check->descendants, {});
+            });
     });
 }

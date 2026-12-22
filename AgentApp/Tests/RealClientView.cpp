@@ -7,6 +7,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QMainWindow>
@@ -45,12 +46,16 @@ class RealClientView final : public AgentApp::IAgentView {
     bool unexpectedList_ = false;
     QElapsedTimer clock_;
     bool workspace_ = false;
-    QString editApprovalTurn_, deniedTurn_;
+    QString editApprovalTurn_, deniedTurn_, grantThread_;
     QJsonArray beforeFollowup_;
-    enum Stage { Setup, ProjectPending, ProjectOpened, Created, Sent, Reopen, Restricting,
-                 Reassigned, RestoringWrite, Restored, HistoryPending, NoMatch, Searched, Forked,
+    QString steeringTurn_, queuedId_;
+    QStringList startedTurns_, endedTurns_, submitted_, deferredReads_;
+    bool awaitingSubmission_ = false;
+    QJsonArray nativeInputs_;
+    enum Stage { Setup, ProjectPending, ProjectOpened, RequestFull, Created, Sent, Reopen, Restricting,
+                 Reassigned, RestoringWrite, Restored, CheckPlan, CheckDefault, HistoryPending, NoMatch, Searched, Forked,
                  Archived, ArchiveList, Unarchived, BranchLoaded, OriginalLoaded, BranchDeleted,
-                 Followup, Renaming, Stopping,
+                 Followup, Renaming, Stopping, Enqueuing, Steering, Draining,
                  Erase, Deleting, Confirm, Checking, AddEmpty, Empty, NamedEmpty, InspectEmpty, Finished } stage_ = Setup;
 
     bool Initialize(AgentApp::AgentViewApi* api) override {
@@ -75,7 +80,7 @@ class RealClientView final : public AgentApp::IAgentView {
         else if (phase_ == "confirm" || phase_ == "confirm-empty") stage_ = Confirm;
         else if (phase_ == "name-empty") stage_ = AddEmpty;
         else if (phase_ == "erase-empty") stage_ = InspectEmpty;
-        else if (phase_ != "send" && phase_ != "interrupt" && phase_ != "stop") return false;
+        else if (phase_ != "send" && phase_ != "interrupt" && phase_ != "stop" && phase_ != "steer") return false;
         // A short command can start and finish between two window updates.
         subscription_ = sessions_->Subscribe([this] {
             if (stage_ != Sent || !activity_.isEmpty()) return;
@@ -98,8 +103,33 @@ class RealClientView final : public AgentApp::IAgentView {
         // A thread with no user preview can be absent from a normal list
         // even before deletion. Require the matching native notification.
         nativeSubscription_ = adapter_->Subscribe([this](const QString& method, const QJsonObject& params, QJsonValue) {
+            if (stage_ == Sent || stage_ == Stopping || (phase_ == "steer" && stage_ != Created)) {
+                const auto turn = params["turn"].toObject();
+                if (method == "turn/started") startedTurns_.append(turn["id"].toString());
+                if (method == "turn/completed") {
+                    const auto expected = phase_ == "stop" ? "interrupted" :
+                                          phase_ == "interrupt" ? "failed" : "completed";
+                    if (turn["status"] != expected) failure_ = "Unexpected native terminal status";
+                    endedTurns_.append(turn["id"].toString());
+                }
+                const auto item = params["item"].toObject();
+                if (method == "item/started" && item["type"] == "userMessage")
+                    nativeInputs_.append(QJsonObject{{"thread", params["threadId"]}, {"turn", params["turnId"]},
+                        {"client", item["clientId"]}, {"content", item["content"]}});
+            }
             if (method == "thread/deleted") deleted_.append(params["threadId"].toString());
             if (method == "client/disconnected" && stage_ == Checking) disconnected_ = true;
+            if (method == "thread/settings/updated" && (stage_ == CheckPlan || stage_ == CheckDefault ||
+                (stage_ == Created && !grantThread_.isEmpty()))) {
+                const auto settings = params["threadSettings"].toObject();
+                const auto policy = settings["sandboxPolicy"].toObject();
+                if (params["threadId"] != (stage_ == Created ? grantThread_ : qEnvironmentVariable("AGENT_REAL_THREAD"))
+                    || settings["approvalPolicy"] != "never" || policy["type"] != "dangerFullAccess"
+                    || (stage_ != Created &&
+                        settings["collaborationMode"].toObject()["mode"] != (stage_ == CheckPlan ? "plan" : "default")))
+                    failure_ = "Native settings did not retain confirmed access on the original thread";
+                permissions_.append(policy["type"].toString());
+            }
             if (method == "thread/settings/updated" && params["threadId"] == importedThread_
                 && (stage_ == Restricting || stage_ == RestoringWrite)) {
                 const auto settings = params["threadSettings"].toObject();
@@ -223,6 +253,16 @@ class RealClientView final : public AgentApp::IAgentView {
         const auto source = qEnvironmentVariable("AGENT_REAL_THREAD");
         if (state["threadId"] != (stage_ == BranchLoaded ? branch_ : source))
             throw std::runtime_error("History operation changed the selected thread");
+        if (state["permission"] != (stage_ == BranchLoaded ? "read-only" : "danger-full-access"))
+            throw std::runtime_error("History operation changed the original or fork's permission");
+        if (stage_ == CheckPlan || stage_ == CheckDefault) {
+            const bool plan = stage_ == CheckPlan;
+            if (permissions_.size() < (plan ? 1 : 2)) return;
+            if (state["planMode"] != plan) throw std::runtime_error("Missing native mode change");
+            if (!plan) return historyAction("search", "absent-history-title", NoMatch);
+            stage_ = CheckDefault;
+            return sessions_->SetPlanMode(false);
+        }
         if (stage_ == NoMatch)
             return historyAction("search", QStringLiteral("改名"), Searched);
         if (stage_ == Searched) return historyAction("fork", source, Forked);
@@ -273,6 +313,60 @@ class RealClientView final : public AgentApp::IAgentView {
         sessions_->DeleteThread(branch_);
     }
 
+    void submit(const QString& text) {
+        if (awaitingSubmission_) throw std::runtime_error("Overlapping client submission");
+        awaitingSubmission_ = true;
+        sessions_->Send(text, {}, [this](QJsonObject result, QString error) {
+            const auto id = result["clientUserMessageId"].toString();
+            if (!awaitingSubmission_ || id.isEmpty() || submitted_.contains(id) || !error.isEmpty())
+                failure_ = "Missing or repeated native queue acknowledgment";
+            awaitingSubmission_ = false;
+            submitted_.append(id);
+        });
+    }
+
+    void controlTurn(const QJsonObject& state) {
+        const QDir root(qEnvironmentVariable("AGENT_FIXTURE_ROOT"));
+        const auto active = state["activeTurnId"].toString();
+        const auto queue = state["queued"].toArray();
+        if (awaitingSubmission_) return;
+        if (!state["error"].toString().isEmpty() || state["permission"] != "read-only")
+            throw std::runtime_error("Control turn lost its read-only binding");
+        if (stage_ == Sent) {
+            if (!root.exists("active-request") || !state["canSend"].toBool() || submitted_.size() != 1) return;
+            if (active.isEmpty() || startedTurns_ != QStringList{active} || !queue.isEmpty())
+                throw std::runtime_error("Expected one active turn before enqueue");
+            steeringTurn_ = active;
+            stage_ = Enqueuing;
+            submit("Queue one independent question.");
+        } else if (stage_ == Enqueuing) {
+            if (queue.isEmpty() || submitted_.size() != 2 || !state["canSteerNow"].toBool()) return;
+            queuedId_ = queue.first().toObject()["id"].toString();
+            if (active != steeringTurn_ || queue.size() != 1 || queuedId_.isEmpty()
+                || queue.first().toObject()["text"] != "Queue one independent question.")
+                throw std::runtime_error("Wrong native queue before immediate steering");
+            stage_ = Steering;
+            sessions_->SteerNow("Adjust the current answer once.", {}, [this, root](QJsonObject draft, QString error) {
+                const auto view = sessions_->Snapshot();
+                const auto queued = view["queued"].toArray();
+                if (stage_ != Steering || !draft.isEmpty() || !error.isEmpty() || submitted_.size() != 2
+                    || view["activeTurnId"] != steeringTurn_ || queued.size() != 1
+                    || queued.first().toObject()["id"] != queuedId_)
+                    failure_ = "Direct steer failed, moved a queued input or changed the receipt";
+                stage_ = Draining;
+                QFile release(root.filePath("steer-accepted"));
+                if (!release.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+                    failure_ = "Cannot release the loopback response";
+            });
+        } else if (stage_ == Draining && endedTurns_.size() >= 2 && state["canSend"].toBool() && queue.isEmpty()) {
+            if (startedTurns_ != endedTurns_ || endedTurns_.size() != 2 || endedTurns_.first() != steeringTurn_
+                || endedTurns_.last() == steeringTurn_ || submitted_.size() != 2 || !state["steerRecovery"].toObject().isEmpty()
+                || state["steerConfirming"].toBool() || state["canSteerNow"].toBool())
+                throw std::runtime_error("Unexpected completion, stale recovery or duplicate submission");
+            finish(state, {});
+        }
+    }
+
     void Update(AgentApp::AgentViewApi*) override {
         if (stage_ == Finished) return;
         const auto state = sessions_->Snapshot();
@@ -319,7 +413,8 @@ class RealClientView final : public AgentApp::IAgentView {
             sessions_->Respond(request["id"], {{"decision", edit ? "accept" : "decline"}});
             return;
         }
-        const auto permission = workspace_ ? QStringLiteral("workspace-write") : QStringLiteral("danger-full-access");
+        const auto permission = phase_ == "steer" ? QStringLiteral("read-only") :
+            workspace_ ? QStringLiteral("workspace-write") : QStringLiteral("danger-full-access");
         if (stage_ == Setup) {
             const int port = qEnvironmentVariableIntValue("AGENT_REAL_PORT");
             if (port <= 0 || port > 65535 || !projects_->Projects().isEmpty())
@@ -339,11 +434,13 @@ class RealClientView final : public AgentApp::IAgentView {
         }
         if (stage_ == ProjectOpened) {
             if (state["projectId"] != projects_->ActiveProjectId()) return;
-            stage_ = Created;
-            sessions_->NewThread(projects_->ActiveProjectId(), "local", permission);
+            stage_ = phase_ == "interrupt" ? RequestFull : Created;
+            sessions_->NewThread(projects_->ActiveProjectId(), "local",
+                                 stage_ == RequestFull ? QStringLiteral("workspace-write") : permission);
             return;
         }
         const auto rows = state["threads"].toArray();
+        if (phase_ == "steer" && stage_ != Created) return controlTurn(state);
         if (stage_ == AddEmpty || stage_ == InspectEmpty) {
             if (state["projectId"].toString().isEmpty()) return;
             if (stage_ == InspectEmpty) return inspectEmpty();
@@ -379,7 +476,7 @@ class RealClientView final : public AgentApp::IAgentView {
         }
         if (stage_ == Sent && phase_ == "stop" && !activity_.isEmpty() && state["busy"].toBool()) {
             stage_ = Stopping;
-            sessions_->Stop();
+            sessions_->Stop(state["threadId"].toString(), state["activeTurnId"].toString());
             return;
         }
         if (phase_ == "erase-empty") {
@@ -388,10 +485,33 @@ class RealClientView final : public AgentApp::IAgentView {
         }
         if (phase_ == "restore" && stage_ != Restored && !state["error"].toString().isEmpty())
             throw std::runtime_error(state["error"].toString().toStdString());
-        if (!state["canSend"].toBool()) return;
+        if (state["busy"].toBool() || awaitingSubmission_ || !state["canSend"].toBool()) return;
+        if (stage_ == Sent || stage_ == Stopping) {
+            if (endedTurns_.isEmpty()) return;
+            const auto input = nativeInputs_.at(0).toObject();
+            if (endedTurns_.size() != 1 || startedTurns_ != endedTurns_ || submitted_.size() != 1
+                || nativeInputs_.size() != 1 || input["turn"] != endedTurns_.first()
+                || input["thread"] != state["threadId"] || input["client"] != submitted_.first())
+                throw std::runtime_error("Submission did not match one user message on its original turn");
+        }
+        if (state["permissionConfirmed"] != true || state["permissionPending"] != false)
+            throw std::runtime_error("Input became available before native permission confirmation");
         if (state["projectId"] != projects_->ActiveProjectId() || state["profileId"] != "local"
             || state["threadId"].toString().isEmpty() || !state["error"].toString().isEmpty())
             throw std::runtime_error("Invalid native session binding");
+        if (phase_ == "restore" || stage_ == Followup) {
+            for (const auto& entry : state["messages"].toArray()) {
+                const auto row = entry.toObject();
+                if (!row["outputDeferred"].toBool()) continue;
+                if (row["outputLoading"].toBool()) return;
+                const auto key = QString::number(stage_) + "/" + state["threadId"].toString();
+                if (row["role"] != "tool" || row["id"] != "edit_fixture" || row["turnId"].toString().isEmpty()
+                    || row["outputType"] != "commandExecution" || deferredReads_.contains(key))
+                    throw std::runtime_error("Deferred command was misidentified or still empty after a native read");
+                deferredReads_.append(key);
+                return sessions_->ReadOutput(row["turnId"].toString(), row["id"].toString());
+            }
+        }
         if (phase_ == "restore" && stage_ != Restored) return historyStep(state, rows);
         const auto row = rows.isEmpty() ? QJsonObject{} : rows.first().toObject();
         const auto id = state["threadId"].toString();
@@ -402,11 +522,14 @@ class RealClientView final : public AgentApp::IAgentView {
         if (row["operationPending"].toBool()) return;
         if (stage_ == Restored) {
             if (!state["canRemoveProject"].toBool()) return;
-            if (id != qEnvironmentVariable("AGENT_REAL_THREAD") || state["permission"] != "workspace-write"
-                || row["title"] != QStringLiteral("离线改名验证"))
+            if (id != qEnvironmentVariable("AGENT_REAL_THREAD") || state["permission"] != "danger-full-access"
+                || state["planMode"] != false || row["title"] != QStringLiteral("离线改名验证"))
                 throw std::runtime_error("Wrong persisted source for history actions");
             history_["original"] = QJsonObject{{"thread", id}, {"messages", state["messages"]}};
-            return historyAction("search", "absent-history-title", NoMatch);
+            // Only change collaboration mode. The resulting native settings
+            // notification independently reports the existing access policy.
+            stage_ = CheckPlan;
+            return sessions_->SetPlanMode(true);
         }
         if (stage_ == Reopen) {
             if (!state["canRemoveProject"].toBool()) return;
@@ -463,21 +586,31 @@ class RealClientView final : public AgentApp::IAgentView {
             sessions_->RenameThread(id, QStringLiteral("离线改名验证"));
             return;
         }
+        if (stage_ == RequestFull) {
+            if (state["permission"] != "workspace-write" || !state["messages"].toArray().isEmpty())
+                throw std::runtime_error("Unexpected access before explicit confirmation");
+            grantThread_ = id;
+            stage_ = Created;
+            return sessions_->SetPermission("danger-full-access");
+        }
         if (stage_ == Created) {
+            if (!grantThread_.isEmpty() && (id != grantThread_ || permissions_ != QStringList{"dangerFullAccess"}))
+                throw std::runtime_error("Full access not confirmed on the original thread");
             if (!state["messages"].toArray().isEmpty() || state["permission"] != permission)
                 throw std::runtime_error("Unexpected initial thread state");
             if (row["title"] != QStringLiteral("新会话"))
                 throw std::runtime_error("Unnamed thread must have a human-readable title");
             stage_ = Sent;
-            sessions_->Send("Exercise the local fixture once.");
+            submit("Exercise the local fixture once.");
             return;
         }
         if (stage_ == Followup) {
             beforeFollowup_ = state["messages"].toArray();
-            if (beforeFollowup_.isEmpty() || state["permission"] != "workspace-write")
+            if (beforeFollowup_.isEmpty() || id != qEnvironmentVariable("AGENT_REAL_THREAD")
+                || state["permission"] != "danger-full-access")
                 throw std::runtime_error("Missing interrupted history or incorrect restored permissions");
             stage_ = Sent;
-            sessions_->Send("Return a fresh status without running any command.");
+            submit("Return a fresh status without running any command.");
             return;
         }
 
@@ -486,6 +619,9 @@ class RealClientView final : public AgentApp::IAgentView {
 
     void finish(const QJsonObject& state, const QJsonObject& row) {
         const QJsonObject result{{"thread", state["threadId"]}, {"messages", state["messages"]},
+                                 {"nativeInputs", nativeInputs_}, {"endedTurns", QJsonArray::fromStringList(endedTurns_)},
+                                 {"submittedIds", QJsonArray::fromStringList(submitted_)},
+                                 {"deferredReads", QJsonArray::fromStringList(deferredReads_)},
                                  {"project", state["projectId"]}, {"previousProject", previousProject_},
                                  {"permissions", QJsonArray::fromStringList(permissions_)},
                                  {"emptyBinding", emptyBinding_}, {"deletedReadFailed", deletedReadFailed_},

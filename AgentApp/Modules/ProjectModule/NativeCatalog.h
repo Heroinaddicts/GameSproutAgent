@@ -17,7 +17,7 @@ public:
     NativeCatalog(ICodexAdapterModule& adapter, Changed changed)
         : adapter_(adapter), changed_(std::move(changed)) {}
 
-    void Sync(const AgentModelSettings& settings) {
+    void Sync(const AgentModelSettings& settings, bool selectDefault) {
         QMap<QString,QString> endpoints;
         QString selected;
         for (const auto& profile : settings.profiles) {
@@ -26,20 +26,28 @@ public:
             if (profile.id == settings.defaultId) selected = id;
         }
         // Key, model, label and window changes belong to individual threads.
-        if (endpoints == endpoints_ && selected == selected_ && error_.isEmpty()) return;
-        if (selected_ != selected) defaultConfirmed_ = false;
+        if (endpoints == endpoints_ && selected == defaultProvider_ && error_.isEmpty()) return;
+        defaultProvider_.clear();
         endpoints_ = std::move(endpoints);
-        selected_ = std::move(selected);
+        requested_ = std::move(selected);
+        selectDefault_ = selectDefault;
         confirmed_.removeIf([this](const QString& id) { return !endpoints_.contains(id); });
         error_.clear();
         ++revision_;
         if (!busy_) Read(Stage::Inspect);
     }
 
-    bool Confirmed(const AgentModelProfile& profile, bool useDefault, QString& error) const {
+    QString DefaultId(const AgentModelSettings& settings) const {
+        if (!defaultProvider_.isEmpty())
+            for (const auto& profile : settings.profiles)
+                if (NativeProvider::ProviderId(profile) == defaultProvider_) return profile.id;
+        return {};
+    }
+
+    bool Confirmed(const AgentModelProfile& profile, QString& error) const {
         // Changing the desktop default does not revoke a running thread's
         // already verified, explicit provider binding.
-        if ((!useDefault || defaultConfirmed_) && confirmed_.contains(NativeProvider::ProviderId(profile))) return true;
+        if (confirmed_.contains(NativeProvider::ProviderId(profile))) return true;
         error = error_.isEmpty() ? QStringLiteral("Codex 正在核对模型服务，请稍后再试。") : error_;
         return false;
     }
@@ -86,7 +94,7 @@ private:
                 query->cursors.insert(token);
                 return self->Page(query,token);
             }
-            if (!self->defaultConfirmed_ || self->selected_ != query->provider)
+            if (self->defaultProvider_ != query->provider)
                 return query->done({{"data",query->rows}},{});
             // The capabilities RPC has no provider parameter. Do not attribute
             // its response to any other service, even across a default change.
@@ -110,9 +118,9 @@ private:
     Changed changed_;
     QMap<QString,QString> endpoints_;
     QSet<QString> confirmed_;
-    QString selected_, error_;
+    QString requested_, defaultProvider_, error_;
     quint64 revision_ = 0;
-    bool busy_ = false, defaultConfirmed_ = false;
+    bool busy_ = false, selectDefault_ = false;
 
     void Finish(const QString& error) {
         busy_ = false;
@@ -144,9 +152,10 @@ private:
     void Check(const QJsonObject& result, Stage stage) {
         if (!result.value("data").isArray() || result.value("defaultProviderId").toString().isEmpty())
             return Finish(QStringLiteral("Codex 服务目录响应不完整，无法核对模型服务。"));
+        const auto rows = result.value("data").toArray();
         QSet<QString> seen;
         QSet<QString> matched;
-        for (const auto& value : result.value("data").toArray()) {
+        for (const auto& value : rows) {
             const auto row = value.toObject();
             const auto id = row.value("id").toString();
             if (!endpoints_.contains(id)) continue;
@@ -163,9 +172,16 @@ private:
         }
         // Never replace an existing conflicting identity, adopt an external
         // auth source or touch entries outside the selected profile set.
-        defaultConfirmed_ = result.value("defaultProviderId") == selected_;
+        const auto active = result.value("defaultProviderId").toString();
         confirmed_ = matched;
         if (stage == Stage::Inspect) {
+            // Only a pristine native catalog may be initialized automatically.
+            // An unrelated or unrecognized selection requires an explicit save.
+            if (rows.size() == 1 && seen.isEmpty()) {
+                const auto initial = rows.first().toObject();
+                if (initial["id"] == active && initial["settings"].toObject()["type"] == "openai" &&
+                    initial["baseUrl"].isNull()) selectDefault_ = true;
+            }
             QJsonArray edits;
             for (auto it = endpoints_.cbegin(); it != endpoints_.cend(); ++it) {
                 if (seen.contains(it.key())) continue;
@@ -176,11 +192,17 @@ private:
             if (!edits.isEmpty())
                 return Request("config/batchWrite",{{"edits",edits}},Stage::Registered,true);
         }
-        if (!defaultConfirmed_ && matched.contains(selected_) && stage != Stage::Selected &&
-            result.value("canChangeDefault").toBool())
-            return Request("modelProvider/default/set",{{"providerId",selected_}},Stage::Selected,true);
-        if (!defaultConfirmed_ || confirmed_.size() != endpoints_.size())
-            return Finish(QStringLiteral("部分 Codex 模型服务或默认选择与已保存设置不一致，已停用未核实的服务。"));
+        if (selectDefault_ && active != requested_) {
+            if (matched.contains(requested_) && stage != Stage::Selected &&
+                result.value("canChangeDefault") == QJsonValue(true))
+                return Request("modelProvider/default/set",{{"providerId",requested_}},Stage::Selected,true);
+            return Finish(QStringLiteral("Codex 未确认请求的默认服务，请明确选择已核实的模型服务。"));
+        }
+        if (!matched.contains(active))
+            return Finish(QStringLiteral("Codex 的默认服务未绑定到可用配置，请明确选择已核实的模型服务。"));
+        defaultProvider_ = active;
+        if (confirmed_.size() != endpoints_.size())
+            return Finish(QStringLiteral("部分 Codex 模型服务与已保存设置不一致，已停用未核实的服务。"));
         Finish({});
     }
 };

@@ -66,8 +66,8 @@ def verify(args, root):
         if not any(row["id"] == "openai" for row in catalog["data"]):
             raise AssertionError("The native provider list lost an unrelated provider")
         if providers:
-            target = "remote" if phase == "cold" else "local"
-            if catalog["defaultProviderId"] != providers[target]:
+            target = "remote" if phase in {"cold", "native"} else "local"
+            if catalog["defaultProviderId"] != ("openai" if phase == "locked" else providers[target]):
                 raise AssertionError("Native and desktop defaults disagree")
 
     launch("seed")
@@ -103,6 +103,14 @@ def verify(args, root):
     launch("rotated", ("thread/resume", "remote"))
     launch("cleared", ("thread/start", "local"), ("thread/start", "remote"))
     catalog = json.loads(catalog_path.read_bytes())
+    # A local selection request must not override a verified native choice on restart.
+    saved = state.read_bytes()
+    catalog_path.write_bytes(json.dumps(dict(catalog, defaultProviderId="openai", canChangeDefault=False)).encode())
+    launch("locked", ("thread/start", "local"), ("thread/start", "remote"))
+    catalog_path.write_bytes(json.dumps(dict(catalog, defaultProviderId=providers["remote"])).encode())
+    launch("native", ("thread/start", "remote"), ("thread/start", "local"))
+    if state.read_bytes() != saved:
+        raise AssertionError("A native default change rewrote the local provider definitions")
     remote = next(row for row in catalog["data"] if row["id"] == providers["remote"])
     remote["settings"]["auth"] = {"mode": "environmentVariable", "envKey": "OPENAI_API_KEY"}
     conflict = json.dumps(catalog).encode()

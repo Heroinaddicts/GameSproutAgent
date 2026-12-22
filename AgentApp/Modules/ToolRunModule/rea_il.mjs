@@ -3,36 +3,23 @@ const ilLabel = n => "IL_" + n.toString(16).padStart(4, "0");
 // Use REA's byte readers directly. A method search needs no body decoding,
 // and selecting a MethodDef reads only its body, never a target dependency.
 async function inspectIl(data, { method, query, limit, offset = 0 }) {
-    const { readManagedPeLayout } = await import("./dist/domain/managed/managedPeReader.js");
-    const pe = readManagedPeLayout(data);
-    if (!pe.cli) return { ok: false, code: pe.cliIssue ? "PARSE_FAILED" : "UNSUPPORTED_FORMAT" };
-    if (!Number.isSafeInteger(offset) || offset < 0) throw Error();
-    const { readManagedMetadataLayout } = await import("./dist/domain/managed/managedMetadataLayout.js");
-    const { managedDecodeBudget } = await import("./dist/domain/managed/managedDecodeBudget.js");
-    const { readTypeMemberListFacts } = await import("./dist/domain/managed/managedTypeMemberLists.js");
-    const { readTypeDefinitions } = await import("./dist/domain/managed/managedMemberInspectorCore.js");
-    const { readManagedTypeNesting } = await import("./dist/domain/managed/managedTypeNesting.js");
-    const { memberDeclaringTypeRowLookup } = await import("./dist/domain/managed/managedMemberOwnership.js");
+    const context = await managedDeclarations(data);
+    if (!context) return { ok: false, code: "UNSUPPORTED_FORMAT" };
+    const { pe, layout, defs: types, parsed, issues, budget, ownerFor } = context;
+    const { enclosing } = parsed.nesting;
+    const { MAX_TYPE_NESTING_DEPTH } = await import("./dist/domain/managed/managedSignatureTypeNames.js");
     const { readMethodDefinitionName, readMethodDefinitionRow } = await import("./dist/dotnet/ManagedMethodDefinitionRows.js");
-    const { rva, size } = pe.cli.metadata;
-    const layout = readManagedMetadataLayout(data, pe.rvaToOffset(rva, size, "cli.metadata"), size);
-    const budget = managedDecodeBudget(layout);
-    const count = layout.table(6)?.rowCount ?? 0;
+    const count = context.count(6);
     const selected = typeof method === "string" && /^0x06[0-9a-fA-F]{6}$/.test(method)
         ? Number.parseInt(method.slice(4), 16) : 0;
     if (method !== undefined && (!selected || selected > count))
         return { ok: false, code: "METHOD_NOT_FOUND" };
-    const issues = [];
-    const members = readTypeMemberListFacts(data, layout);
-    const types = readTypeDefinitions(data, layout, issues, members);
-    const { enclosing } = readManagedTypeNesting(data, layout, issues);
-    const owner = memberDeclaringTypeRowLookup(data, layout, 6, members);
-    if (issues.length) throw Error();
+    const owner = ownerFor(6);
     function typeName(row) {
         const names = [];
         while (row) {
             const type = types[row - 1];
-            if (!type?.fullName || names.length >= 64) throw Error();
+            if (!type?.fullName || names.length >= MAX_TYPE_NESTING_DEPTH) throw Error();
             // A long name can be shared across nested types and many methods.
             // Charge the composed UTF-16 text before joining or case-folding it.
             budget.reserve(2 * type.fullName.length, type.source.rowOffset);
@@ -87,6 +74,7 @@ async function inspectIl(data, { method, query, limit, offset = 0 }) {
     const typeRef = managedTypeReferences(data, layout, issues);
     // Names are hints alongside the exact build-local token. Keep ldstr as a
     // token: this view does not read or expose the contents of the #US heap.
+    const fieldOwner = ownerFor(4);
     function referenceName({ table, row }) {
         if (row < 1 || row > (layout.table(table)?.rowCount ?? 0)) return "";
         if (table === 1) {
@@ -95,7 +83,6 @@ async function inspectIl(data, { method, query, limit, offset = 0 }) {
         }
         if (table === 2) return typeName(row);
         if (table === 4) {
-            const fieldOwner = memberDeclaringTypeRowLookup(data, layout, 4, members);
             return typeName(fieldOwner(row)) + "::" + readFieldDefinitionName(data, layout, readFieldDefinitionRow(data, layout, row));
         }
         if (table === 6) return methodName(row, readMethodDefinitionRow(data, layout, row));

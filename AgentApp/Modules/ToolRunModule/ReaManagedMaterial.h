@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QRegularExpression>
 #include <QStringList>
 
@@ -84,6 +85,27 @@ inline Report verification(const QJsonObject& evidence,const QJsonObject& input,
         (!accepted && verified) || declarations!=result.value("pinvoke_imports").toArray().size() ||
         qint64(verified)+summary.value("inferred").toInt()+summary.value("unresolved").toInt()+
             summary.value("contradicted").toInt()!=declarations) return {};
+    // The ordinal is in the official declaration list. Do not project names,
+    // native candidates, tokens, paths or provider explanations from material.
+    static const QMap<QString,QStringList> bases{
+        {"verified",{"exact-export-name","exact-function-name"}},
+        {"inferred",{"decorated-name-candidate"}},
+        {"unresolved",{"no-native-candidate","unsupported-native-evidence","module-identity-unknown"}},
+        {"contradicted",{"module-mismatch"}}};
+    QMap<QString,int> observed;
+    int index=0;
+    for (const auto& value : result.value("pinvoke_imports").toArray()) {
+        ++index;
+        const auto item=value.toObject();
+        const auto state=item.value("status").toString(),basis=item.value("basis").toString();
+        if (!bases.value(state).contains(basis) || !item.value("candidates").isArray()) return {};
+        ++observed[state];
+        if (state!="verified")
+            out.rows << QStringLiteral("P/Invoke #%1 · %2 · %3 · candidates=%4")
+                .arg(index).arg(state,basis).arg(item.value("candidates").toArray().size());
+    }
+    for (auto it=bases.cbegin();it!=bases.cend();++it)
+        if (observed.value(it.key())!=summary.value(it.key()).toInt()) return {};
     out.partial=coverage!="complete-within-inputs";
     if (!out.partial && (unsupported || source.value("coverage_state")!="complete")) return {};
     out.conclusion=QStringLiteral("coverage=%1 · ").arg(coverage);

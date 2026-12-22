@@ -1,7 +1,9 @@
 #pragma once
+#include "ReaStaticProjection.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QMap>
 #include <QRegularExpression>
 #include <QStringList>
 
@@ -44,10 +46,64 @@ inline QStringList managedRows(const QString& id,const QJsonObject& result) {
     const auto status = coverage.value("status").toString(coverage.value("state").toString());
     if (status=="unavailable") return {};
     if (comparison) {
-        // This producer compares all reported members. The separate local
-        // public API view has different scope and matching rules.
+        // REA owns the pairing, including non-public and ambiguous entries.
         rows.append(QStringLiteral(".NET · 基准 → 对比 · 全部已报告的方法与字段"));
-        if (!counts(summary,{"unchanged","changed","added","removed","unknown"})) return {};
+        const QStringList statuses{"unchanged","changed","added","removed","unknown"};
+        if (!counts(summary,statuses)) return {};
+        static const QStringList dimensions{"metadata","signature","cil","opcode-shape","call-shape","call-target",
+            "field-shape","field-target","exception-shape","exception-target","availability","body-coverage"};
+        QMap<QString,int> observed;
+        for (const auto& group : QStringList{"methods","fields"}) {
+            if (!result.value(group).isArray()) return {};
+            for (const auto& value : result.value(group).toArray()) {
+                const auto item=value.toObject();
+                const auto state=item.value("status").toString();
+                if (!statuses.contains(state)) return {};
+                ++observed[state];
+                QStringList names,changes;
+                if (group=="methods" && !item.value("dimensions").isArray()) return {};
+                for (const auto& dimension : item.value("dimensions").toArray()) {
+                    if (!dimensions.contains(dimension.toString())) return {};
+                    changes << dimension.toString();
+                }
+                // An ambiguous group is one unknown comparison, not a guessed
+                // pair. REA intentionally leaves both member identities null.
+                const auto match=item.value("match").toObject();
+                const bool unnamed=item.value("left").isNull() && item.value("right").isNull();
+                if (unnamed || match.value("status")=="ambiguous") {
+                    static const QStringList bases{"exact-il-signature","exact-signature",
+                                                   "structural-method-shape","field-signature"};
+                    const auto basis=match.value("basis").toString();
+                    if (!unnamed || state!="unknown" || match.value("status")!="ambiguous" ||
+                        match.value("confidence")!="unknown" || !bases.contains(basis)) return {};
+                    const auto candidates=[](const QJsonArray& tokens) {
+                        static const QRegularExpression token(QStringLiteral(R"(\A0x[0-9a-f]{8}\z)"));
+                        for (const auto& candidate : tokens)
+                            if (!token.match(candidate.toString()).hasMatch()) return qsizetype(0);
+                        return tokens.size();
+                    };
+                    const auto left=candidates(match.value("candidate_left_tokens").toArray());
+                    const auto right=candidates(match.value("candidate_right_tokens").toArray());
+                    if (!left || !right) return {};
+                    rows << QStringLiteral("unknown · %1 · ambiguous · %2 · 基准候选 %3 · 对比候选 %4")
+                        .arg(group,basis).arg(left).arg(right);
+                    continue;
+                }
+                if (state=="unchanged") continue;
+                for (const auto& side : QStringList{"left","right"}) {
+                    if (item.value(side).isNull()) continue;
+                    const auto member=item.value(side).toObject();
+                    if (member.isEmpty()) return {};
+                    const auto name=declaration(member.value("declaring_type"))+"::"+declaration(member.value("name"));
+                    if (!names.contains(name)) names << name;
+                }
+                if (names.isEmpty()) return {};
+                const auto suffix=changes.isEmpty() ? QString{} : " · "+changes.join(", ");
+                rows << state+" · "+group+" · "+names.join(QStringLiteral(" → "))+suffix;
+            }
+        }
+        for (const auto& state : statuses)
+            if (observed.value(state)!=summary.value(state).toInt()) return {};
     } else if (id=="inspect_managed_artifact" || id=="inspect_managed_members") {
         const auto metadata = summary.value("metadata").toObject();
         const auto reported = summary.value("reported_counts").toObject();

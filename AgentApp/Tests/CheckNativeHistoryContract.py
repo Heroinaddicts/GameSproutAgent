@@ -206,7 +206,7 @@ def unavailable(server, root, thread, *, loaded=False):
                    dict(code=-32600, message=f"no rollout found for thread id {thread}"))
 
 
-def compare_pages(server, turns, thread, method, turn=None):
+def compare_pages(server, turns, thread, method, turn=None, initial=None):
     params = page_params(thread, method, turn)
     if method == PAGES[0]:
         expected = [dict(row, items=[], itemsView="notLoaded") for row in reversed(turns)]
@@ -216,6 +216,16 @@ def compare_pages(server, turns, thread, method, turn=None):
     seen = set()
     for index in range(max(1, len(expected))):
         page = server.request(method, params)
+        if initial is not None and index == 0:
+            if turns:
+                assert page["itemsRevision"]
+            else:
+                assert page["itemsRevision"] is None
+            assert all(row["metadata"] is None for row in page["data"])
+            assert initial == dict(data=[{k: v for k, v in row.items() if k != "metadata"}
+                                         for row in page["data"]],
+                                   nextCursor=page["nextCursor"], backwardsCursor=page["backwardsCursor"])
+            page = initial  # Follow the exact cursor supplied by resume.
         rows = page["data"]
         assert isinstance(rows, list) and len(rows) == int(bool(expected)), method + " page size"
         if rows:
@@ -244,14 +254,16 @@ def resume(server, root, thread, turns, pending):
     check_queue(server, thread, pending)
     server.request("thread/queue/start", start_params(root, thread, pending),
                    dict(code=-32600, message="resume the thread before starting a queued message"))
-    params = dict(settings(root), threadId=thread, excludeTurns=True)
+    initial = page_params(thread, PAGES[0])
+    del initial["threadId"]
+    params = dict(settings(root), threadId=thread, excludeTurns=True, initialTurnsPage=initial)
     response = server.request("thread/resume", params)
     assert response["modelProvider"] == "gamesprout" and response["model"] == MODEL, "unexpected model route"
     restored = response["thread"]
     assert restored["id"] == thread and restored["turns"] == [], "resume hydration"
     assert restored["status"]["type"] == "idle", "resume status"
     for method in PAGES:
-        compare_pages(server, turns, thread, method)
+        compare_pages(server, turns, thread, method, initial=response["initialTurnsPage"] if method == PAGES[0] else None)
     for turn in turns:
         compare_pages(server, turns, thread, PAGES[1], turn["id"])
     check_queue(server, thread, pending)

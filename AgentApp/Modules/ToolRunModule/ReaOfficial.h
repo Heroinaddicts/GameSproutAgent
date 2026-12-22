@@ -14,6 +14,7 @@
 #include <QSet>
 
 #include <QCryptographicHash>
+#include <QFile>
 #include <QScopeGuard>
 #include <QJsonDocument>
 #include <QProcess>
@@ -63,7 +64,11 @@ inline QString mobileSuffix(const QString& id,const QString& path) {
     return {};
 }
 
-inline QStringList graphRows(const QString& id,const QJsonObject& result) {
+inline QString filteredGraphScope() {
+    return QStringLiteral("已筛选成员 · 原生接口计数覆盖程序集，仅列关联明细");
+}
+
+inline QStringList graphRows(const QString& id,const QJsonObject& result,bool filteredMembers) {
     QStringList rows;
     if (mobileGraph(id)) {
         const auto groups=result.value("components").toObject();
@@ -98,27 +103,50 @@ inline QStringList graphRows(const QString& id,const QJsonObject& result) {
     if (nodes.isEmpty() || !graph.value("edges").isArray() ||
         counts.value("graph_nodes").toInt(-1)!=nodes.size() || counts.value("graph_edges").toInt(-1)!=edges.size())
         return {};
-    rows << QStringLiteral(".NET · 静态应用图");
-    for (const auto& key : QStringList{"graph_nodes","graph_edges","types","methods","fields","calls","field_accesses"}) {
+    rows << (filteredMembers ? QStringLiteral(".NET · ")+filteredGraphScope()
+                             : QStringLiteral(".NET · 程序集、成员与原生接口静态应用图"));
+    for (const auto& key : QStringList{"graph_nodes","graph_edges","assemblies","modules","types","methods",
+                                      "fields","calls","field_accesses","pinvoke_imports","native_implementations"}) {
         const int count=counts.value(key).toInt(-1);
         if (count<0) return {};
         rows << key+"="+QString::number(count);
+    }
+    // REA filters the member source but the boundary source spans the whole
+    // assembly. Only REA's explicit method associations establish ownership.
+    QSet<QString> methods,associated;
+    if (filteredMembers) {
+        for (const auto& value : nodes) {
+            const auto node=value.toObject();
+            if (node.value("kind")=="managed-method") methods.insert(node.value("node_id").toString());
+        }
+        for (const auto& value : edges) {
+            const auto edge=value.toObject();
+            if (methods.contains(edge.value("source_node_id").toString()))
+                associated.insert(edge.value("target_node_id").toString());
+        }
     }
     QMap<QString,QString> labels;
     for (const auto& value : nodes) {
         const auto node=value.toObject();
         const auto key=node.value("node_id").toString();
+        const auto kind=node.value("kind");
         const auto facts=node.value("observations").toArray();
         if (key.isEmpty() || labels.contains(key) || facts.isEmpty()) return {};
+        if (filteredMembers && (kind=="managed-native-implementation" || kind=="managed-pinvoke-import") &&
+            !associated.contains(key)) {
+            labels.insert(key,QString{});
+            continue;
+        }
         const auto label=declaration(facts.first().toObject().value("label"));
         labels.insert(key,label);
-        rows << declaration(node.value("kind"))+" · "+label;
+        rows << declaration(kind)+" · "+label;
     }
     for (const auto& value : edges) {
         const auto edge=value.toObject();
-        const auto from=labels.value(edge.value("source_node_id").toString());
-        const auto to=labels.value(edge.value("target_node_id").toString());
-        if (from.isEmpty() || to.isEmpty()) return {};
+        const auto source=edge.value("source_node_id").toString(),target=edge.value("target_node_id").toString();
+        if (!labels.contains(source) || !labels.contains(target)) return {};
+        const auto from=labels.value(source),to=labels.value(target);
+        if (from.isEmpty() || to.isEmpty()) continue;
         rows << from+" → "+to+" · "+declaration(edge.value("relation"));
     }
     return rows;
@@ -219,8 +247,7 @@ inline QJsonObject fileArguments(const QString& id,const QString& path) {
     return args;
 }
 
-// One request, one local server. Nothing is persisted between calls. Read only
-// the bundled package and this call's fixed-name copies, never the live tree.
+// A server sees only the bundled package and its pinned snapshot, never the live tree.
 class Session final {
     // Keep the child directory pinned until the server and its handles close.
     // The enclosing Scratch owns cleanup, including cancellation and failed starts.
@@ -228,12 +255,11 @@ class Session final {
     QString apkOperation;
     QProcess child;
     const ToolProcess::Trace& trace;
+    static constexpr int RequestMs=25000;
     ToolProcess::Budget budget;
     ToolProcess::Outcome fault = ToolProcess::Outcome::Failed;
-    const std::function<bool()> stopped;
-    QByteArray buffer;
+    std::function<bool()> stopped;
     qsizetype received=0,diagnostics=0;
-    int sequence=0;
     QString error;
 
     // Include result validation in the RPC outcome. A well-formed envelope
@@ -267,43 +293,36 @@ class Session final {
         }
         return error.isEmpty();
     }
-    QJsonObject rpc(const QString& method,const QJsonObject& params,bool notify=false) {
-        if (!active()) return {};
-        QJsonObject request{{"jsonrpc","2.0"},{"method",method},{"params",params}};
-        if (!notify) request["id"]=++sequence;
-        const auto bytes=QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';
-        if (child.write(bytes)!=bytes.size()) return fail("REA_INPUT_FAILED");
-        if (notify) return {};
-        qsizetype scanned=0;
+    QJsonObject readResult() {
+        QByteArray buffer;
         for (;;) {
             if (!active()) return {};
             const auto chunk=child.readAllStandardOutput();
             received+=chunk.size();
             diagnostics+=child.readAllStandardError().size();
             if (received>16*1024*1024 || diagnostics>64*1024) return fail("REA_OUTPUT_LIMIT");
+            const auto end=chunk.indexOf('\n');
             buffer+=chunk;
-            const auto end=buffer.indexOf('\n',scanned);
             if (end<0) {
                 if (child.state()==QProcess::NotRunning) return fail("REA_PROCESS_FAILED");
-                scanned=buffer.size();
                 child.waitForReadyRead(budget.slice(40));
                 continue;
             }
-            const auto reply=QJsonDocument::fromJson(QByteArray::fromRawData(buffer.constData(),end)).object();
-            if (!active()) return {};
-            buffer.remove(0,end+1);
-            scanned=0;
-            if (reply["jsonrpc"]!="2.0") return fail("REA_INVALID_RESULT");
-            if (!reply.contains("id") && reply["method"].toString().startsWith("notifications/")) continue;
-            if (reply["id"].toInt()!=sequence || reply.contains("error") || !reply["result"].isObject())
-                return fail("REA_INVALID_RESULT");
-            return reply["result"].toObject();
+            // The shared SDK client emits exactly one result per operation.
+            if (end+1!=chunk.size()) return fail("REA_INVALID_RESULT");
+            const auto reply=QJsonDocument::fromJson(buffer);
+            if (!reply.isObject()) return fail("REA_INVALID_RESULT");
+            return active() ? reply.object() : QJsonObject{};
         }
     }
     QJsonObject invoke(const QString& id,const QJsonObject& arguments) {
         if (!ReaViews::officialEntry(id) || (apkPin ? id!=apkOperation : needsApkCopy(id)))
             return fail("REA_INVALID_RESULT");
-        const auto result=rpc("tools/call",{{"name",id},{"arguments",arguments}});
+        if (!active()) return {};
+        const QJsonObject request{{"name",id},{"arguments",arguments}};
+        const auto bytes=QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';
+        if (child.write(bytes)!=bytes.size()) return fail("REA_INPUT_FAILED");
+        const auto result=readResult();
         if (result["isError"].toBool()) {
             const auto content=result["content"].toArray();
             if (content.isEmpty()) return fail("PARSE_FAILED");
@@ -328,9 +347,23 @@ class Session final {
 
 public:
     Session(std::function<bool()> stop,const ToolProcess::Trace& operation): trace(operation), stopped(std::move(stop)) {}
-    ~Session() { ToolProcess::stop(child,trace,1500); }
+    ~Session() {
+        // Give the SDK a chance to close the REA session on EOF within the
+        // existing stop budget. Cancellation still terminates immediately.
+        const int graceful=error.isEmpty() ? 250 : 0;
+        ToolProcess::stop(child,trace,1500-graceful,graceful);
+    }
     QString status() const { return error; }
     const ToolProcess::Budget& window() const { return budget; }
+    // Only the snapshot owner may begin a new page, never a subsequent tool
+    // call in the same request. A failed connection cannot be revived.
+    bool beginRequest(std::function<bool()> stop) {
+        if (!error.isEmpty() || child.state()!=QProcess::Running) return false;
+        stopped=std::move(stop);
+        budget=ToolProcess::Budget(RequestMs);
+        received=diagnostics=0;
+        return active();
+    }
     bool start(const QString& node,const QString& package,const ToolProcess::Scratch& scratch,
                const QString& operation={}) {
         const auto temp=QDir::toNativeSeparators(scratch.path());
@@ -360,32 +393,41 @@ public:
             for (const auto key : {"TEMP","TMP","TMPDIR"}) env.insert(key,privateTemp);
             args << "--allow-fs-write="+privateTemp;
         }
+        QFile script(":/gamesprout/rea/rea_mcp.mjs");
+        if (!script.open(QIODevice::ReadOnly) || script.size()<=0) {
+            fail("REA_START_FAILED");
+            return false;
+        }
+        const auto runner=QString::fromUtf8(script.readAll())+
+            QStringLiteral("\nawait reaSession(process.argv[1],process.argv.slice(2),%1).catch(()=>{process.exitCode=1});")
+                .arg(RequestMs);
         args << "--no-addons" << "--no-global-search-paths" << "--disallow-code-generation-from-strings"
-             << "--max-old-space-size=192" << QDir(package).filePath("scripts/rea.mjs") << "mcp";
+             << "--max-old-space-size=192" << "--input-type=module" << "--eval" << runner << package;
+        for (const auto& entry : ReaViews::official())
+            if (apkPin ? entry.id==apkOperation : !needsApkCopy(entry.id)) args << entry.id;
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(scratch.path());
         // One absolute budget for startup, handshake and all tool calls,
         // including both input inspections and the final comparison.
-        budget=ToolProcess::Budget(25000);
+        budget=ToolProcess::Budget(RequestMs);
         const auto started=ToolProcess::start(child,node,args,stopped,trace,"rea_start",2000);
         if (started!=ToolProcess::Outcome::End) {
             fail(started==ToolProcess::Outcome::Cancelled ? "CANCELLED" : "REA_START_FAILED");
             return false;
         }
         RequestPhase phase(*this,"rea_initialize");
-        const auto hello=rpc("initialize",{{"protocolVersion","2025-06-18"},{"capabilities",QJsonObject{}},
-            {"clientInfo",QJsonObject{{"name","AgentApp"},{"version","1.0"}}}});
-        const auto server=hello["serverInfo"].toObject();
-        if (hello["protocolVersion"]!="2025-06-18" || server["name"]!="rea" || server["version"]!="7.1.0") {
+        if (!readResult().value("ready").toBool()) {
             fail("REA_INVALID_RESULT");
             return false;
         }
-        rpc("notifications/initialized",{},true);
         return phase.complete();
     }
-    QJsonObject inspect(const QString& id,const QString& path,const QString& sha,bool retained=false) {
+    static ToolProcess::Budget projectionWindow() { return ToolProcess::Budget(RequestMs); }
+    QJsonObject inspect(const QString& id,const QString& path,const QString& sha,bool retained=false,
+                        const QJsonArray& typeNames={}) {
         RequestPhase phase(*this);
         auto args=fileArguments(id,path);
+        if (id=="inspect_managed_members" && !typeNames.isEmpty()) args["type_names"]=typeNames;
         if (retained) {
             args.remove("view");
             args["detail"]="summary";
@@ -415,7 +457,7 @@ public:
     // The only source is this server's own verified summary. Never accept
     // inline records, evidence files or references supplied by the client.
     QJsonObject project(const QString& id,const QJsonObject& source,const QString& sha,
-                        const QJsonObject& request) {
+                        const QJsonObject& request,const QString& artifact,const QString& boundaries) {
         RequestPhase phase(*this);
         const auto parent=source.value("parent_evidence_id").toString();
         const QJsonObject reference{{"kind","retained-evidence"},{"evidence_id",parent}};
@@ -423,7 +465,12 @@ public:
         const auto* collection=detail ? selection(request.value("query").toString()) : nullptr;
         QJsonObject args;
         if (collection) args={{"source",reference},{"view",collection->view(request)}};
-        else if (id=="project_managed_application_graph") args={{"managed_members",reference}};
+        else if (id=="project_managed_application_graph") {
+            if (!Material::validId(artifact) || !Material::validId(boundaries)) return fail("REA_INVALID_RESULT");
+            args={{"managed_members",reference},
+                  {"managed_artifact",QJsonObject{{"kind","retained-evidence"},{"evidence_id",artifact}}},
+                  {"managed_native_boundaries",QJsonObject{{"kind","retained-evidence"},{"evidence_id",boundaries}}}};
+        }
         else if (mobileGraph(id)) args={{"inventory_evidence",QJsonArray{reference}}};
         else return fail("REA_INVALID_RESULT");
         const auto evidence=invoke(id,args);
@@ -445,9 +492,14 @@ public:
                 data.value("source_evidence_ids")!=QJsonArray{parent} || data.value("root_sha256")!=sha ||
                 manifest.value("root_sha256")!=sha || data.value("root_format")!=manifest.value("root_format"))
                 return fail("REA_INVALID_RESULT");
-        } else if (params.value("managed_members_evidence_id")!=parent ||
-                   data.value("source_evidence")!=params || data.value("root_artifact_sha256")!=sha)
-            return fail("REA_INVALID_RESULT");
+        } else {
+            const QJsonObject sources{{"managed_artifact_evidence_id",artifact},{"managed_members_evidence_id",parent},
+                                      {"managed_native_boundaries_evidence_id",boundaries}};
+            const QJsonArray links{artifact,parent,boundaries};
+            if (params!=sources || data.value("source_evidence")!=sources || data.value("root_artifact_sha256")!=sha ||
+                evidence.value("evidence_links")!=links || data.value("evidence_links")!=links)
+                return fail("REA_INVALID_RESULT");
+        }
         return phase.complete() ? data : QJsonObject{};
     }
 
@@ -675,8 +727,77 @@ inline Result runSpecial(const QString& node,const QString& package,const ReaVie
     return projectPage(entry,request,rows,partial,server.window());
 }
 
+// A snapshot belongs to a single worker and authorization. Only REA owns the
+// underlying Evidence. The client holds the validated references/summary and,
+// for operations with no native paging, the safe projection of one result.
+struct Snapshot final {
+    QByteArray key;
+    ToolProcess::Trace trace;
+    std::unique_ptr<ToolProcess::Scratch> scratch;
+    std::function<bool()> activeStop;
+    std::unique_ptr<Session> server;
+    QMap<QString,QJsonObject> sources;
+    QStringList paths,digests;
+    QString projection;
+    Material::Report projected;
+    bool reused=false;
+
+    Snapshot(const QByteArray& scope,const ToolProcess::Trace& operation,const QString& data)
+        : key(scope),trace(operation),scratch(std::make_unique<ToolProcess::Scratch>(trace,data)) {}
+
+    void close() {
+        server.reset();
+        sources.clear();
+        scratch.reset();
+    }
+    QJsonObject inspect(const QString& tool,bool summary,const QJsonArray& types,int index=0) {
+        const auto name=QString::number(index)+tool;
+        const auto found=sources.constFind(name);
+        if (found!=sources.cend()) {
+            reused=true;
+            return found.value();
+        }
+        const auto evidence=server->inspect(tool,paths.at(index),digests.at(index),summary,types);
+        if (!evidence.isEmpty()) sources.insert(name,evidence);
+        return evidence;
+    }
+    Result page(const ReaViews::Entry& entry,const QJsonObject& request,const ToolProcess::Budget& budget) const {
+        auto result=projectPage(entry,request,projected.rows,projected.partial,budget);
+        if (!projected.conclusion.isEmpty())
+            result.page["summary"]=result.page.value("summary").toString()+" · "+projected.conclusion;
+        return result;
+    }
+    Result project(const ReaViews::Entry& entry,const QJsonObject& request,Material::Report report) {
+        projection=entry.id;
+        projected=std::move(report);
+        return page(entry,request,server->window());
+    }
+};
+
+// Only collections with an equivalent native source can share a process.
+// A completed projection can serve other offsets after the process exits.
+struct Reuse {
+    enum Mode { NoReuse, Projection, Collection, Managed } mode=NoReuse;
+    QString source;
+};
+inline Reuse reusePolicy(const QString& id,const QString& query) {
+    if (!ReaViews::officialEntry(id) || !ReaViews::needsFile(id) || ReaViews::needsDirectory(id)) return {};
+    if (ReaViews::needsOther(id)) return {Reuse::Projection,id};
+    const auto tool=inputTool(id,query);
+    if (tool=="inspect_managed_artifact" || tool=="inspect_managed_members" ||
+        tool=="inspect_managed_native_boundaries") return {Reuse::Managed,{}};
+    if (id=="inspect_analysis_view") return {Reuse::Collection,tool};
+    // A direct summary may be the exact same producer as a collection. A
+    // full or differently scoped request must not stand in for that summary.
+    if (id==tool && fileArguments(id,{}).value("detail")=="summary") {
+        for (const auto& collection : ReaViews::collections())
+            if (collection.producer==id) return {Reuse::Collection,tool};
+    }
+    return {Reuse::Projection,id};
+}
+
 inline Result run(const QString& node,const QString& package,const ReaViews::Entry& entry,
-                  const QByteArray& input,const QJsonObject& request,const ToolProcess::Scratch& scratch,
+                  const QByteArray& input,const QJsonObject& request,Snapshot& snapshot,const Reuse& policy,
                   const std::function<bool()>& stop,ToolProcess::Phase& prepare) {
     const auto onExit=qScopeGuard([&] { prepare.finish(stop() ? ToolProcess::Outcome::Cancelled : ToolProcess::Outcome::Failed); });
     const auto& id=entry.id;
@@ -685,10 +806,22 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     const auto size=request["length"].toInt();
     const auto query=request["query"].toString();
     const auto fileTool=inputTool(id,query);
+    const auto types=request.value("type_names").toArray();
     const bool retained=fileTool!=id && !pair && (!material || fileTool=="inspect_managed_members");
     const bool png=id=="compare_web_screenshots";
+    snapshot.reused=false;
+    snapshot.trace=prepare.operation();
+    if (snapshot.scratch && !snapshot.scratch->current()) return {"REA_START_FAILED",{}};
+    if (snapshot.projection==id) {
+        prepare.finish();
+        snapshot.reused=true;
+        return snapshot.page(entry,request,Session::projectionWindow());
+    }
+    if (!snapshot.scratch) return {"REA_START_FAILED",{}};
+    auto& scratch=*snapshot.scratch;
+    auto& paths=snapshot.paths;
+    auto& digests=snapshot.digests;
     QJsonArray images;
-    QStringList paths,digests;
     QJsonObject document;
     QString materialDigest;
     if (material) {
@@ -698,7 +831,7 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         if (document.isEmpty()) return {"INVALID_MATERIAL",{}};
         materialDigest=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
     }
-    for (int i=0;i<(pair ? 2 : 1);++i) {
+    for (int i=0;!snapshot.server && i<(pair ? 2 : 1);++i) {
         const auto bytes=i ? QByteArrayView(input).sliced(size) : QByteArrayView(input).first(size);
         if (png) {
             if (stop()) return {"CANCELLED",{}};
@@ -729,30 +862,49 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
     }
     if (stop()) return {"CANCELLED",{}};
     prepare.finish();
-    Session server(stop,prepare.operation());
-    if (!server.start(node,package,scratch,id)) return {server.status(),{}};
+    snapshot.activeStop=stop;
+    const auto detach=qScopeGuard([&] { snapshot.activeStop={}; });
+    const auto cancelled=[&snapshot] { return snapshot.activeStop && snapshot.activeStop(); };
+    if (snapshot.server) {
+        if (!snapshot.server->beginRequest(cancelled)) return {"REA_PROCESS_FAILED",{}};
+    } else {
+        snapshot.server=std::make_unique<Session>(cancelled,snapshot.trace);
+        if (!snapshot.server->start(node,package,scratch,id)) return {snapshot.server->status(),{}};
+    }
+    auto& server=*snapshot.server;
     if (png) {
         auto rows=server.comparePng(images.first().toObject(),images.last().toObject());
         if (rows.isEmpty()) return {server.status(),{}};
         rows.prepend(QStringLiteral("对比 SHA-256 ")+digests.last());
         rows.prepend(QStringLiteral("基准 SHA-256 ")+digests.first());
-        return projectPage(entry,request,rows,false,server.window());
+        return snapshot.project(entry,request,{std::move(rows),{},false});
     }
-    auto evidence=server.inspect(fileTool,paths.first(),digests.first(),retained);
+    const bool summary=retained || fileTool=="inspect_managed_members" || fileTool=="inspect_managed_artifact" ||
+                       policy.mode==Reuse::Collection;
+    auto evidence=snapshot.inspect(fileTool,summary,types);
     if (evidence.isEmpty()) return {server.status(),{}};
     if (material) {
         auto report=server.managed(id,evidence,digests.first(),std::move(document));
         if (report.rows.isEmpty()) return {server.status(),{}};
         report.rows.prepend(QStringLiteral("资料 SHA-256 ")+materialDigest);
         report.rows.prepend(QStringLiteral("程序集 SHA-256 ")+digests.first());
-        auto result=projectPage(entry,request,report.rows,report.partial,server.window());
-        // Keep the qualification visible even on filtered or later pages.
-        result.page["summary"]=result.page.value("summary").toString()+" · "+report.conclusion;
-        return result;
+        return snapshot.project(entry,request,std::move(report));
     }
     if (retained) {
         const auto source=evidence.value("normalized_result").toObject();
-        const auto result=server.project(id,source,digests.first(),request);
+        QString artifact,boundaries;
+        if (id=="project_managed_application_graph") {
+            const auto assembly=snapshot.inspect("inspect_managed_artifact",true,{});
+            if (assembly.isEmpty()) return {server.status(),{}};
+            artifact=assembly.value("normalized_result").toObject().value("parent_evidence_id").toString();
+            const auto native=snapshot.inspect("inspect_managed_native_boundaries",false,{});
+            if (native.isEmpty()) return {server.status(),{}};
+            if (native.value("operation")!="inspect_managed_native_boundaries" ||
+                native.value("normalized_result").toObject().value("artifact").toObject().value("sha256")!=digests.first())
+                return {"REA_INVALID_RESULT",{}};
+            boundaries=native.value("evidence_id").toString();
+        }
+        const auto result=server.project(id,source,digests.first(),request,artifact,boundaries);
         if (result.isEmpty()) return {server.status(),{}};
         const auto summary=source.value("summary").toObject();
         const auto coverage=summary.value("coverage").toObject();
@@ -763,14 +915,17 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
             if (page.isEmpty()) return {"REA_INVALID_RESULT",{}};
             return {{},page,server.window()};
         }
-        auto rows=graphRows(id,result);
+        auto rows=graphRows(id,result,!types.isEmpty());
         if (rows.isEmpty()) return {"REA_INVALID_RESULT",{}};
         rows.prepend("SHA-256 "+digests.first());
-        return projectPage(entry,request,rows,partial || (mobileGraph(id) &&
-            !result.value("coverage").toObject().value("inventory_complete").toBool()),server.window());
+        const auto graphCoverage=result.value("coverage").toObject();
+        const bool incomplete=mobileGraph(id) ? !graphCoverage.value("inventory_complete").toBool()
+                                               : graphCoverage.value("status")=="partial";
+        const auto scope=types.isEmpty() ? QString{} : filteredGraphScope();
+        return snapshot.project(entry,request,{std::move(rows),scope,partial || incomplete});
     }
     if (pair) {
-        const auto right=server.inspect(fileTool,paths.last(),digests.last());
+        const auto right=snapshot.inspect(fileTool,summary,types,1);
         if (right.isEmpty()) return {server.status(),{}};
         evidence=server.compare(id,evidence,right);
         if (evidence.isEmpty()) return {server.status(),{}};
@@ -810,6 +965,6 @@ inline Result run(const QString& node,const QString& package,const ReaViews::Ent
         (id=="inspect_firmware_architecture_candidates" &&
             (data["coverage"].toObject()["status"]!="complete" || data["elf_census"].toObject()["omitted_tallies"].toInt()>0)) ||
         (id=="inspect_model_artifact" && data["model"].toObject()["counts"].toObject()["tensors"].toInt()>128);
-    return projectPage(entry,request,rows,partial,server.window());
+    return snapshot.project(entry,request,{std::move(rows),{},partial});
 }
 } // namespace ReaOfficial

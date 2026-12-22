@@ -1,4 +1,5 @@
 #include "../Modules/CodexAdapterModule/CodexTransport.h"
+#include "../Modules/Shared/NativeErrors.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -12,6 +13,41 @@
 
 namespace {
 constexpr int Count = 4096;
+
+bool nativeErrors() {
+    // Exercise the App Server's discriminators independently of free-form text.
+    const auto sentinel = QStringLiteral("PRIVATE-FIXTURE");
+    const auto failure = [&](const QString& field, QJsonValue value) {
+        const QJsonObject data{{field, value}, {"modelProvider", sentinel}, {"additionalDetails", sentinel}};
+        return NativeErrors::rpcFailure("thread/resume", {{"code",-32602},{"message",sentinel},{"data",data}});
+    };
+    const auto fallback = failure("type", sentinel);
+    if (fallback.contains(sentinel) || !fallback.contains("-32602") || !fallback.contains("thread/resume") ||
+        !fallback.contains(QStringLiteral("请求参数无效")) ||
+        failure("config_write_error_code", sentinel) != fallback ||
+        failure("type", "configVersionConflict") != fallback ||
+        failure("config_write_error_code", "modelProviderMismatch") != fallback) return false;
+    const struct { const char* field; const char* tag; const char* reason; } cases[] = {
+        {"type", "modelProviderMismatch", "服务不匹配"},
+        {"type", "modelProviderNotConfigured", "尚未配置"},
+        {"type", "modelProviderPolicyConflict", "策略冲突"},
+        {"config_write_error_code", "configLayerReadonly", "配置层只读"},
+        {"config_write_error_code", "configRequirementReadonly", "策略锁定"},
+        {"config_write_error_code", "configVersionConflict", "配置已变更"},
+        {"config_write_error_code", "configValidationError", "未通过校验"},
+        {"config_write_error_code", "configPathNotFound", "配置项路径"},
+        {"config_write_error_code", "configSchemaUnknownKey", "不支持该配置项"},
+        {"config_write_error_code", "userLayerNotFound", "用户配置层"},
+    };
+    for (const auto& entry : cases) {
+        const auto report = failure(entry.field, entry.tag);
+        if (report.contains(sentinel) || !report.contains(QString::fromUtf8(entry.reason)) ||
+            !report.contains("-32602")) return false;
+    }
+    const auto previous = failure("codexErrorInfo",QJsonObject{
+        {"responseStreamDisconnected",QJsonObject{{"httpStatusCode",502},{"message",sentinel}}}});
+    return previous.contains("HTTP 502") && !previous.contains(sentinel);
+}
 
 int peer() {
     std::fputs("{\"index\":", stdout);
@@ -41,6 +77,10 @@ int main(int argc,char** argv) {
         std::fflush(stdout);
         QThread::sleep(30);
         return 0;
+    }
+    if (!nativeErrors()) {
+        std::fputs("Unexpected native RPC error classification or unsafe diagnostic.\n",stderr);
+        return 6;
     }
     QTemporaryDir data;
     if (!data.isValid() || !QDir(data.path()).mkdir("codex")) return 5;

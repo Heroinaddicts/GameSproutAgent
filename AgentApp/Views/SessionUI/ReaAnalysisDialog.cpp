@@ -28,6 +28,7 @@
 #include <QTimer>
 #include <QTreeView>
 #include <QUrl>
+#include <QUuid>
 #include <QVBoxLayout>
 
 namespace {
@@ -59,7 +60,8 @@ void ReaAnalysisDialog::populateViews() {
     const auto group = group_->currentData().toString();
     const bool official = !group.isEmpty();
     for (const auto& entry : (official ? ReaViews::official() : ReaViews::all())) {
-        if (official && (entry.group!=group || ReaCatalogLabels::guidance(entry.id))) continue;
+        if (official && (entry.group!=group || !ReaCatalogLabels::hostSupported(entry.id) ||
+                         ReaCatalogLabels::guidance(entry.id))) continue;
         auto title = entry.label;
         if (!official && !title.startsWith(entry.group)) title.prepend(entry.group+QStringLiteral(" · "));
         view_->addItem(title,entry.id);
@@ -109,8 +111,15 @@ void ReaAnalysisDialog::updateFileInputs(const QString& id) {
     if (pair) (path_->text().isEmpty() ? baseTarget_ : otherTarget_)->setChecked(true);
 }
 
+void ReaAnalysisDialog::setGuideStatus(const QString& status, const QString& detail) {
+    guideStatus_->setText(status);
+    guideStatus_->setToolTip(detail);
+    guideStatus_->setAccessibleDescription(detail);
+}
+
 ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* preview, QWidget* parent)
-    : QDialog(parent), projectId_(project.id), root_(project.path), preview_(preview) {
+    : QDialog(parent), projectId_(project.id), root_(project.path),
+      previewSession_(QStringLiteral("ui:")+QUuid::createUuid().toString(QUuid::WithoutBraces)), preview_(preview) {
     setObjectName("reaAnalysisDialog");
     setWindowTitle(QStringLiteral("REA 分析"));
     auto* layout = new QVBoxLayout(this);
@@ -121,7 +130,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     title->setObjectName("agentTitle");
     auto* status = new QLabel(QStringLiteral("本地只读"));
     status->setObjectName("badge");
-    auto* description = new QLabel(QStringLiteral("仅查看已获授权的项目内容和本地运行参数，不执行目标，不调用模型。"));
+    auto* description = new QLabel(QStringLiteral("本地预览独立运行，不执行目标，不调用模型。"));
     description->setObjectName("muted");
     description->setWordWrap(true);
     auto* catalog = new QPushButton(QStringLiteral("可用视图"));
@@ -131,10 +140,14 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     auto* inventory = new QPushButton(QStringLiteral("官方目录"));
     inventory->setObjectName("reaInventoryButton");
     inventory->setAutoDefault(false);
-    inventory->setToolTip(QStringLiteral("搜索本地可调用的官方工具。取消“只看本地可调用”可查看会话指南及未开放原因。"));
+    inventory->setToolTip(QStringLiteral("默认列出当前平台的官方条目。勾选“完整目录”可查看其他平台的工具及限制原因。"));
     header->addWidget(title);
     header->addWidget(status, 0, Qt::AlignVCenter);
     header->addWidget(description, 1);
+    guideStatus_ = new QLabel;
+    guideStatus_->setObjectName("reaGuideStatus");
+    guideStatus_->setTextFormat(Qt::PlainText);
+    header->addWidget(guideStatus_);
     header->addWidget(catalog);
     header->addWidget(inventory);
     layout->addLayout(header);
@@ -148,7 +161,8 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     group_->setMaxVisibleItems(10);
     group_->addItem(QStringLiteral("内置视图"),QString{});
     for (const auto& tool : ReaViews::official()) {
-        if (!ReaCatalogLabels::guidance(tool.id) && group_->findData(tool.group)<0)
+        if (ReaCatalogLabels::hostSupported(tool.id) && !ReaCatalogLabels::guidance(tool.id) &&
+            group_->findData(tool.group)<0)
             group_->addItem(QStringLiteral("官方 · ")+tool.group,tool.group);
     }
     view_ = new QComboBox;
@@ -217,12 +231,16 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     }
     filter->addWidget(collection_,2);
     filter->addWidget(query_,1);
-    availableOnly_ = new QCheckBox(QStringLiteral("只看本地可调用"));
+    availableOnly_ = new QCheckBox(QStringLiteral("仅本地预览"));
     availableOnly_->setObjectName("reaAvailableOnly");
-    availableOnly_->setChecked(true);
-    availableOnly_->setToolTip(QStringLiteral("只列出可在本窗口运行的工具。取消勾选可查看全部工具及限制原因。"));
+    availableOnly_->setToolTip(QStringLiteral("只列出可在本窗口直接运行的工具。"));
     availableOnly_->setEnabled(preview_ != nullptr);
     filter->addWidget(availableOnly_);
+    allPlatforms_ = new QCheckBox(QStringLiteral("完整目录"));
+    allPlatforms_->setObjectName("reaAllPlatforms");
+    allPlatforms_->setToolTip(QStringLiteral("包括其他平台限定的条目。查看说明不会启用工具。"));
+    allPlatforms_->setEnabled(preview_ != nullptr);
+    filter->addWidget(allPlatforms_);
     limit_ = new QComboBox;
     limit_->setObjectName("reaPageSize");
     limit_->setAccessibleName(QStringLiteral("每页显示条目数"));
@@ -232,6 +250,34 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     filter->addWidget(limit_);
     options->addWidget(filterLabel,3,0);
     options->addLayout(filter,3,1);
+    auto* typeLabel = new QLabel(QStringLiteral("限定类型"));
+    auto* declaringLabel = new QLabel(QStringLiteral("声明类型"));
+    auto* typeRow = new QHBoxLayout;
+    typeNames_ = new QLineEdit;
+    declaringTypes_ = new QLineEdit;
+    typeNames_->setObjectName("reaTypeNames");
+    declaringTypes_->setObjectName("reaDeclaringTypes");
+    typeLabel->setBuddy(typeNames_);
+    declaringLabel->setBuddy(declaringTypes_);
+    typeNames_->setAccessibleName(QStringLiteral("限定分析的类型全名"));
+    declaringTypes_->setAccessibleName(QStringLiteral("成员所属的声明类型全名"));
+    for (auto* field : {typeNames_,declaringTypes_}) {
+        field->setPlaceholderText(QStringLiteral("类型全名，多个用分号分隔"));
+        field->setClearButtonEnabled(true);
+        field->setEnabled(preview_ != nullptr);
+        const auto purpose = field == typeNames_ ? QStringLiteral("限定 REA 分析的类型范围。")
+                                                : QStringLiteral("按声明成员的类型筛选当前集合。");
+        const auto tip = purpose+QStringLiteral("按完整名称精确匹配，如 Demo.Calculator。最多 %1 个名称，每个最多 %2 个字符，"
+                                                "用分号分隔。留空不限制，只用于本地预览。")
+            .arg(ReaViews::MaxFilterNames).arg(ReaViews::MaxFilterNameUnits);
+        field->setToolTip(tip);
+        field->setAccessibleDescription(tip);
+    }
+    typeRow->addWidget(typeNames_,1);
+    typeRow->addWidget(declaringLabel);
+    typeRow->addWidget(declaringTypes_,1);
+    options->addWidget(typeLabel,4,0);
+    options->addLayout(typeRow,4,1);
     layout->addLayout(options);
 
     split_ = new QSplitter(Qt::Horizontal);
@@ -303,7 +349,8 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
     connect(result_, &QTextBrowser::anchorClicked,this,[this](const QUrl& url) {
         if (view_->currentData()=="inventory" && url.scheme()=="rea-official") {
             const auto* tool = ReaViews::officialEntry(url.path());
-            if (!tool || !inventoryLinks_.contains(tool->id) || url.toString()!="rea-official:"+tool->id) return;
+            if (!tool || !ReaCatalogLabels::hostSupported(tool->id) || !inventoryLinks_.contains(tool->id) ||
+                url.toString()!="rea-official:"+tool->id) return;
             group_->setCurrentIndex(group_->findData(tool->group));
             view_->setCurrentIndex(view_->findData(tool->id));
             if (!ReaViews::needsFile(tool->id)) query_->setFocus();
@@ -364,8 +411,8 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         resetPreview();
         result_->setPlainText(QStringLiteral("已取消本地分析。"));
     });
-    for (auto* field : {path_,other_,query_}) new InputComposition(field);
-    for (auto* field : {path_,other_})
+    for (auto* field : {path_,other_,query_,typeNames_,declaringTypes_}) new InputComposition(field);
+    for (auto* field : {path_,other_,typeNames_,declaringTypes_})
         connect(field, &QLineEdit::textChanged, this, &ReaAnalysisDialog::resetPreview);
     // Only the official directory is searched as the user types. Switching to
     // an actual operation cancels pending searches and requires an explicit run.
@@ -383,14 +430,34 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         if (view_->currentData()=="inventory") this->preview();
         else resetPreview();
     };
-    connect(availableOnly_, &QCheckBox::toggled, this,updateFilter);
+    const auto scopeToggle = [this,updateFilter](QCheckBox* box,QCheckBox* other) {
+        connect(box,&QCheckBox::toggled,this,[other,updateFilter](bool checked) {
+            if (checked) {
+                const QSignalBlocker blocker(other);
+                other->setChecked(false);
+            }
+            updateFilter();
+        });
+    };
+    scopeToggle(availableOnly_,allPlatforms_);
+    scopeToggle(allPlatforms_,availableOnly_);
     connect(limit_, &QComboBox::currentIndexChanged, this,updateFilter);
-    const auto updateCollection = [this,detail,filterHint=query_->placeholderText(),filterTip=query_->toolTip(),
+    const auto updateCollection = [this,detail,typeLabel,declaringLabel,filterHint=query_->placeholderText(),filterTip=query_->toolTip(),
                                    filterName=query_->accessibleName()] {
-        const QSignalBlocker block(query_);
+        const QSignalBlocker block(query_), typesBlock(typeNames_), declarationsBlock(declaringTypes_);
         query_->clear();
-        const bool collection = view_->currentData()=="inspect_analysis_view";
-        const auto* selected = collection ? ReaViews::selection(collection_->currentData().toString()) : nullptr;
+        typeNames_->clear();
+        declaringTypes_->clear();
+        const auto view = view_->currentData().toString();
+        const bool collection = view=="inspect_analysis_view";
+        const auto key = collection ? collection_->currentData().toString() : QString{};
+        const auto* selected = collection ? ReaViews::selection(key) : nullptr;
+        const bool types = ReaViews::allowsTypeNames(view,key);
+        const bool declaring = ReaViews::allowsDeclaringTypes(view,key);
+        typeNames_->setVisible(types);
+        typeLabel->setVisible(types);
+        declaringTypes_->setVisible(declaring);
+        declaringLabel->setVisible(declaring);
         const bool exact = selected && selected->named;
         if (selected) {
             const auto source = QStringLiteral("适用文件 · ")+selected->fileType;
@@ -424,10 +491,12 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         hint->setText(material ? QStringLiteral("Alt+1 选择程序集，Alt+2 选择 JSON 资料。草稿仅附两条项目相对路径，不含资料内容或预览结果。") :
                       collection ? QStringLiteral("草稿保留所选分析内容，不含筛选词和预览结果。编辑后可手动发送。") : draftHint);
         if (id=="inventory") {
-            const QSignalBlocker filterSignals(availableOnly_);
-            availableOnly_->setChecked(true);
+            const QSignalBlocker filterSignals(availableOnly_), allSignals(allPlatforms_);
+            availableOnly_->setChecked(false);
+            allPlatforms_->setChecked(false);
         }
         availableOnly_->setVisible(id=="inventory");
+        allPlatforms_->setVisible(id=="inventory");
         const auto* entry = ReaViews::officialEntry(id);
         detail->setText(entry ? ReaCatalogLabels::inputLabel(id)+QStringLiteral(" · ")+ReaCatalogLabels::describe({},id).description
                               : view_->currentData(Qt::ToolTipRole).toString());
@@ -435,7 +504,7 @@ ReaAnalysisDialog::ReaAnalysisDialog(const AgentProject& project, IReaPreview* p
         updateCollection();
         if (il) detail->setText(QStringLiteral("按类型或方法名筛选，点击方法查看 IL 指令"));
         if (id=="compare") detail->setText(QStringLiteral("比较新旧版公开类型和方法。选中下方目标后，从文件树选择程序集。"));
-        if (id=="inventory") detail->setText(QStringLiteral("点击绿色名称选择本地工具。取消“只看本地可调用”可查阅会话指南及未开放原因。"));
+        if (id=="inventory") detail->setText(QStringLiteral("默认显示当前平台。点击绿色名称可本地预览，技能、会话指南和仅资料条目只提供说明。"));
         if (needsPath && directory!=directoryMode_) {
             // Remember the last file and subdirectory independently.
             auto previous = path_->text();
@@ -648,10 +717,17 @@ void ReaAnalysisDialog::loadPage() {
         } else if (selected==ReaViews::selection({})) args.remove("query");
     } else {
         auto query = query_->text();
-        if (args["view"]=="inventory" && availableOnly_->isChecked()) {
-            const auto prefix = QStringLiteral("available:");
+        if (args["view"]=="inventory") {
+            const auto prefix = availableOnly_->isChecked() ? QStringLiteral("available:") :
+                                allPlatforms_->isChecked() ? QStringLiteral("all:") : QString{};
+            if (prefix.isEmpty() && (query.trimmed().startsWith("all:",Qt::CaseInsensitive) ||
+                                     query.trimmed().startsWith("available:",Qt::CaseInsensitive))) {
+                error_->setText(QStringLiteral("请使用上方的目录选项选择范围，搜索框只需输入关键词。"));
+                error_->show();
+                return;
+            }
             if (query.size()+prefix.size()>query_->maxLength()) {
-                error_->setText(QStringLiteral("只看本地可调用工具时，筛选词最多 %1 个字符。").arg(query_->maxLength()-prefix.size()));
+                error_->setText(QStringLiteral("当前目录范围内，筛选词最多 %1 个字符。").arg(query_->maxLength()-prefix.size()));
                 error_->show();
                 query_->setFocus();
                 return;
@@ -660,6 +736,36 @@ void ReaAnalysisDialog::loadPage() {
         }
         if (!query.isEmpty()) args["query"] = query;
     }
+    // Type filters belong to this preview and its pages only. Never include
+    // pasted names in the draft or send them for unrelated collections.
+    const auto addNames = [this,&args](QLineEdit* field,const QString& key) {
+        if (field->text().isEmpty()) return true;
+        static const QRegularExpression control(QStringLiteral(R"(\p{Cc})"));
+        QJsonArray names;
+        const auto entries = field->text().replace(u'；',u';').split(u';');
+        for (const auto& raw : entries) {
+            const auto name = raw.trimmed();
+            if (name.isEmpty() || name.size()>ReaViews::MaxFilterNameUnits || control.match(raw).hasMatch()) {
+                error_->setText(QStringLiteral("请用分号分隔完整类型名称。名称不能为空、含控制字符或超过 %1 个字符。")
+                    .arg(ReaViews::MaxFilterNameUnits));
+                error_->show();
+                field->setFocus();
+                return false;
+            }
+            if (!names.contains(name)) names.append(name);
+            if (names.size()>ReaViews::MaxFilterNames) {
+                error_->setText(QStringLiteral("每项筛选最多填写 %1 个不同的类型名称。").arg(ReaViews::MaxFilterNames));
+                error_->show();
+                field->setFocus();
+                return false;
+            }
+        }
+        args[key] = names;
+        return true;
+    };
+    const auto view = args.value("view").toString(), query = args.value("query").toString();
+    if (ReaViews::allowsTypeNames(view,query) && !addNames(typeNames_,"type_names")) return;
+    if (ReaViews::allowsDeclaringTypes(view,query) && !addNames(declaringTypes_,"declaring_types")) return;
     if (offsets().last()) args["offset"] = offsets().last();
     running_ = std::make_shared<std::atomic_bool>(false);
     inventoryLinks_.clear();
@@ -710,7 +816,7 @@ void ReaAnalysisDialog::loadPage() {
         dialog->page_->setText(page);
         dialog->pages_->setVisible(instructions || offsets.size()>1 || dialog->next_->isEnabled());
         dialog->result_->setHtml(ReaResult::reaResult(args,data,!ok,dialog->inventoryLinks_));
-    });
+    },previewSession_);
 }
 
 void ReaAnalysisDialog::accept() {

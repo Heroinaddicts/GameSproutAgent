@@ -1,6 +1,6 @@
 """Exercise the bundled App Server over stdio, with an isolated loopback Responses service."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -79,6 +79,10 @@ class Responses(BaseHTTPRequestHandler):
                 # Keep the actual turn busy until the client has edited the native queue.
                 self.server.received.set()
                 assert self.server.respond.wait(25), "active response was never released"
+            if step.startswith("stop-active-"):
+                self.server.received.set()
+                assert self.server.respond.wait(25), "interrupted request was never released"
+                return
             identity = "response-" + step
             events = [
                 {"type": "response.created", "response": {"id": identity}},
@@ -104,6 +108,11 @@ class Responses(BaseHTTPRequestHandler):
     def next_item(body):
         inputs = body["input"]
         text = json.dumps(inputs)
+        last = next((row for row in reversed(inputs) if row.get("role") == "user"), {})
+        for part in last.get("content", []):
+            value = part.get("text", "")
+            if value.startswith(("stop-active-", "stop-retained-", "stop-fresh-", "stop-after-resume-")):
+                return value, answer("answered-" + value)
         outputs = {}
         for item in inputs:
             if item.get("type") == "function_call_output":
@@ -260,7 +269,8 @@ def native(exe, home, peer):
         server = AppServer(proc, peer)
         try:
             info = server.request("initialize", clientInfo={"name": "gamesprout_agent", "version": "1.0"},
-                                  capabilities={"experimentalApi": True, "requiredHumanApproval": True})
+                                  capabilities={"experimentalApi": True, "requiredHumanApproval": True,
+                                                "optOutNotificationMethods": ["turn/diff/updated"]})
             assert Path(info["codexHome"]).samefile(home)
             server.send({"method": "initialized"})
             yield server
@@ -297,12 +307,26 @@ def confirm(reply, options):
     return reply["thread"]["id"]
 
 
+def start_input(server, thread, text):
+    """An idle native queue starts its head without a client-issued turn."""
+    mark = len(server.events)
+    client = "client-" + text
+    row = server.request("thread/queue/add", threadId=thread, clientUserMessageId=client,
+                         input=[dict(type="text", text=text)])["queuedSubmission"]
+    assert row["id"] and row["clientUserMessageId"] == client
+    turn = notification(server, mark, "turn/started", thread)["turn"]
+    assert turn["status"] == "inProgress" and turn["id"]
+    item = notification(server, mark, "item/started", thread)
+    assert item["turnId"] == turn["id"] and item["item"]["type"] == "userMessage"
+    assert item["item"]["clientId"] == client and item["item"]["content"] == row["input"]
+    assert [part["text"] for part in row["input"]] == [text]
+    return turn
+
+
 def run_turn(server, work, options):
     result = server.request("thread/start", **options, historyMode="paginated", dynamicTools=[TOOL])
     parent = confirm(result, options)
-    turn = server.request("turn/start", threadId=parent, cwd=str(work),
-                          input=[{"type": "text", "text": PARENT}],
-                          approvalPolicy=options["approvalPolicy"], sandboxPolicy=result["sandbox"])["turn"]["id"]
+    turn = start_input(server, parent, PARENT)["id"]
     request = server.until("dynamic inspection", lambda m: m.get("method") == "item/tool/call")
     params = request["params"]
     assert params["threadId"] == parent and params["turnId"] == turn and params["callId"] == INSPECT
@@ -310,8 +334,7 @@ def run_turn(server, work, options):
     try:
         (work / params["arguments"]["path"]).read_bytes()
     except FileNotFoundError:
-        server.send({"id": request["id"], "result": {"success": False, "contentItems": [
-            {"type": "inputText", "text": "fixture-missing-file"}]}})
+        server.send({"id": request["id"], "result": {"success": False, "errorMessage": "fixture-missing-file"}})
     else:
         raise AssertionError("inspection unexpectedly found the missing file")
 
@@ -328,8 +351,7 @@ def run_turn(server, work, options):
     assert args["callId"] == CHILD_INSPECT and args["tool"] == TOOL["name"] and args.get("namespace") is None
     assert args["arguments"] == CHILD_ARGUMENTS
     content = (work / args["arguments"]["path"]).read_text(encoding="ascii")
-    server.send({"id": child_call["id"], "result": {"success": True, "contentItems": [
-        {"type": "inputText", "text": content}]}})
+    server.send({"id": child_call["id"], "result": {"success": True, "structuredContent": {"sample": content}}})
     approval = server.until("child permission request", lambda m: m.get("method") == "item/permissions/requestApproval")
     args = approval["params"]
     assert args["threadId"] == child and args["turnId"] == child_turn and args["itemId"] == PERMISSIONS
@@ -406,9 +428,19 @@ def verify(exe, root, peer):
         # includes the agent even though it has no standalone user prompt.
         assert [t["id"] for t in listed] == [parent] and listed[0]["name"] == title
         assert [(t["id"], t["parentThreadId"]) for t in descendants] == [(child, parent)]
-        result = server.request("thread/resume", **options, threadId=parent, excludeTurns=True)
+        page = dict(limit=12, sortDirection="desc", itemsView="notLoaded")
+        result = server.request("thread/resume", **options, threadId=parent, excludeTurns=True,
+                                initialTurnsPage=page)
         assert confirm(result, options) == parent and not result["thread"]["turns"]
         assert result["thread"]["name"] == title
+        listed_page = server.request("thread/turns/list", threadId=parent, **page)
+        # The standalone list also returns the revision and per-turn metadata.
+        assert listed_page.pop("itemsRevision")
+        for row in listed_page["data"]:
+            assert row.pop("metadata") is None
+        assert result["initialTurnsPage"] == listed_page
+        head, = result["initialTurnsPage"]["data"]
+        assert head["id"] == turn and head["itemsView"] == "notLoaded" and not head["items"]
         restored, items = history(server, parent)
         assert restored == turn and any(i["type"] == "agentMessage" and i["text"] == PARENT_REPLY for i in items)
         activity, = [item for item in items if item["type"] == "subAgentActivity" and item["id"] == SPAWN]
@@ -454,7 +486,7 @@ def notification(server, start, method, thread):
 
 def run_plan(server, thread):
     start = len(server.events)
-    turn = server.request("turn/start", threadId=thread, input=[dict(type="text", text=PLAN_INPUT)])["turn"]
+    turn = start_input(server, thread, PLAN_INPUT)
     assert turn["id"] and turn["status"] == "inProgress"
     end = notification(server, start, "turn/completed", thread)["turn"]
     assert end["id"] == turn["id"] and end["status"] == "completed" and not end.get("error")
@@ -476,11 +508,22 @@ def check_settings(server, thread, options):
         start = len(server.events)
         assert server.request("thread/settings/update", threadId=thread, **fields) == {}
         settings = notification(server, start, "thread/settings/updated", thread)["threadSettings"]
-        assert settings["model"] == MODEL and settings["modelProvider"] == options["modelProvider"]
-        assert settings["approvalPolicy"] == options["approvalPolicy"]
-        assert settings["sandboxPolicy"]["type"] == policy and settings["sandboxPolicy"]["networkAccess"] is False
+        assert Path(settings["cwd"]).samefile(options["cwd"])
+        assert settings["model"] == fields.get("model", MODEL) and settings["modelProvider"] == options["modelProvider"]
+        assert settings["approvalPolicy"] == fields.get("approvalPolicy", options["approvalPolicy"])
+        assert settings["sandboxPolicy"]["type"] == policy
+        if policy != "dangerFullAccess":
+            assert settings["sandboxPolicy"]["networkAccess"] is False
         assert settings["collaborationMode"]["mode"] == mode
-        assert settings["collaborationMode"]["settings"]["model"] == MODEL
+        assert settings["collaborationMode"]["settings"]["model"] == settings["model"]
+        if mode == "default":
+            check_queue(server, thread, [])
+            result = server.request("thread/resume", threadId=thread, excludeTurns=True)
+            assert result["thread"]["id"] == thread and result["thread"]["status"]["type"] == "idle"
+            assert not result["thread"]["turns"] and Path(result["cwd"]).samefile(options["cwd"])
+            assert all(result[key] == settings[key] for key in ("model", "modelProvider", "approvalPolicy",
+                                                               "collaborationMode"))
+            assert result["sandbox"] == settings["sandboxPolicy"]
 
     model = dict(model=MODEL, reasoning_effort="medium", developer_instructions=None)
     begin = len(server.peer.steps)
@@ -492,6 +535,14 @@ def check_settings(server, thread, options):
     run_plan(server, thread)
     assert server.peer.steps[begin:] == ["controls-plan"]
     update("default", "readOnly", collaborationMode=dict(mode="default", settings=model))
+    # Each update waits for both the reply and the effective native settings
+    # before the next one. No inference is made at elevated access.
+    update("default", "dangerFullAccess", approvalPolicy="never", sandboxPolicy=dict(type="dangerFullAccess"))
+    update("default", "readOnly", approvalPolicy="on-request", sandboxPolicy=dict(type="readOnly", networkAccess=False))
+    update("default", "readOnly", model="gpt-5.4")
+    update("default", "readOnly", model=MODEL)
+    assert server.peer.steps[begin:] == ["controls-plan"]
+    print("Native settings: permissions, same-provider switch and read-back verified without inference", flush=True)
 
 
 def check_queue(server, thread, expected):
@@ -546,7 +597,7 @@ def verify_controls(exe, root, peer):
         control_events = len(server.events)
         assert len(peer.steps) == begin, "settings started a turn"
         try:
-            active = server.request("turn/start", threadId=thread, input=[dict(type="text", text=ACTIVE)])["turn"]
+            active = start_input(server, thread, ACTIVE)
             assert active["status"] == "inProgress" and active["id"]
             assert peer.received.wait(25), "first request did not reach the loopback provider"
             kept, selected = edit_queue(server, thread)
@@ -568,8 +619,8 @@ def verify_controls(exe, root, peer):
         notification(server, start, "thread/queue/changed", thread)
         check_queue(server, thread, [kept])
         drain = len(server.events)
-        server.send({"id": probe["id"], "result": {"success": True, "contentItems": [
-            {"type": "inputText", "text": sample.read_text(encoding="ascii")}]}})
+        server.send({"id": probe["id"], "result": {"success": True, "structuredContent": {
+            "sample": sample.read_text(encoding="ascii")}}})
         # No second turn/start or queue/start. Core must admit the remaining submission.
         server.until("automatic queued completion", lambda m: m.get("method") == "turn/completed"
                      and m["params"]["threadId"] == thread and m["params"]["turn"]["id"] != active["id"])
@@ -597,6 +648,82 @@ def verify_controls(exe, root, peer):
     assert list(work.iterdir()) == [sample] and sample.read_text(encoding="ascii") == SAMPLE
 
 
+def verify_interrupted(exe, root, peer, *, retain, cold=False):
+    """Automatic queues retain interrupted work until the user starts the head."""
+    mode = "cold" if cold else "retained" if retain else "empty"
+    home, work = root / (mode + "-home"), root / (mode + "-work")
+    home.mkdir()
+    work.mkdir()
+    options = thread_options(peer, work)
+    peer.received, peer.respond = threading.Event(), threading.Event()
+    begin = len(peer.steps)
+    with ExitStack() as stack:
+        server = stack.enter_context(native(exe, home, peer))
+        thread = confirm(server.request("thread/start", **options, historyMode="paginated"), options)
+
+        def add(name):
+            text = "stop-" + name + "-" + mode
+            client = "client-" + text
+            row = server.request("thread/queue/add", threadId=thread, clientUserMessageId=client,
+                                 input=[dict(type="text", text=text)])["queuedSubmission"]
+            assert row["id"] and row["clientUserMessageId"] == client and row["input"][0]["text"] == text
+            return row
+
+        try:
+            active = start_input(server, thread, "stop-active-" + mode)
+            assert peer.received.wait(25)
+            pending = [add("retained")] if retain else []
+            check_queue(server, thread, pending)
+            mark = len(server.events)
+            server.request("turn/interrupt", threadId=thread, turnId=active["id"])
+            end = notification(server, mark, "turn/completed", thread)["turn"]
+            assert end["id"] == active["id"] and end["status"] == "interrupted"
+        finally:
+            peer.respond.set()
+        pending.append(add("fresh"))
+        check_queue(server, thread, pending)
+        if cold:
+            stack.close()
+            server = stack.enter_context(native(exe, home, peer))
+            check_queue(server, thread, pending)
+            result = server.request("thread/resume", threadId=thread, **options, excludeTurns=True,
+                                    initialTurnsPage=dict(limit=12, sortDirection="desc", itemsView="notLoaded"))
+            assert confirm(result, options) == thread and result["thread"]["status"]["type"] == "idle"
+            previous, = result["initialTurnsPage"]["data"]
+            assert previous["id"] == active["id"] and previous["status"] == "interrupted"
+            check_queue(server, thread, pending)
+            pending.append(add("after-resume"))
+            check_queue(server, thread, pending)
+            assert not any(e["method"] == "turn/started" for e in server.events)
+        head = pending[0]
+        target = dict(threadId=thread, queuedSubmissionId=head["id"])
+        # An explicit turn payload is reserved for a manual-mode queue.
+        reply = server.rpc("thread/queue/start", **target,
+                           turn=dict(threadId=thread, input=[], clientUserMessageId=head["clientUserMessageId"]))
+        assert "result" not in reply and reply["error"]["code"] == -32600
+        check_queue(server, thread, pending)
+        assert peer.steps[begin:] == ["stop-active-" + mode]
+        mark = len(server.events)
+        started = server.request("thread/queue/start", **target)["turn"]
+        assert started["status"] == "inProgress" and started["id"] != active["id"]
+        for row in pending:
+            end = notification(server, mark, "turn/completed", thread)["turn"]
+            assert end["status"] == "completed" and not end.get("error")
+            users = [m["params"]["item"] for m in server.events[mark:]
+                     if m["method"] == "item/started" and m["params"]["turnId"] == end["id"]
+                     and m["params"]["item"]["type"] == "userMessage"]
+            user, = users
+            assert user["clientId"] == row["clientUserMessageId"] and user["content"] == row["input"]
+            if row is head:
+                assert end["id"] == started["id"]
+            else:
+                assert end["id"] not in (active["id"], started["id"])
+            mark = next(i + 1 for i in range(mark, len(server.events))
+                        if server.events[i]["method"] == "turn/completed")
+        check_queue(server, thread, [])
+        assert peer.steps[begin:] == ["stop-active-" + mode] + [row["input"][0]["text"] for row in pending]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True, type=Path)
@@ -614,6 +741,9 @@ def main():
         try:
             verify(exe, Path(temp), peer)
             verify_controls(exe, Path(temp), peer)
+            for retain in (False, True):
+                verify_interrupted(exe, Path(temp), peer, retain=retain)
+            verify_interrupted(exe, Path(temp), peer, retain=True, cold=True)
         finally:
             peer.shutdown()
             service.join()

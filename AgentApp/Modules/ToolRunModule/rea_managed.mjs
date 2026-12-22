@@ -1,78 +1,62 @@
 // Compiled into the same module as rea_inspect.mjs. Both inputs are snapshots.
 // No paths, assembly loading, method bodies, constant values or resource payloads.
-async function managedView(data, request, other, add) {
+async function managedView(data, request, other, add, artifact) {
     const { view } = request;
     const unsupported = { ok: false, code: "UNSUPPORTED_FORMAT" };
-    const { readManagedPeLayout } = await import("./dist/domain/managed/managedPeReader.js");
-    const { readManagedMetadataLayout } = await import("./dist/domain/managed/managedMetadataLayout.js");
-    const { managedDecodeBudget } = await import("./dist/domain/managed/managedDecodeBudget.js");
-    const { readAssembly, readModule, readAssemblyReference, readManifestResourceRow } =
-        await import("./dist/domain/managed/managedMetadataInventoryRows.js");
-
-    function open(bytes) {
-        if (bytes?.[0] !== 0x4d || bytes[1] !== 0x5a) return null;
-        const pe = readManagedPeLayout(bytes);
-        if (pe.cliIssue) throw Error();
-        if (!pe.cli) return null;
-        const { rva, size } = pe.cli.metadata;
-        const layout = readManagedMetadataLayout(bytes, pe.rvaToOffset(rva, size, "cli.metadata"), size);
-        const count = table => layout.table(table)?.rowCount ?? 0;
-        if (count(0) !== 1 || count(32) > 1) throw Error();
-        return { bytes, pe, layout, count, budget: managedDecodeBudget(layout), issues: [] };
-    }
-
-    function inventory({ bytes, pe, layout, count, budget, issues }) {
-        const totals = count(2) + " 个类型定义 · " + count(6) + " 个方法 · " + count(4) + " 个字段";
+    async function inventory() {
+        if (data[0] !== 0x4d || data[1] !== 0x5a) return unsupported;
+        const { inspectManagedArtifactBytes } = await import("./dist/dotnet/ManagedArtifactInspector.js");
+        const report = inspectManagedArtifactBytes(data, artifact);
+        const { pe, metadata, assembly, module: mod, references, resources } = report;
+        if (report.classification.status === "not-managed") return unsupported;
+        const rows = metadata.table_row_counts;
+        const types = rows.TypeDef ?? 0, methods = rows.MethodDef ?? 0, fields = rows.Field ?? 0;
+        if (!pe.cli || !mod?.name || rows.Module !== 1 || (rows.Assembly ?? 0) !== Number(!!assembly) ||
+            (assembly && !assembly.name) || metadata.status === "malformed") {
+            if (report.coverage.issues.some(issue => issue.code === "resource-limit"))
+                return { ok: false, code: "PARSE_LIMIT" };
+            if (report.coverage.issues.some(issue => issue.code === "unsupported-metadata")) return unsupported;
+            throw Error();
+        }
+        const scope = metadata.status === "complete" ? "" : " · 元数据覆盖不完整";
         if (view === "assembly") {
-            const assembly = readAssembly(bytes, layout);
-            const mod = readModule(bytes, layout, issues);
-            if (!mod?.name || issues.length || (assembly && !assembly.name)) throw Error();
+            const totals = types + " 个类型定义 · " + methods + " 个方法 · " + fields + " 个字段";
             const lines = [
                 assembly ? "Assembly " + assembly.name + " · Version " + assembly.version +
                     " · Culture " + (assembly.culture ?? "neutral") : "Module only",
                 "Module " + mod.name + (mod.mvid ? " · MVID " + mod.mvid : ""),
-                "Metadata " + layout.version + " · CLI " + pe.cli.runtimeMajor + "." + pe.cli.runtimeMinor,
+                "Metadata " + metadata.version + " · CLI " + pe.cli.runtime_version,
                 "PE " + pe.architecture + " · CLI flags 0x" + pe.cli.flags.toString(16),
-                "TypeDef " + count(2) + " · MethodDef " + count(6) + " · Field " + count(4),
-                "AssemblyRef " + count(35) + " · ManifestResource " + count(40)
+                "TypeDef " + types + " · MethodDef " + methods + " · Field " + fields,
+                "AssemblyRef " + (rows.AssemblyRef ?? 0) + " · ManifestResource " + (rows.ManifestResource ?? 0)
             ];
             for (const line of lines) if (!add(line)) break;
-            return { summary: ".NET · " + totals };
+            return { summary: ".NET · " + totals + scope };
         }
         if (view === "references") {
-            for (let row = 1; row <= count(35); ++row) {
-                const { reference: ref } = readAssemblyReference(bytes, layout, row);
-                if (!ref?.name) throw Error();
-                // Also bound work on repeated references to overlapping blobs.
-                budget.reserve(ref.hash_value_length + ref.public_key_or_token.byte_length +
-                    2 * (ref.name.length + (ref.culture?.length ?? 0)), ref.row_offset);
+            if (references.length !== (rows.AssemblyRef ?? 0)) throw Error();
+            for (const ref of references) {
+                if (!ref.name) throw Error();
                 if (!add(ref.token + " " + ref.name + " · Version " + ref.version +
                     " · Culture " + (ref.culture ?? "neutral"))) break;
             }
-            return { summary: ".NET · " + count(35) + " 个程序集引用" };
+            return { summary: ".NET · " + references.length + " 个程序集引用" + scope };
         }
-        for (let row = 1; row <= count(40); ++row) {
-            const res = readManifestResourceRow(bytes, layout, row, issues);
-            if (!res.name || issues.length) throw Error();
-            budget.reserve(2 * res.name.length, res.rowOffset);
-            const location = res.implementation.kind === "null" ? "embedded" : "linked " + res.implementation.token;
+        if (resources.length !== (rows.ManifestResource ?? 0)) throw Error();
+        for (const res of resources) {
+            if (!res.name || (!res.embedded && !res.implementation_token)) throw Error();
+            const location = res.embedded ? "embedded" : "linked " + res.implementation_token;
             if (!add(res.token + " " + res.visibility + " " + res.name + " · " + location)) break;
         }
-        return { summary: ".NET · " + count(40) + " 项清单资源 · 仅资源声明" };
+        return { summary: ".NET · " + resources.length + " 项清单资源 · 仅资源声明" + scope };
     }
 
-    async function declarations({ bytes, layout, count, budget, issues }) {
-        const { readTypeMemberListFacts } = await import("./dist/domain/managed/managedTypeMemberLists.js");
-        const { readTypeDefinitions, parseTypes, metadataSignature, memberTargetIdentity } =
+    async function declarations({ bytes, layout, count, budget, issues, defs, parsed, ownerFor }) {
+        const { metadataSignature, memberTargetIdentity } =
             await import("./dist/domain/managed/managedMemberInspectorCore.js");
         const { managedSignatureTypeNames } = await import("./dist/domain/managed/managedSignatureTypeNames.js");
         const { managedTypeReferences } = await import("./dist/domain/managed/managedTypeReferences.js");
-        const { memberDeclaringTypeRowLookup } = await import("./dist/domain/managed/managedMemberOwnership.js");
         const { readMetadataBlob } = await import("./dist/domain/managed/managedMetadataHeaps.js");
-        const members = readTypeMemberListFacts(bytes, layout);
-        const defs = readTypeDefinitions(bytes, layout, issues, members);
-        const parsed = parseTypes(bytes, layout, defs);
-        if (issues.length || parsed.issues.length || parsed.unresolvedDefinitions.length) throw Error();
         const names = managedSignatureTypeNames(layout, issues, parsed, managedTypeReferences(bytes, layout, issues));
         const compare = view === "compare";
         const api = new Map();
@@ -114,7 +98,7 @@ async function managedView(data, request, other, add) {
         const { readMethodDefinitionName, readMethodDefinitionRow } = await import("./dist/dotnet/ManagedMethodDefinitionRows.js");
         const { readFieldDefinitionName, readFieldDefinitionRow } = await import("./dist/dotnet/ManagedFieldDefinitionRows.js");
         const table = compare ? 6 : 4;
-        const owner = memberDeclaringTypeRowLookup(bytes, layout, table, members);
+        const owner = ownerFor(table);
         const fieldAccess = ["compilercontrolled", "private", "private protected", "internal",
             "protected", "protected internal", "public"];
         for (let row = 1; row <= count(table); ++row) {
@@ -159,12 +143,12 @@ async function managedView(data, request, other, add) {
     }
 
     try {
-        const left = open(data);
+        if (["assembly", "references", "resources"].includes(view)) return await inventory();
+        const left = await managedDeclarations(data);
         if (!left) return unsupported;
-        if (["assembly", "references", "resources"].includes(view)) return inventory(left);
         if (view === "types" || view === "fields") return await declarations(left);
         if (view !== "compare") return unsupported;
-        const right = open(other);
+        const right = await managedDeclarations(other);
         if (!right || !left.count(32) || !right.count(32)) return unsupported;
         const before = await declarations(left);
         const after = await declarations(right);
@@ -178,7 +162,7 @@ async function managedView(data, request, other, add) {
         if (differences(before, after, "removed")) differences(after, before, "added");
         return { summary: ".NET · 首个程序集 → 第二个程序集 · 删除 " + (before.size - common) +
             " 项 · 新增 " + (after.size - common) +
-            " 项 · 仅比较公开类型名和公开方法签名，忽略引用程序集归属、字段、约束及方法体" };
+            " 项 · 仅比较公开类型名和公开方法签名，忽略引用程序集归属、字段、约束及方法体。兼容性请用 ApiCompat 核验" };
     } catch (error) {
         if (error?.issue?.code === "unsupported-metadata") return unsupported;
         const exhausted = error?.issue?.code === "resource-limit" || error?.failure?.kind === "limit";

@@ -295,7 +295,7 @@ def check_artifact(path):
             or evidence["subject"]["identity"]["sha256"] != digest or artifact["sha256"] != digest
             or artifact["byte_length"] != path.stat().st_size or not facts.get("assembly")):
         raise PreparationError("Cannot establish the managed assembly identity")
-    return facts["assembly"]["name"], digest
+    return facts
 
 
 def inspection_environment(temp):
@@ -397,7 +397,7 @@ def offline_restore(found, target, home, feed, flags):
         feeds.append(feed)
     if not feeds:
         feeds.append(home / "empty-feed")
-        feeds[0].mkdir()
+        feeds[0].mkdir(exist_ok=True)
     config = home / "isolated.config"
     config.write_text("<configuration><packageSources><clear/></packageSources></configuration>", encoding="utf-8")
     cmd = [found["dotnet"], "restore", target, "--configfile", config,
@@ -408,13 +408,14 @@ def offline_restore(found, target, home, feed, flags):
     return cmd
 
 
-def rebuild_skill():
+def rebuild_skill(name="rebuild"):
     # -I excludes the project and script directories from the module search path.
-    path = Path(__file__).resolve().with_name("rebuild.py")
+    path = Path(__file__).resolve().with_name(name + ".py")
     standalone(path)
-    spec = importlib.util.spec_from_file_location("rebuild", path)
+    spec = importlib.util.spec_from_file_location(name, path)
     skill = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(skill)
+    sys.modules[name] = skill
     return skill
 
 
@@ -422,7 +423,7 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("action", choices=("probe", "restore", "build", "dependencies", "api", "msbuild",
                                            "vstest", "framework-test", "prepare-import", "prepare-observations",
-                                           "reconstruct", "verify-build"))
+                                           "reconstruct", "verify-build", "reconstruct-set", "verify-set", "api-compare"))
     parser.add_argument("project", nargs="?")
     parser.add_argument("--config", choices=("Debug", "Release"), default="Release")
     parser.add_argument("--feed", help="Local folder of approved .nupkg files")
@@ -435,8 +436,12 @@ def main():
     args = parser.parse_args()
     found = inventory()
     action = args.action
-    if action in ("reconstruct", "verify-build"):
-        return rebuild_skill().run(args, found, data_path, sdk_environment, offline_restore, check_artifact)
+    if action == "api-compare":
+        return rebuild_skill().compare_api(args, found, data_path, sdk_environment, check_artifact)
+    if action in ("reconstruct", "verify-build", "reconstruct-set", "verify-set"):
+        rebuild = rebuild_skill()
+        group = rebuild_skill("multi") if action.endswith("-set") else None
+        return rebuild.run(args, found, data_path, sdk_environment, offline_restore, check_artifact, group)
     if args.references is not None:
         parser.error("--references applies only to reconstruct")
     if action in ("prepare-import", "prepare-observations"):
@@ -452,7 +457,9 @@ def main():
     if args.method or args.evidence or args.output:
         parser.error("--method, --evidence and --output apply only to document preparation")
     if action == "probe":
-        found["ilspycmd"] = rebuild_skill().probe(found["dotnet"])
+        rebuild = rebuild_skill()
+        found["ilspycmd"] = rebuild.probe(found["dotnet"])
+        found["apiCompat"] = rebuild.probe(found["dotnet"], api=True)
         print(json.dumps(found, indent=2))
         return 0
     if not args.project:

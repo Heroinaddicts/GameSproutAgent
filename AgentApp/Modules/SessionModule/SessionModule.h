@@ -9,6 +9,7 @@
 
 #include <QHash>
 #include <QSet>
+#include <QTimer>
 #include <QStringList>
 #include <memory>
 
@@ -17,6 +18,7 @@ class SessionModule final : public ISessionModule {
         QString id, message, text;
         QJsonArray skills, input;
         explicit QueuedInput(const QJsonObject& entry);
+        bool matches(const QueuedInput& other) const;
     };
     struct Steering {
         QString thread, turn, permission;
@@ -24,7 +26,9 @@ class SessionModule final : public ISessionModule {
         quint64 view;
         QueuedInput entry;
         ICodexAdapterModule::Reply done;
-        bool deleted = false, cancelled = false;
+        bool checking = true, deleted = false, cancelled = false, recorded = false;
+        bool submission() const { return turn.isEmpty(); }
+        bool direct() const { return !submission() && entry.id.isEmpty(); }
     };
     struct Thread {
         QString name, preview, parent, provider, status, activeTurn, lastFinished, interrupting;
@@ -36,6 +40,7 @@ class SessionModule final : public ISessionModule {
         quint64 lastEvent = 0;
         bool nameUpdated = false;
         bool child = false;
+        bool projectRoot = false;
         bool direct = false;
         bool posting = false;
         bool fresh = false;
@@ -55,8 +60,10 @@ class SessionModule final : public ISessionModule {
         QByteArray stamp;
         bool plan = false;
         QJsonValue effort;
+        QByteArray service;
+        QString root;
     };
-    enum class OpenStage { Initial, QueueChecked, Recheck };
+    enum class OpenStage { Initial, QueueChecked, Interrupted, Recheck };
     struct Page {
         QList<QJsonObject> turns;
         QSet<QString> cursors;
@@ -67,7 +74,7 @@ class SessionModule final : public ISessionModule {
         QString root, project;
         quint64 listing;
         bool archived = false;
-        QSet<QString> tree, descendants, cursors;
+        QSet<QString> tree, descendants, cursors, queueTargets;
         std::function<void(QSet<QString>, QString)> checked;
     };
     struct HistoryRequest {
@@ -105,9 +112,10 @@ class SessionModule final : public ISessionModule {
     void Refresh() override;
     void NewThread(const QString& projectId, const QString& profileId, const QString& permission) override;
     void SelectThread(const QString& threadId) override;
-    void Send(const QString& text, const QJsonArray& skills) override;
-    void Stop() override;
+    void Send(const QString& text, const QJsonArray& skills, ICodexAdapterModule::Reply done) override;
+    void Stop(const QString& threadId, const QString& turnId) override;
     void More() override;
+    void ReadOutput(const QString& turnId, const QString& itemId) override;
     void Respond(QJsonValue requestId, QJsonObject result, QString error) override;
     void Reconnect() override;
     void SetPermission(const QString& permission) override;
@@ -115,46 +123,72 @@ class SessionModule final : public ISessionModule {
     void RenameThread(const QString& threadId, const QString& name) override;
     void DeleteThread(const QString& threadId) override;
     void SteerQueued(const QString& id, ICodexAdapterModule::Reply done) override;
-    void Enqueue(const QString& text, const QJsonArray& skills) override;
+    void SteerNow(const QString& text, const QJsonArray& skills, ICodexAdapterModule::Reply done) override;
     void RemoveQueued(const QString& id) override;
+    void StartQueued(const QString& threadId, const QString& id) override;
     void SetPlanMode(bool enabled) override;
     void ReadQueue(const QString& id, const std::shared_ptr<QueuePage>& page = {}, QString cursor = {});
-    void EditQueue(const QJsonArray& input, const QString& submission);
+    void QueueAction(const QString& submission, bool start);
     QString Input(const QString& text, const QJsonArray& skills, QJsonArray& input) const;
     QJsonArray QueueRows(const Thread& thread) const;
     bool CanSteerEntry(const QueuedInput& entry) const;
-    void FinishSteer(const std::shared_ptr<Steering>& op, const QString& error);
+    void Transfer(const std::shared_ptr<Steering>& op);
+    void SubmitSteer(const std::shared_ptr<Steering>& op);
+    enum class SteerResult { Finished, NotWithdrawn, Unconfirmed };
+    void FinishSteer(const std::shared_ptr<Steering>& op, const QString& error,
+                     SteerResult result = SteerResult::Finished);
+    void LoadRecoveries();
+    bool PrepareRecovery(const Steering& op);
+    bool StoreRecovery(const QString& thread, const QJsonObject& record);
+    QJsonObject RecoveryFor(const QString& thread) const;
+    bool SteerConfirming() const;
+    QJsonObject SteerRecovery() const;
+    bool DismissSteerRecovery(const QString& id) override;
+    void CheckSteerReceipt(const QString& thread, const QString& turn, const QJsonObject& item);
+    void CheckSteerQueue(const QString& id, const QList<QueuedInput>& entries);
     void HistoryAction(const QString& action, const QString& value, ICodexAdapterModule::Reply done) override;
     void ListHistory(const std::shared_ptr<HistoryRequest>& op, QString cursor = {});
     void ApplyHistory(const std::shared_ptr<HistoryRequest>& op);
     void FinishHistory(const std::shared_ptr<HistoryRequest>& op, QJsonObject result, QString error);
     bool HistoryCurrent(const std::shared_ptr<HistoryRequest>& op);
     bool ProjectRootThread(const QJsonObject& native) const;
+    static bool sameRoot(const QString& path, const QString& root);
     void HideTree(const QString& id);
     void CheckTree(const QString& id, std::function<void(QSet<QString>, QString)> checked);
     void CheckDescendants(const std::shared_ptr<TreeCheck>& check, QString cursor = {});
     bool CanManage(const QString& id) const;
+    bool CanHistory(const QString& action, const QString& id, const QSet<QString>& blocked) const;
     QSet<QString> ProtectedThreads() const;
     QSet<QString> Subtree(const QString& root) const;
     void Removed(QSet<QString> ids);
 
     void Notify();
     void Fail(const QString& reason);
+    bool VerifyProject(QString& error) const;
     bool CheckRoot();
     bool CreatingThread() const { return opening_ && current_.isEmpty(); }
+    bool PermissionChanging() const { return !pendingSettings_.isEmpty(); }
     bool InputBound() const;
+    bool PermissionConfirmed() const;
     bool CanInput() const;
     bool CanSend() const;
+    bool CanSteerNow() const;
     bool CanSteer() const;
-    bool CanQueue() const;
+    bool IdleForSettings() const;
     bool CanRemoveQueued() const;
+    bool CanStartQueued() const;
     void SaveSelection();
-    void SavePreferences();
-    void RememberPermission(const QString& id, const QString& permission);
+    void PublishEmptyHints();
+    bool SavePreferences();
+    bool RememberPermission(const QString& id, const QString& permission, const QString& grant = {});
+    QString AccessBinding(const QString& id, const QString& provider, const QString& model) const;
+    void ConfirmSettings();
+    void CheckEffectiveSettings();
+    void UnconfirmedSettings();
     QString ProfileFor(const QString& provider) const;
     void ModelChanged();
     void SettingsUpdated(const QString& id, const QJsonObject& settings);
-    void ChangeSettings(const QString& permission, bool plan, bool reconcile);
+    void ChangeSettings(const QString& permission, bool plan, bool reconcile, const QString& model = {});
     void ClearView(const QString& threadId = {});
     void ListThreads(QString cursor = {}, QStringList ids = {}, QSet<QString> seen = {});
     void ListBranches(const std::shared_ptr<Listing>& listing);
@@ -164,13 +198,16 @@ class SessionModule final : public ISessionModule {
     void ListBranch(const std::shared_ptr<Listing>& listing, const std::shared_ptr<Branch>& branch,
                     QString cursor = {});
     void RestoreSelection(Listing& listing);
-    void ListSkills();
+    void ListSkills(bool force = false);
+    void RefreshListing(bool force = false);
     void DiscoverAgent(const QString& parent, const QString& child);
     bool UpdateThread(const QJsonObject& thread, bool listed = false, bool descendant = false);
     void Open(const QString& profileId, bool create, OpenStage stage = OpenStage::Initial);
+    void CheckInterruptedQueue();
     void OpenFailure(const QString& reason, bool create);
-    void Opened(bool create);
-    void LoadPage();
+    void Opened(bool create, const QJsonObject& initialPage = {});
+    void LoadPage(const QJsonObject& initialPage = {});
+    void AcceptPage(const QJsonObject& result);
     void LoadItems(const std::shared_ptr<Page>& page, const QString& cursor = {});
     void PageError(const QString& error);
     void Event(const QString& method, const QJsonObject& params, const QJsonValue& requestId);
@@ -191,20 +228,26 @@ class SessionModule final : public ISessionModule {
     QHash<quint64, std::function<void()>> listeners_;
 
     QString path_, preferenceWarning_, error_;
-    QJsonObject selected_;
+    QString recoveryPath_, recoveryWarning_;
+    QJsonObject recoveries_;
+    QSet<QString> invalidRecoveries_;
+    bool recoveriesReadable_ = true;
+    QJsonObject selected_, fullAccess_, stoppedTurns_;
     QSet<QString> readOnly_, namedEmpty_;
     bool preferencesReadable_ = true;
     AgentProject project_;
     QHash<QString, Thread> threads_;
     QHash<QString, LiveThread> live_;
     QHash<QString, std::shared_ptr<Steering>> steering_;
-    QHash<QString, qint64> receipts_;
+    QSet<QString> acceptedSteers_;
     QHash<QString, QHash<QPair<QString, QString>, QJsonArray>> patches_;
     std::shared_ptr<HistoryRequest> history_;
     QSet<QString> renaming_, deleting_, removed_, archived_;
     QHash<QString, Discovery> discovering_;
     QSet<QString> unverifiedRoots_;
     QString listingError_;
+    bool rootUnavailable_ = false;
+    QString skillWarning_;
     bool listingPending_ = true;
     bool treeVerified_ = false, refreshDeferred_ = false;
     quint64 listingView_ = 0;
@@ -215,7 +258,9 @@ class SessionModule final : public ISessionModule {
     bool opening_ = false, resumed_ = false, paging_ = false, loaded_ = false;
     bool waitingModel_ = false, planMode_ = false, checkingQueue_ = false;
     QString model_;
-    QByteArray modelStamp_;
+    QByteArray modelStamp_, serviceStamp_;
+    QTimer settingsDeadline_;
+    quint64 settingRequest_ = 0;
     QJsonValue effort_;
     QJsonObject pendingSettings_;
     Transcript transcript_;

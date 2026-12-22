@@ -13,7 +13,6 @@ async function packageView(data, request, artifact, format, add) {
         return text;
     }
     try {
-        const { bufferByteSource } = await import("./dist/domain/byteSource.js");
         const source = bufferByteSource(data);
         if (["pe", "elf", "mach-o"].includes(format)) {
             const { readGoBinaryImageFromHandle } = await import("./dist/go/GoBinaryImage.js");

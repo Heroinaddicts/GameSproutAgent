@@ -30,7 +30,7 @@ class ReaView final : public AgentApp::IAgentView {
     IToolRunModule* tools_ = nullptr;
     QDir root_;
     QString id_;
-    enum Step { Project, Unknown, Outside, Cancel, Manual, Open, Send, Await, First, Next, Back,
+    enum Step { Project, Unknown, Outside, Cancel, NativeCancel, Manual, Open, Send, Await, First, Next, Back, Revisit, Filtered,
                 Verify, WrongDocument, Import, Finished } step_ = Project;
     QPointer<QDialog> dialog_;
     QPointer<QPlainTextEdit> draft_;
@@ -87,6 +87,41 @@ class ReaView final : public AgentApp::IAgentView {
         if (step == Cancel) cancelled->store(true);
     }
 
+    void cancelNative() {
+        pending_ = true;
+        auto cancelled = std::make_shared<std::atomic_bool>(false);
+        tools_->InspectNative(id_, {{"view","exports"},{"path","Service/sample data.bin"}}, cancelled,
+            [this](QJsonObject result) {
+                const auto error = QJsonDocument::fromJson(result["errorMessage"].toString().toUtf8()).object();
+                if (QThread::currentThread() != QCoreApplication::instance()->thread() || !pending_ ||
+                    step_ != NativeCancel || result.size() != 2 || result["success"] != QJsonValue(false) ||
+                    error["ok"] != QJsonValue(false) || error["code"] != "CANCELLED" || error["message"].toString().isEmpty())
+                    return fail("invalid native cancellation reply");
+                pending_ = false;
+                step_ = Manual;
+            }, QStringLiteral("codex:cancelled-preview"));
+        cancelled->store(true);
+    }
+
+    void independentPage(const QJsonObject& evidence, int offset) {
+        // Callers without a trusted session may read a page, but must not
+        // inherit another invocation's retained evidence.
+        pending_ = true;
+        const QJsonObject args{{"view","inspect_analysis_view"},{"query","methods"},
+                               {"path","Service/inspect_managed_members.bin"},{"offset",offset},{"limit",3}};
+        tools_->InspectLocal(id_, args, std::make_shared<std::atomic_bool>(false),
+            [this,evidence,offset](bool ok, const QString& text) {
+                const auto page = QJsonDocument::fromJson(text.toUtf8()).object();
+                if (!pending_ || step_ != Await || QThread::currentThread() != QCoreApplication::instance()->thread()
+                    || !ok || page["offset"] != offset || page["items"].toArray().size() != 3 || page["total"] != 6
+                    || page["evidence_reused"] != false || page["cache_hit"] != false)
+                    return fail("invalid or shared unbound REA page");
+                if (!offset) return independentPage(evidence, 3);
+                pending_ = false;
+                showPreview(evidence);
+            });
+    }
+
     void showPreview(const QJsonObject& evidence) {
         for (auto* window : QApplication::topLevelWidgets()) {
             auto* open = window->findChild<QPushButton*>("reaAnalysisButton");
@@ -108,9 +143,11 @@ class ReaView final : public AgentApp::IAgentView {
         auto* limit = combo("reaPageSize");
         auto* input = dialog_->findChild<QLineEdit*>("reaFilePath");
         auto* name = dialog_->findChild<QLineEdit*>("reaQuery");
+        auto* types = dialog_->findChild<QLineEdit*>("reaTypeNames");
+        auto* declaring = dialog_->findChild<QLineEdit*>("reaDeclaringTypes");
         auto* previewButton = dialog_->findChild<QPushButton*>("reaPreviewButton");
         auto* error = dialog_->findChild<QLabel*>("reaError");
-        if (!group || !view || !collection || !limit || !input || !name || !previewButton || !error)
+        if (!group || !view || !collection || !limit || !input || !name || !types || !declaring || !previewButton || !error)
             return fail("incomplete REA controls");
         QStringList views, selectors;
         int detailsGroup = -1;
@@ -128,15 +165,24 @@ class ReaView final : public AgentApp::IAgentView {
         group->setCurrentIndex(detailsGroup);
         view->setCurrentIndex(view->findData("inspect_analysis_view"));
         collection->setCurrentIndex(collection->findData("references"));
-        if (!collection->isVisible() || name->isVisible()) return fail("unsupported exact-name filter");
+        if (!collection->isVisible() || name->isVisible() || types->isVisible() || declaring->isVisible())
+            return fail("unsupported exact-name filter");
+        collection->setCurrentIndex(collection->findData("unresolved_definitions"));
+        if (!types->isVisible() || declaring->isVisible()) return fail("wrong unresolved definition filters");
         collection->setCurrentIndex(collection->findData("methods"));
         limit->setCurrentIndex(limit->findData(1));
-        if (!name->isVisible() || !limit->isVisible() || !previewButton->isEnabled()) return fail("no method filter");
+        if (!name->isVisible() || !limit->isVisible() || !types->isVisible() || !declaring->isVisible()
+            || !previewButton->isEnabled()) return fail("no method filter");
         name->setText("Step");
         input->setText("../q/outside.bin");
         previewButton->click();
         if (!error->isVisible() || error->text().isEmpty()) return fail("outside preview not blocked");
         input->setText("Service/inspect_managed_members.bin");
+        types->setText("Demo.Box;;Demo.Internal");
+        previewButton->click();
+        if (!error->isVisible() || error->text().isEmpty() || !previewButton->isEnabled())
+            return fail("empty type name accepted");
+        types->clear();
         pages_ = evidence["pages"].toArray();
         if (pages_.size()!=2 || pages_.first()==pages_.last()) return fail("missing paired method receipts");
         step_ = First;
@@ -151,14 +197,41 @@ class ReaView final : public AgentApp::IAgentView {
         auto* output = dialog_->findChild<QTextBrowser*>("reaPreviewResult");
         if (!run || !next || !back || !output) return fail("missing preview navigation");
         if (!run->isEnabled()) return;
-        const int index = step_ == Next ? 1 : 0;
+        const int index = (step_ == Next || step_ == Revisit) ? 1 : 0;
         const auto text = output->toPlainText();
         if (!text.contains(pages_.at(index).toString()) || text.contains(pages_.at(1-index).toString())
             || next->isEnabled() != (index == 0) || back->isEnabled() != (index == 1))
             return fail("wrong method page: " + text.left(320));
         if (step_ == First) { step_ = Next; return next->click(); }
         if (step_ == Next) { step_ = Back; return back->click(); }
-        dialog_->reject();
+        if (step_ == Back) { step_ = Revisit; return next->click(); }
+        if (step_ == Revisit) {
+            auto* types = dialog_->findChild<QLineEdit*>("reaTypeNames");
+            auto* declaring = dialog_->findChild<QLineEdit*>("reaDeclaringTypes");
+            auto* cancel = dialog_->findChild<QPushButton*>("reaCancelPreviewButton");
+            if (!types || !declaring || !cancel) return fail("missing preview controls");
+            // Changing the filter on page two must start a new result at offset zero.
+            declaring->setText("Demo.Internal");
+            if (back->isVisible() || next->isVisible() || !output->toPlainText().isEmpty())
+                return fail("filter change kept the previous page");
+            run->click();
+            if (!cancel->isVisible() || !cancel->isEnabled() || run->isEnabled()) return fail("no preview cancellation");
+            cancel->click();
+            if (!run->isEnabled() || back->isVisible() || next->isVisible()) return fail("stale navigation after cancel");
+            declaring->setText("Demo.Box；Demo.Box");
+            types->setText("Demo.Box");
+            step_ = Filtered;
+            return run->click();
+        }
+        auto* insert = dialog_->findChild<QPushButton*>("reaInsertButton");
+        if (!insert || !insert->isEnabled() || !draft_ || !draft_->toPlainText().isEmpty())
+            return fail("method preview affected the draft");
+        insert->click();
+        const auto draft = draft_->toPlainText();
+        if (draft.count("Service/inspect_managed_members.bin") != 1 || !draft.contains("inspect_analysis_view")
+            || !draft.contains("query=methods") || draft.contains("Demo.Box") || draft.contains("Step")
+            || draft.contains("declaring_types") || draft.contains("type_names"))
+            return fail("preview filters or results entered the draft");
         finishPreview();
     }
 
@@ -236,7 +309,7 @@ class ReaView final : public AgentApp::IAgentView {
 
     void Update(AgentApp::AgentViewApi*) override {
         if (pending_ || step_ == Finished) return;
-        if (step_ == First || step_ == Next || step_ == Back) return checkPage();
+        if (step_ >= First && step_ <= Filtered) return checkPage();
         if (step_ == Verify || step_ == WrongDocument || step_ == Import) return checkMaterial();
         if (step_ == Project) {
             if (!projects_->ProjectError().isEmpty()) return fail(projects_->ProjectError());
@@ -258,7 +331,8 @@ class ReaView final : public AgentApp::IAgentView {
         }
         if (step_ == Unknown) return preview(Outside,"INVALID_WORKSPACE");
         if (step_ == Outside) return preview(Cancel,"OUT_OF_SCOPE");
-        if (step_ == Cancel) return preview(Manual,"CANCELLED");
+        if (step_ == Cancel) return preview(NativeCancel,"CANCELLED");
+        if (step_ == NativeCancel) return cancelNative();
         if (step_ == Manual) return preview(Open,offline_ ? QStringLiteral("REA_UNAVAILABLE") : QString{});
         // Local previews have no provider prerequisite. Wait only before thread/start.
         if (step_ == Open) {
@@ -279,7 +353,8 @@ class ReaView final : public AgentApp::IAgentView {
             QFile verified(root_.filePath("verified"));
             if (!verified.open(QIODevice::ReadOnly)) return fail("missing peer result");
             const auto evidence = QJsonDocument::fromJson(verified.readAll()).object();
-            if (evidence["suite"] == "collections" || evidence["suite"] == "managed") return showPreview(evidence);
+            if (evidence["suite"] == "collections") return independentPage(evidence, 0);
+            if (evidence["suite"] == "managed") return showPreview(evidence);
             step_ = Finished;
             QCoreApplication::quit();
         }

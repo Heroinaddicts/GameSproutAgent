@@ -35,6 +35,21 @@ inline QString detailRow(const Collection& c,const QJsonObject& row) {
     if (row.isEmpty()) return {};
     if (c.kind=="managed-members") {
         if (c.columns.contains("signature")) return memberRow(row);
+        if (c.collection=="unresolved_definitions") {
+            const auto kind=row.value("kind").toString();
+            const auto fields=row.value("failed_fields").toArray();
+            if ((kind!="TypeDef" && kind!="MethodDef") || fields.isEmpty() || fields.size()>2) return {};
+            QStringList parts{kind};
+            for (const auto& value : fields) {
+                const auto item=value.toObject();
+                const auto field=item.value("field").toString(),reason=item.value("reason").toString();
+                if ((field!="Name" && field!="Namespace") ||
+                    (reason!="ambiguous-string-heap" && reason!="invalid-heap-index" &&
+                     reason!="invalid-string" && reason!="empty-required-name")) return {};
+                parts << field+"="+reason;
+            }
+            return parts.join(QStringLiteral(" · "));
+        }
         if (c.collection=="types") {
             const int methods=row.value("method_list").toObject().value("count").toInt(-1);
             const int fields=row.value("field_list").toObject().value("count").toInt(-1);
@@ -88,6 +103,10 @@ inline QJsonObject detailPage(const Collection& c,const QJsonObject& data,const 
     }
     auto summary=QStringLiteral("官方工具 · inspect_analysis_view · %1 · %2 · 本页 %3 项，已记录 %4 项")
         .arg(c.producer,c.selector).arg(count).arg(total);
+    if (const int unresolved=page.value("unresolved_filter_rows").toInt(); unresolved>0) {
+        partial=true;
+        summary+=QStringLiteral(" · %1 项无法判定是否符合筛选").arg(unresolved);
+    }
     if (partial) summary+=QStringLiteral(" · 来源覆盖不完整");
     QJsonObject result{{"ok",true},{"summary",summary},{"items",rows},{"truncated",partial || more},
                        {"selector",c.selector},{"producer",c.producer},{"sha256",sha},{"total",total}};

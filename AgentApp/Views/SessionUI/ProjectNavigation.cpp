@@ -108,7 +108,7 @@ void Workspace::buildNavigation() {
     connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item, QTreeWidgetItem* previous) {
         if (!item) return;
         const auto state = sessions_.Snapshot();
-        if (projectPending_ || !projects_.ProjectsReady() || state.value("creatingThread").toBool()) {
+        if (!canNavigate(state)) {
             const QSignalBlocker lock(tree_);
             tree_->setCurrentItem(previous);
             return;
@@ -144,9 +144,9 @@ void Workspace::buildNavigation() {
     const auto action = [this,projectMenu](QMenu* menu, const char* name, const QString& title, auto invoke) {
         auto* item = menu->addAction(title);
         item->setObjectName(name);
-        connect(item,&QAction::triggered,this,[this,project=menu == projectMenu,invoke] {
+        connect(item,&QAction::triggered,this,[this,project=menu == projectMenu,invoke,item] {
             const auto state = sessions_.Snapshot();
-            if (projectPending_ || !projects_.ProjectsReady() || state.value("creatingThread").toBool() ||
+            if (!canNavigate(state) || (state.value("rootUnavailable").toBool() && item != remove_) ||
                 menuTarget_.isEmpty() || menuTarget_ != (project ? projectId_ : threadId_) || !current(state)) {
                 schedule();
                 return;
@@ -158,8 +158,8 @@ void Workspace::buildNavigation() {
     create_ = action(projectMenu,"newThreadAction",QStringLiteral("新建会话"),[this] { selectPermission(mode_,true); });
     rename_ = action(projectMenu,"renameProjectAction",QStringLiteral("重命名项目…"),[this] { renameProject(); });
     projectMenu->addSeparator();
-    action(projectMenu,"searchHistoryAction",QStringLiteral("搜索历史…"),[this] { browseHistory(false); });
-    action(projectMenu,"archivedThreadsAction",QStringLiteral("已归档会话…"),[this] { browseHistory(true); });
+    searchHistory_ = action(projectMenu,"searchHistoryAction",QStringLiteral("搜索历史…"),[this] { browseHistory(false); });
+    archivedThreads_ = action(projectMenu,"archivedThreadsAction",QStringLiteral("已归档会话…"),[this] { browseHistory(true); });
     projectMenu->addSeparator();
     remove_ = action(projectMenu,"removeProjectAction",QStringLiteral("删除项目…"),[this] { removeProject(); });
 
@@ -171,7 +171,7 @@ void Workspace::buildNavigation() {
     deleteThread_ = action(threadMenu,"deleteThreadAction",QStringLiteral("删除会话…"),[this] { editThread(true); });
 
     const auto popup = [this,projectMenu,threadMenu](QPoint point) {
-        if (projectPending_ || !projects_.ProjectsReady() || sessions_.Snapshot().value("creatingThread").toBool()) return;
+        if (!canNavigate(sessions_.Snapshot())) return;
         auto* item = tree_->itemAt(point);
         if (!item) return;
         const auto id = item->data(0,Qt::UserRole).toString();
@@ -195,15 +195,15 @@ void Workspace::buildNavigation() {
 
 void Workspace::threadHistoryAction(const QString& action) {
     const auto project = projectId_, id = threadId_, title = selectedTitle_;
-    const auto eligible = [this,action,project,id,title] {
+    const auto capability = action == "archive" ? "canArchive" : action == "fork" ? "canFork" : "canCompact";
+    const auto eligible = [this,capability,project,id,title] {
         const auto state = sessions_.Snapshot();
-        if (projectPending_ || !projects_.ProjectsReady() || project != projectId_ || id != threadId_ ||
-            id.isEmpty() || !current(state) || state.value("busy").toBool() ||
-            (action != "archive" && !state.value("canSend").toBool())) return false;
+        if (!canNavigate(state) || project != projectId_ || id != threadId_ ||
+            id.isEmpty() || !current(state)) return false;
         for (const auto& entry : state.value("threads").toArray()) {
             const auto row = entry.toObject();
             if (row.value("id") == id)
-                return row.value("canDelete").toBool() && !row.value("isSubAgent").toBool() &&
+                return row.value(capability).toBool() && !row.value("isSubAgent").toBool() &&
                     row.value("title").toString().simplified() == title;
         }
         return false;
@@ -237,8 +237,10 @@ void Workspace::threadHistoryAction(const QString& action) {
 }
 
 void Workspace::browseHistory(bool archived) {
+    const auto snapshot = sessions_.Snapshot();
     if (projectPending_ || !projects_.ProjectsReady() || projectId_.isEmpty() ||
-        !current(sessions_.Snapshot()) || (historyDialog_ && historyDialog_->isVisible())) return;
+        !current(snapshot) || !snapshot.value(archived ? "canListArchived" : "canSearch").toBool() ||
+        (historyDialog_ && historyDialog_->isVisible())) return;
     auto* dialog = new QDialog(this);
     historyDialog_ = dialog;
     dialog->setObjectName("projectHistoryDialog");
@@ -318,7 +320,8 @@ void Workspace::browseHistory(bool archived) {
     connect(query,&QLineEdit::returnPressed,dialog,load);
     connect(search,&QPushButton::clicked,dialog,load);
     connect(open,&QPushButton::clicked,dialog,[this,dialog,valid,results,status,open,archived] {
-        if (!valid() || !results->currentItem() || !current(sessions_.Snapshot())) return;
+        const auto state = sessions_.Snapshot();
+        if (!valid() || !results->currentItem() || !current(state) || !canNavigate(state)) return;
         const auto id = results->currentItem()->data(Qt::UserRole).toString();
         if (!archived) {
             search_->clear();
@@ -440,7 +443,7 @@ void Workspace::filterTree() {
 
 void Workspace::startThread(const QString& profile, const QString& permission) {
     const auto state = sessions_.Snapshot();
-    if (projectPending_ || !projects_.ProjectsReady() || !current(state) || state.value("creatingThread").toBool()) return;
+    if (!canNavigate(state) || !current(state) || state.value("rootUnavailable").toBool()) return;
     sessions_.NewThread(projectId_,profile,permission);
     // Lock navigation before the next input event instead of waiting for the render timer.
     render();
@@ -460,13 +463,18 @@ void Workspace::chooseThreadModel(const QString& preferred) {
     layout->setSpacing(12);
     layout->addWidget(label("agentTitle",QStringLiteral("新建独立会话")));
     auto* selector = choices("newThreadModel",QStringLiteral("新会话模型"));
+    if (!settings.defaultId.isEmpty()) {
+        for (const auto& profile : settings.profiles)
+            if (profile.id == settings.defaultId)
+                selector->addItem(QStringLiteral("跟随默认 · %1 · %2").arg(profile.name,profile.model),QString{});
+    }
     for (const auto& profile : settings.profiles) {
         auto text = profile.name + QStringLiteral(" · ") + profile.model;
-        if (profile.id == settings.defaultId) text.prepend(QStringLiteral("默认 · "));
         selector->addItem(text,profile.id);
         selector->setItemData(selector->count()-1,text.toHtmlEscaped(),Qt::ToolTipRole);
     }
-    selector->setCurrentIndex(selector->findData(preferred.isEmpty() ? settings.defaultId : preferred));
+    selector->setCurrentIndex(selector->findData(preferred));
+    selector->setPlaceholderText(QStringLiteral("请选择已核实的服务"));
     layout->addWidget(selector);
     const bool readOnly = state.value("permission") == "read-only";
     const auto mode = readOnly ? QStringLiteral("read-only") : QStringLiteral("workspace-write");
@@ -482,22 +490,25 @@ void Workspace::chooseThreadModel(const QString& preferred) {
     actions->addWidget(cancel);
     actions->addWidget(create);
     layout->addLayout(actions);
-    const auto validate = [this,selector,create,note,description=note->text()] {
+    const auto validate = [this,selector,create,note,description=note->text(),expected=settings.defaultId] {
         AgentModelProfile model;
         QString error;
         const auto id = selector->currentData().toString();
-        const bool available = !id.isEmpty() && models_.ResolveModelProfile(id,model,error);
+        const bool available = selector->currentIndex() >= 0 && models_.ResolveModelProfile(id,model,error) &&
+            (!id.isEmpty() || model.id == expected);
         create->setEnabled(available);
-        note->setText(available ? description : error.isEmpty() ? QStringLiteral("正在核对模型服务…") : error);
+        note->setText(available ? description : error.isEmpty() ? QStringLiteral("请选择已核实的模型服务。") : error);
     };
     connect(selector,&QComboBox::currentIndexChanged,dialog,validate);
     connect(refresh_,&QTimer::timeout,dialog,validate);
     validate();
     connect(cancel,&QPushButton::clicked,dialog,&QDialog::reject);
-    connect(create,&QPushButton::clicked,dialog,[this,dialog,selector,mode,project=projectId_,thread=threadId_] {
+    connect(create,&QPushButton::clicked,dialog,[this,dialog,selector,mode,project=projectId_,thread=threadId_,validate,create] {
+        validate();
+        if (!create->isEnabled()) return;
         const auto id = selector->currentData().toString();
         const auto now = sessions_.Snapshot();
-        if (project != projectId_ || thread != threadId_ || !current(now) || id.isEmpty()) {
+        if (project != projectId_ || thread != threadId_ || !current(now) || now.value("rootUnavailable").toBool()) {
             dialog->reject();
             schedule();
             return;
@@ -516,7 +527,7 @@ void Workspace::projectPending(bool pending) {
 }
 
 void Workspace::openProject() {
-    if (projectPending_ || !projects_.ProjectsReady() || sessions_.Snapshot().value("creatingThread").toBool()) return;
+    if (!canNavigate(sessions_.Snapshot())) return;
     auto* dialog = new QDialog(this);
     dialog->setObjectName("newProjectDialog");
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -558,7 +569,7 @@ void Workspace::openProject() {
     });
     connect(cancel,&QPushButton::clicked,dialog,&QDialog::reject);
     connect(save,&QPushButton::clicked,dialog,[this,dialog,root,name,error] {
-        if (projectPending_ || !projects_.ProjectsReady() || sessions_.Snapshot().value("creatingThread").toBool()) {
+        if (!canNavigate(sessions_.Snapshot())) {
             error->setText(QStringLiteral("请等当前操作完成后再添加项目。"));
             return;
         }
@@ -605,7 +616,7 @@ void Workspace::editThread(bool deleting) {
     const auto project = projectId_, id = threadId_, title = selectedTitle_;
     const auto allowed = [this,project,id,deleting,title] {
         const auto state = sessions_.Snapshot();
-        if (project != projectId_ || id.isEmpty() || id != threadId_ || !current(state)) return false;
+        if (!canNavigate(state) || project != projectId_ || id.isEmpty() || id != threadId_ || !current(state)) return false;
         for (const auto& value : state.value("threads").toArray()) {
             const auto row = value.toObject();
             if (row.value("id") == id)
@@ -677,7 +688,7 @@ void Workspace::renameProject() {
 }
 
 bool Workspace::canRemoveProject(const QJsonObject& state) const {
-    return !projectPending_ && projects_.ProjectsReady() && !projectId_.isEmpty() && current(state) && !state.value("creatingThread").toBool()
+    return canNavigate(state) && !projectId_.isEmpty() && current(state)
         && state.value("canRemoveProject").toBool();
 }
 

@@ -82,13 +82,24 @@ inline QString reaInventoryRows(const QJsonArray& items, const QJsonObject& data
         const auto id = match.captured(2);
         auto row = ReaCatalogLabels::describe(match.captured(1),id);
         auto name = row.title.toHtmlEscaped();
-        const bool registered = ReaViews::officialEntry(id) && !ReaCatalogLabels::guidance(id);
-        const bool enabled = registered && callable.contains(id) && capabilities.value(id).toObject()["callable"].toBool();
+        const auto capability = capabilities.value(id).toObject();
+        const auto channel = capability.value("channel").toString();
+        const bool supported = ReaCatalogLabels::hostSupported(id) && capability.value("host_supported").toBool();
+        const bool enabled = supported && channel=="preview" && ReaViews::officialEntry(id) &&
+                             callable.contains(id) && capability.value("callable").toBool();
+        if (capability.value("description").isString()) row.description = capability.value("description").toString();
+        if (capability.value("scope").isString()) row.scope = capability.value("scope").toString();
         if (enabled) {
             links.insert(id);
             name = "<a style='color:#196449;font-weight:600' href='rea-official:"+id+"'>"+name+"</a>";
-        } else if (registered) {
-            row.scope = QStringLiteral("仅索引 · 本次目录未确认可调用");
+        } else {
+            const auto route = !supported ? QStringLiteral("平台受限") :
+                               channel=="skill" ? QStringLiteral("通过技能") :
+                               channel=="native-mcp" ? QStringLiteral("会话指南") : QStringLiteral("仅资料");
+            const auto separator = QStringLiteral(" · ");
+            const auto note = row.scope.section(separator,1);
+            if (!supported || channel != "native-mcp" || row.scope.isEmpty())
+                row.scope = (note.isEmpty() || channel=="preview") ? route : route+separator+note;
         }
         const auto color = enabled ? QStringLiteral("#196449") : QStringLiteral("#586c5f");
         html += "<td>"+(name.isEmpty() ? QString{} : name+QStringLiteral(" · "))+row.group.toHtmlEscaped()+
@@ -107,6 +118,10 @@ inline QString reaResult(const QJsonObject& target, const QJsonObject& data, boo
             if (data.value(key).isString()) fields.insert(key, data.value(key));
     }
     auto title = QStringLiteral("REA · ") + ReaViews::label(fields["view"].toString());
+    if (fields["view"]=="inspect_analysis_view") {
+        if (const auto* collection=ReaViews::selection(target.value("query").toString()))
+            title += QStringLiteral(" · ")+collection->label;
+    }
     if (material) {
         title += QStringLiteral(" · 程序集 + %1 JSON").arg(material->name);
     } else {
@@ -131,7 +146,18 @@ inline QString reaResult(const QJsonObject& target, const QJsonObject& data, boo
     if (material) html += "<p style='margin:8px 0 3px;color:#196449'><b>"+material->result.toHtmlEscaped()+"</b></p>";
     html += "<p style='margin:5px 0'>" + summary.toHtmlEscaped();
     if (data.value("cache_hit").toBool()) html += QStringLiteral(" <span style='color:#196449'>· 本地缓存</span>");
+    else if (data.value("evidence_reused").toBool())
+        html += QStringLiteral(" <span style='color:#196449'>· 复用本窗口的 REA 分析证据</span>");
     html += "</p>";
+    if (fields["view"]=="inventory") {
+        const auto query = target.value("query").toString();
+        const int hidden = data.value("platform_hidden").toInt();
+        auto scope = query.startsWith("all:",Qt::CaseInsensitive) ? QStringLiteral("完整目录 · 包含其他平台限定条目") :
+                     query.startsWith("available:",Qt::CaseInsensitive) ? QStringLiteral("仅本地预览") :
+                     QStringLiteral("当前平台 · 仅绿色名称可在本窗口预览");
+        if (hidden>0) scope += QStringLiteral(" · 勾选“完整目录”可查阅其他平台条目");
+        html += QStringLiteral("<p style='margin:4px 0;color:#58705e'>")+scope+"</p>";
+    }
     if (fields["view"]=="inspect_analysis_view")
         html += QStringLiteral("<p style='margin:4px 0;color:#58705e'>文件 SHA-256 · ")+
                 data["sha256"].toString().toHtmlEscaped()+"</p>";
@@ -164,7 +190,7 @@ inline QString reaResult(const QJsonObject& target, const QJsonObject& data, boo
     if (items.isEmpty()) {
         if (fields["view"]=="inventory") {
             notes << (target["query"].toString().startsWith("available:",Qt::CaseInsensitive)
-                ? QStringLiteral("未找到匹配的本地工具。取消勾选“只看本地可调用”可查阅会话指南和仅索引条目。")
+                ? QStringLiteral("未找到匹配的本地预览。取消勾选“仅本地预览”可查阅技能、指南和资料。")
                 : QStringLiteral("未找到匹配的官方工具。请清除关键词，或改用工具名称、用途、分组或 ID 搜索。"));
         } else notes << (il && !instructions ? QStringLiteral("未找到匹配的方法，请修改筛选条件。")
                                               : QStringLiteral("没有匹配的条目"));

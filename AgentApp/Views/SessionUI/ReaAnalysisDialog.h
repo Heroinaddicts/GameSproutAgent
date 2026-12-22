@@ -26,6 +26,7 @@ public:
     ~ReaAnalysisDialog() override;
     QString projectId() const { return projectId_; }
     QString request() const { return request_; }
+    void setGuideStatus(const QString& status, const QString& detail);
     void accept() override;
     void done(int result) override;
 
@@ -42,7 +43,9 @@ private:
     void resetPreview();
     void setBusy(bool busy);
     QString projectId_, root_, request_;
+    const QString previewSession_;
     IReaPreview* preview_ = nullptr;
+    QLabel* guideStatus_ = nullptr;
     std::shared_ptr<std::atomic_bool> running_;
     QSplitter* split_ = nullptr;
     QLineEdit* path_ = nullptr;
@@ -53,8 +56,10 @@ private:
     QRadioButton* baseTarget_ = nullptr;
     QRadioButton* otherTarget_ = nullptr;
     QLineEdit* query_ = nullptr;
+    QLineEdit *typeNames_ = nullptr, *declaringTypes_ = nullptr;
     QComboBox* collection_ = nullptr;
     QCheckBox* availableOnly_ = nullptr;
+    QCheckBox* allPlatforms_ = nullptr;
     QTimer* inventorySearch_ = nullptr;
     QSet<QString> inventoryLinks_;
     QBoxLayout* selector_ = nullptr;

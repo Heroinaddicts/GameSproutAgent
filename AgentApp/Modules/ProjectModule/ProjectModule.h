@@ -33,7 +33,7 @@ private:
     void RemoveProject(const QString& id, Completion done) override;
     bool ProjectsReady() const override { return ready_; }
     QString ProjectError() const override;
-    void SetNamedEmptyHints(const QStringList& ids) override { namedEmpty_ = ids; }
+    void SetNamedEmptyHints(const QStringList& ids) override;
     quint64 Subscribe(std::function<void()> listener) override;
     void Unsubscribe(quint64 token) override { listeners_.remove(token); }
 
@@ -57,8 +57,7 @@ private:
     void SetCatalogConnection(ICodexAdapterModule* adapter);
     std::shared_ptr<NativeCatalog> nativeCatalog_;
     void LoadModelSettings();
-    AgentModelSettings ModelSettings() const override { return modelSettings_; }
-    AgentModelProfile ActiveModel() const override { return activeModel_; }
+    AgentModelSettings ModelSettings() const override;
     QString ModelSettingsLoadError() const override { return modelSettingsError_; }
     bool SaveModelSettings(const AgentModelSettings& settings, QString& error) override;
     bool ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const override;
@@ -67,7 +66,6 @@ private:
     void UnsubscribeModelSettings(quint64 token) override { modelListeners_.remove(token); }
     QHash<quint64, std::function<void()>> modelListeners_;
     AgentModelSettings modelSettings_;
-    AgentModelProfile activeModel_;
     QString modelCredentialFile_;
     bool modelSettingsNewer_ = false;
     QString modelSettingsError_;

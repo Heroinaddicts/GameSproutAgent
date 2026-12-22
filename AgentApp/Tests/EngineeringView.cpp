@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QUrl>
@@ -20,13 +21,16 @@ class EngineeringView final : public AgentApp::IAgentView {
     IModelSettings* settings_ = nullptr;
     ISessionModule* sessions_ = nullptr;
     ICodexAdapterModule* adapter_ = nullptr;
-    enum Stage { Project, Create, Skills, Status, Search, Read, Workflows,
+    enum Stage { Project, Create, Isolation, Skills, Status, Search, Read, Workflows,
                  OtherTool, OtherResource, Confirm, Submit, InFlight, Reconnecting,
                  Answer, Finished } stage_ = Project;
     QElapsedTimer clock_;
     QJsonObject evidence_, skill_;
-    QJsonArray records_;
+    QHash<QString,QJsonObject> observed_;
+    QJsonArray records_, childStates_;
     QString phase_, project_, thread_, locator_;
+    QString clientId_, userId_, userTurn_;
+    bool planRequested_ = false;
     quint64 subscription_ = 0;
     int disconnected_ = 0, reconnected_ = 0, rejected_ = 0;
     bool waiting_ = false;
@@ -40,13 +44,37 @@ class EngineeringView final : public AgentApp::IAgentView {
     bool Launch(AgentApp::AgentViewApi*) override {
         clock_.start();
         phase_ = qEnvironmentVariable("AGENT_ENGINEERING_PHASE");
-        if (phase_ != "first" && phase_ != "restart") return false;
-        subscription_ = adapter_->Subscribe([this](QString method, QJsonObject, QJsonValue) {
+        if (phase_ != "first" && phase_ != "restart" && phase_ != "isolation") return false;
+        subscription_ = adapter_->Subscribe([this](QString method, QJsonObject params, QJsonValue id) {
             if (stage_ == Finished) return;
-            if (method == "client/disconnected") {
+            if (method == "item/started" && params["threadId"] == thread_ &&
+                params["item"].toObject()["type"] == "userMessage") {
+                if (!userId_.isEmpty()) return fail("duplicate native user message");
+                userId_ = params["item"].toObject()["clientId"].toString();
+                userTurn_ = params["turnId"].toString();
+                if (userId_.isEmpty() || userTurn_.isEmpty()) return fail("missing native input identity");
+            }
+            if (method == "client/mcpStatus") {
+                const auto thread = params["threadId"].toString();
+                if (!id.isUndefined() || thread.isEmpty() || !adapter_->Ready() ||
+                    params != adapter_->McpStatus(thread))
+                    return fail("unexpected MCP status binding");
+                observed_.insert(thread,params);
+                if (phase_ == "isolation" && thread == "child") {
+                    if (adapter_->McpStatus(thread_)["status"] != "ready" ||
+                        (params["status"] != "ready" && params.value("tools") != QJsonArray{}) ||
+                        params["message"].toString().contains("private-diagnostic"))
+                        return fail("child inventory crossed a scope or exposed private details");
+                    childStates_.append(params["status"]);
+                }
+            } else if (method == "client/disconnected") {
                 if (stage_ != Reconnecting || ++disconnected_ != 1 || adapter_->Ready() ||
                     !sessions_->Snapshot()["skills"].toArray().isEmpty())
                     return fail("unexpected disconnect or retained skills");
+                const auto status = adapter_->McpStatus(thread_);
+                if (status["status"] != "disconnected" || status["tools"] != QJsonArray{})
+                    return fail("disconnected MCP tools still advertised");
+                observed_.clear();
             } else if (method == "client/ready" && stage_ == Reconnecting) {
                 if (disconnected_ != 1 || ++reconnected_ != 1 || !adapter_->Ready())
                     return fail("unexpected reconnect sequence");
@@ -59,6 +87,26 @@ class EngineeringView final : public AgentApp::IAgentView {
         qCritical() << "Native engineering stage" << int(stage_) << reason.left(250);
         stage_ = Finished;
         QCoreApplication::exit(2);
+    }
+
+    void isolation() {
+        const auto child = adapter_->McpStatus("child");
+        if (child["status"] != "ready") return;
+        const QJsonArray expected{"starting","unregistered","starting","failed","cancelled","starting","ready"};
+        if (childStates_ != expected || child != observed_.value("child") ||
+            child["tools"] != observed_.value(thread_)["tools"] || child["tools"].toArray().isEmpty())
+            return fail("missing, stale or shared child MCP state");
+        waiting_ = true;
+        // Visibility is not permission to call a child's server directly.
+        adapter_->Request("mcpServer/tool/call", {{"threadId","child"},{"server","rea"},
+            {"tool","guided_workflows"},{"arguments",QJsonObject{{"action","list"}}}},
+            [this](QJsonObject result,QString error) {
+                if (error.isEmpty() || !result.isEmpty()) return fail("child direct call accepted");
+                std::puts("ENGINEERING_ISOLATION_OK");
+                std::fflush(stdout);
+                stage_ = Finished;
+                QCoreApplication::quit();
+            });
     }
 
     void request(const QString& method, QJsonObject params, Stage next) {
@@ -113,6 +161,10 @@ class EngineeringView final : public AgentApp::IAgentView {
     void reconnect(const QJsonObject& state) {
         if (!QFileInfo::exists(QDir(qEnvironmentVariable("AGENT_FIXTURE_ROOT")).filePath("in-flight"))) return;
         if (!state["busy"].toBool() || state["activeTurnId"].toString().isEmpty()) return;
+        if (clientId_.isEmpty() || userId_.isEmpty()) return;
+        if (userId_ != clientId_ || state["activeTurnId"] != userTurn_)
+            return fail("wrong in-flight skill submission");
+        evidence_["clientId"] = clientId_;
         evidence_["turn"] = state["activeTurnId"];
         records_.append(evidence_);
         stage_ = Reconnecting;
@@ -127,7 +179,7 @@ class EngineeringView final : public AgentApp::IAgentView {
     }
 
     void finish(const QJsonObject& state) {
-        if (!state["canSend"].toBool()) return;
+        if (!state["canSend"].toBool() || state["busy"].toBool() || userId_.isEmpty() || clientId_.isEmpty()) return;
         int answers = 0;
         for (const auto& row : state["messages"].toArray()) {
             const auto item = row.toObject();
@@ -137,7 +189,9 @@ class EngineeringView final : public AgentApp::IAgentView {
                 return fail("wrong or duplicate answer");
             evidence_["turn"] = item["turnId"];
         }
-        if (answers != 1 || state["inputReceipt"].toInteger() != 1) return fail("missing single skill answer");
+        if (answers != 1 || clientId_ != userId_ || evidence_["turn"] != userTurn_)
+            return fail("missing single skill answer for the native submission");
+        evidence_["clientId"] = clientId_;
         records_.append(evidence_);
         const QJsonObject result{{"records", records_}, {"disconnects", disconnected_},
                                  {"reconnects", reconnected_}, {"rejected", rejected_}};
@@ -159,11 +213,15 @@ class EngineeringView final : public AgentApp::IAgentView {
             phase_ = "reconnected";
             evidence_ = {};
             skill_ = {};
+            clientId_.clear();
+            userId_.clear();
+            userTurn_.clear();
             stage_ = Create;
         }
         if (!projects_->ProjectError().isEmpty()) return fail(projects_->ProjectError());
         if (!state["error"].toString().isEmpty()) return fail(state["error"].toString());
         if (!projects_->ProjectsReady() || !state["ready"].toBool()) return;
+        if (stage_ == Isolation) return isolation();
         if ((state["busy"].toBool() && stage_ != InFlight && stage_ != Answer) ||
             !state["requests"].toArray().isEmpty())
             return fail("unexpected turn or approval");
@@ -183,6 +241,20 @@ class EngineeringView final : public AgentApp::IAgentView {
             QString error;
             if (state["projectId"] != project_ || !settings_->ResolveModelProfile("fixture", profile, error)) return;
             if (!state["threadId"].toString().isEmpty() && !state["canSend"].toBool()) return;
+            if (phase_ == "isolation") {
+                if (adapter_->McpStatus("child")["status"] != "unknown")
+                    return fail("unbound thread reported a registration");
+                waiting_ = true;
+                const auto path = QDir(qEnvironmentVariable("AGENT_FIXTURE_ROOT")).filePath("project");
+                return adapter_->Request("thread/start", {{"_projectId",project_},{"_profileId","fixture"},
+                    {"cwd",path},{"sandbox","read-only"},{"approvalPolicy","on-request"}},
+                    [this](QJsonObject result,QString error) {
+                        if (!error.isEmpty()) return fail(error);
+                        thread_ = result["thread"].toObject()["id"].toString();
+                        waiting_ = false;
+                        stage_ = Isolation;
+                    });
+            }
             stage_ = Skills;
             return sessions_->NewThread(project_, "fixture", "read-only");
         }
@@ -201,7 +273,16 @@ class EngineeringView final : public AgentApp::IAgentView {
         }
         if (state["threadId"] != thread_ || state["projectId"] != project_) return fail("identity changed");
         switch (stage_) {
-        case Status: return request("mcpServerStatus/list", {{"threadId", thread_}}, Search);
+        case Status: {
+            const auto status = adapter_->McpStatus(thread_);
+            if (status["status"] == "starting") return;
+            if (status["threadId"] != thread_ || status["status"] != "ready" ||
+                observed_.value(thread_) != status || state["mcpStatus"].toObject() != status)
+                return fail("MCP status missing or inconsistent with selected thread");
+            evidence_["mcpStatus"] = status;
+            // Independently inspect the full native inventory (including resources).
+            return request("mcpServerStatus/list", {{"threadId", thread_}}, Search);
+        }
         case Search: return tool("search_guidance", {{"query", "managed"}, {"limit", 1}}, Read);
         case Read: return tool("read_guidance_section", {{"locator", locator_}}, Workflows);
         case Workflows: return tool("guided_workflows", {{"action", "list"}}, OtherTool);
@@ -213,8 +294,19 @@ class EngineeringView final : public AgentApp::IAgentView {
         }
         case Confirm: return tool("guided_workflows", {{"action", "list"}}, Submit);
         case Submit:
+            if (phase_ == "first" && !planRequested_) {
+                planRequested_ = true;
+                return sessions_->SetPlanMode(true);
+            }
+            if (!state["canSend"].toBool() || state["planMode"].toBool() != (phase_ == "first")) return;
             stage_ = phase_ == "first" ? InFlight : Answer;
-            return sessions_->Send("Check the supplied engineering guidance: " + phase_, QJsonArray{skill_});
+            return sessions_->Send("Check the supplied engineering guidance: " + phase_, QJsonArray{skill_},
+                [this, thread=thread_](QJsonObject reply, QString error) {
+                    if (thread_ != thread || !clientId_.isEmpty() || !error.isEmpty())
+                        return fail("unexpected skill submission reply");
+                    clientId_ = reply["clientUserMessageId"].toString();
+                    if (clientId_.isEmpty()) return fail("native queue did not acknowledge skill input");
+                });
         case InFlight: return reconnect(state);
         case Answer: return finish(state);
         default: return fail("unexpected stage");

@@ -2,7 +2,10 @@
 import hashlib
 import os
 from pathlib import Path
+import platform
+import runpy
 import struct
+import subprocess
 import sys
 import shutil
 
@@ -68,7 +71,7 @@ def sample():
     return bytes(data)
 
 
-def managed_sample(*, answer=b"\x1f\x2a\x2a", symbol="LongAnswer"):
+def managed_sample(*, answer=b"\x1f\x2a\x2a", symbol="LongAnswer", identity_method=False):
     """Small, deterministic CLI metadata and IL in memory. No native or managed entry point."""
     data = bytearray(sample())
     data[0x108:0x188] = bytes(128)  # Clear data directories, keeping the single PE section.
@@ -93,14 +96,17 @@ def managed_sample(*, answer=b"\x1f\x2a\x2a", symbol="LongAnswer"):
     rva, flags = (0, 0x1003) if answer is None else (0x1300, 0)
     tables += struct.pack("<I5H", rva, flags, 0x96, name("Answer"), 1, 1)
     tables += struct.pack("<I5H", 0x1310, 0, 0x96, name("AlsoAnswer"), 1, 1)
-    tables += struct.pack("<I5H", 0x1320, 0, 0x96, name(symbol), 1, 1)
+    tables += struct.pack("<I5H", 0x1320, 0, 0x96, name(symbol), 5 if identity_method else 1, 1)
     tables += struct.pack("<I4HI3H", 0x8004, 1, 0, 0, 0, 0, 0, name("Calculator"), 0)
     tables += struct.pack("<4HI4H", 4, 0, 0, 0, 0, 0, name("mscorlib"), 0, 0)
 
-    # The single signature in #Blob denotes static int32 (). Stream offsets
-    # are relative to the metadata root and aligned on four-byte boundaries.
+    # Signatures at heap offsets 1 and (optionally) 5 are static int32 ()
+    # and static int32 (int32). Stream offsets are relative to the metadata root.
+    signatures = b"\0\x03\x00\x00\x08"
+    if identity_method:
+        signatures += b"\x04\x00\x01\x08\x08"
     streams = {b"#~": tables, b"#Strings": strings, b"#GUID": bytes(range(16)),
-               b"#Blob": b"\0\x03\x00\x00\x08"}
+               b"#Blob": signatures}
     header = struct.pack("<4sHHII12sHH", b"BSJB", 1, 1, 0, 12, b"v4.0.30319", 0, len(streams))
     start = len(header) + sum(8 + (len(key) + 4) // 4 * 4 for key in streams)
     body = bytearray()
@@ -118,14 +124,17 @@ def managed_sample(*, answer=b"\x1f\x2a\x2a", symbol="LongAnswer"):
     assert offset + len(metadata) <= len(data)
     struct.pack_into("<IHHIIII", data, 0x200, 72, 2, 5, offset + 0xe00, len(metadata), 1, 0)
     data[offset:offset+len(metadata)] = metadata
-    # Two tiny bodies and one fat body spanning a full 64-instruction page.
+    # The default third body spans a full 64-instruction page.
     if answer is not None:
         assert len(answer) <= 15
         data[0x500] = (len(answer) << 2) | 2
         data[0x501:0x501+len(answer)] = answer
     data[0x510:0x517] = b"\x1a\x28\x01\x00\x00\x06\x2a"  # call Answer, ret
-    struct.pack_into("<HHII", data, 0x520, 0x3003, 8, 64 + 3, 0)
-    data[0x56c:0x56f] = b"\x1f\x2a\x2a"  # ldc.i4.s 42, ret
+    if identity_method:
+        data[0x520:0x523] = b"\x0a\x02\x2a"  # tiny header, ldarg.0, ret
+    else:
+        struct.pack_into("<HHII", data, 0x520, 0x3003, 8, 64 + 3, 0)
+        data[0x56c:0x56f] = b"\x1f\x2a\x2a"  # ldc.i4.s 42, ret
     return bytes(data)
 
 
@@ -176,6 +185,26 @@ def configure_runtime(root, env, suite, agent):
     return runtime
 
 
+def check_host_catalog(runtime):
+    app = Path(__file__).resolve().parents[1]
+    node = runtime / ("node.exe" if os.name == "nt" else "node")
+    package = runtime / "node_modules/rea-agents"
+    if os.name == "nt":
+        installer = runpy.run_path(str(app / "Tools/REA/install.py"))
+        arch = {"arm64": "arm64", "aarch64": "arm64", "amd64": "x64", "x86_64": "x64"}
+        installer["check_node"](node, arch[platform.machine().lower()])
+        installer["check_package"](package)
+    generator = (app / "Modules/ToolRunModule/rea_hosts.mjs").read_text("utf-8")
+    env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"}}
+    result = subprocess.run([node, "--permission", f"--allow-fs-read={package}", "--no-addons",
+                             "--no-global-search-paths", "--disallow-code-generation-from-strings",
+                             "--input-type=module", "--eval", generator],
+                            cwd=package, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            check=True, timeout=25)
+    generated = result.stdout.decode("utf-8").splitlines()
+    assert generated == ReaOfficial.HOSTS.read_text("utf-8").splitlines(), "REA host declarations diverged"
+
+
 def prepare(root, env, suite, agent):
     runtime = configure_runtime(root, env, suite, agent)
     (root / "p/Service").mkdir(parents=True)
@@ -187,6 +216,8 @@ def prepare(root, env, suite, agent):
         ReaOfficial.managed.prepare(root, runtime, agent)
         return
     if suite in ("official", "collections"):
+        if suite == "official":
+            check_host_catalog(runtime)
         ReaOfficial.prepare(root)
         return
     (root / "p" / MANAGED).write_bytes(managed_sample())
@@ -218,10 +249,23 @@ def exercise(root, suite, tools, tool_result):
     spec, = tools
     assert spec["name"] == "rea_inspect", spec
     assert spec["type"] == "function" and not spec.get("namespace"), spec
+    output = spec["outputSchema"]
+    assert output["type"] == "object" and output["additionalProperties"] is True
+    expected = dict(ok="boolean", engine="string", view="string", summary="string", items="array",
+                    offset="integer", effective_limit="integer", truncated="boolean")
+    assert set(output["required"]) == set(expected)
+    assert {key: field["type"] for key, field in output["properties"].items()} == expected
+    assert output["properties"]["items"]["items"] == {"type": "string"}
     schema = spec["inputSchema"]
     fields = schema["properties"]
     assert schema["required"] == [] and schema["additionalProperties"] is False, schema
-    assert set(fields) == {"path", "other", "view", "query", "method", "expected_sha256", "offset", "limit"}, fields
+    assert set(fields) == {"path", "other", "view", "query", "method", "expected_sha256", "offset", "limit",
+                           "type_names", "declaring_types"}, fields
+    for key in ("type_names", "declaring_types"):
+        names = fields[key]
+        assert names["type"] == "array" and names["minItems"] == 1 and names["maxItems"] == 32, names
+        assert names["uniqueItems"] is True
+        assert names["items"] == {"type": "string", "minLength": 1, "maxLength": 256}, names
     declared = fields["view"]["enum"]
     assert len(declared) == len(set(declared)), declared
     mismatch = set(declared).symmetric_difference(inspection_views())
@@ -292,6 +336,10 @@ def exercise(root, suite, tools, tool_result):
         assert {x.split(" · ")[0] for x in catalog["items"] + more["items"]} == LOCAL_VIEWS
         index = inspect("inventory", {"view":"inventory","query":"compare_managed_members"})
         assert index["items"] == ["managed · compare_managed_members"], index
+        assert index["platform_hidden"] == len(ReaOfficial.HIDDEN)
+        assert index["callable"] == ["compare_managed_members"]
+        cap = index["capabilities"]["compare_managed_members"]
+        assert cap["callable"] and cap["host_supported"] and cap["channel"] == "preview"
         diff = {"view":"compare","path":MANAGED,"other":NEWER}
         long_diff = dict(view="compare", path=EXTENDED[0], other=EXTENDED[1])
         clipped = inspect("diff-extended",long_diff)

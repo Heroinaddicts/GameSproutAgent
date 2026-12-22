@@ -1,4 +1,5 @@
 """Private stdio peer. Persist only validated provider identities, never RPC bodies."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -49,7 +50,7 @@ def discover(method, params):
 
 
 def thread(method, params):
-    require(phase in {"cold", "rotated", "cleared", "conflict"})
+    require(phase in {"cold", "rotated", "cleared", "locked", "native", "conflict"})
     require("_profileId" not in params and "_projectId" not in params)
     require(Path(params["cwd"]).samefile(root / "workspace"))
     project = project_id(root, params["cwd"])
@@ -63,6 +64,9 @@ def thread(method, params):
     require(list(providers) == [provider])
     actual = providers[provider]
     remote = actual["base_url"] == "https://fixture.invalid/openai/v1"
+    label = "remote" if remote else "local"
+    identity = json.dumps([label, actual["base_url"]], separators=(",", ":")).encode()
+    require(provider == "agentapp_" + hashlib.sha256(identity).hexdigest())
     expected = {
         "name": provider, "wire_api": "responses", "requires_openai_auth": False,
         "supports_websockets": False,
@@ -78,13 +82,13 @@ def thread(method, params):
     payload = json.dumps(params)
     for key in keys.values():
         require(payload.count(key) == int(expected.get("experimental_bearer_token") == key))
-    label = "remote" if remote else "local"
     thread_id = "fixture-" + label
     if method == "thread/resume":
         require(params["threadId"] == thread_id)
     policies = {
         "read-only": {"type": "readOnly", "networkAccess": False},
-        "workspace-write": {"type": "workspaceWrite", "networkAccess": False},
+        "workspace-write": {"type": "workspaceWrite", "networkAccess": False, "writableRoots": [],
+                            "excludeTmpdirEnvVar": False, "excludeSlashTmp": False},
         "danger-full-access": {"type": "dangerFullAccess"},
     }
     sandbox = params.get("sandbox", "read-only")
@@ -106,20 +110,25 @@ for line in sys.stdin.buffer:
     if "id" not in message:
         continue
     method = message["method"]
+    require(not any(field in message.get("params", {}) for field in
+                    ("modelStamp", "_modelStamp", "serviceStamp", "_serviceStamp")))
     if method not in {"thread/start", "thread/resume"}:
         require("isolated-model-fixture-key-" not in json.dumps(message))
     if method in {"modelProvider/list", "config/batchWrite", "modelProvider/default/set"}:
+        if phase in {"locked", "native"}:
+            require(method == "modelProvider/list")
         with (root / "catalog-audit.jsonl").open("a", encoding="ascii") as audit:
             print(json.dumps([phase, method]), file=audit)
     if handle_project(root, message, send):
         continue
     if method == "initialize":
+        require(message["params"]["capabilities"]["optOutNotificationMethods"] == ["turn/diff/updated"])
         result = {"userAgent": "model-fixture/1.0"}
     elif method in {"model/list", "modelProvider/capabilities/read"}:
         result = discover(method, message["params"])
     elif method in {"thread/start", "thread/resume"}:
         result = thread(method, message["params"])
     else:
-        require(method not in {"turn/start", "thread/queue/start"})
+        require(method not in {"turn/start", "thread/queue/add", "thread/queue/start"})
         result = {"data": [], "nextCursor": None} if method.endswith("/list") else {}
     send(id=message["id"], result=result)

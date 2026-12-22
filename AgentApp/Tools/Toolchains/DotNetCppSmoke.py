@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,85 @@ def zstdnet(package, root, verify):
           "compiled", built["artifact"]["sha256"])
 
 
+def check_set(root, verify, library, consumer):
+    folder = root / "inputs"
+    folder.mkdir()
+    (folder / "Library.dll").write_bytes(library)
+    (folder / "Consumer.dll").write_bytes(consumer)
+    export = ("reconstruct-set", "inputs", "--output", "Group")
+    build = ("verify-set", "Group", "--output")
+    for bad in (("reconstruct-set", "../", "--output", "Group"),
+                ("reconstruct-set", "inputs", "--output", "../unsafe")):
+        report(verify, "input", *bad)
+    assert not (root / "Group").exists()
+    (folder / "Other.dll").write_bytes(library)
+    report(verify, "conflict", *export)
+    assert not (root / "Group").exists()
+    (folder / "Other.dll").unlink()
+    exported = json.loads(verify("dotnet", *export))
+    assert exported["ok"] and exported["stage"] == "exported"
+    assert exported["graph"] == {"order": ["Library", "Consumer"],
+                                 "edges": {"Library": [], "Consumer": ["Library"]}}
+    assert all(r["build"] == r["restore"] == "not_run" for r in exported["projects"])
+    group = root / "Group"
+    assert not list(group.rglob("*.dll"))
+    project = group / "Consumer" / "Consumer.csproj"
+    assert '../Library/Library.csproj' in project.read_text(encoding="utf-8")
+    state = {p: p.read_bytes() for p in group.rglob("*") if p.is_file()}
+    result = json.loads(verify("dotnet", *build, "Product"))
+    assert result["ok"] and result["stage"] == "verified" and result["graph"] == exported["graph"]
+    rows = {r["assembly"]: r for r in result["projects"]}
+    assert rows["Consumer"]["resources"] == {"expected": 2, "actual": 2, "verified": True}
+    for key in ("Library", "Consumer"):
+        row = rows[key]
+        assert row["targetFramework"] == "netstandard2.0" and row["sarif"]["version"] == "2.1.0"
+        assert row["restore"] == row["build"] == "passed"
+        assert row["artifact"]["verified"] and row["artifact"]["retained"]
+        built = (root / "Product" / (key + ".dll")).read_bytes()
+        assert hashlib.sha256(built).hexdigest() == row["artifact"]["sha256"]
+    assert all(p.read_bytes() == before for p, before in state.items())
+    report(verify, "input", *build, "Product")
+    baseline = group / "Library" / "Library.csproj"
+    for stage, tag in (("cycle", '<ItemGroup><ProjectReference Include="../Consumer/Consumer.csproj"/></ItemGroup>'),
+                       ("input", '<Import Project="unknown.targets"/>'),
+                       ("input", '<ItemGroup><ProjectReference Include="../../other.csproj"/></ItemGroup>')):
+        baseline.write_bytes(state[baseline].replace(b"</Project>", tag.encode() + b"</Project>"))
+        report(verify, stage, *build, "Rejected")
+        baseline.write_bytes(state[baseline])
+    resource, = list(group.rglob("*.resx"))
+    resource.write_bytes(state[resource].replace(b"SampleValue", b"OtherValue"))
+    assert resource.read_bytes() != state[resource]
+    report(verify, "resources", *build, "Rejected")
+    resource.write_bytes(state[resource])
+    file = next(baseline.parent.rglob("*.cs"))
+    file.write_bytes(state[file] + b"\n#error InvalidatedSource\n")
+    failed = json.loads(verify("dotnet", *build, "Rejected", success=False))
+    assert failed["stage"] == "compile" and "InvalidatedSource" not in str(failed)
+    rows = {r["assembly"]: r for r in failed["projects"]}
+    assert any(f["code"] == "CS1029" for f in rows["Library"]["sarif"]["locations"])
+    assert rows["Consumer"]["stage"] == "blocked" and rows["Consumer"]["build"] == "not_run"
+    assert not (root / "Rejected").exists()
+    assert (folder / "Consumer.dll").read_bytes() == consumer and (folder / "Library.dll").read_bytes() == library
+
+    # Preserve a compiled binary resource as opaque data. A linked ResXFileRef
+    # must never be followed, even if it is in the reviewer's working directory.
+    direct = root / "binary"
+    direct.mkdir()
+    resource, = (root / "consumer/obj/Release/netstandard2.0").glob("*.resources")
+    shutil.copyfile(resource, direct / "Text.resources")
+    (direct / "Binary.cs").write_text("public class Binary { }")
+    (direct / "Binary.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
+      <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>
+      <ItemGroup><EmbeddedResource Include="Text.resources" LogicalName="Binary.Text.resources" /></ItemGroup>
+    </Project>""")
+    binary = "binary/Binary.csproj"
+    result = report(verify, "verified", "verify-build", binary, project=binary)
+    assert result["resources"] == {"expected": 1, "actual": 1, "verified": True}
+    (direct / "Linked.resx").write_text(
+        '<root><data name="x" type="System.Resources.ResXFileRef"><value>../outside</value></data></root>')
+    report(verify, "input", "verify-build", binary)
+
+
 def check_rebuild(root, verify, library):
     """A separate managed dependency must be supplied explicitly and remain identifiable."""
     dependency = root / "dependencies/Library.dll"
@@ -68,8 +148,12 @@ def check_rebuild(root, verify, library):
     project.parent.mkdir()
     project.write_text("""<Project Sdk="Microsoft.NET.Sdk">
       <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup>
-      <ItemGroup><Reference Include="Library"><HintPath>../dependencies/Library.dll</HintPath></Reference></ItemGroup>
+      <ItemGroup><Reference Include="Library"><HintPath>../dependencies/Library.dll</HintPath></Reference>
+      <EmbeddedResource Include="data.txt" LogicalName="sample.txt" /></ItemGroup>
     </Project>""", encoding="utf-8")
+    (project.parent / "data.txt").write_text("plain resource", encoding="utf-8")
+    (project.parent / "Words.resx").write_text(
+        '<root><data name="Sample"><value>SampleValue</value></data></root>', encoding="utf-8")
     (project.parent / "Consumer.cs").write_text(
         "public sealed class Consumer : Library { public int Compute() => Value + 2; }", encoding="utf-8")
     verify("dotnet", "restore", "consumer/Consumer.csproj")
@@ -126,6 +210,7 @@ def check_rebuild(root, verify, library):
     assert any(issue["code"] == "CS1029" for issue in failed["diagnostics"])
     assert result.read_bytes() == compiled and not (root / "Failed").exists()
     assert assembly.read_bytes() == original and dependency.read_bytes() == library
+    check_set(root, verify, library, original)
 
     # Prove an explicitly supplied local package is used and cannot survive
     # in the next verification through the user's or the previous build's cache.
@@ -143,13 +228,76 @@ def check_rebuild(root, verify, library):
     assert any(issue["code"] == "NU1101" for issue in missing["diagnostics"])
 
 
+def targets(root, verify):
+    folder = root / "two targets"
+    folder.mkdir()
+    project = folder / "Dual.csproj"
+    project.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                       '<TargetFrameworks>netstandard2.0;net8.0</TargetFrameworks></PropertyGroup></Project>')
+    source = folder / "Dual.cs"
+    source.write_text("public class Dual { public int Value => 1; }")
+    command = ("verify-build", "two targets/Dual.csproj", "--output")
+    built = json.loads(verify("dotnet", *command, "Two"))
+    assert built["ok"] and built["stage"] == "verified" and len(built["projects"]) == 2
+    for tfm, row in zip(("netstandard2.0", "net8.0"), built["projects"]):
+        assert row["targetFramework"] == tfm and row["stage"] == "verified"
+        assert row["artifact"]["verified"] and row["artifact"]["retained"]
+        assert row["artifact"]["sha256"] == hashlib.sha256((root / "Two" / tfm / "Dual.dll").read_bytes()).hexdigest()
+    source.write_text("#if NET8_0\n#error InvalidatedSource\n#endif\npublic class Dual {}")
+    failed = json.loads(verify("dotnet", *command, "Unpublished", success=False))
+    first, second = failed["projects"]
+    assert first["stage"] == "verified" and not first["artifact"]["retained"]
+    assert first["targetFramework"] == "netstandard2.0" and second["targetFramework"] == "net8.0"
+    assert second["stage"] == "compile" and any(d["code"] == "CS1029" for d in second["diagnostics"])
+    assert not (root / "Unpublished").exists() and "InvalidatedSource" not in str(failed)
+    project.write_text(project.read_text().replace("net8.0", "netstandard2.0"))
+    report(verify, "input", *command, "Duplicate")
+
+
+def check_commands(root, verify):
+    (root / "include files").mkdir()
+    (root / "include files/options.h").write_text("_Static_assert(MODE == 3, \"configuration\");")
+    c_source = '#include "options.h"\nint f(void) { int class = MODE; return class; }'
+    (root / "translation.c").write_text(c_source)
+    compdb = root / "compile_commands.json"
+    args = ["clang", "-I", "include files", "-DMODE=3", "-std=c17", "translation.c"]
+    entry = dict(directory=str(root), file="translation.c", arguments=args)
+    command = ("syntax", "translation.c", "--compile-commands", compdb.name)
+    for row in (entry, dict(directory=str(root), file="translation.c", command=subprocess.list2cmdline(args))):
+        compdb.write_text(json.dumps([row]))
+        verify("cpp", *command)
+    for driver, override, ok in (("clang++", [], False), ("g++", ["-x", "c"], True),
+                                 ("clang++", ["/TC"], True)):
+        values = [driver, *override, "-c", *args[1:4], "translation.c"]
+        compdb.write_text(json.dumps([dict(entry, arguments=values)]))
+        verify("cpp", *command, success=ok)
+    (root / "translation.c").write_text("template<class T> T twice(T x) { return x+x; }")
+    for driver, override, ok in (("clang++", [], True), ("g++.exe", [], True), ("c++", [], True),
+                                 ("clang", [], False), ("clang++", ["-x", "c"], False),
+                                 ("cl.exe", ["/TP"], True)):
+        values = [driver, *override, "-c", "translation.c"]
+        compdb.write_text(json.dumps([dict(entry, arguments=values)]))
+        verify("cpp", *command, success=ok)
+    assert not (root / "translation.obj").exists() and not (root / "translation.o").exists()
+    (root / "translation.c").write_text(c_source)
+    for bad in (["cmd", "/c", "echo", "not-a-compiler"], [*args, "@other.rsp"], [*args, "-I", "../"],
+                [*args, "-Xclang", "-load", "plugin.dll"], [*args, "-o", "../artifact"]):
+        compdb.write_text(json.dumps([dict(entry, arguments=bad)]))
+        verify("cpp", *command, success=False)
+    compdb.write_text(json.dumps([entry, entry]))
+    verify("cpp", *command, success=False)
+    compdb.unlink()
+
+
 def smoke(tools, folder, public_package=None):
     scripts = {}
+    skills = Path(__file__).resolve().parents[1] / "Skills"
+    declared = runpy.run_path(str(skills / "deploy.py"))["SKILLS"]
     for name in ("dotnet", "cpp"):
         relative = Path(name + "-engineering") / "scripts" / (name + ".py")
         path = tools.parent / "AgentSkills" / relative
-        source = Path(__file__).resolve().parents[1] / "Skills" / relative
-        expected = {file.name for file in source.parent.glob("*.py")}
+        source = skills / relative
+        expected = set(declared[name + "-engineering"])
         if source.name not in expected or {file.name for file in path.parent.iterdir()} != expected:
             raise ValueError(f"Unexpected deployed skill files: {name}")
         for filename in expected:
@@ -166,7 +314,7 @@ def smoke(tools, folder, public_package=None):
     def verify(name, *args, success=True):
         result = subprocess.run([sys.executable, "-I", "-S", "-B", scripts[name], *args], cwd=root,
                                 env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=90)
-        if args[0].startswith("prepare-") or args[0] in ("reconstruct", "verify-build"):
+        if args[0].startswith("prepare-") or args[0] in ("reconstruct", "verify-build", "reconstruct-set", "verify-set"):
             if (result.returncode == 0) != success or result.stderr:
                 raise AssertionError((args[0], result.returncode))
             print(name, args[0], "exit", result.returncode, flush=True)
@@ -180,6 +328,8 @@ def smoke(tools, folder, public_package=None):
         return zstdnet(public_package, root, verify)
     feed = tools / "nuget"
     inventory = json.loads(verify("dotnet", "probe"))
+    assert inventory["apiCompat"]["ready"]
+    assert Path(inventory["apiCompat"]["path"]) == tools / "apicompat/Microsoft.DotNet.ApiCompat.Tool.dll"
     assert inventory["ilspycmd"]["ready"] and Path(inventory["ilspycmd"]["path"]) == tools / "ilspycmd/ilspycmd.dll"
     manifest = inventory["netstandard20Feed"]
     assert manifest["ready"] and Path(manifest["path"]) == feed
@@ -203,6 +353,11 @@ def smoke(tools, folder, public_package=None):
     verify("dotnet", "build", project, "--sarif")
     assembly = "bin/Release/netstandard2.0/Library.dll"
     original = (root / assembly).read_bytes()
+    (root / "Baseline.dll").write_bytes(original)
+    compare = ("api-compare", assembly, "--baseline", "Baseline.dll")
+    same = json.loads(verify("dotnet", *compare))
+    assert same["strict"] and same["compatible"] is True and same["leftSha256"] == same["rightSha256"]
+    assert not same["diagnostics"]
     assert json.loads((root / "obj/agentapp-dotnet/Library.sarif").read_bytes())["version"] == "2.1.0"
     args = ("prepare-import", assembly, "--method", "0x06000001", "--output", "methods.json")
     summary = json.loads(verify("dotnet", *args))
@@ -229,15 +384,21 @@ def smoke(tools, folder, public_package=None):
     verify("dotnet", "build", project)
     failure = verify("dotnet", "api", project, "--baseline", "reference.nupkg", success=False)
     assert b"CP0002" in failure
+    changed = json.loads(verify("dotnet", *compare, success=False))
+    assert changed["strict"] and changed["compatible"] is False and changed["leftSha256"] != changed["rightSha256"]
+    assert any(d["code"] == "CP0002" for d in changed["diagnostics"])
+    targets(root, verify)
     check_rebuild(root, verify, original)
     # Destructive negative checks run only in a miniature disposable .NET layout.
     isolated = folder / "AgentSkills/dotnet-engineering/scripts/dotnet.py"
     isolated.parent.mkdir(parents=True)
-    for name in ("dotnet.py", "rebuild.py"):
+    for name in ("dotnet.py", "rebuild.py", "multi.py"):
         shutil.copyfile(scripts["dotnet"].with_name(name), isolated.with_name(name))
     scripts["dotnet"] = isolated
     absent = json.loads(verify("dotnet", "probe"))
     assert not absent["netstandard20Feed"]["ready"] and not absent["ilspycmd"]["ready"]
+    assert not absent["apiCompat"]["ready"]
+    assert json.loads(verify("dotnet", *compare, success=False))["compatible"] is None
     report(verify, "toolchain", "reconstruct", assembly, "--output", "MissingTool")
     assert not (root / "MissingTool").exists()
     damaged = shutil.copytree(tools / "ilspycmd", folder / "EngineeringTools/ilspycmd")
@@ -270,6 +431,7 @@ add_test(NAME arithmetic COMMAND little)
         assert Path(cpp["clang"]) == llvm / "bin/clang.exe"
         assert Path(cpp["clangCl"]) == llvm / "bin/clang-cl.exe"
     if llvm.exists() or cpp["clang"]:
+        check_commands(root, verify)
         (root / "syntax.cpp").write_text("#include <stddef.h>\nstatic_assert(sizeof(size_t) == sizeof(void*));\n")
         verify("cpp", "syntax", "syntax.cpp")
         (root / "syntax.cpp").write_text('static_assert(false, "syntax negative check");\n')
@@ -284,6 +446,8 @@ add_test(NAME arithmetic COMMAND little)
             print("Not installed:", key)
     for generator in ("vs", "ninja"):
         verify("cpp", "configure", ".", "--build-dir", generator, "--generator", generator)
+        if generator == "ninja" and cpp["clang"]:
+            verify("cpp", "syntax", "main.cpp", "--compile-commands", "ninja/compile_commands.json")
         verify("cpp", "build", generator)
         listing = json.loads(verify("cpp", "tests", generator))
         assert [t["name"] for t in listing["tests"]] == ["arithmetic"]

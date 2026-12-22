@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Interface/ReaViews.h"
+#include "ReaGuidance.h"
 #include <QHash>
 #include <QStringList>
 
@@ -8,7 +9,52 @@
 namespace ReaCatalogLabels {
 struct Label {
     QString group, title, description, scope;
+    QString channel = QStringLiteral("index");
 };
+
+// Hard constraints from the pinned REA 7.1 provider contracts only. Input
+// format, provider family and the presence of an SDK do not imply a host.
+enum class Host { Any, Mac, Windows, Linux, LinuxX64, MacLinux, MacWindows, LinuxWindows };
+
+inline Host requiredHost(const QString& id) {
+    static const QHash<QString,Host> hosts{
+#define REA_HOST(id, host) {QStringLiteral(#id),Host::host},
+#include "ReaHosts.def"
+#undef REA_HOST
+    };
+    return hosts.value(id,Host::Any);
+}
+
+inline bool hostSupported(const QString& id) {
+    const auto host = requiredHost(id);
+    if (host==Host::Any) return true;
+#if defined(Q_OS_WIN)
+    return host==Host::Windows || host==Host::MacWindows || host==Host::LinuxWindows;
+#elif defined(Q_OS_MACOS)
+    return host==Host::Mac || host==Host::MacLinux || host==Host::MacWindows;
+#elif defined(Q_OS_LINUX)
+#if defined(Q_PROCESSOR_X86_64)
+    if (host==Host::LinuxX64) return true;
+#endif
+    return host==Host::Linux || host==Host::MacLinux || host==Host::LinuxWindows;
+#else
+    return false;
+#endif
+}
+
+inline QString hostName(Host host) {
+    switch (host) {
+    case Host::Mac: return QStringLiteral("macOS");
+    case Host::Windows: return QStringLiteral("Windows");
+    case Host::Linux: return QStringLiteral("Linux");
+    case Host::LinuxX64: return QStringLiteral("Linux x64");
+    case Host::MacLinux: return QStringLiteral("macOS 或 Linux");
+    case Host::MacWindows: return QStringLiteral("macOS 或 Windows");
+    case Host::LinuxWindows: return QStringLiteral("Linux 或 Windows");
+    case Host::Any: return {};
+    }
+    return {};
+}
 
 // A second input may supply supporting material rather than another build.
 // Only the tool module reads that material and checks its provenance.
@@ -44,23 +90,19 @@ inline QString inputLabel(const QString& id) {
 }
 
 inline bool guidance(const QString& id) {
-    return id=="search_guidance" || id=="read_guidance_section" || id=="guided_workflows";
+    return ReaGuidance::find(id)!=nullptr;
 }
 
-inline Label describe(const QString& family, const QString& id) {
-    if (guidance(id)) {
-        const auto scope = QStringLiteral("会话原生 MCP（需服务就绪）");
-        if (id=="search_guidance") return {"使用指南","搜索指南","在 Codex 会话中按关键词查找 REA 指南章节。",scope};
-        if (id=="read_guidance_section") return {"使用指南","阅读指南章节","在 Codex 会话中阅读已定位的指南章节。",scope};
-        return {"使用指南","工作流指南","在 Codex 会话中查阅操作步骤，不运行分析。",scope};
-    }
+inline Label catalogEntry(const QString& family, const QString& id) {
+    if (const auto* guide=ReaGuidance::find(id))
+        return {"使用指南",guide->title,guide->description,QStringLiteral("会话原生 MCP（需服务就绪）"),"native-mcp"};
     if (const auto* tool = ReaViews::officialEntry(id)) {
         auto detail = tool->description;
         if (const auto* material=managedInput(id))
             detail = material->name+QStringLiteral(" · ")+material->result;
         else if (id=="inspect_analysis_view")
             detail = QStringLiteral("按文件类型选择分析内容，分页查看条目。部分内容支持按精确名称查找。");
-        return {tool->group, tool->label, detail, QStringLiteral("本地可调用 · ")+inputLabel(id)};
+        return {tool->group, tool->label, detail, QStringLiteral("本地可调用 · ")+inputLabel(id),"preview"};
     }
 
     // These describe the integration boundary, not the installation state of
@@ -72,16 +114,45 @@ inline Label describe(const QString& family, const QString& id) {
     const auto worker = QStringLiteral("仅索引 · 需要独立处理进程");
     const auto build = QStringLiteral("仅索引 · 需匹配构建产物和版本");
     const auto debugger = QStringLiteral("仅索引 · 需要调试器会话");
+    // Skills expose a reviewed workflow, not a callable REA method. A helper
+    // invoked inside that workflow does not become an independent entry.
+#if defined(Q_OS_WIN)
+    const auto web=QStringLiteral("仅工程技能 · web-engineering");
+    const auto asset=QStringLiteral("仅工程技能 · asset-engineering");
+    const auto managed=QStringLiteral("仅工程技能 · dotnet-engineering");
+    static const QHash<QString,Label> skills{
+        {"inspect_wasm_artifact",{"文件与软件包","WebAssembly 校验","使用配套 WABT 离线核对模块和接口，不运行模块。",web,"skill"}},
+        {"compare_wasm_interfaces",{"文件与软件包","WebAssembly 接口对比","对比两份已核实的模块导入、导出声明。",web,"skill"}},
+        {"analyze_javascript_application",{"Web 工程","脚本工程结构","仅解析明确选择的本地脚本及工程资料。",web,"skill"}},
+        {"compare_application_versions",{"Web 工程","工程版本对比","比较本地工程静态分析结果。",web,"skill"}},
+        {"compare_source_to_bundle",{"Web 工程","源码与构建产物","核对本地源码清单与构建产物。",web,"skill"}},
+        {"compare_javascript_export_shapes",{"Web 工程","脚本导出对比","比较静态导出声明，不执行脚本。",web,"skill"}},
+        {"trace_web_source_location",{"Web 工程","来源位置","需要已有脚本清单、文件及本地映射表。",web,"skill"}},
+        {"trace_web_module_imports",{"Web 工程","离线模块导入","仅核对已有清单与本地模块。字面量解析需配套的隔离 Chromium，不连接用户浏览器。",web,"skill"}},
+        {"compare_web_captures",{"浏览器","对比已有记录","仅核对两份获授权的本地记录，不采集新内容。",web,"skill"}},
+        {"inspect_apktool_client",{"Android 资源","Apktool 版本","只核对配套客户端版本。",asset,"skill"}},
+        {"inspect_android_package",{"Android 应用","APK 声明","通过配套 JADX 和 JDK 统计本地 APK 声明，不运行应用。",asset,"skill"}},
+        {"decode_interface_builder",{"文件与软件包","界面资源","读取本地应用包的界面资源快照，只统计文档、对象和连接。",asset,"skill"}},
+        {"inspect_sqlite_database",{"文件与软件包","SQLite 结构","仅统计独立数据库副本的结构，不查询数据行。",asset,"skill"}},
+        {"get_evidence_bundle",{"分析会话","收集证据包","仅从本次静态检查取得证据包。",managed,"skill"}},
+        {"compare_bundles",{"分析会话","比较证据包","比较两份项目内的证据包。",managed,"skill"}},
+        {"list_unknowns",{"分析会话","未决事项","列出所选证据包内的未决项。",managed,"skill"}},
+        {"verify_unknown_resolution",{"分析会话","核对未决事项","需要证据包和其中的事项标识。",managed,"skill"}},
+        {"build_reconstruction_obligation_ledger",{"应用与工作流","重建事项","根据已核对的工程证据整理候选事项。",managed,"skill"}},
+        {"evaluate_reconstruction_coverage",{"应用与工作流","重建覆盖","根据已有证据和审阅资料评估覆盖范围。",managed,"skill"}},
+        {"verify_reconstruction",{"分析会话","重建核对","需要已冻结的要求和本包内的真实证据。",managed,"skill"}},
+        {"analyze_function",{"原生分析","互操作声明核对","仅限已声明的互操作入口，由配套静态核对流程使用。",managed,"skill"}}
+    };
+    if (const auto match=skills.constFind(id); match!=skills.cend()) return match.value();
+#endif
     static const QHash<QString,Label> exceptions{
-        {"inspect_wasm_artifact",{"文件与软件包","WebAssembly 校验","官方校验依赖 WABT。内置 WebAssembly 视图可查看模块节表。",backend}},
-        {"compare_wasm_interfaces",{"文件与软件包","WebAssembly 接口对比","需要两份已核实的官方分析记录。",context}},
         {"inspect_with_objdump",{"原生文件","外部文件检查","工作台未接入外部 objdump 程序。",backend}},
         {"inspect_packet_fields",{"文件与软件包","协议字段目录","查询协议和字段定义需要外部 TShark 后端。",backend}},
         {"inspect_packet_capture",{"文件与软件包","网络记录","读取记录需要外部 TShark 后端。",backend}},
         {"inspect_signal_decoders",{"文件与软件包","信号解码器","需要 sigrok 外部解码后端。",backend}},
         {"decode_signal_recording",{"文件与软件包","信号记录","工作台未接入外部信号解码后端。",backend}},
-        {"inspect_plist",{"原生文件","属性列表","需要已打开的应用资源或二进制分析会话。",context}},
-        {"inspect_asset_catalog",{"文件与软件包","资源目录","需要已打开的 Apple 应用包。",context}},
+        {"inspect_plist",{"原生文件","属性列表","需要 plutil 和已打开的应用资源或二进制分析会话。",context}},
+        {"inspect_asset_catalog",{"文件与软件包","资源目录","需要 assetutil 和已打开的 Apple 应用包。",context}},
         {"decode_interface_builder",{"文件与软件包","界面资源","需要已打开的 Apple 应用包及界面资源。",context}},
         {"inspect_keyed_archive",{"文件与软件包","归档资源","需要已打开的 Apple 应用包及归档资源。",context}},
         {"trace_dylib_resolution",{"文件与软件包","动态库关联","需要原生会话中的 Mach-O 文件或应用包。",context}},
@@ -132,15 +203,15 @@ inline Label describe(const QString& family, const QString& id) {
             "start_rizin_debug_session","rizin_debug_command","rizin_debug_session_status","close_rizin_debug_session"}},
         {backend,"需要外部 Cutter 或 Rizin 后端，工作台未开放外部会话或命令执行。",{
             "execute_rizin_command","list_cutter_sessions","cutter_command"}},
-        {backend,"需要 Apple 平台的配套命令行工具，工作台未接入此后端。",{
+        {backend,"需要配套命令行工具，工作台未接入此后端。",{
             "inspect_macho","inspect_signature","list_architectures","demangle_swift"}},
-        {backend,"依赖额外的 Linux 文件解析环境，工作台未接入此后端。",{
-            "inspect_binary_layout","inspect_recorded_crash"}},
+        {backend,"需要独立的文件解析后端，工作台未接入此后端。",{
+            "inspect_binary_layout","inspect_recorded_crash","inspect_evm_interface"}},
         {backend,"需要外部规则引擎及独立规则文件，工作台未开放该入口。",{
             "inspect_yara_matches"}},
         {backend,"需要外部 ADB 客户端，工作台不探测本机设备工具。",{
             "inspect_adb_client"}},
-        {backend,"依赖外部浏览器后端和已保存的脚本清单，工作台不启动浏览器。",{
+        {backend,"需要已有脚本清单；字面量解析依赖离线浏览器后端。",{
             "trace_web_module_imports"}},
         {context,"需要已有采集记录、脚本清单或分析结果，单个项目文件不能提供这些材料。",{
             "compare_web_captures","reconcile_javascript_runtime","trace_web_source_location"}},
@@ -159,14 +230,21 @@ inline Label describe(const QString& family, const QString& id) {
             "audit_release_exposure"}},
         {worker,"静态解析依赖单独的 JavaScript 分析进程，工作台未开放该进程权限。",{
             "analyze_javascript_application"}},
-        {"仅索引 · 平台受限","官方解析器限定 Linux x64 环境，当前未提供对应接入。",{
-            "inspect_evm_interface"}},
         {restricted,"还需指定目标架构和基址，超出工作台普通文件声明查询的范围。",{
             "inspect_firmware_vector_table","inspect_firmware_mmio"}}
     };
     for (const auto& rule : rules)
         if (rule.ids.contains(id)) return {group->name,{},rule.description,rule.scope};
     return {group->name,{},group->description,group->scope};
+}
+
+inline Label describe(const QString& family, const QString& id) {
+    auto label=catalogEntry(family,id);
+    if (!hostSupported(id)) {
+        label.channel=QStringLiteral("index");
+        label.scope=QStringLiteral("平台不支持 · 需要 ")+hostName(requiredHost(id));
+    }
+    return label;
 }
 
 inline QString searchText(const QString& family, const QString& id) {

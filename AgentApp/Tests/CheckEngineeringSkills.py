@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 from DesktopFixture import ENGINEERING_SKILLS
 
@@ -28,11 +30,13 @@ def package(app, stamp, folder):
     for name in ENGINEERING_SKILLS:
         assert f"name: {name}" in (base / name / "SKILL.md").read_text(encoding="utf-8").splitlines()
     files = json.loads(manifest)["files"]
-    dotnet = "dotnet-engineering/scripts/"
-    scripts = {dotnet + name for name in ("dotnet.py", "rebuild.py", "native.py", "backend.py")}
-    assert {name for name in files if name.startswith(dotnet)} == scripts
-    assert {p.relative_to(base).as_posix() for p in (base / dotnet).iterdir()} == scripts
-    for relative in scripts:
+    registry = runpy.run_path(str(deploy))["SKILLS"]
+    assert registry.keys() == ENGINEERING_SKILLS
+    scripts = {f"{skill}/scripts/{name}" for skill, names in registry.items() for name in names}
+    assert files.keys() == scripts | {f"{skill}/SKILL.md" for skill in registry}
+    for skill, names in registry.items():
+        assert {p.name for p in (base / skill / "scripts").iterdir()} == set(names)
+    for relative in files:
         assert files[relative] == hashlib.sha256((base / relative).read_bytes()).hexdigest()
     # Only the disposable copy is modified. Recomputing a manifest beside a
     # modified script must not satisfy the verifier or change the build anchor.
@@ -40,7 +44,7 @@ def package(app, stamp, folder):
     header = Path(shutil.copy2(stamp, folder / stamp.name))
     shadow = shutil.copytree(base, folder / "AgentSkills")
     verify(host, header, True)
-    for relative in ["web-engineering/scripts/web.py", *sorted(scripts)]:
+    for relative in sorted(scripts):
         script = shadow / relative
         before = script.read_bytes()
         script.unlink()
@@ -54,7 +58,7 @@ def package(app, stamp, folder):
         script.write_bytes(before)
         (shadow / "manifest.json").write_bytes(manifest)
         verify(host, header, True)
-    unexpected = shadow / dotnet / "extra.py"
+    unexpected = shadow / "dotnet-engineering/scripts/extra.py"
     unexpected.write_text("raise AssertionError", encoding="ascii")
     verify(host, header, False)
     unexpected.unlink()
@@ -80,9 +84,9 @@ def native_inputs(base, copy, work, env):
     for path, data in files.items():
         path.write_bytes(data)
 
-    def invoke(skills, *args, available=False):
+    def invoke(skills, *args, available=False, timeout=30):
         proc = subprocess.run([sys.executable, "-I", "-S", "-B", skills / script, *args],
-                              cwd=work, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+                              cwd=work, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout)
         assert proc.returncode == (0 if available else 1) and not proc.stderr, (args[0], proc.returncode)
         body = json.loads(proc.stdout)
         if available:
@@ -94,7 +98,10 @@ def native_inputs(base, copy, work, env):
 
     runtime = next(parent / "runtime" for parent in base.parents if (parent / "runtime/rea").is_dir())
     installed = (runtime / "rea-windows").is_dir()
-    state = invoke(base, "probe", available=installed)
+    # Only an installed Windows backend requires hashing the entire pinned tree.
+    started = time.monotonic()
+    state = invoke(base, "probe", available=installed, timeout=120 if installed else 30)
+    print(f"Windows native backend probe took {time.monotonic() - started:.2f}s", flush=True)
     # The shadow must not find the real REA installation in a parent of the CTest tree.
     (copy.parent / "runtime/rea").mkdir(parents=True)
     absent = invoke(copy, "probe")
@@ -133,6 +140,8 @@ def probe(app, folder, copy, require_tools):
         print(name, key, file or "not installed", flush=True)
     for name, key, relative in (
             ("asset", "ffprobe", "ffmpeg/bin/ffprobe.exe"), ("asset", "texdiag", "directxtex/texdiag.exe"),
+            ("asset", "dxc", "dxc/bin/dxc.exe"), ("web", "typescript", "typescript/lib/typescript.js"),
+            ("web", "wasm-objdump", "wabt/bin/wasm-objdump.exe"), ("web", "wasm2wat", "wabt/bin/wasm2wat.exe"),
             ("asset", "gltf-validator", "gltf-validator/index.js"), ("web", "wasm-validate", "wabt/bin/wasm-validate.exe"),
             ("web", "wat2wasm", "wabt/bin/wat2wasm.exe")):
         detected, target = inventory[name][key], tools / relative
@@ -140,19 +149,31 @@ def probe(app, folder, copy, require_tools):
             assert detected and target.samefile(detected), (key, detected, target)
         else:
             assert detected is None, key
+    # Check the deployed bytes against the consuming skill's pins, independently
+    # of the package cache. No Java process is needed for this integrity check.
+    platforms = runpy.run_path(str(base / "asset-engineering/scripts/platforms.py"))
+    for jar in ("apktool", "jadx"):
+        target = tools / jar / (jar + ".jar")
+        if require_tools or target.exists():
+            with target.open("rb") as stream:
+                assert hashlib.file_digest(stream, "sha256").hexdigest() == platforms[jar.upper() + "_SHA256"], jar
     if require_tools:
         assert inventory["dotnet"]["netstandard20Feed"]["ready"]
-    decompiler = inventory["dotnet"]["ilspycmd"]
-    engine = tools / "ilspycmd/ilspycmd.dll"
-    if require_tools or engine.is_file():
-        assert decompiler["ready"] and engine.samefile(decompiler["path"])
-    else:
-        assert not decompiler["ready"]
+    for key, relative in (("ilspycmd", "ilspycmd/ilspycmd.dll"),
+                          ("apiCompat", "apicompat/Microsoft.DotNet.ApiCompat.Tool.dll")):
+        engine = tools / relative
+        state = inventory["dotnet"][key]
+        if require_tools or engine.is_file():
+            assert state["ready"] and engine.samefile(state["path"]), key
+        else:
+            assert not state["ready"], key
     # The copy has no adjacent toolchain even when the full host has one.
     absent = invoke(copy, "dotnet", "probe")
-    assert not absent["netstandard20Feed"]["ready"] and not absent["ilspycmd"]["ready"]
-    assert not invoke(copy, "asset", "probe")["texdiag"]
-    assert not invoke(copy, "web", "probe")["wasm-validate"]
+    assert all(not absent[key]["ready"] for key in ("netstandard20Feed", "ilspycmd", "apiCompat"))
+    for name, keys in (("asset", ("texdiag", "dxc")),
+                       ("web", ("wasm-validate", "wasm-objdump", "wasm2wat", "wat2wasm", "typescript"))):
+        missing = invoke(copy, name, "probe")
+        assert all(missing[key] is None for key in keys), name
     (work / "minimal.wasm").write_bytes(b"\0asm\1\0\0\0")
     (work / "model.gltf").write_bytes(b'{"asset":{"version":"2.0"}}')
     for name, args in (("web", ("wasm", "minimal.wasm")), ("asset", ("model.gltf",))):

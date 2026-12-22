@@ -21,17 +21,24 @@ flowchart LR
 ```
 
 1. 桌面端选定项目根、模型及权限。协议层只启动受控位置的配套内核，经标准输入输出进行初始化。
-2. 创建线程调用 `thread/start` 并传入原生项目 ID。恢复线程使用 `thread/resume`，核对线程身份、项目、服务、模型、沙箱和审批策略。通过 `thread/settings/update` 切换计划模式或权限。恢复时如需收窄已加载线程的权限，等待内核应用并复核，无法确认时禁止发送。
-3. 发送消息时，空闲会话通过 `turn/start` 开始新回合，运行中的会话通过 `thread/queue/add` 排队。文本和显式选择的技能按原生输入类型传递。工作台用 `thread/queue/list` 读取、用 `thread/queue/delete` 移除。变更通知可能早于回复，工作台以重新读取的队列为准。内核负责消费队列、推理、上下文、工具调度、续步和终态。
-4. 审批与其他交互保留原请求 ID。文件审批按线程、回合和条目核对具体变更。停止调用 `turn/interrupt`。连接丢失时客户端提示重新连接，读取内核已记录的状态，不自动重发可能已经送达的操作。
+2. 创建线程调用 `thread/start` 并传入原生项目 ID。恢复线程使用 `thread/resume`，核对线程身份、项目、服务、模型、沙箱和审批策略。计划模式、权限和同服务的模型变更使用 `thread/settings/update`。权限确认依据实际设置或回读，缺少某一条通知时不据此推断成败。恢复时只允许主动请求收窄已加载线程的权限，核对失败禁止发送。
+3. 普通发送统一调用 `thread/queue/add`，传入 `threadId`、`clientUserMessageId` 和包含文本及所选技能的 `input`。空闲时由内核启动，忙碌时由内核排队。工作台通过 `thread/queue/list` 查询、`thread/queue/delete` 撤回。中断后若队首仍在等待，用户可点击「启动待发」，以当前线程和队首 ID 调用 `thread/queue/start`，其余项继续由内核消费。
+4. 审批保留原请求 ID。文件审批按线程、回合和条目核对具体变更。停止调用 `turn/interrupt` 时固定操作对应的线程和回合，两者发生变化时不会改停后继回合。断线后读取内核记录，不自动重发可能已经送达的操作。初始化仅退订未使用的 `turn/diff/updated`，文件变更和审批事件仍由工作台处理。
 
-### 引导待发消息
+### 立即引导和待发项转引导
 
-[队列操作](../AgentApp/Modules/SessionModule/SessionInput.cpp)按原生队列项 ID 识别用户选择，允许正文相同的不同消息。配套内核的 `thread/queue/start` 只在空闲时启动新回合。点击「引导」时，工作台先请求移除选中项，确认移除成功且原回合仍有效后，才按原消息身份和输入向 `turn/steer` 提交一次，指定 `expectedTurnId`。不会向新回合转发或自动补发。
+[会话输入](../AgentApp/Modules/SessionModule/SessionInput.cpp)提供两个引导入口。工作台在确认操作时核对项目、线程、活动回合、服务和权限。两者都以 `threadId`、`expectedTurnId`、`clientUserMessageId` 和原生 `input` 向 `turn/steer` 提交一次。输入可带技能字段，回合中途不会新加载选中技能的说明。
 
-两次请求之间可能发生断线、自动派发或回合结束。移除未确认时先核对内核队列。移除已确认但引导未确认时，保留原输入供用户取回。引导和撤回均不清除新草稿。
+- 输入区「立即引导」调用 `SteerNow`，为本次草稿分配独立用户消息 ID，直接补充给活动根会话。它不依赖待发项，也不修改队列。
+- 待发区「引导」调用 `SteerQueued`，重新读取队列并核对选中项 ID、消息身份、正文和技能。仅在 `thread/queue/delete` 确认已移除且原回合仍有效时，才用原输入和消息身份提交。原生删除无法同时检查内容版本。`thread/queue/start` 只在空闲时启动新回合，不能完成上述转换。详见[原生队列转引导评估](AgentApp原生队列转引导评估.md)。
 
-技能清单取自 `skills/list`。显式选择的技能以名称与路径随原生输入传递。当前内核在新回合开始时加载技能正文。中途引导虽然能接收技能字段，但不会新加载所选技能。工作台在移出带技能的待发消息前提示区别，默认保持排队。
+在普通入队、直接引导或撤回待发项转引导前，会话层把原输入、消息身份及适用的目标回合写入[输入恢复记录](../AgentApp/Modules/SessionModule/SteerRecovery.cpp) `steer-recovery.json`，写入失败停止操作。`submission` 标记普通发送，`direct` 标记直接引导，`unknown` 和 `withdrawn` 分别标记撤回未确认和已确认。记录只用于核实与取回。普通入队响应、队列通知和原生用户消息可能乱序，按线程、消息 ID、正文与技能核对。队列项可在读取前已被消费，队列为空不能证明消息丢失。受理也不代表任务已完成。
+
+单条恢复记录损坏且仍能确定所属线程时，保留原值，暂停该线程的发送和引导。其他线程可继续使用，保存时不得覆盖坏记录。整份文件无法读取或无法确定记录归属时，保留原件并暂停所有会话的发送和引导。
+
+`turn/steer` 返回目标回合号只确认已受理。`steerConfirming` 表示仍待核对原生用户消息。按原线程、回合、`userMessage.clientId`、正文和技能核对，支持消息先于受理回执到达。重连时重新读取原生历史，涉及撤回时再核对队列。恢复记录不驱动派发，不会把消息转交其他回合或清除新草稿。
+
+配套技能校验后通过 `skills/extraRoots/set` 交给内核。普通刷新用 `skills/list` 复用缓存，技能变更通知和显式刷新可要求重新加载。当前项目的分项错误只显示数量，其他有效技能仍可选。显式选择的技能以名称与路径随原生输入传递。内核在新回合开始时加载技能正文。两种引导遇到带技能的输入均需确认。立即引导默认「保留草稿」，待发项转引导默认「保持排队」。
 
 ### 实现边界
 
@@ -50,17 +57,25 @@ flowchart LR
 
 Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目会移除原来的映射身份，重新添加时只创建项目，避免按盘符自动关联旧历史。
 
+项目目录失效时保留移除登记的入口，仍须核对原生项目身份和会话状态。收到 `thread/project/updated` 时，转入当前项目的会话触发原生列表刷新，转出的会话从当前树移除。归属变化不删除历史。
+
 ### 原生线程与子代理
 
 [内核注册表](../codex_source/codex-rs/core/src/agent/registry.rs)将根线程自身登记为 `/root`。工作台用会话行表示这个执行者。实际委派后，依据 [Thread](../codex_source/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs) 的 `parentThreadId` 挂接 Agent，支持多级委派。共享 `sessionId` 只能说明同属一个会话树。V2 委派线程遵守[原生直接输入限制](../codex_source/codex-rs/app-server/src/request_processors/thread_input.rs)。
 
 [线程列表](../AgentApp/Modules/SessionModule/SessionHistory.cpp)先查项目，随后使用原生 `thread/list` 的 `ancestorThreadId` 分页查后代。普通列表会过滤无预览的记录，不能据此认定没有委派。工作台按线程、回合和条目标识显示并行操作、计划、公开进展和待处理请求。右栏随所选线程切换，思考摘要只取 `reasoning.summary` 和 `item/reasoning/summaryTextDelta`。选择节点只改变所查看的线程，不另建执行者。
 
-[会话操作](../AgentApp/Modules/SessionModule/ThreadActions.cpp)使用 `thread/name/set` 和 `thread/delete`。删除前独立核对整棵树，已知在途操作或待审批会阻止删除。原生接口按根删除整棵派生树，客户端保留失败信息，清理确认删除后的选择。
+[会话操作](../AgentApp/Modules/SessionModule/ThreadActions.cpp)使用 `thread/name/set` 和 `thread/delete`。删除和归档前独立分页核对根与后代，包含未加载的持久线程。对可持有待发项的线程用[只读队列核验](../AgentApp/Modules/Shared/NativeQueueCheck.h)查询 `thread/queue/list`。一条记录或仍有下一页就足以阻止整组操作，无需为查询而恢复会话。有在途操作、待审批、身份变化或无法确认队列为空时停止。原生删除按根处理整棵派生树，客户端在确认删除后清理选择。
 
-[会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)按 `Thread.projectId` 和 `modelProvider` 识别归属。`thread-preferences.json` 只保存选择、只读偏好和需要按 ID 核实的已命名空会话提示。完全访问授权不落盘。历史内容从原生线程读取，按条目身份合并。用 `activeFlags` 区分待审批和等待用户输入，按原生状态显示错误和恢复结果。
+[会话模块](../AgentApp/Modules/SessionModule/SessionModule.cpp)按 `Thread.projectId` 和 `modelProvider` 识别归属。`thread-preferences.json` 保存选择、权限偏好和需要按 ID 核实的已命名空会话提示。完全访问只在明确选择且内核确认后记入原线程的 `fullAccess` 绑定摘要，核对项目、根目录及文件系统标识、线程、服务和模型。恢复时以 Codex 原生接受的沙箱和审批策略为准。界面分别显示核对中、未确认和已生效的权限。历史内容从原生线程读取，按条目身份合并。用 `activeFlags` 区分待审批和等待用户输入，按原生状态显示错误和恢复结果。
 
-[历史操作](../AgentApp/Modules/SessionModule/HistoryActions.cpp)以项目 ID 限定搜索和归档列表，调用 `thread/archive`、`thread/unarchive`、`thread/fork` 和 `thread/compact/start`。分支按只读创建。`forkedFromId` 表示历史来源，不参与 Agent 树挂接。
+带待发项的完全访问会话冷启动时，还要核实中断凭据。工作台仅在本机发起停止、收到同一活动回合的中断终态且原授权有效时保存 `stoppedTurns`。恢复前检查根线程尚未加载、原授权仍匹配、队列未变，且原生最近回合的 ID、`interrupted` 状态和完成时间均可核实。新回合开始或授权变化会清除对应凭据。详见[队列恢复限制](AgentApp原生队列转引导评估.md)。
+
+[历史读取](../AgentApp/Modules/SessionModule/SessionHistory.cpp)在恢复时用 `initialTurnsPage` 请求初始页，后续使用 `thread/turns/list` 与 `thread/items/list`。按线程、回合及条目身份合并实时事件和分页结果，避免旧页覆盖新活动。命令和 MCP 工具输出可由内核延迟提供，用户点「查看完整结果」时再用 `thread/items/read` 读取指定条目。
+
+流式增量没有偏移和快照版本。未完成条目与历史页重叠时，[对话记录](../AgentApp/Modules/SessionModule/Transcript.cpp)按回合收集条目 ID，用 `thread/items/read` 定向读回，即使文字相同也不靠拼接或文本去重。已收到完成事件的条目优先，迟到快照不得覆盖终态。读回缺项或身份不符时保留待核内容，提示等待条目完成。
+
+[历史操作](../AgentApp/Modules/SessionModule/HistoryActions.cpp)根据原生状态、项目和待处理请求统一判定可用操作，提交前复核。搜索和归档列表限定项目 ID，其他操作调用 `thread/archive`、`thread/unarchive`、`thread/fork` 和 `thread/compact/start`。分支按只读创建。`forkedFromId` 表示历史来源，不参与 Agent 树挂接。
 
 ### 文件与工具
 
@@ -68,24 +83,47 @@ Windows 映射盘的同一个盘符可能指向不同共享目录。删除项目
 
 [REA](../AgentApp/Tools/REA/README.md) 按数据来源接入。
 
-- 查阅资料时，适配器在新建、恢复和派生线程时传入原生 `mcp_servers.rea` 配置。Codex 通过 `enabled_tools` 开放指南搜索、章节阅读和工作流程查询。使用[配套 REA 运行包](../AgentApp/Modules/Shared/ReaRuntime.h)，缺包时普通会话仍可使用。
-- 读取项目文件时，App Server 通过 `dynamicTools` 声明一个 `rea_inspect`。调用沿 `item/tool/call` 到达工具模块，绑定项目并校验输入，结果或失败原因按请求 ID 返回。后续推理由[内核动态工具处理器](../codex_source/codex-rs/core/src/tools/handlers/dynamic.rs)所在的原生回合处理。原生 V2 子代理继承动态工具，适配器根据原生子代理活动或父线程标识绑定项目。手动预览直接调用相同实现，无需启动一个模型回合。项目文件内容按不可信数据展示。
-- 查询分析详情和应用图时，工具在同一次 REA 调用会话内生成来源记录，再以 REA 返回的标识查询。来源与可展示的字段由[查询定义](../AgentApp/Modules/Interface/ReaViews.h)限定。客户端按文件摘要核对分页结果，不保存独立证据库。目录中只有名称的条目不构成调用授权。
+- 查阅资料时，适配器在新建、恢复和派生线程时传入原生 `mcp_servers.rea` 配置。Codex 通过 `enabled_tools` 开放指南搜索、章节阅读和工作流程查询。授权、目录分类和服务就绪核对使用同一份[指南声明](../AgentApp/Modules/Shared/ReaGuidance.h)。缺少[配套 REA 运行包](../AgentApp/Modules/Shared/ReaRuntime.h)时普通会话仍可使用。
+- 指南状态来自当前线程的 `mcpServer/startupStatus/updated` 和 `mcpServerStatus/list`。适配器核对服务和实际工具清单，丢弃旧连接的迟到回执。线程尚未核对时单独标示。此状态只描述会话指南，本地文件预览和工程技能独立检查各自的依赖。
+- [官方目录](../AgentApp/Modules/ToolRunModule/ReaInspect.h)读取[宿主平台映射](../AgentApp/Modules/Shared/ReaHosts.def)。[生成脚本](../AgentApp/Modules/ToolRunModule/rea_hosts.mjs)从锁定 REA 的平台元数据导出映射，验证时重新生成并对照。工作台的工具下拉取[平台与入口说明](../AgentApp/Modules/Shared/ReaCatalogLabels.h)中 `hostSupported(id)` 与 `ReaViews::officialEntry(id)` 的交集。Windows 下 `inventory` 空查询显示 265 项，`platform_hidden=20`。完整目录 `all:` 显示 285 项，仅本地预览 `available:` 显示 64 项，后两者隐藏数均为零。筛选不改变 `official_tools=285`、`official_groups=19` 和 `available_views=19`。
+- `capabilities[id]` 的 `host_supported` 只描述平台匹配，`callable` 表示能否直接预览。`channel` 标出 `preview`、`native-mcp`、`skill` 或 `index`，`scope` 和 `description` 说明适用范围。非预览状态包括 `platform-unavailable`、`native-mcp-only`、`skill-only` 和 `index-only`。工程技能对应 21 项官方能力，包括 `trace_web_module_imports` 和 `decode_interface_builder`。列入目录不会授予执行权限。
+- 新线程的 `dynamicTools` 注册一个 `rea_inspect`，声明输入和成功结果的公共字段。原生 V2 子代理继承动态工具，适配器根据子代理活动或父线程标识绑定项目。`item/tool/call` 成功时按原请求 ID 返回 `success=true` 与 `structuredContent` 对象，失败时返回 `success=false` 与 `errorMessage`。工具错误保留错误码及安全说明。[内核动态工具处理器](../codex_source/codex-rs/core/src/tools/handlers/dynamic.rs)生成对应文本并处理后续回合。手动预览复用相同的授权与分析，直接显示本地结果，无需模型回合。项目文件内容按不可信数据展示。
+- 工作台和工程技能共用[配套 MCP 客户端](../AgentApp/Tools/Skills/dotnet-engineering/scripts/rea_mcp.mjs)。客户端通过 SDK 的内存传输调用本地 REA 服务，REA 管理证据标识和工具执行。宿主控制输入、允许的操作和进程权限。普通文件预览不给予后端程序启动权限。
+- 查询分析详情和应用图时，工具在同一个 REA 会话内生成来源记录，再以 REA 返回的标识查询。托管图使用程序集、成员和互操作声明三种来源。[查询定义](../AgentApp/Modules/Interface/ReaViews.h)限定来源、可用筛选条件和可展示字段。工具模块按项目及原生线程或独立预览窗口隔离结果，每次重新核对输入。服务实例和文件快照只供短时复用，不保存独立证据库。
 - 两个 .NET 资料操作沿用 `rea_inspect` 的双文件输入。`path` 是托管程序集，`other` 是项目内的 JSON 资料。原生接口核对使用本次 `inspect_managed_native_boundaries` 返回的声明和外部完整观察记录。重建导入使用本次 `inspect_managed_members` 返回的成员记录和外部工具输出。托管侧引用由当前 REA 服务提供，不能从资料文件指定。REA 负责证据校验、判定覆盖范围、匹配方法及标注推断。工具回执只保留核对所需的摘要和计数，不把资料正文写进会话。
 - Flutter 构建摘要和 Dart AOT 声明使用 REA 自己的 APK 临时副本。这两项操作各自使用隔离目录，只允许写入其私有子目录。项目文件、输入快照和运行包保持只读。结果保留 REA 的覆盖状态。Dart 快照版本候选数量不用于推算 SDK 发布版本。
 
 [工程技能与工具链](../AgentApp/Tools/Toolchains/README.md)随程序部署。适配器在初始化后用 `skills/extraRoots/set` 注册校验过的技能根。技能发现、加载及命令审批由 Codex 负责。工程脚本调用对应编译器、测试器或格式检查器，独立于 REA 文件预览。技能不会自动安装依赖或在后台发起构建。
 
+Windows 工程技能按任务调用受控工具。下列入口需要对应的本机依赖和项目授权。它们不增加会话 MCP 的允许清单。
+
+- [C/C++](../AgentApp/Tools/Skills/cpp-engineering/SKILL.md) 读取选中翻译单元的编译数据库记录，将支持的语言、标准、宏和包含目录交给受控编译器。工程提供的命令行只作为数据。
+- [Web](../AgentApp/Tools/Skills/web-engineering/SKILL.md) 调用 TypeScript 编译器做项目检查。[REA Web 入口](../AgentApp/Tools/Skills/web-engineering/scripts/rea_web.py) 将 WASM 检查与接口比较交给带 WABT 的 REA，处理选定的 JS、ASAR、源码图和已有的页面记录。只解析静态输入。保留 REA 返回的局部覆盖和未知项。
+- 离线模块导入使用 REA 的 `trace_web_module_imports`。按导出清单核对脚本序号、相对位置、字节数和 SHA-256，按需提供导入方 URL、本地 import map 和基准 URL。字面量解析使用[部署时校验](../AgentApp/Tools/Toolchains/deploy.py)的 `EngineeringTools/chromium/chrome-headless-shell.exe`，随 Playwright Core 1.65.1 锁定 Win64 159.0.8154.6。核对返回的解析器、可执行文件与请求记录。浏览器仅处理隔离的解析页面，不执行项目脚本、不接入用户浏览器或访问外部目标。非字面量保留未解状态。
+- [资源](../AgentApp/Tools/Skills/asset-engineering/SKILL.md) 使用 Khronos 验证器检查 glTF 及项目内依赖，按架构部署 DXC。[平台资料入口](../AgentApp/Tools/Skills/asset-engineering/scripts/platforms.py) 对 APK 使用 REA 锁定的 JADX，另行核对 Apktool 版本。支持 Apple 界面资料和独立 SQLite 文件的结构统计。单独检查 plist 和资源目录依赖 macOS 系统工具，Windows 提示缺项。
+
 Windows 上的 [.NET 工程技能](../AgentApp/Tools/Skills/dotnet-engineering/SKILL.md) 将静态核对和编译分开。
 
 - [原生资料准备](../AgentApp/Tools/Skills/dotnet-engineering/scripts/native.py) 使用配套 REA 和[独立安装的 Windows 后端](../AgentApp/Tools/REA/WindowsBackend.md)。保留官方操作类型和原始证据，复用 `verify_managed_native_boundaries` 的分类。资料生产不扩大工作台的 MCP 允许清单。
+- [批量准备](../AgentApp/Tools/Skills/dotnet-engineering/scripts/batch.py) 按程序集和 DLL 配对，合并同地址的导出别名，按记录数及文档实际字节数分批。索引保留输入与文档摘要、导出序号、每批独立的 REA 标识和未决项。跨批的声明范围可能重叠，不能累加核实数量。
+- 单工程的多目标构建分别检查框架、产物和诊断。两份托管 DLL 的严格公开 API 对比使用微软 ApiCompat。成员和 IL 视图只展示资料差异。
 - [工程重建与验证](../AgentApp/Tools/Skills/dotnet-engineering/scripts/rebuild.py) 由 ILSpyCmd 生成 C# 工程。经确认的 SDK 工程由微软工具离线还原和编译。验证使用独立输入和新建输出，避免把先前的产物计为本次成功。外部工具的诊断按阶段、编号和数量返回。完整方法重建记录仍由原有 REA 导入入口核对。
+- [多程序集验证](../AgentApp/Tools/Skills/dotnet-engineering/scripts/multi.py) 按 REA 元数据建立项目引用，核对 MSBuild 解析的依赖和产物资源。编译器保留属性仅在有对应来源证据时由 Roslyn 在临时副本中处理。各工程独立报告编译诊断、阻塞原因和原件与产物的公钥状态。
+- [证据核对](../AgentApp/Tools/REA/ManagedEvidence.md) 使用 REA 证据包、比较、未知项核查和重建验证。事项清单和覆盖核对通过官方 CLI 读取文件，避免扩大 MCP 输入限制。保留官方对每个声明的判定，不从编译结果推导等价性。
 
 ### 模型与数据
 
+会话和适配器共用[权限映射](../AgentApp/Modules/Shared/NativePermissions.h)、[服务身份](../AgentApp/Modules/Shared/NativeProvider.h)和[原生错误分类](../AgentApp/Modules/Shared/NativeErrors.h)。权限以线程返回的实际沙箱和审批设置为准。工作区可写还要核对项目绝对目录、可写根、网络和临时目录策略。普通发送沿用有效设置，避免从界面标签重建时丢失原有限制。`permissionProfile/list` 只能列出可选择的配置。设置更新的空回复无法单独证明权限已生效。若实际设置未能核实，结束等待，禁止输入并提示重新打开核对。
+
+设置请求已受理却缺少 `thread/settings/updated` 时，超时只触发核验。仅对本次连接已核实加载、空闲且可直接输入的项目根线程，先用 `thread/read` 复核身份和状态，再用 `thread/queue/list` 确认队列为空。条件持续满足时才用仅含 `threadId`、`excludeTurns` 的 `thread/resume` 读取实际设置，不附加模型、权限或目录覆盖。不得为核实设置而唤醒冷线程或消费待发项。
+
+服务目录和线程共用公开定义。当前配套内核的 `modelProvider/config/write` 无法一次指定客户端的稳定服务标识、凭据和窗口设置。错误按 `codexErrorInfo`、服务与配置错误的结构化类型、RPC 错误码和 HTTP 状态分类，未知类别显示安全的通用提示，不回显服务原文。
+
 [服务配置](../AgentApp/Modules/Shared/NativeProvider.h)使用配套内核的 Responses provider。客户端没有模型 HTTP 中继，不执行工具重选、请求预算拦截、按错误文案重试或宿主侧压缩。用量以原生事件为准。旧开发版的费用上限不再生效，使用有费用的服务前应核对服务端限额。
 
-[原生服务目录](../AgentApp/Modules/ProjectModule/NativeCatalog.h)先读 `modelProvider/list`。服务标识由配置 ID 和地址生成，缺项用 `config/batchWrite` 写入公开定义，默认服务用 `modelProvider/default/set` 指定并回读确认。遇到同 ID 冲突时不覆盖外部配置。桌面保存服务偏好，Windows 凭据由 DPAPI 保护，仅在本机私有 RPC 中提供给相应服务。使用密钥的远端服务须经 HTTPS 连接。变更服务设置后核对受影响的线程，已加载线程可能沿用原设置。
+[原生服务目录](../AgentApp/Modules/ProjectModule/NativeCatalog.h)先读 `modelProvider/list`。服务标识由配置 ID 和地址生成，缺项用 `config/batchWrite` 写入公开定义。首次注册或用户指定默认服务时，通过 `modelProvider/default/set` 设置并回读。重连以核实的原生默认项为准，缺失或冲突时不自动使用第一项，仍允许明确选择已核实的其他服务。Windows 凭据由 DPAPI 保护，仅在本机私有 RPC 中提供给相应服务。使用密钥的远端服务须经 HTTPS 连接。
+
+服务身份核对包含服务标识、凭据与上下文窗口，模型核对还包含模型 ID。只有同一配置的模型 ID 改变且会话空闲、队列已核空时，才能在原线程更新模型。完全访问与原模型绑定，换模型前先撤销并确认只读。变更后的设置需核对项目、服务、模型和实际权限，未通过时阻止继续发送。
 
 工作台按用户操作请求 `model/list`，默认服务的图像生成和联网搜索能力来自 `modelProvider/capabilities/read`。内核也可能在后台刷新默认服务的模型目录。服务失败时，工作台依据原生错误类型、状态码和重试事件显示提示，隐藏服务错误原文。内核仍可能记录服务返回的内容，服务端应避免回显凭据。
 

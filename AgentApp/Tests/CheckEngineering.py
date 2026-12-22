@@ -1,17 +1,81 @@
 """Exercise packaged guidance, skill injection and disconnects with a loopback-only provider."""
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 
 from CheckRealClient import Responses, message
-from DesktopFixture import arguments, run, ENGINEERING_SKILLS, GUIDANCE_TOOLS
+from DesktopFixture import arguments, handle_project, run, ENGINEERING_SKILLS, GUIDANCE_TOOLS
 from ReaInspection import configure_runtime
 
 
 PHASES = ("first", "reconnected", "restart")
-DOTNET_COMMANDS = {"prepare-import", "prepare-observations", "reconstruct", "verify-build", "--export"}
+DOTNET_COMMANDS = {"prepare-import", "prepare-observations", "reconstruct", "verify-build", "--export",
+                   "reconstruct-set", "verify-set", "bundle", "unknowns", "ledger", "verify"}
+
+
+def isolation_peer(root):
+    """Drive lifecycle races separately from the packaged App Server runs."""
+    def send(**fields):
+        print(json.dumps(fields), flush=True)
+
+    def notify(status):
+        send(method="mcpServer/startupStatus/updated", params=dict(
+            threadId="child", name="rea", environmentId=None, status=status, error="private-diagnostic"))
+
+    child = None
+    queries = 0
+    for raw in sys.stdin.buffer:
+        req = json.loads(raw)
+        method, params = req["method"], req.get("params", {})
+        if method == "mcpServerStatus/list":
+            assert params["serverName"] == "rea" and params["detail"] == "toolsAndAuthOnly"
+            if params["threadId"] == "parent":
+                assert child and handle_project(root, req, send)
+                send(method="thread/started", params=dict(thread=child))
+                child = None
+                continue
+            assert params["threadId"] == "child"
+            queries += 1
+            assert params.get("cursor") == ("next" if queries == 4 else None)
+            if queries == 1:
+                send(id=req["id"], result=dict(data=[], nextCursor=None))
+                notify("ready")
+            elif queries == 2:
+                notify("failed")
+                assert handle_project(root, req, send)  # Late success must not revive the failed inventory.
+                notify("cancelled")
+                notify("ready")
+            elif queries == 3:
+                scoped = dict(name="rea", environmentId="unrelated", runtimeStatus="disabled")
+                send(id=req["id"], result=dict(data=[scoped], nextCursor="next"))
+            else:
+                assert queries == 4
+                send(id=req["id"], result=dict(data=[dict(name="rea", environmentId=None,
+                     runtimeStatus="connected", toolsError=None, tools={n: dict(name=n) for n in GUIDANCE_TOOLS})],
+                     nextCursor=None))
+            continue
+        if handle_project(root, req, send) or method == "initialized":
+            continue
+        if method == "initialize":
+            assert params["capabilities"]["optOutNotificationMethods"] == ["turn/diff/updated"]
+            result = dict(userAgent="status-fixture")
+        elif method in {"thread/list", "skills/list"}:
+            result = dict(data=[], nextCursor=None)
+        elif method == "thread/start":
+            assert set(params["config"]["mcp_servers"]["rea"]["enabled_tools"]) == GUIDANCE_TOOLS
+            parent = dict(id="parent", projectId=params["projectId"], cwd=params["cwd"], source="vscode",
+                          status=dict(type="idle"), modelProvider=params["modelProvider"])
+            child = dict(parent, id="child", parentThreadId="parent", source=dict(subAgent="other"),
+                         status=dict(type="active"), canAcceptDirectInput=False)
+            result = dict(thread=parent, cwd=params["cwd"], model=params["model"], modelProvider=params["modelProvider"],
+                          sandbox=dict(type="readOnly", networkAccess=False), approvalPolicy="on-request")
+        else:
+            raise AssertionError(f"unexpected request in status fixture: {method}")
+        send(id=req["id"], result=result)
 
 
 class SkillResponses(Responses):
@@ -35,6 +99,9 @@ class SkillResponses(Responses):
         assert DOTNET_COMMANDS.issubset(selected.split()), f"missing .NET command instructions in {phase}"
         assert peer.body in selected and "</skill>" in selected, "missing packaged skill body"
         if phase == "first":
+            assert any("<collaboration_mode>" in part["text"] and "<proposed_plan>" in part["text"]
+                       for row in request["input"] if row.get("role") == "developer"
+                       for part in row["content"] if part.get("type") == "input_text"), "missing first-turn plan"
             # No reply is sent. The view requests a reconnect only after this
             # exchange is observed, and the old App Server must close its socket.
             self.connection.settimeout(35)
@@ -76,6 +143,8 @@ def exercise(args, root, peer):
         assert peer.closed.is_set(), "old connection not closed"
         assert peer.seen == [(r["thread"], r["turn"]) for r in records], "unexpected or repeated model turn"
     assert tuple(r["phase"] for r in records) == PHASES
+    assert len({r["clientId"] for r in records if r["clientId"]}) == len(PHASES)
+    print("Native first submission: packaged skill and plan, distinct message IDs across reconnect and restart")
     for result in records:
         names = set()
         for skill in result["skills"]:
@@ -90,6 +159,12 @@ def exercise(args, root, peer):
         assert not status.get("nextCursor")
         server, = status["data"]
         assert server["name"] == "rea" and set(server["tools"]) == GUIDANCE_TOOLS, server.keys()
+        assert server["environmentId"] is None and server["runtimeStatus"] == "connected"
+        assert server["toolsError"] is None
+        observed = result["mcpStatus"]
+        assert set(observed) == {"threadId", "status", "tools", "message"}
+        assert observed["threadId"] == result["thread"] and observed["status"] == "ready"
+        assert observed["message"].strip() and sorted(observed["tools"]) == sorted(server["tools"])
         assert server["resources"] == []
         template, = server["resourceTemplates"]
         assert template["uriTemplate"] == "rea://evidence/{evidence_id}", template
@@ -105,6 +180,15 @@ def exercise(args, root, peer):
         assert result["workflows"] == result["confirmed"] > 0
         assert not list(project.iterdir()) and sentinel.read_bytes() == b"outside-engineering-fixture"
         print(result["phase"], "skills", sorted(names), "MCP", sorted(server["tools"]), "workflows", result["workflows"])
+
+    isolated = root / "status"
+    (isolated / "project").mkdir(parents=True)
+    (isolated / "profile").mkdir()
+    (isolated / "profile/model-services.json").write_text(
+        json.dumps(dict(version=2, defaultId=model["id"], profiles=[model])), encoding="utf-8")
+    probe = run(args, isolated, server=__file__, env=dict(env, AGENT_ENGINEERING_PHASE="isolation"))
+    assert probe.stdout.splitlines().count(b"ENGINEERING_ISOLATION_OK") == 1
+    assert b"private-diagnostic" not in probe.stdout + probe.stderr
 
 
 def check(args, root):
@@ -132,6 +216,9 @@ def check(args, root):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        isolation_peer(Path(os.environ["AGENT_FIXTURE_ROOT"]))
+        sys.exit(0)
     options = arguments()
     with tempfile.TemporaryDirectory(dir=options.scratch.resolve(), prefix="engineering-") as folder:
         check(options, Path(folder))

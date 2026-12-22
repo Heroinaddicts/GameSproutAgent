@@ -19,6 +19,10 @@ COMMAND = "git log -3 --oneline"
 STEER = "请保留原有顺序。"
 LATER = "下一轮请生成简短摘要。"
 RECOVER = "请检查文档格式。"
+DIRECT = ("当前回合请列出验证范围。", "请标记待核对项。", "只列出工作概要。")
+AFTER_STOP = "从待发队首开始。"
+AFTER_ADVANCE = "请整理第三轮。"
+PROBE = "请保留到下一轮。"
 PLAN = "先梳理接口与行为变化，再按影响范围分组。"
 BINDINGS = ROOT / "ui-bindings.json"
 
@@ -64,11 +68,32 @@ def thread_result(key, params):
         assert "projectId" not in params and thread(key)["modelProvider"] == params["modelProvider"]
     sandbox = {
         "read-only": dict(type="readOnly", networkAccess=False),
-        "workspace-write": dict(type="workspaceWrite", networkAccess=False),
+        "workspace-write": workspace_policy(working_scope()),
         "danger-full-access": dict(type="dangerFullAccess"),
     }[params["sandbox"]]
-    return dict(thread=thread(key), model=params["model"], modelProvider=params["modelProvider"], cwd=str(PROJECT),
-                sandbox=sandbox, approvalPolicy=params["approvalPolicy"])
+    result = dict(thread=thread(key), model=params["model"], modelProvider=params["modelProvider"], cwd=str(PROJECT),
+                  sandbox=sandbox, approvalPolicy=params["approvalPolicy"])
+    if "initialTurnsPage" in params:
+        assert params["excludeTurns"] and params["initialTurnsPage"] == dict(
+            limit=12, sortDirection="desc", itemsView="notLoaded")
+        assert key == MAIN
+        older = (ROOT / "child-declined").exists()
+        result["initialTurnsPage"] = dict(data=[turn("t2", "interrupted")], nextCursor="older" if older else None)
+        (ROOT / "initial-page").touch()
+    return result
+
+
+def workspace_policy(policy):
+    # The native response serializes defaults, leaving explicit restrictions intact.
+    return dict(type="workspaceWrite", networkAccess=False, writableRoots=[],
+                excludeTmpdirEnvVar=False, excludeSlashTmp=False) | policy
+
+
+def working_scope():
+    # A model-only change must leave these effective settings unchanged.
+    if (ROOT / "stop-case").exists():
+        return dict(writableRoots=[str(PROJECT)], excludeTmpdirEnvVar=True, excludeSlashTmp=True)
+    return {}
 
 
 def turn(key, status):
@@ -104,19 +129,41 @@ def items(key):
 
 def serve():
     restored = (ROOT / "other-created").exists()
+    lost_file = ROOT / "lost-direct.json"
+    lost = json.loads(lost_file.read_bytes()) if lost_file.exists() else None
+    cold = (ROOT / "cold-recovery").exists() or lost is not None
+    pending_delete = (ROOT / "unknown-delete").exists()
+    stop_case = (ROOT / "stop-case").exists()
+    submission_case = (ROOT / "submission-case").exists()
+    checking_spare = False
+    detached_reads = set()
+    automatic = set()
     count = 0
-    started = False
+    started = cold
     allowed = denied = stopped = renamed = deleted = False
     checked = set()
     plan = steered = removed = rejected = False
     transfer = None
     submitted = set()
-    queue = []
+    immediate = set()
+    queue = lost["queue"] if lost else []
     for line in sys.stdin.buffer:
         req = json.loads(line)
         method, rpc = req.get("method"), req.get("id")
         params = req.get("params", {})
         owner = params.get("threadId")
+        if checking_spare and owner:
+            # The second removal can check metadata for empty-preview hints
+            # from the former project, never load them or inspect their queues.
+            assert method == "thread/read" and owner in (MAIN, OTHER, FORK), (method, owner)
+            assert owner not in detached_reads and params == dict(threadId=owner, includeTurns=False)
+            detached_reads.add(owner)
+            emit(id=rpc, result=dict(thread=dict(thread(owner, False), projectId=None)))
+            (ROOT / ("detached-read-" + owner)).touch()
+            continue
+        if cold:
+            assert method not in ("thread/start", "turn/start", "turn/steer", "thread/queue/add",
+                                  "thread/queue/delete", "thread/queue/start"), "unexpected automatic action on restart"
         if not method:
             if rpc == "child-permission":
                 assert stopped and req["result"] == {"decision": "decline"}
@@ -180,15 +227,37 @@ def serve():
                 notify("thread/started", thread=thread(NESTED))
                 notify("turn/completed", threadId=MAIN, turn=turn("t1", "completed"))
             continue
+        if method == "mcpServerStatus/list" and owner == MAIN and not (ROOT / "guide-start-released").exists():
+            hold_reply("guide-start")
+            # The failed lifecycle notification invalidates the in-flight
+            # status query even if its successful reply arrives afterwards.
+            notify("mcpServer/startupStatus/updated", threadId=owner, environmentId=None,
+                   name="rea", status="failed", error="hidden-peer-diagnostic")
+            assert handle_project(ROOT, req, emit)
+            hold_reply("guide-failed")
+            notify("mcpServer/startupStatus/updated", threadId=owner, environmentId=None, name="rea", status="ready")
+            continue
+        if method == "mcpServerStatus/list" and owner in (CHILD, NESTED):
+            assert params == dict(threadId=owner, serverName="rea", detail="toolsAndAuthOnly")
+            # Each live child has its own native server inventory. The worker
+            # has no REA registration and its nested agent cancelled startup.
+            rows = [] if owner == CHILD else [dict(name="rea", environmentId=None,
+                                                  runtimeStatus="cancelled", tools={}, toolsError=None)]
+            (ROOT / ("guide-" + owner + "-queried")).touch()
+            emit(id=rpc, result=dict(data=rows, nextCursor=None))
+            continue
         if method == "thread/queue/list":
             assert owner and not params.get("cursor")
-            if queue and not (ROOT / "queue-released").exists():
+            if (ROOT / "checking-removal").is_file():
+                (ROOT / ("queue-checked-" + owner)).touch()
+            if queue and not stop_case and not (ROOT / "queue-released").exists():
                 hold_reply("queue")
             emit(id=rpc,result=dict(data=queue if owner == MAIN else [],manualStart=False,nextCursor=None))
             continue
         if handle_project(ROOT,req,emit):
             continue
         if method == "initialize":
+            assert params["capabilities"]["optOutNotificationMethods"] == ["turn/diff/updated"]
             emit(id=rpc, result=dict(userAgent="ui-workbench"))
         elif method == "initialized":
             continue
@@ -200,6 +269,25 @@ def serve():
             skill = dict(name="summary", enabled=True, path=str(SKILL), description="整理发布说明")
             emit(id=rpc, result=dict(data=[dict(cwd=str(PROJECT), skills=[skill], errors=[])]))
         elif method == "thread/list":
+            if params.get("useStateDbOnly") and "cwd" not in params and (
+                    params.get("projectId") is not None or "ancestorThreadId" in params):
+                assert restored and deleted
+                ancestor = params.get("ancestorThreadId")
+                if ancestor:
+                    assert not checking_spare and ancestor in (MAIN, OTHER, FORK)
+                    keys = [CHILD, NESTED] if ancestor == MAIN else []
+                elif params["projectId"] == project_id(ROOT, PROJECT):
+                    (ROOT / "checking-removal").touch()
+                    keys = [MAIN, OTHER, FORK]
+                else:
+                    assert params["projectId"] == project_id(ROOT, ROOT / "spare")
+                    assert project_id(ROOT, PROJECT) is None and (ROOT / "retired-spare").is_dir()
+                    checking_spare = True
+                    keys = []
+                if params.get("archived"):
+                    keys = []
+                emit(id=rpc, result=dict(data=[thread(k, False) for k in keys], nextCursor=None))
+                continue
             if "ancestorThreadId" in params:
                 ancestor = params["ancestorThreadId"]
                 assert params["limit"] == 100
@@ -213,7 +301,7 @@ def serve():
                     continue
                 assert params["sortKey"] == "updated_at"
                 assert set(params) <= {"ancestorThreadId", "limit", "cursor", "sortKey"}
-                if ancestor == MAIN and (restored or denied):
+                if ancestor == MAIN and (restored or denied or cold):
                     # Newest descendant precedes its parent, across native pages.
                     if not params.get("cursor"):
                         emit(id=rpc, result=dict(data=[thread(NESTED, False)], nextCursor="older-agents"))
@@ -250,7 +338,7 @@ def serve():
                 emit(id=rpc, result=dict(data=[], nextCursor=None))
                 continue
             assert params["projectId"] == project_id(ROOT,PROJECT) and Path(params["cwd"]) == PROJECT
-            rows = [thread(MAIN)] if started else []
+            rows = [thread(MAIN, not cold)] if started else []
             if restored:
                 rows = [thread(OTHER, False), thread(MAIN, False)]
             if (ROOT / "forked").is_file():
@@ -279,6 +367,14 @@ def serve():
             (ROOT / "deleted").touch()
             emit(id=rpc, result={})
         elif method in ("thread/start", "thread/resume"):
+            if restored and method == "thread/resume":
+                assert owner == MAIN and (ROOT / "access-released").is_file()
+                assert not (ROOT / "resume-access-pending").exists()
+                assert Path(params["cwd"]) == PROJECT and params["model"] == "fixture-model"
+                assert params["approvalPolicy"] == "never" and params["sandbox"] == "danger-full-access"
+                hold_reply("resume-access")
+                emit(id=rpc, result=thread_result(MAIN, params))
+                continue
             assert Path(params["cwd"]) == PROJECT and params["approvalPolicy"] == "on-request"
             assert params["sandbox"] == "workspace-write"
             provider = params["modelProvider"]
@@ -286,12 +382,16 @@ def serve():
             if params["model"] == "fixture-other":
                 assert method == "thread/start" and not restored and stopped and (ROOT / "verified").is_file()
                 assert base == "http://127.0.0.1:9/other" and not (ROOT / "other-created").exists()
+                preferences = json.loads((ROOT / "profile/thread-preferences.json").read_bytes())
+                grants = preferences["fullAccess"]
+                assert set(grants) == {MAIN} and len(grants[MAIN]) == 64 and bytes.fromhex(grants[MAIN]).hex() == grants[MAIN]
                 (ROOT / "other-created").touch()
                 emit(id=rpc, result=thread_result(OTHER, params))
                 continue
             assert params["model"] == "fixture-model" and base == "http://127.0.0.1:9/chosen"
             if restored:
                 assert method == "thread/start" and not started
+                assert "fullAccess" not in json.loads((ROOT / "profile/thread-preferences.json").read_bytes())
                 started = True
                 (ROOT / "replacement-created").touch()
                 emit(id=rpc, result=thread_result("replacement", params))
@@ -304,6 +404,37 @@ def serve():
                 assert started and owner == MAIN
             emit(id=rpc, result=thread_result(MAIN, params))
         elif method == "thread/settings/update":
+            if "model" in params:
+                assert stop_case and count == 0 and not (ROOT / "model-changed").exists()
+                assert params == dict(threadId=MAIN, model="fixture-model-v2")
+                emit(id=rpc, result={})
+                hold_reply("model-change")
+                notify("thread/settings/updated", threadId=MAIN, threadSettings=dict(
+                    cwd=str(PROJECT), approvalPolicy="on-request", sandboxPolicy=workspace_policy(working_scope()),
+                    model=params["model"], modelProvider=thread(MAIN)["modelProvider"]))
+                (ROOT / "model-changed").touch()
+                continue
+            if "sandboxPolicy" in params:
+                assert owner == MAIN and "collaborationMode" not in params
+                if restored:
+                    assert (ROOT / "resume-access-released").is_file() and not (ROOT / "revoked").exists()
+                    assert params["sandboxPolicy"] == dict(type="workspaceWrite", networkAccess=False)
+                    assert params["approvalPolicy"] == "on-request"
+                    (ROOT / "revoked").touch()
+                else:
+                    assert stopped and (ROOT / "forked").is_file() and not (ROOT / "access-pending").exists()
+                    assert params["sandboxPolicy"] == dict(type="dangerFullAccess")
+                    assert params["approvalPolicy"] == "never"
+                emit(id=rpc, result={})
+                if not restored:
+                    # The update RPC alone does not attest the effective settings.
+                    hold_reply("access")
+                    assert "fullAccess" not in json.loads((ROOT / "profile/thread-preferences.json").read_bytes())
+                notify("thread/settings/updated", threadId=MAIN, threadSettings=dict(
+                    cwd=str(PROJECT), approvalPolicy=params["approvalPolicy"],
+                    sandboxPolicy=workspace_policy(params["sandboxPolicy"]) if restored else params["sandboxPolicy"],
+                    model="fixture-model", modelProvider=thread(MAIN)["modelProvider"]))
+                continue
             assert owner == MAIN and count == 1 and denied and not plan
             mode = params["collaborationMode"]
             assert mode["mode"] == "plan" and mode["settings"]["model"] == "fixture-model"
@@ -311,22 +442,39 @@ def serve():
             plan = True
             emit(id=rpc,result={})
             notify("thread/settings/updated",threadId=MAIN,threadSettings=dict(
-                cwd=str(PROJECT),approvalPolicy="on-request",sandboxPolicy=dict(type="workspaceWrite",networkAccess=False),
+                cwd=str(PROJECT),approvalPolicy="on-request",sandboxPolicy=workspace_policy(working_scope()),
                 model="fixture-model",modelProvider=thread(MAIN)["modelProvider"],collaborationMode=mode))
-        elif method == "turn/start":
+        elif method == "thread/queue/add" and count < 2 and not stopped:
             assert plan == (count == 1)
             assert owner == MAIN and started and count < 2 and (count == 0 or denied)
-            assert params["sandboxPolicy"]["type"] == "workspaceWrite" and params["approvalPolicy"] == "on-request"
+            assert set(params) == {"threadId", "clientUserMessageId", "input"}
+            message = params["clientUserMessageId"]
+            assert message.strip() and message not in automatic
+            automatic.add(message)
             count += 1
             key = f"t{count}"
-            user = items(key)[0]
+            user = dict(items(key)[0],clientId=message)
             assert params["input"] == user["content"]
+            if stop_case:
+                assert (ROOT / "model-changed").is_file()
+            if submission_case:
+                assert count == 1
+                lost_file.write_text(json.dumps(dict(clientId=message, input=params["input"], queue=[])), encoding="ascii")
+                # Another client has sent the identical text. This cannot acknowledge our submission.
+                notify("turn/started",threadId=MAIN,turn=turn("unrelated","inProgress"))
+                notify("item/completed",threadId=MAIN,turnId="unrelated",
+                       item=dict(user,id="remote",clientId="other-client"))
+                continue
             live = turn(key, "inProgress")
-            emit(id=rpc, result=dict(turn=live))
+            accepted = dict(id="auto-"+key, clientUserMessageId=message, input=params["input"])
+            emit(id=rpc, result=dict(queuedSubmission=accepted))
+            notify("thread/queue/changed", threadId=MAIN)
             notify("turn/started", threadId=MAIN, turn=live)
             if count == 1:
                 hold_reply("receipt")
             notify("item/completed", threadId=MAIN, turnId=key, item=user)
+            if stop_case:
+                continue
             if count == 1:
                 notify("item/reasoning/summaryTextDelta", threadId=MAIN, turnId=key, itemId="reason", delta="正在核对")
                 notify("item/reasoning/textDelta", threadId=MAIN, turnId=key, itemId="reason", delta="not-public-fixture")
@@ -343,6 +491,31 @@ def serve():
                 notify("item/completed",threadId=MAIN,turnId=key,item=items("t2")[3])
                 notify("item/started",threadId=MAIN,turnId=key,item=dict(id="proposal",type="plan",text=""))
                 notify("item/plan/delta",threadId=MAIN,turnId=key,itemId="proposal",delta="先梳理接口与行为变化")
+        elif method == "turn/steer" and transfer is None:
+            assert owner == MAIN and count == 2 and not stopped and len(submitted) == 1
+            assert len(queue) == 1 and queue[0]["id"] == "queued-native"
+            sequence = len(immediate)
+            message = params["clientUserMessageId"]
+            assert message and message not in immediate and message not in submitted
+            expected = [dict(type="text", text=DIRECT[sequence])]
+            if sequence == 1:
+                expected.append(dict(type="skill", name="summary", path=str(SKILL)))
+            assert params == dict(threadId=MAIN, expectedTurnId="t2", input=expected, clientUserMessageId=message)
+            immediate.add(message)
+            if sequence == 0:
+                hold_reply("immediate")
+            if sequence == 1 and (ROOT / "direct-interrupt").exists():
+                # The peer accepted the input, but neither its reply nor the item reaches Qt.
+                lost_file.write_text(json.dumps(dict(clientId=message, input=expected, queue=queue)), encoding="ascii")
+                (ROOT / "direct-received").touch()
+                continue
+            if sequence == 2:
+                emit(id=rpc, error=dict(code=-32602, message="private-direct-rejection"))
+                (ROOT / "immediate-declined").touch()
+                continue
+            emit(id=rpc, result=dict(turnId="t2"))
+            notify("item/completed", threadId=MAIN, turnId="t2",
+                   item=dict(id="direct-" + str(sequence), clientId=message, type="userMessage", content=expected))
         elif method == "turn/steer":
             assert count == 2 and transfer and len(queue) == 1 and queue[0]["id"] == "queued-native"
             assert params == dict(threadId=MAIN,expectedTurnId="t2",input=transfer["input"],
@@ -356,18 +529,52 @@ def serve():
             assert not steered and pending["id"] == "to-steer"
             steered = True
             emit(id=rpc,result=dict(turnId="t2"))
-            notify("item/completed",threadId=MAIN,turnId="t2",item=items("t2")[1])
+            hold_reply("steer-receipt")
+            notify("item/completed",threadId=MAIN,turnId="t2",
+                   item=dict(items("t2")[1],clientId=pending["clientUserMessageId"]))
             notify("item/completed",threadId=MAIN,turnId="t2",item=items("t2")[2])
+        elif method == "thread/queue/add" and stop_case:
+            assert owner == MAIN and stopped and not queue
+            message = params["clientUserMessageId"]
+            assert message.strip() and message not in automatic and count in (1, 2, 3)
+            assert params["input"] == [dict(type="text",text=(AFTER_STOP, AFTER_ADVANCE, PROBE)[count-1])]
+            automatic.add(message)
+            queue.append(dict(id="wait-"+str(count), clientUserMessageId=message, input=params["input"]))
+            emit(id=rpc,result=dict(queuedSubmission=queue[0]))
+            notify("thread/queue/changed",threadId=MAIN)
+            if count == 2:
+                hold_reply("advance")
+                notify("turn/completed",threadId=MAIN,turn=turn("t2","completed"))
+                count = 3
+                entry = queue.pop()
+                notify("thread/queue/changed",threadId=MAIN)
+                notify("turn/started",threadId=MAIN,turn=turn("t3","inProgress"))
+                notify("item/completed",threadId=MAIN,turnId="t3",item=dict(
+                    type="userMessage",id="third",clientId=message,content=entry["input"]))
+            elif count == 3:
+                (ROOT / "stale-stop-protected").touch()
+        elif method == "thread/queue/start":
+            assert stop_case and count == 1 and stopped and len(queue) == 1
+            assert params == dict(threadId=MAIN, queuedSubmissionId="wait-1")
+            assert (ROOT / "allow-start-released").exists(), "pending message started without user confirmation"
+            count = 2
+            entry = queue.pop()
+            live = turn("t2","inProgress")
+            emit(id=rpc,result=dict(turn=live))
+            notify("thread/queue/changed",threadId=MAIN)
+            notify("turn/started",threadId=MAIN,turn=live)
+            notify("item/completed",threadId=MAIN,turnId="t2",item=dict(
+                type="userMessage",id="started",clientId=entry["clientUserMessageId"],content=entry["input"]))
         elif method == "thread/queue/add":
             assert count == 2 and not removed and owner == MAIN
             message = params["clientUserMessageId"]
-            assert message.strip() and message not in submitted
+            assert message.strip() and message not in submitted and message not in automatic
             submitted.add(message)
             if not queue:
                 assert len(submitted) == 1 and params["input"] == [dict(type="text",text=LATER)]
                 key = "queued-native"
             elif not steered:
-                assert len(submitted) == 2 and params["input"] == items("t2")[1]["content"]
+                assert len(immediate) == len(DIRECT) and len(submitted) == 2 and params["input"] == items("t2")[1]["content"]
                 key = "to-steer"
                 hold_reply("edit")
             else:
@@ -381,12 +588,23 @@ def serve():
             if len(queue) == 2:
                 (ROOT / "transfer-started").touch()
                 transfer = queue.pop()
+                if pending_delete and transfer["id"] == "to-recover":
+                    (ROOT / "lost-reply").touch()
+                    emit(id=rpc,error=dict(code=-32000,message="fixture uncertain result"))
+                    notify("thread/queue/changed", threadId=MAIN)
+                    continue
             else:
                 assert rejected and queue.pop()["id"] == "queued-native"
                 removed = True
             emit(id=rpc,result=dict(deleted=True))
             notify("thread/queue/changed",threadId=MAIN)
         elif method == "turn/interrupt":
+            if stop_case:
+                assert count == 1 and not stopped and params == dict(threadId=MAIN,turnId="t1")
+                stopped = True
+                emit(id=rpc, result={})
+                notify("turn/completed", threadId=MAIN, turn=turn("t1","interrupted"))
+                continue
             assert count == 2 and not stopped and owner == MAIN and params["turnId"] == "t2"
             assert steered and rejected and removed and not queue and len(submitted) == 3
             stopped = True
@@ -396,9 +614,10 @@ def serve():
                  params=dict(threadId=CHILD, turnId="review", itemId="edit", reason="子线程申请修改文件"))
             notify("turn/completed", threadId=MAIN, turn=turn("t2", "interrupted"))
         elif method == "thread/read":
-            assert params["includeTurns"] is False
-            assert (restored and owner == OTHER) or (stopped and owner in (MAIN, CHILD, NESTED))
-            if owner == MAIN:
+            assert params == dict(threadId=owner, includeTurns=False)
+            assert (restored and owner in (MAIN, OTHER)) or (stopped and owner in (MAIN, CHILD, NESTED)) or (
+                cold and owner in (MAIN, CHILD)), (owner, count, restored, stopped, cold, renamed, deleted)
+            if owner == MAIN and not restored and not cold:
                 notify("turn/completed", threadId=NESTED, turn=turn("inspect", "completed"))
             emit(id=rpc, result=dict(thread=thread(owner, False)))
         elif method == "thread/turns/list":
@@ -417,17 +636,36 @@ def serve():
                 (ROOT / "verified").write_text("approved declined interrupted paginated", encoding="ascii")
                 emit(id=rpc, result=dict(data=[turn("t1", "completed")], nextCursor=None))
             else:
-                emit(id=rpc, result=dict(data=[turn("t2", "interrupted")] if stopped else [],
-                                        nextCursor="older" if stopped else None))
+                emit(id=rpc, result=dict(data=[turn("t2", "interrupted")] if stopped or restored or cold else [],
+                                        nextCursor="older" if stopped or restored else None))
+        elif method == "thread/items/read":
+            assert params == dict(threadId=MAIN, turnId="t1", itemIds=["log"])
+            assert (ROOT / "allow-output-released").exists() and not (ROOT / "output-requested").exists()
+            (ROOT / "output-requested").touch()
+            hold_reply("output")
+            emit(id=rpc,result=dict(data=[dict(turnId="t1",item=items("t1")[2],startedAtMs=100,completedAtMs=110)]))
         elif method == "thread/items/list":
+            assert params["deferOutput"] == dict(commandExecution=True, mcpToolCall=True)
             key = params["turnId"]
             assert owner == {"review": CHILD, "old-service": OTHER, "inspect": NESTED}.get(key, MAIN)
             if key == "inspect":
                 notify("turn/plan/updated", threadId=owner, turnId=key,
                        explanation="已定位到光标跳动的修复记录，正在核对涉及的文件和版本。",
                        plan=[dict(step="核对编辑器改动并整理发布说明", status="inProgress")])
+            entries = items(key)
+            if lost and key == "t2":
+                entries = [entries[0]]
+                if not submission_case:
+                    entries.append(dict(id="direct-0", type="userMessage", content=[dict(type="text", text=DIRECT[0])]))
+                if (ROOT / "direct-recorded").exists():
+                    entries.append(dict(id="direct-1", type="userMessage", content=lost["input"],
+                                        clientId=lost["clientId"]))
+                (ROOT / "direct-history").touch()
             rows = [dict(turnId=key, item=entry, startedAtMs=100, completedAtMs=None if key=="inspect" else 110)
-                    for entry in items(key)]
+                    for entry in entries]
+            if key == "t1":
+                rows[2]["outputDeferred"] = True
+                rows[2]["item"]["aggregatedOutput"] = None
             emit(id=rpc, result=dict(data=rows, nextCursor=None))
         else:
             raise AssertionError(method)

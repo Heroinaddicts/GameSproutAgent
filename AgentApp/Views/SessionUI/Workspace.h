@@ -6,6 +6,7 @@
 #include <QPointer>
 #include <QSet>
 #include <QWidget>
+#include <functional>
 #include <utility>
 
 class IProjectModule;
@@ -59,6 +60,10 @@ private:
     void updateSkills(const QJsonArray& skills);
     void selectPermission(const QString& mode, bool creating);
     void send();
+    void steerNow();
+    void submitDraft(const QString& text, const QJsonArray& skills, bool steer);
+    bool selectedSkills(const QJsonObject& state, QJsonArray& selected);
+    void confirmSteerSkill(bool immediate, const QString& text, std::function<void()> proceed);
     void steerQueued();
     void reviewRecovery();
     void updateQueueActions();
@@ -67,6 +72,7 @@ private:
     void schedule();
     void render();
     bool current(const QJsonObject& state) const;
+    bool canNavigate(const QJsonObject& state) const;
     void resizeEvent(QResizeEvent*) override;
     bool eventFilter(QObject*, QEvent*) override;
 
@@ -81,11 +87,13 @@ private:
     QWidget* navigation_ = nullptr;
     QWidget* conversation_ = nullptr;
     QLabel *brand_ = nullptr, *connection_ = nullptr, *title_ = nullptr, *usage_ = nullptr, *status_ = nullptr;
+    QLabel* mcpStatus_ = nullptr;
     QLineEdit* search_ = nullptr;
     QTreeWidget* tree_ = nullptr;
     QAction *renameThread_ = nullptr, *deleteThread_ = nullptr;
     QAction *rename_ = nullptr, *remove_ = nullptr, *create_ = nullptr;
     QAction *archive_ = nullptr, *fork_ = nullptr, *compactThread_ = nullptr;
+    QAction *searchHistory_ = nullptr, *archivedThreads_ = nullptr;
     QString menuTarget_;
     QWidget *activityPanel_ = nullptr, *sidebar_ = nullptr;
     QPushButton* toggleSidebar_ = nullptr;
@@ -96,7 +104,8 @@ private:
     int runningAgents_ = 0, waitingAgents_ = 0;
     QPushButton* reconnect_ = nullptr;
     QPushButton *earlier_ = nullptr, *latest_ = nullptr, *stop_ = nullptr, *send_ = nullptr, *rea_ = nullptr;
-    QPushButton *steer_ = nullptr, *recover_ = nullptr, *removeQueued_ = nullptr;
+    QPushButton *steer_ = nullptr, *steerNow_ = nullptr, *recover_ = nullptr, *removeQueued_ = nullptr;
+    QPushButton* startQueued_ = nullptr;
     QCheckBox* plan_ = nullptr;
     QComboBox* queue_ = nullptr;
     QWidget* queueBar_ = nullptr;
@@ -105,25 +114,24 @@ private:
     QPlainTextEdit* input_ = nullptr;
     QComboBox *model_ = nullptr, *permission_ = nullptr, *skill_ = nullptr;
     QPointer<ReaAnalysisDialog> preview_;
+    QPointer<QDialog> recoveryDialog_;
+    QJsonObject reviewedRecovery_;
     QPointer<QDialog> historyDialog_;
     QJsonArray threads_, skills_, queued_, projected_, conversationRows_, summaryRows_;
     QSet<QString> waiting_, collapsed_;
-    QString projectId_, threadId_, profileId_, mode_;
+    QString projectId_, threadId_, profileId_, mode_, steerTurn_;
+    QString stopTurn_, pressedThread_, pressedTurn_, queuedThread_, queuedHead_;
     bool projectsChanged_ = true, modelsChanged_ = true, canSend_ = false, compact_ = false;
     bool readOnly_ = false, subAgent_ = false;
-    bool projectPending_ = false, canSteer_ = false, queueInput_ = false;
-    QString selectedTitle_;
+    bool projectPending_ = false, canSteer_ = false;
+    QString selectedTitle_, skillWarning_;
     struct Draft {
         QString text, skillPath, skillName;
-        QString steerError;
-        QJsonObject recovery;
+        QString steerError, sendError;
+        enum class Pending { None, Send, Steer };
+        Pending pending = Pending::None;
         int position = 0;
-        quint64 revision = 0, sentRevision = 0;
-        qint64 receiptBeforeSend = -1;
-        void submitted(const QJsonObject& state) {
-            receiptBeforeSend = state.value("inputReceipt").toInteger();
-            sentRevision = revision;
-        }
+        quint64 revision = 0;
     };
     QHash<std::pair<QString, QString>, Draft> drafts_;
 };

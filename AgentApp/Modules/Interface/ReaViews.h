@@ -27,7 +27,7 @@ inline const QList<Entry>& all() {
         {"fields","字段",".NET","按类型和字段名筛选声明"},
         {"resources","托管资源",".NET","查看清单资源名称，不提取内容"},
         {"il",".NET IL",".NET","按方法名筛选，再用 method 标识查看指令"},
-        {"compare","公开 API 对比",".NET","对比 path 旧版与 other 新版的公开类型和方法签名"},
+        {"compare","公开 API 对比",".NET","静态展示 path 旧版与 other 新版的公开类型和方法签名差异，兼容性请用 ApiCompat 核验"},
         {"wasm","WebAssembly","文件结构","查看 WASM v1 模块结构"},
         {"archive","压缩包目录","文件结构","列出 ZIP 条目，不解压"},
         {"packages","包与编译信息","文件结构","查看 NuGet、VSIX 清单或 Go 编译版本"},
@@ -123,8 +123,9 @@ struct Collection {
     QJsonObject view(const QJsonObject& request) const {
         QJsonObject spec{{"kind",kind},{"collection",collection},
                          {"offset",request.value("offset")},{"limit",request.value("limit")}};
-        if (kind=="managed-members" || kind=="model-artifact")
+        if (!columns.isEmpty() && (kind=="managed-members" || kind=="model-artifact"))
             spec["fields"]=QJsonArray::fromStringList(columns);
+        if (request.contains("declaring_types")) spec["declaring_types"]=request.value("declaring_types");
         const auto query=request.value("query").toString();
         if (named && query.contains(':')) spec["names"]=QJsonArray{query.section(':',1)};
         return spec;
@@ -140,6 +141,7 @@ inline const QList<Collection>& collections() {
         {"exported_types","导出类型",".NET 程序集","inspect_managed_members","managed-members","exported_types",{"namespace","name","forwarder"},true},
         {"call_edges","静态调用关系",".NET 程序集","inspect_managed_members","managed-members","call_edges",{"caller","target_declaring_type","target_name"},true},
         {"field_accesses","字段访问关系",".NET 程序集","inspect_managed_members","managed-members","field_accesses",{"method","field_declaring_type","field_name"},true},
+        {"unresolved_definitions","未解析的定义",".NET 程序集","inspect_managed_members","managed-members","unresolved_definitions",{}},
         {"references","程序集引用",".NET 程序集","inspect_managed_artifact","managed","references",{"name","version"}},
         {"resources","资源声明",".NET 程序集","inspect_managed_artifact","managed","resources",{"name","visibility","data_length"}},
         {"attributes","特性声明",".NET 程序集","inspect_managed_artifact","managed","attributes",{"type_name","value_length"}},
@@ -169,6 +171,24 @@ inline const Collection* selection(const QString& query) {
     for (const auto& c : collections())
         if (c.selector==name && (query==name || (c.named && !query.section(':',1).trimmed().isEmpty()))) return &c;
     return nullptr;
+}
+
+inline constexpr int MaxFilterNames = 32;
+inline constexpr int MaxFilterNameUnits = 256;
+
+inline bool allowsTypeNames(const QString& id,const QString& query={}) {
+    if (id=="inspect_analysis_view") {
+        const auto* c=selection(query);
+        return c && c->kind=="managed-members";
+    }
+    return id=="inspect_managed_members" || id=="compare_managed_members" ||
+           id=="project_managed_application_graph";
+}
+
+inline bool allowsDeclaringTypes(const QString& id,const QString& query={}) {
+    const auto* c=id=="inspect_analysis_view" ? selection(query) : nullptr;
+    return c && c->kind=="managed-members" && (c->collection=="methods" || c->collection=="fields" ||
+        c->collection=="member_refs" || c->collection=="call_edges" || c->collection=="field_accesses");
 }
 
 // Shape only. The active schema, not these exceptions, grants access to a view.

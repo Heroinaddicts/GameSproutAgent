@@ -6,18 +6,18 @@
 | --- | --- | --- |
 | [.NET](../Skills/dotnet-engineering/SKILL.md) | 目标框架、离线依赖、MSBuild、Roslyn 诊断、公共 API 兼容性、VSTest 和 REA 托管资料准备 | 构建和测试会执行工程代码。只对可信且获准的工程执行。准备方法导入资料使用微软 ILDasm 与 REA，接口核对需已有的完整原生观察记录。 |
 | [C++](../Skills/cpp-engineering/SKILL.md) | VS、Ninja、CMake、CTest、Clang 语法与格式检查 | 工程仍需对应平台的 SDK 和编译环境。空测试集不能证明通过。 |
-| [资产](../Skills/asset-engineering/SKILL.md) | glTF、GLB、DDS、图像、媒体、着色器和常见数据格式 | glTF 只核对给定内容及内嵌资源。texconv 仅探测，媒体只读元数据。 |
-| [Web 和移动端](../Skills/web-engineering/SKILL.md) | JS、TS、Wasm、WAT、Python、Java 及 Android 单文件资源 | 单文件检查不保证整个项目能构建，不运行网页、APK 或 Wasm 模块。 |
+| [资产](../Skills/asset-engineering/SKILL.md) | glTF、GLB、DDS、图像、媒体、着色器、平台包和常见数据格式 | glTF 和 GLB 可核对内嵌资源及项目内的本地依赖。拒绝外部路径和远程 URI。媒体只读元数据。 |
+| [Web 和移动端](../Skills/web-engineering/SKILL.md) | JS、TS 单文件与工程、Wasm、WAT、Python、Java 及 Android 资源 | 单文件检查不保证整个项目能构建，不运行网页、APK 或 Wasm 模块。 |
 
 ## 在会话里使用
 
 选中技能并说明要检查的文件、目标框架和允许的操作。可先要求「只执行 probe 并列出缺少的工具」。技能的 `probe` 列出本机工具和随包依赖。只有实际检查结果才能判断样例是否通过。普通消息无需选择技能。技能放在待发消息里时，在新回合加载。
 
-工程脚本使用明确位置的 Python 3.11 或更高版本。主机仍需按任务准备对应的 .NET SDK、Visual Studio、Windows SDK、CMake、Java、Android SDK、Node、TypeScript、图像及着色器工具。脚本不代替系统安装程序。未找到依赖时检查相应技能的 `probe` 输出和原始诊断。
+工程脚本使用明确位置的 Python 3.11 或更高版本。主机仍需按任务准备对应的 .NET SDK、Visual Studio、Windows SDK、CMake、Java、Android SDK、Node、图像及着色器工具。未找到依赖时检查相应技能的 `probe` 输出。平台包静态检查还需受控的 REA 运行包和相应 Java 环境。
 
 ## 准备可复验的构建
 
-1. [技能部署程序](../Skills/deploy.py)随适配模块构建运行。它核对说明、脚本和清单，摘要写入构建目录下的 `AgentSkillsManifest.h`。其中 .NET 技能包含 `dotnet.py`、`rebuild.py`、`native.py`、`backend.py`。增加脚本后，构建程序先按已安装清单和原构建摘要核对现有文件，再整体替换技能目录。无需写入用户主目录。
+1. [技能部署程序](../Skills/deploy.py)随适配模块构建运行。技能脚本以其中的 `SKILLS` 为准，包含 .NET 批量核对、共享 REA 客户端、平台包与 Web 检查脚本。源目录下缺少或多出脚本时部署失败。应用旁的 `AgentSkills/manifest.json` 记录各文件摘要，清单摘要写入构建目录下的 `AgentSkillsManifest.h`。增加脚本后，构建程序先按已安装清单和原构建摘要核对现有文件，再整体替换技能目录。无需写入用户主目录。
 2. 在受控机器上使用[工程包部署程序](deploy.py)准备离线缓存。仅显式执行 `--fetch` 会取回缺失的包。缓存也可以由已核实的本机文件提供。下面是 Windows ARM64 完整工具包示例，含可选的 LLVM 23.1.7，解包需带 `compression.zstd` 的 Python 3.14 或更高版本。
 
    ```powershell
@@ -29,7 +29,26 @@
 3. 按[配套运行包流程](../Codex/README.md)配置并构建。Visual Studio 与命令行共用 CMake 目标。默认缓存位于主仓 `build-tools/agent-engineering/<arch>`。也可在配置时用 `-DAGENTAPP_ENGINEERING_PACKAGES:STRING=<绝对缓存目录>` 明确指定缓存。新增缓存后重新配置 CMake。无缓存时基础客户端仍可构建，依赖随包工具的检查会报告缺项。
 4. CMake 通过 `AgentAppEngineeringTools` 把锁定内容部署到程序旁的 `EngineeringTools`。增量构建可安装新增组件。已有组件的文件缺失、被改动或混入额外内容时，部署停止并保留原文件。替换已有组件版本时使用新的构建目录，避免覆盖正在使用的文件。验收时检查 CTest 清单确实包含 `Agent.Tools.EngineeringSkills`、`Agent.Tools.DotNetCpp`、`Agent.Tools.AssetWeb` 和 `Agent.Execution.NativeEngineering`。
 
-完整 ARM64 缓存包括 FFmpeg 和 FFprobe、WABT 1.0.42、Khronos glTF Validator、DirectXTex、ILSpyCmd、NETStandard.Library 2.0.3、Microsoft.NETCore.Platforms 1.1.0、LLVM 编译器及资源头文件。WABT 使用上游 Windows x64 构建。具体来源和固定摘要见 [deploy.py](deploy.py)。`EngineeringTools/nuget` 中的两个包只覆盖基础引用，其他项目依赖需从获准的本地源提供。
+完整缓存包括 FFmpeg 和 FFprobe、Khronos glTF Validator、DirectXTex、ILSpyCmd、NETStandard.Library 2.0.3、Microsoft.NETCore.Platforms 1.1.0 和下表中的组件。ARM64 可另配 LLVM 编译器及资源头文件。来源和固定摘要见 [deploy.py](deploy.py)。`EngineeringTools/nuget` 中的两个包只覆盖基础引用，其他项目依赖需从获准的本地源提供。
+
+| 组件 | `EngineeringTools` 下的安装位置 | 核对内容 |
+| --- | --- | --- |
+| WABT 1.0.42 | `wabt/bin` | 上游 Windows x64 版的 wasm-validate、wat2wasm、wasm2wat、wasm-objdump。已有 WABT 缺件时请在新构建目录部署。 |
+| TypeScript 5.9.3 | `typescript/lib` | 编译器 API 和标准库声明，随包保留版本与许可文件。 |
+| Chrome for Testing Headless Shell 159.0.8154.6 | `chromium/chrome-headless-shell.exe` | 对应 REA 配套 Playwright 的 `chromium-headless-shell` 修订 1255。Windows ARM64 和 x64 均使用固定 win64 发行包，保留全部资源、`ABOUT` 与 `LICENSE.headless_shell`。 |
+| Microsoft.Direct3D.DXC 1.10.2611.19 | `dxc/bin` | 同一版本的 dxc.exe、dxcompiler.dll 和 dxil.dll，三者均核对目标架构。运行检查要求与主机架构一致。 |
+| Microsoft.DotNet.ApiCompat.Tool 11.0.101 | `apicompat` | 完整保留 `tools/net10.0/any` 中的 119 个文件及子目录，另含 LICENSE.txt。需要 .NET 10 运行时。 |
+| Apktool 3.0.3 和 JADX headless 0.8.0 | `apktool/apktool.jar` 和 `jadx/jadx.jar` | 两个独立的固定版本文件，供受控平台检查使用。 |
+
+Windows 离线回归还包括 `Agent.Tools.ReaEvidence`、`Agent.Tools.ReaBatch`、`Agent.Tools.Web25`、`Agent.Tools.Assets25` 和 `Agent.Tools.Platforms25`。这些检查使用各自的临时项目及同一个 REA 资源锁，先核对技能包，再检查实际调用结果。
+
+### 浏览器离线包
+
+将 [Chrome Headless Shell win64 原包](https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.6/win64/chrome-headless-shell-win64.zip) 以 `chrome-headless-shell-win64-159.0.8154.6.zip` 存放在选定架构的缓存目录。ZIP 的 SHA-256 必须为 `5db6a6948e6d1299ea3bc87c420d467bf343feae186a316921c930ce02056af5`。部署去掉顶层 `chrome-headless-shell-win64/`，保留 288 个原始文件。已有其他组件时可直接增量构建。已安装的浏览器缺件或受污染时，应在新的隔离目录重新部署。
+
+部署和 Web 技能使用同一套[目录指纹校验](../Skills/dotnet-engineering/scripts/backend.py)，覆盖相对路径、条目类型和文件字节，拒绝链接与额外目录。部署另核对可执行文件和 DLL 的 x64 架构。仅使用程序旁的受控包，不查找系统浏览器、用户配置或 Playwright 全局缓存。[部署回归](../../Tests/CheckChromiumDeployment.py) 校验配套版本并用临时副本测试缺件、篡改和路径污染，不启动浏览器。
+
+### .NET 工程导出
 
 Windows ARM64 和 x64 均使用 [ILSpyCmd 11.3.0.10298](https://www.nuget.org/packages/ilspycmd/11.3.0.10298) 指定的通用包 `ilspycmd.any.11.3.0.10298.nupkg`。它需要 .NET 10 运行时。部署程序检查包摘要、版本、MIT 许可、运行依赖与整个文件集合，将 49 个文件和上游许可证安装到 `EngineeringTools/ilspycmd/`，保留 `runtimes/win/` 下的专用依赖。技能通过受控的 `dotnet.exe` 调用同目录入口 `ilspycmd.dll`，加 `--disable-updatecheck` 关闭自动更新检查。无需安装全局工具。
 

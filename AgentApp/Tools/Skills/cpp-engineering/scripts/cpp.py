@@ -1,5 +1,6 @@
 """Native Windows project checks via CMake, Visual Studio, CTest and LLVM."""
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -158,6 +159,129 @@ def need(found, *names):
         raise ValueError("Missing installed tools for " + ARCH + ": " + ", ".join(missing))
 
 
+def split_windows(command):
+    if not isinstance(command, str) or not command or any(c in command for c in "\0\r\n|&<>"):
+        raise ValueError("Expected one ordinary compiler command")
+    split = ctypes.WinDLL(str(WINDOWS / "System32/shell32.dll")).CommandLineToArgvW
+    split.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    split.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    count = ctypes.c_int()
+    args = split(command, ctypes.byref(count))
+    if not args:
+        raise ValueError("Invalid Windows compiler command")
+    try:
+        return args[:count.value]
+    finally:
+        release = ctypes.windll.kernel32.LocalFree
+        release.argtypes = [ctypes.c_void_p]
+        release.restype = ctypes.c_void_p
+        release(args)
+
+
+def project_path(value, base, *, directory=False, output=False):
+    if not isinstance(value, str) or not value or value.startswith(("\\\\", "//")):
+        raise ValueError("Only local project paths are supported")
+    item = Path(value)
+    if (item.anchor and (not item.is_absolute() or item.drive.lower() != ROOT.drive.lower())
+            or any(":" in s for s in item.parts[bool(item.anchor):])):
+        raise ValueError("Invalid compilation database path")
+    path = Path(os.path.normpath(base / item))
+    if not path.is_relative_to(ROOT) or path.resolve(strict=not output) != path:
+        raise ValueError("Compilation database path outside project")
+    if not output:
+        direct(path, directory=directory)
+    return path
+
+
+def compiler_arguments(database, source, found):
+    def unique(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("Duplicate compilation database key")
+        return values
+
+    if database.name != "compile_commands.json" or direct(database).st_size > 16 * 1024 * 1024:
+        raise ValueError("Use a project compile_commands.json of at most 16 MiB")
+    entries = json.loads(database.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
+    if not isinstance(entries, list) or len(entries) > 50000:
+        raise ValueError("Invalid compilation database")
+    matches = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Expected compiler records")
+        folder = project_path(entry.get("directory"), ROOT, directory=True)
+        if project_path(entry.get("file"), folder) == source:
+            matches.append((entry, folder))
+    if len(matches) != 1:
+        raise ValueError("Expected exactly one entry for this translation unit")
+    entry, directory = matches[0]
+    if ("arguments" in entry) == ("command" in entry):
+        raise ValueError("Use one arguments list or one command")
+    argv = entry["arguments"] if "arguments" in entry else split_windows(entry["command"])
+    if (not isinstance(argv, list) or not 2 <= len(argv) <= 2048
+            or any(not isinstance(a, str) or not a or any(c in a for c in "\0\r\n@&|<>") for a in argv)):
+        raise ValueError("Invalid compiler arguments")
+    # Never invoke the selected executable. Only translate a closed set of
+    # project inputs into arguments for the machine-verified frontend.
+    compiler = Path(argv[0])
+    if compiler.is_absolute():
+        if compiler.drive.lower() != ROOT.drive.lower() and compiler.drive.lower() != PF.drive.lower():
+            raise ValueError("Unrecognized tool location")
+        if compiler.resolve(strict=True) not in (found["compiler"], found["clang"], found["clangCl"]):
+            raise ValueError("Use the verified project compiler")
+    elif (len(compiler.parts) != 1 or compiler.suffix.lower() not in ("", ".exe")
+          or compiler.stem.lower() not in ("cl", "clang", "clang++", "clang-cl", "gcc", "g++", "cc", "c++")):
+        raise ValueError("Unrecognized compilation driver")
+    args = iter(argv[1:])
+    flags, language, standard = [], None, None
+    seen = False
+    for token in args:
+        if token in ("-x", "/TC", "/TP"):
+            if language:
+                raise ValueError("Ambiguous source language")
+            language = next(args, "") if token == "-x" else ("c" if token == "/TC" else "c++")
+            if language not in ("c", "c++"):
+                raise ValueError("Unsupported translation unit language")
+        elif spec := re.fullmatch(r"[-/]std[=:]((?:gnu|c)(?:\+\+)?\d{2})", token):
+            if standard:
+                raise ValueError("Ambiguous language standard")
+            standard = spec[1]
+        elif option := re.fullmatch(r"([-\/][DIU]|-isystem|-iquote)(.*)", token):
+            value = option[2] or next(args, "")
+            if option[1][-1] in ("D", "U"):
+                if not re.fullmatch(r"[A-Za-z_]\w*(?:=[A-Za-z0-9_.+-]+)?", value):
+                    raise ValueError("Use literal macro definitions")
+                flags.append("-" + option[1][-1] + value)
+            else:
+                key = "-I" if option[1] == "/I" else option[1]
+                flags.extend([key, project_path(value, directory, directory=True)])
+        elif token == "-MT" and compiler.stem.lower() in ("cl", "clang-cl"):
+            continue
+        elif token in ("-o", "-MF", "-MT", "-MQ") or token.startswith(("/Fo", "/Fd")):
+            project_path(token[3:] or next(args, ""), directory, output=True)
+        elif re.fullmatch(r"[-/](?:c|nologo|EHsc|FS|M[DT]d?|O[bdsx0123]+|Zi|Z7|W[0-4]|MMD|Wall|Wextra|g|fPIC)", token):
+            continue
+        elif token.startswith(("-", "/")) or seen or project_path(token, directory) != source:
+            raise ValueError("Unsupported compiler option or additional input")
+        else:
+            seen = True
+    if not seen:
+        raise ValueError("Compiler command has no matching source file")
+    # A C++ driver selects C++ even for .c unless the entry explicitly overrides it.
+    if language is None and compiler.stem.lower() in ("clang++", "g++", "c++"):
+        language = "c++"
+    return language, standard, flags
+
+
+def translation_unit(path, database, found):
+    language, standard, flags = compiler_arguments(local(database), path, found) if database else (None, None, [])
+    language = language or ("c" if path.suffix == ".c" else "c++")
+    standard = standard or ("c17" if language == "c" else "c++20")
+    if ("++" in standard) != (language == "c++"):
+        raise ValueError("Language standard conflicts with the selected file")
+    return ["-x", language, "-std=" + standard, *flags]
+
+
 def environment(found, scratch):
     # VS Setup uses the machine's installation registry under ProgramData.
     roaming, local_data = (Path(scratch) / "AppData" / name for name in ("Roaming", "Local"))
@@ -219,10 +343,13 @@ def main():
     parser.add_argument("action", choices=("probe", "configure", "build", "test", "tests", "msbuild", "format-check", "syntax", "tidy"))
     parser.add_argument("path", nargs="?")
     parser.add_argument("--build-dir")
+    parser.add_argument("--compile-commands")
     parser.add_argument("--generator", choices=("vs", "ninja"))
     parser.add_argument("--config", choices=("Debug", "Release"), default="Release")
     args = parser.parse_args()
     action = args.action
+    if args.compile_commands and action not in ("syntax", "tidy"):
+        parser.error("--compile-commands applies to syntax and tidy")
     found = inventory(check_clang=action in ("probe", "syntax"))
     if action == "probe":
         print(json.dumps(found, default=str, indent=2))
@@ -242,10 +369,11 @@ def main():
             elif action == "tidy":
                 need(found, "clangTidy", "compiler", "sdk")
                 cmd = [found["clangTidy"], "--config={}", "--checks=-*,modernize-use-nullptr,readability-redundant-*",
-                       path, "--", "-x", "c++", "-std=c++20"]
+                       path, "--", *translation_unit(path, args.compile_commands, found)]
             else:
                 need(found, "clang", "compiler", "sdk")
-                cmd = [found["clang"], "--no-default-config", "-fsyntax-only", "-x", "c++", "-std=c++20"]
+                cmd = [found["clang"], "--no-default-config", "-fsyntax-only",
+                       *translation_unit(path, args.compile_commands, found)]
                 if found["llvmPackage"]:
                     cmd += ["-resource-dir", found["llvmPackage"] / "lib/clang/23"]
                 cmd.append(path)
@@ -266,7 +394,8 @@ def main():
                 cmd = [found["cmake"], "-S", path, "-B", build, "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"]
                 if args.generator == "ninja":
                     need(found, "ninja")
-                    cmd += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={found['ninja']}", f"-DCMAKE_BUILD_TYPE={config}",
+                    cmd += ["-G", "Ninja", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                            f"-DCMAKE_MAKE_PROGRAM={found['ninja']}", f"-DCMAKE_BUILD_TYPE={config}",
                             f"-DCMAKE_C_COMPILER={found['compiler']}", f"-DCMAKE_CXX_COMPILER={found['compiler']}"]
                 else:
                     cmd += ["-G", generator(found, env), "-A", PLATFORM,

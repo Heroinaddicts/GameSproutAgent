@@ -2,6 +2,7 @@
 #include "ICodexAdapterModule.h"
 #include "IModelSettings.h"
 #include "IProjectModule.h"
+#include "../Modules/Shared/NativePermissions.h"
 #include "../Modules/Shared/NativeProvider.h"
 
 #include <QApplication>
@@ -42,6 +43,53 @@ AgentModelSettings fixture(const QString& key) {
     return {{{"remote", "Remote", "https://fixture.invalid/openai/v1", "fixture-model", key, 32768},
              {"local", "Local", "http://127.0.0.1:8082/v1", "fixture-model", {}, 0}},
             key.isEmpty() ? QStringLiteral("local") : QStringLiteral("remote")};
+}
+
+void verifyBinding(const QString& cwd) {
+    const auto base = fixture(original).profiles.first();
+    const auto service = NativeProvider::serviceStamp(base);
+    const auto model = NativeProvider::modelStamp(base);
+    auto other = base;
+    other.model += "-next";
+    require(NativeProvider::serviceStamp(other) == service && NativeProvider::modelStamp(other) != model,
+            "A model-only change lost provider continuity or reused a model grant");
+    const auto differentService = [&](const AgentModelProfile& candidate) {
+        require(NativeProvider::serviceStamp(candidate) != service && NativeProvider::modelStamp(candidate) != model,
+                "Service settings reused a previous input binding");
+    };
+    other = base;
+    other.apiKey = rotated;
+    differentService(other);
+    other = base;
+    other.contextWindow *= 2;
+    differentService(other);
+    other = base;
+    other.baseUrl += "/extra";
+    differentService(other);
+    other = base;
+    other.id += "-other";
+    differentService(other);
+
+    const QString mode = QStringLiteral("workspace-write");
+    const auto approval = NativePermissions::approval(mode);
+    QJsonObject policy{{"type","workspaceWrite"},{"networkAccess",false},{"writableRoots",QJsonArray{cwd}},
+                       {"excludeTmpdirEnvVar",true},{"excludeSlashTmp",true}};
+    const QJsonObject settings{{"cwd",cwd},{"sandboxPolicy",policy},{"approvalPolicy",approval}};
+    require(NativePermissions::nativePermission(settings,cwd) == mode &&
+            NativePermissions::nativePermission(settings,cwd + "/other").isEmpty() &&
+            NativePermissions::effective(policy,"never",cwd).isEmpty(), "Workspace scope or approval mismatch");
+    QJsonObject result{{"thread",QJsonObject{{"status",QJsonObject{{"type","idle"}}}}},
+                       {"approvalPolicy",approval},{"sandbox",policy}};
+    require(!NativePermissions::canRestrict(mode,result) && NativePermissions::canRestrict("read-only",result),
+            "Reapplying the workspace would loosen native temporary-directory restrictions");
+    policy["writableRoots"] = QJsonArray{cwd,cwd + "-other"};
+    require(NativePermissions::effective(policy,approval,cwd).isEmpty(), "Extra writable root was lost");
+    policy["writableRoots"] = QJsonArray{};
+    policy["networkAccess"] = true;
+    require(NativePermissions::effective(policy,approval,cwd).isEmpty(), "Ignored network expansion");
+    policy["networkAccess"] = false;
+    policy.remove("excludeSlashTmp");
+    require(NativePermissions::effective(policy,approval,cwd).isEmpty(), "Missing temporary scope was accepted");
 }
 
 QByteArray readFile(const QString& path) {
@@ -142,12 +190,15 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         const auto saved = models_->ModelSettings();
         QString error;
         AgentModelProfile active;
-        require(saved.defaultId == expected.defaultId && saved.profiles == expected.profiles &&
-                models_->ModelSettingsLoadError().isEmpty() && models_->ActiveModel().id == expected.defaultId,
-                "Current and saved model settings disagree");
+        require(saved.profiles == expected.profiles && models_->ModelSettingsLoadError().isEmpty(),
+                "Current and saved model profiles disagree");
         verifyStorage(directory_,expected);
-        if (!confirmed) return;
-        require(models_->ResolveModelProfile({},active,error) && active == models_->ActiveModel(),
+        if (!NativeProvider::Resolve(*models_,{},active,error)) {
+            require(!confirmed && saved.defaultId.isEmpty() && active.id.isEmpty() && !error.isEmpty(),
+                    "An unconfirmed provider became the default");
+            return;
+        }
+        require(saved.defaultId == expected.defaultId && active.id == saved.defaultId && expected.profiles.contains(active),
                 "Native default selection did not match the saved profile");
         for (const auto& profile : expected.profiles) {
             AgentModelProfile selected;
@@ -159,20 +210,26 @@ class ModelSettingsView final : public AgentApp::IAgentView {
     }
 
     void save(AgentModelSettings settings) {
+        const auto previous = models_->ModelSettings().defaultId;
         int notifications = 0;
         const auto token = models_->SubscribeModelSettings([&] { ++notifications; });
         QString error;
         const auto ok = models_->SaveModelSettings(settings,error);
         models_->UnsubscribeModelSettings(token);
         require(ok && error.isEmpty() && notifications == 1, "Model publication failed or was not atomic");
+        if (previous != settings.defaultId)
+            require(models_->ModelSettings().defaultId.isEmpty(),"Unconfirmed native change was published");
         for (auto& profile : settings.profiles)
             require(profile.Validate().isEmpty(), "Invalid fixture model");
         check(settings,false);
     }
 
     void seed() {
-        const auto preset = models_->ActiveModel();
-        require(preset.id == "basalt" && preset.baseUrl == "http://127.0.0.1:8082/v1" &&
+        verifyBinding(directory_.absolutePath());
+        AgentModelProfile preset;
+        QString selectionError;
+        require(models_->ResolveModelProfile({},preset,selectionError) &&
+                preset.id == "basalt" && preset.baseUrl == "http://127.0.0.1:8082/v1" &&
                 preset.apiKey.isEmpty() && preset.model == "qwen3.8-flash-next-basalt",
                 "The built-in provider was replaced by environment settings");
         auto anonymous = fixture(QString{});
@@ -227,8 +284,9 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         QJsonObject params{{"_profileId",profile},{"_projectId",project_},{"cwd",cwd_},
                            {"config",QJsonObject{{"model_reasoning_summary","none"}}}};
         if (!thread.isEmpty()) params.insert("threadId",thread);
-        if (method == "turn/start")
+        if (method == "turn/start" || method == "thread/queue/add")
             params = {{"threadId",thread},{"input",QJsonArray{QJsonObject{{"type","text"},{"text","fixture"}}}}};
+        if (method == "thread/queue/add") params.insert("clientUserMessageId","fixture-queued");
         AgentModelProfile selected;
         QString resolveError;
         if (!deny) require(models_->ResolveModelProfile(profile,selected,resolveError),"Unverified selection");
@@ -288,13 +346,18 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         QString error;
         AgentModelProfile profile;
         if (phase_ == "invalid") {
-            require(!models_->ModelSettingsLoadError().isEmpty() && models_->ActiveModel().id.isEmpty() &&
+            require(!models_->ModelSettingsLoadError().isEmpty() && models_->ModelSettings().defaultId.isEmpty() &&
+                    models_->ModelSettings().profiles.isEmpty() &&
                     !models_->ResolveModelProfile("remote",profile,error) &&
                     !models_->ResolveModelProfile({},profile,error), "A malformed provider acquired a fallback");
             done_ = true;
             return;
         }
-        if (!models_->ResolveModelProfile({},profile,error)) return;
+        if (phase_ == "locked") {
+            if (models_->ModelSettingsLoadError().isEmpty()) return;
+            require(models_->ModelSettings().defaultId.isEmpty() && !models_->ResolveModelProfile({},profile,error) &&
+                    !error.isEmpty() && profile.id.isEmpty(), "Unavailable native default selected a local provider");
+        } else if (!models_->ResolveModelProfile({},profile,error)) return;
         if (phase_ == "seed") {
             if (step_++ == 0) return seed();
             check(fixture(original));
@@ -303,7 +366,15 @@ class ModelSettingsView final : public AgentApp::IAgentView {
         }
         if (project_.isEmpty()) {
             if (!projects_->ProjectsReady()) return;
-            if (phase_ == "conflict") {
+            if (phase_ == "locked" || phase_ == "native") {
+                verifyStorage(directory_,fixture(QString{}));
+                if (phase_ == "native")
+                    require(profile.id == "remote" && models_->ModelSettings().defaultId == profile.id &&
+                            models_->ModelSettingsLoadError().isEmpty(), "Ignored a verified native default");
+                for (const auto& item : fixture(QString{}).profiles)
+                    require(models_->ResolveModelProfile(item.id,profile,error) && profile == item,
+                            "Unavailable default disabled an explicitly selected provider");
+            } else if (phase_ == "conflict") {
                 require(!models_->ModelSettingsLoadError().isEmpty() && profile.id == "local" &&
                         !models_->ResolveModelProfile("remote",profile,error) && !error.isEmpty(),
                         "A conflicting provider was adopted or hid a healthy sibling");
@@ -333,13 +404,18 @@ class ModelSettingsView final : public AgentApp::IAgentView {
                 save(fixture(rotated));
                 return request("turn/start",{},remoteThread_,true);
             }
-            if (step == 6) return request("thread/resume","remote",remoteThread_,true);
-            if (step == 7) return request("thread/resume","local","fixture-local");
+            if (step == 6) return request("thread/queue/add",{},remoteThread_,true);
+            if (step == 7) return request("thread/resume","remote",remoteThread_,true);
+            if (step == 8) return request("thread/resume","local","fixture-local");
             if (!inspectPicker()) return;
         } else if (phase_ == "rotated") {
             if (step == 1) return request("thread/resume","remote","fixture-remote");
             if (step == 2) return save(fixture(QString{}));
             check(fixture(QString{}));
+        } else if (phase_ == "locked" || phase_ == "native") {
+            if (step == 1) return request("thread/start",{},{},phase_ == "locked");
+            if (step == 2) return request("thread/start","local");
+            if (step == 3 && phase_ == "locked") return request("thread/start","remote");
         } else {
             if (step == 1) return request("thread/start");
             if (step == 2) return request("thread/start","remote",{},phase_ == "conflict");

@@ -4,8 +4,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
+import time
 
 from DesktopFixture import arguments, run
 
@@ -34,6 +36,8 @@ FOLLOWUP = "Return a fresh status without running any command."
 RECOVERED = "Fresh reply to the new input."
 PRIVATE_SENTINEL = "fixture_raw_service_body_must_stay_private_3c720a"
 THREAD_NAME = "离线改名验证"
+DIRECT = "Adjust the current answer once."
+QUEUED = "Queue one independent question."
 
 
 def message(key, text):
@@ -155,6 +159,36 @@ class Responses(BaseHTTPRequestHandler):
         self.wfile.write(wire)
 
 
+class SteeringResponses(Responses):
+    def next_items(self, request, tools):
+        peer = self.server
+        step = len(peer.steps)
+        text = json.dumps(request["input"])
+        assert text.count(PROMPT) == 1
+        assert text.count(DIRECT) == int(step > 0) and text.count(QUEUED) == int(step == 2)
+        if not step:
+            # Hold the first response until both the native queue and turn/steer
+            # have acknowledged their inputs. Never infer admission from time.
+            (peer.root / "active-request").touch(exist_ok=False)
+            deadline = time.monotonic() + 25
+            while not (peer.root / "steer-accepted").exists():
+                assert time.monotonic() < deadline, "immediate steer was not accepted"
+                time.sleep(0.02)
+            assert UNKNOWN not in tools
+            return [call(UNKNOWN, "steer_boundary")]
+        first = peer.steps[0][0]["client_metadata"]
+        current = request["client_metadata"]
+        assert first["thread_id"] == current["thread_id"]
+        assert (first["turn_id"] == current["turn_id"]) is (step == 1)
+        # A steer preempts the in-flight sampling step. The superseded response
+        # must not contribute a call or a tool result to either subsequent input.
+        assert "steer_boundary" not in text and UNKNOWN not in text
+        if step == 1:
+            return [message("direct_answer", "Adjusted once.")]
+        assert step == 2 and text.count("Adjusted once.") == 1
+        return [message("queued_answer", "Next answer.")]
+
+
 class InterruptedResponses(Responses):
     def next_items(self, request, tools):
         peer = self.server
@@ -257,6 +291,9 @@ def check_history(view, identity):
     assert history["search"]["data"] == [dict(id=identity[0], title=THREAD_NAME)]
     fork = history["fork"]["id"]
     assert fork and fork != identity[0]
+    assert {s.split("/", 1)[1] for s in view["deferredReads"]} == {fork, identity[0]}
+    assert all(not row.get("outputDeferred") and not row.get("outputLoading")
+               for snapshot in (view, history["original"], history["branch"]) for row in snapshot["messages"])
     archived, = history["archived"]["data"]
     assert archived["id"] == fork and archived["title"] and archived["title"] != fork
     assert history["unarchive"]["id"] == fork
@@ -264,6 +301,18 @@ def check_history(view, identity):
     assert branch["project"] == view["project"] and branch["permission"] == "read-only"
     assert check_turn(branch, False) == (fork, identity[1]), "fork lost the original turn or tool receipts"
     assert history["deleted"] == fork
+    print("Deferred command output restored by native item ID on original and branch", flush=True)
+
+
+def check_grant(root, view):
+    preferences = json.loads((root / "profile/thread-preferences.json").read_bytes())
+    assert preferences["selected"][view["project"]] == view["thread"]
+    if view["permission"] == "workspace-write":
+        assert "fullAccess" not in preferences
+        return
+    grants = preferences["fullAccess"]
+    assert set(grants) == {view["thread"]} and re.fullmatch("[a-f0-9]{64}", grants[view["thread"]])
+    return grants[view["thread"]]
 
 
 def check(args, root, peer):
@@ -277,6 +326,7 @@ def check(args, root, peer):
     identity = check_turn(live, peer.workspace)
     assert live["project"], "missing native project assignment"
     assert live["permission"] == ("workspace-write" if peer.workspace else "danger-full-access")
+    grant = check_grant(root, live)
     if peer.workspace:
         assert live["editApprovalTurn"] in ("", identity[1])
         assert live["deniedTurn"] == identity[1], "missing native approval for protected project metadata"
@@ -296,7 +346,8 @@ def check(args, root, peer):
 
     restored = launch(args, root, peer, "reopen" if peer.workspace else "restore", live["thread"])
     assert check_turn(restored, peer.workspace) == identity, "history came from a different native turn"
-    assert restored["permission"] == "workspace-write", "carried forward unrestricted access"
+    assert restored["permission"] == live["permission"], "lost the confirmed permission on cold restore"
+    assert check_grant(root, restored) == grant
     if peer.workspace:
         assert restored["previousProject"] == live["project"]
         assert restored["project"] and restored["project"] != live["project"], "reused deleted project ID"
@@ -306,6 +357,7 @@ def check(args, root, peer):
         assert (project / "existing.txt").read_bytes() == b"updated\n"
     else:
         assert restored["project"] == live["project"]
+        assert restored["permissions"] == ["dangerFullAccess", "dangerFullAccess"], "native settings lost full access"
         assert restored["title"] == THREAD_NAME, "rename not persisted by native history"
         check_history(restored, identity)
         assert len(peer.steps) == len(USAGE), "history actions started a new model step"
@@ -343,6 +395,9 @@ def interruption(args, root, peer):
     peer.breaks = 0
     peer.resuming = False
     live = launch(args, root, peer, "interrupt")
+    assert live["permissions"] == ["dangerFullAccess"], (
+        "explicit permission change not confirmed", live["permission"], live["permissions"])
+    grant = check_grant(root, live)
     check_activity(live, "existing.txt")
     assert peer.breaks >= 2, "did not exercise the HTTP 400 body after the dropped stream"
     assert len(peer.steps) == 1 and marker.read_bytes() == b"x"
@@ -355,12 +410,19 @@ def interruption(args, root, peer):
         assert not any(row["role"] == "assistant" for row in rows), rows
         assert all(row["turnId"] == first["turn_id"] for row in rows), rows
         edit, = [row for row in rows if row["role"] == "tool" and row["id"] == "edit_fixture"]
-        assert "marked-x" in edit["text"] and any(row["role"] == "error" and row["text"] for row in rows), rows
+        assert "marked-x" in edit["text"], rows
+        failure, = [row for row in rows if row["id"] == "turn:" + first["turn_id"]]
+        assert failure["role"] == "error" and failure["text"], rows
+        assert [row for row in rows if row["role"] == "error"] == [failure], rows
 
     check_failed(live["messages"])
     peer.resuming = True
-    restored = launch(args, root, peer, "followup")
+    restored = launch(args, root, peer, "followup", live["thread"])
     assert restored["thread"] == live["thread"] and len(peer.steps) == 2
+    assert restored["project"] == live["project"]
+    assert restored["permission"] == live["permission"] == "danger-full-access"
+    assert check_grant(root, restored) == grant
+    assert len(restored["deferredReads"]) == 1 and restored["deferredReads"][0].endswith("/" + live["thread"])
     check_failed(restored["beforeFollowup"])
     second = peer.steps[1][0]["client_metadata"]
     check_failed([row for row in restored["messages"] if row["turnId"] == first["turn_id"]])
@@ -368,6 +430,30 @@ def interruption(args, root, peer):
     assert all(row["turnId"] == second["turn_id"] for row in fresh)
     assert [(row["role"], row["text"]) for row in fresh] == [("user", FOLLOWUP), ("assistant", RECOVERED)]
     assert marker.read_bytes() == b"x" and not (project / "Output").exists()
+
+
+def steering(args, root, peer):
+    peer.root = root
+    project = root / "project"
+    project.mkdir()
+    live = launch(args, root, peer, "steer")
+    assert len(peer.steps) == 3 and live["permission"] == "read-only"
+    first, second = live["endedTurns"]
+    assert first != second and first and second
+    assert [r["client_metadata"]["turn_id"] for r, _ in peer.steps] == [first, first, second]
+    inputs = live["nativeInputs"]
+    assert [row["thread"] for row in inputs] == [live["thread"]] * 3
+    expected = [(first, PROMPT), (first, DIRECT), (second, QUEUED)]
+    assert [(row["turn"], row["content"][0]["text"]) for row in inputs] == expected
+    assert all(len(row["content"]) == 1 and row["content"][0]["type"] == "text" for row in inputs)
+    assert len({row["client"] for row in inputs if row["client"]}) == 3
+    assert live["submittedIds"] == [inputs[0]["client"], inputs[2]["client"]]
+    rows = live["messages"]
+    assert [(r["turnId"], r["text"]) for r in rows if r["role"] == "user"] == expected
+    assert [(r["turnId"], r["text"]) for r in rows if r["role"] == "assistant"] == [
+        (first, "Adjusted once."), (second, "Next answer.")]
+    assert not any(r["role"] == "error" for r in rows) and not any(project.iterdir())
+    print("Native immediate steer once in turn 1, original queue once in turn 2", flush=True)
 
 
 def stop(args, root, peer):
@@ -386,8 +472,9 @@ def stop(args, root, peer):
 
 
 def scenario(options, verify=check, *, workspace=False):
+    handler = {interruption: InterruptedResponses, steering: SteeringResponses}.get(verify, Responses)
     with tempfile.TemporaryDirectory(dir=options.scratch) as folder, ThreadingHTTPServer(
-            ("127.0.0.1", 0), InterruptedResponses if verify is interruption else Responses) as server:
+            ("127.0.0.1", 0), handler) as server:
         server.workspace = workspace
         server.stopping = verify is stop
         server.failures = []
@@ -407,3 +494,4 @@ if __name__ == "__main__":
     scenario(options, workspace=True)
     scenario(options, interruption)
     scenario(options, stop)
+    scenario(options, steering)

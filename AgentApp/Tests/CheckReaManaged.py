@@ -1,5 +1,7 @@
 """Offline assembly + material exercises. Never load or execute a fixture assembly."""
+from contextlib import chdir
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -48,7 +50,36 @@ def encoded(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def inputs(runtime, work):
+def check_sdk(script, node, package, work, env, assembly, reference):
+    """Compare the installed client to the independent REA stdio result."""
+    spec = importlib.util.spec_from_file_location("rea_mcp", script)
+    sdk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sdk)
+    operation = "inspect_managed_members"
+    home = work / "home"
+    home.mkdir()
+    original = assembly.read_bytes()
+    sha = digest(original)
+    with chdir(work), sdk.Service(node, package, work, home, env=env, allowed={operation}) as client:
+        def denied(action):
+            try:
+                action()
+            except sdk.Refused as error:
+                assert str(work) not in str(error) and "Omitted" not in str(error)
+                return
+            raise AssertionError("SDK accepted an unauthorized operation, path or identity")
+
+        denied(lambda: client.call("inspect_analysis_settings"))
+        outside = work.parent / "p" / ASSEMBLY
+        assert outside.read_bytes() == original
+        denied(lambda: client.call(operation, path=str(outside)))
+        denied(lambda: client.evidence(operation, "0" * 64, path=str(assembly)))
+        record = client.evidence(operation, sha, path=str(assembly))
+        assert record["normalized_result"]["methods"] == reference["normalized_result"]["methods"]
+    assert assembly.read_bytes() == outside.read_bytes() == original and not list(home.iterdir())
+
+
+def inputs(runtime, work, script):
     from ReaFormatChecks import macho_sample
     from ReaInspection import managed_sample, sample
 
@@ -94,6 +125,8 @@ def inputs(runtime, work):
         evidence = replies[i]["structuredContent"]
         assert evidence["operation"] == requests[i + 1]["params"]["name"]
         assert evidence["subject"]["identity"]["sha256"] == digest(path.read_bytes())
+    if os.name == "nt":
+        check_sdk(script, node, package, work, env, assembly, replies[2]["structuredContent"])
     method = replies[2]["structuredContent"]["normalized_result"]["methods"][0]
     assert method["token"] == "0x06000001" and method["body"]["normalized_il_sha256"]
     # An inference produced by this fixture, not a claim that an external
@@ -144,15 +177,16 @@ def prepare(root, runtime, agent):
     from ReaManagedChecks import api_sample
 
     project = root / "p"
+    scripts = agent.parent / "AgentSkills/dotnet-engineering/scripts"
     (project / INTEROP).write_bytes(api_sample(interop=True))
     (project / ASSEMBLY).write_bytes(managed_sample())
     (project / "Service/Other.dll").write_bytes(managed_sample(answer=b"\x1f\x2b\x2a"))
     with tempfile.TemporaryDirectory(dir=root, prefix="sources-") as temp:
-        supported, unsupported, doc = inputs(runtime, Path(temp))
+        supported, unsupported, doc = inputs(runtime, Path(temp), scripts / "rea_mcp.py")
     # Remove all referenced source files before the host opens the two JSON
     # documents. Their embedded paths are descriptive only.
     if os.name == "nt":
-        material = prepare_documents(project, agent.parent / "AgentSkills/dotnet-engineering/scripts/dotnet.py", supported)
+        material = prepare_documents(project, scripts / "dotnet.py", supported)
     else:
         (project / OBSERVATIONS).write_bytes(encoded(dict(native_observations=[supported])))
         material = MATERIAL
@@ -197,14 +231,23 @@ def exercise(root, inspect, reject):
 
     def stats(label, accepted, unsupported):
         body = receipt(label, verify)
+        assert body["evidence_reused"] is False, "different observations reused the previous verification"
         coverage = "partial" if unsupported else "complete-within-inputs"
         assert "coverage=" + coverage in body["summary"] and body["truncated"] is bool(unsupported)
         assert "next_offset" not in body
-        assert body["items"][2:] == [
+        assert body["items"][2:14] == [
             "coverage=" + coverage, f"total={accepted + unsupported}", f"accepted={accepted}",
             f"unsupported={unsupported}", f"symbols={accepted}", "pinvoke_imports_total=1",
             "native_implementations_total=6", f"verified={accepted}", "inferred=0", f"unresolved={1-accepted}",
             "contradicted=0", "native_body_unresolved=0"]
+        issues = body["items"][14:]
+        assert len(issues) == 1 - accepted
+        if issues:
+            assert issues[0] == "P/Invoke #1 · unresolved · unsupported-native-evidence · candidates=0"
+            tail = inspect("unsupported-tail", dict(verify, limit=1, offset=14))
+            assert tail["items"] == issues and "next_offset" not in tail and tail["offset"] == 14
+            assert tail["truncated"] and "未核实" in tail["summary"] and not tail["cache_hit"]
+            assert tail["evidence_reused"] is True
         assert ("1/1" if accepted else "未核实") in body["summary"]
 
     stats("supported", 1, 0)
@@ -280,7 +323,7 @@ def exercise(root, inspect, reject):
 
 
 def verify(completed, root):
-    expected = {"supported", "unsupported", "mixed", "unsupported-page", "inference", "edited"}
+    expected = {"supported", "unsupported", "mixed", "unsupported-page", "unsupported-tail", "inference", "edited"}
     if (root / "material").read_text(encoding="ascii") == IL:
         expected.add("prepared-il")
     assert completed.keys() == {"rea-" + key for key in expected}

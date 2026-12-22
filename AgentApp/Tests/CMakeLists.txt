@@ -136,6 +136,10 @@ add_test(NAME Agent.Tools.EngineeringSkills COMMAND ${test_python}
     COMMAND_EXPAND_LISTS)
 set_tests_properties(Agent.Tools.EngineeringSkills PROPERTIES
     FIXTURES_SETUP agent_engineering_skills LABELS "integration;engineering" TIMEOUT 60)
+if(WIN32)
+    # Full backend tree verification gets 120 s, with the original 30 s for the other checks.
+    set_property(TEST Agent.Tools.EngineeringSkills PROPERTY TIMEOUT 150)
+endif()
 set_property(TEST Agent.Execution.NativeEngineering APPEND PROPERTY FIXTURES_REQUIRED agent_engineering_skills)
 if(WIN32 AND TARGET AgentAppEngineeringTools)
     foreach(suite IN ITEMS DotNetCpp AssetWeb)
@@ -147,7 +151,9 @@ if(WIN32 AND TARGET AgentAppEngineeringTools)
             RESOURCE_LOCK engineering PROCESSORS 2 TIMEOUT 240)
     endforeach()
 endif()
-add_desktop_test(Agent.Tools.Rea ReaView CheckRea.py 300)
+# Three sequential host launches in CheckRea.py, plus setup and diagnostics.
+math(EXPR rea_timeout "110 + 110 + (64 * 5 + 80) + 30")
+add_desktop_test(Agent.Tools.Rea ReaView CheckRea.py ${rea_timeout})
 add_test(NAME Agent.Tools.ReaCollections COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/CheckReaCollections.py"
     --agent "$<TARGET_FILE:AgentAppTestHost>" --driver "$<TARGET_FILE:ReaView>"
     --peer "$<TARGET_FILE:AgentExecutionProtocolHost>"
@@ -156,10 +162,27 @@ add_test(NAME Agent.Tools.ReaManaged COMMAND ${test_python} "${CMAKE_CURRENT_SOU
     --agent "$<TARGET_FILE:AgentAppTestHost>" --driver "$<TARGET_FILE:ReaView>"
     --peer "$<TARGET_FILE:AgentExecutionProtocolHost>"
     --scratch "${CMAKE_CURRENT_BINARY_DIR}/rea-managed/$<CONFIG>")
-set_tests_properties(Agent.Tools.ReaCollections Agent.Tools.ReaManaged
-    PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+# Collections observes the 30-second idle expiry of two live native sessions.
+set_tests_properties(Agent.Tools.ReaCollections PROPERTIES TIMEOUT 215 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+set_tests_properties(Agent.Tools.ReaManaged PROPERTIES TIMEOUT 180 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 set_tests_properties(Agent.Tools.Rea Agent.Tools.ReaCollections Agent.Tools.ReaManaged
     PROPERTIES LABELS "integration;local-rea" RESOURCE_LOCK rea PROCESSORS 2)
+if(WIN32)
+    set_property(TEST Agent.Tools.ReaManaged APPEND PROPERTY FIXTURES_REQUIRED agent_engineering_skills)
+    foreach(suite IN ITEMS ReaEvidence ReaBatch Web25 Assets25 Platforms25 ChromiumDeployment)
+        add_test(NAME Agent.Tools.${suite} COMMAND ${test_python} "${CMAKE_CURRENT_SOURCE_DIR}/Check${suite}.py"
+            --app "$<TARGET_FILE:AgentApp>" --scratch "${CMAKE_CURRENT_BINARY_DIR}/${suite}/$<CONFIG>")
+        set_tests_properties(Agent.Tools.${suite} PROPERTIES
+            FIXTURES_REQUIRED agent_engineering_skills LABELS "integration;engineering;local-rea"
+            RESOURCE_LOCK rea PROCESSORS 2 TIMEOUT 180)
+    endforeach()
+    # The native operation admits 480 s. Its harness allows 540 s, plus
+    # compilation of the fixture and verification of the retained evidence.
+    set_property(TEST Agent.Tools.ReaBatch PROPERTY TIMEOUT 600)
+    # The Web suite also runs several independent offline Chromium checks.
+    # Keep the 90 s per-invocation guard in CheckWeb25.py.
+    set_property(TEST Agent.Tools.Web25 PROPERTY TIMEOUT 420)
+endif()
 set_tests_properties(Agent.Desktop.RealClient Agent.Execution.NativeAppServer
     PROPERTIES LABELS "integration;native" PROCESSORS 2)
 set_tests_properties(Agent.Execution.NativeHistoryContract Agent.Execution.NativeAppServer Agent.Desktop.RealClient
@@ -200,7 +223,7 @@ if(CMAKE_CONFIGURATION_TYPES OR test_build_type STREQUAL "RELEASE")
     endif()
     get_property(registered_tests DIRECTORY PROPERTY TESTS)
     foreach(name IN LISTS registered_tests)
-        if(name MATCHES "^Agent[.](Execution[.]Native|Desktop[.]|Plugins[.]|Tools[.]Rea(Collections|Managed)?$|Execution[.]ProfileExit$)")
+        if(name MATCHES "^Agent[.](Execution[.]Native|Desktop[.]|Plugins[.]|Tools[.](Rea(Collections|Managed|Evidence|Batch)?|Web25|Assets25|Platforms25|ChromiumDeployment)$|Execution[.]ProfileExit$)")
             set_property(TEST "${name}" APPEND PROPERTY FIXTURES_REQUIRED "$<$<CONFIG:Release>:agent_release_runtime>")
         endif()
     endforeach()

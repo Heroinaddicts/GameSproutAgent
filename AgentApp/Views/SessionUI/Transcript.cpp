@@ -5,6 +5,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QUuid>
 #include <algorithm>
 
 namespace {
@@ -19,7 +20,7 @@ Style styleFor(const QString& role) {
     return {QStringLiteral("系统消息"), QColor("#595c63"), QColor("#f4f4ef")};
 }
 
-void drawRow(QTextCursor& cursor, const QJsonObject& row, bool streaming) {
+void drawRow(QTextCursor& cursor, const QJsonObject& row, bool streaming, const QString& outputLink) {
     const auto role = row.value("role").toString();
     const auto style = styleFor(role);
     QTextBlockFormat block;
@@ -33,6 +34,19 @@ void drawRow(QTextCursor& cursor, const QJsonObject& row, bool streaming) {
     header.setProperty(QTextFormat::FontPixelSize, 13);
     header.setForeground(style.ink);
     cursor.insertText(style.label, header);
+    if (role == "tool" && row.value("outputDeferred").toBool()) {
+        cursor.insertText(QStringLiteral("    "),header);
+        if (row.value("outputLoading").toBool()) {
+            cursor.insertText(QStringLiteral("正在读取结果…"),header);
+        } else if (!outputLink.isEmpty()) {
+            auto link = header;
+            link.setAnchor(true);
+            link.setAnchorHref(outputLink);
+            link.setFontUnderline(true);
+            link.setForeground(QColor("#176548"));
+            cursor.insertText(QStringLiteral("查看完整结果"),link);
+        }
+    }
     block.setTopMargin(0);
     block.setBottomMargin(0);
     block.setLineHeight(130, QTextBlockFormat::ProportionalHeight);
@@ -70,6 +84,15 @@ ChatTranscript::ChatTranscript() {
     setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     setMinimumSize(90, 65);
     document()->setDocumentMargin(8);
+    connect(this,&QTextBrowser::anchorClicked,this,[this](const QUrl& url) {
+        if (!readOutput || url.scheme() != "tooloutput") return;
+        // Only links issued for the current projection can fetch an item.
+        // An arbitrary Markdown URL never supplies a thread, turn or item ID.
+        const auto index = outputLinks_.indexOf(url.toString());
+        if (index < 0 || index >= rows_.size()) return;
+        const auto row = rows_.at(index).toObject();
+        readOutput(row.value("turnId").toString(),row.value("id").toString());
+    });
 }
 
 void ChatTranscript::paintEvent(QPaintEvent* event) {
@@ -130,12 +153,18 @@ void ChatTranscript::display(const QJsonArray& messages, bool switched, bool bus
         cursor.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
         cursor.removeSelectedText();
         starts_.resize(first);
+        outputLinks_.resize(first);
     }
     for (qsizetype i = first; i < messages.size(); ++i) {
         cursor.movePosition(QTextCursor::End);
         if (i) cursor.insertBlock(QTextBlockFormat{}, QTextCharFormat{});
         starts_.append(cursor.position());
-        drawRow(cursor, messages.at(i).toObject(), streaming && i + 1 == messages.size());
+        const auto row = messages.at(i).toObject();
+        const bool deferred = row.value("role") == "tool" && row.value("outputDeferred").toBool()
+            && !row.value("outputLoading").toBool() && !row.value("turnId").toString().isEmpty()
+            && !row.value("id").toString().isEmpty();
+        outputLinks_.append(deferred ? "tooloutput:"+QUuid::createUuid().toString(QUuid::WithoutBraces) : QString{});
+        drawRow(cursor, row, streaming && i + 1 == messages.size(), outputLinks_.last());
     }
     cursor.endEditBlock();
     rows_ = messages;

@@ -6,6 +6,151 @@ import tempfile
 from DesktopFixture import arguments, project_id, run
 
 
+def transfer_cases(args, root, peer):
+    path = root / "profile/steer-recovery.json"
+
+    def launch(phase):
+        (root / "phase").write_text(phase, encoding="ascii")
+        result = run(args, root, peer, env={"AGENT_SESSION_PASS": phase})
+        assert b"Native session verified" in result.stdout
+        return json.loads(path.read_bytes())["items"]
+
+    assert not launch("transfer-changed")
+    # The peer observes and validates the on-disk intent before it drops
+    # either reply. Reuse those exact bytes as crash images on a cold boot.
+    unknown = launch("transfer-delete")
+    assert unknown["primary"]["state"] == "unknown"
+    withdrawn = launch("transfer-steer")
+    assert withdrawn["primary"]["state"] == "withdrawn"
+    assert withdrawn["primary"]["id"] != unknown["primary"]["id"]
+    assert not launch("transfer-review")
+    accepted = launch("transfer-accepted")
+    assert accepted["primary"]["state"] == "withdrawn"
+    saved = path.read_bytes()
+    assert not launch("transfer-review")
+    path.write_bytes(saved)
+    assert not launch("transfer-receipt")
+    assert not launch("transfer-ended")
+    # One live reconnect and one cold launch from the same interrupted submission.
+    assert not launch("transfer-direct")
+    crash = (root / "direct-crash.json").read_bytes()
+    lost = json.loads(crash)["items"]["primary"]
+    assert lost["state"] == "direct" and "queuedSubmissionId" not in lost
+    assert lost["clientUserMessageId"] == (root / "last-direct-id").read_text(encoding="ascii")
+    path.write_bytes(crash)
+    assert not launch("transfer-direct-receipt")
+    submitted = launch("transfer-submit")["primary"]
+    assert submitted["state"] == "submission" and not {"turnId", "queuedSubmissionId"} & submitted.keys()
+    assert submitted["clientUserMessageId"] == (root / "last-submit-id").read_text(encoding="ascii")
+    crash = path.read_bytes()
+    assert not launch("transfer-submit-queued")
+    path.write_bytes(crash)
+    assert not launch("transfer-submit-receipt")
+    calls = [json.loads(line) for line in (root / "rpc.jsonl").read_bytes().splitlines()]
+    actions = [(row["kind"], row["action"], row.get("page", row.get("state"))) for row in calls
+               if row["kind"].startswith("transfer-")]
+    assert actions == [
+        ("transfer-changed", "snapshot", 1), ("transfer-changed", "snapshot", 2),
+        ("transfer-delete", "snapshot", 1), ("transfer-delete", "snapshot", 2),
+        ("transfer-delete", "thread/queue/delete", "unknown"),
+        ("transfer-steer", "snapshot", 1), ("transfer-steer", "snapshot", 2),
+        ("transfer-steer", "thread/queue/delete", "unknown"),
+        ("transfer-steer", "turn/steer", "withdrawn"),
+        ("transfer-accepted", "snapshot", 1), ("transfer-accepted", "snapshot", 2),
+        ("transfer-accepted", "thread/queue/delete", "unknown"),
+        ("transfer-accepted", "turn/steer", "withdrawn"),
+        ("transfer-accepted", "disconnect", None),
+        ("transfer-ended", "snapshot", 1), ("transfer-ended", "snapshot", 2),
+        ("transfer-ended", "thread/queue/delete", "unknown"),
+        ("transfer-ended", "turn/steer", "withdrawn"),
+        ("transfer-ended", "turn/interrupt", None),
+        ("transfer-direct", "turn/steer", 0), ("transfer-direct", "turn/steer", 1),
+        ("transfer-direct", "turn/steer", 2), ("transfer-direct", "turn/steer", 3),
+        ("transfer-submit", "thread/queue/add", None),
+    ], actions
+
+
+def access_cases(args, root, peer):
+    path = root / "profile/thread-preferences.json"
+    saved = path.read_bytes()
+    prefs = json.loads(saved)
+    assert prefs["readOnly"] == [] and set(prefs["fullAccess"]) == {"primary"}
+    assert len(bytes.fromhex(prefs["fullAccess"]["primary"])) == 32
+
+    def launch(phase):
+        (root / "phase").write_text(phase, encoding="ascii")
+        result = run(args, root, peer, env={"AGENT_SESSION_PASS": phase})
+        assert b"Native session verified" in result.stdout
+
+    # Preserve the original directory while substituting a new object at the
+    # very same project path. The native thread and project IDs do not change.
+    project = root / "project"
+    original = root / "original-project"
+    project.rename(original)
+    project.mkdir()
+    try:
+        launch("access-replaced")
+        assert "fullAccess" not in json.loads(path.read_bytes())
+    finally:
+        project.rmdir()
+        original.rename(project)
+    corrupt = dict(prefs, fullAccess={"primary": True})
+    path.write_text(json.dumps(corrupt), encoding="utf-8")
+    launch("access-corrupt")
+    assert json.loads(path.read_bytes()) == corrupt
+    path.write_bytes(saved)
+    recovery = root / "profile/steer-recovery.json"
+    for phase, damaged in (("access-unreadable", b'{"items":'),
+                           ("access-damaged", b'{"version":1,"items":{"primary":{"state":null}}}')):
+        recovery.write_bytes(damaged)
+        launch(phase)
+        assert recovery.read_bytes() == damaged
+    other = {"elsewhere": {"state": None, "input": "unreadable"}}
+    recovery.write_text(json.dumps({"version": 1, "items": other}), encoding="utf-8")
+    launch("access-stop")
+    assert json.loads(recovery.read_bytes())["items"] == other
+    assert json.loads(path.read_bytes())["stoppedTurns"] == {"primary": "halt"}
+    launch("access-stop-unverified")
+    launch("access-stop-resume")
+    assert "stoppedTurns" not in json.loads(path.read_bytes())
+    recovery.unlink()
+    launch("access-downgrade")
+    assert json.loads(path.read_bytes())["readOnly"] == ["primary"]
+    path.write_bytes(saved)
+    launch("access-cold")
+    assert "fullAccess" not in json.loads(path.read_bytes())
+    launch("access-rejected")
+    assert "fullAccess" not in json.loads(path.read_bytes())
+    launch("access-no-event")
+    assert "fullAccess" not in json.loads(path.read_bytes())
+    launch("access-dropped")
+    assert "fullAccess" not in json.loads(path.read_bytes())
+    calls = [json.loads(line) for line in (root / "rpc.jsonl").read_bytes().splitlines()]
+    assert [(r["kind"], r["action"], r["permission"]) for r in calls if r["kind"].startswith("access-")] == [
+        ("access-replaced", "thread/resume", "read-only"),
+        ("access-corrupt", "thread/resume", "read-only"),
+        ("access-unreadable", "thread/resume", "danger-full-access"),
+        ("access-damaged", "thread/resume", "danger-full-access"),
+        ("access-stop", "thread/resume", "danger-full-access"),
+        ("access-stop-resume", "thread/resume", "danger-full-access"),
+        ("access-stop-resume", "thread/queue/start", "danger-full-access"),
+        ("access-downgrade", "thread/resume", "danger-full-access"),
+        ("access-downgrade", "thread/settings/update", "read-only"),
+        ("access-cold", "thread/resume", "danger-full-access"),
+        ("access-cold", "thread/resume", "danger-full-access"),  # only the profile label changed
+        ("access-cold", "thread/queue/add", "danger-full-access"),
+        ("access-cold", "thread/settings/update", "read-only"),
+        ("access-cold", "thread/settings/update", "replacement"),
+        ("access-rejected", "thread/resume", "read-only"),
+        ("access-rejected", "thread/settings/update", "danger-full-access"),
+        ("access-no-event", "thread/resume", "read-only"),
+        ("access-no-event", "thread/settings/update", "danger-full-access"),
+        ("access-no-event", "verify", "read-only"),
+        ("access-dropped", "thread/resume", "read-only"),
+        ("access-dropped", "thread/settings/update", "danger-full-access"),
+    ]
+
+
 def check(args, root):
     (root / "project").mkdir()
     (root / "unrelated").mkdir()
@@ -14,6 +159,9 @@ def check(args, root):
         (root / "phase").write_text("sandbox-mismatch" if phase == "restore" else phase, encoding="ascii")
         try:
             result = run(args, root, peer, env={"AGENT_SESSION_PASS": phase})
+            if phase == "fresh":
+                access_cases(args, root, peer)
+                transfer_cases(args, root, peer)
         except Exception:
             audit = root / "rpc.jsonl"
             events = [json.loads(line) for line in audit.read_bytes().splitlines()] if audit.exists() else []
@@ -38,9 +186,10 @@ def check(args, root):
             assert [(r["method"], r["owner"]) for r in switched if r["method"] in actions] == [
                 ("thread/queue/delete", "waiting"),
                 ("thread/start", None), ("thread/start", None), ("thread/settings/update", "draft-a"),
-                ("turn/start", "draft-a"), ("thread/queue/add", "draft-a"), ("turn/interrupt", "draft-a"),
-                ("turn/start", "draft-b"), ("thread/queue/add", "draft-b"), ("thread/queue/delete", "draft-b"),
-                ("thread/settings/update", "draft-a"), ("thread/queue/delete", "draft-a")]
+                ("thread/queue/add", "draft-a"), ("thread/queue/add", "draft-a"), ("turn/steer", "draft-a"),
+                ("turn/interrupt", "draft-a"),
+                ("thread/queue/add", "draft-b"), ("thread/queue/add", "draft-b"), ("thread/queue/delete", "draft-b"),
+                ("thread/queue/delete", "draft-a")]
             cold = [r["method"] for r in switched if r["owner"] == "waiting"]
             assert "thread/read" in cold[cold.index("thread/queue/list") + 1:cold.index("thread/queue/delete")]
             continue
@@ -78,7 +227,7 @@ def check(args, root):
                     and r["archived"] is archived] == ["unrelated", "project"]
         assert methods.count("initialize") == (2 if phase == "fresh" else 4), methods
         # Active approval, two hot selections with one recheck each, explicit re-selection, reconnect.
-        expected = ["read-only"] * 6 + ["workspace-write"]
+        expected = ["read-only"] * 6 + ["danger-full-access"]
         assert [r["effective"] for r in calls if r["kind"] == "hot-resume"] == [
             "workspace-write", "read-only", "workspace-write", "workspace-write", "read-only"]
         if phase == "restore":
@@ -93,8 +242,9 @@ def check(args, root):
             ]
         resumes = [row["sandbox"] for row in calls if row["kind"] == "thread/resume"]
         assert resumes == expected, resumes
-        assert methods.count("thread/start") == 1 and methods.count("turn/start") == 3, methods
+        assert methods.count("thread/start") == 1 and "turn/start" not in methods and methods.count("thread/queue/add") == 6, methods
         assert methods.count("turn/interrupt") == 1
+        assert methods.count("thread/items/read") == (1 if phase == "fresh" else 3)
         permissions = ["readOnly", "readOnly", "workspaceWrite", "dangerFullAccess", "readOnly"]
         if phase == "restore":
             permissions.extend(["readOnly", "readOnly"])
@@ -102,9 +252,11 @@ def check(args, root):
         assert [r["mode"] for r in calls if r["kind"] == "plan"] == ["plan", "default"]
         assert [m for m in methods if m in ("turn/steer", "thread/queue/add", "thread/queue/delete",
                                            "thread/queue/start", "turn/interrupt")] == [
-            "thread/queue/add", "thread/queue/add", "thread/queue/delete", "turn/steer",
+            "thread/queue/add", "thread/queue/add", "thread/queue/add", "thread/queue/add",
+            "thread/queue/delete", "turn/steer",
             "thread/queue/delete", "thread/queue/delete", "turn/steer",
-            "thread/queue/delete", "turn/steer", "thread/queue/delete", "thread/queue/delete", "turn/interrupt"]
+            "thread/queue/delete", "turn/steer", "thread/queue/delete", "thread/queue/delete", "turn/interrupt",
+            "thread/queue/add", "thread/queue/start", "thread/queue/add"]
         assert [(r["selected"], r.get("deleted")) for r in calls
                 if r["kind"] in ("queue-removal", "steer-attempt")] == [
             ("chosen", True), ("chosen", None), ("gone", False), ("reject", True), ("reject", None),
@@ -114,8 +266,9 @@ def check(args, root):
         assert any(r.get("entries") == ["native-queued", "gone", "reject", "uncertain", "attachment"]
                    for r in calls[removed:stopped])
         assert any(r.get("entries") == [] for r in calls[removed:stopped])
-        assert all(row["owner"] == "primary" for row in calls if row["kind"] in ("thread/resume", "turn/start"))
+        assert all(row["owner"] == "primary" for row in calls if row["kind"] in ("thread/resume", "thread/queue/add", "thread/queue/start"))
         assert [row["id"] for row in calls if row["kind"] == "decision"] == [7, "7"]
+        assert [row["awaiting"] for row in calls if row["kind"] == "other-project-list"] == [True, False]
         assert [row for row in calls if row["kind"] == "approval-history"] == [
             dict(kind="approval-history", owner="primary", turn="t1")]
         assert methods.index("approval-history") < methods.index("decision")

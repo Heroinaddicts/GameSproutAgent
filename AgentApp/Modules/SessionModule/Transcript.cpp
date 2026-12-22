@@ -1,52 +1,14 @@
 #include "Transcript.h"
+#include "../Shared/NativeErrors.h"
 
 #include <QJsonDocument>
 #include <QStringList>
 #include <utility>
 
 namespace {
-// TurnError.message and additionalDetails may contain a provider's entire
-// response, including credentials that are no longer in the active profile.
-// CodexErrorInfo is an open union, so even its unknown tags are not printable.
 QString errorText(QString label, const QJsonObject& error) {
-    static const QHash<QString, QString> reasons{
-        {"contextWindowExceeded", QStringLiteral("超出上下文窗口")},
-        {"sessionBudgetExceeded", QStringLiteral("会话预算已用尽")},
-        {"usageLimitExceeded", QStringLiteral("用量已达上限")},
-        {"apiKeySpendLimitExceeded", QStringLiteral("密钥费用已达上限")},
-        {"projectSpendLimitExceeded", QStringLiteral("项目费用已达上限")},
-        {"organizationSpendLimitExceeded", QStringLiteral("组织费用已达上限")},
-        {"gatewaySpendLimitExceeded", QStringLiteral("网关费用已达上限")},
-        {"rateLimitExceeded", QStringLiteral("请求频率已达上限")},
-        {"flexUnavailable", QStringLiteral("弹性服务不可用")},
-        {"serverOverloaded", QStringLiteral("服务繁忙")},
-        {"modelNotFound", QStringLiteral("找不到模型")},
-        {"policyCapacityUnavailable", QStringLiteral("当前策略下服务容量不足")},
-        {"inferenceHookDenied", QStringLiteral("工作区拒绝了推理请求")},
-        {"cyberPolicy", QStringLiteral("网络安全策略限制")},
-        {"bioPolicy", QStringLiteral("生物安全策略限制")},
-        {"misalignmentPolicyViolation", QStringLiteral("操作与用户意图不符")},
-        {"tooManyDenials", QStringLiteral("拒绝次数过多")},
-        {"httpConnectionFailed", QStringLiteral("连接服务失败")},
-        {"responseStreamConnectionFailed", QStringLiteral("无法建立响应流")},
-        {"responseStreamDisconnected", QStringLiteral("响应流已断开")},
-        {"responseTooManyFailedAttempts", QStringLiteral("已达内核重试上限")},
-        {"internalServerError", QStringLiteral("服务内部错误")},
-        {"unauthorized", QStringLiteral("服务未授权")},
-        {"badRequest", QStringLiteral("请求无效")},
-        {"threadRollbackFailed", QStringLiteral("会话回滚失败")},
-        {"sandboxError", QStringLiteral("沙箱错误")},
-        {"activeTurnNotSteerable", QStringLiteral("当前回合不接受追加输入")},
-    };
-    const auto info = error["codexErrorInfo"];
-    const auto object = info.toObject();
-    const auto tag = object.size() == 1 ? object.constBegin().key() : info.toString();
-    const auto reason = reasons.value(tag);
-    if (!reason.isEmpty()) {
-        label += QStringLiteral(" · ") + reason;
-        const int status = object.value(tag).toObject()["httpStatusCode"].toInt();
-        if (status >= 100 && status <= 599) label += QStringLiteral(" · HTTP %1").arg(status);
-    }
+    const auto category = NativeErrors::category(error);
+    if (!category.isEmpty()) label += QStringLiteral(" · ") + category;
     return label;
 }
 
@@ -104,6 +66,10 @@ QString toolText(const QJsonObject& item) {
 
 void Transcript::put(const Key& key, const QString& role, const QString& text, bool append) {
     if (key.first.isEmpty() || key.second.isEmpty() || text.isEmpty()) return;
+    if (append) {
+        if (reconciling_.contains(key)) return;
+        streamed_.insert(key);
+    }
     const auto pos = index_.value(key, -1);
     if (pos < 0) {
         index_.insert(key, rows_.size());
@@ -116,12 +82,26 @@ void Transcript::put(const Key& key, const QString& role, const QString& text, b
     rows_.replace(pos, row);
 }
 
-void Transcript::item(const QString& turn, const QJsonObject& item, bool complete) {
+void Transcript::item(const QString& turn, const QJsonObject& item, bool complete, bool deferred) {
+    if (item["type"] == "commandExecution" && item["status"] == "inProgress") complete = false;
+    if (!complete && index_.contains({turn, item["id"].toString()})) return;
+    snapshot(turn, item, complete, deferred);
+}
+
+void Transcript::snapshot(const QString& turn, const QJsonObject& item, bool complete, bool deferred) {
     const Key key{turn, item["id"].toString()};
     const auto type = item["type"].toString();
-    if (key.second.isEmpty() || type.isEmpty() || finished_.contains(key)) return;
-    if (!complete && index_.contains(key)) return;
-    if (complete) finished_.insert(key);
+    if (key.second.isEmpty() || type.isEmpty()) return;
+    if (finished_.contains(key)) {
+        const auto pos = index_.value(key, -1);
+        if (!complete || deferred || pos < 0 || !rows_.at(pos).toObject()["outputDeferred"].toBool()) return;
+    }
+    if (complete) {
+        finished_.insert(key);
+        openTypes_.remove(key);
+        streamed_.remove(key);
+        reconciling_.remove(key);
+    } else openTypes_.insert(key, type);
     if (type == "userMessage") put(key, "user", lines(item["content"].toArray()));
     else if (type == "agentMessage") put(key, "assistant", item["text"].toString());
     else if (type == "reasoning") put(key, "reasoning", lines(item["summary"].toArray()));
@@ -129,6 +109,41 @@ void Transcript::item(const QString& turn, const QJsonObject& item, bool complet
     else if (type == "contextCompaction") put(key, "system", QStringLiteral("上下文压缩"));
     else if (type == "enteredReviewMode" || type == "exitedReviewMode") put(key, "system", item["review"].toString());
     else put(key, "tool", toolText(item));
+    const auto pos = index_.value(key, -1);
+    if (pos < 0) return;
+    auto row = rows_.at(pos).toObject();
+    if (deferred) {
+        row["outputDeferred"] = true;
+        row["outputType"] = type;
+    } else if (row["outputDeferred"].toBool()) {
+        row.remove("outputDeferred");
+        row.remove("outputLoading");
+        row.remove("outputType");
+    } else return;
+    rows_.replace(pos, row);
+}
+
+bool Transcript::loading(const QString& turn, const QString& id, bool pending) {
+    const auto pos = index_.value({turn, id}, -1);
+    if (pos < 0) return false;
+    auto row = rows_.at(pos).toObject();
+    if (!row["outputDeferred"].toBool() || row["outputLoading"].toBool() == pending) return false;
+    row["outputLoading"] = pending;
+    rows_.replace(pos, row);
+    return true;
+}
+
+bool Transcript::output(const QString& turn, const QString& id, const QJsonObject& entry) {
+    const auto pos = index_.value({turn, id}, -1);
+    if (pos < 0 || entry["turnId"] != turn || entry["outputDeferred"].toBool()) return false;
+    const auto value = entry["item"].toObject();
+    const auto row = rows_.at(pos).toObject();
+    if (value["id"] != id || value["type"] != row["outputType"] || !row["outputLoading"].toBool()) return false;
+    // Only nonempty successful command and MCP text can be deferred.
+    if (value["type"] == "commandExecution" ? value["aggregatedOutput"].toString().isEmpty()
+        : lines(value["result"].toObject()["content"].toArray()).isEmpty()) return false;
+    item(turn, value, true);
+    return true;
 }
 
 void Transcript::terminal(const QJsonObject& turn) {
@@ -175,15 +190,64 @@ void Transcript::update(const QString& method, const QJsonObject& params) {
     else if (method == "item/mcpToolCall/progress") put(key, "tool", "\n" + params["message"].toString(), true);
 }
 
-void Transcript::prepend(Transcript page) {
+QHash<QString, QStringList> Transcript::prepend(Transcript page) {
+    QHash<QString, QStringList> reads;
     // Arrival order of a live response may overlap the newest history page.
     // A live completion must win, and an item can occupy only one row.
     for (const auto& value : std::as_const(rows_)) {
         const auto row = value.toObject();
         const Key key{row["turnId"].toString(), row["id"].toString()};
-        if (!page.finished_.contains(key) || finished_.contains(key))
-            page.put(key, row["role"].toString(), row["text"].toString());
+        const auto pos = page.index_.value(key, -1);
+        if (pos < 0) {
+            page.index_.insert(key, page.rows_.size());
+            page.rows_.append(row);
+            if (openTypes_.contains(key)) page.openTypes_.insert(key, openTypes_.value(key));
+            if (streamed_.contains(key)) page.streamed_.insert(key);
+            if (reconciling_.contains(key)) page.reconciling_.insert(key);
+            continue;
+        }
+        const auto earlier = page.rows_.at(pos).toObject();
+        if (finished_.contains(key)) {
+            if (!row["outputDeferred"].toBool() || earlier["outputDeferred"].toBool() || !page.finished_.contains(key))
+                page.rows_.replace(pos, row);
+            page.openTypes_.remove(key);
+        } else if (page.openTypes_.contains(key) && (streamed_.contains(key) || reconciling_.contains(key))) {
+            // A delta has no offset or snapshot version. Hold the page until
+            // an exact item read or completion, even if the text is identical.
+            page.reconciling_.insert(key);
+            if (!reconciling_.contains(key)) reads[key.first].append(key.second);
+        } else if (!page.finished_.contains(key) && !page.openTypes_.contains(key)) {
+            page.rows_.replace(pos, row);
+        }
     }
     page.finished_.unite(finished_);
     *this = std::move(page);
+    return reads;
+}
+
+bool Transcript::reconcile(const QString& turn, const QStringList& ids, const QJsonArray& entries) {
+    QSet<QString> pending;
+    for (const auto& id : ids)
+        if (reconciling_.contains({turn, id})) pending.insert(id);
+    if (pending.isEmpty()) return true; // item/completed won the race.
+    QHash<QString, QJsonObject> byId;
+    for (const auto& value : entries) {
+        const auto entry = value.toObject(), native = entry["item"].toObject();
+        const auto id = native["id"].toString();
+        if (entry["turnId"] != turn || entry["outputDeferred"].toBool()
+            || !ids.contains(id) || byId.contains(id)
+            || (pending.contains(id) && native["type"] != openTypes_.value({turn, id}))) return false;
+        byId.insert(id, entry);
+    }
+    bool complete = true;
+    for (const auto& id : std::as_const(pending)) {
+        const auto entry = byId.value(id);
+        if (entry.isEmpty()) {
+            complete = false;
+            continue;
+        }
+        snapshot(turn, entry["item"].toObject(), entry["completedAtMs"].isDouble(), false);
+        reconciling_.remove({turn, id});
+    }
+    return complete;
 }

@@ -44,6 +44,8 @@ struct AgentModelProfile {
 
 struct AgentModelSettings {
     QList<AgentModelProfile> profiles;
+    // Read: confirmed native default only. Write: requested provider to confirm.
+    // An unconfirmed or unavailable default never selects a sibling.
     QString defaultId;
 };
 
@@ -52,10 +54,9 @@ class IModelSettings {
 public:
     virtual ~IModelSettings() = default;
     virtual AgentModelSettings ModelSettings() const = 0;
-    virtual AgentModelProfile ActiveModel() const = 0;
     virtual QString ModelSettingsLoadError() const = 0;
     virtual bool SaveModelSettings(const AgentModelSettings& settings, QString& error) = 0;
-    // An empty ID resolves the saved default. Running threads retain their native configuration.
+    // An empty ID resolves only a confirmed native default.
     virtual bool ResolveModelProfile(const QString& id, AgentModelProfile& profile, QString& error) const = 0;
     // Explicit user action only. The native catalog may access the provider.
     // Returns data[{model,displayName}] and defaultCapabilities for the verified default only.

@@ -71,10 +71,14 @@ def cases():
         dict(CFBundleIdentifier="example.fixture", CFBundleExecutable="Demo", CFBundlePackageType="APPL"))})
     hap = package_sample({"module.json": b'{"app":{"bundleName":"example.fixture"},"module":{"name":"entry","type":"entry"}}'})
     pe, elf, assembly = sample(), elf_sample(), api_sample()
+    # An inert declaration with a public test name. The graph needs the
+    # assembly, its members and the separate P/Invoke observation.
+    interop = api_sample(interop=True).replace(b"OmittedSum", b"FixtureSum").replace(
+        b"OmittedNative", b"FixtureNative")
     flutter = flutter_package()
     return {
         DETAIL: (assembly, None, "Step"),
-        "project_managed_application_graph": (assembly, None, "methods=6"),
+        "project_managed_application_graph": (interop, None, "methods=6"),
         "project_android_application_graph": (apk, None, "APK"),
         "project_apple_application_graph": (ipa, None, "IPA"),
         "project_harmony_application_graph": (hap, None, "HAP"),
@@ -110,6 +114,7 @@ SELECTORS = {
     "exported_types": ("inspect_managed_members", 0, ""),
     "call_edges": ("inspect_managed_members", 0, ""),
     "field_accesses": ("inspect_managed_members", 0, ""),
+    "unresolved_definitions": ("inspect_managed_members", 0, ""),
     "references": ("inspect_managed_artifact", 1, "name=System"),
     "resources": ("inspect_managed_artifact", 1, "name=Demo.Images"),
     "attributes": ("inspect_managed_artifact", 0, ""),
@@ -130,6 +135,140 @@ SELECTORS = {
     "il2cpp_sections": ("inspect_il2cpp_metadata", 31, "name=stringLiterals"),
     "signers": ("inspect_apk_signature", 0, ""),
 }
+
+
+def managed_filters(root, inspect, reject):
+    from ReaManagedChecks import api_sample
+
+    path = "Service/Filters.dll"
+    source = root / "p" / path
+    original = api_sample().replace(b"Numbers", b"Filters")
+    source.write_bytes(original)
+    detail = dict(view=DETAIL, path=path, query="methods:Step", limit=1)
+    for key in ("type_names", "declaring_types"):
+        for index, value in enumerate(("Demo.Box", [], [None], [""], [" Demo.Box"], ["Demo.Box "],
+                                       ["Demo.\nBox"], ["Demo.Box"] * 2, ["T" * 257],
+                                       [f"Demo.Type{i}" for i in range(33)])):
+            reject(f"invalid-{key}-{index}", dict(detail, **{key: value}), "INVALID_ARGUMENT")
+        reject(f"unrelated-{key}", dict(detail, query="references", **{key: ["Demo.Box"]}), "INVALID_ARGUMENT")
+    reject("wrong-owner", dict(detail, query="types", declaring_types=["Demo.Box"]), "INVALID_ARGUMENT")
+    reject("client-session", dict(detail, sessionId="ui:other"), "INVALID_ARGUMENT")
+    for field in ("managed_artifact", "managed_members", "managed_native_boundaries"):
+        reject("untrusted-" + field, dict(view="project_managed_application_graph", path=path,
+                                          **{field: {"kind": "retained-evidence", "evidence_id": "ev_" + "0" * 64}}),
+               "INVALID_ARGUMENT")
+
+    args = dict(detail, type_names=["Demo.Box"], declaring_types=["Demo.Box"])
+    first = inspect("typed-first", args)
+    second = inspect("typed-second", dict(args, offset=1))
+    assert first["next_offset"] == second["offset"] == 1 and "next_offset" not in second
+    assert first["total"] == second["total"] == 2 and first["items"] != second["items"]
+    assert first["sha256"] == second["sha256"] == hashlib.sha256(original).hexdigest()
+    assert not first["cache_hit"] and not second["cache_hit"]
+    assert first["evidence_reused"] is False and second["evidence_reused"] is True
+    repeated = inspect("typed-cached", dict(args, offset=1))
+    assert repeated == dict(second, cache_hit=True, evidence_reused=False)
+    for page in (first, second):
+        row, = page["items"]
+        assert "Demo.Box::Step" in row and "Omitted" not in str(page)
+
+    # Keep the path and byte count constant. A prior projection or retained
+    # producer must not answer for the replacement, even on the second page.
+    changed = api_sample(updated=True).replace(b"Numbers", b"Filters")
+    assert source.read_bytes() == original and changed != original and len(changed) == len(original)
+    source.write_bytes(changed)
+    after = inspect("typed-changed", dict(args, offset=1))
+    assert after["sha256"] == hashlib.sha256(changed).hexdigest()
+    assert after["total"] == 2 and after["offset"] == 1 and "next_offset" not in after
+    assert len(after["items"]) == 1 and "Demo.Box::Step" in after["items"][0]
+    assert after["evidence_reused"] is False and not after["cache_hit"]
+    restart = inspect("typed-restart", args)
+    assert restart["next_offset"] == 1 and restart["sha256"] == after["sha256"]
+    assert restart["evidence_reused"] is True and not restart["cache_hit"]
+    old = set(first["items"] + second["items"])
+    new = set(restart["items"] + after["items"])
+    assert len(new) == 2 and len(old & new) == 1, "expected exactly one changed Step overload"
+    assert source.read_bytes() == changed
+    source.write_bytes(original)
+
+    # Internal and its nested TypeDef both start at method 6. Only Nested
+    # owns that method, and REA uses its exact unqualified metadata name.
+    no_match = inspect("typed-wrong-owner", dict(args, declaring_types=["Nested"]))
+    assert no_match["total"] == 0 and no_match["items"] == []
+    selected = inspect("typed-hidden", dict(detail, query="methods", type_names=["Nested"]))
+    stats = {k: selected[k] for k in ("total", "offset", "cache_hit", "evidence_reused")}
+    stats["rows"] = len(selected["items"])
+    assert selected["total"] == 1 and len(selected["items"]) == 1 and "Nested::HiddenA" in selected["items"][0], stats
+    assert selected["evidence_reused"] is False and not selected["cache_hit"], stats
+    fields = inspect("typed-field", dict(args, query="fields:Title"))
+    assert fields["total"] == 1 and "Demo.Box::Title" in fields["items"][0]
+    for key, operation in (("members", "inspect_managed_members"), ("graph", "project_managed_application_graph")):
+        args_for_type = dict(path=path, view=operation, type_names=["Demo.Box"], limit=64)
+        reject(f"invalid-owner-{key}", dict(args_for_type, declaring_types=["Demo.Box"]), "INVALID_ARGUMENT")
+        result = inspect("typed-" + key, args_for_type)
+        assert result["official_tool"] == operation and "methods=4" in result["items"] and "fields=1" in result["items"]
+        assert all(word not in str(result) for word in ("HiddenA", "Tick", "Omitted", "ev_", "normalized_result"))
+
+    # A single empty MethodDef.Name, keeping every table and heap offset intact.
+    incomplete = original.replace(b"HiddenA\0", b"\0iddenA\0")
+    assert incomplete != original and len(incomplete) == len(original)
+    source.write_bytes(incomplete)
+    unresolved = inspect("typed-unresolved", dict(detail, query="unresolved_definitions"))
+    assert unresolved["sha256"] == hashlib.sha256(incomplete).hexdigest()
+    assert unresolved["total"] == 1 and unresolved["items"] == ["MethodDef · Name=empty-required-name"], unresolved
+    assert unresolved["truncated"] and "next_offset" not in unresolved
+    assert all(x not in str(unresolved) for x in ("iddenA", "Omitted", "ev_", "normalized_result"))
+
+
+def managed_graph_scope(inspect, args):
+    # Only Demo.Box declares the import. Selecting Nested must hide
+    # that declaration without narrowing the assembly-wide boundary counts.
+    selected = dict(args, type_names=["Nested"])
+    first = inspect("graph-scope", dict(selected, limit=11))
+    assert first["next_offset"] == 11 and first["truncated"], first
+    assert "methods=1" in first["items"] and "fields=0" in first["items"], first
+    tail = inspect("graph-tail", dict(selected, offset=first["next_offset"]))
+    assert tail["offset"] == 11 and "next_offset" not in tail, tail
+    assert tail["items"][:2] == ["pinvoke_imports=1", "native_implementations=6"], tail
+    count = inspect("graph-imports", dict(selected, query="pinvoke_imports"))
+    assert count["items"] == ["pinvoke_imports=1"] and "next_offset" not in count, count
+    for page in (first, tail, count):
+        assert "原生接口计数覆盖程序集" in page["summary"], page
+        assert all(word not in str(page) for word in ("FixtureSum", "FixtureNative", "ev_")), page
+        assert page["cache_hit"] is False and page["evidence_reused"] is (page is not first), page
+
+
+def managed_comparison(root, inspect):
+    """One changed body, one removed method, a new signature and an unchanged caller."""
+    from ReaInspection import managed_sample
+    from CheckReaProject import counts
+    project = root / "p"
+    inputs = {"Service/Left.dll": managed_sample(),
+              "Service/Right.dll": managed_sample(answer=b"\x16\x2a", symbol="NextAnswer", identity_method=True)}
+    for path, data in inputs.items():
+        (project / path).write_bytes(data)
+    left, right = inputs
+    args = dict(view="compare_managed_members", path=left, other=right, type_names=["Demo.Calculator"], limit=8)
+    first = inspect("member-counts", args)
+    assert first["offset"] == 0 and first["next_offset"] == 8 and first["truncated"]
+    assert first["items"][:2] == [f"{key} SHA-256 {hashlib.sha256(data).hexdigest()}"
+                                 for key, data in zip(("基准", "对比"), inputs.values())]
+    assert first["items"][2].startswith(".NET")
+    expected = dict(unchanged=1, changed=1, added=1, removed=1, unknown=0)
+    assert counts(first["items"][3:], expected) == expected, first
+    details = inspect("member-details", dict(args, offset=8, limit=64))
+    assert details["offset"] == 8 and "next_offset" not in details
+    assert not first["cache_hit"] and not details["cache_hit"]
+    assert first["evidence_reused"] is False and details["evidence_reused"] is True
+    changes = [row.split(" · ") for row in details["items"] if not row.startswith("Coverage ")]
+    assert len(changes) == 3 and all(parts[1] == "methods" for parts in changes), details
+    assert {parts[0]: parts[2] for parts in changes} == {
+        "changed": "Demo.Calculator::Answer", "removed": "Demo.Calculator::LongAnswer",
+        "added": "Demo.Calculator::NextAnswer"}, details
+    body, = [parts for parts in changes if parts[0] == "changed"]
+    assert "cil" in body[3].split(", "), details
+    assert all(key not in str(details) for key in ("normalized_result", "ldc.i4", "IL_0000", "ev_", "0x0600"))
+    assert all((project / path).read_bytes() == data for path, data in inputs.items())
 
 
 def collections(root, inspect, reject):
@@ -180,9 +319,16 @@ def collections(root, inspect, reject):
                              dict(source={"kind":"inline"}), dict(evidence_id="invalid"), dict(fields=["name"]))):
         reject("bad-selector-" + str(i), dict(args, **bad), "INVALID_ARGUMENT")
     reject("detail-outside", dict(args, path="../q/outside.bin"), "OUT_OF_SCOPE")
+    managed_filters(root, inspect, reject)
+    managed_graph_scope(inspect, ReaOfficial.arguments("project_managed_application_graph"))
+    managed_comparison(root, inspect)
 
 
 def verify(completed):
     labels = {f"rea-collection-{key}-0" for key, (_, total, _) in SELECTORS.items() if total is not None}
     labels.update("rea-collection-methods-" + label for label in ("Step-0", "Step-1", "Absent-0", "6"))
+    labels.update("rea-typed-" + key for key in
+                  ("first", "second", "cached", "wrong-owner", "hidden", "field", "members", "graph",
+                   "unresolved", "changed", "restart"))
+    labels.update({"rea-graph-scope", "rea-graph-tail", "rea-graph-imports", "rea-member-counts", "rea-member-details"})
     assert completed.keys() == labels, labels.symmetric_difference(completed)

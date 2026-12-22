@@ -1,5 +1,6 @@
-"""Offline single-file checks. Only compiler inputs are copied to isolated scratch."""
+"""Offline source checks. Only compiler inputs are copied to isolated scratch."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,13 @@ EXTENSIONS = {"js": (".js", ".cjs", ".mjs"), "ts": (".ts",), "wasm": (".wasm", "
               "python": (".py",), "java": (".java",), "android-java": (".java",), "android-res": (".xml",)}
 PROGRAMS = Path("C:/Program Files")
 UNITY = PROGRAMS / "Unity/Hub/Editor"
-LIB = "resources/app/extensions/node_modules/typescript/lib/typescript.js"
+TYPESCRIPT = "3ae902c92cc44dace175c0e69e13a4b0899f6983c6121d76b9ab8dd5795e7675"
+WABT = {
+    "wasm-validate": "4939f4bcc66b8b0370685f656c1a33df068f5d1b245b75c94b10c74ffdd946a3",
+    "wasm-objdump": "7f9cf21ca410d867261f719e01f2a0f7b5f13eb83abf0efa975a207307069ac8",
+    "wasm2wat": "9ccce93d1000e4d3ba7e5c365bd1e3b5d909dea2f72c7511d584f8a8e9108873",
+    "wat2wasm": "d5d742cb997c15ecc050fa64296bb72f53d005235e8fac66b14f3549d8567e6d",
+}
 
 
 def installed(base, pattern):
@@ -29,26 +36,47 @@ def installed(base, pattern):
 
 def tools():
     package = Path(__file__).resolve().parents[2]
-    wabt = package.parent / "EngineeringTools/wabt/bin" if package.name == "AgentSkills" else None
+    deployed = package.parent / "EngineeringTools" if package.name == "AgentSkills" else None
     java = installed(UNITY, "*/Editor/Data/PlaybackEngines/AndroidPlayer/OpenJDK/bin/javac.exe")
     sdk = java.parents[2] / "SDK" if java else None
     return {"python": Path(sys.executable), "node": installed(PROGRAMS / "Microsoft Visual Studio",
             "*/*/MSBuild/Microsoft/VisualStudio/NodeJs/node.exe"),
-            "typescript": installed(PROGRAMS / "Microsoft VS Code", "*/" + LIB),
-            "wasm-validate": installed(wabt, "wasm-validate.exe") if wabt else None,
-            "wat2wasm": installed(wabt, "wat2wasm.exe") if wabt else None,
+            "typescript": verified(deployed, "typescript/lib/typescript.js", TYPESCRIPT),
+            **{name: verified(deployed, "wabt/bin/" + name + ".exe", digest) for name, digest in WABT.items()},
             "javac": java, "android.jar": installed(sdk, "platforms/android-*/android.jar") if sdk else None,
             "aapt2": installed(sdk, "build-tools/*/aapt2.exe") if sdk else None}
 
 
-def read_source(path, mode):
-    if path.anchor or ":" in str(path) or path.suffix.lower() not in EXTENSIONS[mode]:
+def verified(folder, relative, digest):
+    if not folder or folder.is_relative_to(Path.cwd()):
+        return None
+    path = folder / relative
+    try:
+        info = path.lstat()
+        if (path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return None
+        with path.open("rb") as stream:
+            if os.path.samestat(info, os.fstat(stream.fileno())) and hashlib.file_digest(stream, "sha256").hexdigest() == digest:
+                return path
+    except OSError:
+        return None
+
+
+def check_name(path, extensions):
+    if path.anchor or ":" in str(path) or path.suffix.lower() not in extensions:
         raise ValueError("expected a project-relative file of the selected type")
-    current = Path.cwd()
     for part in path.parts:
         if (part.startswith(".") or part.endswith((" ", "."))
-                or re.search(r"(^|[-_.])(secrets?|credentials?|private[-_]?key|tokens?)([-_.]|$)", part, re.I)):
+                or re.search(r"(^|[-_.])(secrets?|credentials?|private[-_]?key|tokens?|passwords?|auth|wallet|keystore|node_modules)([-_.]|$)", part, re.I)
+                or re.fullmatch(r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])", part.split(".")[0].rstrip())):
             raise ValueError("invalid or private input path")
+
+
+def read_local(path, extensions):
+    check_name(path, extensions)
+    current = Path.cwd()
+    for part in path.parts:
         current /= part
         info = current.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -56,9 +84,15 @@ def read_source(path, mode):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or current.resolve() != current:
         raise ValueError("expected a standalone project file")
     with current.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("selected input changed")
         data = stream.read(LIMIT + 1)
     if len(data) > LIMIT:
         raise ValueError("input exceeds 16 MiB")
+    after = current.lstat()
+    if (not os.path.samestat(after, info) or after.st_nlink != 1 or after.st_mtime_ns != info.st_mtime_ns
+            or len(data) != info.st_size):
+        raise ValueError("selected input changed")
     return data
 
 
@@ -86,6 +120,82 @@ for (const d of diags.slice(0,8)) {
 }
 if (diags.length) process.exitCode = 1;
 """
+
+
+PROJECT_CHECK = r"""
+const ts = require(process.argv[1]);
+const path = require('node:path');
+const root = path.resolve('project');
+const config = path.join(root, 'tsconfig.json');
+const read = ts.readConfigFile(config, ts.sys.readFile);
+const raw = read.config || {};
+const opts = raw.compilerOptions || {};
+if (raw.extends || raw.references || opts.plugins || opts.noCheck || opts.generateTrace ||
+    opts.generateCpuProfile || opts.emitDeclarationOnly) throw Error('unsupported configuration');
+const parsed = ts.parseJsonConfigFileContent(raw, ts.sys, root, {
+    noEmit:true, noCheck:false, incremental:false, composite:false
+}, config);
+const files = parsed.fileNames;
+const inside = p => !path.relative(root, p).startsWith('..') && !path.isAbsolute(path.relative(root,p));
+if (!files.every(inside)) throw Error('outside input');
+const errors = [read.error, ...parsed.errors].filter(Boolean);
+if (!errors.length && files.length) {
+    const program = ts.createProgram(files, parsed.options);
+    errors.push(...ts.getPreEmitDiagnostics(program));
+}
+if (!files.length && !errors.length) throw Error('empty project');
+const diagnostics = errors.slice(0,16).map(d => {
+    const p = d.file && d.start !== undefined && d.file.getLineAndCharacterOfPosition(d.start);
+    const file = d.file && inside(d.file.fileName) && path.relative(root,d.file.fileName).split(path.sep).join('/');
+    return {code:'TS'+d.code, ...(file && {file}), ...(p && {line:p.line+1,column:p.character+1})};
+});
+process.stdout.write(JSON.stringify({version:ts.version, files:files.length, count:errors.length, diagnostics}));
+"""
+
+
+def project_check(config, chain, work):
+    if config.name != "tsconfig.json" or not chain["node"] or not chain["typescript"]:
+        raise ValueError("requires tsconfig.json, controlled Node and packaged TypeScript")
+    read_local(config, {".json"})
+    tree = work / "project"
+    tree.mkdir()
+    pending = [config.parent]
+    size = count = 0
+    # Copy ordinary JSON with the sources. TypeScript resolves the actual imports
+    # according to tsconfig (including resolveJsonModule), without a custom resolver.
+    extensions = {".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".jsx", ".json"}
+    while pending:
+        directory = pending.pop()
+        for entry in directory.iterdir():
+            count += 1
+            if count > 4096 or len(entry.parts) > 40:
+                raise ValueError("TypeScript project selection too large")
+            if entry.name.startswith(".") or entry.name.lower() == "node_modules":
+                continue
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError("linked project entry")
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(entry)
+            elif entry.suffix.lower() in extensions:
+                data = read_local(entry, extensions)
+                size += len(data)
+                if size > 64 << 20:
+                    raise ValueError("TypeScript inputs exceed 64 MiB")
+                copy = tree / entry.relative_to(config.parent)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                copy.write_bytes(data)
+    compiler = chain["typescript"]
+    cmd = [chain["node"], "--permission", "--no-addons", "--no-global-search-paths",
+           "--disallow-code-generation-from-strings", "--max-old-space-size=512",
+           "--allow-fs-read=" + str(tree), "--allow-fs-read=" + str(compiler.parent),
+           "--eval", PROJECT_CHECK, compiler]
+    proc = subprocess.run(cmd, cwd=work, env={"SystemRoot": "C:\\Windows", "USERPROFILE": str(work)},
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=40)
+    if proc.returncode:
+        raise ValueError("TypeScript project could not be checked with isolated inputs and no plugins")
+    report = json.loads(proc.stdout)
+    return dict(ok=report["count"] == 0, check="ts-project", tool="TypeScript", noEmit=True, **report)
 
 
 def check(mode, path, data, chain, work):
@@ -165,7 +275,7 @@ def check(mode, path, data, chain, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("mode", choices=["probe", *EXTENSIONS])
+    parser.add_argument("mode", choices=["probe", "ts-project", *EXTENSIONS])
     parser.add_argument("file", nargs="?", type=Path)
     args = parser.parse_args()
     chain = tools()
@@ -177,10 +287,14 @@ def main():
     if not args.file:
         parser.error("supply a check and a project-relative file")
     try:
-        data = read_source(args.file, args.mode)
         if Path(tempfile.gettempdir()).resolve().is_relative_to(Path.cwd()):
             raise ValueError("scratch must be outside the project")
         with tempfile.TemporaryDirectory(prefix="web-check-") as scratch:
+            if args.mode == "ts-project":
+                result = project_check(args.file, chain, Path(scratch))
+                print(json.dumps(result))
+                return 0 if result["ok"] else 1
+            data = read_local(args.file, EXTENSIONS[args.mode])
             tool = check(args.mode, args.file, data, chain, Path(scratch))
         result = {"ok": True, "check": args.mode, "tool": tool}
         code = 0

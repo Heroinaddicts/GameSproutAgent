@@ -2,6 +2,7 @@
 #include "AgentStateFile.h"
 #include "ICodexAdapterModule.h"
 #include "../Shared/ManagedProcess.h"
+#include "../Shared/NativeQueueCheck.h"
 #include "../Shared/ProjectFileAccess.h"
 
 #include <QCoreApplication>
@@ -9,6 +10,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QPointer>
 #include <QSet>
 #include <QStandardPaths>
 #include <QUuid>
@@ -251,7 +253,110 @@ struct ProjectModule::Change {
     QStringList hints, toRead;
     QJsonArray threads;
     bool submitted = false, activate = false;
+    bool removing = false, archived = false, invalidated = false;
+    QString ancestor;
+    QStringList roots;
+    QSet<QString> members, changedThreads;
+    void CheckRemoval(ProjectModule* host, QString cursor = {});
+    void ContinueRemoval(ProjectModule* host);
+    bool AddMember(const QJsonObject& row, bool inArchive);
 };
+
+void ProjectModule::SetNamedEmptyHints(const QStringList& ids) {
+    if (change_ && change_->removing && !change_->submitted)
+        for (const auto& id : ids)
+            if (!id.isEmpty() && !namedEmpty_.contains(id) && !change_->members.contains(id))
+                change_->invalidated = true;
+    namedEmpty_ = ids;
+    namedEmpty_.removeAll(QString{});
+    namedEmpty_.removeDuplicates();
+}
+
+bool ProjectModule::Change::AddMember(const QJsonObject& row, bool inArchive) {
+    const auto id = row["id"].toString();
+    const auto status = row["status"].toObject()["type"].toString();
+    if (id.isEmpty() || id == ancestor
+        || (row["projectId"] != project.id && (ancestor.isEmpty() || !row["projectId"].isNull()))
+        || (status != "idle" && status != "notLoaded" && status != "systemError")) return false;
+    if (ancestor.isEmpty() && row["parentThreadId"].toString().isEmpty() && !members.contains(id))
+        roots.append(id);
+    members.insert(id);
+    // Archived and ephemeral threads are not queue-addressable.
+    if (!inArchive && !row["ephemeral"].toBool()) candidates.insert(id);
+    return true;
+}
+
+void ProjectModule::Change::CheckRemoval(ProjectModule* host, QString cursor) {
+    // Membership, including non-visible providers, is independent of cwd. A
+    // detached or remapped volume must not be opened just to remove its ID.
+    QJsonObject params{{"limit", pageSize}, {"useStateDbOnly", true}};
+    if (ancestor.isEmpty()) {
+        params["projectId"] = project.id;
+        params["modelProviders"] = QJsonArray{};
+        params["sourceKinds"] = QJsonArray{"vscode", "appServer", "cli", "exec", "subAgent",
+            "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"};
+    } else params["ancestorThreadId"] = ancestor;
+    if (archived) params["archived"] = true;
+    if (!cursor.isEmpty()) params["cursor"] = cursor;
+    QPointer<QObject> guard(host->context_.get());
+    host->adapter_->Request("thread/list", params,
+        [host, guard, op = host->change_](QJsonObject result, QString error) {
+            if (!guard || op != host->change_) return;
+            const auto changed = QStringLiteral("无法确认项目会话和 Agent 均已空闲，已取消移除。");
+            QString next;
+            if (!error.isEmpty() || op->invalidated || !nextPage(result, op->cursors, next))
+                return host->Complete(changed);
+            for (const auto& value : result["data"].toArray())
+                if (!op->AddMember(value.toObject(), op->archived)) return host->Complete(changed);
+            if (!next.isEmpty()) return op->CheckRemoval(host, next);
+            op->cursors.clear();
+            if (!op->archived) {
+                op->archived = true;
+                return op->CheckRemoval(host);
+            }
+            op->ContinueRemoval(host);
+        });
+}
+
+void ProjectModule::Change::ContinueRemoval(ProjectModule* host) {
+    QPointer<QObject> guard(host->context_.get());
+    const auto op = host->change_;
+    const auto changed = QStringLiteral("无法确认项目会话和 Agent 均已空闲，已取消移除。");
+    if (invalidated) return host->Complete(changed);
+    // The ordinary list omits empty previews. Archived records are already
+    // accounted for. A hint permits only a metadata read, never a resume.
+    while (!hints.isEmpty()) {
+        const auto id = hints.takeFirst();
+        if (members.contains(id)) continue;
+        host->adapter_->Request("thread/read", {{"threadId", id}, {"includeTurns", false}},
+            [host, guard, op, id, changed](QJsonObject result, QString error) {
+                if (!guard || op != host->change_) return;
+                const auto row = result["thread"].toObject();
+                const auto owner = row["projectId"];
+                if (!error.isEmpty() || row["id"] != id || (!owner.isNull() && owner.toString().isEmpty())
+                    || (owner == op->project.id && !op->AddMember(row, false))) return host->Complete(changed);
+                op->ContinueRemoval(host);
+            });
+        return;
+    }
+    if (!roots.isEmpty()) {
+        ancestor = roots.takeLast();
+        archived = false;
+        return CheckRemoval(host);
+    }
+    NativeQueueCheck::verify(candidates.values(),
+        [host, guard, op](const QString& method, QJsonObject params, ICodexAdapterModule::Reply done) {
+            if (guard && op == host->change_)
+                host->adapter_->Request(method, params, std::move(done));
+        },
+        [host, guard, op, changed](QString failure) {
+            if (!guard || op != host->change_) return;
+            if (!failure.isEmpty()) return host->Complete(failure);
+            if (op->invalidated || op->members.intersects(op->changedThreads))
+                return host->Complete(changed);
+            host->Write("project/delete", {{"projectId", op->project.id}});
+        });
+}
 
 bool ProjectModule::Launch(AgentApp::AgentModuleApi* api) {
     if (!AgentGetModule(api, adapter_, CodexAdapterModule)) {
@@ -259,6 +364,21 @@ bool ProjectModule::Launch(AgentApp::AgentModuleApi* api) {
         return true;
     }
     subscription_ = adapter_->Subscribe([this](const QString& method, const QJsonObject& params, QJsonValue request) {
+        if (request.isUndefined() && method == "thread/deleted")
+            namedEmpty_.removeAll(params["threadId"].toString());
+        if (change_ && change_->removing && !change_->submitted) {
+            const auto thread = params["thread"].toObject();
+            if ((method == "project/changed" || method == "thread/project/updated")
+                    && params["projectId"] == change_->project.id)
+                change_->invalidated = true;
+            if (method == "thread/started" && thread["projectId"] == change_->project.id)
+                change_->invalidated = true;
+            if (!request.isUndefined() || method == "thread/queue/changed" || method == "turn/started"
+                || method == "thread/project/updated" || method == "thread/archived"
+                || method == "thread/unarchived" || method == "thread/deleted"
+                || (method == "thread/status/changed" && params["status"].toObject()["type"] == "active"))
+                change_->changedThreads.insert(params["threadId"].toString());
+        }
         if (!request.isUndefined()) return;
         if (method == "client/ready") Connection(true, {});
         else if (method == "client/disconnected") Connection(false, params["message"].toString());
@@ -391,6 +511,10 @@ bool ProjectModule::CheckProjectRoot(const QString& id, AgentProject& project, Q
     const auto index = FindProject(id, error);
     project = {};
     if (index < 0) return false;
+    if (change_ && change_->removing && change_->project.id == id) {
+        error = QStringLiteral("正在核对项目移除，请等待操作完成。");
+        return false;
+    }
     auto checked = projects_.at(index);
     if (!checkRoot(checked, error)) return false;
     project = std::move(checked);
@@ -471,8 +595,6 @@ void ProjectModule::OpenProject(const QString& path, const QString& name, Comple
     // An unassigned thread's drive letter can now name a different share.
     if (!project.rootDriveIdentity.isEmpty()) return CreateProject();
     change_->hints = namedEmpty_;
-    change_->hints.removeAll(QString{});
-    change_->hints.removeDuplicates();
     ListUnassigned();
 }
 
@@ -560,7 +682,9 @@ void ProjectModule::RemoveProject(const QString& id, Completion done) {
     const auto index = FindProject(id, error);
     if (index < 0) return Complete(error);
     change_->project = projects_.at(index);
-    Write("project/delete", {{"projectId", id}});
+    change_->removing = true;
+    change_->hints = namedEmpty_;
+    change_->CheckRemoval(this);
 }
 
 void ProjectModule::Write(const QString& method, QJsonObject params) {

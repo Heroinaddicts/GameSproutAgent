@@ -41,8 +41,17 @@ void Workspace::buildConversation() {
     layout->addLayout(top);
     usage_ = label("contextUsage");
     usage_->setWordWrap(true);
-    layout->addWidget(usage_);
+    auto* context = new QHBoxLayout;
+    context->addWidget(usage_,1);
+    mcpStatus_ = label("reaMcpStatus");
+    context->addWidget(mcpStatus_,0,Qt::AlignRight);
+    layout->addLayout(context);
     history_ = new ChatTranscript;
+    history_->readOutput = [this](const QString& turn,const QString& item) {
+        const auto state = sessions_.Snapshot();
+        if (current(state) && state.value("ready").toBool() && !state.value("rootUnavailable").toBool())
+            sessions_.ReadOutput(turn,item);
+    };
     layout->addWidget(history_,1);
     requests_ = new RequestPanel(sessions_);
     layout->addWidget(requests_);
@@ -54,6 +63,9 @@ void Workspace::buildConversation() {
     queueActions->addWidget(queue_,1);
     steer_ = button("steerQueuedButton",QStringLiteral("引导"));
     queueActions->addWidget(steer_);
+    startQueued_ = button("startQueuedButton",QStringLiteral("启动待发"));
+    startQueued_->setToolTip(QStringLiteral("停止回合后待发消息仍会保留。只启动队首消息，后续由 Codex 按序处理。"));
+    queueActions->addWidget(startQueued_);
     removeQueued_ = button("removeQueuedButton",QStringLiteral("移出队列"));
     queueActions->addWidget(removeQueued_);
     layout->addWidget(queueBar_);
@@ -67,6 +79,8 @@ void Workspace::buildConversation() {
     row->addWidget(latest_);
     recover_ = button("queueRecoveryButton",QStringLiteral("取回消息…"));
     row->addWidget(recover_);
+    stop_ = button("interruptButton",QStringLiteral("停止"));
+    row->addWidget(stop_);
     layout->addLayout(row);
     history_->followChanged = [this](bool follow) { latest_->setVisible(!follow); };
     input_ = new QPlainTextEdit;
@@ -92,9 +106,10 @@ void Workspace::buildConversation() {
     controls->addWidget(permission_,3);
     controls->addWidget(model_,5);
     controls->addWidget(skill_,3);
-    stop_ = button("interruptButton",QStringLiteral("停止"));
+    steerNow_ = button("steerNowButton",QStringLiteral("立即引导"));
+    steerNow_->setToolTip(QStringLiteral("把输入框里的消息直接交给当前回合。不会移除或改动待发队列。"));
     send_ = button("sendButton",QStringLiteral("发送"),true);
-    for (auto* b : {stop_,send_}) controls->addWidget(b);
+    for (auto* b : {steerNow_,send_}) controls->addWidget(b);
     layout->addLayout(controls);
     split_->addWidget(conversation_);
 
@@ -107,18 +122,36 @@ void Workspace::buildConversation() {
     connect(latest_,&QPushButton::clicked,history_,&ChatTranscript::FollowEnd);
     connect(rea_,&QPushButton::clicked,this,&Workspace::showRea);
     connect(input_,&QPlainTextEdit::textChanged,this,[this] {
-        if (!threadId_.isEmpty()) ++drafts_[{projectId_,threadId_}].revision;
+        if (!threadId_.isEmpty()) {
+            auto& draft = drafts_[{projectId_,threadId_}];
+            ++draft.revision;
+            draft.sendError.clear();
+        }
         updateInputActions();
     });
     connect(steer_,&QPushButton::clicked,this,&Workspace::steerQueued);
+    connect(steerNow_,&QPushButton::clicked,this,&Workspace::steerNow);
     connect(recover_,&QPushButton::clicked,this,&Workspace::reviewRecovery);
     connect(plan_,&QCheckBox::clicked,this,[this](bool enabled) {
         const auto state = sessions_.Snapshot();
-        if (current(state) && !readOnly_ && !state.value("busy").toBool() && state.value("canSend").toBool())
+        if (current(state) && !readOnly_ && state.value("canChangeSettings").toBool())
             sessions_.SetPlanMode(enabled);
         render();
     });
     connect(queue_,&QComboBox::currentIndexChanged,this,&Workspace::updateQueueActions);
+    connect(startQueued_,&QPushButton::pressed,this,[this] {
+        queuedThread_ = threadId_;
+        queuedHead_ = queue_->itemData(0).toString();
+    });
+    connect(startQueued_,&QPushButton::clicked,this,[this] {
+        const auto state = sessions_.Snapshot();
+        const auto rows = state.value("queued").toArray();
+        if (!current(state) || projectPending_ || queuedThread_ != threadId_ || queuedHead_.isEmpty() ||
+            !state.value("canStartQueued").toBool() || rows.isEmpty() ||
+            rows.first().toObject().value("id") != queuedHead_) { schedule(); return; }
+        startQueued_->setEnabled(false);
+        sessions_.StartQueued(queuedThread_,queuedHead_);
+    });
     connect(removeQueued_,&QPushButton::clicked,this,[this] {
         const auto state = sessions_.Snapshot();
         const auto id = queue_->currentData().toString();
@@ -131,16 +164,24 @@ void Workspace::buildConversation() {
         sessions_.RemoveQueued(id);
     });
     connect(send_,&QPushButton::clicked,this,&Workspace::send);
+    // A native queue can advance between pointer press and release, or before
+    // the next coalesced render. Never retarget an old press to another turn.
+    connect(stop_,&QPushButton::pressed,this,[this] {
+        pressedThread_ = threadId_;
+        pressedTurn_ = stopTurn_;
+    });
     connect(stop_,&QPushButton::clicked,this,[this] {
         const auto state = sessions_.Snapshot();
-        if (current(state) && !readOnly_ && state.value("busy").toBool()) sessions_.Stop();
+        if (!current(state) || readOnly_ || pressedTurn_.isEmpty() || pressedThread_ != threadId_ ||
+            pressedTurn_ != stopTurn_ || state.value("activeTurnId") != pressedTurn_) { schedule(); return; }
+        sessions_.Stop(pressedThread_,pressedTurn_);
     });
     connect(permission_,&QComboBox::currentIndexChanged,this,[this] {
         selectPermission(permission_->currentData().toString(),false);
     });
     connect(model_,&QComboBox::currentIndexChanged,this,[this] {
         const auto id = model_->currentData().toString();
-        if (current(sessions_.Snapshot()) && !id.isEmpty() && !subAgent_) {
+        if (current(sessions_.Snapshot()) && model_->currentIndex() >= 0 && !subAgent_) {
             if (threadId_.isEmpty() || id == profileId_) sessions_.SetProfile(id);
             else {
                 const QSignalBlocker lock(model_);
@@ -165,6 +206,7 @@ void Workspace::buildConversation() {
 void Workspace::updateInputActions() {
     const bool text = !input_->toPlainText().trimmed().isEmpty();
     send_->setEnabled(canSend_ && text);
+    steerNow_->setEnabled(!steerTurn_.isEmpty() && text);
 }
 
 void Workspace::updateQueueActions() {
@@ -206,6 +248,7 @@ void Workspace::steerQueued() {
     const auto index = queue_->currentIndex();
     if (!current(state) || readOnly_ || projectPending_ || id.isEmpty() || index < 0 || index >= queued_.size() ||
         state.value("queued").toArray() != queued_ || !state.value("canSteer").toBool() ||
+        !state.value("steerRecovery").toObject().isEmpty() ||
         !queued_.at(index).toObject().value("canSteer").toBool() || !recover_->isHidden() ||
         state.value("permission") != mode_ || state.value("profileId") != profileId_) { schedule(); return; }
     const auto entry = queued_.at(index).toObject();
@@ -214,7 +257,8 @@ void Workspace::steerQueued() {
         const auto now = sessions_.Snapshot();
         if (project != projectId_ || thread != threadId_ || !current(now)) return;
         if (projectPending_ || turn.isEmpty() || now.value("activeTurnId") != turn ||
-            !now.value("canSteer").toBool() || now.value("permission") != mode || now.value("profileId") != profile ||
+            !now.value("canSteer").toBool() || !now.value("steerRecovery").toObject().isEmpty() ||
+            now.value("permission") != mode || now.value("profileId") != profile ||
             queue_->currentData().toString() != id || !now.value("queued").toArray().contains(entry)) {
             drafts_[{project,thread}].steerError = QStringLiteral("原回合或排队消息已经变化，未执行引导。");
             schedule();
@@ -225,47 +269,63 @@ void Workspace::steerQueued() {
         sessions_.SteerQueued(id,[self=QPointer<Workspace>(this),project,thread](QJsonObject recovery,QString error) {
             if (!self || !self->sessionSubscription_) return;
             auto draft = self->drafts_.find({project,thread});
-            if (!error.isEmpty() && draft != self->drafts_.end()) {
+            // Persistent recovery is owned by the session. A late callback
+            // cannot recreate a record already resolved by a native receipt.
+            if (recovery.isEmpty() && !error.isEmpty() && draft != self->drafts_.end()) {
                 draft->steerError = error;
-                draft->recovery = std::move(recovery);
             }
             self->schedule();
         });
         render();
     };
     if (entry.value("skills").toArray().isEmpty()) { guide(); return; }
+    confirmSteerSkill(false,entry.value("text").toString(),guide);
+}
+
+void Workspace::confirmSteerSkill(bool immediate, const QString& text, std::function<void()> proceed) {
     auto* prompt = new QMessageBox(QMessageBox::Warning,QStringLiteral("引导当前回合"),
-        QStringLiteral("当前回合只会收到文字，不会新加载所选技能。要使用技能，请保持排队。"),
+        immediate ? QStringLiteral("当前回合不会新加载所选技能的说明。如需加载，请保留草稿并点击“发送”排到下一轮。")
+                  : QStringLiteral("当前回合不会新加载所选技能的说明。如需加载，请保持排队。"),
         QMessageBox::Yes | QMessageBox::Cancel,this);
-    prompt->setObjectName("confirmSkillSteer");
+    prompt->setObjectName(immediate ? "confirmSteerNowSkill" : "confirmSkillSteer");
     prompt->setAttribute(Qt::WA_DeleteOnClose);
     prompt->setTextFormat(Qt::PlainText);
-    prompt->setInformativeText(entry.value("text").toString().simplified().left(160));
+    prompt->setInformativeText(text.simplified().left(160));
     prompt->button(QMessageBox::Yes)->setText(QStringLiteral("仍然引导"));
-    prompt->button(QMessageBox::Cancel)->setText(QStringLiteral("保持排队"));
+    prompt->button(QMessageBox::Cancel)->setText(immediate ? QStringLiteral("保留草稿") : QStringLiteral("保持排队"));
     prompt->setDefaultButton(QMessageBox::Cancel);
-    connect(prompt,&QDialog::finished,this,[guide](int decision) {
-        if (decision == QMessageBox::Yes) guide();
+    connect(prompt,&QDialog::finished,this,[proceed=std::move(proceed)](int decision) {
+        if (decision == QMessageBox::Yes) proceed();
     });
     prompt->open();
 }
 
 void Workspace::reviewRecovery() {
+    const auto snapshot = sessions_.Snapshot();
+    if (!current(snapshot) || recoveryDialog_) return;
     const auto draft = drafts_.value({projectId_,threadId_});
-    if (draft.steerError.isEmpty() || !current(sessions_.Snapshot())) return;
+    const auto recovery = snapshot.value("steerRecovery").toObject();
+    if (draft.steerError.isEmpty() && recovery.isEmpty()) return;
     auto* dialog = new QDialog(this);
+    recoveryDialog_ = dialog;
+    reviewedRecovery_ = recovery;
+    connect(dialog,&QDialog::finished,this,[this] {
+        recoveryDialog_ = nullptr;
+        reviewedRecovery_ = {};
+    });
     dialog->setObjectName("queueRecoveryDialog");
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(QStringLiteral("核对引导结果"));
+    dialog->setWindowTitle(recovery.value("state") == "submission" ?
+        QStringLiteral("核对消息发送结果") : QStringLiteral("核对引导结果"));
     auto* layout = new QVBoxLayout(dialog);
-    auto* reason = label("queueRecoveryReason",draft.steerError);
+    auto* reason = label("queueRecoveryReason",recovery.isEmpty() ? draft.steerError : recovery.value("reason").toString());
     reason->setWordWrap(true);
     layout->addWidget(reason);
-    const auto text = draft.recovery.value("text").toString();
-    const auto skills = draft.recovery.value("skills").toArray();
+    const auto text = recovery.value("text").toString();
+    const auto skills = recovery.value("skills").toArray();
     int selected = 0;
-    if (!draft.recovery.isEmpty()) {
-        auto* hint = label("muted",QStringLiteral("此消息已移出队列。请先核对当前回合是否收到，工作台不会自动重发。"));
+    if (!recovery.isEmpty()) {
+        auto* hint = label("muted",QStringLiteral("取回只会放入草稿。确认没有重复后，再决定是否发送。"));
         hint->setWordWrap(true);
         layout->addWidget(hint);
         auto* body = new QPlainTextEdit;
@@ -293,28 +353,34 @@ void Workspace::reviewRecovery() {
     buttons->addWidget(close);
     buttons->addWidget(restore);
     layout->addLayout(buttons);
-    close->setVisible(!draft.recovery.isEmpty());
-    restore->setVisible(!draft.recovery.isEmpty());
+    close->setVisible(!recovery.isEmpty());
+    restore->setVisible(!recovery.isEmpty());
     const auto empty = [this] { return !input_->isReadOnly() && input_->toPlainText().isEmpty() && skill_->currentIndex() <= 0; };
     restore->setEnabled(empty() && selected >= 0);
-    if (!draft.recovery.isEmpty() && !restore->isEnabled()) {
+    if (!recovery.isEmpty() && !restore->isEnabled()) {
         auto* note = label("muted",!empty() ? QStringLiteral("请先保留现有草稿，输入框为空时可取回。") :
             QStringLiteral("无法完整选回原技能，请复制内容并核对技能。"));
         note->setWordWrap(true);
         layout->insertWidget(layout->count()-1,note);
     }
-    const auto finish = [this,dialog,empty,selected,text,skills,project=projectId_,thread=threadId_](bool insert) {
-        if (project != projectId_ || thread != threadId_ || !current(sessions_.Snapshot())) { dialog->reject(); return; }
+    const auto finish = [this,dialog,reason,empty,selected,text,skills,recovery,project=projectId_,thread=threadId_](bool insert) {
+        const auto now = sessions_.Snapshot();
+        if (project != projectId_ || thread != threadId_ || !current(now) ||
+            now.value("steerRecovery").toObject() != recovery) { dialog->reject(); return; }
         if (insert) {
             if (!empty() || selected < 0) return;
             if (selected > 0 && (skill_->itemData(selected) != skills.first().toObject().value("path").toString() ||
                 skill_->itemData(selected,Qt::UserRole+1) != skills.first().toObject().value("name").toString())) return;
+        }
+        if (!recovery.isEmpty() && !sessions_.DismissSteerRecovery(recovery.value("id").toString())) {
+            reason->setText(QStringLiteral("未能保存核对结果。请检查当前会话和数据目录，消息仍保留。"));
+            return;
+        }
+        if (insert) {
             skill_->setCurrentIndex(selected);
             input_->setPlainText(text);
         }
-        auto& draft = drafts_[{project,thread}];
-        draft.recovery = {};
-        draft.steerError.clear();
+        drafts_[{project,thread}].steerError.clear();
         dialog->accept();
         schedule();
     };
@@ -432,13 +498,20 @@ void Workspace::updateModels(const QString& selected) {
     const QSignalBlocker lock(model_);
     model_->clear();
     const auto settings = models_.ModelSettings();
+    if (threadId_.isEmpty() && !settings.profiles.isEmpty()) {
+        auto label = QStringLiteral("默认服务未确认");
+        for (const auto& profile : settings.profiles)
+            if (profile.id == settings.defaultId)
+                label = QStringLiteral("跟随默认 · %1 · %2").arg(profile.name,profile.model);
+        model_->addItem(label,QString{});
+    }
     for (const auto& profile : settings.profiles) {
         auto text = profile.name + QStringLiteral(" · ") + profile.model;
-        if (profile.id == settings.defaultId) text.prepend(QStringLiteral("默认 · "));
+        if (!threadId_.isEmpty() && profile.id == settings.defaultId) text.prepend(QStringLiteral("默认 · "));
         model_->addItem(text,profile.id);
         model_->setItemData(model_->count()-1,text.toHtmlEscaped(),Qt::ToolTipRole);
     }
-    const auto index = model_->findData(selected.isEmpty() && threadId_.isEmpty() ? settings.defaultId : selected);
+    const auto index = model_->findData(selected);
     model_->setPlaceholderText(subAgent_ ? QStringLiteral("Agent") : model_->count() ?
         QStringLiteral("选择模型服务") : QStringLiteral("配置模型服务"));
     model_->setCurrentIndex(index);
@@ -450,10 +523,12 @@ void Workspace::updateSkills(const QJsonArray& skills) {
     skills_ = skills;
     auto& draft = drafts_[{projectId_,threadId_}];
     skill_->clear();
-    skill_->addItem(skills.isEmpty() ? QStringLiteral("暂无可用技能") : QStringLiteral("技能（可选）"),QString{});
+    skill_->addItem(!skillWarning_.isEmpty() && skills.isEmpty() ? QStringLiteral("技能未就绪") :
+                    skills.isEmpty() ? QStringLiteral("暂无可用技能") : QStringLiteral("技能（可选）"),QString{});
     const auto hint = QStringLiteral("技能是一套可复用的操作说明。选中后随这条消息交给 Codex，普通对话可留空。")
-        + (skills.isEmpty() ? QStringLiteral("\n当前项目暂无可用技能，可直接发送消息。") : QString{});
-    skill_->setItemData(0,hint,Qt::ToolTipRole);
+        + (!skillWarning_.isEmpty() ? "\n"+skillWarning_ :
+           skills.isEmpty() ? QStringLiteral("\n当前项目暂无可用技能，可直接发送消息。") : QString{});
+    skill_->setItemData(0,hint.toHtmlEscaped(),Qt::ToolTipRole);
     skill_->setAccessibleDescription(hint);
     int selected = 0;
     QHash<QString,int> counts;
@@ -483,16 +558,23 @@ void Workspace::updateSkills(const QJsonArray& skills) {
 
 void Workspace::selectPermission(const QString& mode, bool creating) {
     const auto state = sessions_.Snapshot();
-    if (!current(state) || mode.isEmpty()) { schedule(); return; }
+    if (!current(state) || state.value("rootUnavailable").toBool() || state.value("permissionPending").toBool() ||
+        (!creating && (!permission_->isEnabled() || mode.isEmpty()))) { schedule(); return; }
     if (creating && model_->count() == 0) { showModels(); return; }
     const auto profile = model_->currentData().toString();
-    if (creating && profile.isEmpty()) { chooseThreadModel(); return; }
-    const auto apply = [this,mode,creating,project=projectId_,thread=threadId_,profile] {
+    if (creating && (model_->currentIndex() < 0 || mode.isEmpty())) { chooseThreadModel(profile); return; }
+    const auto apply = [this,mode,creating,project=projectId_,thread=threadId_,profile,prior=mode_] {
         const auto now = sessions_.Snapshot();
-        if (project != projectId_ || thread != threadId_ || !current(now)) return;
+        if (project != projectId_ || thread != threadId_ || !current(now) || now.value("rootUnavailable").toBool() ||
+            prior != now.value("permission").toString() || now.value("permissionPending").toBool() ||
+            (!thread.isEmpty() && !now.value("permissionConfirmed").toBool()) ||
+            profile != model_->currentData().toString()) { schedule(); return; }
         if (creating) startThread(profile,mode);
-        else if (!subAgent_ && !now.value("busy").toBool()) sessions_.SetPermission(mode);
-        schedule();
+        else {
+            if (!subAgent_ && (thread.isEmpty() || now.value("canChangeSettings").toBool()))
+                sessions_.SetPermission(mode);
+            render();
+        }
     };
     if (mode != "danger-full-access") { apply(); return; }
     {
@@ -500,10 +582,13 @@ void Workspace::selectPermission(const QString& mode, bool creating) {
         permission_->setCurrentIndex(permission_->findData(mode_));
     }
     auto* box = new QMessageBox(QMessageBox::Warning,QStringLiteral("完全访问权限"),
-        QStringLiteral("允许 Codex 在此会话中不受沙箱限制地执行命令、读写本机文件和访问网络？"
-                       "操作不再逐项审批，可能影响项目外文件和系统。"),
+        QStringLiteral("允许 Codex 在%1不受沙箱限制地执行命令、读写本机文件和访问网络？"
+                       "操作不再逐项审批，可能影响项目外文件和系统。")
+            .arg(creating || threadId_.isEmpty() ? QStringLiteral("新会话中") : QStringLiteral("此会话中")),
         QMessageBox::Yes | QMessageBox::Cancel,this);
     box->setObjectName("confirmFullAccess");
+    box->setInformativeText(QStringLiteral("授权只适用于本项目的这个会话。重启后，核对通过会恢复完全访问权限。"
+                                           "要撤销授权，请在输入框下方改选只读或工作区可写。"));
     box->setDefaultButton(QMessageBox::Cancel);
     box->setAttribute(Qt::WA_DeleteOnClose);
     box->button(QMessageBox::Yes)->setText(QStringLiteral("允许完全访问"));
@@ -512,18 +597,8 @@ void Workspace::selectPermission(const QString& mode, bool creating) {
     box->open();
 }
 
-void Workspace::send() {
-    const auto state = sessions_.Snapshot();
-    const auto text = input_->toPlainText();
-    if (!current(state) || state.value("busy").toBool() != queueInput_ ||
-        !state.value(queueInput_ ? "canQueue" : "canSend").toBool() ||
-        projectPending_ || readOnly_ || text.trimmed().isEmpty() ||
-        mode_ != state.value("permission").toString() || profileId_ != state.value("profileId").toString()) {
-        schedule();
-        return;
-    }
-    auto& draft = drafts_[{projectId_,threadId_}];
-    QJsonArray selected;
+bool Workspace::selectedSkills(const QJsonObject& state, QJsonArray& selected) {
+    const auto& draft = drafts_[{projectId_,threadId_}];
     if (!draft.skillPath.isEmpty()) {
         for (const auto& value : state.value("skills").toArray()) {
             const auto skill = value.toObject();
@@ -533,13 +608,98 @@ void Workspace::send() {
         }
         if (selected.isEmpty()) {
             status_->setText(QStringLiteral("所选技能不可用，请重新选择或清除技能。"));
-            return;
+            return false;
         }
     }
-    draft.submitted(state);
-    canSend_ = false;
-    send_->setEnabled(false);
-    if (queueInput_) sessions_.Enqueue(text,selected);
-    else sessions_.Send(text,selected);
+    return true;
+}
+
+void Workspace::steerNow() {
+    const auto state = sessions_.Snapshot();
+    const auto key = std::make_pair(projectId_,threadId_);
+    const auto text = input_->toPlainText();
+    const auto turn = steerTurn_;
+    if (!current(state) || turn.isEmpty() || state.value("activeTurnId") != turn ||
+        !state.value("canSteerNow").toBool() || text.trimmed().isEmpty()) { schedule(); return; }
+    QJsonArray skills;
+    if (!selectedSkills(state,skills)) return;
+    const auto apply = [this,key,text,skills,turn,mode=mode_,profile=profileId_,revision=drafts_[key].revision] {
+        const auto now = sessions_.Snapshot();
+        if (key.first != projectId_ || key.second != threadId_ || !current(now)) return;
+        auto& draft = drafts_[key];
+        QJsonArray selected;
+        if (projectPending_ || readOnly_ || draft.pending != Draft::Pending::None ||
+            !recover_->isHidden() || !now.value("canSteerNow").toBool() ||
+            now.value("activeTurnId") != turn || steerTurn_ != turn || now.value("permission") != mode ||
+            now.value("profileId") != profile || draft.revision != revision || input_->toPlainText() != text ||
+            !selectedSkills(now,selected) || selected != skills) {
+            status_->setText(QStringLiteral("当前回合或输入已变化，未发送引导。"));
+            return;
+        }
+        submitDraft(text,skills,true);
+    };
+    if (skills.isEmpty()) apply();
+    else confirmSteerSkill(true,text,apply);
+}
+
+void Workspace::send() {
+    const auto state = sessions_.Snapshot();
+    const auto text = input_->toPlainText();
+    if (!canSend_ || !current(state) || !state.value("canSend").toBool() ||
+        projectPending_ || readOnly_ || text.trimmed().isEmpty() ||
+        mode_ != state.value("permission").toString() || profileId_ != state.value("profileId").toString()) {
+        schedule();
+        return;
+    }
+    QJsonArray selected;
+    if (!selectedSkills(state,selected)) return;
+    submitDraft(text,selected,false);
+}
+
+void Workspace::submitDraft(const QString& text, const QJsonArray& skills, bool steer) {
+    const auto key = std::make_pair(projectId_,threadId_);
+    auto& draft = drafts_[key];
+    if (draft.pending != Draft::Pending::None) return;
+    draft.sendError.clear();
+    draft.pending = steer ? Draft::Pending::Steer : Draft::Pending::Send;
+    canSend_ = canSteer_ = false;
+    removeQueued_->setEnabled(false);
+    steerTurn_.clear();
+    updateQueueActions();
+    updateInputActions();
+    // Each callback belongs to exactly one native request and one edit revision.
+    // A late receipt cannot consume even an identical retyped message.
+    const auto done = [self=QPointer<Workspace>(this),key,revision=draft.revision,steer]
+                      (QJsonObject result,QString error) {
+        if (!self || !self->sessionSubscription_) return;
+        auto original = self->drafts_.find(key);
+        if (original == self->drafts_.end()) return;
+        original->pending = Draft::Pending::None;
+        const bool accepted = error.isEmpty() && (steer || !result.value("clientUserMessageId").toString().isEmpty());
+        const bool transferred = !result.value("recoveryId").toString().isEmpty();
+        if ((accepted || transferred) && original->revision == revision) {
+            original->text.clear();
+            original->position = 0;
+            original->skillPath.clear();
+            original->skillName.clear();
+            if (self->projectId_ == key.first && self->threadId_ == key.second) {
+                // Clear the matching editor synchronously before a new edit or
+                // navigation can save the already-owned input back to the draft.
+                const QSignalBlocker textLock(self->input_), skillLock(self->skill_);
+                self->input_->clear();
+                self->skill_->setCurrentIndex(0);
+                self->skill_->setToolTip(self->skill_->currentData(Qt::ToolTipRole).toString());
+            }
+        } else if (!steer && !accepted && !transferred && original->revision == revision) {
+            original->sendError = error.isEmpty() ? QStringLiteral("未确认消息编号，请核对会话与待发队列。") : error;
+        } else if (steer && !accepted && !transferred && self->projectId_ == key.first && self->threadId_ == key.second) {
+            const auto latest = self->sessions_.Snapshot();
+            if (self->current(latest) && latest.value("steerRecovery").toObject().isEmpty())
+                original->steerError = error;
+        }
+        self->schedule();
+    };
+    if (steer) sessions_.SteerNow(text,skills,done);
+    else sessions_.Send(text,skills,done);
     schedule();
 }

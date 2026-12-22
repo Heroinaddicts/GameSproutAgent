@@ -52,8 +52,10 @@ void SessionModule::Disconnected(const QString& message) {
     treeVerified_ = refreshDeferred_ = false;
     opening_ = resumed_ = paging_ = loaded_ = false;
     waitingModel_ = planMode_ = checkingQueue_ = false;
+    settingsDeadline_.stop();
     pendingSettings_ = {};
     live_.clear();
+    acceptedSteers_.clear();
     patches_.clear();
     listingPending_ = true;
     renaming_.clear();
@@ -74,9 +76,15 @@ void SessionModule::Disconnected(const QString& message) {
         thread.queueRequest = 0;
         thread.posting = thread.direct = thread.fresh = false;
     }
-    for (const auto& op : steering_.values())
-        FinishSteer(op, op->deleted ? QStringLiteral("消息已撤回，连接中断，请核对原回合的引导结果。")
-                                   : QStringLiteral("连接中断，撤回未确认，请核对队列和历史。"));
+    for (const auto& op : steering_.values()) {
+        if (op->recorded) FinishSteer(op, {});
+        else if (op->submission()) FinishSteer(op, QStringLiteral("连接中断，请核对队列和会话。"),
+                                              SteerResult::Unconfirmed);
+        else if (op->direct()) FinishSteer(op, QStringLiteral("连接中断，请核对原回合的引导结果。"),
+                                          SteerResult::Unconfirmed);
+        else FinishSteer(op, op->deleted ? QStringLiteral("消息已撤回，连接中断，请核对原回合的引导结果。")
+                                       : QStringLiteral("连接中断，撤回未确认，请核对队列和历史。"));
+    }
     if (history_) FinishHistory(history_, {}, QStringLiteral("连接已断开，操作结果请重新核对。"));
     Fail(message);
 }
@@ -90,6 +98,7 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
     const bool running = status == "inProgress";
     if (running) {
         if (it->lastFinished == turnId) return;
+        if (!stoppedTurns_.take(id).isUndefined()) SavePreferences();
         if (it->interrupting != turnId) it->interrupting.clear();
         it->activity.event("turn/started", {{"turn", turn}});
         it->activeTurn = turnId;
@@ -99,8 +108,15 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
             if (item["type"] == "fileChange") FileChanges(id, turnId, item["id"].toString(), item["changes"], false);
         }
     } else if (status == "completed" || status == "failed" || status == "interrupted") {
+        if (acceptedSteers_.contains(id) && RecoveryFor(id).value("turnId") == turnId)
+            acceptedSteers_.remove(id);
         it->activity.event("turn/completed", {{"turn", turn}});
         it->lastFinished = turnId;
+        if (status == "interrupted" && it->interrupting == turnId && it->activeTurn == turnId
+            && fullAccess_.contains(id)) {
+            stoppedTurns_.insert(id, turnId);
+            SavePreferences();
+        }
         if (it->activeTurn.isEmpty() || it->activeTurn == turnId) {
             it->activeTurn.clear();
             it->interrupting.clear();
@@ -108,26 +124,29 @@ void SessionModule::Turn(const QString& id, const QJsonObject& turn) {
             it->activeFlags = {};
         }
     } else return;
-    if (id != current_) return;
-    for (const auto& entry : turn["items"].toArray())
-        transcript_.item(turnId, entry.toObject(), !running);
-    if (!running) transcript_.terminal(turn);
+    for (const auto& entry : turn["items"].toArray()) {
+        const auto item = entry.toObject();
+        CheckSteerReceipt(id, turnId, item);
+        if (id == current_) transcript_.item(turnId, item, !running);
+    }
+    if (id == current_ && !running) transcript_.terminal(turn);
 }
 
 void SessionModule::Event(const QString& method, const QJsonObject& params, const QJsonValue& requestId) {
     if (method == "client/disconnected") return Disconnected(params["message"].toString());
     if (method == "client/ready") {
         error_.clear();
-        return Refresh();
+        return RefreshListing();
     }
     if (!adapter_->Ready()) return;
+    if (method == "client/mcpStatus") return Notify();
     if (!requestId.isUndefined()) {
         for (const auto& pending : std::as_const(requests_))
             if (pending.toObject()["id"] == requestId) return;
         requests_.append(QJsonObject{{"id", requestId}, {"method", method}, {"params", params}});
         return Notify();
     }
-    if (method == "skills/changed") return ListSkills();
+    if (method == "skills/changed") return ListSkills(true);
     if (method == "thread/started") {
         const auto thread = params["thread"].toObject();
         if (UpdateThread(thread)) {
@@ -144,10 +163,18 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
     if (method == "thread/project/updated") {
         // Unassignment preserves the thread and the user's restriction.
         // Invalidate outstanding reads without a thread/deleted tombstone.
-        if (live_.contains(id) && live_.value(id).project != params["projectId"].toString()) live_.remove(id);
-        if (!threads_.contains(id) || params["projectId"] == project_.id) return;
+        const auto assigned = params["projectId"].toString();
+        const auto previous = live_.contains(id) ? live_.value(id).project
+            : threads_.contains(id) ? project_.id : QString{};
+        if (previous != assigned) live_.remove(id);
+        if (fullAccess_.contains(id) && (assigned.isEmpty() || (!previous.isEmpty() && previous != assigned))) {
+            fullAccess_.remove(id);
+            SavePreferences();
+        }
+        if (!project_.id.isEmpty() && params["projectId"] == project_.id) return RefreshListing();
+        if (!threads_.contains(id)) return;
         HideTree(id);
-        return Refresh();
+        return RefreshListing();
     }
     if (method == "thread/deleted") return Removed(Subtree(id));
     if (method == "thread/archived") {
@@ -158,12 +185,27 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         archived_.remove(id);
     }
     if (method == "thread/closed") {
+        acceptedSteers_.remove(id);
         live_.remove(id);
         patches_.remove(id);
     }
     if (method == "thread/settings/updated") return SettingsUpdated(id, params["threadSettings"].toObject());
     if (method == "item/started" || method == "item/completed") {
         const auto item = params["item"].toObject();
+        if (method == "item/completed") {
+            CheckSteerReceipt(id, params["turnId"].toString(), item);
+            auto thread = threads_.find(id);
+            if (item["type"] == "userMessage" && thread != threads_.end() && thread->preview.isEmpty()) {
+                for (const auto& part : item["content"].toArray()) {
+                    const auto text = part.toObject()["text"].toString().trimmed();
+                    if (!text.isEmpty()) {
+                        thread->preview = text.simplified().left(100);
+                        PublishEmptyHints();
+                        break;
+                    }
+                }
+            }
+        }
         if (item["type"] == "fileChange")
             FileChanges(id, params["turnId"].toString(), item["id"].toString(), item["changes"], false);
     } else if (method == "item/fileChange/patchUpdated") {
@@ -211,9 +253,15 @@ void SessionModule::Event(const QString& method, const QJsonObject& params, cons
         it->interrupting.clear();
         it->fresh = false;
         it->direct = false;
+        it->posting = false;
         it->status = "notLoaded";
         it->activeFlags = {};
-        if (id == current_) resumed_ = false;
+        if (id == current_) {
+            resumed_ = false;
+            if (PermissionChanging()) opening_ = false;
+            settingsDeadline_.stop();
+            pendingSettings_ = {};
+        }
     } else if (method == "turn/started" || method == "turn/completed") {
         Turn(id, params["turn"].toObject());
     } else {

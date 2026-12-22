@@ -3,8 +3,7 @@
 #include <QDir>
 #include <utility>
 
-namespace {
-bool sameRoot(const QString& path, const QString& root) {
+bool SessionModule::sameRoot(const QString& path, const QString& root) {
     if (path.isEmpty() || root.isEmpty()) return false;
     const auto clean = [](const QString& value) {
         auto normalized = QDir::fromNativeSeparators(value);
@@ -18,6 +17,7 @@ bool sameRoot(const QString& path, const QString& root) {
     return clean(path) == clean(root);
 }
 
+namespace {
 QString parentId(const QJsonObject& native) {
     const auto spawn = native["source"].toObject()["subAgent"].toObject()["thread_spawn"].toObject();
     const auto parent = native["parentThreadId"].toString();
@@ -34,20 +34,25 @@ bool SessionModule::ProjectRootThread(const QJsonObject& native) const {
 }
 
 void SessionModule::Refresh() {
+    RefreshListing(true);
+}
+
+void SessionModule::RefreshListing(bool force) {
     const auto projectId = projects_->ActiveProjectId();
     ++listing_;
     ++skillsRequest_;
     listingPending_ = true;
     treeVerified_ = false;
-    // Preserve the original project/profile/permission selection until
-    // thread/start has an ID to bind. Coalesce project notifications and
-    // refresh the latest project after the reply, without resending input.
-    refreshDeferred_ = CreatingThread();
+    // The start or permission confirmation still belongs to the old view.
+    // Coalesce project notifications without discarding either receipt.
+    refreshDeferred_ = CreatingThread() || PermissionChanging();
     if (refreshDeferred_) return Notify();
     unverifiedRoots_.clear();
     archived_.clear();
     discovering_.clear();
     listingError_.clear();
+    skillWarning_.clear();
+    rootUnavailable_ = false;
     if (!projects_->ProjectsReady()) return Notify();
     if (projectId != project_.id) {
         if (history_) FinishHistory(history_, {}, QStringLiteral("项目已切换，请重新选择会话。"));
@@ -57,34 +62,55 @@ void SessionModule::Refresh() {
         skills_ = {};
         project_ = {};
     }
-    if (projectId.isEmpty()) return Notify();
+    if (projectId.isEmpty()) {
+        listingPending_ = false;
+        return Notify();
+    }
     QString error;
-    if (!projects_->CheckProjectRoot(projectId, project_, error)) {
+    AgentProject checked;
+    if (!projects_->CheckProjectRoot(projectId, checked, error)) {
+        // Keep only the native selection for removal. A missing or remapped
+        // directory grants no access to history, files, skills or execution.
+        for (const auto& project : projects_->Projects()) {
+            if (project.id != projectId) continue;
+            project_ = project;
+            rootUnavailable_ = true;
+            break;
+        }
         ClearView();
-        threads_.clear();
+        // Do not drop active operations or approvals just because the
+        // directory went offline. They still protect the native membership.
         order_.clear();
         skills_ = {};
+        listingPending_ = false;
         return Fail(error);
     }
+    project_ = checked;
     if (adapter_->Ready()) {
         listingView_ = view_;
-        ListSkills();
+        ListSkills(force);
         ListThreads();
     }
     Notify();
 }
 
-void SessionModule::ListSkills() {
-    if (project_.id.isEmpty() || !adapter_->Ready()) return;
+void SessionModule::ListSkills(bool force) {
+    if (rootUnavailable_ || project_.id.isEmpty() || !adapter_->Ready()) return;
     const auto generation = ++skillsRequest_;
-    Request("skills/list", {{"cwds", QJsonArray{project_.path}}, {"forceReload", true}},
+    Request("skills/list", {{"cwds", QJsonArray{project_.path}}, {"forceReload", force}},
         [this, generation](const QJsonObject& result, const QString& error) {
             if (generation != skillsRequest_) return;
             skills_ = {};
-            if (!error.isEmpty()) return Fail(error);
+            skillWarning_.clear();
+            if (!error.isEmpty() || !result["data"].isArray()) {
+                skillWarning_ = QStringLiteral("无法获取当前项目的技能列表，请刷新。");
+                return Notify();
+            }
+            qsizetype failures = 0;
             for (const auto& value : result["data"].toArray()) {
                 const auto group = value.toObject();
                 if (!sameRoot(group["cwd"].toString(), project_.path)) continue;
+                failures += group["errors"].toArray().size();
                 for (const auto& entry : group["skills"].toArray()) {
                     const auto skill = entry.toObject();
                     if (!skill["enabled"].toBool() || skill["name"].toString().isEmpty()
@@ -93,6 +119,7 @@ void SessionModule::ListSkills() {
                                                {"path", skill["path"]}});
                 }
             }
+            if (failures) skillWarning_ = QStringLiteral("有 %1 项技能加载错误，请检查技能配置。").arg(failures);
             Notify();
         });
 }
@@ -119,6 +146,7 @@ void SessionModule::DiscoverAgent(const QString& parent, const QString& child) {
 }
 
 bool SessionModule::UpdateThread(const QJsonObject& native, bool listed, bool descendant) {
+    if (rootUnavailable_) return false;
     const auto id = native["id"].toString();
     if (id.isEmpty() || removed_.contains(id) || archived_.contains(id)) return false;
     if (project_.id.isEmpty()) return false;
@@ -150,6 +178,7 @@ bool SessionModule::UpdateThread(const QJsonObject& native, bool listed, bool de
     }
     thread.child = thread.child || !thread.parent.isEmpty() || source.contains("subAgent")
         || native["source"] == "subAgent" || native["source"] == "subAgentThreadSpawn";
+    thread.projectRoot = !thread.child && ProjectRootThread(native);
     if (native["canAcceptDirectInput"].isBool()) thread.direct = !thread.child && native["canAcceptDirectInput"].toBool();
     if (!thread.nameUpdated && native["name"].isString()) thread.name = native["name"].toString().trimmed();
     const auto preview = native["preview"].toString().simplified().left(100);
@@ -365,7 +394,7 @@ void SessionModule::ListBranch(const std::shared_ptr<Listing>& listing, const st
 }
 
 void SessionModule::RestoreSelection(Listing& listing) {
-    if (listing.selected || opening_ || listingView_ != view_) return;
+    if (listing.selected || opening_ || PermissionChanging() || listingView_ != view_) return;
     auto chosen = listing.selection;
     if (listing.active && (!listing.listed.contains(chosen) || unverifiedRoots_.contains(chosen))) return;
     listing.selected = true;
@@ -403,14 +432,13 @@ void SessionModule::SelectThread(const QString& threadId) {
     // selection intact until the reply has bound the new native thread.
     if (CreatingThread())
         return Fail(QStringLiteral("正在创建会话，请等待内核确认后再切换。"));
+    if (PermissionChanging()) return;
     if (!adapter_->Ready() || !order_.contains(threadId) || threadId.isEmpty() || deleting_.contains(threadId))
         return Fail(QStringLiteral("当前项目中找不到该原生会话。"));
     if (!CheckRoot()) return;
     if (current_ == threadId && (opening_ || threads_.value(threadId).posting
         || (resumed_ && threads_.value(threadId).fresh))) return;
-    const bool keepFullAccess = current_ == threadId && permission_ == "danger-full-access";
     ClearView(threadId);
-    if (keepFullAccess) permission_ = QStringLiteral("danger-full-access");
     // The connection already owns this subscription. Reading a thread
     // before its first persisted turn may return a project-less snapshot.
     if (threads_.value(threadId).fresh && live_.contains(threadId)) return OpenSelection();
@@ -447,54 +475,78 @@ void SessionModule::PageError(const QString& error) {
     Fail(error.isEmpty() ? QStringLiteral("无法核对内核历史分页。") : error);
 }
 
-void SessionModule::LoadPage() {
+void SessionModule::ReadOutput(const QString& turnId, const QString& itemId) {
+    if (current_.isEmpty() || rootUnavailable_ || !adapter_->Ready() || !CheckRoot()
+        || !transcript_.loading(turnId, itemId, true)) return;
+    Request("thread/items/read", {{"threadId", current_}, {"turnId", turnId}, {"itemIds", QJsonArray{itemId}}},
+        [this, view = view_, turnId, itemId](const QJsonObject& result, const QString& error) {
+            if (view != view_) return;
+            const auto data = result["data"].toArray();
+            if (!error.isEmpty() || data.size() != 1
+                || !transcript_.output(turnId, itemId, data.first().toObject())) {
+                if (transcript_.loading(turnId, itemId, false))
+                    Fail(QStringLiteral("无法核对所选工具的原生输出，请重新加载。"));
+                return;
+            }
+            Notify();
+        });
+    Notify();
+}
+
+void SessionModule::LoadPage(const QJsonObject& initialPage) {
     if (paging_) return;
     paging_ = true;
+    if (!initialPage.isEmpty()) return AcceptPage(initialPage);
     QJsonObject params{{"threadId", current_}, {"limit", 12},
                        {"sortDirection", "desc"}, {"itemsView", "notLoaded"}};
     if (!cursor_.isEmpty()) params["cursor"] = cursor_;
     Request("thread/turns/list", params, [this, view = view_](const QJsonObject& result, const QString& error) {
         if (view != view_) return;
-        if (!error.isEmpty() || !result["data"].isArray()) return PageError(error);
-        auto page = std::make_shared<Page>();
-        page->next = result["nextCursor"].toString();
-        if (!page->next.isEmpty() && (page->next == cursor_ || visitedPages_.contains(page->next)))
-            return PageError(QStringLiteral("历史回合游标重复。"));
-        QSet<QString> ids;
-        for (const auto& value : result["data"].toArray()) {
-            const auto turn = value.toObject();
-            const auto id = turn["id"].toString();
-            if (id.isEmpty() || ids.contains(id)) return PageError({});
-            ids.insert(id);
-            page->turns.prepend(turn);
-        }
-        if (!loaded_ && !page->turns.isEmpty()) {
-            const auto latest = page->turns.last();
-            auto& thread = threads_[current_];
-            if (latest["status"] == "inProgress" && thread.activeTurn.isEmpty()
-                && latest["id"] != thread.lastFinished) {
-                thread.activeTurn = latest["id"].toString();
-                thread.status = "active";
-                thread.activity.event("turn/started", {{"turn", latest}});
-            }
-            else if (latest["id"] == thread.activeTurn && (latest["status"] == "completed"
-                || latest["status"] == "interrupted" || latest["status"] == "failed")) {
-                thread.lastFinished = thread.activeTurn;
-                thread.activeTurn.clear();
-                thread.interrupting.clear();
-                if (thread.status != "systemError") thread.status = "idle";
-                thread.activeFlags = {};
-                thread.activity.clear();
-            }
-        }
-        LoadItems(page);
+        if (!error.isEmpty()) return PageError(error);
+        AcceptPage(result);
     });
     Notify();
 }
 
+void SessionModule::AcceptPage(const QJsonObject& result) {
+    if (!result["data"].isArray()) return PageError({});
+    auto page = std::make_shared<Page>();
+    page->next = result["nextCursor"].toString();
+    if (!page->next.isEmpty() && (page->next == cursor_ || visitedPages_.contains(page->next)))
+        return PageError(QStringLiteral("历史回合游标重复。"));
+    QSet<QString> ids;
+    for (const auto& value : result["data"].toArray()) {
+        const auto turn = value.toObject();
+        const auto id = turn["id"].toString();
+        if (id.isEmpty() || ids.contains(id)) return PageError({});
+        ids.insert(id);
+        page->turns.prepend(turn);
+    }
+    if (!loaded_ && !page->turns.isEmpty()) {
+        const auto latest = page->turns.last();
+        auto& thread = threads_[current_];
+        if (latest["status"] == "inProgress" && thread.activeTurn.isEmpty()
+            && latest["id"] != thread.lastFinished) {
+            thread.activeTurn = latest["id"].toString();
+            thread.status = "active";
+            thread.activity.event("turn/started", {{"turn", latest}});
+        }
+        else if (latest["id"] == thread.activeTurn && (latest["status"] == "completed"
+            || latest["status"] == "interrupted" || latest["status"] == "failed")) {
+            thread.lastFinished = thread.activeTurn;
+            thread.activeTurn.clear();
+            thread.interrupting.clear();
+            if (thread.status != "systemError") thread.status = "idle";
+            thread.activeFlags = {};
+            thread.activity.clear();
+        }
+    }
+    LoadItems(page);
+}
+
 void SessionModule::LoadItems(const std::shared_ptr<Page>& page, const QString& cursor) {
     if (page->turns.isEmpty()) {
-        transcript_.prepend(std::move(page->history));
+        const auto overlaps = transcript_.prepend(std::move(page->history));
         if (!cursor_.isEmpty()) visitedPages_.insert(cursor_);
         cursor_ = page->next;
         auto& thread = threads_[current_];
@@ -508,20 +560,41 @@ void SessionModule::LoadItems(const std::shared_ptr<Page>& page, const QString& 
         }
         loaded_ = true;
         paging_ = false;
+        const auto view = view_;
+        for (auto it = overlaps.cbegin(); it != overlaps.cend(); ++it) {
+            const auto turn = it.key();
+            for (qsizetype offset = 0; offset < it.value().size(); offset += 100) {
+                if (view != view_) return;
+                const auto ids = it.value().mid(offset, 100);
+                Request("thread/items/read", {{"threadId", current_}, {"turnId", turn},
+                                               {"itemIds", QJsonArray::fromStringList(ids)}},
+                    [this, view, turn, ids](const QJsonObject& response, const QString& error) {
+                        if (view != view_) return;
+                        const auto rows = error.isEmpty() ? response["data"].toArray() : QJsonArray{};
+                        if (!transcript_.reconcile(turn, ids, rows))
+                            return Fail(QStringLiteral("原生条目尚未核实，已保留历史内容，等待条目完成。"));
+                        Notify();
+                    });
+            }
+        }
         return Notify();
     }
     const auto turnId = page->turns.first()["id"].toString();
-    QJsonObject params{{"threadId", current_}, {"turnId", turnId}, {"sortDirection", "asc"}, {"limit", 100}};
+    QJsonObject params{{"threadId", current_}, {"turnId", turnId}, {"sortDirection", "asc"}, {"limit", 100},
+                       {"deferOutput", QJsonObject{{"commandExecution", true}, {"mcpToolCall", true}}}};
     if (!cursor.isEmpty()) params["cursor"] = cursor;
     Request("thread/items/list", params, [this, view = view_, page, turnId](const QJsonObject& result, const QString& error) {
         if (view != view_) return;
         if (!error.isEmpty() || !result["data"].isArray()) return PageError(error);
-        const bool terminal = page->turns.first()["status"] != "inProgress";
         for (const auto& value : result["data"].toArray()) {
             const auto row = value.toObject(), item = row["item"].toObject();
-            if (row["turnId"] != turnId || item["id"].toString().isEmpty() || row["outputDeferred"].toBool())
+            const bool deferred = row["outputDeferred"].toBool();
+            if (row["turnId"] != turnId || item["id"].toString().isEmpty()
+                || (deferred && item["type"] != "commandExecution" && item["type"] != "mcpToolCall"))
                 return PageError({});
-            page->history.item(turnId, item, terminal || row["completedAtMs"].isDouble());
+            CheckSteerReceipt(current_, turnId, item);
+            // A native command can still be running after the turn ends.
+            page->history.item(turnId, item, deferred || row["completedAtMs"].isDouble(), deferred);
             auto& thread = threads_[current_];
             if (page->turns.first()["status"] == "inProgress" && thread.activeTurn == turnId) {
                 if (item["type"] == "fileChange" && !row["completedAtMs"].isDouble())

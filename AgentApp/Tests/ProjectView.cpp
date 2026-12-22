@@ -245,6 +245,55 @@ class ProjectView final : public AgentApp::IAgentView {
         AgentProject checked;
         if (stage_ == "fresh") return fresh();
         if (stage_ == "reopen" || stage_ == "mapped-reopen") return reopen();
+        if (stage_ == "history") {
+            const auto state = sessions_->Snapshot();
+            const auto rows = state["messages"].toArray();
+            if (!state["canSend"].toBool() || rows.size() < 7) return;
+            require(rows.size() == 7 && rows[2].toObject()["text"].toString().contains("visible diff"),
+                    "A history item was duplicated or a file change was lost");
+            const auto warning = state["skillWarning"].toString();
+            require(!warning.isEmpty() && !warning.contains("private") && !warning.contains("not-displayed"),
+                    "Skill error was silently lost or exposed");
+            const auto past = rows[0].toObject();
+            const auto tool = rows[1].toObject();
+            const auto answer = rows[3].toObject();
+            const auto repeated = rows[4].toObject()["text"].toString();
+            if (step_ == 0) {
+                if (answer["text"] == "start-middle") return; // Exact read still pending.
+                require(tool["outputDeferred"].toBool() && answer["text"] == "start-middle-end",
+                        "Partial output or history/live overlap is incorrect");
+                require(repeated == QStringLiteral("哈哈") && rows[5].toObject()["text"] == "final wins"
+                        && rows[6].toObject()["text"].toString().endsWith("tick\ntick\n"),
+                        "Legitimate repeats were elided or late history replaced a final item");
+                require(past["turnId"] == "past" && past["text"].toString().endsWith("early\nafter turn"),
+                        "A command outliving its turn lost live output");
+                ++step_;
+                sessions_->ReadOutput("turn", "cmd");
+                sessions_->ReadOutput("turn", "cmd");
+                return;
+            }
+            if (tool["outputLoading"].toBool()) return;
+            require(!tool["outputDeferred"].toBool() && tool["text"].toString().contains("full saved output")
+                    && answer["text"] == "native complete", "Native output or final answer was not authoritative");
+            require(repeated == QStringLiteral("哈哈哈") && past["text"].toString().contains("background finished"),
+                    "A later repeated delta or command completion was suppressed");
+            return finish();
+        }
+        if (stage_ == "unavailable") {
+            if (step_ == 7) {
+                require(rows.isEmpty() && id.isEmpty(), "Offline project was not removed");
+                return finish();
+            }
+            const auto state = sessions_->Snapshot();
+            if (state["projectId"] != id || !state["rootUnavailable"].toBool() || !state["canRemoveProject"].toBool())
+                return;
+            require(rows.size() == 1 && id == qEnvironmentVariable("AGENT_PROJECT_ID")
+                    && !projects_->CheckProjectRoot(id, checked, error) && !error.isEmpty()
+                    && !state["canSend"].toBool() && state["threads"].toArray().isEmpty()
+                    && state["skills"].toArray().isEmpty(), "Offline project gained execution privileges");
+            projects_->SetNamedEmptyHints({"blind", "away"});
+            return projects_->RemoveProject(id, done(step_ == 6));
+        }
         if (stage_ == "reconnect") {
             if (!step_) return projects_->OpenProject(first_, {}, done(false));
             if (step_ == 2) {

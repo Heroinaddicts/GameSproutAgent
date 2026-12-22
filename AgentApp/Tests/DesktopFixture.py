@@ -63,6 +63,14 @@ def handle_project(root, req, send):
     """Shared App Server project and provider RPCs. The caller owns its native thread records."""
     method = req.get("method", "")
     params = req.get("params") or {}
+    if method == "mcpServerStatus/list":
+        assert isinstance(params["threadId"], str) and params["threadId"]
+        assert params["serverName"] == "rea" and params["detail"] == "toolsAndAuthOnly"
+        assert not params.get("cursor")
+        tools = {name: {"name": name} for name in sorted(GUIDANCE_TOOLS)}
+        server = dict(name="rea", environmentId=None, runtimeStatus="connected", tools=tools, toolsError=None)
+        send(id=req["id"], result=dict(data=[server], nextCursor=None))
+        return True
     if method == "skills/extraRoots/set":
         expected = Path((Path(root) / "expected-skills-root").read_text(encoding="utf-8"))
         assert set(params) == {"extraRoots"}

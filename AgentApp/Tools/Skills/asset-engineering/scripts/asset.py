@@ -1,4 +1,4 @@
-"""Validate a single project asset. No external file references or project code."""
+"""Validate a project asset and its bounded local glTF resources. No project code."""
 import argparse
 import csv
 import io
@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote
 import wave
 from xml.parsers import expat
 
@@ -33,6 +35,37 @@ def installed(base, pattern):
     return None
 
 
+def packaged_dxc(engineering):
+    if os.name != "nt" or not engineering:
+        return None
+    import ctypes
+    info = ctypes.create_string_buffer(64)
+    ctypes.windll.kernel32.GetNativeSystemInfo(info)
+    machine = {12: 0xAA64, 9: 0x8664}.get(struct.unpack_from("<H", info)[0])
+    if not machine:
+        return None
+    folder = engineering / "dxc/bin"
+    try:
+        for part in (engineering, folder.parent, folder):
+            if part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+        for name in ("dxc.exe", "dxcompiler.dll", "dxil.dll"):
+            item = folder / name
+            if (not item.is_file() or item.resolve() != item or
+                    item.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return None
+            with item.open("rb") as binary:
+                header = binary.read(64)
+                if len(header) != 64 or header[:2] != b"MZ":
+                    return None
+                binary.seek(struct.unpack_from("<I", header, 60)[0])
+                if binary.read(6) != struct.pack("<4sH", b"PE\0\0", machine):
+                    return None
+    except OSError:
+        return None
+    return folder / "dxc.exe"
+
+
 def tools():
     base = Path("C:/Program Files")
     package = Path(__file__).resolve().parents[2]
@@ -42,7 +75,7 @@ def tools():
         gltf = None
     shader = "*/Editor/Data/PlaybackEngines/AndroidPlayer/NDK/shader-tools/windows-x86_64/"
     return {"python": Path(sys.executable),
-            "dxc": installed(Path("C:/Program Files (x86)/Windows Kits/10/bin"), "*/arm64/dxc.exe"),
+            "dxc": packaged_dxc(engineering),
             "glslc": installed(base / "Unity/Hub/Editor", shader + "glslc.exe"),
             "spirv-val": installed(base / "Unity/Hub/Editor", shader + "spirv-val.exe"),
             "image": installed(Path("C:/Windows/System32/WindowsPowerShell/v1.0"), "powershell.exe"),
@@ -53,12 +86,13 @@ def tools():
             "ffprobe": installed(engineering, "ffmpeg/bin/ffprobe.exe") if engineering else None}
 
 
-def read_asset(path):
-    if path.anchor or ":" in str(path) or path.suffix.lower() not in FORMATS:
+def read_asset(path, formats=FORMATS, limit=LIMIT):
+    if path.anchor or ":" in str(path) or path.suffix.lower() not in formats:
         raise ValueError("expected a supported project-relative asset")
     current = Path.cwd()
     for part in path.parts:
-        if (part.startswith(".") or part.endswith((" ", "."))
+        if (part.startswith(".") or part.endswith((" ", ".")) or re.search(r'[\x00-\x1f<>"|?*]', part)
+                or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", part.split(".")[0].rstrip(), re.I)
                 or re.search(r"(^|[-_.])(secrets?|credentials?|private[-_]?key|tokens?)([-_.]|$)", part, re.I)):
             raise ValueError("invalid or private input path")
         current /= part
@@ -68,9 +102,11 @@ def read_asset(path):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or current.resolve() != current:
         raise ValueError("expected a standalone asset")
     with current.open("rb") as stream:
-        data = stream.read(LIMIT + 1)
-    if len(data) > LIMIT:
-        raise ValueError("asset exceeds 64 MiB")
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("asset changed during validation")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("asset and resources exceed 64 MiB")
     return data
 
 
@@ -114,13 +150,92 @@ def data_check(ext, data):
                     "sampleRate": wav.getframerate()}
 
 
-# Fixed programs receive bytes only. Do not provide the validator with a URI loader.
+def gltf_payload(path, data):
+    document = data
+    if path.suffix.lower() == ".glb":
+        if len(data) < 20:
+            raise Invalid("truncated GLB")
+        magic, version, size, length, kind = struct.unpack_from("<4sIII4s", data)
+        if (magic != b"glTF" or version != 2 or size != len(data) or kind != b"JSON"
+                or length % 4 or length > size - 20):
+            raise Invalid("invalid GLB JSON chunk")
+        document = data[20:20 + length]
+    scene = json.loads(document.decode("utf-8-sig"), object_pairs_hook=distinct, parse_constant=reject)
+    if not isinstance(scene, dict):
+        raise Invalid("expected a glTF object")
+    resources = {}
+    remaining = LIMIT - len(data)
+    for section, formats in (("buffers", {".bin"}), ("images", {".png", ".jpg", ".jpeg", ".webp", ".ktx2"})):
+        entries = scene.get(section, [])
+        if not isinstance(entries, list):
+            raise Invalid("invalid glTF " + section)
+        for index, entry in enumerate(entries):
+            ref = f"{section}[{index}]"
+            if not isinstance(entry, dict):
+                raise Invalid("invalid glTF " + ref)
+            if "uri" not in entry:
+                continue  # Embedded GLB buffer or image bufferView.
+            uri = entry["uri"]
+            if not isinstance(uri, str) or not uri:
+                raise Invalid(ref + ": invalid URI")
+            if uri.startswith("data:"):
+                continue
+            if len(uri) > 2048 or re.search(r"%(?![0-9a-f]{2})|%2f|%5c", uri, re.I):
+                raise ValueError(ref + ": unsupported URI encoding")
+            decoded = unquote(uri, errors="strict")
+            if (decoded.startswith("/") or re.search(r"[:\\?#\x00-\x1f]|%[0-9a-f]{2}", decoded, re.I)
+                    or any(not p or p == ".." for p in decoded.split("/"))):
+                raise ValueError(ref + ": expected a relative resource below the scene directory")
+            relative = Path(decoded)
+            if relative.suffix.lower() not in formats:
+                raise ValueError(ref + ": unsupported resource format")
+            key = relative.as_posix()
+            if key not in resources:
+                if len(resources) >= 128:
+                    raise ValueError("too many external glTF resources")
+                try:
+                    blob = read_asset(path.parent / relative, formats, remaining)
+                except (FileNotFoundError, NotADirectoryError):
+                    raise Invalid(ref + ": missing external resource") from None
+                except OSError:
+                    raise ValueError(ref + ": cannot read external resource") from None
+                if not blob:
+                    raise Invalid(ref + ": empty external resource")
+                remaining -= len(blob)
+                resources[key] = blob
+            if section == "buffers" and entry.get("byteLength") != len(resources[key]):
+                raise Invalid(ref + ": external buffer length mismatch")
+    manifest = json.dumps([(key, len(blob)) for key, blob in resources.items()]).encode()
+    return b"".join((struct.pack("<II", len(manifest), len(data)), manifest, data, *resources.values()))
+
+
+# Only in-memory bytes reach Khronos. Never grant Node project filesystem access.
 GLTF = r"""
 const validator = require(VALIDATOR);
 const bytes = require('node:fs').readFileSync(0);
-validator.validateBytes(new Uint8Array(bytes), {maxIssues:100}).then(report => {
+const start = 8 + bytes.readUInt32LE(0), end = start + bytes.readUInt32LE(4);
+const resources = new Map(), loaded = new Set();
+let offset = end;
+for (const [key, length] of JSON.parse(bytes.toString("utf8",8,start))) {
+    resources.set(key, bytes.subarray(offset,offset+length));
+    offset += length;
+}
+const externalResourceFunction = async uri => {
+    const key = decodeURIComponent(uri).split('/').filter(x => x !== '.').join('/');
+    if (!resources.has(key)) throw Error("Unknown external resource");
+    loaded.add(key);
+    return new Uint8Array(resources.get(key));
+};
+validator.validateBytes(new Uint8Array(bytes.subarray(start,end)), {maxIssues:100,externalResourceFunction}).then(report => {
     const i = report.issues;
+    if (loaded.size !== resources.size) throw Error("Unverified external resource");
+    // An unreadable image can be only a warning in the standard report.
+    // Count it as incomplete even when all referenced bytes were available.
+    const incompleteImages = (report.info?.resources ?? []).filter(x =>
+        x.storage === 'external' && x.pointer.startsWith('/images/') &&
+        !(x.image?.width > 0 && x.image?.height > 0)).length;
     console.log(JSON.stringify({errors:i.numErrors, warnings:i.numWarnings, truncated:i.truncated,
+        externalResourcesLoaded:loaded.size > 0, externalResourceCount:loaded.size, incompleteImages,
         issues:i.messages.slice(0,8).map(x => ({code:x.code, pointer:x.pointer, severity:x.severity}))}));
 }).catch(() => {console.error("Invalid glTF data"); process.exitCode = 1;});
 """
@@ -168,12 +283,13 @@ def external(args, data, chain, work):
         width, height = map(int, dims.split())
         return {"tool": "System.Drawing", "width": width, "height": height}
     if ext in {".glb", ".gltf"}:
+        payload = gltf_payload(args.file, data)
         lib = need("gltf-validator")
         result = json.loads(invoke([need("node"), "--permission", "--no-addons", "--no-global-search-paths",
-                            "--allow-fs-read=" + str(lib.parent), "-e", GLTF.replace("VALIDATOR", json.dumps(str(lib)))], data))
-        if result["errors"] or result["truncated"]:
+                            "--allow-fs-read=" + str(lib.parent), "-e", GLTF.replace("VALIDATOR", json.dumps(str(lib)))], payload))
+        if result["errors"] or result["truncated"] or result["incompleteImages"]:
             raise Invalid("gltf-validator: " + json.dumps(result)[:1200])
-        return {"tool": "gltf-validator", "externalResourcesLoaded": False, **result}
+        return {"tool": "gltf-validator", **result}
     if ext in MEDIA:
         wire = invoke([need("ffprobe"), "-v", "error", "-protocol_whitelist", "pipe",
                        "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,avi,matroska,webm,ogg,flac,aac,mp3",

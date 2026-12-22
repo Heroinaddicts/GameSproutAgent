@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
+import struct
 import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
@@ -25,6 +27,27 @@ DIRECTXTEX = {
     "x64": ("", "0148eb9e284d3f9e21e792f289c544d83588710594c78f362a69533e1359cd8b",
             "0b45ededa2cd2ef99e90bdbbc4c201ed96e1cf6497ce188c8a6aedca91f7fa3c"),
 }
+DXC_VERSION = "1.10.2611.19"
+DXC_ARCHIVE = f"microsoft.direct3d.dxc.{DXC_VERSION}.nupkg"
+DXC_TREE = {
+    "arm64": (0xaa64, "af4325dc4c4db8f15f58dcb0bbb028f1fbedc1dbfb4e6155ba3c6a27f6aa9176"),
+    "x64": (0x8664, "cd09d053ef80b2c0165b1a863bdb621eba6aed568da2e4b31bd6f27cf84d236c"),
+}
+APICOMPAT_VERSION = "11.0.101"
+APICOMPAT_ARCHIVE = f"microsoft.dotnet.apicompat.tool.{APICOMPAT_VERSION}.nupkg"
+APICOMPAT_TREE = "8236a60020b34bc9e1e14a6f5b5fac747262c395b66d1c93c0261e234480fe6b"
+TS_ARCHIVE = "typescript-5.9.3.tgz"
+TS_TREE = "7f79e9ea4ae7b0634bd50da57892661946f02cabd2886a120ef23843d630d542"
+# REA's playwright-core/browsers.json, chromium-headless-shell revision 1255.
+# Chrome for Testing ships the same win64 payload for both Windows hosts.
+CHROMIUM_VERSION = "159.0.8154.6"
+CHROMIUM_ROOT = "chrome-headless-shell-win64"
+CHROMIUM_ARCHIVE = f"{CHROMIUM_ROOT}-{CHROMIUM_VERSION}.zip"
+CHROMIUM_URL = (f"https://storage.googleapis.com/chrome-for-testing-public/{CHROMIUM_VERSION}/"
+                f"win64/{CHROMIUM_ROOT}.zip")
+CHROMIUM_SHA256 = "5db6a6948e6d1299ea3bc87c420d467bf343feae186a316921c930ce02056af5"
+# Typed records include empty directories, exactly as in the deployed Web skill.
+CHROMIUM_TREE = "69697437f651edaa18b6ca9df6146c6dd759a7e1e852e6fd44963bcff59a23f1"
 # The ilspycmd metapackage only selects a runtime. The official portable
 # payload includes the CLI, its .NET 10 dependencies and Windows runtime assets.
 ILSPY_VERSION = "11.3.0.10298"
@@ -79,7 +102,20 @@ def packages(arch):
     # WABT publishes one Windows x64 package, also used under Windows on ARM.
     yield ("https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-windows-x64.tar.gz",
            "62f1eb2b51aa57cf0f0b8ba333bf2c72a049930aa9c5de01dcad271c4fe48c88",
-           "wabt-1.0.42", "wabt", ("bin/wasm-validate.exe", "bin/wat2wasm.exe", "bin/wasm2wat.exe"))
+           "wabt-1.0.42", "wabt", ("bin/wasm-validate.exe", "bin/wat2wasm.exe", "bin/wasm2wat.exe",
+                                    "bin/wasm-objdump.exe"))
+    yield (f"https://registry.npmjs.org/typescript/-/{TS_ARCHIVE}",
+           "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3", "package/", "typescript", ())
+    yield (f"https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/{DXC_VERSION}/{DXC_ARCHIVE}",
+           "df55c8830e00dbda9b43331bc9fded0c48f9429f5ca1a5349d8b5aac4bb22a9d",
+           f"build/native/bin/{arch}/", "dxc", ())
+    yield (f"https://api.nuget.org/v3-flatcontainer/microsoft.dotnet.apicompat.tool/{APICOMPAT_VERSION}/{APICOMPAT_ARCHIVE}",
+           "5b2684fd9984e706d33b5731484db04b87b6848c0bf2fd506c2920f9c714fe64",
+           "tools/net10.0/any/", "apicompat", ())
+    yield ("https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_3.0.3.jar",
+           "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423", None, "apktool", ("apktool.jar",))
+    yield ("https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.8.0/jadx-headless-mcp-0.8.0-all.jar",
+           "4b9a01c23845c123c217840182d2b5f2c26a7ca20dec3d08810b310fc80a2372", None, "jadx", ("jadx.jar",))
     yield ("https://registry.npmjs.org/gltf-validator/-/gltf-validator-2.0.0-dev.3.10.tgz",
            "4e03dbdc3bc0d1342afd5d2d7ae341a7e3474502ccb872b02dbbaddaee0fdec6",
            "package", "gltf-validator", ("index.js", "module.mjs", "gltf_validator.dart.js",
@@ -102,6 +138,7 @@ def packages(arch):
 def inputs(args):
     for package in packages(args.arch):
         yield (package[0].rsplit("/", 1)[-1], *package)
+    yield CHROMIUM_ARCHIVE, CHROMIUM_URL, CHROMIUM_SHA256, CHROMIUM_ROOT, "chromium", ()
     llvm = args.with_llvm or (not args.fetch and args.arch == "arm64"
                               and os.path.lexists(args.packages / LLVM_ARCHIVE))
     if llvm:
@@ -166,6 +203,111 @@ def unpack(stream, zipped, root, folder, names, accept):
                 accept(f"{folder}/{name}", source)
 
 
+def install_tree(folder, files, expected, accept):
+    # Check the full selection before any archive-derived name reaches disk.
+    tree = hashlib.sha256()
+    for name in sorted(files):
+        tree.update(name.encode() + b"\0" + hashlib.sha256(files[name]).digest())
+    if tree.hexdigest() != expected:
+        raise ValueError(f"Unexpected {folder} installation content")
+    for name, data in files.items():
+        accept(f"{folder}/{name}", io.BytesIO(data))
+
+
+def unpack_chromium(stream, accept):
+    # The whole ZIP is pinned. Validate every name before streaming the large
+    # executable and resources through the ordinary component installer.
+    prefix = CHROMIUM_ROOT + "/"
+    with zipfile.ZipFile(stream) as archive:
+        members = {}
+        for entry in archive.infolist():
+            name = entry.filename.removeprefix(prefix)
+            if (entry.filename != prefix + name or entry.is_dir() or stat.S_ISLNK(entry.external_attr >> 16)
+                    or entry.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT or name.casefold() in members
+                    or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", part) or part.endswith(".")
+                           for part in name.split("/"))):
+                raise ValueError("Unexpected Chrome Headless Shell ZIP entry")
+            members[name.casefold()] = entry
+        if (len(members) != 288 or sum(entry.file_size for entry in members.values()) != 300652590
+                or not {"about", "license.headless_shell", "chrome-headless-shell.exe"} <= members.keys()):
+            raise ValueError("Incomplete Chrome Headless Shell package")
+        for entry in members.values():
+            with archive.open(entry) as data:
+                accept("chromium/" + entry.filename[len(prefix):], data)
+
+
+def verify_chromium(root):
+    # Share the Windows path, file identity and tree checks with the runtime.
+    script = Path(__file__).resolve().parents[1] / "Skills/dotnet-engineering/scripts/backend.py"
+    direct(script)
+    backend = runpy.run_path(str(script))
+    backend["check_directory"](root)
+    for path in root.iterdir():
+        if path.suffix.lower() in (".exe", ".dll"):
+            with backend["checked_file"](path) as stream:
+                header = stream.read(64)
+                if len(header) != 64 or header[:2] != b"MZ":
+                    raise ValueError("Invalid Chrome Headless Shell executable")
+                stream.seek(struct.unpack_from("<I", header, 60)[0])
+                if stream.read(6) != struct.pack("<4sH", b"PE\0\0", 0x8664):
+                    raise ValueError("Expected the win64 Chrome Headless Shell package")
+    if backend["_fingerprint"](root) != CHROMIUM_TREE:
+        raise ValueError("Unexpected Chrome Headless Shell installation content")
+
+
+def unpack_typescript(stream, root, accept):
+    files = {}
+    with tarfile.open(fileobj=stream, mode="r:gz") as archive:
+        for member in archive:
+            if not member.name.startswith(root):
+                continue
+            name = member.name[len(root):]
+            if (name not in {"lib/typescript.js", "package.json", "LICENSE.txt", "ThirdPartyNoticeText.txt"}
+                    and not re.fullmatch(r"lib/lib[.a-z0-9]*\.d\.ts", name)):
+                continue
+            if not member.isfile() or member.linkname or name in files:
+                raise ValueError(f"Invalid TypeScript member: {member.name}")
+            with archive.extractfile(member) as source:
+                files[name] = source.read()
+    install_tree("typescript", files, TS_TREE, accept)
+
+
+def unpack_microsoft(stream, root, folder, arch, accept):
+    dxc = folder == "dxc"
+    package, version = (("Microsoft.Direct3D.DXC", DXC_VERSION) if dxc else
+                        ("Microsoft.DotNet.ApiCompat.Tool", APICOMPAT_VERSION))
+    machine, expected = DXC_TREE[arch]
+    files = {}
+    with zipfile.ZipFile(stream) as archive:
+        metadata = ET.fromstring(archive.read(package + ".nuspec")).find("{*}metadata")
+        if (metadata is None or metadata.findtext("{*}id") != package
+                or metadata.findtext("{*}version") != version):
+            raise ValueError(f"Unexpected package identity for {package}")
+        for member in archive.infolist():
+            path = member.filename
+            if dxc:
+                if path in ("LICENCE-MIT.txt", "LICENSE-LLVM.txt", "LICENSE-MS.txt"):
+                    name = path
+                elif path.startswith(root) and path[len(root):] in ("dxc.exe", "dxcompiler.dll", "dxil.dll"):
+                    name = "bin/" + path[len(root):]
+                else:
+                    continue
+            elif path.startswith(root) or path == "LICENSE.txt":
+                name = path.removeprefix(root)
+            else:
+                continue
+            if (member.is_dir() or stat.S_ISLNK(member.external_attr >> 16) or name in files
+                    or not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", s) for s in name.split("/"))):
+                raise ValueError(f"Invalid {package} member: {path}")
+            data = archive.read(member)
+            if dxc and name.startswith("bin/"):
+                pe = int.from_bytes(data[60:64], "little")
+                if data[:2] != b"MZ" or data[pe:pe+6] != b"PE\0\0" + struct.pack("<H", machine):
+                    raise ValueError(f"Unexpected architecture for {path}")
+            files[name] = data
+    install_tree(folder, files, expected if dxc else APICOMPAT_TREE, accept)
+
+
 def unpack_ilspy(stream, accept):
     # Use the declared runtime layout, including the Windows-specific DLLs.
     # Match the whole set before creating any destinations from those names.
@@ -191,13 +333,7 @@ def unpack_ilspy(stream, accept):
                     r"(?:runtimes/win/lib/net10\.0/)?[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:dll|json|xml|pdb)", name)):
                 raise ValueError(f"Invalid ILSpyCmd member: {name}")
             files[name] = archive.read(item)
-    tree = hashlib.sha256()
-    for name in sorted(files):
-        tree.update(name.encode() + b"\0" + hashlib.sha256(files[name]).digest())
-    if tree.hexdigest() != ILSPY_TREE_SHA256:
-        raise ValueError("Unexpected ILSpyCmd installation content")
-    for name, data in files.items():
-        accept("ilspycmd/" + name, io.BytesIO(data))
+    install_tree("ilspycmd", files, ILSPY_TREE_SHA256, accept)
 
 
 def unpack_llvm(stream, accept):
@@ -240,6 +376,12 @@ def collect(args, accept=None):
                 stream.seek(0)
                 if path.name == LLVM_ARCHIVE:
                     unpack_llvm(stream, accept)
+                elif path.name == CHROMIUM_ARCHIVE:
+                    unpack_chromium(stream, accept)
+                elif path.name == TS_ARCHIVE:
+                    unpack_typescript(stream, root, accept)
+                elif path.name in (DXC_ARCHIVE, APICOMPAT_ARCHIVE):
+                    unpack_microsoft(stream, root, folder, args.arch, accept)
                 elif path.name == ILSPY_ARCHIVE:
                     unpack_ilspy(stream, accept)
                 else:
@@ -262,6 +404,7 @@ def verify(root, files):
         with path.open("rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())) or digest(stream) != expected:
                 raise ValueError(f"Modified engineering tool: {path}")
+    verify_chromium(root / "chromium")
 
 
 def deploy(args, root):

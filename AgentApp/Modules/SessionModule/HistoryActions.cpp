@@ -15,6 +15,19 @@ void SessionModule::HideTree(const QString& id) {
     order_.removeIf([&](const QString& key) { return ids.contains(key); });
 }
 
+bool SessionModule::CanHistory(const QString& action, const QString& id, const QSet<QString>& blocked) const {
+    if (history_ || !adapter_ || !adapter_->Ready() || !projects_->ProjectsReady() || rootUnavailable_
+        || project_.id.isEmpty() || project_.id != projects_->ActiveProjectId()) return false;
+    if (action == "search" || action == "archived") return true;
+    if (id.isEmpty() || !treeVerified_ || listingPending_ || opening_ || paging_ || inFlight_
+        || !listingError_.isEmpty() || blocked.contains(id)) return false;
+    if (action == "unarchive") return !threads_.contains(id) && !removed_.contains(id);
+    if (!CanManage(id)) return false;
+    if (action == "compact") return current_ == id && CanSend() && !threads_.value(id).busy();
+    if (action == "fork") return !ProfileFor(threads_.value(id).provider).isEmpty();
+    return action == "archive";
+}
+
 void SessionModule::HistoryAction(const QString& action, const QString& value, ICodexAdapterModule::Reply done) {
     if (!done) return;
     const bool query = action == "search" || action == "archived";
@@ -22,16 +35,8 @@ void SessionModule::HistoryAction(const QString& action, const QString& value, I
     if ((!query && !restore && action != "fork" && action != "archive" && action != "compact")
         || (action == "archived" ? !value.isEmpty() : value.trimmed().isEmpty()))
         return done({}, QStringLiteral("会话操作或参数无效。"));
-    if (history_ || !adapter_->Ready() || !CheckRoot())
-        return done({}, QStringLiteral("请等待当前操作完成并核对项目连接。"));
-    if (!query) {
-        if (!treeVerified_ || listingPending_ || opening_ || paging_ || inFlight_
-            || !listingError_.isEmpty() || ProtectedThreads().contains(value)
-            || (restore ? threads_.contains(value) || removed_.contains(value) : !CanManage(value)))
-            return done({}, QStringLiteral("请先核对当前项目和会话，等待会话及其 Agent 空闲。"));
-        if (action == "compact" && (current_ != value || !CanSend()))
-            return done({}, QStringLiteral("请先打开并核对需要压缩的空闲会话。"));
-    }
+    if (!CanHistory(action, value, ProtectedThreads()) || !CheckRoot())
+        return done({}, QStringLiteral("请核对项目和会话状态，等待正在进行的操作完成。"));
     auto op = std::make_shared<HistoryRequest>();
     op->action = action;
     op->value = value;
@@ -152,7 +157,7 @@ void SessionModule::ApplyHistory(const std::shared_ptr<HistoryRequest>& op) {
         }
         // Restore the native descendants without inferring child relationships
         // from forkedFromId. Keep the current selection until the UI changes it.
-        Refresh();
+        RefreshListing();
         FinishHistory(op, {{"id", id}}, {});
     });
 }

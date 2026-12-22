@@ -14,21 +14,20 @@ import wave
 def smoke(package, folder):
     for item in ("ffmpeg/bin/ffprobe.exe", "ffmpeg/bin/ffmpeg.exe", "wabt/bin/wasm-validate.exe",
                  "directxtex/texdiag.exe", "directxtex/texconv.exe",
+                 "wabt/bin/wasm-objdump.exe", "wabt/bin/wasm2wat.exe",
                  "wabt/bin/wat2wasm.exe", "gltf-validator/index.js", "gltf-validator/gltf_validator.dart.js",
                  "gltf-validator/package.json"):
         target = folder / "EngineeringTools" / item
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(package / item, target)
+    for component in ("dxc", "typescript"):
+        shutil.copytree(package / component, folder / "EngineeringTools" / component)
     root = folder / "项目 space"
     root.mkdir()
     (folder / "outside.json").write_bytes(b"{}")
     (folder / "outside.js").write_bytes(b"const value = 1;")
-    scripts = {}
-    for name in ("asset", "web"):
-        skill = name + "-engineering"
-        output = folder / "AgentSkills" / skill / "scripts" / (name + ".py")
-        output.parent.mkdir(parents=True)
-        scripts[name] = shutil.copyfile(Path(__file__).resolve().parents[1] / "Skills" / skill / "scripts" / output.name, output)
+    skills = shutil.copytree(package.parent / "AgentSkills", folder / "AgentSkills")
+    scripts = {name: skills / (name + "-engineering") / "scripts" / (name + ".py") for name in ("asset", "web")}
 
     def verify(name, expected, *args):
         p = subprocess.run([sys.executable, "-I", "-B", "-S", scripts[name], *args],
@@ -70,6 +69,12 @@ def smoke(package, folder):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
+    (root / "mesh.bin").write_bytes(bytes(12))
+    for name, uri, length in (("external", "mesh.bin", 12), ("missing", "absent.bin", 12),
+                              ("length", "mesh.bin", 4), ("escape", "../outside.bin", 12)):
+        data = dict(asset={"version": "2.0"}, buffers=[dict(uri=uri, byteLength=length)])
+        (root / (name + ".gltf")).write_text(json.dumps(data), encoding="utf-8")
+    (folder / "outside.bin").write_bytes(bytes(12))
     body = (root / "scene.gltf").read_bytes()
     body += b" " * (-len(body) % 4)
     (root / "scene.glb").write_bytes(struct.pack("<4sIIII", b"glTF", 2, 20 + len(body), len(body), 0x4E4F534A) + body)
@@ -87,6 +92,12 @@ def smoke(package, folder):
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     for file in ("levels.json", "dialog.xml", "items.csv", "rows.tsv", "basic.vert", "scene.gltf", "scene.glb"):
         verify("asset", 0, file)
+    external = verify("asset", 0, "external.gltf")
+    assert external["externalResourcesLoaded"] is True and external["externalResourceCount"] == 1
+    verify("asset", 1, "missing.gltf")
+    verify("asset", 1, "length.gltf")
+    verify("asset", 2, "escape.gltf")
+    assert (folder / "outside.bin").read_bytes() == bytes(12)
     assert verify("asset", 0, "basic.hlsl", "--stage", "ps")["bytes"] > 0
     assert verify("asset", 0, "icon.png")["width"] == 1
     texture = verify("asset", 0, "texture.dds")
@@ -109,7 +120,8 @@ def smoke(package, folder):
         verify("web", 1, mode, file)
     assert "TS2322" in verify("web", 1, "ts", "broken.ts")["diagnostic"]
     (folder / "EngineeringTools").rename(folder / "missing")
-    for name, args in (("asset", ["clip.mp4"]), ("asset", ["scene.glb"]), ("web", ["wasm", "a.wasm"])):
+    for name, args in (("asset", ["clip.mp4"]), ("asset", ["scene.glb"]), ("asset", ["basic.hlsl", "--stage", "ps"]),
+                       ("web", ["wasm", "a.wasm"]), ("web", ["ts", "view.ts"])):
         assert "missing controlled tool" in verify(name, 2, *args)["diagnostic"]
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 

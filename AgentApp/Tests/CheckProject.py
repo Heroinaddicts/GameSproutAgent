@@ -46,6 +46,9 @@ def serve():
     first, second = base / "工程 A & B", base / "second"
     reject_rename = True
     archive_owner = None
+    removal_checks = 0
+    removing = False
+    reads = 0
 
     def send(**fields):
         print(json.dumps(fields), flush=True)
@@ -76,8 +79,13 @@ def serve():
         if mapped:
             assert method != "project/import", "Reassigned an unverified mapped-drive thread"
             assert not (method == "thread/list" and "projectId" in params and params["projectId"] is None)
+            if method == "thread/read":
+                assert removing and params["includeTurns"] is False, "Read mapped history outside removal preflight"
+        if method == "project/delete":
+            removing = False
         if method.startswith("project/") or method in ("thread/read", "thread/resume", "thread/delete",
-                                                        "thread/archive", "thread/unarchive", "thread/start", "turn/start"):
+                                                        "thread/archive", "thread/unarchive", "thread/start", "turn/start",
+                                                        "thread/queue/add"):
             with (root / "project-rpcs").open("a", encoding="ascii") as log:
                 print(json.dumps([stage, method, params.get("threadId"), params.get("idempotencyKey"),
                                   params.get("threads")]), file=log)
@@ -89,6 +97,53 @@ def serve():
         if stage == "fresh" and method == "project/update" and reject_rename:
             reject_rename = False
             send(id=req["id"], error=dict(code=-32602, message="Synthetic rejection"))
+            continue
+        if stage == "unavailable":
+            assert method not in {"thread/start", "thread/resume", "skills/list", "thread/queue/add",
+                                  "thread/delete", "thread/archive", "turn/start"}, method
+            if method == "project/delete":
+                assert removal_checks == 7 and params["projectId"] == config["owner"]
+            if method == "thread/read":
+                key = params["threadId"]
+                assert removing and key in ("blind", "away") and params == dict(threadId=key, includeTurns=False)
+                if key == "blind" and removal_checks == 6:
+                    send(id=req["id"], error=dict(code=-32600, message="Synthetic unavailable metadata"))
+                    continue
+                row = dict(thread(key, base / "missing-project"), name="Empty", preview="",
+                           projectId=config["owner"] if key == "blind" else "different-project",
+                           status=dict(type="notLoaded" if key == "blind" else "active"))
+                send(id=req["id"], result=dict(thread=row))
+                continue
+            if method == "thread/queue/list":
+                assert params["limit"] == 1 and params["threadId"] in ("offline", "worker", "blind")
+                if (params["threadId"], removal_checks) in (("worker", 1), ("blind", 5)):
+                    send(id=req["id"], result=dict(data=[dict(id="pending")], manualStart=False, nextCursor=None))
+                    continue
+                if params["threadId"] == "worker" and removal_checks == 2:
+                    send(id=req["id"], error=dict(code=-32603, message="Synthetic queue read failure"))
+                    continue
+                if params["threadId"] == "offline" and removal_checks == 4:
+                    send(id=req["id"], result=dict(data=[], manualStart=False, nextCursor="another"))
+                    continue
+        if method == "thread/list" and params.get("useStateDbOnly"):
+            removing = True
+            assert "cwd" not in params
+            rows = []
+            if "ancestorThreadId" in params:
+                assert "projectId" not in params
+                if stage == "unavailable" and not params.get("archived"):
+                    assert params["ancestorThreadId"] in ("offline", "blind")
+                    if params["ancestorThreadId"] == "offline":
+                        rows = [dict(thread("worker", second), projectId=None, parentThreadId="offline")]
+            elif stage == "unavailable":
+                assert params["projectId"] == config["owner"]
+                if not params.get("archived"):
+                    removal_checks += 1
+                    rows = [dict(thread("offline", first), projectId=config["owner"],
+                                 status=dict(type="active" if removal_checks == 3 else "notLoaded"))]
+            elif stage == "reopen" and params["projectId"] == project_id(root, first):
+                rows = [thread("past" if params.get("archived") else "returning", first)]
+            send(id=req["id"], result=dict(data=rows, nextCursor=None))
             continue
         if method == "thread/list" and params.get("archived") and params["projectId"] is None:
             cwd = Path(params["cwd"])
@@ -135,9 +190,14 @@ def serve():
                 archive_owner = None
             continue
         if method == "initialize":
+            assert "turn/diff/updated" in params["capabilities"]["optOutNotificationMethods"]
             result = {"userAgent": "project-fixture"}
         elif method == "skills/list":
             result = {"data": []}
+            if stage == "history":
+                assert not params.get("forceReload")
+                result = dict(data=[dict(cwd=str(first), skills=[], errors=[dict(
+                    path=str(first / "not-displayed"), message="private fixture detail")])])
         elif method == "thread/list":
             if "ancestorThreadId" in params:
                 assert params["ancestorThreadId"] in ("returning", "empty")
@@ -169,7 +229,7 @@ def serve():
                     result = dict(data=[row, dict(row, id="changed")] if stage == "reopen" else [], nextCursor=None)
             else:
                 pid = params["projectId"]
-                returning = stage == "reopen" and pid == project_id(root, first)
+                returning = stage in ("reopen", "history") and pid == project_id(root, first)
                 result = dict(data=[thread("returning", first)] if returning else [], nextCursor=None)
         elif method == "thread/read":
             key = params["threadId"]
@@ -191,11 +251,73 @@ def serve():
             assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "on-request"
             assert Path(params["cwd"]) == first and params["model"] == MODEL["model"]
             assert params["modelProvider"] == PROVIDER
+            assert params["excludeTurns"] and params["initialTurnsPage"] == dict(
+                limit=12, sortDirection="desc", itemsView="notLoaded")
             result = dict(thread=thread("returning", first), model=params["model"], modelProvider=PROVIDER,
+                          initialTurnsPage=dict(data=[], nextCursor=None, backwardsCursor=None),
                           sandbox=dict(type="readOnly", networkAccess=False), approvalPolicy=params["approvalPolicy"])
+            if stage == "history":
+                result["initialTurnsPage"]["data"] = [dict(id="turn", status="inProgress", items=[]),
+                                                       dict(id="past", status="completed", items=[])]
+        elif stage == "history" and method == "thread/items/list" and params["turnId"] == "past":
+            assert params["threadId"] == "returning"
+            result = dict(data=[dict(turnId="past", completedAtMs=None, outputDeferred=False,
+                                    item=dict(type="commandExecution", id="log", command="background",
+                                              aggregatedOutput="early\n", status="inProgress"))], nextCursor=None)
+        elif stage == "history" and method == "thread/items/list":
+            assert params["threadId"] == "returning" and params["turnId"] == "turn"
+            assert params["deferOutput"] == dict(commandExecution=True, mcpToolCall=True)
+            for key, delta in (("answer", "middle-end"), ("repeat", "哈"), ("won", "stream")):
+                send(method="item/agentMessage/delta", params=dict(threadId="returning", turnId="turn",
+                                                                itemId=key, delta=delta))
+            send(method="item/commandExecution/outputDelta", params=dict(
+                threadId="returning", turnId="turn", itemId="log", delta="tick\n"))
+            result = dict(data=[
+                dict(turnId="turn", completedAtMs=1, outputDeferred=True,
+                     item=dict(type="commandExecution", id="cmd", command="fixture", status="completed", exitCode=0)),
+                dict(turnId="turn", completedAtMs=2, outputDeferred=False,
+                     item=dict(type="fileChange", id="patch", changes=[dict(path="a.txt", diff="visible diff")])),
+                dict(turnId="turn", completedAtMs=None, outputDeferred=False,
+                     item=dict(type="agentMessage", id="answer", text="start-middle")),
+                dict(turnId="turn", completedAtMs=None, outputDeferred=False,
+                     item=dict(type="agentMessage", id="repeat", text="哈")),
+                dict(turnId="turn", completedAtMs=None, outputDeferred=False,
+                     item=dict(type="agentMessage", id="won", text="earlier")),
+                dict(turnId="turn", completedAtMs=None, outputDeferred=False,
+                     item=dict(type="commandExecution", id="log", command="foreground",
+                               aggregatedOutput="tick\n", status="inProgress"))], nextCursor=None)
+        elif stage == "history" and method == "thread/items/read" and reads == 0:
+            reads += 1
+            assert params["threadId"] == "returning" and params["turnId"] == "turn"
+            assert sorted(params["itemIds"]) == ["answer", "log", "repeat", "won"]
+            send(method="item/completed", params=dict(threadId="returning", turnId="turn",
+                 item=dict(id="won", type="agentMessage", text="final wins")))
+            send(method="item/commandExecution/outputDelta", params=dict(
+                threadId="returning", turnId="past", itemId="log", delta="after turn"))
+            # Exact reads can be reordered and can trail item/completed.
+            result = dict(data=[dict(turnId="turn", completedAtMs=None, outputDeferred=False, item=item)
+                for item in [dict(id="log", type="commandExecution", command="foreground",
+                                  aggregatedOutput="tick\ntick\n", status="inProgress"),
+                             dict(id="won", type="agentMessage", text="stale"),
+                             dict(id="repeat", type="agentMessage", text="哈哈"),
+                             dict(id="answer", type="agentMessage", text="start-middle-end")]])
+        elif stage == "history" and method == "thread/items/read":
+            reads += 1
+            assert reads == 2 and params == dict(threadId="returning", turnId="turn", itemIds=["cmd"])
+            send(method="item/completed", params=dict(threadId="returning", turnId="past",
+                 item=dict(id="log", type="commandExecution", command="background", status="completed",
+                           aggregatedOutput="background finished", exitCode=0)))
+            send(method="item/agentMessage/delta", params=dict(threadId="returning", turnId="turn",
+                                                               itemId="repeat", delta="哈"))
+            send(method="item/completed", params=dict(threadId="returning", turnId="turn",
+                 item=dict(id="answer", type="agentMessage", text="native complete")))
+            send(method="item/agentMessage/delta", params=dict(threadId="returning", turnId="turn",
+                                                            itemId="answer", delta="late"))
+            result = dict(data=[dict(turnId="turn", completedAtMs=1, outputDeferred=False,
+                                    item=dict(type="commandExecution", id="cmd", command="fixture", exitCode=0,
+                                              status="completed", aggregatedOutput="full saved output"))])
         else:
-            assert method == "thread/turns/list" and params["threadId"] == "returning", method
-            result = dict(data=[], nextCursor=None)
+            raise AssertionError(method)
         send(id=req["id"], result=result)
 
 
@@ -214,7 +336,7 @@ def check(args, root, base):
     records = root / "peer-projects.json"
 
     def launch(stage, old_id=""):
-        config = dict(stage=stage, base=str(base), mapped=bool(args.mapped_root))
+        config = dict(stage=stage, base=str(base), mapped=bool(args.mapped_root), owner=old_id)
         (root / "project-stage.json").write_text(json.dumps(config), encoding="utf-8")
         env = dict(AGENT_PROJECT_STAGE=stage, AGENT_PROJECT_ROOT=base, AGENT_PROJECT_ID=old_id)
         if args.mapped_root:
@@ -241,6 +363,13 @@ def check(args, root, base):
     launch("identity")
     assert json.loads(records.read_bytes()) == changed
 
+    offline = json.loads(original)[active]
+    offline["roots"][0]["path"] = str(base / "missing-project")
+    records.write_text(json.dumps({active: offline}), encoding="utf-8")
+    launch("unavailable", active)
+    assert not json.loads(records.read_bytes())
+    selection.write_bytes(cache)
+
     duplicate = dict(projects, duplicate=projects[active])
     records.write_text(json.dumps(duplicate), encoding="utf-8")
     launch("duplicate-id")
@@ -266,15 +395,18 @@ def check(args, root, base):
         json.dumps(dict(version=2, defaultId=MODEL["id"], profiles=[MODEL])), encoding="utf-8")
     launch("mapped-reopen" if args.mapped_root else "reopen", active)
     calls = [json.loads(line) for line in (root / "project-rpcs").read_text(encoding="ascii").splitlines()]
-    assert not any(method in ("thread/delete", "thread/archive", "thread/unarchive", "thread/start", "turn/start")
+    assert not any(method in ("thread/delete", "thread/archive", "thread/unarchive", "thread/start", "turn/start",
+                              "thread/queue/add")
                    for _, method, *_ in calls)
+    assert sum(stage == "unavailable" and method == "project/delete" for stage, method, *_ in calls) == 1
     keys = [key for _, _, _, key, _ in calls if key]
     assert len(set(keys)) == len(keys) == 5, "Duplicated project creation or replayed idempotency key"
     new_id = project_id(root, base / "工程 A & B")
     assert new_id and new_id != active
     saved = json.loads(prefs.read_bytes())
     if args.mapped_root:
-        assert not any(method in ("project/import", "thread/read", "thread/resume") for _, method, *_ in calls)
+        assert not any(method in ("project/import", "thread/resume") for _, method, *_ in calls)
+        assert all(stage in ("unavailable", "mapped-reopen") for stage, method, *_ in calls if method == "thread/read")
         assert "returning" in saved["readOnly"] and new_id not in saved["selected"]
         return
     assert [tid for _, method, tid, *_ in calls if method == "thread/resume"] == ["returning"] * 2
@@ -283,6 +415,7 @@ def check(args, root, base):
     reads = [tid for _, method, tid, *_ in calls if method == "thread/read"]
     assert reads.count("archived") == 1 and reads.count("past") == reads.count("past-changed") == 2
     assert saved["selected"][new_id] == "returning" and "returning" in saved["readOnly"]
+    launch("history")
 
 
 if __name__ == "__main__" and len(sys.argv) == 1:

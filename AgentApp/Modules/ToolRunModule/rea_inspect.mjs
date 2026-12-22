@@ -11,6 +11,33 @@ const maxItem = 240;
 
 const clean = value => value.replace(/[\p{C}\u2028\u2029]/gu, " ").trim();
 
+// Member and IL pages share REA's layout, ownership, nesting and decode budget.
+// Read only declaration rows here. A body is requested only by the IL detail view.
+async function managedDeclarations(bytes) {
+    if (bytes?.[0] !== 0x4d || bytes[1] !== 0x5a) return null;
+    const { readManagedPeLayout } = await import("./dist/domain/managed/managedPeReader.js");
+    const { readManagedMetadataLayout } = await import("./dist/domain/managed/managedMetadataLayout.js");
+    const { managedDecodeBudget } = await import("./dist/domain/managed/managedDecodeBudget.js");
+    const { readTypeMemberListFacts } = await import("./dist/domain/managed/managedTypeMemberLists.js");
+    const { readTypeDefinitions, parseTypes } = await import("./dist/domain/managed/managedMemberInspectorCore.js");
+    const { memberDeclaringTypeRowLookup } = await import("./dist/domain/managed/managedMemberOwnership.js");
+    const pe = readManagedPeLayout(bytes);
+    if (pe.cliIssue) throw Error();
+    if (!pe.cli) return null;
+    const { rva, size } = pe.cli.metadata;
+    const layout = readManagedMetadataLayout(bytes, pe.rvaToOffset(rva, size, "cli.metadata"), size);
+    const count = table => layout.table(table)?.rowCount ?? 0;
+    if (count(0) !== 1 || count(32) > 1) throw Error();
+    const budget = managedDecodeBudget(layout);
+    const issues = [];
+    const members = readTypeMemberListFacts(bytes, layout);
+    const defs = readTypeDefinitions(bytes, layout, issues, members);
+    const parsed = parseTypes(bytes, layout, defs);
+    if (issues.length || parsed.issues.length || parsed.unresolvedDefinitions.length) throw Error();
+    const ownerFor = table => memberDeclaringTypeRowLookup(bytes, layout, table, members);
+    return { bytes, pe, layout, count, budget, issues, defs, parsed, ownerFor };
+}
+
 async function inspect() {
     const chunks = [];
     let size = 0;
@@ -33,19 +60,21 @@ async function inspect() {
     const data = packet.subarray(split + 1, split + 1 + length);
     const other = view === "compare" ? packet.subarray(split + 1 + length) : null;
 
+    if (view === "il") return inspectIl(data, request);
     const artifact = { path: "input", bytes: length, sha256: createHash("sha256").update(data).digest("hex") };
-    const header = parseExecutableHeader(data, process.arch);
-    let format = header.ok ? header.value.format : null;
-    if (!format && data.length >= 4 && data.readUInt32LE() === 0x6d736100) {
+    const managed = typeof managedView === "function";
+    const header = managed ? null : parseExecutableHeader(data, process.arch);
+    let format = header?.ok ? header.value.format : null;
+    if (!managed && !format && data.length >= 4 && data.readUInt32LE() === 0x6d736100) {
         const { hasWasmPreamble } = await import("./dist/rust/RustWasmImage.js");
         if (hasWasmPreamble(data)) format = "wasm";
     }
-    if (!format) {
+    if (!managed && !format) {
         const { recognizeBoundedArtifactFormat } = await import("./dist/domain/artifactFormatRecognition.js");
         format = recognizeBoundedArtifactFormat({ prefix: data.subarray(0, 65536), fileSize: length }) ??
             (length && isUtf8(data) && !data.includes(0) ? "text" : "raw");
     }
-    const label = [format.toUpperCase(), header.ok ? header.value.architecture : null, length + " bytes"]
+    const label = managed ? null : [format.toUpperCase(), header.ok ? header.value.architecture : null, length + " bytes"]
         .filter(Boolean).join(" · ");
     const needle = query.toLowerCase();
     const items = [];
@@ -86,17 +115,11 @@ async function inspect() {
         if (directions) directions.push(direction);
         return true;
     }
-    if (view === "il") {
-        if (format !== "pe") return { ok: false, code: "UNSUPPORTED_FORMAT" };
-        return inspectIl(data, request);
-    } else if (typeof packageView === "function") {
-        const result = await packageView(data, request, artifact, format, add);
-        if (result.ok === false) return result;
-        summary = result.summary;
-    } else if (typeof managedView === "function" || typeof formatView === "function") {
-        const result = typeof managedView === "function"
-            ? await managedView(data, request, other, add)
-            : await formatView(data, request, artifact, format, add);
+    if (managed || typeof formatView === "function" || typeof packageView === "function") {
+        const result = managed
+            ? await managedView(data, request, other, add, artifact)
+            : typeof packageView === "function" ? await packageView(data, request, artifact, format, add)
+            : await formatView(data, request, artifact, format, add, header.value?.universalSlice);
         if (result.ok === false) return result;
         summary = result.summary;
     } else if (view === "overview") {

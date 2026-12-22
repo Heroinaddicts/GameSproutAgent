@@ -12,10 +12,11 @@ import tempfile
 SOURCE = Path(__file__).absolute().parent
 MANIFEST = "manifest.json"
 SKILLS = {
-    "asset-engineering": ("asset.py",),
+    "asset-engineering": ("asset.py", "platforms.py"),
     "cpp-engineering": ("cpp.py",),
-    "dotnet-engineering": ("dotnet.py", "rebuild.py", "native.py", "backend.py"),
-    "web-engineering": ("web.py",),
+    "dotnet-engineering": ("dotnet.py", "rebuild.py", "native.py", "backend.py",
+                           "evidence.py", "multi.py", "batch.py", "rea_mcp.py", "rea_mcp.mjs"),
+    "web-engineering": ("web.py", "rea_web.py"),
 }
 
 
@@ -49,6 +50,10 @@ def inventory(root, *, source=False, installed_stamp=None):
             raise ValueError(f"Expected a directory: {folder}")
         if not source and {path.name for path in folder.iterdir()} != names:
             raise ValueError(f"Unexpected or missing skill resources: {folder}")
+        if source and folder.name == "scripts":
+            actual = {path.name for path in folder.iterdir() if path.suffix in (".py", ".mjs")}
+            if actual != names:
+                raise ValueError(f"Unexpected or missing skill scripts: {sorted(actual ^ names)}")
 
     check(root, set(SKILLS) | {MANIFEST})
     # A CMake rebuild can add scripts. Before replacing a deployed package,

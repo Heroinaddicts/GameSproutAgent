@@ -23,6 +23,8 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QTextBrowser>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
 #include <cstdio>
@@ -65,6 +67,12 @@ void installOffscreenFont() {
 }
 #endif
 
+void pointer(QWidget* widget,QEvent::Type type,const QPoint& point) {
+    QMouseEvent event(type, QPointF(point), QPointF(widget->mapToGlobal(point)), Qt::LeftButton,
+                      type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(widget, &event);
+}
+
 void click(QWidget* widget, QPoint point = {}) {
     check(widget != nullptr,"missing click target");
     const auto name = widget->objectName().isEmpty() ?
@@ -74,27 +82,39 @@ void click(QWidget* widget, QPoint point = {}) {
         .arg(name).arg(widget->isVisible()).arg(widget->isEnabled()));
     if (point.isNull()) point = widget->rect().center();
     check(widget->rect().contains(point), "offscreen click on " + name);
-    for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
-        QMouseEvent event(type, QPointF(point), QPointF(widget->mapToGlobal(point)), Qt::LeftButton,
-                          type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
-        QApplication::sendEvent(widget, &event);
-    }
+    pointer(widget,QEvent::MouseButtonPress,point);
+    pointer(widget,QEvent::MouseButtonRelease,point);
 }
 
 class UiReplayView final : public AgentApp::IAgentView {
-    enum Phase { Start, Model, Ready, Spare, CheckList, ListReady, Project, Permission, Create, Creating, Compose,
+    enum Phase { Start, Model, Ready, Spare, CheckList, ListReady, Project, Permission, Create, Creating,
+                 ExplicitProfile, DefaultProfile, GuideStarting, GuideFailed, GuideReady, InventoryHere, InventoryHidden, InventoryAll,
+                 InventorySkill, InventoryPreview, Compose, EditModel, ModelPending, ModelConfirmed,
+                 SubmissionPending, SubmissionReconnect, SubmissionRestored, SubmissionReview, SubmissionRecovered,
                  Receipt, Thinking, Approve, SessionChoice, ConfirmSession, Ask, Answer, Form, Submit, MissingDiff, Diff, Decline, Result,
-                 Plan, Running, QueueReceipt, FirstQueued, EditAgain, SelectQueued, KeepQueued, AskAgain, ConfirmGuide,
-                 Steered, RecoverQueued, RecoverMessage, ProtectDraft, ReviewAgain, Restore, Dequeued, Stop, Interrupted,
-                 Child, Inspect, InspectWide, InspectNarrow, OpenNarrow, Parent, Returning, Older, Narrow,
-                 Search, SearchResults, Archived, ArchivesReady, Fork, ForkConfirm, ForkReady, ChooseOther,
-                 Other, RemoveService, Reconnect, Confirm, Restored, Replace, Replaced, Rename, Renamed,
+                 Plan, Running, QueueReceipt, FirstQueued, DirectNarrow, DirectPending, DirectAccepted,
+                 KeepDraft, AskDirect, ConfirmDirect, SkillDirected, DirectFailed, DirectReview, QueueSkill,
+                 DirectDisconnect, DirectReconnect, DirectResumed, ReviewUnconfirmed, RecoveredDirect,
+                 EditAgain, SelectQueued, KeepQueued, AskAgain, ConfirmGuide,
+                 AwaitReceipt, Steered, RecoverQueued, RecoverMessage, ProtectDraft, ReviewAgain, Restore, Dequeued, Stop, Interrupted,
+                 ColdRecovery, ColdChild, ColdReturn, ColdReview, ColdRestored,
+                 StopFirst, SendAfterStop, WaitForStart, StartedQueue, HoldStop, Advanced, StopVerified,
+                 Child, Inspect, InspectWide, InspectNarrow, OpenNarrow, Parent, Returning, Deferred, LoadingOutput, Older, Narrow,
+                 Search, SearchResults, Archived, ArchivesReady, Fork, ForkConfirm, ForkReady,
+                 ConfirmAccess, ChangingAccess, AccessGranted, ChooseOther, Other, RemoveService,
+                 Reconnect, Confirm, Restored, RestoringAccess, AccessRestored, RevokeAccess, ReturnOther,
+                 Replace, Replaced, Rename, Renamed,
                  CancelRemoval, RemoveThread, ConfirmRemoval, Removed, CancelProject, RemoveProject,
-                 ConfirmProject, SpareOnly, RenameSpare, SpareRenamed, DeleteSpare, Empty, Finished } phase_ = Start;
+                 ConfirmProject, SpareOnly, RenameSpare, SpareRenamed, MissingRoot, DeleteSpare, Empty, Finished } phase_ = Start;
     QMainWindow* window_ = nullptr;
     QElapsedTimer elapsed_;
     QDir root_;
     const QString draft_ = QStringLiteral("稍后补上发布日期。");
+#ifdef Q_OS_MACOS
+    const QString foreignTool_ = QStringLiteral("decode_signal_recording");
+#else
+    const QString foreignTool_ = QStringLiteral("inspect_plist");
+#endif
 
     template<class T> T* get(const char* name) const {
         auto* widget = window_->findChild<T*>(name);
@@ -212,11 +232,19 @@ public:
         auto* plan = get<QCheckBox>("planMode");
         auto* queue = get<QComboBox>("queuedMessages");
         auto* steer = get<QPushButton>("steerQueuedButton");
+        auto* startQueued = get<QPushButton>("startQueuedButton");
+        auto* immediate = get<QPushButton>("steerNowButton");
+        auto* recover = get<QPushButton>("queueRecoveryButton");
+        auto* guide = get<QLabel>("reaMcpStatus");
         auto* sidebar = get<QWidget>("agentSidebar");
         auto* thinking = get<QTextBrowser>("agentThinking");
         const auto summary = thinking->toPlainText();
         switch (phase_) {
         case Start:
+            if (root_.exists("cold-recovery")) {
+                phase_ = ColdRecovery;
+                break;
+            }
             check(!send->isEnabled() && tree->topLevelItemCount() == 0, "not an isolated empty project list");
             for (auto* name : {"newThreadButton","newThreadWithModelButton","renameProjectButton",
                                "removeProjectButton","renameThreadButton","deleteThreadButton"})
@@ -279,11 +307,31 @@ public:
             press("createProjectButton");
             phase_ = Permission;
             break;
-        case Permission:
+        case Permission: {
             if (!create->isEnabled() || skill->count() < 2) return;
             check(tree->topLevelItemCount() == 2 && project(QStringLiteral("春禾手记")) == tree->currentItem(),
                   "project not selected");
             check(permission->currentData() == "workspace-write", "unexpected initial permission");
+            auto* profiles = get<QComboBox>("sessionModelProfile");
+            check(profiles->currentIndex() >= 0 && profiles->currentData().toString().isEmpty() &&
+                  profiles->currentText().contains("fixture-model"), "default service was not resolved independently");
+            const int explicitIndex = profiles->findText(QStringLiteral("离线示例 · fixture-model"));
+            check(explicitIndex >= 0 && !profiles->itemData(explicitIndex).toString().isEmpty(),
+                  "default cannot be selected by explicit identity");
+            profiles->setCurrentIndex(explicitIndex);
+            phase_ = ExplicitProfile;
+            break;
+        }
+        case ExplicitProfile: {
+            auto* profiles = get<QComboBox>("sessionModelProfile");
+            check(!profiles->currentData().toString().isEmpty(), "explicit profile reverted to following default");
+            profiles->setCurrentIndex(profiles->findData(QString{}));
+            phase_ = DefaultProfile;
+            break;
+        }
+        case DefaultProfile:
+            check(get<QComboBox>("sessionModelProfile")->currentText().startsWith(QStringLiteral("跟随默认")),
+                  "default provider selection became an explicit profile");
             permission->setCurrentIndex(permission->findData("danger-full-access"));
             phase_ = Create;
             break;
@@ -299,11 +347,99 @@ public:
             auto* spare = project("spare");
             check(spare && original && tree->currentItem() == original && !get<QPushButton>("newProjectButton")->isEnabled() &&
                   !remove->isEnabled() && !create->isEnabled(), "navigation open during thread/start");
+            check(!permission->isEnabled() && permission->currentIndex() < 0 &&
+                  permission->placeholderText().contains(QStringLiteral("核对")), "thread/start showed unconfirmed permissions");
             tree->setCurrentItem(spare);
             context(spare);
             check(tree->currentItem() == original && !QApplication::activePopupWidget(),
                   "selection or menu escaped creating project");
             releaseReply("create");
+            phase_ = GuideStarting;
+            break;
+        }
+        case GuideStarting:
+            if (!root_.exists("guide-start-pending") || !guide->isVisible() ||
+                !guide->text().contains(QStringLiteral("核对中"))) return;
+            releaseReply("guide-start");
+            phase_ = GuideFailed;
+            break;
+        case GuideFailed:
+            if (!root_.exists("guide-failed-pending") || !guide->text().contains(QStringLiteral("不可用"))) return;
+            check(!guide->toolTip().contains("hidden-peer-diagnostic") && get<QPushButton>("reaAnalysisButton")->isEnabled(),
+                  "guide failure disabled local preview or exposed the raw failure");
+            press("reaAnalysisButton");
+            check(get<QLabel>("reaGuideStatus")->text() == guide->text() && get<QPushButton>("reaPreviewButton")->isEnabled(),
+                  "local preview unavailable during guide failure");
+            releaseReply("guide-failed");
+            phase_ = GuideReady;
+            break;
+        case GuideReady:
+            if (!guide->text().contains(QStringLiteral("已就绪"))) return;
+            check(get<QLabel>("reaGuideStatus")->text() == guide->text() && guide->toolTip().contains("search_guidance") &&
+                  guide->toolTip().contains("read_guidance_section") && guide->toolTip().contains("guided_workflows"),
+                  "open dialog did not reflect the registered native tools");
+            if (!root_.exists("direct-interrupt") && !root_.exists("unknown-delete") &&
+                !root_.exists("stop-case") && !root_.exists("submission-case")) {
+                press("reaInventoryButton");
+                phase_ = InventoryHere;
+                break;
+            }
+            get<QDialog>("reaAnalysisDialog")->reject();
+            phase_ = Compose;
+            break;
+        case InventoryHere: {
+            auto* result = get<QTextBrowser>("reaPreviewResult");
+            if (!result->toPlainText().contains(QStringLiteral("当前平台"))) return;
+            check(!get<QCheckBox>("reaAvailableOnly")->isChecked() && !get<QCheckBox>("reaAllPlatforms")->isChecked() &&
+                  result->toPlainText().contains(QStringLiteral("已隐藏")) &&
+                  get<QComboBox>("reaView")->findData(foreignTool_) < 0, "wrong default inventory platform scope");
+            get<QLineEdit>("reaQuery")->setText(foreignTool_);
+            phase_ = InventoryHidden;
+            break;
+        }
+        case InventoryHidden: {
+            auto* result = get<QTextBrowser>("reaPreviewResult");
+            if (!result->toPlainText().contains(QStringLiteral("未找到匹配的官方工具"))) return;
+            auto* all = get<QCheckBox>("reaAllPlatforms");
+            click(all,QPoint(8,all->height()/2));
+            phase_ = InventoryAll;
+            break;
+        }
+        case InventoryAll: {
+            auto* result = get<QTextBrowser>("reaPreviewResult");
+            if (!result->toPlainText().contains(foreignTool_)) return;
+            check(result->toPlainText().contains(QStringLiteral("平台受限")) &&
+                  !result->toHtml().contains("rea-official:"+foreignTool_), "other platform tool has preview action");
+            check(get<QDialog>("reaAnalysisDialog")->grab().save(root_.filePath("inventory.png")),
+                  "inventory screenshot failed");
+            get<QLineEdit>("reaQuery")->setText("inspect_sqlite_database");
+            phase_ = InventorySkill;
+            break;
+        }
+        case InventorySkill: {
+            auto* result = get<QTextBrowser>("reaPreviewResult");
+            if (!result->toPlainText().contains("inspect_sqlite_database")) return;
+#ifdef Q_OS_WIN
+            check(result->toPlainText().contains(QStringLiteral("通过技能")) &&
+                  result->toPlainText().contains("asset-engineering"), "missing engineering skill route");
+#else
+            check(result->toPlainText().contains(QStringLiteral("仅资料")), "missing index-only route");
+#endif
+            check(!result->toHtml().contains("rea-official:inspect_sqlite_database") &&
+                  get<QComboBox>("reaView")->findData("inspect_sqlite_database") < 0,
+                  "skill-only entry exposed as local preview");
+            get<QLineEdit>("reaQuery")->setText("inspect_managed_members");
+            auto* local = get<QCheckBox>("reaAvailableOnly");
+            click(local,QPoint(8,local->height()/2));
+            phase_ = InventoryPreview;
+            break;
+        }
+        case InventoryPreview: {
+            auto* result = get<QTextBrowser>("reaPreviewResult");
+            if (!result->toPlainText().contains("inspect_managed_members")) return;
+            check(get<QCheckBox>("reaAvailableOnly")->isChecked() && !get<QCheckBox>("reaAllPlatforms")->isChecked() &&
+                  result->toHtml().contains("rea-official:inspect_managed_members"), "preview filter lacks local action");
+            get<QDialog>("reaAnalysisDialog")->reject();
             phase_ = Compose;
             break;
         }
@@ -312,20 +448,147 @@ public:
             check(tree->currentItem() == row("primary") && get<QPushButton>("newProjectButton")->isEnabled() &&
                   get<QComboBox>("sessionModelProfile")->currentText().contains("fixture-model") &&
                   permission->currentData() == "workspace-write", "thread binding or navigation not restored");
-            check(!plan->isChecked(),"unexpected initial plan mode");
+            check(!plan->isChecked() && !immediate->isVisible(),"unexpected initial plan mode or live steering");
             check(skill->currentText().contains(QStringLiteral("可选")) &&
                   skill->toolTip().contains(QStringLiteral("操作说明")), "unclear skill selector");
             skill->setCurrentIndex(1);
             input->setPlainText(QStringLiteral("请帮我整理本周的更新，写一份简短的发布说明。"));
+            if (root_.exists("stop-case")) {
+                press("workbenchSettings");
+                phase_ = EditModel;
+                break;
+            }
+            click(send);
+            phase_ = root_.exists("submission-case") ? SubmissionPending : Receipt;
+            break;
+        case EditModel:
+            check(get<QLineEdit>("modelId")->text() == "fixture-model", "wrong profile before same-service edit");
+            get<QLineEdit>("modelId")->setText("fixture-model-v2");
+            press("modelSave");
+            phase_ = ModelPending;
+            break;
+        case ModelPending:
+            if (!root_.exists("model-change-pending") || permission->isEnabled()) return;
+            check(!send->isEnabled() && !plan->isEnabled() && !input->toPlainText().isEmpty(),
+                  "model update allowed sending before effective settings confirmation");
+            releaseReply("model-change");
+            phase_ = ModelConfirmed;
+            break;
+        case ModelConfirmed:
+            if (!send->isEnabled() || !permission->isEnabled()) return;
+            check(get<QComboBox>("sessionModelProfile")->currentText().contains("fixture-model-v2") &&
+                  permission->currentData() == "workspace-write" && tree->currentItem() == row("primary") &&
+                  skill->currentIndex() == 1, "model update replaced the thread, permission or skill");
             click(send);
             phase_ = Receipt;
+            break;
+        case SubmissionPending:
+            if (!text.contains(QStringLiteral("请帮我整理"))) return;
+            check(!send->isEnabled() && !immediate->isEnabled() && skill->currentIndex() == 1 &&
+                  input->toPlainText().contains(QStringLiteral("请帮我整理")),
+                  "another client's identical message consumed a pending draft");
+            press("reconnectButton");
+            phase_ = SubmissionReconnect;
+            break;
+        case SubmissionReconnect:
+            click(get<QMessageBox>("confirmReconnect")->button(QMessageBox::Yes));
+            phase_ = SubmissionRestored;
+            break;
+        case SubmissionRestored:
+            if (!root_.exists("direct-history") || !text.contains(QStringLiteral("变更清单")) ||
+                permission->currentIndex() < 0 || skill->count() < 2 || input->isReadOnly()) return;
+            check(input->toPlainText().isEmpty() && skill->currentIndex() == 0 && !send->isEnabled(),
+                  "submission was duplicated into the composer");
+            if (root_.exists("direct-recorded")) {
+                check(!recover->isVisible() && text.count(QStringLiteral("请帮我整理")) == 1,
+                      "native message identity did not clear pending submission");
+                phase_ = SubmissionRecovered;
+            } else {
+                check(recover->isVisible() && !text.contains(QStringLiteral("请帮我整理")) &&
+                      !plan->isEnabled() && !permission->isEnabled(), "unconfirmed submission lost its review action");
+                click(recover);
+                phase_ = SubmissionReview;
+            }
+            break;
+        case SubmissionReview:
+            check(get<QDialog>("queueRecoveryDialog")->windowTitle().contains(QStringLiteral("消息发送")) &&
+                  get<QPlainTextEdit>("queuedRecoveryText")->toPlainText().contains(QStringLiteral("请帮我整理")) &&
+                  get<QLabel>("queuedRecoverySkill")->text().startsWith("$summary"),
+                  "submission review lost the original message or skill");
+            press("restoreQueuedButton");
+            phase_ = SubmissionRecovered;
+            break;
+        case SubmissionRecovered:
+            if (recover->isVisible() || !permission->isEnabled()) return;
+            if (!root_.exists("direct-recorded"))
+                check(input->toPlainText().contains(QStringLiteral("请帮我整理")) && skill->currentIndex() == 1 &&
+                      send->isEnabled() && !text.contains(QStringLiteral("请帮我整理")), "restoration was not draft only");
+            phase_ = Finished;
+            std::puts("ui-replay-submission");
+            std::fflush(stdout);
+            QCoreApplication::quit();
             break;
         case Receipt:
             if (!root_.exists("receipt-pending") || !input->toPlainText().isEmpty()) return;
             check(!send->isEnabled() && !text.contains(QStringLiteral("请帮我整理")) && skill->currentIndex() == 0,
                   "successful native receipt without userMessage did not clear the submitted draft");
             releaseReply("receipt");
-            phase_ = Thinking;
+            phase_ = root_.exists("stop-case") ? StopFirst : Thinking;
+            break;
+        case StopFirst:
+            if (!stop->isEnabled() || !text.contains(QStringLiteral("请帮我整理"))) return;
+            click(stop);
+            phase_ = SendAfterStop;
+            break;
+        case SendAfterStop:
+            if (stop->isVisible() || !text.contains(QStringLiteral("中断"))) return;
+            input->setPlainText(QStringLiteral("从待发队首开始。"));
+            if (!send->isEnabled()) return;
+            click(send);
+            phase_ = WaitForStart;
+            break;
+        case WaitForStart:
+            if (!startQueued->isVisible() || !startQueued->isEnabled() || queue->currentData() != "wait-1") return;
+            check(!immediate->isVisible() && !steer->isVisible() && input->toPlainText().isEmpty() &&
+                  !permission->isEnabled() && !plan->isEnabled() && !text.contains(QStringLiteral("从待发队首开始。")),
+                  "stopped queue auto-started or enabled unsafe settings changes");
+            capture("start-queued");
+            releaseReply("allow-start");
+            click(startQueued);
+            phase_ = StartedQueue;
+            break;
+        case StartedQueue:
+            if (!stop->isEnabled() || queue->isVisible() || !text.contains(QStringLiteral("从待发队首开始。"))) return;
+            check(text.count(QStringLiteral("从待发队首开始。")) == 1 && !startQueued->isVisible(),
+                  "explicit start duplicated the pending input");
+            input->setPlainText(QStringLiteral("请整理第三轮。"));
+            if (!send->isEnabled()) return;
+            click(send);
+            phase_ = HoldStop;
+            break;
+        case HoldStop:
+            if (!root_.exists("advance-pending") || !input->toPlainText().isEmpty()) return;
+            pointer(stop,QEvent::MouseButtonPress,stop->rect().center());
+            check(stop->isDown(),"stop press not held during native queue transition");
+            releaseReply("advance");
+            phase_ = Advanced;
+            break;
+        case Advanced:
+            if (!text.contains(QStringLiteral("请整理第三轮。")) || !stop->isEnabled() || queue->isVisible()) return;
+            pointer(stop,QEvent::MouseButtonRelease,stop->rect().center());
+            input->setPlainText(QStringLiteral("请保留到下一轮。"));
+            if (!send->isEnabled()) return;
+            click(send);
+            phase_ = StopVerified;
+            break;
+        case StopVerified:
+            if (!root_.exists("stale-stop-protected") || queue->currentData() != "wait-3") return;
+            check(stop->isVisible() && !startQueued->isVisible() && text.count(QStringLiteral("请整理第三轮。")) == 1,
+                  "old stop interrupted the next native turn");
+            phase_ = Finished;
+            std::puts("ui-replay-queue");
+            std::fflush(stdout);
+            QCoreApplication::quit();
             break;
         case Thinking:
             if (!root_.exists("thinking-pending") || !summary.contains(QStringLiteral("正在核对"))) return;
@@ -422,7 +685,8 @@ public:
             phase_ = Result;
             break;
         case Result:
-            if (!row("worker") || !row("inspector") || stop->isVisible() || !text.contains(QStringLiteral("本周更新"))) return;
+            if (!row("worker") || !row("inspector") || stop->isVisible() || !plan->isEnabled() ||
+                !text.contains(QStringLiteral("本周更新"))) return;
             check(row("primary") && row("primary")->parent() == project(QStringLiteral("春禾手记")) &&
                   row("primary")->childCount() == 1 && row("inspector")->parent() == row("worker") &&
                   !erase->isEnabled() && get<QLabel>("agentActivityState")->text() == QStringLiteral("本会话空闲 · 1 个 Agent 运行中") &&
@@ -462,10 +726,145 @@ public:
             releaseReply("queue");
             phase_ = FirstQueued;
             break;
-        case FirstQueued: {
+        case FirstQueued:
             if (!queue->isVisible() || queue->currentData() != "queued-native" || !steer->isEnabled()) return;
             check(queue->currentText().contains(QStringLiteral("简短摘要")) && input->toPlainText().isEmpty() &&
                   !text.contains(QStringLiteral("简短摘要")),"queue did not reflect native submission");
+            check(immediate->isVisible() && !immediate->isEnabled(),"empty draft allowed immediate steering");
+            input->setPlainText(QStringLiteral("当前回合请列出验证范围。"));
+            window_->resize(800,600);
+            phase_ = DirectNarrow;
+            break;
+        case DirectNarrow:
+            check(window_->width() <= 800 && window_->height() <= 600 &&
+                  immediate->text() == QStringLiteral("立即引导") && immediate->isEnabled() &&
+                  immediate->width() >= immediate->fontMetrics().horizontalAdvance(immediate->text()) &&
+                  send->isEnabled() && steer->isEnabled() && steer->text() == QStringLiteral("引导"),
+                  "immediate and queued controls collided in narrow window");
+            capture("immediate-narrow");
+            click(immediate);
+            phase_ = DirectPending;
+            break;
+        case DirectPending:
+            if (!root_.exists("immediate-pending")) return;
+            check(!immediate->isEnabled() && !send->isEnabled() &&
+                  input->toPlainText() == QStringLiteral("当前回合请列出验证范围。") &&
+                  !text.contains(QStringLiteral("当前回合请列出验证范围。")), "steer duplicated or echoed before receipt");
+            input->setPlainText(draft_);
+            releaseReply("immediate");
+            phase_ = DirectAccepted;
+            break;
+        case DirectAccepted:
+            if (!text.contains(QStringLiteral("当前回合请列出验证范围。")) || !immediate->isEnabled()) return;
+            check(input->toPlainText() == draft_ && queue->count() == 1 && queue->currentData() == "queued-native" &&
+                  text.count(QStringLiteral("当前回合请列出验证范围。")) == 1,
+                  "direct steering touched queue, erased later edit or duplicated text");
+            window_->resize(1506,952);
+            input->setPlainText(QStringLiteral("请标记待核对项。"));
+            skill->setCurrentIndex(1);
+            click(immediate);
+            phase_ = KeepDraft;
+            break;
+        case KeepDraft: {
+            auto* box = get<QMessageBox>("confirmSteerNowSkill");
+            check(box->text().contains(QStringLiteral("不会新加载所选技能的说明")) &&
+                  box->button(QMessageBox::Cancel)->text() == QStringLiteral("保留草稿"),"missing direct skill warning");
+            cancel("confirmSteerNowSkill");
+            phase_ = AskDirect;
+            break;
+        }
+        case AskDirect:
+            check(input->toPlainText() == QStringLiteral("请标记待核对项。") && skill->currentIndex() == 1 &&
+                  queue->count() == 1 && !text.contains(QStringLiteral("请标记待核对项。")), "cancel submitted the draft");
+            click(immediate);
+            phase_ = ConfirmDirect;
+            break;
+        case ConfirmDirect:
+            click(get<QMessageBox>("confirmSteerNowSkill")->button(QMessageBox::Yes));
+            phase_ = root_.exists("direct-interrupt") ? DirectDisconnect : SkillDirected;
+            break;
+        case DirectDisconnect:
+            if (!root_.exists("direct-received")) return;
+            check(!immediate->isEnabled() && input->toPlainText() == QStringLiteral("请标记待核对项。") &&
+                  skill->currentIndex() == 1, "pending steer discarded the draft before acknowledgement");
+            if (root_.exists("direct-edited")) {
+                input->setPlainText(draft_);
+                skill->setCurrentIndex(0);
+            }
+            press("reconnectButton");
+            phase_ = DirectReconnect;
+            break;
+        case DirectReconnect:
+            click(get<QMessageBox>("confirmReconnect")->button(QMessageBox::Yes));
+            phase_ = DirectResumed;
+            break;
+        case DirectResumed: {
+            if (!root_.exists("direct-history") || permission->currentIndex() < 0 || skill->count() < 2 ||
+                !text.contains(QStringLiteral("变更清单")) || queue->currentData() != "queued-native") return;
+            const bool recorded = root_.exists("direct-recorded"), edited = root_.exists("direct-edited");
+            check(text.count(QStringLiteral("请标记待核对项。")) == int(recorded) &&
+                  recover->isVisible() == !recorded && skill->currentIndex() == 0 &&
+                  input->toPlainText() == (edited ? draft_ : QString{}) && send->isEnabled() == edited &&
+                  !permission->isEnabled() && !plan->isEnabled() && !immediate->isVisible(),
+                  "direct recovery duplicated an input, lost an edit or hid an unknown result");
+            if (!recorded) {
+                click(recover);
+                phase_ = ReviewUnconfirmed;
+            } else {
+                if (!edited) {
+                    QKeyEvent key(QEvent::KeyPress,Qt::Key_Return,Qt::ControlModifier);
+                    QApplication::sendEvent(input,&key);
+                }
+                phase_ = RecoveredDirect;
+            }
+            break;
+        }
+        case ReviewUnconfirmed:
+            check(get<QLabel>("queueRecoveryReason")->text().contains(QStringLiteral("立即引导结果未确认")) &&
+                  get<QPlainTextEdit>("queuedRecoveryText")->toPlainText() == QStringLiteral("请标记待核对项。") &&
+                  get<QLabel>("queuedRecoverySkill")->text().startsWith("$summary"),
+                  "missing original text or skill after unconfirmed direct input");
+            press("restoreQueuedButton");
+            phase_ = RecoveredDirect;
+            break;
+        case RecoveredDirect:
+            if (recover->isVisible()) return;
+            if (!root_.exists("direct-recorded"))
+                check(input->toPlainText() == QStringLiteral("请标记待核对项。") && skill->currentIndex() == 1 &&
+                      !text.contains(QStringLiteral("请标记待核对项。")), "manual recovery did not restore the draft only");
+            phase_ = Finished;
+            std::puts("ui-replay-reconnected");
+            std::fflush(stdout);
+            QCoreApplication::quit();
+            break;
+        case SkillDirected:
+            if (!text.contains(QStringLiteral("请标记待核对项。")) || !steer->isEnabled()) return;
+            check(input->toPlainText().isEmpty() && skill->currentIndex() == 0 && !recover->isVisible() &&
+                  queue->currentData() == "queued-native", "direct skill acceptance did not clear exactly the old draft");
+            input->setPlainText(QStringLiteral("只列出工作概要。"));
+            click(immediate);
+            phase_ = DirectFailed;
+            break;
+        case DirectFailed:
+            if (!root_.exists("immediate-declined") || !recover->isVisible()) return;
+            check(!immediate->isEnabled() && input->toPlainText() == QStringLiteral("只列出工作概要。") &&
+                  !text.contains(QStringLiteral("只列出工作概要。")) && queue->count() == 1,
+                  "failed immediate steering lost the draft, dispatched it or enabled duplicate steering");
+            click(recover);
+            phase_ = DirectReview;
+            break;
+        case DirectReview: {
+            const auto reason = get<QLabel>("queueRecoveryReason")->text();
+            check(reason.contains(QStringLiteral("立即引导")) && !reason.contains(QStringLiteral("撤回")) &&
+                  !reason.contains("private-direct-rejection") && !get<QPushButton>("restoreQueuedButton")->isEnabled() &&
+                  get<QPlainTextEdit>("queuedRecoveryText")->toPlainText() == QStringLiteral("只列出工作概要。"),
+                  "direct refusal leaked a diagnostic or was mislabeled as a queue operation");
+            press("dismissRecoveryButton");
+            phase_ = QueueSkill;
+            break;
+        }
+        case QueueSkill: {
+            if (recover->isVisible() || !steer->isEnabled()) return;
             skill->setCurrentIndex(1);
             input->setPlainText(QStringLiteral("请保留原有顺序。"));
             check(send->isEnabled(),"busy thread cannot queue a skill");
@@ -496,7 +895,7 @@ public:
             break;
         case KeepQueued: {
             auto* prompt = get<QMessageBox>("confirmSkillSteer");
-            check(prompt->text().contains(QStringLiteral("不会新加载")) &&
+            check(prompt->text().contains(QStringLiteral("不会新加载所选技能的说明")) &&
                   prompt->button(QMessageBox::Cancel)->text() == QStringLiteral("保持排队"),
                   "missing skill limitation or wrong default");
             cancel("confirmSkillSteer");
@@ -512,12 +911,22 @@ public:
             break;
         case ConfirmGuide:
             click(get<QMessageBox>("confirmSkillSteer")->button(QMessageBox::Yes));
+            phase_ = AwaitReceipt;
+            break;
+        case AwaitReceipt:
+            if (!root_.exists("steer-receipt-pending") ||
+                !get<QLabel>("sessionStatus")->text().contains(QStringLiteral("等待原生消息回执"))) return;
+            check(!steer->isEnabled() && !recover->isVisible() && input->toPlainText() == draft_ &&
+                  !text.contains(QStringLiteral("请保留原有顺序。")),
+                  "accepted steer was offered for recovery or echoed before the native receipt");
+            releaseReply("steer-receipt");
             phase_ = Steered;
             break;
         case Steered:
             if (!text.contains(QStringLiteral("请保留原有顺序。")) || !text.contains(QStringLiteral("再按影响范围分组")) ||
                 queue->count() != 1 || !send->isEnabled()) return;
-            check(queue->currentData() == "queued-native" && input->toPlainText() == draft_ &&
+            check(!recover->isVisible() && !get<QLabel>("sessionStatus")->text().contains(QStringLiteral("等待原生消息回执")) &&
+                  queue->currentData() == "queued-native" && input->toPlainText() == draft_ &&
                   text.count(QStringLiteral("先梳理接口与行为变化")) == 1 && root_.exists("transfer-started"),
                   "steering deleted the head, cleared the draft or duplicated the plan");
             input->setPlainText(QStringLiteral("请检查文档格式。"));
@@ -544,6 +953,18 @@ public:
             check(!get<QPushButton>("restoreQueuedButton")->isEnabled() &&
                   get<QPlainTextEdit>("queuedRecoveryText")->toPlainText() == QStringLiteral("请检查文档格式。"),
                   "recovery lost content or enabled overwriting a draft");
+            if (root_.exists("unknown-delete")) {
+                check(root_.exists("lost-reply") && get<QLabel>("queueRecoveryReason")->text().contains(QStringLiteral("撤回结果未确认")),
+                      "unknown withdrawal reported as confirmed");
+                press("closeRecoveryButton");
+                phase_ = Finished;
+                std::puts("ui-replay-pending");
+                std::fflush(stdout);
+                QCoreApplication::quit();
+                break;
+            }
+            check(get<QLabel>("queueRecoveryReason")->text().contains(QStringLiteral("已撤回")),
+                  "confirmed withdrawal not distinguished from unknown");
             press("closeRecoveryButton");
             input->clear();
             phase_ = ReviewAgain;
@@ -563,6 +984,45 @@ public:
             press("removeQueuedButton");
             phase_ = Stop;
             break;
+        case ColdRecovery:
+            if (!row("worker") || !row("primary") || tree->currentItem() != row("primary") ||
+                !recover->isVisible() || !guide->text().contains(QStringLiteral("已就绪")) ||
+                !text.contains(QStringLiteral("变更清单")) || permission->currentIndex() < 0) return;
+            check(input->toPlainText().isEmpty() && !text.contains(QStringLiteral("请检查文档格式。")) &&
+                  !permission->isEnabled() && !plan->isEnabled() && !erase->isEnabled() && !remove->isEnabled(),
+                  "restart discarded recovery, allowed a settings change or auto-inserted an input");
+            select("worker");
+            phase_ = ColdChild;
+            break;
+        case ColdChild:
+            if (!text.contains(QStringLiteral("子线程已核对"))) return;
+            check(!recover->isVisible() && guide->text().contains(QStringLiteral("未核对")) &&
+                  !guide->toolTip().contains("search_guidance"), "recovery or guide tools escaped their thread");
+            select("primary");
+            phase_ = ColdReturn;
+            break;
+        case ColdReturn:
+            if (!recover->isVisible() || permission->currentIndex() < 0 || !guide->text().contains(QStringLiteral("已就绪"))) return;
+            check(!permission->isEnabled() && !plan->isEnabled(), "pending input allowed changing effective policy");
+            press("queueRecoveryButton");
+            phase_ = ColdReview;
+            break;
+        case ColdReview:
+            check(get<QLabel>("queueRecoveryReason")->text().contains(QStringLiteral("撤回结果未确认")) &&
+                  get<QPlainTextEdit>("queuedRecoveryText")->toPlainText() == QStringLiteral("请检查文档格式。"),
+                  "restart changed the uncertain input");
+            press("restoreQueuedButton");
+            phase_ = ColdRestored;
+            break;
+        case ColdRestored:
+            if (recover->isVisible()) return;
+            check(input->toPlainText() == QStringLiteral("请检查文档格式。") && send->isEnabled() &&
+                  !text.contains(QStringLiteral("请检查文档格式。")), "explicit recovery was not draft only");
+            phase_ = Finished;
+            std::puts("ui-replay-restored");
+            std::fflush(stdout);
+            QCoreApplication::quit();
+            break;
         case Stop:
             if (queue->isVisible()) return;
             press("reconnectButton");
@@ -580,8 +1040,13 @@ public:
             break;
         case Child:
             if (!text.contains(QStringLiteral("子线程已核对"))) return;
-            check(!text.contains("c318be1") && summary.isEmpty() && input->isReadOnly() && input->toPlainText().isEmpty() &&
-                  !send->isEnabled() && !permission->isEnabled() && tree->currentItem() == row("worker"),
+            check(root_.exists("guide-worker-queried") && guide->text() == QStringLiteral("REA 指南未注册") &&
+                  !guide->toolTip().contains("guided_workflows") && !guide->toolTip().contains("search_guidance") &&
+                  !guide->toolTip().contains("read_guidance_section"),
+                  "child inherited parent's guide status");
+            check(!immediate->isVisible() && !text.contains("c318be1") && summary.isEmpty() && input->isReadOnly() && input->toPlainText().isEmpty() &&
+                  !send->isEnabled() && !permission->isEnabled() && permission->currentIndex() < 0 &&
+                  tree->currentItem() == row("worker"),
                   "child exposed parent content or actions");
             check(get<QTextBrowser>("requestDetails")->toPlainText().contains(QStringLiteral("子线程申请")),
                   "missing child approval");
@@ -595,6 +1060,8 @@ public:
         case Inspect:
             if (!actions.contains("docs/editor/") || !actions.contains("selection_history_controller.cpp") ||
                 !actions.contains(QStringLiteral("已定位到光标跳动"))) return;
+            check(root_.exists("guide-inspector-queried") && guide->text() == QStringLiteral("REA 指南已取消") &&
+                  !guide->toolTip().contains("search_guidance"), "nested agent lost its independent guide status");
             check(tree->currentItem() == row("inspector") && input->isReadOnly() && !erase->isEnabled() &&
                   !actions.contains("git status --short") && !summary.contains(QStringLiteral("依赖关系")) &&
                   summary.contains(QStringLiteral("对比编辑器改动")) && !text.contains(QStringLiteral("对比编辑器改动")),
@@ -634,6 +1101,8 @@ public:
         case Returning: {
             if (!earlier->isVisible() || !text.contains(QStringLiteral("变更清单"))) return;
             if (!remove->isEnabled()) return;
+            check(guide->text() == QStringLiteral("REA 指南已就绪") && guide->toolTip().contains("guided_workflows"),
+                  "parent did not recover its guide inventory after child navigation");
             auto* menu = get<QMenu>("threadMenu");
             check(menu->isVisible() && get<QAction>("renameThreadAction")->isEnabled() &&
                   erase->isEnabled() && menu->actions().last() == erase &&
@@ -649,9 +1118,30 @@ public:
             check(summary.contains(QStringLiteral("依赖关系")) && !summary.contains(QStringLiteral("最近三次提交")),
                   "private or earlier history appeared on the current page");
             click(earlier);
-            phase_ = Older;
+            phase_ = Deferred;
             break;
         }
+        case Deferred: {
+            if (earlier->isVisible() || !text.contains(QStringLiteral("查看完整结果"))) return;
+            check(!text.contains("c318be1") && !root_.exists("output-requested"),"tool output was not deferred");
+            auto* history = get<QTextBrowser>("messageHistory");
+            auto cursor = history->document()->find(QStringLiteral("查看完整结果"));
+            check(!cursor.isNull() && cursor.charFormat().anchorHref().startsWith("tooloutput:"),
+                  "missing per-item output link");
+            cursor.setPosition(cursor.selectionStart()+2);
+            history->setTextCursor(cursor);
+            history->ensureCursorVisible();
+            releaseReply("allow-output");
+            click(history->viewport(),history->cursorRect(cursor).center());
+            phase_ = LoadingOutput;
+            break;
+        }
+        case LoadingOutput:
+            if (!root_.exists("output-pending") || !text.contains(QStringLiteral("正在读取结果"))) return;
+            check(!text.contains("c318be1") && input->toPlainText() == draft_, "pending output changed the draft or leaked text");
+            releaseReply("output");
+            phase_ = Older;
+            break;
         case Older:
             if (earlier->isVisible() || !text.contains("c318be1")) return;
             check(text.count("c318be1") == 1 && text.count(QStringLiteral("变更清单")) == 1 &&
@@ -708,12 +1198,44 @@ public:
             click(get<QMessageBox>("forkThreadDialog")->button(QMessageBox::Yes));
             phase_ = ForkReady;
             break;
-        case ForkReady: {
+        case ForkReady:
             if (!row("planning-fork") || !remove->isEnabled()) return;
             check(row("primary") && row("planning-fork")->parent() == row("primary")->parent() &&
                   tree->currentItem() == row("primary") && input->toPlainText() == draft_,
                   "native fork became a child or replaced the source thread");
             capture("fork");
+            check(permission->isEnabled() && permission->currentData() == "workspace-write", "unexpected access before change");
+            permission->setCurrentIndex(permission->findData("danger-full-access"));
+            phase_ = ConfirmAccess;
+            break;
+        case ConfirmAccess: {
+            auto* box = get<QMessageBox>("confirmFullAccess");
+            check(box->defaultButton() == box->button(QMessageBox::Cancel) &&
+                  permission->currentData() == "workspace-write" && !root_.exists("access-pending"),
+                  "full access applied before confirmation");
+            click(box->button(QMessageBox::Yes));
+            phase_ = ChangingAccess;
+            break;
+        }
+        case ChangingAccess:
+            if (!root_.exists("access-pending")) return;
+            check(!permission->isEnabled() && permission->currentIndex() < 0 &&
+                  permission->placeholderText().contains(QStringLiteral("核对")) && !send->isEnabled(),
+                  "settings update showed unconfirmed access");
+            check(!tree->isEnabled() && !create->isEnabled() && !remove->isEnabled() &&
+                  !get<QPushButton>("newProjectButton")->isEnabled() && get<QPushButton>("reconnectButton")->isEnabled(),
+                  "permission confirmation allowed navigation or blocked reconnect");
+            tree->setCurrentItem(row("planning-fork"));
+            tree->setCurrentItem(project("spare"));
+            check(tree->currentItem() == row("primary"), "pending permission change lost its thread");
+            releaseReply("access");
+            phase_ = AccessGranted;
+            break;
+        case AccessGranted: {
+            if (!permission->isEnabled()) return;
+            check(tree->isEnabled() && get<QPushButton>("newProjectButton")->isEnabled() &&
+                  permission->currentData() == "danger-full-access" && input->toPlainText() == draft_,
+                  "confirmed full access not shown on the original thread");
             auto* models = get<QComboBox>("sessionModelProfile");
             const int other = models->findText("fixture-other",Qt::MatchContains);
             check(models->isEnabled() && other >= 0, "second service unavailable in composer");
@@ -732,10 +1254,11 @@ public:
             break;
         }
         case Other:
-            if (!row("other") || tree->currentItem() != row("other")) return;
+            if (!row("other") || tree->currentItem() != row("other") || !permission->isEnabled()) return;
             check(row("primary") && input->toPlainText().isEmpty() &&
+                  permission->currentData() == "workspace-write" &&
                   get<QComboBox>("sessionModelProfile")->currentText().contains("fixture-other"),
-                  "new thread did not bind the chosen service");
+                  "new thread inherited access or did not bind the chosen service");
             press("workbenchSettings");
             phase_ = RemoveService;
             break;
@@ -771,8 +1294,41 @@ public:
                   project(QStringLiteral("春禾手记"))->childCount() == 3 && row("planning-fork") &&
                   row("planning-fork")->parent() == row("primary")->parent() &&
                   tree->currentItem() == row("other"), "paged descendant refresh lost hierarchy or selection");
-            check(!send->isEnabled() && get<QComboBox>("sessionModelProfile")->currentIndex() < 0,
-                  "missing service silently rebound");
+            check(!send->isEnabled() && get<QComboBox>("sessionModelProfile")->currentIndex() < 0 &&
+                  !permission->isEnabled() && permission->currentIndex() < 0, "missing service showed a live binding");
+            select("primary");
+            phase_ = RestoringAccess;
+            break;
+        case RestoringAccess:
+            if (!root_.exists("resume-access-pending") || tree->currentItem() != row("primary") ||
+                input->toPlainText() != draft_) return;
+            check(tree->isEnabled() && !permission->isEnabled() && permission->currentIndex() < 0 &&
+                  permission->placeholderText().contains(QStringLiteral("核对")) && !send->isEnabled(),
+                  "thread/resume showed a default or unconfirmed permission");
+            releaseReply("resume-access");
+            phase_ = AccessRestored;
+            break;
+        case AccessRestored:
+            if (!permission->isEnabled() || !guide->text().contains(QStringLiteral("已就绪"))) return;
+            check(permission->currentData() == "danger-full-access" && send->isEnabled() &&
+                  tree->currentItem() == row("primary") && input->toPlainText() == draft_,
+                  "native full access lost after reconnect");
+            permission->setCurrentIndex(permission->findData("workspace-write"));
+            phase_ = RevokeAccess;
+            break;
+        case RevokeAccess:
+            if (!permission->isEnabled()) return;
+            check(permission->currentData() == "workspace-write", "revoked access stayed active");
+            select("other");
+            phase_ = ReturnOther;
+            break;
+        case ReturnOther:
+            if (!text.contains(QStringLiteral("第二会话的历史记录")) || !erase->isEnabled()) return;
+            check(tree->currentItem() == row("other") && !permission->isEnabled() &&
+                  permission->currentIndex() < 0 && !send->isEnabled(), "access crossed threads");
+            check(get<QAction>("archiveThreadAction")->isEnabled() &&
+                  !get<QAction>("forkThreadAction")->isEnabled() && !get<QAction>("compactThreadAction")->isEnabled(),
+                  "deleted service retained fork or compact privileges, or lost independent archive access");
             projectAction("newThreadAction");
             phase_ = Replace;
             break;
@@ -862,6 +1418,16 @@ public:
         }
         case SpareRenamed:
             if (!project(QStringLiteral("备用项目")) || !remove->isEnabled()) return;
+            check(root_.rename("spare","retired-spare"),"could not detach isolated fixture directory");
+            press("refreshThreadsButton");
+            phase_ = MissingRoot;
+            break;
+        case MissingRoot:
+            if (!remove->isEnabled() || !get<QLabel>("sessionStatus")->text().contains(QStringLiteral("目录不可用"))) return;
+            check(!create->isEnabled() && !get<QAction>("renameProjectAction")->isEnabled() &&
+                  !get<QAction>("searchHistoryAction")->isEnabled() && !get<QAction>("archivedThreadsAction")->isEnabled() &&
+                  !get<QPushButton>("reaAnalysisButton")->isEnabled() && !send->isEnabled() && !permission->isEnabled(),
+                  "unavailable project enabled actions other than removal");
             projectAction("removeProjectAction");
             phase_ = DeleteSpare;
             break;
